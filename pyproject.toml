@@ -107,6 +107,7 @@ api = [
     "ascii_colors",
     "distro",
     "fastapi>=0.108",  # 0.108 adds FastAPI.__call__ scope["root_path"] override; api_prefix relies on it
+    "fastapi-guard>=8.1.1,<9",  # opt-in inbound guard (LIGHTRAG_GUARD_ENABLED); imported lazily
     "httpcore",
     "httpx>=0.28.1",
     "jiter",
