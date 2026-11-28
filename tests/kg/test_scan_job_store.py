@@ -428,6 +428,19 @@ def test_remove_terminal_never_removes_running():
     assert store.get("t1") is None
 
 
+def test_remove_terminal_reaps_a_lease_expired_job_before_checking_status():
+    """remove_terminal() must observe the same reap every other method on this
+    store performs: a RUNNING job whose lease already expired is effectively
+    ABANDONED (terminal), so remove_terminal() must reap it in place and then
+    remove it, not read the stale RUNNING status and refuse."""
+    clock = _Clock(1000.0)
+    store = _store(clock=clock, lease_seconds=10.0)
+    store.create("t1", "owner")
+    clock.t = 1011.0  # lease (1000+10) expired; nobody has reaped it yet
+    assert store.remove_terminal("t1") is True
+    assert store.get("t1") is None
+
+
 def test_resolution_layer_single_process_workspace_isolated():
     # get_scan_job_store resolves a per-workspace store single-process; distinct
     # workspaces are isolated and the same workspace reaches the same store.
