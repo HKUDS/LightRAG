@@ -1712,6 +1712,22 @@ async def _parse_extract_row(
     )
 
 
+def _held_edge_key(
+    edges: dict[tuple[str, str], list[dict]], edge_key: tuple[str, str]
+) -> tuple[str, str]:
+    """Return the key under which ``edges`` already holds relation ``edge_key``.
+
+    Relations are undirected, so a record whose endpoints are swapped is the
+    same relation: it is found under the reversed key when only that one is
+    present. Otherwise ``edge_key`` itself is returned.
+    """
+    if edge_key not in edges:
+        reversed_key = (edge_key[1], edge_key[0])
+        if reversed_key in edges:
+            return reversed_key
+    return edge_key
+
+
 def _merge_chunk_records(
     nodes: dict[str, list[dict]],
     edges: dict[tuple[str, str], list[dict]],
@@ -1721,12 +1737,15 @@ def _merge_chunk_records(
     """Fold one row's records into a chunk's records.
 
     Same rule as ``extract_entities`` uses for gleaning: for a name already
-    present, the version with the longer description wins.
+    present, the version with the longer description wins. A relation matches
+    in either direction.
     """
     for target, incoming in ((nodes, new_nodes), (edges, new_edges)):
         for key, records in incoming.items():
             if not records:
                 continue
+            if target is edges:
+                key = _held_edge_key(edges, key)
             existing = target.get(key)
             if not existing:
                 target[key] = list(records)
@@ -4932,6 +4951,8 @@ async def extract_entities(
             for i, (edge_key, glean_edge_list) in enumerate(
                 glean_edges.items(), start=1
             ):
+                # A relation re-emitted with swapped endpoints is the same one.
+                edge_key = _held_edge_key(maybe_edges, edge_key)
                 if edge_key in maybe_edges:
                     # Compare description lengths and keep the better one
                     original_desc_len = len(
