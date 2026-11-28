@@ -329,7 +329,14 @@ class OMMLParser:
                             child2.attrib.get(qn("m:val"))
                         )
                     if child2.tag == qn("m:sepChr"):
-                        seperator = _normalize_separator(child2.attrib.get(qn("m:val")))
+                        # m:val is required by the schema but the DOCX is
+                        # untrusted input; a missing one must keep the "|"
+                        # default rather than clobber it with None, which
+                        # would raise on concatenation below for 2+ m:e
+                        # children and fail the whole document.
+                        sep_val = child2.attrib.get(qn("m:val"))
+                        if sep_val:
+                            seperator = _normalize_separator(sep_val)
                 if child2.tag == qn("m:m"):
                     is_matrix = True
 

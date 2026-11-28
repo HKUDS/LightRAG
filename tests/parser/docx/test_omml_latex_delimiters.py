@@ -240,6 +240,22 @@ def test_fullwidth_separator_is_normalized(sep, expected):
     assert convert_omml_to_latex(_separated(sep)) == f"\\left( x{expected}y \\right)"
 
 
+@pytest.mark.offline
+def test_sep_chr_without_val_falls_back_to_the_default_separator():
+    # m:sepChr requires m:val per the schema, but the DOCX is untrusted input
+    # and a malformed one can still omit it. Missing it must keep the "|"
+    # default the same way a missing begChr/endChr falls back to "(" / ")",
+    # not raise and fail the whole document.
+    oMath = ET.fromstring(
+        f"<m:oMath {MATH_NS}><m:d>"
+        '<m:dPr><m:begChr m:val="("/><m:endChr m:val=")"/><m:sepChr/></m:dPr>'
+        "<m:e><m:r><m:t>x</m:t></m:r></m:e>"
+        "<m:e><m:r><m:t>y</m:t></m:r></m:e>"
+        "</m:d></m:oMath>"
+    )
+    assert convert_omml_to_latex(oMath) == "\\left( x|y \\right)"
+
+
 def _separated(sep: str) -> ET.Element:
     """Build an ``m:oMath`` holding two elements split by ``sep``."""
     return ET.fromstring(
