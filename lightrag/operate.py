@@ -2168,6 +2168,21 @@ def _surviving_chunk_file_paths(
     return limited
 
 
+def _rebuild_record_chunk_ids(
+    chunk_ids: list[str], limited_chunk_ids: list[str], limit_method: str
+) -> list[str]:
+    """Chunks whose records a rebuild reads, matching the insert merge.
+
+    Under KEEP the merge drops records of chunks past the cap, so only the
+    capped list counts. Under FIFO the cap trims ``source_id`` alone and every
+    chunk's records stay, so a rebuild from the capped list would drop the
+    facts and weight of surviving chunks outside the window.
+    """
+    if limit_method == SOURCE_IDS_LIMIT_METHOD_KEEP:
+        return limited_chunk_ids
+    return chunk_ids
+
+
 async def _rebuild_single_entity(
     knowledge_graph_inst: BaseGraphStorage,
     entities_vdb: BaseVectorStorage,
@@ -2282,9 +2297,13 @@ async def _rebuild_single_entity(
         identifier=f"`{entity_name}`",
     )
 
-    # Collect all entity data from relevant (limited) chunks
+    # Collect entity data from the chunks the insert merge reads it from:
+    # _merge_nodes_then_upsert keeps only the capped chunks' records under KEEP
+    # and every chunk's records under FIFO, where the cap trims source_id only.
     all_entity_data = []
-    for chunk_id in limited_chunk_ids:
+    for chunk_id in _rebuild_record_chunk_ids(
+        normalized_chunk_ids, limited_chunk_ids, limit_method
+    ):
         if chunk_id in chunk_entities and entity_name in chunk_entities[chunk_id]:
             all_entity_data.extend(chunk_entities[chunk_id][entity_name])
 
@@ -2521,9 +2540,13 @@ async def _rebuild_single_relationship(
     # directions); each chunk contributes weight once, keeping its first record's
     # weight -- the same rule _merge_edges_then_upsert applies on insert, so a
     # rebuild does not re-inflate a weight the insert counted once.
+    # The chunks are those _merge_edges_then_upsert reads records from (see
+    # _rebuild_record_chunk_ids).
     all_relationship_data = []
     weight_by_chunk: dict[str, float] = {}
-    for chunk_id in limited_chunk_ids:
+    for chunk_id in _rebuild_record_chunk_ids(
+        normalized_chunk_ids, limited_chunk_ids, limit_method
+    ):
         if chunk_id in chunk_relationships:
             # Check both (src, tgt) and (tgt, src) since relationships can be bidirectional
             for edge_key in [(src, tgt), (tgt, src)]:
