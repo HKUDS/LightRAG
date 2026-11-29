@@ -125,4 +125,3 @@ describe('QuerySettings scope notice', () => {
     expect(missing).toEqual([])
   })
 })
-
