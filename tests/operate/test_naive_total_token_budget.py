@@ -104,4 +104,4 @@ async def test_naive_returns_no_result_when_no_rendered_chunk_fits(
         and "Token budget left no room" in record.getMessage()
     ]
     assert len(warnings) == 1
-    assert "reference list" in warnings[0]
+    assert "rendered into the prompt" in warnings[0]

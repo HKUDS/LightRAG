@@ -6892,7 +6892,7 @@ async def _build_context_str(
         )
         logger.warning(
             f"Token budget left no room for any of {len(truncated_chunks)} "
-            f"retrieved chunks once their reference list was rendered "
+            f"retrieved chunks once the context was rendered into the prompt "
             f"(max_total_tokens: {max_total_tokens}); {outcome}. "
             "Raise max_total_tokens or lower max_entity_tokens / max_relation_tokens."
         )
@@ -7953,7 +7953,7 @@ async def naive_query(
     if fitted is None:
         logger.warning(
             f"Token budget left no room for any of {len(processed_chunks)} "
-            f"retrieved chunks once their reference list was rendered "
+            f"retrieved chunks once the context was rendered into the prompt "
             f"(max_total_tokens: {max_total_tokens}); the query returns no result. "
             "Raise max_total_tokens."
         )
