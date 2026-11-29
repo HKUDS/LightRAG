@@ -753,7 +753,7 @@ async def test_best_effort_rebuild_reextracts_surviving_chunk(monkeypatch):
     )
     status, lock = _status()
 
-    await rag._purge_kg_contributions(
+    report = await rag._purge_kg_contributions(
         "d1",
         ["c1"],
         candidate_entities=["ALICE"],
@@ -764,6 +764,8 @@ async def test_best_effort_rebuild_reextracts_surviving_chunk(monkeypatch):
     # Tracking narrowed to the surviving source.
     assert rag.entity_chunks.data["ALICE"]["chunk_ids"] == ["c2"]
     assert calls == [["c2"]]
+    assert report.reextracted_chunk_ids == {"c2"}
+    assert report.missing_cache_chunk_ids == set()
     assert graph.nodes["ALICE"]["description"] == "Alice re-extracted"
     assert graph.nodes["ALICE"]["source_id"] == "c2"
 
