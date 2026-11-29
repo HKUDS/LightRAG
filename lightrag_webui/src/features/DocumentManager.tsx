@@ -556,9 +556,10 @@ export default function DocumentManager() {
   // State for document status filter
   const [statusFilter, setStatusFilter] = useState<StatusFilter>(initialUrlState.statusFilter ?? 'all');
 
-  // State to store page number for each status filter. The deep-linked page
-  // seeds its own filter's slot so switching away and back restores it.
-  const [pageByStatus, setPageByStatus] = useState<Record<StatusFilter, number>>(() => ({
+  // State to store page number for each status filter. The current filter's
+  // slot is written when the filter is left (handleStatusFilterChange), so a
+  // deep-linked or hashchange-applied page needs no seeding here.
+  const [pageByStatus, setPageByStatus] = useState<Record<StatusFilter, number>>({
     all: 1,
     completed: 1,
     parse: 1,
@@ -566,8 +567,7 @@ export default function DocumentManager() {
     process: 1,
     deleting: 1,
     failed: 1,
-    [initialUrlState.statusFilter ?? 'all']: initialUrlState.page ?? 1,
-  }));
+  });
 
   // State for document selection
   const [selectedDocIds, setSelectedDocIds] = useState<string[]>([])
@@ -1423,9 +1423,6 @@ export default function DocumentManager() {
       setStatusFilter(nextStatus)
       setSortField(nextSortField)
       setSortDirection(nextSortDirection)
-      setPageByStatus(prev => (
-        prev[nextStatus] === nextPage ? prev : { ...prev, [nextStatus]: nextPage }
-      ))
     }
     window.addEventListener('hashchange', applyUrlState)
     return () => window.removeEventListener('hashchange', applyUrlState)

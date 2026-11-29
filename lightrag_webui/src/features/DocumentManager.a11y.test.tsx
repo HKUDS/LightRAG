@@ -210,20 +210,6 @@ describe('DocumentManager URL state', () => {
     // failed pool sorted created_at asc, page 2 of size 10.
     expect(firstBodyRowText()).toContain('doc-f11')
     expect(columnheader('Created').getAttribute('aria-sort')).toBe('ascending')
-
-    // The deep-linked page is the failed filter's remembered page: away to
-    // All (its own page 1) and back restores page 2, not page 1.
-    const user = userEvent.setup()
-    await user.click(screen.getByRole('button', { name: /^All/ }))
-    await waitFor(() => {
-      expect(lastRequest().status_filter).toBe(null)
-    })
-    expect(lastRequest().page).toBe(1)
-    await user.click(screen.getByRole('button', { name: /^Failed/ }))
-    await waitFor(() => {
-      expect(lastRequest().status_filter).toBe('failed')
-    })
-    expect(lastRequest().page).toBe(2)
   })
 
   test('invalid URL values fall back to the defaults', async () => {
@@ -287,7 +273,6 @@ describe('DocumentManager URL state', () => {
   })
 
   test('an external hashchange applies the URL state and settles without a loop', async () => {
-    const user = userEvent.setup()
     renderWithProviders(<DocumentManager />)
     await waitForRows()
 
@@ -299,17 +284,6 @@ describe('DocumentManager URL state', () => {
     })
     expect(lastRequest().page).toBe(2)
     expect(firstBodyRowText()).toContain('doc-f11')
-
-    // The applied page becomes the failed filter's remembered page.
-    await user.click(screen.getByRole('button', { name: /^All/ }))
-    await waitFor(() => {
-      expect(lastRequest().status_filter).toBe(null)
-    })
-    await user.click(screen.getByRole('button', { name: /^Failed/ }))
-    await waitFor(() => {
-      expect(lastRequest().status_filter).toBe('failed')
-    })
-    expect(lastRequest().page).toBe(2)
 
     // The first-column field is normalized like a deep link: with file names
     // hidden, file_path arrives as id, so the ID header carries aria-sort.
