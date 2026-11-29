@@ -62,8 +62,8 @@ _HEADING_TRAILING_HASHES_RE = re.compile(r"\s+#+\s*$")
 # A fence opener or closer, with its leading whitespace in group 1. As in
 # CommonMark, the info string after a backtick run may not contain a backtick: a
 # line holding only an inline code span such as ```pip install x``` is text, not
-# a fence that swallows the rest of the file. How far an opener may be indented
-# is decided by ``_closable_indented_openers``, not here.
+# a fence that swallows the rest of the file. An opener indented past
+# ``_FENCE_MAX_INDENT`` is not a fence at all: see there.
 _FENCE_RE = re.compile(r"^(\s*)(`{3,}(?=[^`]*$)|~{3,})(.*)$")
 # A GFM delimiter row: one or more ``---`` cells with optional ``:`` alignment.
 _DELIMITER_ROW_RE = re.compile(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$")
@@ -750,15 +750,13 @@ def extract_markdown(
 
     n = len(lines)
     i = 0
-    fence_matches = [_FENCE_RE.match(line.rstrip()) for line in lines]
-    closable_indented = _closable_indented_openers(fence_matches)
     fence: tuple[str, int] | None = None  # (char, length)
     while i < n:
         line = lines[i]
         stripped = line.strip()
 
         # --- fenced code blocks: verbatim, suppress all detection ----------
-        fence_match = fence_matches[i]
+        fence_match = _FENCE_RE.match(line.rstrip())
         if fence is not None:
             cur_lines.append(line)
             if fence_match:
@@ -769,21 +767,28 @@ def extract_markdown(
             i += 1
             continue
         if fence_match:
-            if (
-                len(fence_match.group(1).expandtabs(4)) <= _FENCE_MAX_INDENT
-                or i in closable_indented
-            ):
+            if len(fence_match.group(1).expandtabs(4)) <= _FENCE_MAX_INDENT:
                 fence = (fence_match.group(2)[0], len(fence_match.group(2)))
                 cur_lines.append(line)
                 i += 1
                 continue
-            # An unclosed over-indented fence is an indented code example: keep
-            # it verbatim until a non-blank line dedents below four columns.
+            # An over-indented opener starts indented code: keep it verbatim up
+            # to its own closer or the first line that dedents, whichever comes
+            # first (see ``_FENCE_MAX_INDENT``).
+            char, length = fence_match.group(2)[0], len(fence_match.group(2))
             cur_lines.append(line)
             i += 1
             while i < n and _in_indented_run(lines[i]):
                 cur_lines.append(lines[i])
                 i += 1
+                closer = _FENCE_RE.match(lines[i - 1].rstrip())
+                if (
+                    closer
+                    and closer.group(2)[0] == char
+                    and len(closer.group(2)) >= length
+                    and not closer.group(3)
+                ):
+                    break
             continue
 
         # --- ATX heading ---------------------------------------------------
@@ -876,20 +881,25 @@ def extract_markdown(
     return out
 
 
-# CommonMark lets a top-level fence be indented by up to three spaces; one
-# indented further is the text of an indented code block. This extractor has no
-# list model, though, and a fence nested in a list item is routinely indented by
-# four or more columns (Python-Markdown / MkDocs require it). So an opener
-# indented past the limit still opens when a later line closes it -- the list
-# case, whose content then stays verbatim. Otherwise it starts an indented code
-# example, kept verbatim until the text dedents, so an unclosed indented fence
-# example cannot swallow the rest of the document.
+# CommonMark lets a top-level fence be indented by up to three spaces; a line
+# indented further is indented code, so a fence marker on it is literal text.
+# The extractor has no list model, though, and a fence nested in a list item is
+# often indented four or more columns (Python-Markdown / MkDocs require it).
+# So an over-indented opener starts a verbatim run that ends at its own closer
+# -- a list-nested fence, kept exactly as before -- or at the first non-blank
+# line that dedents below four columns: an unclosed indented fence example can
+# neither swallow the rest of the document nor have its content parsed as
+# structure, and a later ordinary fence cannot close it.
 #
-# Accepted residue: a closer is matched at any indent. Without a list model a
-# four-space marker inside a top-level fence (literal text in CommonMark) cannot
-# be told apart from a valid closer of a list-nested fence. Closing early only
-# lets the few literal lines after it be read as structure; refusing the closer
-# would leave a list-nested fence open and swallow the rest of the document.
+# Accepted residues, both from the missing list model:
+# - A list-nested fence whose body dips below four columns ends its run there,
+#   so the dipping lines are read as structure. Its indented closer starts a
+#   new run, which ends at the next dedent.
+# - A closer is matched at any indent. A four-space marker inside a top-level
+#   fence (literal text in CommonMark) cannot be told apart from a valid
+#   closer of a list-nested fence. Closing early only lets the few literal lines
+#   after it be read as structure; refusing the closer would leave a
+#   list-nested fence open and swallow the rest of the document.
 _FENCE_MAX_INDENT = 3
 
 
@@ -900,30 +910,6 @@ def _in_indented_run(line: str) -> bool:
         return True
     indent = line[: len(line) - len(body)]
     return len(indent.expandtabs(4)) > _FENCE_MAX_INDENT
-
-
-def _closable_indented_openers(matches: list[re.Match[str] | None]) -> set[int]:
-    """Indices of over-indented fence lines that a later line would close.
-
-    A closer is the same char, at least as long, with no info string, at any
-    indent -- the rule ``extract_markdown`` applies once a fence is open.
-    One backward pass keeps the longest closer run seen per char.
-    """
-    longest = {"`": 0, "~": 0}
-    result: set[int] = set()
-    for idx in range(len(matches) - 1, -1, -1):
-        match = matches[idx]
-        if match is None:
-            continue
-        char, run = match.group(2)[0], len(match.group(2))
-        if (
-            len(match.group(1).expandtabs(4)) > _FENCE_MAX_INDENT
-            and longest[char] >= run
-        ):
-            result.add(idx)
-        if not match.group(3):
-            longest[char] = max(longest[char], run)
-    return result
 
 
 def _consume_block_equation(lines: list[str], start: int) -> tuple[int, str]:
