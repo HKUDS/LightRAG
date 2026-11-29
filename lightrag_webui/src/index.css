@@ -231,7 +231,8 @@
    for its toasts). Canvas/WebGL graph rendering is JS-driven and out of reach
    of CSS. */
 @media (prefers-reduced-motion: reduce) {
-  /* Looping indicators complete one cycle, then hold still. */
+  /* Looping indicators complete one cycle, then hold still: a static spinner
+     icon still marks the pending state, so nothing is lost but the motion. */
   .animate-spin,
   .animate-pulse {
     animation-iteration-count: 1;

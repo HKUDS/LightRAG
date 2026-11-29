@@ -217,34 +217,33 @@ describe('prefers-reduced-motion fallback', () => {
     host.replaceChildren()
   })
 
-  test('looping indicators run a single cycle', () => {
+  test('reduce stops looping and spatial motion, keeps non-motion transitions', () => {
     const spin = element('animate-spin')
     const pulse = element('animate-pulse')
-    expect(computed(spin, 'animation-iteration-count')).toBe('infinite')
-    expect(computed(pulse, 'animation-iteration-count')).toBe('infinite')
-    setMotion('reduce')
-    expect(computed(spin, 'animation-iteration-count')).toBe('1')
-    expect(computed(pulse, 'animation-iteration-count')).toBe('1')
-  })
-
-  test('spatial enter/exit keyframes resolve to the final state', () => {
     const enter = element('animate-in')
     const exit = element('animate-out')
-    expect(computed(enter, 'animation')).toBe('enter 150ms ease-out')
-    expect(computed(exit, 'animation')).toBe('exit 150ms ease-in')
-    setMotion('reduce')
-    expect(computed(enter, 'animation')).toBe('none')
-    expect(computed(exit, 'animation')).toBe('none')
-  })
-
-  test('transitions keep color/opacity feedback and drop movement', () => {
     const utility = element('transition-all')
     // A higher-specificity unlayered rule: only the override's !important lets
-    // the universal selector beat it (the rendered form of the old !important pin).
+    // the universal selector beat it.
     const thirdParty = element('third-party')
+
+    // Without the preference every stand-in keeps its own motion, so the
+    // assertions below can only pass through the @media block.
+    expect(computed(spin, 'animation-iteration-count')).toBe('infinite')
+    expect(computed(pulse, 'animation-iteration-count')).toBe('infinite')
+    expect(computed(enter, 'animation')).toBe('enter 150ms ease-out')
+    expect(computed(exit, 'animation')).toBe('exit 150ms ease-in')
     expect(computed(utility, 'transition-property')).toBe('all')
     expect(computed(thirdParty, 'transition-property')).toBe('transform')
+
     setMotion('reduce')
+    // Looping indicators run a single cycle.
+    expect(computed(spin, 'animation-iteration-count')).toBe('1')
+    expect(computed(pulse, 'animation-iteration-count')).toBe('1')
+    // Spatial enter/exit keyframes resolve to the final state.
+    expect(computed(enter, 'animation')).toBe('none')
+    expect(computed(exit, 'animation')).toBe('none')
+    // Transitions keep color/opacity feedback and drop movement.
     for (const el of [utility, thirdParty]) {
       const list = transitionList(el)
       expect(list).toContain('color')
