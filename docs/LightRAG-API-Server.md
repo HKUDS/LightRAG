@@ -1138,7 +1138,8 @@ RERANK_BINDING_HOST=https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatibl
 RERANK_BINDING_API_KEY=your_rerank_api_key_here
 ```
 
-Example configuration for the AssetFeed reranker. Create an API key at [assetfeed.com/api-keys](https://assetfeed.com/api-keys); pricing is on the [pricing page](https://assetfeed.com/pricing):
+Example configuration for the AssetFeed reranker. Create an API key at [assetfeed.com/api-keys](https://assetfeed.com/api-keys); pricing is on the [pricing page](https://assetfeed.com/pricing). The reranker receives your query and the candidate chunks. Requests paid for with free-plan credits may be stored and used to train AssetFeed models; requests paid for with purchased or subscription credits are not kept after the response. Details: [inference API data policy](https://assetfeed.com/inference-data-policy).
+
 
 ```
 RERANK_BINDING=assetfeed

@@ -637,7 +637,7 @@ rag = LightRAG(
 
 #### Using AssetFeed Models
 
-AssetFeed provides an embedding model ([assetfeed.com/models/embeddings](https://assetfeed.com/models/embeddings)) and a reranker ([assetfeed.com/models/reranker](https://assetfeed.com/models/reranker)). Create an API key at [assetfeed.com/api-keys](https://assetfeed.com/api-keys) and export it as `ASSETFEED_API_KEY`.
+AssetFeed provides an embedding model ([assetfeed.com/models/embeddings](https://assetfeed.com/models/embeddings)) and a reranker ([assetfeed.com/models/reranker](https://assetfeed.com/models/reranker)). Create an API key at [assetfeed.com/api-keys](https://assetfeed.com/api-keys) and export it as `ASSETFEED_API_KEY`. Indexing sends your document chunks to the embedding model, and queries send the query text to both models. Requests paid for with free-plan credits may be stored and used to train AssetFeed models; requests paid for with purchased or subscription credits are not kept after the response. Details: [inference API data policy](https://assetfeed.com/inference-data-policy).
 
 `assetfeed_embed` sends the `context` that LightRAG passes (`"document"` while indexing, `"query"` when searching) as the API's `input_type`. The model returns 1024, 512 or 256 dimensions, up to 64 texts per request.
 
