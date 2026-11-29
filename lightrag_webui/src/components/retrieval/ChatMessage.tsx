@@ -212,20 +212,15 @@ export const ChatMessage = ({
   const timingRow =
     message.role === 'assistant' && typeof responseTime === 'number' ? (
       <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
-        {/* The response time ticks every 100ms while the query runs (the
-            session timer republishes the messages array). Inside the message
-            list's polite live region that would announce the stopwatch 10x a
-            second and drown the streamed answer, so ONLY this label is hidden
-            from the a11y tree while querying; the retrieval progress beside it
-            changes a few times per query and stays announced. The final static
-            time is exposed once the query ends (historical messages carry
-            isQuerying=false and stay readable). */}
-        <span aria-hidden={isQuerying} className="flex items-center gap-1 tabular-nums">
+        {/* The two timings are bubble chrome, not answer text: they are left
+            out of the screen-reader announcement of the finished answer (see
+            announcementLines). The AI-content notice on this row is kept. */}
+        <span data-announce="off" className="flex items-center gap-1 tabular-nums">
           <ClockIcon className={cn('size-3', isQuerying && 'animate-spin')} />
           {t('retrievePanel.chatMessage.responseTime', { time: responseTime.toFixed(1) })}
         </span>
         {typeof firstTokenTime === 'number' && (
-          <span className="flex items-center gap-1 tabular-nums">
+          <span data-announce="off" className="flex items-center gap-1 tabular-nums">
             <ZapIcon className="size-3" />
             {t('retrievePanel.chatMessage.firstTokenTime', { time: firstTokenTime.toFixed(1) })}
           </span>
@@ -249,6 +244,8 @@ export const ChatMessage = ({
   // phone-width screen.
   return (
     <div
+      data-message-role={message.role}
+      data-message-id={message.id}
       className={`${
         message.role === 'user'
           ? 'max-w-[80%] bg-primary text-primary-foreground'
@@ -264,7 +261,7 @@ export const ChatMessage = ({
       {/* Thinking process display - only for assistant messages */}
       {/* Always render to prevent layout shift when switching tabs */}
       {message.role === 'assistant' && (isThinking || thinkingTime !== null) && (
-        <div className={cn(
+        <div data-announce="off" className={cn(
           'mb-2',
           // Reduce visual priority in inactive tabs while maintaining layout
           !isTabActive && 'opacity-50'
