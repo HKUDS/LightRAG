@@ -451,7 +451,8 @@
       "clearConfirmTitle": "Очистить разговор?",
       "clearConfirmDescription": "Все сообщения и сохранённая история чата будут удалены. Это действие нельзя отменить.",
       "clearConfirmCancel": "Отмена",
-      "clearConfirmButton": "Очистить разговор"
+      "clearConfirmButton": "Очистить разговор",
+      "conversationLabel": "Разговор"
     },
     "querySettings": {
       "parametersTitle": "Параметры",

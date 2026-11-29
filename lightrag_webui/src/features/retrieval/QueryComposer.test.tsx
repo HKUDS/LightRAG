@@ -466,7 +466,7 @@ describe('query composer clear confirmation', () => {
     expect(screen.queryAllByRole('alertdialog')).toHaveLength(0)
   })
 
-  test('every interface language ships the clear confirmation strings', () => {
+  test('every interface language ships the clear confirmation and conversation strings', () => {
     const localesDir = join(import.meta.dir, '..', '..', 'locales')
     const files = readdirSync(localesDir).filter((name) => name.endsWith('.json'))
     expect(files.length).toBeGreaterThan(1)
@@ -475,7 +475,8 @@ describe('query composer clear confirmation', () => {
       'clearConfirmTitle',
       'clearConfirmDescription',
       'clearConfirmCancel',
-      'clearConfirmButton'
+      'clearConfirmButton',
+      'conversationLabel'
     ] as const
 
     const missing = files.flatMap((name) => {

@@ -451,7 +451,8 @@
       "clearConfirmTitle": "会話をクリアしますか？",
       "clearConfirmDescription": "すべてのメッセージと保存されたチャット履歴が削除されます。この操作は元に戻せません。",
       "clearConfirmCancel": "キャンセル",
-      "clearConfirmButton": "会話をクリア"
+      "clearConfirmButton": "会話をクリア",
+      "conversationLabel": "会話"
     },
     "querySettings": {
       "parametersTitle": "パラメータ",

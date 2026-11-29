@@ -451,7 +451,8 @@
       "clearConfirmTitle": "Effacer la conversation ?",
       "clearConfirmDescription": "Cette action supprimera tous les messages et l'historique de discussion enregistré. Elle est irréversible.",
       "clearConfirmCancel": "Annuler",
-      "clearConfirmButton": "Effacer la conversation"
+      "clearConfirmButton": "Effacer la conversation",
+      "conversationLabel": "Conversation"
     },
     "querySettings": {
       "parametersTitle": "Paramètres",

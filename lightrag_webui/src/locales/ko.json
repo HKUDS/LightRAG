@@ -451,7 +451,8 @@
       "clearConfirmTitle": "대화를 지우시겠습니까?",
       "clearConfirmDescription": "모든 메시지와 저장된 대화 기록이 삭제됩니다. 이 작업은 되돌릴 수 없습니다.",
       "clearConfirmCancel": "취소",
-      "clearConfirmButton": "대화 지우기"
+      "clearConfirmButton": "대화 지우기",
+      "conversationLabel": "대화"
     },
     "querySettings": {
       "parametersTitle": "매개변수",

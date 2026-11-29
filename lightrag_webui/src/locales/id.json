@@ -451,7 +451,8 @@
       "clearConfirmTitle": "Bersihkan Percakapan?",
       "clearConfirmDescription": "Tindakan ini akan menghapus semua pesan dan riwayat percakapan yang tersimpan. Tindakan ini tidak dapat dibatalkan.",
       "clearConfirmCancel": "Batal",
-      "clearConfirmButton": "Bersihkan Percakapan"
+      "clearConfirmButton": "Bersihkan Percakapan",
+      "conversationLabel": "Percakapan"
     },
     "querySettings": {
       "parametersTitle": "Parameter",

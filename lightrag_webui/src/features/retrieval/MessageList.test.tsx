@@ -4,6 +4,7 @@ import { act, cleanup, screen, within } from '@testing-library/react'
 
 import { renderWithProviders } from '@/test/render'
 import type { MessageWithError } from '@/types/retrieval'
+import en from '@/locales/en.json'
 import MessageList from './MessageList'
 
 /**
@@ -48,7 +49,10 @@ describe('message list live region', () => {
     )
     await act(async () => {})
 
-    const logs = screen.getAllByRole('log')
+    // Named, so assistive tech can identify the region.
+    const logs = screen.getAllByRole('log', {
+      name: en.retrievePanel.retrieval.conversationLabel
+    })
     expect(logs).toHaveLength(1)
     const log = logs[0]
     expect(log.getAttribute('aria-live')).toBe('polite')

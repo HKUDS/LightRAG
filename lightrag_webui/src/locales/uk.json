@@ -451,7 +451,8 @@
       "clearConfirmTitle": "Очистити розмову?",
       "clearConfirmDescription": "Усі повідомлення та збережена історія чату будуть видалені. Цю дію неможливо скасувати.",
       "clearConfirmCancel": "Скасувати",
-      "clearConfirmButton": "Очистити розмову"
+      "clearConfirmButton": "Очистити розмову",
+      "conversationLabel": "Розмова"
     },
     "querySettings": {
       "parametersTitle": "Параметри",

@@ -451,7 +451,8 @@
       "clearConfirmTitle": "Clear Conversation?",
       "clearConfirmDescription": "This will remove all messages and the saved conversation history. This action cannot be undone.",
       "clearConfirmCancel": "Cancel",
-      "clearConfirmButton": "Clear Conversation"
+      "clearConfirmButton": "Clear Conversation",
+      "conversationLabel": "Conversation"
     },
     "querySettings": {
       "parametersTitle": "Parameters",

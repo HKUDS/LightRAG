@@ -294,9 +294,11 @@ export default function MessageList({
         // announce appended messages and streamed answer text without the
         // user going looking for them. Polite (not assertive) so a streaming
         // answer never interrupts; a single region so tokens are not
-        // announced twice.
+        // announced twice. The label names the region for assistive tech
+        // that lists or jumps between regions.
         role="log"
         aria-live="polite"
+        aria-label={t('retrievePanel.retrieval.conversationLabel')}
         // Vertical scrolling only. The list must NEVER scroll horizontally:
         // its children legitimately paint outside the content box (the copy
         // buttons' ::after touch targets extend 10px past the message row),

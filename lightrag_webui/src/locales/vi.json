@@ -451,7 +451,8 @@
       "clearConfirmTitle": "Xóa cuộc trò chuyện?",
       "clearConfirmDescription": "Thao tác này sẽ xóa tất cả tin nhắn và lịch sử trò chuyện đã lưu. Không thể hoàn tác thao tác này.",
       "clearConfirmCancel": "Hủy",
-      "clearConfirmButton": "Xóa cuộc trò chuyện"
+      "clearConfirmButton": "Xóa cuộc trò chuyện",
+      "conversationLabel": "Cuộc trò chuyện"
     },
     "querySettings": {
       "parametersTitle": "Tham Số",

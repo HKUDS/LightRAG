@@ -451,7 +451,8 @@
       "clearConfirmTitle": "Unterhaltung löschen?",
       "clearConfirmDescription": "Dadurch werden alle Nachrichten und der gespeicherte Chat-Verlauf entfernt. Diese Aktion kann nicht rückgängig gemacht werden.",
       "clearConfirmCancel": "Abbrechen",
-      "clearConfirmButton": "Unterhaltung löschen"
+      "clearConfirmButton": "Unterhaltung löschen",
+      "conversationLabel": "Unterhaltung"
     },
     "querySettings": {
       "parametersTitle": "Parameter",

@@ -451,7 +451,8 @@
       "clearConfirmTitle": "清空對話？",
       "clearConfirmDescription": "此操作將刪除所有訊息和已儲存的聊天歷史，且無法復原。",
       "clearConfirmCancel": "取消",
-      "clearConfirmButton": "清空對話"
+      "clearConfirmButton": "清空對話",
+      "conversationLabel": "對話"
     },
     "querySettings": {
       "parametersTitle": "參數",

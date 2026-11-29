@@ -451,7 +451,8 @@
       "clearConfirmTitle": "مسح المحادثة؟",
       "clearConfirmDescription": "سيؤدي هذا إلى إزالة جميع الرسائل وسجل المحادثة المحفوظ. لا يمكن التراجع عن هذا الإجراء.",
       "clearConfirmCancel": "إلغاء",
-      "clearConfirmButton": "مسح المحادثة"
+      "clearConfirmButton": "مسح المحادثة",
+      "conversationLabel": "المحادثة"
     },
     "querySettings": {
       "parametersTitle": "المعلمات",
