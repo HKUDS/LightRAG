@@ -8,7 +8,7 @@ from unittest.mock import patch
 import pytest
 from aiohttp import web
 
-from lightrag.llm.bedrock import bedrock_embed
+from lightrag.llm.bedrock import BedrockError, bedrock_embed
 
 pytestmark = pytest.mark.offline
 
@@ -68,35 +68,26 @@ async def bedrock_endpoint(
 
 
 @pytest.mark.parametrize(
-    ("model", "dimension", "send_dimensions", "text_count"),
+    ("model", "dimension", "send_dimensions"),
     [
         # v2 forwards ``dimensions`` unchanged; there is no allowed-value check.
-        ("amazon.titan-embed-text-v2:0", 256, True, 2),
-        ("amazon.titan-embed-text-v2:0", 1024, False, 2),
-        ("amazon.titan-embed-text-v1", 1536, True, 2),
-        ("cohere.embed-english-v3", 1024, True, 2),
-        pytest.param("cohere.embed-v4:0", 1536, False, 1, id="cohere-v4-single"),
-        pytest.param("cohere.embed-v4:0", 1536, False, 2, id="cohere-v4-batch"),
-        pytest.param("us.cohere.embed-v4:0", 1536, False, 2, id="cohere-v4-us"),
-        pytest.param("global.cohere.embed-v4:0", 1536, False, 2, id="cohere-v4-global"),
-        pytest.param(
-            "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.cohere.embed-v4:0",
-            1536,
-            False,
-            2,
-            id="cohere-v4-profile-arn",
-        ),
+        ("amazon.titan-embed-text-v2:0", 256, True),
+        ("amazon.titan-embed-text-v2:0", 1024, False),
+        ("amazon.titan-embed-text-v1", 1536, True),
+        ("cohere.embed-english-v3", 1024, True),
+        # One case per branch: typed response, profile prefix, ARN path.
+        pytest.param("cohere.embed-v4:0", 1536, False, id="cohere-v4"),
+        pytest.param("us.cohere.embed-v4:0", 1536, False, id="cohere-v4-profile"),
         pytest.param(
             "arn:aws:bedrock:us-east-1::foundation-model/amazon.titan-embed-text-v2:0",
             1024,
             False,
-            1,
             id="titan-v2-foundation-arn",
         ),
     ],
 )
 async def test_server_embedding_dimension(
-    bedrock_endpoint, model: str, dimension: int, send_dimensions: bool, text_count: int
+    bedrock_endpoint, model: str, dimension: int, send_dimensions: bool
 ):
     with patch.object(sys, "argv", ["lightrag-server"]):
         from lightrag.api.lightrag_server import create_embedding_function_from_args
@@ -124,18 +115,18 @@ async def test_server_embedding_dimension(
     )
     embedding = create_embedding_function_from_args(args)
 
-    texts = ["a document", "another document"][:text_count]
+    texts = ["a document", "another document"]
     result = await embedding(texts)
 
-    assert result.shape == (text_count, dimension)
+    assert result.shape == (2, dimension)
     if "cohere." in model:
         assert [r["body"] for r in requests] == [
             {"texts": texts, "input_type": "search_document", "truncate": "NONE"}
         ]
-        assert result[:, 0].tolist() == [0.25, 0.5][:text_count]
+        assert result[:, 0].tolist() == [0.25, 0.5]
     else:
         assert [r["body"]["inputText"] for r in requests] == texts
-        assert result[:, 0].tolist() == [0.1] * text_count
+        assert result[:, 0].tolist() == [0.1, 0.1]
     assert all(r["model"] == model for r in requests)
     if "v2" in model and send_dimensions:
         assert all(r["body"]["dimensions"] == dimension for r in requests)
@@ -161,3 +152,26 @@ async def test_bedrock_embed_preserves_positional_auth_arguments(bedrock_endpoin
     assert result.shape == (1, 1024)
     assert requests[0]["session_token"] == "test-session"
     assert "dimensions" not in requests[0]["body"]
+
+
+async def test_bedrock_embed_rejects_opaque_model_arn_before_any_request(
+    bedrock_endpoint,
+):
+    endpoint, requests = bedrock_endpoint
+    model = (
+        "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/ab12cd34"
+    )
+
+    with pytest.raises(BedrockError, match="application-inference-profile/ab12cd34"):
+        await bedrock_embed.func(
+            ["a document"],
+            model,
+            "test-key",
+            "test-secret",
+            None,
+            "us-east-1",
+            None,
+            endpoint,
+        )
+
+    assert requests == []

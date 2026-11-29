@@ -605,6 +605,13 @@ async def bedrock_embed(
     Titan V1 and Cohere keep their model-defined dimensions. The API server
     forwards this option when ``EMBEDDING_SEND_DIM=true``.
 
+    ``model`` must name its provider (``amazon`` or ``cohere``): a model ID
+    (``cohere.embed-v4:0``), a system inference profile ID
+    (``us.cohere.embed-v4:0``), or an ARN ending in either. An ARN ending in
+    an opaque ID (application inference profile, provisioned throughput) is
+    rejected before any request, because the request body differs by provider
+    and the ID does not say which one it is.
+
     ``timeout`` (seconds) maps to botocore ``connect_timeout`` and
     ``read_timeout``. None (the default) uses LightRAG's
     ``default_embedding_timeout`` inside a LightRAG embedding call; 0 or a
@@ -730,10 +737,12 @@ async def bedrock_embed(
 
                     embeddings = response_body["embeddings"]
                     if isinstance(embeddings, dict):
+                        # Embed v4 keys its vectors by embedding type.
                         embeddings = embeddings.get("float")
                     if not embeddings or len(embeddings) != len(texts):
                         raise BedrockError(
-                            f"Invalid embeddings count: expected {len(texts)}, got {len(embeddings) if embeddings else 0}"
+                            f"Invalid embeddings count: expected {len(texts)} "
+                            f"float vectors, got {len(embeddings) if embeddings else 0}"
                         )
 
                     embed_texts = embeddings
@@ -744,7 +753,12 @@ async def bedrock_embed(
 
             else:
                 raise BedrockError(
-                    f"Model provider '{model_provider}' is not supported!"
+                    f"Cannot tell the embedding provider of Bedrock model "
+                    f"'{model}': expected an amazon or cohere model ID, "
+                    "optionally with an inference-profile prefix or as an ARN "
+                    "ending in it. ARNs ending in an opaque ID (application "
+                    "inference profile, provisioned throughput) are not "
+                    "supported."
                 )
 
             # Final validation
