@@ -167,12 +167,18 @@ describe('prefers-reduced-motion fallback', () => {
   // happy-dom drops @layer contents, so a layered base would compute to nothing.
   // Each base uses the declaration form its override writes (happy-dom does not
   // expand shorthands into longhands): iteration-count longhand for the looping
-  // indicators, the animation shorthand for enter/exit.
+  // indicators, the animation shorthand for enter/exit. The variant stand-ins
+  // drop Tailwind's [data-state] qualifier: in the browser the utility is
+  // layered and loses to the unlayered override whatever its specificity, but
+  // here it is unlayered too, so it must not outrank the override either.
   const base = `
     .animate-spin { animation-name: spin; animation-duration: 1s; animation-iteration-count: infinite; }
     .animate-pulse { animation-name: pulse; animation-duration: 2s; animation-iteration-count: infinite; }
     .animate-in { animation: enter 150ms ease-out; }
     .animate-out { animation: exit 150ms ease-in; }
+    .data-\\[state\\=open\\]\\:animate-in { animation: enter 150ms ease-out; }
+    .data-\\[state\\=closed\\]\\:animate-out { animation: exit 150ms ease-in; }
+    .hover\\:animate-spin { animation-name: spin; animation-duration: 1s; animation-iteration-count: infinite; }
     .transition-all { transition-property: all; transition-duration: 150ms; }
     .third-party { transition-property: transform; transition-duration: 200ms; }
   `
@@ -222,6 +228,11 @@ describe('prefers-reduced-motion fallback', () => {
     const pulse = element('animate-pulse')
     const enter = element('animate-in')
     const exit = element('animate-out')
+    // What the Radix wrappers actually carry (DialogContent, SelectContent,
+    // PopoverContent...): a variant-qualified token, not the bare class.
+    const stateEnter = element('data-[state=open]:animate-in')
+    const stateExit = element('data-[state=closed]:animate-out')
+    const variantSpin = element('hover:animate-spin')
     const utility = element('transition-all')
     // A higher-specificity unlayered rule: only the override's !important lets
     // the universal selector beat it.
@@ -233,6 +244,9 @@ describe('prefers-reduced-motion fallback', () => {
     expect(computed(pulse, 'animation-iteration-count')).toBe('infinite')
     expect(computed(enter, 'animation')).toBe('enter 150ms ease-out')
     expect(computed(exit, 'animation')).toBe('exit 150ms ease-in')
+    expect(computed(stateEnter, 'animation')).toBe('enter 150ms ease-out')
+    expect(computed(stateExit, 'animation')).toBe('exit 150ms ease-in')
+    expect(computed(variantSpin, 'animation-iteration-count')).toBe('infinite')
     expect(computed(utility, 'transition-property')).toBe('all')
     expect(computed(thirdParty, 'transition-property')).toBe('transform')
 
@@ -243,6 +257,9 @@ describe('prefers-reduced-motion fallback', () => {
     // Spatial enter/exit keyframes resolve to the final state.
     expect(computed(enter, 'animation')).toBe('none')
     expect(computed(exit, 'animation')).toBe('none')
+    expect(computed(stateEnter, 'animation')).toBe('none')
+    expect(computed(stateExit, 'animation')).toBe('none')
+    expect(computed(variantSpin, 'animation-iteration-count')).toBe('1')
     // Transitions keep color/opacity feedback and drop movement.
     for (const el of [utility, thirdParty]) {
       const list = transitionList(el)
