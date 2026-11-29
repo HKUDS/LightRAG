@@ -44,7 +44,7 @@ def _chunks(count):
     ]
 
 
-async def _naive_query(tokenizer, chunks, max_total_tokens):
+async def _naive_query(tokenizer, chunks, max_total_tokens, system_prompt=None):
     answer_model = AsyncMock(return_value="answer")
     config = {"tokenizer": tokenizer, "role_llm_funcs": {"query": answer_model}}
     chunks_vdb = SimpleNamespace(
@@ -57,15 +57,31 @@ async def _naive_query(tokenizer, chunks, max_total_tokens):
         chunk_top_k=len(chunks),
         enable_rerank=False,
     )
-    result = await operate.naive_query(QUERY, chunks_vdb, param, config)
+    result = await operate.naive_query(
+        QUERY, chunks_vdb, param, config, system_prompt=system_prompt
+    )
     return result, answer_model
 
 
-async def test_naive_prompt_stays_within_max_total_tokens(tokenizer):
-    chunk_count, max_total_tokens = 20, 4000
+@pytest.mark.parametrize(
+    "system_prompt,max_total_tokens",
+    [
+        # Default template: the reference list outgrows the fixed reserve.
+        (None, 4000),
+        # The chunk limit counts the context once; this template sends it twice.
+        ("{content_data}\n{content_data}\n{response_type}{user_prompt}", 3000),
+    ],
+    ids=["long-reference-list", "context-rendered-twice"],
+)
+async def test_naive_prompt_stays_within_max_total_tokens(
+    tokenizer, system_prompt, max_total_tokens
+):
+    chunk_count = 20
     chunks = _chunks(chunk_count)
 
-    result, answer_model = await _naive_query(tokenizer, chunks, max_total_tokens)
+    result, answer_model = await _naive_query(
+        tokenizer, chunks, max_total_tokens, system_prompt
+    )
 
     assert result.content == "answer"
     sent_system_prompt = answer_model.await_args.kwargs["system_prompt"]
@@ -73,6 +89,10 @@ async def test_naive_prompt_stays_within_max_total_tokens(tokenizer):
         tokenizer.encode(QUERY)
     )
     assert sent_tokens <= max_total_tokens
+    # The caller's template is what is sent: it carries the context twice.
+    assert sent_system_prompt.count(chunks[0]["file_path"]) == (
+        2 if system_prompt else 1
+    )
     # The reference list is rebuilt from the chunks that are kept.
     data = result.raw_data["data"]
     assert 0 < len(data["chunks"]) < chunk_count
