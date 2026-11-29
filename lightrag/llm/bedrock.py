@@ -601,8 +601,10 @@ async def bedrock_embed(
 ) -> np.ndarray:
     """Generate embeddings with Amazon Bedrock Runtime.
 
-    ``embedding_dim`` requests an output dimension for Titan V2 only.
-    Titan V1 and Cohere keep their model-defined dimensions. The API server
+    ``embedding_dim`` requests an output dimension from Titan V2
+    (``dimensions``) and Cohere Embed v4 (``output_dimension``: 256, 512,
+    1024 or 1536); Bedrock rejects a value the model does not offer. Titan V1
+    and Cohere Embed v3 keep their model-defined dimensions. The API server
     forwards this option when ``EMBEDDING_SEND_DIM=true``.
 
     ``model`` must name its provider (``amazon`` or ``cohere``): a model ID
@@ -712,13 +714,15 @@ async def bedrock_embed(
 
             elif model_provider == "cohere":
                 try:
-                    body = json.dumps(
-                        {
-                            "texts": texts,
-                            "input_type": "search_document",
-                            "truncate": "NONE",
-                        }
-                    )
+                    request_body = {
+                        "texts": texts,
+                        "input_type": "search_document",
+                        "truncate": "NONE",
+                    }
+                    # Embed v3 has one fixed dimension, so only v4 gets the field.
+                    if embedding_dim is not None and "embed-v4" in model_id:
+                        request_body["output_dimension"] = embedding_dim
+                    body = json.dumps(request_body)
 
                     response = await bedrock_async_client.invoke_model(
                         modelId=model,

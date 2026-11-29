@@ -37,7 +37,8 @@ async def bedrock_endpoint(
         )
         if model.endswith("cohere.embed-v4:0"):
             vectors = [
-                [0.25 * index] * 1536 for index, _ in enumerate(body["texts"], 1)
+                [0.25 * index] * body.get("output_dimension", 1536)
+                for index, _ in enumerate(body["texts"], 1)
             ]
             response = {
                 "embeddings": {"float": vectors},
@@ -76,7 +77,7 @@ async def bedrock_endpoint(
         ("amazon.titan-embed-text-v1", 1536, True),
         ("cohere.embed-english-v3", 1024, True),
         # One case per branch: typed response, profile prefix, ARN path.
-        pytest.param("cohere.embed-v4:0", 1536, False, id="cohere-v4"),
+        pytest.param("cohere.embed-v4:0", 512, True, id="cohere-v4"),
         pytest.param("us.cohere.embed-v4:0", 1536, False, id="cohere-v4-profile"),
         pytest.param(
             "arn:aws:bedrock:us-east-1::foundation-model/amazon.titan-embed-text-v2:0",
@@ -120,9 +121,10 @@ async def test_server_embedding_dimension(
 
     assert result.shape == (2, dimension)
     if "cohere." in model:
-        assert [r["body"] for r in requests] == [
-            {"texts": texts, "input_type": "search_document", "truncate": "NONE"}
-        ]
+        expected = {"texts": texts, "input_type": "search_document", "truncate": "NONE"}
+        if "embed-v4" in model and send_dimensions:
+            expected["output_dimension"] = dimension
+        assert [r["body"] for r in requests] == [expected]
         assert result[:, 0].tolist() == [0.25, 0.5]
     else:
         assert [r["body"]["inputText"] for r in requests] == texts
