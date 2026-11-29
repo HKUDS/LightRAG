@@ -278,7 +278,8 @@ async def test_bedrock_embed_rejects_opaque_model_arn_before_any_request():
         return_value=_FakeEmbeddingSession(captured_calls, []),
     ):
         with pytest.raises(
-            BedrockError, match="application-inference-profile/ab12cd34"
+            BedrockError,
+            match="application-inference-profile/ab12cd34.*BEDROCK_EMBEDDING_BASE_MODEL",
         ):
             await bedrock_embed.func(["hello"], model, aws_region="us-east-1")
 

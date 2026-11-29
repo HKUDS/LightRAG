@@ -598,6 +598,7 @@ async def bedrock_embed(
     *,
     embedding_dim: int | None = None,
     timeout: float | None = None,
+    base_model: str | None = None,
 ) -> np.ndarray:
     """Generate embeddings with Amazon Bedrock Runtime.
 
@@ -607,12 +608,14 @@ async def bedrock_embed(
     and Cohere Embed v3 keep their model-defined dimensions. The API server
     forwards this option when ``EMBEDDING_SEND_DIM=true``.
 
-    ``model`` must name its provider (``amazon`` or ``cohere``): a model ID
-    (``cohere.embed-v4:0``), a system inference profile ID
+    The request body depends on the model behind ``model``, which must be one
+    of: a model ID (``cohere.embed-v4:0``), a system inference profile ID
     (``us.cohere.embed-v4:0``), or an ARN ending in either. An ARN ending in
-    an opaque ID (application inference profile, provisioned throughput) is
-    rejected before any request, because the request body differs by provider
-    and the ID does not say which one it is.
+    an opaque ID (application inference profile, provisioned throughput)
+    needs ``base_model``: the model ID it serves, in any of those forms
+    (``amazon.titan-embed-text-v2:0``). ``model`` is still what Bedrock is
+    called with. Without it such an ARN is rejected before any request. The
+    API server reads ``base_model`` from ``BEDROCK_EMBEDDING_BASE_MODEL``.
 
     ``timeout`` (seconds) maps to botocore ``connect_timeout`` and
     ``read_timeout``. None (the default) uses LightRAG's
@@ -655,7 +658,9 @@ async def bedrock_embed(
     ) as bedrock_async_client:
         try:
             # ARNs can end in a model ID, and cross-region IDs prefix the provider.
-            model_id = model.rsplit("/", 1)[-1]
+            # ``base_model`` names the model behind an opaque ARN; ``model`` is
+            # still the ID Bedrock is called with.
+            model_id = (base_model or model).rsplit("/", 1)[-1]
             model_parts = model_id.split(".", 2)
             model_provider = model_parts[0]
             supported_providers = ("amazon", "cohere")
@@ -758,11 +763,12 @@ async def bedrock_embed(
             else:
                 raise BedrockError(
                     f"Cannot tell the embedding provider of Bedrock model "
-                    f"'{model}': expected an amazon or cohere model ID, "
-                    "optionally with an inference-profile prefix or as an ARN "
-                    "ending in it. ARNs ending in an opaque ID (application "
-                    "inference profile, provisioned throughput) are not "
-                    "supported."
+                    f"'{base_model or model}': expected an amazon or cohere "
+                    "model ID, optionally with an inference-profile prefix or "
+                    "as an ARN ending in it. For an ARN ending in an opaque ID "
+                    "(application inference profile, provisioned throughput), "
+                    "set BEDROCK_EMBEDDING_BASE_MODEL (base_model) to the "
+                    "model ID it serves."
                 )
 
             # Final validation
