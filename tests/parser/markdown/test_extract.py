@@ -223,47 +223,75 @@ def test_content_before_first_heading_is_preface():
 
 
 @pytest.mark.parametrize(
-    ("lead", "opener", "inner"),
+    ("lead", "opener", "inner", "closer"),
     [
-        pytest.param("", "", "", id="top-level"),
-        # A list-nested fence is indented past CommonMark's three top-level
-        # columns; its content must stay verbatim too, also when its body and
-        # closer sit at the list content column instead.
-        pytest.param("1. Example:\n\n", "    ", "    ", id="list-four-spaces"),
-        pytest.param("- Example:\n\n", "\t", "\t", id="list-tab"),
-        pytest.param("- Example:\n\n", "    ", "  ", id="list-ragged"),
+        pytest.param("", "", "", "", id="top-level"),
+        # Three columns is still an ordinary fence: column-0 lines stay inside.
+        pytest.param("", "   ", "", "", id="three-spaces"),
+        # List-nested fences. The extractor has no list model, so the closer
+        # may sit deeper than the opener, and an opener indented past three
+        # columns may have its body and closer at the list content column.
+        pytest.param("- Example:\n\n", "   ", "  ", "     ", id="list-deep-closer"),
+        pytest.param("- Example:\n\n", "    ", "  ", "  ", id="list-ragged"),
     ],
 )
-def test_fenced_code_suppresses_all_detection(lead, opener, inner):
+def test_fenced_code_suppresses_all_detection(lead, opener, inner, closer):
     # Every marker that must not end the fence is followed by a line that
-    # would become a payload if it did: the opener (by the table rows), an info
-    # string (by the equation) and the other char (by the image).
+    # would become a payload if it did: the opener (by the table rows), a
+    # shorter run (by the equation), the other char (by the heading) and an
+    # info string (by the image).
     body = [
         "| not | table |",
         "| --- | --- |",
-        "```text",
-        "$$ not eq $$",
-        "~~~",
-        "# not a heading",
-        "![x](no.png)",
         "```",
+        "$$ not eq $$",
+        "~~~~",
+        "# not a heading",
+        "````text",
+        "![x](no.png)",
     ]
     # The list item goes on after the fence: its image is a real payload.
-    tail = f"\n{opener}![after](after.png)\n" if opener else ""
+    tail = "\n    ![after](after.png)\n" if lead else ""
     md = (
-        f"# H\n{lead}{opener}```python\n"
+        f"# H\n{lead}{opener}````python\n"
         + "".join(f"{inner}{line}\n" for line in body)
-        + tail
-        + "# After\n"
+        + f"{closer}````\n{tail}# After\n"
     )
     ex = _extract(md)
     # Only the real headings produced blocks: the fence closed before ``After``
     # and its content stayed verbatim.
     assert [block["heading"] for block in ex.blocks] == ["H", "After"]
     assert not ex.tables and not ex.equations
-    assert [d["src"] for d in ex.drawings.values()] == (["after.png"] if opener else [])
+    assert [d["src"] for d in ex.drawings.values()] == (["after.png"] if lead else [])
     assert "# not a heading" in ex.blocks[0]["content"]
     assert "$$ not eq $$" in ex.blocks[0]["content"]
+
+
+@pytest.mark.parametrize("indent", ["    ", "\t"], ids=["four-spaces", "tab"])
+def test_deeper_fence_markers_stay_inside_a_fence(indent):
+    """A fence example in a docstring does not close the block around it."""
+    md = (
+        "# API\n\n"
+        "```python\n"
+        "def f():\n"
+        f'{indent}"""Run it.\n\n'
+        f"{indent}```\n"
+        f"{indent}| a | b |\n"
+        f"{indent}| --- | --- |\n"
+        f"{indent}```\n"
+        f'{indent}"""\n\n'
+        "# a comment, not a heading\n"
+        "```\n\n"
+        "# Changelog\n\n"
+        "| Version | Note |\n"
+        "| --- | --- |\n"
+        "| 1.0 | first |\n"
+    )
+    ex = _extract(md)
+    assert [block["heading"] for block in ex.blocks] == ["API", "Changelog"]
+    assert "# a comment, not a heading" in ex.blocks[0]["content"]
+    (table,) = ex.tables.values()
+    assert table["rows"] == [["1.0", "first"]]
 
 
 def test_tilde_fence_supported():
@@ -299,12 +327,12 @@ def test_indented_fence_example_preserves_later_heading_and_table(indent):
         f"{indent}| a | b |\n"
         f"{indent}| --- | --- |\n"
         f"{indent}![example](missing.png)\n\n"
+        # A column-0 fence is a block of its own, not the example's closer.
+        "```\n## not a heading\n```\n\n"
         "## Usage\n\n"
         "| Mode | Value |\n"
         "| --- | --- |\n"
-        "| Engine | native |\n\n"
-        # A later ordinary fence must not be taken as the example's closer.
-        "```text\nlater\n```\n"
+        "| Engine | native |\n"
     )
     ex = _extract(md)
     assert [block["heading"] for block in ex.blocks] == ["Installation", "Usage"]

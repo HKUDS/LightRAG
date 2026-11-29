@@ -62,8 +62,8 @@ _HEADING_TRAILING_HASHES_RE = re.compile(r"\s+#+\s*$")
 # A fence opener or closer, with its leading whitespace in group 1. As in
 # CommonMark, the info string after a backtick run may not contain a backtick: a
 # line holding only an inline code span such as ```pip install x``` is text, not
-# a fence that swallows the rest of the file. An opener indented past
-# ``_FENCE_MAX_INDENT`` is not a fence at all: see there.
+# a fence that swallows the rest of the file. Which indents open and close a
+# fence is decided in ``extract_markdown``: see ``_FENCE_MAX_INDENT``.
 _FENCE_RE = re.compile(r"^(\s*)(`{3,}(?=[^`]*$)|~{3,})(.*)$")
 # A GFM delimiter row: one or more ``---`` cells with optional ``:`` alignment.
 _DELIMITER_ROW_RE = re.compile(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$")
@@ -750,7 +750,7 @@ def extract_markdown(
 
     n = len(lines)
     i = 0
-    fence: tuple[str, int] | None = None  # (char, length)
+    fence: tuple[str, int, int] | None = None  # (char, length, indent columns)
     while i < n:
         line = lines[i]
         stripped = line.strip()
@@ -758,40 +758,34 @@ def extract_markdown(
         # --- fenced code blocks: verbatim, suppress all detection ----------
         fence_match = _FENCE_RE.match(line.rstrip())
         if fence is not None:
-            cur_lines.append(line)
-            if fence_match:
-                ch, run = fence_match.group(2)[0], len(fence_match.group(2))
-                # A closing fence is the same char, length >= opener, no info.
-                if ch == fence[0] and run >= fence[1] and not fence_match.group(3):
-                    fence = None
-            i += 1
-            continue
-        if fence_match:
-            if len(fence_match.group(1).expandtabs(4)) <= _FENCE_MAX_INDENT:
-                fence = (fence_match.group(2)[0], len(fence_match.group(2)))
+            # A closing fence is the same char, length >= opener, no info, and
+            # at most three columns deeper than the opener.
+            closes = (
+                fence_match is not None
+                and fence_match.group(2)[0] == fence[0]
+                and len(fence_match.group(2)) >= fence[1]
+                and not fence_match.group(3)
+                and len(fence_match.group(1).expandtabs(4))
+                <= fence[2] + _FENCE_MAX_INDENT
+            )
+            if fence[2] > _FENCE_MAX_INDENT and line[:1].strip():
+                # An over-indented fence ends at column 0, even on a fence
+                # marker: dispatch this line normally.
+                fence = None
+            else:
                 cur_lines.append(line)
+                if closes:
+                    fence = None
                 i += 1
                 continue
-            # An over-indented opener starts indented code: keep it verbatim up
-            # to its own closer (at any indent) or the first non-blank line in
-            # column 0, whichever comes first (see ``_FENCE_MAX_INDENT``).
-            char, length = fence_match.group(2)[0], len(fence_match.group(2))
+        if fence_match:
+            fence = (
+                fence_match.group(2)[0],
+                len(fence_match.group(2)),
+                len(fence_match.group(1).expandtabs(4)),
+            )
             cur_lines.append(line)
             i += 1
-            while i < n:
-                closer = _FENCE_RE.match(lines[i].rstrip())
-                closes = (
-                    closer is not None
-                    and closer.group(2)[0] == char
-                    and len(closer.group(2)) >= length
-                    and not closer.group(3)
-                )
-                if not closes and lines[i][:1].strip():
-                    break
-                cur_lines.append(lines[i])
-                i += 1
-                if closes:
-                    break
             continue
 
         # --- ATX heading ---------------------------------------------------
@@ -884,27 +878,29 @@ def extract_markdown(
     return out
 
 
-# CommonMark lets a top-level fence be indented by up to three spaces; a line
-# indented further is indented code, so a fence marker on it is literal text.
-# The extractor has no list model, though, and a fence nested in a list item is
-# often indented four or more columns (Python-Markdown / MkDocs require it),
-# with a body or closer that may sit at any indent inside the item.
-# So an over-indented opener starts a verbatim run that ends at its own closer
-# (at any indent) -- a list-nested fence, kept as before -- or at the first
-# non-blank line in column 0, which also ends any list item. An unclosed
-# indented fence example therefore neither swallows the rest of the document
-# nor has its content parsed as structure, and a later ordinary fence cannot
-# close it.
+# CommonMark indents a fence by at most three columns relative to its container
+# (the document, or a list item's content column). This extractor has no list
+# model, so it cannot know that column; the two rules below need only the
+# opener's own indent, which is never left of it.
+#
+# - A closer may be at most three columns deeper than its opener. That accepts
+#   every closer CommonMark accepts, and keeps a deeper marker inside the fence
+#   literal: a fence example in a docstring no longer closes the block around it.
+# - An opener indented four or more columns is either a list-nested fence or
+#   the text of an indented code block. It is kept verbatim like a fence, but
+#   also ends at the first non-blank line in column 0, which ends a list item
+#   and an indented code block alike. An unclosed indented fence example thus
+#   cannot swallow the rest of the document, and a later column-0 fence opens
+#   a block of its own instead of closing it.
 #
 # Accepted residues, both from the missing list model:
 # - After an unclosed indented example, lines indented one to three columns
 #   stay verbatim up to the next column-0 line (CommonMark would parse them).
 #   The direction is harmless: text is kept, only structure in them is missed.
-# - A closer is matched at any indent. A four-space marker inside a top-level
-#   fence (literal text in CommonMark) cannot be told apart from a valid
-#   closer of a list-nested fence. Closing early only lets the few literal lines
-#   after it be read as structure; refusing the closer would leave a
-#   list-nested fence open and swallow the rest of the document.
+# - Inside a top-level fence that is itself indented one to three columns, a
+#   marker up to three columns deeper still closes it, because it cannot be told
+#   apart from the valid closer of a list-nested fence. The real closer then
+#   opens a fence of its own, so text up to the next marker is misread.
 _FENCE_MAX_INDENT = 3
 
 
