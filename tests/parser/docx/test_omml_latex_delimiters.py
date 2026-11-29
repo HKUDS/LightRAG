@@ -231,18 +231,15 @@ def test_matrix_without_a_named_environment_keeps_its_own_delimiters(
 
 @pytest.mark.parametrize(
     ("sep", "expected"),
-    [("｜", "|"), ("，", ","), ("；", ";"), ("：", ":"), ("．", "."), ("／", "/")],
-)
-@pytest.mark.offline
-def test_fullwidth_separator_is_normalized(sep, expected):
-    # sepChr is emitted verbatim between the elements, so a fullwidth bar would
-    # otherwise put a CJK codepoint into math mode.
-    assert convert_omml_to_latex(_separated(sep)) == f"\\left( x{expected}y \\right)"
-
-
-@pytest.mark.parametrize(
-    ("sep", "expected"),
     [
+        # sepChr is emitted verbatim between the elements, so a fullwidth bar
+        # would otherwise put a CJK codepoint into math mode.
+        ("｜", "|"),
+        ("，", ","),
+        ("；", ";"),
+        ("：", ":"),
+        ("．", "."),
+        ("／", "/"),
         # A malformed DOCX omits the schema-required m:val: keep the default
         # rather than raise and fail the whole document.
         (None, "|"),
@@ -251,7 +248,7 @@ def test_fullwidth_separator_is_normalized(sep, expected):
     ],
 )
 @pytest.mark.offline
-def test_separator_without_a_character(sep, expected):
+def test_separator_is_normalized_or_defaulted(sep, expected):
     assert convert_omml_to_latex(_separated(sep)) == f"\\left( x{expected}y \\right)"
 
 
