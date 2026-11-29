@@ -4,6 +4,7 @@ import { useSettingsStore } from '@/stores/settings'
 import { resolveUiLanguage, type SupportedUiLanguage } from '@/lib/browserLanguage'
 import { LEGACY_SETTINGS_STORAGE_KEY } from '@/lib/storageKeys'
 import { getSettingsMigrationError } from '@/migrations/splitSettingsStorage'
+import { syncDocumentLanguage } from '@/lib/documentLanguage'
 
 import en from './locales/en.json'
 import zh from './locales/zh.json'
@@ -71,6 +72,9 @@ i18n
     returnEmptyString: false,
     returnNull: false,
   })
+
+// <html lang> follows the UI language from the first render on (WCAG 3.1.1).
+syncDocumentLanguage(i18n)
 
 // Sync the store to the resolved language WITHOUT marking it user-selected:
 // a browser-derived language must keep re-resolving on future visits.

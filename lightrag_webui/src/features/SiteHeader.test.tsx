@@ -4,7 +4,8 @@ import userEvent from '@testing-library/user-event'
 
 import { renderWithProviders } from '@/test/render'
 import { Tabs } from '@/components/ui/Tabs'
-import { useAuthStore } from '@/stores/state'
+import { useAuthStore, useBackendState } from '@/stores/state'
+import { SiteInfo, backendBaseUrl } from '@/lib/constants'
 import SiteHeader from './SiteHeader'
 
 const DESCRIPTION = 'Production cluster — read only'
@@ -32,6 +33,7 @@ afterEach(() => {
   // The store is a module singleton shared by every test file in the run,
   // so it is reset rather than left dirty.
   setDeployment(null, null)
+  useBackendState.setState({ apiDocsCapability: 'unknown' })
 })
 
 describe('admin header deployment identity', () => {
@@ -97,5 +99,49 @@ describe('admin header deployment identity', () => {
     // file-per-entry layout this still resolves to THIS entry (entryHomeHref).
     const link = screen.getByRole('link', { name: /LightRAG/ })
     expect(link.getAttribute('href')).toBe('./')
+  })
+})
+
+/**
+ * The external entries must be ONE interactive element each: a <button>
+ * wrapping an <a> is invalid nested interactive content, and the anchor
+ * itself needs an accessible name — a tooltip alone names nothing for a
+ * screen reader or a keyboard user.
+ */
+describe('header external links', () => {
+  // Both entries render in the same header, so one render checks both. The
+  // repository link is always shown; the API docs link only when available.
+  test('the API docs and repository entries are single named links a keyboard user can reach', async () => {
+    useBackendState.setState({ apiDocsCapability: 'available' })
+    const user = userEvent.setup()
+    renderHeader()
+
+    // One link per name, an anchor itself, opening safely in a new tab, with
+    // no nested interactive control in either direction.
+    const singleExternalLink = (name: string): HTMLElement => {
+      const links = screen.getAllByRole('link', { name })
+      expect(links).toHaveLength(1)
+      const link = links[0]
+      expect(link.tagName).toBe('A')
+      expect(link).toHaveAttribute('target', '_blank')
+      expect(link).toHaveAttribute('rel', 'noopener noreferrer')
+      expect(within(link).queryAllByRole('button')).toHaveLength(0)
+      expect(link.closest('button') === null).toBe(true)
+      return link
+    }
+
+    const docs = singleExternalLink('API Documentation')
+    expect(docs.getAttribute('href')?.startsWith(`${backendBaseUrl}/docs?theme=`)).toBe(true)
+    const repo = singleExternalLink('Project Repository')
+    expect(repo.getAttribute('href')).toBe(SiteInfo.github)
+
+    // The anchor itself is a tab stop: walk the header's focus order until
+    // focus lands on it (bounded, so a regression fails instead of hanging).
+    let reached = false
+    for (let i = 0; i < 12 && !reached; i++) {
+      await user.tab()
+      reached = document.activeElement === docs
+    }
+    expect(reached).toBe(true)
   })
 })
