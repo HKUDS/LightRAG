@@ -1109,6 +1109,7 @@ Reranking query-recalled chunks can significantly enhance retrieval quality by r
 - **Cohere / vLLM**: Offers full API integration with Cohere AI's `v2/rerank` endpoint. As vLLM provides a Cohere-compatible reranker API, all reranker models deployed via vLLM are also supported.
 - **Jina AI**: Provides complete implementation compatibility with all Jina rerank models.
 - **Aliyun**: Features a custom implementation designed to support Aliyun's rerank API format.
+- **AssetFeed**: Uses the AssetFeed rerank API (Cohere-style request, top-level `results`). One request takes up to 100 documents, each truncated at 4096 tokens. See the [AssetFeed reranker page](https://assetfeed.com/models/reranker).
 
 The rerank provider is configured via the `.env` file. Below is an example configuration for a rerank model deployed locally using vLLM:
 
@@ -1135,6 +1136,15 @@ RERANK_BINDING=cohere
 RERANK_MODEL=qwen3-rerank
 RERANK_BINDING_HOST=https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-api/v1/reranks
 RERANK_BINDING_API_KEY=your_rerank_api_key_here
+```
+
+Example configuration for the AssetFeed reranker. Create an API key at [assetfeed.com/api-keys](https://assetfeed.com/api-keys); pricing is on the [pricing page](https://assetfeed.com/pricing):
+
+```
+RERANK_BINDING=assetfeed
+RERANK_MODEL=assetfeed/assetfeed-rerank-v1
+RERANK_BINDING_HOST=https://api.assetfeed.com/api/v1/models/rerank
+RERANK_BINDING_API_KEY=your_assetfeed_api_key_here
 ```
 
 Reranker calls have their own concurrency and timeout controls:

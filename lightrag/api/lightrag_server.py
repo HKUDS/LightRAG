@@ -2523,6 +2523,7 @@ def create_app(args):
             cohere_rerank,
             jina_rerank,
             ali_rerank,
+            assetfeed_rerank,
             DEFAULT_RERANK_MAX_TOKENS_PER_DOC,
             MIN_PRACTICAL_RERANK_MAX_TOKENS,
         )
@@ -2532,6 +2533,7 @@ def create_app(args):
             "cohere": cohere_rerank,
             "jina": jina_rerank,
             "aliyun": ali_rerank,
+            "assetfeed": assetfeed_rerank,
         }
 
         # Select the appropriate rerank function based on binding

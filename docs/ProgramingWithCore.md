@@ -635,6 +635,29 @@ rag = LightRAG(
 )
 ```
 
+#### Using AssetFeed Models
+
+AssetFeed provides an embedding model ([assetfeed.com/models/embeddings](https://assetfeed.com/models/embeddings)) and a reranker ([assetfeed.com/models/reranker](https://assetfeed.com/models/reranker)). Create an API key at [assetfeed.com/api-keys](https://assetfeed.com/api-keys) and export it as `ASSETFEED_API_KEY`.
+
+`assetfeed_embed` sends the `context` that LightRAG passes (`"document"` while indexing, `"query"` when searching) as the API's `input_type`. The model returns 1024, 512 or 256 dimensions, up to 64 texts per request.
+
+```python
+from lightrag import LightRAG, QueryParam
+from lightrag.llm.assetfeed import assetfeed_embed
+from lightrag.rerank import assetfeed_rerank
+
+rag = LightRAG(
+    working_dir=WORKING_DIR,
+    llm_model_func=llm_model_func,
+    embedding_func=assetfeed_embed,   # embedding_dim=1024
+    rerank_model_func=assetfeed_rerank,
+)
+await rag.initialize_storages()
+await rag.aquery("Your question", param=QueryParam(mode="mix", enable_rerank=True))
+```
+
+To use 512 or 256 dimensions, wrap the unwrapped function: `EmbeddingFunc(embedding_dim=512, func=assetfeed_embed.func, send_dimensions=True, supports_asymmetric=True, model_name="assetfeed/assetfeed-embed-v1")`. `assetfeed_rerank` reads `ASSETFEED_API_KEY` as well.
+
 ### Custom Embedding Functions
 
 Use the `@wrap_embedding_func_with_attrs` decorator, and call `.func` when building on an already-decorated function — a decorated function cannot be wrapped again, so the underlying callable must be reached through `.func`:

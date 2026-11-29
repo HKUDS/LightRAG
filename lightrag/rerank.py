@@ -637,6 +637,55 @@ async def ali_rerank(
     )
 
 
+async def assetfeed_rerank(
+    query: str,
+    documents: List[str],
+    top_n: Optional[int] = None,
+    api_key: Optional[str] = None,
+    model: str = "assetfeed/assetfeed-rerank-v1",
+    base_url: str = "https://api.assetfeed.com/api/v1/models/rerank",
+    extra_body: Optional[Dict[str, Any]] = None,
+    timeout: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Rerank documents using the AssetFeed rerank API.
+
+    The request is Cohere-style and the response carries top-level ``results``.
+    One request takes up to 100 documents, each truncated at 4096 tokens. See
+    https://assetfeed.com/models/reranker.
+
+    Args:
+        query: The search query
+        documents: List of strings to rerank
+        top_n: Number of top results to return
+        api_key: AssetFeed API key. If None, falls back to the
+            ``ASSETFEED_API_KEY`` environment variable, then to
+            ``RERANK_BINDING_API_KEY``.
+        model: rerank model name
+        base_url: API endpoint
+        extra_body: Additional body for http request(reserved for extra params)
+        timeout: Request timeout in seconds; see ``generic_rerank_api``.
+
+    Returns:
+        List of dictionary of ["index": int, "relevance_score": float]
+    """
+    if api_key is None:
+        api_key = os.getenv("ASSETFEED_API_KEY") or os.getenv("RERANK_BINDING_API_KEY")
+
+    return await generic_rerank_api(
+        query=query,
+        documents=documents,
+        model=model,
+        base_url=base_url,
+        api_key=api_key,
+        top_n=top_n,
+        return_documents=None,  # not part of the AssetFeed request
+        extra_body=extra_body,
+        response_format="standard",
+        timeout=timeout,
+    )
+
+
 """Please run this test as a module:
 python -m lightrag.rerank
 """
