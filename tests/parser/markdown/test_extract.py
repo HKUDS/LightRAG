@@ -223,35 +223,36 @@ def test_content_before_first_heading_is_preface():
 
 
 @pytest.mark.parametrize(
-    ("lead", "indent"),
+    ("lead", "opener", "inner"),
     [
-        pytest.param("", "", id="top-level"),
+        pytest.param("", "", "", id="top-level"),
         # A list-nested fence is indented past CommonMark's three top-level
-        # columns; its content must stay verbatim too.
-        pytest.param("1. Example:\n\n", "    ", id="list-four-spaces"),
-        pytest.param("- Example:\n\n", "\t", id="list-tab"),
+        # columns; its content must stay verbatim too, also when its body and
+        # closer sit at the list content column instead.
+        pytest.param("1. Example:\n\n", "    ", "    ", id="list-four-spaces"),
+        pytest.param("- Example:\n\n", "\t", "\t", id="list-tab"),
+        pytest.param("- Example:\n\n", "    ", "  ", id="list-ragged"),
     ],
 )
-def test_fenced_code_suppresses_all_detection(lead, indent):
+def test_fenced_code_suppresses_all_detection(lead, opener, inner):
+    # Every marker that must not end the fence is followed by a line that
+    # would become a payload if it did: the opener (by the table rows), an info
+    # string (by the equation) and the other char (by the image).
     body = [
-        "```python",
-        # Neither marker closes the fence (info string, other char); each is
-        # followed by a line that would become a payload if it did.
+        "| not | table |",
+        "| --- | --- |",
         "```text",
         "$$ not eq $$",
         "~~~",
         "# not a heading",
-        "| not | table |",
-        "| --- | --- |",
         "![x](no.png)",
         "```",
     ]
     # The list item goes on after the fence: its image is a real payload.
-    tail = f"\n{indent}![after](after.png)\n" if indent else ""
+    tail = f"\n{opener}![after](after.png)\n" if opener else ""
     md = (
-        "# H\n"
-        + lead
-        + "".join(f"{indent}{line}\n" for line in body)
+        f"# H\n{lead}{opener}```python\n"
+        + "".join(f"{inner}{line}\n" for line in body)
         + tail
         + "# After\n"
     )
@@ -260,7 +261,7 @@ def test_fenced_code_suppresses_all_detection(lead, indent):
     # and its content stayed verbatim.
     assert [block["heading"] for block in ex.blocks] == ["H", "After"]
     assert not ex.tables and not ex.equations
-    assert [d["src"] for d in ex.drawings.values()] == (["after.png"] if indent else [])
+    assert [d["src"] for d in ex.drawings.values()] == (["after.png"] if opener else [])
     assert "# not a heading" in ex.blocks[0]["content"]
     assert "$$ not eq $$" in ex.blocks[0]["content"]
 

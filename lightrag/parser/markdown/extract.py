@@ -773,21 +773,24 @@ def extract_markdown(
                 i += 1
                 continue
             # An over-indented opener starts indented code: keep it verbatim up
-            # to its own closer or the first line that dedents, whichever comes
-            # first (see ``_FENCE_MAX_INDENT``).
+            # to its own closer (at any indent) or the first non-blank line in
+            # column 0, whichever comes first (see ``_FENCE_MAX_INDENT``).
             char, length = fence_match.group(2)[0], len(fence_match.group(2))
             cur_lines.append(line)
             i += 1
-            while i < n and _in_indented_run(lines[i]):
-                cur_lines.append(lines[i])
-                i += 1
-                closer = _FENCE_RE.match(lines[i - 1].rstrip())
-                if (
-                    closer
+            while i < n:
+                closer = _FENCE_RE.match(lines[i].rstrip())
+                closes = (
+                    closer is not None
                     and closer.group(2)[0] == char
                     and len(closer.group(2)) >= length
                     and not closer.group(3)
-                ):
+                )
+                if not closes and lines[i][:1].strip():
+                    break
+                cur_lines.append(lines[i])
+                i += 1
+                if closes:
                     break
             continue
 
@@ -884,32 +887,25 @@ def extract_markdown(
 # CommonMark lets a top-level fence be indented by up to three spaces; a line
 # indented further is indented code, so a fence marker on it is literal text.
 # The extractor has no list model, though, and a fence nested in a list item is
-# often indented four or more columns (Python-Markdown / MkDocs require it).
+# often indented four or more columns (Python-Markdown / MkDocs require it),
+# with a body or closer that may sit at any indent inside the item.
 # So an over-indented opener starts a verbatim run that ends at its own closer
-# -- a list-nested fence, kept exactly as before -- or at the first non-blank
-# line that dedents below four columns: an unclosed indented fence example can
-# neither swallow the rest of the document nor have its content parsed as
-# structure, and a later ordinary fence cannot close it.
+# (at any indent) -- a list-nested fence, kept as before -- or at the first
+# non-blank line in column 0, which also ends any list item. An unclosed
+# indented fence example therefore neither swallows the rest of the document
+# nor has its content parsed as structure, and a later ordinary fence cannot
+# close it.
 #
 # Accepted residues, both from the missing list model:
-# - A list-nested fence whose body dips below four columns ends its run there,
-#   so the dipping lines are read as structure. Its indented closer starts a
-#   new run, which ends at the next dedent.
+# - After an unclosed indented example, lines indented one to three columns
+#   stay verbatim up to the next column-0 line (CommonMark would parse them).
+#   The direction is harmless: text is kept, only structure in them is missed.
 # - A closer is matched at any indent. A four-space marker inside a top-level
 #   fence (literal text in CommonMark) cannot be told apart from a valid
 #   closer of a list-nested fence. Closing early only lets the few literal lines
 #   after it be read as structure; refusing the closer would leave a
 #   list-nested fence open and swallow the rest of the document.
 _FENCE_MAX_INDENT = 3
-
-
-def _in_indented_run(line: str) -> bool:
-    """Whether ``line`` continues an indented code run (blank, or 4+ columns)."""
-    body = line.lstrip()
-    if not body:
-        return True
-    indent = line[: len(line) - len(body)]
-    return len(indent.expandtabs(4)) > _FENCE_MAX_INDENT
 
 
 def _consume_block_equation(lines: list[str], start: int) -> tuple[int, str]:
