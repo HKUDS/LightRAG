@@ -238,6 +238,18 @@ class NumberingResolver:
                             else "%1."
                         )
 
+                        restart_elem = lvl.find("w:lvlRestart", NSMAP)
+                        never_restart = False
+                        if restart_elem is not None:
+                            try:
+                                restart_value = restart_elem.get(
+                                    f"{{{NSMAP['w']}}}val", ""
+                                )
+                                never_restart = int(restart_value) == 0
+                            except ValueError:
+                                # A missing or invalid value uses the default.
+                                pass
+
                         is_lgl_elem = lvl.find("w:isLgl", NSMAP)
                         is_lgl = is_lgl_elem is not None and is_on(is_lgl_elem)
 
@@ -246,6 +258,7 @@ class NumberingResolver:
                             "numFmt": num_fmt,
                             "lvlText": lvl_text,
                             "isLgl": is_lgl,
+                            "neverRestart": never_restart,
                         }
 
                     self.abstract_nums[abstract_id] = levels
@@ -436,8 +449,8 @@ class NumberingResolver:
           start value and count as used, so the next parent-level item shows
           the following number: ``a) b)`` then ``2.``, and ``1.1.1.`` then
           ``2.`` then ``2.1.``. Do not "fix" this to restart at ``1.``.
-        - A deeper level restarts after any item at a higher level
-          (``a) b) 2. a)``).
+        - By default, a deeper level restarts after any item at a higher level.
+          An abstract level with w:lvlRestart set to zero keeps its count.
 
         By design, not from Word: a direct ilvl that is not an integer or lies
         outside 0-8 yields no label. It does not fall back to the style's
@@ -564,10 +577,10 @@ class NumberingResolver:
                     else:
                         self.counters[num_id][i] = levels[i]["start"]
 
-            # Reset lower levels when higher level increments
+            # A level marked to continue numbering keeps its counter.
             for i in range(ilvl + 1, 10):
-                if i in self.counters[num_id]:
-                    del self.counters[num_id][i]
+                if not levels.get(i, {}).get("neverRestart", False):
+                    self.counters[num_id].pop(i, None)
 
             # Initialize current level if needed
             if ilvl not in self.counters[num_id]:

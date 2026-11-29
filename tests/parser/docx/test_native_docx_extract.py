@@ -92,10 +92,19 @@ def test_direct_list_level_with_style_inherited_numid(tmp_path, in_table) -> Non
 
 
 @pytest.mark.offline
-@pytest.mark.parametrize("in_table", [False, True])
-def test_style_list_level_with_numid_from_base_style(tmp_path, in_table) -> None:
+@pytest.mark.parametrize(
+    ("in_table", "never_restart", "last_label"),
+    [
+        pytest.param(False, False, "a", id="body-default"),
+        pytest.param(True, False, "a", id="table-default"),
+        pytest.param(False, True, "c", id="body-never-restart"),
+    ],
+)
+def test_style_list_level_with_numid_from_base_style(
+    tmp_path, in_table, never_restart, last_label
+) -> None:
     # A child style writes only w:ilvl and inherits w:numId from its base style;
-    # Word renders "1. a) b) 2." for this layout.
+    # The next child after the second parent depends on w:lvlRestart.
     doc = Document()
     base = doc.styles.add_style("ListBase", WD_STYLE_TYPE.PARAGRAPH)
     base.element.get_or_add_pPr().append(
@@ -106,15 +115,18 @@ def test_style_list_level_with_numid_from_base_style(tmp_path, in_table) -> None
     child.element.get_or_add_pPr().append(
         etree.fromstring(f'<w:numPr xmlns:w="{W_NS}"><w:ilvl w:val="1"/></w:numPr>')
     )
-    doc.part.numbering_part.element.append(
+    restart = '<w:lvlRestart w:val="0"/>' if never_restart else ""
+    doc.part.numbering_part.element.insert_element_before(
         etree.fromstring(
             f'<w:abstractNum xmlns:w="{W_NS}" w:abstractNumId="43">'
+            '<w:multiLevelType w:val="multilevel"/>'
             '<w:lvl w:ilvl="0"><w:start w:val="1"/>'
             '<w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl>'
             '<w:lvl w:ilvl="1"><w:start w:val="1"/>'
-            '<w:numFmt w:val="lowerLetter"/><w:lvlText w:val="%2)"/>'
+            f'<w:numFmt w:val="lowerLetter"/>{restart}<w:lvlText w:val="%2)"/>'
             "</w:lvl></w:abstractNum>"
-        )
+        ),
+        "w:num",
     )
     doc.part.numbering_part.element.append(
         etree.fromstring(
@@ -128,6 +140,7 @@ def test_style_list_level_with_numid_from_base_style(tmp_path, in_table) -> None
         ("child", "ListChild"),
         ("next child", "ListChild"),
         ("next parent", "ListBase"),
+        ("last child", "ListChild"),
     ]:
         container.add_paragraph(text, style=style)
     path = tmp_path / "style-level-list.docx"
@@ -138,6 +151,7 @@ def test_style_list_level_with_numid_from_base_style(tmp_path, in_table) -> None
     assert "a) child" in content
     assert "b) next child" in content
     assert "2. next parent" in content
+    assert f"{last_label}) last child" in content
 
 
 # --- paragraph walker (parse_document.extract_paragraph_content) -----------
