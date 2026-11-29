@@ -1,4 +1,4 @@
-"""Bedrock dimension settings must reach the real SDK request boundary."""
+"""Bedrock embedding requests and responses through the real SDK boundary."""
 
 import sys
 from collections.abc import AsyncIterator
@@ -35,8 +35,20 @@ async def bedrock_endpoint(
                 "session_token": request.headers.get("X-Amz-Security-Token"),
             }
         )
-        if model.startswith("cohere."):
-            response = {"embeddings": [[0.1] * 1024 for _ in body["texts"]]}
+        if model.endswith("cohere.embed-v4:0"):
+            vectors = [
+                [0.25 * index] * body.get("output_dimension", 1536)
+                for index, _ in enumerate(body["texts"], 1)
+            ]
+            response = {
+                "embeddings": {"float": vectors},
+                "response_type": "embeddings_by_type",
+            }
+        elif model == "cohere.embed-english-v3":
+            vectors = [
+                [0.25 * index] * 1024 for index, _ in enumerate(body["texts"], 1)
+            ]
+            response = {"embeddings": vectors, "response_type": "embeddings_floats"}
         else:
             dimension = 1536 if "v1" in model else body.get("dimensions", 1024)
             vector = [0.1] * dimension
@@ -64,6 +76,15 @@ async def bedrock_endpoint(
         ("amazon.titan-embed-text-v2:0", 1024, False),
         ("amazon.titan-embed-text-v1", 1536, True),
         ("cohere.embed-english-v3", 1024, True),
+        # One case per branch: typed response, profile prefix, ARN path.
+        pytest.param("cohere.embed-v4:0", 512, True, id="cohere-v4"),
+        pytest.param("us.cohere.embed-v4:0", 1536, False, id="cohere-v4-profile"),
+        pytest.param(
+            "arn:aws:bedrock:us-east-1::foundation-model/amazon.titan-embed-text-v2:0",
+            1024,
+            False,
+            id="titan-v2-foundation-arn",
+        ),
     ],
 )
 async def test_server_embedding_dimension(
@@ -95,10 +116,19 @@ async def test_server_embedding_dimension(
     )
     embedding = create_embedding_function_from_args(args)
 
-    result = await embedding(["a document", "another document"])
+    texts = ["a document", "another document"]
+    result = await embedding(texts)
 
     assert result.shape == (2, dimension)
-    assert len(requests) == (1 if model.startswith("cohere.") else 2)
+    if "cohere." in model:
+        expected = {"texts": texts, "input_type": "search_document", "truncate": "NONE"}
+        if "embed-v4" in model and send_dimensions:
+            expected["output_dimension"] = dimension
+        assert [r["body"] for r in requests] == [expected]
+        assert result[:, 0].tolist() == [0.25, 0.5]
+    else:
+        assert [r["body"]["inputText"] for r in requests] == texts
+        assert result[:, 0].tolist() == [0.1, 0.1]
     assert all(r["model"] == model for r in requests)
     if "v2" in model and send_dimensions:
         assert all(r["body"]["dimensions"] == dimension for r in requests)

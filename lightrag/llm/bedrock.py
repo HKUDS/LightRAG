@@ -601,9 +601,18 @@ async def bedrock_embed(
 ) -> np.ndarray:
     """Generate embeddings with Amazon Bedrock Runtime.
 
-    ``embedding_dim`` requests an output dimension for Titan V2 only.
-    Titan V1 and Cohere keep their model-defined dimensions. The API server
+    ``embedding_dim`` requests an output dimension from Titan V2
+    (``dimensions``) and Cohere Embed v4 (``output_dimension``: 256, 512,
+    1024 or 1536); Bedrock rejects a value the model does not offer. Titan V1
+    and Cohere Embed v3 keep their model-defined dimensions. The API server
     forwards this option when ``EMBEDDING_SEND_DIM=true``.
+
+    ``model`` must name its provider (``amazon`` or ``cohere``): a model ID
+    (``cohere.embed-v4:0``), a system inference profile ID
+    (``us.cohere.embed-v4:0``), or an ARN ending in either. An ARN ending in
+    an opaque ID (application inference profile, provisioned throughput) is
+    rejected before any request, because the request body differs by provider
+    and the ID does not say which one it is.
 
     ``timeout`` (seconds) maps to botocore ``connect_timeout`` and
     ``read_timeout``. None (the default) uses LightRAG's
@@ -645,11 +654,23 @@ async def bedrock_embed(
         ),
     ) as bedrock_async_client:
         try:
-            if (model_provider := model.split(".")[0]) == "amazon":
+            # ARNs can end in a model ID, and cross-region IDs prefix the provider.
+            model_id = model.rsplit("/", 1)[-1]
+            model_parts = model_id.split(".", 2)
+            model_provider = model_parts[0]
+            supported_providers = ("amazon", "cohere")
+            if (
+                len(model_parts) == 3
+                and model_provider not in supported_providers
+                and model_parts[1] in supported_providers
+            ):
+                model_provider = model_parts[1]
+
+            if model_provider == "amazon":
                 embed_texts = []
                 for text in texts:
                     try:
-                        if "v2" in model:
+                        if "v2" in model_id:
                             request_body: dict[str, Any] = {
                                 "inputText": text,
                                 "embeddingTypes": ["float"],
@@ -657,7 +678,7 @@ async def bedrock_embed(
                             if embedding_dim is not None:
                                 request_body["dimensions"] = embedding_dim
                             body = json.dumps(request_body)
-                        elif "v1" in model:
+                        elif "v1" in model_id:
                             body = json.dumps({"inputText": text})
                         else:
                             raise BedrockError(f"Model {model} is not supported!")
@@ -693,13 +714,15 @@ async def bedrock_embed(
 
             elif model_provider == "cohere":
                 try:
-                    body = json.dumps(
-                        {
-                            "texts": texts,
-                            "input_type": "search_document",
-                            "truncate": "NONE",
-                        }
-                    )
+                    request_body = {
+                        "texts": texts,
+                        "input_type": "search_document",
+                        "truncate": "NONE",
+                    }
+                    # Embed v3 has one fixed dimension, so only v4 gets the field.
+                    if embedding_dim is not None and "embed-v4" in model_id:
+                        request_body["output_dimension"] = embedding_dim
+                    body = json.dumps(request_body)
 
                     response = await bedrock_async_client.invoke_model(
                         modelId=model,
@@ -717,9 +740,13 @@ async def bedrock_embed(
                         )
 
                     embeddings = response_body["embeddings"]
+                    if isinstance(embeddings, dict):
+                        # Embed v4 keys its vectors by embedding type.
+                        embeddings = embeddings.get("float")
                     if not embeddings or len(embeddings) != len(texts):
                         raise BedrockError(
-                            f"Invalid embeddings count: expected {len(texts)}, got {len(embeddings) if embeddings else 0}"
+                            f"Invalid embeddings count: expected {len(texts)} "
+                            f"float vectors, got {len(embeddings) if embeddings else 0}"
                         )
 
                     embed_texts = embeddings
@@ -730,7 +757,12 @@ async def bedrock_embed(
 
             else:
                 raise BedrockError(
-                    f"Model provider '{model_provider}' is not supported!"
+                    f"Cannot tell the embedding provider of Bedrock model "
+                    f"'{model}': expected an amazon or cohere model ID, "
+                    "optionally with an inference-profile prefix or as an ARN "
+                    "ending in it. ARNs ending in an opaque ID (application "
+                    "inference profile, provisioned throughput) are not "
+                    "supported."
                 )
 
             # Final validation
