@@ -6929,9 +6929,12 @@ def create_document_routes(
                     )
                 )
 
-                # Build status summary
-                # Handle both DocStatus enum and string cases for robust deserialization
-                status_key = str(doc_status.status)
+                # Build status summary. ``get_doc_status_value`` already
+                # handles both the DocStatus enum and a plain-string status
+                # (see its docstring); plain ``str(doc_status.status)`` is
+                # wrong for the enum case -- Enum.__str__ renders it as
+                # "DocStatus.PROCESSED" rather than the plain value.
+                status_key = get_doc_status_value(doc_status)
                 status_summary[status_key] = status_summary.get(status_key, 0) + 1
 
             return TrackStatusResponse(
