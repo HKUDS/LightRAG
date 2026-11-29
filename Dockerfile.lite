@@ -22,6 +22,8 @@ FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim AS builder
 ENV DEBIAN_FRONTEND=noninteractive
 ENV UV_SYSTEM_PYTHON=1
 ENV UV_COMPILE_BYTECODE=1
+# The cache mounts below hold uv's cache; it cannot hardlink across them.
+ENV UV_LINK_MODE=copy
 
 WORKDIR /app
 
@@ -45,7 +47,7 @@ COPY setup.py .
 COPY uv.lock .
 
 # Install project dependencies (base + API extras) without the project to improve caching
-RUN --mount=type=cache,target=/root/.local/share/uv \
+RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --extra api --no-install-project --no-editable
 
 # Copy project sources after dependency layer
@@ -55,14 +57,14 @@ COPY lightrag/ ./lightrag/
 COPY --from=frontend-builder /app/lightrag/api/webui ./lightrag/api/webui
 
 # Sync project in non-editable mode and ensure pip is available for runtime installs
-RUN --mount=type=cache,target=/root/.local/share/uv \
+RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --extra api --no-editable \
     && /app/.venv/bin/python -m ensurepip --upgrade
 
 # Prepare tiktoken cache directory and pre-populate tokenizer data
 # Ignore exit code 2 which indicates assets already cached
 RUN mkdir -p /app/data/tiktoken \
-    && uv run lightrag-download-cache --cache-dir /app/data/tiktoken || status=$?; \
+    && uv run --no-sync lightrag-download-cache --cache-dir /app/data/tiktoken || status=$?; \
     if [ -n "${status:-}" ] && [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; then exit "$status"; fi
 
 # Final stage
@@ -78,45 +80,43 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
 ENV UV_SYSTEM_PYTHON=1
 
-# Copy installed packages and application code
+# Create a non-root user (CIS Docker 4.1) and install gosu for privilege drop.
+# Fixed UID/GID 1000 gives predictable ownership for bind-mounts / PVCs.
+# The user exists before the COPYs below so that they hand /app to it with
+# --chown: the venv (pipmaster installs packages at runtime), data dirs, and the
+# tiktoken cache must be writable, and a chown -R in a later layer would store
+# every file of the venv a second time.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends gosu \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 1000 lightrag \
+    && useradd -u 1000 -g lightrag -m -d /home/lightrag -s /usr/sbin/nologin lightrag
+
+# Copy installed packages and application code. The venv is complete: the
+# builder stage synced it and installed pip.
 COPY --from=builder /root/.local /root/.local
-COPY --from=builder /app/.venv /app/.venv
-COPY --from=builder /app/lightrag ./lightrag
-COPY pyproject.toml .
-COPY setup.py .
-COPY uv.lock .
+COPY --from=builder --chown=lightrag:lightrag /app/.venv /app/.venv
+COPY --from=builder --chown=lightrag:lightrag /app/lightrag ./lightrag
+COPY --chown=lightrag:lightrag pyproject.toml .
+COPY --chown=lightrag:lightrag setup.py .
+COPY --chown=lightrag:lightrag uv.lock .
 
 # Ensure the installed scripts are on PATH
 ENV PATH=/app/.venv/bin:/root/.local/bin:$PATH
 
-# Sync dependencies inside the final image using uv
-# And ensure pip is available for runtime installs
-RUN --mount=type=cache,target=/root/.local/share/uv \
-    uv sync --frozen --no-dev --extra api --no-editable \
-    && /app/.venv/bin/python -m ensurepip --upgrade
-
 # Create persistent data directories
-RUN mkdir -p /app/data/rag_storage /app/data/inputs /app/data/prompts /app/data/tiktoken
+RUN mkdir -p /app/data/rag_storage /app/data/inputs /app/data/prompts /app/data/tiktoken \
+    && chown lightrag:lightrag /app /app/data /app/data/rag_storage /app/data/inputs \
+        /app/data/prompts /app/data/tiktoken
 
 # Copy cached tokenizer assets prepared in the builder stage
-COPY --from=builder /app/data/tiktoken /app/data/tiktoken
+COPY --from=builder --chown=lightrag:lightrag /app/data/tiktoken /app/data/tiktoken
 
 # Docker data directories
 ENV TIKTOKEN_CACHE_DIR=/app/data/tiktoken
 ENV WORKING_DIR=/app/data/rag_storage
 ENV INPUT_DIR=/app/data/inputs
 ENV PROMPT_DIR=/app/data/prompts
-
-# Create a non-root user (CIS Docker 4.1) and install gosu for privilege drop.
-# Fixed UID/GID 1000 gives predictable ownership for bind-mounts / PVCs.
-# chown -R /app MUST run after every data COPY above so the venv (pipmaster
-# installs packages at runtime), data dirs, and the tiktoken cache are writable.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends gosu \
-    && rm -rf /var/lib/apt/lists/* \
-    && groupadd -g 1000 lightrag \
-    && useradd -u 1000 -g lightrag -m -d /home/lightrag -s /usr/sbin/nologin lightrag \
-    && chown -R lightrag:lightrag /app /home/lightrag
 
 # HOME and cache dirs for the non-root user so pipmaster's runtime pip installs
 # never fall back to an unwritable /root or a missing HOME.
