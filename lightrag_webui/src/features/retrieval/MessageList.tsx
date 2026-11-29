@@ -221,14 +221,11 @@ export default function MessageList({
   // WHOLE finished answer in one update when it ends (stopped and failed
   // queries included). Restored conversations never pass through a running
   // query, so they are not announced.
-  const [answerLines, setAnswerLines] = useState<string[]>([])
-  // A new query drops the previous answer at render time, so it can never
-  // be painted (and announced) again in the commit that ends the new query.
-  const [wasLoading, setWasLoading] = useState(isLoading)
-  if (wasLoading !== isLoading) {
-    setWasLoading(isLoading)
-    if (isLoading) setAnswerLines([])
-  }
+  // The announcement is tied to the message it was read from and is rendered
+  // only while that message is still the last one. Clearing the conversation
+  // or finishing a later query therefore drops it at once, so a removed or
+  // superseded answer is never left in (or re-announced from) the region.
+  const [announced, setAnnounced] = useState<{ id: string | null; lines: string[] } | null>(null)
   const wasLoadingRef = useRef(isLoading)
   useEffect(() => {
     const justFinished = wasLoadingRef.current && !isLoading
@@ -240,12 +237,17 @@ export default function MessageList({
     )
     const lastBubble = bubbles?.[bubbles.length - 1]
     if (!lastBubble) return
-    setAnswerLines(announcementLines(lastBubble))
-    const timer = setTimeout(() => setAnswerLines([]), ANNOUNCEMENT_LINGER_MS)
+    setAnnounced({
+      id: lastBubble.getAttribute('data-message-id'),
+      lines: announcementLines(lastBubble)
+    })
+    const timer = setTimeout(() => setAnnounced(null), ANNOUNCEMENT_LINGER_MS)
     return () => clearTimeout(timer)
   }, [isLoading])
 
   const lastMessage = messages[messages.length - 1]
+  const answerLines =
+    announced && lastMessage && announced.id === lastMessage.id ? announced.lines : []
   const progressKey = !isLoading
     ? null
     : lastMessage?.isThinking

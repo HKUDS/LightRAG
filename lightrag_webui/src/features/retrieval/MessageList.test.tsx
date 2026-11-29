@@ -86,7 +86,17 @@ describe('message list screen-reader announcement', () => {
     // twice; the visible answer stays.
     await act(async () => { jest.advanceTimersByTime(ANNOUNCEMENT_LINGER_MS) })
     expect(statusLines()).toEqual([])
-    expect(within(logs[0]).getByText('Global mode')).toBeInTheDocument()
+    expect(within(screen.getByRole('log')).getByText('Global mode')).toBeInTheDocument()
+
+    // A second query is announced like the first. Clearing the conversation
+    // while its answer still lingers (the fake clock has not moved) removes
+    // the hidden copy at once, not when the linger time runs out.
+    rerender(<MessageList messages={conversation(ANSWER)} isLoading={true} queryProgress={null} />)
+    rerender(<MessageList messages={conversation(ANSWER)} isLoading={false} queryProgress={null} />)
+    await act(async () => {})
+    expect(statusLines()).toHaveLength(3)
+    rerender(<MessageList messages={[]} isLoading={false} queryProgress={null} />)
+    expect(statusLines()).toEqual([])
   })
 
   test('a restored conversation is not announced', async () => {

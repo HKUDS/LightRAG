@@ -245,6 +245,7 @@ export const ChatMessage = ({
   return (
     <div
       data-message-role={message.role}
+      data-message-id={message.id}
       className={`${
         message.role === 'user'
           ? 'max-w-[80%] bg-primary text-primary-foreground'
