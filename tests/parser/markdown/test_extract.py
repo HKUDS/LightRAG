@@ -222,11 +222,31 @@ def test_content_before_first_heading_is_preface():
     assert "loose intro line" in ex.blocks[0]["content"]
 
 
-def test_fenced_code_suppresses_all_detection():
-    md = "# H\n```python\n# not a heading\n$$ not eq $$\n| not | table |\n![x](no.png)\n```\n"
+@pytest.mark.parametrize(
+    ("lead", "indent"),
+    [
+        pytest.param("", "", id="top-level"),
+        # A list-nested fence is indented past CommonMark's three top-level
+        # columns, yet closes, so its content must stay verbatim too.
+        pytest.param("1. Example:\n\n", "    ", id="list-four-spaces"),
+        pytest.param("- Example:\n\n", "\t", id="list-tab"),
+    ],
+)
+def test_fenced_code_suppresses_all_detection(lead, indent):
+    body = [
+        "```python",
+        "# not a heading",
+        "$$ not eq $$",
+        "| not | table |",
+        "| --- | --- |",
+        "![x](no.png)",
+        "```",
+    ]
+    md = "# H\n" + lead + "".join(f"{indent}{line}\n" for line in body) + "# After\n"
     ex = _extract(md)
-    # Only the single real heading produced a block; fence content stays verbatim.
-    assert len(ex.blocks) == 1
+    # Only the real headings produced blocks: the fence closed before ``After``
+    # and its content stayed verbatim.
+    assert [block["heading"] for block in ex.blocks] == ["H", "After"]
     assert not ex.tables and not ex.equations and not ex.drawings
     assert "# not a heading" in ex.blocks[0]["content"]
     assert "$$ not eq $$" in ex.blocks[0]["content"]
@@ -249,11 +269,22 @@ def test_one_line_backtick_code_span_does_not_open_a_fence():
     assert len(ex.tables) == 1
 
 
-def test_indented_fence_example_preserves_later_heading_and_table():
+@pytest.mark.parametrize(
+    "later_fence",
+    [
+        pytest.param("", id="no-later-fence"),
+        # Neither can close the four-space opener: one is indented past it,
+        # the other carries an info string.
+        pytest.param("        ~~~\n", id="deeper-closer"),
+        pytest.param("    ~~~text\n", id="info-string"),
+    ],
+)
+def test_indented_fence_example_preserves_later_heading_and_table(later_fence):
     md = (
         "# Installation\n\n"
         "    ~~~python\n"
-        "    import lightrag\n\n"
+        "    import lightrag\n"
+        f"{later_fence}\n"
         "## Usage\n\n"
         "| Mode | Value |\n"
         "| --- | --- |\n"

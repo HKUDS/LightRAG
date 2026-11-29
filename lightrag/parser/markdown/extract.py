@@ -59,11 +59,12 @@ DRAWING_MARKER_RE = re.compile(r'<mddrawing ref="([^"]+)"/>')
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*$")
 # Trailing closing-hash run of an ATX heading (``## Foo ##`` → ``Foo``).
 _HEADING_TRAILING_HASHES_RE = re.compile(r"\s+#+\s*$")
-# A fence opener or closer may have up to three leading spaces.
-# As in CommonMark, the info string after a backtick
-# run may not contain a backtick: a line holding only an inline code span such
-# as ```pip install x``` is text, not a fence that swallows the rest of the file.
-_FENCE_RE = re.compile(r"^ {0,3}(`{3,}(?=[^`]*$)|~{3,})(.*)$")
+# A fence opener or closer, with its leading whitespace in group 1. As in
+# CommonMark, the info string after a backtick run may not contain a backtick: a
+# line holding only an inline code span such as ```pip install x``` is text, not
+# a fence that swallows the rest of the file. How far a fence may be indented is
+# decided by ``_fence_indent`` and ``_closable_indented_openers``, not here.
+_FENCE_RE = re.compile(r"^(\s*)(`{3,}(?=[^`]*$)|~{3,})(.*)$")
 # A GFM delimiter row: one or more ``---`` cells with optional ``:`` alignment.
 _DELIMITER_ROW_RE = re.compile(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$")
 # A single delimiter cell (after splitting on ``|``): ``---`` with optional
@@ -749,24 +750,29 @@ def extract_markdown(
 
     n = len(lines)
     i = 0
-    fence: tuple[str, int, bool] | None = None  # (char, length, is_open)
+    fence_matches = [_FENCE_RE.match(line.rstrip()) for line in lines]
+    closable_indented = _closable_indented_openers(fence_matches)
+    fence: tuple[str, int, int] | None = None  # (char, length, indent)
     while i < n:
         line = lines[i]
         stripped = line.strip()
 
         # --- fenced code blocks: verbatim, suppress all detection ----------
-        fence_match = _FENCE_RE.match(line.rstrip())
+        fence_match = fence_matches[i]
         if fence is not None:
             cur_lines.append(line)
-            if fence_match:
-                ch, run = fence_match.group(1)[0], len(fence_match.group(1))
-                # A closing fence is the same char, length >= opener, no info.
-                if ch == fence[0] and run >= fence[1] and not fence_match.group(2):
-                    fence = None
+            if fence_match and _closes_fence(fence_match, *fence):
+                fence = None
             i += 1
             continue
-        if fence_match:
-            fence = (fence_match.group(1)[0], len(fence_match.group(1)), True)
+        if fence_match and (
+            _fence_indent(fence_match) <= _FENCE_MAX_INDENT or i in closable_indented
+        ):
+            fence = (
+                fence_match.group(2)[0],
+                len(fence_match.group(2)),
+                _fence_indent(fence_match),
+            )
             cur_lines.append(line)
             i += 1
             continue
@@ -859,6 +865,70 @@ def extract_markdown(
 
     _flush()
     return out
+
+
+# CommonMark lets a top-level fence be indented by up to three spaces; one
+# indented further is the text of an indented code block. This extractor has no
+# list model, though, and a fence nested in a list item is routinely indented by
+# four or more columns (Python-Markdown / MkDocs require it). So a fence indented
+# past the limit still opens when a later line can close it -- the list case,
+# whose content then stays verbatim -- and is text otherwise, so an unclosed
+# indented fence example cannot swallow the rest of the document.
+_FENCE_MAX_INDENT = 3
+
+
+def _fence_indent(match: re.Match[str]) -> int:
+    """Column width of a fence line's leading whitespace (tab stops of 4)."""
+    return len(match.group(1).expandtabs(4))
+
+
+def _closes_fence(match: re.Match[str], char: str, length: int, indent: int) -> bool:
+    """Whether a fence line closes an open fence of ``char`` * ``length``.
+
+    A closer is the same char, at least as long, with no info string, and
+    indented no further than the opener or the three-column limit allows.
+    """
+    run = match.group(2)
+    return (
+        run[0] == char
+        and len(run) >= length
+        and not match.group(3)
+        and _fence_indent(match) <= max(_FENCE_MAX_INDENT, indent)
+    )
+
+
+def _closable_indented_openers(matches: list[re.Match[str] | None]) -> set[int]:
+    """Indices of over-indented fence lines that some later line could close.
+
+    One backward pass with a Fenwick tree per fence char over closer indents,
+    holding the longest closer run seen at or below each indent, so the
+    cost stays linear in the line count whatever the input.
+    """
+    widths = [_fence_indent(m) + 1 if m else 0 for m in matches]
+    size = max(widths, default=0)
+    trees: dict[str, list[int]] = {"`": [0] * (size + 1), "~": [0] * (size + 1)}
+    result: set[int] = set()
+    for idx in range(len(matches) - 1, -1, -1):
+        match = matches[idx]
+        if match is None:
+            continue
+        tree = trees[match.group(2)[0]]
+        run = len(match.group(2))
+        position = widths[idx]
+        if position - 1 > _FENCE_MAX_INDENT:
+            # A closer may sit at any indent up to the opener's own.
+            longest, k = 0, position
+            while k > 0:
+                longest = max(longest, tree[k])
+                k -= k & -k
+            if longest >= run:
+                result.add(idx)
+        if not match.group(3):
+            k = position
+            while k <= size:
+                tree[k] = max(tree[k], run)
+                k += k & -k
+    return result
 
 
 def _consume_block_equation(lines: list[str], start: int) -> tuple[int, str]:
