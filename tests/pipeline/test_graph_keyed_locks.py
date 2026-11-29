@@ -17,6 +17,7 @@ These tests pin:
 - An empty `ainsert_custom_kg` batch skips the lock entirely.
 """
 
+import asyncio
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -905,6 +906,107 @@ async def test_server_backed_neighbour_edge_writers_take_the_admin_lock(
     assert recorder.events[len(expected_admin)][1] == "ws1:GraphDB"
     assert ("reservation",) not in recorder.events
     assert status["busy"] is False
+
+
+class _AdjacentGraph:
+    """A stateful server-backed graph double: ``Alice~Carol`` plus two
+    unconnected entities. ``delete_node`` removes the node's edges, as
+    ``DETACH DELETE`` does, and ``get_edge`` yields after reading so that two
+    concurrent edits both hold the edge before either rewrites it."""
+
+    def __init__(self):
+        self.nodes = {
+            name: {
+                "entity_id": name,
+                "description": f"{name} person",
+                "entity_type": "person",
+                "source_id": "chunk-1",
+                "file_path": "test.txt",
+            }
+            for name in ("Alice", "Bob", "Carol", "Dave")
+        }
+        self.edges = {
+            ("Alice", "Carol"): {
+                "weight": 1.0,
+                "description": "Alice met Carol",
+                "keywords": "met",
+                "source_id": "chunk-1",
+                "file_path": "test.txt",
+            }
+        }
+
+    async def has_node(self, name):
+        return name in self.nodes
+
+    async def get_node(self, name):
+        return self.nodes.get(name)
+
+    async def upsert_node(self, name, node_data):
+        self.nodes[name] = dict(node_data)
+
+    async def get_node_edges(self, name):
+        return [pair for pair in self.edges if name in pair]
+
+    async def get_edge(self, src, tgt):
+        data = self.edges.get((src, tgt)) or self.edges.get((tgt, src))
+        await asyncio.sleep(0)
+        return data
+
+    async def has_edge(self, src, tgt):
+        return (src, tgt) in self.edges or (tgt, src) in self.edges
+
+    async def upsert_edge(self, src, tgt, edge_data):
+        self.edges.pop((tgt, src), None)
+        self.edges[(src, tgt)] = dict(edge_data)
+
+    async def delete_node(self, name):
+        self.nodes.pop(name, None)
+        self.edges = {pair: d for pair, d in self.edges.items() if name not in pair}
+
+    async def index_done_callback(self):
+        return True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("edits", "edge"),
+    [
+        pytest.param(
+            lambda rag: [
+                rag.aedit_entity("Alice", {"entity_name": "Alicia"}),
+                rag.aedit_entity("Carol", {"entity_name": "Caroline"}),
+            ],
+            {"Alicia", "Caroline"},
+            id="rename",
+        ),
+        pytest.param(
+            lambda rag: [
+                rag.amerge_entities(["Alice"], "Bob"),
+                rag.amerge_entities(["Carol"], "Dave"),
+            ],
+            {"Bob", "Dave"},
+            id="merge",
+        ),
+    ],
+)
+async def test_concurrent_edits_of_adjacent_entities_keep_their_edge(
+    ws1_pipeline_status, edits, edge
+):
+    """A rename or merge rewrites every incident edge without locking its far
+    endpoint, then deletes the old node, which removes that node's edges. Two
+    unserialized edits of adjacent entities each deleted the edge the other
+    had just written: both succeeded, and the relation was gone or was left
+    pointing at a deleted node."""
+    await _bootstrap_status("ws1")
+    graph = _AdjacentGraph()
+    rag = _make_gated_rag("ws1", graph=graph)
+    assert rag._admin_write_gate_required() is False
+
+    await asyncio.gather(*edits(rag))
+
+    assert {
+        frozenset(pair): data["description"] for pair, data in graph.edges.items()
+    } == {frozenset(edge): "Alice met Carol"}
 
 
 @pytest.mark.asyncio
