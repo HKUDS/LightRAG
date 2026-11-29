@@ -3,6 +3,7 @@ import asyncio
 import os
 import logging
 import warnings
+from json import JSONDecodeError
 
 import inspect
 from collections.abc import AsyncIterator
@@ -403,6 +404,8 @@ async def _close_openai_stream_response(response: Any) -> None:
         | retry_if_exception_type(APIConnectionError)
         | retry_if_exception_type(APITimeoutError)
         | retry_if_exception_type(InvalidResponseError)
+        # Truncated application/json fails in the SDK before shape validation.
+        | retry_if_exception_type(JSONDecodeError)
         # Retry transient HTTP 5xx (OpenAI "500 server_error", proxy "upstream
         # connect error"). InternalServerError covers all status >= 500.
         | retry_if_exception_type(InternalServerError)

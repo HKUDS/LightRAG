@@ -1,6 +1,7 @@
 """Real-SDK regressions for non-completion responses from compatible gateways."""
 
 from collections.abc import Callable
+from json import JSONDecodeError
 from types import SimpleNamespace
 
 import httpx
@@ -29,6 +30,14 @@ def _completion() -> httpx.Response:
                 }
             ],
         },
+    )
+
+
+def _malformed_json() -> httpx.Response:
+    return httpx.Response(
+        200,
+        headers={"content-type": "application/json"},
+        content=b'{"id":"truncated","choices":[',
     )
 
 
@@ -64,6 +73,7 @@ def _mock_gateway(
 @pytest.mark.parametrize(
     "invalid_response",
     [
+        pytest.param(_malformed_json, id="malformed-json"),
         pytest.param(
             lambda: httpx.Response(
                 200,
@@ -97,31 +107,45 @@ async def test_invalid_gateway_response_retries_then_recovers(
     assert all(client.is_closed() for client in clients)
 
 
-async def test_persistent_html_response_exhausts_existing_retry_limit(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    requests, clients = _mock_gateway(
-        monkeypatch,
-        [
-            httpx.Response(
+@pytest.mark.parametrize(
+    ("invalid_response", "expected_exception", "expected_details"),
+    [
+        pytest.param(
+            lambda: httpx.Response(
                 200,
                 headers={"content-type": "text/html"},
                 text="<html>Unavailable</html>",
-            )
-            for _ in range(3)
-        ],
+            ),
+            openai_module.InvalidResponseError,
+            ("got str", "<html>Unavailable</html>"),
+            id="html",
+        ),
+        pytest.param(
+            _malformed_json,
+            JSONDecodeError,
+            ("Expecting value",),
+            id="malformed-json",
+        ),
+    ],
+)
+async def test_persistent_invalid_response_exhausts_existing_retry_limit(
+    monkeypatch: pytest.MonkeyPatch,
+    invalid_response: Callable[[], httpx.Response],
+    expected_exception: type[Exception],
+    expected_details: tuple[str, ...],
+) -> None:
+    requests, clients = _mock_gateway(
+        monkeypatch, [invalid_response() for _ in range(3)]
     )
 
     # The retry decorator sets reraise=True: once the attempts are exhausted
-    # the caller gets the last InvalidResponseError, not a tenacity.RetryError.
-    with pytest.raises(openai_module.InvalidResponseError) as caught:
+    # the caller gets the last attempt's exception, not a tenacity.RetryError.
+    with pytest.raises(expected_exception) as caught:
         await openai_module.openai_complete_if_cache(
             model="synthetic-model", prompt="Synthetic chunk"
         )
 
-    # The message names what the gateway sent instead of a completion.
-    assert "got str" in str(caught.value)
-    assert "<html>Unavailable</html>" in str(caught.value)
+    assert all(detail in str(caught.value) for detail in expected_details)
     assert len(requests) == 3
     assert all(client.is_closed() for client in clients)
 
