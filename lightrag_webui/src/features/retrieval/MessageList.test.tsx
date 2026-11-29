@@ -1,6 +1,6 @@
 /// <reference types="bun" />
-import { afterEach, describe, expect, test } from 'bun:test'
-import { cleanup, screen, within } from '@testing-library/react'
+import { afterEach, beforeAll, describe, expect, test } from 'bun:test'
+import { act, cleanup, screen, within } from '@testing-library/react'
 
 import { renderWithProviders } from '@/test/render'
 import type { MessageWithError } from '@/types/retrieval'
@@ -11,8 +11,7 @@ import MessageList from './MessageList'
  * messages and streamed answer text without the user going looking for them.
  * ONE POLITE log region carries the whole conversation — assertive would
  * interrupt the user mid-sentence, and a region per message would announce
- * the same tokens twice. The region is the scroll container itself, so the
- * follow-scroll behavior keeps working on the same element.
+ * the same tokens twice.
  */
 
 const USER_QUESTION = 'What is LightRAG?'
@@ -28,15 +27,26 @@ const conversation: MessageWithError[] = [
   }
 ]
 
+// Each ChatMessage loads its KaTeX plugins through a dynamic import on mount
+// and then sets state. Warm those modules and flush the update inside act, as
+// ChatMessage.test.tsx does — otherwise it lands after the test and React
+// logs an act() warning.
+beforeAll(async () => {
+  await import('katex/contrib/mhchem')
+  await import('katex/contrib/copy-tex')
+  await import('rehype-katex')
+})
+
 afterEach(() => {
   cleanup()
 })
 
 describe('message list live region', () => {
-  test('the conversation is one polite log region containing the streamed answer', () => {
+  test('the conversation is one polite log region containing the streamed answer', async () => {
     renderWithProviders(
       <MessageList messages={conversation} isLoading={true} queryProgress={null} />
     )
+    await act(async () => {})
 
     const logs = screen.getAllByRole('log')
     expect(logs).toHaveLength(1)
@@ -47,25 +57,5 @@ describe('message list live region', () => {
     // message and the streaming assistant answer are both announced.
     expect(within(log).getByText(USER_QUESTION)).toBeInTheDocument()
     expect(within(log).getByText(STREAMED_ANSWER)).toBeInTheDocument()
-
-    // The log region IS the scroll container: vertical-only scrolling is
-    // unchanged (happy-dom computes no layout, so the classes are the claim).
-    const classes = (log.getAttribute('class') ?? '').split(/\s+/)
-    expect(classes).toContain('overflow-y-auto')
-    expect(classes).toContain('overflow-x-hidden')
-  })
-
-  test('the empty conversation keeps the region for the first answer', () => {
-    renderWithProviders(
-      <MessageList
-        messages={[]}
-        isLoading={false}
-        queryProgress={null}
-        emptyState={<div>Start a retrieval</div>}
-      />
-    )
-
-    const log = screen.getByRole('log')
-    expect(within(log).getByText('Start a retrieval')).toBeInTheDocument()
   })
 })

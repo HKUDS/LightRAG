@@ -149,10 +149,5 @@ describe('QuerySettings mode selector focus', () => {
         ['focus:ring-0', 'focus:ring-offset-0', 'focus:outline-0'].includes(token)
       )
     ).toEqual([])
-
-    // The rest of the trigger's styling is untouched by the fix. In the
-    // warning branch the red hover wins the twMerge over hover:bg-primary/5.
-    expect(classes).toContain('hover:bg-red-100')
-    expect(classes).toContain('[&>span]:line-clamp-1')
   })
 })

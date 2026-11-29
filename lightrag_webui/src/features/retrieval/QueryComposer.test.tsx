@@ -395,13 +395,14 @@ describe('query composer validation notice', () => {
 /**
  * Clear is destructive and irreversible: it drops the messages AND the
  * persisted history. The gate is the behavior — a click on Clear must ask
- * first, and only the confirm action may run `onClear`.
+ * first, and only the confirm action may run `onClear`. An empty conversation
+ * has nothing to lose, so there Clear runs at once.
  */
 describe('query composer clear confirmation', () => {
   const strings = en.retrievePanel.retrieval
   let cleared: number
 
-  const renderWithClear = () =>
+  const renderWithClear = (hasMessages?: boolean) =>
     renderWithProviders(
       <QueryComposer
         isLoading={false}
@@ -411,6 +412,7 @@ describe('query composer clear confirmation', () => {
         onClear={() => {
           cleared += 1
         }}
+        hasMessages={hasMessages}
       />
     )
 
@@ -451,6 +453,16 @@ describe('query composer clear confirmation', () => {
     )
 
     expect(cleared).toBe(0)
+    expect(screen.queryAllByRole('alertdialog')).toHaveLength(0)
+  })
+
+  test('an empty conversation clears at once, without asking', async () => {
+    const user = userEvent.setup()
+    renderWithClear(false)
+
+    await user.click(screen.getByRole('button', { name: strings.clear }))
+
+    expect(cleared).toBe(1)
     expect(screen.queryAllByRole('alertdialog')).toHaveLength(0)
   })
 

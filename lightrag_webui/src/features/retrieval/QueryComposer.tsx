@@ -26,7 +26,9 @@ import { isImeComposing } from '@/lib/utils'
  *
  * Clear is destructive and irreversible (it drops the messages AND the
  * persisted history), so it is gated behind a confirmation dialog: `onClear`
- * runs only after the user confirms.
+ * runs only after the user confirms. Pass `hasMessages={false}` when the
+ * conversation is empty to clear without asking; it defaults to `true`, so a
+ * caller that does not pass it keeps the confirmation.
  */
 export interface QueryComposerProps {
   isLoading: boolean
@@ -35,6 +37,8 @@ export interface QueryComposerProps {
   onSend: (input: string) => string | null
   onStop: () => void
   onClear: () => void
+  /** Whether there is anything to lose; when false, Clear runs without asking. */
+  hasMessages?: boolean
 }
 
 export default function QueryComposer({
@@ -42,7 +46,8 @@ export default function QueryComposer({
   stopDisabled,
   onSend,
   onStop,
-  onClear
+  onClear,
+  hasMessages = true
 }: QueryComposerProps) {
   const { t } = useTranslation()
   const [inputValue, setInputValue] = useState('')
@@ -241,12 +246,19 @@ export default function QueryComposer({
         </div>
       )}
       {/* Clear drops the messages AND the persisted history with no undo, so
-          it asks first; onClear runs only from the dialog's confirm action. */}
+          it asks first; onClear runs only from the dialog's confirm action.
+          With nothing to lose the click clears directly: preventDefault stops
+          the trigger from opening the dialog. */}
       <AlertDialog>
         <AlertDialogTrigger asChild>
           <Button
             type="button"
             variant="outline"
+            onClick={(event) => {
+              if (hasMessages) return
+              event.preventDefault()
+              onClear()
+            }}
             disabled={isLoading}
             size="sm"
             className="min-h-11"
