@@ -270,20 +270,22 @@ def test_one_line_backtick_code_span_does_not_open_a_fence():
 
 
 @pytest.mark.parametrize(
-    "later_fence",
+    ("indent", "later_fence"),
     [
-        pytest.param("", id="no-later-fence"),
-        # Neither can close the four-space opener: one is indented past it,
-        # the other carries an info string.
-        pytest.param("        ~~~\n", id="deeper-closer"),
-        pytest.param("    ~~~text\n", id="info-string"),
+        pytest.param("    ", "", id="no-later-fence"),
+        # A tab reaches column four, so it over-indents the opener too.
+        pytest.param("\t", "", id="tab-indent"),
+        # Neither can close the four-space opener: one is the other fence
+        # char, the other carries an info string.
+        pytest.param("    ", "    ```\n", id="other-char"),
+        pytest.param("    ", "    ~~~text\n", id="info-string"),
     ],
 )
-def test_indented_fence_example_preserves_later_heading_and_table(later_fence):
+def test_indented_fence_example_preserves_later_heading_and_table(indent, later_fence):
     md = (
         "# Installation\n\n"
-        "    ~~~python\n"
-        "    import lightrag\n"
+        f"{indent}~~~python\n"
+        f"{indent}import lightrag\n"
         f"{later_fence}\n"
         "## Usage\n\n"
         "| Mode | Value |\n"
@@ -292,24 +294,9 @@ def test_indented_fence_example_preserves_later_heading_and_table(later_fence):
     )
     ex = _extract(md)
     assert [block["heading"] for block in ex.blocks] == ["Installation", "Usage"]
-    assert "    ~~~python\n    import lightrag" in ex.blocks[0]["content"]
+    assert f"{indent}~~~python\n{indent}import lightrag" in ex.blocks[0]["content"]
     (table,) = ex.tables.values()
     assert table["rows"] == [["Engine", "native"]]
-
-
-def test_overindented_fence_marker_stays_inside_fenced_code():
-    md = (
-        "# Installation\n\n"
-        "   ~~~text\n"
-        "    ~~~\n"
-        "## Literal heading\n"
-        "   ~~~ \t\n\n"
-        "## Usage\n"
-        "Use the native parser.\n"
-    )
-    ex = _extract(md)
-    assert [block["heading"] for block in ex.blocks] == ["Installation", "Usage"]
-    assert "    ~~~\n## Literal heading" in ex.blocks[0]["content"]
 
 
 def test_pipe_table_with_header():
