@@ -38,9 +38,6 @@ RUN apt-get update \
 
 ENV PATH="/root/.cargo/bin:/root/.local/bin:${PATH}"
 
-# Ensure shared data directory exists for uv caches
-RUN mkdir -p /root/.local/share/uv
-
 # Copy project metadata and sources
 COPY pyproject.toml .
 COPY setup.py .
@@ -105,7 +102,6 @@ RUN apt-get update \
 
 # Copy installed packages and application code. The venv is complete: the
 # builder stage synced it, installed pip and the spaCy model wheels.
-COPY --from=builder /root/.local /root/.local
 COPY --from=builder --chown=lightrag:lightrag /app/.venv /app/.venv
 COPY --from=builder --chown=lightrag:lightrag /app/lightrag ./lightrag
 COPY --chown=lightrag:lightrag pyproject.toml .
@@ -113,7 +109,7 @@ COPY --chown=lightrag:lightrag setup.py .
 COPY --chown=lightrag:lightrag uv.lock .
 
 # Ensure the installed scripts are on PATH
-ENV PATH=/app/.venv/bin:/root/.local/bin:$PATH
+ENV PATH=/app/.venv/bin:$PATH
 
 # Create persistent data directories AFTER package installation
 RUN mkdir -p /app/data/rag_storage /app/data/inputs /app/data/prompts /app/data/tiktoken \
