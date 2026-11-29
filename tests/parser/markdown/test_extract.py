@@ -222,14 +222,76 @@ def test_content_before_first_heading_is_preface():
     assert "loose intro line" in ex.blocks[0]["content"]
 
 
-def test_fenced_code_suppresses_all_detection():
-    md = "# H\n```python\n# not a heading\n$$ not eq $$\n| not | table |\n![x](no.png)\n```\n"
+@pytest.mark.parametrize(
+    ("lead", "opener", "inner", "closer"),
+    [
+        pytest.param("", "", "", "", id="top-level"),
+        # Three columns is still an ordinary fence: column-0 lines stay inside.
+        pytest.param("", "   ", "", "", id="three-spaces"),
+        # List-nested fences. The extractor has no list model, so the closer
+        # may sit deeper than the opener, and an opener indented past three
+        # columns may have its body and closer at the list content column.
+        pytest.param("- Example:\n\n", "   ", "  ", "     ", id="list-deep-closer"),
+        pytest.param("- Example:\n\n", "    ", "  ", "  ", id="list-ragged"),
+    ],
+)
+def test_fenced_code_suppresses_all_detection(lead, opener, inner, closer):
+    # Every marker that must not end the fence is followed by a line that
+    # would become a payload if it did: the opener (by the table rows), a
+    # shorter run (by the equation), the other char (by the heading) and an
+    # info string (by the image).
+    body = [
+        "| not | table |",
+        "| --- | --- |",
+        "```",
+        "$$ not eq $$",
+        "~~~~",
+        "# not a heading",
+        "````text",
+        "![x](no.png)",
+    ]
+    # The list item goes on after the fence: its image is a real payload.
+    tail = "\n    ![after](after.png)\n" if lead else ""
+    md = (
+        f"# H\n{lead}{opener}````python\n"
+        + "".join(f"{inner}{line}\n" for line in body)
+        + f"{closer}````\n{tail}# After\n"
+    )
     ex = _extract(md)
-    # Only the single real heading produced a block; fence content stays verbatim.
-    assert len(ex.blocks) == 1
-    assert not ex.tables and not ex.equations and not ex.drawings
+    # Only the real headings produced blocks: the fence closed before ``After``
+    # and its content stayed verbatim.
+    assert [block["heading"] for block in ex.blocks] == ["H", "After"]
+    assert not ex.tables and not ex.equations
+    assert [d["src"] for d in ex.drawings.values()] == (["after.png"] if lead else [])
     assert "# not a heading" in ex.blocks[0]["content"]
     assert "$$ not eq $$" in ex.blocks[0]["content"]
+
+
+@pytest.mark.parametrize("indent", ["    ", "\t"], ids=["four-spaces", "tab"])
+def test_deeper_fence_markers_stay_inside_a_fence(indent):
+    """A fence example in a docstring does not close the block around it."""
+    md = (
+        "# API\n\n"
+        "```python\n"
+        "def f():\n"
+        f'{indent}"""Run it.\n\n'
+        f"{indent}```\n"
+        f"{indent}| a | b |\n"
+        f"{indent}| --- | --- |\n"
+        f"{indent}```\n"
+        f'{indent}"""\n\n'
+        "# a comment, not a heading\n"
+        "```\n\n"
+        "# Changelog\n\n"
+        "| Version | Note |\n"
+        "| --- | --- |\n"
+        "| 1.0 | first |\n"
+    )
+    ex = _extract(md)
+    assert [block["heading"] for block in ex.blocks] == ["API", "Changelog"]
+    assert "# a comment, not a heading" in ex.blocks[0]["content"]
+    (table,) = ex.tables.values()
+    assert table["rows"] == [["1.0", "first"]]
 
 
 def test_tilde_fence_supported():
@@ -247,6 +309,39 @@ def test_one_line_backtick_code_span_does_not_open_a_fence():
     assert [b["heading"] for b in ex.blocks] == ["Install", "Usage"]
     assert "```pip install lightrag```" in ex.blocks[0]["content"]
     assert len(ex.tables) == 1
+
+
+@pytest.mark.parametrize(
+    "indent",
+    [
+        pytest.param("    ", id="four-spaces"),
+        # A tab reaches column four, so it over-indents the opener too.
+        pytest.param("\t", id="tab"),
+    ],
+)
+def test_indented_fence_example_preserves_later_heading_and_table(indent):
+    md = (
+        "# Installation\n\n"
+        f"{indent}```python\n"
+        f"{indent}import lightrag\n"
+        f"{indent}| a | b |\n"
+        f"{indent}| --- | --- |\n"
+        f"{indent}![example](missing.png)\n\n"
+        # A column-0 fence is a block of its own, not the example's closer.
+        "```\n## not a heading\n```\n\n"
+        "## Usage\n\n"
+        "| Mode | Value |\n"
+        "| --- | --- |\n"
+        "| Engine | native |\n"
+    )
+    ex = _extract(md)
+    assert [block["heading"] for block in ex.blocks] == ["Installation", "Usage"]
+    # The example stays verbatim up to the dedent: no payload from it.
+    assert f"{indent}```python\n{indent}import lightrag" in ex.blocks[0]["content"]
+    assert f"{indent}![example](missing.png)" in ex.blocks[0]["content"]
+    assert not ex.drawings
+    (table,) = ex.tables.values()
+    assert table["rows"] == [["Engine", "native"]]
 
 
 def test_pipe_table_with_header():
