@@ -212,7 +212,15 @@ export const ChatMessage = ({
   const timingRow =
     message.role === 'assistant' && typeof responseTime === 'number' ? (
       <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
-        <span className="flex items-center gap-1 tabular-nums">
+        {/* The response time ticks every 100ms while the query runs (the
+            session timer republishes the messages array). Inside the message
+            list's polite live region that would announce the stopwatch 10x a
+            second and drown the streamed answer, so ONLY this label is hidden
+            from the a11y tree while querying; the retrieval progress beside it
+            changes a few times per query and stays announced. The final static
+            time is exposed once the query ends (historical messages carry
+            isQuerying=false and stay readable). */}
+        <span aria-hidden={isQuerying} className="flex items-center gap-1 tabular-nums">
           <ClockIcon className={cn('size-3', isQuerying && 'animate-spin')} />
           {t('retrievePanel.chatMessage.responseTime', { time: responseTime.toFixed(1) })}
         </span>
