@@ -231,46 +231,26 @@ async def _run_kg(param, cfg, cache, system_prompt=None):
 @pytest.mark.parametrize(
     "runner,param", [(_run_naive, _naive_param), (_run_kg, _kg_param)]
 )
+@pytest.mark.parametrize("user_prompt", [USER_PROMPT, None, ""])
 async def test_prefix_is_prepended_into_the_system_prompt(
-    runner, param, stub_query_context
+    runner, param, user_prompt, stub_query_context
 ):
-    cache = _FakeKVStorage()
-    model = _RecordingModel()
-    cfg = _query_global_config(model, prefix=PREFIX_A)
+    """With or without a request user_prompt, the prefix reaches the model.
 
-    await runner(param(user_prompt=USER_PROMPT), cfg, cache)
-
-    sys_prompt = model.system_prompts[0]
-    assert PREFIX_A.strip() in sys_prompt
-    assert f"{PREFIX_A}{USER_PROMPT}" in sys_prompt
-    # The "no instructions" placeholder must be gone once anything is composed.
-    assert "n/a" not in sys_prompt
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "runner,param", [(_run_naive, _naive_param), (_run_kg, _kg_param)]
-)
-@pytest.mark.parametrize("empty", [None, ""])
-async def test_prefix_alone_reaches_the_model_without_a_user_prompt(
-    runner, param, empty, stub_query_context
-):
-    """The common deployment: operator sets a policy, callers send nothing.
-
-    Both spellings of "nothing" must behave identically. ``""`` is not
-    hypothetical -- it is the literal default the WebUI ships in its query
-    settings, so treating it as "suppress the prefix" would silently disable
-    the operator's policy for every WebUI user.
+    ``""`` is not hypothetical -- it is the literal default the WebUI ships in
+    its query settings, so treating it as "suppress the prefix" would silently
+    disable the operator's policy for every WebUI user.
     """
     cache = _FakeKVStorage()
     model = _RecordingModel()
     cfg = _query_global_config(model, prefix=PREFIX_A)
 
-    await runner(param(user_prompt=empty), cfg, cache)
+    await runner(param(user_prompt=user_prompt), cfg, cache)
 
-    assert PREFIX_A.strip() in model.system_prompts[0]
-    assert "n/a" not in model.system_prompts[0]
+    sys_prompt = model.system_prompts[0]
+    assert f"{PREFIX_A}{user_prompt or ''}" in sys_prompt
+    # The "no instructions" placeholder must be gone once anything is composed.
+    assert "n/a" not in sys_prompt
 
 
 # ---------------------------------------------------------------------------
@@ -297,7 +277,7 @@ async def test_prefix_alone_reaches_the_model_without_a_user_prompt(
         ),
     ],
 )
-async def test_changing_system_prompt_does_not_serve_old_answer(
+async def test_system_prompt_partitions_the_cache(
     runner, param, prompt_a, prompt_b, stub_query_context
 ):
     cache = _FakeKVStorage()
@@ -305,10 +285,11 @@ async def test_changing_system_prompt_does_not_serve_old_answer(
     cfg = _query_global_config(model)
 
     first = await runner(param(), cfg, cache, system_prompt=prompt_a)
-    second = await runner(param(), cfg, cache, system_prompt=prompt_b)
+    again = await runner(param(), cfg, cache, system_prompt=prompt_a)
+    changed = await runner(param(), cfg, cache, system_prompt=prompt_b)
 
-    assert first.content == "answer-1"
-    assert second.content == "answer-2"
+    assert first.content == again.content == "answer-1"
+    assert changed.content == "answer-2"
     assert model.calls == 2
     assert len(_answer_cache_keys(cache)) == 2
 
@@ -316,77 +297,25 @@ async def test_changing_system_prompt_does_not_serve_old_answer(
 @pytest.mark.offline
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "runner,param,system_prompt",
-    [
-        (
-            _run_naive,
-            _naive_param,
-            "Policy A\n{content_data}\n{response_type}\n{user_prompt}",
-        ),
-        (
-            _run_kg,
-            _kg_param,
-            "Policy A\n{context_data}\n{response_type}\n{user_prompt}",
-        ),
-    ],
-)
-async def test_same_system_prompt_still_hits_cache(
-    runner, param, system_prompt, stub_query_context
-):
-    cache = _FakeKVStorage()
-    model = _RecordingModel()
-    cfg = _query_global_config(model)
-
-    first = await runner(param(), cfg, cache, system_prompt=system_prompt)
-    second = await runner(param(), cfg, cache, system_prompt=system_prompt)
-
-    assert first.content == second.content == "answer-1"
-    assert model.calls == 1
-    assert len(_answer_cache_keys(cache)) == 1
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
     "runner,param", [(_run_naive, _naive_param), (_run_kg, _kg_param)]
 )
-async def test_changing_the_prefix_does_not_serve_the_old_answer(
-    runner, param, stub_query_context
-):
-    """The whole reason the prefix has to be in the key."""
+async def test_prefix_partitions_the_cache(runner, param, stub_query_context):
+    """The prefix must reach the key, and partitioning must not degenerate
+    into never caching."""
     cache = _FakeKVStorage()
     model = _RecordingModel()
+    cfg_a = _query_global_config(model, PREFIX_A)
 
-    first = await runner(
-        param(user_prompt=USER_PROMPT), _query_global_config(model, PREFIX_A), cache
-    )
-    assert first.content == "answer-1"
-
-    second = await runner(
+    first = await runner(param(user_prompt=USER_PROMPT), cfg_a, cache)
+    again = await runner(param(user_prompt=USER_PROMPT), cfg_a, cache)
+    changed = await runner(
         param(user_prompt=USER_PROMPT), _query_global_config(model, PREFIX_B), cache
     )
-    assert second.content == "answer-2"
+
+    assert first.content == again.content == "answer-1"
+    assert changed.content == "answer-2"
     assert model.calls == 2
     assert len(_answer_cache_keys(cache)) == 2
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "runner,param", [(_run_naive, _naive_param), (_run_kg, _kg_param)]
-)
-async def test_same_prefix_still_hits_the_cache(runner, param, stub_query_context):
-    """Partitioning must not degenerate into never caching."""
-    cache = _FakeKVStorage()
-    model = _RecordingModel()
-    cfg = _query_global_config(model, prefix=PREFIX_A)
-
-    first = await runner(param(user_prompt=USER_PROMPT), cfg, cache)
-    second = await runner(param(user_prompt=USER_PROMPT), cfg, cache)
-
-    assert first.content == second.content == "answer-1"
-    assert model.calls == 1
-    assert len(_answer_cache_keys(cache)) == 1
 
 
 @pytest.mark.offline
@@ -397,12 +326,11 @@ async def test_same_prefix_still_hits_the_cache(runner, param, stub_query_contex
 async def test_prefix_and_user_prompt_do_not_collide_across_the_boundary(
     runner, param, stub_query_context
 ):
-    """Byte concatenation must not make two different splits share a key.
+    """Two splits that compose the same text share one entry.
 
-    ``"ab" + "c"`` and ``"a" + "bc"`` compose the same text but are different
-    configurations; they legitimately produce the SAME prompt, so they SHOULD
-    share an entry. This pins that the composed text -- not the raw fields --
-    is what the key reflects.
+    ``"ab" + "c"`` and ``"a" + "bc"`` are different configurations, but they
+    produce the SAME prompt, so they SHOULD share an entry. This pins that the
+    composed text -- not the raw fields -- is what the key reflects.
     """
     cache = _FakeKVStorage()
     model = _RecordingModel()
@@ -428,46 +356,27 @@ async def test_prefix_and_user_prompt_do_not_collide_across_the_boundary(
 @pytest.mark.parametrize(
     "runner,param", [(_run_naive, _naive_param), (_run_kg, _kg_param)]
 )
-async def test_disabled_prefix_shares_the_entry_with_no_prefix_configured(
+async def test_disabled_prefix_is_kept_out_and_shares_the_unprefixed_entry(
     runner, param, stub_query_context
 ):
     cache = _FakeKVStorage()
     model = _RecordingModel()
 
-    first = await runner(
-        param(user_prompt=USER_PROMPT), _query_global_config(model), cache
-    )
-    assert first.content == "answer-1"
-
-    second = await runner(
+    disabled = await runner(
         param(user_prompt=USER_PROMPT, disable_user_prompt_prefix=True),
         _query_global_config(model, PREFIX_A),
         cache,
     )
-    assert second.content == "answer-1"
-    assert model.calls == 1
-    assert len(_answer_cache_keys(cache)) == 1
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "runner,param", [(_run_naive, _naive_param), (_run_kg, _kg_param)]
-)
-async def test_disabled_prefix_keeps_the_prefix_out_of_the_prompt(
-    runner, param, stub_query_context
-):
-    cache = _FakeKVStorage()
-    model = _RecordingModel()
-    cfg = _query_global_config(model, prefix=PREFIX_A)
-
-    await runner(
-        param(user_prompt=USER_PROMPT, disable_user_prompt_prefix=True), cfg, cache
-    )
-
     sys_prompt = model.system_prompts[0]
     assert PREFIX_A.strip() not in sys_prompt
     assert USER_PROMPT in sys_prompt
+
+    unprefixed = await runner(
+        param(user_prompt=USER_PROMPT), _query_global_config(model), cache
+    )
+    assert disabled.content == unprefixed.content == "answer-1"
+    assert model.calls == 1
+    assert len(_answer_cache_keys(cache)) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -477,38 +386,24 @@ async def test_disabled_prefix_keeps_the_prefix_out_of_the_prompt(
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_naive_entry_written_before_the_prefix_feature_still_hits():
-    cache = _FakeKVStorage()
-    model = _RecordingModel()
-    cfg = _query_global_config(model)
-    param = _naive_param(user_prompt=USER_PROMPT)
-
-    cache._store[_preprefix_answer_cache_key(param, cfg)] = {
-        "return": "PRE-PREFIX-ANSWER",
-        "create_time": 1,
-    }
-
-    result = await _run_naive(param, cfg, cache)
-    assert result.content == "PRE-PREFIX-ANSWER"
-    assert model.calls == 0
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
-async def test_kg_entry_written_before_the_prefix_feature_still_hits(
-    stub_query_context,
+@pytest.mark.parametrize(
+    "runner,param,keywords",
+    [(_run_naive, _naive_param, None), (_run_kg, _kg_param, ("", "Tesla"))],
+)
+async def test_entry_written_before_the_prefix_feature_still_hits(
+    runner, param, keywords, stub_query_context
 ):
     cache = _FakeKVStorage()
     model = _RecordingModel()
     cfg = _query_global_config(model)
-    param = _kg_param(user_prompt=USER_PROMPT)
+    p = param(user_prompt=USER_PROMPT)
 
-    cache._store[_preprefix_answer_cache_key(param, cfg, keywords=("", "Tesla"))] = {
+    cache._store[_preprefix_answer_cache_key(p, cfg, keywords=keywords)] = {
         "return": "PRE-PREFIX-ANSWER",
         "create_time": 1,
     }
 
-    result = await _run_kg(param, cfg, cache)
+    result = await runner(p, cfg, cache)
     assert result.content == "PRE-PREFIX-ANSWER"
     assert model.calls == 0
 
@@ -520,7 +415,8 @@ async def test_kg_entry_written_before_the_total_budget_cap_misses(
 ):
     """A KG answer cached before max_total_tokens capped the graph context was
     written from a context the same request may no longer build, so it must not
-    be served. (The naive counterpart above still hits: its context is unchanged.)
+    be served. (The naive case above still hits: a naive request that fits
+    builds the same context as before.)
     """
     cache = _FakeKVStorage()
     model = _RecordingModel()
@@ -545,7 +441,7 @@ async def test_naive_entry_written_before_the_rendered_budget_check_misses():
     that check now drops a chunk, the reference list is rebuilt, so the old
     entry's citations no longer match it and it must not be served. (A request
     that drops nothing builds the same context as before and still hits: the
-    naive pre-prefix test above.)
+    naive case of the pre-prefix test above.)
     """
     cache = _FakeKVStorage()
     model = _RecordingModel()
@@ -629,15 +525,19 @@ async def test_cache_metadata_records_the_raw_request_user_prompt(
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_prefix_shrinks_the_available_chunk_token_budget(monkeypatch):
-    """A configured prefix must be counted, or a long one overfills the context.
+async def test_chunk_budget_charges_exactly_the_prefix_the_template_renders(
+    monkeypatch,
+):
+    """``_build_context_str`` sizes ``available_chunk_tokens`` against the
+    template that will be sent, with the composed user prompt.
 
-    ``_build_context_str`` estimates the system-prompt overhead to size
-    ``available_chunk_tokens``. Before this feature the estimate used the raw
-    request ``user_prompt``, so a server-side prefix would have consumed
-    context the estimate knew nothing about. The three cases below pin that the
-    budget moves by exactly the prefix length, and not at all when unset or
-    opted out.
+    - A configured prefix moves the budget by exactly its length, and not at
+      all when the request opts out.
+    - A custom template without ``{user_prompt}`` renders no prefix, so it is
+      charged nothing, and it is budgeted at its own size, not the default's.
+    - ``only_need_context`` budgets exactly like a real query: the debug
+      switches PREVIEW the real request, so skipping the charge would report
+      more chunks than the live path delivers.
     """
     import lightrag.operate as operate
 
@@ -656,10 +556,12 @@ async def test_prefix_shrinks_the_available_chunk_token_budget(monkeypatch):
         {"chunk_id": f"c{i}", "content": f"Chunk {i}.", "file_path": "a.md"}
         for i in range(5)
     ]
-    # The fake tokenizer is 1 char == 1 token, so the delta is exact.
-    prefix = "P" * 3000
+    template_without_slot = (
+        "Custom template. Context: {context_data} Type: {response_type}"
+    )
+    prefix = "P" * 3000  # the fake tokenizer is 1 char == 1 token
 
-    async def _budget_for(prefix_value, disable):
+    async def _budget(prefix_value, *, disable=False, template=None, preview=False):
         cfg = {
             "tokenizer": _FakeTokenizer(),
             "max_total_tokens": 30000,
@@ -670,141 +572,26 @@ async def test_prefix_shrinks_the_available_chunk_token_budget(monkeypatch):
             enable_rerank=False,
             user_prompt=USER_PROMPT,
             disable_user_prompt_prefix=disable,
+            only_need_context=preview,
         )
-        await operate._build_context_str(entities, relations, chunks, QUERY, param, cfg)
-        return limits[-1]
-
-    baseline = await _budget_for("", False)
-    with_prefix = await _budget_for(prefix, False)
-    disabled = await _budget_for(prefix, True)
-
-    assert with_prefix == baseline - len(prefix)
-    assert disabled == baseline
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
-async def test_budget_charges_the_prefix_only_when_the_template_renders_it(
-    monkeypatch,
-):
-    """kg_query picks its template AFTER the context is built and budgeted.
-
-    Without the forwarded ``system_prompt`` the estimate used the default
-    template unconditionally, so a caller passing a custom one got a budget
-    computed against the wrong text -- and a configured prefix was charged
-    against the chunk allowance even when that template had no
-    ``{user_prompt}`` placeholder to render it into, discarding chunks to make
-    room for text that was never sent.
-    """
-    import lightrag.operate as operate
-
-    limits = []
-    original = operate.process_chunks_unified
-
-    async def _spy(**kwargs):
-        limits.append(kwargs["chunk_token_limit"])
-        return await original(**kwargs)
-
-    monkeypatch.setattr(operate, "process_chunks_unified", _spy)
-
-    entities = [{"entity": "Scrooge", "description": "A miser."}]
-    relations = [{"src": "Scrooge", "tgt": "Marley", "description": "Partners."}]
-    chunks = [
-        {"chunk_id": f"c{i}", "content": f"Chunk {i}.", "file_path": "a.md"}
-        for i in range(5)
-    ]
-    # No {user_prompt} placeholder: nothing this template renders can carry the
-    # prefix, so none of its tokens reach the model.
-    template_without_slot = (
-        "Custom template. Context: {context_data} Type: {response_type}"
-    )
-    prefix = "P" * 3000  # the fake tokenizer is 1 char == 1 token
-
-    async def _budget(prefix_value, system_prompt):
-        cfg = {
-            "tokenizer": _FakeTokenizer(),
-            "max_total_tokens": 30000,
-            "user_prompt_prefix": prefix_value,
-        }
-        param = QueryParam(mode="hybrid", enable_rerank=False, user_prompt=USER_PROMPT)
         await operate._build_context_str(
-            entities,
-            relations,
-            chunks,
-            QUERY,
-            param,
-            cfg,
-            system_prompt=system_prompt,
+            entities, relations, chunks, QUERY, param, cfg, system_prompt=template
         )
         return limits[-1]
 
-    # A template that DOES render the prefix still pays for it.
-    default_baseline = await _budget("", None)
-    default_with_prefix = await _budget(prefix, None)
-    assert default_with_prefix == default_baseline - len(prefix)
+    baseline = await _budget("")
+    assert await _budget(prefix) == baseline - len(prefix)
+    assert await _budget(prefix, disable=True) == baseline
+    assert await _budget(prefix, preview=True) == baseline - len(prefix)
 
-    # A template that does NOT render it is charged nothing.
-    custom_baseline = await _budget("", template_without_slot)
-    custom_with_prefix = await _budget(prefix, template_without_slot)
-    assert custom_with_prefix == custom_baseline
-
-    # And the custom template is budgeted at its own size, not the default's --
-    # the pre-existing defect this forwarding also repairs.
-    assert custom_baseline != default_baseline
+    custom_baseline = await _budget("", template=template_without_slot)
+    assert await _budget(prefix, template=template_without_slot) == custom_baseline
+    assert custom_baseline != baseline
 
 
 # ---------------------------------------------------------------------------
 # Debug switches preview the REAL request.
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
-async def test_only_need_context_budgets_exactly_like_a_real_query(monkeypatch):
-    """The chunk budget must not depend on whether an answer will be generated.
-
-    ``only_need_context`` returns before the system prompt is rendered, so it is
-    tempting to read the prefix charge as waste and skip it. That would be
-    wrong: these switches exist to PREVIEW what a real query sends. A
-    retrieval-only call that skipped the charge would report more chunks than
-    the live path delivers, and an operator sizing their context against that
-    number would be silently truncated at answer time -- the debug switch
-    becomes the source of the bug it is meant to expose.
-    """
-    import lightrag.operate as operate
-
-    limits = []
-    original = operate.process_chunks_unified
-
-    async def _spy(**kwargs):
-        limits.append(kwargs["chunk_token_limit"])
-        return await original(**kwargs)
-
-    monkeypatch.setattr(operate, "process_chunks_unified", _spy)
-
-    entities = [{"entity": "Scrooge", "description": "A miser."}]
-    relations = [{"src": "Scrooge", "tgt": "Marley", "description": "Partners."}]
-    chunks = [
-        {"chunk_id": f"c{i}", "content": f"Chunk {i}.", "file_path": "a.md"}
-        for i in range(5)
-    ]
-
-    async def _budget(only_need_context):
-        cfg = {
-            "tokenizer": _FakeTokenizer(),
-            "max_total_tokens": 30000,
-            "user_prompt_prefix": "P" * 3000,
-        }
-        param = QueryParam(
-            mode="hybrid",
-            enable_rerank=False,
-            user_prompt=USER_PROMPT,
-            only_need_context=only_need_context,
-        )
-        await operate._build_context_str(entities, relations, chunks, QUERY, param, cfg)
-        return limits[-1]
-
-    assert await _budget(True) == await _budget(False)
 
 
 @pytest.mark.offline
