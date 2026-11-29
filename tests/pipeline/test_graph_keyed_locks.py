@@ -855,21 +855,29 @@ async def test_gate_is_scoped_by_the_graph_storage_declaration(ws1_pipeline_stat
 
 
 _NEIGHBOUR_EDGE_WRITERS = [
-    pytest.param(lambda rag: rag.aedit_entity("X", {"entity_name": "Z"}), id="rename"),
-    pytest.param(lambda rag: rag.amerge_entities(["X"], "Y"), id="merge"),
-    pytest.param(lambda rag: rag.adelete_by_entity("X"), id="delete_entity"),
+    pytest.param(
+        lambda rag: rag.aedit_entity("X", {"entity_name": "Z"}), True, id="rename"
+    ),
+    pytest.param(lambda rag: rag.amerge_entities(["X"], "Y"), True, id="merge"),
+    pytest.param(lambda rag: rag.adelete_by_entity("X"), True, id="delete_entity"),
+    pytest.param(
+        lambda rag: rag.aedit_entity("X", {"description": "new"}),
+        False,
+        id="edit_without_rename",
+    ),
 ]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("invoke", _NEIGHBOUR_EDGE_WRITERS)
+@pytest.mark.parametrize(("invoke", "takes_admin_lock"), _NEIGHBOUR_EDGE_WRITERS)
 async def test_server_backed_neighbour_edge_writers_take_the_admin_lock(
-    ws1_pipeline_status, invoke
+    ws1_pipeline_status, invoke, takes_admin_lock
 ):
     """A rename or merge rewrites edges whose far endpoint it does not lock and
     then deletes the old node, so on a server-backed graph store these writers
     (and the entity deletion that races them) still take the admin lock,
-    before their per-key lock, but not the reservation."""
+    before their per-key lock, but not the reservation. An edit that keeps the
+    name locks every edge it writes at both ends and takes neither."""
     from lightrag import lightrag as lightrag_module
     from lightrag import utils_graph
 
@@ -892,8 +900,9 @@ async def test_server_backed_neighbour_edge_writers_take_the_admin_lock(
         with pytest.raises(_LockCaptured):
             await invoke(rag)
 
-    assert recorder.events[0] == ("lock", "ws1:GraphAdmin", ["admin"])
-    assert recorder.events[1][1] == "ws1:GraphDB"
+    expected_admin = [("lock", "ws1:GraphAdmin", ["admin"])] if takes_admin_lock else []
+    assert recorder.admin_lock_events() == expected_admin
+    assert recorder.events[len(expected_admin)][1] == "ws1:GraphDB"
     assert ("reservation",) not in recorder.events
     assert status["busy"] is False
 

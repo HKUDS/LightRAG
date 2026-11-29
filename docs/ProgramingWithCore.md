@@ -1897,11 +1897,18 @@ the per-entity keyed locks order them, and they still run concurrently.
 Two consequences on these backends. A rename or merge stuck in a backend call
 holds the admin lock with no ceiling, so the next rename, merge or entity
 deletion in the workspace gets the 409 below after
-`ADMIN_WRITE_LOCK_ACQUIRE_TIMEOUT` until it returns. And a rename or merge racing
-a document deletion is still not serialized (the deletion takes no per-entity
-lock): the moved object can keep the deleted document's chunk ids, the same
-retaining residue as deleting the document after the edit (see
+`ADMIN_WRITE_LOCK_ACQUIRE_TIMEOUT` until it returns. And a rename, a merge or an
+entity deletion racing a document deletion is still not serialized: the document
+deletion never takes the admin lock, and only its rebuild takes per-entity locks,
+not the step that removes objects and rewrites chunk tracking. The REST endpoints
+refuse the pair at their `busy` preflight; a direct SDK caller is not refused.
+After a rename or merge, the moved object can keep the deleted document's chunk
+ids, the same retaining residue as deleting the document after the edit (see
 [Merge and rename failure model](design/PurgeRecoveryContract.md#merge-and-rename-failure-model)).
+After an entity deletion, the document deletion can write the chunk-tracking rows
+of the deleted entity and of its relations back from the chunks that survive; the
+entity and its relations stay deleted (the rebuild skips an object that is gone),
+and deleting the entity again removes its own leftover row.
 
 **Two 409s, told apart by the `detail` text.** The graph endpoints return
 HTTP 409 for two different reasons, and the retry semantics differ, so the

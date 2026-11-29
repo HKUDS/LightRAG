@@ -1929,8 +1929,8 @@ async def aedit_entity(
     # entity name already mutually excludes any concurrent edge write that
     # locks both of its endpoints. A rename or merge of a NEIGHBOUR does not:
     # it rewrites this entity's edge holding only its own keys, which is why
-    # every admin write also takes the workspace admin lock in
-    # ``LightRAG._admin_write_gate``.
+    # a rename, a merge and an entity deletion also take the workspace admin
+    # lock in ``LightRAG._admin_write_gate``, on every backend.
     spellings = [(requested_entity_name, normalized_entity_name)]
     if has_new_entity_name:
         spellings.append((requested_new_entity_name, normalized_new_entity_name))
@@ -3156,9 +3156,10 @@ async def _merge_entities_impl(
                 edge_data = await chunk_entity_relation_graph.get_edge(src, tgt)
                 if edge_data is None:
                     # Removed since get_node_edges listed it -- by a document
-                    # deletion, which takes no per-entity lock. Nothing left to
-                    # redirect, and its vector and tracking rows are that
-                    # deletion's to remove.
+                    # deletion, whose removal step takes no per-entity lock
+                    # (only its rebuild does). Nothing left to redirect, and
+                    # its vector and tracking rows are that deletion's to
+                    # remove.
                     continue
                 all_relations.append((src, tgt, edge_data))
 
