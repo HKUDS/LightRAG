@@ -28,6 +28,11 @@ Pinned defects, all in ``_merge_entities_impl`` (``lightrag/utils_graph.py``):
 The write ordering of the migrated rows (upsert before delete, old keys
 retired only after the graph commit, a key that is both old and new never
 deleted) is pinned by ``tests/pipeline/test_graph_merge_rename_tracking_order.py``.
+
+5. **A listed edge that is gone when it is read is skipped.** A document
+   deletion can remove an edge between the merge's ``get_node_edges`` and
+   ``get_edge``; the merge used to crash with ``AttributeError`` after it had
+   already written the target node.
 """
 
 import pytest
@@ -143,8 +148,9 @@ async def _run_merge(
     source_entities: list[str],
     target_entity: str,
     rcs: _KV | None = None,
+    graph: _MergeGraphStorage | None = None,
 ) -> _MergeGraphStorage:
-    graph = _MergeGraphStorage()
+    graph = graph or _MergeGraphStorage()
     await utils_graph._merge_entities_impl(
         chunk_entity_relation_graph=graph,
         entities_vdb=_DummyVectorStorage(),
@@ -262,3 +268,33 @@ async def test_merge_redirects_relations_stored_towards_the_source():
         make_relation_chunk_key("A", "D"): {"chunk_ids": ["c-ac"], "count": 1},
         make_relation_chunk_key("B", "D"): {"chunk_ids": ["c-bc"], "count": 1},
     }
+
+
+async def test_merge_skips_an_edge_removed_after_it_was_listed():
+    """(A,C) is listed but reads back as absent, as after a document deletion
+    removed it in between. The merge completes, redirects nothing for it and
+    leaves its tracking row to that deletion."""
+    graph = _MergeGraphStorage()
+    stored_get_edge = graph.get_edge
+
+    async def get_edge(src, tgt):
+        if {src, tgt} == {"A", "C"}:
+            return None
+        return await stored_get_edge(src, tgt)
+
+    graph.get_edge = get_edge
+    rows = {
+        make_relation_chunk_key("A", "C"): {"chunk_ids": ["c-ac"], "count": 1},
+        make_relation_chunk_key("B", "C"): {"chunk_ids": ["c-bc"], "count": 1},
+    }
+    rcs = _KV(rows)
+
+    await _run_merge(
+        _KV(), source_entities=["A"], target_entity="B", rcs=rcs, graph=graph
+    )
+
+    assert sorted(graph.nodes) == ["B", "C"]
+    assert {pair: data["source_id"] for pair, data in graph.edges.items()} == {
+        ("B", "C"): "chunk-b1"
+    }
+    assert rcs.data == rows
