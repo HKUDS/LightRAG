@@ -1712,6 +1712,33 @@ async def _parse_extract_row(
     )
 
 
+def _align_edge_to_held(
+    held_keys: set[tuple[str, str]],
+    edge_key: tuple[str, str],
+    records: list[dict],
+) -> tuple[tuple[str, str], list[dict]]:
+    """Return ``edge_key`` and ``records`` as an earlier pass holds the relation.
+
+    Relations are undirected, so a later pass that names a held relation with
+    its endpoints swapped names the same relation. When ``held_keys`` has only
+    the reversed key, that key is returned with copies of ``records`` whose
+    ``src_id`` / ``tgt_id`` follow it, so a key always equals its records'
+    endpoints. Otherwise both arguments are returned unchanged.
+
+    ``held_keys`` must be the keys held BEFORE the pass being folded in: two
+    directions first emitted by one pass are both kept, as they are for the
+    initial extraction, so passing the live dict would drop one of them.
+    """
+    if edge_key not in held_keys:
+        held_key = (edge_key[1], edge_key[0])
+        if held_key in held_keys:
+            return held_key, [
+                {**record, "src_id": held_key[0], "tgt_id": held_key[1]}
+                for record in records
+            ]
+    return edge_key, records
+
+
 def _merge_chunk_records(
     nodes: dict[str, list[dict]],
     edges: dict[tuple[str, str], list[dict]],
@@ -1721,12 +1748,16 @@ def _merge_chunk_records(
     """Fold one row's records into a chunk's records.
 
     Same rule as ``extract_entities`` uses for gleaning: for a name already
-    present, the version with the longer description wins.
+    present, the version with the longer description wins. A relation matches
+    in either direction, but only against the rows folded in before this one.
     """
+    held_edge_keys = set(edges)
     for target, incoming in ((nodes, new_nodes), (edges, new_edges)):
         for key, records in incoming.items():
             if not records:
                 continue
+            if target is edges:
+                key, records = _align_edge_to_held(held_edge_keys, key, records)
             existing = target.get(key)
             if not existing:
                 target[key] = list(records)
@@ -4929,9 +4960,14 @@ async def extract_entities(
                     maybe_nodes[entity_name] = list(glean_entities)
                 await _cooperative_yield(i, every=8)
 
+            held_edge_keys = set(maybe_edges)
             for i, (edge_key, glean_edge_list) in enumerate(
                 glean_edges.items(), start=1
             ):
+                # A held relation re-emitted with swapped endpoints is the same one.
+                edge_key, glean_edge_list = _align_edge_to_held(
+                    held_edge_keys, edge_key, glean_edge_list
+                )
                 if edge_key in maybe_edges:
                     # Compare description lengths and keep the better one
                     original_desc_len = len(
