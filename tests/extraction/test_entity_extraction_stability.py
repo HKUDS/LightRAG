@@ -667,6 +667,8 @@ async def test_text_mode_gleaned_relation_replaces_shorter_initial_one(src, tgt)
         "Alice founded Acme Corp in 1990 and has led it since."
     )
     assert relation_data["keywords"] == "founded, leadership"
+    # The record follows the key it is stored under, not the gleaned direction.
+    assert (relation_data["src_id"], relation_data["tgt_id"]) == ("Alice", "Acme Corp")
 
 
 @pytest.mark.offline
@@ -690,7 +692,9 @@ def test_rebuild_merges_gleaning_row_relation_in_either_direction(gleaned_key):
 
     _merge_chunk_records(nodes, edges, {}, {gleaned_key: [gleaned]})
 
-    assert edges == {("Alice", "Acme Corp"): [gleaned]}
+    assert edges == {
+        ("Alice", "Acme Corp"): [{**gleaned, "src_id": "Alice", "tgt_id": "Acme Corp"}]
+    }
 
 
 @pytest.mark.offline

@@ -1712,20 +1712,27 @@ async def _parse_extract_row(
     )
 
 
-def _held_edge_key(
-    edges: dict[tuple[str, str], list[dict]], edge_key: tuple[str, str]
-) -> tuple[str, str]:
-    """Return the key under which ``edges`` already holds relation ``edge_key``.
+def _align_edge_to_held(
+    edges: dict[tuple[str, str], list[dict]],
+    edge_key: tuple[str, str],
+    records: list[dict],
+) -> tuple[tuple[str, str], list[dict]]:
+    """Return ``edge_key`` and ``records`` as ``edges`` already holds the relation.
 
     Relations are undirected, so a record whose endpoints are swapped is the
-    same relation: it is found under the reversed key when only that one is
-    present. Otherwise ``edge_key`` itself is returned.
+    same relation. When ``edges`` holds only the reversed key, that key is
+    returned with copies of ``records`` whose ``src_id`` / ``tgt_id`` follow
+    it, so a key always equals its records' endpoints. Otherwise both
+    arguments are returned unchanged.
     """
     if edge_key not in edges:
-        reversed_key = (edge_key[1], edge_key[0])
-        if reversed_key in edges:
-            return reversed_key
-    return edge_key
+        held_key = (edge_key[1], edge_key[0])
+        if held_key in edges:
+            return held_key, [
+                {**record, "src_id": held_key[0], "tgt_id": held_key[1]}
+                for record in records
+            ]
+    return edge_key, records
 
 
 def _merge_chunk_records(
@@ -1745,7 +1752,7 @@ def _merge_chunk_records(
             if not records:
                 continue
             if target is edges:
-                key = _held_edge_key(edges, key)
+                key, records = _align_edge_to_held(edges, key, records)
             existing = target.get(key)
             if not existing:
                 target[key] = list(records)
@@ -4952,7 +4959,9 @@ async def extract_entities(
                 glean_edges.items(), start=1
             ):
                 # A relation re-emitted with swapped endpoints is the same one.
-                edge_key = _held_edge_key(maybe_edges, edge_key)
+                edge_key, glean_edge_list = _align_edge_to_held(
+                    maybe_edges, edge_key, glean_edge_list
+                )
                 if edge_key in maybe_edges:
                     # Compare description lengths and keep the better one
                     original_desc_len = len(
