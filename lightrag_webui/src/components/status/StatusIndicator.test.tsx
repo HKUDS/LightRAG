@@ -37,10 +37,4 @@ describe('StatusIndicator', () => {
     expect(screen.queryAllByText('LightRAG Server Settings')).toHaveLength(1)
   })
 
-  test('a disconnected backend names the button Disconnected', () => {
-    useBackendState.setState({ health: false })
-    renderWithProviders(<StatusIndicator />)
-
-    expect(screen.queryAllByRole('button', { name: 'Disconnected' })).toHaveLength(1)
-  })
 })

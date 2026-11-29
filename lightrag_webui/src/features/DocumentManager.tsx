@@ -384,6 +384,13 @@ const DOCUMENT_REFRESH_FAILURE_TOAST_ID = 'document-refresh-failed'
 // values are written, keeping a default-state panel's URL untouched. Parsing
 // happens here, at the boundary: anything invalid reads as null and falls
 // back to the panel default.
+//
+// The URL is a deep link, not a navigation log: every panel write REPLACES
+// the current history entry, so paging, filtering and sorting never add
+// entries the user has to step back through (the panel stays mounted behind
+// the other tabs, where such entries would make Back look dead). A hash that
+// changes from outside the panel (hand edit, Back to an entry another route
+// pushed) still reaches the panel through the hashchange listener.
 
 const URL_STATUS_FILTERS: readonly StatusFilter[] = [
   'all', 'completed', 'parse', 'analyze', 'process', 'deleting', 'failed'
@@ -415,21 +422,27 @@ const readDocumentUrlState = (): DocumentUrlState => {
   }
 }
 
-const writeDocumentUrlState = (
-  state: {
-    page: number
-    statusFilter: StatusFilter
-    sortField: SortField
-    sortDirection: SortDirection
-  },
-  replace = false
-): void => {
+// The first column sorts by id or file_path depending on showFileName, the
+// same mapping handleSort applies to a header click. Every URL read goes
+// through it, so the field that reaches state is the one the column displays
+// (and therefore the one aria-sort and the arrow are computed against).
+const normalizeSortField = (field: SortField, showFileName: boolean): SortField => {
+  if (field === 'file_path' && !showFileName) return 'id'
+  if (field === 'id' && showFileName) return 'file_path'
+  return field
+}
+
+const writeDocumentUrlState = (state: {
+  page: number
+  statusFilter: StatusFilter
+  sortField: SortField
+  sortDirection: SortDirection
+}): void => {
   const hash = window.location.hash
 
   // URLSearchParams.toString() re-encodes foreign params (space -> '+'),
   // so a rebuild can differ byte-wise with no panel change at all. When
-  // the owned params already name this state, leave the hash untouched;
-  // writing anyway would push a spurious history entry on mount.
+  // the owned params already name this state, leave the hash untouched.
   const current = readDocumentUrlState()
   if (
     (current.page ?? 1) === state.page &&
@@ -460,15 +473,10 @@ const writeDocumentUrlState = (
   }
 
   const query = params.toString()
-  const nextHash = query ? `${path || '#/'}?${query}` : path
-  if (replace) {
-    // A boundary correction rewrites the current entry instead of pushing:
-    // a push would let Back return to the stale page, re-correct and push
-    // again, trapping the user.
-    window.history.replaceState(null, '', nextHash)
-  } else {
-    window.location.hash = nextHash
-  }
+  const nextHash = query ? `${path || '#/'}?${query}` : (path || '#/')
+  // Keep the entry's state object: HashRouter stores its own index/key there,
+  // and replacing it with null would detach this entry from the router.
+  window.history.replaceState(window.history.state, '', nextHash)
 }
 
 // Shared look of the three sortable header buttons: a real <button> inside
@@ -539,15 +547,10 @@ export default function DocumentManager() {
   const [initialLoadError, setInitialLoadError] = useState<string | null>(null)
   const hasLoadedDocumentsRef = useRef(false)
 
-  // Sort state. The URL's id/file_path choice is normalized against
-  // showFileName exactly like handleSort maps a header click, so a deep
-  // link always seeds the field the first column actually displays.
-  const [sortField, setSortField] = useState<SortField>(() => {
-    const urlField = initialUrlState.sortField
-    if (urlField === 'file_path' && !showFileName) return 'id'
-    if (urlField === 'id' && showFileName) return 'file_path'
-    return urlField ?? 'updated_at'
-  })
+  // Sort state, seeded from the URL through normalizeSortField.
+  const [sortField, setSortField] = useState<SortField>(() =>
+    normalizeSortField(initialUrlState.sortField ?? 'updated_at', showFileName)
+  )
   const [sortDirection, setSortDirection] = useState<SortDirection>(initialUrlState.sortDirection ?? 'desc')
 
   // State for document status filter
@@ -574,9 +577,6 @@ export default function DocumentManager() {
   const prevPipelineActiveRef = useRef<boolean | undefined>(undefined);
   const pollingIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const latestRefreshRequestVersionRef = useRef(0);
-  // Set when a boundary correction moves pagination.page, so the URL write
-  // effect replaces the current history entry instead of pushing one.
-  const pageCorrectionRef = useRef(false);
   // Throttle gate: every /documents/paginated entrance that is not a direct
   // page/filter/sort change funnels through refreshDocumentsThrottled() to
   // enforce a minimum 2s wall-clock interval.
@@ -961,7 +961,6 @@ export default function DocumentManager() {
             // Explicit: pageByStatus is only read when the status filter
             // changes, so this call is the only thing moving pagination.page
             // to the corrected page.
-            pageCorrectionRef.current = true;
             updateComponentState(lastPageResponse, lastPage);
             markDocumentsLoaded()
             return;
@@ -1397,30 +1396,28 @@ export default function DocumentManager() {
     latestRefreshRequestVersionRef.current += 1
   }, [pagination.page, pagination.page_size, statusFilter, sortField, sortDirection])
 
-  // Reflect the panel state into the URL so the view is deep-linkable and
-  // back/forward steps through it. Runs after boundary corrections too, so
-  // the URL always names the page actually on screen.
+  // Reflect the panel state into the URL so the view is deep-linkable. Runs
+  // after boundary corrections too, so the URL always names the page actually
+  // on screen. Always a replace: see the URL query sync notes above.
   useEffect(() => {
-    const replace = pageCorrectionRef.current;
-    pageCorrectionRef.current = false;
     writeDocumentUrlState({
       page: pagination.page,
       statusFilter,
       sortField,
       sortDirection
-    }, replace)
+    })
   }, [pagination.page, statusFilter, sortField, sortDirection])
 
-  // Back/forward (or a hand-edited hash) lands here. Absent keys mean the
-  // defaults, so stepping back to a bare '#/' resets the panel. Our own
-  // writes fire this listener as well; the equal-value setStates bail out,
-  // so there is no feedback loop.
+  // A hash changed from outside the panel (hand edit, or Back/Forward onto an
+  // entry another route pushed) lands here; replaceState never fires
+  // hashchange, so the panel's own writes do not. Absent keys mean the
+  // defaults, so a bare '#/' resets the panel.
   useEffect(() => {
     const applyUrlState = () => {
       const urlState = readDocumentUrlState()
       const nextPage = urlState.page ?? 1
       const nextStatus = urlState.statusFilter ?? 'all'
-      const nextSortField = urlState.sortField ?? 'updated_at'
+      const nextSortField = normalizeSortField(urlState.sortField ?? 'updated_at', showFileName)
       const nextSortDirection = urlState.sortDirection ?? 'desc'
       setPagination(prev => (prev.page === nextPage ? prev : { ...prev, page: nextPage }))
       setStatusFilter(nextStatus)
@@ -1432,7 +1429,7 @@ export default function DocumentManager() {
     }
     window.addEventListener('hashchange', applyUrlState)
     return () => window.removeEventListener('hashchange', applyUrlState)
-  }, [])
+  }, [showFileName])
 
   // Monitor pipelineActive changes and trigger an immediate refresh. The
   // polling interval is reconciled by the main polling useEffect below

@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useId, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { AlignLeft, AlignCenter, AlignRight } from 'lucide-react'
@@ -27,6 +27,7 @@ export default function PipelineStatusDialog({
   onOpenChange
 }: PipelineStatusDialogProps) {
   const { t } = useTranslation()
+  const historyLabelId = useId()
   const [status, setStatus] = useState<PipelineStatusResponse | null>(null)
   const [position, setPosition] = useState<DialogPosition>('center')
   const [isUserScrolled, setIsUserScrolled] = useState(false)
@@ -244,12 +245,21 @@ export default function PipelineStatusDialog({
 
           {/* History Messages */}
           <div className="space-y-2">
-            <div className="text-sm font-medium">{t('documentPanel.pipelineStatus.pipelineMessages')}:</div>
+            <div id={historyLabelId} className="text-sm font-medium">{t('documentPanel.pipelineStatus.pipelineMessages')}:</div>
+            {/* The history is a sliding window of the server's latest entries:
+                once full, every poll shifts the text of every row, so a live
+                log region would re-read all of it each 2s. The log stays
+                silent (navigable, not announced) and only the latest message
+                is announced, from a visually hidden status region. */}
+            <div role="status" className="sr-only">
+              {status?.latest_message ?? ''}
+            </div>
             <div
               ref={historyRef}
               onScroll={handleScroll}
               role="log"
-              aria-live="polite"
+              aria-live="off"
+              aria-labelledby={historyLabelId}
               className="font-mono text-xs rounded-md bg-zinc-800 text-zinc-100 p-3 overflow-y-auto overflow-x-hidden min-h-[7.5em] max-h-[40vh]"
             >
               {status?.history_messages?.length ? (

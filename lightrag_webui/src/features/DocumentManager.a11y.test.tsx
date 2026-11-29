@@ -1,7 +1,7 @@
 /**
  * Accessibility regressions for the document panel: keyboard-operable sort
  * headers with aria-sort, named row checkboxes, and page/filter/sort state
- * synced to the URL (deep-link in, hashchange back).
+ * synced to the URL (deep-link in, replace-only writes, external hashchange).
  *
  * Driven through the api module's axios adapter seam (same pattern as
  * DocumentManager.test.tsx): the fake backend honours page/filter/sort so a
@@ -210,6 +210,20 @@ describe('DocumentManager URL state', () => {
     // failed pool sorted created_at asc, page 2 of size 10.
     expect(firstBodyRowText()).toContain('doc-f11')
     expect(columnheader('Created').getAttribute('aria-sort')).toBe('ascending')
+
+    // The deep-linked page is the failed filter's remembered page: away to
+    // All (its own page 1) and back restores page 2, not page 1.
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: /^All/ }))
+    await waitFor(() => {
+      expect(lastRequest().status_filter).toBe(null)
+    })
+    expect(lastRequest().page).toBe(1)
+    await user.click(screen.getByRole('button', { name: /^Failed/ }))
+    await waitFor(() => {
+      expect(lastRequest().status_filter).toBe('failed')
+    })
+    expect(lastRequest().page).toBe(2)
   })
 
   test('invalid URL values fall back to the defaults', async () => {
@@ -223,33 +237,32 @@ describe('DocumentManager URL state', () => {
     expect(backend.requests[0].sort_direction).toBe('desc')
   })
 
-  test('a deep-linked file_path sort seeds id when file names are hidden', async () => {
-    // Given showFileName=false (beforeEach), the first column displays ID.
-    window.location.hash = '#/?sort=file_path&order=asc'
+  test.each([
+    { showFileName: false, urlField: 'file_path', seeded: 'id', header: 'ID' },
+    { showFileName: true, urlField: 'id', seeded: 'file_path', header: 'File Name' }
+  ])('a deep-linked $urlField sort seeds $seeded when showFileName=$showFileName', async ({
+    showFileName, urlField, seeded, header
+  }) => {
+    useSettingsStore.getState().setShowFileName(showFileName)
+    window.location.hash = `#/?sort=${urlField}&order=asc`
     renderWithProviders(<DocumentManager />)
     await waitForRows()
 
-    expect(backend.requests[0].sort_field).toBe('id')
+    expect(backend.requests[0].sort_field).toBe(seeded)
     expect(backend.requests[0].sort_direction).toBe('asc')
-    expect(columnheader('ID').getAttribute('aria-sort')).toBe('ascending')
+    expect(columnheader(header).getAttribute('aria-sort')).toBe('ascending')
   })
 
-  test('a deep-linked id sort seeds file_path when file names are shown', async () => {
-    useSettingsStore.getState().setShowFileName(true)
-    window.location.hash = '#/?sort=id&order=asc'
-    renderWithProviders(<DocumentManager />)
-    await waitForRows()
-
-    expect(backend.requests[0].sort_field).toBe('file_path')
-    expect(backend.requests[0].sort_direction).toBe('asc')
-    expect(columnheader('File Name').getAttribute('aria-sort')).toBe('ascending')
-  })
-
-  test('filter, sort and page changes are written to the URL', async () => {
+  test('filter, sort and page changes replace the URL entry and keep foreign params', async () => {
     const user = userEvent.setup()
+    // Given a param the panel does not own, which every write must carry
+    // over, and a router-owned state object, which every replace must keep.
+    const routerState = { usr: null, key: 'k7', idx: 3 }
+    window.history.replaceState(routerState, '', '#/?tab=graph')
+    const entriesBefore = window.history.length
     renderWithProviders(<DocumentManager />)
     await waitForRows()
-    expect(window.location.hash).toBe('')
+    expect(window.location.hash).toBe('#/?tab=graph')
 
     await user.click(screen.getByRole('button', { name: /^Failed/ }))
     await waitFor(() => {
@@ -265,22 +278,46 @@ describe('DocumentManager URL state', () => {
     await user.clear(pageInput)
     await user.type(pageInput, '2{Enter}')
     await waitFor(() => {
-      expect(window.location.hash).toBe('#/?page=2&status=failed&sort=created_at&order=desc')
+      expect(window.location.hash).toBe('#/?page=2&status=failed&sort=created_at&order=desc&tab=graph')
     })
     expect(lastRequest().page).toBe(2)
+    // Three panel changes, no new history entries: Back leaves the panel.
+    expect(window.history.length).toBe(entriesBefore)
+    expect(window.history.state).toEqual(routerState)
   })
 
-  test('a hashchange (back/forward) applies the URL state and settles without a loop', async () => {
+  test('an external hashchange applies the URL state and settles without a loop', async () => {
+    const user = userEvent.setup()
     renderWithProviders(<DocumentManager />)
     await waitForRows()
 
-    window.location.hash = '#/?status=failed&sort=created_at&order=asc'
+    window.location.hash = '#/?page=2&status=failed&sort=created_at&order=asc'
     await waitFor(() => {
       expect(lastRequest().status_filter).toBe('failed')
       expect(lastRequest().sort_field).toBe('created_at')
       expect(lastRequest().sort_direction).toBe('asc')
     })
-    expect(firstBodyRowText()).toContain('doc-f01')
+    expect(lastRequest().page).toBe(2)
+    expect(firstBodyRowText()).toContain('doc-f11')
+
+    // The applied page becomes the failed filter's remembered page.
+    await user.click(screen.getByRole('button', { name: /^All/ }))
+    await waitFor(() => {
+      expect(lastRequest().status_filter).toBe(null)
+    })
+    await user.click(screen.getByRole('button', { name: /^Failed/ }))
+    await waitFor(() => {
+      expect(lastRequest().status_filter).toBe('failed')
+    })
+    expect(lastRequest().page).toBe(2)
+
+    // The first-column field is normalized like a deep link: with file names
+    // hidden, file_path arrives as id, so the ID header carries aria-sort.
+    window.location.hash = '#/?sort=file_path&order=asc'
+    await waitFor(() => {
+      expect(lastRequest().sort_field).toBe('id')
+    })
+    expect(columnheader('ID').getAttribute('aria-sort')).toBe('ascending')
 
     // Stepping back to the bare route resets every piece of panel state.
     window.location.hash = '#/'
