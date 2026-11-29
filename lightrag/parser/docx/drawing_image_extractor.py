@@ -39,6 +39,7 @@ NS = {
 }
 
 REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+MC_NS = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
 CONTENT_TYPE_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
 IMAGE_REL_TYPE = (
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
@@ -584,6 +585,48 @@ def extract_vml_image_placeholder_from_element(
                         attrs["format"] = rel.image_format
 
     return _build_placeholder(attrs)
+
+
+def extract_alternate_content_image_text(
+    alt_elem,
+    context: Optional[DrawingExtractionContext] = None,
+    include_extended_attrs: bool = True,
+) -> str:
+    """
+    Build placeholder text for the branch of an ``mc:AlternateContent`` a
+    reader actually renders.
+
+    Word wraps a picture-style / shape-fill picture this way: the current
+    ``w:drawing`` lives in ``mc:Choice``, a legacy ``w:pict`` fallback in
+    ``mc:Fallback``. Only one branch is ever shown, so only one is read
+    here: the first ``mc:Choice`` if present, else ``mc:Fallback`` — same
+    precedence as
+    :func:`lightrag.parser.legacy.extractors._collect_docx_inline_text`.
+    A branch with neither (an unsupported shape type) yields no text; that
+    is a loss of a non-text visual, not of extractable content.
+    """
+    branch = alt_elem.find(f"{MC_NS}Choice")
+    if branch is None:
+        branch = alt_elem.find(f"{MC_NS}Fallback")
+    if branch is None:
+        return ""
+
+    text = ""
+    for child in branch:
+        tag = child.tag.split("}")[-1]
+        if tag == "drawing":
+            text += extract_drawing_placeholder_from_element(
+                child,
+                context=context,
+                include_extended_attrs=include_extended_attrs,
+            )
+        elif tag in ("pict", "object"):
+            text += extract_vml_image_placeholder_from_element(
+                child,
+                context=context,
+                include_extended_attrs=include_extended_attrs,
+            )
+    return text
 
 
 def parse_drawing_attributes(placeholder: str) -> Dict[str, str]:
