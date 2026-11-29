@@ -1822,9 +1822,27 @@ class RedisDocStatusStorage(DocStatusStorage):
                 logger.error(f"[{self.workspace}] Error getting paginated docs: {e}")
                 return [], 0
 
-        # Sort documents using the separate sort key
+        # Sort documents using the separate sort key, with doc_id as a
+        # tie-breaker in the SAME direction.
+        #
+        # sort_field is rarely unique (created_at/updated_at share a
+        # resolution of one second, and a batch upsert stamps many rows with
+        # the exact same value), and redis.scan() is a full keyspace scan
+        # with no guaranteed order for a given run -- real Redis's SCAN
+        # cursor walks the shared keyspace hash table, and an UNRELATED
+        # key written to a different namespace between two page fetches can
+        # rehash that table and reorder the traversal of these untouched
+        # doc_status keys. Without a deterministic tie-breaker, two
+        # separately-scanned-and-sorted full lists can place a tied document
+        # on either side of the page boundary, so page N and page N+1 can
+        # repeat or skip a document across calls even though nothing about
+        # the documents under test changed. PGDocStatusStorage,
+        # MongoDocStatusStorage and OpenSearchDocStatusStorage already guard
+        # the same hazard (id / _id / a PIT tiebreaker); JsonDocStatusStorage
+        # does not need one because Python dict iteration order is stable
+        # for untouched keys regardless of concurrent inserts elsewhere.
         reverse_sort = sort_direction.lower() == "desc"
-        all_docs.sort(key=lambda x: x[2], reverse=reverse_sort)
+        all_docs.sort(key=lambda x: (x[2], x[0]), reverse=reverse_sort)
 
         # Remove sort key from tuples and keep only (doc_id, doc_status)
         all_docs = [(doc_id, doc_status) for doc_id, doc_status, _ in all_docs]
