@@ -7908,8 +7908,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
                 if not existing_sources:
                     # Same as for entities; an edge without a `source_id`
-                    # field is skipped above for the same reason.
-                    kept_without_source.append(f"{edge_tuple[0]}~{edge_tuple[1]}")
+                    # field is skipped above for the same reason. An edge
+                    # whose endpoint is deleted below goes with it (step 4),
+                    # so it is not reported as kept.
+                    if not entities_to_delete.intersection(edge_tuple):
+                        kept_without_source.append(f"{edge_tuple[0]}~{edge_tuple[1]}")
                     continue
 
                 remaining_sources = subtract_source_ids(existing_sources, chunk_ids)
