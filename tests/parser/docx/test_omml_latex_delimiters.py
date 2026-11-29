@@ -23,7 +23,12 @@ from lightrag.parser.docx.omml.ommlparser import (
 MATH_NS = 'xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"'
 
 
-def _delimited(beg: str, end: str) -> ET.Element:
+def _chr(tag: str, val: str | None) -> str:
+    """Write ``m:<tag>``; ``None`` leaves out its ``m:val`` attribute."""
+    return f"<m:{tag}/>" if val is None else f'<m:{tag} m:val="{val}"/>'
+
+
+def _delimited(beg: str | None, end: str | None) -> ET.Element:
     """Build an ``m:oMath`` holding a single delimited ``x``.
 
     Word writes the element with an empty value for a one-sided delimiter, so
@@ -31,7 +36,7 @@ def _delimited(beg: str, end: str) -> ET.Element:
     """
     return ET.fromstring(
         f"<m:oMath {MATH_NS}><m:d>"
-        f'<m:dPr><m:begChr m:val="{beg}"/><m:endChr m:val="{end}"/></m:dPr>'
+        f"<m:dPr>{_chr('begChr', beg)}{_chr('endChr', end)}</m:dPr>"
         "<m:e><m:r><m:t>x</m:t></m:r></m:e></m:d></m:oMath>"
     )
 
@@ -60,6 +65,11 @@ def test_other_delimiters_are_unchanged(beg, end, expected):
     [
         ("{", "", r"\left\{ x \right."),
         ("", "}", r"\left. x \right\}"),
+        # A malformed DOCX omits the schema-required m:val; Word draws that
+        # side as empty, not as the "(" / ")" default.
+        ("{", None, r"\left\{ x \right."),
+        (None, "}", r"\left. x \right\}"),
+        (None, None, "x"),
     ],
 )
 @pytest.mark.offline
@@ -240,10 +250,10 @@ def test_matrix_without_a_named_environment_keeps_its_own_delimiters(
         ("：", ":"),
         ("．", "."),
         ("／", "/"),
-        # A malformed DOCX omits the schema-required m:val: keep the default
-        # rather than raise and fail the whole document.
-        (None, "|"),
-        # An empty m:val is valid and means no separator.
+        # An empty m:val is valid and means no separator; Word renders a
+        # malformed sepChr without m:val the same way, so it must neither
+        # raise and fail the whole document nor fall back to "|".
+        (None, ""),
         ("", ""),
     ],
 )
@@ -257,10 +267,9 @@ def _separated(sep: str | None) -> ET.Element:
 
     ``None`` writes an ``m:sepChr`` without its ``m:val`` attribute.
     """
-    sep_chr = "<m:sepChr/>" if sep is None else f'<m:sepChr m:val="{sep}"/>'
     return ET.fromstring(
         f"<m:oMath {MATH_NS}><m:d>"
-        f'<m:dPr><m:begChr m:val="("/><m:endChr m:val=")"/>{sep_chr}</m:dPr>'
+        f'<m:dPr><m:begChr m:val="("/><m:endChr m:val=")"/>{_chr("sepChr", sep)}</m:dPr>'
         "<m:e><m:r><m:t>x</m:t></m:r></m:e>"
         "<m:e><m:r><m:t>y</m:t></m:r></m:e>"
         "</m:d></m:oMath>"
