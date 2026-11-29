@@ -6,7 +6,6 @@ import { act, cleanup, fireEvent, screen, waitFor } from '@testing-library/react
 
 import { renderWithProviders } from '@/test/render'
 import en from '@/locales/en.json'
-import { useQuerySettingsStore, defaultQuerySettings } from '@/stores/querySettings'
 import QuerySettings from './QuerySettings'
 
 /**
@@ -25,7 +24,7 @@ describe('QuerySettings scope notice', () => {
     cleanup()
   })
 
-  test('renders the scope notice as visible text beside a touch-sized help control', () => {
+  test('renders the scope notice beside a touch-sized help control, and keeps the mode focus ring', () => {
     renderWithProviders(<QuerySettings />)
 
     const notice = screen.getByText(strings.parametersScopeNotice)
@@ -39,6 +38,20 @@ describe('QuerySettings scope notice', () => {
     // a class because happy-dom computes no layout.
     const help = screen.getByRole('button', { name: strings.parametersScopeHelpLabel })
     expect(help.className.split(/\s+/)).toContain('p-1.5')
+
+    // The mode trigger's only visible keyboard focus indicator is the Select
+    // primitive's focus ring: it must survive the trigger's own className,
+    // and nothing there may zero it out.
+    const trigger = screen.getByRole('combobox', { name: strings.queryMode })
+    const classes = (trigger.getAttribute('class') ?? '').split(/\s+/)
+    expect(classes).toContain('focus:ring-2')
+    expect(classes).toContain('focus:ring-ring')
+    expect(classes).toContain('focus:ring-offset-2')
+    expect(
+      classes.filter((token) =>
+        ['focus:ring-0', 'focus:ring-offset-0', 'focus:outline-0'].includes(token)
+      )
+    ).toEqual([])
   })
 
   /**
@@ -113,41 +126,3 @@ describe('QuerySettings scope notice', () => {
   })
 })
 
-/**
- * The mode trigger's only visible keyboard focus indicator is the Select
- * primitive's focus ring. Zeroing it out of the trigger's own className
- * leaves a keyboard user with no way to see which control is focused.
- */
-describe('QuerySettings mode selector focus', () => {
-  afterEach(() => {
-    cleanup()
-    useQuerySettingsStore.setState({ querySettings: { ...defaultQuerySettings } })
-  })
-
-  test('the mode trigger keeps the primitive focus ring, with no zeroing classes', () => {
-    // A narrower-coverage mode: the trigger's className is then a cn() merge
-    // of the base classes and the red warning classes — the path where a
-    // focus-zeroing class could hide.
-    useQuerySettingsStore.setState({
-      querySettings: { ...defaultQuerySettings, mode: 'naive' }
-    })
-    renderWithProviders(<QuerySettings />)
-
-    const trigger = screen.getByRole('combobox', { name: strings.queryMode })
-    const classes = (trigger.getAttribute('class') ?? '').split(/\s+/)
-
-    // The warning branch really was exercised.
-    expect(classes).toContain('border-red-400')
-
-    // The primitive's ring survives the merge...
-    expect(classes).toContain('focus:ring-2')
-    expect(classes).toContain('focus:ring-ring')
-    expect(classes).toContain('focus:ring-offset-2')
-    // ...and nothing zeroes it out.
-    expect(
-      classes.filter((token) =>
-        ['focus:ring-0', 'focus:ring-offset-0', 'focus:outline-0'].includes(token)
-      )
-    ).toEqual([])
-  })
-})

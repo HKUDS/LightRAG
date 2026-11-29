@@ -109,45 +109,39 @@ describe('admin header deployment identity', () => {
  * screen reader or a keyboard user.
  */
 describe('header external links', () => {
-  test('the API docs entry is a single named link a keyboard user can reach', async () => {
+  // Both entries render in the same header, so one render checks both. The
+  // repository link is always shown; the API docs link only when available.
+  test('the API docs and repository entries are single named links a keyboard user can reach', async () => {
     useBackendState.setState({ apiDocsCapability: 'available' })
     const user = userEvent.setup()
     renderHeader()
 
-    const links = screen.getAllByRole('link', { name: 'API Documentation' })
-    expect(links).toHaveLength(1)
-    const link = links[0]
-    expect(link.tagName).toBe('A')
-    expect(link.getAttribute('href')?.startsWith(`${backendBaseUrl}/docs?theme=`)).toBe(true)
-    expect(link).toHaveAttribute('target', '_blank')
-    expect(link).toHaveAttribute('rel', 'noopener noreferrer')
+    // One link per name, an anchor itself, opening safely in a new tab, with
+    // no nested interactive control in either direction.
+    const singleExternalLink = (name: string): HTMLElement => {
+      const links = screen.getAllByRole('link', { name })
+      expect(links).toHaveLength(1)
+      const link = links[0]
+      expect(link.tagName).toBe('A')
+      expect(link).toHaveAttribute('target', '_blank')
+      expect(link).toHaveAttribute('rel', 'noopener noreferrer')
+      expect(within(link).queryAllByRole('button')).toHaveLength(0)
+      expect(link.closest('button') === null).toBe(true)
+      return link
+    }
 
-    // No nested interactive control in either direction.
-    expect(within(link).queryAllByRole('button')).toHaveLength(0)
-    expect(link.closest('button') === null).toBe(true)
+    const docs = singleExternalLink('API Documentation')
+    expect(docs.getAttribute('href')?.startsWith(`${backendBaseUrl}/docs?theme=`)).toBe(true)
+    const repo = singleExternalLink('Project Repository')
+    expect(repo.getAttribute('href')).toBe(SiteInfo.github)
 
     // The anchor itself is a tab stop: walk the header's focus order until
     // focus lands on it (bounded, so a regression fails instead of hanging).
     let reached = false
     for (let i = 0; i < 12 && !reached; i++) {
       await user.tab()
-      reached = document.activeElement === link
+      reached = document.activeElement === docs
     }
     expect(reached).toBe(true)
-  })
-
-  test('the repository entry is a single named link, not a button wrapping a link', () => {
-    renderHeader()
-
-    const links = screen.getAllByRole('link', { name: 'Project Repository' })
-    expect(links).toHaveLength(1)
-    const link = links[0]
-    expect(link.tagName).toBe('A')
-    expect(link.getAttribute('href')).toBe(SiteInfo.github)
-    expect(link).toHaveAttribute('target', '_blank')
-    expect(link).toHaveAttribute('rel', 'noopener noreferrer')
-
-    expect(within(link).queryAllByRole('button')).toHaveLength(0)
-    expect(link.closest('button') === null).toBe(true)
   })
 })
