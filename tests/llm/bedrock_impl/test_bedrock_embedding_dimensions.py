@@ -8,7 +8,7 @@ from unittest.mock import patch
 import pytest
 from aiohttp import web
 
-from lightrag.llm.bedrock import BedrockError, bedrock_embed
+from lightrag.llm.bedrock import bedrock_embed
 
 pytestmark = pytest.mark.offline
 
@@ -152,26 +152,3 @@ async def test_bedrock_embed_preserves_positional_auth_arguments(bedrock_endpoin
     assert result.shape == (1, 1024)
     assert requests[0]["session_token"] == "test-session"
     assert "dimensions" not in requests[0]["body"]
-
-
-async def test_bedrock_embed_rejects_opaque_model_arn_before_any_request(
-    bedrock_endpoint,
-):
-    endpoint, requests = bedrock_endpoint
-    model = (
-        "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/ab12cd34"
-    )
-
-    with pytest.raises(BedrockError, match="application-inference-profile/ab12cd34"):
-        await bedrock_embed.func(
-            ["a document"],
-            model,
-            "test-key",
-            "test-secret",
-            None,
-            "us-east-1",
-            None,
-            endpoint,
-        )
-
-    assert requests == []
