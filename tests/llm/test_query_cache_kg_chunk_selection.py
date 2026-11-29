@@ -1,7 +1,7 @@
 import pytest
 
 from lightrag.base import QueryContextResult, QueryParam
-from lightrag.operate import kg_query
+from lightrag.operate import kg_query, naive_query
 from lightrag.utils import Tokenizer
 
 
@@ -39,6 +39,17 @@ class _Model:
         return f"answer-{self.calls}"
 
 
+class _ChunksVDB:
+    cosine_better_than_threshold = 0.0
+
+    async def query(self, *_args, **_kwargs):
+        return [{"id": "chunk-1", "content": "topic chunk", "file_path": "a.md"}]
+
+
+async def _rerank(query, documents, top_n=None):
+    return [{"index": i, "relevance_score": 0.9} for i in range(len(documents))]
+
+
 def _config(model):
     return {
         "tokenizer": Tokenizer("fake", _Tokenizer()),
@@ -46,17 +57,28 @@ def _config(model):
         "addon_params": {"language": "en"},
         "related_chunk_number": 1,
         "kg_chunk_pick_method": "WEIGHT",
+        "rerank_model_func": None,
+        "min_rerank_score": 0.0,
+        "max_total_tokens": 4096,
     }
 
 
-async def _run(config, cache):
+async def _run(config, cache, mode="local"):
+    if mode == "naive":
+        return await naive_query(
+            "query",
+            _ChunksVDB(),
+            QueryParam(mode="naive", enable_rerank=True),
+            config,
+            hashing_kv=cache,
+        )
     return await kg_query(
         "query",
         None,
         None,
         None,
         _TextChunks(config),
-        QueryParam(mode="local", enable_rerank=False, ll_keywords=["topic"]),
+        QueryParam(mode=mode, enable_rerank=True, ll_keywords=["topic"]),
         config,
         hashing_kv=cache,
     )
@@ -82,23 +104,47 @@ def stub_query_context(monkeypatch):
 @pytest.mark.offline
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "setting,first_value,second_value",
+    "mode,base,setting,first_value,second_value",
     [
-        ("related_chunk_number", 1, 5),
-        ("kg_chunk_pick_method", "WEIGHT", "VECTOR"),
+        pytest.param("local", {}, "related_chunk_number", 1, 5, id="related-chunks"),
+        pytest.param(
+            "local", {}, "kg_chunk_pick_method", "WEIGHT", "VECTOR", id="pick-method"
+        ),
+        # A reranker reorders and filters the chunks the reference list is
+        # numbered from, so turning one on or moving its threshold must miss.
+        pytest.param("local", {}, "rerank_model_func", None, _rerank, id="kg-reranker"),
+        pytest.param(
+            "naive", {}, "rerank_model_func", None, _rerank, id="naive-reranker"
+        ),
+        pytest.param(
+            "local",
+            {"rerank_model_func": _rerank},
+            "min_rerank_score",
+            0.0,
+            0.5,
+            id="kg-min-score",
+        ),
+        pytest.param(
+            "naive",
+            {"rerank_model_func": _rerank},
+            "min_rerank_score",
+            0.0,
+            0.5,
+            id="naive-min-score",
+        ),
     ],
 )
-async def test_kg_chunk_selection_partitions_answer_cache(
-    setting, first_value, second_value, stub_query_context
+async def test_retrieval_settings_partition_answer_cache(
+    mode, base, setting, first_value, second_value, stub_query_context
 ):
     model = _Model()
-    config = _config(model)
+    config = {**_config(model), **base}
     cache = _Cache()
 
     config[setting] = first_value
-    first = await _run(config, cache)
+    first = await _run(config, cache, mode)
     config[setting] = second_value
-    second = await _run(config, cache)
+    second = await _run(config, cache, mode)
 
     assert first.content == "answer-1"
     assert second.content == "answer-2"
@@ -108,13 +154,22 @@ async def test_kg_chunk_selection_partitions_answer_cache(
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_same_kg_chunk_selection_still_hits_answer_cache(stub_query_context):
+@pytest.mark.parametrize(
+    "mode,base",
+    [
+        pytest.param("local", {}, id="kg"),
+        pytest.param("naive", {"rerank_model_func": _rerank}, id="naive-reranker"),
+    ],
+)
+async def test_same_retrieval_settings_still_hit_answer_cache(
+    mode, base, stub_query_context
+):
     model = _Model()
-    config = _config(model)
+    config = {**_config(model), **base}
     cache = _Cache()
 
-    first = await _run(config, cache)
-    second = await _run(config, cache)
+    first = await _run(config, cache, mode)
+    second = await _run(config, cache, mode)
 
     assert first.content == second.content == "answer-1"
     assert model.calls == 1

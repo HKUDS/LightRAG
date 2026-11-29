@@ -5232,6 +5232,20 @@ def _answer_cache_kv(
     return hashing_kv
 
 
+def _rerank_cache_key(query_param: QueryParam, config: dict[str, Any]) -> tuple:
+    """Answer-cache key components for chunk reranking; empty when none runs.
+
+    A reranker reorders the chunks and drops those under ``min_rerank_score``,
+    and the reference list is numbered from what is left, so configuring one or
+    changing the threshold changes the context an answer cites. ``config`` must
+    be the dict ``process_chunks_unified`` reads for the same request. Without
+    a reranker the key is unchanged, so existing entries keep hitting.
+    """
+    if not (query_param.enable_rerank and config.get("rerank_model_func")):
+        return ()
+    return ("\n<rerank>\n", config.get("min_rerank_score", 0.5))
+
+
 def _drop_reasoning_only_cache_hit(
     cached_result: tuple[str, int] | None,
 ) -> tuple[str, int] | None:
@@ -5482,6 +5496,8 @@ async def kg_query(
         # store's context, so it must miss; every other entry keeps hitting,
         # which is why _ANSWER_CACHE_POLICY_VERSION does not need a bump.
         *(("\n<kg_keyword_fallback>\n", keyword_fallback) if keyword_fallback else ()),
+        # Read from `retrieval_config`, the dict the chunk processing reads.
+        *_rerank_cache_key(query_param, retrieval_config),
         "\n<llm_identity>\n",
         serialize_llm_cache_identity(llm_cache_identity),
     )
@@ -8128,6 +8144,7 @@ async def naive_query(
         # bump.
         *(("\n<naive_total_budget>\n",) if budget_dropped_chunks else ()),
         *(("\n<system_prompt>\n", system_prompt) if system_prompt else ()),
+        *_rerank_cache_key(query_param, global_config),
         "\n<llm_identity>\n",
         serialize_llm_cache_identity(llm_cache_identity),
     )
