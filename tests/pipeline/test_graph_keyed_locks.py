@@ -8,7 +8,8 @@ exclude any concurrent edge write that names the same entity in
 `sorted([src, tgt])` — no need to enumerate incident edges here.
 
 These tests pin:
-- `aedit_entity` locks exact and canonical source/target candidates.
+- `aedit_entity` locks exact and canonical source/target candidates, and
+  only the entity name for an edit that keeps it.
 - `amerge_entities` locks exact and canonical source/target candidates.
 - `adelete_by_entity` locks {entity_name}.
 - `ainsert_custom_kg` locks every normalized entity name plus every normalized
@@ -132,42 +133,6 @@ def _make_vdb_mock(workspace: str = ""):
 
 
 @pytest.mark.asyncio
-async def test_aedit_entity_rename_locks_old_and_new_names():
-    """Renaming X -> Y locks only {X, Y}. The doc-ingest pipeline uses the
-    same namespace and acquires per-key mutexes, so locking the entity name
-    already excludes any sorted([X, *]) or sorted([Y, *]) edge lock — no
-    need to enumerate incident edges here."""
-    from lightrag import utils_graph
-
-    spy, captured = _make_keyed_lock_spy()
-    graph = _make_graph_mock()
-    entities_vdb = _make_vdb_mock(workspace="ws1")
-    relationships_vdb = _make_vdb_mock(workspace="ws1")
-
-    # Short-circuit before the rename actually runs — we only care about the
-    # lock arguments.
-    graph.upsert_node.side_effect = RuntimeError("stop after lock acquisition")
-
-    with patch.object(utils_graph, "get_storage_keyed_lock", spy):
-        with pytest.raises(RuntimeError, match="stop after lock acquisition"):
-            await utils_graph.aedit_entity(
-                chunk_entity_relation_graph=graph,
-                entities_vdb=entities_vdb,
-                relationships_vdb=relationships_vdb,
-                entity_name="X",
-                updated_data={"entity_name": "Y", "description": "renamed"},
-                allow_rename=True,
-            )
-
-    assert len(captured) == 1
-    assert captured[0]["keys"] == ["X", "Y"]
-    assert captured[0]["namespace"] == "ws1:GraphDB"
-
-    # No pre-fetch of incident edges — that would only add I/O.
-    graph.get_node_edges.assert_not_called()
-
-
-@pytest.mark.asyncio
 async def test_aedit_entity_non_rename_locks_single_entity_name():
     """Non-rename edits lock just the entity name."""
     from lightrag import utils_graph
@@ -226,6 +191,9 @@ async def test_aedit_entity_locks_exact_and_normalized_name_candidates():
     assert len(captured) == 1
     assert captured[0]["keys"] == ["A公司", "B公司", "“Ａ 公 司”", "“Ｂ 公 司”"]
     assert captured[0]["namespace"] == "ws1:GraphDB"
+    # No pre-fetch of incident edges to extend the lock set -- that would
+    # only add I/O.
+    graph.get_node_edges.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -329,18 +297,10 @@ async def test_ainsert_custom_kg_locks_every_entity_and_endpoint(
     concurrent callers on overlapping entities serialise instead of racing.
     """
     from lightrag import lightrag as lightrag_module
-    from lightrag.lightrag import LightRAG
 
-    rag = LightRAG.__new__(LightRAG)
-    rag.workspace = "ws1"
-    rag.tokenizer = MagicMock()
-    rag.tokenizer.encode = lambda _content: []
-    rag.chunks_vdb = _make_vdb_mock(workspace="ws1")
-    rag.text_chunks = _make_vdb_mock(workspace="ws1")
-    rag.chunk_entity_relation_graph = _make_graph_mock()
-    rag.entities_vdb = _make_vdb_mock(workspace="ws1")
-    rag.relationships_vdb = _make_vdb_mock(workspace="ws1")
-    rag._insert_done = AsyncMock(return_value=None)
+    # A plain MagicMock graph declares no single-writer requirement, so only
+    # the business-layer keyed lock is taken.
+    rag = _make_gated_rag("ws1", graph=_make_graph_mock())
 
     lock_spy = _AbortOnEnterLock()
 
@@ -408,18 +368,10 @@ async def test_ainsert_custom_kg_empty_batch_skips_keyed_lock(
     business-layer keyed lock to serialise on — no lock is acquired and the
     chunk-only path still completes."""
     from lightrag import lightrag as lightrag_module
-    from lightrag.lightrag import LightRAG
 
-    rag = LightRAG.__new__(LightRAG)
-    rag.workspace = ""
-    rag.tokenizer = MagicMock()
-    rag.tokenizer.encode = lambda _content: []
-    rag.chunks_vdb = _make_vdb_mock(workspace="")
-    rag.text_chunks = _make_vdb_mock(workspace="")
-    rag.chunk_entity_relation_graph = _make_graph_mock()
-    rag.entities_vdb = _make_vdb_mock(workspace="")
-    rag.relationships_vdb = _make_vdb_mock(workspace="")
-    rag._insert_done = AsyncMock(return_value=None)
+    # A plain MagicMock graph declares no single-writer requirement, so only
+    # the business-layer keyed lock is taken.
+    rag = _make_gated_rag("", graph=_make_graph_mock())
 
     lock_spy = _AbortOnEnterLock()
 
@@ -440,7 +392,8 @@ async def test_ainsert_custom_kg_empty_batch_skips_keyed_lock(
 # and only then does the ``utils_graph`` body take its per-entity keys in
 # ``{ws}:GraphDB``. These tests pin that order, that no public writer re-enters
 # the admin lock, the acquire-timeout refusal, the two distinguishable 409
-# bodies, the scoping rule, and the ``ClassVar`` trap on the declaration.
+# bodies, which writers take the admin lock on a server-backed store, and the
+# ``ClassVar`` trap on the declaration.
 
 
 class _SingleWriterGraphMock(MagicMock):
@@ -724,44 +677,15 @@ async def test_no_public_admin_writer_re_enters_the_admin_lock(
 
 
 @pytest.mark.asyncio
-async def test_admin_lock_acquire_timeout_is_refused_with_its_own_phrase(
-    ws1_pipeline_status, monkeypatch
-):
-    """R1.5 / R1.6: a peer holding the admin lock past the acquire timeout turns
-    into ``AdminWriteGateRefusedError`` (the graph routes map it to 409) whose
-    text starts with the admin-lock phrase, not the pipeline-busy one."""
-    from lightrag import lightrag as lightrag_module
-    from lightrag.exceptions import (
-        ADMIN_WRITE_LOCK_BUSY_PREFIX,
-        AdminWriteGateRefusedError,
-    )
-    from lightrag.kg.shared_storage import get_storage_keyed_lock
-
-    status, _lock = await _bootstrap_status("ws1")
-    rag = _make_gated_rag("ws1")
-    monkeypatch.setattr(lightrag_module, "ADMIN_WRITE_LOCK_ACQUIRE_TIMEOUT", 0.05)
-
-    # A "peer admin write" holding the real admin lock.
-    async with get_storage_keyed_lock(["admin"], namespace="ws1:GraphAdmin"):
-        with pytest.raises(AdminWriteGateRefusedError) as excinfo:
-            await rag.acreate_entity("New", {"description": "d"})
-
-    assert str(excinfo.value).startswith(ADMIN_WRITE_LOCK_BUSY_PREFIX)
-    assert excinfo.value.fence == "admin_lock"
-    assert excinfo.value.recovery_required is False
-    # Refused BEFORE the reservation: the pipeline slot was never taken.
-    assert status["busy"] is False and status["busy_owner"] is None
-    rag.chunk_entity_relation_graph.upsert_node.assert_not_called()
-
-
-@pytest.mark.asyncio
 async def test_the_two_409_bodies_are_distinguishable_by_leading_phrase(
     ws1_pipeline_status, monkeypatch
 ):
-    """R1.6: the admin-lock refusal and the pipeline-busy refusal must be
-    tellable apart from the ``detail`` text, because the client retry semantics
-    differ (one clears when a peer edit finishes, the other when ingestion
-    does)."""
+    """R1.5 / R1.6: a peer holding the admin lock past the acquire timeout turns
+    into ``AdminWriteGateRefusedError`` (the graph routes map it to 409),
+    refused before the reservation is taken. It must be tellable apart from the
+    pipeline-busy refusal by the ``detail`` text, because the client retry
+    semantics differ (one clears when a peer edit finishes, the other when
+    ingestion does)."""
     from lightrag import lightrag as lightrag_module
     from lightrag.exceptions import (
         ADMIN_WRITE_LOCK_BUSY_PREFIX,
@@ -780,6 +704,12 @@ async def test_the_two_409_bodies_are_distinguishable_by_leading_phrase(
     async with get_storage_keyed_lock(["admin"], namespace="ws1:GraphAdmin"):
         with pytest.raises(AdminWriteGateRefusedError) as lock_refusal:
             await rag.acreate_entity("New", {"description": "d"})
+
+    assert lock_refusal.value.fence == "admin_lock"
+    assert lock_refusal.value.recovery_required is False
+    # Refused BEFORE the reservation: the pipeline slot was never taken.
+    assert status["busy"] is False and status["busy_owner"] is None
+    rag.chunk_entity_relation_graph.upsert_node.assert_not_called()
 
     async with lock:
         status.update(
@@ -801,60 +731,6 @@ async def test_the_two_409_bodies_are_distinguishable_by_leading_phrase(
     assert busy_refusal.value.fence == "busy"
 
 
-@pytest.mark.asyncio
-async def test_gate_is_scoped_by_the_graph_storage_declaration(ws1_pipeline_status):
-    """R1.7: a ``requires_single_writer`` graph store takes the admin lock; a
-    server-backed graph store -- even combined with JSON chunk tracking and
-    Nano vectors, the file-backed stores the mechanism cannot reach -- takes
-    neither the lock nor the reservation and runs exactly as before."""
-    from lightrag import lightrag as lightrag_module
-    from lightrag import utils_graph
-    from lightrag.kg.json_kv_impl import JsonKVStorage
-    from lightrag.kg.nano_vector_db_impl import NanoVectorDBStorage
-
-    status, _lock = await _bootstrap_status("ws1")
-
-    gated = _make_gated_rag("ws1")
-    assert gated._admin_write_gate_required() is True
-
-    ungated = _make_gated_rag(
-        "ws1", graph=_admin_graph_mock(cls=_ServerBackedGraphMock)
-    )
-    ungated.chunk_entity_relation_graph.has_node = AsyncMock(return_value=False)
-    ungated.chunk_entity_relation_graph.upsert_node = AsyncMock(return_value=None)
-    ungated.chunk_entity_relation_graph.index_done_callback = AsyncMock(
-        return_value=None
-    )
-    # File-backed KV / vector stores beside the server-backed graph: they do
-    # not make the gate apply -- only the graph storage's class decides.
-    ungated.entity_chunks = MagicMock(spec=JsonKVStorage)
-    ungated.entity_chunks.get_by_id = AsyncMock(return_value=None)
-    ungated.entity_chunks.upsert = AsyncMock(return_value=None)
-    ungated.entity_chunks.index_done_callback = AsyncMock(return_value=None)
-    ungated.entities_vdb = MagicMock(spec=NanoVectorDBStorage)
-    ungated.entities_vdb.global_config = {"workspace": "ws1"}
-    ungated.entities_vdb.upsert = AsyncMock(return_value=None)
-    ungated.entities_vdb.index_done_callback = AsyncMock(return_value=None)
-    assert ungated._admin_write_gate_required() is False
-
-    recorder = _OrderRecorder()
-    with (
-        patch.object(lightrag_module, "get_storage_keyed_lock", recorder.keyed_lock),
-        patch.object(utils_graph, "get_storage_keyed_lock", recorder.keyed_lock),
-        patch.object(
-            lightrag_module,
-            "acquire_reservation",
-            recorder.wrap_reservation(lightrag_module.acquire_reservation),
-        ),
-    ):
-        await ungated.acreate_entity("New", {"description": "d"})
-
-    assert recorder.admin_lock_events() == []
-    assert ("reservation",) not in recorder.events
-    assert recorder.key_lock_events(), "the per-key lock is still taken"
-    assert status["busy"] is False
-
-
 _NEIGHBOUR_EDGE_WRITERS = [
     pytest.param(
         lambda rag: rag.aedit_entity("X", {"entity_name": "Z"}), True, id="rename"
@@ -865,6 +741,11 @@ _NEIGHBOUR_EDGE_WRITERS = [
         lambda rag: rag.aedit_entity("X", {"description": "new"}),
         False,
         id="edit_without_rename",
+    ),
+    pytest.param(
+        lambda rag: rag.acreate_entity("New", {"description": "d"}),
+        False,
+        id="create_entity",
     ),
 ]
 
@@ -878,7 +759,8 @@ async def test_server_backed_neighbour_edge_writers_take_the_admin_lock(
     then deletes the old node, so on a server-backed graph store these writers
     (and the entity deletion that races them) still take the admin lock,
     before their per-key lock, but not the reservation. An edit that keeps the
-    name locks every edge it writes at both ends and takes neither."""
+    name, or a creation, locks every edge it writes at both ends and takes
+    neither, while the per-key lock is still taken."""
     from lightrag import lightrag as lightrag_module
     from lightrag import utils_graph
 
