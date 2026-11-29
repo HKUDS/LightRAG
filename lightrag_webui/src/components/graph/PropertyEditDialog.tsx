@@ -9,6 +9,7 @@ import {
 } from '@/components/ui/Dialog'
 import Button from '@/components/ui/Button'
 import Checkbox from '@/components/ui/Checkbox'
+import { getPropertyNameTranslation } from './propertyNames'
 
 interface PropertyEditDialogProps {
   isOpen: boolean
@@ -43,17 +44,10 @@ const PropertyEditDialog = ({
 }: PropertyEditDialogProps) => {
   const { t } = useTranslation()
 
-  // Get translated property name
-  const getPropertyNameTranslation = (name: string) => {
-    const translationKey = `graphPanel.propertiesView.node.propertyNames.${name}`
-    const translation = t(translationKey)
-    return translation === translationKey ? name : translation
-  }
-
   // Names the dialog AND its textarea: the input is the dialog's primary
   // control, so a screen reader must announce which property it edits.
   const editPropertyLabel = t('graphPanel.propertiesView.editProperty', {
-    property: getPropertyNameTranslation(propertyName)
+    property: getPropertyNameTranslation(t, propertyName)
   })
 
   // Get textarea configuration based on property name

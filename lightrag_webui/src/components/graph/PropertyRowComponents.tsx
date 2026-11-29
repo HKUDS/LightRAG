@@ -1,15 +1,7 @@
 import { PencilIcon } from 'lucide-react'
 import Text from '@/components/ui/Text'
 import { useTranslation } from 'react-i18next'
-
-// Shared by the visible label and the edit button's accessible name (and
-// mirrored by PropertyEditDialog's title) so a screen reader announces the
-// same translated name the user sees. Unknown names fall back to the raw key.
-const getPropertyNameTranslation = (t: (key: string) => string, propName: string): string => {
-  const translationKey = `graphPanel.propertiesView.node.propertyNames.${propName}`
-  const translation = t(translationKey)
-  return translation === translationKey ? propName : translation
-}
+import { getPropertyNameTranslation } from './propertyNames'
 
 interface PropertyNameProps {
   name: string
