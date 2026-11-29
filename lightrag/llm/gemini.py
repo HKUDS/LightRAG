@@ -472,6 +472,9 @@ async def gemini_complete_if_cache(
             responses are retried up to three attempts first; the last
             attempt's exception is raised as-is, never wrapped in
             ``tenacity.RetryError``.
+        With ``stream=True``, a failure before the first chunk is retried the
+        same way and raised by the await; a later failure comes from the
+        iterator and is not retried.
     """
     key = _ensure_api_key(api_key)
     # Convert timeout from seconds to milliseconds for Gemini API; <= 0 or
@@ -545,6 +548,20 @@ async def gemini_complete_if_cache(
         request_kwargs["config"] = config_obj
 
     if stream:
+        # The SDK request starts on first iteration, so fetch one chunk inside
+        # this retry-decorated coroutine. Later failures stay with the consumer
+        # to avoid duplicating output.
+        stream_iter = await client.aio.models.generate_content_stream(**request_kwargs)
+        head = []
+        async for chunk in stream_iter:
+            head.append(chunk)
+            break
+
+        async def _stream_with_first_chunk() -> AsyncIterator[Any]:
+            for chunk in head:
+                yield chunk
+            async for chunk in stream_iter:
+                yield chunk
 
         async def _async_stream() -> AsyncIterator[str]:
             # COT state tracking for streaming
@@ -556,12 +573,7 @@ async def gemini_complete_if_cache(
             thought_decoder = StreamingUnicodeDecoder()
 
             try:
-                # Use native async streaming from genai SDK
-                # Note: generate_content_stream returns Awaitable[AsyncIterator], need to await first
-                stream_iter = await client.aio.models.generate_content_stream(
-                    **request_kwargs
-                )
-                async for chunk in stream_iter:
+                async for chunk in _stream_with_first_chunk():
                     usage = getattr(chunk, "usage_metadata", None)
                     if usage is not None:
                         usage_metadata = usage
