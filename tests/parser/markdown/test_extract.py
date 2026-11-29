@@ -286,6 +286,9 @@ def test_indented_fence_example_preserves_later_heading_and_table(indent, later_
         "# Installation\n\n"
         f"{indent}~~~python\n"
         f"{indent}import lightrag\n"
+        f"{indent}| a | b |\n"
+        f"{indent}| --- | --- |\n"
+        f"{indent}![example](missing.png)\n"
         f"{later_fence}\n"
         "## Usage\n\n"
         "| Mode | Value |\n"
@@ -294,7 +297,10 @@ def test_indented_fence_example_preserves_later_heading_and_table(indent, later_
     )
     ex = _extract(md)
     assert [block["heading"] for block in ex.blocks] == ["Installation", "Usage"]
+    # The unclosed example stays verbatim up to the dedent: no payload from it.
     assert f"{indent}~~~python\n{indent}import lightrag" in ex.blocks[0]["content"]
+    assert f"{indent}![example](missing.png)" in ex.blocks[0]["content"]
+    assert not ex.drawings
     (table,) = ex.tables.values()
     assert table["rows"] == [["Engine", "native"]]
 

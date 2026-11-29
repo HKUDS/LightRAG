@@ -768,13 +768,22 @@ def extract_markdown(
                     fence = None
             i += 1
             continue
-        if fence_match and (
-            len(fence_match.group(1).expandtabs(4)) <= _FENCE_MAX_INDENT
-            or i in closable_indented
-        ):
-            fence = (fence_match.group(2)[0], len(fence_match.group(2)))
+        if fence_match:
+            if (
+                len(fence_match.group(1).expandtabs(4)) <= _FENCE_MAX_INDENT
+                or i in closable_indented
+            ):
+                fence = (fence_match.group(2)[0], len(fence_match.group(2)))
+                cur_lines.append(line)
+                i += 1
+                continue
+            # An unclosed over-indented fence is an indented code example: keep
+            # it verbatim until a non-blank line dedents below four columns.
             cur_lines.append(line)
             i += 1
+            while i < n and _in_indented_run(lines[i]):
+                cur_lines.append(lines[i])
+                i += 1
             continue
 
         # --- ATX heading ---------------------------------------------------
@@ -872,8 +881,9 @@ def extract_markdown(
 # list model, though, and a fence nested in a list item is routinely indented by
 # four or more columns (Python-Markdown / MkDocs require it). So an opener
 # indented past the limit still opens when a later line closes it -- the list
-# case, whose content then stays verbatim -- and is text otherwise, so an
-# unclosed indented fence example cannot swallow the rest of the document.
+# case, whose content then stays verbatim. Otherwise it starts an indented code
+# example, kept verbatim until the text dedents, so an unclosed indented fence
+# example cannot swallow the rest of the document.
 #
 # Accepted residue: a closer is matched at any indent. Without a list model a
 # four-space marker inside a top-level fence (literal text in CommonMark) cannot
@@ -881,6 +891,15 @@ def extract_markdown(
 # lets the few literal lines after it be read as structure; refusing the closer
 # would leave a list-nested fence open and swallow the rest of the document.
 _FENCE_MAX_INDENT = 3
+
+
+def _in_indented_run(line: str) -> bool:
+    """Whether ``line`` continues an indented code run (blank, or 4+ columns)."""
+    body = line.lstrip()
+    if not body:
+        return True
+    indent = line[: len(line) - len(body)]
+    return len(indent.expandtabs(4)) > _FENCE_MAX_INDENT
 
 
 def _closable_indented_openers(matches: list[re.Match[str] | None]) -> set[int]:
