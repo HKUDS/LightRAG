@@ -173,29 +173,58 @@ async def test_malformed_completion_raises_invalid_response_error(
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize("content", ["", "   "], ids=["empty", "whitespace"])
-async def test_empty_content_raises_invalid_response_error(
-    zhipu_module, install_client, content
+# Whitespace-only content: it also covers "", and pins the ``.strip()``.
+@pytest.mark.parametrize(
+    "content, finish_reason, error_name, attempts, fragment",
+    [
+        pytest.param(
+            "   ",
+            "stop",
+            "InvalidResponseError",
+            1,
+            "model produced no output",
+            id="empty-stop-fails-once",
+        ),
+        pytest.param(
+            "   ",
+            "length",
+            "EmptyTruncatedResponseError",
+            1,
+            "token limit",
+            id="empty-length-fails-once",
+        ),
+        # An inference fault, not a verdict: retried, and the interrupted tail
+        # is never returned.
+        pytest.param(
+            "interrupted tail",
+            "network_error",
+            "TransientZhipuResponseError",
+            3,
+            "finish_reason=network_error",
+            id="network-error-retried",
+        ),
+    ],
+)
+async def test_unusable_completion_type_selects_retry_policy(
+    zhipu_module,
+    install_client,
+    content,
+    finish_reason,
+    error_name,
+    attempts,
+    fragment,
 ):
-    calls = install_client(response=_completion(content, "stop"))
+    calls = install_client(response=_completion(content, finish_reason))
+    expected = (
+        EmptyTruncatedResponseError
+        if error_name == "EmptyTruncatedResponseError"
+        else getattr(zhipu_module, error_name)
+    )
 
-    with pytest.raises(
-        zhipu_module.InvalidResponseError, match="Received empty content"
-    ) as exc:
+    with pytest.raises(expected) as exc:
         await zhipu_module.zhipu_complete_if_cache(prompt="hello", api_key="test-key")
 
-    assert "finish_reason=stop" in str(exc.value)
-    assert len(calls) == 1
-
-
-@pytest.mark.parametrize("content", ["", "   "], ids=["empty", "whitespace"])
-async def test_empty_length_finish_reason_raises_empty_truncated_error(
-    zhipu_module, install_client, content
-):
-    calls = install_client(response=_completion(content, "length"))
-
-    with pytest.raises(EmptyTruncatedResponseError, match="token limit") as exc:
-        await zhipu_module.zhipu_complete_if_cache(prompt="hello", api_key="test-key")
-
-    assert "finish_reason=length" in str(exc.value)
-    assert len(calls) == 1
+    assert type(exc.value) is expected
+    assert fragment in str(exc.value)
+    assert f"finish_reason={finish_reason}" in str(exc.value)
+    assert len(calls) == attempts

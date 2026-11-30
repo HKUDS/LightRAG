@@ -47,14 +47,23 @@ class InvalidResponseError(Exception):
     Declared per binding, as in ``lightrag.llm.anthropic`` / ``gemini`` /
     ``ollama``, so importing one binding never drags in another's setup.
 
-    Deliberately absent from the retry predicate below: that predicate only
-    matches zai-sdk connection and transient-status errors, so a malformed
+    Deliberately absent from the retry predicate below, so a malformed
     successful response fails after ONE request here, as in anthropic and
-    ollama. A fresh attempt cannot change a response the provider already
-    accepted as successful.
+    ollama. The one exception is the ``TransientZhipuResponseError``
+    subclass, which the predicate does match.
     """
 
     pass
+
+
+class TransientZhipuResponseError(InvalidResponseError):
+    """A completion Zhipu ended with ``finish_reason="network_error"``.
+
+    Zhipu documents that value as a model inference fault (模型推理异常),
+    not a verdict on the content, so unlike its parent this one IS matched
+    by the retry predicate: a fresh attempt can succeed. Any text it carried
+    is the tail of an interrupted generation and is never returned.
+    """
 
 
 def _build_client(client_cls, api_key: Optional[str]):
@@ -84,12 +93,15 @@ _RETRYABLE_STATUS_CODES = frozenset({408, 409, 429})
 
 
 def _is_retryable_zhipu_error(error: BaseException) -> bool:
-    """tenacity predicate: retry zai-sdk connection errors and transient statuses.
+    """tenacity predicate: retry zai-sdk connection errors, transient statuses
+    and ``network_error`` completions (``TransientZhipuResponseError``).
 
     zai-sdk raises its own exception types, never openai's. ``APITimeoutError``
     subclasses ``APIConnectionError``; ``APIConnectionError`` is exported only
     from ``zai.core._errors``, not from ``zai.core``.
     """
+    if isinstance(error, TransientZhipuResponseError):
+        return True
     try:
         from zai.core._errors import APIConnectionError, APIStatusError
     except ImportError:
@@ -335,6 +347,13 @@ async def zhipu_complete_if_cache(
         )
         logger.error(error_message)
         raise ContentPolicyViolationError(error_message)
+    if finish_reason == "network_error":
+        error_message = (
+            "Zhipu response interrupted by a model inference fault "
+            f"(finish_reason=network_error, content_len={len(content)}); retrying"
+        )
+        logger.warning(error_message)
+        raise TransientZhipuResponseError(error_message)
 
     if enable_cot and reasoning_content.strip():
         if content:
