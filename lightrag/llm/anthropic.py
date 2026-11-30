@@ -468,69 +468,6 @@ async def anthropic_complete(
     )
 
 
-# Claude 3 Opus specific completion
-async def claude_3_opus_complete(
-    prompt: str,
-    system_prompt: str | None = None,
-    history_messages: list[dict[str, Any]] | None = None,
-    enable_cot: bool = False,
-    **kwargs: Any,
-) -> Union[str, AsyncIterator[str]]:
-    apply_llm_timeout(kwargs)
-    if history_messages is None:
-        history_messages = []
-    return await anthropic_complete_if_cache(
-        "claude-3-opus-20240229",
-        prompt,
-        system_prompt=system_prompt,
-        history_messages=history_messages,
-        enable_cot=enable_cot,
-        **kwargs,
-    )
-
-
-# Claude 3 Sonnet specific completion
-async def claude_3_sonnet_complete(
-    prompt: str,
-    system_prompt: str | None = None,
-    history_messages: list[dict[str, Any]] | None = None,
-    enable_cot: bool = False,
-    **kwargs: Any,
-) -> Union[str, AsyncIterator[str]]:
-    apply_llm_timeout(kwargs)
-    if history_messages is None:
-        history_messages = []
-    return await anthropic_complete_if_cache(
-        "claude-3-sonnet-20240229",
-        prompt,
-        system_prompt=system_prompt,
-        history_messages=history_messages,
-        enable_cot=enable_cot,
-        **kwargs,
-    )
-
-
-# Claude 3 Haiku specific completion
-async def claude_3_haiku_complete(
-    prompt: str,
-    system_prompt: str | None = None,
-    history_messages: list[dict[str, Any]] | None = None,
-    enable_cot: bool = False,
-    **kwargs: Any,
-) -> Union[str, AsyncIterator[str]]:
-    apply_llm_timeout(kwargs)
-    if history_messages is None:
-        history_messages = []
-    return await anthropic_complete_if_cache(
-        "claude-3-haiku-20240307",
-        prompt,
-        system_prompt=system_prompt,
-        history_messages=history_messages,
-        enable_cot=enable_cot,
-        **kwargs,
-    )
-
-
 # Backward-compatibility shim: the previous embedding implementation lived in
 # this module under the (misleading) name ``anthropic_embed`` even though it
 # called Voyage AI under the hood. The real implementation now lives in
