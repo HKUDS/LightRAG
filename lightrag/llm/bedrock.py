@@ -193,10 +193,11 @@ def _converse_usage_counts(usage: dict[str, Any]) -> dict[str, int]:
     With prompt caching, Converse reports ``inputTokens`` for the uncached
     tokens only; cache reads and writes arrive in ``cacheReadInputTokens`` and
     ``cacheWriteInputTokens``. ``prompt_tokens`` is the whole prompt, the same
-    meaning it has for the OpenAI and Gemini bindings, and the cache-read share
-    goes to ``cached_prompt_tokens``. Without cache fields the counts are
-    exactly what Converse reported, and ``cached_prompt_tokens`` is left out so
-    "provider did not say" stays distinguishable from "no hit".
+    meaning it has for the OpenAI and Gemini bindings, and the cache reads and
+    writes also go to ``cached_prompt_tokens`` and ``cache_creation_tokens``,
+    as for the Anthropic binding. Without cache fields the counts are exactly
+    what Converse reported. A cache count Converse does not report is left out
+    so "provider did not say" stays distinguishable from "no hit".
     """
     counts = {
         "prompt_tokens": usage.get("inputTokens", 0),
@@ -211,6 +212,8 @@ def _converse_usage_counts(usage: dict[str, Any]) -> dict[str, int]:
     counts["total_tokens"] = counts["prompt_tokens"] + counts["completion_tokens"]
     if cache_read is not None:
         counts["cached_prompt_tokens"] = cache_read
+    if cache_write is not None:
+        counts["cache_creation_tokens"] = cache_write
     return counts
 
 
@@ -273,7 +276,8 @@ async def bedrock_complete_if_cache(
       entity-extraction prompt is) is written once and read afterwards. Claude
       models on Bedrock do not cache without a checkpoint. A prefix under the
       model's minimum (512 to 4,096 tokens) is simply not cached; read
-      ``cached_prompt_tokens`` from the ``token_tracker`` to verify.
+      ``cached_prompt_tokens`` / ``cache_creation_tokens`` from the
+      ``token_tracker`` to verify.
     - Off by default: a cache write costs more than a plain input token.
     - Turn it on for the ``extract`` role only (on the API server,
       ``EXTRACT_BEDROCK_LLM_CACHE_SYSTEM_PROMPT=true``). The query roles put

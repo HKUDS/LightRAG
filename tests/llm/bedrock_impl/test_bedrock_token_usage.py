@@ -76,6 +76,7 @@ class _Session:
                 "completion_tokens": 4,
                 "total_tokens": 1514,
                 "cached_prompt_tokens": 1500,
+                "cache_creation_tokens": 0,
             },
             [{"text": "rules"}, {"cachePoint": {"type": "default"}}],
             id="cache-read",
@@ -83,7 +84,12 @@ class _Session:
         pytest.param(
             {"cacheWriteInputTokens": 1500},
             True,
-            {"prompt_tokens": 1510, "completion_tokens": 4, "total_tokens": 1514},
+            {
+                "prompt_tokens": 1510,
+                "completion_tokens": 4,
+                "total_tokens": 1514,
+                "cache_creation_tokens": 1500,
+            },
             [{"text": "rules"}, {"cachePoint": {"type": "default"}}],
             id="cache-write-only",
         ),
