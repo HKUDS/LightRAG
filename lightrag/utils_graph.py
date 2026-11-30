@@ -1815,8 +1815,11 @@ async def _edit_entity_impl(
             f"`{original_entity_name}` to `{entity_name}`: {e}. The rename is "
             "durable -- the knowledge graph (the authoritative source) already "
             "carries the new name, so re-issuing the rename is refused -- but the "
-            "vector storage may not mirror it yet. No data is lost. Stop the "
-            "LightRAG server and run the offline rebuild tool "
+            "vector storage may not mirror it yet. No data is lost. A vector "
+            "backend that buffers its writes (NanoVectorDB) keeps them and "
+            "publishes them on this process's next successful flush. If the "
+            "records are still stale after that, or the server restarted "
+            "first, stop the LightRAG server and run the offline rebuild tool "
             "(lightrag-rebuild-vdb) to restore consistency."
         ) from e
 

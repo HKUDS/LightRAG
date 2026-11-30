@@ -812,10 +812,10 @@ class TestADurableRenameIsNeverReportedAsNotHavingHappened:
     """
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("store", ["entities_vdb", "relationships_vdb"])
-    async def test_a_failed_vector_flush_after_the_rename_is_typed(self, rag, store):
+    async def test_a_failed_vector_flush_after_the_rename_is_typed(self, rag):
+        # One store is enough: both vector stores are flushed by the same call.
         boom = _Boom("embedding backend timed out")
-        getattr(rag, store).flush_error = boom
+        rag.entities_vdb.flush_error = boom
 
         with pytest.raises(VectorStorageConsistencyError) as excinfo:
             await rag.rename()
