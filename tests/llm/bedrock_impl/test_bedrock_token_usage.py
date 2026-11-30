@@ -1,6 +1,6 @@
 """Offline tests for Bedrock token usage tracking."""
 
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -93,6 +93,10 @@ async def test_non_streaming_usage_is_tracked_without_reaching_sdk(
     cache_fields, cache_system_prompt, expected, system
 ):
     tracker = TokenTracker()
+    # Spy on the raw payload: TokenTracker drops a None cache count, so only
+    # the payload shows whether an unreported count was left out.
+    add_usage = MagicMock(wraps=tracker.add_usage)
+    tracker.add_usage = add_usage
     client = _Client(
         {
             "output": {"message": {"content": [{"text": "answer"}]}},
@@ -119,6 +123,7 @@ async def test_non_streaming_usage_is_tracked_without_reaching_sdk(
         )
 
     assert result == "answer"
+    assert add_usage.call_args.args[0] == expected
     assert tracker.get_usage() == {**expected, "call_count": 1}
     assert client.request["system"] == system
     assert "token_tracker" not in client.request
