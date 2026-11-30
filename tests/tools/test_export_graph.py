@@ -86,6 +86,9 @@ class FakeGraph:
             raise TimeoutError("no free connection while the label cursor is open")
         return {n: dict(self._nodes[n]) for n in node_ids if n in self._nodes}
 
+    async def finalize(self):
+        pass
+
     async def iter_edges(self, batch_size):
         if self._fail_edges:
             raise RuntimeError("edge read failed")
@@ -176,7 +179,7 @@ async def test_nodes_are_read_after_the_label_cursor_closes(tmp_path):
     assert report.nodes == 5
 
 
-async def test_concurrent_changes_are_reported(tmp_path):
+async def test_concurrent_changes_are_reported(tmp_path, monkeypatch, capsys):
     fake = FakeGraph(
         ["a", "b", "gone", "a"],  # "a" listed twice; "gone" deleted mid-export
         {"a": {"entity_id": "a"}, "b": {"entity_id": "b"}},
@@ -187,9 +190,21 @@ async def test_concurrent_changes_are_reported(tmp_path):
         ],
     )
 
-    report = await eg.export_graph(fake, str(tmp_path / "out"))
+    async def _build(backend, workspace):
+        return fake
 
-    assert report.as_dict() | {"files": []} == {
+    monkeypatch.setattr(eg, "_build_graph_storage", _build)
+
+    # Through the CLI: the summary must stay parseable JSON on stdout, with
+    # the inconsistency warning on stderr only.
+    code = await eg._async_main(
+        _args(output=str(tmp_path / "out"), graph_storage="FakeGraph")
+    )
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "graph changed during the export" in captured.err
+    assert json.loads(captured.out) | {"files": []} == {
         "graph_storage": "FakeGraph",
         "workspace": "fake",
         "format": "jsonl",

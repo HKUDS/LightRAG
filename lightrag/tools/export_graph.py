@@ -25,7 +25,10 @@ Rules a caller must know:
   exported.
 - Output files are written under a ``.partial`` name and renamed only when
   the whole export succeeded; an existing output is refused unless
-  ``--overwrite`` is given.
+  ``--overwrite`` is given. The two csv files are renamed one at a time, so a
+  failure between the renames leaves a mixed pair (and a non-zero exit).
+- The CLI prints the summary as JSON on stdout and any warning on stderr, so
+  stdout stays parseable.
 
 See ``lightrag/tools/README_EXPORT_GRAPH.md`` for formats and examples.
 """
@@ -38,6 +41,7 @@ import csv
 import json
 import os
 import sqlite3
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -538,6 +542,11 @@ async def export_graph(
         report.replaced_xml_chars = getattr(writer, "replaced", 0)
         for stream in streams:
             stream.close()
+        # Each file is replaced on its own; there is no atomic rename of a
+        # pair. If a later rename of a csv export fails, nodes.csv is new and
+        # edges.csv still the previous run's -- an accepted residue, healed by
+        # re-running with --overwrite, and never silent: the error propagates
+        # and the CLI exits non-zero. See README_EXPORT_GRAPH.md, Output files.
         for partial, final in zip(partials, finals):
             os.replace(partial, final)
         report.files = finals
@@ -653,7 +662,8 @@ async def _async_main(args: argparse.Namespace) -> int:
     if not report.consistent:
         print(
             "warning: the graph changed during the export (see vanished_nodes / "
-            "dangling_edges); stop writers and re-run for a consistent copy"
+            "dangling_edges); stop writers and re-run for a consistent copy",
+            file=sys.stderr,
         )
     return 0
 

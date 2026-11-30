@@ -37,7 +37,8 @@ GraphML file under `WORKING_DIR`.
 | `--batch-size` | `500` | labels or edges per storage call |
 | `--overwrite` | off | replace existing output files |
 
-The summary is printed as JSON on stdout. Exit code `0` means the files were
+The summary is printed as JSON on stdout; the warning for an inconsistent
+export (see *Consistency*) goes to stderr, so stdout always parses. Exit code `0` means the files were
 written; `1` means the graph storage could not be initialized; `2` means the
 export was refused (existing output, or a backend without batch iteration).
 
@@ -126,6 +127,13 @@ Files are written under a `.partial` name and renamed only when the whole
 export succeeded, so an interrupted or failed run never leaves a file that
 looks complete and never replaces an earlier export. An existing output file
 is refused unless `--overwrite` is given.
+
+The one exception is the rename step of a `csv` export: `nodes.csv` and
+`edges.csv` are renamed one after the other, and no filesystem renames a pair
+atomically. If the second rename fails, `nodes.csv` is from the new run and
+`edges.csv` still from the previous one. The run then fails with the error and
+a non-zero exit code; re-run with `--overwrite` to replace both. `jsonl` and
+`graphml` write a single file and are not affected.
 
 ## Memory
 
