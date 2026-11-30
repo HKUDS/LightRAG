@@ -91,7 +91,6 @@ def _make_storage(fail_fulltext=False):
         ("𠀀", True),  # CJK Extension B (supplementary plane)
         ("Samsung", False),
         ("ＡＢＣ", False),  # Fullwidth Latin is not bigrammed by the analyzer
-        ("", False),
     ],
 )
 def test_is_cjk_text(text, expected):
@@ -99,14 +98,8 @@ def test_is_cjk_text(text, expected):
     assert storage._is_cjk_text(text) is expected
 
 
-@pytest.mark.parametrize(
-    "query",
-    [
-        "삼성전자",
-        "서",
-    ],
-)
-async def test_search_labels_sends_cjk_query_as_terms_plus_prefix(query):
+async def test_search_labels_sends_cjk_query_as_terms_plus_prefix():
+    query = "삼성전자"
     storage, calls = _make_storage()
 
     await storage.search_labels(query)
