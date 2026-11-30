@@ -1154,8 +1154,18 @@ class _PipelineMixin:
 
         # ``ids`` outranks ``docs_format`` by design: explicit ids mark the
         # SDK raw direct-insert path (ainsert), which always enqueues the
-        # sanitized body as RAW. Keep HTML escapes and URL query strings
-        # literal, as on the upload path.
+        # body as RAW. pending_parse (server upload) never passes ids, so the
+        # two never legitimately combine.
+        #
+        # RAW bodies get the upload path's cleanup (control characters and
+        # surrogates removed, outer whitespace trimmed) and are never
+        # ``html.unescape``d: ``&section=2`` in a URL and ``&lt;b&gt;`` in a
+        # code sample are the document's own text. Accepted residue: text
+        # stored by an earlier release had its entities decoded, so the same
+        # text inserted again now hashes differently -- content deduplication
+        # and the content-derived doc id do not match the old row, and a second
+        # copy is created rather than anything being lost. Delete the old
+        # document to drop the copy.
         if ids is not None or docs_format == FULL_DOCS_FORMAT_RAW:
             for i, doc in enumerate(input):
                 cleaned_content = strip_control_characters(doc).strip()

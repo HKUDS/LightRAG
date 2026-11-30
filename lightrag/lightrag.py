@@ -3347,7 +3347,13 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # (failure finalization must not persist partial work).
         op_failed = False
         try:
-            # Clean input text without decoding literal HTML escapes.
+            # Clean input text without decoding literal HTML escapes (same
+            # cleanup as apipeline_enqueue_documents). Ids hash the cleaned
+            # text, so for text containing entities an operation journaled by a
+            # release that still decoded them is not this one: retried with the
+            # same doc_id it is refused as a DIFFERENT operation until
+            # /documents/scan rolls the old journal back; without a doc_id it
+            # targets a new document key instead.
             full_text = strip_control_characters(full_text).strip()
             text_chunks = [
                 strip_control_characters(chunk).strip() for chunk in text_chunks
