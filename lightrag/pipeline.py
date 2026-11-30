@@ -1154,27 +1154,19 @@ class _PipelineMixin:
 
         # ``ids`` outranks ``docs_format`` by design: explicit ids mark the
         # SDK raw direct-insert path (ainsert), which always enqueues the
-        # sanitized body as RAW. pending_parse (server upload) never passes
-        # ids, so the two never legitimately combine.
-        if ids is not None:
+        # sanitized body as RAW. Keep HTML escapes and URL query strings
+        # literal, as on the upload path.
+        if ids is not None or docs_format == FULL_DOCS_FORMAT_RAW:
             for i, doc in enumerate(input):
-                cleaned_content = sanitize_text_for_encoding(doc)
-                _add_content(
-                    i,
-                    cleaned_content,
-                    FULL_DOCS_FORMAT_RAW,
-                )
-        elif docs_format == FULL_DOCS_FORMAT_PENDING_PARSE:
+                cleaned_content = strip_control_characters(doc).strip()
+                _add_content(i, cleaned_content, FULL_DOCS_FORMAT_RAW)
+        else:
             for i, doc in enumerate(input):
                 _add_content(
                     i,
                     doc or "",
                     FULL_DOCS_FORMAT_PENDING_PARSE,
                 )
-        else:
-            for i, doc in enumerate(input):
-                cleaned_content = sanitize_text_for_encoding(doc)
-                _add_content(i, cleaned_content, FULL_DOCS_FORMAT_RAW)
 
         # 2. Generate document initial status (without content)
         def _initial_doc_status(

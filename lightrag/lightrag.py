@@ -221,7 +221,7 @@ from lightrag.utils import (
     priority_limit_async_func_call,
     bind_embedding_timeout,
     bind_rerank_timeout,
-    sanitize_text_for_encoding,
+    strip_control_characters,
     check_storage_env_vars,
     generate_track_id,
     get_content_summary,
@@ -3347,9 +3347,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # (failure finalization must not persist partial work).
         op_failed = False
         try:
-            # Clean input texts
-            full_text = sanitize_text_for_encoding(full_text)
-            text_chunks = [sanitize_text_for_encoding(chunk) for chunk in text_chunks]
+            # Clean input text without decoding literal HTML escapes.
+            full_text = strip_control_characters(full_text).strip()
+            text_chunks = [
+                strip_control_characters(chunk).strip() for chunk in text_chunks
+            ]
             file_path = normalize_document_file_path("")
 
             # Process cleaned texts
@@ -5515,9 +5517,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     concurrently with a document being chunked.
                     """
                     for chunk_data in custom_chunks:
-                        chunk_content = sanitize_text_for_encoding(
+                        chunk_content = strip_control_characters(
                             chunk_data["content"]
-                        )
+                        ).strip()
                         source_id = chunk_data["source_id"]
                         file_path = normalize_document_file_path(
                             chunk_data.get("file_path", "custom_kg")
