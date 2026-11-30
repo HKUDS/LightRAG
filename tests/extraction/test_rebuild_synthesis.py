@@ -286,7 +286,11 @@ async def test_rebuild_single_relationship_keyword_deduplication_and_formatting(
     )
 
     updated_edge = await graph.get_edge("A", "B")
-    assert updated_edge["keywords"] == "AI, Deep Learning, Machine Learning"
+    # Joined like ingestion (no space after the comma), in the graph and in
+    # the relation's vector content alike.
+    assert updated_edge["keywords"] == "AI,Deep Learning,Machine Learning"
+    (record,) = relationships_vdb.data.values()
+    assert record["content"].startswith("AI,Deep Learning,Machine Learning\tA\nB\n")
 
 
 @pytest.mark.asyncio

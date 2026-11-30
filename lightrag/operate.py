@@ -2660,8 +2660,10 @@ async def _rebuild_single_relationship(
         if kw_str:
             all_keywords.update(k.strip() for k in kw_str.split(",") if k.strip())
 
+    # Joined exactly as _merge_edges_then_upsert joins them, so a rebuilt
+    # relation stores and embeds the same keyword string ingestion wrote.
     combined_keywords = (
-        ", ".join(sorted(all_keywords))
+        ",".join(sorted(all_keywords))
         if all_keywords
         else current_relationship.get("keywords", "")
     )

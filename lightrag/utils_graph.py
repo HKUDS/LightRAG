@@ -1363,7 +1363,7 @@ async def _edit_entity_impl(
             # payload could not be completed" class of failure.
             try:
                 content = _truncate_vdb_content(
-                    f"{normalized_src}\t{normalized_tgt}\n{keywords}\n{description}",
+                    f"{keywords}\t{normalized_src}\n{normalized_tgt}\n{description}",
                     relationships_vdb.global_config,
                     f"relation:{normalized_src}-{normalized_tgt}",
                 )
@@ -2263,7 +2263,7 @@ async def aedit_relation(
             new_edge_data["weight"] = weight
 
             content = _truncate_vdb_content(
-                f"{source_entity}\t{target_entity}\n{keywords}\n{description}",
+                f"{keywords}\t{source_entity}\n{target_entity}\n{description}",
                 relationships_vdb.global_config,
                 f"relation:{source_entity}-{target_entity}",
             )
