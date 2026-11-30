@@ -71,6 +71,23 @@ class InvalidResponseError(Exception):
 _DEFAULT_MAX_RETRIES = 4
 
 
+def _refusal_error(stop_details: Any) -> ContentPolicyViolationError:
+    """Build the error for ``stop_reason="refusal"``, naming the category.
+
+    ``stop_details`` (``{type: "refusal", category, explanation}``) is absent on
+    older API versions; the category is reported only when present.
+    """
+    category = getattr(stop_details, "category", None)
+    if category is None and isinstance(stop_details, dict):
+        category = stop_details.get("category")
+    detail = "stop_reason=refusal"
+    if category:
+        detail = f"{detail}, category={category}"
+    return ContentPolicyViolationError(
+        f"Anthropic API refused to generate a response ({detail})"
+    )
+
+
 def _tracker_usage(read: Any) -> dict[str, int]:
     """Map Anthropic usage fields to the TokenTracker shape.
 
@@ -340,13 +357,10 @@ async def anthropic_complete_if_cache(
             content = "".join(text_blocks) if text_blocks else None
             stop_reason = getattr(response, "stop_reason", None)
             if stop_reason == "refusal":
-                # The model declined on safety grounds. Raised regardless of
+                # Anthropic's safety classifiers declined. Raised regardless of
                 # any text that survived: flagged partial output must never be
                 # returned or cached as a complete answer.
-                raise ContentPolicyViolationError(
-                    "Anthropic API refused to generate a response "
-                    f"(stop_reason={stop_reason})"
-                )
+                raise _refusal_error(getattr(response, "stop_details", None))
             hit_context_limit = stop_reason == "model_context_window_exceeded"
             truncated = stop_reason == "max_tokens" or hit_context_limit
             if content is None or (truncated and not content.strip()):
@@ -419,14 +433,12 @@ async def anthropic_complete_if_cache(
                 # ``message_delta`` carries the terminal stop_reason. Raise
                 # before yielding more text: a refusal must reach the consumer
                 # as an error, never as a completed stream.
-                if (
-                    getattr(getattr(event, "delta", None), "stop_reason", None)
-                    == "refusal"
-                ):
-                    raise ContentPolicyViolationError(
-                        "Anthropic API refused to generate a response "
-                        "(stop_reason=refusal)"
-                    )
+                delta = getattr(event, "delta", None)
+                if getattr(delta, "stop_reason", None) == "refusal":
+                    # The request is billed: count what it spent first.
+                    if token_tracker and usage_counts:
+                        token_tracker.add_usage(_tracker_usage(usage_counts.get))
+                    raise _refusal_error(getattr(delta, "stop_details", None))
                 content = (
                     event.delta.text
                     if hasattr(event, "delta")
