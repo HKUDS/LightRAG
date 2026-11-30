@@ -64,6 +64,47 @@ When using the server, select backends through the usual `LIGHTRAG_*_STORAGE`
 settings. For direct library use, select them on the `LightRAG` instance.
 Credentials belong in the deployment's secret configuration, not in source.
 
+## Upgrading LightRAG
+
+A LightRAG release can add tables, columns, indexes or data migrations. Runtime
+workers in this mode cannot apply them, so every upgrade is an administrator
+step performed before the new workers start:
+
+1. Stop every worker of the deployment and back up the database. Rolling
+   upgrades are not supported: a new worker refuses a schema that has not been
+   upgraded yet, and the provisioning run below must not race running writers.
+2. Repeat steps 2 and 3 of *Administrator provisioning* with the **new**
+   LightRAG version and `POSTGRES_AUTO_MIGRATE=true`: once per workspace with
+   pending migrations, and once per embedding model and dimension in use.
+3. Grant the runtime role access to any table that run created. To avoid
+   granting table by table on every upgrade, let the role that provisions the
+   tables set default privileges once (role names are examples):
+
+   ```sql
+   ALTER DEFAULT PRIVILEGES FOR ROLE lightrag_admin IN SCHEMA public
+       GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO lightrag_runtime;
+   ```
+
+   This covers only tables `lightrag_admin` creates afterwards; grant existing
+   tables explicitly.
+4. Start the new workers with `POSTGRES_AUTO_MIGRATE=false`.
+
+Switching to another embedding model or dimension is also a schema change: its
+model-specific vector tables must be provisioned and granted (steps 2 and 3)
+before workers use it.
+
+If a worker refuses to start, the error names the table and what it lacks:
+
+- *not visible to the runtime role*: the table is missing, outside the runtime
+  `search_path`, or in a schema the role has no `USAGE` on. Check the
+  provisioning run's database and search path, then the grants.
+- *requires schema USAGE and table SELECT, INSERT, UPDATE, DELETE grants*:
+  complete step 3.
+- A missing column, index, extension, an incomplete legacy migration, legacy
+  LLM cache keys or noncanonical graph edges: the provisioning run did not
+  complete with this version for that workspace or model. Rerun step 2 and
+  inspect its log.
+
 ## Startup compatibility checks
 
 Startup uses read-only PostgreSQL catalogs and queries. It never attempts
