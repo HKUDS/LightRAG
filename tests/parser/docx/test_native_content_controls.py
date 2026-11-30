@@ -303,13 +303,25 @@ def _table_with_bibliography_cell(document, other: str | None):
                 f'<m:oMath xmlns:m="{_M_NS}"><m:r><m:t>E=mc^2</m:t></m:r></m:oMath>'
             )
         )
+    elif other in ("placeholder", "toc"):
+        cell = table.cell(0, 0)
+        cell.text = "Click or tap here to enter text."
+        if other == "placeholder":
+            _wrap(cell.paragraphs[0]._p, placeholder=True)
+        else:
+            _wrap(cell.paragraphs[0]._p, gallery="Table of Contents")
 
 
-def test_table_holding_only_a_bibliography_is_a_references_block(tmp_path) -> None:
+@pytest.mark.parametrize("other", [None, "placeholder", "toc"])
+def test_table_holding_only_a_bibliography_is_a_references_block(
+    tmp_path, other
+) -> None:
+    # A placeholder or TOC cell is left out of extraction (see
+    # test_cell_paragraph_in_block_control), so it does not keep the table body.
     document = Document()
     document.add_heading("Conclusion", level=1)
     document.add_paragraph("We conclude.")
-    _table_with_bibliography_cell(document, other=None)
+    _table_with_bibliography_cell(document, other=other)
 
     blocks = _blocks(document, tmp_path)
 
