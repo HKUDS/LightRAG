@@ -152,17 +152,25 @@ def _collect_docx_inline_text(element, parts: list[str]) -> None:
 
 
 def _docx_cell_text(tc) -> str:
-    """Text of a ``w:tc`` element, one line per paragraph, like ``_Cell.text``."""
-    return "\n".join(
-        _docx_paragraph_text(paragraph)
-        for paragraph in _iter_docx_children(tc, frozenset({_W + "p"}))
-    )
+    """Text of a ``w:tc`` element, in document order: one line per paragraph,
+    like ``_Cell.text``, and one line per non-empty row of a table nested in
+    the cell, its cells joined by tabs."""
+    lines: list[str] = []
+    for block in _iter_docx_children(tc):
+        if block.tag == _W + "p":
+            lines.append(_docx_paragraph_text(block))
+        else:
+            lines.extend(
+                "\t".join(row)
+                for row in _docx_table_grid_rows(block)
+                if any(cell for cell in row)
+            )
+    return "\n".join(lines)
 
 
 def _extract_docx(file_bytes: bytes) -> str:
     """Extract DOCX content including tables in document order (synchronous)."""
     from docx import Document  # type: ignore
-    from docx.table import Table  # type: ignore
 
     docx_file = BytesIO(file_bytes)
     doc = Document(docx_file)
@@ -191,7 +199,7 @@ def _extract_docx(file_bytes: bytes) -> str:
             if content_parts and not in_table:
                 content_parts.append("")
             in_table = True
-            for row in _docx_table_grid_rows(Table(element, doc)):
+            for row in _docx_table_grid_rows(element):
                 row_text = [escape_cell(cell) for cell in row]
                 if any(cell for cell in row_text):
                     content_parts.append("\t".join(row_text))
@@ -212,8 +220,8 @@ def _docx_grid_skip(tr, tag: str) -> int:
         return 0
 
 
-def _docx_table_grid_rows(table) -> Iterator[list[str]]:
-    """Yield each row of a DOCX table as one text slot per layout-grid column.
+def _docx_table_grid_rows(tbl) -> Iterator[list[str]]:
+    """Yield each row of a ``w:tbl`` element as one text slot per grid column.
 
     - A row that starts or ends late (``w:gridBefore`` / ``w:gridAfter``)
       gets an empty slot for each skipped grid column, so its cells stay
@@ -236,7 +244,7 @@ def _docx_table_grid_rows(table) -> Iterator[list[str]]:
     from docx.oxml.ns import qn  # type: ignore
 
     above: dict[int, str] = {}
-    for tr in _iter_docx_children(table._tbl, frozenset({qn("w:tr")})):
+    for tr in _iter_docx_children(tbl, frozenset({qn("w:tr")})):
         row = [""] * _docx_grid_skip(tr, "w:gridBefore")
         current: dict[int, str] = {}
         for tc, hidden in _iter_docx_row_cells(tr):
