@@ -17,6 +17,7 @@ from tenacity import (
     retry,
     stop_after_attempt,
     wait_exponential,
+    retry_if_exception,
     retry_if_exception_type,
 )
 
@@ -199,6 +200,24 @@ def _handle_bedrock_exception(e: Exception, operation: str = "Bedrock API") -> N
     else:
         logging.error(f"{operation} unexpected error: {error_message}")
         raise BedrockError(f"Unexpected error: {error_message}")
+
+
+_RETRYABLE_BEDROCK_ERRORS = (
+    BedrockRateLimitError,
+    BedrockConnectionError,
+    BedrockTimeoutError,
+)
+
+
+def _embed_retry_unspent(exc: BaseException) -> bool:
+    """``bedrock_embed``'s retry predicate: a retryable error not yet retried.
+
+    The Titan path retries each request on its own and marks the error that
+    exhausts it, so the batch-level ``@retry`` does not resend the batch.
+    """
+    return isinstance(exc, _RETRYABLE_BEDROCK_ERRORS) and not getattr(
+        exc, "_bedrock_retries_spent", False
+    )
 
 
 @retry(
@@ -587,17 +606,61 @@ async def bedrock_complete(
     return result
 
 
+async def _titan_embed_one(
+    client: Any,
+    model: str,
+    model_id: str,
+    text: str,
+    embedding_dim: int | None,
+) -> list[float]:
+    """Embed one text with a Titan model, raising a classified Bedrock error."""
+    try:
+        if "v2" in model_id:
+            request_body: dict[str, Any] = {
+                "inputText": text,
+                "embeddingTypes": ["float"],
+            }
+            if embedding_dim is not None:
+                request_body["dimensions"] = embedding_dim
+            body = json.dumps(request_body)
+        elif "v1" in model_id:
+            body = json.dumps({"inputText": text})
+        else:
+            raise BedrockError(f"Model {model} is not supported!")
+
+        response = await client.invoke_model(
+            modelId=model,
+            body=body,
+            accept="application/json",
+            contentType="application/json",
+        )
+
+        response_body = await response.get("body").json()
+
+        # Validate response structure
+        if not response_body or "embedding" not in response_body:
+            raise BedrockError(
+                f"Invalid embedding response structure for text: {text[:50]}..."
+            )
+
+        embedding = response_body["embedding"]
+        if not embedding:
+            raise BedrockError(f"Received empty embedding for text: {text[:50]}...")
+
+        return embedding
+
+    except Exception as e:
+        # Convert to appropriate exception type
+        _handle_bedrock_exception(e, "Bedrock embedding (amazon, text chunk)")
+
+
 @wrap_embedding_func_with_attrs(
     embedding_dim=1024, max_token_size=8192, model_name="amazon.titan-embed-text-v2:0"
 )
 @retry(
     stop=stop_after_attempt(5),
     wait=wait_exponential(multiplier=1, min=4, max=60),
-    retry=(
-        retry_if_exception_type(BedrockRateLimitError)
-        | retry_if_exception_type(BedrockConnectionError)
-        | retry_if_exception_type(BedrockTimeoutError)
-    ),
+    retry=retry_if_exception(_embed_retry_unspent),
     # Surface the last attempt's own exception rather than tenacity.RetryError.
     reraise=True,
 )
@@ -688,50 +751,27 @@ async def bedrock_embed(
                 model_provider = model_parts[1]
 
             if model_provider == "amazon":
+                # Titan takes one text per request, and botocore's retries are
+                # off, so each request is retried on its own with this
+                # function's own policy: retrying the batch would resend the
+                # texts already embedded. The error that exhausts a request's
+                # retries is marked so that the batch is not retried as well.
+                request_retrying = bedrock_embed.func.retry.copy()
                 embed_texts = []
                 for text in texts:
                     try:
-                        if "v2" in model_id:
-                            request_body: dict[str, Any] = {
-                                "inputText": text,
-                                "embeddingTypes": ["float"],
-                            }
-                            if embedding_dim is not None:
-                                request_body["dimensions"] = embedding_dim
-                            body = json.dumps(request_body)
-                        elif "v1" in model_id:
-                            body = json.dumps({"inputText": text})
-                        else:
-                            raise BedrockError(f"Model {model} is not supported!")
-
-                        response = await bedrock_async_client.invoke_model(
-                            modelId=model,
-                            body=body,
-                            accept="application/json",
-                            contentType="application/json",
+                        embedding = await request_retrying(
+                            _titan_embed_one,
+                            bedrock_async_client,
+                            model,
+                            model_id,
+                            text,
+                            embedding_dim,
                         )
-
-                        response_body = await response.get("body").json()
-
-                        # Validate response structure
-                        if not response_body or "embedding" not in response_body:
-                            raise BedrockError(
-                                f"Invalid embedding response structure for text: {text[:50]}..."
-                            )
-
-                        embedding = response_body["embedding"]
-                        if not embedding:
-                            raise BedrockError(
-                                f"Received empty embedding for text: {text[:50]}..."
-                            )
-
-                        embed_texts.append(embedding)
-
-                    except Exception as e:
-                        # Convert to appropriate exception type
-                        _handle_bedrock_exception(
-                            e, "Bedrock embedding (amazon, text chunk)"
-                        )
+                    except _RETRYABLE_BEDROCK_ERRORS as e:
+                        e._bedrock_retries_spent = True
+                        raise
+                    embed_texts.append(embedding)
 
             elif model_provider == "cohere":
                 try:
