@@ -429,15 +429,20 @@ def test_hash_password_returns_prefixed_value(auth_module):
     assert bcrypt.checkpw("new_password".encode("utf-8"), raw_hash.encode("utf-8"))
 
 
-def test_hash_password_cli_outputs_auth_accounts_entry(capsys):
-    exit_code = hash_password_main(["--username", "admin", "secret"])
+@pytest.mark.parametrize(
+    ("argv", "entry_prefix"),
+    [
+        pytest.param(["--username", "admin", "secret"], "admin:", id="with-username"),
+        pytest.param(["secret"], "", id="without-username"),
+    ],
+)
+def test_hash_password_cli_outputs_auth_accounts_entry(argv, entry_prefix, capsys):
+    exit_code = hash_password_main(argv)
 
     assert exit_code == 0
     output = capsys.readouterr().out.strip()
-    username, hashed = output.split(":", 1)
-    assert username == "admin"
-    assert hashed.startswith(BCRYPT_PASSWORD_PREFIX)
-    raw_hash = hashed[len(BCRYPT_PASSWORD_PREFIX) :]
+    assert output.startswith(entry_prefix + BCRYPT_PASSWORD_PREFIX)
+    raw_hash = output[len(entry_prefix) + len(BCRYPT_PASSWORD_PREFIX) :]
     assert bcrypt.checkpw("secret".encode("utf-8"), raw_hash.encode("utf-8"))
 
 
@@ -478,38 +483,25 @@ def test_hash_password_cli_reports_password_over_bcrypt_limit(capsys):
         ("a:b", "username cannot contain ':' or ',' (AUTH_ACCOUNTS separators)"),
         ("a,b", "username cannot contain ':' or ',' (AUTH_ACCOUNTS separators)"),
         ("   ", "username cannot be blank"),
+        ("", "username cannot be blank"),
     ],
 )
-def test_hash_password_cli_rejects_invalid_username(username, message, capsys):
-    with pytest.raises(SystemExit) as exc_info:
-        hash_password_main(["--username", username, "secret"])
+def test_hash_password_cli_rejects_invalid_username_before_prompt(
+    username, message, monkeypatch, capsys
+):
+    prompts = []
 
-    assert exc_info.value.code == 2
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err.endswith(f"error: {message}\n")
-
-
-def test_hash_password_cli_rejects_invalid_username_before_prompt(monkeypatch):
-    def fail_if_called(_prompt):
+    def fail_if_called(prompt):
+        prompts.append(prompt)
         pytest.fail("password prompt should not be called")
 
     monkeypatch.setattr("lightrag.tools.hash_password.getpass.getpass", fail_if_called)
 
     with pytest.raises(SystemExit) as exc_info:
-        hash_password_main(["--username", "a:b"])
+        hash_password_main(["--username", username])
 
     assert exc_info.value.code == 2
-
-
-def test_hash_password_cli_checks_username_only_when_given(capsys):
-    assert hash_password_main(["secret"]) == 0
-    assert capsys.readouterr().out.startswith(BCRYPT_PASSWORD_PREFIX)
-
-    with pytest.raises(SystemExit) as exc_info:
-        hash_password_main(["--username", "", "secret"])
-
-    assert exc_info.value.code == 2
+    assert prompts == []
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err.endswith("error: username cannot be blank\n")
+    assert captured.err.endswith(f"error: {message}\n")
