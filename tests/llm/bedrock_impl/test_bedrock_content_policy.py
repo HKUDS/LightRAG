@@ -17,7 +17,11 @@ from tenacity import wait_none
 
 from lightrag.exceptions import ContentPolicyViolationError
 from lightrag.llm.bedrock import bedrock_complete_if_cache
-from tests.llm.bedrock_impl.test_bedrock_token_usage import _EventStream
+from tests.llm.bedrock_impl.test_bedrock_token_usage import (
+    _Client,
+    _EventStream,
+    _Session,
+)
 
 pytestmark = pytest.mark.offline
 
@@ -29,26 +33,12 @@ def _no_retry_wait(monkeypatch):
     monkeypatch.setattr(bedrock_complete_if_cache.retry, "wait", wait_none())
 
 
-class _ConverseClient:
-    def __init__(self, response, calls):
-        self._response = response
-        self._calls = calls
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, exc_type, exc, tb):
-        return False
-
-    async def converse(self, **kwargs):
-        self._calls.append(kwargs)
-        return self._response
-
-
-def _converse_patch(response, calls):
-    client = _ConverseClient(response, calls)
-    session = SimpleNamespace(client=lambda *_args, **_kwargs: client)
-    return patch("lightrag.llm.bedrock.aioboto3.Session", return_value=session)
+def _patch_session(response, calls):
+    """Serve ``response`` from the usage suite's fake client; ``calls``
+    receives every request, so a test can count attempts."""
+    client = _Client(response)
+    client.requests = calls
+    return patch("lightrag.llm.bedrock.aioboto3.Session", return_value=_Session(client))
 
 
 def _content_filtered_response(content):
@@ -91,7 +81,7 @@ async def test_content_filtered_raises_content_policy_error(content):
     recorded: list[dict] = []
     tracker = SimpleNamespace(add_usage=recorded.append)
 
-    with _converse_patch(_content_filtered_response(content), calls):
+    with _patch_session(_content_filtered_response(content), calls):
         with pytest.raises(ContentPolicyViolationError) as excinfo:
             await bedrock_complete_if_cache(
                 model="bedrock-model", prompt="hello", token_tracker=tracker
@@ -199,7 +189,7 @@ async def test_guardrail_intervention_without_anonymization_raises(
 ):
     calls: list[dict] = []
 
-    with _converse_patch(_guardrail_response([{"text": _BLOCKED_TEXT}], trace), calls):
+    with _patch_session(_guardrail_response([{"text": _BLOCKED_TEXT}], trace), calls):
         with pytest.raises(ContentPolicyViolationError) as excinfo:
             await bedrock_complete_if_cache(model="bedrock-model", prompt="hello")
 
@@ -240,35 +230,15 @@ async def test_guardrail_anonymize_returns_masked_content():
     }
     calls: list[dict] = []
 
-    with _converse_patch(
-        _guardrail_response([{"text": "Hello [NAME]."}], trace), calls
-    ):
+    with _patch_session(_guardrail_response([{"text": "Hello [NAME]."}], trace), calls):
         result = await bedrock_complete_if_cache(model="bedrock-model", prompt="hello")
 
     assert result == "Hello [NAME]."
     assert len(calls) == 1
 
 
-class _StreamingClient:
-    def __init__(self, events, calls):
-        self._events = events
-        self._calls = calls
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, exc_type, exc, tb):
-        return False
-
-    async def converse_stream(self, **kwargs):
-        self._calls.append(kwargs)
-        return {"stream": _EventStream(self._events)}
-
-
 def _stream_patch(events, calls):
-    client = _StreamingClient(events, calls)
-    session = SimpleNamespace(client=lambda *_args, **_kwargs: client)
-    return patch("lightrag.llm.bedrock.aioboto3.Session", return_value=session)
+    return _patch_session({"stream": _EventStream(events)}, calls)
 
 
 @pytest.mark.asyncio
