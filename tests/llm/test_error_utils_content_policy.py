@@ -1,160 +1,150 @@
 """Classifier cases for provider content-moderation verdicts.
 
-Wire shapes follow the official Aliyun DashScope / Azure OpenAI error docs and
-Alibaba's own SDK tests: the openai SDK sets ``BadRequestError.body`` to the
-INNER error dict (``body.get("error", body)``), ``error.type`` is not reliable
-(DashScope models it as ``invalid_request_error``), ``param`` may be null or
-the string "None", and messages drift (URL suffixes, ``<400>`` prefixes), so
-the CODE is what a verdict is matched on.
+One case per entry of the tables in ``lightrag/llm/_error_utils.py`` and per
+look-alike in docs/design/LLMContentModeration.md. Bodies follow the providers'
+documented shapes. The openai SDK sets ``APIStatusError.body`` to the INNER
+error dict (``body.get("error", body)``) and a mid-stream SSE error to a bare
+``APIError`` with no status, so both are built here.
 """
 
 import httpx
 import pytest
-from openai import BadRequestError
+from openai import APIError, APIStatusError
 
 from lightrag.llm._error_utils import is_content_policy_error
 
 pytestmark = pytest.mark.offline
 
-
-# DashScope compatible-mode moderation verdict (HTTP 400). The message carries
-# no slug, so only the body-code probe can answer for these cases.
-DASHSCOPE_INPUT_BODY = {
-    "code": "data_inspection_failed",
-    "type": "data_inspection_failed",
-    "param": None,
-    "message": (
-        "Input data may contain inappropriate content. For details, see: "
-        "https://help.aliyun.com/zh/model-studio/error-code#inappropriate-content"
-    ),
-}
-
-AZURE_CONTENT_FILTER_BODY = {
-    "code": "content_filter",
-    "innererror": {"code": "ResponsibleAIPolicyViolation"},
-    "message": (
-        "The response was filtered due to the prompt triggering Azure OpenAI's "
-        "content management policy. Please modify your prompt and retry."
-    ),
-}
+_URL = "https://provider.example/v1/chat/completions"
 
 
-def _make_error(body: object, message: str | None = None) -> BadRequestError:
-    request = httpx.Request(
-        "POST", "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
-    )
-    response = httpx.Response(status_code=400, request=request)
-    return BadRequestError(
-        message or f"Error code: 400 - {body}", response=response, body=body
+def _status_error(body: object, status: int = 400, message: str | None = None):
+    request = httpx.Request("POST", _URL)
+    response = httpx.Response(status_code=status, request=request)
+    return APIStatusError(
+        message or f"Error code: {status} - {body}", response=response, body=body
     )
 
 
-@pytest.mark.parametrize(
-    "body, message",
-    [
-        pytest.param(DASHSCOPE_INPUT_BODY, None, id="dashscope-compatible-code"),
-        # Alibaba's SDK test models type="invalid_request_error" with the
-        # verdict in code, and param as the STRING "None": matching type or
-        # requiring param=None would miss this real shape.
-        pytest.param(
-            {
-                "code": "data_inspection_failed",
-                "type": "invalid_request_error",
-                "param": "None",
-                "message": "Output data may contain inappropriate content.",
-            },
-            None,
-            id="dashscope-type-invalid-request-param-none-string",
-        ),
-        pytest.param(
-            {
-                "code": "DataInspectionFailed",
-                "message": "Input or output data may contain inappropriate content.",
-            },
-            None,
-            id="dashscope-native-camelcase-code",
-        ),
-        pytest.param(
-            {
-                "code": "InternalError.Algo.DataInspectionFailed",
-                "message": "Input text data may contain inappropriate content.",
-            },
-            None,
-            id="algo-prefixed-code",
-        ),
-        # Azure: the code is the verdict; the message prose ("content
-        # management policy") must not be what matches.
-        pytest.param(AZURE_CONTENT_FILTER_BODY, None, id="azure-content-filter-code"),
-        pytest.param({"error": DASHSCOPE_INPUT_BODY}, None, id="nested-envelope"),
-        # A proxy that flattens the body: no usable code, the verdict slug
-        # survives only in the message (observed "<400>" prefix included).
-        pytest.param(
-            {
-                "message": (
-                    "<400> InternalError.Algo.DataInspectionFailed: "
-                    "Input data may contain inappropriate content."
-                )
-            },
-            None,
-            id="body-message-slug-fallback",
-        ),
-        # No body at all: the rendered message is the last resort.
-        pytest.param(
-            None,
-            "Error code: 400 - {'code': 'data_inspection_failed', "
-            "'message': 'Input data may contain inappropriate content.'}",
-            id="rendered-message-fallback",
-        ),
-    ],
-)
-def test_policy_verdict_is_detected(body, message):
-    assert is_content_policy_error(_make_error(body, message)) is True
+def _verdict(code=None, *, status=400, **fields):
+    body = {"message": "rejected", **fields}
+    if code is not None:
+        body["code"] = code
+    return _status_error(body, status)
 
 
 @pytest.mark.parametrize(
-    "body, message",
+    "error",
     [
-        # Moderation service UNAVAILABLE (HTTP 500 in the wild): a transient
-        # outage that must stay retryable, not a verdict on the content.
+        # DashScope: one entry, every spelling (normalization).
+        pytest.param(_verdict("data_inspection_failed"), id="dashscope-compat"),
+        pytest.param(_verdict("DataInspectionFailed"), id="dashscope-native"),
         pytest.param(
-            {
-                "code": "InternalError.DataInspection",
-                "message": "Data inspection service unavailable.",
-            },
-            None,
-            id="internal-error-data-inspection-stays-retryable",
+            _verdict("InternalError.Algo.DataInspectionFailed"),
+            id="dashscope-dotted-suffix-pattern",
         ),
-        # Media download/decode failure, not a content verdict.
+        pytest.param(_verdict("CustomRoleBlocked"), id="dashscope-custom-rule"),
+        pytest.param(_verdict("content_filter"), id="azure-code"),
+        pytest.param(_verdict("invalid_prompt"), id="openai-invalid-prompt"),
+        # Zhipu's code is a string on the wire; an int must match too.
+        pytest.param(_verdict(1301), id="zhipu-1301-int"),
+        pytest.param(_verdict("image_url_unsafe"), id="qianfan-image-url"),
+        pytest.param(_verdict("system_unsafe", status=403), id="qianfan-system-403"),
+        pytest.param(_verdict("user_setting_unsafe", status=403), id="qianfan-user"),
+        pytest.param(_verdict("functions_unsafe", status=403), id="qianfan-functions"),
         pytest.param(
-            {
-                "code": "InvalidParameter.DataInspection",
-                "message": "Failed to download or decode the media file.",
-            },
-            None,
-            id="invalid-parameter-data-inspection",
+            _verdict("SensitiveContentDetected.SevereViolation"),
+            id="ark-sensitive-family",
+        ),
+        pytest.param(_verdict("OutputImageRiskDetection"), id="ark-risk-family"),
+        pytest.param(_verdict(type="content_filter"), id="kimi-type"),
+        pytest.param(_verdict("bad_request", type="unsafe_request"), id="qianfan-type"),
+        pytest.param(
+            _verdict(403, status=403, metadata={"reasons": ["violence"]}),
+            id="openrouter-reasons",
         ),
         pytest.param(
-            {
-                "code": None,
-                "type": "invalid_request_error",
-                "param": "temperature",
-                "message": "Invalid value for 'temperature': must be <= 2.",
-            },
-            None,
-            id="generic-parameter-400",
+            _verdict(403, status=403, metadata={"flagged_input": "..."}),
+            id="openrouter-flagged-input",
         ),
-        pytest.param({}, None, id="empty-body"),
-        pytest.param("plain text error page", None, id="non-dict-body"),
-        # "content_filter" appears in Azure annotation payloads on choice-less
-        # chunks; the rendered-message fallback must match only the DashScope
-        # slugs, never that word.
         pytest.param(
-            None,
-            "Received chunk without choices (likely Azure content filter): "
-            "prompt_filter_results={'violence': {'filtered': False}}",
-            id="rendered-content-filter-word-is-not-a-verdict",
+            _verdict(type="invalid_request_error", message="Content Exists Risk"),
+            id="deepseek-message-phrase",
+        ),
+        pytest.param(
+            _status_error({"error": {"code": "data_inspection_failed"}}),
+            id="nested-envelope",
+        ),
+        # A proxy that flattened the body: the slug survives in the message.
+        pytest.param(
+            _status_error(
+                {"message": "<400> InternalError.Algo.DataInspectionFailed: ..."}
+            ),
+            id="body-message-slug",
+        ),
+        pytest.param(
+            _status_error(
+                None, message="Error code: 400 - {'code': 'data_inspection_failed'}"
+            ),
+            id="rendered-message",
+        ),
+        # DashScope streaming: a bare APIError (no status) with the inner dict.
+        pytest.param(
+            APIError(
+                "Output data may contain inappropriate content.",
+                request=httpx.Request("POST", _URL),
+                body={
+                    "code": "data_inspection_failed",
+                    "type": "invalid_request_error",
+                },
+            ),
+            id="mid-stream-apierror",
         ),
     ],
 )
-def test_non_verdict_is_not_detected(body, message):
-    assert is_content_policy_error(_make_error(body, message)) is False
+def test_policy_verdict_is_detected(error):
+    assert is_content_policy_error(error) is True
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        # DashScope moderation-service failures and media errors.
+        pytest.param(
+            _verdict("InternalError.DataInspection"), id="dashscope-service-outage"
+        ),
+        pytest.param(
+            _verdict("InvalidParameter.DataInspection"), id="dashscope-media-error"
+        ),
+        # A 5xx or 429 is never a verdict, even when its body names one:
+        # outages and throttling must keep their retry behaviour.
+        pytest.param(
+            _verdict("data_inspection_failed", status=500), id="status-gate-5xx"
+        ),
+        pytest.param(
+            _verdict("data_inspection_failed", status=429), id="status-gate-429"
+        ),
+        # Ark's moderation-service failure is a 400 too.
+        pytest.param(_verdict("ContentSecurityDetectionError"), id="ark-service-error"),
+        pytest.param(
+            _verdict(type="invalid_request_error", param="temperature"),
+            id="generic-400",
+        ),
+        pytest.param(
+            _verdict(403, status=403, metadata={"provider_name": "x"}),
+            id="plain-403-metadata-without-reasons",
+        ),
+        pytest.param(_status_error("plain text error page"), id="non-dict-body"),
+        # "content_filter" appears in Azure annotation payloads; the message
+        # fallback must never match that word.
+        pytest.param(
+            _status_error(
+                None,
+                message="prompt_filter_results content_filter={'filtered': False}",
+            ),
+            id="content-filter-word-in-message",
+        ),
+    ],
+)
+def test_non_verdict_is_not_detected(error):
+    assert is_content_policy_error(error) is False

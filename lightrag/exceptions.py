@@ -100,11 +100,13 @@ class ReasoningOnlyResponseError(RuntimeError):
 class ContentPolicyViolationError(RuntimeError):
     """A provider-side content-moderation verdict rejected the request or output.
 
-    Raised by the provider bindings for moderation verdicts: Aliyun DashScope
-    ``data_inspection_failed`` (input inspection or output filtering), Azure
-    ``content_filter`` 400s, and OpenAI/Azure ``finish_reason="content_filter"``
-    / Responses ``incomplete_reason="content_filter"`` stops, with or without
-    partial text. The provider's reason is preserved in the message.
+    Raised by the provider bindings when a documented moderation signal is
+    present: a verdict error code (HTTP 400/403 or an in-band stream error),
+    a moderation ``finish_reason`` / ``stop_reason`` / ``block_reason``, with
+    or without partial text. The provider's reason is preserved in the
+    message. Which signals count, per provider, and which look-alikes do not
+    (moderation-service outages stay retryable) is
+    docs/design/LLMContentModeration.md.
 
     Deliberately absent from every binding's retry predicate, like
     ``ResponseRefusedError``: the verdict is deterministic for a given prompt,
@@ -113,8 +115,9 @@ class ContentPolicyViolationError(RuntimeError):
 
     Distinct from its neighbours:
 
-    - ``ResponseRefusedError`` is the MODEL refusing; this is the PROVIDER's
-      moderation layer, which can flag input the model never saw.
+    - ``ResponseRefusedError`` is the model's own refusal text (Responses
+      API); this is the provider's moderation layer or safety classifier,
+      which can flag input the model never saw.
     - ``EmptyTruncatedResponseError`` is the caller's token budget stopping
       generation, and partial output there is salvageable because the stop was
       the caller's own limit. A policy stop is not truncation: flagged partial

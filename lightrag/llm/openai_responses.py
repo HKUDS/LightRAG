@@ -618,6 +618,13 @@ async def openai_responses_complete_if_cache(
             f"Params: {_loggable_kwargs(api_kwargs)}, Got: {e}{extra}"
         )
         await _close_quietly(client)
+        # Verdicts some providers send as HTTP 403 (Baidu Qianfan
+        # ``system_unsafe``, OpenRouter moderation flags) reach this branch.
+        if is_content_policy_error(e):
+            raise ContentPolicyViolationError(
+                "Content policy violation (provider moderation rejected the "
+                f"request): {e}"
+            ) from e
         raise
 
     if hasattr(response, "__aiter__"):

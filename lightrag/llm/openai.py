@@ -49,6 +49,7 @@ from lightrag.api import __api_version__
 from lightrag.exceptions import ContentPolicyViolationError, EmptyTruncatedResponseError
 from lightrag.tiktoken_cache import load_tiktoken_encoding
 from lightrag.llm._error_utils import (
+    CONTENT_POLICY_FINISH_REASONS,
     is_content_policy_error,
     is_permanent_rate_limit_error,
 )
@@ -468,12 +469,12 @@ async def openai_complete_if_cache(
     prevents later runs — even with a higher token budget — from reusing the
     incomplete data. See `is_truncated_response` in `lightrag.utils`.
 
-    A `finish_reason == "content_filter"` stop (OpenAI/Azure moderation) is NOT
+    A moderation stop (`finish_reason` `content_filter` or `sensitive`) is NOT
     truncation: it raises the non-retryable `ContentPolicyViolationError`
     whether the content is empty or partial, streaming or not, so flagged text
-    is never returned or cached as an answer. Provider moderation 400s
-    (DashScope `data_inspection_failed`, Azure `content_filter`) and mid-stream
-    moderation errors raise the same type.
+    is never returned or cached as an answer. Provider moderation 400/403s and
+    mid-stream moderation errors raise the same type. The provider signal table
+    is docs/design/LLMContentModeration.md.
 
     Note on `reasoning_content`: This feature relies on a Deepseek Style `reasoning_content`
     in the API response, which may be provided by OpenAI-compatible endpoints that support
@@ -725,6 +726,13 @@ async def openai_complete_if_cache(
         await _close_openai_client_if_unowned(
             openai_async_client, caller_supplied_http_client
         )
+        # Verdicts some providers send as HTTP 403 (Baidu Qianfan
+        # ``system_unsafe``, OpenRouter moderation flags) reach this branch.
+        if is_content_policy_error(e):
+            raise ContentPolicyViolationError(
+                "Content policy violation (provider moderation rejected the "
+                f"request): {e}"
+            ) from e
         raise
 
     if hasattr(response, "__aiter__"):
@@ -763,17 +771,17 @@ async def openai_complete_if_cache(
                         )
                         continue
 
-                    # A moderation stop (OpenAI/Azure content_filter) can arrive
+                    # A moderation stop (content_filter / sensitive) can arrive
                     # on a terminal chunk with an empty or absent delta, so this
                     # check runs BEFORE the no-delta skip below. Raising here
                     # lands in the except branch, which closes stream + client.
-                    if (
-                        getattr(chunk.choices[0], "finish_reason", None)
-                        == "content_filter"
-                    ):
+                    stream_finish_reason = getattr(
+                        chunk.choices[0], "finish_reason", None
+                    )
+                    if stream_finish_reason in CONTENT_POLICY_FINISH_REASONS:
                         raise ContentPolicyViolationError(
-                            "OpenAI stream stopped by provider content filter "
-                            "(finish_reason=content_filter)"
+                            "OpenAI stream stopped by provider content moderation "
+                            f"(finish_reason={stream_finish_reason})"
                         )
 
                     # Check if delta exists
@@ -999,8 +1007,8 @@ async def openai_complete_if_cache(
                             "consider raising max_tokens or disabling thinking mode",
                             reasoning_consumed_budget=bool(reasoning_len),
                         )
-                    elif finish_reason == "content_filter":
-                        hint = "provider content filter stopped the generation"
+                    elif finish_reason in CONTENT_POLICY_FINISH_REASONS:
+                        hint = "provider content moderation stopped the generation"
                     elif reasoning_len:
                         hint = (
                             "model returned reasoning-only output "
@@ -1034,7 +1042,7 @@ async def openai_complete_if_cache(
                     # can genuinely fix.
                     if finish_reason == "length":
                         raise EmptyTruncatedResponseError(error_message)
-                    elif finish_reason == "content_filter":
+                    elif finish_reason in CONTENT_POLICY_FINISH_REASONS:
                         raise ContentPolicyViolationError(error_message)
                     raise InvalidResponseError(error_message)
 
@@ -1048,10 +1056,11 @@ async def openai_complete_if_cache(
             # so it raises instead of being returned or cached. Only the length
             # is logged, never the flagged content.
             finish_reason = getattr(response.choices[0], "finish_reason", None)
-            if finish_reason == "content_filter":
+            if finish_reason in CONTENT_POLICY_FINISH_REASONS:
                 error_message = (
-                    "OpenAI response stopped by provider content filter "
-                    f"(finish_reason=content_filter, content_len={len(final_content)})"
+                    "OpenAI response stopped by provider content moderation "
+                    f"(finish_reason={finish_reason}, "
+                    f"content_len={len(final_content)})"
                 )
                 logger.error(error_message)
                 raise ContentPolicyViolationError(error_message)

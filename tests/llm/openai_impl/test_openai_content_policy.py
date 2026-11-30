@@ -1,12 +1,10 @@
 """Provider content-moderation verdicts fail fast as ContentPolicyViolationError.
 
-Aliyun DashScope hosted Qwen models answer a flagged prompt with HTTP 400
-``data_inspection_failed`` (or, mid-stream, an SSE error chunk the openai SDK
-raises as ``APIError``); Azure answers 400 ``content_filter``; OpenAI/Azure
-also stop generation with ``finish_reason="content_filter"`` on empty AND
-non-empty content. All are deterministic verdicts: retrying re-buys the same
-rejection, and returning flagged partial text would index or serve it as a
-complete answer. Attempt counts call the DECORATED function so the retry
+Binding-level wiring only: each except branch and each finish_reason check
+point gets one case. Which codes count as a verdict is the classifier's table,
+pinned in tests/llm/test_error_utils_content_policy.py. Retrying a verdict
+re-buys the same rejection, and returning flagged partial text would index or
+serve it as a complete answer. Attempt counts call the DECORATED function so the retry
 predicate's exclusion of the new type is what the count proves.
 """
 
@@ -15,7 +13,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
-from openai import APIError, BadRequestError
+from openai import APIError, BadRequestError, PermissionDeniedError
 from tenacity import wait_none
 
 from lightrag.exceptions import ContentPolicyViolationError
@@ -37,13 +35,12 @@ DASHSCOPE_BODY = {
     "message": "Input data may contain inappropriate content.",
 }
 
-AZURE_BODY = {
-    "code": "content_filter",
-    "innererror": {"code": "ResponsibleAIPolicyViolation"},
-    "message": (
-        "The response was filtered due to the prompt triggering Azure OpenAI's "
-        "content management policy. Please modify your prompt and retry."
-    ),
+# Baidu Qianfan v2 answers some verdicts with HTTP 403, which the openai SDK
+# raises as PermissionDeniedError: a different except branch than the 400s.
+QIANFAN_403_BODY = {
+    "code": "system_unsafe",
+    "type": "unsafe_request",
+    "message": "system message contains unsafe content",
 }
 
 GENERIC_BODY = {
@@ -54,12 +51,13 @@ GENERIC_BODY = {
 }
 
 
-def _make_bad_request(body: dict) -> BadRequestError:
+def _make_status_error(body: dict, status: int = 400):
     request = httpx.Request(
         "POST", "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
     )
-    response = httpx.Response(status_code=400, request=request)
-    return BadRequestError(f"Error code: 400 - {body}", response=response, body=body)
+    response = httpx.Response(status_code=status, request=request)
+    error_cls = PermissionDeniedError if status == 403 else BadRequestError
+    return error_cls(f"Error code: {status} - {body}", response=response, body=body)
 
 
 def _make_client(payload) -> SimpleNamespace:
@@ -121,29 +119,33 @@ def _make_chunk(content=None, finish_reason=None, with_delta=True):
 
 
 @pytest.mark.parametrize(
-    "body, expected_type, reason_fragment",
+    "body, status, expected_type, reason_fragment",
     [
         pytest.param(
             DASHSCOPE_BODY,
+            400,
             ContentPolicyViolationError,
             "inappropriate content",
-            id="dashscope-data-inspection-failed",
+            id="dashscope-400",
         ),
         pytest.param(
-            AZURE_BODY,
+            QIANFAN_403_BODY,
+            403,
             ContentPolicyViolationError,
-            "content management policy",
-            id="azure-content-filter",
+            "unsafe content",
+            id="qianfan-403",
         ),
         # Control: a genuine parameter 400 keeps its own type and fail-fast
         # behaviour; the classifier must not swallow it.
         pytest.param(
-            GENERIC_BODY, BadRequestError, "temperature", id="generic-400-control"
+            GENERIC_BODY, 400, BadRequestError, "temperature", id="generic-400-control"
         ),
     ],
 )
-async def test_policy_400_fails_after_one_attempt(body, expected_type, reason_fragment):
-    fake_client = _make_client(_make_bad_request(body))
+async def test_policy_status_error_fails_after_one_attempt(
+    body, status, expected_type, reason_fragment
+):
+    fake_client = _make_client(_make_status_error(body, status))
 
     with patch(
         "lightrag.llm.openai.create_openai_async_client", return_value=fake_client
@@ -172,6 +174,11 @@ async def test_policy_400_fails_after_one_attempt(body, expected_type, reason_fr
             ContentPolicyViolationError,
             1,
             id="policy-stop-one-attempt",
+        ),
+        # Zhipu / Hunyuan spell the same stop "sensitive" on their
+        # OpenAI-compatible endpoints.
+        pytest.param(
+            "sensitive", ContentPolicyViolationError, 1, id="sensitive-one-attempt"
         ),
         # Control: a genuinely empty response is a sampling artifact and keeps
         # its three retryable attempts.
@@ -220,13 +227,14 @@ async def test_non_empty_content_filter_raises_instead_of_returning_flagged_text
 # ---------------------------------------------------------------------------
 
 
-async def test_streaming_content_filter_terminal_raises_after_partial_text():
+@pytest.mark.parametrize("finish_reason", ["content_filter", "sensitive"])
+async def test_streaming_policy_terminal_raises_after_partial_text(finish_reason):
     """The terminal chunk carries finish_reason with NO delta, so the check
     must run before the no-delta skip; text yielded before it is preserved."""
     stream = _FakeAsyncStream(
         [
             _make_chunk(content="par"),
-            _make_chunk(finish_reason="content_filter", with_delta=False),
+            _make_chunk(finish_reason=finish_reason, with_delta=False),
         ]
     )
     fake_client = _make_client(stream)
@@ -243,32 +251,8 @@ async def test_streaming_content_filter_terminal_raises_after_partial_text():
                 chunks.append(chunk)
 
     assert "".join(chunks) == "par"
-    assert "content_filter" in str(excinfo.value)
+    assert f"finish_reason={finish_reason}" in str(excinfo.value)
     assert fake_client.chat.completions.create.await_count == 1
-    stream.aclose.assert_awaited()
-    fake_client.close.assert_awaited()
-
-
-async def test_streaming_stop_terminal_with_empty_delta_completes():
-    """Control: a normal stop terminal (finish_reason=stop, no delta) ends the
-    stream successfully; only content_filter raises."""
-    stream = _FakeAsyncStream(
-        [
-            _make_chunk(content="ok"),
-            _make_chunk(finish_reason="stop", with_delta=False),
-        ]
-    )
-    fake_client = _make_client(stream)
-
-    with patch(
-        "lightrag.llm.openai.create_openai_async_client", return_value=fake_client
-    ):
-        gen = await openai_complete_if_cache(
-            model="qwen-plus", prompt="hello", stream=True
-        )
-        result = "".join([chunk async for chunk in gen])
-
-    assert result == "ok"
     stream.aclose.assert_awaited()
     fake_client.close.assert_awaited()
 

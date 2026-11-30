@@ -9,7 +9,7 @@ from typing import Any
 
 import httpx
 import pytest
-from openai import APIError, BadRequestError
+from openai import APIError, BadRequestError, PermissionDeniedError
 from tenacity import wait_none
 
 from lightrag.exceptions import ContentPolicyViolationError, EmptyTruncatedResponseError
@@ -1019,16 +1019,21 @@ async def test_non_budget_incomplete_status_raises(monkeypatch):
     stopped by a content filter is the tail of a generation that did not
     finish, so returning it would present it as a complete answer. The stop is
     a provider moderation verdict, hence the non-retryable typed error."""
-    payload = _response(
-        output=[_message("partial")],
-        status="incomplete",
-        incomplete_reason="content_filter",
+    client = _patch_client(
+        monkeypatch,
+        _response(
+            output=[_message("partial")],
+            status="incomplete",
+            incomplete_reason="content_filter",
+        ),
     )
 
-    error = await _non_streaming_failure(monkeypatch, payload)
+    with pytest.raises(ContentPolicyViolationError) as excinfo:
+        await openai_responses_complete_if_cache("gpt-5.6", "hi")
 
-    assert isinstance(error, ContentPolicyViolationError)
-    assert "content_filter" in str(error)
+    assert "content_filter" in str(excinfo.value)
+    assert len(client.responses.calls) == 1, "a verdict must not be retried"
+    assert client.closed
 
 
 async def test_budget_truncation_still_returns_its_partial_content(monkeypatch):
@@ -1101,26 +1106,6 @@ async def test_streaming_completed_with_reasoning_only_does_not_raise(monkeypatc
 # --------------------------------------------------------------------------
 
 
-async def test_non_stream_content_filter_costs_one_attempt(monkeypatch):
-    """A moderation verdict is deterministic for the prompt, so the decorated
-    call must fail after ONE request instead of buying two more retries."""
-    client = _patch_client(
-        monkeypatch,
-        _response(
-            output=[_message("partial")],
-            status="incomplete",
-            incomplete_reason="content_filter",
-        ),
-    )
-
-    with pytest.raises(ContentPolicyViolationError) as excinfo:
-        await openai_responses_complete_if_cache("gpt-5.6", "hi")
-
-    assert len(client.responses.calls) == 1
-    assert "content_filter" in str(excinfo.value)
-    assert client.closed
-
-
 async def test_other_incomplete_reason_stays_retryable_invalid_response(monkeypatch):
     """Only content_filter is a moderation verdict: any other non-budget
     incomplete reason keeps the retryable InvalidResponseError."""
@@ -1141,18 +1126,41 @@ async def test_other_incomplete_reason_stays_retryable_invalid_response(monkeypa
     assert len(client.responses.calls) == 3, "a non-verdict stop stays retryable"
 
 
-async def test_policy_400_fails_after_one_attempt(monkeypatch):
-    """DashScope moderation on the Responses transport: HTTP 400 with the
-    verdict in the inner error body's code, not in error.type."""
-    body = {
-        "code": "data_inspection_failed",
-        "type": "invalid_request_error",
-        "param": None,
-        "message": "Input data may contain inappropriate content.",
-    }
+@pytest.mark.parametrize(
+    "status, error_cls, body",
+    [
+        # DashScope: the BadRequestError branch.
+        pytest.param(
+            400,
+            BadRequestError,
+            {
+                "code": "data_inspection_failed",
+                "type": "invalid_request_error",
+                "message": "Input data may contain inappropriate content.",
+            },
+            id="dashscope-400",
+        ),
+        # Baidu Qianfan: a 403 verdict reaches the generic except branch.
+        pytest.param(
+            403,
+            PermissionDeniedError,
+            {
+                "code": "system_unsafe",
+                "type": "unsafe_request",
+                "message": "system message contains inappropriate content",
+            },
+            id="qianfan-403",
+        ),
+    ],
+)
+async def test_policy_status_error_fails_after_one_attempt(
+    monkeypatch, status, error_cls, body
+):
+    """Each except branch classifies a moderation verdict once, keeping the
+    provider's reason."""
     request = httpx.Request("POST", "https://proxy.example/v1/responses")
-    response = httpx.Response(status_code=400, request=request)
-    error = BadRequestError(f"Error code: 400 - {body}", response=response, body=body)
+    response = httpx.Response(status_code=status, request=request)
+    error = error_cls(f"Error code: {status} - {body}", response=response, body=body)
     client = _patch_client(monkeypatch, error)
 
     with pytest.raises(ContentPolicyViolationError) as excinfo:
