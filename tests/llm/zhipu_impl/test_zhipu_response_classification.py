@@ -17,6 +17,7 @@ from lightrag.exceptions import (
     ContentPolicyViolationError,
     EmptyTruncatedResponseError,
 )
+from tests.llm.zhipu_impl.test_zhipu_llm import _fake_chat_response
 
 pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
 
@@ -73,20 +74,6 @@ def install_client(monkeypatch):
     return install
 
 
-def _completion(content, finish_reason, *, reasoning_content=""):
-    return SimpleNamespace(
-        choices=[
-            SimpleNamespace(
-                message=SimpleNamespace(
-                    content=content, reasoning_content=reasoning_content
-                ),
-                finish_reason=finish_reason,
-            )
-        ],
-        usage=None,
-    )
-
-
 def _status_error(body):
     """Build the error zai-sdk raises for a 400 carrying ``body``."""
     request = httpx.Request(
@@ -107,7 +94,9 @@ def _status_error(body):
 async def test_sensitive_finish_reason_raises_content_policy_error(
     zhipu_module, install_client, content
 ):
-    calls = install_client(response=_completion(content, "sensitive"))
+    calls = install_client(
+        response=_fake_chat_response(content=content, finish_reason="sensitive")
+    )
 
     with pytest.raises(
         ContentPolicyViolationError, match="finish_reason=sensitive"
@@ -214,7 +203,9 @@ async def test_unusable_completion_type_selects_retry_policy(
     attempts,
     fragment,
 ):
-    calls = install_client(response=_completion(content, finish_reason))
+    calls = install_client(
+        response=_fake_chat_response(content=content, finish_reason=finish_reason)
+    )
     expected = (
         EmptyTruncatedResponseError
         if error_name == "EmptyTruncatedResponseError"

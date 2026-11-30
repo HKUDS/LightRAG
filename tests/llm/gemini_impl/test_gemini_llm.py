@@ -134,24 +134,37 @@ def _load_gemini_module(monkeypatch, request, finish_reasons=()):
     return importlib.import_module("lightrag.llm.gemini")
 
 
-def _make_fake_gemini_response(regular_text="", thought_text="", finish_reason=None):
+def _make_fake_gemini_response(
+    regular_text="", thought_text="", finish_reason=None, block_reason=None, total=3
+):
+    """A fake GenerateContentResponse.
+
+    ``block_reason`` models an input-side block: candidates are then absent
+    (None), as the SDK returns them, and prompt_feedback carries the reason.
+    ``total`` sets the usage total (prompt 1, candidates ``total - 1``).
+    """
     parts = []
     if thought_text:
         parts.append(SimpleNamespace(text=thought_text, thought=True))
     if regular_text:
         parts.append(SimpleNamespace(text=regular_text, thought=False))
 
-    return SimpleNamespace(
-        candidates=[
+    if block_reason is not None:
+        candidates = None
+    else:
+        candidates = [
             SimpleNamespace(
                 content=SimpleNamespace(parts=parts),
                 finish_reason=finish_reason,
             ),
-        ],
+        ]
+    return SimpleNamespace(
+        candidates=candidates,
+        prompt_feedback=SimpleNamespace(block_reason=block_reason),
         usage_metadata=SimpleNamespace(
             prompt_token_count=1,
-            candidates_token_count=2,
-            total_token_count=3,
+            candidates_token_count=total - 1,
+            total_token_count=total,
         ),
     )
 

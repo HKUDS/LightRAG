@@ -16,6 +16,7 @@ from tenacity import wait_none
 from lightrag.exceptions import ContentPolicyViolationError
 from tests.llm.gemini_impl.test_gemini_llm import (
     _load_gemini_module as load_gemini_module,
+    _make_fake_gemini_response as _make_response,
 )
 
 pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
@@ -42,42 +43,6 @@ _NEWER_SAFETY_MEMBERS = ["MODEL_ARMOR", "ESCALATION", "PUP_LIMITED_DISABLED"]
 def _load_gemini_module(monkeypatch, request):
     """The sibling suite's loader, with the safety family in ``FinishReason``."""
     return load_gemini_module(monkeypatch, request, finish_reasons=_SAFETY_MEMBERS)
-
-
-def _make_response(
-    regular_text="", thought_text="", finish_reason=None, block_reason=None, total=3
-):
-    """A fake GenerateContentResponse.
-
-    ``block_reason`` models an input-side block: candidates are then absent
-    (None), as the SDK returns them, and prompt_feedback carries the reason.
-    """
-    parts = []
-    if thought_text:
-        parts.append(SimpleNamespace(text=thought_text, thought=True))
-    if regular_text:
-        parts.append(SimpleNamespace(text=regular_text, thought=False))
-
-    if block_reason is not None:
-        candidates = None
-        prompt_feedback = SimpleNamespace(block_reason=block_reason)
-    else:
-        candidates = [
-            SimpleNamespace(
-                content=SimpleNamespace(parts=parts), finish_reason=finish_reason
-            )
-        ]
-        prompt_feedback = SimpleNamespace(block_reason=None)
-
-    return SimpleNamespace(
-        candidates=candidates,
-        prompt_feedback=prompt_feedback,
-        usage_metadata=SimpleNamespace(
-            prompt_token_count=1,
-            candidates_token_count=total - 1,
-            total_token_count=total,
-        ),
-    )
 
 
 def _counting_client(response):

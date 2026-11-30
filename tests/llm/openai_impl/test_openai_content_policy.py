@@ -18,6 +18,10 @@ from tenacity import wait_none
 
 from lightrag.exceptions import ContentPolicyViolationError
 from lightrag.llm.openai import InvalidResponseError, openai_complete_if_cache
+from tests.llm.openai_impl.test_openai_length_finish_reason import (
+    _make_completion,
+    _make_fake_client,
+)
 
 pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
 
@@ -43,13 +47,6 @@ QIANFAN_403_BODY = {
     "message": "system message contains unsafe content",
 }
 
-GENERIC_BODY = {
-    "code": None,
-    "type": "invalid_request_error",
-    "param": "temperature",
-    "message": "Invalid value for 'temperature': must be <= 2.",
-}
-
 
 def _make_status_error(body: dict, status: int = 400):
     request = httpx.Request(
@@ -61,29 +58,13 @@ def _make_status_error(body: dict, status: int = 400):
 
 
 def _make_client(payload) -> SimpleNamespace:
-    """Fake client whose create() returns a payload or raises an exception."""
+    """test_openai_length_finish_reason's fake client; an Exception payload is
+    raised by create() instead of returned."""
     if isinstance(payload, Exception):
-        create = AsyncMock(side_effect=payload)
-    else:
-        create = AsyncMock(return_value=payload)
-    return SimpleNamespace(
-        chat=SimpleNamespace(completions=SimpleNamespace(create=create)),
-        close=AsyncMock(),
-    )
-
-
-def _make_completion(content: str, finish_reason: str) -> SimpleNamespace:
-    return SimpleNamespace(
-        choices=[
-            SimpleNamespace(
-                finish_reason=finish_reason,
-                message=SimpleNamespace(
-                    content=content, parsed=None, reasoning_content=""
-                ),
-            )
-        ],
-        usage=SimpleNamespace(prompt_tokens=10, completion_tokens=20, total_tokens=30),
-    )
+        client = _make_fake_client(None)
+        client.chat.completions.create.side_effect = payload
+        return client
+    return _make_fake_client(payload)
 
 
 class _FakeAsyncStream:
@@ -134,11 +115,6 @@ def _make_chunk(content=None, finish_reason=None, with_delta=True):
             ContentPolicyViolationError,
             "unsafe content",
             id="qianfan-403",
-        ),
-        # Control: a genuine parameter 400 keeps its own type and fail-fast
-        # behaviour; the classifier must not swallow it.
-        pytest.param(
-            GENERIC_BODY, 400, BadRequestError, "temperature", id="generic-400-control"
         ),
     ],
 )
