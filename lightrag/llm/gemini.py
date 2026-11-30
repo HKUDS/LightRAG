@@ -374,8 +374,10 @@ def _extract_response_text(
 # Safety-family finish reasons are provider moderation / policy verdicts, not
 # caller-budget truncation: they raise the non-retryable
 # ContentPolicyViolationError whether or not partial text exists. Resolved from
-# the SDK enum members; the name fallback keeps the set usable when a member is
-# exposed as its raw string value rather than the enum object.
+# the SDK enum members; the name fallback keeps the set usable on an SDK that
+# predates a member (the enum is a str enum, so the raw name compares equal).
+# OTHER, LANGUAGE and the MALFORMED_* family are deliberately absent: they are
+# not moderation. Sources: docs/design/LLMContentModeration.md.
 _SAFETY_FINISH_REASONS = frozenset(
     getattr(types.FinishReason, name, name)
     for name in (
@@ -387,7 +389,14 @@ _SAFETY_FINISH_REASONS = frozenset(
         "IMAGE_SAFETY",
         "IMAGE_PROHIBITED_CONTENT",
         "IMAGE_RECITATION",
+        "MODEL_ARMOR",
+        "ESCALATION",
+        "PUP_LIMITED_DISABLED",
     )
+)
+
+_UNSPECIFIED_BLOCK_REASONS = frozenset(
+    {"BLOCKED_REASON_UNSPECIFIED", "BLOCK_REASON_UNSPECIFIED"}
 )
 
 
@@ -404,7 +413,14 @@ def _content_policy_reason(payload: Any) -> str | None:
     """
     prompt_feedback = getattr(payload, "prompt_feedback", None)
     block_reason = getattr(prompt_feedback, "block_reason", None)
-    if block_reason is not None:
+    # Every set block reason is a prompt block, OTHER ("unknown reasons")
+    # included; only the proto default (the SDK spells it
+    # BLOCKED_REASON_UNSPECIFIED, the REST docs BLOCK_REASON_UNSPECIFIED) is not.
+    if (
+        block_reason is not None
+        and str(getattr(block_reason, "name", block_reason))
+        not in _UNSPECIFIED_BLOCK_REASONS
+    ):
         name = getattr(block_reason, "name", block_reason)
         return f"prompt_feedback.block_reason={name}"
 

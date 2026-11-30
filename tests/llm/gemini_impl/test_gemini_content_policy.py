@@ -35,6 +35,10 @@ _SAFETY_MEMBERS = [
     "IMAGE_PROHIBITED_CONTENT",
     "IMAGE_RECITATION",
 ]
+# Verdicts newer than the pinned SDK: deliberately absent from the fake
+# FinishReason namespace, so their cases also pin the binding's raw-name
+# fallback for an SDK that predates the member.
+_NEWER_SAFETY_MEMBERS = ["MODEL_ARMOR", "ESCALATION", "PUP_LIMITED_DISABLED"]
 
 
 def _load_gemini_module(monkeypatch, request):
@@ -192,7 +196,7 @@ def _no_backoff(monkeypatch, gemini_module):
     )
 
 
-@pytest.mark.parametrize("member", _SAFETY_MEMBERS)
+@pytest.mark.parametrize("member", _SAFETY_MEMBERS + _NEWER_SAFETY_MEMBERS)
 async def test_safety_finish_reason_raises_policy_error_once(
     monkeypatch, request, member
 ):
@@ -237,7 +241,8 @@ async def test_safety_finish_reason_with_partial_text_raises_not_returns(
     assert "flagged partial answer" not in message, "must never log response content"
 
 
-@pytest.mark.parametrize("reason", ["SAFETY", "MODEL_ARMOR", "JAILBREAK"])
+# OTHER ("blocked due to unknown reasons") is a prompt block too.
+@pytest.mark.parametrize("reason", ["SAFETY", "OTHER"])
 async def test_prompt_block_reason_raises_policy_error_once(
     monkeypatch, request, reason
 ):
@@ -317,21 +322,36 @@ async def test_stream_prompt_block_reason_raises_mid_iterator(monkeypatch, reque
 
 
 @pytest.mark.parametrize(
-    ("finish_reason", "expected_type", "expected_attempts"),
+    ("response_kwargs", "expected_type", "expected_attempts"),
     [
-        pytest.param("STOP", "invalid", 3, id="stop-empty-stays-retryable"),
-        pytest.param("MAX_TOKENS", "truncated", 1, id="max-tokens-unchanged"),
+        pytest.param(
+            {"finish_reason": "STOP"}, "invalid", 3, id="stop-empty-stays-retryable"
+        ),
+        # finish_reason OTHER is "unknown reason", not moderation.
+        pytest.param(
+            {"finish_reason": "OTHER"}, "invalid", 3, id="other-empty-stays-retryable"
+        ),
+        pytest.param(
+            {"finish_reason": "MAX_TOKENS"}, "truncated", 1, id="max-tokens-unchanged"
+        ),
+        # The proto default is not a block, whichever spelling arrives.
+        pytest.param(
+            {"block_reason": "BLOCKED_REASON_UNSPECIFIED"},
+            "invalid",
+            3,
+            id="unspecified-block-reason-is-not-a-block",
+        ),
     ],
 )
 async def test_non_safety_finish_reasons_are_not_policy(
-    monkeypatch, request, finish_reason, expected_type, expected_attempts
+    monkeypatch, request, response_kwargs, expected_type, expected_attempts
 ):
     """Control: the safety classification must not swallow the neighboring
-    finish reasons. STOP-empty stays retryable (three decorated attempts);
+    signals. An empty STOP / OTHER stays retryable (three decorated attempts);
     MAX_TOKENS-empty stays the fail-fast EmptyTruncatedResponseError (one)."""
     gemini_module = _load_gemini_module(monkeypatch, request)
     _no_backoff(monkeypatch, gemini_module)
-    client, calls = _counting_client(_make_response(finish_reason=finish_reason))
+    client, calls = _counting_client(_make_response(**response_kwargs))
     monkeypatch.setattr(gemini_module, "_get_gemini_client", lambda *args: client)
 
     expected = (
