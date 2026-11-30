@@ -192,7 +192,11 @@ def _rebalance_small_tail(
         except TokenBudgetError:
             # A complete character may fit the original cap but not this budget.
             return windows
-        if len(balanced) == 2 or balanced_size >= chunk_token_size:
+        # Only a spill into a third window is retried. A single span is
+        # possible with a tokenizer whose counts are not monotonic in the
+        # text length (the pair fits whole although a prefix overflowed);
+        # it fails the two-window check below and keeps the original split.
+        if len(balanced) <= 2 or balanced_size >= chunk_token_size:
             break
         spilled = len(tokenizer.encode(pair_text[balanced[1].end :]))
         balanced_size = min(

@@ -63,6 +63,13 @@ class MultiTokenCharacterTokenizer(TokenizerInterface):
         return "".join(result)
 
 
+class SuffixMergingTokenizer(MultiTokenCharacterTokenizer):
+    """Encodes exactly ``"a" * 11`` as one token: counts not monotonic in length."""
+
+    def encode(self, content: str):
+        return [0] if content == "a" * 11 else super().encode(content)
+
+
 def make_tokenizer() -> Tokenizer:
     return Tokenizer(model_name="dummy", tokenizer=DummyTokenizer())
 
@@ -149,6 +156,7 @@ def test_split_by_character_only_one_over_limit():
         "char-trailing-space",
         "char-inner-space-fallback",
         "multi-token-retry",
+        "merging-single-span-fallback",
         "tiktoken",
     ],
 )
@@ -160,6 +168,8 @@ def test_split_with_chunk_overlap(kind):
     The inner-space case keeps the original windows because a balanced pair
     would store a stripped chunk under half the budget; the multi-token case
     needs a raised budget because the generic path only estimates overlap.
+    In the merging case the final pair re-splits into a single span (its
+    whole text is one token), which keeps the original windows.
     """
     if kind == "char":
         tokenizer = make_tokenizer()
@@ -185,6 +195,12 @@ def test_split_with_chunk_overlap(kind):
         size, overlap = 10, 3
         expected_counts = [8, 7]
         expected_spans = [(0, 4), (2, 7)]
+    elif kind == "merging-single-span-fallback":
+        tokenizer = Tokenizer(model_name="merging", tokenizer=SuffixMergingTokenizer())
+        content = "B" * 8 + "a" * 11
+        size, overlap = 8, 0
+        expected_counts = [8, 8, 8, 3]
+        expected_spans = [(0, 4), (4, 8), (8, 16), (16, 19)]
     else:
         tokenizer = TiktokenTokenizer()
         content = "hello!" * 1250
