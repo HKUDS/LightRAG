@@ -666,6 +666,10 @@ that order. For custom bindings, pass the same `document_prefix` and
 wrapper uses these values for counting. Chunk sizes, stored `tokens`, and
 LLM context budgeting continue to use the content tokenizer.
 
+The model-name and fallback steps load a `tiktoken` encoding (`cl100k_base` for
+OpenAI embedding models and for the fallback). An offline deployment needs it
+in the tiktoken cache: `lightrag-download-cache` fetches it.
+
 > **Pitfall — switching embedding models**: existing vectors do not match the new model's space, and nothing re-embeds them. Run `lightrag-rebuild-vdb` with the new embedding configuration; it drops each vector storage and rebuilds it from the knowledge graph and `text_chunks`, which are the authoritative sources. Do NOT clear the data directory — that destroys the graph the rebuild reads from. See [Switching embedding models](#switching-embedding-models).
 
 ### Embedding Function Return Contract

@@ -215,8 +215,6 @@ class _AsyncEmbeddingFuncAdapter(Embeddings):
                 )
                 out.append(text[span.start : span.end])
             except TokenBudgetError:
-                if uses_embedding_counter:
-                    raise
                 # Not even the first code point fits.  Degrade to that
                 # single code point rather than failing the document — a
                 # boundary-quality nicety must not turn into a FAILED doc.

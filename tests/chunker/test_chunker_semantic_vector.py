@@ -566,8 +566,11 @@ def test_v_does_not_warn_when_every_window_fits():
 
 @pytest.mark.offline
 def test_semantic_windows_reserve_the_embedding_document_prefix():
+    # The body's sentence windows are 219, 239 and 221 characters. The first
+    # fits the 225 budget on its own and only overflows once the 9-character
+    # prefix is counted, so a count that ignored the prefix would send it whole.
     body = _body_with_long_sentence(200)
-    rec = _RecordingEmbedding(max_token_size=32)
+    rec = _RecordingEmbedding(max_token_size=225)
     embedding = rec.as_func()
     embedding.tokenizer = _tok()
     embedding.document_prefix = "passage: "
@@ -579,7 +582,7 @@ def test_semantic_windows_reserve_the_embedding_document_prefix():
 
     chunks = asyncio.run(run_chunker())
     assert rec.all_texts
-    assert max(len("passage: " + text) for text in rec.all_texts) <= 32
+    assert max(len("passage: " + text) for text in rec.all_texts) == 225
     assert any("X" * 200 in chunk["content"] for chunk in chunks)
 
 
@@ -745,14 +748,17 @@ def test_v_cancellation_reaches_the_in_flight_provider_call():
 
 
 @pytest.mark.offline
-def test_v_degrades_instead_of_failing_when_no_code_point_fits():
+@pytest.mark.parametrize("resolved", [False, True], ids=["content", "embedding"])
+def test_v_degrades_instead_of_failing_when_no_code_point_fits(resolved):
     """The one case where the adapter's own budget cannot be met.
 
     A budget smaller than a single code point makes
     ``truncate_by_token_limit`` raise ``TokenBudgetError``. Failing the whole
     document over a boundary-quality nicety is the wrong trade, so the
     window degrades to its first code point and the aggregated warning says
-    so.
+    so. That holds whichever counter measured the window: the content
+    tokenizer, or the embedding counter ``LightRAG`` resolves onto the
+    function whenever a limit is set.
     """
 
     class _TwoTokensPerCharImpl(TokenizerInterface):
@@ -770,10 +776,13 @@ def test_v_degrades_instead_of_failing_when_no_code_point_fits():
     body = _body_with_long_sentence(60)
     rec = _RecordingEmbedding(max_token_size=1)
     tokenizer = Tokenizer("two-tokens-per-char", _TwoTokensPerCharImpl())
+    embedding = rec.as_func()
+    if resolved:
+        embedding.tokenizer = tokenizer
 
     async def _run():
         return await chunking_by_semantic_vector(
-            tokenizer, body, 4000, embedding_func=rec.as_func()
+            tokenizer, body, 4000, embedding_func=embedding
         )
 
     with _lightrag_warnings() as records:

@@ -779,7 +779,18 @@ class EmbeddingFunc:
     def resolve_tokenizer(
         self, content_tokenizer: Tokenizer | None = None
     ) -> TokenCounter:
-        """Prefer an explicit counter, the model, the content tokenizer, then the fallback."""
+        """Return the counter for the embedding limit; first match wins.
+
+        Order: the explicit ``tokenizer`` (a ``tiktoken:<encoding>`` or
+        ``tiktoken-model:<model>`` spec, or a counter object), the tiktoken
+        encoding of ``model_name``, ``content_tokenizer``, then ``cl100k_base``.
+        An invalid spec raises ``ValueError``.
+
+        ``LightRAG`` calls this once at construction, with the tokenizer its
+        caller injected, and stores the result back in ``tokenizer``. Called
+        directly on an instance that still holds a spec or ``None``, it builds
+        a new counter on every call.
+        """
         if isinstance(self.tokenizer, str):
             kind, _, value = self.tokenizer.partition(":")
             if kind == "tiktoken" and value:
@@ -807,11 +818,21 @@ class EmbeddingFunc:
     def count_tokens(
         self, text: str, context: Literal["document", "query"] = "document"
     ) -> int:
+        """Count ``text`` as the binding sends it: the ``context`` prefix included.
+
+        On an instance ``LightRAG`` has not resolved, the content tokenizer is
+        not consulted (see ``resolve_tokenizer``).
+        """
         return self.resolve_tokenizer().count(self._token_prefix(context) + text)
 
     def split_by_token_limit(
         self, text: str, limit: int, overlap_tokens: int = 0
     ) -> list[TokenSpan]:
+        """Split ``text`` into spans that each fit ``limit`` as a document input.
+
+        The spans are character offsets into ``text`` and exclude the document
+        prefix; each ``token_count`` includes it.
+        """
         tokenizer = self.resolve_tokenizer()
         if isinstance(tokenizer, Tokenizer) and not self.document_prefix:
             return tokenizer.split_by_token_limit(text, limit, overlap_tokens)
@@ -822,6 +843,11 @@ class EmbeddingFunc:
     def truncate_by_token_limit(
         self, text: str, limit: int, context: Literal["document", "query"] = "document"
     ) -> TokenSpan:
+        """Return the longest leading span of ``text`` that fits ``limit``.
+
+        The ``context`` prefix counts against ``limit`` and is not part of the
+        span. Raises ``TokenBudgetError`` when not even the first code point fits.
+        """
         tokenizer = self.resolve_tokenizer()
         prefix = self._token_prefix(context)
         if isinstance(tokenizer, Tokenizer) and not prefix:
