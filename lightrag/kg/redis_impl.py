@@ -465,6 +465,9 @@ class RedisKVStorage(BaseKVStorage):
                 # Clean up on connection failure
                 await self.close()
                 raise
+            except BaseException:
+                await self.close()
+                raise
 
             # Migrate legacy cache structure if this is a cache namespace
             if self.namespace.endswith("_cache"):
@@ -1123,6 +1126,9 @@ class RedisDocStatusStorage(DocStatusStorage):
                     f"[{self.workspace}] Failed to connect to Redis for doc status: {e}"
                 )
                 # Clean up on connection failure
+                await self.close()
+                raise
+            except BaseException:
                 await self.close()
                 raise
 

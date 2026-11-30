@@ -356,13 +356,15 @@ async def test_initialize_client_failure_releases_the_pool_ref(cls, _shared):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cls", STORAGE_CLASSES)
-async def test_initialize_ping_failure_releases_the_pool_ref(cls, _shared):
+@pytest.mark.parametrize("error_type", [RuntimeError, asyncio.CancelledError])
+async def test_initialize_ping_failure_releases_the_pool_ref(cls, error_type, _shared):
     """Same for a failure after the client exists: initialize() closes itself
     down, so a retry starts from a clean slate instead of a stuck reference."""
     fake_pool = MagicMock()
     fake_pool.aclose = AsyncMock()
     client = AsyncMock()
-    client.ping.side_effect = RuntimeError("unique-ping-boom")
+    boom = error_type("unique-ping-boom")
+    client.ping.side_effect = boom
     url = "redis://localhost:6379/22"
     s = _unconnected_storage(cls, url)
     try:
@@ -373,13 +375,16 @@ async def test_initialize_ping_failure_releases_the_pool_ref(cls, _shared):
             ),
             patch("lightrag.kg.redis_impl.Redis", return_value=client),
         ):
-            with pytest.raises(RuntimeError, match="unique-ping-boom"):
+            with pytest.raises(error_type) as exc_info:
                 await s.initialize()
 
+        assert exc_info.value is boom
         client.aclose.assert_awaited_once()
         assert url not in RedisConnectionManager._pools
         assert url not in RedisConnectionManager._pool_refs
         fake_pool.aclose.assert_awaited_once()
+        assert s._pool is None
+        assert s._redis is None
         assert s._initialized is False
     finally:
         _drop_from_registry(url)
