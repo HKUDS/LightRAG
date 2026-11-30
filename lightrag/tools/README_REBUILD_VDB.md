@@ -20,8 +20,9 @@ apart. The most common symptom is the edge-count drift reported in issue
 vector counterpart, so `local`/`hybrid` queries miss relations that exist in
 the graph.
 
-Since v(next), `amerge_entities` raises `VectorStorageConsistencyError` when
-this happens, with a pointer to this tool. No data is lost in this situation:
+Since v(next), `amerge_entities` and an `aedit_entity` rename raise
+`VectorStorageConsistencyError` when this happens after the graph was
+updated, with a pointer to this tool. No data is lost in this situation:
 the graph and the `text_chunks` KV store hold everything needed to rebuild
 the vectors.
 
