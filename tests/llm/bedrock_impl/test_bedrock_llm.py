@@ -717,12 +717,15 @@ async def test_create_app_query_role_uses_bedrock_binding(tmp_path, monkeypatch)
 async def test_create_app_bedrock_query_role_overrides_reach_the_call(
     tmp_path, monkeypatch
 ):
-    """Role SigV4 credentials and the role timeout reach bedrock_complete_if_cache.
+    """Role SigV4 credentials, the role timeout and a role-scoped provider
+    option reach bedrock_complete_if_cache.
 
     A caller-passed timeout must not raise a duplicate-keyword TypeError and is
     overridden by the server-configured value (the role's own, else the base),
-    matching the OpenAI wrappers.
+    matching the OpenAI wrappers. A ``{ROLE}_BEDROCK_LLM_*`` option reaches
+    that role only, not the base function.
     """
+    monkeypatch.setenv("QUERY_BEDROCK_LLM_CACHE_SYSTEM_PROMPT", "true")
     args = _make_args(tmp_path)
     args.query_aws_region = "us-west-2"
     args.query_aws_access_key_id = "query-akid"
@@ -751,6 +754,8 @@ async def test_create_app_bedrock_query_role_overrides_reach_the_call(
     assert query_kwargs["aws_access_key_id"] == "query-akid"
     assert query_kwargs["aws_secret_access_key"] == "query-secret"
     assert query_kwargs["aws_session_token"] == "query-session"
+    assert query_kwargs["cache_system_prompt"] is True
+    assert "cache_system_prompt" not in base_kwargs
 
 
 @pytest.mark.offline
