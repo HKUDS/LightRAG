@@ -14,6 +14,23 @@ from .ooxml import is_on
 
 NSMAP = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
 
+
+def _parse_lvl_restart(lvl) -> int | None:
+    """Return a w:lvl's w:lvlRestart, or None for the default restart.
+
+    0 never restarts the level; N (one-based) restarts it only after levels
+    1..N. A missing, non-integer or negative value is the default.
+    """
+    restart_elem = lvl.find("w:lvlRestart", NSMAP)
+    if restart_elem is None:
+        return None
+    try:
+        value = int(restart_elem.get(f"{{{NSMAP['w']}}}val", ""))
+    except ValueError:
+        return None
+    return value if value >= 0 else None
+
+
 # Stored for a style whose w:ilvl is not an integer. It lies outside the OOXML
 # 0-8 range, so get_label rejects it like any other out-of-range level, and as
 # an explicit value it stops the basedOn chain from lending a parent's level.
@@ -115,6 +132,9 @@ class NumberingResolver:
         self.start_overrides: Dict[
             str, Dict[int, int]
         ] = {}  # numId -> {ilvl -> start_value}
+        # numId -> {ilvl -> restartAfter} from a w:lvlOverride/w:lvl. That
+        # w:lvl replaces the abstract level, so its absent lvlRestart is None.
+        self.restart_overrides: Dict[str, Dict[int, int | None]] = {}
         self.style_numpr: Dict[
             str, dict
         ] = {}  # styleId -> {numId, ilvl} from styles.xml
@@ -238,21 +258,6 @@ class NumberingResolver:
                             else "%1."
                         )
 
-                        # w:lvlRestart: 0 never restarts; N (one-based)
-                        # restarts only after levels 1..N. A missing or
-                        # negative value keeps the default (None).
-                        restart_elem = lvl.find("w:lvlRestart", NSMAP)
-                        restart_after = None
-                        if restart_elem is not None:
-                            try:
-                                restart_value = int(
-                                    restart_elem.get(f"{{{NSMAP['w']}}}val", "")
-                                )
-                            except ValueError:
-                                restart_value = None
-                            if restart_value is not None and restart_value >= 0:
-                                restart_after = restart_value
-
                         is_lgl_elem = lvl.find("w:isLgl", NSMAP)
                         is_lgl = is_lgl_elem is not None and is_on(is_lgl_elem)
 
@@ -261,7 +266,7 @@ class NumberingResolver:
                             "numFmt": num_fmt,
                             "lvlText": lvl_text,
                             "isLgl": is_lgl,
-                            "restartAfter": restart_after,
+                            "restartAfter": _parse_lvl_restart(lvl),
                         }
 
                     self.abstract_nums[abstract_id] = levels
@@ -286,6 +291,11 @@ class NumberingResolver:
                             if num_id not in self.start_overrides:
                                 self.start_overrides[num_id] = {}
                             self.start_overrides[num_id][ilvl] = start_val
+                        override_lvl = lvl_override.find("w:lvl", NSMAP)
+                        if override_lvl is not None:
+                            self.restart_overrides.setdefault(num_id, {})[ilvl] = (
+                                _parse_lvl_restart(override_lvl)
+                            )
         except Exception:
             # Silently ignore parsing errors - document may not have numbering
             pass
@@ -454,11 +464,13 @@ class NumberingResolver:
           ``2.`` then ``2.1.``. Do not "fix" this to restart at ``1.``.
         - By default, a deeper level restarts after any item at a higher level
           (``a) b) 2. a)``).
-        - An abstract level's ``w:lvlRestart`` narrows that (from ECMA-376,
+        - A level's ``w:lvlRestart`` narrows that (from ECMA-376,
           not yet checked in Word): ``0`` never restarts (``a) b) 2. c)``),
           and ``N`` restarts only after an item at one-based levels 1..N, so
           an ``N`` naming the level itself or a deeper one acts as the
-          default. A value that is not a non-negative integer is ignored.
+          default. A value that is not a non-negative integer is ignored. A
+          ``w:lvlOverride/w:lvl`` of the paragraph's numId replaces the
+          abstract level's value, its absence included.
 
         By design, not from Word: a direct ilvl that is not an integer or lies
         outside 0-8 yields no label. It does not fall back to the style's
@@ -587,8 +599,12 @@ class NumberingResolver:
 
             # Reset the deeper levels this item restarts: every one by
             # default; one with w:lvlRestart N only when ilvl < N (0 = never).
+            restart_overrides = self.restart_overrides.get(num_id, {})
             for i in range(ilvl + 1, 10):
-                restart_after = levels.get(i, {}).get("restartAfter")
+                if i in restart_overrides:
+                    restart_after = restart_overrides[i]
+                else:
+                    restart_after = levels.get(i, {}).get("restartAfter")
                 if restart_after is None or ilvl < restart_after:
                     self.counters[num_id].pop(i, None)
 

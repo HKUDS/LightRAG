@@ -62,6 +62,7 @@ def _resolver() -> NumberingResolver:
     r.num_to_abstract = {"100": "10"}
     r.counters = {}
     r.start_overrides = {}
+    r.restart_overrides = {}
     r.style_numpr = {
         "H4": {"numId": "100", "ilvl": None},
         "H4alt": {"numId": "100", "ilvl": 3},
@@ -273,6 +274,7 @@ def test_ilvl_outside_ooxml_domain_is_rejected_not_looped() -> None:
     r.num_to_abstract = {"100": "10"}
     r.counters = {}
     r.start_overrides = {}
+    r.restart_overrides = {}
     r.style_numpr = {}
     r.style_based_on = {}
     r.last_numId = None
@@ -329,26 +331,40 @@ def test_resolve_ilvl_by_pstyle_walks_basedon_ancestors() -> None:
     assert r._resolve_ilvl_by_pstyle("100", "H4") is None
 
 
+def _restart_lvl(ilvl: int, restart: str | None) -> str:
+    """A decimal w:lvl whose template shows every level down to ``ilvl``."""
+    text = ".".join(f"%{j + 1}" for j in range(ilvl + 1)) + "."
+    restart_xml = "" if restart is None else f'<w:lvlRestart w:val="{restart}"/>'
+    return (
+        f'<w:lvl w:ilvl="{ilvl}"><w:start w:val="1"/><w:numFmt w:val="decimal"/>'
+        f'{restart_xml}<w:lvlText w:val="{text}"/></w:lvl>'
+    )
+
+
 @pytest.mark.parametrize(
-    ("restart", "expected"),
+    ("restart", "override", "expected"),
     [
-        pytest.param(None, ("1.2.1.", "2.1.1."), id="absent-restarts-after-any"),
-        pytest.param("0", ("1.2.2.", "2.1.3."), id="zero-never-restarts"),
-        pytest.param("1", ("1.2.2.", "2.1.1."), id="one-restarts-after-level-1"),
-        pytest.param("x", ("1.2.1.", "2.1.1."), id="non-integer-ignored"),
-        pytest.param("-1", ("1.2.1.", "2.1.1."), id="negative-ignored"),
+        pytest.param(None, None, ("1.2.1.", "2.1.1."), id="absent-restarts-after-any"),
+        pytest.param("0", None, ("1.2.2.", "2.1.3."), id="zero-never-restarts"),
+        pytest.param("1", None, ("1.2.2.", "2.1.1."), id="one-restarts-after-level-1"),
+        pytest.param("x", None, ("1.2.1.", "2.1.1."), id="non-integer-ignored"),
+        pytest.param("-1", None, ("1.2.1.", "2.1.1."), id="negative-ignored"),
+        pytest.param("0", "1", ("1.2.2.", "2.1.1."), id="num-override-wins"),
+        # An override w:lvl replaces the whole level: no lvlRestart = default.
+        pytest.param("0", "", ("1.2.1.", "2.1.1."), id="num-override-without-it"),
     ],
 )
 def test_lvl_restart_selects_which_higher_levels_reset(
-    tmp_path, restart, expected
+    tmp_path, restart, override, expected
 ) -> None:
     # Read from a real numbering.xml so the w:lvlRestart parse is covered too.
-    templates = ("%1.", "%1.%2.", "%1.%2.%3.")
-    lvls = "".join(
-        f'<w:lvl w:ilvl="{i}"><w:start w:val="1"/><w:numFmt w:val="decimal"/>'
-        + (f'<w:lvlRestart w:val="{restart}"/>' if i == 2 and restart else "")
-        + f'<w:lvlText w:val="{text}"/></w:lvl>'
-        for i, text in enumerate(templates)
+    lvls = "".join(_restart_lvl(i, restart if i == 2 else None) for i in range(3))
+    override_xml = (
+        ""
+        if override is None
+        else '<w:lvlOverride w:ilvl="2">'
+        + _restart_lvl(2, override or None)
+        + "</w:lvlOverride>"
     )
     path = tmp_path / "restart.docx"
     with zipfile.ZipFile(path, "w") as zf:
@@ -356,7 +372,7 @@ def test_lvl_restart_selects_which_higher_levels_reset(
             "word/numbering.xml",
             f'<w:numbering xmlns:w="{W}"><w:abstractNum w:abstractNumId="1">'
             f'{lvls}</w:abstractNum><w:num w:numId="1">'
-            '<w:abstractNumId w:val="1"/></w:num></w:numbering>',
+            f'<w:abstractNumId w:val="1"/>{override_xml}</w:num></w:numbering>',
         )
     r = NumberingResolver(str(path))
 
@@ -381,6 +397,7 @@ def _fmt_resolver(num_fmt: str, lvl_text: str = "（%1）") -> NumberingResolver
     r.num_to_abstract = {"100": "10"}
     r.counters = {}
     r.start_overrides = {}
+    r.restart_overrides = {}
     r.style_numpr = {}
     r.style_based_on = {}
     r.last_numId = None
