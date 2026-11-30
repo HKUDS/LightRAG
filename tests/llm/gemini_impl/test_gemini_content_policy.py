@@ -127,15 +127,20 @@ async def test_prompt_block_reason_raises_policy_error_once(
 async def test_stream_safety_finish_reason_raises_mid_iterator(monkeypatch, request):
     """A blocked stream used to end empty and successful. A safety finish_reason
     on a later chunk must raise mid-iterator, after partial text was yielded,
-    with the billed usage recorded first."""
+    with the billed usage recorded and the SDK stream closed."""
     gemini_module = _load_gemini_module(monkeypatch, request)
     first = _make_response(regular_text="partial ", finish_reason=None)
     blocked = _make_response(finish_reason="SAFETY", total=7)
+    sdk_stream_closed = []
 
     async def _stream(**kwargs):
         async def _gen():
-            yield first
-            yield blocked
+            try:
+                yield first
+                yield blocked
+                yield _make_response(regular_text="never read", finish_reason=None)
+            finally:
+                sdk_stream_closed.append(True)
 
         return _gen()
 
@@ -161,6 +166,8 @@ async def test_stream_safety_finish_reason_raises_mid_iterator(monkeypatch, requ
     assert "finish_reason=SAFETY" in str(excinfo.value)
     # Counted once, from the verdict chunk's usage, not the earlier chunk's.
     assert [r["total_tokens"] for r in recorded] == [7]
+    # The SDK stream, left suspended by the verdict, is closed.
+    assert sdk_stream_closed == [True]
 
 
 async def test_stream_prompt_block_reason_raises_mid_iterator(monkeypatch, request):

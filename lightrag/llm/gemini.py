@@ -725,6 +725,16 @@ async def gemini_complete_if_cache(
                 # Track token usage after streaming completes
                 if token_tracker and usage_metadata:
                     token_tracker.add_usage(_usage_counts(usage_metadata))
+                # A moderation verdict (or a consumer that stops early) leaves
+                # the SDK stream suspended mid-response; close it rather than
+                # leaving the response open until garbage collection. A no-op
+                # on a stream that already ended.
+                aclose = getattr(stream_iter, "aclose", None)
+                if aclose is not None:
+                    try:
+                        await aclose()
+                    except Exception as close_error:  # noqa: BLE001 - cleanup only
+                        logger.warning(f"Failed to close Gemini stream: {close_error}")
 
         return _async_stream()
 
