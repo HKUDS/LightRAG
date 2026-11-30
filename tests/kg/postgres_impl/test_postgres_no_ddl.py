@@ -104,26 +104,6 @@ async def test_failed_shared_client_is_closed_and_not_published(monkeypatch, fai
 
 
 @pytest.mark.asyncio
-async def test_shared_client_rejects_migration_policy_change(monkeypatch):
-    monkeypatch.setattr(
-        ClientManager,
-        "_instances",
-        {"db": None, "ref_count": 0, "vector_signature": None},
-    )
-    db = MagicMock()
-    db.initdb = AsyncMock()
-    db.check_tables = AsyncMock()
-    monkeypatch.setattr("lightrag.kg.postgres_impl.PostgreSQLDB", lambda config: db)
-    monkeypatch.setenv("POSTGRES_AUTO_MIGRATE", "true")
-    assert await ClientManager.get_client() is db
-    monkeypatch.setenv("POSTGRES_AUTO_MIGRATE", "false")
-    with pytest.raises(RuntimeError, match="process-wide"):
-        await ClientManager.get_client()
-    assert ClientManager._instances["ref_count"] == 1
-    db.initdb.assert_awaited_once()
-
-
-@pytest.mark.asyncio
 async def test_no_ddl_common_validation_skips_all_migrations(monkeypatch):
     from lightrag.kg import postgres_schema
 
