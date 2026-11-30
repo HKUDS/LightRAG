@@ -1382,7 +1382,8 @@ class Neo4JStorage(BaseGraphStorage):
 
         Returns:
             KnowledgeGraph object containing nodes and edges, with an is_truncated flag
-            indicating whether the graph was truncated due to max_nodes limit
+            indicating whether nodes were left out: by the max_nodes cap or, on the
+            plain-Cypher fallback (no APOC), by its per-node neighbor scan limit.
         """
         # Get max_nodes from global_config if not provided
         if max_nodes is None:
@@ -1622,6 +1623,7 @@ class Neo4JStorage(BaseGraphStorage):
         # Initialize queue for BFS with (node, edge, depth) tuples
         # edge is None for the starting node
         queue = deque([(start_node, None, 0)])
+        max_neighbor_records = 1000
 
         # True BFS implementation using a queue
         while queue:
@@ -1639,9 +1641,8 @@ class Neo4JStorage(BaseGraphStorage):
                 continue
 
             # This is a real, not-yet-visited, in-depth-limit node that cannot
-            # be added because the cap is already full -- that's the only
-            # condition that proves truncation. Checking the cap here (rather
-            # than after appending, or via the while-loop condition) means a
+            # be added because the node cap is already full. Checking the cap
+            # here (rather than after appending or in the while condition) means a
             # queue that runs dry exactly at max_nodes never reaches this
             # check and is never falsely reported as truncated.
             if len(visited_nodes) >= max_nodes:
@@ -1672,9 +1673,17 @@ class Neo4JStorage(BaseGraphStorage):
                 """
                 results = await session.run(query, entity_id=current_node.id)
 
-                # Get all records and release database connection
-                records = await results.fetch(1000)  # Max neighbor nodes we can handle
+                # Probe one extra row to distinguish an exact fit from an incomplete scan.
+                records = await results.fetch(max_neighbor_records + 1)
                 await results.consume()  # Ensure results are consumed
+                if len(records) > max_neighbor_records:
+                    records.pop()
+                    # Only a cut below max_depth can drop a node: neighbors of a
+                    # max_depth node are never queued. A cut there can still drop
+                    # an edge between two max_depth nodes; that residue is
+                    # accepted rather than flagging every max_depth hub.
+                    if current_depth < max_depth:
+                        result.is_truncated = True
 
                 # Process all neighbors - capture all edges but only queue unvisited nodes
                 for record in records:
