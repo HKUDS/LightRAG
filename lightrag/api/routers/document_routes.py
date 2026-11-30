@@ -1185,7 +1185,7 @@ class TrackStatusResponse(BaseModel):
                         "id": "doc_123456",
                         "content_summary": "Research paper on machine learning",
                         "content_length": 15240,
-                        "status": "PROCESSED",
+                        "status": "processed",
                         "created_at": "2025-03-31T12:34:56",
                         "updated_at": "2025-03-31T12:35:30",
                         "track_id": "upload_20250729_170612_abc123",
@@ -1196,7 +1196,7 @@ class TrackStatusResponse(BaseModel):
                     }
                 ],
                 "total_count": 1,
-                "status_summary": {"PROCESSED": 1},
+                "status_summary": {"processed": 1},
             }
         }
     )
@@ -1303,7 +1303,7 @@ class PaginatedDocsResponse(BaseModel):
                         "id": "doc_123456",
                         "content_summary": "Research paper on machine learning",
                         "content_length": 15240,
-                        "status": "PROCESSED",
+                        "status": "processed",
                         "created_at": "2025-03-31T12:34:56",
                         "updated_at": "2025-03-31T12:35:30",
                         "track_id": "upload_20250729_170612_abc123",
@@ -1322,11 +1322,11 @@ class PaginatedDocsResponse(BaseModel):
                     "has_prev": False,
                 },
                 "status_counts": {
-                    "PENDING": 10,
-                    "PROCESSING": 5,
-                    "PREPROCESSED": 5,
-                    "PROCESSED": 130,
-                    "FAILED": 5,
+                    "pending": 10,
+                    "processing": 5,
+                    "preprocessed": 5,
+                    "processed": 130,
+                    "failed": 5,
                 },
             }
         }
@@ -1346,11 +1346,11 @@ class StatusCountsResponse(BaseModel):
         json_schema_extra={
             "example": {
                 "status_counts": {
-                    "PENDING": 10,
-                    "PROCESSING": 5,
-                    "PREPROCESSED": 5,
-                    "PROCESSED": 130,
-                    "FAILED": 5,
+                    "pending": 10,
+                    "processing": 5,
+                    "preprocessed": 5,
+                    "processed": 130,
+                    "failed": 5,
                 }
             }
         }
@@ -6929,11 +6929,7 @@ def create_document_routes(
                     )
                 )
 
-                # Build status summary. ``get_doc_status_value`` already
-                # handles both the DocStatus enum and a plain-string status
-                # (see its docstring); plain ``str(doc_status.status)`` is
-                # wrong for the enum case -- Enum.__str__ renders it as
-                # "DocStatus.PROCESSED" rather than the plain value.
+                # Enum- and string-safe: str(DocStatus.X) renders "DocStatus.X".
                 status_key = get_doc_status_value(doc_status)
                 status_summary[status_key] = status_summary.get(status_key, 0) + 1
 
