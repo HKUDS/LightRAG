@@ -140,27 +140,30 @@ async def test_robust_fallback_duplicate_queue_entries_not_falsely_truncated():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("leaf_count", "is_truncated"),
-    [(1000, False), (1001, True)],
-    ids=["at-scan-limit", "over-scan-limit"],
+    ("leaf_count", "start", "expected"),
+    [
+        (1000, "Hub", (1001, 1000, False)),
+        (1001, "Hub", (1001, 1000, True)),
+        # The hub sits at max_depth, where its neighbors are never queued: the
+        # cut scan drops nothing the depth limit would have returned.
+        (1001, "L0", (2, 1, False)),
+    ],
+    ids=["at-scan-limit", "over-scan-limit", "over-scan-limit-at-max-depth"],
 )
 async def test_get_knowledge_graph_reports_neighbor_scan_truncation(
-    leaf_count, is_truncated
+    leaf_count, start, expected
 ):
+    """(nodes, edges, is_truncated) around a hub past the fallback's scan limit."""
+    leaves = [f"L{i}" for i in range(leaf_count)]
     storage = _make_storage(
-        {"Hub": _FakeNode("Hub")},
+        {"Hub": _FakeNode("Hub"), "L0": _FakeNode("L0")},
         {
-            "Hub": [_edge(f"e{i}", f"L{i}") for i in range(leaf_count)],
-            **{f"L{i}": [_edge(f"e{i}", "Hub")] for i in range(leaf_count)},
+            "Hub": [_edge(f"e{i}", leaf) for i, leaf in enumerate(leaves)],
+            **{leaf: [_edge(f"e{i}", "Hub")] for i, leaf in enumerate(leaves)},
         },
     )
     storage.global_config["max_graph_nodes"] = 5000
 
-    graph = await storage.get_knowledge_graph("Hub", max_depth=1, max_nodes=5000)
-    payload = graph.model_dump()
+    graph = await storage.get_knowledge_graph(start, max_depth=1, max_nodes=5000)
 
-    assert (len(payload["nodes"]), len(payload["edges"]), payload["is_truncated"]) == (
-        1001,
-        1000,
-        is_truncated,
-    )
+    assert (len(graph.nodes), len(graph.edges), graph.is_truncated) == expected

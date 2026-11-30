@@ -1382,7 +1382,8 @@ class Neo4JStorage(BaseGraphStorage):
 
         Returns:
             KnowledgeGraph object containing nodes and edges, with an is_truncated flag
-            indicating whether the node cap or the fallback's neighbor scan limit was exceeded.
+            indicating whether nodes were left out: by the max_nodes cap or, on the
+            plain-Cypher fallback (no APOC), by its per-node neighbor scan limit.
         """
         # Get max_nodes from global_config if not provided
         if max_nodes is None:
@@ -1676,8 +1677,13 @@ class Neo4JStorage(BaseGraphStorage):
                 records = await results.fetch(max_neighbor_records + 1)
                 await results.consume()  # Ensure results are consumed
                 if len(records) > max_neighbor_records:
-                    result.is_truncated = True
                     records.pop()
+                    # Only a cut below max_depth can drop a node: neighbors of a
+                    # max_depth node are never queued. A cut there can still drop
+                    # an edge between two max_depth nodes; that residue is
+                    # accepted rather than flagging every max_depth hub.
+                    if current_depth < max_depth:
+                        result.is_truncated = True
 
                 # Process all neighbors - capture all edges but only queue unvisited nodes
                 for record in records:
