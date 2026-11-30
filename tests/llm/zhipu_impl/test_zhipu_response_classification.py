@@ -17,7 +17,7 @@ from lightrag.exceptions import (
     ContentPolicyViolationError,
     EmptyTruncatedResponseError,
 )
-from tests.llm.zhipu_impl.test_zhipu_llm import _fake_chat_response
+from tests.llm.zhipu_impl.test_zhipu_llm import FakeClientBase, _fake_chat_response
 
 pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
 
@@ -47,16 +47,7 @@ def install_client(monkeypatch):
     def install(*, response=None, error=None):
         calls = []
 
-        class FakeClient:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *exc):
-                self.close()
-
-            def close(self):
-                pass
-
+        class FakeClient(FakeClientBase):
             def __init__(self, **kwargs):
                 self.chat = SimpleNamespace(
                     completions=SimpleNamespace(create=self.create)

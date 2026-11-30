@@ -18,6 +18,9 @@ from lightrag.llm.openai_responses import (
     ResponseRefusedError,
     openai_responses_complete_if_cache,
 )
+from tests.llm.openai_impl.test_openai_stream_generatorexit_cot_cleanup import (
+    _FailingOpenAIStream,
+)
 from lightrag.utils import TruncatedResponse, is_truncated_response
 
 pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
@@ -1014,25 +1017,36 @@ async def test_refusal_content_part_raises_rather_than_reporting_empty_output(
     assert "I will not answer that" in str(error)
 
 
-async def test_non_budget_incomplete_status_raises(monkeypatch):
+@pytest.mark.parametrize(
+    "reason, error_cls, attempts",
+    [
+        # A provider moderation verdict: the non-retryable typed error.
+        pytest.param("content_filter", ContentPolicyViolationError, 1, id="policy"),
+        # Any other non-budget stop keeps the retryable InvalidResponseError.
+        pytest.param("upstream_stop", InvalidResponseError, 3, id="other-stop"),
+    ],
+)
+async def test_non_budget_incomplete_status_raises(
+    monkeypatch, reason, error_cls, attempts
+):
     """The non-streaming sibling of the stopped terminal: content on a payload
-    stopped by a content filter is the tail of a generation that did not
-    finish, so returning it would present it as a complete answer. The stop is
-    a provider moderation verdict, hence the non-retryable typed error."""
+    stopped for a non-budget reason is the tail of a generation that did not
+    finish, so returning it would present it as a complete answer."""
     client = _patch_client(
         monkeypatch,
         _response(
             output=[_message("partial")],
             status="incomplete",
-            incomplete_reason="content_filter",
+            incomplete_reason=reason,
         ),
     )
 
-    with pytest.raises(ContentPolicyViolationError) as excinfo:
+    with pytest.raises(error_cls) as excinfo:
         await openai_responses_complete_if_cache("gpt-5.6", "hi")
 
-    assert "content_filter" in str(excinfo.value)
-    assert len(client.responses.calls) == 1, "a verdict must not be retried"
+    assert type(excinfo.value) is error_cls
+    assert reason in str(excinfo.value)
+    assert len(client.responses.calls) == attempts
     assert client.closed
 
 
@@ -1106,26 +1120,6 @@ async def test_streaming_completed_with_reasoning_only_does_not_raise(monkeypatc
 # --------------------------------------------------------------------------
 
 
-async def test_other_incomplete_reason_stays_retryable_invalid_response(monkeypatch):
-    """Only content_filter is a moderation verdict: any other non-budget
-    incomplete reason keeps the retryable InvalidResponseError."""
-    client = _patch_client(
-        monkeypatch,
-        _response(
-            output=[_message("partial")],
-            status="incomplete",
-            incomplete_reason="upstream_stop",
-        ),
-    )
-
-    with pytest.raises(InvalidResponseError) as excinfo:
-        await openai_responses_complete_if_cache("gpt-5.6", "hi")
-
-    assert not isinstance(excinfo.value, ContentPolicyViolationError)
-    assert "upstream_stop" in str(excinfo.value)
-    assert len(client.responses.calls) == 3, "a non-verdict stop stays retryable"
-
-
 @pytest.mark.parametrize(
     "status, error_cls, body",
     [
@@ -1171,25 +1165,6 @@ async def test_policy_status_error_fails_after_one_attempt(
     assert client.closed
 
 
-class _RaisingStream:
-    """Yields one text delta, then raises the SDK error a DashScope SSE
-    moderation chunk produces mid-iteration (APIError, not BadRequestError)."""
-
-    def __init__(self, error: Exception):
-        self._error = error
-        self.aclosed = False
-
-    def __aiter__(self):
-        async def gen():
-            yield _delta("response.output_text.delta", "par")
-            raise self._error
-
-        return gen()
-
-    async def aclose(self) -> None:
-        self.aclosed = True
-
-
 async def test_streaming_mid_stream_policy_apierror_raises(monkeypatch):
     """The streaming except branch must classify a mid-stream moderation
     APIError too; partial text already yielded is preserved, cleanup runs."""
@@ -1199,7 +1174,7 @@ async def test_streaming_mid_stream_policy_apierror_raises(monkeypatch):
     }
     request = httpx.Request("POST", "https://proxy.example/v1/responses")
     error = APIError(f"Error code: 400 - {body}", request=request, body=body)
-    stream = _RaisingStream(error)
+    stream = _FailingOpenAIStream([_delta("response.output_text.delta", "par")], error)
     client = _patch_client(monkeypatch, stream)
 
     result = await openai_responses_complete_if_cache("gpt-5.6", "hi", stream=True)
@@ -1211,5 +1186,5 @@ async def test_streaming_mid_stream_policy_apierror_raises(monkeypatch):
 
     assert "".join(chunks) == "par"
     assert "inappropriate content" in str(excinfo.value)
-    assert stream.aclosed
+    stream.aclose.assert_awaited()
     assert client.closed
