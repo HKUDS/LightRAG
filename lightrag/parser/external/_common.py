@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import os
 import shutil
 from pathlib import Path
@@ -94,6 +95,27 @@ def env_int(name: str, default: int) -> int:
             "[external_parser] %s=%r is not an integer; using %s", name, raw, default
         )
         return default
+
+
+def env_float(name: str, default: float) -> float:
+    """Parse a finite float env var; blank keeps default, anything else warns."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value):
+        # float() also parses "nan", "inf" and overflowing literals ("1e400").
+        logger.warning(
+            "[external_parser] %s=%r is not a finite number; using %s",
+            name,
+            raw,
+            default,
+        )
+        return default
+    return value
 
 
 def env_json(name: str, default: Any) -> Any:
@@ -307,6 +329,7 @@ __all__ = [
     "download_max_bytes",
     "download_timeout",
     "env_bool",
+    "env_float",
     "env_int",
     "env_json",
     "raise_for_status_with_detail",
