@@ -653,6 +653,19 @@ async def custom_embed(texts: list[str]) -> np.ndarray:
 
 `max_token_size` declares the model's real input limit. It is what keeps an over-long text from reaching a service that would split it internally and return one vector per segment — which the return contract below rejects as a vector count mismatch.
 
+Embedding input limits use `EmbeddingFunc.count_tokens(text, context=...)`.
+Set `EmbeddingFunc(tokenizer="tiktoken:cl100k_base", ...)` to select an encoding
+by name, or use `tiktoken-model:<model>` to select it by model name. An SDK caller
+can also pass a thread-safe, deep-copyable object with a `count(text)` method
+that counts the full text, including any special tokens added by the model.
+
+Without an explicit spec, LightRAG resolves the counter from the embedding
+model name, an explicitly supplied content tokenizer, or `cl100k_base`, in
+that order. For custom bindings, pass the same `document_prefix` and
+`query_prefix` to the wrapper that the underlying callable applies. The
+wrapper uses these values for counting. Chunk sizes, stored `tokens`, and
+LLM context budgeting continue to use the content tokenizer.
+
 > **Pitfall — switching embedding models**: existing vectors do not match the new model's space, and nothing re-embeds them. Run `lightrag-rebuild-vdb` with the new embedding configuration; it drops each vector storage and rebuilds it from the knowledge graph and `text_chunks`, which are the authoritative sources. Do NOT clear the data directory — that destroys the graph the rebuild reads from. See [Switching embedding models](#switching-embedding-models).
 
 ### Embedding Function Return Contract

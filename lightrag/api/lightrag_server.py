@@ -845,6 +845,22 @@ def create_optimized_embedding_function(
         document_prefix_configured=args.embedding_document_prefix_configured,
     )
 
+    # Keep token accounting and the provider's actual input on the same configuration.
+    prefix_kwargs = (
+        {
+            name: value
+            for name, value in (
+                ("document_prefix", document_prefix),
+                ("query_prefix", query_prefix),
+            )
+            if value
+        }
+        if provider_supports_asymmetric
+        and asymmetric_opt_in
+        and binding in PREFIX_ASYMMETRIC_EMBEDDING_BINDINGS
+        else {}
+    )
+
     # Step 3: Create optimized embedding function (calls underlying function directly)
     # Note: When model is None, each binding will use its own default model
     async def optimized_embedding_function(
@@ -891,10 +907,7 @@ def create_optimized_embedding_function(
                 }
                 if provider_supports_asymmetric and asymmetric_opt_in:
                     kwargs["context"] = context
-                    if query_prefix:
-                        kwargs["query_prefix"] = query_prefix
-                    if document_prefix:
-                        kwargs["document_prefix"] = document_prefix
+                    kwargs.update(prefix_kwargs)
                 if model:
                     kwargs["embed_model"] = model
                 return await actual_func(**kwargs)
@@ -916,10 +929,7 @@ def create_optimized_embedding_function(
                     kwargs["model"] = model
                 if provider_supports_asymmetric and asymmetric_opt_in:
                     kwargs["context"] = context
-                    if query_prefix:
-                        kwargs["query_prefix"] = query_prefix
-                    if document_prefix:
-                        kwargs["document_prefix"] = document_prefix
+                    kwargs.update(prefix_kwargs)
                 return await actual_func(**kwargs)
             elif binding == "bedrock":
                 from lightrag.llm.bedrock import bedrock_embed
@@ -1038,10 +1048,7 @@ def create_optimized_embedding_function(
                     kwargs["model"] = model
                 if provider_supports_asymmetric and asymmetric_opt_in:
                     kwargs["context"] = context
-                    if query_prefix:
-                        kwargs["query_prefix"] = query_prefix
-                    if document_prefix:
-                        kwargs["document_prefix"] = document_prefix
+                    kwargs.update(prefix_kwargs)
                 return await actual_func(**kwargs)
         except ImportError as e:
             raise Exception(f"Failed to import {binding} embedding: {e}")
@@ -1054,6 +1061,7 @@ def create_optimized_embedding_function(
         send_dimensions=False,  # Will be set later based on binding requirements
         model_name=model,
         supports_asymmetric=provider_supports_asymmetric and asymmetric_opt_in,
+        **prefix_kwargs,
     )
 
     # Log final embedding configuration. Only include prefix info when

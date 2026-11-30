@@ -565,6 +565,25 @@ def test_v_does_not_warn_when_every_window_fits():
 
 
 @pytest.mark.offline
+def test_semantic_windows_reserve_the_embedding_document_prefix():
+    body = _body_with_long_sentence(200)
+    rec = _RecordingEmbedding(max_token_size=32)
+    embedding = rec.as_func()
+    embedding.tokenizer = _tok()
+    embedding.document_prefix = "passage: "
+
+    async def run_chunker():
+        return await chunking_by_semantic_vector(
+            _tok(), body, 4000, embedding_func=embedding
+        )
+
+    chunks = asyncio.run(run_chunker())
+    assert rec.all_texts
+    assert max(len("passage: " + text) for text in rec.all_texts) <= 32
+    assert any("X" * 200 in chunk["content"] for chunk in chunks)
+
+
+@pytest.mark.offline
 @pytest.mark.parametrize("declared", [None, 0])
 def test_v_falls_back_to_chunk_token_size_when_no_budget_declared(declared):
     """``None`` and ``0`` both fall back to ``chunk_token_size``.

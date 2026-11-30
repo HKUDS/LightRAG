@@ -22,6 +22,7 @@ from lightrag.utils import (
     compute_mdhash_id,
     parse_cache_key,
     Tokenizer,
+    EmbeddingFunc,
     TokenBudgetError,
     normalize_entity_name,
     remove_spaces_next_to_chinese,
@@ -342,7 +343,10 @@ def _truncate_vdb_content(content: str, global_config: dict, content_label: str)
 
     embedding_token_limit = global_config.get("embedding_token_limit")
     tokenizer: Tokenizer | None = global_config.get("tokenizer")
-    if embedding_token_limit is None or tokenizer is None:
+    embedding_func = global_config.get("embedding_func")
+    if not isinstance(embedding_func, EmbeddingFunc):
+        embedding_func = None
+    if embedding_token_limit is None or (tokenizer is None and embedding_func is None):
         return content
 
     threshold = int(embedding_token_limit)
@@ -350,7 +354,11 @@ def _truncate_vdb_content(content: str, global_config: dict, content_label: str)
         return content
 
     try:
-        span = tokenizer.truncate_by_token_limit(content, threshold)
+        span = (
+            embedding_func.truncate_by_token_limit(content, threshold)
+            if embedding_func is not None
+            else tokenizer.truncate_by_token_limit(content, threshold)
+        )
     except TokenBudgetError as e:
         # Only possible if even the first Unicode code point can't fit the
         # embedding model's own context limit — not a real-world budget.
@@ -707,9 +715,13 @@ async def _summarize_descriptions(
 
     # Check summary token length against embedding limit
     embedding_token_limit = global_config.get("embedding_token_limit")
-    if embedding_token_limit is not None and summary:
-        tokenizer = global_config["tokenizer"]
-        summary_token_count = len(tokenizer.encode(summary))
+    if embedding_token_limit is not None and int(embedding_token_limit) > 0 and summary:
+        embedding_func = global_config.get("embedding_func")
+        summary_token_count = (
+            embedding_func.count_tokens(summary)
+            if isinstance(embedding_func, EmbeddingFunc)
+            else len(global_config["tokenizer"].encode(summary))
+        )
         threshold = int(embedding_token_limit)
 
         if summary_token_count > threshold:

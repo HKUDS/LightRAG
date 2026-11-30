@@ -14,7 +14,12 @@ from __future__ import annotations
 import pytest
 
 from lightrag.operate import _truncate_vdb_content
-from lightrag.utils import Tokenizer, TokenBudgetError, TokenizerInterface
+from lightrag.utils import (
+    EmbeddingFunc,
+    Tokenizer,
+    TokenBudgetError,
+    TokenizerInterface,
+)
 
 pytestmark = pytest.mark.offline
 
@@ -42,6 +47,18 @@ def test_no_op_without_a_configured_limit_or_tokenizer():
 def test_empty_content_is_a_no_op():
     gc = {"embedding_token_limit": 5, "tokenizer": _tok()}
     assert _truncate_vdb_content("", gc, "entity:x") == ""
+
+
+def test_entity_vector_budget_counts_the_document_prefix():
+    class CountOnly:
+        def count(self, text: str) -> int:
+            return len(text)
+
+    embedding = EmbeddingFunc(
+        embedding_dim=1, func=lambda: None, tokenizer=CountOnly(), document_prefix="D:"
+    )
+    cfg = {"embedding_token_limit": 4, "tokenizer": _tok(), "embedding_func": embedding}
+    assert _truncate_vdb_content("实体描述", cfg, "entity:x") == "实体"
 
 
 def test_content_within_limit_is_unchanged():

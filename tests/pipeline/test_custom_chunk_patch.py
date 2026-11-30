@@ -123,6 +123,26 @@ async def test_oversized_custom_chunk_rejected_before_journal(
 
 
 @pytest.mark.asyncio
+async def test_custom_chunks_count_binding_prefix_before_writing(tmp_path):
+    rag = await _build_rag(
+        tmp_path,
+        embedding_func=EmbeddingFunc(
+            embedding_dim=8,
+            max_token_size=80,
+            func=_dummy_embedding,
+            document_prefix="D:",
+        ),
+    )
+    try:
+        with pytest.raises(ChunkTokenLimitExceededError) as exc:
+            await rag.ainsert_custom_chunks("doc", ["x" * 79], doc_id="doc-prefix")
+        assert exc.value.chunk_tokens == 81
+        assert await rag.doc_status.get_by_id("doc-prefix") is None
+    finally:
+        await rag.finalize_storages()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "embedding_limit",
     [

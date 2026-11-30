@@ -158,7 +158,7 @@ class _AsyncEmbeddingFuncAdapter(Embeddings):
 
     # -- truncation ----------------------------------------------------
 
-    def _truncate(self, texts: list[str]) -> list[str]:
+    def _truncate(self, texts: list[str], context: str = "document") -> list[str]:
         """Cap each text at ``max_token_size`` tokens, warning once.
 
         Truncation here can never lose chunk content: the emitted chunks
@@ -166,8 +166,16 @@ class _AsyncEmbeddingFuncAdapter(Embeddings):
         degrades the boundary distance it contributes to.
         """
         tokenizer = self._tokenizer
+        embedding_func = self._embedding_func
+        uses_embedding_counter = embedding_func.tokenizer is not None or bool(
+            embedding_func.document_prefix or embedding_func.query_prefix
+        )
         budget = self._max_token_size
-        if tokenizer is None or not budget or budget <= 0:
+        if (
+            (tokenizer is None and not uses_embedding_counter)
+            or not budget
+            or budget <= 0
+        ):
             return texts
 
         out: list[str] = []
@@ -187,16 +195,28 @@ class _AsyncEmbeddingFuncAdapter(Embeddings):
             # mislead.  A character-length pre-check is not an option: cl100k
             # emits more than one token per CJK character, so
             # ``len(text) <= budget`` does not imply the token count fits.
-            total = len(tokenizer.encode(text))
+            total = (
+                embedding_func.count_tokens(text, context=context)
+                if uses_embedding_counter
+                else len(tokenizer.encode(text))
+            )
             if total <= budget:
                 out.append(text)
                 continue
             truncated += 1
             longest_original = max(longest_original, total)
             try:
-                span = tokenizer.truncate_by_token_limit(text, budget)
+                span = (
+                    embedding_func.truncate_by_token_limit(
+                        text, budget, context=context
+                    )
+                    if uses_embedding_counter
+                    else tokenizer.truncate_by_token_limit(text, budget)
+                )
                 out.append(text[span.start : span.end])
             except TokenBudgetError:
+                if uses_embedding_counter:
+                    raise
                 # Not even the first code point fits.  Degrade to that
                 # single code point rather than failing the document — a
                 # boundary-quality nicety must not turn into a FAILED doc.
@@ -311,7 +331,7 @@ class _AsyncEmbeddingFuncAdapter(Embeddings):
                 "semantic_vector: chunking was cancelled before this batch"
             )
 
-        texts = self._truncate(texts)
+        texts = self._truncate(texts, context)
         batch_size = self._batch_size
         if batch_size and batch_size > 0:
             batches = [
