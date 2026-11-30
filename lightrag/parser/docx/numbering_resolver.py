@@ -14,6 +14,30 @@ from .ooxml import is_on
 
 NSMAP = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
 
+
+def _parse_lvl_restart(lvl, ilvl: int) -> tuple[int | None, bool]:
+    """Return ``(restartAfter, hidden)`` for an abstract w:lvl's w:lvlRestart.
+
+    ``restartAfter`` is None for the default restart, 0 for never, else N:
+    restart only after one-based levels 1..N. ``hidden`` means Word shows no
+    number for the level. The mapping is in ``get_label``'s docstring.
+    """
+    restart_elem = lvl.find("w:lvlRestart", NSMAP)
+    if restart_elem is None:
+        return None, False
+    try:
+        value = int(restart_elem.get(f"{{{NSMAP['w']}}}val", ""))
+    except ValueError:
+        return None, False
+    if value < 0:
+        return None, False
+    if value == 0 or value > ilvl + 1:
+        return 0, False
+    if value >= ilvl:
+        return None, True
+    return value, False
+
+
 # Stored for a style whose w:ilvl is not an integer. It lies outside the OOXML
 # 0-8 range, so get_label rejects it like any other out-of-range level, and as
 # an explicit value it stops the basedOn chain from lending a parent's level.
@@ -238,6 +262,8 @@ class NumberingResolver:
                             else "%1."
                         )
 
+                        restart_after, hidden = _parse_lvl_restart(lvl, ilvl)
+
                         is_lgl_elem = lvl.find("w:isLgl", NSMAP)
                         is_lgl = is_lgl_elem is not None and is_on(is_lgl_elem)
 
@@ -246,6 +272,8 @@ class NumberingResolver:
                             "numFmt": num_fmt,
                             "lvlText": lvl_text,
                             "isLgl": is_lgl,
+                            "restartAfter": restart_after,
+                            "hidden": hidden,
                         }
 
                     self.abstract_nums[abstract_id] = levels
@@ -436,8 +464,16 @@ class NumberingResolver:
           start value and count as used, so the next parent-level item shows
           the following number: ``a) b)`` then ``2.``, and ``1.1.1.`` then
           ``2.`` then ``2.1.``. Do not "fix" this to restart at ``1.``.
-        - A deeper level restarts after any item at a higher level
+        - By default, a deeper level restarts after any item at a higher level
           (``a) b) 2. a)``).
+        - ``w:lvlRestart`` on abstract level ``i`` (zero-based) changes that,
+          as Word for Mac renders it: ``0`` never restarts (``a) b) 2. c)``);
+          ``N`` below ``i`` restarts only after an item at one-based levels
+          1..N (only N = 1 checked); ``N`` equal to ``i`` or ``i + 1`` hides
+          the level's number, in its own label and as a placeholder of a
+          deeper level (``1.1..1.``); a larger ``N`` never restarts. Word
+          ignores the element inside ``w:lvlOverride/w:lvl``. WPS Office
+          differs: it renders ``N`` equal to ``i`` as the default.
 
         By design, not from Word: a direct ilvl that is not an integer or lies
         outside 0-8 yields no label. It does not fall back to the style's
@@ -564,10 +600,12 @@ class NumberingResolver:
                     else:
                         self.counters[num_id][i] = levels[i]["start"]
 
-            # Reset lower levels when higher level increments
+            # Reset the deeper levels this item restarts: every one by
+            # default; one with w:lvlRestart N only when ilvl < N (0 = never).
             for i in range(ilvl + 1, 10):
-                if i in self.counters[num_id]:
-                    del self.counters[num_id][i]
+                restart_after = levels.get(i, {}).get("restartAfter")
+                if restart_after is None or ilvl < restart_after:
+                    self.counters[num_id].pop(i, None)
 
             # Initialize current level if needed
             if ilvl not in self.counters[num_id]:
@@ -585,7 +623,11 @@ class NumberingResolver:
             # Format the label using lvlText template. _format_label records
             # last_label_format itself: only it knows which placeholder
             # actually supplied the leading token.
-            label = self._format_label(num_id, ilvl, levels)
+            label = (
+                ""
+                if levels[ilvl].get("hidden")
+                else self._format_label(num_id, ilvl, levels)
+            )
 
             # Update tracking state for next paragraph
             self.last_numId = num_id
@@ -623,7 +665,10 @@ class NumberingResolver:
             leading_pos: int | None = None
 
             for i in range(ilvl + 1):
-                if i in levels and i in self.counters.get(num_id, {}):
+                if levels.get(i, {}).get("hidden"):
+                    # A level Word hides renders empty in deeper templates.
+                    result = result.replace(f"%{i + 1}", "")
+                elif i in levels and i in self.counters.get(num_id, {}):
                     num_fmt = levels[i]["numFmt"]
                     if current_is_lgl and i < ilvl:
                         num_fmt = "decimal"

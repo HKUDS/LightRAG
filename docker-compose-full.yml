@@ -181,6 +181,8 @@ services:
     environment:
       NEO4J_AUTH: ${NEO4J_USERNAME:?missing}/${NEO4J_PASSWORD:?missing}
       NEO4J_dbms_default__database: "neo4j"
+      # APOC core ships in the image; get_knowledge_graph needs it.
+      NEO4J_PLUGINS: '["apoc"]'
 
   milvus:
     image: milvusdb/milvus:v2.6.27-gpu

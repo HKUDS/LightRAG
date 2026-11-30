@@ -221,7 +221,7 @@ from lightrag.utils import (
     priority_limit_async_func_call,
     bind_embedding_timeout,
     bind_rerank_timeout,
-    sanitize_text_for_encoding,
+    strip_control_characters,
     check_storage_env_vars,
     generate_track_id,
     get_content_summary,
@@ -278,10 +278,12 @@ _SyncResultT = TypeVar("_SyncResultT")
 # ``adelete_by_relation``, ``aedit_entity``, ``aedit_relation``,
 # ``acreate_entity``, ``acreate_relation``, ``amerge_entities``,
 # ``ainsert_custom_kg``) run their body inside ``LightRAG._admin_write_gate``.
-# Where ``_admin_write_gate_required()`` holds (a ``requires_single_writer``
-# graph storage, i.e. ``NetworkXStorage``, or chunk tracking on a KV storage
-# that buffers per process, i.e. ``OpenSearchKVStorage``) the gate takes, in
-# this fixed order:
+# A rename, a merge and an entity deletion take the admin lock on every backend
+# (they rewrite edges whose far endpoint they do not lock). Where
+# ``_admin_write_gate_required()`` holds (a ``requires_single_writer`` graph
+# storage, i.e. ``NetworkXStorage``, or chunk tracking on a KV storage that
+# buffers per process, i.e. ``OpenSearchKVStorage``) it takes, in this fixed
+# order:
 #
 #     admin lock (WAITS, bounded)  ->  pipeline ``busy`` reservation (REFUSES)
 #                                  ->  the per-entity / per-edge keyed locks
@@ -1516,7 +1518,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
     Applies only where ``_admin_write_gate_required()`` holds (a
     ``requires_single_writer`` graph storage, or chunk tracking on a KV storage
-    that buffers per process); other backends never take the gate.
+    that buffers per process); elsewhere a rename, a merge or an entity
+    deletion takes the admin lock alone, with no ceiling.
 
     Declared LAST, away from the ``default_embedding_timeout`` it is derived
     from, because ``LightRAG`` is a plain dataclass without ``kw_only``: field
@@ -3344,9 +3347,17 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # (failure finalization must not persist partial work).
         op_failed = False
         try:
-            # Clean input texts
-            full_text = sanitize_text_for_encoding(full_text)
-            text_chunks = [sanitize_text_for_encoding(chunk) for chunk in text_chunks]
+            # Clean input text without decoding literal HTML escapes (same
+            # cleanup as apipeline_enqueue_documents). Ids hash the cleaned
+            # text, so for text containing entities an operation journaled by a
+            # release that still decoded them is not this one: retried with the
+            # same doc_id it is refused as a DIFFERENT operation until
+            # /documents/scan rolls the old journal back; without a doc_id it
+            # targets a new document key instead.
+            full_text = strip_control_characters(full_text).strip()
+            text_chunks = [
+                strip_control_characters(chunk).strip() for chunk in text_chunks
+            ]
             file_path = normalize_document_file_path("")
 
             # Process cleaned texts
@@ -5512,9 +5523,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     concurrently with a document being chunked.
                     """
                     for chunk_data in custom_chunks:
-                        chunk_content = sanitize_text_for_encoding(
+                        chunk_content = strip_control_characters(
                             chunk_data["content"]
-                        )
+                        ).strip()
                         source_id = chunk_data["source_id"]
                         file_path = normalize_document_file_path(
                             chunk_data.get("file_path", "custom_kg")
@@ -7429,7 +7440,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                (``entity_chunks`` / ``relation_chunks``) and graph
                ``source_id`` lists, then classifies it as either
                *delete-outright* (no remaining sources) or *rebuild*
-               (still references chunks from other documents).
+               (still references chunks from other documents). A candidate
+               with no source at all holds nothing of the document and is
+               left alone.
             3. For *delete-outright* entries: removes the relationship /
                entity from the graph storage, vector storage, and chunk
                tracking, then persists via :py:meth:`_insert_done`.
@@ -7716,6 +7729,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         relationships_to_rebuild: dict[tuple[str, str], list[str]] = {}
         entity_chunk_updates: dict[str, list[str]] = {}
         relation_chunk_updates: dict[tuple[str, str], list[str]] = {}
+        kept_without_source: list[str] = []
 
         try:
             if candidate_entities is None:
@@ -7808,9 +7822,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     # does NOT distinguish a present-but-empty tracking row from an
                     # absent one. Here an empty `existing_sources` falls back to the
                     # graph `source_id` below; treating a present-empty row as
-                    # authoritative (as the edit paths now do) would instead route
-                    # the object into `entities_to_delete`, a deletion-behavior
-                    # change that needs its own issue + tests before being applied.
+                    # authoritative (as the edit paths now do) would instead keep
+                    # an object whose `source_id` still names the deleted chunks,
+                    # a deletion-behavior change that needs its own issue + tests
+                    # before being applied.
                     if stored_chunks and isinstance(stored_chunks, dict):
                         existing_sources = [
                             chunk_id
@@ -7829,8 +7844,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     existing_sources = graph_sources
 
                 if not existing_sources:
-                    entities_to_delete.add(node_label)
-                    entity_chunk_updates[node_label] = []
+                    # No source at all, so nothing of this document's to
+                    # subtract (*Candidates without a source* in
+                    # docs/design/PurgeRecoveryContract.md).
+                    kept_without_source.append(node_label)
                     continue
 
                 remaining_sources = subtract_source_ids(existing_sources, chunk_ids)
@@ -7879,8 +7896,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     # NOTE: as with the entity branch above, truthiness is
                     # kept here on purpose — a present-but-empty relation tracking
                     # row falls back to the graph `source_id` rather than being
-                    # treated as authoritative "tracks no chunks". Changing that is a
-                    # deletion-behavior change and belongs in its own issue + tests.
+                    # treated as authoritative "tracks no chunks", which would keep an
+                    # edge whose `source_id` still names the deleted chunks. Changing
+                    # that is a deletion-behavior change and belongs in its own
+                    # issue + tests.
                     if stored_chunks and isinstance(stored_chunks, dict):
                         existing_sources = [
                             chunk_id
@@ -7899,8 +7918,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     existing_sources = graph_sources
 
                 if not existing_sources:
-                    relationships_to_delete.add(edge_tuple)
-                    relation_chunk_updates[edge_tuple] = []
+                    # Same as for entities; an edge without a `source_id`
+                    # field is skipped above for the same reason. An edge
+                    # whose endpoint is deleted below goes with it (step 4),
+                    # so it is not reported as kept.
+                    if not entities_to_delete.intersection(edge_tuple):
+                        kept_without_source.append(f"{edge_tuple[0]}~{edge_tuple[1]}")
                     continue
 
                 remaining_sources = subtract_source_ids(existing_sources, chunk_ids)
@@ -7927,6 +7950,17 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 logger.info(log_message)
                 pipeline_status["latest_message"] = log_message
                 append_pipeline_history(pipeline_status, log_message)
+                if kept_without_source:
+                    # The accepted residue's recovery path: these are kept, so
+                    # say which, for an operator who wants them gone.
+                    log_message = (
+                        f"[purge] {doc_id}: kept {len(kept_without_source)} "
+                        "candidate(s) with no source: "
+                        + ", ".join(kept_without_source[:10])
+                        + (" ..." if len(kept_without_source) > 10 else "")
+                    )
+                    logger.info(log_message)
+                    append_pipeline_history(pipeline_status, log_message)
 
             # Update entity/relation chunk-tracking with the remaining sources.
             current_time = int(time.time())
@@ -8880,7 +8914,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     # ------------------------------------------------------------------
 
     def _admin_write_gate_required(self) -> bool:
-        """Whether this instance's storages need the admin-write gate.
+        """Whether every admin write takes the whole gate.
+
+        Where this holds, every writer takes the admin lock, the ``busy``
+        reservation and its hold ceiling. Elsewhere only a rename, a merge and
+        an entity deletion take the admin lock (see ``_admin_write_gate``).
 
         Decided by two class-level declarations and by nothing else:
 
@@ -8899,9 +8937,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         snapshot, ``JsonKVStorage`` / ``JsonDocStatusStorage`` have no reload
         path at all (their data is a shared Manager mapping), and every other
         server-backed store writes immediately with row/transaction-level
-        concurrency of its own. Those combinations run ungated -- serializing
-        them workspace-wide would be a throughput regression for no
-        correctness gain.
+        concurrency of its own. Those combinations take the admin lock only for
+        the writers that need it: excluding the pipeline, or serializing
+        writers the keyed locks already order, would be a throughput
+        regression for no correctness gain.
         """
         if getattr(
             type(self.chunk_entity_relation_graph), "requires_single_writer", False
@@ -8938,8 +8977,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         Called from ``__post_init__`` once the graph storage exists, and ONLY
         when ``_admin_write_gate_required()`` -- a backend combination that
-        never takes the gate must not be refused startup over a knob it does
-        not use.
+        never takes the reservation must not be refused startup over a knob it
+        does not use.
 
         The relation was documented in ``env.example`` and enforced nowhere. A
         ceiling below the embedding timeout stops every admin write that
@@ -8983,16 +9022,52 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             return f"{workspace}:{ADMIN_WRITE_LOCK_NAMESPACE_SUFFIX}"
         return ADMIN_WRITE_LOCK_NAMESPACE_SUFFIX
 
+    async def _acquire_admin_lock(self, admin_lock, operation: str) -> None:
+        """Wait for the workspace admin lock, bounded; 409 after the timeout."""
+        # WAIT for a peer admin write, bounded. ``_KeyedLockContext.__aenter__``
+        # rolls back partially acquired keys under a shield on cancellation, so
+        # a timeout here leaks nothing. ``asyncio.timeout`` (3.11+) runs the
+        # acquire in THIS task, so an acquisition that lands in the same tick
+        # as the expiry is either kept or rolled back -- never completed in a
+        # wrapper task whose result the timeout then throws away; ``wait_for``
+        # is the 3.10 fallback.
+        try:
+            timeout_cm = getattr(asyncio, "timeout", None)
+            if timeout_cm is not None:
+                async with timeout_cm(ADMIN_WRITE_LOCK_ACQUIRE_TIMEOUT):
+                    await admin_lock.__aenter__()
+            else:  # pragma: no cover - Python 3.10 only
+                await asyncio.wait_for(
+                    admin_lock.__aenter__(), timeout=ADMIN_WRITE_LOCK_ACQUIRE_TIMEOUT
+                )
+        except asyncio.TimeoutError:
+            raise AdminWriteGateRefusedError(
+                f"{ADMIN_WRITE_LOCK_BUSY_PREFIX}: `{operation}` waited "
+                f"{ADMIN_WRITE_LOCK_ACQUIRE_TIMEOUT:g}s for the workspace admin "
+                "lock held by another entity/relation edit. Retry once that edit "
+                "has finished.",
+                fence="admin_lock",
+            ) from None
+
     @asynccontextmanager
-    async def _admin_write_gate(self, operation: str):
+    async def _admin_write_gate(
+        self, operation: str, *, rewrites_neighbour_edges: bool = False
+    ):
         """Serialize an admin graph write against its peers and the pipeline.
 
         Wraps the body of every public admin graph writer -- the seven
-        ``utils_graph`` flows plus ``ainsert_custom_kg``. A no-op unless
-        ``_admin_write_gate_required()``: the graph storage's class declares
+        ``utils_graph`` flows plus ``ainsert_custom_kg``. Where
+        ``_admin_write_gate_required()`` -- the graph storage's class declares
         ``requires_single_writer`` (``NetworkXStorage``), or a chunk-tracking
         KV storage declares ``buffers_writes_per_process``
-        (``OpenSearchKVStorage``).
+        (``OpenSearchKVStorage``) -- every writer takes the whole gate.
+        Elsewhere only a writer passing ``rewrites_neighbour_edges`` (a rename,
+        a merge, an entity deletion) takes the admin lock, with no reservation
+        and no hold ceiling: a rename or merge rewrites edges whose far
+        endpoint it does not lock and then deletes the old node, so two
+        concurrent edits of adjacent entities lose the edge between them. The
+        other writers lock both endpoints of every edge they write, so the
+        per-entity keyed locks already order them.
 
         Two halves, one fixed acquisition order::
 
@@ -9036,7 +9111,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         semantics, and the release-time drive obligation including why a
         synchronous wrapper must await it.
         """
-        if not self._admin_write_gate_required():
+        gate_required = self._admin_write_gate_required()
+        if not gate_required and not rewrites_neighbour_edges:
             yield
             return
 
@@ -9046,30 +9122,18 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             namespace=self._admin_write_lock_namespace(),
             enable_logging=False,
         )
-        # WAIT for a peer admin write, bounded. ``_KeyedLockContext.__aenter__``
-        # rolls back partially acquired keys under a shield on cancellation, so
-        # a timeout here leaks nothing. ``asyncio.timeout`` (3.11+) runs the
-        # acquire in THIS task, so an acquisition that lands in the same tick
-        # as the expiry is either kept or rolled back -- never completed in a
-        # wrapper task whose result the timeout then throws away; ``wait_for``
-        # is the 3.10 fallback.
-        try:
-            timeout_cm = getattr(asyncio, "timeout", None)
-            if timeout_cm is not None:
-                async with timeout_cm(ADMIN_WRITE_LOCK_ACQUIRE_TIMEOUT):
-                    await admin_lock.__aenter__()
-            else:  # pragma: no cover - Python 3.10 only
-                await asyncio.wait_for(
-                    admin_lock.__aenter__(), timeout=ADMIN_WRITE_LOCK_ACQUIRE_TIMEOUT
-                )
-        except asyncio.TimeoutError:
-            raise AdminWriteGateRefusedError(
-                f"{ADMIN_WRITE_LOCK_BUSY_PREFIX}: `{operation}` waited "
-                f"{ADMIN_WRITE_LOCK_ACQUIRE_TIMEOUT:g}s for the workspace admin "
-                "lock held by another entity/relation edit. Retry once that edit "
-                "has finished.",
-                fence="admin_lock",
-            ) from None
+        if not gate_required:
+            # The admin lock alone. A rename or merge rewrites every incident
+            # edge without locking its far endpoint and then deletes the old
+            # node, which cascades: two unserialized edits of adjacent
+            # entities each delete the edge the other has just written.
+            await self._acquire_admin_lock(admin_lock, operation)
+            try:
+                yield
+            finally:
+                await admin_lock.__aexit__(None, None, None)
+            return
+        await self._acquire_admin_lock(admin_lock, operation)
 
         # Generated BEFORE any await so the ``finally`` can release by owner
         # even if the acquire below is cancelled at its lock exit.
@@ -9436,7 +9500,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         from lightrag.utils_graph import adelete_by_entity
 
-        async with self._admin_write_gate("adelete_by_entity"):
+        async with self._admin_write_gate(
+            "adelete_by_entity", rewrites_neighbour_edges=True
+        ):
             return await adelete_by_entity(
                 self.chunk_entity_relation_graph,
                 self.entities_vdb,
@@ -9614,7 +9680,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         from lightrag.utils_graph import aedit_entity
 
-        async with self._admin_write_gate("aedit_entity"):
+        async with self._admin_write_gate(
+            "aedit_entity", rewrites_neighbour_edges="entity_name" in updated_data
+        ):
             return await aedit_entity(
                 self.chunk_entity_relation_graph,
                 self.entities_vdb,
@@ -9806,7 +9874,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         from lightrag.utils_graph import amerge_entities
 
-        async with self._admin_write_gate("amerge_entities"):
+        async with self._admin_write_gate(
+            "amerge_entities", rewrites_neighbour_edges=True
+        ):
             return await amerge_entities(
                 self.chunk_entity_relation_graph,
                 self.entities_vdb,

@@ -86,6 +86,13 @@ class _FakeBedrockClient:
         }
 
 
+def _without_retry_config(client_kwargs: dict) -> dict:
+    """Assert botocore retries are off for a call @retry owns, then drop them."""
+    client_kwargs = dict(client_kwargs)
+    assert client_kwargs.pop("config").retries == {"total_max_attempts": 1}
+    return client_kwargs
+
+
 class _FakeSession:
     def __init__(self, captured_calls: list[dict], client_kwargs_calls: list[dict]):
         self._captured_calls = captured_calls
@@ -191,7 +198,7 @@ async def test_bedrock_keyword_extraction_does_not_inject_system_prompt(monkeypa
     assert result == '{"high_level_keywords":["AI"],"low_level_keywords":["RAG"]}'
     assert len(captured_calls) == 1
     assert "system" not in captured_calls[0]
-    assert client_kwargs_calls[-1] == {"region_name": None}
+    assert _without_retry_config(client_kwargs_calls[-1]) == {"region_name": None}
 
 
 @pytest.mark.offline
@@ -220,7 +227,7 @@ async def test_bedrock_default_endpoint_sentinel_uses_sdk_default(
             endpoint_url=endpoint_url,
         )
 
-    assert client_kwargs_calls[-1] == {"region_name": None}
+    assert _without_retry_config(client_kwargs_calls[-1]) == {"region_name": None}
 
 
 class _FakeEmbeddingBody:
@@ -235,7 +242,8 @@ class _FakeEmbeddingResponse:
 
 
 class _FakeEmbeddingClient(_FakeBedrockClient):
-    async def invoke_model(self, **_kwargs):
+    async def invoke_model(self, **kwargs):
+        self._captured_calls.append(kwargs)
         return _FakeEmbeddingResponse()
 
 
@@ -261,7 +269,28 @@ async def test_bedrock_embed_default_endpoint_sentinel_uses_sdk_default(monkeypa
             endpoint_url="DEFAULT_BEDROCK_ENDPOINT",
         )
 
-    assert client_kwargs_calls[-1] == {"region_name": None}
+    assert _without_retry_config(client_kwargs_calls[-1]) == {"region_name": None}
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_bedrock_embed_rejects_opaque_model_arn_before_any_request():
+    captured_calls: list[dict] = []
+    model = (
+        "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/ab12cd34"
+    )
+
+    with patch(
+        "lightrag.llm.bedrock.aioboto3.Session",
+        return_value=_FakeEmbeddingSession(captured_calls, []),
+    ):
+        with pytest.raises(
+            BedrockError,
+            match="application-inference-profile/ab12cd34.*BEDROCK_EMBEDDING_BASE_MODEL",
+        ):
+            await bedrock_embed.func(["hello"], model, aws_region="us-east-1")
+
+    assert captured_calls == []
 
 
 @pytest.mark.offline
@@ -285,7 +314,7 @@ async def test_bedrock_complete_forwards_explicit_sigv4_client_kwargs(monkeypatc
             endpoint_url="https://proxy.example.com",
         )
 
-    assert client_kwargs_calls[-1] == {
+    assert _without_retry_config(client_kwargs_calls[-1]) == {
         "region_name": "us-west-2",
         "endpoint_url": "https://proxy.example.com",
         "aws_access_key_id": "akid",
@@ -334,6 +363,8 @@ async def test_bedrock_stream_timeout_maps_to_botocore_client_config(monkeypatch
     config = client_kwargs_calls[-1]["config"]
     assert config.connect_timeout == 240
     assert config.read_timeout == 240
+    # The stream runs outside @retry: botocore's retries are its only ones.
+    assert config.retries is None
     assert "timeout" not in captured_calls[-1]
 
 
@@ -445,7 +476,7 @@ async def test_bedrock_embed_forwards_sigv4_and_ignores_api_key(monkeypatch):
                 aws_session_token="session",
             )
 
-    assert client_kwargs_calls[-1] == {
+    assert _without_retry_config(client_kwargs_calls[-1]) == {
         "region_name": "us-east-1",
         "aws_access_key_id": "akid",
         "aws_secret_access_key": "secret",
@@ -686,12 +717,15 @@ async def test_create_app_query_role_uses_bedrock_binding(tmp_path, monkeypatch)
 async def test_create_app_bedrock_query_role_overrides_reach_the_call(
     tmp_path, monkeypatch
 ):
-    """Role SigV4 credentials and the role timeout reach bedrock_complete_if_cache.
+    """Role SigV4 credentials, the role timeout and a role-scoped provider
+    option reach bedrock_complete_if_cache.
 
     A caller-passed timeout must not raise a duplicate-keyword TypeError and is
     overridden by the server-configured value (the role's own, else the base),
-    matching the OpenAI wrappers.
+    matching the OpenAI wrappers. A ``{ROLE}_BEDROCK_LLM_*`` option reaches
+    that role only, not the base function.
     """
+    monkeypatch.setenv("QUERY_BEDROCK_LLM_CACHE_SYSTEM_PROMPT", "true")
     args = _make_args(tmp_path)
     args.query_aws_region = "us-west-2"
     args.query_aws_access_key_id = "query-akid"
@@ -720,6 +754,8 @@ async def test_create_app_bedrock_query_role_overrides_reach_the_call(
     assert query_kwargs["aws_access_key_id"] == "query-akid"
     assert query_kwargs["aws_secret_access_key"] == "query-secret"
     assert query_kwargs["aws_session_token"] == "query-session"
+    assert query_kwargs["cache_system_prompt"] is True
+    assert "cache_system_prompt" not in base_kwargs
 
 
 @pytest.mark.offline

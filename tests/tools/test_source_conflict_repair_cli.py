@@ -515,8 +515,11 @@ async def test_an_unverifiable_primary_refuses_instead_of_committing(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("embedding_dim", "expected_embedding_dim"), [("", 1024), ("1536", 1536)]
+)
 async def test_the_cli_refuses_to_apply_when_full_docs_cannot_be_opened(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, embedding_dim, expected_embedding_dim
 ):
     """The CLI's own fail-open: ``full_docs.initialize()`` failing used to print a
     warning and run the commit with the contentless-primary check disabled — the
@@ -543,6 +546,7 @@ async def test_the_cli_refuses_to_apply_when_full_docs_cannot_be_opened(
 
     class _FakeRAG:
         def __init__(self, **kwargs):
+            storage.global_config["embedding_func"] = kwargs["embedding_func"]
             self.workspace = kwargs.get("workspace") or "cli-refuse-ws"
             self.doc_status = storage
             self.full_docs = _BrokenFullDocs()
@@ -553,6 +557,7 @@ async def test_the_cli_refuses_to_apply_when_full_docs_cannot_be_opened(
 
     monkeypatch.setattr(lightrag, "LightRAG", _FakeRAG)
     monkeypatch.setattr(storage, "finalize", _keep_the_storage_open, raising=False)
+    monkeypatch.setenv("EMBEDDING_DIM", embedding_dim)
 
     args = SimpleNamespace(
         command="repair",
@@ -562,6 +567,9 @@ async def test_the_cli_refuses_to_apply_when_full_docs_cannot_be_opened(
         apply=True,
     )
     assert await tool._async_main(args) is False
+    assert (
+        storage.global_config["embedding_func"].embedding_dim == expected_embedding_dim
+    )
     assert committed == []  # nothing reached the backend, not even a dry-run
     assert "Refused" in capsys.readouterr().out
     assert isinstance(await storage.resolve_doc_source_strict("a.pdf"), SourceConflict)

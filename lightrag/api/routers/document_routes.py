@@ -1185,7 +1185,7 @@ class TrackStatusResponse(BaseModel):
                         "id": "doc_123456",
                         "content_summary": "Research paper on machine learning",
                         "content_length": 15240,
-                        "status": "PROCESSED",
+                        "status": "processed",
                         "created_at": "2025-03-31T12:34:56",
                         "updated_at": "2025-03-31T12:35:30",
                         "track_id": "upload_20250729_170612_abc123",
@@ -1196,7 +1196,7 @@ class TrackStatusResponse(BaseModel):
                     }
                 ],
                 "total_count": 1,
-                "status_summary": {"PROCESSED": 1},
+                "status_summary": {"processed": 1},
             }
         }
     )
@@ -1303,7 +1303,7 @@ class PaginatedDocsResponse(BaseModel):
                         "id": "doc_123456",
                         "content_summary": "Research paper on machine learning",
                         "content_length": 15240,
-                        "status": "PROCESSED",
+                        "status": "processed",
                         "created_at": "2025-03-31T12:34:56",
                         "updated_at": "2025-03-31T12:35:30",
                         "track_id": "upload_20250729_170612_abc123",
@@ -1322,11 +1322,11 @@ class PaginatedDocsResponse(BaseModel):
                     "has_prev": False,
                 },
                 "status_counts": {
-                    "PENDING": 10,
-                    "PROCESSING": 5,
-                    "PREPROCESSED": 5,
-                    "PROCESSED": 130,
-                    "FAILED": 5,
+                    "pending": 10,
+                    "processing": 5,
+                    "preprocessed": 5,
+                    "processed": 130,
+                    "failed": 5,
                 },
             }
         }
@@ -1346,11 +1346,11 @@ class StatusCountsResponse(BaseModel):
         json_schema_extra={
             "example": {
                 "status_counts": {
-                    "PENDING": 10,
-                    "PROCESSING": 5,
-                    "PREPROCESSED": 5,
-                    "PROCESSED": 130,
-                    "FAILED": 5,
+                    "pending": 10,
+                    "processing": 5,
+                    "preprocessed": 5,
+                    "processed": 130,
+                    "failed": 5,
                 }
             }
         }
@@ -1839,11 +1839,11 @@ async def check_pipeline_busy_or_raise(rag: LightRAG) -> None:
     takes the pipeline ``busy`` reservation (``kind="admin"``) for the
     duration of every admin write, deferring a pipeline start until the
     write commits, and refuses with its own 409 when the pipeline is
-    already busy or scanning. That gate runs only where the graph storage
-    declares ``requires_single_writer`` (``NetworkXStorage``, the one
+    already busy or scanning. That reservation is taken only where the graph
+    storage declares ``requires_single_writer`` (``NetworkXStorage``, the one
     backend whose reload discards uncommitted mutations) or chunk tracking
     sits on a KV storage that buffers per process (``OpenSearchKVStorage``);
-    other server-backed stores never take it, so the cost once cited against holding
+    other server-backed stores take only its admin lock, for renames, merges and entity deletions, so the cost once cited against holding
     ``busy`` across a UI edit -- serialising every edit against ingestion --
     does not apply to them, and on the file backend it amounts to deferring
     a pipeline start by one short, LLM-free request. This router check is
@@ -6929,9 +6929,8 @@ def create_document_routes(
                     )
                 )
 
-                # Build status summary
-                # Handle both DocStatus enum and string cases for robust deserialization
-                status_key = str(doc_status.status)
+                # Enum- and string-safe: str(DocStatus.X) renders "DocStatus.X".
+                status_key = get_doc_status_value(doc_status)
                 status_summary[status_key] = status_summary.get(status_key, 0) + 1
 
             return TrackStatusResponse(

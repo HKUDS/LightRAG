@@ -157,7 +157,9 @@ async def test_chunk_over_chunk_token_size_is_accepted(
 
 @pytest.mark.asyncio
 async def test_exact_limit_custom_chunk_keeps_caller_boundaries(tmp_path, monkeypatch):
-    exact = "alice " + "x" * 66  # 72 tokens: above chunk_token_size, at the limit
+    literal = "alice &lt;b&gt;"
+    exact = literal.ljust(72, "x")  # Above chunk_token_size, at the limit
+    full_text = "Notes: &lt;b&gt;"
     rag = await _build_rag(
         tmp_path,
         chunk_token_size=64,
@@ -176,17 +178,18 @@ async def test_exact_limit_custom_chunk_keeps_caller_boundaries(tmp_path, monkey
 
         monkeypatch.setattr(rag.tokenizer, "encode", recording_encode)
         await rag.ainsert_custom_chunks(
-            "base", [exact, "", exact, "bob"], doc_id="doc-1"
+            full_text, [exact, "", exact, "bob"], doc_id="doc-1"
         )
 
         row = await rag.doc_status.get_by_id("doc-1")
         assert _status_text(row) == DocStatus.PROCESSED.value
+        chunk = await rag.text_chunks.get_by_id(row["chunks_list"][0])
+        assert chunk["content"] == exact
+        assert (await rag.full_docs.get_by_id("doc-1"))["content"] == full_text
         assert row["chunks_list"] == [
             _chunk_id("doc-1", exact),
             _chunk_id("doc-1", "bob"),
         ]
-        chunk = await rag.text_chunks.get_by_id(_chunk_id("doc-1", exact))
-        assert chunk["content"] == exact
         assert chunk["tokens"] == 72
         custom_encodes = [
             (text, thread) for text, thread in encoded if text in (exact, "bob")

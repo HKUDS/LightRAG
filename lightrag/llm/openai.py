@@ -3,6 +3,7 @@ import asyncio
 import os
 import logging
 import warnings
+from json import JSONDecodeError
 
 import inspect
 from collections.abc import AsyncIterator
@@ -403,6 +404,8 @@ async def _close_openai_stream_response(response: Any) -> None:
         | retry_if_exception_type(APIConnectionError)
         | retry_if_exception_type(APITimeoutError)
         | retry_if_exception_type(InvalidResponseError)
+        # Truncated application/json fails in the SDK before shape validation.
+        | retry_if_exception_type(JSONDecodeError)
         # Retry transient HTTP 5xx (OpenAI "500 server_error", proxy "upstream
         # connect error"). InternalServerError covers all status >= 500.
         | retry_if_exception_type(InternalServerError)
@@ -1121,6 +1124,8 @@ async def nvidia_openai_complete(
         | retry_if_exception(_is_transient_status_error)
         | retry_if_exception_type(APIConnectionError)
         | retry_if_exception_type(APITimeoutError)
+        # Truncated application/json fails in the SDK's response parser.
+        | retry_if_exception_type(JSONDecodeError)
         # Retry transient HTTP 5xx (OpenAI 500 / proxy upstream errors).
         | retry_if_exception_type(InternalServerError)
     ),
@@ -1206,6 +1211,8 @@ async def openai_embed(
             ``budget_exceeded`` or an OpenAI ``insufficient_quota``), which
             fails fast.
         APITimeoutError: If the OpenAI API request times out.
+        JSONDecodeError: If the response body is not valid JSON (for example
+            truncated by a gateway) on every attempt.
     """
     # Apply context-based prefixes if provided
     if context == "query" and query_prefix:

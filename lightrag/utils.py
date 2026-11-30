@@ -7491,6 +7491,7 @@ class TokenTracker:
     def reset(self):
         self.prompt_tokens = 0
         self.cached_prompt_tokens: int | None = None
+        self.cache_creation_tokens: int | None = None
         self.completion_tokens = 0
         self.total_tokens = 0
         self.call_count = 0
@@ -7501,6 +7502,9 @@ class TokenTracker:
         Args:
             token_counts: Prompt, completion, and total token counts. A missing
                 or None total is estimated from the available component counts.
+                Optional ``cached_prompt_tokens`` (prompt tokens read from the
+                provider's cache) and ``cache_creation_tokens`` (prompt tokens
+                written to it) are both already part of ``prompt_tokens``.
         """
         prompt_tokens = token_counts.get("prompt_tokens") or 0
         completion_tokens = token_counts.get("completion_tokens") or 0
@@ -7515,6 +7519,11 @@ class TokenTracker:
         cached_tokens = token_counts.get("cached_prompt_tokens")
         if cached_tokens is not None:
             self.cached_prompt_tokens = (self.cached_prompt_tokens or 0) + cached_tokens
+        cache_creation = token_counts.get("cache_creation_tokens")
+        if cache_creation is not None:
+            self.cache_creation_tokens = (
+                self.cache_creation_tokens or 0
+            ) + cache_creation
 
     def get_usage(self):
         """Get current usage statistics."""
@@ -7526,6 +7535,8 @@ class TokenTracker:
         }
         if self.cached_prompt_tokens is not None:
             usage["cached_prompt_tokens"] = self.cached_prompt_tokens
+        if self.cache_creation_tokens is not None:
+            usage["cache_creation_tokens"] = self.cache_creation_tokens
         return usage
 
     def __str__(self):
@@ -7538,6 +7549,8 @@ class TokenTracker:
         )
         if self.cached_prompt_tokens is not None:
             summary += f", Cached prompt tokens: {self.cached_prompt_tokens}"
+        if self.cache_creation_tokens is not None:
+            summary += f", Cache write tokens: {self.cache_creation_tokens}"
         return summary
 
 
@@ -7561,15 +7574,35 @@ async def apply_rerank_if_enabled(
     Returns:
         Reranked documents if rerank is enabled, otherwise original documents
     """
+    docs, _ = await _rerank_documents(
+        query, retrieved_docs, global_config, enable_rerank, top_n
+    )
+    return docs
+
+
+async def _rerank_documents(
+    query: str,
+    retrieved_docs: list[dict],
+    global_config: dict,
+    enable_rerank: bool,
+    top_n: int | None,
+) -> tuple[list[dict], bool]:
+    """``apply_rerank_if_enabled`` plus whether the reranker's order was used.
+
+    The flag is False on every path that returns ``retrieved_docs`` unchanged:
+    reranking disabled, no reranker configured, or a reranker that raised or
+    returned nothing usable. Those paths yield the same chunks as a deployment
+    without a reranker, which is what the answer cache keys on.
+    """
     if not enable_rerank or not retrieved_docs:
-        return retrieved_docs
+        return retrieved_docs, False
 
     rerank_func = global_config.get("rerank_model_func")
     if not rerank_func:
         logger.warning(
             "Rerank is enabled but no rerank model is configured. Please set up a rerank model or set enable_rerank=False in query parameters."
         )
-        return retrieved_docs
+        return retrieved_docs, False
 
     try:
         # Extract document content for reranking
@@ -7634,7 +7667,7 @@ async def apply_rerank_if_enabled(
                     logger.warning(
                         "Rerank returned no usable results, using original chunks"
                     )
-                    return retrieved_docs
+                    return retrieved_docs, False
 
                 # Sort by score instead of trusting the provider already
                 # returned results in relevance order: callers slice this
@@ -7646,18 +7679,18 @@ async def apply_rerank_if_enabled(
                 logger.info(
                     f"Successfully reranked: {len(reranked_docs)} chunks from {len(retrieved_docs)} original chunks"
                 )
-                return reranked_docs
+                return reranked_docs, True
             else:
                 # Legacy format: assume it's already reranked documents
                 logger.info(f"Using legacy rerank format: {len(rerank_results)} chunks")
-                return rerank_results[:top_n] if top_n else rerank_results
+                return (rerank_results[:top_n] if top_n else rerank_results), True
         else:
             logger.warning("Rerank returned empty results, using original chunks")
-            return retrieved_docs
+            return retrieved_docs, False
 
     except Exception as e:
         logger.error(f"Error during reranking: {e}, using original chunks")
-        return retrieved_docs
+        return retrieved_docs, False
 
 
 def normalize_rerank_result(
@@ -7700,6 +7733,7 @@ async def process_chunks_unified(
     source_type: str = "mixed",
     chunk_token_limit: int = None,  # Add parameter for dynamic token limit
     progress_callback=None,
+    rerank_outcome: dict | None = None,
 ) -> list[dict]:
     """
     Unified processing for text chunks: deduplication, chunk_top_k limiting, reranking, and token truncation.
@@ -7711,10 +7745,16 @@ async def process_chunks_unified(
         global_config: Global configuration dictionary
         source_type: Source type for logging ("vector", "entity", "relationship", "mixed")
         chunk_token_limit: Dynamic token limit for chunks (if None, uses default)
+        rerank_outcome: When given, ``rerank_outcome["applied"]`` is set to
+            whether the reranker's order was used. It is False when no chunk
+            reached the reranker or the reranker fell back to the input order,
+            and the answer cache must key on it (see ``_rerank_cache_key``).
 
     Returns:
         Processed and filtered list of text chunks
     """
+    if rerank_outcome is not None:
+        rerank_outcome["applied"] = False
     if not unique_chunks:
         return []
 
@@ -7725,13 +7765,15 @@ async def process_chunks_unified(
         if progress_callback:
             await progress_callback("reranking")
         rerank_top_k = query_param.chunk_top_k or len(unique_chunks)
-        unique_chunks = await apply_rerank_if_enabled(
+        unique_chunks, reranked = await _rerank_documents(
             query=query,
             retrieved_docs=unique_chunks,
             global_config=global_config,
             enable_rerank=query_param.enable_rerank,
             top_n=rerank_top_k,
         )
+        if rerank_outcome is not None:
+            rerank_outcome["applied"] = reranked
 
     # 2. Filter by minimum rerank score if reranking is enabled
     if query_param.enable_rerank and unique_chunks:

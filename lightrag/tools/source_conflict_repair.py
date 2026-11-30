@@ -739,7 +739,7 @@ async def _async_main(args: argparse.Namespace) -> bool:
 
     from lightrag import LightRAG
     from lightrag.kg.shared_storage import initialize_share_data
-    from lightrag.utils import EmbeddingFunc
+    from lightrag.utils import EmbeddingFunc, get_env_value
 
     async def _noop_llm(*_args, **_kwargs) -> str:
         raise RuntimeError("source_conflict_repair never calls the LLM")
@@ -753,7 +753,7 @@ async def _async_main(args: argparse.Namespace) -> bool:
         workspace=args.workspace,
         llm_model_func=_noop_llm,
         embedding_func=EmbeddingFunc(
-            embedding_dim=int(os.getenv("EMBEDDING_DIM", "1024")),
+            embedding_dim=get_env_value("EMBEDDING_DIM", 1024, int),
             max_token_size=8192,
             func=_noop_embed,
         ),
