@@ -94,9 +94,8 @@ def extract_text_from_run_table(
                 include_extended_attrs=True,
             )
         elif tag == "AlternateContent":
-            # Word wraps picture-style/shape-fill pictures in mc:Choice
-            # (modern w:drawing) + mc:Fallback (legacy w:pict); unhandled,
-            # the whole image silently vanishes from extraction.
+            # Word's wrapper around a shape, text box or group; only an
+            # image inside it yields a placeholder.
             text += extract_alternate_content_image_text(
                 child,
                 context=drawing_context,

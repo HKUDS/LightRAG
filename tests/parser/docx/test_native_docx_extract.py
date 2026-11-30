@@ -7,9 +7,8 @@ Locks in the contract that:
   ``w:annotationRef`` markers are dropped,
 - tables whose every cell is whitespace-only are omitted from the parser
   output (no ``<table>`` placeholder, so no IRTable downstream),
-- a ``w:drawing`` wrapped in ``mc:AlternateContent`` (the markup-compatibility
-  wrapper Word emits for picture-style / shape-fill pictures) survives
-  extraction instead of vanishing silently.
+- an image inside ``mc:AlternateContent`` keeps its placeholder, and a
+  wrapped text box or plain shape yields none.
 
 These were previously emergent properties (skip lists in two places + a
 run-level white-list); regressions now fail loudly.
@@ -39,12 +38,9 @@ from lightrag.parser.docx.table_extractor import (
 )
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
-WP_NS = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
-MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
-V_NS = "urn:schemas-microsoft-com:vml"
 PARAGRAPH_NS = {
     "w": W_NS,
-    "wp": WP_NS,
+    "wp": "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing",
     "m": "http://schemas.openxmlformats.org/officeDocument/2006/math",
 }
 
@@ -214,75 +210,6 @@ def test_paragraph_keeps_character_run_elements(run_xml: str, expected: str) -> 
     assert extract_paragraph_content(para, PARAGRAPH_NS) == expected
 
 
-# --- mc:AlternateContent (picture-style / shape-fill pictures) ------------
-#
-# Word wraps a picture whose style or fill effect needs the modern shape
-# engine in mc:AlternateContent: mc:Choice carries the current w:drawing,
-# mc:Fallback a legacy w:pict rendering. A reader shows exactly one branch
-# (mc:Choice if a reader supports it, else mc:Fallback) -- the same
-# precedence lightrag.parser.legacy.extractors._collect_docx_inline_text
-# already used. Before the fix, neither run walker recognized the wrapper
-# tag at all, so the whole picture vanished with no warning.
-
-
-def _drawing_xml(doc_pr_id: str, doc_pr_name: str) -> str:
-    return (
-        f'<w:drawing xmlns:w="{W_NS}" xmlns:wp="{WP_NS}">'
-        f'<wp:inline><wp:docPr id="{doc_pr_id}" name="{doc_pr_name}"/></wp:inline>'
-        "</w:drawing>"
-    )
-
-
-def _pict_xml(shape_id: str, alt: str) -> str:
-    return (
-        f'<w:pict xmlns:w="{W_NS}" xmlns:v="{V_NS}">'
-        f'<v:shape id="{shape_id}" alt="{alt}"/></w:pict>'
-    )
-
-
-def _alternate_content_xml(choice_inner: str | None, fallback_inner: str) -> str:
-    choice = (
-        f'<mc:Choice Requires="wps">{choice_inner}</mc:Choice>' if choice_inner else ""
-    )
-    return (
-        f'<mc:AlternateContent xmlns:mc="{MC_NS}">'
-        f"{choice}<mc:Fallback>{fallback_inner}</mc:Fallback>"
-        "</mc:AlternateContent>"
-    )
-
-
-@pytest.mark.offline
-def test_paragraph_unwraps_alternatecontent_choice_drawing() -> None:
-    direct = _p(f"<w:r>{_drawing_xml('1', 'Picture 1')}</w:r>")
-    wrapped = _p(
-        "<w:r>"
-        + _alternate_content_xml(
-            _drawing_xml("1", "Picture 1"), _pict_xml("s1", "fallback fig")
-        )
-        + "</w:r>"
-    )
-
-    direct_text = extract_paragraph_content(direct, PARAGRAPH_NS)
-    wrapped_text = extract_paragraph_content(wrapped, PARAGRAPH_NS)
-
-    assert wrapped_text == direct_text
-    assert "<drawing" in wrapped_text  # sanity: not vacuously equal to ""
-
-
-@pytest.mark.offline
-def test_paragraph_falls_back_to_pict_when_choice_is_absent() -> None:
-    para = _p(
-        "<w:r>"
-        + _alternate_content_xml(None, _pict_xml("s1", "fallback fig"))
-        + "</w:r>"
-    )
-    direct_pict = _p(f"<w:r>{_pict_xml('s1', 'fallback fig')}</w:r>")
-
-    assert extract_paragraph_content(para, PARAGRAPH_NS) == extract_paragraph_content(
-        direct_pict, PARAGRAPH_NS
-    )
-
-
 # --- table-cell walker (table_extractor.extract_paragraph_content_table) ---
 
 
@@ -308,36 +235,97 @@ def test_table_cell_keeps_character_run_elements(run_xml: str, expected: str) ->
     assert extract_paragraph_content_table(para, qn) == expected
 
 
+# --- mc:AlternateContent, both walkers ---------------------------------------
+#
+# Word wraps every shape, text box and group in mc:AlternateContent: mc:Choice
+# holds the current w:drawing, mc:Fallback a legacy w:pict. The wrapper used to
+# be skipped whole, so a picture used as a shape fill left no placeholder.
+
+_AC_NS = (
+    'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
+    'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" '
+    'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+    'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+    'xmlns:v="urn:schemas-microsoft-com:vml"'
+)
+_AC_IMAGE_DRAWING = (
+    '<w:drawing><wp:inline><wp:docPr id="7" name="Filled Shape"/>'
+    '<a:blip r:embed="rId9"/></wp:inline></w:drawing>'
+)
+_AC_TEXT_BOX_DRAWING = (
+    '<w:drawing><wp:anchor><wp:docPr id="8" name="Text Box 8"/>'
+    "<w:txbxContent><w:p><w:r><w:t>boxed</w:t></w:r></w:p></w:txbxContent>"
+    "</wp:anchor></w:drawing>"
+)
+_AC_IMAGE_PICT = (
+    '<w:pict><v:shape id="s1" alt="legacy fig"><v:imagedata r:id="rId3"/>'
+    "</v:shape></w:pict>"
+)
+_AC_TEXT_BOX_PICT = '<w:pict><v:shape id="s2" alt="legacy box"/></w:pict>'
+
+
+def _alternate_content(choice: str | None, fallback: str) -> str:
+    choice_xml = f'<mc:Choice Requires="wps">{choice}</mc:Choice>' if choice else ""
+    return (
+        f"<w:t>before</w:t><mc:AlternateContent {_AC_NS}>{choice_xml}"
+        f"<mc:Fallback>{fallback}</mc:Fallback></mc:AlternateContent>"
+    )
+
+
+def _paragraph_walker(para) -> str:
+    return extract_paragraph_content(para, PARAGRAPH_NS)
+
+
+def _table_cell_walker(para) -> str:
+    return extract_paragraph_content_table(para, qn)
+
+
+_FILLED_SHAPE = 'before<drawing id="7" name="Filled Shape" />'
+
+
 @pytest.mark.offline
-def test_table_cell_unwraps_alternatecontent_choice_drawing() -> None:
-    direct = _p(f"<w:r>{_drawing_xml('1', 'Picture 1')}</w:r>")
-    wrapped = _p(
-        "<w:r>"
-        + _alternate_content_xml(
-            _drawing_xml("1", "Picture 1"), _pict_xml("s1", "fallback fig")
-        )
-        + "</w:r>"
-    )
-
-    direct_text = extract_paragraph_content_table(direct, qn)
-    wrapped_text = extract_paragraph_content_table(wrapped, qn)
-
-    assert wrapped_text == direct_text
-    assert "<drawing" in wrapped_text
-
-
-@pytest.mark.offline
-def test_table_cell_falls_back_to_pict_when_choice_is_absent() -> None:
-    para = _p(
-        "<w:r>"
-        + _alternate_content_xml(None, _pict_xml("s1", "fallback fig"))
-        + "</w:r>"
-    )
-    direct_pict = _p(f"<w:r>{_pict_xml('s1', 'fallback fig')}</w:r>")
-
-    assert extract_paragraph_content_table(para, qn) == extract_paragraph_content_table(
-        direct_pict, qn
-    )
+@pytest.mark.parametrize(
+    ("walker", "run_xml", "expected"),
+    [
+        # The Choice wins: reading the Fallback too, or instead, shows "s1".
+        pytest.param(
+            _paragraph_walker,
+            _alternate_content(_AC_IMAGE_DRAWING, _AC_IMAGE_PICT),
+            _FILLED_SHAPE,
+            id="paragraph-choice-image",
+        ),
+        pytest.param(
+            _table_cell_walker,
+            _alternate_content(_AC_IMAGE_DRAWING, _AC_IMAGE_PICT),
+            _FILLED_SHAPE,
+            id="table-cell-choice-image",
+        ),
+        pytest.param(
+            _paragraph_walker,
+            _alternate_content(None, _AC_IMAGE_PICT),
+            'before<drawing id="s1" name="legacy fig" />',
+            id="fallback-only-image",
+        ),
+        # No image reference: no placeholder, and the shown branch is not
+        # replaced by the other one's image.
+        pytest.param(
+            _paragraph_walker,
+            _alternate_content(_AC_TEXT_BOX_DRAWING, _AC_IMAGE_PICT),
+            "before",
+            id="choice-text-box",
+        ),
+        pytest.param(
+            _paragraph_walker,
+            _alternate_content(None, _AC_TEXT_BOX_PICT),
+            "before",
+            id="fallback-only-text-box",
+        ),
+    ],
+)
+def test_alternate_content_yields_placeholders_for_images_only(
+    walker, run_xml: str, expected: str
+) -> None:
+    assert walker(_p(f"<w:r>{run_xml}</w:r>")) == expected
 
 
 @pytest.mark.offline
@@ -384,83 +372,6 @@ def test_table_cell_converts_block_equation() -> None:
     )
 
     assert extract_paragraph_content_table(para, qn) == "<equation>E=mc^2</equation>"
-
-
-# --- end-to-end: AlternateContent-wrapped drawings survive real parsing ---
-
-
-def _append_drawing_run(paragraph, doc_pr_id: str, doc_pr_name: str) -> None:
-    """Append a run whose ``w:drawing`` is a direct child, as python-docx's
-    own ``add_run().add_picture(...)`` would produce (minus the blip/image
-    part, which the placeholder text does not need)."""
-    run = paragraph.add_run()
-    run._r.append(etree.fromstring(_drawing_xml(doc_pr_id, doc_pr_name)))
-
-
-def _append_alternatecontent_drawing_run(
-    paragraph, doc_pr_id: str, doc_pr_name: str
-) -> None:
-    """Append a run whose picture is wrapped exactly as real Word wraps a
-    picture-style / shape-fill picture: python-docx cannot build
-    ``mc:AlternateContent`` itself, so it is constructed directly, matching
-    the stable, documented markup-compatibility schema (mc:Choice carries
-    the modern w:drawing, mc:Fallback a legacy w:pict)."""
-    run = paragraph.add_run()
-    run._r.append(
-        etree.fromstring(
-            _alternate_content_xml(
-                _drawing_xml(doc_pr_id, doc_pr_name),
-                _pict_xml(doc_pr_id, doc_pr_name),
-            )
-        )
-    )
-
-
-@pytest.mark.offline
-def test_alternatecontent_wrapped_drawing_survives_end_to_end(tmp_path) -> None:
-    """Regression: a real .docx round-tripped through ``Document.save`` /
-    ``extract_docx_blocks``. The control picture (a direct ``w:drawing``)
-    must extract identically to the test picture, whose ``w:drawing`` Word
-    wrapped in ``mc:AlternateContent`` -- before the fix the test picture
-    vanished completely (no placeholder, no warning)."""
-    doc = Document()
-    control_para = doc.add_paragraph("control paragraph text")
-    _append_drawing_run(control_para, "1", "Picture 1")
-    test_para = doc.add_paragraph("test paragraph text")
-    _append_alternatecontent_drawing_run(test_para, "2", "Picture 2")
-
-    path = tmp_path / "alternate_content.docx"
-    doc.save(path)
-
-    content = "\n".join(block["content"] for block in extract_docx_blocks(str(path)))
-
-    assert 'id="1" name="Picture 1"' in content
-    assert 'id="2" name="Picture 2"' in content
-
-
-@pytest.mark.offline
-def test_alternatecontent_wrapped_drawing_survives_in_table_cell_end_to_end(
-    tmp_path,
-) -> None:
-    doc = Document()
-    table = doc.add_table(rows=1, cols=2)
-    table.cell(0, 0).paragraphs[0].text = "control cell text"
-    _append_drawing_run(table.cell(0, 0).paragraphs[0], "1", "Picture 1")
-    table.cell(0, 1).paragraphs[0].text = "test cell text"
-    _append_alternatecontent_drawing_run(
-        table.cell(0, 1).paragraphs[0], "2", "Picture 2"
-    )
-
-    path = tmp_path / "alternate_content_table.docx"
-    doc.save(path)
-
-    content = "\n".join(block["content"] for block in extract_docx_blocks(str(path)))
-
-    # Table cell text is JSON-encoded inside the <table> placeholder, so the
-    # drawing attributes' quotes come out backslash-escaped.
-    assert content.count("<drawing") == 2
-    assert "Picture 1" in content
-    assert "Picture 2" in content
 
 
 # --- end-to-end: empty tables vanish from blocks output --------------------

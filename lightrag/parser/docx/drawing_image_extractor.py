@@ -593,17 +593,22 @@ def extract_alternate_content_image_text(
     include_extended_attrs: bool = True,
 ) -> str:
     """
-    Build placeholder text for the branch of an ``mc:AlternateContent`` a
-    reader actually renders.
+    Build placeholders for the images inside an ``mc:AlternateContent``.
 
-    Word wraps a picture-style / shape-fill picture this way: the current
-    ``w:drawing`` lives in ``mc:Choice``, a legacy ``w:pict`` fallback in
-    ``mc:Fallback``. Only one branch is ever shown, so only one is read
-    here: the first ``mc:Choice`` if present, else ``mc:Fallback`` — same
-    precedence as
-    :func:`lightrag.parser.legacy.extractors._collect_docx_inline_text`.
-    A branch with neither (an unsupported shape type) yields no text; that
-    is a loss of a non-text visual, not of extractable content.
+    Word wraps every shape, text box and group this way: the current
+    ``w:drawing`` lives in ``mc:Choice``, a legacy ``w:pict`` rendering in
+    ``mc:Fallback``. Two rules:
+
+    - Only the branch a reader shows is read: the first ``mc:Choice``, or
+      the ``mc:Fallback`` without one, the same precedence as
+      :func:`lightrag.parser.legacy.extractors._collect_docx_inline_text`.
+      Reading both would emit one picture twice.
+    - A child yields a placeholder only when it references an image (an
+      ``a:blip`` fill or picture, a ``v:imagedata``). A text box, a line or
+      a plain shape references none and yields nothing: almost every
+      wrapper in a real document is one of those, and an id/name-only
+      placeholder for each would be noise in the text and in the headings
+      such shapes are anchored to.
     """
     branch = alt_elem.find(f"{MC_NS}Choice")
     if branch is None:
@@ -615,12 +620,16 @@ def extract_alternate_content_image_text(
     for child in branch:
         tag = child.tag.split("}")[-1]
         if tag == "drawing":
+            if _extract_blip_relationship(child) is None:
+                continue
             text += extract_drawing_placeholder_from_element(
                 child,
                 context=context,
                 include_extended_attrs=include_extended_attrs,
             )
         elif tag in ("pict", "object"):
+            if _extract_imagedata_relationship(child) is None:
+                continue
             text += extract_vml_image_placeholder_from_element(
                 child,
                 context=context,
