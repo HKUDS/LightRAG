@@ -436,6 +436,88 @@ async def test_gemini_streaming_decodes_escapes_split_across_chunks(
     ]
 
 
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "persistent-first-error",
+        "transient-first-error",
+        "error-after-first-chunk",
+        "empty-stream",
+    ],
+)
+async def test_gemini_stream_retries_only_before_first_chunk(
+    monkeypatch, request, case
+):
+    """A lazy SDK stream is retryable only before its first chunk.
+
+    The persistent case also pins the exhausted-retry contract shared with the
+    non-streaming path: three attempts, then the SDK's own error, never
+    ``tenacity.RetryError``.
+    """
+    from tenacity import wait_none
+
+    gemini_module = _load_gemini_module(monkeypatch, request)
+    monkeypatch.setattr(
+        gemini_module.gemini_complete_if_cache.retry, "wait", wait_none()
+    )
+
+    first = _make_fake_gemini_response(regular_text="first")
+    second = _make_fake_gemini_response(regular_text=" second")
+    error = _FakeGeminiServerError(503)
+    plans = {
+        "persistent-first-error": [[error], [error], [error]],
+        "transient-first-error": [[error], [first, second]],
+        "error-after-first-chunk": [[first, error]],
+        "empty-stream": [[]],
+    }[case]
+    attempts = 0
+
+    async def _lazy_stream(plan):
+        for item in plan:
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+
+    async def _fake_generate_content_stream(**kwargs):
+        nonlocal attempts
+        plan = plans[attempts]
+        attempts += 1
+        return _lazy_stream(plan)
+
+    fake_client = SimpleNamespace(
+        aio=SimpleNamespace(
+            models=SimpleNamespace(
+                generate_content_stream=_fake_generate_content_stream
+            )
+        )
+    )
+    monkeypatch.setattr(gemini_module, "_get_gemini_client", lambda *args: fake_client)
+
+    chunks = []
+    if case in {"persistent-first-error", "error-after-first-chunk"}:
+        with pytest.raises(_FakeGeminiServerError, match="503"):
+            stream = await gemini_module.gemini_complete_if_cache(
+                model="gemini-model", prompt="hi", stream=True, api_key="test-key"
+            )
+            async for chunk in stream:
+                chunks.append(chunk)
+    else:
+        stream = await gemini_module.gemini_complete_if_cache(
+            model="gemini-model", prompt="hi", stream=True, api_key="test-key"
+        )
+        chunks = [chunk async for chunk in stream]
+
+    expected = {
+        "persistent-first-error": (3, []),
+        "transient-first-error": (2, ["first", " second"]),
+        "error-after-first-chunk": (1, ["first"]),
+        "empty-stream": (1, []),
+    }[case]
+    assert (attempts, chunks) == expected
+
+
 def _make_nonstreaming_client(fake_response):
     async def _fake_generate_content(**kwargs):
         return fake_response
@@ -788,42 +870,6 @@ def test_gemini_embed_retry_predicate_matches_native_genai_server_error(
     )
 
     assert would_retry is True
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
-async def test_gemini_complete_exhausted_retries_reraise_the_sdk_error(
-    monkeypatch, request
-):
-    """A 503 that persists through every attempt must surface as the SDK's
-    own ServerError, not as tenacity.RetryError, so the document's error_msg
-    keeps Gemini's message and callers can still catch the SDK error."""
-    from tenacity import wait_none
-
-    gemini_module = _load_gemini_module(monkeypatch, request)
-    monkeypatch.setattr(
-        gemini_module.gemini_complete_if_cache.retry, "wait", wait_none()
-    )
-
-    calls = {"n": 0}
-
-    async def _failing_generate_content(**kwargs):
-        calls["n"] += 1
-        raise _FakeGeminiServerError(503)
-
-    fake_client = SimpleNamespace(
-        aio=SimpleNamespace(
-            models=SimpleNamespace(generate_content=_failing_generate_content)
-        )
-    )
-    monkeypatch.setattr(gemini_module, "_get_gemini_client", lambda *args: fake_client)
-
-    with pytest.raises(_FakeGeminiServerError, match="503"):
-        await gemini_module.gemini_complete_if_cache(
-            model="gemini-model", prompt="hi", api_key="test-key"
-        )
-
-    assert calls["n"] == 3
 
 
 @pytest.mark.offline
