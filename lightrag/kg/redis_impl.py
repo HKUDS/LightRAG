@@ -1822,9 +1822,9 @@ class RedisDocStatusStorage(DocStatusStorage):
                 logger.error(f"[{self.workspace}] Error getting paginated docs: {e}")
                 return [], 0
 
-        # Sort documents using the separate sort key
+        # Break ties by document ID so changes in SCAN order don't move page boundaries.
         reverse_sort = sort_direction.lower() == "desc"
-        all_docs.sort(key=lambda x: x[2], reverse=reverse_sort)
+        all_docs.sort(key=lambda x: (x[2], x[0]), reverse=reverse_sort)
 
         # Remove sort key from tuples and keep only (doc_id, doc_status)
         all_docs = [(doc_id, doc_status) for doc_id, doc_status, _ in all_docs]

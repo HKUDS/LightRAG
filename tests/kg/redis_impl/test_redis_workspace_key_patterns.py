@@ -121,6 +121,49 @@ async def test_doc_ids_survive_a_colon_in_the_workspace(fake, read):
     assert await storage.get_by_id(ids[0]) is not None
 
 
+@pytest.mark.parametrize("direction", ["asc", "desc"])
+async def test_paginated_docs_break_sort_ties_by_id(fake, monkeypatch, direction):
+    storage = _make(fake, "doc_status", "team:a")
+    tied_ids = [f"doc-{i:02}" for i in range(11)]
+    await storage.upsert(
+        {
+            **{
+                doc_id: dict(_doc_row(), updated_at="2026-01-02T00:00:00+00:00")
+                for doc_id in tied_ids
+            },
+            "doc-z": _doc_row(),  # oldest, despite sorting last by ID
+            "doc-a": dict(_doc_row(), updated_at="2026-01-03T00:00:00+00:00"),
+        }
+    )
+
+    scan = fake.scan
+    reverse_scan = direction == "desc"
+
+    async def reordered_scan(*args, **kwargs):
+        cursor, keys = await scan(*args, **kwargs)
+        return cursor, keys[::-1] if reverse_scan else keys
+
+    monkeypatch.setattr(fake, "scan", reordered_scan)
+    first, first_total = await storage.get_docs_paginated(
+        page=1, page_size=10, sort_field="updated_at", sort_direction=direction
+    )
+    # The next full SCAN can return the same keys in a different order.
+    reverse_scan = not reverse_scan
+    second, second_total = await storage.get_docs_paginated(
+        page=2, page_size=10, sort_field="updated_at", sort_direction=direction
+    )
+
+    first_ids = [doc_id for doc_id, _ in first]
+    second_ids = [doc_id for doc_id, _ in second]
+    expected = ["doc-z", *tied_ids, "doc-a"]
+    if direction == "desc":
+        expected.reverse()
+    assert first_total == second_total == len(expected)
+    assert set(first_ids).intersection(second_ids) == set()
+    assert first_ids == expected[:10]
+    assert second_ids == expected[10:]
+
+
 # Each glob character goes through the shared _scan_match once; each drop()
 # implementation (KV, and doc status with its sidecar patterns) once.
 @pytest.mark.parametrize(
