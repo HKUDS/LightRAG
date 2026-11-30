@@ -3997,31 +3997,50 @@ class MongoGraphStorage(BaseGraphStorage):
             )
 
             escaped_query = re.escape(query_strip)
-            regex_condition = {"_id": {"$regex": escaped_query, "$options": "i"}}
-            cursor = self.collection.find(regex_condition, {"_id": 1}).limit(limit * 2)
-            docs = await cursor.to_list(length=limit * 2)
-
-            # Extract labels
-            labels = []
-            for doc in docs:
-                doc_id = doc.get("_id")
-                if doc_id:
-                    labels.append(doc_id)
-
-            # Sort results to prioritize exact matches and starts-with matches
-            def sort_key(label):
-                label_lower = label.lower()
-                query_lower_strip = query_strip.lower()
-
-                if label_lower == query_lower_strip:
-                    return (0, label_lower)  # Exact match - highest priority
-                elif label_lower.startswith(query_lower_strip):
-                    return (1, label_lower)  # Starts with - medium priority
-                else:
-                    return (2, label_lower)  # Contains - lowest priority
-
-            labels.sort(key=sort_key)
-            labels = labels[:limit]  # Apply final limit after sorting
+            # Rank every match on the server before the limit: cutting the
+            # unranked matches first returned whichever labels the scan met
+            # first, so an exact or prefix match could be missing whenever
+            # more labels merely contained the query.
+            pipeline = [
+                {"$match": {"_id": {"$regex": escaped_query, "$options": "i"}}},
+                {
+                    "$project": {
+                        "_id": 1,
+                        "rank": {
+                            "$switch": {
+                                "branches": [
+                                    {
+                                        "case": {
+                                            "$regexMatch": {
+                                                "input": "$_id",
+                                                "regex": f"^{escaped_query}\\z",
+                                                "options": "i",
+                                            }
+                                        },
+                                        "then": 0,  # Exact match
+                                    },
+                                    {
+                                        "case": {
+                                            "$regexMatch": {
+                                                "input": "$_id",
+                                                "regex": f"^{escaped_query}",
+                                                "options": "i",
+                                            }
+                                        },
+                                        "then": 1,  # Starts with
+                                    },
+                                ],
+                                "default": 2,  # Contains
+                            }
+                        },
+                        "label_lower": {"$toLower": "$_id"},
+                    }
+                },
+                {"$sort": {"rank": 1, "label_lower": 1, "_id": 1}},
+                {"$limit": limit},
+            ]
+            cursor = await self.collection.aggregate(pipeline)
+            labels = [doc["_id"] async for doc in cursor if doc.get("_id")]
 
             logger.debug(
                 f"[{self.workspace}] Regex fallback search returned {len(labels)} results (limit: {limit})"

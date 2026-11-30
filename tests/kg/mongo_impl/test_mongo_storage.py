@@ -1,3 +1,5 @@
+import re
+
 import pytest
 from collections import Counter
 from types import SimpleNamespace
@@ -1611,7 +1613,7 @@ class TestMongoLabelHelpersFailLoud:
             side_effect=PyMongoError("no atlas")
         )
         s._try_atlas_compound_search = AsyncMock(side_effect=PyMongoError("no atlas"))
-        s.collection.find = MagicMock(side_effect=PyMongoError("scan failed"))
+        s.collection.aggregate = AsyncMock(side_effect=PyMongoError("scan failed"))
 
         with pytest.raises(PyMongoError):
             await s.search_labels("alpha")
@@ -1623,3 +1625,90 @@ class TestMongoLabelHelpersFailLoud:
         s.collection.count_documents = AsyncMock(return_value=0)
 
         assert await s.search_labels("alpha") == []
+
+
+def _eval_label_search_pipeline(labels: list[str], pipeline: list[dict]) -> list[dict]:
+    """Evaluate the regex fallback's aggregation stages over ``_id`` strings.
+
+    Covers only what ``_fallback_regex_search`` sends ($match/$regex,
+    $project with $switch/$regexMatch/$toLower, $sort, $limit), so a pipeline
+    that ranks wrongly, or limits before ranking, returns the wrong labels.
+    """
+
+    def regex(pattern: str, options: str):
+        flags = re.IGNORECASE if "i" in options else 0
+        return re.compile(pattern.replace(r"\z", r"\Z"), flags)
+
+    rows = [{"_id": label} for label in sorted(labels)]
+    for stage in pipeline:
+        (op, arg) = next(iter(stage.items()))
+        if op == "$match":
+            cond = arg["_id"]
+            rx = regex(cond["$regex"], cond.get("$options", ""))
+            rows = [r for r in rows if rx.search(r["_id"])]
+        elif op == "$project":
+            switch = arg["rank"]["$switch"]
+            projected = []
+            for r in rows:
+                rank = switch["default"]
+                for branch in switch["branches"]:
+                    m = branch["case"]["$regexMatch"]
+                    if regex(m["regex"], m.get("options", "")).search(r["_id"]):
+                        rank = branch["then"]
+                        break
+                projected.append(
+                    {"_id": r["_id"], "rank": rank, "label_lower": r["_id"].lower()}
+                )
+            rows = projected
+        elif op == "$sort":
+            for key, direction in reversed(list(arg.items())):
+                rows.sort(key=lambda r: r[key], reverse=direction < 0)
+        elif op == "$limit":
+            rows = rows[:arg]
+        else:
+            raise AssertionError(f"unexpected stage {op}")
+    return rows
+
+
+class TestMongoSearchLabelsRegexFallback:
+    @pytest.mark.asyncio
+    async def test_exact_and_prefix_matches_survive_many_contains_matches(self):
+        """Every match is ranked before the limit is applied.
+
+        The fallback used to fetch the first ``limit * 2`` matches in scan
+        order and rank only those, so with more than that many labels merely
+        containing the query, the exact and prefix matches were never returned.
+        """
+        labels = [f"A{i:03d} apple supplier" for i in range(120)]
+        labels += ["Apple", "Apple Inc", "apple pie", "Pineapple"]
+
+        s = MongoGraphStorage.__new__(MongoGraphStorage)
+        s.workspace = "test"
+        s._collection_name = "test_nodes"
+        s.collection = SimpleNamespace()
+        s.collection.count_documents = AsyncMock(return_value=len(labels))
+        for name in ("text", "autocomplete", "compound"):
+            setattr(s, f"_try_atlas_{name}_search", AsyncMock(return_value=[]))
+
+        def _find(query, projection=None):
+            # The server scans the _id index in order and stops at the limit.
+            rx = re.compile(query["_id"]["$regex"], re.IGNORECASE)
+            cursor = _AsyncCursor(
+                [{"_id": label} for label in sorted(labels) if rx.search(label)]
+            )
+            cursor.to_list = AsyncMock(side_effect=lambda length: cursor._docs)
+            return cursor
+
+        async def _aggregate(pipeline, **kwargs):
+            return _AsyncCursor(_eval_label_search_pipeline(labels, pipeline))
+
+        s.collection.find = _find
+        s.collection.aggregate = _aggregate
+
+        assert await s.search_labels("apple", limit=5) == [
+            "Apple",
+            "Apple Inc",
+            "apple pie",
+            "A000 apple supplier",
+            "A001 apple supplier",
+        ]
