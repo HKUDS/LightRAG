@@ -6143,7 +6143,7 @@ async def _perform_kg_search(
 
     # Pre-compute embeddings needed by the selected mode in a single batch call.
     # Only embed texts that the active retrieval branches will actually use:
-    #   - query        → used by _get_vector_context (chunks VDB)
+    #   - query        → used by mix-mode chunk search or VECTOR chunk selection
     #   - ll_keywords  → used by _get_node_data (entities VDB) in local/hybrid/mix
     #   - hl_keywords  → used by _get_edge_data (relationships VDB) in global/hybrid/mix
     # Batching avoids 2-3 sequential API round-trips.
@@ -6157,6 +6157,7 @@ async def _perform_kg_search(
     hl_embedding = None
 
     mode = query_param.mode
+    search_vector_chunks = mode == "mix" and bool(chunks_vdb)
     entity_query, relation_query = _resolve_kg_search_queries(
         mode, ll_keywords, hl_keywords
     )
@@ -6167,7 +6168,7 @@ async def _perform_kg_search(
         texts_to_embed: list[str] = []
         text_purposes: list[str] = []
 
-        if query and (kg_chunk_pick_method == "VECTOR" or chunks_vdb):
+        if query and (kg_chunk_pick_method == "VECTOR" or search_vector_chunks):
             texts_to_embed.append(query)
             text_purposes.append("query")
 
@@ -6228,7 +6229,7 @@ async def _perform_kg_search(
         )
 
     # Get vector chunks for mix mode
-    if query_param.mode == "mix" and chunks_vdb:
+    if search_vector_chunks:
         if progress_callback:
             await progress_callback(QueryProgress.RETRIEVING_CHUNKS)
         vector_chunks = await _get_vector_context(

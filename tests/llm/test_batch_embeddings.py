@@ -81,48 +81,61 @@ async def test_hybrid_mode_batches_embeddings():
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_hybrid_mode_passes_embeddings_to_vdbs():
-    """Pre-computed embeddings should be forwarded to entities and relationships VDB queries."""
+@pytest.mark.parametrize(
+    "mode,pick_method,expected_texts",
+    [
+        ("hybrid", "VECTOR", ["test query", "entity keywords", "theme keywords"]),
+        ("local", "WEIGHT", ["entity keywords"]),
+        ("global", "WEIGHT", ["theme keywords"]),
+        ("hybrid", "WEIGHT", ["entity keywords", "theme keywords"]),
+        ("mix", "WEIGHT", ["test query", "entity keywords", "theme keywords"]),
+    ],
+)
+async def test_batch_embeddings_cover_only_active_retrieval_paths(
+    mode, pick_method, expected_texts
+):
     from lightrag.operate import _perform_kg_search
 
     embed_func = _make_mock_embedding_func()
-    text_chunks_db = _make_mock_kv_storage(embed_func)
+    text_chunks_db = _make_mock_kv_storage(
+        embed_func, {"kg_chunk_pick_method": pick_method}
+    )
     entities_vdb = _make_mock_vdb()
     relationships_vdb = _make_mock_vdb()
-    knowledge_graph = _make_mock_graph()
+    chunks_vdb = _make_mock_vdb()
 
-    query_param = QueryParam(mode="hybrid", top_k=5)
-
-    await _perform_kg_search(
+    result = await _perform_kg_search(
         query="test query",
         ll_keywords="entity keywords",
         hl_keywords="theme keywords",
-        knowledge_graph_inst=knowledge_graph,
+        knowledge_graph_inst=_make_mock_graph(),
         entities_vdb=entities_vdb,
         relationships_vdb=relationships_vdb,
         text_chunks_db=text_chunks_db,
-        query_param=query_param,
+        query_param=QueryParam(mode=mode, top_k=5),
+        chunks_vdb=chunks_vdb,
     )
 
-    # entities_vdb.query should receive ll_embedding (index 1 → all 2s)
-    entities_call = entities_vdb.query.call_args
-    assert entities_call is not None, "entities_vdb.query was not called"
-    ll_embedding = entities_call.kwargs.get("query_embedding")
-    assert ll_embedding is not None, "ll_embedding was not passed to entities_vdb.query"
-    assert np.all(ll_embedding == 2.0), (
-        f"Expected ll_embedding=[2,2,...], got {ll_embedding[:3]}"
-    )
+    assert embed_func.await_count == 1
+    assert embed_func.await_args.args[0] == expected_texts
+    for store, text, active in (
+        (entities_vdb, "entity keywords", mode != "global"),
+        (relationships_vdb, "theme keywords", mode != "local"),
+        (chunks_vdb, "test query", mode == "mix"),
+    ):
+        if active:
+            assert store.query.await_count == 1
+            embedding = store.query.await_args.kwargs["query_embedding"]
+            assert embedding is not None
+            assert np.all(embedding == expected_texts.index(text) + 1)
+        else:
+            store.query.assert_not_awaited()
 
-    # relationships_vdb.query should receive hl_embedding (index 2 → all 3s)
-    rel_call = relationships_vdb.query.call_args
-    assert rel_call is not None, "relationships_vdb.query was not called"
-    hl_embedding = rel_call.kwargs.get("query_embedding")
-    assert hl_embedding is not None, (
-        "hl_embedding was not passed to relationships_vdb.query"
-    )
-    assert np.all(hl_embedding == 3.0), (
-        f"Expected hl_embedding=[3,3,...], got {hl_embedding[:3]}"
-    )
+    if mode == "mix" or pick_method == "VECTOR":
+        assert result["query_embedding"] is not None
+        assert np.all(result["query_embedding"] == 1.0)
+    else:
+        assert result["query_embedding"] is None
 
 
 @pytest.mark.offline
