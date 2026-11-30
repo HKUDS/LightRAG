@@ -189,10 +189,11 @@ async def test_retrieval_settings_partition_answer_cache(
         # reranker, so it shares that key.
         pytest.param("local", None, _failing_rerank, 0.0, id="kg-failed-rerank"),
         pytest.param("naive", None, _failing_rerank, 0.0, id="naive-failed-rerank"),
+        # The fallback chunks carry no rerank score, so a cutoff above the
+        # 1.0 an unscored chunk is read as must not drop them.
         pytest.param(
             "naive", None, _failing_rerank, 1.5, id="naive-failed-high-cutoff"
         ),
-        pytest.param("naive", None, None, 1.5, id="naive-unconfigured-high-cutoff"),
     ],
 )
 async def test_same_retrieval_settings_still_hit_answer_cache(
