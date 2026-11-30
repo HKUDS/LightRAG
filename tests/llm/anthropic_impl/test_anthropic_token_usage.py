@@ -1,7 +1,7 @@
 """Offline tests for Anthropic token usage tracking."""
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -93,6 +93,10 @@ async def test_non_streaming_usage_is_tracked_without_reaching_sdk(
     expected_system,
 ):
     tracker = TokenTracker()
+    # Spy on the raw payload: TokenTracker drops a None cache count, so only
+    # the payload shows whether an unreported count was left out.
+    add_usage = MagicMock(wraps=tracker.add_usage)
+    tracker.add_usage = add_usage
     response = SimpleNamespace(
         content=[SimpleNamespace(type="text", text="answer")],
         stop_reason="end_turn",
@@ -120,6 +124,12 @@ async def test_non_streaming_usage_is_tracked_without_reaching_sdk(
         )
 
     assert result == "answer"
+    assert add_usage.call_args.args[0] == {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": 4,
+        "total_tokens": prompt_tokens + 4,
+        **cache_counts,
+    }
     assert tracker.get_usage() == {
         "prompt_tokens": prompt_tokens,
         "completion_tokens": 4,
