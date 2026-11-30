@@ -138,7 +138,10 @@ data rather than a concurrent change, and do not make an export inconsistent:
 Files are written under a `.partial` name private to the run and renamed
 only when the whole export succeeded, so an interrupted or failed run never leaves a file that
 looks complete and never replaces an earlier export. An existing output file
-is refused unless `--overwrite` is given.
+is refused unless `--overwrite` is given. A run that is killed outright
+(`SIGKILL`, a power loss) cannot clean up after itself: its staging file,
+`<name>.<pid>.<token>.partial`, stays in the output directory. It is never
+mistaken for output and never reused, so it is safe to delete.
 
 Only one export writes to a directory at a time. A run holds an OS file lock
 on `.lightrag-export.lock` in the output directory from the existing-output
