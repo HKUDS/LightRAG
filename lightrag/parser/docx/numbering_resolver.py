@@ -238,17 +238,20 @@ class NumberingResolver:
                             else "%1."
                         )
 
+                        # w:lvlRestart: 0 never restarts; N (one-based)
+                        # restarts only after levels 1..N. A missing or
+                        # negative value keeps the default (None).
                         restart_elem = lvl.find("w:lvlRestart", NSMAP)
-                        never_restart = False
+                        restart_after = None
                         if restart_elem is not None:
                             try:
-                                restart_value = restart_elem.get(
-                                    f"{{{NSMAP['w']}}}val", ""
+                                restart_value = int(
+                                    restart_elem.get(f"{{{NSMAP['w']}}}val", "")
                                 )
-                                never_restart = int(restart_value) == 0
                             except ValueError:
-                                # A missing or invalid value uses the default.
-                                pass
+                                restart_value = None
+                            if restart_value is not None and restart_value >= 0:
+                                restart_after = restart_value
 
                         is_lgl_elem = lvl.find("w:isLgl", NSMAP)
                         is_lgl = is_lgl_elem is not None and is_on(is_lgl_elem)
@@ -258,7 +261,7 @@ class NumberingResolver:
                             "numFmt": num_fmt,
                             "lvlText": lvl_text,
                             "isLgl": is_lgl,
-                            "neverRestart": never_restart,
+                            "restartAfter": restart_after,
                         }
 
                     self.abstract_nums[abstract_id] = levels
@@ -449,8 +452,13 @@ class NumberingResolver:
           start value and count as used, so the next parent-level item shows
           the following number: ``a) b)`` then ``2.``, and ``1.1.1.`` then
           ``2.`` then ``2.1.``. Do not "fix" this to restart at ``1.``.
-        - By default, a deeper level restarts after any item at a higher level.
-          An abstract level with w:lvlRestart set to zero keeps its count.
+        - By default, a deeper level restarts after any item at a higher level
+          (``a) b) 2. a)``).
+        - An abstract level's ``w:lvlRestart`` narrows that (from ECMA-376,
+          not yet checked in Word): ``0`` never restarts (``a) b) 2. c)``),
+          and ``N`` restarts only after an item at one-based levels 1..N, so
+          an ``N`` naming the level itself or a deeper one acts as the
+          default. A value that is not a non-negative integer is ignored.
 
         By design, not from Word: a direct ilvl that is not an integer or lies
         outside 0-8 yields no label. It does not fall back to the style's
@@ -577,9 +585,11 @@ class NumberingResolver:
                     else:
                         self.counters[num_id][i] = levels[i]["start"]
 
-            # A level marked to continue numbering keeps its counter.
+            # Reset the deeper levels this item restarts: every one by
+            # default; one with w:lvlRestart N only when ilvl < N (0 = never).
             for i in range(ilvl + 1, 10):
-                if not levels.get(i, {}).get("neverRestart", False):
+                restart_after = levels.get(i, {}).get("restartAfter")
+                if restart_after is None or ilvl < restart_after:
                     self.counters[num_id].pop(i, None)
 
             # Initialize current level if needed

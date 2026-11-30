@@ -20,6 +20,8 @@ behaviour rather than the XML parsers.
 
 from __future__ import annotations
 
+import zipfile
+
 import pytest
 from lxml import etree
 
@@ -325,6 +327,43 @@ def test_resolve_ilvl_by_pstyle_walks_basedon_ancestors() -> None:
     assert r._resolve_ilvl_by_pstyle("100", "Child") == 3
     # no link for H4 → None
     assert r._resolve_ilvl_by_pstyle("100", "H4") is None
+
+
+@pytest.mark.parametrize(
+    ("restart", "expected"),
+    [
+        pytest.param(None, ("1.2.1.", "2.1.1."), id="absent-restarts-after-any"),
+        pytest.param("0", ("1.2.2.", "2.1.3."), id="zero-never-restarts"),
+        pytest.param("1", ("1.2.2.", "2.1.1."), id="one-restarts-after-level-1"),
+        pytest.param("x", ("1.2.1.", "2.1.1."), id="non-integer-ignored"),
+        pytest.param("-1", ("1.2.1.", "2.1.1."), id="negative-ignored"),
+    ],
+)
+def test_lvl_restart_selects_which_higher_levels_reset(
+    tmp_path, restart, expected
+) -> None:
+    # Read from a real numbering.xml so the w:lvlRestart parse is covered too.
+    templates = ("%1.", "%1.%2.", "%1.%2.%3.")
+    lvls = "".join(
+        f'<w:lvl w:ilvl="{i}"><w:start w:val="1"/><w:numFmt w:val="decimal"/>'
+        + (f'<w:lvlRestart w:val="{restart}"/>' if i == 2 and restart else "")
+        + f'<w:lvlText w:val="{text}"/></w:lvl>'
+        for i, text in enumerate(templates)
+    )
+    path = tmp_path / "restart.docx"
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr(
+            "word/numbering.xml",
+            f'<w:numbering xmlns:w="{W}"><w:abstractNum w:abstractNumId="1">'
+            f'{lvls}</w:abstractNum><w:num w:numId="1">'
+            '<w:abstractNumId w:val="1"/></w:num></w:numbering>',
+        )
+    r = NumberingResolver(str(path))
+
+    labels = [r.get_label(_para(num_id="1", ilvl=i)) for i in (0, 1, 2, 1, 2, 0, 2)]
+
+    assert labels[:4] == ["1.", "1.1.", "1.1.1.", "1.2."]
+    assert (labels[4], labels[6]) == expected
 
 
 # ---------------------------------------------------------------------------
