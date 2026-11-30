@@ -508,33 +508,49 @@ def test_v_batching_does_not_change_the_chunking():
 
 
 @pytest.mark.offline
-def test_v_truncates_oversized_sentence_windows_and_warns_once():
+@pytest.mark.parametrize(
+    ("budget", "prefix"),
+    [
+        pytest.param(32, "", id="content-tokenizer"),
+        pytest.param(225, "passage: ", id="embedding-counter-with-prefix"),
+    ],
+)
+def test_v_truncates_oversized_sentence_windows_and_warns_once(budget, prefix):
     """An over-budget window is truncated, loudly but harmlessly.
 
     ``_CharTokenizer`` makes 1 char == 1 token, so the budget is directly
     observable in the texts handed to the provider. The point of the last
     assertion: truncation must not cost chunk content — the emitted chunks
     are original source spans, so the 200-character sentence survives whole.
+
+    The body's sentence windows are 219, 239 and 221 characters. In the prefix
+    case the first one fits the 225 budget on its own and only overflows once
+    the 9-character document prefix is counted, so a count that ignored the
+    prefix would send it whole.
     """
     body = _body_with_long_sentence(200)
-    rec = _RecordingEmbedding(max_token_size=32)
+    rec = _RecordingEmbedding(max_token_size=budget)
+    embedding = rec.as_func()
+    if prefix:
+        embedding.tokenizer = _tok()
+        embedding.document_prefix = prefix
 
     async def _run():
         return await chunking_by_semantic_vector(
-            _tok(), body, 4000, embedding_func=rec.as_func()
+            _tok(), body, 4000, embedding_func=embedding
         )
 
     with _lightrag_warnings() as records:
         chunks = asyncio.run(_run())
 
     assert rec.calls, "the adapter was never reached"
-    assert all(len(text) <= 32 for text in rec.all_texts)
+    assert {len(prefix + text) for text in rec.all_texts} == {budget}
 
     truncation_warnings = [m for m in _warning_messages(records) if "truncated" in m]
     assert len(truncation_warnings) == 1
     message = truncation_warnings[0]
     assert "truncated 3/3 sentence windows" in message
-    assert "budget=32" in message
+    assert f"budget={budget}" in message
     assert "source=embedding_func.max_token_size" in message
     assert "longest_original=" in message
     assert "NOT affected" in message
@@ -562,28 +578,6 @@ def test_v_does_not_warn_when_every_window_fits():
 
     assert rec.calls
     assert [m for m in _warning_messages(records) if "truncated" in m] == []
-
-
-@pytest.mark.offline
-def test_semantic_windows_reserve_the_embedding_document_prefix():
-    # The body's sentence windows are 219, 239 and 221 characters. The first
-    # fits the 225 budget on its own and only overflows once the 9-character
-    # prefix is counted, so a count that ignored the prefix would send it whole.
-    body = _body_with_long_sentence(200)
-    rec = _RecordingEmbedding(max_token_size=225)
-    embedding = rec.as_func()
-    embedding.tokenizer = _tok()
-    embedding.document_prefix = "passage: "
-
-    async def run_chunker():
-        return await chunking_by_semantic_vector(
-            _tok(), body, 4000, embedding_func=embedding
-        )
-
-    chunks = asyncio.run(run_chunker())
-    assert rec.all_texts
-    assert max(len("passage: " + text) for text in rec.all_texts) == 225
-    assert any("X" * 200 in chunk["content"] for chunk in chunks)
 
 
 @pytest.mark.offline
