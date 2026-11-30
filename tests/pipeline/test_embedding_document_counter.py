@@ -65,15 +65,37 @@ async def test_document_budget_is_enforced_before_vector_storage(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_openai_model_name_sets_the_embedding_budget_for_cjk(tmp_path):
-    document = "请在工单详情页右上角点击驳回，并填写处理原因。"
-    embedding_tokenizer = TiktokenTokenizer("text-embedding-3-large")
-    limit = embedding_tokenizer.count(document) - 1
+@pytest.mark.parametrize(
+    ("document", "limit"),
+    [
+        pytest.param("请在工单详情页右上角点击驳回，并填写处理原因。", 19, id="cjk"),
+        pytest.param(None, 8192, id="rfc-4462-long-english"),
+    ],
+)
+async def test_openai_model_name_sets_the_embedding_budget(tmp_path, document, limit):
+    model = "text-embedding-3-large"
+    content_tokenizer = TiktokenTokenizer("gpt-4o-mini")
+    embedding_tokenizer = TiktokenTokenizer(model)
+    if document is None:
+        paragraph = (
+            "The interoperability and parametrization of decentralized authentication "
+            "systems depend on synchronization, reproducibility, and cross-organizational "
+            "governance. Administrators validate multitenancy, anonymization, and "
+            "interoperability. "
+        )
+        source = "".join(f"Record {index}. {paragraph}" for index in range(1000))
+        document = content_tokenizer.decode(content_tokenizer.encode(source)[:12304])
+        assert len(content_tokenizer.encode(document)) == 12304
+
+    content_tokens = content_tokenizer.encode(document)
+    legacy_first_chunk = content_tokenizer.decode(content_tokens[:limit])
+    assert len(embedding_tokenizer.encode(legacy_first_chunk)) > limit
     received = []
 
     async def embed(texts: list[str]) -> np.ndarray:
-        assert all(embedding_tokenizer.count(text) <= limit for text in texts)
         received.extend(texts)
+        counts = [len(embedding_tokenizer.encode(text)) for text in texts]
+        assert all(count <= limit for count in counts), counts
         return np.ones((len(texts), 2), dtype=np.float32)
 
     rag = LightRAG(
@@ -84,19 +106,24 @@ async def test_openai_model_name_sets_the_embedding_budget_for_cjk(tmp_path):
             embedding_dim=2,
             func=embed,
             max_token_size=limit,
-            model_name="text-embedding-3-large",
+            model_name=model,
         ),
+        chunk_token_size=20000,
         embedding_chunk_overlap_token_size=0,
     )
-    assert rag.tokenizer.count(document) <= limit
     await rag.initialize_storages()
     try:
         await rag.apipeline_enqueue_documents(
-            document, ids=["doc-cjk"], process_options="!"
+            document, ids=["doc-openai-budget"], process_options="F!"
         )
         await rag.apipeline_process_enqueue_documents()
-        assert (await rag.doc_status.get_by_id("doc-cjk"))["status"] == "processed"
-        assert len(received) > 1
+        status = await rag.doc_status.get_by_id("doc-openai-budget")
+        assert status["status"] == "processed", status
+        assert len(received) == 2
+        assert len(status["chunks_list"]) == len(received)
         assert "".join(received) == document
+        for chunk_id in status["chunks_list"]:
+            chunk = await rag.text_chunks.get_by_id(chunk_id)
+            assert chunk["tokens"] == len(content_tokenizer.encode(chunk["content"]))
     finally:
         await rag.finalize_storages()
