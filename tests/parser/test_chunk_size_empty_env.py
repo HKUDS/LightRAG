@@ -79,7 +79,7 @@ def test_valid_chunk_f_size_is_honored(monkeypatch: pytest.MonkeyPatch) -> None:
     ("env_value", "expected", "warn_keys"),
     [
         pytest.param("ture", False, {"CHUNK_F_SPLIT_BY_CHARACTER_ONLY"}),
-        pytest.param("T", True, set()),
+        pytest.param("Y", True, set()),
     ],
 )
 def test_split_by_character_only_env_bool(
