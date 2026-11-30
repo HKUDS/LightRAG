@@ -42,13 +42,28 @@ class _FakeAsyncOpenAI:
         await self.close()
 
 
-async def test_exhausted_retries_reraise_the_sdk_error(monkeypatch):
-    """After the last attempt the caller gets the SDK's own RateLimitError,
-    not tenacity.RetryError, and every attempt has closed its client."""
+_BUDGET_EXCEEDED_BODY = {
+    "message": "Budget has been exceeded! Team=abc Max budget: 180.0",
+    "type": "budget_exceeded",
+    "param": None,
+    "code": "429",
+}
+
+
+@pytest.mark.parametrize(
+    "body, attempts",
+    [(None, 3), (_BUDGET_EXCEEDED_BODY, 1)],
+    ids=["throttle", "spend-stop"],
+)
+async def test_rate_limit_reraises_the_sdk_error(monkeypatch, body, attempts):
+    """The caller gets the SDK's own RateLimitError, not tenacity.RetryError,
+    and every attempt has closed its client. An ordinary 429 uses all three
+    attempts; a permanent spend stop (LiteLLM ``budget_exceeded``) fails on
+    the first, as ``_is_retryable_rate_limit_error`` does for openai.py."""
     monkeypatch.setattr(nvidia_openai_embed.func.retry, "wait", wait_none())
     request = httpx.Request("POST", "https://integrate.api.nvidia.com/v1/embeddings")
     error = RateLimitError(
-        "rate limited", response=httpx.Response(429, request=request), body=None
+        "rate limited", response=httpx.Response(429, request=request), body=body
     )
     fake = _FakeAsyncOpenAI(create=AsyncMock(side_effect=error))
 
@@ -57,8 +72,8 @@ async def test_exhausted_retries_reraise_the_sdk_error(monkeypatch):
             await nvidia_openai_embed(texts=["hello"], api_key="k")
 
     assert caught.value is error
-    assert fake.embeddings.create.await_count == 3
-    assert fake.close.await_count == 3
+    assert fake.embeddings.create.await_count == attempts
+    assert fake.close.await_count == attempts
 
 
 @pytest.mark.parametrize(
@@ -91,39 +106,6 @@ async def test_each_retry_attempt_sends_one_request(monkeypatch, status, error_t
         await nvidia_openai_embed(texts=["hello"], api_key="k")
 
     assert len(requests) == 3
-
-
-async def test_permanent_spend_stop_is_not_retried(monkeypatch):
-    """A LiteLLM budget_exceeded 429 must fail on the first attempt.
-
-    nvidia_openai_embed runs with max_retries=0 (the tenacity @retry above is
-    the only retry layer) and blindly retries every RateLimitError, including
-    a permanent spend stop that no amount of backoff clears -- unlike
-    openai.py's own RateLimitError handling, which excludes it via
-    ``_is_retryable_rate_limit_error`` / ``is_permanent_rate_limit_error``.
-    """
-    monkeypatch.setattr(nvidia_openai_embed.func.retry, "wait", wait_none())
-    request = httpx.Request("POST", "https://integrate.api.nvidia.com/v1/embeddings")
-    body = {
-        "message": "Budget has been exceeded! Team=abc Max budget: 180.0",
-        "type": "budget_exceeded",
-        "param": None,
-        "code": "429",
-    }
-    error = RateLimitError(
-        f"Error code: 429 - {body}",
-        response=httpx.Response(429, request=request),
-        body=body,
-    )
-    fake = _FakeAsyncOpenAI(create=AsyncMock(side_effect=error))
-
-    with patch("lightrag.llm.nvidia_openai.AsyncOpenAI", return_value=fake):
-        with pytest.raises(RateLimitError) as caught:
-            await nvidia_openai_embed(texts=["hello"], api_key="k")
-
-    assert caught.value is error
-    assert fake.embeddings.create.await_count == 1
-    assert fake.close.await_count == 1
 
 
 async def test_explicit_api_key_is_request_local(monkeypatch):
