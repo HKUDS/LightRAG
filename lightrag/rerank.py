@@ -287,7 +287,8 @@ async def generic_rerank_api(
             are retried up to three attempts first; the last attempt's
             exception is raised as-is, never wrapped in ``tenacity.RetryError``.
         TimeoutError: If an attempt exceeds ``timeout``; retried the same way.
-        ValueError: If ``top_n`` is negative.
+        ValueError: If ``top_n`` is negative or ``response_format`` is not
+            ``"standard"`` / ``"aliyun"``; raised before any request is sent.
     """
     if not base_url:
         raise ValueError("Base URL is required")
@@ -295,6 +296,9 @@ async def generic_rerank_api(
     if top_n is not None and top_n < 0:
         # A negative slice stop would silently drop the last |top_n| results.
         raise ValueError(f"top_n must be non-negative, got {top_n}")
+
+    if response_format not in ("aliyun", "standard"):
+        raise ValueError(f"Unsupported response format: {response_format}")
 
     headers = {"Content-Type": "application/json"}
     if api_key is not None:
@@ -403,9 +407,6 @@ async def generic_rerank_api(
                 )
 
             response_json = await response.json()
-
-            if response_format not in ("aliyun", "standard"):
-                raise ValueError(f"Unsupported response format: {response_format}")
 
             if not isinstance(response_json, dict):
                 logger.warning(
