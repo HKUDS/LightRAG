@@ -98,8 +98,14 @@ def test_is_cjk_text(text, expected):
     assert storage._is_cjk_text(text) is expected
 
 
-async def test_search_labels_sends_cjk_query_as_terms_plus_prefix():
-    query = "삼성전자"
+@pytest.mark.parametrize(
+    "query",
+    [
+        "삼성전자",
+        "서",  # one character: only the prefix part can match a bigram
+    ],
+)
+async def test_search_labels_sends_cjk_query_as_terms_plus_prefix(query):
     storage, calls = _make_storage()
 
     await storage.search_labels(query)
