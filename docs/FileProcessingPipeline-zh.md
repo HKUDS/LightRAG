@@ -320,6 +320,7 @@ native 直接解析 OOXML，能识别以下结构并写入对应 sidecar（sidec
 - 嵌入图片导出到 `blocks.jsonl` 同级的 `<base>.blocks.assets/` 目录，支持 `png` `jpeg` `gif` `bmp` `tiff` `webp` `emf` `wmf`。
 - **SVG 图片**：Word 在保存 SVG 时会同时存矢量 `.svg` 与一张 PNG 位图回退，native docx 落盘的是这张 **PNG 回退**（读取 `<a:blip>` 的 `r:embed`，指向 PNG），不导出 SVG 矢量原图。对下游 VLM 消费而言 PNG 通常已足够，无需再做栅格化。（注意这与下文 md 路径「SVG 经 cairosvg 栅格化」是不同实现：docx 直接取 Word 已生成的 PNG。）
 - **VML / OLE 对象**（旧版 Word 图片、Visio 图、公式编辑器预览等）：通过 `v:imagedata` 导出其渲染预览，常见为 EMF/WMF，落入同一 assets 目录；若关系标记为外部链接（`TargetMode="External"`），只记录 URL 不导出字节。**注意：EMF/WMF（及 Visio 等 OLE 对象的预览）目前只能"提取落盘"，无法进入多模态分析**——下游 VLM 图像分析只接受栅格格式 `png` / `jpg` / `jpeg` / `gif` / `webp`，其余格式（EMF/WMF/SVG 等）会被静默跳过（标记 `skipped`，不报错、不影响整篇文档）。例外是**公式**：它以 LaTeX 文本而非图片存储，走文本（EXTRACT）角色分析而非 VLM，因此能被正常处理。
+- **文本框与形状**：形状只有在包含图片时（图片本身，或以图片填充的形状）才产生图片占位符。**文本框或形状内输入的文字不会被抽取**（带文字的形状、用 Word 形状绘制的流程图、艺术字、侧栏），`legacy` 同样跳过：文本框浮于页面之上，其文字在阅读顺序中的位置无法从文档中确定。对于流程图等用文本框排版的内容，请将文档转换为 PDF 后用 `mineru` 解析，它读取的是渲染后的页面。
 
 #### docx 段落溯源（paraId）提示
 

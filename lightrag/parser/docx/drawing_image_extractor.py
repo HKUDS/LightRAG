@@ -609,6 +609,10 @@ def extract_alternate_content_image_text(
       wrapper in a real document is one of those, and an id/name-only
       placeholder for each would be noise in the text and in the headings
       such shapes are anchored to.
+
+    The text inside a text box or shape is deliberately not read, here or
+    anywhere else in the parser: see "Text boxes and shapes" in
+    docs/FileProcessingPipeline.md for the reason and the alternative.
     """
     branch = alt_elem.find(f"{MC_NS}Choice")
     if branch is None:
