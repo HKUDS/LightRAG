@@ -1,4 +1,5 @@
-"""LoLLMs HTTP error statuses must raise, never become model output.
+"""LoLLMs HTTP error statuses must raise, never become model output; embedding
+requests send the key as a Bearer token.
 
 Driven through a real local server so the status check is the session's own.
 Success paths are covered elsewhere: non-streaming generation by
@@ -27,11 +28,14 @@ def _no_backoff(monkeypatch):
 @asynccontextmanager
 async def _error_server(status, body):
     """Answer every request with ``status`` and a body that would otherwise
-    pass for a valid result (plain text for generation, a vector for embed)."""
-    requests = []
+    pass for a valid result (plain text for generation, a vector for embed).
+
+    It records each request's Authorization header.
+    """
+    auth_headers = []
 
     async def respond(request):
-        requests.append(request.path)
+        auth_headers.append(request.headers.get("Authorization"))
         await request.read()
         return web.Response(status=status, text=body, content_type="application/json")
 
@@ -39,7 +43,7 @@ async def _error_server(status, body):
     app.router.add_post("/lollms_generate", respond)
     app.router.add_post("/lollms_embed", respond)
     async with TestServer(app) as server:
-        yield str(server.make_url("")).rstrip("/"), requests
+        yield str(server.make_url("")).rstrip("/"), auth_headers
 
 
 @pytest.mark.parametrize(
@@ -50,17 +54,17 @@ async def _error_server(status, body):
     ],
 )
 async def test_generation_raises_on_error_status(status, attempts):
-    async with _error_server(status, "provider error") as (base_url, requests):
+    async with _error_server(status, "provider error") as (base_url, auth_headers):
         with pytest.raises(ClientResponseError) as exc_info:
             await lollms_model_if_cache("test-model", "hello", base_url=base_url)
 
     assert exc_info.value.status == status
-    assert len(requests) == attempts
+    assert len(auth_headers) == attempts
 
 
 async def test_stream_raises_before_yielding_the_error_body():
     chunks = []
-    async with _error_server(503, "provider error") as (base_url, requests):
+    async with _error_server(503, "provider error") as (base_url, auth_headers):
         stream = await lollms_model_if_cache(
             "test-model", "hello", base_url=base_url, stream=True
         )
@@ -70,14 +74,27 @@ async def test_stream_raises_before_yielding_the_error_body():
 
     assert exc_info.value.status == 503
     assert chunks == []
-    assert len(requests) == 1
+    assert len(auth_headers) == 1
 
 
-async def test_embedding_raises_before_parsing_the_body():
-    """The error body is a well-formed vector: only the status check stops it
-    from being returned as an embedding."""
-    async with _error_server(503, '{"vector": [1.0, 2.0]}') as (base_url, _):
+@pytest.mark.parametrize(
+    ("api_key", "expected_authorization"),
+    [
+        pytest.param(None, None, id="no-key"),
+        pytest.param("secret-key", "Bearer secret-key", id="plain-key"),
+        pytest.param("BEARER secret-key", "BEARER secret-key", id="already-prefixed"),
+    ],
+)
+async def test_embedding_raises_before_parsing_the_body(
+    api_key, expected_authorization
+):
+    """The status blocks a valid vector body; the raw auth header is pinned."""
+    async with _error_server(503, '{"vector": [1.0, 2.0]}') as (
+        base_url,
+        auth_headers,
+    ):
         with pytest.raises(ClientResponseError) as exc_info:
-            await lollms_embed.func(["hello"], base_url=base_url)
+            await lollms_embed.func(["hello"], base_url=base_url, api_key=api_key)
 
     assert exc_info.value.status == 503
+    assert auth_headers == [expected_authorization]

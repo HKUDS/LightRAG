@@ -15,7 +15,6 @@ if not pm.is_installed("openai"):
 from openai import (
     AsyncOpenAI,
     APIConnectionError,
-    RateLimitError,
     APITimeoutError,
     InternalServerError,
 )
@@ -27,7 +26,10 @@ from tenacity import (
     retry_if_exception_type,
 )
 
-from lightrag.llm.openai import _is_transient_status_error
+from lightrag.llm.openai import (
+    _is_retryable_rate_limit_error,
+    _is_transient_status_error,
+)
 
 from lightrag.utils import (
     embedding_timeout,
@@ -45,9 +47,15 @@ import numpy as np
     stop=stop_after_attempt(3),
     wait=wait_exponential(multiplier=1, min=4, max=60),
     # The client runs with max_retries=0, so this predicate must cover
-    # everything the SDK's own loop retried: 429, >= 500, 408 and 409.
-    retry=retry_if_exception_type(
-        (RateLimitError, APIConnectionError, APITimeoutError, InternalServerError)
+    # everything the SDK's own loop retried: 429, >= 500, 408 and 409. The 429
+    # branch goes through the shared predicate, not a bare
+    # retry_if_exception_type(RateLimitError), so a permanent spend stop (a
+    # LiteLLM budget_exceeded or an OpenAI insufficient_quota) fails on the
+    # first attempt instead of paying the full backoff window -- see
+    # ``_is_retryable_rate_limit_error`` in lightrag.llm.openai.
+    retry=retry_if_exception(_is_retryable_rate_limit_error)
+    | retry_if_exception_type(
+        (APIConnectionError, APITimeoutError, InternalServerError)
     )
     | retry_if_exception(_is_transient_status_error),
     reraise=True,

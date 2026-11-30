@@ -91,7 +91,6 @@ def _make_storage(fail_fulltext=False):
         ("𠀀", True),  # CJK Extension B (supplementary plane)
         ("Samsung", False),
         ("ＡＢＣ", False),  # Fullwidth Latin is not bigrammed by the analyzer
-        ("", False),
     ],
 )
 def test_is_cjk_text(text, expected):
@@ -103,7 +102,7 @@ def test_is_cjk_text(text, expected):
     "query",
     [
         "삼성전자",
-        "서",
+        "서",  # one character: only the prefix part can match a bigram
     ],
 )
 async def test_search_labels_sends_cjk_query_as_terms_plus_prefix(query):

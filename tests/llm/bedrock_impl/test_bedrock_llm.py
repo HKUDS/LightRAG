@@ -235,7 +235,8 @@ class _FakeEmbeddingResponse:
 
 
 class _FakeEmbeddingClient(_FakeBedrockClient):
-    async def invoke_model(self, **_kwargs):
+    async def invoke_model(self, **kwargs):
+        self._captured_calls.append(kwargs)
         return _FakeEmbeddingResponse()
 
 
@@ -262,6 +263,27 @@ async def test_bedrock_embed_default_endpoint_sentinel_uses_sdk_default(monkeypa
         )
 
     assert client_kwargs_calls[-1] == {"region_name": None}
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_bedrock_embed_rejects_opaque_model_arn_before_any_request():
+    captured_calls: list[dict] = []
+    model = (
+        "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/ab12cd34"
+    )
+
+    with patch(
+        "lightrag.llm.bedrock.aioboto3.Session",
+        return_value=_FakeEmbeddingSession(captured_calls, []),
+    ):
+        with pytest.raises(
+            BedrockError,
+            match="application-inference-profile/ab12cd34.*BEDROCK_EMBEDDING_BASE_MODEL",
+        ):
+            await bedrock_embed.func(["hello"], model, aws_region="us-east-1")
+
+    assert captured_calls == []
 
 
 @pytest.mark.offline

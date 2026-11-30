@@ -70,6 +70,7 @@ export default function WorkspaceQueryView() {
         onSend={handleSend}
         onStop={session.handleStop}
         onClear={session.clearMessages}
+        hasMessages={session.messages.length > 0}
       />
     </div>
   )
