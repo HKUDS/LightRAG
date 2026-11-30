@@ -1,7 +1,7 @@
 import pytest
 
 from lightrag.base import QueryContextResult, QueryParam
-from lightrag.operate import kg_query
+from lightrag.operate import kg_query, naive_query
 from lightrag.utils import Tokenizer
 
 
@@ -39,6 +39,25 @@ class _Model:
         return f"answer-{self.calls}"
 
 
+class _ChunksVDB:
+    cosine_better_than_threshold = 0.0
+
+    async def query(self, *_args, **_kwargs):
+        return [{"id": "chunk-1", "content": "topic chunk", "file_path": "a.md"}]
+
+
+async def _rerank(query, documents, top_n=None):
+    return [{"index": i, "relevance_score": 0.9} for i in range(len(documents))]
+
+
+async def _failing_rerank(query, documents, top_n=None):
+    _failing_rerank.calls += 1
+    raise RuntimeError("reranker unavailable")
+
+
+_failing_rerank.calls = 0
+
+
 def _config(model):
     return {
         "tokenizer": Tokenizer("fake", _Tokenizer()),
@@ -46,17 +65,28 @@ def _config(model):
         "addon_params": {"language": "en"},
         "related_chunk_number": 1,
         "kg_chunk_pick_method": "WEIGHT",
+        "rerank_model_func": None,
+        "min_rerank_score": 0.0,
+        "max_total_tokens": 4096,
     }
 
 
-async def _run(config, cache):
+async def _run(config, cache, mode="local"):
+    if mode == "naive":
+        return await naive_query(
+            "query",
+            _ChunksVDB(),
+            QueryParam(mode="naive", enable_rerank=True),
+            config,
+            hashing_kv=cache,
+        )
     return await kg_query(
         "query",
         None,
         None,
         None,
         _TextChunks(config),
-        QueryParam(mode="local", enable_rerank=False, ll_keywords=["topic"]),
+        QueryParam(mode=mode, enable_rerank=True, ll_keywords=["topic"]),
         config,
         hashing_kv=cache,
     )
@@ -73,7 +103,12 @@ def stub_query_context(monkeypatch):
             f"chunks={config['related_chunk_number']};"
             f"method={config['kg_chunk_pick_method']}"
         )
-        return QueryContextResult(context=context, raw_data={})
+        # What process_chunks_unified reports: a failing reranker falls back.
+        applied = config["rerank_model_func"] is _rerank
+        return QueryContextResult(
+            context=context,
+            raw_data={"metadata": {"processing_info": {"rerank_applied": applied}}},
+        )
 
     monkeypatch.setattr("lightrag.operate.get_keywords_from_query", fake_keywords)
     monkeypatch.setattr("lightrag.operate._build_query_context", fake_context)
@@ -82,23 +117,60 @@ def stub_query_context(monkeypatch):
 @pytest.mark.offline
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "setting,first_value,second_value",
+    "mode,base,setting,first_value,second_value",
     [
-        ("related_chunk_number", 1, 5),
-        ("kg_chunk_pick_method", "WEIGHT", "VECTOR"),
+        pytest.param("local", {}, "related_chunk_number", 1, 5, id="related-chunks"),
+        pytest.param(
+            "local", {}, "kg_chunk_pick_method", "WEIGHT", "VECTOR", id="pick-method"
+        ),
+        # A reranker reorders and filters the chunks the reference list is
+        # numbered from, so turning one on or moving its threshold must miss.
+        pytest.param("local", {}, "rerank_model_func", None, _rerank, id="kg-reranker"),
+        pytest.param(
+            "naive", {}, "rerank_model_func", None, _rerank, id="naive-reranker"
+        ),
+        pytest.param(
+            "local",
+            {"rerank_model_func": _rerank},
+            "min_rerank_score",
+            0.0,
+            0.5,
+            id="kg-min-score",
+        ),
+        pytest.param(
+            "naive",
+            {"rerank_model_func": _rerank},
+            "min_rerank_score",
+            0.0,
+            0.5,
+            id="naive-min-score",
+        ),
+        # An answer built while the reranker failed is not reranked, so it
+        # must not be served once the reranker answers again.
+        pytest.param(
+            "local", {}, "rerank_model_func", _failing_rerank, _rerank, id="kg-recovers"
+        ),
+        pytest.param(
+            "naive",
+            {},
+            "rerank_model_func",
+            _failing_rerank,
+            _rerank,
+            id="naive-recovers",
+        ),
     ],
 )
-async def test_kg_chunk_selection_partitions_answer_cache(
-    setting, first_value, second_value, stub_query_context
+async def test_retrieval_settings_partition_answer_cache(
+    mode, base, setting, first_value, second_value, stub_query_context
 ):
     model = _Model()
-    config = _config(model)
+    config = {**_config(model), **base}
     cache = _Cache()
 
     config[setting] = first_value
-    first = await _run(config, cache)
+    first = await _run(config, cache, mode)
     config[setting] = second_value
-    second = await _run(config, cache)
+    second = await _run(config, cache, mode)
 
     assert first.content == "answer-1"
     assert second.content == "answer-2"
@@ -108,13 +180,32 @@ async def test_kg_chunk_selection_partitions_answer_cache(
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_same_kg_chunk_selection_still_hits_answer_cache(stub_query_context):
+@pytest.mark.parametrize(
+    "mode,first_reranker,second_reranker",
+    [
+        pytest.param("local", None, None, id="kg"),
+        pytest.param("naive", _rerank, _rerank, id="naive-reranker"),
+        # A failed rerank leaves the retrieval order, the context of no
+        # reranker, so it shares that key.
+        pytest.param("local", None, _failing_rerank, id="kg-failed-rerank"),
+        pytest.param("naive", None, _failing_rerank, id="naive-failed-rerank"),
+    ],
+)
+async def test_same_retrieval_settings_still_hit_answer_cache(
+    mode, first_reranker, second_reranker, stub_query_context
+):
     model = _Model()
     config = _config(model)
     cache = _Cache()
 
-    first = await _run(config, cache)
-    second = await _run(config, cache)
+    config["rerank_model_func"] = first_reranker
+    first = await _run(config, cache, mode)
+    calls_before = _failing_rerank.calls
+    config["rerank_model_func"] = second_reranker
+    second = await _run(config, cache, mode)
+
+    if mode == "naive" and second_reranker is _failing_rerank:
+        assert _failing_rerank.calls == calls_before + 1  # the fallback ran
 
     assert first.content == second.content == "answer-1"
     assert model.calls == 1

@@ -5257,6 +5257,32 @@ def _answer_cache_kv(
     return hashing_kv
 
 
+def _rerank_cache_key(rerank_applied: bool, config: dict[str, Any]) -> tuple:
+    """Answer-cache key components for chunk reranking; empty when none was used.
+
+    A reranker reorders the chunks and drops those under ``min_rerank_score``,
+    and the reference list is numbered from what is left, so configuring one or
+    changing the threshold changes the context an answer cites.
+
+    Rules:
+    - ``rerank_applied`` is what ``process_chunks_unified`` reported for THIS
+      request, not whether a reranker is configured. A reranker that raised or
+      returned nothing usable leaves the chunks in retrieval order, the same
+      context as no reranker, so that answer goes to the no-reranker key: it is
+      never stored under, nor served from, the reranked key.
+    - ``config`` must be the dict ``process_chunks_unified`` read.
+    - Without a reranker the key is unchanged, so existing entries keep hitting.
+
+    Accepted residue: the reranker's identity is not keyed (the function has no
+    stable identity), so swapping one reranker model for another at the same
+    threshold keeps serving answers built from the old ranking. Clear the
+    query cache after such a swap.
+    """
+    if not rerank_applied:
+        return ()
+    return ("\n<rerank>\n", config.get("min_rerank_score", 0.5))
+
+
 def _drop_reasoning_only_cache_hit(
     cached_result: tuple[str, int] | None,
 ) -> tuple[str, int] | None:
@@ -5507,6 +5533,13 @@ async def kg_query(
         # store's context, so it must miss; every other entry keeps hitting,
         # which is why _ANSWER_CACHE_POLICY_VERSION does not need a bump.
         *(("\n<kg_keyword_fallback>\n", keyword_fallback) if keyword_fallback else ()),
+        # Read from `retrieval_config`, the dict the chunk processing reads.
+        *_rerank_cache_key(
+            context_result.raw_data.get("metadata", {})
+            .get("processing_info", {})
+            .get("rerank_applied", False),
+            retrieval_config,
+        ),
         "\n<llm_identity>\n",
         serialize_llm_cache_identity(llm_cache_identity),
     )
@@ -6981,6 +7014,7 @@ async def _build_context_str(
     )
 
     # Apply token truncation to chunks using the dynamic limit
+    rerank_outcome: dict[str, bool] = {}
     truncated_chunks = await process_chunks_unified(
         query=query,
         unique_chunks=merged_chunks,
@@ -6989,6 +7023,7 @@ async def _build_context_str(
         source_type=query_param.mode,
         chunk_token_limit=available_chunk_tokens,  # Pass dynamic limit
         progress_callback=progress_callback,
+        rerank_outcome=rerank_outcome,
     )
 
     # The reference paths and repeated template slots are part of the total
@@ -7079,6 +7114,10 @@ async def _build_context_str(
         entity_id_to_original,
         relation_id_to_original,
     )
+    # kg_query keys the answer cache on this (see _rerank_cache_key).
+    final_data.setdefault("metadata", {}).setdefault("processing_info", {})[
+        "rerank_applied"
+    ] = rerank_outcome.get("applied", False)
     final_data_payload = final_data.get("data", {})
     logger.debug(
         f"[_build_context_str] Final data after conversion: {len(final_data_payload.get('entities', []))} entities, {len(final_data_payload.get('relationships', []))} relationships, {len(final_data_payload.get('chunks', []))} chunks"
@@ -7204,18 +7243,21 @@ async def _build_query_context(
     if "metadata" not in raw_data:
         raw_data["metadata"] = {}
 
-    raw_data["metadata"]["processing_info"] = {
-        "total_entities_found": len(search_result.get("final_entities", [])),
-        "total_relations_found": len(search_result.get("final_relations", [])),
-        "entities_after_truncation": len(
-            truncation_result.get("filtered_entities", [])
-        ),
-        "relations_after_truncation": len(
-            truncation_result.get("filtered_relations", [])
-        ),
-        "merged_chunks_count": len(merged_chunks),
-        "final_chunks_count": len(raw_data.get("data", {}).get("chunks", [])),
-    }
+    # update, not assign: _build_context_str already set "rerank_applied".
+    raw_data["metadata"].setdefault("processing_info", {}).update(
+        {
+            "total_entities_found": len(search_result.get("final_entities", [])),
+            "total_relations_found": len(search_result.get("final_relations", [])),
+            "entities_after_truncation": len(
+                truncation_result.get("filtered_entities", [])
+            ),
+            "relations_after_truncation": len(
+                truncation_result.get("filtered_relations", [])
+            ),
+            "merged_chunks_count": len(merged_chunks),
+            "final_chunks_count": len(raw_data.get("data", {}).get("chunks", [])),
+        }
+    )
 
     logger.debug(
         f"[_build_query_context] Context length: {len(context) if context else 0}"
@@ -8040,6 +8082,7 @@ async def naive_query(
     )
 
     # Process chunks using unified processing with dynamic token limit
+    rerank_outcome: dict[str, bool] = {}
     processed_chunks = await process_chunks_unified(
         query=query,
         unique_chunks=chunks,
@@ -8048,7 +8091,9 @@ async def naive_query(
         source_type="vector",
         chunk_token_limit=available_chunk_tokens,  # Pass dynamic limit
         progress_callback=progress_callback,
+        rerank_outcome=rerank_outcome,
     )
+    rerank_applied = rerank_outcome.get("applied", False)
 
     if not processed_chunks:
         logger.info(
@@ -8107,6 +8152,7 @@ async def naive_query(
     raw_data["metadata"]["processing_info"] = {
         "total_chunks_found": len(chunks),
         "final_chunks_count": len(processed_chunks_with_ref_ids),
+        "rerank_applied": rerank_applied,
     }
 
     if query_param.only_need_context and not query_param.only_need_prompt:
@@ -8153,6 +8199,7 @@ async def naive_query(
         # bump.
         *(("\n<naive_total_budget>\n",) if budget_dropped_chunks else ()),
         *(("\n<system_prompt>\n", system_prompt) if system_prompt else ()),
+        *_rerank_cache_key(rerank_applied, global_config),
         "\n<llm_identity>\n",
         serialize_llm_cache_identity(llm_cache_identity),
     )
