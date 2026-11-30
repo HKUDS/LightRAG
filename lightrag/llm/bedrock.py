@@ -275,6 +275,11 @@ async def bedrock_complete_if_cache(
       model's minimum (512 to 4,096 tokens) is simply not cached; read
       ``cached_prompt_tokens`` from the ``token_tracker`` to verify.
     - Off by default: a cache write costs more than a plain input token.
+    - Turn it on for the ``extract`` role only (on the API server,
+      ``EXTRACT_BEDROCK_LLM_CACHE_SYSTEM_PROMPT=true``). The query roles put
+      the retrieved context into the system prompt, so there every call pays
+      for a cache write that is almost never read. Turn it on only for a model
+      that supports Bedrock prompt caching.
 
     Timeout note:
     - ``timeout`` is in seconds and maps to botocore ``connect_timeout`` and
