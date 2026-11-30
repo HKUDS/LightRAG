@@ -146,6 +146,18 @@ class WorkingDirectoryInUseError(RuntimeError):
     """
 
 
+class PostgresSchemaProvisioningError(RuntimeError):
+    """``POSTGRES_AUTO_MIGRATE=false`` found the pre-provisioned schema unusable.
+
+    Raised at startup when a table, column, index, extension, grant or
+    migration the runtime needs is missing. The message names the object and
+    the administrator's way out, so the server prints it without a traceback.
+    Never a ``VectorSpaceMismatchError``: deleting rows cannot repair a schema,
+    so the rebuild tool must not offer its drop-and-retry recovery for it.
+    See docs/PostgreSQLNoDDL.md.
+    """
+
+
 class SharedNamespaceBackingConflictError(RuntimeError):
     """Two file-backed storages in one process tree claimed one namespace
     while backed by DIFFERENT files.
