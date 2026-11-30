@@ -550,16 +550,16 @@ async def gemini_complete_if_cache(
     if stream:
         # The SDK request starts on first iteration, so fetch one chunk inside
         # this retry-decorated coroutine. Later failures stay with the consumer
-        # to avoid duplicating output.
+        # to avoid duplicating output. A returned stream that is never iterated
+        # keeps its response open until it is garbage-collected, and its token
+        # usage is not recorded.
         stream_iter = await client.aio.models.generate_content_stream(**request_kwargs)
-        head = []
-        async for chunk in stream_iter:
-            head.append(chunk)
-            break
+        first_chunk = await anext(stream_iter, None)
 
         async def _stream_with_first_chunk() -> AsyncIterator[Any]:
-            for chunk in head:
-                yield chunk
+            if first_chunk is None:
+                return
+            yield first_chunk
             async for chunk in stream_iter:
                 yield chunk
 
