@@ -62,7 +62,6 @@ def _resolver() -> NumberingResolver:
     r.num_to_abstract = {"100": "10"}
     r.counters = {}
     r.start_overrides = {}
-    r.restart_overrides = {}
     r.style_numpr = {
         "H4": {"numId": "100", "ilvl": None},
         "H4alt": {"numId": "100", "ilvl": 3},
@@ -274,7 +273,6 @@ def test_ilvl_outside_ooxml_domain_is_rejected_not_looped() -> None:
     r.num_to_abstract = {"100": "10"}
     r.counters = {}
     r.start_overrides = {}
-    r.restart_overrides = {}
     r.style_numpr = {}
     r.style_based_on = {}
     r.last_numId = None
@@ -341,24 +339,54 @@ def _restart_lvl(ilvl: int, restart: str | None) -> str:
     )
 
 
+_DEFAULT_RESTART = (
+    "1.",
+    "1.1.",
+    "1.1.1.",
+    "1.2.",
+    "1.2.1.",
+    "2.",
+    "2.1.1.",
+    "2.1.1.1.",
+)
+_NEVER_RESTART = ("1.", "1.1.", "1.1.1.", "1.2.", "1.2.2.", "2.", "2.1.3.", "2.1.3.1.")
+
+
+# Expected labels are Word for Mac's rendering of the same lists.
 @pytest.mark.parametrize(
     ("restart", "override", "expected"),
     [
-        pytest.param(None, None, ("1.2.1.", "2.1.1."), id="absent-restarts-after-any"),
-        pytest.param("0", None, ("1.2.2.", "2.1.3."), id="zero-never-restarts"),
-        pytest.param("1", None, ("1.2.2.", "2.1.1."), id="one-restarts-after-level-1"),
-        pytest.param("x", None, ("1.2.1.", "2.1.1."), id="non-integer-ignored"),
-        pytest.param("-1", None, ("1.2.1.", "2.1.1."), id="negative-ignored"),
-        pytest.param("0", "1", ("1.2.2.", "2.1.1."), id="num-override-wins"),
-        # An override w:lvl replaces the whole level: no lvlRestart = default.
-        pytest.param("0", "", ("1.2.1.", "2.1.1."), id="num-override-without-it"),
+        pytest.param(None, None, _DEFAULT_RESTART, id="absent-restarts-after-any"),
+        pytest.param("0", None, _NEVER_RESTART, id="zero-never-restarts"),
+        pytest.param(
+            "1",
+            None,
+            ("1.", "1.1.", "1.1.1.", "1.2.", "1.2.2.", "2.", "2.1.1.", "2.1.1.1."),
+            id="below-level-restarts-after-levels-1-to-n",
+        ),
+        pytest.param(
+            "2",
+            None,
+            ("1.", "1.1.", "", "1.2.", "", "2.", "", "2.1..1."),
+            id="naming-parent-hides-level",
+        ),
+        pytest.param(
+            "3",
+            None,
+            ("1.", "1.1.", "", "1.2.", "", "2.", "", "2.1..1."),
+            id="naming-itself-hides-level",
+        ),
+        pytest.param("4", None, _NEVER_RESTART, id="beyond-itself-never-restarts"),
+        pytest.param("x", None, _DEFAULT_RESTART, id="non-integer-ignored"),
+        pytest.param("-1", None, _DEFAULT_RESTART, id="negative-ignored"),
+        pytest.param("0", "", _NEVER_RESTART, id="num-override-ignored"),
     ],
 )
 def test_lvl_restart_selects_which_higher_levels_reset(
     tmp_path, restart, override, expected
 ) -> None:
     # Read from a real numbering.xml so the w:lvlRestart parse is covered too.
-    lvls = "".join(_restart_lvl(i, restart if i == 2 else None) for i in range(3))
+    lvls = "".join(_restart_lvl(i, restart if i == 2 else None) for i in range(4))
     override_xml = (
         ""
         if override is None
@@ -376,10 +404,10 @@ def test_lvl_restart_selects_which_higher_levels_reset(
         )
     r = NumberingResolver(str(path))
 
-    labels = [r.get_label(_para(num_id="1", ilvl=i)) for i in (0, 1, 2, 1, 2, 0, 2)]
+    sequence = (0, 1, 2, 1, 2, 0, 2, 3)
+    labels = tuple(r.get_label(_para(num_id="1", ilvl=i)) for i in sequence)
 
-    assert labels[:4] == ["1.", "1.1.", "1.1.1.", "1.2."]
-    assert (labels[4], labels[6]) == expected
+    assert labels == expected
 
 
 # ---------------------------------------------------------------------------
@@ -397,7 +425,6 @@ def _fmt_resolver(num_fmt: str, lvl_text: str = "（%1）") -> NumberingResolver
     r.num_to_abstract = {"100": "10"}
     r.counters = {}
     r.start_overrides = {}
-    r.restart_overrides = {}
     r.style_numpr = {}
     r.style_based_on = {}
     r.last_numId = None
