@@ -379,10 +379,11 @@ const useLightrangeGraph = () => {
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [retryNonce, setRetryNonce] = useState(0)
 
-  // Reset graph when query label is cleared
+  // An empty result already installed a placeholder before clearing the label.
+  // Only clear a previously loaded graph here.
   useEffect(() => {
-    if (!queryLabel && (rawGraph !== null || sigmaGraph !== null)) {
-      const state = useGraphStore.getState()
+    const state = useGraphStore.getState()
+    if (!queryLabel && !state.graphIsEmpty && (rawGraph !== null || sigmaGraph !== null)) {
       state.reset()
       state.setGraphDataFetchAttempted(false)
       state.setLabelsFetchAttempted(false)
