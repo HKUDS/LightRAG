@@ -4,8 +4,9 @@
 no message content at all) and ``guardrail_intervened`` is a guardrail
 intervention whose assessments decide whether the masked output is usable
 (ANONYMIZED) or must be rejected (any BLOCKED, or no readable trace). Both are
-deterministic verdicts: the raised ContentPolicyViolationError must survive
-``_handle_bedrock_exception`` and cost exactly one attempt.
+verdicts: the raised ContentPolicyViolationError must survive
+``_handle_bedrock_exception`` (every raise below goes through it) and cost
+exactly one attempt.
 """
 
 from types import SimpleNamespace
@@ -15,11 +16,7 @@ import pytest
 from tenacity import wait_none
 
 from lightrag.exceptions import ContentPolicyViolationError
-from lightrag.llm.bedrock import (
-    _handle_bedrock_exception,
-    bedrock_complete_if_cache,
-)
-from lightrag.utils import TokenTracker
+from lightrag.llm.bedrock import bedrock_complete_if_cache
 
 pytestmark = pytest.mark.offline
 
@@ -57,7 +54,12 @@ def _content_filtered_response(content):
     return {
         "output": {"message": {"content": content}},
         "stopReason": "content_filtered",
-        "usage": {"inputTokens": 7, "outputTokens": 3, "totalTokens": 10},
+        "usage": {
+            "inputTokens": 7,
+            "outputTokens": 3,
+            "totalTokens": 10,
+            "cacheReadInputTokens": 5,
+        },
     }
 
 
@@ -82,42 +84,35 @@ def _guardrail_response(content, trace):
 )
 async def test_content_filtered_raises_content_policy_error(content):
     """Raised whether or not text survived, and before the empty-content
-    validation can mask the verdict as a generic BedrockError."""
+    validation can mask the verdict as a generic BedrockError. The billed
+    usage is recorded first, through the cache-aware converter."""
     calls: list[dict] = []
+    recorded: list[dict] = []
+    tracker = SimpleNamespace(add_usage=recorded.append)
 
     with _converse_patch(_content_filtered_response(content), calls):
         with pytest.raises(ContentPolicyViolationError) as excinfo:
-            await bedrock_complete_if_cache(model="bedrock-model", prompt="hello")
+            await bedrock_complete_if_cache(
+                model="bedrock-model", prompt="hello", token_tracker=tracker
+            )
 
     message = str(excinfo.value)
     assert "stopReason=content_filtered" in message
     assert "flagged output" not in message
     assert len(calls) == 1
-
-
-@pytest.mark.asyncio
-async def test_content_filtered_still_records_billed_usage():
-    """The API call returned (and was billed) before the verdict raised."""
-    tracker = TokenTracker()
-    calls: list[dict] = []
-
-    with _converse_patch(_content_filtered_response([]), calls):
-        with pytest.raises(ContentPolicyViolationError):
-            await bedrock_complete_if_cache(
-                model="bedrock-model", prompt="hello", token_tracker=tracker
-            )
-
-    assert tracker.get_usage() == {
-        "prompt_tokens": 7,
-        "completion_tokens": 3,
-        "total_tokens": 10,
-        "call_count": 1,
-    }
+    assert recorded == [
+        {
+            "prompt_tokens": 12,
+            "completion_tokens": 3,
+            "total_tokens": 15,
+            "cached_prompt_tokens": 5,
+        }
+    ]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("trace", "expected_actions"),
+    ("trace", "expected_fragments"),
     [
         pytest.param(
             {
@@ -135,7 +130,7 @@ async def test_content_filtered_still_records_billed_usage():
                     }
                 }
             },
-            "actions=['BLOCKED']",
+            ["actions=['BLOCKED']"],
             id="input-topic-blocked",
         ),
         pytest.param(
@@ -150,7 +145,7 @@ async def test_content_filtered_still_records_billed_usage():
                     ]
                 }
             },
-            "actions=['BLOCKED']",
+            ["actions=['BLOCKED']"],
             id="output-content-blocked",
         ),
         pytest.param(
@@ -172,14 +167,34 @@ async def test_content_filtered_still_records_billed_usage():
                     ]
                 },
             },
-            "actions=['ANONYMIZED', 'BLOCKED']",
+            ["actions=['ANONYMIZED', 'BLOCKED']"],
             id="mixed-anonymized-and-blocked",
         ),
-        pytest.param(None, "actions=[]", id="missing-trace"),
+        # NONE is neutral, so a trace of NONE alone proves no masking.
+        pytest.param(
+            {
+                "outputAssessments": {
+                    "gr-1": [
+                        {
+                            "contentPolicy": {
+                                "filters": [{"type": "VIOLENCE", "action": "NONE"}]
+                            }
+                        }
+                    ]
+                }
+            },
+            ["actions=['NONE']"],
+            id="only-none",
+        ),
+        pytest.param(
+            None,
+            ["actions=[]", 'guardrailConfig.trace="enabled"'],
+            id="missing-trace-names-the-fix",
+        ),
     ],
 )
 async def test_guardrail_intervention_without_anonymization_raises(
-    trace, expected_actions
+    trace, expected_fragments
 ):
     calls: list[dict] = []
 
@@ -189,14 +204,16 @@ async def test_guardrail_intervention_without_anonymization_raises(
 
     message = str(excinfo.value)
     assert "stopReason=guardrail_intervened" in message
-    assert expected_actions in message
+    for fragment in expected_fragments:
+        assert fragment in message
     assert _BLOCKED_TEXT not in message
     assert len(calls) == 1
 
 
 @pytest.mark.asyncio
 async def test_guardrail_anonymize_returns_masked_content():
-    """ANONYMIZE is a usable response, not a rejection (AWS caveat)."""
+    """ANONYMIZE is a usable response, not a rejection (AWS caveat), and
+    a NONE assessment alongside it does not change that."""
     trace = {
         "inputAssessment": {
             "gr-1": {
@@ -210,7 +227,12 @@ async def test_guardrail_anonymize_returns_masked_content():
                 {
                     "sensitiveInformationPolicy": {
                         "piiEntities": [{"match": "John Doe", "action": "ANONYMIZED"}]
-                    }
+                    },
+                    # A policy that acted on nothing reports NONE; it must not
+                    # turn a masked response into a block.
+                    "contentPolicy": {
+                        "filters": [{"type": "VIOLENCE", "action": "NONE"}]
+                    },
                 }
             ]
         },
@@ -224,20 +246,6 @@ async def test_guardrail_anonymize_returns_masked_content():
 
     assert result == "Hello [NAME]."
     assert len(calls) == 1
-
-
-def test_handle_bedrock_exception_preserves_content_policy_error():
-    error = ContentPolicyViolationError("Bedrock content moderation rejected")
-
-    # The handler's pass-through branch is a bare ``raise``, so it must be
-    # called from an active handler exactly as both call sites do.
-    try:
-        raise error
-    except ContentPolicyViolationError as caught_error:
-        with pytest.raises(ContentPolicyViolationError) as caught:
-            _handle_bedrock_exception(caught_error, "Bedrock converse")
-
-    assert caught.value is error
 
 
 class _EventStream:

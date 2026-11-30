@@ -141,6 +141,20 @@ def _collect_guardrail_actions(node: Any) -> list[str]:
     return actions
 
 
+def _guardrail_blocked(actions: list[str]) -> bool:
+    """Report whether a ``guardrail_intervened`` trace is a block.
+
+    Assessment actions are ``BLOCKED``, ``ANONYMIZED`` or ``NONE`` (a policy
+    that detected nothing to act on, or runs in detect-only mode). Any
+    ``BLOCKED`` is a block. Otherwise the intervention is usable masked output
+    only when at least one assessment ``ANONYMIZED``; a trace that is absent,
+    empty or all ``NONE`` proves nothing and fails closed.
+    """
+    if "BLOCKED" in actions:
+        return True
+    return "ANONYMIZED" not in actions
+
+
 def _content_policy_violation(
     stop_reason: str, actions: list[str] | None = None
 ) -> ContentPolicyViolationError:
@@ -148,9 +162,14 @@ def _content_policy_violation(
     detail = f"stopReason={stop_reason}"
     if actions is not None:
         detail = f"{detail}, actions={sorted(set(actions))}"
-    return ContentPolicyViolationError(
-        f"Bedrock content moderation rejected the response ({detail})"
-    )
+    message = f"Bedrock content moderation rejected the response ({detail})"
+    if actions is not None and not actions:
+        message += (
+            "; no guardrail trace was returned, so a masking (ANONYMIZE) "
+            "intervention cannot be told from a block: set "
+            'guardrailConfig.trace="enabled" to accept masked responses'
+        )
+    return ContentPolicyViolationError(message)
 
 
 def _handle_bedrock_exception(e: Exception, operation: str = "Bedrock API") -> None:
@@ -532,9 +551,7 @@ async def bedrock_complete_if_cache(
                                     else {}
                                 )
                                 actions = _collect_guardrail_actions(guardrail)
-                                if not (
-                                    actions and all(a == "ANONYMIZED" for a in actions)
-                                ):
+                                if _guardrail_blocked(actions):
                                     raise _content_policy_violation(
                                         stop_reason, actions
                                     )
@@ -614,14 +631,14 @@ async def bedrock_complete_if_cache(
                     trace.get("guardrail", {}) if isinstance(trace, dict) else {}
                 )
                 actions = _collect_guardrail_actions(guardrail)
-                if not (actions and all(a == "ANONYMIZED" for a in actions)):
-                    # Fail closed: an intervention without proof that every
-                    # assessment merely anonymized is treated as a block. A
-                    # trace that is absent, empty or carries BLOCKED must not
-                    # let flagged or unverified output look like an answer.
+                if _guardrail_blocked(actions):
+                    # Fail closed: an intervention without proof of masking is
+                    # treated as a block. A trace that is absent, empty or
+                    # carries BLOCKED must not let the guardrail's canned
+                    # blocked message or unverified output look like an answer.
                     raise _content_policy_violation(stop_reason, actions)
-                # Every assessment ANONYMIZED: the masked content is a usable
-                # response (AWS documents ANONYMIZE as usable, not a block).
+                # Masked, nothing blocked: the content is a usable response
+                # (AWS documents ANONYMIZE as usable, not a block).
 
             # Validate response structure
             if (
