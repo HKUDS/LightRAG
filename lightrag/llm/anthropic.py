@@ -113,9 +113,11 @@ async def anthropic_complete_if_cache(
       Off by default: a cache write costs more than plain input, so a run
       with only a few calls can end up paying more. Prompts below the
       model's minimum cacheable length are simply not cached.
-    - Turn it on per role, e.g. ``RoleLLMConfig(kwargs={"cache_system_prompt":
-      True})`` for ``extract``. It does not change LightRAG's own LLM cache
-      keys.
+    - Turn it on for the ``extract`` role only, e.g. ``RoleLLMConfig(kwargs=
+      {"cache_system_prompt": True})``. The query roles put the retrieved
+      context into the system prompt, so there every call pays for a cache
+      write that is almost never read. It does not change LightRAG's own LLM
+      cache keys.
     - With a ``token_tracker``, cache reads and writes show up as
       ``cached_prompt_tokens`` and ``cache_creation_tokens``.
 
