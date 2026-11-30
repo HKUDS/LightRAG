@@ -1184,6 +1184,7 @@ class PostgreSQLDB:
                 raise RuntimeError(
                     "POSTGRES_AUTO_MIGRATE=false: PGVectorStorage requires the vector "
                     "extension. Have an administrator install pgvector in this database."
+                    " See docs/PostgreSQLNoDDL.md."
                 )
             if self.vector_index_type == "VCHORDRQ":
                 extension = await connection.fetchrow(
@@ -1193,6 +1194,7 @@ class PostgreSQLDB:
                     raise RuntimeError(
                         "POSTGRES_AUTO_MIGRATE=false: VCHORDRQ requires the vchord "
                         "extension. Have an administrator install VectorChord."
+                        " See docs/PostgreSQLNoDDL.md."
                     )
 
         if getattr(self, "vector_index_type", None) == "HNSW_HALFVEC":
@@ -2745,9 +2747,12 @@ class PostgreSQLDB:
                 raise RuntimeError(
                     "POSTGRES_AUTO_MIGRATE=false: LIGHTRAG_LLM_CACHE needs flattened "
                     "cache keys. Have an administrator run initialization with "
-                    "POSTGRES_AUTO_MIGRATE=true before starting runtime workers."
+                    "POSTGRES_AUTO_MIGRATE=true before starting runtime workers. "
+                    "See docs/PostgreSQLNoDDL.md."
                 )
             return
+        # A column added to TABLES or by a migration below must also be added to
+        # postgres_schema's catalogues, which No-DDL startup validates against.
         # Vector tables that should be skipped - they are created by PGVectorStorage.setup_table()
         # with proper embedding model and dimension suffix for data isolation
         vector_tables_to_skip = {
@@ -8259,7 +8264,8 @@ class PGGraphStorage(BaseGraphStorage):
         if policy is False:
             raise ValueError(
                 "POSTGRES_AUTO_MIGRATE=false does not support AGE-based PGGraphStorage. "
-                "Use PGTableGraphStorage or enable administrative automatic migrations."
+                "Use PGTableGraphStorage or enable administrative automatic migrations. "
+                "See docs/PostgreSQLNoDDL.md."
             )
         async with get_data_init_lock():
             if self.db is None:

@@ -19,12 +19,11 @@ from lightrag.base import DocStatus
 from lightrag.kg.pgtable_impl import _DDL
 from lightrag.exceptions import VectorSpaceMismatchError
 from lightrag.kg.postgres_impl import (
-    TABLES,
     ClientManager,
     PGVectorStorage,
     PostgreSQLDB,
 )
-from lightrag.kg.postgres_schema import COMMON_TABLES, VECTOR_TABLES
+from lightrag.kg.postgres_schema import COMMON_TABLES, GRAPH_TABLES, VECTOR_TABLES
 from lightrag.kg.shared_storage import initialize_share_data
 from lightrag.utils import EmbeddingFunc
 
@@ -147,6 +146,24 @@ async def runtime_trace(monkeypatch):
     assert attempted == []
 
 
+async def _provisioned_columns(admin, expected):
+    """Columns automatic initialization actually created for these tables.
+
+    Comparing with this catches a stale or omitted validator column without
+    parsing the DDL strings.
+    """
+    actual = {}
+    for row in await admin.query(
+        "SELECT c.relname, a.attname FROM pg_class c JOIN pg_attribute a "
+        "ON a.attrelid=c.oid WHERE a.attnum>0 AND NOT a.attisdropped AND c.oid IN "
+        "(SELECT to_regclass(t) FROM unnest($1::text[]) AS names(t))",
+        [list(expected)],
+        multirows=True,
+    ):
+        actual.setdefault(row["relname"], set()).add(row["attname"])
+    return actual
+
+
 def _rag(tmp_path, workspace):
     return LightRAG(
         working_dir=str(tmp_path),
@@ -168,26 +185,12 @@ async def test_restricted_runtime_crud_and_reconnect(
     provisioned, runtime_trace, tmp_path
 ):
     admin, role = provisioned
-    # Compare against what automatic initialization actually provisioned. This
-    # catches stale/omitted validator columns without parsing the DDL strings.
-    assert set(COMMON_TABLES) == set(TABLES) - set(VECTOR_TABLES)
+    # The non-vector catalogues are compared in the pg_smoke plain case.
     expected_columns = {
-        **{t.lower(): set(columns) for t, columns in COMMON_TABLES.items()},
-        **{
-            f"{t}_{_MODEL}_8d".lower(): set(columns) | {"content_vector"}
-            for t, columns in VECTOR_TABLES.items()
-        },
+        f"{t}_{_MODEL}_8d".lower(): set(columns) | {"content_vector"}
+        for t, columns in VECTOR_TABLES.items()
     }
-    actual_columns = {}
-    for row in await admin.query(
-        "SELECT c.relname, a.attname FROM pg_class c JOIN pg_attribute a "
-        "ON a.attrelid=c.oid WHERE a.attnum>0 AND NOT a.attisdropped AND c.oid IN "
-        "(SELECT to_regclass(t) FROM unnest($1::text[]) AS names(t))",
-        [list(expected_columns)],
-        multirows=True,
-    ):
-        actual_columns.setdefault(row["relname"], set()).add(row["attname"])
-    assert actual_columns == expected_columns
+    assert await _provisioned_columns(admin, expected_columns) == expected_columns
     permissions = await admin.query(
         "SELECT has_schema_privilege($1, 'public', 'CREATE') AS can_create, "
         "(SELECT relowner::regrole::text FROM pg_class WHERE oid='lightrag_doc_full'::regclass) AS owner",
@@ -476,6 +479,11 @@ async def test_plain_postgres_no_ddl_does_not_require_pgvector(
     assert (
         await admin.query("SELECT 1 FROM pg_extension WHERE extname='vector'") is None
     )
+    expected_columns = {
+        table.lower(): set(columns)
+        for table, columns in {**COMMON_TABLES, **GRAPH_TABLES}.items()
+    }
+    assert await _provisioned_columns(admin, expected_columns) == expected_columns
     kv = PGKVStorage(
         namespace="full_docs", workspace="plain", global_config={}, embedding_func=None
     )

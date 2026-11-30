@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from lightrag.kg.postgres_impl import ClientManager, PostgreSQLDB
+from lightrag.kg.postgres_impl import TABLES, ClientManager, PostgreSQLDB
 
 pytestmark = pytest.mark.offline
 
@@ -23,35 +23,62 @@ def test_auto_migrate_configuration_precedence(monkeypatch, tmp_path):
         ClientManager.get_config()
 
 
+_NO_DDL_DOC = "See docs/PostgreSQLNoDDL.md"
+
+
+@pytest.mark.parametrize(
+    ("index_type", "extensions", "error"),
+    [
+        pytest.param("HNSW", [None], "administrator install pgvector", id="no-vector"),
+        pytest.param(
+            "HNSW", [{"extversion": ""}], "administrator install pgvector", id="blank"
+        ),
+        pytest.param(
+            "VCHORDRQ",
+            [{"extversion": "0.8.7"}, None],
+            "administrator install VectorChord",
+            id="no-vchord",
+        ),
+        pytest.param(
+            "VCHORDRQ",
+            [{"extversion": "0.8.7"}, {"extversion": "0.4.3"}],
+            None,
+            id="vchord",
+        ),
+        # The automatic mode's pgvector version gate still applies.
+        pytest.param(
+            "HNSW_HALFVEC",
+            [{"extversion": "0.6.2"}, {"extversion": "0.6.2"}],
+            "pgvector >= 0.7.0",
+            id="old-halfvec",
+        ),
+        pytest.param(
+            "HNSW_HALFVEC",
+            [{"extversion": "0.8.7"}, {"extversion": "0.8.7"}],
+            None,
+            id="halfvec",
+        ),
+    ],
+)
 @pytest.mark.asyncio
-async def test_extension_validation_keeps_compatibility_checks():
+async def test_no_ddl_extension_requirements(index_type, extensions, error):
     db = object.__new__(PostgreSQLDB)
     db.auto_migrate = False
-    db.vector_index_type = "HNSW_HALFVEC"
+    db.vector_index_type = index_type
     db._probe_iterative_scan_support = AsyncMock()
     connection = AsyncMock()
-    connection.fetchrow.return_value = {"extversion": "0.6.2"}
-    with pytest.raises(RuntimeError, match="pgvector >= 0.7.0"):
+    connection.fetchrow.side_effect = extensions
+    if error is None:
         await db.configure_vector_extension(connection)
-    connection.execute.assert_not_awaited()
-    connection.fetchrow.return_value = {"extversion": "0.8.7"}
-    await db.configure_vector_extension(connection)
-    connection.execute.assert_not_awaited()
-    db._probe_iterative_scan_support.assert_awaited_once_with(connection)
-
-
-@pytest.mark.parametrize("version", [None, ""])
-@pytest.mark.asyncio
-async def test_missing_vector_extension_is_actionable(version):
-    db = object.__new__(PostgreSQLDB)
-    db.auto_migrate = False
-    db.vector_index_type = "HNSW"
-    connection = AsyncMock()
-    connection.fetchrow.return_value = (
-        None if version is None else {"extversion": version}
-    )
-    with pytest.raises(RuntimeError, match="administrator install pgvector"):
-        await db.configure_vector_extension(connection)
+        db._probe_iterative_scan_support.assert_awaited_once_with(connection)
+    else:
+        with pytest.raises(RuntimeError, match=error) as raised:
+            await db.configure_vector_extension(connection)
+        if "administrator" in error:
+            # No-DDL refusals point operators at the provisioning guide.
+            assert _NO_DDL_DOC in str(raised.value)
+        db._probe_iterative_scan_support.assert_not_awaited()
+    assert connection.fetchrow.await_count == len(extensions)
     connection.execute.assert_not_awaited()
 
 
@@ -117,6 +144,24 @@ async def test_no_ddl_common_validation_skips_all_migrations(monkeypatch):
     )
     assert [n for n, m in migrations.items() if m.await_count] == []
     db.execute.assert_not_awaited()
+    # Every table automatic initialization creates is validated, and the
+    # per-column write rules name only catalogued columns.
+    catalogued = {**postgres_schema.COMMON_TABLES, **postgres_schema.VECTOR_TABLES}
+    assert set(catalogued) == set(TABLES)
+    assert set(postgres_schema.COMMON_TABLES).isdisjoint(postgres_schema.VECTOR_TABLES)
+    for rules in (
+        postgres_schema._NULLABLE_WRITES,
+        postgres_schema._INSERT_OMITTED_COLUMNS,
+    ):
+        assert {
+            table: sorted(columns - set(catalogued.get(table, ())))
+            for table, columns in rules.items()
+        } == {table: [] for table in rules}
+    # Unflattened cache keys need an administrator, not a runtime rewrite.
+    db.query.return_value = {"?column?": 1}
+    with pytest.raises(RuntimeError, match="flattened.*docs/PostgreSQLNoDDL.md"):
+        await db.check_tables()
+    db.execute.assert_not_awaited()
     # A read failure cannot be misreported as a compatible cache.
     db.query.side_effect = RuntimeError("catalog unavailable")
     with pytest.raises(RuntimeError, match="catalog unavailable"):
@@ -175,7 +220,9 @@ async def test_age_no_ddl_is_rejected_before_opening_client(monkeypatch):
     monkeypatch.setenv("POSTGRES_AUTO_MIGRATE", "false")
     get_client = AsyncMock()
     monkeypatch.setattr(ClientManager, "get_client", get_client)
-    with pytest.raises(ValueError, match="PGTableGraphStorage"):
+    with pytest.raises(
+        ValueError, match="PGTableGraphStorage.*docs/PostgreSQLNoDDL.md"
+    ):
         await storage.initialize()
     get_client.assert_not_awaited()
 
@@ -197,30 +244,48 @@ def _vector_snapshot():
 
 
 @pytest.mark.parametrize(
-    ("change", "value"),
+    ("index_type", "part", "key", "value", "error"),
     [
-        ("usable", False),
-        ("amname", "btree"),
-        ("opclasses", ["vector_l2_ops"]),
-        ("predicate", "workspace = 'other'"),
+        ("HNSW", "index", "usable", False, "usable nonpartial hnsw"),
+        ("HNSW", "index", "amname", "btree", "usable nonpartial hnsw"),
+        ("HNSW", "index", "opclasses", ["vector_l2_ops"], "usable nonpartial hnsw"),
+        ("HNSW", "index", "predicate", "workspace = 'other'", "nonpartial hnsw"),
+        # A physical dimension cannot be repaired by deleting rows: the rebuild
+        # tool's drop-and-retry recovery must not be offered for it.
+        ("HNSW", "column", "atttypmod", 7, "content_vector.*administrator"),
+        ("IVFFLAT", "index", "amname", "ivfflat", None),
+        ("VCHORDRQ", "index", "amname", "vchordrq", None),
     ],
 )
 @pytest.mark.asyncio
-async def test_vector_index_definition_is_validated(monkeypatch, change, value):
+async def test_no_ddl_vector_table_definition(
+    monkeypatch, index_type, part, key, value, error
+):
+    from lightrag.exceptions import VectorSpaceMismatchError
     from lightrag.kg import postgres_schema
     from lightrag.kg.postgres_impl import PGVectorStorage
 
     snapshot = _vector_snapshot()
-    snapshot[2][0][change] = value
-    monkeypatch.setattr(
-        postgres_schema, "validate_table", AsyncMock(return_value=snapshot)
-    )
-    db = MagicMock(auto_migrate=False, vector_index_type="HNSW")
+    target = snapshot[2][0] if part == "index" else snapshot[1]["content_vector"]
+    target[key] = value
+    validate = AsyncMock(return_value=snapshot)
+    monkeypatch.setattr(postgres_schema, "validate_table", validate)
+    db = MagicMock(auto_migrate=False, vector_index_type=index_type)
+    db.check_table_exists = AsyncMock(return_value=False)
+    db.query = AsyncMock(return_value=[])
     db.execute = AsyncMock()
-    with pytest.raises(RuntimeError, match="usable nonpartial hnsw"):
-        await PGVectorStorage.setup_table(
-            db, "model_8d", "tenant", 8, "legacy", "LIGHTRAG_VDB_CHUNKS"
-        )
+    call = PGVectorStorage.setup_table(
+        db, "model_8d", "tenant", 8, "legacy", "LIGHTRAG_VDB_CHUNKS"
+    )
+    if error is None:
+        await call
+        db.check_table_exists.assert_awaited_once_with("legacy")
+    else:
+        with pytest.raises(RuntimeError, match=error) as raised:
+            await call
+        assert not isinstance(raised.value, VectorSpaceMismatchError)
+        assert _NO_DDL_DOC in str(raised.value)
+    validate.assert_awaited_once()
     db.execute.assert_not_awaited()
 
 
@@ -268,77 +333,4 @@ async def test_no_ddl_legacy_migration_respects_accepted_residues(
         await call
     assert db.query.await_count == len(responses)
     migration.assert_not_awaited()
-    db.execute.assert_not_awaited()
-
-
-@pytest.mark.parametrize("installed", [False, True])
-@pytest.mark.asyncio
-async def test_vchord_extension_is_required_without_bypassing_checks(installed):
-    db = object.__new__(PostgreSQLDB)
-    db.auto_migrate = False
-    db.vector_index_type = "VCHORDRQ"
-    db._probe_iterative_scan_support = AsyncMock()
-    connection = AsyncMock()
-    connection.fetchrow.side_effect = [
-        {"extversion": "0.8.7"},
-        {"extversion": "0.4.3"} if installed else None,
-    ]
-    if installed:
-        await db.configure_vector_extension(connection)
-        db._probe_iterative_scan_support.assert_awaited_once_with(connection)
-    else:
-        with pytest.raises(RuntimeError, match="administrator install VectorChord"):
-            await db.configure_vector_extension(connection)
-        db._probe_iterative_scan_support.assert_not_awaited()
-    assert connection.fetchrow.await_count == 2
-    connection.execute.assert_not_awaited()
-
-
-@pytest.mark.parametrize(
-    ("configured", "method"), [("IVFFLAT", "ivfflat"), ("VCHORDRQ", "vchordrq")]
-)
-@pytest.mark.asyncio
-async def test_no_ddl_accepts_other_configured_ann_methods(
-    monkeypatch, configured, method
-):
-    from lightrag.kg import postgres_schema
-    from lightrag.kg.postgres_impl import PGVectorStorage
-
-    snapshot = _vector_snapshot()
-    snapshot[2][0]["amname"] = method
-    validate = AsyncMock(return_value=snapshot)
-    monkeypatch.setattr(postgres_schema, "validate_table", validate)
-    db = MagicMock(auto_migrate=False, vector_index_type=configured)
-    db.check_table_exists = AsyncMock(return_value=False)
-    db.query = AsyncMock(return_value=[])
-    db.execute = AsyncMock()
-    await PGVectorStorage.setup_table(
-        db, "model_8d", "tenant", 8, "legacy", "LIGHTRAG_VDB_CHUNKS"
-    )
-    validate.assert_awaited_once()
-    db.check_table_exists.assert_awaited_once_with("legacy")
-    db.execute.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_physical_vector_schema_mismatch_is_not_a_recoverable_refusal(
-    monkeypatch,
-):
-    from lightrag.exceptions import VectorSpaceMismatchError
-    from lightrag.kg import postgres_schema
-    from lightrag.kg.postgres_impl import PGVectorStorage
-
-    snapshot = _vector_snapshot()
-    snapshot[1]["content_vector"]["atttypmod"] = 7
-    monkeypatch.setattr(
-        postgres_schema, "validate_table", AsyncMock(return_value=snapshot)
-    )
-    db = MagicMock(auto_migrate=False, vector_index_type="HNSW")
-    db.execute = AsyncMock()
-    with pytest.raises(RuntimeError, match="content_vector.*administrator") as error:
-        await PGVectorStorage.setup_table(
-            db, "model_8d", "tenant", 8, "legacy", "LIGHTRAG_VDB_CHUNKS"
-        )
-    # The rebuild tool tolerates exactly this type before offering drop + retry.
-    assert not isinstance(error.value, VectorSpaceMismatchError)
     db.execute.assert_not_awaited()

@@ -2,7 +2,10 @@
 
 This is a validator for the SQL used by the PostgreSQL backends, not a schema
 manager. Keep the column requirements aligned with postgres_impl.TABLES and
-pgtable_impl._DDL. Resolve each unquoted runtime name through to_regclass first;
+pgtable_impl._DDL: a column an automatic migration adds must be listed here too,
+or a schema without it passes startup and fails at the first write.
+tests/kg/postgres_impl/test_postgres_no_ddl*.py compare these catalogues with
+the code and with what automatic initialization provisions. Resolve each unquoted runtime name through to_regclass first;
 all subsequent catalog checks are scoped to that relation OID.
 """
 
@@ -104,6 +107,16 @@ VECTOR_TABLES = {
         "chunk_ids": "varchar[]:255",
         "file_path": "text",
     },
+}
+_GRAPH_ROW = {
+    "workspace": "text",
+    "namespace": "text",
+    "properties": "jsonb",
+    "updated_at": "timestamptz",
+}
+GRAPH_TABLES = {
+    "lightrag_graph_nodes": {**_GRAPH_ROW, "id": "text"},
+    "lightrag_graph_edges": {**_GRAPH_ROW, "src_id": "text", "tgt_id": "text"},
 }
 
 # These are properties of the runtime INSERT parameters, not copies of the DDL.
@@ -245,7 +258,9 @@ async def validate_table(
     relation = await db.query(_RELATION_SQL, [table.lower()])
     if not relation:
         raise _incompatible(
-            table, "required table is missing on the runtime search_path"
+            table,
+            "required table is not visible to the runtime role: it is missing, "
+            "outside the runtime search_path, or in a schema without USAGE",
         )
     if relation["relkind"] not in ("r", "p"):
         raise _incompatible(
@@ -430,22 +445,16 @@ async def validate_vector_table(
 
 
 async def validate_graph_tables(db: Any, workspace: str, namespace: str) -> None:
-    common = {
-        "workspace": "text",
-        "namespace": "text",
-        "properties": "jsonb",
-        "updated_at": "timestamptz",
-    }
     nodes_oid, _, _ = await validate_table(
         db,
         "lightrag_graph_nodes",
-        {**common, "id": "text"},
+        GRAPH_TABLES["lightrag_graph_nodes"],
         ("workspace", "namespace", "id"),
     )
     edges_oid, _, indexes = await validate_table(
         db,
         "lightrag_graph_edges",
-        {**common, "src_id": "text", "tgt_id": "text"},
+        GRAPH_TABLES["lightrag_graph_edges"],
         ("workspace", "namespace", "src_id", "tgt_id"),
     )
     constraints = await db.query(_FOREIGN_KEYS_SQL, [edges_oid], multirows=True)
