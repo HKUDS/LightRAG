@@ -182,8 +182,8 @@ async def zhipu_complete_if_cache(
       `<think>...</think>`.
     - `response_format`: forwarded as Zhipu's OpenAI-compatible structured
       output parameter when supplied by callers.
-    - `token_tracker`: optional token usage tracker, recorded from the
-      response's `usage` field.
+    - `token_tracker`: optional token usage tracker, including any reported
+      cached prompt tokens, recorded from the response's `usage` field.
     - Deprecated `keyword_extraction` and `entity_extraction` booleans are
       compatibility shims; when no explicit `response_format` is supplied,
       they are mapped to `{"type": "json_object"}`.
@@ -311,13 +311,16 @@ async def zhipu_complete_if_cache(
     # and response.usage is already populated at this point, regardless of
     # whether the response has a usable choice below.
     if token_tracker and getattr(response, "usage", None):
-        token_tracker.add_usage(
-            {
-                "prompt_tokens": getattr(response.usage, "prompt_tokens", 0),
-                "completion_tokens": getattr(response.usage, "completion_tokens", 0),
-                "total_tokens": getattr(response.usage, "total_tokens", 0),
-            }
-        )
+        token_counts = {
+            "prompt_tokens": getattr(response.usage, "prompt_tokens", 0),
+            "completion_tokens": getattr(response.usage, "completion_tokens", 0),
+            "total_tokens": getattr(response.usage, "total_tokens", 0),
+        }
+        details = getattr(response.usage, "prompt_tokens_details", None)
+        cached_tokens = getattr(details, "cached_tokens", None)
+        if cached_tokens is not None:
+            token_counts["cached_prompt_tokens"] = cached_tokens
+        token_tracker.add_usage(token_counts)
 
     if not response.choices:
         error_message = (

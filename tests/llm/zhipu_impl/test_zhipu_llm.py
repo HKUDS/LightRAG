@@ -233,8 +233,49 @@ async def test_zhipu_complete_forwards_official_thinking(monkeypatch):
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_zhipu_complete_records_token_usage(monkeypatch):
-    usage = SimpleNamespace(prompt_tokens=10, completion_tokens=4, total_tokens=14)
+@pytest.mark.parametrize(
+    ("usage_attributes", "expected_usage"),
+    [
+        pytest.param(
+            {
+                "prompt_tokens_details": SimpleNamespace(cached_tokens=8),
+            },
+            {
+                "prompt_tokens": 10,
+                "completion_tokens": 4,
+                "total_tokens": 14,
+                "cached_prompt_tokens": 8,
+            },
+            id="cached-prompt-tokens",
+        ),
+        pytest.param(
+            {
+                "prompt_tokens_details": SimpleNamespace(cached_tokens=0),
+            },
+            {
+                "prompt_tokens": 10,
+                "completion_tokens": 4,
+                "total_tokens": 14,
+                "cached_prompt_tokens": 0,
+            },
+            id="zero-cached-prompt-tokens",
+        ),
+        pytest.param(
+            {"prompt_tokens_details": None},
+            {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
+            id="null-prompt-token-details",
+        ),
+    ],
+)
+async def test_zhipu_complete_records_token_usage(
+    monkeypatch, usage_attributes, expected_usage
+):
+    usage = SimpleNamespace(
+        prompt_tokens=10,
+        completion_tokens=4,
+        total_tokens=14,
+        **usage_attributes,
+    )
 
     class FakeClient(FakeClientBase):
         def __init__(self, api_key=None, **kwargs):
@@ -259,9 +300,7 @@ async def test_zhipu_complete_records_token_usage(monkeypatch):
     )
 
     assert result == "answer"
-    assert tracker.calls == [
-        {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}
-    ]
+    assert tracker.calls == [expected_usage]
 
 
 @pytest.mark.offline
