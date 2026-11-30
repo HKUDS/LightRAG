@@ -4,7 +4,9 @@ This is the pure-Cypher BFS fallback used when the APOC plugin is unavailable.
 It used to set ``is_truncated = True`` unconditionally the instant the node
 cap was reached, without checking whether the queue actually still held an
 unvisited, in-depth-limit candidate -- so a graph whose full node count
-exactly equals ``max_nodes`` was falsely reported as truncated.
+exactly equals ``max_nodes`` was falsely reported as truncated. It also
+returned the edges to neighbors it had queued but the node cap then turned
+away, so a capped result carried edges to nodes it did not contain.
 
 These tests run without a live Neo4j instance, mirroring the fake
 driver/session style in ``test_workspace_label_injection.py``.

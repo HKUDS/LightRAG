@@ -1728,9 +1728,8 @@ class Neo4JStorage(BaseGraphStorage):
                                         f"[{self.workspace}] Node {target_id} beyond max depth {max_depth}, skipping node and edge"
                                     )
                             else:
-                                # If target node already exists in result, we don't need to add it again
                                 logger.debug(
-                                    f"[{self.workspace}] Node {target_id} already visited, edge added but node not queued"
+                                    f"[{self.workspace}] Node {target_id} already visited, not queued"
                                 )
                         else:
                             logger.warning(
