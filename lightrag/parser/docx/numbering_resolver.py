@@ -464,8 +464,9 @@ class NumberingResolver:
           ``2.`` then ``2.1.``. Do not "fix" this to restart at ``1.``.
         - By default, a deeper level restarts after any item at a higher level
           (``a) b) 2. a)``).
-        - A level's ``w:lvlRestart`` narrows that (from ECMA-376,
-          not yet checked in Word): ``0`` never restarts (``a) b) 2. c)``),
+        - A level's ``w:lvlRestart`` narrows that (from ECMA-376; the ``0``
+          and ``N`` cases match WPS Office, not yet checked in Word): ``0``
+          never restarts (``a) b) 2. c)``),
           and ``N`` restarts only after an item at one-based levels 1..N, so
           an ``N`` naming the level itself or a deeper one acts as the
           default. A value that is not a non-negative integer is ignored. A
