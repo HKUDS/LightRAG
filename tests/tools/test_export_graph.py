@@ -221,16 +221,6 @@ async def test_a_second_export_into_the_same_directory_is_refused(tmp_path):
     assert _outputs(out) == ["graph.jsonl"]
 
 
-async def test_nodes_are_read_after_the_label_cursor_closes(tmp_path):
-    labels = [f"n{i}" for i in range(5)]
-    fake = FakeGraph(labels, {n: {"entity_id": n} for n in labels}, [])
-
-    report = await eg.export_graph(fake, str(tmp_path / "out"), batch_size=2)
-
-    assert fake.reads_with_cursor_open == 0
-    assert report.nodes == 5
-
-
 async def test_concurrent_changes_are_reported(tmp_path, monkeypatch, capsys):
     fake = FakeGraph(
         ["a", "b", "gone", "a"],  # "a" listed twice; "gone" deleted mid-export
@@ -249,12 +239,15 @@ async def test_concurrent_changes_are_reported(tmp_path, monkeypatch, capsys):
 
     # Through the CLI: the summary must stay parseable JSON on stdout, with
     # the inconsistency warning on stderr only.
+    # batch_size 2 drives several label and node batches; FakeGraph's
+    # get_nodes_batch fails while the label cursor is open (a pool of one).
     code = await eg._async_main(
-        _args(output=str(tmp_path / "out"), graph_storage="FakeGraph")
+        _args(output=str(tmp_path / "out"), graph_storage="FakeGraph", batch_size=2)
     )
 
     captured = capsys.readouterr()
     assert code == 0
+    assert fake.reads_with_cursor_open == 0
     assert "graph changed during the export" in captured.err
     assert json.loads(captured.out) | {"files": []} == {
         "graph_storage": "FakeGraph",
