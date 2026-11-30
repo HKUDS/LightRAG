@@ -1,6 +1,6 @@
 """Real-SDK regressions for non-completion responses from compatible gateways."""
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from json import JSONDecodeError
 from types import SimpleNamespace
 
@@ -67,7 +67,18 @@ def _mock_gateway(
     monkeypatch.setattr(
         openai_module.openai_complete_if_cache.retry, "wait", wait_none()
     )
+    monkeypatch.setattr(openai_module.openai_embed.func.retry, "wait", wait_none())
     return requests, clients
+
+
+async def _call_complete() -> object:
+    return await openai_module.openai_complete_if_cache(
+        model="synthetic-model", prompt="Synthetic chunk"
+    )
+
+
+async def _call_embed() -> object:
+    return await openai_module.openai_embed.func(["Synthetic chunk"])
 
 
 @pytest.mark.parametrize(
@@ -108,9 +119,10 @@ async def test_invalid_gateway_response_retries_then_recovers(
 
 
 @pytest.mark.parametrize(
-    ("invalid_response", "expected_exception", "expected_details"),
+    ("call", "invalid_response", "expected_exception", "expected_details"),
     [
         pytest.param(
+            _call_complete,
             lambda: httpx.Response(
                 200,
                 headers={"content-type": "text/html"},
@@ -121,15 +133,25 @@ async def test_invalid_gateway_response_retries_then_recovers(
             id="html",
         ),
         pytest.param(
+            _call_complete,
             _malformed_json,
             JSONDecodeError,
             ("Expecting value",),
             id="malformed-json",
         ),
+        # The embedding decorator carries its own predicate.
+        pytest.param(
+            _call_embed,
+            _malformed_json,
+            JSONDecodeError,
+            ("Expecting value",),
+            id="embed-malformed-json",
+        ),
     ],
 )
 async def test_persistent_invalid_response_exhausts_existing_retry_limit(
     monkeypatch: pytest.MonkeyPatch,
+    call: Callable[[], Awaitable[object]],
     invalid_response: Callable[[], httpx.Response],
     expected_exception: type[Exception],
     expected_details: tuple[str, ...],
@@ -141,9 +163,7 @@ async def test_persistent_invalid_response_exhausts_existing_retry_limit(
     # The retry decorator sets reraise=True: once the attempts are exhausted
     # the caller gets the last attempt's exception, not a tenacity.RetryError.
     with pytest.raises(expected_exception) as caught:
-        await openai_module.openai_complete_if_cache(
-            model="synthetic-model", prompt="Synthetic chunk"
-        )
+        await call()
 
     assert all(detail in str(caught.value) for detail in expected_details)
     assert len(requests) == 3
