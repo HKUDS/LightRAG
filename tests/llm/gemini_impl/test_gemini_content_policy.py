@@ -8,15 +8,14 @@ instead of the retryable empty-response path or a silent empty stream. The
 controls pin the neighbouring non-moderation signals.
 """
 
-import importlib
-import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 from tenacity import wait_none
 
-from lightrag.exceptions import (
-    ContentPolicyViolationError,
+from lightrag.exceptions import ContentPolicyViolationError
+from tests.llm.gemini_impl.test_gemini_llm import (
+    _load_gemini_module as load_gemini_module,
 )
 
 pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
@@ -41,108 +40,12 @@ _NEWER_SAFETY_MEMBERS = ["MODEL_ARMOR", "ESCALATION", "PUP_LIMITED_DISABLED"]
 
 
 def _load_gemini_module(monkeypatch, request):
-    """Fresh-import the binding against a stubbed google-genai client.
-
-    Mirrors tests/llm/gemini_impl/test_gemini_llm.py's loader, but the fake
-    ``FinishReason`` namespace carries the whole safety family (string sentinels
-    stand in for the SDK enum members, exactly as the sibling tests do for
-    MAX_TOKENS / STOP) so the membership test can be exercised offline.
-    """
-    fake_pm = SimpleNamespace(is_installed=lambda name: True, install=lambda name: None)
-
-    class FakeGenerateContentConfig:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-
-    class FakeHttpOptions:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-
-    finish_reason_ns = SimpleNamespace(
-        MAX_TOKENS="MAX_TOKENS", STOP="STOP", **{m: m for m in _SAFETY_MEMBERS}
-    )
-    fake_types = SimpleNamespace(
-        GenerateContentConfig=FakeGenerateContentConfig,
-        HttpOptions=FakeHttpOptions,
-        FinishReason=finish_reason_ns,
-        BlockedReason=SimpleNamespace(
-            SAFETY="SAFETY",
-            OTHER="OTHER",
-            BLOCKLIST="BLOCKLIST",
-            PROHIBITED_CONTENT="PROHIBITED_CONTENT",
-            IMAGE_SAFETY="IMAGE_SAFETY",
-            MODEL_ARMOR="MODEL_ARMOR",
-            JAILBREAK="JAILBREAK",
-        ),
-    )
-
-    class FakeAPIError(Exception):
-        def __init__(self, code):
-            self.code = code
-            super().__init__(f"fake gemini api error {code}")
-
-    fake_genai_errors = SimpleNamespace(
-        APIError=FakeAPIError,
-        ClientError=type("ClientError", (FakeAPIError,), {}),
-        ServerError=type("ServerError", (FakeAPIError,), {}),
-    )
-    fake_genai = SimpleNamespace(
-        Client=lambda **kwargs: SimpleNamespace(kwargs=kwargs), errors=fake_genai_errors
-    )
-    fake_google_module = ModuleType("google")
-    fake_google_module.genai = fake_genai
-    fake_api_exceptions = SimpleNamespace(
-        **{
-            name: type(name, (Exception,), {})
-            for name in (
-                "InternalServerError",
-                "ServiceUnavailable",
-                "ResourceExhausted",
-                "GatewayTimeout",
-                "BadGateway",
-                "DeadlineExceeded",
-                "Aborted",
-                "Unknown",
-            )
-        }
-    )
-    fake_google_api_core = ModuleType("google.api_core")
-    fake_google_api_core.exceptions = fake_api_exceptions
-
-    monkeypatch.setitem(sys.modules, "pipmaster", fake_pm)
-    monkeypatch.setitem(sys.modules, "google", fake_google_module)
-    monkeypatch.setitem(
-        sys.modules,
-        "google.genai",
-        SimpleNamespace(types=fake_types, errors=fake_genai_errors),
-    )
-    monkeypatch.setitem(sys.modules, "google.api_core", fake_google_api_core)
-    monkeypatch.setitem(sys.modules, "google.api_core.exceptions", fake_api_exceptions)
-
-    parent = sys.modules.get("lightrag.llm")
-    original_gemini = sys.modules.get("lightrag.llm.gemini")
-    original_parent_attr = getattr(parent, "gemini", None) if parent else None
-    sys.modules.pop("lightrag.llm.gemini", None)
-    if parent is not None and hasattr(parent, "gemini"):
-        delattr(parent, "gemini")
-
-    def _restore_gemini():
-        if original_gemini is not None:
-            sys.modules["lightrag.llm.gemini"] = original_gemini
-        else:
-            sys.modules.pop("lightrag.llm.gemini", None)
-        if parent is not None:
-            if original_parent_attr is not None:
-                parent.gemini = original_parent_attr
-            elif hasattr(parent, "gemini"):
-                delattr(parent, "gemini")
-
-    request.addfinalizer(_restore_gemini)
-    return importlib.import_module("lightrag.llm.gemini")
+    """The sibling suite's loader, with the safety family in ``FinishReason``."""
+    return load_gemini_module(monkeypatch, request, finish_reasons=_SAFETY_MEMBERS)
 
 
 def _make_response(
-    regular_text="", thought_text="", finish_reason=None, block_reason=None
+    regular_text="", thought_text="", finish_reason=None, block_reason=None, total=3
 ):
     """A fake GenerateContentResponse.
 
@@ -170,7 +73,9 @@ def _make_response(
         candidates=candidates,
         prompt_feedback=prompt_feedback,
         usage_metadata=SimpleNamespace(
-            prompt_token_count=1, candidates_token_count=2, total_token_count=3
+            prompt_token_count=1,
+            candidates_token_count=total - 1,
+            total_token_count=total,
         ),
     )
 
@@ -268,7 +173,7 @@ async def test_stream_safety_finish_reason_raises_mid_iterator(monkeypatch, requ
     with the billed usage recorded first."""
     gemini_module = _load_gemini_module(monkeypatch, request)
     first = _make_response(regular_text="partial ", finish_reason=None)
-    blocked = _make_response(finish_reason="SAFETY")
+    blocked = _make_response(finish_reason="SAFETY", total=7)
 
     async def _stream(**kwargs):
         async def _gen():
@@ -297,9 +202,8 @@ async def test_stream_safety_finish_reason_raises_mid_iterator(monkeypatch, requ
 
     assert collected == ["partial "], "partial text precedes the mid-iterator raise"
     assert "finish_reason=SAFETY" in str(excinfo.value)
-    # The billed request is counted once, from the verdict chunk's usage.
-    assert len(recorded) == 1
-    assert recorded[0]["total_tokens"] == 3
+    # Counted once, from the verdict chunk's usage, not the earlier chunk's.
+    assert [r["total_tokens"] for r in recorded] == [7]
 
 
 async def test_stream_prompt_block_reason_raises_mid_iterator(monkeypatch, request):

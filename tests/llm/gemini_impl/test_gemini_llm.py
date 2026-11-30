@@ -40,7 +40,12 @@ class _FakeRetryState:
         self.outcome = _FakeOutcome(exc)
 
 
-def _load_gemini_module(monkeypatch, request):
+def _load_gemini_module(monkeypatch, request, finish_reasons=()):
+    """Fresh-import ``lightrag.llm.gemini`` against stubbed google SDKs.
+
+    ``finish_reasons`` adds members to the fake ``FinishReason`` namespace
+    (string sentinels standing in for the SDK enum members).
+    """
     fake_pm = SimpleNamespace(
         is_installed=lambda name: True,
         install=lambda name: None,
@@ -60,7 +65,9 @@ def _load_gemini_module(monkeypatch, request):
         # gemini.py compares candidates[0].finish_reason against this enum on
         # the non-streaming path (truncation marker); string sentinels stand in
         # for the real google.genai enum members.
-        FinishReason=SimpleNamespace(MAX_TOKENS="MAX_TOKENS", STOP="STOP"),
+        FinishReason=SimpleNamespace(
+            MAX_TOKENS="MAX_TOKENS", STOP="STOP", **{m: m for m in finish_reasons}
+        ),
     )
     fake_genai_errors = SimpleNamespace(
         APIError=_FakeGeminiAPIError,
