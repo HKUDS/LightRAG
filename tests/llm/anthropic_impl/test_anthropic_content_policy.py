@@ -8,22 +8,18 @@ request, and any partial text is never returned as a complete answer.
 """
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import pytest
 
 from lightrag.exceptions import ContentPolicyViolationError
 from lightrag.llm.anthropic import anthropic_complete_if_cache
+from tests.llm.anthropic_impl.test_anthropic_client_cleanup import (
+    _make_stream_client as _make_client,  # create() returns its argument
+)
 from tests.llm.anthropic_impl.test_anthropic_token_usage import _Stream
 
 pytestmark = pytest.mark.offline
-
-
-def _make_client(payload) -> SimpleNamespace:
-    return SimpleNamespace(
-        messages=SimpleNamespace(create=AsyncMock(return_value=payload)),
-        close=AsyncMock(),
-    )
 
 
 @pytest.mark.asyncio

@@ -539,13 +539,19 @@ async def test_gemini_stream_retries_only_before_first_chunk(
 
 
 def _make_nonstreaming_client(fake_response):
+    """Fake client whose generate_content returns ``fake_response``; every
+    request is logged in ``client.calls`` so a test can count attempts."""
+    calls = []
+
     async def _fake_generate_content(**kwargs):
+        calls.append(kwargs)
         return fake_response
 
     return SimpleNamespace(
         aio=SimpleNamespace(
             models=SimpleNamespace(generate_content=_fake_generate_content)
-        )
+        ),
+        calls=calls,
     )
 
 

@@ -9,7 +9,7 @@ predicate's exclusion of the new type is what the count proves.
 """
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -21,6 +21,11 @@ from lightrag.llm.openai import InvalidResponseError, openai_complete_if_cache
 from tests.llm.openai_impl.test_openai_length_finish_reason import (
     _make_completion,
     _make_fake_client,
+)
+from tests.llm.openai_impl.test_openai_stream_generatorexit_cot_cleanup import (
+    _FailingOpenAIStream,
+    _FakeOpenAIStream,
+    _make_chunk,
 )
 
 pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
@@ -65,33 +70,6 @@ def _make_client(payload) -> SimpleNamespace:
         client.chat.completions.create.side_effect = payload
         return client
     return _make_fake_client(payload)
-
-
-class _FakeAsyncStream:
-    """Async-iterable fake; an Exception item is raised mid-iteration, the way
-    the openai SDK raises APIError on a DashScope SSE error chunk."""
-
-    def __init__(self, chunks):
-        self._chunks = list(chunks)
-        self.aclose = AsyncMock()
-
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
-        if not self._chunks:
-            raise StopAsyncIteration
-        item = self._chunks.pop(0)
-        if isinstance(item, Exception):
-            raise item
-        return item
-
-
-def _make_chunk(content=None, finish_reason=None, with_delta=True):
-    choice = SimpleNamespace(finish_reason=finish_reason)
-    if with_delta:
-        choice.delta = SimpleNamespace(content=content, reasoning_content="")
-    return SimpleNamespace(choices=[choice], usage=None)
 
 
 # ---------------------------------------------------------------------------
@@ -208,7 +186,7 @@ async def test_streaming_policy_terminal_raises_after_partial_text(finish_reason
     """The terminal chunk carries finish_reason with NO delta, so the check
     must run before the no-delta skip; text yielded before it is preserved,
     nothing after it is yielded, and the trailing usage chunk is recorded."""
-    stream = _FakeAsyncStream(
+    stream = _FakeOpenAIStream(
         [
             _make_chunk(content="par"),
             _make_chunk(finish_reason=finish_reason, with_delta=False),
@@ -259,7 +237,7 @@ async def test_streaming_mid_stream_policy_apierror_raises():
     error = APIError(
         f"Error code: 400 - {DASHSCOPE_BODY}", request=request, body=DASHSCOPE_BODY
     )
-    stream = _FakeAsyncStream([_make_chunk(content="par"), error])
+    stream = _FailingOpenAIStream([_make_chunk(content="par")], error)
     fake_client = _make_client(stream)
 
     with patch(

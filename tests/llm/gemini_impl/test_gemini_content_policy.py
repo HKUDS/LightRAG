@@ -17,6 +17,7 @@ from lightrag.exceptions import ContentPolicyViolationError
 from tests.llm.gemini_impl.test_gemini_llm import (
     _load_gemini_module as load_gemini_module,
     _make_fake_gemini_response as _make_response,
+    _make_nonstreaming_client,
 )
 
 pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
@@ -45,20 +46,6 @@ def _load_gemini_module(monkeypatch, request):
     return load_gemini_module(monkeypatch, request, finish_reasons=_SAFETY_MEMBERS)
 
 
-def _counting_client(response):
-    """Non-streaming client whose generate_content counts attempts."""
-    calls = {"n": 0}
-
-    async def _generate_content(**kwargs):
-        calls["n"] += 1
-        return response
-
-    client = SimpleNamespace(
-        aio=SimpleNamespace(models=SimpleNamespace(generate_content=_generate_content))
-    )
-    return client, calls
-
-
 def _no_backoff(monkeypatch, gemini_module):
     monkeypatch.setattr(
         gemini_module.gemini_complete_if_cache.retry, "wait", wait_none()
@@ -74,7 +61,7 @@ async def test_safety_finish_reason_raises_policy_error_once(
     reason, never the retryable empty-response path."""
     gemini_module = _load_gemini_module(monkeypatch, request)
     _no_backoff(monkeypatch, gemini_module)
-    client, calls = _counting_client(_make_response(finish_reason=member))
+    client = _make_nonstreaming_client(_make_response(finish_reason=member))
     monkeypatch.setattr(gemini_module, "_get_gemini_client", lambda *args: client)
 
     with pytest.raises(ContentPolicyViolationError) as excinfo:
@@ -82,7 +69,7 @@ async def test_safety_finish_reason_raises_policy_error_once(
             model="gemini-model", prompt="hi", api_key="test-key"
         )
 
-    assert calls["n"] == 1, "a deterministic policy verdict must not retry"
+    assert len(client.calls) == 1, "a deterministic policy verdict must not retry"
     assert f"finish_reason={member}" in str(excinfo.value)
 
 
@@ -101,7 +88,7 @@ async def test_safety_finish_reason_with_partial_text_raises_not_returns(
         regular_text="flagged partial answer", finish_reason="SAFETY"
     )
     response.candidates.append(flagged.candidates[0])
-    client, calls = _counting_client(response)
+    client = _make_nonstreaming_client(response)
     monkeypatch.setattr(gemini_module, "_get_gemini_client", lambda *args: client)
 
     with pytest.raises(ContentPolicyViolationError) as excinfo:
@@ -109,7 +96,7 @@ async def test_safety_finish_reason_with_partial_text_raises_not_returns(
             model="gemini-model", prompt="hi", api_key="test-key"
         )
 
-    assert calls["n"] == 1
+    assert len(client.calls) == 1
     message = str(excinfo.value)
     assert "finish_reason=SAFETY" in message
     assert "flagged partial answer" not in message, "must never log response content"
@@ -125,7 +112,7 @@ async def test_prompt_block_reason_raises_policy_error_once(
     attempt, instead of 'model produced no output' retried three times."""
     gemini_module = _load_gemini_module(monkeypatch, request)
     _no_backoff(monkeypatch, gemini_module)
-    client, calls = _counting_client(_make_response(block_reason=reason))
+    client = _make_nonstreaming_client(_make_response(block_reason=reason))
     monkeypatch.setattr(gemini_module, "_get_gemini_client", lambda *args: client)
 
     with pytest.raises(ContentPolicyViolationError) as excinfo:
@@ -133,7 +120,7 @@ async def test_prompt_block_reason_raises_policy_error_once(
             model="gemini-model", prompt="hi", api_key="test-key"
         )
 
-    assert calls["n"] == 1
+    assert len(client.calls) == 1
     assert f"block_reason={reason}" in str(excinfo.value)
 
 
@@ -225,7 +212,7 @@ async def test_non_moderation_signals_stay_retryable(
     InvalidResponseError (three decorated attempts)."""
     gemini_module = _load_gemini_module(monkeypatch, request)
     _no_backoff(monkeypatch, gemini_module)
-    client, calls = _counting_client(_make_response(**response_kwargs))
+    client = _make_nonstreaming_client(_make_response(**response_kwargs))
     monkeypatch.setattr(gemini_module, "_get_gemini_client", lambda *args: client)
 
     with pytest.raises(gemini_module.InvalidResponseError) as excinfo:
@@ -233,5 +220,5 @@ async def test_non_moderation_signals_stay_retryable(
             model="gemini-model", prompt="hi", api_key="test-key"
         )
 
-    assert calls["n"] == 3
+    assert len(client.calls) == 3
     assert not isinstance(excinfo.value, ContentPolicyViolationError)
