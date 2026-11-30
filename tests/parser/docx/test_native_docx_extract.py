@@ -6,7 +6,9 @@ Locks in the contract that:
 - ``w:commentRangeStart`` / ``w:commentRangeEnd`` / ``w:commentReference`` /
   ``w:annotationRef`` markers are dropped,
 - tables whose every cell is whitespace-only are omitted from the parser
-  output (no ``<table>`` placeholder, so no IRTable downstream).
+  output (no ``<table>`` placeholder, so no IRTable downstream),
+- an image inside ``mc:AlternateContent`` keeps its placeholder, and a
+  wrapped text box or plain shape yields none.
 
 These were previously emergent properties (skip lists in two places + a
 run-level white-list); regressions now fail loudly.
@@ -231,6 +233,99 @@ def test_table_cell_keeps_character_run_elements(run_xml: str, expected: str) ->
     para = _p(f"<w:r>{run_xml}</w:r>")
 
     assert extract_paragraph_content_table(para, qn) == expected
+
+
+# --- mc:AlternateContent, both walkers ---------------------------------------
+#
+# Word wraps every shape, text box and group in mc:AlternateContent: mc:Choice
+# holds the current w:drawing, mc:Fallback a legacy w:pict. The wrapper used to
+# be skipped whole, so a picture used as a shape fill left no placeholder.
+
+_AC_NS = (
+    'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
+    'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" '
+    'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+    'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+    'xmlns:v="urn:schemas-microsoft-com:vml"'
+)
+_AC_IMAGE_DRAWING = (
+    '<w:drawing><wp:inline><wp:docPr id="7" name="Filled Shape"/>'
+    '<a:blip r:embed="rId9"/></wp:inline></w:drawing>'
+)
+_AC_TEXT_BOX_DRAWING = (
+    '<w:drawing><wp:anchor><wp:docPr id="8" name="Text Box 8"/>'
+    "<w:txbxContent><w:p><w:r><w:t>boxed</w:t></w:r></w:p></w:txbxContent>"
+    "</wp:anchor></w:drawing>"
+)
+_AC_IMAGE_PICT = (
+    '<w:pict><v:shape id="s1" alt="legacy fig"><v:imagedata r:id="rId3"/>'
+    "</v:shape></w:pict>"
+)
+_AC_TEXT_BOX_PICT = '<w:pict><v:shape id="s2" alt="legacy box"/></w:pict>'
+
+
+def _alternate_content(choice: str | None, fallback: str) -> str:
+    choice_xml = f'<mc:Choice Requires="wps">{choice}</mc:Choice>' if choice else ""
+    return (
+        f"<w:t>before</w:t><mc:AlternateContent {_AC_NS}>{choice_xml}"
+        f"<mc:Fallback>{fallback}</mc:Fallback></mc:AlternateContent>"
+    )
+
+
+def _paragraph_walker(para) -> str:
+    return extract_paragraph_content(para, PARAGRAPH_NS)
+
+
+def _table_cell_walker(para) -> str:
+    return extract_paragraph_content_table(para, qn)
+
+
+_FILLED_SHAPE = 'before<drawing id="7" name="Filled Shape" />'
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("walker", "run_xml", "expected"),
+    [
+        # The Choice wins: reading the Fallback too, or instead, shows "s1".
+        pytest.param(
+            _paragraph_walker,
+            _alternate_content(_AC_IMAGE_DRAWING, _AC_IMAGE_PICT),
+            _FILLED_SHAPE,
+            id="paragraph-choice-image",
+        ),
+        pytest.param(
+            _table_cell_walker,
+            _alternate_content(_AC_IMAGE_DRAWING, _AC_IMAGE_PICT),
+            _FILLED_SHAPE,
+            id="table-cell-choice-image",
+        ),
+        pytest.param(
+            _paragraph_walker,
+            _alternate_content(None, _AC_IMAGE_PICT),
+            'before<drawing id="s1" name="legacy fig" />',
+            id="fallback-only-image",
+        ),
+        # No image reference: no placeholder, and the shown branch is not
+        # replaced by the other one's image.
+        pytest.param(
+            _paragraph_walker,
+            _alternate_content(_AC_TEXT_BOX_DRAWING, _AC_IMAGE_PICT),
+            "before",
+            id="choice-text-box",
+        ),
+        pytest.param(
+            _paragraph_walker,
+            _alternate_content(None, _AC_TEXT_BOX_PICT),
+            "before",
+            id="fallback-only-text-box",
+        ),
+    ],
+)
+def test_alternate_content_yields_placeholders_for_images_only(
+    walker, run_xml: str, expected: str
+) -> None:
+    assert walker(_p(f"<w:r>{run_xml}</w:r>")) == expected
 
 
 @pytest.mark.offline
