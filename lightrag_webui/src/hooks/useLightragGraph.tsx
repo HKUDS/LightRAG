@@ -333,6 +333,7 @@ const useLightrangeGraph = () => {
   const maxQueryDepth = useSettingsStore.use.graphQueryMaxDepth()
   const maxNodes = useSettingsStore.use.graphMaxNodes()
   const isFetching = useGraphStore.use.isFetching()
+  const graphIsEmpty = useGraphStore.use.graphIsEmpty()
   const nodeToExpand = useGraphStore.use.nodeToExpand()
   const nodeToPrune = useGraphStore.use.nodeToPrune()
   const graphDataVersion = useGraphStore.use.graphDataVersion()
@@ -379,9 +380,11 @@ const useLightrangeGraph = () => {
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [retryNonce, setRetryNonce] = useState(0)
 
-  // Reset graph when query label is cleared
+  // Reset graph when query label is cleared. The "Graph Is Empty" placeholder
+  // is kept: an empty result clears the label itself, and resetting here would
+  // remove the placeholder it just rendered.
   useEffect(() => {
-    if (!queryLabel && (rawGraph !== null || sigmaGraph !== null)) {
+    if (!queryLabel && !graphIsEmpty && (rawGraph !== null || sigmaGraph !== null)) {
       const state = useGraphStore.getState()
       state.reset()
       state.setGraphDataFetchAttempted(false)
@@ -389,7 +392,7 @@ const useLightrangeGraph = () => {
       dataLoadedRef.current = false
       initialLoadRef.current = false
     }
-  }, [queryLabel, rawGraph, sigmaGraph])
+  }, [queryLabel, graphIsEmpty, rawGraph, sigmaGraph])
 
   // Graph data fetching logic
   useEffect(() => {
