@@ -128,10 +128,12 @@ class TestAliRerankResponseFormat:
         [
             pytest.param({"unexpected": "shape"}, id="missing-output"),
             pytest.param({"output": None}, id="null-output"),
+            pytest.param(None, id="null-response"),
+            pytest.param([{"index": 0, "relevance_score": 0.9}], id="list-response"),
         ],
     )
     @pytest.mark.asyncio
-    async def test_missing_or_null_output_returns_empty(self, response_json):
+    async def test_missing_or_malformed_response_returns_empty(self, response_json):
         session, _ = mock_rerank_session(response_json)
 
         with patch("lightrag.rerank.aiohttp.ClientSession", return_value=session):

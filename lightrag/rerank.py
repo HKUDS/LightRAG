@@ -278,7 +278,8 @@ async def generic_rerank_api(
             keeps aiohttp's session default (300 s).
 
     Returns:
-        List of dictionary of ["index": int, "relevance_score": float]
+        List of dictionary of ["index": int, "relevance_score": float].
+        Returns an empty list for a non-object JSON response or no usable results.
 
     Raises:
         aiohttp.ClientResponseError: If the rerank API returns a non-200
@@ -403,6 +404,16 @@ async def generic_rerank_api(
 
             response_json = await response.json()
 
+            if response_format not in ("aliyun", "standard"):
+                raise ValueError(f"Unsupported response format: {response_format}")
+
+            if not isinstance(response_json, dict):
+                logger.warning(
+                    "Expected rerank response to be a JSON object, got %s",
+                    type(response_json).__name__,
+                )
+                return []
+
             if response_format == "aliyun":
                 # Aliyun format: {"output": {"results": [...]}}
                 output = response_json.get("output", {})
@@ -418,7 +429,7 @@ async def generic_rerank_api(
                         f"Expected 'output.results' to be list, got {type(results)}: {results}"
                     )
                     results = []
-            elif response_format == "standard":
+            else:
                 # Standard format: {"results": [...]}
                 results = response_json.get("results", [])
                 if not isinstance(results, list):
@@ -426,9 +437,6 @@ async def generic_rerank_api(
                         f"Expected 'results' to be list, got {type(results)}: {results}"
                     )
                     results = []
-            else:
-                raise ValueError(f"Unsupported response format: {response_format}")
-
             if not results:
                 logger.warning("Rerank API returned empty results")
                 return []
