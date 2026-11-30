@@ -779,7 +779,7 @@ class EmbeddingFunc:
     def resolve_tokenizer(
         self, content_tokenizer: Tokenizer | None = None
     ) -> TokenCounter:
-        """Resolve the embedding counter in RFC #4462 precedence order."""
+        """Prefer an explicit counter, the model, the content tokenizer, then the fallback."""
         if isinstance(self.tokenizer, str):
             kind, _, value = self.tokenizer.partition(":")
             if kind == "tiktoken" and value:
