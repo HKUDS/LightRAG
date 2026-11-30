@@ -128,10 +128,14 @@ class TestAliRerankResponseFormat:
         [
             pytest.param({"unexpected": "shape"}, id="missing-output"),
             pytest.param({"output": None}, id="null-output"),
+            pytest.param(None, id="null-response"),
+            pytest.param([{"index": 0, "relevance_score": 0.9}], id="list-response"),
         ],
     )
     @pytest.mark.asyncio
-    async def test_missing_or_null_output_returns_empty(self, response_json):
+    async def test_missing_or_malformed_response_returns_empty(
+        self, response_json, lightrag_log_records
+    ):
         session, _ = mock_rerank_session(response_json)
 
         with patch("lightrag.rerank.aiohttp.ClientSession", return_value=session):
@@ -143,6 +147,14 @@ class TestAliRerankResponseFormat:
 
         session.post.assert_called_once()
         assert result == []
+        # A non-object body is reported by its type only; an object body
+        # never takes that branch.
+        body_warning = "Expected rerank response to be a JSON object, got "
+        warnings = [r.getMessage() for r in lightrag_log_records]
+        if isinstance(response_json, dict):
+            assert not any(w.startswith(body_warning) for w in warnings)
+        else:
+            assert body_warning + type(response_json).__name__ in warnings
 
     @pytest.mark.asyncio
     async def test_output_results_not_a_list_returns_empty_and_warns(self):

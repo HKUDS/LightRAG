@@ -26,20 +26,31 @@ from tests._rerank_session import mock_rerank_session
 pytestmark = pytest.mark.offline
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        pytest.param({"top_n": -1}, "top_n", id="negative-top-n"),
+        pytest.param(
+            {"response_format": "bogus"},
+            "Unsupported response format",
+            id="unsupported-response-format",
+        ),
+    ],
+)
 @pytest.mark.asyncio
-async def test_negative_top_n_raises_before_any_request():
-    """A negative top_n must fail fast, not reach the provider at all."""
+async def test_invalid_argument_raises_before_any_request(kwargs, message):
+    """An invalid argument must fail fast, not reach the provider at all."""
     session, _captured = mock_rerank_session({"results": []})
 
     with patch("lightrag.rerank.aiohttp.ClientSession", return_value=session):
-        with pytest.raises(ValueError, match="top_n"):
+        with pytest.raises(ValueError, match=message):
             await generic_rerank_api(
                 query="q",
                 documents=["a", "b"],
                 model="m",
                 base_url="http://test.com/rerank",
                 api_key="k",
-                top_n=-1,
+                **kwargs,
             )
 
     session.post.assert_not_called()
