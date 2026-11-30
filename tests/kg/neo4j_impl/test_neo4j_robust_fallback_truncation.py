@@ -95,24 +95,56 @@ def _edge(edge_id: str, target_entity_id: str) -> dict:
     return {"r": _FakeRel(), "b": _FakeNode(target_entity_id), "edge_id": edge_id}
 
 
+def _hub_result(kept_leaves: int):
+    """Nodes and (source, target) pairs of a Hub walk keeping L0..L<kept-1>."""
+    leaves = [f"L{i}" for i in range(kept_leaves)]
+    return {"Hub", *leaves}, [("Hub", leaf) for leaf in sorted(leaves)]
+
+
 @pytest.mark.asyncio
-async def test_robust_fallback_reports_truncated_over_cap():
-    """A capped star graph keeps only the edges between its returned nodes."""
-    leaves = ["B", "C", "D", "E", "F"]
-    node_docs = {n: _FakeNode(n) for n in ["A"] + leaves}
-    edges_by_node = {"A": [_edge(f"e{i}", leaf) for i, leaf in enumerate(leaves)]}
-    for i, leaf in enumerate(leaves):
-        edges_by_node[leaf] = [_edge(f"e{i}", "A")]
-    storage = _make_storage(node_docs, edges_by_node)
+@pytest.mark.parametrize(
+    ("leaf_count", "start", "max_nodes", "expected"),
+    [
+        # Queued neighbors the node cap turns away must take their edges along.
+        pytest.param(5, "Hub", 3, (*_hub_result(2), True), id="node-cap"),
+        pytest.param(
+            1000, "Hub", 5000, (*_hub_result(1000), False), id="at-scan-limit"
+        ),
+        pytest.param(
+            1001, "Hub", 5000, (*_hub_result(1000), True), id="over-scan-limit"
+        ),
+        # The hub sits at max_depth, where its neighbors are never queued: the
+        # cut scan drops nothing the depth limit would have returned.
+        pytest.param(
+            1001,
+            "L0",
+            5000,
+            ({"L0", "Hub"}, [("L0", "Hub")], False),
+            id="over-scan-limit-at-max-depth",
+        ),
+    ],
+)
+async def test_robust_fallback_truncation_around_a_hub(
+    leaf_count, start, max_nodes, expected
+):
+    """(nodes, edges, is_truncated) of a capped walk from or onto a star hub."""
+    leaves = [f"L{i}" for i in range(leaf_count)]
+    storage = _make_storage(
+        {"Hub": _FakeNode("Hub"), "L0": _FakeNode("L0")},
+        {
+            "Hub": [_edge(f"e{i}", leaf) for i, leaf in enumerate(leaves)],
+            **{leaf: [_edge(f"e{i}", "Hub")] for i, leaf in enumerate(leaves)},
+        },
+    )
+    storage.global_config["max_graph_nodes"] = 5000
 
-    result = await storage.get_knowledge_graph("A", max_depth=1, max_nodes=3)
+    graph = await storage.get_knowledge_graph(start, max_depth=1, max_nodes=max_nodes)
 
-    assert result.is_truncated is True
-    assert {node.id for node in result.nodes} == {"A", "B", "C"}
-    assert sorted((edge.source, edge.target) for edge in result.edges) == [
-        ("A", "B"),
-        ("A", "C"),
-    ]
+    assert (
+        {node.id for node in graph.nodes},
+        sorted((edge.source, edge.target) for edge in graph.edges),
+        graph.is_truncated,
+    ) == expected
 
 
 @pytest.mark.asyncio
