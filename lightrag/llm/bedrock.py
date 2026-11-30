@@ -17,6 +17,7 @@ from tenacity import (
     retry,
     stop_after_attempt,
     wait_exponential,
+    retry_if_exception,
     retry_if_exception_type,
 )
 
@@ -85,12 +86,17 @@ def _bedrock_client_kwargs(
     aws_secret_access_key: str | None = None,
     aws_session_token: str | None = None,
     timeout: int | None = None,
+    sdk_retries: bool = True,
 ) -> dict:
     """Build kwargs for aioboto3 ``session.client("bedrock-runtime", ...)``.
 
     ``timeout`` (seconds) maps to botocore ``connect_timeout``/``read_timeout``,
     mirroring how the OpenAI driver applies one scalar timeout to every request
     phase. When None, botocore's defaults (60s each) stay in effect.
+
+    Pass ``sdk_retries=False`` for a call made inside ``@retry``: that decorator
+    owns retries, and botocore's own (up to 5 attempts by default) would
+    multiply them. A streamed response runs outside ``@retry`` and keeps them.
     """
     client_kwargs: dict = {"region_name": region}
     if endpoint_url is not None:
@@ -101,13 +107,16 @@ def _bedrock_client_kwargs(
         client_kwargs["aws_secret_access_key"] = aws_secret_access_key
     if aws_session_token:
         client_kwargs["aws_session_token"] = aws_session_token
+    config_kwargs: dict = {}
     # <= 0 or unset keeps botocore's defaults (60s each).
     timeout = provider_timeout(timeout)
     if timeout is not None:
-        client_kwargs["config"] = BotocoreConfig(
-            connect_timeout=timeout,
-            read_timeout=timeout,
-        )
+        config_kwargs["connect_timeout"] = timeout
+        config_kwargs["read_timeout"] = timeout
+    if not sdk_retries:
+        config_kwargs["retries"] = {"total_max_attempts": 1}
+    if config_kwargs:
+        client_kwargs["config"] = BotocoreConfig(**config_kwargs)
     return client_kwargs
 
 
@@ -143,6 +152,12 @@ def _handle_bedrock_exception(e: Exception, operation: str = "Bedrock API") -> N
         elif error_code in ["ServiceUnavailableException", "InternalServerException"]:
             logging.error(f"{operation} connection error: {error_msg}")
             raise BedrockConnectionError(f"Service error: {error_msg}")
+
+        # Any other 429 (ModelNotReadyException, ...): botocore retries every
+        # 429, so a call that turns its retries off must retry these here.
+        elif e.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 429:
+            logging.error(f"{operation} rate limit error: {error_msg}")
+            raise BedrockRateLimitError(f"Rate limit error: {error_msg}")
 
         # Check for 5xx HTTP status codes (retryable)
         elif e.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0) >= 500:
@@ -187,6 +202,54 @@ def _handle_bedrock_exception(e: Exception, operation: str = "Bedrock API") -> N
         raise BedrockError(f"Unexpected error: {error_message}")
 
 
+def _converse_usage_counts(usage: dict[str, Any]) -> dict[str, int]:
+    """Token counts for ``TokenTracker`` from a Converse ``usage`` block.
+
+    With prompt caching, Converse reports ``inputTokens`` for the uncached
+    tokens only; cache reads and writes arrive in ``cacheReadInputTokens`` and
+    ``cacheWriteInputTokens``. ``prompt_tokens`` is the whole prompt, the same
+    meaning it has for the OpenAI and Gemini bindings, and the cache reads and
+    writes also go to ``cached_prompt_tokens`` and ``cache_creation_tokens``,
+    as for the Anthropic binding. Without cache fields the counts are exactly
+    what Converse reported. A cache count Converse does not report is left out
+    so "provider did not say" stays distinguishable from "no hit".
+    """
+    counts = {
+        "prompt_tokens": usage.get("inputTokens", 0),
+        "completion_tokens": usage.get("outputTokens", 0),
+        "total_tokens": usage.get("totalTokens", 0),
+    }
+    cache_read = usage.get("cacheReadInputTokens")
+    cache_write = usage.get("cacheWriteInputTokens")
+    if cache_read is None and cache_write is None:
+        return counts
+    counts["prompt_tokens"] += (cache_read or 0) + (cache_write or 0)
+    counts["total_tokens"] = counts["prompt_tokens"] + counts["completion_tokens"]
+    if cache_read is not None:
+        counts["cached_prompt_tokens"] = cache_read
+    if cache_write is not None:
+        counts["cache_creation_tokens"] = cache_write
+    return counts
+
+
+_RETRYABLE_BEDROCK_ERRORS = (
+    BedrockRateLimitError,
+    BedrockConnectionError,
+    BedrockTimeoutError,
+)
+
+
+def _embed_retry_unspent(exc: BaseException) -> bool:
+    """``bedrock_embed``'s retry predicate: a retryable error not yet retried.
+
+    The Titan path retries each request on its own and marks the error that
+    exhausts it, so the batch-level ``@retry`` does not resend the batch.
+    """
+    return isinstance(exc, _RETRYABLE_BEDROCK_ERRORS) and not getattr(
+        exc, "_bedrock_retries_spent", False
+    )
+
+
 @retry(
     stop=stop_after_attempt(5),
     wait=wait_exponential(multiplier=1, min=4, max=60),
@@ -213,6 +276,7 @@ async def bedrock_complete_if_cache(
     image_inputs: list[Any] | None = None,
     timeout: int | None = None,
     token_tracker: Any | None = None,
+    cache_system_prompt: bool = False,
     **kwargs,
 ) -> Union[str, AsyncIterator[str]]:
     """Call Amazon Bedrock Converse API with LightRAG-compatible shims.
@@ -238,6 +302,21 @@ async def bedrock_complete_if_cache(
     - ``endpoint_url`` overrides the default regional Bedrock endpoint. Pass
       ``None``, an empty string, or the sentinel ``DEFAULT_BEDROCK_ENDPOINT``
       to let the AWS SDK select its default endpoint.
+
+    Prompt caching note:
+    - ``cache_system_prompt=True`` appends a Converse ``cachePoint`` after the
+      system prompt, so a system prompt that is identical across calls (the
+      entity-extraction prompt is) is written once and read afterwards. Claude
+      models on Bedrock do not cache without a checkpoint. A prefix under the
+      model's minimum (512 to 4,096 tokens) is simply not cached; read
+      ``cached_prompt_tokens`` / ``cache_creation_tokens`` from the
+      ``token_tracker`` to verify.
+    - Off by default: a cache write costs more than a plain input token.
+    - Turn it on for the ``extract`` role only (on the API server,
+      ``EXTRACT_BEDROCK_LLM_CACHE_SYSTEM_PROMPT=true``). The query roles put
+      the retrieved context into the system prompt, so there every call pays
+      for a cache write that is almost never read. Turn it on only for a model
+      that supports Bedrock prompt caching.
 
     Timeout note:
     - ``timeout`` is in seconds and maps to botocore ``connect_timeout`` and
@@ -332,6 +411,8 @@ async def bedrock_complete_if_cache(
     # Define system prompt
     if system_prompt:
         args["system"] = [{"text": system_prompt}]
+        if cache_system_prompt:
+            args["system"].append({"cachePoint": {"type": "default"}})
 
     # Map and set up inference parameters
     inference_params_map = {
@@ -395,15 +476,7 @@ async def bedrock_complete_if_cache(
                         elif "metadata" in event and token_tracker is not None:
                             usage = event["metadata"].get("usage") or {}
                             if usage:
-                                token_tracker.add_usage(
-                                    {
-                                        "prompt_tokens": usage.get("inputTokens", 0),
-                                        "completion_tokens": usage.get(
-                                            "outputTokens", 0
-                                        ),
-                                        "total_tokens": usage.get("totalTokens", 0),
-                                    }
-                                )
+                                token_tracker.add_usage(_converse_usage_counts(usage))
 
                 except Exception as e:
                     # Convert to appropriate exception type
@@ -442,6 +515,7 @@ async def bedrock_complete_if_cache(
             aws_secret_access_key=aws_secret_access_key,
             aws_session_token=aws_session_token,
             timeout=timeout,
+            sdk_retries=False,
         ),
     ) as bedrock_async_client:
         try:
@@ -475,13 +549,7 @@ async def bedrock_complete_if_cache(
 
             usage = response.get("usage") or {}
             if token_tracker is not None and usage:
-                token_tracker.add_usage(
-                    {
-                        "prompt_tokens": usage.get("inputTokens", 0),
-                        "completion_tokens": usage.get("outputTokens", 0),
-                        "total_tokens": usage.get("totalTokens", 0),
-                    }
-                )
+                token_tracker.add_usage(_converse_usage_counts(usage))
 
             if not content or content.strip() == "":
                 # Already a failure before this change; what was missing is the
@@ -572,17 +640,61 @@ async def bedrock_complete(
     return result
 
 
+async def _titan_embed_one(
+    client: Any,
+    model: str,
+    model_id: str,
+    text: str,
+    embedding_dim: int | None,
+) -> list[float]:
+    """Embed one text with a Titan model, raising a classified Bedrock error."""
+    try:
+        if "v2" in model_id:
+            request_body: dict[str, Any] = {
+                "inputText": text,
+                "embeddingTypes": ["float"],
+            }
+            if embedding_dim is not None:
+                request_body["dimensions"] = embedding_dim
+            body = json.dumps(request_body)
+        elif "v1" in model_id:
+            body = json.dumps({"inputText": text})
+        else:
+            raise BedrockError(f"Model {model} is not supported!")
+
+        response = await client.invoke_model(
+            modelId=model,
+            body=body,
+            accept="application/json",
+            contentType="application/json",
+        )
+
+        response_body = await response.get("body").json()
+
+        # Validate response structure
+        if not response_body or "embedding" not in response_body:
+            raise BedrockError(
+                f"Invalid embedding response structure for text: {text[:50]}..."
+            )
+
+        embedding = response_body["embedding"]
+        if not embedding:
+            raise BedrockError(f"Received empty embedding for text: {text[:50]}...")
+
+        return embedding
+
+    except Exception as e:
+        # Convert to appropriate exception type
+        _handle_bedrock_exception(e, "Bedrock embedding (amazon, text chunk)")
+
+
 @wrap_embedding_func_with_attrs(
     embedding_dim=1024, max_token_size=8192, model_name="amazon.titan-embed-text-v2:0"
 )
 @retry(
     stop=stop_after_attempt(5),
     wait=wait_exponential(multiplier=1, min=4, max=60),
-    retry=(
-        retry_if_exception_type(BedrockRateLimitError)
-        | retry_if_exception_type(BedrockConnectionError)
-        | retry_if_exception_type(BedrockTimeoutError)
-    ),
+    retry=retry_if_exception(_embed_retry_unspent),
     # Surface the last attempt's own exception rather than tenacity.RetryError.
     reraise=True,
 )
@@ -598,12 +710,24 @@ async def bedrock_embed(
     *,
     embedding_dim: int | None = None,
     timeout: float | None = None,
+    base_model: str | None = None,
 ) -> np.ndarray:
     """Generate embeddings with Amazon Bedrock Runtime.
 
-    ``embedding_dim`` requests an output dimension for Titan V2 only.
-    Titan V1 and Cohere keep their model-defined dimensions. The API server
+    ``embedding_dim`` requests an output dimension from Titan V2
+    (``dimensions``) and Cohere Embed v4 (``output_dimension``: 256, 512,
+    1024 or 1536); Bedrock rejects a value the model does not offer. Titan V1
+    and Cohere Embed v3 keep their model-defined dimensions. The API server
     forwards this option when ``EMBEDDING_SEND_DIM=true``.
+
+    The request body depends on the model behind ``model``, which must be one
+    of: a model ID (``cohere.embed-v4:0``), a system inference profile ID
+    (``us.cohere.embed-v4:0``), or an ARN ending in either. An ARN ending in
+    an opaque ID (application inference profile, provisioned throughput)
+    needs ``base_model``: the model ID it serves, in any of those forms
+    (``amazon.titan-embed-text-v2:0``). ``model`` is still what Bedrock is
+    called with. Without it such an ARN is rejected before any request. The
+    API server reads ``base_model`` from ``BEDROCK_EMBEDDING_BASE_MODEL``.
 
     ``timeout`` (seconds) maps to botocore ``connect_timeout`` and
     ``read_timeout``. None (the default) uses LightRAG's
@@ -642,64 +766,58 @@ async def bedrock_embed(
             aws_secret_access_key=aws_secret_access_key,
             aws_session_token=aws_session_token,
             timeout=embedding_timeout(timeout),
+            sdk_retries=False,
         ),
     ) as bedrock_async_client:
         try:
-            if (model_provider := model.split(".")[0]) == "amazon":
+            # ARNs can end in a model ID, and cross-region IDs prefix the provider.
+            # ``base_model`` names the model behind an opaque ARN; ``model`` is
+            # still the ID Bedrock is called with.
+            model_id = (base_model or model).rsplit("/", 1)[-1]
+            model_parts = model_id.split(".", 2)
+            model_provider = model_parts[0]
+            supported_providers = ("amazon", "cohere")
+            if (
+                len(model_parts) == 3
+                and model_provider not in supported_providers
+                and model_parts[1] in supported_providers
+            ):
+                model_provider = model_parts[1]
+
+            if model_provider == "amazon":
+                # Titan takes one text per request, and botocore's retries are
+                # off, so each request is retried on its own with this
+                # function's own policy: retrying the batch would resend the
+                # texts already embedded. The error that exhausts a request's
+                # retries is marked so that the batch is not retried as well.
+                request_retrying = bedrock_embed.func.retry.copy()
                 embed_texts = []
                 for text in texts:
                     try:
-                        if "v2" in model:
-                            request_body: dict[str, Any] = {
-                                "inputText": text,
-                                "embeddingTypes": ["float"],
-                            }
-                            if embedding_dim is not None:
-                                request_body["dimensions"] = embedding_dim
-                            body = json.dumps(request_body)
-                        elif "v1" in model:
-                            body = json.dumps({"inputText": text})
-                        else:
-                            raise BedrockError(f"Model {model} is not supported!")
-
-                        response = await bedrock_async_client.invoke_model(
-                            modelId=model,
-                            body=body,
-                            accept="application/json",
-                            contentType="application/json",
+                        embedding = await request_retrying(
+                            _titan_embed_one,
+                            bedrock_async_client,
+                            model,
+                            model_id,
+                            text,
+                            embedding_dim,
                         )
-
-                        response_body = await response.get("body").json()
-
-                        # Validate response structure
-                        if not response_body or "embedding" not in response_body:
-                            raise BedrockError(
-                                f"Invalid embedding response structure for text: {text[:50]}..."
-                            )
-
-                        embedding = response_body["embedding"]
-                        if not embedding:
-                            raise BedrockError(
-                                f"Received empty embedding for text: {text[:50]}..."
-                            )
-
-                        embed_texts.append(embedding)
-
-                    except Exception as e:
-                        # Convert to appropriate exception type
-                        _handle_bedrock_exception(
-                            e, "Bedrock embedding (amazon, text chunk)"
-                        )
+                    except _RETRYABLE_BEDROCK_ERRORS as e:
+                        e._bedrock_retries_spent = True
+                        raise
+                    embed_texts.append(embedding)
 
             elif model_provider == "cohere":
                 try:
-                    body = json.dumps(
-                        {
-                            "texts": texts,
-                            "input_type": "search_document",
-                            "truncate": "NONE",
-                        }
-                    )
+                    request_body = {
+                        "texts": texts,
+                        "input_type": "search_document",
+                        "truncate": "NONE",
+                    }
+                    # Embed v3 has one fixed dimension, so only v4 gets the field.
+                    if embedding_dim is not None and "embed-v4" in model_id:
+                        request_body["output_dimension"] = embedding_dim
+                    body = json.dumps(request_body)
 
                     response = await bedrock_async_client.invoke_model(
                         modelId=model,
@@ -717,9 +835,13 @@ async def bedrock_embed(
                         )
 
                     embeddings = response_body["embeddings"]
+                    if isinstance(embeddings, dict):
+                        # Embed v4 keys its vectors by embedding type.
+                        embeddings = embeddings.get("float")
                     if not embeddings or len(embeddings) != len(texts):
                         raise BedrockError(
-                            f"Invalid embeddings count: expected {len(texts)}, got {len(embeddings) if embeddings else 0}"
+                            f"Invalid embeddings count: expected {len(texts)} "
+                            f"float vectors, got {len(embeddings) if embeddings else 0}"
                         )
 
                     embed_texts = embeddings
@@ -730,7 +852,13 @@ async def bedrock_embed(
 
             else:
                 raise BedrockError(
-                    f"Model provider '{model_provider}' is not supported!"
+                    f"Cannot tell the embedding provider of Bedrock model "
+                    f"'{base_model or model}': expected an amazon or cohere "
+                    "model ID, optionally with an inference-profile prefix or "
+                    "as an ARN ending in it. For an ARN ending in an opaque ID "
+                    "(application inference profile, provisioned throughput), "
+                    "set BEDROCK_EMBEDDING_BASE_MODEL (base_model) to the "
+                    "model ID it serves."
                 )
 
             # Final validation

@@ -109,6 +109,7 @@
       "generalError": "上传失败\n{{error}}",
       "fileTypes": "支持的文件类型：{{types}}",
       "fileUploader": {
+        "uploadProgress": "{{name}} 的上传进度",
         "singleFileLimit": "一次只能上传一个文件",
         "maxFilesLimit": "最多只能上传 {{count}} 个文件",
         "fileRejected": "文件 {{name}} 被拒绝",
@@ -122,6 +123,7 @@
       }
     },
     "documentManager": {
+      "selectDocument": "选择文档 {{name}}",
       "title": "文档管理",
       "scanButton": "扫描/重试",
       "scanTooltip": "扫描处理输入目录中的文档，同时重新处理所有失败的文档",
@@ -188,6 +190,9 @@
       }
     },
     "pipelineStatus": {
+      "positionLeft": "左对齐",
+      "positionCenter": "居中对齐",
+      "positionRight": "右对齐",
       "title": "流水线状态",
       "busy": "流水线忙碌",
       "cancellationRequested": "取消请求",
@@ -447,7 +452,12 @@
       "queryModePrefixInvalid": "无效的查询模式前缀。请使用：/<模式> [空格] 查询内容",
       "queryEmpty": "发送前请先输入问题。",
       "queryTooShort": "查询内容太短。请至少输入 3 个英文字符或等效组合；每个中日韩字符按 2 个英文字符计算。",
-      "dismissError": "关闭错误提示"
+      "dismissError": "关闭错误提示",
+      "clearConfirmTitle": "清空对话？",
+      "clearConfirmDescription": "此操作将删除所有消息和已保存的聊天历史，且无法撤销。",
+      "clearConfirmCancel": "取消",
+      "clearConfirmButton": "清空对话",
+      "conversationLabel": "对话"
     },
     "querySettings": {
       "parametersTitle": "参数",

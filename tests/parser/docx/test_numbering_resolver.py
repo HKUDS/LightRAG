@@ -20,6 +20,8 @@ behaviour rather than the XML parsers.
 
 from __future__ import annotations
 
+import zipfile
+
 import pytest
 from lxml import etree
 
@@ -325,6 +327,87 @@ def test_resolve_ilvl_by_pstyle_walks_basedon_ancestors() -> None:
     assert r._resolve_ilvl_by_pstyle("100", "Child") == 3
     # no link for H4 → None
     assert r._resolve_ilvl_by_pstyle("100", "H4") is None
+
+
+def _restart_lvl(ilvl: int, restart: str | None) -> str:
+    """A decimal w:lvl whose template shows every level down to ``ilvl``."""
+    text = ".".join(f"%{j + 1}" for j in range(ilvl + 1)) + "."
+    restart_xml = "" if restart is None else f'<w:lvlRestart w:val="{restart}"/>'
+    return (
+        f'<w:lvl w:ilvl="{ilvl}"><w:start w:val="1"/><w:numFmt w:val="decimal"/>'
+        f'{restart_xml}<w:lvlText w:val="{text}"/></w:lvl>'
+    )
+
+
+_DEFAULT_RESTART = (
+    "1.",
+    "1.1.",
+    "1.1.1.",
+    "1.2.",
+    "1.2.1.",
+    "2.",
+    "2.1.1.",
+    "2.1.1.1.",
+)
+_NEVER_RESTART = ("1.", "1.1.", "1.1.1.", "1.2.", "1.2.2.", "2.", "2.1.3.", "2.1.3.1.")
+
+
+# Expected labels are Word for Mac's rendering of the same lists.
+@pytest.mark.parametrize(
+    ("restart", "override", "expected"),
+    [
+        pytest.param(None, None, _DEFAULT_RESTART, id="absent-restarts-after-any"),
+        pytest.param("0", None, _NEVER_RESTART, id="zero-never-restarts"),
+        pytest.param(
+            "1",
+            None,
+            ("1.", "1.1.", "1.1.1.", "1.2.", "1.2.2.", "2.", "2.1.1.", "2.1.1.1."),
+            id="below-level-restarts-after-levels-1-to-n",
+        ),
+        pytest.param(
+            "2",
+            None,
+            ("1.", "1.1.", "", "1.2.", "", "2.", "", "2.1..1."),
+            id="naming-parent-hides-level",
+        ),
+        pytest.param(
+            "3",
+            None,
+            ("1.", "1.1.", "", "1.2.", "", "2.", "", "2.1..1."),
+            id="naming-itself-hides-level",
+        ),
+        pytest.param("4", None, _NEVER_RESTART, id="beyond-itself-never-restarts"),
+        pytest.param("x", None, _DEFAULT_RESTART, id="non-integer-ignored"),
+        pytest.param("-1", None, _DEFAULT_RESTART, id="negative-ignored"),
+        pytest.param("0", "", _NEVER_RESTART, id="num-override-ignored"),
+    ],
+)
+def test_lvl_restart_selects_which_higher_levels_reset(
+    tmp_path, restart, override, expected
+) -> None:
+    # Read from a real numbering.xml so the w:lvlRestart parse is covered too.
+    lvls = "".join(_restart_lvl(i, restart if i == 2 else None) for i in range(4))
+    override_xml = (
+        ""
+        if override is None
+        else '<w:lvlOverride w:ilvl="2">'
+        + _restart_lvl(2, override or None)
+        + "</w:lvlOverride>"
+    )
+    path = tmp_path / "restart.docx"
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr(
+            "word/numbering.xml",
+            f'<w:numbering xmlns:w="{W}"><w:abstractNum w:abstractNumId="1">'
+            f'{lvls}</w:abstractNum><w:num w:numId="1">'
+            f'<w:abstractNumId w:val="1"/>{override_xml}</w:num></w:numbering>',
+        )
+    r = NumberingResolver(str(path))
+
+    sequence = (0, 1, 2, 1, 2, 0, 2, 3)
+    labels = tuple(r.get_label(_para(num_id="1", ilvl=i)) for i in sequence)
+
+    assert labels == expected
 
 
 # ---------------------------------------------------------------------------

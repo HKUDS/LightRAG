@@ -15,3 +15,8 @@
       start_period: 10s
     stop_grace_period: 30s
     restart: unless-stopped
+    # APOC core ships in the image (labs/), so this installs it without a
+    # download. get_knowledge_graph needs apoc.path.subgraphAll; without it,
+    # it falls back to a plain-Cypher walk that caps each node's neighbor scan.
+    environment:
+      NEO4J_PLUGINS: '["apoc"]'

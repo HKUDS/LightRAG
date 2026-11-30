@@ -1,7 +1,7 @@
 """Offline tests for Anthropic token usage tracking."""
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -35,16 +35,76 @@ class _Stream:
             raise StopAsyncIteration from exc
 
 
-async def test_non_streaming_usage_is_tracked_without_reaching_sdk():
+_CACHED_SYSTEM = [
+    {"type": "text", "text": "rules", "cache_control": {"type": "ephemeral"}}
+]
+
+
+@pytest.mark.parametrize(
+    (
+        "cache_creation",
+        "cache_read",
+        "prompt_tokens",
+        "cache_counts",
+        "cache_system_prompt",
+        "system_prompt",
+        "expected_system",
+    ),
+    [
+        pytest.param(
+            3,
+            2,
+            15,
+            {"cached_prompt_tokens": 2, "cache_creation_tokens": 3},
+            True,
+            "rules",
+            _CACHED_SYSTEM,
+            id="cache-counts-reported-breakpoint-on-system",
+        ),
+        pytest.param(
+            0,
+            0,
+            10,
+            {"cached_prompt_tokens": 0, "cache_creation_tokens": 0},
+            False,
+            "rules",
+            "rules",
+            id="reported-zero-is-kept-plain-system",
+        ),
+        pytest.param(
+            None,
+            None,
+            10,
+            {},
+            True,
+            None,
+            None,
+            id="not-reported-is-left-out-no-system",
+        ),
+    ],
+)
+async def test_non_streaming_usage_is_tracked_without_reaching_sdk(
+    cache_creation,
+    cache_read,
+    prompt_tokens,
+    cache_counts,
+    cache_system_prompt,
+    system_prompt,
+    expected_system,
+):
     tracker = TokenTracker()
+    # Spy on the raw payload: TokenTracker drops a None cache count, so only
+    # the payload shows whether an unreported count was left out.
+    add_usage = MagicMock(wraps=tracker.add_usage)
+    tracker.add_usage = add_usage
     response = SimpleNamespace(
         content=[SimpleNamespace(type="text", text="answer")],
         stop_reason="end_turn",
         usage=_usage(
             input_tokens=10,
             output_tokens=4,
-            cache_creation=3,
-            cache_read=2,
+            cache_creation=cache_creation,
+            cache_read=cache_read,
         ),
     )
     create = AsyncMock(return_value=response)
@@ -57,18 +117,33 @@ async def test_non_streaming_usage_is_tracked_without_reaching_sdk():
         result = await anthropic_complete_if_cache(
             model="claude-test",
             prompt="hello",
+            system_prompt=system_prompt,
             api_key="test-key",
             token_tracker=tracker,
+            cache_system_prompt=cache_system_prompt,
         )
 
     assert result == "answer"
-    assert tracker.get_usage() == {
-        "prompt_tokens": 15,
+    assert add_usage.call_args.args[0] == {
+        "prompt_tokens": prompt_tokens,
         "completion_tokens": 4,
-        "total_tokens": 19,
-        "call_count": 1,
+        "total_tokens": prompt_tokens + 4,
+        **cache_counts,
     }
-    assert "token_tracker" not in create.await_args.kwargs
+    assert tracker.get_usage() == {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": 4,
+        "total_tokens": prompt_tokens + 4,
+        "call_count": 1,
+        **cache_counts,
+    }
+    sent = create.await_args.kwargs
+    assert sent.get("system") == expected_system
+    # The breakpoint goes on the system prompt only: the per-chunk user
+    # message is sent unmarked.
+    assert sent["messages"] == [{"role": "user", "content": "hello"}]
+    assert "token_tracker" not in sent
+    assert "cache_system_prompt" not in sent
 
 
 async def test_image_inputs_keeps_its_position_ahead_of_token_tracker():
@@ -158,6 +233,8 @@ async def test_streaming_usage_is_tracked_after_full_consumption():
         "completion_tokens": 5,
         "total_tokens": 18,
         "call_count": 1,
+        "cached_prompt_tokens": 3,
+        "cache_creation_tokens": 2,
     }
     assert "token_tracker" not in create.await_args.kwargs
     stream.close.assert_awaited_once()

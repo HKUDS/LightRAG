@@ -849,6 +849,7 @@ class BedrockLLMOptions(BindingOptions):
     top_p: float = 1.0
     stop_sequences: List[str] = field(default_factory=list)
     extra_fields: dict = None  # Converse API additionalModelRequestFields
+    cache_system_prompt: bool = False
 
     _help: ClassVar[dict[str, str]] = {
         "temperature": "Controls randomness (0.0-1.0 for most Bedrock models)",
@@ -856,6 +857,7 @@ class BedrockLLMOptions(BindingOptions):
         "top_p": "Nucleus sampling parameter (0.0-1.0)",
         "stop_sequences": "Stop sequences (JSON array of strings, e.g., '[\"</s>\"]')",
         "extra_fields": 'Model-specific request fields forwarded as Converse API additionalModelRequestFields (JSON dict, e.g., \'{"reasoning_config": {"type": "enabled"}}\')',
+        "cache_system_prompt": "Put a Converse cachePoint after the system prompt (prompt caching). Set it for the extract role only (EXTRACT_BEDROCK_LLM_CACHE_SYSTEM_PROMPT) and only for a model that supports Bedrock prompt caching",
     }
 
 
