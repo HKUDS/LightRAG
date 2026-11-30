@@ -405,7 +405,7 @@ def _content_policy_reason(payload: Any) -> str | None:
 
     Two surfaces carry a verdict: ``prompt_feedback.block_reason`` (the prompt
     was rejected before generation, so candidates may be absent) and a
-    safety-family ``candidates[0].finish_reason`` (generation was stopped by
+    safety-family ``finish_reason`` on any candidate (generation was stopped by
     policy). Both are deterministic for a given prompt, so callers raise the
     non-retryable ``ContentPolicyViolationError`` rather than retrying or
     returning flagged text. Returns a reason descriptor naming the verdict, or
@@ -424,9 +424,10 @@ def _content_policy_reason(payload: Any) -> str | None:
         name = getattr(block_reason, "name", block_reason)
         return f"prompt_feedback.block_reason={name}"
 
-    candidates = getattr(payload, "candidates", None)
-    if candidates:
-        finish_reason = getattr(candidates[0], "finish_reason", None)
+    # Every candidate, not just the first: _extract_response_text joins the
+    # text of all of them, so one flagged candidate taints the result.
+    for candidate in getattr(payload, "candidates", None) or []:
+        finish_reason = getattr(candidate, "finish_reason", None)
         if finish_reason in _SAFETY_FINISH_REASONS:
             name = getattr(finish_reason, "name", finish_reason)
             return f"finish_reason={name}"

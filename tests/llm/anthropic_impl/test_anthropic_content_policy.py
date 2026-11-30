@@ -14,6 +14,7 @@ import pytest
 
 from lightrag.exceptions import ContentPolicyViolationError
 from lightrag.llm.anthropic import anthropic_complete_if_cache
+from tests.llm.anthropic_impl.test_anthropic_token_usage import _Stream
 
 pytestmark = pytest.mark.offline
 
@@ -23,21 +24,6 @@ def _make_client(payload) -> SimpleNamespace:
         messages=SimpleNamespace(create=AsyncMock(return_value=payload)),
         close=AsyncMock(),
     )
-
-
-class _Stream:
-    def __init__(self, events):
-        self._events = iter(events)
-        self.close = AsyncMock()
-
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
-        try:
-            return next(self._events)
-        except StopIteration as exc:
-            raise StopAsyncIteration from exc
 
 
 @pytest.mark.asyncio

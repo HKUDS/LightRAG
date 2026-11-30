@@ -126,12 +126,17 @@ async def test_safety_finish_reason_with_partial_text_raises_not_returns(
 ):
     """A policy stop is not caller-budget truncation: flagged partial text must
     never be returned or cached as a complete answer, so it raises even though
-    the response carries usable-looking text."""
+    the response carries usable-looking text. The flagged candidate is the
+    SECOND of two (candidate_count > 1): the text extractor joins every
+    candidate, so every candidate's finish_reason is checked."""
     gemini_module = _load_gemini_module(monkeypatch, request)
     _no_backoff(monkeypatch, gemini_module)
-    client, calls = _counting_client(
-        _make_response(regular_text="flagged partial answer", finish_reason="SAFETY")
+    response = _make_response(regular_text="clean answer", finish_reason="STOP")
+    flagged = _make_response(
+        regular_text="flagged partial answer", finish_reason="SAFETY"
     )
+    response.candidates.append(flagged.candidates[0])
+    client, calls = _counting_client(response)
     monkeypatch.setattr(gemini_module, "_get_gemini_client", lambda *args: client)
 
     with pytest.raises(ContentPolicyViolationError) as excinfo:

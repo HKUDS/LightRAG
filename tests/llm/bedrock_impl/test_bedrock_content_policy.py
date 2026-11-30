@@ -17,6 +17,7 @@ from tenacity import wait_none
 
 from lightrag.exceptions import ContentPolicyViolationError
 from lightrag.llm.bedrock import bedrock_complete_if_cache
+from tests.llm.bedrock_impl.test_bedrock_token_usage import _EventStream
 
 pytestmark = pytest.mark.offline
 
@@ -246,24 +247,6 @@ async def test_guardrail_anonymize_returns_masked_content():
 
     assert result == "Hello [NAME]."
     assert len(calls) == 1
-
-
-class _EventStream:
-    def __init__(self, events):
-        self._events = iter(events)
-        self.closed = False
-
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
-        try:
-            return next(self._events)
-        except StopIteration as exc:
-            raise StopAsyncIteration from exc
-
-    def close(self):
-        self.closed = True
 
 
 class _StreamingClient:
