@@ -7,14 +7,19 @@ offline CI job with no network and no API key.
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
+from openai import APIError, BadRequestError, PermissionDeniedError
 from tenacity import wait_none
 
-from lightrag.exceptions import EmptyTruncatedResponseError
+from lightrag.exceptions import ContentPolicyViolationError, EmptyTruncatedResponseError
 from lightrag.llm.openai_responses import (
     InvalidResponseError,
     ResponseRefusedError,
     openai_responses_complete_if_cache,
+)
+from tests.llm.openai_impl.test_openai_stream_generatorexit_cot_cleanup import (
+    _FailingOpenAIStream,
 )
 from lightrag.utils import TruncatedResponse, is_truncated_response
 
@@ -632,14 +637,15 @@ def _incomplete(reason: str, usage: Any = None) -> SimpleNamespace:
 async def test_streaming_non_budget_incomplete_terminal_raises(monkeypatch):
     """`response.incomplete` also covers stops that are not token-limit
     truncation. Without a branch of its own, a content-filtered stream with no
-    text ends successfully and empty."""
+    text ends successfully and empty. A content_filter stop is a provider
+    moderation verdict, so it raises the non-retryable typed error."""
     _patch_client(
         monkeypatch, _FakeStream([_incomplete("content_filter", _usage(3, 0))])
     )
 
     result = await openai_responses_complete_if_cache("gpt-5.6", "hi", stream=True)
 
-    with pytest.raises(InvalidResponseError) as excinfo:
+    with pytest.raises(ContentPolicyViolationError) as excinfo:
         await _collect(result)
     assert "content_filter" in str(excinfo.value)
 
@@ -660,7 +666,7 @@ async def test_streaming_non_budget_incomplete_is_not_masked_by_partial_text(
     result = await openai_responses_complete_if_cache("gpt-5.6", "hi", stream=True)
 
     chunks: list[str] = []
-    with pytest.raises(InvalidResponseError):
+    with pytest.raises(ContentPolicyViolationError):
         async for chunk in result:
             chunks.append(chunk)
     assert "".join(chunks) == "par"
@@ -680,7 +686,7 @@ async def test_streaming_non_budget_incomplete_still_counts_usage(monkeypatch):
         token_tracker=SimpleNamespace(add_usage=recorded.append),
     )
 
-    with pytest.raises(InvalidResponseError):
+    with pytest.raises(ContentPolicyViolationError):
         await _collect(result)
     # The attempt spent its budget whether or not the output was usable.
     assert recorded == [{"prompt_tokens": 4, "completion_tokens": 1, "total_tokens": 5}]
@@ -1011,20 +1017,37 @@ async def test_refusal_content_part_raises_rather_than_reporting_empty_output(
     assert "I will not answer that" in str(error)
 
 
-async def test_non_budget_incomplete_status_raises(monkeypatch):
+@pytest.mark.parametrize(
+    "reason, error_cls, attempts",
+    [
+        # A provider moderation verdict: the non-retryable typed error.
+        pytest.param("content_filter", ContentPolicyViolationError, 1, id="policy"),
+        # Any other non-budget stop keeps the retryable InvalidResponseError.
+        pytest.param("upstream_stop", InvalidResponseError, 3, id="other-stop"),
+    ],
+)
+async def test_non_budget_incomplete_status_raises(
+    monkeypatch, reason, error_cls, attempts
+):
     """The non-streaming sibling of the stopped terminal: content on a payload
-    stopped by a content filter is the tail of a generation that did not
+    stopped for a non-budget reason is the tail of a generation that did not
     finish, so returning it would present it as a complete answer."""
-    payload = _response(
-        output=[_message("partial")],
-        status="incomplete",
-        incomplete_reason="content_filter",
+    client = _patch_client(
+        monkeypatch,
+        _response(
+            output=[_message("partial")],
+            status="incomplete",
+            incomplete_reason=reason,
+        ),
     )
 
-    error = await _non_streaming_failure(monkeypatch, payload)
+    with pytest.raises(error_cls) as excinfo:
+        await openai_responses_complete_if_cache("gpt-5.6", "hi")
 
-    assert isinstance(error, InvalidResponseError)
-    assert "content_filter" in str(error)
+    assert type(excinfo.value) is error_cls
+    assert reason in str(excinfo.value)
+    assert len(client.responses.calls) == attempts
+    assert client.closed
 
 
 async def test_budget_truncation_still_returns_its_partial_content(monkeypatch):
@@ -1090,3 +1113,78 @@ async def test_streaming_completed_with_reasoning_only_does_not_raise(monkeypatc
     )
 
     assert await _collect(result) == "<think>trace</think>"
+
+
+# --------------------------------------------------------------------------
+# Content-moderation verdicts (ContentPolicyViolationError)
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "status, error_cls, body",
+    [
+        # DashScope: the BadRequestError branch.
+        pytest.param(
+            400,
+            BadRequestError,
+            {
+                "code": "data_inspection_failed",
+                "type": "invalid_request_error",
+                "message": "Input data may contain inappropriate content.",
+            },
+            id="dashscope-400",
+        ),
+        # Baidu Qianfan: a 403 verdict reaches the generic except branch.
+        pytest.param(
+            403,
+            PermissionDeniedError,
+            {
+                "code": "system_unsafe",
+                "type": "unsafe_request",
+                "message": "system message contains inappropriate content",
+            },
+            id="qianfan-403",
+        ),
+    ],
+)
+async def test_policy_status_error_fails_after_one_attempt(
+    monkeypatch, status, error_cls, body
+):
+    """Each except branch classifies a moderation verdict once, keeping the
+    provider's reason."""
+    request = httpx.Request("POST", "https://proxy.example/v1/responses")
+    response = httpx.Response(status_code=status, request=request)
+    error = error_cls(f"Error code: {status} - {body}", response=response, body=body)
+    client = _patch_client(monkeypatch, error)
+
+    with pytest.raises(ContentPolicyViolationError) as excinfo:
+        await openai_responses_complete_if_cache("gpt-5.6", "hi")
+
+    assert len(client.responses.calls) == 1
+    assert "inappropriate content" in str(excinfo.value)
+    assert client.closed
+
+
+async def test_streaming_mid_stream_policy_apierror_raises(monkeypatch):
+    """The streaming except branch must classify a mid-stream moderation
+    APIError too; partial text already yielded is preserved, cleanup runs."""
+    body = {
+        "code": "data_inspection_failed",
+        "message": "Output data may contain inappropriate content.",
+    }
+    request = httpx.Request("POST", "https://proxy.example/v1/responses")
+    error = APIError(f"Error code: 400 - {body}", request=request, body=body)
+    stream = _FailingOpenAIStream([_delta("response.output_text.delta", "par")], error)
+    client = _patch_client(monkeypatch, stream)
+
+    result = await openai_responses_complete_if_cache("gpt-5.6", "hi", stream=True)
+
+    chunks: list[str] = []
+    with pytest.raises(ContentPolicyViolationError) as excinfo:
+        async for chunk in result:
+            chunks.append(chunk)
+
+    assert "".join(chunks) == "par"
+    assert "inappropriate content" in str(excinfo.value)
+    stream.aclose.assert_awaited()
+    assert client.closed

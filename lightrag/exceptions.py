@@ -97,6 +97,43 @@ class ReasoningOnlyResponseError(RuntimeError):
     """
 
 
+class ContentPolicyViolationError(RuntimeError):
+    """A provider-side content-moderation verdict rejected the request or output.
+
+    Raised by the provider bindings when a documented moderation signal is
+    present: a verdict error code (HTTP 400/403 or an in-band stream error),
+    a moderation ``finish_reason`` / ``stop_reason`` / ``block_reason``, with
+    or without partial text. The provider's reason is preserved in the
+    message. Which signals count, per provider, and which look-alikes do not
+    (moderation-service outages stay retryable) is
+    docs/design/LLMContentModeration.md.
+
+    Deliberately absent from every binding's retry predicate, like
+    ``ResponseRefusedError``: the verdict is deterministic for a given prompt,
+    so repeating the same prompt buys the same verdict at full price. A caller
+    that wants another attempt must change the input.
+
+    Distinct from its neighbours:
+
+    - ``ResponseRefusedError`` is the model's own refusal text (Responses
+      API); this is the provider's moderation layer or safety classifier,
+      which can flag input the model never saw.
+    - ``EmptyTruncatedResponseError`` is the caller's token budget stopping
+      generation, and partial output there is salvageable because the stop was
+      the caller's own limit. A policy stop is not truncation: flagged partial
+      text must never be returned or cached as a complete answer.
+
+    Message-only constructor (a single positional string): ``lightrag.utils``
+    re-raises binding errors as ``type(e)(error_msg)`` and
+    ``create_prefixed_exception`` reconstructs via ``type(e)(*args)``, so
+    keyword-only structured fields would degrade to ``TypeError`` and lose the
+    type in doc_status.
+
+    Streaming may raise after partial text was already yielded — accepted
+    residue: the error tells the consumer the answer is flagged/incomplete.
+    """
+
+
 class EmptySummaryResponseError(RuntimeError):
     """An entity or relation description summary that came back empty.
 

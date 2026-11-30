@@ -21,7 +21,7 @@ from anthropic import (
     RateLimitError,
     APITimeoutError,
 )
-from lightrag.exceptions import EmptyTruncatedResponseError
+from lightrag.exceptions import ContentPolicyViolationError, EmptyTruncatedResponseError
 from lightrag.llm_roles import apply_llm_timeout
 from lightrag.utils import (
     empty_length_truncated_hint,
@@ -64,7 +64,28 @@ class InvalidResponseError(Exception):
 # permanent spend-stop 429s fast, which the body-blind SDK loop cannot. This
 # binding has no such classification to protect, and the SDK's
 # ``x-should-retry`` / ``retry-after`` handling is worth keeping.
+#
+# ContentPolicyViolationError is deliberately absent from every retry path: the
+# SDK only retries transport/status failures, never a successful response, so
+# the post-response moderation verdicts classified below fail once by design.
 _DEFAULT_MAX_RETRIES = 4
+
+
+def _refusal_error(stop_details: Any) -> ContentPolicyViolationError:
+    """Build the error for ``stop_reason="refusal"``, naming the category.
+
+    ``stop_details`` (``{type: "refusal", category, explanation}``) is absent on
+    older API versions; the category is reported only when present.
+    """
+    category = getattr(stop_details, "category", None)
+    if category is None and isinstance(stop_details, dict):
+        category = stop_details.get("category")
+    detail = "stop_reason=refusal"
+    if category:
+        detail = f"{detail}, category={category}"
+    return ContentPolicyViolationError(
+        f"Anthropic API refused to generate a response ({detail})"
+    )
 
 
 def _tracker_usage(read: Any) -> dict[str, int]:
@@ -335,6 +356,11 @@ async def anthropic_complete_if_cache(
             ]
             content = "".join(text_blocks) if text_blocks else None
             stop_reason = getattr(response, "stop_reason", None)
+            if stop_reason == "refusal":
+                # Anthropic's safety classifiers declined. Raised regardless of
+                # any text that survived: flagged partial output must never be
+                # returned or cached as a complete answer.
+                raise _refusal_error(getattr(response, "stop_details", None))
             hit_context_limit = stop_reason == "model_context_window_exceeded"
             truncated = stop_reason == "max_tokens" or hit_context_limit
             if content is None or (truncated and not content.strip()):
@@ -404,6 +430,15 @@ async def anthropic_complete_if_cache(
                         value = getattr(usage, field, None)
                         if value is not None:
                             usage_counts[field] = value
+                # ``message_delta`` carries the terminal stop_reason. Raise
+                # before yielding more text: a refusal must reach the consumer
+                # as an error, never as a completed stream.
+                delta = getattr(event, "delta", None)
+                if getattr(delta, "stop_reason", None) == "refusal":
+                    # The request is billed: count what it spent first.
+                    if token_tracker and usage_counts:
+                        token_tracker.add_usage(_tracker_usage(usage_counts.get))
+                    raise _refusal_error(getattr(delta, "stop_details", None))
                 content = (
                     event.delta.text
                     if hasattr(event, "delta")
