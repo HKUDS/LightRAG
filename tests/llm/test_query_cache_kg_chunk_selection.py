@@ -181,18 +181,23 @@ async def test_retrieval_settings_partition_answer_cache(
 @pytest.mark.offline
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "mode,first_reranker,second_reranker",
+    "mode,first_reranker,second_reranker,second_min_score",
     [
-        pytest.param("local", None, None, id="kg"),
-        pytest.param("naive", _rerank, _rerank, id="naive-reranker"),
+        pytest.param("local", None, None, 0.0, id="kg"),
+        pytest.param("naive", _rerank, _rerank, 0.0, id="naive-reranker"),
         # A failed rerank leaves the retrieval order, the context of no
         # reranker, so it shares that key.
-        pytest.param("local", None, _failing_rerank, id="kg-failed-rerank"),
-        pytest.param("naive", None, _failing_rerank, id="naive-failed-rerank"),
+        pytest.param("local", None, _failing_rerank, 0.0, id="kg-failed-rerank"),
+        pytest.param("naive", None, _failing_rerank, 0.0, id="naive-failed-rerank"),
+        # The fallback chunks carry no rerank score, so a cutoff above the
+        # 1.0 an unscored chunk is read as must not drop them.
+        pytest.param(
+            "naive", None, _failing_rerank, 1.5, id="naive-failed-high-cutoff"
+        ),
     ],
 )
 async def test_same_retrieval_settings_still_hit_answer_cache(
-    mode, first_reranker, second_reranker, stub_query_context
+    mode, first_reranker, second_reranker, second_min_score, stub_query_context
 ):
     model = _Model()
     config = _config(model)
@@ -202,11 +207,13 @@ async def test_same_retrieval_settings_still_hit_answer_cache(
     first = await _run(config, cache, mode)
     calls_before = _failing_rerank.calls
     config["rerank_model_func"] = second_reranker
+    config["min_rerank_score"] = second_min_score
     second = await _run(config, cache, mode)
 
     if mode == "naive" and second_reranker is _failing_rerank:
         assert _failing_rerank.calls == calls_before + 1  # the fallback ran
 
+    assert second is not None
     assert first.content == second.content == "answer-1"
     assert model.calls == 1
     assert len([key for key in cache.store if ":query:" in key]) == 1

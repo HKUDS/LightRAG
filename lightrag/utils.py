@@ -7738,6 +7738,8 @@ async def process_chunks_unified(
     """
     Unified processing for text chunks: deduplication, chunk_top_k limiting, reranking, and token truncation.
 
+    The rerank score cutoff applies only when reranking produced a usable result.
+
     Args:
         query: Search query for reranking
         unique_chunks: List of deduplicated text chunks to process
@@ -7761,6 +7763,7 @@ async def process_chunks_unified(
     origin_count = len(unique_chunks)
 
     # 1. Apply reranking if enabled and query is provided
+    reranked = False
     if query_param.enable_rerank and query and unique_chunks:
         if progress_callback:
             await progress_callback("reranking")
@@ -7775,8 +7778,8 @@ async def process_chunks_unified(
         if rerank_outcome is not None:
             rerank_outcome["applied"] = reranked
 
-    # 2. Filter by minimum rerank score if reranking is enabled
-    if query_param.enable_rerank and unique_chunks:
+    # 2. Filter by minimum rerank score after a successful rerank
+    if reranked and unique_chunks:
         min_rerank_score = global_config.get("min_rerank_score", 0.5)
         if min_rerank_score > 0.0:
             original_count = len(unique_chunks)
