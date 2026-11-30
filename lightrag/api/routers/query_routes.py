@@ -1236,6 +1236,10 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                                                 "final_chunks_count": {
                                                     "type": "integer"
                                                 },
+                                                "rerank_applied": {
+                                                    "type": "boolean",
+                                                    "description": "Whether the chunks are in reranker order; false when reranking is off, no reranker is configured, or the reranker failed and retrieval order was kept",
+                                                },
                                             },
                                         },
                                     },
@@ -1305,6 +1309,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                                             "entities_after_truncation": 1,
                                             "relations_after_truncation": 1,
                                             "final_chunks_count": 1,
+                                            "rerank_applied": False,
                                         },
                                     },
                                 },
