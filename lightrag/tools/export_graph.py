@@ -23,12 +23,14 @@ Rules a caller must know:
   writers for a consistent export; otherwise the summary reports the nodes
   that vanished between the passes and the edges whose endpoint was not
   exported.
+- One export writes to a directory at a time: an OS lock on
+  ``.lightrag-export.lock`` is held from the existing-output check to
+  publication, and a second run into the same directory is refused.
 - Output files are written under a ``.partial`` name private to the run and
-  renamed only when the whole export succeeded, so overlapping runs never
-  share a staging file (the last to finish wins); an existing output is
-  refused unless
-  ``--overwrite`` is given. The two csv files are renamed one at a time, so a
-  failure between the renames leaves a mixed pair (and a non-zero exit).
+  renamed only when the whole export succeeded; an existing output is refused
+  unless ``--overwrite`` is given. The two csv files are renamed one at a
+  time, so a failure between the renames leaves a mixed pair (and a non-zero
+  exit).
 - Output stays standard: NaN / infinity become the JSON strings ``"NaN"`` /
   ``"Infinity"`` / ``"-Infinity"`` (counted), and a graphml node id with a
   character XML 1.0 cannot carry is refused rather than altered.
@@ -60,6 +62,7 @@ FORMAT_VERSION = 1
 DEFAULT_BATCH_SIZE = 500
 DEFAULT_OUTPUT_DIR = "./graph_export"
 MAX_REPORTED_EXAMPLES = 20
+LOCK_FILENAME = ".lightrag-export.lock"
 
 FORMATS = ("jsonl", "csv", "graphml")
 OUTPUT_FILES = {
@@ -423,7 +426,8 @@ class GraphmlWriter(_Writer):
         out.write(
             '  <key id="e_extra" for="edge" attr.name="extra" attr.type="string"/>\n'
         )
-        desc = escape(self._json(header))
+        # The header carries the workspace name, which may hold U+FFFE/U+FFFF.
+        desc = escape(self._text(self._json(header)))
         out.write(
             f'  <graph id="G" edgedefault="undirected">\n    <desc>{desc}</desc>\n'
         )
@@ -525,6 +529,37 @@ def _output_paths(output_dir: str, fmt: str) -> list[str]:
     return [os.path.join(output_dir, name) for name in OUTPUT_FILES[fmt]]
 
 
+def _claim_output_dir(output_dir: str) -> TextIO:
+    """Hold an OS lock on ``output_dir`` for this run, or refuse.
+
+    The lock is the kernel's (``flock`` / ``msvcrt.locking``, the primitive of
+    ``lightrag.kg.working_dir_lock``), so it dies with the process and never
+    needs cleaning up; the empty lock file stays in the directory.
+    """
+    from lightrag.kg.working_dir_lock import _try_lock
+    from lightrag.utils import logger
+
+    handle = open(os.path.join(output_dir, LOCK_FILENAME), "a+")
+    try:
+        locked = _try_lock(handle)
+    except OSError as exc:
+        logger.warning(
+            f"cannot lock {output_dir} ({exc}); do not run another export "
+            "into this directory at the same time"
+        )
+        return handle
+    except BaseException:
+        handle.close()
+        raise
+    if not locked:
+        handle.close()
+        raise ExportError(
+            f"another export is writing to {output_dir}; wait for it to "
+            "finish or choose another --output"
+        )
+    return handle
+
+
 async def export_graph(
     storage: Any,
     output_dir: str,
@@ -537,20 +572,42 @@ async def export_graph(
     """Export ``storage`` to ``output_dir`` and return what was written.
 
     Raises :class:`ExportError` for a refusal (unsupported backend, existing
-    output without ``overwrite``); on any failure the ``.partial`` files are
-    removed and no final file is created or replaced.
+    output without ``overwrite``, another export holding ``output_dir``); on
+    any failure the ``.partial`` files are removed and no final file is
+    created or replaced.
+
+    One export writes to a directory at a time: the lock is held from the
+    existing-output check to publication, so two runs can never interleave
+    the renames of a csv pair or both pass the check.
     """
     if fmt not in WRITERS:
         raise ExportError(f"unknown format {fmt!r}; choose one of {', '.join(FORMATS)}")
     if batch_size < 1:
         raise ExportError("batch size must be >= 1")
+    os.makedirs(output_dir, exist_ok=True)
+    lock = _claim_output_dir(output_dir)
+    try:
+        return await _export_claimed(
+            storage, output_dir, fmt, batch_size, overwrite, graph_storage_name
+        )
+    finally:
+        lock.close()  # closing the descriptor releases the lock
+
+
+async def _export_claimed(
+    storage: Any,
+    output_dir: str,
+    fmt: str,
+    batch_size: int,
+    overwrite: bool,
+    graph_storage_name: str | None,
+) -> ExportReport:
     finals = _output_paths(output_dir, fmt)
     existing = [p for p in finals if os.path.exists(p)]
     if existing and not overwrite:
         raise ExportError(
             f"output already exists: {', '.join(existing)}; pass --overwrite to replace it"
         )
-    os.makedirs(output_dir, exist_ok=True)
 
     report = ExportReport(
         graph_storage=graph_storage_name or type(storage).__name__,
@@ -566,9 +623,10 @@ async def export_graph(
         "exported_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 
-    # A name private to this run, created exclusively: two runs on the same
-    # directory must never write one staging file, or the slower run keeps
-    # writing into the file the faster one already published.
+    # A name private to this run, created exclusively: even where the
+    # directory lock is unavailable, two runs must never write one staging
+    # file, or the slower run keeps writing into the file the faster one
+    # already published.
     token = f"{os.getpid()}.{secrets.token_hex(4)}"
     partials = [f"{p}.{token}.partial" for p in finals]
     streams: list[TextIO] = []

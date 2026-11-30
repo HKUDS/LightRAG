@@ -96,6 +96,11 @@ class FakeGraph:
             yield [dict(e) for e in self._edges[i : i + batch_size]]
 
 
+def _outputs(out):
+    """Files in ``out`` besides the export's lock file, sorted."""
+    return sorted(p.name for p in out.iterdir() if p.name != eg.LOCK_FILENAME)
+
+
 def _strict(token):
     raise ValueError(f"non-standard JSON token {token}")
 
@@ -133,7 +138,7 @@ async def test_jsonl_keeps_every_property(tmp_path):
     assert edges == {_pair(s, t): p for s, t, p in _EDGES}
     assert (report.nodes, report.edges, report.consistent) == (5, 2, True)
     assert report.as_dict()["non_finite_floats_as_strings"] == 2
-    assert sorted(p.name for p in out.iterdir()) == ["graph.jsonl"]
+    assert _outputs(out) == ["graph.jsonl"]
 
 
 async def test_csv_fixed_columns_and_extra(tmp_path):
@@ -167,6 +172,7 @@ async def test_graphml_reads_back_and_reports_replaced_chars(tmp_path):
     nodes["ctrl"] = {"entity_id": "ctrl", "description": "bell\x07here"}
     edges = [{"source": s, "target": t, **p} for s, t, p in _EDGES]
     fake = FakeGraph(list(nodes), nodes, edges)
+    fake.workspace = "ws\ufffe"  # accepted by validate_workspace, not by XML
     out = tmp_path / "out"
 
     report = await eg.export_graph(fake, str(out), fmt="graphml")
@@ -177,7 +183,7 @@ async def test_graphml_reads_back_and_reports_replaced_chars(tmp_path):
     assert json.loads(graph.nodes["alice"]["extra"]) == {"rank_hint": "7"}
     assert graph.nodes["ctrl"]["description"] == "bell\ufffdhere"
     assert graph.edges["한국", "alice"]["weight"] == 1.5
-    assert report.replaced_xml_chars == 1
+    assert report.replaced_xml_chars == 2  # the description and the header
 
 
 async def test_graphml_refuses_a_node_id_xml_cannot_carry(tmp_path):
@@ -188,17 +194,20 @@ async def test_graphml_refuses_a_node_id_xml_cannot_carry(tmp_path):
 
     with pytest.raises(eg.ExportError, match="XML 1.0 cannot carry"):
         await eg.export_graph(fake, str(out), fmt="graphml")
-    assert list(out.iterdir()) == []
+    assert _outputs(out) == []
 
 
-async def test_overlapping_exports_never_share_a_staging_file(tmp_path):
+async def test_a_second_export_into_the_same_directory_is_refused(tmp_path):
     out = tmp_path / "out"
     inner = FakeGraph(["inner"], {"inner": {"entity_id": "inner"}}, [])
 
     class Outer(FakeGraph):
         async def iter_edges(self, batch_size):
-            # A second run starts and publishes while this one is writing.
-            await eg.export_graph(inner, str(out))
+            # A second run starts while this one is writing: interleaved csv
+            # renames could otherwise publish one run's nodes beside the
+            # other's edges. It must be refused, not merged.
+            with pytest.raises(eg.ExportError, match="another export"):
+                await eg.export_graph(inner, str(out))
             yield [{"source": "outer", "target": "outer2", "weight": 1.0}]
 
     labels = ["outer", "outer2"]
@@ -209,7 +218,7 @@ async def test_overlapping_exports_never_share_a_staging_file(tmp_path):
     body = _read_jsonl(out / "graph.jsonl")[1:]
     assert [r.get("id") or r["source"] for r in body] == ["outer", "outer2", "outer"]
     assert report.edges == 1
-    assert sorted(p.name for p in out.iterdir()) == ["graph.jsonl"]
+    assert _outputs(out) == ["graph.jsonl"]
 
 
 async def test_nodes_are_read_after_the_label_cursor_closes(tmp_path):
@@ -273,7 +282,7 @@ async def test_backend_without_iteration_is_refused(tmp_path):
     out = tmp_path / "out"
     with pytest.raises(eg.ExportError, match="does not fall back"):
         await eg.export_graph(NoIteration([], {}, []), str(out))
-    assert list(out.iterdir()) == []
+    assert _outputs(out) == []
 
 
 async def test_failed_export_keeps_the_previous_output(tmp_path):
@@ -287,7 +296,7 @@ async def test_failed_export_keeps_the_previous_output(tmp_path):
     with pytest.raises(RuntimeError, match="edge read failed"):
         await eg.export_graph(fake, str(out), overwrite=True)
 
-    assert sorted(p.name for p in out.iterdir()) == ["graph.jsonl"]
+    assert _outputs(out) == ["graph.jsonl"]
     assert (out / "graph.jsonl").read_text(encoding="utf-8") == "previous\n"
 
 
@@ -305,7 +314,7 @@ async def test_cli_exports_the_configured_networkx_graph(tmp_path, monkeypatch, 
     code = await eg._async_main(eg_args)
 
     assert (first["nodes"], first["edges"], first["workspace"]) == (4, 2, "ws")
-    assert sorted(p.name for p in out.iterdir()) == ["edges.csv", "nodes.csv"]
+    assert _outputs(out) == ["edges.csv", "nodes.csv"]
     assert code == 2
     assert "already exists" in capsys.readouterr().out
 

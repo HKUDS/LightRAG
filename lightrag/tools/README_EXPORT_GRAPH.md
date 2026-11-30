@@ -38,9 +38,10 @@ GraphML file under `WORKING_DIR`.
 | `--overwrite` | off | replace existing output files |
 
 The summary is printed as JSON on stdout; the warning for an inconsistent
-export (see *Consistency*) goes to stderr, so stdout always parses. Exit code `0` means the files were
-written; `1` means the graph storage could not be initialized; `2` means the
-export was refused (existing output, or a backend without batch iteration).
+export (see *Consistency*) goes to stderr, so stdout always parses. Exit code
+`0` means the files were written; `1` means the graph storage could not be
+initialized; `2` means the export was refused (existing output, another
+export writing to the same directory, or a backend without batch iteration).
 
 ## Formats
 
@@ -137,10 +138,16 @@ data rather than a concurrent change, and do not make an export inconsistent:
 Files are written under a `.partial` name private to the run and renamed
 only when the whole export succeeded, so an interrupted or failed run never leaves a file that
 looks complete and never replaces an earlier export. An existing output file
-is refused unless `--overwrite` is given. Two runs started at once on the
-same directory never share a staging file: each publishes a complete export
-and the one that finishes last is what remains (the existing-output check runs
-at the start, so neither needs `--overwrite` for that).
+is refused unless `--overwrite` is given.
+
+Only one export writes to a directory at a time. A run holds an OS file lock
+on `.lightrag-export.lock` in the output directory from the existing-output
+check until its files are published, and a second run into the same directory
+is refused (exit code `2`) instead of mixing its files with the first one's.
+The lock is released when the process ends, even if it is killed, so it never
+needs to be removed by hand; the empty lock file stays. On a filesystem that
+cannot lock, the run proceeds with a warning, and running two exports into
+that directory at once is then up to the operator.
 
 The one exception is the rename step of a `csv` export: `nodes.csv` and
 `edges.csv` are renamed one after the other, and no filesystem renames a pair
