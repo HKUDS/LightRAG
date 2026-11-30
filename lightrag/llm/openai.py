@@ -741,6 +741,10 @@ async def openai_complete_if_cache(
             # Track if we've started iterating
             iteration_started = False
             final_chunk_usage = None
+            # A moderation stop seen mid-stream. The stream is drained, without
+            # yielding anything more, so a trailing usage-only chunk is still
+            # recorded before the verdict is raised.
+            policy_finish_reason = None
 
             # COT (Chain of Thought) state tracking
             cot_active = False
@@ -773,16 +777,15 @@ async def openai_complete_if_cache(
 
                     # A moderation stop (content_filter / sensitive) can arrive
                     # on a terminal chunk with an empty or absent delta, so this
-                    # check runs BEFORE the no-delta skip below. Raising here
-                    # lands in the except branch, which closes stream + client.
+                    # check runs BEFORE the no-delta skip below. Nothing from
+                    # that chunk on is yielded; the raise follows the loop.
                     stream_finish_reason = getattr(
                         chunk.choices[0], "finish_reason", None
                     )
                     if stream_finish_reason in CONTENT_POLICY_FINISH_REASONS:
-                        raise ContentPolicyViolationError(
-                            "OpenAI stream stopped by provider content moderation "
-                            f"(finish_reason={stream_finish_reason})"
-                        )
+                        policy_finish_reason = stream_finish_reason
+                    if policy_finish_reason is not None:
+                        continue
 
                     # Check if delta exists
                     if not hasattr(chunk.choices[0], "delta"):
@@ -838,6 +841,16 @@ async def openai_complete_if_cache(
                     if content is None and reasoning_content is None:
                         continue
 
+                if policy_finish_reason is not None:
+                    # The request is billed: count it, then raise in place of
+                    # the normal end of stream. The except branch closes the
+                    # stream and client.
+                    if token_tracker and final_chunk_usage:
+                        token_tracker.add_usage(_chat_usage_counts(final_chunk_usage))
+                    raise ContentPolicyViolationError(
+                        "OpenAI stream stopped by provider content moderation "
+                        f"(finish_reason={policy_finish_reason})"
+                    )
                 if tail := content_decoder.flush():
                     yield tail
                 # Ensure COT is properly closed if still active after stream ends

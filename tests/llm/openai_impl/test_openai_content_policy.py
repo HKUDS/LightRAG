@@ -230,20 +230,34 @@ async def test_non_empty_content_filter_raises_instead_of_returning_flagged_text
 @pytest.mark.parametrize("finish_reason", ["content_filter", "sensitive"])
 async def test_streaming_policy_terminal_raises_after_partial_text(finish_reason):
     """The terminal chunk carries finish_reason with NO delta, so the check
-    must run before the no-delta skip; text yielded before it is preserved."""
+    must run before the no-delta skip; text yielded before it is preserved,
+    nothing after it is yielded, and the trailing usage chunk is recorded."""
     stream = _FakeAsyncStream(
         [
             _make_chunk(content="par"),
             _make_chunk(finish_reason=finish_reason, with_delta=False),
+            # Text after the verdict must not be yielded.
+            _make_chunk(content="after"),
+            # The usage-only chunk stream_options.include_usage sends last.
+            SimpleNamespace(
+                choices=[],
+                usage=SimpleNamespace(
+                    prompt_tokens=10, completion_tokens=2, total_tokens=12
+                ),
+            ),
         ]
     )
     fake_client = _make_client(stream)
+    recorded: list[dict] = []
 
     with patch(
         "lightrag.llm.openai.create_openai_async_client", return_value=fake_client
     ):
         gen = await openai_complete_if_cache(
-            model="qwen-plus", prompt="hello", stream=True
+            model="qwen-plus",
+            prompt="hello",
+            stream=True,
+            token_tracker=SimpleNamespace(add_usage=recorded.append),
         )
         chunks: list[str] = []
         with pytest.raises(ContentPolicyViolationError) as excinfo:
@@ -252,6 +266,8 @@ async def test_streaming_policy_terminal_raises_after_partial_text(finish_reason
 
     assert "".join(chunks) == "par"
     assert f"finish_reason={finish_reason}" in str(excinfo.value)
+    # The trailing usage chunk is still read and the billed request counted.
+    assert [r["total_tokens"] for r in recorded] == [12]
     assert fake_client.chat.completions.create.await_count == 1
     stream.aclose.assert_awaited()
     fake_client.close.assert_awaited()

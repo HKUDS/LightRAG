@@ -653,6 +653,7 @@ async def gemini_complete_if_cache(
                     # text, so check before extracting content. Raising here lands
                     # in the except branch below (closes COT, re-raises); a blocked
                     # stream must fail loud rather than end empty and successful.
+                    # The finally block below records the usage seen so far.
                     policy_reason = _content_policy_reason(chunk)
                     if policy_reason is not None:
                         message = (

@@ -5,7 +5,7 @@ deterministic provider verdict, not caller-budget truncation and not a sampling
 artifact: it must raise the non-retryable ``ContentPolicyViolationError`` after
 ONE attempt (non-streaming) or mid-iterator (streaming), naming the reason,
 instead of the retryable empty-response path or a silent empty stream. The
-controls pin that STOP / MAX_TOKENS keep their existing behavior.
+controls pin the neighbouring non-moderation signals.
 """
 
 import importlib
@@ -17,7 +17,6 @@ from tenacity import wait_none
 
 from lightrag.exceptions import (
     ContentPolicyViolationError,
-    EmptyTruncatedResponseError,
 )
 
 pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
@@ -265,7 +264,8 @@ async def test_prompt_block_reason_raises_policy_error_once(
 
 async def test_stream_safety_finish_reason_raises_mid_iterator(monkeypatch, request):
     """A blocked stream used to end empty and successful. A safety finish_reason
-    on a later chunk must raise mid-iterator, after partial text was yielded."""
+    on a later chunk must raise mid-iterator, after partial text was yielded,
+    with the billed usage recorded first."""
     gemini_module = _load_gemini_module(monkeypatch, request)
     first = _make_response(regular_text="partial ", finish_reason=None)
     blocked = _make_response(finish_reason="SAFETY")
@@ -282,8 +282,13 @@ async def test_stream_safety_finish_reason_raises_mid_iterator(monkeypatch, requ
     )
     monkeypatch.setattr(gemini_module, "_get_gemini_client", lambda *args: client)
 
+    recorded = []
     stream = await gemini_module.gemini_complete_if_cache(
-        model="gemini-model", prompt="hi", api_key="test-key", stream=True
+        model="gemini-model",
+        prompt="hi",
+        api_key="test-key",
+        stream=True,
+        token_tracker=SimpleNamespace(add_usage=recorded.append),
     )
     collected = []
     with pytest.raises(ContentPolicyViolationError) as excinfo:
@@ -292,6 +297,9 @@ async def test_stream_safety_finish_reason_raises_mid_iterator(monkeypatch, requ
 
     assert collected == ["partial "], "partial text precedes the mid-iterator raise"
     assert "finish_reason=SAFETY" in str(excinfo.value)
+    # The billed request is counted once, from the verdict chunk's usage.
+    assert len(recorded) == 1
+    assert recorded[0]["total_tokens"] == 3
 
 
 async def test_stream_prompt_block_reason_raises_mid_iterator(monkeypatch, request):
@@ -321,48 +329,35 @@ async def test_stream_prompt_block_reason_raises_mid_iterator(monkeypatch, reque
     assert "block_reason=JAILBREAK" in str(excinfo.value)
 
 
+# STOP and MAX_TOKENS are pinned by test_gemini_llm.py's empty-response tests,
+# whose type assertions fail if either is classified as a verdict.
 @pytest.mark.parametrize(
-    ("response_kwargs", "expected_type", "expected_attempts"),
+    "response_kwargs",
     [
-        pytest.param(
-            {"finish_reason": "STOP"}, "invalid", 3, id="stop-empty-stays-retryable"
-        ),
         # finish_reason OTHER is "unknown reason", not moderation.
-        pytest.param(
-            {"finish_reason": "OTHER"}, "invalid", 3, id="other-empty-stays-retryable"
-        ),
-        pytest.param(
-            {"finish_reason": "MAX_TOKENS"}, "truncated", 1, id="max-tokens-unchanged"
-        ),
-        # The proto default is not a block, whichever spelling arrives.
+        pytest.param({"finish_reason": "OTHER"}, id="other-finish-reason"),
+        # The proto default is not a block.
         pytest.param(
             {"block_reason": "BLOCKED_REASON_UNSPECIFIED"},
-            "invalid",
-            3,
-            id="unspecified-block-reason-is-not-a-block",
+            id="unspecified-block-reason",
         ),
     ],
 )
-async def test_non_safety_finish_reasons_are_not_policy(
-    monkeypatch, request, response_kwargs, expected_type, expected_attempts
+async def test_non_moderation_signals_stay_retryable(
+    monkeypatch, request, response_kwargs
 ):
-    """Control: the safety classification must not swallow the neighboring
-    signals. An empty STOP / OTHER stays retryable (three decorated attempts);
-    MAX_TOKENS-empty stays the fail-fast EmptyTruncatedResponseError (one)."""
+    """Control: the moderation classification must not swallow neighbouring
+    signals. An empty response carrying one stays the retryable
+    InvalidResponseError (three decorated attempts)."""
     gemini_module = _load_gemini_module(monkeypatch, request)
     _no_backoff(monkeypatch, gemini_module)
     client, calls = _counting_client(_make_response(**response_kwargs))
     monkeypatch.setattr(gemini_module, "_get_gemini_client", lambda *args: client)
 
-    expected = (
-        gemini_module.InvalidResponseError
-        if expected_type == "invalid"
-        else EmptyTruncatedResponseError
-    )
-    with pytest.raises(expected) as excinfo:
+    with pytest.raises(gemini_module.InvalidResponseError) as excinfo:
         await gemini_module.gemini_complete_if_cache(
             model="gemini-model", prompt="hi", api_key="test-key"
         )
 
-    assert calls["n"] == expected_attempts
+    assert calls["n"] == 3
     assert not isinstance(excinfo.value, ContentPolicyViolationError)

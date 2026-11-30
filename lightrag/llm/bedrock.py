@@ -535,9 +535,10 @@ async def bedrock_complete_if_cache(
                             if text:
                                 yield text
                         elif "messageStop" in event:
+                            # Usage arrives on the metadata event AFTER
+                            # messageStop, so a verdict is raised once the
+                            # stream ends, not here.
                             stop_reason = (event["messageStop"] or {}).get("stopReason")
-                            if stop_reason == "content_filtered":
-                                raise _content_policy_violation(stop_reason)
                         elif "metadata" in event:
                             metadata = event["metadata"] or {}
                             usage = metadata.get("usage") or {}
@@ -557,6 +558,8 @@ async def bedrock_complete_if_cache(
                                     )
                                 guardrail_verified = True
 
+                    if stop_reason == "content_filtered":
+                        raise _content_policy_violation(stop_reason)
                     if stop_reason == "guardrail_intervened" and not guardrail_verified:
                         # Fail closed when no metadata event carried the
                         # assessments: text already yielded must not be

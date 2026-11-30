@@ -291,14 +291,24 @@ def _stream_patch(events, calls):
 @pytest.mark.asyncio
 async def test_streaming_content_filtered_raises_after_partial_text():
     calls: list[dict] = []
+    recorded: list[dict] = []
     events = [
         {"contentBlockDelta": {"delta": {"text": "partial"}}},
         {"messageStop": {"stopReason": "content_filtered"}},
+        # Usage arrives after messageStop; the verdict must wait for it.
+        {
+            "metadata": {
+                "usage": {"inputTokens": 4, "outputTokens": 1, "totalTokens": 5}
+            }
+        },
     ]
 
     with _stream_patch(events, calls):
         stream = await bedrock_complete_if_cache(
-            model="bedrock-model", prompt="hello", stream=True
+            model="bedrock-model",
+            prompt="hello",
+            stream=True,
+            token_tracker=SimpleNamespace(add_usage=recorded.append),
         )
         chunks = []
         with pytest.raises(ContentPolicyViolationError) as excinfo:
@@ -308,6 +318,7 @@ async def test_streaming_content_filtered_raises_after_partial_text():
     assert chunks == ["partial"]
     assert "stopReason=content_filtered" in str(excinfo.value)
     assert len(calls) == 1
+    assert recorded == [{"prompt_tokens": 4, "completion_tokens": 1, "total_tokens": 5}]
 
 
 @pytest.mark.asyncio
