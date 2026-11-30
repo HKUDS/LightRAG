@@ -93,13 +93,14 @@ Switching to another embedding model or dimension is also a schema change: its
 model-specific vector tables must be provisioned and granted (steps 2 and 3)
 before workers use it.
 
-If a worker refuses to start, the error names the table and what it lacks:
+If a worker refuses to start, the server prints one `Startup blocked:` message,
+without a traceback, naming the table and what it lacks:
 
 - *not visible to the runtime role*: the table is missing, outside the runtime
   `search_path`, or in a schema the role has no `USAGE` on. Check the
   provisioning run's database and search path, then the grants.
-- *requires schema USAGE and table SELECT, INSERT, UPDATE, DELETE grants*:
-  complete step 3.
+- *the runtime role lacks ...*: the schema is fine, a grant is missing.
+  Complete step 3; no provisioning run is needed.
 - A missing column, index, extension, an incomplete legacy migration, legacy
   LLM cache keys or noncanonical graph edges: the provisioning run did not
   complete with this version for that workspace or model. Rerun step 2 and

@@ -62,6 +62,7 @@ from ..base import (
 from ..constants import CUSTOM_CHUNK_PATCH_METADATA_KEY, DEFAULT_QUERY_PRIORITY
 from ..exceptions import (
     DataMigrationError,
+    PostgresSchemaProvisioningError,
     SourceConflictRepairCASError,
     StorageCapabilityError,
     StorageControlPlaneError,
@@ -1181,7 +1182,7 @@ class PostgreSQLDB:
                 "SELECT extversion FROM pg_extension WHERE extname = 'vector'"
             )
             if not row or not row["extversion"]:
-                raise RuntimeError(
+                raise PostgresSchemaProvisioningError(
                     "POSTGRES_AUTO_MIGRATE=false: PGVectorStorage requires the vector "
                     "extension. Have an administrator install pgvector in this database."
                     " See docs/PostgreSQLNoDDL.md."
@@ -1191,7 +1192,7 @@ class PostgreSQLDB:
                     "SELECT extversion FROM pg_extension WHERE extname = 'vchord'"
                 )
                 if not extension:
-                    raise RuntimeError(
+                    raise PostgresSchemaProvisioningError(
                         "POSTGRES_AUTO_MIGRATE=false: VCHORDRQ requires the vchord "
                         "extension. Have an administrator install VectorChord."
                         " See docs/PostgreSQLNoDDL.md."
@@ -2744,7 +2745,7 @@ class PostgreSQLDB:
                 "SELECT 1 FROM LIGHTRAG_LLM_CACHE WHERE id NOT LIKE '%:%' LIMIT 1"
             )
             if legacy_cache is not None:
-                raise RuntimeError(
+                raise PostgresSchemaProvisioningError(
                     "POSTGRES_AUTO_MIGRATE=false: LIGHTRAG_LLM_CACHE needs flattened "
                     "cache keys. Have an administrator run initialization with "
                     "POSTGRES_AUTO_MIGRATE=true before starting runtime workers. "
@@ -8262,7 +8263,7 @@ class PGGraphStorage(BaseGraphStorage):
             ]
         )
         if policy is False:
-            raise ValueError(
+            raise PostgresSchemaProvisioningError(
                 "POSTGRES_AUTO_MIGRATE=false does not support AGE-based PGGraphStorage. "
                 "Use PGTableGraphStorage or enable administrative automatic migrations. "
                 "See docs/PostgreSQLNoDDL.md."

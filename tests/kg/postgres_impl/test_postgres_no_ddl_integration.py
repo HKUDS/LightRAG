@@ -17,7 +17,10 @@ import pytest
 from lightrag import LightRAG
 from lightrag.base import DocStatus
 from lightrag.kg.pgtable_impl import _DDL
-from lightrag.exceptions import VectorSpaceMismatchError
+from lightrag.exceptions import (
+    PostgresSchemaProvisioningError,
+    VectorSpaceMismatchError,
+)
 from lightrag.kg.postgres_impl import (
     ClientManager,
     PGVectorStorage,
@@ -366,7 +369,8 @@ async def test_incompatible_schema_refuses_before_processing(
             },
         )
     rag = _rag(tmp_path, "tenant_a")
-    with pytest.raises((RuntimeError, ValueError), match=message) as error:
+    # One type for every refusal: the server prints it without a traceback.
+    with pytest.raises(PostgresSchemaProvisioningError, match=message) as error:
         await rag.initialize_storages()
     if physical_vector:
         assert not isinstance(error.value, VectorSpaceMismatchError)
@@ -586,14 +590,21 @@ async def test_halfvec_runtime_uses_existing_column_and_codec(provisioned, monke
             "tokens.*identity",
             id="always-identity-written-column",
         ),
+        # A missing grant is not a schema defect: rerunning provisioning would
+        # not fix it, so the message must not send the operator there.
+        pytest.param(
+            'REVOKE SELECT ON lightrag_llm_cache FROM "{role}"',
+            "LIGHTRAG_LLM_CACHE: the runtime role lacks .*no migration is needed",
+            id="missing-grant",
+        ),
     ],
 )
 async def test_insert_column_requirements_reject_incompatible_schema(
     provisioned, damage, message
 ):
-    admin, _ = provisioned
-    await admin.execute(damage)
-    with pytest.raises(RuntimeError, match=message):
+    admin, role = provisioned
+    await admin.execute(damage.format(role=role))
+    with pytest.raises(PostgresSchemaProvisioningError, match=message):
         await ClientManager.get_client()
     assert ClientManager._instances["db"] is None
     assert ClientManager._instances["ref_count"] == 0

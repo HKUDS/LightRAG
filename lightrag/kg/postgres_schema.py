@@ -11,6 +11,7 @@ all subsequent catalog checks are scoped to that relation OID.
 
 from typing import Any
 
+from ..exceptions import PostgresSchemaProvisioningError
 from ..utils import logger
 
 _ROW = {
@@ -203,11 +204,20 @@ WHERE c.oid = to_regclass($1)
 """
 
 
-def _incompatible(table: str, detail: str) -> RuntimeError:
-    return RuntimeError(
+def _incompatible(table: str, detail: str) -> PostgresSchemaProvisioningError:
+    return PostgresSchemaProvisioningError(
         f"POSTGRES_AUTO_MIGRATE=false: {table}: {detail}. Have an administrator "
         "provision or migrate this schema using this LightRAG version with "
         "POSTGRES_AUTO_MIGRATE=true, then restart the runtime. See docs/PostgreSQLNoDDL.md."
+    )
+
+
+def _ungranted(table: str, privileges: str) -> PostgresSchemaProvisioningError:
+    # The schema is fine; rerunning provisioning would not grant anything.
+    return PostgresSchemaProvisioningError(
+        f"POSTGRES_AUTO_MIGRATE=false: {table}: the runtime role lacks {privileges}. "
+        "Have an administrator grant them to the runtime role (no migration is "
+        "needed), then restart the runtime. See docs/PostgreSQLNoDDL.md."
     )
 
 
@@ -268,10 +278,7 @@ async def validate_table(
             f"expected an ordinary or partitioned table, got relkind={relation['relkind']}",
         )
     if not relation["permitted"]:
-        raise _incompatible(
-            table,
-            "requires schema USAGE and table SELECT, INSERT, UPDATE, DELETE grants",
-        )
+        raise _ungranted(table, "schema USAGE or table SELECT, INSERT, UPDATE, DELETE")
     oid = relation["oid"]
     attributes = await db.query(_COLUMNS_SQL, [oid], multirows=True)
     actual = {row["attname"]: row for row in attributes}
@@ -414,10 +421,14 @@ async def validate_vector_table(
         cleanup_tables.append(legacy.lower())
     for retained in cleanup_tables:
         access = await db.query(_VECTOR_CLEANUP_SQL, [retained])
-        if not access or access["relkind"] not in ("r", "p") or not access["permitted"]:
+        if not access or access["relkind"] not in ("r", "p"):
             raise _incompatible(
+                retained, "workspace cleanup requires an ordinary or partitioned table"
+            )
+        if not access["permitted"]:
+            raise _ungranted(
                 retained,
-                "workspace cleanup requires a table with schema USAGE, SELECT on workspace and DELETE",
+                "schema USAGE, SELECT on workspace or DELETE, which workspace cleanup needs",
             )
     if legacy_exists:
         source = await db.query(

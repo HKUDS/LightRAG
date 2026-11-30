@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from lightrag.exceptions import PostgresSchemaProvisioningError
 from lightrag.kg.postgres_impl import TABLES, ClientManager, PostgreSQLDB
 
 pytestmark = pytest.mark.offline
@@ -201,7 +202,8 @@ async def test_age_no_ddl_is_rejected_before_opening_client(monkeypatch):
     get_client = AsyncMock()
     monkeypatch.setattr(ClientManager, "get_client", get_client)
     with pytest.raises(
-        ValueError, match="PGTableGraphStorage.*docs/PostgreSQLNoDDL.md"
+        PostgresSchemaProvisioningError,
+        match="PGTableGraphStorage.*docs/PostgreSQLNoDDL.md",
     ):
         await storage.initialize()
     get_client.assert_not_awaited()
