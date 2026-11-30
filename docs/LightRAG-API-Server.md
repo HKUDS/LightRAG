@@ -1139,6 +1139,15 @@ RERANK_BINDING_HOST=https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatibl
 RERANK_BINDING_API_KEY=your_rerank_api_key_here
 ```
 
+> **AssetFeed:** the hosted AssetFeed reranker (`assetfeed/assetfeed-rerank-v1`) takes the same Cohere-style request and returns top-level `results`, so it also uses `RERANK_BINDING=cohere`. Create an API key at [assetfeed.com/api-keys](https://assetfeed.com/api-keys) (the free plan includes 100 credits a month); model details are on [assetfeed.com/models/reranker](https://assetfeed.com/models/reranker). Embedding and reranker requests are covered by the [inference data policy](https://assetfeed.com/inference-data-policy): requests paid for with free-plan credits may be stored for up to 24 months and used to train AssetFeed models.
+
+```
+RERANK_BINDING=cohere
+RERANK_MODEL=assetfeed/assetfeed-rerank-v1
+RERANK_BINDING_HOST=https://api.assetfeed.com/api/v1/models/rerank
+RERANK_BINDING_API_KEY=your_assetfeed_api_key
+```
+
 Reranker calls have their own concurrency and timeout controls:
 
 ```bash

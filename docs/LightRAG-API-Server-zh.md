@@ -1079,6 +1079,15 @@ RERANK_BINDING_HOST=https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatibl
 RERANK_BINDING_API_KEY=your_rerank_api_key_here
 ```
 
+> **AssetFeed：** AssetFeed 托管的 reranker（`assetfeed/assetfeed-rerank-v1`）使用相同的 Cohere 风格请求，并返回顶层的 `results`，因此同样使用 `RERANK_BINDING=cohere`。在 [assetfeed.com/api-keys](https://assetfeed.com/api-keys) 创建 API Key（免费套餐每月包含 100 积分），模型说明见 [assetfeed.com/models/reranker](https://assetfeed.com/models/reranker)。嵌入和重排序请求受[推理数据政策](https://assetfeed.com/inference-data-policy)约束：使用免费套餐额度的请求可能会被保存，最长 24 个月，并用于训练 AssetFeed 模型。
+
+```
+RERANK_BINDING=cohere
+RERANK_MODEL=assetfeed/assetfeed-rerank-v1
+RERANK_BINDING_HOST=https://api.assetfeed.com/api/v1/models/rerank
+RERANK_BINDING_API_KEY=your_assetfeed_api_key
+```
+
 Reranker 调用有独立的并发和超时控制：
 
 ```bash
