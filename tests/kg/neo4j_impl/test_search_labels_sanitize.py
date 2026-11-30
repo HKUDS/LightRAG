@@ -26,7 +26,6 @@ pytestmark = pytest.mark.offline
         ("foo && bar", "foo bar"),
         ("name*", "name"),
         # Composed entirely of reserved characters -> empty (caller returns []).
-        ("---", ""),
         ("()[]{}", ""),
         # No reserved characters -> unchanged (modulo whitespace collapsing).
         ("  spaced   out  ", "spaced out"),

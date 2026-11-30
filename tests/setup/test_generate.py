@@ -1836,6 +1836,8 @@ generate_docker_compose "$REPO_ROOT/docker-compose.generated.yml\"
         in generated_compose
     )
     assert 'NEO4J_dbms_default__database: "graph$$DB"' in generated_compose
+    # The template's own environment entry survives the injected overrides.
+    assert "NEO4J_PLUGINS: '[\"apoc\"]'" in generated_compose
     assert 'MINIO_ACCESS_KEY_ID: "${MINIO_ACCESS_KEY_ID:?missing}"' in generated_compose
     assert (
         'MINIO_SECRET_ACCESS_KEY: "${MINIO_SECRET_ACCESS_KEY:?missing}"'

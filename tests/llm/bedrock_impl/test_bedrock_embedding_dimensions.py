@@ -1,4 +1,4 @@
-"""Bedrock dimension settings must reach the real SDK request boundary."""
+"""Bedrock embedding requests and responses through the real SDK boundary."""
 
 import sys
 from collections.abc import AsyncIterator
@@ -35,8 +35,20 @@ async def bedrock_endpoint(
                 "session_token": request.headers.get("X-Amz-Security-Token"),
             }
         )
-        if model.startswith("cohere."):
-            response = {"embeddings": [[0.1] * 1024 for _ in body["texts"]]}
+        if model.endswith("cohere.embed-v4:0"):
+            vectors = [
+                [0.25 * index] * body.get("output_dimension", 1536)
+                for index, _ in enumerate(body["texts"], 1)
+            ]
+            response = {
+                "embeddings": {"float": vectors},
+                "response_type": "embeddings_by_type",
+            }
+        elif model == "cohere.embed-english-v3":
+            vectors = [
+                [0.25 * index] * 1024 for index, _ in enumerate(body["texts"], 1)
+            ]
+            response = {"embeddings": vectors, "response_type": "embeddings_floats"}
         else:
             dimension = 1536 if "v1" in model else body.get("dimensions", 1024)
             vector = [0.1] * dimension
@@ -57,17 +69,39 @@ async def bedrock_endpoint(
 
 
 @pytest.mark.parametrize(
-    ("model", "dimension", "send_dimensions"),
+    ("model", "dimension", "send_dimensions", "base_model"),
     [
         # v2 forwards ``dimensions`` unchanged; there is no allowed-value check.
-        ("amazon.titan-embed-text-v2:0", 256, True),
-        ("amazon.titan-embed-text-v2:0", 1024, False),
-        ("amazon.titan-embed-text-v1", 1536, True),
-        ("cohere.embed-english-v3", 1024, True),
+        ("amazon.titan-embed-text-v2:0", 256, True, None),
+        ("amazon.titan-embed-text-v2:0", 1024, False, None),
+        ("amazon.titan-embed-text-v1", 1536, True, None),
+        ("cohere.embed-english-v3", 1024, True, None),
+        # One case per branch: typed response, profile prefix, ARN path.
+        pytest.param("cohere.embed-v4:0", 512, True, None, id="cohere-v4"),
+        pytest.param("us.cohere.embed-v4:0", 1536, False, None, id="cohere-v4-profile"),
+        pytest.param(
+            "arn:aws:bedrock:us-east-1::foundation-model/amazon.titan-embed-text-v2:0",
+            1024,
+            False,
+            None,
+            id="titan-v2-foundation-arn",
+        ),
+        # An opaque ARN is invoked as is; its base model shapes the request.
+        pytest.param(
+            "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/ab12cd34",
+            256,
+            True,
+            "amazon.titan-embed-text-v2:0",
+            id="application-profile-base-model",
+        ),
     ],
 )
 async def test_server_embedding_dimension(
-    bedrock_endpoint, model: str, dimension: int, send_dimensions: bool
+    bedrock_endpoint,
+    model: str,
+    dimension: int,
+    send_dimensions: bool,
+    base_model: str | None,
 ):
     with patch.object(sys, "argv", ["lightrag-server"]):
         from lightrag.api.lightrag_server import create_embedding_function_from_args
@@ -92,15 +126,26 @@ async def test_server_embedding_dimension(
         aws_access_key_id="test-key",
         aws_secret_access_key="test-secret",
         aws_session_token="test-session",
+        bedrock_embedding_base_model=base_model,
     )
     embedding = create_embedding_function_from_args(args)
+    shaped_by = base_model or model
 
-    result = await embedding(["a document", "another document"])
+    texts = ["a document", "another document"]
+    result = await embedding(texts)
 
     assert result.shape == (2, dimension)
-    assert len(requests) == (1 if model.startswith("cohere.") else 2)
+    if "cohere." in shaped_by:
+        expected = {"texts": texts, "input_type": "search_document", "truncate": "NONE"}
+        if "embed-v4" in shaped_by and send_dimensions:
+            expected["output_dimension"] = dimension
+        assert [r["body"] for r in requests] == [expected]
+        assert result[:, 0].tolist() == [0.25, 0.5]
+    else:
+        assert [r["body"]["inputText"] for r in requests] == texts
+        assert result[:, 0].tolist() == [0.1, 0.1]
     assert all(r["model"] == model for r in requests)
-    if "v2" in model and send_dimensions:
+    if "v2" in shaped_by and send_dimensions:
         assert all(r["body"]["dimensions"] == dimension for r in requests)
     else:
         assert all("dimensions" not in r["body"] for r in requests)

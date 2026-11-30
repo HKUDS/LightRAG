@@ -728,6 +728,9 @@ async def test_edit_relation_truncates_content():
     rel_id = operate.compute_mdhash_id("A" + "B", prefix="rel-")
     record = relationships_vdb.records[rel_id]
     assert len(cfg["tokenizer"].encode(record["content"])) <= 20
+    # Re-embedded from the same layout ingestion writes, so an edit does not
+    # move the relation's vector just by reordering its text.
+    assert f"k\tA\nB\n{LONG_DESCRIPTION}".startswith(record["content"])
 
 
 async def test_edit_relation_truncation_failure_leaves_edge_and_vdb_untouched():
@@ -815,6 +818,14 @@ async def test_edit_entity_rename_truncates_content():
     await graph.upsert_node(
         "ALICE", {"entity_id": "ALICE", "description": "short", "source_id": "c1"}
     )
+    await graph.upsert_node(
+        "BOB", {"entity_id": "BOB", "description": "bob", "source_id": "c1"}
+    )
+    await graph.upsert_edge(
+        "ALICE",
+        "BOB",
+        {"description": "met", "keywords": "k", "weight": 1.0, "source_id": "c1"},
+    )
     cfg = _cfg(_tok(), embedding_token_limit=20)
     entities_vdb = _MemVDB(cfg)
     relationships_vdb = _MemVDB(cfg)
@@ -828,6 +839,11 @@ async def test_edit_entity_rename_truncates_content():
     )
     record = entities_vdb.records[operate.compute_mdhash_id("ALICIA", prefix="ent-")]
     assert len(cfg["tokenizer"].encode(record["content"])) <= 20
+    # The cascade re-embeds the moved relation from the ingestion layout.
+    relation = relationships_vdb.records[
+        operate.compute_mdhash_id("ALICIA" + "BOB", prefix="rel-")
+    ]
+    assert relation["content"] == "k\tALICIA\nBOB\nmet"
 
 
 async def test_edit_entity_rename_truncation_failure_raises_consistency_error():

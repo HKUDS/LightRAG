@@ -225,14 +225,17 @@ async def _probe_bedrock(monkeypatch, url, extra):
         raise _Recorded
 
     monkeypatch.setattr(module, "_bedrock_client_kwargs", recording)
+    # Record the options handed to botocore's Config: the client always gets
+    # one (retries are off), so only its options tell whether a timeout was set.
+    monkeypatch.setattr(module, "BotocoreConfig", lambda **options: options)
     with pytest.raises(_Recorded):
         await module.bedrock_embed.func(["a"], aws_region="us-east-1", **extra)
     assert len(calls) == 1
-    config = calls[0].get("config")
-    if config is None:
+    config = calls[0].get("config", {})
+    if "read_timeout" not in config:
         return _OMITTED
-    assert config.connect_timeout == config.read_timeout
-    return config.read_timeout
+    assert config["connect_timeout"] == config["read_timeout"]
+    return config["read_timeout"]
 
 
 async def _probe_voyageai(monkeypatch, url, extra):

@@ -429,7 +429,7 @@ async def test_reference_list_dropping_every_chunk_warns(lightrag_log_records):
     assert "z evidence" not in context
     warnings = _no_chunk_room_warnings(lightrag_log_records)
     assert len(warnings) == 1
-    assert "reference list" in warnings[0]
+    assert "rendered into the prompt" in warnings[0]
     assert "graph context only" in warnings[0]
 
 

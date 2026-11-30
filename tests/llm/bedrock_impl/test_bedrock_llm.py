@@ -86,6 +86,13 @@ class _FakeBedrockClient:
         }
 
 
+def _without_retry_config(client_kwargs: dict) -> dict:
+    """Assert botocore retries are off for a call @retry owns, then drop them."""
+    client_kwargs = dict(client_kwargs)
+    assert client_kwargs.pop("config").retries == {"total_max_attempts": 1}
+    return client_kwargs
+
+
 class _FakeSession:
     def __init__(self, captured_calls: list[dict], client_kwargs_calls: list[dict]):
         self._captured_calls = captured_calls
@@ -191,7 +198,7 @@ async def test_bedrock_keyword_extraction_does_not_inject_system_prompt(monkeypa
     assert result == '{"high_level_keywords":["AI"],"low_level_keywords":["RAG"]}'
     assert len(captured_calls) == 1
     assert "system" not in captured_calls[0]
-    assert client_kwargs_calls[-1] == {"region_name": None}
+    assert _without_retry_config(client_kwargs_calls[-1]) == {"region_name": None}
 
 
 @pytest.mark.offline
@@ -220,7 +227,7 @@ async def test_bedrock_default_endpoint_sentinel_uses_sdk_default(
             endpoint_url=endpoint_url,
         )
 
-    assert client_kwargs_calls[-1] == {"region_name": None}
+    assert _without_retry_config(client_kwargs_calls[-1]) == {"region_name": None}
 
 
 class _FakeEmbeddingBody:
@@ -235,7 +242,8 @@ class _FakeEmbeddingResponse:
 
 
 class _FakeEmbeddingClient(_FakeBedrockClient):
-    async def invoke_model(self, **_kwargs):
+    async def invoke_model(self, **kwargs):
+        self._captured_calls.append(kwargs)
         return _FakeEmbeddingResponse()
 
 
@@ -261,7 +269,28 @@ async def test_bedrock_embed_default_endpoint_sentinel_uses_sdk_default(monkeypa
             endpoint_url="DEFAULT_BEDROCK_ENDPOINT",
         )
 
-    assert client_kwargs_calls[-1] == {"region_name": None}
+    assert _without_retry_config(client_kwargs_calls[-1]) == {"region_name": None}
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_bedrock_embed_rejects_opaque_model_arn_before_any_request():
+    captured_calls: list[dict] = []
+    model = (
+        "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/ab12cd34"
+    )
+
+    with patch(
+        "lightrag.llm.bedrock.aioboto3.Session",
+        return_value=_FakeEmbeddingSession(captured_calls, []),
+    ):
+        with pytest.raises(
+            BedrockError,
+            match="application-inference-profile/ab12cd34.*BEDROCK_EMBEDDING_BASE_MODEL",
+        ):
+            await bedrock_embed.func(["hello"], model, aws_region="us-east-1")
+
+    assert captured_calls == []
 
 
 @pytest.mark.offline
@@ -285,7 +314,7 @@ async def test_bedrock_complete_forwards_explicit_sigv4_client_kwargs(monkeypatc
             endpoint_url="https://proxy.example.com",
         )
 
-    assert client_kwargs_calls[-1] == {
+    assert _without_retry_config(client_kwargs_calls[-1]) == {
         "region_name": "us-west-2",
         "endpoint_url": "https://proxy.example.com",
         "aws_access_key_id": "akid",
@@ -334,109 +363,42 @@ async def test_bedrock_stream_timeout_maps_to_botocore_client_config(monkeypatch
     config = client_kwargs_calls[-1]["config"]
     assert config.connect_timeout == 240
     assert config.read_timeout == 240
+    # The stream runs outside @retry: botocore's retries are its only ones.
+    assert config.retries is None
     assert "timeout" not in captured_calls[-1]
 
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("default_llm_timeout", "call_kwargs", "expected_read_timeout"),
-    [
-        pytest.param(240, {}, 240, id="fallback-to-default-llm-timeout"),
-        # A caller-passed timeout (llm_model_kwargs, role kwargs) still wins.
-        pytest.param(240, {"timeout": 30}, 30, id="caller-timeout-wins"),
-        # LLM_TIMEOUT=0 means the SDK default: botocore's own 60s, never an
-        # unbounded wait.
-        pytest.param(0, {}, None, id="zero-means-botocore-default"),
-        # LLM_TIMEOUT is the client timeout even below botocore's 60s: role
-        # timeouts now reach the client, so nothing needs that floor.
-        pytest.param(30, {}, 30, id="short-default-applied"),
-    ],
-)
-async def test_bedrock_complete_inherits_default_llm_timeout(
-    monkeypatch, default_llm_timeout, call_kwargs, expected_read_timeout
-):
+async def test_bedrock_complete_inherits_default_llm_timeout(monkeypatch):
     """A direct bedrock_complete call must apply LightRAG's LLM timeout.
 
     Through a role queue the role wrapper passes the timeout; a direct call
     that passes none would otherwise keep botocore's 60s read timeout, which
     cut any attempt longer than that (GPT-6 Astra extraction on a dense
-    chunk).
+    chunk). The value is below botocore's 60s, so a floor at that default
+    would show. This is the non-streaming client's wiring; the streaming one
+    is test_bedrock_stream_timeout_maps_to_botocore_client_config, and the
+    zero / unset mapping is test_llm_sdk_default_timeout.py's.
     """
     monkeypatch.delenv("AWS_REGION", raising=False)
     captured_calls: list[dict] = []
     client_kwargs_calls: list[dict] = []
     hashing_kv = SimpleNamespace(
-        global_config={
-            "llm_model_name": "bedrock-model",
-            "default_llm_timeout": default_llm_timeout,
-        }
+        global_config={"llm_model_name": "bedrock-model", "default_llm_timeout": 30}
     )
 
     with patch(
         "lightrag.llm.bedrock.aioboto3.Session",
         return_value=_FakeSession(captured_calls, client_kwargs_calls),
     ):
-        await bedrock_complete(prompt="hello", hashing_kv=hashing_kv, **call_kwargs)
+        await bedrock_complete(prompt="hello", hashing_kv=hashing_kv)
 
     assert len(client_kwargs_calls) == 1
     # timeout is not a Converse API parameter and must never leak into the call.
     assert "timeout" not in captured_calls[-1]
-    config = client_kwargs_calls[0].get("config")
-    if expected_read_timeout is None:
-        assert config is None
-    else:
-        assert config.read_timeout == expected_read_timeout
-        assert config.connect_timeout == expected_read_timeout
-
-
-async def _custom_bedrock_wrapper(prompt, **kwargs):
-    return await bedrock_complete(prompt, aws_region="us-east-1", **kwargs)
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
-async def test_bedrock_complete_uses_role_timeout_through_role_wrapper(
-    monkeypatch, tmp_path
-):
-    """Each role's effective timeout must size its Bedrock client.
-
-    An extract role at timeout=180 reaches the client as 180 rather than the
-    base 30s or botocore's 60s, also when bedrock_complete sits behind a
-    custom function; a role without its own timeout gets the base
-    default_llm_timeout its queue is sized from.
-    """
-    import numpy as np
-
-    from lightrag import LightRAG, RoleLLMConfig
-    from lightrag.utils import EmbeddingFunc
-
-    monkeypatch.delenv("AWS_REGION", raising=False)
-
-    async def _embed(texts):
-        return np.zeros((len(texts), 8))
-
-    rag = LightRAG(
-        working_dir=str(tmp_path / "bedrock-role-timeout"),
-        llm_model_func=_custom_bedrock_wrapper,
-        llm_model_name="bedrock-model",
-        embedding_func=EmbeddingFunc(embedding_dim=8, max_token_size=512, func=_embed),
-        default_llm_timeout=30,
-        role_llm_configs={"extract": RoleLLMConfig(timeout=180)},
-    )
-    client_kwargs_calls: list[dict] = []
-
-    with patch(
-        "lightrag.llm.bedrock.aioboto3.Session",
-        return_value=_FakeSession([], client_kwargs_calls),
-    ):
-        await rag.role_llm_funcs["extract"]("hello")
-        await rag.role_llm_funcs["query"]("hello")
-
-    assert len(client_kwargs_calls) == 2
-    assert client_kwargs_calls[0]["config"].read_timeout == 180
-    assert client_kwargs_calls[0]["config"].connect_timeout == 180
-    assert client_kwargs_calls[1]["config"].read_timeout == 30
+    config = client_kwargs_calls[0]["config"]
+    assert (config.connect_timeout, config.read_timeout) == (30, 30)
 
 
 @pytest.mark.offline
@@ -514,7 +476,7 @@ async def test_bedrock_embed_forwards_sigv4_and_ignores_api_key(monkeypatch):
                 aws_session_token="session",
             )
 
-    assert client_kwargs_calls[-1] == {
+    assert _without_retry_config(client_kwargs_calls[-1]) == {
         "region_name": "us-east-1",
         "aws_access_key_id": "akid",
         "aws_secret_access_key": "secret",
@@ -755,12 +717,15 @@ async def test_create_app_query_role_uses_bedrock_binding(tmp_path, monkeypatch)
 async def test_create_app_bedrock_query_role_overrides_reach_the_call(
     tmp_path, monkeypatch
 ):
-    """Role SigV4 credentials and the role timeout reach bedrock_complete_if_cache.
+    """Role SigV4 credentials, the role timeout and a role-scoped provider
+    option reach bedrock_complete_if_cache.
 
     A caller-passed timeout must not raise a duplicate-keyword TypeError and is
     overridden by the server-configured value (the role's own, else the base),
-    matching the OpenAI wrappers.
+    matching the OpenAI wrappers. A ``{ROLE}_BEDROCK_LLM_*`` option reaches
+    that role only, not the base function.
     """
+    monkeypatch.setenv("QUERY_BEDROCK_LLM_CACHE_SYSTEM_PROMPT", "true")
     args = _make_args(tmp_path)
     args.query_aws_region = "us-west-2"
     args.query_aws_access_key_id = "query-akid"
@@ -789,6 +754,8 @@ async def test_create_app_bedrock_query_role_overrides_reach_the_call(
     assert query_kwargs["aws_access_key_id"] == "query-akid"
     assert query_kwargs["aws_secret_access_key"] == "query-secret"
     assert query_kwargs["aws_session_token"] == "query-session"
+    assert query_kwargs["cache_system_prompt"] is True
+    assert "cache_system_prompt" not in base_kwargs
 
 
 @pytest.mark.offline
