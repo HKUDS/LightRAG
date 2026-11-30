@@ -168,8 +168,12 @@ class MinerURawClient:
                 ("/tasks", "/file_parse", "/health"),
             )
             self.endpoint = self.local_endpoint
-        self.poll_interval = env_float(
+        # 0 is valid (poll without sleeping); a negative interval is not.
+        poll_interval = env_float(
             "MINERU_POLL_INTERVAL_SECONDS", DEFAULT_POLL_INTERVAL_SECONDS
+        )
+        self.poll_interval = (
+            poll_interval if poll_interval >= 0 else DEFAULT_POLL_INTERVAL_SECONDS
         )
         # 600 * 2s client-side sleep ≈ 20 min worst case; raise for very large PDFs.
         max_polls = env_int("MINERU_MAX_POLLS", DEFAULT_MAX_POLLS)

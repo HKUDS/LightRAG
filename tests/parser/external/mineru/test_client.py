@@ -793,9 +793,17 @@ def test_client_mode_specific_endpoint_validation(
             {"MINERU_POLL_INTERVAL_SECONDS"},
         ),
         ("MINERU_POLL_INTERVAL_SECONDS", "0", "poll_interval", 0.0, set()),
+        ("MINERU_POLL_INTERVAL_SECONDS", "-5", "poll_interval", 2.0, set()),
+        (
+            "MINERU_POLL_INTERVAL_SECONDS",
+            "1e400",
+            "poll_interval",
+            2.0,
+            {"MINERU_POLL_INTERVAL_SECONDS"},
+        ),
     ],
 )
-def test_client_poll_settings_fall_back_without_clamping_valid_interval(
+def test_client_poll_settings_fall_back_without_clamping_zero_interval(
     monkeypatch: pytest.MonkeyPatch,
     lightrag_log_records: list[logging.LogRecord],
     env_name: str,
