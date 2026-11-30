@@ -23,10 +23,15 @@ Rules a caller must know:
   writers for a consistent export; otherwise the summary reports the nodes
   that vanished between the passes and the edges whose endpoint was not
   exported.
-- Output files are written under a ``.partial`` name and renamed only when
-  the whole export succeeded; an existing output is refused unless
+- Output files are written under a ``.partial`` name private to the run and
+  renamed only when the whole export succeeded, so overlapping runs never
+  share a staging file (the last to finish wins); an existing output is
+  refused unless
   ``--overwrite`` is given. The two csv files are renamed one at a time, so a
   failure between the renames leaves a mixed pair (and a non-zero exit).
+- Output stays standard: NaN / infinity become the JSON strings ``"NaN"`` /
+  ``"Infinity"`` / ``"-Infinity"`` (counted), and a graphml node id with a
+  character XML 1.0 cannot carry is refused rather than altered.
 - The CLI prints the summary as JSON on stdout and any warning on stderr, so
   stdout stays parseable.
 
@@ -39,7 +44,9 @@ import argparse
 import asyncio
 import csv
 import json
+import math
 import os
+import secrets
 import sqlite3
 import sys
 import tempfile
@@ -102,6 +109,7 @@ class ExportReport:
     dangling_edge_count: int = 0
     vanished_node_count: int = 0
     replaced_xml_chars: int = 0
+    non_finite_floats: int = 0
 
     @property
     def consistent(self) -> bool:
@@ -129,6 +137,8 @@ class ExportReport:
             out["dangling_edge_examples"] = [list(e) for e in self.dangling_edges]
         if self.replaced_xml_chars:
             out["graphml_replaced_xml_chars"] = self.replaced_xml_chars
+        if self.non_finite_floats:
+            out["non_finite_floats_as_strings"] = self.non_finite_floats
         return out
 
 
@@ -227,16 +237,40 @@ class LabelSpool:
 # --------------------------------------------------------------------------
 
 
-def _cell(value: Any) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, str):
-        return value
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, (int, float)):
-        return repr(value) if isinstance(value, float) else str(value)
-    return json.dumps(value, ensure_ascii=False, default=str)
+def _finite(value: Any) -> tuple[Any, int]:
+    """``value`` with every NaN / infinity replaced by its JSON-style name."""
+    if isinstance(value, float) and not math.isfinite(value):
+        if value != value:
+            return "NaN", 1
+        return ("Infinity" if value > 0 else "-Infinity"), 1
+    if isinstance(value, dict):
+        out, n = {}, 0
+        for key, item in value.items():
+            out[key], k = _finite(item)
+            n += k
+        return out, n
+    if isinstance(value, (list, tuple)):
+        items = [_finite(item) for item in value]
+        return [item for item, _ in items], sum(k for _, k in items)
+    return value, 0
+
+
+def _dumps(obj: Any) -> tuple[str, int]:
+    """Standard JSON for ``obj`` and how many non-finite floats it held.
+
+    ``json.dumps`` writes NaN / infinity as bare ``NaN`` / ``Infinity``
+    tokens, which strict JSON readers reject (NetworkX workspaces can hold
+    them, see ``TestPortableButUnencodableValuesAreNotThisBackendsBusiness``).
+    They are written as the strings ``"NaN"`` / ``"Infinity"`` /
+    ``"-Infinity"`` instead and counted; ordinary values take the first,
+    unchanged ``json.dumps`` call.
+    """
+    try:
+        return json.dumps(obj, ensure_ascii=False, default=str, allow_nan=False), 0
+    except ValueError:
+        fixed, n = _finite(obj)
+        text = json.dumps(fixed, ensure_ascii=False, default=str, allow_nan=False)
+        return text, n
 
 
 def split_node(label: str, props: dict[str, Any]) -> tuple[dict[str, Any], dict]:
@@ -261,23 +295,45 @@ def split_edge(edge: dict[str, Any]) -> tuple[dict[str, Any], dict]:
     return fixed, props
 
 
-def _json_line(obj: dict[str, Any]) -> str:
-    return json.dumps(obj, ensure_ascii=False, default=str) + "\n"
-
-
 # --------------------------------------------------------------------------
 # Writers. Each takes open .partial streams and is fed batch by batch.
 # --------------------------------------------------------------------------
 
 
-class JsonlWriter:
+class _Writer:
+    """Counts what the writers had to rewrite to keep their output standard."""
+
+    non_finite = 0
+    replaced = 0
+
+    def _json(self, obj: Any) -> str:
+        text, n = _dumps(obj)
+        self.non_finite += n
+        return text
+
+    def _json_line(self, obj: dict[str, Any]) -> str:
+        return self._json(obj) + "\n"
+
+    def _cell(self, value: Any) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            return value
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if isinstance(value, (int, float)):
+            return repr(value) if isinstance(value, float) else str(value)
+        return self._json(value)
+
+
+class JsonlWriter(_Writer):
     def __init__(self, streams: list[TextIO], header: dict[str, Any]) -> None:
         (self._out,) = streams
-        self._out.write(_json_line(header))
+        self._out.write(self._json_line(header))
 
     def nodes(self, rows: list[tuple[str, dict]]) -> None:
         self._out.writelines(
-            _json_line({"type": "node", "id": label, "properties": props})
+            self._json_line({"type": "node", "id": label, "properties": props})
             for label, props in rows
         )
 
@@ -286,7 +342,7 @@ class JsonlWriter:
             props = dict(edge)
             source, target = props.pop("source"), props.pop("target")
             self._out.write(
-                _json_line(
+                self._json_line(
                     {
                         "type": "edge",
                         "source": source,
@@ -300,7 +356,7 @@ class JsonlWriter:
         pass
 
 
-class CsvWriter:
+class CsvWriter(_Writer):
     def __init__(self, streams: list[TextIO], header: dict[str, Any]) -> None:
         nodes_out, edges_out = streams
         self._nodes = csv.writer(nodes_out)
@@ -308,10 +364,9 @@ class CsvWriter:
         self._nodes.writerow([*NODE_FIELDS, "extra"])
         self._edges.writerow([*EDGE_FIELDS, "extra"])
 
-    @staticmethod
-    def _row(fields: tuple[str, ...], fixed: dict, extra: dict) -> list[str]:
-        return [_cell(fixed.get(name)) for name in fields] + [
-            json.dumps(extra, ensure_ascii=False, default=str) if extra else ""
+    def _row(self, fields: tuple[str, ...], fixed: dict, extra: dict) -> list[str]:
+        return [self._cell(fixed.get(name)) for name in fields] + [
+            self._json(extra) if extra else ""
         ]
 
     def nodes(self, rows: list[tuple[str, dict]]) -> None:
@@ -345,12 +400,11 @@ def _xml_safe(text: str) -> tuple[str, int]:
     return ("".join(out), replaced) if replaced else (text, 0)
 
 
-class GraphmlWriter:
+class GraphmlWriter(_Writer):
     """One-pass GraphML: keys are the fixed schema plus ``extra``."""
 
     def __init__(self, streams: list[TextIO], header: dict[str, Any]) -> None:
         (self._out,) = streams
-        self.replaced = 0
         out = self._out
         out.write('<?xml version="1.0" encoding="UTF-8"?>\n')
         out.write('<graphml xmlns="http://graphml.graphdrawing.org/xmlns">\n')
@@ -369,7 +423,7 @@ class GraphmlWriter:
         out.write(
             '  <key id="e_extra" for="edge" attr.name="extra" attr.type="string"/>\n'
         )
-        desc = escape(json.dumps(header, ensure_ascii=False, default=str))
+        desc = escape(self._json(header))
         out.write(
             f'  <graph id="G" edgedefault="undirected">\n    <desc>{desc}</desc>\n'
         )
@@ -378,6 +432,21 @@ class GraphmlWriter:
         safe, n = _xml_safe(value)
         self.replaced += n
         return safe
+
+    @staticmethod
+    def _id(value: Any) -> str:
+        """A node id as an XML attribute, refusing one XML cannot carry.
+
+        Replacing the character, as text fields do, could give two distinct
+        nodes one id (``a\\x07`` and ``a\\ufffd``) and silently merge them.
+        """
+        text = str(value)
+        if _xml_safe(text)[1]:
+            raise ExportError(
+                f"node id {text!r} contains a character XML 1.0 cannot carry, "
+                "so graphml cannot keep it distinct; use --format jsonl or csv"
+            )
+        return quoteattr(text)
 
     def _data(self, prefix: str, fixed: dict, extra: dict, names) -> str:
         parts = []
@@ -392,10 +461,10 @@ class GraphmlWriter:
                     extra = {**extra, "weight": value}
                     continue
             parts.append(
-                f'<data key="{prefix}_{name}">{escape(self._text(_cell(value)))}</data>'
+                f'<data key="{prefix}_{name}">{escape(self._text(self._cell(value)))}</data>'
             )
         if extra:
-            blob = json.dumps(extra, ensure_ascii=False, default=str)
+            blob = self._json(extra)
             parts.append(
                 f'<data key="{prefix}_extra">{escape(self._text(blob))}</data>'
             )
@@ -405,15 +474,15 @@ class GraphmlWriter:
         for label, props in rows:
             fixed, extra = split_node(label, props)
             data = self._data("n", fixed, extra, NODE_FIELDS[1:])
-            node_id = quoteattr(self._text(label))
+            node_id = self._id(label)
             self._out.write(f"    <node id={node_id}>{data}</node>\n")
 
     def edges(self, rows: list[dict]) -> None:
         for edge in rows:
             fixed, extra = split_edge(edge)
             data = self._data("e", fixed, extra, EDGE_FIELDS[2:])
-            src = quoteattr(self._text(str(fixed["source"])))
-            tgt = quoteattr(self._text(str(fixed["target"])))
+            src = self._id(fixed["source"])
+            tgt = self._id(fixed["target"])
             self._out.write(f"    <edge source={src} target={tgt}>{data}</edge>\n")
 
     def close(self) -> None:
@@ -497,7 +566,11 @@ async def export_graph(
         "exported_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 
-    partials = [p + ".partial" for p in finals]
+    # A name private to this run, created exclusively: two runs on the same
+    # directory must never write one staging file, or the slower run keeps
+    # writing into the file the faster one already published.
+    token = f"{os.getpid()}.{secrets.token_hex(4)}"
+    partials = [f"{p}.{token}.partial" for p in finals]
     streams: list[TextIO] = []
     spool = LabelSpool()
     try:
@@ -506,7 +579,8 @@ async def export_graph(
             report.duplicate_labels += spool.add(labels)
 
         newline = "" if fmt == "csv" else None
-        streams = [open(p, "w", encoding="utf-8", newline=newline) for p in partials]
+        for p in partials:
+            streams.append(open(p, "x", encoding="utf-8", newline=newline))
         writer = WRITERS[fmt](streams, header)
 
         # Phase 2: node details, one get_nodes_batch per spooled batch.
@@ -539,7 +613,8 @@ async def export_graph(
                             )
 
         writer.close()
-        report.replaced_xml_chars = getattr(writer, "replaced", 0)
+        report.replaced_xml_chars = writer.replaced
+        report.non_finite_floats = writer.non_finite
         for stream in streams:
             stream.close()
         # Each file is replaced on its own; there is no atomic rename of a

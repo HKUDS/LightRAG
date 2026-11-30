@@ -76,8 +76,19 @@ An undirected GraphML graph with the same fixed attributes as the CSV columns
 plus `extra`, written in one pass. The header object is stored in the graph's
 `<desc>`. `weight` is typed `double`; a stored weight that is not a number
 moves to `extra`. XML 1.0 cannot carry some control characters (for example
-U+0007); they are replaced with U+FFFD, and the summary counts them under
-`graphml_replaced_xml_chars`. Use `jsonl` for a lossless copy.
+U+0007); in text attributes they are replaced with U+FFFD, and the summary
+counts them under `graphml_replaced_xml_chars`. A node id containing one is
+refused instead, because replacing it could give two distinct nodes the same
+id: export such a graph as `jsonl` or `csv`.
+
+### Non-finite numbers
+
+A `NaN` or infinite float (a NetworkX workspace can hold one) has no standard
+JSON form. Wherever the export writes JSON (every `jsonl` line, the `extra`
+column or key, a non-scalar fixed field) it is written as the string `"NaN"`,
+`"Infinity"` or `"-Infinity"`, and the summary counts these under
+`non_finite_floats_as_strings`. The value's type is not preserved in that
+case; a consumer that needs the number back converts those three strings.
 
 ## How it reads
 
@@ -123,10 +134,13 @@ data rather than a concurrent change, and do not make an export inconsistent:
 
 ## Output files
 
-Files are written under a `.partial` name and renamed only when the whole
-export succeeded, so an interrupted or failed run never leaves a file that
+Files are written under a `.partial` name private to the run and renamed
+only when the whole export succeeded, so an interrupted or failed run never leaves a file that
 looks complete and never replaces an earlier export. An existing output file
-is refused unless `--overwrite` is given.
+is refused unless `--overwrite` is given. Two runs started at once on the
+same directory never share a staging file: each publishes a complete export
+and the one that finishes last is what remains (the existing-output check runs
+at the start, so neither needs `--overwrite` for that).
 
 The one exception is the rename step of a `csv` export: `nodes.csv` and
 `edges.csv` are renamed one after the other, and no filesystem renames a pair

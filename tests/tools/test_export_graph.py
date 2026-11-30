@@ -96,13 +96,20 @@ class FakeGraph:
             yield [dict(e) for e in self._edges[i : i + batch_size]]
 
 
+def _strict(token):
+    raise ValueError(f"non-standard JSON token {token}")
+
+
 def _read_jsonl(path):
+    # parse_constant rejects the bare NaN / Infinity tokens strict readers refuse.
     with open(path, encoding="utf-8") as f:
-        return [json.loads(line) for line in f]
+        return [json.loads(line, parse_constant=_strict) for line in f]
 
 
 async def test_jsonl_keeps_every_property(tmp_path):
-    storage = await _networkx(tmp_path)
+    # NetworkX keeps legacy non-finite floats; strict JSON cannot carry them.
+    legacy = {"entity_id": "legacy", "score": float("nan"), "cap": float("-inf")}
+    storage = await _networkx(tmp_path, nodes={**_NODES, "legacy": legacy})
     out = tmp_path / "out"
 
     # batch_size 1 drives the multi-batch path of every phase.
@@ -119,9 +126,13 @@ async def test_jsonl_keeps_every_property(tmp_path):
         for r in body
         if r["type"] == "edge"
     }
-    assert nodes == _NODES
+    assert nodes == {
+        **_NODES,
+        "legacy": {"entity_id": "legacy", "score": "NaN", "cap": "-Infinity"},
+    }
     assert edges == {_pair(s, t): p for s, t, p in _EDGES}
-    assert (report.nodes, report.edges, report.consistent) == (4, 2, True)
+    assert (report.nodes, report.edges, report.consistent) == (5, 2, True)
+    assert report.as_dict()["non_finite_floats_as_strings"] == 2
     assert sorted(p.name for p in out.iterdir()) == ["graph.jsonl"]
 
 
@@ -167,6 +178,38 @@ async def test_graphml_reads_back_and_reports_replaced_chars(tmp_path):
     assert graph.nodes["ctrl"]["description"] == "bell\ufffdhere"
     assert graph.edges["한국", "alice"]["weight"] == 1.5
     assert report.replaced_xml_chars == 1
+
+
+async def test_graphml_refuses_a_node_id_xml_cannot_carry(tmp_path):
+    # Replacing the character would give both nodes the id "a\ufffd".
+    ids = ["a\x07", "a\ufffd"]
+    fake = FakeGraph(ids, {n: {"entity_id": n} for n in ids}, [])
+    out = tmp_path / "out"
+
+    with pytest.raises(eg.ExportError, match="XML 1.0 cannot carry"):
+        await eg.export_graph(fake, str(out), fmt="graphml")
+    assert list(out.iterdir()) == []
+
+
+async def test_overlapping_exports_never_share_a_staging_file(tmp_path):
+    out = tmp_path / "out"
+    inner = FakeGraph(["inner"], {"inner": {"entity_id": "inner"}}, [])
+
+    class Outer(FakeGraph):
+        async def iter_edges(self, batch_size):
+            # A second run starts and publishes while this one is writing.
+            await eg.export_graph(inner, str(out))
+            yield [{"source": "outer", "target": "outer2", "weight": 1.0}]
+
+    labels = ["outer", "outer2"]
+    outer = Outer(labels, {n: {"entity_id": n} for n in labels}, [])
+
+    report = await eg.export_graph(outer, str(out))
+
+    body = _read_jsonl(out / "graph.jsonl")[1:]
+    assert [r.get("id") or r["source"] for r in body] == ["outer", "outer2", "outer"]
+    assert report.edges == 1
+    assert sorted(p.name for p in out.iterdir()) == ["graph.jsonl"]
 
 
 async def test_nodes_are_read_after_the_label_cursor_closes(tmp_path):
