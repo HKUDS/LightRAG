@@ -72,17 +72,6 @@ def test_document_budget_includes_prefix_and_keeps_content_tokens_and_spans():
     ]
 
 
-def test_same_tokenizer_without_prefix_keeps_the_original_output():
-    tokenizer = _tok()
-    chunks = [{"content": "工单驳回"}]
-    embedding = EmbeddingFunc(embedding_dim=1, func=lambda: None, tokenizer=tokenizer)
-    assert enforce_chunk_token_limit_before_embedding(
-        chunks, tokenizer, max_tokens=3, overlap_tokens=1, embedding_func=embedding
-    ) == enforce_chunk_token_limit_before_embedding(
-        chunks, tokenizer, max_tokens=3, overlap_tokens=1
-    )
-
-
 @pytest.mark.parametrize(("limit", "expected_chunks"), [(27, 1), (26, 2)])
 def test_embedding_budget_with_a_smaller_count_than_the_content_tokenizer(
     limit, expected_chunks
@@ -313,6 +302,22 @@ def test_overlap_tokens_produce_real_overlap_and_still_pass_backfill():
             source_content=document,
         )
         assert len(out) > 1
+        # An embedding counter that is the content tokenizer, with no prefix,
+        # must leave the split exactly as it is without one.
+        tokenizer = _tok()
+        assert (
+            enforce_chunk_token_limit_before_embedding(
+                chunking_result,
+                tokenizer,
+                max_tokens=10,
+                overlap_tokens=3,
+                source_content=document,
+                embedding_func=EmbeddingFunc(
+                    embedding_dim=1, func=lambda: None, tokenizer=tokenizer
+                ),
+            )
+            == out
+        )
         # Real overlap: consecutive spans share characters.
         spans = [dp["_source_span"] for dp in out]
         assert any(

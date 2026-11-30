@@ -49,18 +49,6 @@ def test_empty_content_is_a_no_op():
     assert _truncate_vdb_content("", gc, "entity:x") == ""
 
 
-def test_entity_vector_budget_counts_the_document_prefix():
-    class CountOnly:
-        def count(self, text: str) -> int:
-            return len(text)
-
-    embedding = EmbeddingFunc(
-        embedding_dim=1, func=lambda: None, tokenizer=CountOnly(), document_prefix="D:"
-    )
-    cfg = {"embedding_token_limit": 4, "tokenizer": _tok(), "embedding_func": embedding}
-    assert _truncate_vdb_content("实体描述", cfg, "entity:x") == "实体"
-
-
 def test_content_within_limit_is_unchanged():
     tok = _tok()
     gc = {"embedding_token_limit": 100, "tokenizer": tok}
@@ -68,13 +56,37 @@ def test_content_within_limit_is_unchanged():
     assert _truncate_vdb_content(content, gc, "entity:x") == content
 
 
-def test_oversized_content_is_truncated_to_an_independently_verified_prefix():
+class _CountOnly:
+    """A counter with no ``encode`` / ``decode``: one token per character."""
+
+    def count(self, text: str) -> int:
+        return len(text)
+
+
+@pytest.mark.parametrize(
+    ("content", "limit", "prefix", "expected"),
+    [
+        pytest.param("x" * 500, 10, None, "x" * 10, id="content-tokenizer"),
+        # The embedding function's count-only counter measures the text as the
+        # binding sends it, so the 2-token document prefix uses half the limit.
+        pytest.param("实体描述", 4, "D:", "实体", id="embedding-counter-with-prefix"),
+    ],
+)
+def test_oversized_content_is_truncated_to_an_independently_verified_prefix(
+    content, limit, prefix, expected
+):
     tok = _tok()
-    gc = {"embedding_token_limit": 10, "tokenizer": tok}
-    content = "x" * 500
+    gc = {"embedding_token_limit": limit, "tokenizer": tok}
+    if prefix:
+        gc["embedding_func"] = EmbeddingFunc(
+            embedding_dim=1,
+            func=lambda: None,
+            tokenizer=_CountOnly(),
+            document_prefix=prefix,
+        )
     out = _truncate_vdb_content(content, gc, "entity:x")
-    assert out == content[:10]
-    assert len(tok.encode(out)) <= 10
+    assert out == expected
+    assert len(tok.encode((prefix or "") + out)) <= limit
 
 
 def test_non_positive_limit_is_a_no_op():
