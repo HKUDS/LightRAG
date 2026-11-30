@@ -32,11 +32,12 @@ _ENDPOINT = "https://bedrock-runtime.example.com"
 
 
 class _FlakyConnectionClient:
-    """Fake Bedrock client whose converse() drops the connection N times."""
+    """Fake Bedrock client whose converse() raises ``exc`` N times."""
 
-    def __init__(self, calls: list[int], failures: int):
+    def __init__(self, calls: list[int], failures: int, exc: Exception):
         self._calls = calls
         self._failures = failures
+        self._exc = exc
 
     async def __aenter__(self):
         return self
@@ -47,7 +48,7 @@ class _FlakyConnectionClient:
     async def converse(self, **kwargs):
         self._calls.append(1)
         if len(self._calls) <= self._failures:
-            raise ConnectionClosedError(endpoint_url=_ENDPOINT)
+            raise self._exc
         return {
             "output": {"message": {"content": [{"text": "ok"}]}},
             "stopReason": "end_turn",
@@ -56,8 +57,34 @@ class _FlakyConnectionClient:
 
 
 @pytest.mark.asyncio
-async def test_bedrock_complete_if_cache_reraises_after_retry_exhaustion(monkeypatch):
-    """A dropped connection is retried, and exhaustion surfaces it unwrapped.
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    [
+        pytest.param(
+            ConnectionClosedError(endpoint_url=_ENDPOINT),
+            BedrockConnectionError,
+            id="dropped-connection",
+        ),
+        # botocore retries every 429, but it is told not to inside @retry,
+        # so a 429 with no specific code (ModelNotReadyException) must be
+        # retried here.
+        pytest.param(
+            ClientError(
+                {
+                    "Error": {"Code": "ModelNotReadyException", "Message": "loading"},
+                    "ResponseMetadata": {"HTTPStatusCode": 429},
+                },
+                "Converse",
+            ),
+            BedrockRateLimitError,
+            id="any-429",
+        ),
+    ],
+)
+async def test_bedrock_complete_if_cache_reraises_after_retry_exhaustion(
+    monkeypatch, exc, expected
+):
+    """A retryable failure is retried, and exhaustion surfaces it unwrapped.
 
     Five attempts prove the retry; the raised type proves both the
     classification and ``reraise=True``.
@@ -67,11 +94,13 @@ async def test_bedrock_complete_if_cache_reraises_after_retry_exhaustion(monkeyp
 
     calls: list[int] = []
     fake_session = SimpleNamespace(
-        client=lambda *_args, **_kwargs: _FlakyConnectionClient(calls, failures=5)
+        client=lambda *_args, **_kwargs: _FlakyConnectionClient(
+            calls, failures=5, exc=exc
+        )
     )
     with (
         patch("lightrag.llm.bedrock.aioboto3.Session", return_value=fake_session),
-        pytest.raises(BedrockConnectionError),
+        pytest.raises(expected),
     ):
         await bedrock_complete_if_cache(model="bedrock-model", prompt="hello")
 
@@ -110,39 +139,5 @@ async def test_bedrock_embed_retries_then_reraises_dropped_connection(monkeypatc
         pytest.raises(BedrockConnectionError),
     ):
         await bedrock_embed(texts=["hello"])
-
-    assert len(calls) == 5
-
-
-class _ModelNotReadyClient(_DisconnectedEmbeddingClient):
-    """Fake Bedrock client whose converse() always answers 429."""
-
-    async def converse(self, **kwargs):
-        self._calls.append(1)
-        raise ClientError(
-            {
-                "Error": {"Code": "ModelNotReadyException", "Message": "loading"},
-                "ResponseMetadata": {"HTTPStatusCode": 429},
-            },
-            "Converse",
-        )
-
-
-@pytest.mark.asyncio
-async def test_bedrock_complete_retries_any_429(monkeypatch):
-    """botocore is told not to retry inside @retry, and it used to retry every
-    429, so @retry must retry a 429 it has no specific code for."""
-    monkeypatch.delenv("AWS_REGION", raising=False)
-    monkeypatch.setattr(bedrock_complete_if_cache.retry, "wait", wait_none())
-
-    calls: list[int] = []
-    fake_session = SimpleNamespace(
-        client=lambda *_args, **_kwargs: _ModelNotReadyClient(calls)
-    )
-    with (
-        patch("lightrag.llm.bedrock.aioboto3.Session", return_value=fake_session),
-        pytest.raises(BedrockRateLimitError),
-    ):
-        await bedrock_complete_if_cache(model="bedrock-model", prompt="hello")
 
     assert len(calls) == 5
