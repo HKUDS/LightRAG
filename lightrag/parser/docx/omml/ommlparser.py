@@ -320,16 +320,24 @@ class OMMLParser:
         for child in root:
             for child2 in child:
                 if child.tag == qn("m:dPr"):
+                    # Only an ABSENT begChr / sepChr / endChr selects its
+                    # default. One present without its schema-required m:val
+                    # is drawn by Word (verified on Word for Mac 16.64) as no
+                    # character, exactly like m:val="", so both read as "".
+                    # A None separator would fail the whole document on the
+                    # concatenation below.
                     if child2.tag == qn("m:begChr"):
-                        start_bracket = _normalize_delimiter(
-                            child2.attrib.get(qn("m:val"))
+                        start_bracket = (
+                            _normalize_delimiter(child2.attrib.get(qn("m:val"))) or ""
                         )
                     if child2.tag == qn("m:endChr"):
-                        end_bracket = _normalize_delimiter(
-                            child2.attrib.get(qn("m:val"))
+                        end_bracket = (
+                            _normalize_delimiter(child2.attrib.get(qn("m:val"))) or ""
                         )
                     if child2.tag == qn("m:sepChr"):
-                        seperator = _normalize_separator(child2.attrib.get(qn("m:val")))
+                        seperator = (
+                            _normalize_separator(child2.attrib.get(qn("m:val"))) or ""
+                        )
                 if child2.tag == qn("m:m"):
                     is_matrix = True
 

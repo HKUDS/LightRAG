@@ -3,6 +3,7 @@ import asyncio
 import os
 import logging
 import warnings
+from json import JSONDecodeError
 
 import inspect
 from collections.abc import AsyncIterator
@@ -38,6 +39,7 @@ from lightrag.utils import (
     provider_timeout,
     wrap_embedding_func_with_attrs,
     safe_unicode_decode,
+    StreamingUnicodeDecoder,
     empty_length_truncated_hint,
     logger,
     TruncatedResponse,
@@ -402,6 +404,8 @@ async def _close_openai_stream_response(response: Any) -> None:
         | retry_if_exception_type(APIConnectionError)
         | retry_if_exception_type(APITimeoutError)
         | retry_if_exception_type(InvalidResponseError)
+        # Truncated application/json fails in the SDK before shape validation.
+        | retry_if_exception_type(JSONDecodeError)
         # Retry transient HTTP 5xx (OpenAI "500 server_error", proxy "upstream
         # connect error"). InternalServerError covers all status >= 500.
         | retry_if_exception_type(InternalServerError)
@@ -707,6 +711,8 @@ async def openai_complete_if_cache(
             cot_active = False
             cot_started = False
             initial_content_seen = False
+            content_decoder = StreamingUnicodeDecoder()
+            reasoning_decoder = StreamingUnicodeDecoder()
             # Set on GeneratorExit and CancelledError: the finally block must
             # not yield on either, or cleanup is suspended before the stream
             # and client are closed.
@@ -752,13 +758,14 @@ async def openai_complete_if_cache(
 
                             # If COT was active, end it
                             if cot_active:
+                                if tail := reasoning_decoder.flush():
+                                    yield tail
                                 yield "</think>"
                                 cot_active = False
 
                             # Process regular content
-                            if r"\u" in content:
-                                content = safe_unicode_decode(content.encode("utf-8"))
-                            yield content
+                            if text := content_decoder.feed(content):
+                                yield text
 
                         elif reasoning_content:
                             # Only reasoning content is present
@@ -771,24 +778,24 @@ async def openai_complete_if_cache(
 
                             # Process reasoning content if COT is active
                             if cot_active:
-                                if r"\u" in reasoning_content:
-                                    reasoning_content = safe_unicode_decode(
-                                        reasoning_content.encode("utf-8")
-                                    )
-                                yield reasoning_content
+                                if text := reasoning_decoder.feed(reasoning_content):
+                                    yield text
                     else:
                         # COT disabled, only process regular content
                         if content:
-                            if r"\u" in content:
-                                content = safe_unicode_decode(content.encode("utf-8"))
-                            yield content
+                            if text := content_decoder.feed(content):
+                                yield text
 
                     # If neither content nor reasoning_content, continue to next chunk
                     if content is None and reasoning_content is None:
                         continue
 
+                if tail := content_decoder.flush():
+                    yield tail
                 # Ensure COT is properly closed if still active after stream ends
                 if enable_cot and cot_active:
+                    if tail := reasoning_decoder.flush():
+                        yield tail
                     yield "</think>"
                     cot_active = False
 
@@ -1117,6 +1124,8 @@ async def nvidia_openai_complete(
         | retry_if_exception(_is_transient_status_error)
         | retry_if_exception_type(APIConnectionError)
         | retry_if_exception_type(APITimeoutError)
+        # Truncated application/json fails in the SDK's response parser.
+        | retry_if_exception_type(JSONDecodeError)
         # Retry transient HTTP 5xx (OpenAI 500 / proxy upstream errors).
         | retry_if_exception_type(InternalServerError)
     ),
@@ -1202,6 +1211,8 @@ async def openai_embed(
             ``budget_exceeded`` or an OpenAI ``insufficient_quota``), which
             fails fast.
         APITimeoutError: If the OpenAI API request times out.
+        JSONDecodeError: If the response body is not valid JSON (for example
+            truncated by a gateway) on every attempt.
     """
     # Apply context-based prefixes if provided
     if context == "query" and query_prefix:

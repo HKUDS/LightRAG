@@ -232,6 +232,8 @@ async def lollms_embed(
         np.ndarray: Array of embeddings
     """
     api_key = kwargs.pop("api_key", None)
+    if api_key and not api_key.lower().startswith("bearer "):
+        api_key = f"Bearer {api_key}"
     headers = (
         {"Content-Type": "application/json", "Authorization": api_key}
         if api_key

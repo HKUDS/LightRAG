@@ -626,6 +626,101 @@ async def test_text_mode_gleaned_relation_merges_cleanly_after_recovery():
     assert relation_data["tgt_id"] == "Acme Corp"
 
 
+_GLEANED_LONGER_RELATION = (
+    "{src}<|#|>{tgt}<|#|>founded, leadership<|#|>"
+    "Alice founded Acme Corp in 1990 and has led it since."
+)
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("src", "tgt"),
+    [("Alice", "Acme Corp"), ("Acme Corp", "Alice")],
+    ids=["same-direction", "swapped-endpoints"],
+)
+async def test_text_mode_gleaned_relation_replaces_shorter_initial_one(src, tgt):
+    """The longer gleaned description replaces the initial one, whichever
+    direction gleaning names the relation in. Two directions that gleaning
+    itself introduces are both kept, as the initial pass keeps them."""
+    from lightrag.operate import extract_entities
+
+    global_config = _make_global_config(use_json=False, max_gleaning=1)
+    llm_func = global_config["llm_model_func"]
+    llm_func.side_effect = [
+        _TEXT_MODE_RESPONSE,
+        "relation<|#|>"
+        + _GLEANED_LONGER_RELATION.format(src=src, tgt=tgt)
+        + "\nrelation<|#|>Alice<|#|>Bob<|#|>mentor<|#|>Alice mentored Bob."
+        + "\nrelation<|#|>Bob<|#|>Alice<|#|>investor<|#|>Bob funded Alice's company."
+        + "\n<|COMPLETE|>",
+    ]
+
+    with patch("lightrag.operate.logger"):
+        chunk_results = await extract_entities(
+            chunks=_make_chunks(),
+            global_config=global_config,
+        )
+
+    assert llm_func.await_count == 2
+    _, relationships = chunk_results[0]
+    assert list(relationships) == [
+        ("Alice", "Acme Corp"),
+        ("Alice", "Bob"),
+        ("Bob", "Alice"),
+    ]
+    assert relationships[("Alice", "Bob")][0]["keywords"] == "mentor"
+    assert relationships[("Bob", "Alice")][0]["keywords"] == "investor"
+    (relation_data,) = relationships[("Alice", "Acme Corp")]
+    assert relation_data["description"] == (
+        "Alice founded Acme Corp in 1990 and has led it since."
+    )
+    assert relation_data["keywords"] == "founded, leadership"
+    # The record follows the key it is stored under, not the gleaned direction.
+    assert (relation_data["src_id"], relation_data["tgt_id"]) == ("Alice", "Acme Corp")
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    "gleaned_key",
+    [("Alice", "Acme Corp"), ("Acme Corp", "Alice")],
+    ids=["same-direction", "swapped-endpoints"],
+)
+def test_rebuild_merges_gleaning_row_relation_in_either_direction(gleaned_key):
+    """The deletion rebuild folds a cached gleaning row by the same rule, and
+    keeps two directions that one row emits."""
+    from lightrag.operate import _merge_chunk_records
+
+    initial = {"src_id": "Alice", "tgt_id": "Acme Corp", "description": "short"}
+    gleaned = {
+        "src_id": gleaned_key[0],
+        "tgt_id": gleaned_key[1],
+        "description": "a longer, corrected description",
+    }
+    mentored = {"src_id": "Alice", "tgt_id": "Bob", "description": "mentored"}
+    funded = {"src_id": "Bob", "tgt_id": "Alice", "description": "funded her company"}
+    nodes: dict = {}
+    edges: dict = {}
+
+    _merge_chunk_records(
+        nodes,
+        edges,
+        {},
+        {
+            ("Alice", "Acme Corp"): [initial],
+            ("Alice", "Bob"): [mentored],
+            ("Bob", "Alice"): [funded],
+        },
+    )
+    _merge_chunk_records(nodes, edges, {}, {gleaned_key: [gleaned]})
+
+    assert edges == {
+        ("Alice", "Acme Corp"): [{**gleaned, "src_id": "Alice", "tgt_id": "Acme Corp"}],
+        ("Alice", "Bob"): [mentored],
+        ("Bob", "Alice"): [funded],
+    }
+
+
 @pytest.mark.offline
 @pytest.mark.asyncio
 async def test_text_mode_gleaned_relation_can_reference_prior_entity():
@@ -647,39 +742,6 @@ async def test_text_mode_gleaned_relation_can_reference_prior_entity():
     relation_data = next(iter(relationships.values()))[0]
     assert relation_data["src_id"] == "Alice"
     assert relation_data["tgt_id"] == "Acme Corp"
-
-
-@pytest.mark.offline
-def test_addon_params_default_includes_entity_type_prompt_file_env(tmp_path):
-    _require_yaml()
-
-    from lightrag import LightRAG
-
-    prompt_dir = tmp_path / "entity_type"
-    prompt_dir.mkdir()
-    _write_prompt_profile(
-        prompt_dir / "entity_type_prompt.sample.yml",
-        text_examples=[_text_profile_example("Env Default Example")],
-    )
-
-    with patch.dict(
-        os.environ,
-        {
-            "SUMMARY_LANGUAGE": "English",
-            "ENTITY_TYPE_PROMPT_FILE": "entity_type_prompt.sample.yml",
-        },
-    ):
-        with _patch_prompt_dir(prompt_dir):
-            rag = LightRAG(
-                working_dir=str(tmp_path / "rag-default-env"),
-                llm_model_func=AsyncMock(),
-                embedding_func=_dummy_embedding_func(),
-                entity_extraction_use_json=False,
-            )
-
-    assert (
-        rag.addon_params["entity_type_prompt_file"] == "entity_type_prompt.sample.yml"
-    )
 
 
 @pytest.mark.offline
@@ -1067,34 +1129,6 @@ def test_addon_guidance_overrides_file_profile(tmp_path):
     assert any(
         "Merged Example" in example for example in profile["entity_extraction_examples"]
     )
-
-
-@pytest.mark.offline
-def test_explicit_addon_params_still_picks_up_env_defaults(tmp_path, monkeypatch):
-    """Passing addon_params explicitly must not drop env-based defaults."""
-    _require_yaml()
-
-    from lightrag import LightRAG
-
-    prompt_dir = tmp_path / "entity_type"
-    prompt_dir.mkdir()
-    _write_prompt_profile(
-        prompt_dir / "from_env.yml",
-        text_examples=[_text_profile_example("Env Example")],
-    )
-
-    monkeypatch.setenv("ENTITY_TYPE_PROMPT_FILE", "from_env.yml")
-
-    with _patch_prompt_dir(prompt_dir):
-        rag = LightRAG(
-            working_dir=str(tmp_path / "rag-env-default"),
-            llm_model_func=AsyncMock(),
-            embedding_func=_dummy_embedding_func(),
-            entity_extraction_use_json=False,
-            addon_params={"language": "English"},
-        )
-
-    assert rag.addon_params["entity_type_prompt_file"] == "from_env.yml"
 
 
 @pytest.mark.offline

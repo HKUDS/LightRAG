@@ -944,6 +944,9 @@ def create_optimized_embedding_function(
                     kwargs["endpoint_url"] = host
                 if model:
                     kwargs["model"] = model
+                base_model = getattr(args, "bedrock_embedding_base_model", None)
+                if base_model:
+                    kwargs["base_model"] = base_model
                 return await actual_func(**kwargs)
             elif binding == "jina":
                 from lightrag.llm.jina import jina_embed
