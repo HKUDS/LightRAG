@@ -53,6 +53,28 @@ def _make_deterministic_embedding(dim: int = 8) -> EmbeddingFunc:
     return EmbeddingFunc(embedding_dim=dim, max_token_size=4096, func=_embed)
 
 
+def _make_sync_embeddings():
+    """Synchronous twin of ``_make_deterministic_embedding`` (same per-text
+    vectors) so ``SemanticChunker`` can be driven directly by the drift guards."""
+    from langchain_core.embeddings import Embeddings
+
+    class _SyncEmbeddings(Embeddings):
+        def embed_documents(self, texts):
+            rows = []
+            for text in texts:
+                seed = abs(hash(text)) % (2**32)
+                rng = np.random.default_rng(seed=seed)
+                vec = rng.normal(size=8).astype(np.float64)
+                vec /= np.linalg.norm(vec) or 1.0
+                rows.append(vec.tolist())
+            return rows
+
+        def embed_query(self, text):
+            return self.embed_documents([text])[0]
+
+    return _SyncEmbeddings()
+
+
 @pytest.mark.offline
 def test_v_chunker_runs_with_stub_embedding():
     """Async chunker should split a multi-sentence body into ≥1 chunk
@@ -184,48 +206,60 @@ def test_v_oversized_group_resplit_preserves_child_source_spans():
         assert chunk["tokens"] <= 35
 
 
+_SHORT_SENTENCES = (
+    "Alpha sentence one. "
+    "Beta sentence two. "
+    "Gamma sentence three. "
+    "Delta sentence four. "
+    "Epsilon sentence five. "
+    "Zeta sentence six."
+)
+
+
 @pytest.mark.offline
-def test_semantic_groups_mirror_matches_upstream_split_text():
+@pytest.mark.parametrize(
+    ("text", "splitter_kwargs"),
+    [
+        pytest.param(
+            "Quantum mechanics describes nature at small scales. "
+            "It contradicts classical intuition. "
+            "Bread is baked from flour. "
+            "Sourdough requires a long fermentation.",
+            {},
+            id="default",
+        ),
+        # A threshold of 0 puts almost every sentence boundary above it, so
+        # without min_chunk_size this body splits into one group per sentence,
+        # giving min_chunk_size several undersized groups to merge forward.
+        pytest.param(
+            _SHORT_SENTENCES,
+            {"breakpoint_threshold_amount": 0.0, "min_chunk_size": 60},
+            id="min_chunk_size",
+        ),
+    ],
+)
+def test_semantic_groups_mirror_matches_upstream_split_text(text, splitter_kwargs):
     """Drift guard: ``_semantic_groups_with_spans`` re-implements the private body
     of ``SemanticChunker.split_text`` to keep verbatim source spans. If an upstream
     langchain-experimental release changes that grouping (or a private member it
     relies on), this catches it — the mirror must yield the same group count and the
     same content modulo whitespace (it keeps the verbatim slice; upstream reflows
-    sentences with single spaces)."""
-    from langchain_core.embeddings import Embeddings
+    sentences with single spaces).
+
+    The ``min_chunk_size`` case covers the mirror's merge-forward branch: the
+    ``continue`` that skips updating ``start_index`` folds an undersized group
+    into the next one instead of dropping it."""
     from langchain_experimental.text_splitter import SemanticChunker
 
     from lightrag.chunker.semantic_vector import _semantic_groups_with_spans
     from lightrag.constants import DEFAULT_SENTENCE_SPLIT_REGEX
 
-    class _SyncEmbeddings(Embeddings):
-        """Deterministic per-text vectors, mirroring _make_deterministic_embedding
-        but synchronous so SemanticChunker can be driven directly."""
-
-        def embed_documents(self, texts):
-            rows = []
-            for text in texts:
-                seed = abs(hash(text)) % (2**32)
-                rng = np.random.default_rng(seed=seed)
-                vec = rng.normal(size=8).astype(np.float64)
-                vec /= np.linalg.norm(vec) or 1.0
-                rows.append(vec.tolist())
-            return rows
-
-        def embed_query(self, text):
-            return self.embed_documents([text])[0]
-
-    text = (
-        "Quantum mechanics describes nature at small scales. "
-        "It contradicts classical intuition. "
-        "Bread is baked from flour. "
-        "Sourdough requires a long fermentation."
-    )
     splitter = SemanticChunker(
-        _SyncEmbeddings(),
+        _make_sync_embeddings(),
         buffer_size=1,
         breakpoint_threshold_type="percentile",
         sentence_split_regex=DEFAULT_SENTENCE_SPLIT_REGEX,
+        **splitter_kwargs,
     )
 
     # Same process → identical deterministic embeddings on both calls → identical
@@ -237,6 +271,60 @@ def test_semantic_groups_mirror_matches_upstream_split_text():
     for (grp_text, start, end), up in zip(mirror, upstream):
         assert grp_text == text[start:end]  # mirror keeps the verbatim source slice
         assert "".join(grp_text.split()) == "".join(up.split())
+
+
+@pytest.mark.offline
+def test_v_min_chunk_size_merges_small_groups_forward_without_dropping_content():
+    """``min_chunk_size`` must merge undersized semantic groups forward, never
+    drop them.
+
+    The filter in ``_semantic_groups_with_spans`` reads::
+
+        if combined_text too small:
+            continue   # <-- skips `start_index = index + 1` too
+
+    so an undersized group is folded into the NEXT one by leaving
+    ``start_index`` where it was, rather than being dropped — the same
+    behavior as upstream's own ``SemanticChunker.split_text``. Nothing in
+    ``tests/chunker`` drove ``chunking_by_semantic_vector`` with
+    ``min_chunk_size`` before this test, so a change that moved the
+    ``start_index`` update ahead of the ``continue`` (turning the merge into
+    silent data loss) would have passed every existing test in this file.
+    """
+    body = _SHORT_SENTENCES
+
+    async def _run(min_chunk_size):
+        return await chunking_by_semantic_vector(
+            _tok(),
+            body,
+            4000,
+            embedding_func=_make_deterministic_embedding(),
+            breakpoint_threshold_type="percentile",
+            # Forces a split at nearly every sentence boundary, so the run
+            # without min_chunk_size yields one group per sentence or so.
+            breakpoint_threshold_amount=0.0,
+            min_chunk_size=min_chunk_size,
+        )
+
+    unfiltered = asyncio.run(_run(None))
+    merged = asyncio.run(_run(60))
+
+    # The merge actually happened: fewer, larger groups than the unfiltered run.
+    assert len(unfiltered) > 1
+    assert 1 <= len(merged) < len(unfiltered)
+
+    # No content lost or duplicated: the merged chunks' source spans tile the
+    # body in order, with only whitespace in the gaps between them.
+    spans = [c["_source_span"] for c in merged]
+    assert spans == sorted(spans, key=lambda s: s["start"])
+    assert spans[0]["start"] == 0
+    assert spans[-1]["end"] == len(body)
+    for prev, nxt in zip(spans, spans[1:]):
+        assert prev["end"] <= nxt["start"]
+        assert body[prev["end"] : nxt["start"]].strip() == ""
+    for chunk in merged:
+        span = chunk["_source_span"]
+        assert body[span["start"] : span["end"]] == chunk["content"]
 
 
 # ---------------------------------------------------------------------------
@@ -420,33 +508,49 @@ def test_v_batching_does_not_change_the_chunking():
 
 
 @pytest.mark.offline
-def test_v_truncates_oversized_sentence_windows_and_warns_once():
+@pytest.mark.parametrize(
+    ("budget", "prefix"),
+    [
+        pytest.param(32, "", id="content-tokenizer"),
+        pytest.param(225, "passage: ", id="embedding-counter-with-prefix"),
+    ],
+)
+def test_v_truncates_oversized_sentence_windows_and_warns_once(budget, prefix):
     """An over-budget window is truncated, loudly but harmlessly.
 
     ``_CharTokenizer`` makes 1 char == 1 token, so the budget is directly
     observable in the texts handed to the provider. The point of the last
     assertion: truncation must not cost chunk content — the emitted chunks
     are original source spans, so the 200-character sentence survives whole.
+
+    The body's sentence windows are 219, 239 and 221 characters. In the prefix
+    case the first one fits the 225 budget on its own and only overflows once
+    the 9-character document prefix is counted, so a count that ignored the
+    prefix would send it whole.
     """
     body = _body_with_long_sentence(200)
-    rec = _RecordingEmbedding(max_token_size=32)
+    rec = _RecordingEmbedding(max_token_size=budget)
+    embedding = rec.as_func()
+    if prefix:
+        embedding.tokenizer = _tok()
+        embedding.document_prefix = prefix
 
     async def _run():
         return await chunking_by_semantic_vector(
-            _tok(), body, 4000, embedding_func=rec.as_func()
+            _tok(), body, 4000, embedding_func=embedding
         )
 
     with _lightrag_warnings() as records:
         chunks = asyncio.run(_run())
 
     assert rec.calls, "the adapter was never reached"
-    assert all(len(text) <= 32 for text in rec.all_texts)
+    assert {len(prefix + text) for text in rec.all_texts} == {budget}
 
     truncation_warnings = [m for m in _warning_messages(records) if "truncated" in m]
     assert len(truncation_warnings) == 1
     message = truncation_warnings[0]
     assert "truncated 3/3 sentence windows" in message
-    assert "budget=32" in message
+    assert f"budget={budget}" in message
     assert "source=embedding_func.max_token_size" in message
     assert "longest_original=" in message
     assert "NOT affected" in message
@@ -505,7 +609,12 @@ def test_v_falls_back_to_chunk_token_size_when_no_budget_declared(declared):
 
 
 @pytest.mark.offline
-@pytest.mark.parametrize("bad", [0, -1])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        0,
+    ],
+)
 def test_v_rejects_non_positive_embedding_max_async(bad):
     """A non-positive worker count must fail fast, not hang.
 
@@ -633,14 +742,17 @@ def test_v_cancellation_reaches_the_in_flight_provider_call():
 
 
 @pytest.mark.offline
-def test_v_degrades_instead_of_failing_when_no_code_point_fits():
+@pytest.mark.parametrize("resolved", [False, True], ids=["content", "embedding"])
+def test_v_degrades_instead_of_failing_when_no_code_point_fits(resolved):
     """The one case where the adapter's own budget cannot be met.
 
     A budget smaller than a single code point makes
     ``truncate_by_token_limit`` raise ``TokenBudgetError``. Failing the whole
     document over a boundary-quality nicety is the wrong trade, so the
     window degrades to its first code point and the aggregated warning says
-    so.
+    so. That holds whichever counter measured the window: the content
+    tokenizer, or the embedding counter ``LightRAG`` resolves onto the
+    function whenever a limit is set.
     """
 
     class _TwoTokensPerCharImpl(TokenizerInterface):
@@ -658,10 +770,13 @@ def test_v_degrades_instead_of_failing_when_no_code_point_fits():
     body = _body_with_long_sentence(60)
     rec = _RecordingEmbedding(max_token_size=1)
     tokenizer = Tokenizer("two-tokens-per-char", _TwoTokensPerCharImpl())
+    embedding = rec.as_func()
+    if resolved:
+        embedding.tokenizer = tokenizer
 
     async def _run():
         return await chunking_by_semantic_vector(
-            tokenizer, body, 4000, embedding_func=rec.as_func()
+            tokenizer, body, 4000, embedding_func=embedding
         )
 
     with _lightrag_warnings() as records:

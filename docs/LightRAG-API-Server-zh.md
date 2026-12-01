@@ -175,6 +175,23 @@ EMBEDDING_DIM=1024
 # EMBEDDING_BINDING_API_KEY=your_api_key
 ```
 
+* OpenAI LLM + VoyageAI 嵌入
+
+```
+LLM_BINDING=openai
+LLM_MODEL=gpt-4o
+LLM_BINDING_HOST=https://api.openai.com/v1
+LLM_BINDING_API_KEY=your_api_key
+
+EMBEDDING_BINDING=voyageai
+EMBEDDING_BINDING_HOST=DEFAULT_VOYAGEAI_ENDPOINT
+EMBEDDING_MODEL=voyage-3
+EMBEDDING_DIM=1024
+EMBEDDING_BINDING_API_KEY=your_voyage_api_key
+```
+
+> `DEFAULT_VOYAGEAI_ENDPOINT`（或不设置、留空 `EMBEDDING_BINDING_HOST`）表示由 VoyageAI SDK 按 key 类型选择地址：MongoDB Atlas 的 key（`al-...`）发往 `https://ai.mongodb.com/v1`，其他 key 发往 `https://api.voyageai.com/v1`。VoyageAI 不会使用 `LLM_BINDING_HOST`。只有需要经过网关或代理时才填写 URL；不要在这里保留其他服务的地址，否则请求会发到那里。
+
 > **重要提示**：在文档索引前必须确定使用的 Embedding 模型和非对称嵌入配置，且在查询阶段必须沿用相同设置。有些存储（例如 PostgreSQL）在首次建立表时需要确定向量维度。更换 Embedding 模型、向量维度、`EMBEDDING_ASYMMETRIC`、query/document 前缀或 provider task 行为后，必须清空现有 LightRAG workspace/向量数据并重新索引源文件。
 
 #### 非对称嵌入配置
@@ -222,7 +239,7 @@ lightrag-gunicorn --workers 4
 
 - `--host`：服务器监听地址（默认：0.0.0.0）
 - `--port`：服务器监听端口（默认：9621）
-- `--timeout`：LLM 请求超时时间（默认：150 秒）
+- `--timeout`：Gunicorn worker 超时的基准秒数，实际 worker 超时为该值 + 30（默认：150）。`lightrag-server` 不使用；LLM 请求超时由 `LLM_TIMEOUT` 控制
 - `--log-level`：日志级别（默认：INFO）
 - `--working-dir`：数据库持久化目录（默认：./rag_storage）
 - `--input-dir`：上传文件存放目录（默认：./inputs）
@@ -262,7 +279,7 @@ lightrag-server --port 9621
 
 - 创建一个项目目录。
 - 将 LightRAG 仓库中的 `docker-compose.yml` 文件复制到您的项目目录中。
-- 准备 `.env` 文件：复制示例文件 [`env.example`](https://ai.znipower.com:5013/c/env.example) 创建自定义的 `.env` 文件，并根据您的具体需求配置 LLM 和嵌入参数。
+- 准备 `.env` 文件：复制示例文件 [`env.example`](../env.example) 创建自定义的 `.env` 文件，并根据您的具体需求配置 LLM 和嵌入参数。
 - 通过以下命令启动 LightRAG 服务器：
 
 ```shell
@@ -310,10 +327,10 @@ VLM_PROCESS_ENABLE=false
 LLM_BINDING=openai
 LLM_BINDING_HOST=https://api.openai.com/v1
 LLM_BINDING_API_KEY=your_api_key
-LLM_MODEL=gpt-5-mini
+LLM_MODEL=gpt-6.1-terra
 
-KEYWORD_LLM_MODEL=gpt-5-nano
-QUERY_LLM_MODEL=gpt-5
+KEYWORD_LLM_MODEL=gpt-6-luna
+QUERY_LLM_MODEL=gpt-6.1-sol
 
 #######################################################################################
 ### Embedding Configuration (do not change after the first file is processed)
@@ -381,7 +398,7 @@ RERANK_BINDING_API_KEY=your_rerank_api_key_here
 LIGHTRAG_PARSER=*:native-iteP,*:mineru-iteP,*:legacy-R
 
 VLM_PROCESS_ENABLE=true
-VLM_LLM_MODEL=gpt-5-mini
+VLM_LLM_MODEL=gpt-6.1-terra
 
 MINERU_API_MODE=official
 MINERU_API_TOKEN=your_mineru_api_token
@@ -697,13 +714,29 @@ TOKEN_EXPIRE_HOURS=4
 lightrag-hash-password --username admin
 ```
 
-该命令会安全提示输入密码，并输出可直接粘贴到 `.env` 的 `admin:{bcrypt}...` 条目。
+该命令会安全提示输入密码，并输出可直接粘贴到 `.env` 的 `admin:{bcrypt}...` 条目。bcrypt 只使用密码的前 72 个字节，因此该命令会拒绝更长的密码（按 UTF-8 字节计算，而非字符数）；请改用更短的密码。
 
 > 目前仅支持配置一个管理员账户和密码。尚未开发和实现完整的账户系统。
 
-如果未配置账户凭证，Web 界面将以访客身份访问系统。因此，即使仅配置了 API 密钥，所有 API 仍然可以通过访客账户访问，这仍然不安全。因此，要保护 API，需要同时配置这两种认证方法。
+### WebUI 兼容性变更：受保护访问仅使用账户登录
 
-> 尽管服务器可**同时**配置 API 密钥与账户凭证，但单个请求应**只发送** `X-API-Key` **或** `Authorization: Bearer <token>` 之一，不要同时发送。当两个请求头同时存在时，服务端会优先校验 `Authorization` token；若该 token 无效或过期，即使同时附带了有效的 `X-API-Key`，请求也会以 `401 Invalid token` 被拒绝。
+`/webui` 和 `/workspace` 均不再提示输入、保存或发送 API Key。API Key 继续用于程序化 API 访问；本次迁移不改变后端凭据接受规则、双凭据失败行为或 token 续期规则。
+
+| 账户（`AUTH_ACCOUNTS`） | 有效 API Key（`LIGHTRAG_API_KEY` 或 `--key`） | WebUI |
+| --- | --- | --- |
+| 未配置 | 未配置 | 保留 guest token 的获取、发送、刷新与续期 |
+| 已配置 | 未配置 | 账户登录，仅发送用户 token |
+| 已配置 | 已配置 | 账户登录，仅发送用户 token |
+| 未配置 | 已配置 | 显示配置提示，不进入 guest 业务界面、不弹出密钥输入框 |
+
+**原 API-key-only WebUI 用户的迁移步骤：** 保留 API Key，配置 `AUTH_ACCOUNTS` 和高强度、非默认的 `TOKEN_SECRET`，重启服务器，刷新所有 WebUI 标签页后登录。不要通过移除 API Key 保护恢复 WebUI 访问。
+请配套部署前后端版本。旧后端缺少模式发现字段时，新 WebUI 无法安全区分完全开放与 API-key-only，因此显示提示而不会猜测为访客模式。已知旧版浏览器设置仅清理 `apiKey`，保留其他设置；未知未来版本的存储保持不变，也不会被用于发送凭据。
+
+完全开放的 WebUI 仍使用 guest token；guest 并非已认证的用户账户。完全开放模式下的程序化请求仍可不携带 token。仅凭 guest token **不能**绕过受保护路由的 API Key 检查。API-key-only 服务器仍可正常启动并服务程序化客户端。
+
+`GET /auth-status` 仅新增非敏感布尔字段 `api_key_configured`，依据服务器实际生效的密钥计算。包括 `auth_configured`（仅表示账户配置）在内的原字段含义不变，`/login` 行为不变。前端据此选择支持的流程，不引入新的后端授权策略；本次迁移也不改变 `WHITELIST_PATHS` 的处理。
+
+> 尽管服务器可**同时**配置 API 密钥与账户凭证，但单个程序化请求应**只发送** `X-API-Key` **或** `Authorization: Bearer <token>` 之一，不要同时发送。当两个请求头同时存在时，服务端会优先校验 `Authorization` token；若该 token 无效或过期，即使同时附带了有效的 `X-API-Key`，请求也会以 `401 Invalid token` 被拒绝。本次 WebUI 迁移不改变这一行为。
 
 ## Azure OpenAI 后端配置
 
@@ -829,14 +862,14 @@ OPENAI_LLM_MAX_COMPLETION_TOKENS=9000
 
 ```bash
 LLM_BINDING=openai
-LLM_MODEL=gpt-5-mini
+LLM_MODEL=gpt-6.1-terra
 LLM_BINDING_HOST=https://api.openai.com/v1
 LLM_BINDING_API_KEY=your_api_key
 
-EXTRACT_LLM_MODEL=gpt-5-mini
-KEYWORD_LLM_MODEL=gpt-5-nano
-QUERY_LLM_MODEL=gpt-5
-VLM_LLM_MODEL=gpt-5-mini
+EXTRACT_LLM_MODEL=gpt-6.1-terra
+KEYWORD_LLM_MODEL=gpt-6-luna
+QUERY_LLM_MODEL=gpt-6.1-sol
+VLM_LLM_MODEL=gpt-6.1-terra
 ```
 
 **按角色的模型推荐：**
@@ -895,6 +928,18 @@ MAX_EXTRACTION_ENTITIES=40
 
 如果旧 `.env` 中仍包含 `ENTITY_TYPES`，请在启动前移除。该变量已被 prompt profile 替代，服务器会对此进行快速失败校验。
 
+### 关键词抽取配置
+
+关键词抽取在查询链路运行（`KEYWORD` 角色的 LLM），用于 `hybrid` / `local` / `global` 模式，其结构化输出策略独立于 `ENTITY_EXTRACTION_USE_JSON`：
+
+- `KEYWORD_EXTRACTION_JSON_MODE`：关键词抽取的 `response_format` 策略。`auto`（默认）先请求 `response_format={"type": "json_object"}`，仅当 provider 拒绝该字段本身时才去掉它重试一次；`json_object` 始终发送；`none` 从不发送。仅当你明确知道 provider 的取向时才设为 `json_object` 或 `none`：LM Studio 这类服务只接受 `json_schema`/`text` 并返回 HTTP 400，查询链路会表现为"未检索到相关上下文"。
+
+示例：
+
+```bash
+KEYWORD_EXTRACTION_JSON_MODE=auto
+```
+
 ### 支持的存储类型
 
 LightRAG 使用 4 种类型的存储用于不同目的：
@@ -937,6 +982,8 @@ LightRAG 使用 4 种类型的存储用于不同目的：
 | `MemgraphStorage` | `MEMGRAPH_URI` |
 | `OpenSearchKVStorage` / `OpenSearchVectorDBStorage` / `OpenSearchGraphStorage` / `OpenSearchDocStatusStorage` | `OPENSEARCH_HOSTS` |
 
+PostgreSQL 存储默认在启动时建表并执行迁移，因此所配置的数据库角色需要 DDL 权限。如果表结构由管理员预先创建、运行时角色只有 `SELECT`、`INSERT`、`UPDATE`、`DELETE` 权限，请设置 `POSTGRES_AUTO_MIGRATE=false`（`PGGraphStorage` 不支持该模式）；初始化、版本升级和启动拒绝的处理见 [PostgreSQLNoDDL.md](./PostgreSQLNoDDL.md)。
+
 此外，`WORKSPACE` 环境变量用于在同一后端上隔离多个 LightRAG 实例的数据（合法字符为 `a-z`、`A-Z`、`0-9` 和 `_`）；各存储后端也提供形如 `POSTGRES_WORKSPACE`、`NEO4J_WORKSPACE` 的专属覆盖变量，仅为兼容旧配置保留，正常情况下应统一使用 `WORKSPACE`。
 
 上表仅列出启动必需的连接参数，每种存储实现还提供大量可选的调优环境变量（连接池大小、SSL、批量写入/删除的分片阈值、向量索引参数等）。完整清单及默认值请参考仓库根目录的 `env.example` 文件，其中按存储后端分组并附有详细注释。
@@ -972,6 +1019,8 @@ python -m lightrag.tools.migrate_graph_storage --apply
 
 只有图数据被迁移；向量与 KV 数据不受影响且继续有效，因为迁移后的图保持相同的实体与关系标识。该工具要求目标图分片为空，并且在写入任何数据之前，会拒绝所有它能观察到、且无法完整迁移的结构——缺少可用标识的节点、重复的节点 ID、互为反向的边对，以及 PostgreSQL `jsonb` 无法存储的取值。若写入过程中失败，它只移除本次运行实际写入的内容。有一点限制需要知悉：Apache AGE 使用 `SELECT DISTINCT` 枚举边，因此同一对节点之间两条完全相同的关系只会返回一行，工具无法察觉图的度数将会改变。更换存储后端的通用建议仍然是重新索引 —— 本工具是针对这一特定组合的进阶路径。前置条件、报告格式与失败处理请参考 [README_MIGRATE_GRAPH_STORAGE.md](../lightrag/tools/README_MIGRATE_GRAPH_STORAGE.md)
 
+使用 Docker Compose 部署时，请在 `lightrag` 服务的一次性容器中运行该工具，并按照 [Migrate from PGGraphStorage to PGTableGraphStorage](DockerDeployment.md#migrate-from-pggraphstorage-to-pgtablegraphstorage) 的步骤操作；这些步骤也包括在切换 PostgreSQL 镜像之前删除 AGE 图。
+
 ### LightRAG API 服务器命令行选项
 
 | 参数 | 默认值 | 描述 |
@@ -980,7 +1029,7 @@ python -m lightrag.tools.migrate_graph_storage --apply
 | `--port` | `9621` | 服务器端口 |
 | `--working-dir` | `./rag_storage` | RAG 存储工作目录 |
 | `--input-dir` | `./inputs` | 上传/输入文档目录 |
-| `--timeout` | `150` | Gunicorn worker timeout 以及 fallback 请求超时 |
+| `--timeout` | `150` | Gunicorn worker 超时的基准秒数（worker 超时 = 该值 + 30）；不是 LLM 请求超时 |
 | `--max-async` | `4` | 基础 LLM 最大并发；也是单文档 chunk 抽取的 task 上限（每个实体/关系合并阶段使用其两倍的 task 上限） |
 | `--log-level` | `INFO` | 日志级别（`DEBUG`、`INFO`、`WARNING`、`ERROR`、`CRITICAL`） |
 | `--verbose` | `False` | 详细调试输出，配合 debug 日志生效 |

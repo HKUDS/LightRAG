@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useId, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { AlignLeft, AlignCenter, AlignRight } from 'lucide-react'
@@ -27,6 +27,7 @@ export default function PipelineStatusDialog({
   onOpenChange
 }: PipelineStatusDialogProps) {
   const { t } = useTranslation()
+  const historyLabelId = useId()
   const [status, setStatus] = useState<PipelineStatusResponse | null>(null)
   const [position, setPosition] = useState<DialogPosition>('center')
   const [isUserScrolled, setIsUserScrolled] = useState(false)
@@ -150,6 +151,9 @@ export default function PipelineStatusDialog({
                 position === 'left' && 'bg-zinc-200 text-zinc-800 hover:bg-zinc-300 dark:bg-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-600'
               )}
               onClick={() => setPosition('left')}
+              aria-label={t('documentPanel.pipelineStatus.positionLeft')}
+              aria-pressed={position === 'left'}
+              tooltip={t('documentPanel.pipelineStatus.positionLeft')}
             >
               <AlignLeft className="h-4 w-4" />
             </Button>
@@ -161,6 +165,9 @@ export default function PipelineStatusDialog({
                 position === 'center' && 'bg-zinc-200 text-zinc-800 hover:bg-zinc-300 dark:bg-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-600'
               )}
               onClick={() => setPosition('center')}
+              aria-label={t('documentPanel.pipelineStatus.positionCenter')}
+              aria-pressed={position === 'center'}
+              tooltip={t('documentPanel.pipelineStatus.positionCenter')}
             >
               <AlignCenter className="h-4 w-4" />
             </Button>
@@ -172,6 +179,9 @@ export default function PipelineStatusDialog({
                 position === 'right' && 'bg-zinc-200 text-zinc-800 hover:bg-zinc-300 dark:bg-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-600'
               )}
               onClick={() => setPosition('right')}
+              aria-label={t('documentPanel.pipelineStatus.positionRight')}
+              aria-pressed={position === 'right'}
+              tooltip={t('documentPanel.pipelineStatus.positionRight')}
             >
               <AlignRight className="h-4 w-4" />
             </Button>
@@ -235,10 +245,21 @@ export default function PipelineStatusDialog({
 
           {/* History Messages */}
           <div className="space-y-2">
-            <div className="text-sm font-medium">{t('documentPanel.pipelineStatus.pipelineMessages')}:</div>
+            <div id={historyLabelId} className="text-sm font-medium">{t('documentPanel.pipelineStatus.pipelineMessages')}:</div>
+            {/* The history is a sliding window of the server's latest entries:
+                once full, every poll shifts the text of every row, so a live
+                log region would re-read all of it each 2s. The log stays
+                silent (navigable, not announced) and only the latest message
+                is announced, from a visually hidden status region. */}
+            <div role="status" className="sr-only">
+              {status?.latest_message ?? ''}
+            </div>
             <div
               ref={historyRef}
               onScroll={handleScroll}
+              role="log"
+              aria-live="off"
+              aria-labelledby={historyLabelId}
               className="font-mono text-xs rounded-md bg-zinc-800 text-zinc-100 p-3 overflow-y-auto overflow-x-hidden min-h-[7.5em] max-h-[40vh]"
             >
               {status?.history_messages?.length ? (

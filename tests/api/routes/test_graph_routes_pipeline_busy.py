@@ -290,9 +290,23 @@ async def _with_pipeline_status(action):
         finalize_share_data()
 
 
-async def test_helper_raises_409_when_busy_flag_set():
+# Only an ``admin`` holder of ``busy`` is exempt (a second REST admin write must
+# reach the workspace admin lock and queue there; that is pinned end to end by
+# tests/pipeline/test_admin_write_gate.py). One case per way a holder can fail
+# to be identified as one: another kind, no kind, not a record, no owner.
+@pytest.mark.parametrize(
+    "owner",
+    [
+        pytest.param({"token": "p", "kind": "processing"}, id="non-admin-kind"),
+        pytest.param({"token": "legacy"}, id="record-without-kind"),
+        pytest.param("bare-token", id="not-a-record"),
+        pytest.param(None, id="no-owner"),
+    ],
+)
+async def test_helper_raises_409_when_busy_flag_set(owner):
     async def _do(pipeline_status):
         pipeline_status["busy"] = True
+        pipeline_status["busy_owner"] = owner
         rag = SimpleNamespace(workspace="")
         with pytest.raises(HTTPException) as exc_info:
             await check_pipeline_busy_or_raise(rag)

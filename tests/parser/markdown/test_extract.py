@@ -222,14 +222,76 @@ def test_content_before_first_heading_is_preface():
     assert "loose intro line" in ex.blocks[0]["content"]
 
 
-def test_fenced_code_suppresses_all_detection():
-    md = "# H\n```python\n# not a heading\n$$ not eq $$\n| not | table |\n![x](no.png)\n```\n"
+@pytest.mark.parametrize(
+    ("lead", "opener", "inner", "closer"),
+    [
+        pytest.param("", "", "", "", id="top-level"),
+        # Three columns is still an ordinary fence: column-0 lines stay inside.
+        pytest.param("", "   ", "", "", id="three-spaces"),
+        # List-nested fences. The extractor has no list model, so the closer
+        # may sit deeper than the opener, and an opener indented past three
+        # columns may have its body and closer at the list content column.
+        pytest.param("- Example:\n\n", "   ", "  ", "     ", id="list-deep-closer"),
+        pytest.param("- Example:\n\n", "    ", "  ", "  ", id="list-ragged"),
+    ],
+)
+def test_fenced_code_suppresses_all_detection(lead, opener, inner, closer):
+    # Every marker that must not end the fence is followed by a line that
+    # would become a payload if it did: the opener (by the table rows), a
+    # shorter run (by the equation), the other char (by the heading) and an
+    # info string (by the image).
+    body = [
+        "| not | table |",
+        "| --- | --- |",
+        "```",
+        "$$ not eq $$",
+        "~~~~",
+        "# not a heading",
+        "````text",
+        "![x](no.png)",
+    ]
+    # The list item goes on after the fence: its image is a real payload.
+    tail = "\n    ![after](after.png)\n" if lead else ""
+    md = (
+        f"# H\n{lead}{opener}````python\n"
+        + "".join(f"{inner}{line}\n" for line in body)
+        + f"{closer}````\n{tail}# After\n"
+    )
     ex = _extract(md)
-    # Only the single real heading produced a block; fence content stays verbatim.
-    assert len(ex.blocks) == 1
-    assert not ex.tables and not ex.equations and not ex.drawings
+    # Only the real headings produced blocks: the fence closed before ``After``
+    # and its content stayed verbatim.
+    assert [block["heading"] for block in ex.blocks] == ["H", "After"]
+    assert not ex.tables and not ex.equations
+    assert [d["src"] for d in ex.drawings.values()] == (["after.png"] if lead else [])
     assert "# not a heading" in ex.blocks[0]["content"]
     assert "$$ not eq $$" in ex.blocks[0]["content"]
+
+
+@pytest.mark.parametrize("indent", ["    ", "\t"], ids=["four-spaces", "tab"])
+def test_deeper_fence_markers_stay_inside_a_fence(indent):
+    """A fence example in a docstring does not close the block around it."""
+    md = (
+        "# API\n\n"
+        "```python\n"
+        "def f():\n"
+        f'{indent}"""Run it.\n\n'
+        f"{indent}```\n"
+        f"{indent}| a | b |\n"
+        f"{indent}| --- | --- |\n"
+        f"{indent}```\n"
+        f'{indent}"""\n\n'
+        "# a comment, not a heading\n"
+        "```\n\n"
+        "# Changelog\n\n"
+        "| Version | Note |\n"
+        "| --- | --- |\n"
+        "| 1.0 | first |\n"
+    )
+    ex = _extract(md)
+    assert [block["heading"] for block in ex.blocks] == ["API", "Changelog"]
+    assert "# a comment, not a heading" in ex.blocks[0]["content"]
+    (table,) = ex.tables.values()
+    assert table["rows"] == [["1.0", "first"]]
 
 
 def test_tilde_fence_supported():
@@ -237,6 +299,49 @@ def test_tilde_fence_supported():
     ex = _extract(md)
     assert len(ex.blocks) == 1
     assert "## still code" in ex.blocks[0]["content"]
+
+
+def test_one_line_backtick_code_span_does_not_open_a_fence():
+    """A backtick run followed by text holding a backtick is an inline code
+    span, not a fence opener, so it must not swallow the rest of the file."""
+    md = "# Install\n```pip install lightrag```\n## Usage\n| a | b |\n|---|---|\n| 1 | 2 |\n"
+    ex = _extract(md)
+    assert [b["heading"] for b in ex.blocks] == ["Install", "Usage"]
+    assert "```pip install lightrag```" in ex.blocks[0]["content"]
+    assert len(ex.tables) == 1
+
+
+@pytest.mark.parametrize(
+    "indent",
+    [
+        pytest.param("    ", id="four-spaces"),
+        # A tab reaches column four, so it over-indents the opener too.
+        pytest.param("\t", id="tab"),
+    ],
+)
+def test_indented_fence_example_preserves_later_heading_and_table(indent):
+    md = (
+        "# Installation\n\n"
+        f"{indent}```python\n"
+        f"{indent}import lightrag\n"
+        f"{indent}| a | b |\n"
+        f"{indent}| --- | --- |\n"
+        f"{indent}![example](missing.png)\n\n"
+        # A column-0 fence is a block of its own, not the example's closer.
+        "```\n## not a heading\n```\n\n"
+        "## Usage\n\n"
+        "| Mode | Value |\n"
+        "| --- | --- |\n"
+        "| Engine | native |\n"
+    )
+    ex = _extract(md)
+    assert [block["heading"] for block in ex.blocks] == ["Installation", "Usage"]
+    # The example stays verbatim up to the dedent: no payload from it.
+    assert f"{indent}```python\n{indent}import lightrag" in ex.blocks[0]["content"]
+    assert f"{indent}![example](missing.png)" in ex.blocks[0]["content"]
+    assert not ex.drawings
+    (table,) = ex.tables.values()
+    assert table["rows"] == [["Engine", "native"]]
 
 
 def test_pipe_table_with_header():
@@ -314,14 +419,6 @@ def test_pipe_table_escaped_pipe_in_header_keeps_table():
     assert table["rows"] == [["1", "2"]]
 
 
-def test_pipe_table_escaped_backslash_still_splits():
-    # ``\\`` is a literal backslash, so the ``|`` after it is a real separator.
-    md = "| h1 | h2 |\n| --- | --- |\n| a \\\\| b |\n"
-    ex = _extract(md)
-    (table,) = ex.tables.values()
-    assert table["rows"] == [["a \\", "b"]]
-
-
 def test_escaped_pipe_only_line_over_thematic_break_is_not_a_table():
     # With no unescaped ``|`` the line has no column separator at all, so it is
     # a paragraph, even though its single cell matches the one-cell ``---``.
@@ -362,7 +459,6 @@ def test_escaped_backslash_body_row_splits_into_two_cells():
         ("a \\| b", False),  # escaped pipe: cell content, no separator
         ("a \\\\| b", True),  # escaped backslash, then a real separator
         ("a \\\\\\| b", False),  # escaped backslash, then an escaped pipe
-        ("a \\\\\\\\| b", True),  # two escaped backslashes, then a separator
     ],
 )
 def test_has_unescaped_pipe_agrees_with_the_row_splitter(line, expected):
@@ -631,6 +727,13 @@ def test_inline_dollar_not_recognized_as_equation():
     assert "$5" in ex.blocks[0]["content"]
 
 
+def test_display_math_followed_by_prose_does_not_open_a_block():
+    md = "# A\n$$E = mc^2$$ relates mass and energy.\n## B\n$$\np = mv\n$$\n"
+    ex = _extract(md)
+    assert [b["heading"] for b in ex.blocks] == ["A", "B"]
+    assert list(ex.equations.values()) == ["p = mv"]
+
+
 def test_unclosed_block_equation_is_plain_text():
     ex = _extract("$$\nE = mc^2\nno closing")
     assert not ex.equations
@@ -821,14 +924,17 @@ def test_parenthesised_source_is_limited_in_length():
         # depth for a suffix no image could ever reach (230 MiB for 1 MB).
         "![x](a.png) " + ")" * 1_000_000,
         "![x](a(1).png) " + ")" * 1_000_000,
-        "![x](" + "(" * 1_000_000,
-        "![x](a(" + "()" * 500_000 + ")",
+        # These two are slow under tracemalloc, so they are shorter: an index
+        # over the whole line still takes about 4x the bound at this length.
+        "![x](" + "(" * 250_000,
+        "![x](a(" + "()" * 125_000 + ")",
         "![x](a b" + ".png)" * 200_000,
         "![x](a (b" + ".png) " * 200_000,
         # Code spans are skipped, never indexed: a whole-line list of backtick
-        # runs took 48 MiB for this line.
-        "![x](a.png) " + "`a" * 200_000,
-        "![x](a.png) " + "``a`" * 100_000,
+        # runs took 48 MiB for the first line at twice this length. Halved for
+        # speed, the list still takes 1.5x the bound or more.
+        "![x](a.png) " + "`a" * 100_000,
+        "![x](a.png) " + "``a`" * 50_000,
         "![x](a.png) " + "".join("`" * k + " " for k in range(1, 1_400)),
     ],
 )

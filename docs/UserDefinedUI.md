@@ -183,6 +183,7 @@ Keys are BCP 47 tags in **hyphen** form, written exactly in their normalized sha
 - lowercase language (`zh`, `en`, `ar`);
 - Titlecase 4-letter script (`Hant`, `Arab`);
 - UPPERCASE 2-letter region (`TW`, `CN`);
+- lowercase everything from a one-character singleton on — extension and private-use values (`en-u-ca-gregory`, `en-US-x-tw`);
 - `zh_TW` (underscore) is rejected — write `zh-TW`;
 - `zh-tw` is rejected too: the key must already be normalized (`zh-TW`).
 
@@ -194,13 +195,13 @@ What the server applies is a **shape and case check**, not full BCP 47 validatio
 | Every later subtag is 1–8 alphanumerics | `zh-Hant-TW`, `de-CH-1901`, `sl-rozaj-biske` | `abcdefghi` |
 | The whole tag is ≤ 35 characters | | anything longer |
 
-Script, region, variant and extension subtags all work — `zh-Hant-TW`, `ar-aao-Latn`, `en-US-u-VA-posix`.
+Script, region, variant and extension subtags all work — `zh-Hant-TW`, `ar-aao-Latn`, `en-US-u-va-posix`.
 
 The exclusion is precisely **a first subtag of one letter**, which is what rules out private-use tags (`x-acme`) and the *irregular* grandfathered ones (`i-klingon`). It is not "grandfathered tags" as a class: the regular grandfathered tags begin with a normal language subtag and are accepted — `art-lojban`, `en-GB-oed` and `zh-min-nan` all pass.
 
 In the other direction, the check is looser than BCP 47: `en-u` is accepted even though a well-formed tag must follow an extension singleton with at least one subtag. Nothing depends on that being caught — an unknown locale simply falls back — so treat the table as the contract and BCP 47 as the convention the table approximates.
 
-Note that normalization is positional and applies to *every* subtag, including an extension's own values: `en-US-u-va-posix` normalizes to `en-US-u-VA-posix`, and since the key must already be normalized, that is the form to write.
+Note that the region and script rules apply only before the first singleton: an extension's own values are lowercased whatever their length, so `en-US-u-VA-posix` normalizes to `en-US-u-va-posix`, and since the key must already be normalized, the lowercase form is the one to write.
 
 Read [§5.3](#53-interface-languages-vs-bundle-locales) before declaring a locale outside the WebUI's own languages.
 
@@ -364,7 +365,7 @@ Headings, paragraphs, lists, tables, block quotes, code blocks, horizontal rules
 - **The link text is optional, the documents are not.** `consent_documents` on its own never switches the gate on, and a locale that declares the pair without it still gets a working checkbox — labelled by the WebUI translation.
 - **The tick is not remembered.** It lives only as long as the login page and is bound to the exact document text on screen, so it is asked for on every visit. Switching the interface language mid-page replaces the document and clears the tick, unless the new locale's text is byte-for-byte identical.
 - **WebUI only, not the API.** As above: `POST /login` has no consent field, so the gate constrains the WebUI's login form and nothing else.
-- **Credentialed sign-in only.** A deployment with authentication disabled (`AUTH_ACCOUNTS` unset) admits visitors as guests without the gate. That is deliberate rather than a gap: with no authentication there is no identified user to bind an agreement to, and auth-disabled is a development/demo posture. **If the agreement must be accepted, configure `AUTH_ACCOUNTS`** (with `TOKEN_SECRET`).
+- **Credentialed sign-in only.** A fully open deployment (neither `AUTH_ACCOUNTS` nor an API key configured) admits visitors as guests without the gate. An API-key-only deployment must configure accounts before the WebUI can be used. That is deliberate rather than a gap: with no authentication there is no identified user to bind an agreement to, and auth-disabled is a development/demo posture. **If the agreement must be accepted, configure `AUTH_ACCOUNTS`** (with `TOKEN_SECRET`).
 - **An unreachable endpoint fails open only on the FIRST load.** If the very first customization request fails, no snapshot exists, the frontend falls back to its own default content, and the gate stays off rather than locking everyone out of the deployment.
 - **A failed LANGUAGE SWITCH keeps the last good verdict instead.** Once a snapshot has loaded, a failing request for another locale leaves that snapshot on screen; when the retries are exhausted the gate goes back to obeying it. So if the previously loaded locale required consent, the checkbox stays — the visitor is held to the agreement they were last shown, not released by a network error. This is the safer of the two behaviours and is deliberate: only the case where *nothing* has ever loaded opens the gate.
 
@@ -566,7 +567,7 @@ A configured directory *without* `manifest.json` is the one exception — the un
 | `unsupported schema_version` | Must be exactly `1`. |
 | `locales: key 'zh_TW' uses the underscore form` | Write `zh-TW`. |
 | `locales: key 'x-acme' has an invalid language subtag` | The primary subtag must be 2–8 letters, so a one-letter first subtag is rejected — private-use (`x-…`) and irregular grandfathered (`i-…`) tags. Regular grandfathered tags such as `art-lojban` are fine — see [§4.3](#43-locale-keys). |
-| `locales: key 'zh-tw' must be written in its normalized form 'zh-TW'` | Fix the casing. |
+| `locales: key 'zh-tw' must be written in its normalized form 'zh-TW'` | Fix the casing. After a singleton (`-u-`, `-x-`…) every subtag is lowercase: `en-u-CA-gregory` → `en-u-ca-gregory`. |
 | `default_locale '…' is not a declared locale` | `default_locale` must appear in `locales`. |
 | `fallbacks.xx: target 'yy' is not a declared locale` | Fallback targets must be declared; only sources may be uncovered. |
 | `…: '…' does not exist or is not a file` | A manifest path points at nothing. Paths are relative to the bundle root and case-sensitive. |

@@ -3,6 +3,7 @@ import asyncio
 import os
 import logging
 import warnings
+from json import JSONDecodeError
 
 import inspect
 from collections.abc import AsyncIterator
@@ -22,6 +23,8 @@ from openai import (
     InternalServerError,
     BadRequestError,
 )
+
+
 from tenacity import (
     retry,
     stop_after_attempt,
@@ -29,18 +32,28 @@ from tenacity import (
     retry_if_exception,
     retry_if_exception_type,
 )
+from lightrag.embedding_usage import report_embedding_usage
+from lightrag.llm_roles import apply_llm_timeout
 from lightrag.utils import (
+    embedding_timeout,
+    get_env_value,
+    provider_timeout,
     wrap_embedding_func_with_attrs,
     safe_unicode_decode,
+    StreamingUnicodeDecoder,
     empty_length_truncated_hint,
     logger,
     TruncatedResponse,
 )
 
 from lightrag.api import __api_version__
-from lightrag.exceptions import EmptyTruncatedResponseError
+from lightrag.exceptions import ContentPolicyViolationError, EmptyTruncatedResponseError
 from lightrag.tiktoken_cache import load_tiktoken_encoding
-from lightrag.llm._error_utils import is_permanent_rate_limit_error
+from lightrag.llm._error_utils import (
+    CONTENT_POLICY_FINISH_REASONS,
+    is_content_policy_error,
+    is_permanent_rate_limit_error,
+)
 
 import numpy as np
 import base64
@@ -78,6 +91,19 @@ except ImportError:
 # allows to use different .env file for each lightrag instance
 # the OS environment variables take precedence over the .env file
 load_dotenv(dotenv_path=".env", override=False)
+
+
+def _chat_usage_counts(usage: Any) -> dict[str, int]:
+    counts = {
+        "prompt_tokens": getattr(usage, "prompt_tokens", 0),
+        "completion_tokens": getattr(usage, "completion_tokens", 0),
+        "total_tokens": getattr(usage, "total_tokens", 0),
+    }
+    details = getattr(usage, "prompt_tokens_details", None)
+    cached_tokens = getattr(details, "cached_tokens", None)
+    if cached_tokens is not None:
+        counts["cached_prompt_tokens"] = cached_tokens
+    return counts
 
 
 class InvalidResponseError(Exception):
@@ -172,11 +198,7 @@ _TIKTOKEN_ENCODING_CACHE: dict[str, Any] = {}
 # Whether to request base64-encoded embeddings from the API.
 # Base64 is more efficient over the wire; set EMBEDDING_USE_BASE64=false for
 # providers that don't support it (e.g. Yandex Cloud).
-EMBEDDING_USE_BASE64: bool = os.getenv("EMBEDDING_USE_BASE64", "true").lower() in (
-    "true",
-    "1",
-    "yes",
-)
+EMBEDDING_USE_BASE64: bool = get_env_value("EMBEDDING_USE_BASE64", True, bool)
 
 
 def _get_tiktoken_encoding_for_model(model: str) -> Any:
@@ -377,6 +399,12 @@ async def _close_openai_stream_response(response: Any) -> None:
 # Token-limit-truncated completions (finish_reason == "length") are returned
 # wrapped in TruncatedResponse so the cache layer skips persisting incomplete
 # output. See the "Note on truncated structured output" in the docstring below.
+#
+# ContentPolicyViolationError (provider moderation verdicts: DashScope
+# data_inspection_failed, Azure/OpenAI content_filter) is deliberately absent
+# from the retry predicate below, like EmptyTruncatedResponseError: the verdict
+# is deterministic for a given prompt, so retrying re-buys the same rejection
+# at full price.
 @retry(
     stop=stop_after_attempt(3),
     wait=wait_exponential(multiplier=1, min=4, max=10),
@@ -387,6 +415,8 @@ async def _close_openai_stream_response(response: Any) -> None:
         | retry_if_exception_type(APIConnectionError)
         | retry_if_exception_type(APITimeoutError)
         | retry_if_exception_type(InvalidResponseError)
+        # Truncated application/json fails in the SDK before shape validation.
+        | retry_if_exception_type(JSONDecodeError)
         # Retry transient HTTP 5xx (OpenAI "500 server_error", proxy "upstream
         # connect error"). InternalServerError covers all status >= 500.
         | retry_if_exception_type(InternalServerError)
@@ -440,6 +470,13 @@ async def openai_complete_if_cache(
     prevents later runs — even with a higher token budget — from reusing the
     incomplete data. See `is_truncated_response` in `lightrag.utils`.
 
+    A moderation stop (`finish_reason` `content_filter` or `sensitive`) is NOT
+    truncation: it raises the non-retryable `ContentPolicyViolationError`
+    whether the content is empty or partial, streaming or not, so flagged text
+    is never returned or cached as an answer. Provider moderation 400/403s and
+    mid-stream moderation errors raise the same type. The provider signal table
+    is docs/design/LLMContentModeration.md.
+
     Note on `reasoning_content`: This feature relies on a Deepseek Style `reasoning_content`
     in the API response, which may be provided by OpenAI-compatible endpoints that support
     Chain of Thought.
@@ -450,7 +487,11 @@ async def openai_complete_if_cache(
     3. If both `content` and `reasoning_content` are present simultaneously, reasoning is ignored.
     4. If both fields have content from the start, COT is never activated.
     5. For streaming: COT content is inserted into the content stream with <think> tags.
-    6. For non-streaming: COT content is prepended to regular content with <think> tags.
+    6. For non-streaming: reasoning is never returned. Rules 1 and 3 leave it
+       only one place, a response with no answer text, and that response is
+       empty whatever `enable_cot` says: it raises like any empty response
+       (retryable `InvalidResponseError`, or `EmptyTruncatedResponseError`
+       when the token limit stopped generation).
 
     Args:
         model: The OpenAI model to use. For Azure, this can be the deployment name.
@@ -496,6 +537,8 @@ async def openai_complete_if_cache(
 
     Raises:
         InvalidResponseError: If the response from OpenAI is invalid or empty.
+        ContentPolicyViolationError: If provider moderation rejected the
+            request or stopped generation (``content_filter``). Not retried.
         APIConnectionError: If there is a connection error with the OpenAI API.
         RateLimitError: If the OpenAI API rate limit is exceeded. Retried
             with backoff, except for a permanent spend stop (a LiteLLM Proxy
@@ -512,6 +555,9 @@ async def openai_complete_if_cache(
 
     # Remove special kwargs that shouldn't be passed to OpenAI
     kwargs.pop("hashing_kv", None)
+
+    # <= 0 means the SDK default: None is not passed on below.
+    timeout = provider_timeout(timeout)
 
     # Extract client configuration options
     client_configs = kwargs.pop("openai_client_configs", {})
@@ -645,6 +691,15 @@ async def openai_complete_if_cache(
         await _close_openai_client_if_unowned(
             openai_async_client, caller_supplied_http_client
         )
+        # Provider moderation verdicts (DashScope data_inspection_failed,
+        # Azure content_filter) are deterministic: fail fast with the typed
+        # non-retryable error, keeping the provider's reason in the message.
+        if is_content_policy_error(e):
+            logger.error(f"OpenAI API content policy violation (not retrying): {e}")
+            raise ContentPolicyViolationError(
+                "Content policy violation (provider moderation rejected the "
+                f"request): {e}"
+            ) from e
         # Heuristic: match on the provider's error wording. It can drift across
         # providers/proxies or localization, and a genuinely malformed request
         # body (e.g. invalid user-supplied JSON) could also surface this text —
@@ -672,6 +727,13 @@ async def openai_complete_if_cache(
         await _close_openai_client_if_unowned(
             openai_async_client, caller_supplied_http_client
         )
+        # Verdicts some providers send as HTTP 403 (Baidu Qianfan
+        # ``system_unsafe``, OpenRouter moderation flags) reach this branch.
+        if is_content_policy_error(e):
+            raise ContentPolicyViolationError(
+                "Content policy violation (provider moderation rejected the "
+                f"request): {e}"
+            ) from e
         raise
 
     if hasattr(response, "__aiter__"):
@@ -680,11 +742,17 @@ async def openai_complete_if_cache(
             # Track if we've started iterating
             iteration_started = False
             final_chunk_usage = None
+            # A moderation stop seen mid-stream. The stream is drained, without
+            # yielding anything more, so a trailing usage-only chunk is still
+            # recorded before the verdict is raised.
+            policy_finish_reason = None
 
             # COT (Chain of Thought) state tracking
             cot_active = False
             cot_started = False
             initial_content_seen = False
+            content_decoder = StreamingUnicodeDecoder()
+            reasoning_decoder = StreamingUnicodeDecoder()
             # Set on GeneratorExit and CancelledError: the finally block must
             # not yield on either, or cleanup is suspended before the stream
             # and client are closed.
@@ -706,6 +774,18 @@ async def openai_complete_if_cache(
                         logger.debug(
                             f"Received chunk without choices (likely Azure content filter): {chunk}"
                         )
+                        continue
+
+                    # A moderation stop (content_filter / sensitive) can arrive
+                    # on a terminal chunk with an empty or absent delta, so this
+                    # check runs BEFORE the no-delta skip below. Nothing from
+                    # that chunk on is yielded; the raise follows the loop.
+                    stream_finish_reason = getattr(
+                        chunk.choices[0], "finish_reason", None
+                    )
+                    if stream_finish_reason in CONTENT_POLICY_FINISH_REASONS:
+                        policy_finish_reason = stream_finish_reason
+                    if policy_finish_reason is not None:
                         continue
 
                     # Check if delta exists
@@ -730,13 +810,14 @@ async def openai_complete_if_cache(
 
                             # If COT was active, end it
                             if cot_active:
+                                if tail := reasoning_decoder.flush():
+                                    yield tail
                                 yield "</think>"
                                 cot_active = False
 
                             # Process regular content
-                            if r"\u" in content:
-                                content = safe_unicode_decode(content.encode("utf-8"))
-                            yield content
+                            if text := content_decoder.feed(content):
+                                yield text
 
                         elif reasoning_content:
                             # Only reasoning content is present
@@ -749,37 +830,40 @@ async def openai_complete_if_cache(
 
                             # Process reasoning content if COT is active
                             if cot_active:
-                                if r"\u" in reasoning_content:
-                                    reasoning_content = safe_unicode_decode(
-                                        reasoning_content.encode("utf-8")
-                                    )
-                                yield reasoning_content
+                                if text := reasoning_decoder.feed(reasoning_content):
+                                    yield text
                     else:
                         # COT disabled, only process regular content
                         if content:
-                            if r"\u" in content:
-                                content = safe_unicode_decode(content.encode("utf-8"))
-                            yield content
+                            if text := content_decoder.feed(content):
+                                yield text
 
                     # If neither content nor reasoning_content, continue to next chunk
                     if content is None and reasoning_content is None:
                         continue
 
+                if policy_finish_reason is not None:
+                    # The request is billed: count it, then raise in place of
+                    # the normal end of stream. The except branch closes the
+                    # stream and client.
+                    if token_tracker and final_chunk_usage:
+                        token_tracker.add_usage(_chat_usage_counts(final_chunk_usage))
+                    raise ContentPolicyViolationError(
+                        "OpenAI stream stopped by provider content moderation "
+                        f"(finish_reason={policy_finish_reason})"
+                    )
+                if tail := content_decoder.flush():
+                    yield tail
                 # Ensure COT is properly closed if still active after stream ends
                 if enable_cot and cot_active:
+                    if tail := reasoning_decoder.flush():
+                        yield tail
                     yield "</think>"
                     cot_active = False
 
                 # After streaming is complete, track token usage
                 if token_tracker and final_chunk_usage:
-                    # Use actual usage from the API
-                    token_counts = {
-                        "prompt_tokens": getattr(final_chunk_usage, "prompt_tokens", 0),
-                        "completion_tokens": getattr(
-                            final_chunk_usage, "completion_tokens", 0
-                        ),
-                        "total_tokens": getattr(final_chunk_usage, "total_tokens", 0),
-                    }
+                    token_counts = _chat_usage_counts(final_chunk_usage)
                     token_tracker.add_usage(token_counts)
                     logger.debug(f"Streaming token usage (from API): {token_counts}")
                 elif token_tracker:
@@ -827,6 +911,15 @@ async def openai_complete_if_cache(
                 await _close_openai_client_if_unowned(
                     openai_async_client, caller_supplied_http_client
                 )
+                # DashScope streaming moderation arrives as HTTP 200 + an SSE
+                # error chunk (possibly after partial content), which the SDK
+                # raises as APIError here -- not as a create() BadRequestError.
+                # Classify it after cleanup so the verdict still fails fast.
+                if is_content_policy_error(e):
+                    raise ContentPolicyViolationError(
+                        "Content policy violation (provider moderation rejected "
+                        f"the stream): {e}"
+                    ) from e
                 raise
             finally:
                 # Final safety check for unclosed COT tags, skipped while
@@ -860,13 +953,7 @@ async def openai_complete_if_cache(
             # trace is exactly the case that raises, and omitting it would
             # under-report by a full-budget generation.
             if token_tracker and hasattr(response, "usage"):
-                token_counts = {
-                    "prompt_tokens": getattr(response.usage, "prompt_tokens", 0),
-                    "completion_tokens": getattr(
-                        response.usage, "completion_tokens", 0
-                    ),
-                    "total_tokens": getattr(response.usage, "total_tokens", 0),
-                }
+                token_counts = _chat_usage_counts(response.usage)
                 token_tracker.add_usage(token_counts)
 
             # Compatible gateways can return non-JSON bodies that the SDK
@@ -900,39 +987,14 @@ async def openai_complete_if_cache(
                 content = getattr(message, "content", None)
                 reasoning_content = getattr(message, "reasoning_content", "")
 
-                # Handle COT logic for non-streaming responses (only if enabled)
-                final_content = ""
-
-                if enable_cot:
-                    # Check if we should include reasoning content
-                    should_include_reasoning = False
-                    if reasoning_content and reasoning_content.strip():
-                        if not content or content.strip() == "":
-                            # Case 1: Only reasoning content, should include COT
-                            should_include_reasoning = True
-                            final_content = (
-                                content or ""
-                            )  # Use empty string if content is None
-                        else:
-                            # Case 3: Both content and reasoning_content present, ignore reasoning
-                            should_include_reasoning = False
-                            final_content = content
-                    else:
-                        # No reasoning content, use regular content
-                        final_content = content or ""
-
-                    # Apply COT wrapping if needed
-                    if should_include_reasoning:
-                        if r"\u" in reasoning_content:
-                            reasoning_content = safe_unicode_decode(
-                                reasoning_content.encode("utf-8")
-                            )
-                        final_content = (
-                            f"<think>{reasoning_content}</think>{final_content}"
-                        )
-                else:
-                    # COT disabled, only use regular content
-                    final_content = content or ""
+                # Non-streaming never returns reasoning, whatever enable_cot
+                # says: it is ignored once content exists, so the only place
+                # it could go is a response with NO answer, where a
+                # <think>...</think> wrapper would turn a failed generation
+                # into a non-empty "answer" and skip the retry below. A
+                # reasoning-only response is therefore validated as the empty
+                # response it is (see the docstring, rule 6).
+                final_content = content or ""
 
                 # Validate final content
                 if not final_content or final_content.strip() == "":
@@ -959,6 +1021,8 @@ async def openai_complete_if_cache(
                             "consider raising max_tokens or disabling thinking mode",
                             reasoning_consumed_budget=bool(reasoning_len),
                         )
+                    elif finish_reason in CONTENT_POLICY_FINISH_REASONS:
+                        hint = "provider content moderation stopped the generation"
                     elif reasoning_len:
                         hint = (
                             "model returned reasoning-only output "
@@ -985,21 +1049,41 @@ async def openai_complete_if_cache(
                     # it raises EmptyTruncatedResponseError — absent from the
                     # retry predicate — and fails after one request instead of
                     # buying two more full-budget generations plus backoff.
-                    # The other empty modes stay retryable: those are sampling
-                    # artifacts a fresh attempt can genuinely fix.
+                    # A content_filter stop is a provider moderation verdict,
+                    # deterministic the same way, and raises the non-retryable
+                    # ContentPolicyViolationError. The other empty modes stay
+                    # retryable: those are sampling artifacts a fresh attempt
+                    # can genuinely fix.
                     if finish_reason == "length":
                         raise EmptyTruncatedResponseError(error_message)
+                    elif finish_reason in CONTENT_POLICY_FINISH_REASONS:
+                        raise ContentPolicyViolationError(error_message)
                     raise InvalidResponseError(error_message)
 
             # Apply Unicode decoding to final content if needed
             if r"\u" in final_content:
                 final_content = safe_unicode_decode(final_content.encode("utf-8"))
 
+            # A policy stop is not caller-budget truncation (same decision as
+            # openai_responses.py's non-budget incomplete handling): returning
+            # the tail would present flagged partial text as a complete answer,
+            # so it raises instead of being returned or cached. Only the length
+            # is logged, never the flagged content.
+            finish_reason = getattr(response.choices[0], "finish_reason", None)
+            if finish_reason in CONTENT_POLICY_FINISH_REASONS:
+                error_message = (
+                    "OpenAI response stopped by provider content moderation "
+                    f"(finish_reason={finish_reason}, "
+                    f"content_len={len(final_content)})"
+                )
+                logger.error(error_message)
+                raise ContentPolicyViolationError(error_message)
+
             # Flag token-limit truncation so the cache layer skips persisting
             # partial output. The content is still returned unchanged for
             # best-effort salvage (e.g. tolerant JSON parsing); TruncatedResponse
             # is a str subclass, so downstream processing is unaffected.
-            if getattr(response.choices[0], "finish_reason", None) == "length":
+            if finish_reason == "length":
                 logger.warning(
                     "OpenAI response truncated by token limit "
                     f"(finish_reason=length, content_len={len(final_content)}), returning partial content"
@@ -1024,6 +1108,7 @@ async def openai_complete(
     entity_extraction=False,
     **kwargs,
 ) -> Union[str, AsyncIterator[str]]:
+    apply_llm_timeout(kwargs, client_config_keys=("openai_client_configs",))
     if history_messages is None:
         history_messages = []
     # Pop entity_extraction from kwargs if also passed there (avoid duplication)
@@ -1049,6 +1134,7 @@ async def gpt_4o_complete(
     entity_extraction=False,
     **kwargs,
 ) -> str:
+    apply_llm_timeout(kwargs, client_config_keys=("openai_client_configs",))
     if history_messages is None:
         history_messages = []
     entity_extraction = kwargs.pop("entity_extraction", entity_extraction)
@@ -1073,6 +1159,7 @@ async def gpt_4o_mini_complete(
     entity_extraction=False,
     **kwargs,
 ) -> str:
+    apply_llm_timeout(kwargs, client_config_keys=("openai_client_configs",))
     if history_messages is None:
         history_messages = []
     entity_extraction = kwargs.pop("entity_extraction", entity_extraction)
@@ -1097,6 +1184,7 @@ async def nvidia_openai_complete(
     entity_extraction=False,
     **kwargs,
 ) -> str:
+    apply_llm_timeout(kwargs, client_config_keys=("openai_client_configs",))
     if history_messages is None:
         history_messages = []
     entity_extraction = kwargs.pop("entity_extraction", entity_extraction)
@@ -1129,6 +1217,8 @@ async def nvidia_openai_complete(
         | retry_if_exception(_is_transient_status_error)
         | retry_if_exception_type(APIConnectionError)
         | retry_if_exception_type(APITimeoutError)
+        # Truncated application/json fails in the SDK's response parser.
+        | retry_if_exception_type(JSONDecodeError)
         # Retry transient HTTP 5xx (OpenAI 500 / proxy upstream errors).
         | retry_if_exception_type(InternalServerError)
     ),
@@ -1151,6 +1241,7 @@ async def openai_embed(
     context: str = "document",
     query_prefix: str | None = None,
     document_prefix: str | None = None,
+    timeout: float | None = None,
 ) -> np.ndarray:
     """Generate embeddings for a list of texts using OpenAI's API with automatic text truncation.
 
@@ -1195,9 +1286,16 @@ async def openai_embed(
             when supports_asymmetric=True. Default is "document".
         query_prefix: Optional prefix to prepend to texts when context="query" (e.g., "search_query: ").
         document_prefix: Optional prefix to prepend to texts when context="document" (e.g., "search_document: ").
+        timeout: Request timeout in seconds. A positive value wins over a
+            ``"timeout"`` in ``client_configs``. None (the default) uses that
+            ``client_configs`` entry if set, else LightRAG's
+            ``default_embedding_timeout`` inside a LightRAG embedding call.
+            0 or a negative value means LightRAG sets no timeout: the
+            ``client_configs`` entry still applies if set, else the SDK
+            default (600 s), as in ``openai_complete_if_cache``.
 
     Returns:
-        A numpy array of embeddings, one per input text.
+        A numpy array of embeddings, one per input text in input order.
 
     Raises:
         APIConnectionError: If there is a connection error with the OpenAI API.
@@ -1206,6 +1304,8 @@ async def openai_embed(
             ``budget_exceeded`` or an OpenAI ``insufficient_quota``), which
             fails fast.
         APITimeoutError: If the OpenAI API request times out.
+        JSONDecodeError: If the response body is not valid JSON (for example
+            truncated by a gateway) on every attempt.
     """
     # Apply context-based prefixes if provided
     if context == "query" and query_prefix:
@@ -1250,6 +1350,12 @@ async def openai_embed(
 
         texts = truncated_texts
 
+    # A "timeout" in client_configs is the caller's explicit choice: only a
+    # positive argument outranks it, and LightRAG's own timeout never does.
+    # None reaches the builder as "omit", which leaves that entry in place.
+    if timeout is not None or not (client_configs and "timeout" in client_configs):
+        timeout = embedding_timeout(timeout)
+
     # Create the OpenAI client (supports both OpenAI and Azure)
     openai_async_client = create_openai_async_client(
         api_key=api_key,
@@ -1257,6 +1363,7 @@ async def openai_embed(
         use_azure=use_azure,
         azure_deployment=azure_deployment,
         api_version=api_version,
+        timeout=timeout,
         client_configs=client_configs,
     )
     caller_supplied_http_client = _caller_supplied_http_client(client_configs)
@@ -1289,13 +1396,33 @@ async def openai_embed(
                 "total_tokens": getattr(response.usage, "total_tokens", 0),
             }
             token_tracker.add_usage(token_counts)
+        # For the embedding token counter check; a no-op unless one is running.
+        report_embedding_usage(
+            getattr(getattr(response, "usage", None), "prompt_tokens", None)
+        )
+
+        rows = response.data
+        # Some compatible endpoints omit indices entirely. Preserve their
+        # response order, but never accept an ambiguous partially indexed batch.
+        indices = [getattr(row, "index", None) for row in rows]
+        if any(index is not None for index in indices):
+            if (
+                len(indices) != len(texts)
+                or any(type(index) is not int for index in indices)
+                or set(indices) != set(range(len(texts)))
+            ):
+                raise ValueError(
+                    f"OpenAI-compatible API returned invalid embedding indices "
+                    f"for {len(texts)} texts (first 10: {indices[:10]})"
+                )
+            rows = sorted(rows, key=lambda row: row.index)
 
         return np.array(
             [
                 np.array(dp.embedding, dtype=np.float32)
                 if isinstance(dp.embedding, list)
                 else np.frombuffer(base64.b64decode(dp.embedding), dtype=np.float32)
-                for dp in response.data
+                for dp in rows
             ]
         )
     finally:
@@ -1375,6 +1502,7 @@ async def azure_openai_complete(
 
     Provides backward compatibility for azure_openai_complete calls.
     """
+    apply_llm_timeout(kwargs, client_config_keys=("openai_client_configs",))
     if history_messages is None:
         history_messages = []
     entity_extraction = kwargs.pop("entity_extraction", entity_extraction)
@@ -1409,6 +1537,7 @@ async def azure_openai_embed(
     query_prefix: str | None = None,
     document_prefix: str | None = None,
     max_token_size: int | None = None,
+    timeout: float | None = None,
 ) -> np.ndarray:
     """Azure OpenAI embedding wrapper function.
 
@@ -1494,4 +1623,5 @@ async def azure_openai_embed(
         context=context,
         query_prefix=query_prefix,
         document_prefix=document_prefix,
+        timeout=timeout,
     )

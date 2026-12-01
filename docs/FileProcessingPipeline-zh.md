@@ -239,7 +239,7 @@ LIGHTRAG_PARSER=pdf:legacy-R(chunk_ts=800,chunk_ol=80);*:legacy-R  # 规则
 
 | 参数 | 别名 | 适用策略 | 类型 | 含义 |
 | --- | --- | --- | --- | --- |
-| `chunk_token_size` | `chunk_ts` | F / R / V / P / C | int（≥ 1） | 各策略的块大小 |
+| `chunk_token_size` | `chunk_ts` | F / R / V / P / C | int（≥ 64） | 各策略的块大小 |
 | `chunk_overlap_token_size` | `chunk_ol` | F / R / P / C | int（≥ 0） | 块间重叠（V 无重叠） |
 | `drop_references` | `drop_rf` | P | bool | 分块前丢弃匹配的参考文献块，如 `paper.[-P(drop_rf=true)].pdf`；布尔参数可省略取值，`paper.[-P(drop_rf)].pdf` 等价于 `drop_rf=true` |
 
@@ -320,6 +320,7 @@ native 直接解析 OOXML，能识别以下结构并写入对应 sidecar（sidec
 - 嵌入图片导出到 `blocks.jsonl` 同级的 `<base>.blocks.assets/` 目录，支持 `png` `jpeg` `gif` `bmp` `tiff` `webp` `emf` `wmf`。
 - **SVG 图片**：Word 在保存 SVG 时会同时存矢量 `.svg` 与一张 PNG 位图回退，native docx 落盘的是这张 **PNG 回退**（读取 `<a:blip>` 的 `r:embed`，指向 PNG），不导出 SVG 矢量原图。对下游 VLM 消费而言 PNG 通常已足够，无需再做栅格化。（注意这与下文 md 路径「SVG 经 cairosvg 栅格化」是不同实现：docx 直接取 Word 已生成的 PNG。）
 - **VML / OLE 对象**（旧版 Word 图片、Visio 图、公式编辑器预览等）：通过 `v:imagedata` 导出其渲染预览，常见为 EMF/WMF，落入同一 assets 目录；若关系标记为外部链接（`TargetMode="External"`），只记录 URL 不导出字节。**注意：EMF/WMF（及 Visio 等 OLE 对象的预览）目前只能"提取落盘"，无法进入多模态分析**——下游 VLM 图像分析只接受栅格格式 `png` / `jpg` / `jpeg` / `gif` / `webp`，其余格式（EMF/WMF/SVG 等）会被静默跳过（标记 `skipped`，不报错、不影响整篇文档）。例外是**公式**：它以 LaTeX 文本而非图片存储，走文本（EXTRACT）角色分析而非 VLM，因此能被正常处理。
+- **文本框与形状**：形状只有在包含图片时（图片本身，或以图片填充的形状）才产生图片占位符。**文本框或形状内输入的文字不会被抽取**（带文字的形状、用 Word 形状绘制的流程图、艺术字、侧栏），`legacy` 同样跳过：文本框浮于页面之上，其文字在阅读顺序中的位置无法从文档中确定。对于流程图等用文本框排版的内容，请将文档转换为 PDF 后用 `mineru` 解析，它读取的是渲染后的页面。
 
 #### docx 段落溯源（paraId）提示
 
@@ -613,6 +614,8 @@ chunker(tokenizer, content, chunk_token_size, **strategy_kwargs)   (分块时按
 
 下面按各变量配置的策略分组。同一个槽位上，strategy 特定变量始终高于全局兜底。
 
+**最小分块大小。** 每个 `chunk_token_size` 槽位（顶层和各策略）都必须不小于 `MIN_CHUNK_TOKEN_SIZE`（64）。更小的值被视为配置错误，在它进入的地方被拒绝：`LightRAG` 实例化时的 env 与构造字段（因此服务器启动失败）、替换 `addon_params`（原配置保持生效）、入队（调用方传入的 `chunk_options=` 或嵌套修改 `addon_params`）、REST `chunking.params`、启动时的 `LIGHTRAG_PARSER` 规则，以及新上传或扫描到的文件的文件名 hint。hint 解析本身仍接受低至 1 的值，因此用旧的较小 hint 入库的文件仍能还原为规范文件名（删除和扫描去重照常能找到它），恢复该文档也不会失败。此规则之前持久化的快照在处理时不再重新校验，已入队的文档仍可重试。直接调用分块函数时只拒绝小于 1 的值。
+
 #### 全局兜底
 
 - **`CHUNK_SIZE`** —— `1200`，int。
@@ -621,6 +624,8 @@ chunker(tokenizer, content, chunk_token_size, **strategy_kwargs)   (分块时按
   overlap 兜底。只有当某策略既没有自己的 env（`CHUNK_F_OVERLAP_SIZE` / `CHUNK_R_OVERLAP_SIZE` / `CHUNK_P_OVERLAP_SIZE`）、也没有 SDK 路径的 `LightRAG(chunk_overlap_token_size=…)` 时才填入该槽位。
 
 #### F —— 定长
+
+窗口在原文的字符边界处切分（与嵌入前硬切分使用同一个 `Tokenizer.split_by_token_limit`），因此窗口永远不会切断多字节字符，chunk 内容始终是它所来自的原文。chunk 的 `tokens` 统计的是存储下来的、去掉首尾空白后的内容；由于 BPE 把空格归入其后的词，开头空格被去掉的窗口可能比 `chunk_token_size` 多出一两个 token。
 
 - **`CHUNK_F_SIZE`** —— 未设，int。
   F 自己的 `chunk_token_size`，高于顶层兜底（`CHUNK_SIZE` 与 SDK 路径的 `LightRAG(chunk_token_size=…)`）。未设时 F 沿用顶层解析结果。
@@ -673,7 +678,7 @@ chunker(tokenizer, content, chunk_token_size, **strategy_kwargs)   (分块时按
 
 上游 `SemanticChunker` 会把**整篇文档**放进一次调用——每个句子滑窗一条，因此单请求条目数 = 全文句数，总 token 约为 `(2 × CHUNK_V_BUFFER_SIZE + 1) × 全文`。没有任何 provider 绑定会在内部切分这个列表，所以由 V 自己收口：
 
-- **单请求条目数**上限为 `EMBEDDING_BATCH_NUM`。设为 `0` 或负数等于主动放弃这个上界。
+- **单请求条目数**上限为 `EMBEDDING_BATCH_NUM`。其值必须不小于 `1`：它同时也是向量库写入的批大小，设为 `0` 或负数会在启动时被拒绝。
 - **同时在途的请求数**上限为 `EMBEDDING_FUNC_MAX_ASYNC`。这个上界的作用域是**单次分块调用**，不是整个部署——跨实例并发仍由既有的 Embedding 限流器负责。任一批失败后不再发起新批。
 - **单条滑窗的 token 长度**按 Embedding 函数声明的 `max_token_size` **尽力**截断。在 API server 路径下，该值优先取 `EMBEDDING_TOKEN_LIMIT`，未设置时则取 binding 自带的默认值——所有内置 binding 都声明了这个值（openai / azure_openai / ollama / jina / bedrock / lollms 为 `8192`，voyageai 为 `32000`，gemini 为 `2048`），因此不设 `EMBEDDING_TOKEN_LIMIT` **并不会**把预算交给 `CHUNK_V_SIZE`。只有当 `EmbeddingFunc` 自身未声明上限（`max_token_size=None` 或 `0`，仅直接调用 SDK 的场景可达）时，才回退到生效的 `CHUNK_V_SIZE`。"尽力"是字面意思：截断用的是 LightRAG 的通用 tokenizer，不保证等于 Embedding 模型的 tokenizer；而 provider 还可能在此之后改写输入（OpenAI 绑定会先拼接 document prefix，再执行自己的截断）。所以 `EMBEDDING_BATCH_NUM × 上限` 只是 LightRAG tokenizer 下的逻辑上界，**不是**对服务端实际收到多少 token 的承诺；provider 自身的原生截断（若有）独立生效。
 
@@ -775,7 +780,7 @@ selector → 子字典映射：F → `fixed_token`，R → `recursive_character`
 | `source_path` | 入队时提供的原始路径（仅当含目录分隔符或绝对路径时才写入），供 `native` / `mineru` / `docling` 解析器定位真实文件位置。 |
 | `parse_format` | 内容格式：`pending_parse`, `raw`, `lightrag`。 |
 | `content` | `raw` 时保存抽取文本；`pending_parse` 时为空字符串；`lightrag` 时存储以 `{{LRdoc}}` 开头的**完整合并文本**（拼接 `.blocks.jsonl` 中所有 `type=="content"` 行的 body 段），解析阶段的 reuse handler（`ReuseParser`）会剥离前缀后再交给 chunking_func，与 `raw` 走完全相同的代码路径。 |
-| `content_hash` | 内容 MD5，用于跨文件名查重。`parse_format=raw` 取 `sanitize_text_for_encoding` 后文本的 hash；`parse_format=lightrag` 取 `*.blocks.jsonl` 文件 hash；`parse_format=pending_parse` 不写入，待抽取完成后补上。 |
+| `content_hash` | 内容 MD5，用于跨文件名查重。`parse_format=raw` 对清理控制字符和代理码位后的文本计算哈希，保留 HTML 转义；直接插入文本时还会去除首尾空白。`parse_format=lightrag` 取 `*.blocks.jsonl` 文件的哈希；`parse_format=pending_parse` 不写入，待抽取完成后补上。 |
 | `lightrag_document_path` | `parse_format=lightrag` 时保存结构化 LightRAG Document 的路径；新记录优先保存为相对 `INPUT_DIR` 的路径，例如 `__parsed__/report.docx.parsed/report.blocks.jsonl`。注意路径中的子目录与 blocks 文件名都使用规范化 basename（不含 hint）。 |
 | `parse_engine` | 实际完成抽取的引擎：`legacy`, `native`, `mineru`, `docling`。对于待抽取文件，也可暂存目标引擎。 |
 | `process_options` | 入队时记录的原始处理选项串（不含引擎名和分隔 `-`），例如 `"iet"`、`"R!"`、`"C"`、`""`。下游各阶段以此字段为权威源，决定是否启用图像/表格/公式分析（`i/t/e`）、是否禁止知识图谱构建（`!`）以及分块方式（`F/R/V/P/C`）。空字符串等价于全部默认值。 |
@@ -1075,7 +1080,7 @@ POST /documents/recovery/force_reset
 
 | 工具 | 真相源与修复对象 | 修不了 | 成本 |
 | --- | --- | --- | --- |
-| `python -m lightrag.tools.kg_integrity_repair` | 沿 graph → chunk `source_id` → `text_chunks` → `full_doc_id` 反查，重建缺失或不可用的 `full_entities` / `full_relations` 锚点行；也能给确实什么都不拥有的文档写空锚点行 | 图↔向量漂移、`doc_status` / `full_docs` 自身、custom-chunk 日志、栅栏本身 | 不调 LLM / embedder，近乎免费 |
+| `python -m lightrag.tools.kg_integrity_repair` | 沿 graph → chunk 归属（`entity_chunks` / `relation_chunks` ∪ 被截断的 `source_id`）→ `text_chunks` → `full_doc_id` 反查，重建缺失或不可用的 `full_entities` / `full_relations` 锚点行；也能给确实什么都不拥有的文档写空锚点行 | 图↔向量漂移、`doc_status` / `full_docs` 自身、custom-chunk 日志、栅栏本身 | 不调 LLM / embedder，近乎免费 |
 | `lightrag-rebuild-vdb` | drop 后按图重建 `entities_vdb` / `relationships_vdb`、按 `text_chunks` 重建 `chunks_vdb`；能清掉反向孤儿（向量里有、图里没有），这是增量修复做不到的 | 锚点行、`doc_status`、图本身的正确性、栅栏本身 | 全量重新嵌入，真金白银 |
 
 两个顺序陷阱，弄反了会把可修复的数据变成不可修复的：

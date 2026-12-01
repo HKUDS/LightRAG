@@ -379,11 +379,17 @@ const useLightrangeGraph = () => {
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [retryNonce, setRetryNonce] = useState(0)
 
-  // Reset graph when query label is cleared
+  // Reset graph when query label is cleared. The "Graph Is Empty" placeholder
+  // is kept: an empty result clears the label itself, and resetting here would
+  // remove the placeholder it just rendered. The fetch gate is reopened either
+  // way, because callers restore a label without reopening it themselves
+  // (EditablePropertyRow.handleMergeRefresh).
   useEffect(() => {
     if (!queryLabel && (rawGraph !== null || sigmaGraph !== null)) {
       const state = useGraphStore.getState()
-      state.reset()
+      if (!state.graphIsEmpty) {
+        state.reset()
+      }
       state.setGraphDataFetchAttempted(false)
       state.setLabelsFetchAttempted(false)
       dataLoadedRef.current = false

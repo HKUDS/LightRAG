@@ -34,8 +34,10 @@ from .content_controls import (
     iter_blocks,
 )
 from .table_extractor import TableExtractor
+from .zip_budget import DocxTableExpansionBudget
 from .drawing_image_extractor import (
     DrawingExtractionContext,
+    extract_alternate_content_image_text,
     extract_drawing_placeholder_from_element,
     extract_vml_image_placeholder_from_element,
 )
@@ -507,6 +509,14 @@ def extract_text_from_run(
                 context=drawing_context,
                 include_extended_attrs=True,
             )
+        elif tag == "AlternateContent":
+            # Word's wrapper around a shape, text box or group; only an
+            # image inside it yields a placeholder.
+            text += extract_alternate_content_image_text(
+                child,
+                context=drawing_context,
+                include_extended_attrs=True,
+            )
 
     # Apply superscript/subscript markup if needed
     if text and vert_align == "superscript":
@@ -736,6 +746,7 @@ def _read_document_records(
     on collection of the smart-only physical features; ``None`` skips them.
     """
     records: list[ParagraphRecord] = []
+    table_expansion_budget = DocxTableExpansionBudget()
     ns = {
         "w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
         "wp": "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing",
@@ -914,6 +925,7 @@ def _read_document_records(
                 drawing_context=drawing_context,
                 style_attributes=style_attributes,
                 styles_outline=styles_outline,
+                expansion_budget=table_expansion_budget,
             )
 
             table_rows = table_metadata["rows"]

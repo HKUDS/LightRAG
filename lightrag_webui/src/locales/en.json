@@ -109,6 +109,7 @@
       "generalError": "Upload Failed\n{{error}}",
       "fileTypes": "Supported types: {{types}}",
       "fileUploader": {
+        "uploadProgress": "Upload progress for {{name}}",
         "singleFileLimit": "Cannot upload more than 1 file at a time",
         "maxFilesLimit": "Cannot upload more than {{count}} files",
         "fileRejected": "File {{name}} was rejected",
@@ -122,6 +123,7 @@
       }
     },
     "documentManager": {
+      "selectDocument": "Select document {{name}}",
       "title": "Document Management",
       "scanButton": "Scan/Retry",
       "scanTooltip": "Scan and process documents in input folder, and also reprocess all failed documents",
@@ -188,6 +190,9 @@
       }
     },
     "pipelineStatus": {
+      "positionLeft": "Align left",
+      "positionCenter": "Align center",
+      "positionRight": "Align right",
       "title": "Pipeline Status",
       "busy": "Pipeline Busy",
       "cancellationRequested": "Cancellation Requested",
@@ -272,8 +277,6 @@
         "node": "node",
         "edge": "edge",
         "degree": "Degree",
-        "apiKey": "API Key",
-        "enterYourAPIkey": "Enter your API key",
         "save": "Save",
         "refreshLayout": "Refresh Layout"
       },
@@ -449,7 +452,12 @@
       "queryModePrefixInvalid": "Invalid query mode prefix. Use: /<mode> [space] your query",
       "queryEmpty": "Please enter a question before sending.",
       "queryTooShort": "Your query is too short. Enter at least 3 English characters or an equivalent combination; each Chinese, Japanese or Korean character counts as 2.",
-      "dismissError": "Dismiss error"
+      "dismissError": "Dismiss error",
+      "clearConfirmTitle": "Clear Conversation?",
+      "clearConfirmDescription": "This will remove all messages and the saved conversation history. This action cannot be undone.",
+      "clearConfirmCancel": "Cancel",
+      "clearConfirmButton": "Clear Conversation",
+      "conversationLabel": "Conversation"
     },
     "querySettings": {
       "parametersTitle": "Parameters",
@@ -505,12 +513,6 @@
       "enableRerankTooltip": "Enable reranking for retrieved text chunks. If True but no rerank model is configured, a warning will be issued. Default is True."
     }
   },
-  "apiKeyAlert": {
-    "title": "API Key is required",
-    "description": "Please enter your API key to access the service",
-    "placeholder": "Enter your API key",
-    "save": "Save"
-  },
   "pagination": {
     "showing": "Showing {{start}} to {{end}} of {{total}} entries",
     "page": "Page",
@@ -535,12 +537,20 @@
     "failedTitle": "Failed to prepare local settings",
     "failedBody": "Your saved settings could not be migrated to the new storage format. Nothing was lost — reload to try again.",
     "dataLostTitle": "Some saved settings could not be recovered",
-    "dataLostBody": "Browser storage was full, so some of your saved settings (theme, language, API key) could not be preserved and are no longer recoverable. Continuing will keep whatever survived and use defaults for the rest.",
+    "dataLostBody": "Browser storage was full, so some of your saved settings (theme, language, preferences) could not be preserved and are no longer recoverable. Continuing will keep whatever survived and use defaults for the rest.",
     "continueAfterLoss": "Continue",
     "retry": "Reload",
     "historyDropped": "Chat history could not fit in browser storage during the upgrade and was discarded. Settings were migrated normally."
   },
   "retrievalHistory": {
     "quotaDropped": "Browser storage is full: the chat history is no longer being saved. The current conversation stays visible until you leave the page."
+  },
+  "webuiAuth": {
+    "checking": "Checking WebUI access…",
+    "title": "Account configuration required",
+    "guidance": "This server uses an API key without user accounts. To use the protected WebUI, configure AUTH_ACCOUNTS and a strong, non-default TOKEN_SECRET, restart the server, and sign in. Keep your API key for programmatic access; do not remove it to enable guest access.",
+    "unavailableTitle": "WebUI access could not be determined",
+    "unavailable": "The server did not report how WebUI access is configured: it may be unreachable right now, or its backend may be older than this WebUI. Check the connection and that the frontend and backend versions match, then check again. Guest access is never enabled without this information.",
+    "retry": "Check again"
   }
 }

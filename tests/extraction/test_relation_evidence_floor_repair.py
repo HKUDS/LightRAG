@@ -172,20 +172,6 @@ def _fragment(weight: float = 1.0) -> dict:
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_rebuild_lifts_legacy_weight_when_no_fragment_cache_survives():
-    """Degraded rebuild: the extraction cache is gone, so the only weight input is
-    the legacy stored scalar (1.0) while three chunks survive as the edge's
-    evidence. The rebuilt row must be lifted to the evidence floor."""
-    graph = await _graph_with_edge(weight=1.0, source_id="c1")
-
-    edge = await _rebuild(graph, ["c1", "c2", "c3"], {})
-
-    assert edge["source_id"] == GRAPH_FIELD_SEP.join(["c1", "c2", "c3"])
-    assert edge["weight"] == 3.0
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
 async def test_rebuild_lifts_weight_when_fragment_cache_is_partial():
     """Partial cache: only one of three surviving chunks still has a cached
     fragment, so the summed fragment weight (1.0) under-counts the evidence the
@@ -241,9 +227,11 @@ async def test_cached_rebuild_rederives_weight_instead_of_keeping_the_boost():
 @pytest.mark.offline
 @pytest.mark.asyncio
 async def test_rebuild_floors_on_the_post_limit_chunk_list():
-    """The floor counts the chunks actually stored on the edge, not the full
-    surviving list: ``aedit_relation`` validates against the stored ``source_id``,
-    so a truncated row must not carry a weight above its visible evidence."""
+    """Degraded rebuild: no fragment cache survives, so the legacy stored scalar
+    (1.0) is the only weight input and the floor must lift it. The floor counts
+    the chunks actually stored on the edge, not the full surviving list:
+    ``aedit_relation`` validates against the stored ``source_id``, so a truncated
+    row must not carry a weight above its visible evidence either."""
     graph = await _graph_with_edge(weight=1.0, source_id="c1")
 
     edge = await _rebuild(
@@ -257,6 +245,30 @@ async def test_rebuild_floors_on_the_post_limit_chunk_list():
     assert edge["weight"] == 2.0
 
 
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_rebuild_counts_each_chunk_once():
+    """One chunk's cached extraction can name the relation several times, in
+    either direction. The rebuild counts that chunk's weight once -- the rule
+    ``_merge_edges_then_upsert`` applies on insert -- so purging an unrelated
+    document does not re-inflate a weight the insert counted once."""
+    graph = await _graph_with_edge(weight=2.0, source_id="c1")
+
+    edge = await _rebuild(
+        graph,
+        ["c1", "c2"],
+        {
+            "c1": {
+                ("A", "B"): [_fragment(1.0), _fragment(1.0)],
+                ("B", "A"): [_fragment(1.0)],
+            },
+            "c2": {("A", "B"): [_fragment(1.0)]},
+        },
+    )
+
+    assert edge["weight"] == 2.0
+
+
 # --- 2. no placeholder may enter relation chunk tracking -------------------
 
 
@@ -267,7 +279,7 @@ async def test_merge_keeps_legacy_placeholder_out_of_chunk_tracking(placeholder)
     """A manually created legacy edge carries a no-evidence placeholder in its
     ``source_id``. When extraction later merges a real chunk into it, neither the
     authoritative tracking row nor the edge may keep the placeholder."""
-    graph = await _graph_with_edge(weight=1.0, source_id=placeholder)
+    graph = await _graph_with_edge(weight=0.25, source_id=placeholder)
     storage_key = make_relation_chunk_key("A", "B")
     tracking = _MemKV()
 
@@ -286,9 +298,9 @@ async def test_merge_keeps_legacy_placeholder_out_of_chunk_tracking(placeholder)
     assert tracking.data[storage_key]["count"] == 1
     edge = await graph.get_edge("A", "B")
     assert edge["source_id"] == "c1"
-    # Unchanged by this fix: the stored manual scalar stays an importance boost
-    # on top of the newly contributed evidence.
-    assert edge["weight"] == 2.0
+    # The stored manual scalar stays a boost on top of the new evidence, and the
+    # placeholder is not evidence: a floor counting it would lift this to 2.0.
+    assert edge["weight"] == 1.25
 
 
 @pytest.mark.offline

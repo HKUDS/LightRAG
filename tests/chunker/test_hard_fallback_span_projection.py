@@ -14,10 +14,14 @@ that case, and its explicit fail-fast/soft-drop rules.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from lightrag.exceptions import ChunkBlockMatchError
 from lightrag.utils import (
+    EmbeddingFunc,
+    TiktokenTokenizer,
     Tokenizer,
     TokenizerInterface,
     enforce_chunk_token_limit_before_embedding,
@@ -36,6 +40,73 @@ class _CharTokenizer(TokenizerInterface):
 
 def _tok() -> Tokenizer:
     return Tokenizer("char", _CharTokenizer())
+
+
+def test_document_budget_includes_prefix_and_keeps_content_tokens_and_spans():
+    class CountOnly:
+        def count(self, content: str) -> int:
+            return len(content)
+
+    text = "工单驳回"
+    parent = {"content": text, "_source_span": {"start": 0, "end": len(text)}}
+    short = {"content": "回", "_source_span": {"start": 3, "end": 4}}
+    risk_checked = []
+    embedding = EmbeddingFunc(
+        embedding_dim=1,
+        func=lambda: None,
+        tokenizer=CountOnly(),
+        document_prefix="D:",
+        usage_monitor=SimpleNamespace(check_limit_risk=risk_checked.append),
+    )
+
+    children = enforce_chunk_token_limit_before_embedding(
+        [parent, short],
+        _tok(),
+        max_tokens=4,
+        source_content=text,
+        embedding_func=embedding,
+    )
+
+    assert [
+        (child["content"], child["tokens"], child["_source_span"]) for child in children
+    ] == [
+        ("工单", 2, {"start": 0, "end": 2}),
+        ("驳回", 2, {"start": 2, "end": 4}),
+        ("回", 1, {"start": 3, "end": 4}),
+    ]
+    # Every emitted chunk's embedding count (prefix included) goes to the
+    # at-risk check, split or not.
+    assert risk_checked == [4, 4, 3]
+
+
+@pytest.mark.parametrize(("limit", "expected_chunks"), [(27, 1), (26, 2)])
+def test_embedding_budget_with_a_smaller_count_than_the_content_tokenizer(
+    limit, expected_chunks
+):
+    text = (
+        "Record 41. The interoperability and parametrization of decentralized "
+        "authentication systems depend on synchronization, reproducibility, "
+        "and cross-organizational governance."
+    )
+    content_tokenizer = TiktokenTokenizer("text-embedding-3-large")
+    embedding_tokenizer = TiktokenTokenizer("gpt-4o-mini")
+    embedding = EmbeddingFunc(
+        embedding_dim=1, func=lambda: None, tokenizer=embedding_tokenizer
+    )
+    assert content_tokenizer.count(text) > embedding_tokenizer.count(text) == 27
+
+    children = enforce_chunk_token_limit_before_embedding(
+        [{"content": text}],
+        content_tokenizer,
+        max_tokens=limit,
+        embedding_func=embedding,
+    )
+
+    assert len(children) == expected_chunks
+    assert "".join(child["content"] for child in children) == text
+    for child in children:
+        assert embedding_tokenizer.count(child["content"]) <= limit
+        assert child["tokens"] == content_tokenizer.count(child["content"])
 
 
 def test_projection_fixes_the_double_space_regression_example():
@@ -238,6 +309,22 @@ def test_overlap_tokens_produce_real_overlap_and_still_pass_backfill():
             source_content=document,
         )
         assert len(out) > 1
+        # An embedding counter that is the content tokenizer, with no prefix,
+        # must leave the split exactly as it is without one.
+        tokenizer = _tok()
+        assert (
+            enforce_chunk_token_limit_before_embedding(
+                chunking_result,
+                tokenizer,
+                max_tokens=10,
+                overlap_tokens=3,
+                source_content=document,
+                embedding_func=EmbeddingFunc(
+                    embedding_dim=1, func=lambda: None, tokenizer=tokenizer
+                ),
+            )
+            == out
+        )
         # Real overlap: consecutive spans share characters.
         spans = [dp["_source_span"] for dp in out]
         assert any(
@@ -316,18 +403,19 @@ def test_oversized_chunk_is_encoded_only_once_for_the_full_content():
     assert underlying.full_content_encode_calls == 1
 
 
-def test_boundary_replacement_children_are_marked_unavailable_not_failed():
-    """A span recovered by stripping boundary U+FFFD is wider than the body
-    is not. Projecting children raises ChunkBlockMatchError; mark them
-    unavailable instead, and drop that marker before the chunk is stored."""
-    from lightrag.sidecar.backfill import backfill_chunk_sidecars
-    from lightrag.utils_pipeline import build_chunks_dict_from_chunking_result
-    import json
-    from pathlib import Path
-    import tempfile
-
-    source = "hello world this is a boundary chunk"
-    content = "\ufffd" + source
+@pytest.mark.parametrize(
+    "content",
+    [
+        # Edge U+FFFD outside the span: not stripped to make the parent fit.
+        "\ufffdhello world this is a boundary chunk",
+        "\ufffdhello \ufffd world this is a boundary chunk\ufffd",
+    ],
+    ids=["edge", "edge-and-literal-interior"],
+)
+def test_replacement_parent_that_does_not_fit_its_span_raises(content: str):
+    """A parent whose content is its span text plus edge U+FFFD is a real
+    divergence like any other, not an artifact to degrade."""
+    source = content.strip("\ufffd")
     chunking_result = [
         {
             "content": content,
@@ -338,110 +426,14 @@ def test_boundary_replacement_children_are_marked_unavailable_not_failed():
         }
     ]
 
-    out = enforce_chunk_token_limit_before_embedding(
-        chunking_result,
-        _tok(),
-        max_tokens=5,
-        overlap_tokens=0,
-        source_content=source,
-    )
-
-    assert len(out) > 1
-    assert all(dp.get("_source_span_unavailable") is True for dp in out)
-    assert all("_source_span" not in dp for dp in out)
-    assert any("\ufffd" not in dp["content"] for dp in out)
-
-    with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / "doc.blocks.jsonl"
-        path.write_text(
-            "\n".join(
-                [
-                    json.dumps(
-                        {"type": "meta", "format": "lightrag", "version": "1.0"}
-                    ),
-                    json.dumps(
-                        {
-                            "type": "content",
-                            "blockid": "b1",
-                            "content": source,
-                            "heading": "",
-                            "parent_headings": [],
-                            "level": 1,
-                        }
-                    ),
-                ]
-            )
-            + "\n",
-            encoding="utf-8",
+    with pytest.raises(ChunkBlockMatchError):
+        enforce_chunk_token_limit_before_embedding(
+            chunking_result,
+            _tok(),
+            max_tokens=5,
+            overlap_tokens=0,
+            source_content=source,
         )
-        backfill_chunk_sidecars(out, str(path))
-    assert all("sidecar" not in dp for dp in out)
-
-    stored = build_chunks_dict_from_chunking_result(
-        out, doc_id="doc", file_path="doc.txt"
-    )
-    assert stored
-    for record in stored.values():
-        assert "_source_span_unavailable" not in record
-        assert "_source_span" not in record
-
-
-def test_boundary_recovered_parent_with_literal_fffd_is_marked_not_raised():
-    """A source that itself contains U+FFFD, under a boundary-recovered span.
-
-    The parent's content minus its edge U+FFFD equals the source slice, so the
-    interior U+FFFD is the source's own character and the parent is a boundary
-    artifact like any other: mark the children, do not raise."""
-    source = "hello \ufffd world this is a boundary chunk"
-    content = "\ufffd" + source + "\ufffd"
-    chunking_result = [
-        {
-            "content": content,
-            "tokens": len(content),
-            "chunk_order_index": 0,
-            "chunk_id": "c0",
-            "_source_span": {"start": 0, "end": len(source)},
-        }
-    ]
-
-    out = enforce_chunk_token_limit_before_embedding(
-        chunking_result,
-        _tok(),
-        max_tokens=5,
-        overlap_tokens=0,
-        source_content=source,
-    )
-
-    assert len(out) > 1
-    assert all(dp.get("_source_span_unavailable") is True for dp in out)
-    assert all("_source_span" not in dp for dp in out)
-
-
-def test_spanless_replacement_parent_marks_clean_children_unavailable():
-    """Probe failure leaves no _source_span. Hard-split children that no
-    longer contain U+FFFD must still be marked, or backfill fails them."""
-    content = "abcdefghij\ufffdklmnopqrst"
-    chunking_result = [
-        {
-            "content": content,
-            "tokens": len(content),
-            "chunk_order_index": 0,
-            "chunk_id": "c0",
-        }
-    ]
-
-    out = enforce_chunk_token_limit_before_embedding(
-        chunking_result,
-        _tok(),
-        max_tokens=4,
-        overlap_tokens=0,
-        source_content=content.replace("\ufffd", ""),
-    )
-
-    assert len(out) > 1
-    assert any("\ufffd" not in dp["content"] for dp in out)
-    assert all(dp.get("_source_span_unavailable") is True for dp in out)
-    assert all("_source_span" not in dp for dp in out)
 
 
 def test_literal_replacement_divergence_still_raises():
@@ -468,8 +460,12 @@ def test_literal_replacement_divergence_still_raises():
         )
 
 
-def test_spanless_parent_without_replacement_is_not_marked_unavailable():
-    content = "abcdefghij"
+@pytest.mark.parametrize(
+    "content", ["abcdefghij", "abcdefghij\ufffdklmnopqrst"], ids=["plain", "fffd"]
+)
+def test_spanless_parent_children_carry_no_span_and_no_marker(content: str):
+    """A parent without a span gives its children none, and nothing else,
+    whatever its content holds: backfill then fails them loudly."""
     chunking_result = [
         {
             "content": content,
@@ -484,4 +480,7 @@ def test_spanless_parent_without_replacement_is_not_marked_unavailable():
     )
 
     assert len(out) > 1
-    assert all("_source_span_unavailable" not in dp for dp in out)
+    assert {key for dp in out for key in dp} == {
+        "content", "tokens", "chunk_order_index", "chunk_id",
+        "split_type", "split_part", "split_total",
+    }  # fmt: skip

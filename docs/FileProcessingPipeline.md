@@ -239,7 +239,7 @@ Currently supported parameters (canonical name / short alias):
 
 | Parameter | Alias | Strategies | Type | Meaning |
 | --- | --- | --- | --- | --- |
-| `chunk_token_size` | `chunk_ts` | F / R / V / P / C | int (≥ 1) | Per-strategy chunk size |
+| `chunk_token_size` | `chunk_ts` | F / R / V / P / C | int (≥ 64) | Per-strategy chunk size |
 | `chunk_overlap_token_size` | `chunk_ol` | F / R / P / C | int (≥ 0) | Overlap between chunks (V has no overlap) |
 | `drop_references` | `drop_rf` | P | bool | Drop matching reference blocks before chunking, e.g. `paper.[-P(drop_rf=true)].pdf`. As a boolean it may be written bare: `paper.[-P(drop_rf)].pdf` means `drop_rf=true` |
 
@@ -320,6 +320,7 @@ Image export details:
 - Embedded images are exported to a `<base>.blocks.assets/` directory beside `blocks.jsonl`, supporting `png` `jpeg` `gif` `bmp` `tiff` `webp` `emf` `wmf`.
 - **SVG images**: when Word saves an SVG it stores both the vector `.svg` and a PNG raster fallback; native docx writes that **PNG fallback** (reading `<a:blip>`'s `r:embed`, which points at the PNG) and does not export the SVG vector original. For downstream VLM consumption PNG is usually sufficient, with no further rasterization needed. (Note this differs from the md path's "SVG rasterized via cairosvg" below: docx simply takes the PNG Word already generated.)
 - **VML / OLE objects** (legacy Word images, Visio diagrams, equation-editor previews, etc.): their rendered preview is exported via `v:imagedata`, commonly EMF/WMF, landing in the same assets directory; if the relationship is marked as an external link (`TargetMode="External"`), only the URL is recorded and no bytes are exported. **Note: EMF/WMF (and the previews of OLE objects such as Visio) can currently only be "extracted to disk" and cannot enter multimodal analysis** — the downstream VLM image analysis accepts only the raster formats `png` / `jpg` / `jpeg` / `gif` / `webp`, and other formats (EMF/WMF/SVG, etc.) are silently skipped (marked `skipped`; no error, and the rest of the document is unaffected). The exception is **equations**: they are stored as LaTeX text rather than images and are analyzed by the text (EXTRACT) role rather than the VLM, so they are processed normally.
+- **Text boxes and shapes**: a shape yields an image placeholder only when it holds a picture (a picture, or a shape filled with one). **Text typed inside a text box or a shape is not extracted** (labelled shapes, flowcharts drawn with Word shapes, WordArt, sidebars), and `legacy` skips it as well: a text box floats over the page, so where its text belongs in the reading order cannot be told from the document. For flowcharts and other content laid out with text boxes, convert the document to PDF and parse it with `mineru`, which reads the rendered page.
 
 #### docx Paragraph Provenance (paraId) Notice
 
@@ -613,6 +614,8 @@ All variables below are read into `addon_params["chunker"]` once when `LightRAG`
 
 They are grouped by the strategy they configure. A strategy-specific variable always outranks the global fallback for the same slot.
 
+**Minimum chunk size.** Every `chunk_token_size` slot, top-level and per strategy, must be at least `MIN_CHUNK_TOKEN_SIZE` (64). A smaller value is rejected as a misconfiguration wherever it enters: env and constructor fields when `LightRAG` is instantiated (so the server fails at startup), an `addon_params` replacement (the previous configuration stays in force), enqueue (caller-supplied `chunk_options=` or a nested `addon_params` edit), REST `chunking.params`, `LIGHTRAG_PARSER` rules at startup, and the filename hint of a new upload or scanned file. Hint parsing itself still accepts sizes down to 1, so a file ingested with an older, smaller hint keeps its canonical name (deletion and scan dedup still find it), and resuming that document does not fail. A snapshot persisted before this rule is not re-checked when it is processed, so an already enqueued document stays retryable. The chunker functions called directly only reject sizes below 1.
+
 #### Global fallbacks
 
 - **`CHUNK_SIZE`** — `1200`, int.
@@ -621,6 +624,8 @@ They are grouped by the strategy they configure. A strategy-specific variable al
   Overlap fallback. Fills a slot only when the strategy has neither its own env (`CHUNK_F_OVERLAP_SIZE` / `CHUNK_R_OVERLAP_SIZE` / `CHUNK_P_OVERLAP_SIZE`) nor the SDK path's `LightRAG(chunk_overlap_token_size=…)`.
 
 #### F — fixed length
+
+Windows are cut at character boundaries of the source (the same `Tokenizer.split_by_token_limit` the pre-embedding hard split uses), so a window never splits a multi-byte character and a chunk's content is always the source text it came from. A chunk's `tokens` counts its stored, whitespace-stripped content; because BPE attaches a space to the following word, a window whose leading space is stripped can count a token or two above `chunk_token_size`.
 
 - **`CHUNK_F_SIZE`** — unset, int.
   F's own `chunk_token_size`, outranking the top-level fallback (`CHUNK_SIZE` and the SDK path's `LightRAG(chunk_token_size=…)`). When unset, F inherits the top-level resolved value.
@@ -673,7 +678,7 @@ They are grouped by the strategy they configure. A strategy-specific variable al
 
 Upstream `SemanticChunker` embeds the **whole document** in a single call — one item per sentence window, so a request carries `N = sentence count` items and roughly `(2 x CHUNK_V_BUFFER_SIZE + 1) x document` tokens. No provider binding slices that list, so V bounds it itself:
 
-- **Items per request** are capped at `EMBEDDING_BATCH_NUM`. Set it to `0` or below only if you want to give up the bound entirely.
+- **Items per request** are capped at `EMBEDDING_BATCH_NUM`. It must be `1` or more: the same value is the vector-store flush batch size, so `0` or a negative value is refused at startup.
 - **Requests in flight** from one chunker call are capped at `EMBEDDING_FUNC_MAX_ASYNC`. This bounds a single call, not the deployment — cross-instance concurrency stays with the usual embedding limiter. Once one batch fails, no further batch is started.
 - **Per-window token length** is truncated on a **best-effort** basis to the embedding function's declared `max_token_size`. On the API server path that is `EMBEDDING_TOKEN_LIMIT` when set, and otherwise the binding's own default — every built-in binding declares one (`8192` for openai / azure_openai / ollama / jina / bedrock / lollms, `32000` for voyageai, `2048` for gemini), so leaving `EMBEDDING_TOKEN_LIMIT` unset does **not** hand the budget to `CHUNK_V_SIZE`. The effective `CHUNK_V_SIZE` is the fallback only when the `EmbeddingFunc` itself declares no limit — `max_token_size=None` or `0`, reachable from a direct SDK caller. "Best effort" is literal: the truncation uses LightRAG's general-purpose tokenizer, which need not be the embedding model's, and providers may rewrite the input afterwards (the OpenAI binding prepends its document prefix before running its own truncation). So `EMBEDDING_BATCH_NUM x limit` is a logical bound under LightRAG's tokenizer, never a promise about what the service receives; the provider's own native truncation, if any, applies independently.
 
@@ -775,7 +780,7 @@ File enqueue and extraction results are written into `full_docs`:
 | `source_path` | The original path provided at enqueue time (written only when it contains a directory separator or is an absolute path), used by the `native` / `mineru` / `docling` parsers to locate the actual file. |
 | `parse_format` | Content format: `pending_parse`, `raw`, `lightrag`. |
 | `content` | When `raw`, holds the extracted text; when `pending_parse`, it is an empty string; when `lightrag`, holds the **complete merged text** starting with `{{LRdoc}}` (concatenated body segments of all `type=="content"` lines in `.blocks.jsonl`). At the parse stage, the reuse handler (`ReuseParser`) strips the prefix and hands it to the chunking_func, going through exactly the same code path as `raw`. |
-| `content_hash` | MD5 of the content, used for cross-filename deduplication. For `parse_format=raw`, takes the hash of text after `sanitize_text_for_encoding`; for `parse_format=lightrag`, takes the hash of the `*.blocks.jsonl` file; for `parse_format=pending_parse`, not written, filled in after extraction completes. |
+| `content_hash` | MD5 of the content, used for cross-filename deduplication. For `parse_format=raw`, hashes the text after control character and surrogate cleanup, preserving HTML escapes; direct text insertion also trims outer whitespace. For `parse_format=lightrag`, hashes the `*.blocks.jsonl` file; for `parse_format=pending_parse`, not written, filled in after extraction completes. |
 | `lightrag_document_path` | When `parse_format=lightrag`, saves the path to the structured LightRAG Document; new records prefer to save the path relative to `INPUT_DIR`, e.g., `__parsed__/report.docx.parsed/report.blocks.jsonl`. Note that the subdirectories and the blocks filename in the path both use the canonicalized basename (without hint). |
 | `parse_engine` | The engine that actually completed extraction: `legacy`, `native`, `mineru`, `docling`. For files awaiting extraction, can also temporarily store the target engine. |
 | `process_options` | The original processing options string recorded at enqueue time (without engine name and the separator `-`), e.g., `"iet"`, `"R!"`, `"C"`, `""`. Downstream stages take this field as the authoritative source for deciding whether to enable image / table / equation analysis (`i/t/e`), whether to disable knowledge graph construction (`!`), and the chunking method (`F/R/V/P/C`). An empty string is equivalent to all defaults. |
@@ -1075,7 +1080,7 @@ What each offline tool can and cannot repair:
 
 | Tool | Source of truth and what it repairs | What it cannot repair | Cost |
 | --- | --- | --- | --- |
-| `python -m lightrag.tools.kg_integrity_repair` | Walks graph → chunk `source_id` → `text_chunks` → `full_doc_id` to rebuild missing or unusable `full_entities` / `full_relations` anchor rows; can also write empty anchor rows for a document that genuinely owns nothing | Graph↔VDB drift, `doc_status` / `full_docs` themselves, custom-chunk journals, the fence itself | Never calls the LLM or embedder — effectively free |
+| `python -m lightrag.tools.kg_integrity_repair` | Walks graph → chunk provenance (`entity_chunks` / `relation_chunks` ∪ capped `source_id`) → `text_chunks` → `full_doc_id` to rebuild missing or unusable `full_entities` / `full_relations` anchor rows; can also write empty anchor rows for a document that genuinely owns nothing | Graph↔VDB drift, `doc_status` / `full_docs` themselves, custom-chunk journals, the fence itself | Never calls the LLM or embedder — effectively free |
 | `lightrag-rebuild-vdb` | Drops and rebuilds `entities_vdb` / `relationships_vdb` from the graph and `chunks_vdb` from `text_chunks`; also clears reverse orphans (present in the vector store, absent from the graph), which incremental repair cannot do | Anchor rows, `doc_status`, the correctness of the graph itself, the fence itself | A full re-embed — real money |
 
 Two ordering traps; getting them backwards turns repairable data into unrepairable data:

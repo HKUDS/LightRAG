@@ -97,6 +97,27 @@ def env_int(name: str, default: int) -> int:
         return default
 
 
+def env_float(name: str, default: float) -> float:
+    """Parse a finite float env var; blank keeps default, anything else warns."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value):
+        # float() also parses "nan", "inf" and overflowing literals ("1e400").
+        logger.warning(
+            "[external_parser] %s=%r is not a finite number; using %s",
+            name,
+            raw,
+            default,
+        )
+        return default
+    return value
+
+
 def env_json(name: str, default: Any) -> Any:
     """Parse a JSON env var; on parse error log a warning and return default."""
     raw = os.getenv(name, "").strip()
@@ -173,22 +194,10 @@ def download_deadline_seconds() -> float | None:
     ``httpx.Timeout(120.0, connect=30.0)`` already uses for the per-read
     timeout it complements.
     """
-    raw = os.getenv("PARSER_RESULT_BUNDLE_DOWNLOAD_TIMEOUT", "").strip()
-    if not raw:
-        seconds = float(DEFAULT_PARSER_RESULT_BUNDLE_DOWNLOAD_TIMEOUT)
-    else:
-        try:
-            seconds = float(raw)
-            if not math.isfinite(seconds):
-                raise ValueError("deadline must be finite")
-        except ValueError:
-            logger.warning(
-                "[external_parser] PARSER_RESULT_BUNDLE_DOWNLOAD_TIMEOUT=%r "
-                "is not a finite number; using %s",
-                raw,
-                DEFAULT_PARSER_RESULT_BUNDLE_DOWNLOAD_TIMEOUT,
-            )
-            seconds = float(DEFAULT_PARSER_RESULT_BUNDLE_DOWNLOAD_TIMEOUT)
+    seconds = env_float(
+        "PARSER_RESULT_BUNDLE_DOWNLOAD_TIMEOUT",
+        float(DEFAULT_PARSER_RESULT_BUNDLE_DOWNLOAD_TIMEOUT),
+    )
     return seconds if seconds > 0 else None
 
 
@@ -310,6 +319,7 @@ __all__ = [
     "download_max_bytes",
     "download_timeout",
     "env_bool",
+    "env_float",
     "env_int",
     "env_json",
     "raise_for_status_with_detail",

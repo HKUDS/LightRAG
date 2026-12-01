@@ -24,14 +24,18 @@ from tenacity import (
     retry_if_exception_type,
 )
 
-from lightrag.exceptions import EmptyTruncatedResponseError
+from lightrag.exceptions import ContentPolicyViolationError, EmptyTruncatedResponseError
+from lightrag.llm_roles import apply_llm_timeout
 from lightrag.utils import (
+    embedding_timeout,
+    provider_timeout,
     TruncatedResponse,
     empty_length_truncated_hint,
     format_response_diagnostics,
     logger,
     remove_think_tags,
     safe_unicode_decode,
+    StreamingUnicodeDecoder,
     wrap_embedding_func_with_attrs,
 )
 
@@ -102,6 +106,16 @@ def _normalize_gemini_base_url(base_url: str | None) -> str | None:
     return normalized
 
 
+def _use_vertexai() -> bool:
+    """Whether GOOGLE_GENAI_USE_VERTEXAI enables Vertex AI mode.
+
+    Accepts the values the google-genai SDK accepts ("true" or "1", any case).
+    The client is always built with an explicit ``vertexai`` flag, so this
+    decision, not the SDK's own environment lookup, selects the mode.
+    """
+    return os.getenv("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in ("true", "1")
+
+
 @lru_cache(maxsize=8)
 def _get_gemini_client(
     api_key: str, base_url: str | None, timeout: int | None = None
@@ -121,7 +135,7 @@ def _get_gemini_client(
     normalized_base_url = _normalize_gemini_base_url(base_url)
 
     # Add Vertex AI support
-    use_vertexai = os.getenv("GOOGLE_GENAI_USE_VERTEXAI", "").lower() == "true"
+    use_vertexai = _use_vertexai()
     if use_vertexai:
         # Vertex AI mode: use project/location, NOT api_key
         client_kwargs["vertexai"] = True
@@ -136,7 +150,10 @@ def _get_gemini_client(
                 "GOOGLE_CLOUD_PROJECT must be set when using Vertex AI mode"
             )
     else:
-        # Standard Gemini API mode: use api_key
+        # Standard Gemini API mode: use api_key. Pass vertexai=False explicitly,
+        # otherwise the SDK re-reads its own environment variables (including
+        # GOOGLE_GENAI_USE_ENTERPRISE) and may still switch to Vertex AI.
+        client_kwargs["vertexai"] = False
         client_kwargs["api_key"] = api_key
 
     if normalized_base_url is not None or timeout is not None:
@@ -157,7 +174,7 @@ def _get_gemini_client(
 
 def _ensure_api_key(api_key: str | None) -> str:
     # In Vertex AI mode, API key is not required
-    use_vertexai = os.getenv("GOOGLE_GENAI_USE_VERTEXAI", "").lower() == "true"
+    use_vertexai = _use_vertexai()
     if use_vertexai:
         # Return empty string for Vertex AI mode (not used)
         return ""
@@ -268,6 +285,39 @@ def _validate_gemini_response_format(response_format: Any | None) -> None:
     )
 
 
+def _usage_counts(usage: Any) -> dict[str, int]:
+    """Map Gemini ``usage_metadata`` onto the token tracker's key names.
+
+    Every google-genai count field is optional and may be ``None`` even on a
+    successful response, and ``token_tracker`` may be any object with
+    ``add_usage(dict)``, so the counts are normalized to ints here rather than
+    left to the tracker. A missing total is the sum of the components; a
+    reported total, including zero, is kept.
+
+    Thinking tokens are reported in ``thoughts_token_count``, outside
+    ``candidates_token_count``, but are generated and billed as output, so
+    they count as completion tokens. ``cached_prompt_tokens`` (a subset of
+    ``prompt_tokens``) is sent only when Gemini reports it; a reported zero
+    is kept.
+    """
+    prompt_tokens = getattr(usage, "prompt_token_count", None) or 0
+    completion_tokens = (getattr(usage, "candidates_token_count", None) or 0) + (
+        getattr(usage, "thoughts_token_count", None) or 0
+    )
+    total_tokens = getattr(usage, "total_token_count", None)
+    if total_tokens is None:
+        total_tokens = prompt_tokens + completion_tokens
+    counts = {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+    }
+    cached_tokens = getattr(usage, "cached_content_token_count", None)
+    if cached_tokens is not None:
+        counts["cached_prompt_tokens"] = cached_tokens
+    return counts
+
+
 def _format_history_messages(history_messages: list[dict[str, Any]] | None) -> str:
     if not history_messages:
         return ""
@@ -321,6 +371,74 @@ def _extract_response_text(
     return ("\n".join(regular_parts), "\n".join(thought_parts))
 
 
+# Safety-family finish reasons are provider moderation / policy verdicts, not
+# caller-budget truncation: they raise the non-retryable
+# ContentPolicyViolationError whether or not partial text exists. Resolved from
+# the SDK enum members; the name fallback keeps the set usable on an SDK that
+# predates a member (the enum is a str enum, so the raw name compares equal).
+# OTHER, LANGUAGE and the MALFORMED_* family are deliberately absent: they are
+# not moderation. Sources: docs/design/LLMContentModeration.md.
+_SAFETY_FINISH_REASONS = frozenset(
+    getattr(types.FinishReason, name, name)
+    for name in (
+        "SAFETY",
+        "RECITATION",
+        "BLOCKLIST",
+        "PROHIBITED_CONTENT",
+        "SPII",
+        "IMAGE_SAFETY",
+        "IMAGE_PROHIBITED_CONTENT",
+        "IMAGE_RECITATION",
+        "MODEL_ARMOR",
+        "ESCALATION",
+        "PUP_LIMITED_DISABLED",
+    )
+)
+
+_UNSPECIFIED_BLOCK_REASONS = frozenset(
+    {"BLOCKED_REASON_UNSPECIFIED", "BLOCK_REASON_UNSPECIFIED"}
+)
+
+
+def _content_policy_reason(payload: Any) -> str | None:
+    """Return the provider moderation verdict on a response or stream chunk.
+
+    Two surfaces carry a verdict: ``prompt_feedback.block_reason`` (the prompt
+    was rejected before generation, so candidates may be absent) and a
+    safety-family ``finish_reason`` on any candidate (generation was stopped by
+    policy). Both are deterministic for a given prompt, so callers raise the
+    non-retryable ``ContentPolicyViolationError`` rather than retrying or
+    returning flagged text. Returns a reason descriptor naming the verdict, or
+    ``None`` when the payload carries no policy verdict.
+    """
+    prompt_feedback = getattr(payload, "prompt_feedback", None)
+    block_reason = getattr(prompt_feedback, "block_reason", None)
+    # Every set block reason is a prompt block, OTHER ("unknown reasons")
+    # included; only the proto default (the SDK spells it
+    # BLOCKED_REASON_UNSPECIFIED, the REST docs BLOCK_REASON_UNSPECIFIED) is not.
+    if (
+        block_reason is not None
+        and str(getattr(block_reason, "name", block_reason))
+        not in _UNSPECIFIED_BLOCK_REASONS
+    ):
+        name = getattr(block_reason, "name", block_reason)
+        return f"prompt_feedback.block_reason={name}"
+
+    # Every candidate, not just the first: _extract_response_text joins the
+    # text of all of them, so one flagged candidate taints the result.
+    for candidate in getattr(payload, "candidates", None) or []:
+        finish_reason = getattr(candidate, "finish_reason", None)
+        if finish_reason in _SAFETY_FINISH_REASONS:
+            name = getattr(finish_reason, "name", finish_reason)
+            return f"finish_reason={name}"
+    return None
+
+
+# ContentPolicyViolationError (provider moderation verdicts: a safety-family
+# finish_reason or prompt_feedback.block_reason) is deliberately absent from the
+# retry predicate below, like EmptyTruncatedResponseError: the verdict is
+# deterministic for a given prompt, so retrying re-buys the same rejection at
+# full price. A caller that wants another attempt must change the input.
 @retry(
     stop=stop_after_attempt(3),
     wait=wait_exponential(multiplier=1, min=4, max=60),
@@ -337,6 +455,10 @@ def _extract_response_text(
         | retry_if_exception(_is_retryable_gemini_client_error)
         | retry_if_exception_type(InvalidResponseError)
     ),
+    # Surface the last attempt's own exception rather than tenacity.RetryError,
+    # so the document's error_msg carries Gemini's message and callers can
+    # still catch google.genai.errors.APIError.
+    reraise=True,
 )
 async def gemini_complete_if_cache(
     model: str,
@@ -378,6 +500,8 @@ async def gemini_complete_if_cache(
 
     COT Integration:
     - When enable_cot=True: Thought content is wrapped in <think>...</think> tags
+      on the streaming path. A non-streaming result never carries thoughts,
+      and one with no regular text raises like any empty response.
     - When enable_cot=False: Thought content is filtered out, only regular content returned
     - Thought content is identified by the 'thought' attribute on response parts
     - Requires thinking_config to be enabled in generation_config for API to return thoughts
@@ -412,9 +536,22 @@ async def gemini_complete_if_cache(
     Raises:
         RuntimeError: If the response from Gemini is empty.
         ValueError: If API key is not provided or configured.
+        ContentPolicyViolationError: If provider moderation rejected the prompt
+            (``prompt_feedback.block_reason``) or stopped generation with a
+            safety-family ``finish_reason``, with or without partial text,
+            streaming or not. Not retried; flagged text is never returned.
+        google.genai.errors.APIError: When the SDK call fails. 5xx and 429
+            responses are retried up to three attempts first; the last
+            attempt's exception is raised as-is, never wrapped in
+            ``tenacity.RetryError``.
+        With ``stream=True``, a failure before the first chunk is retried the
+        same way and raised by the await; a later failure comes from the
+        iterator and is not retried.
     """
     key = _ensure_api_key(api_key)
-    # Convert timeout from seconds to milliseconds for Gemini API
+    # Convert timeout from seconds to milliseconds for Gemini API; <= 0 or
+    # unset leaves the SDK default in place.
+    timeout = provider_timeout(timeout)
     timeout_ms = timeout * 1000 if timeout else None
     client = _get_gemini_client(key, base_url, timeout_ms)
 
@@ -483,6 +620,20 @@ async def gemini_complete_if_cache(
         request_kwargs["config"] = config_obj
 
     if stream:
+        # The SDK request starts on first iteration, so fetch one chunk inside
+        # this retry-decorated coroutine. Later failures stay with the consumer
+        # to avoid duplicating output. A returned stream that is never iterated
+        # keeps its response open until it is garbage-collected, and its token
+        # usage is not recorded.
+        stream_iter = await client.aio.models.generate_content_stream(**request_kwargs)
+        first_chunk = await anext(stream_iter, None)
+
+        async def _stream_with_first_chunk() -> AsyncIterator[Any]:
+            if first_chunk is None:
+                return
+            yield first_chunk
+            async for chunk in stream_iter:
+                yield chunk
 
         async def _async_stream() -> AsyncIterator[str]:
             # COT state tracking for streaming
@@ -490,17 +641,28 @@ async def gemini_complete_if_cache(
             cot_started = False
             initial_content_seen = False
             usage_metadata = None
+            regular_decoder = StreamingUnicodeDecoder()
+            thought_decoder = StreamingUnicodeDecoder()
 
             try:
-                # Use native async streaming from genai SDK
-                # Note: generate_content_stream returns Awaitable[AsyncIterator], need to await first
-                stream_iter = await client.aio.models.generate_content_stream(
-                    **request_kwargs
-                )
-                async for chunk in stream_iter:
+                async for chunk in _stream_with_first_chunk():
                     usage = getattr(chunk, "usage_metadata", None)
                     if usage is not None:
                         usage_metadata = usage
+
+                    # A moderation verdict can arrive on a terminal chunk with no
+                    # text, so check before extracting content. Raising here lands
+                    # in the except branch below (closes COT, re-raises); a blocked
+                    # stream must fail loud rather than end empty and successful.
+                    # The finally block below records the usage seen so far.
+                    policy_reason = _content_policy_reason(chunk)
+                    if policy_reason is not None:
+                        message = (
+                            "Gemini stream stopped by provider content policy "
+                            f"({policy_reason})"
+                        )
+                        logger.error(message)
+                        raise ContentPolicyViolationError(message)
 
                     # Extract both regular and thought content
                     regular_text, thought_text = _extract_response_text(
@@ -515,15 +677,14 @@ async def gemini_complete_if_cache(
 
                             # Close COT section if it was active
                             if cot_active:
+                                if tail := thought_decoder.flush():
+                                    yield tail
                                 yield "</think>"
                                 cot_active = False
 
                             # Process and yield regular content
-                            if "\\u" in regular_text:
-                                regular_text = safe_unicode_decode(
-                                    regular_text.encode("utf-8")
-                                )
-                            yield regular_text
+                            if text := regular_decoder.feed(regular_text):
+                                yield text
 
                         # Process thought content
                         if thought_text:
@@ -535,22 +696,20 @@ async def gemini_complete_if_cache(
 
                             # Yield thought content if COT is active
                             if cot_active:
-                                if "\\u" in thought_text:
-                                    thought_text = safe_unicode_decode(
-                                        thought_text.encode("utf-8")
-                                    )
-                                yield thought_text
+                                if text := thought_decoder.feed(thought_text):
+                                    yield text
                     else:
                         # COT disabled - only yield regular content
                         if regular_text:
-                            if "\\u" in regular_text:
-                                regular_text = safe_unicode_decode(
-                                    regular_text.encode("utf-8")
-                                )
-                            yield regular_text
+                            if text := regular_decoder.feed(regular_text):
+                                yield text
 
+                if tail := regular_decoder.flush():
+                    yield tail
                 # Ensure COT is properly closed if still active
                 if cot_active:
+                    if tail := thought_decoder.flush():
+                        yield tail
                     yield "</think>"
                     cot_active = False
 
@@ -565,19 +724,17 @@ async def gemini_complete_if_cache(
             finally:
                 # Track token usage after streaming completes
                 if token_tracker and usage_metadata:
-                    token_tracker.add_usage(
-                        {
-                            "prompt_tokens": getattr(
-                                usage_metadata, "prompt_token_count", 0
-                            ),
-                            "completion_tokens": getattr(
-                                usage_metadata, "candidates_token_count", 0
-                            ),
-                            "total_tokens": getattr(
-                                usage_metadata, "total_token_count", 0
-                            ),
-                        }
-                    )
+                    token_tracker.add_usage(_usage_counts(usage_metadata))
+                # A moderation verdict (or a consumer that stops early) leaves
+                # the SDK stream suspended mid-response; close it rather than
+                # leaving the response open until garbage collection. A no-op
+                # on a stream that already ended.
+                aclose = getattr(stream_iter, "aclose", None)
+                if aclose is not None:
+                    try:
+                        await aclose()
+                    except Exception as close_error:  # noqa: BLE001 - cleanup only
+                        logger.warning(f"Failed to close Gemini stream: {close_error}")
 
         return _async_stream()
 
@@ -617,13 +774,23 @@ async def gemini_complete_if_cache(
     # full-budget generation. The streaming path already tracks in a finally.
     usage = getattr(response, "usage_metadata", None)
     if token_tracker and usage:
-        token_tracker.add_usage(
-            {
-                "prompt_tokens": getattr(usage, "prompt_token_count", 0),
-                "completion_tokens": getattr(usage, "candidates_token_count", 0),
-                "total_tokens": getattr(usage, "total_token_count", 0),
-            }
+        token_tracker.add_usage(_usage_counts(usage))
+
+    # A provider moderation verdict (input-side prompt_feedback.block_reason, or
+    # a safety-family finish_reason) is deterministic: fail fast with the typed
+    # non-retryable error, naming the reason. Checked before the empty-response
+    # validation so a blocked prompt with absent candidates is not misreported as
+    # "model produced no output", and before the truncation return so flagged
+    # partial text is never returned or cached as a complete answer. Only the
+    # length is logged, never the flagged content.
+    policy_reason = _content_policy_reason(response)
+    if policy_reason is not None:
+        message = (
+            "Gemini content policy violation "
+            f"({policy_reason}, content_len={len(final_text)})"
         )
+        logger.error(message)
+        raise ContentPolicyViolationError(message)
 
     def _empty_response_error(thought_len: int) -> Exception:
         """Diagnose an empty Gemini response the way the OpenAI binding does.
@@ -672,21 +839,13 @@ async def gemini_complete_if_cache(
 
     final_text = remove_think_tags(final_text)
 
-    # A thinking model that spent its whole budget on the reasoning trace
-    # reaches here with final_text == "<think>...</think>", which the line
-    # above strips to nothing: empty AFTER sanitization is the same broken
-    # response as empty before it, and used to be returned as a successful
-    # (if truncated) empty string. Only escalated for the token-limit case,
-    # which is deterministic and actionable; a reasoning-only response that
-    # ended normally keeps its previous behavior with a warning.
+    # A reasoning-only response reaches here with final_text ==
+    # "<think>...</think>" when enable_cot=True, which the line above strips
+    # to nothing. Empty AFTER sanitization is the same broken response as
+    # empty before it, so it raises the same way the enable_cot=False path
+    # does: fail fast on the token limit, retry otherwise.
     if not final_text.strip():
-        if length_limited:
-            raise _empty_response_error(len((thought_text or "").strip()))
-        logger.warning(
-            "Gemini response contained only reasoning content "
-            f"(finish_reason={getattr(finish_reason, 'name', finish_reason)}), "
-            "returning empty content"
-        )
+        raise _empty_response_error(len((thought_text or "").strip()))
 
     # Flag token-limit truncation so the cache layer skips persisting partial
     # output. Must stay the last transformation of final_text: any later
@@ -711,6 +870,7 @@ async def gemini_model_complete(
     entity_extraction: bool = False,
     **kwargs: Any,
 ) -> str | AsyncIterator[str]:
+    apply_llm_timeout(kwargs)
     # Accept legacy keyword if passed via kwargs to preserve backwards compat.
     entity_extraction = kwargs.pop("entity_extraction", entity_extraction)
     hashing_kv = kwargs.get("hashing_kv")
@@ -755,6 +915,8 @@ async def gemini_model_complete(
         | retry_if_exception_type(google_genai_errors.ServerError)
         | retry_if_exception(_is_retryable_gemini_client_error)
     ),
+    # Same as gemini_complete_if_cache: raise the last attempt's exception.
+    reraise=True,
 )
 async def gemini_embed(
     texts: list[str],
@@ -795,6 +957,9 @@ async def gemini_embed(
             RETRIEVAL_DOCUMENT, RETRIEVAL_QUERY, CODE_RETRIEVAL_QUERY,
             QUESTION_ANSWERING, FACT_VERIFICATION.
         timeout: Request timeout in seconds (will be converted to milliseconds for Gemini API).
+            None (the default) uses LightRAG's ``default_embedding_timeout``
+            inside a LightRAG embedding call; 0 or a negative value, or None
+            outside one, keeps the SDK default.
         token_tracker: Optional token usage tracker for monitoring API usage.
         context: The embedding context - "query" for search queries, "document" for indexed content.
             **IMPORTANT**: This parameter is automatically injected by the EmbeddingFunc wrapper
@@ -807,6 +972,10 @@ async def gemini_embed(
     Raises:
         ValueError: If API key is not provided or configured.
         RuntimeError: If the response from Gemini is invalid or empty.
+        google.genai.errors.APIError: When the SDK call fails. 5xx and 429
+            responses are retried up to three attempts first; the last
+            attempt's exception is raised as-is, never wrapped in
+            ``tenacity.RetryError``.
 
     Note:
         - For dimension 3072: Embeddings are already normalized by the API
@@ -819,7 +988,9 @@ async def gemini_embed(
     _ = max_token_size  # Acknowledge parameter to avoid unused variable warning
 
     key = _ensure_api_key(api_key)
-    # Convert timeout from seconds to milliseconds for Gemini API
+    # Convert timeout from seconds to milliseconds for Gemini API; <= 0 or
+    # unset keeps the SDK default (no http_options timeout).
+    timeout = embedding_timeout(timeout)
     timeout_ms = timeout * 1000 if timeout else None
     client = _get_gemini_client(key, base_url, timeout_ms)
 
@@ -877,12 +1048,10 @@ async def gemini_embed(
     # Track token usage if tracker is provided
     # Note: Gemini embedding API may not provide usage metadata
     if token_tracker and hasattr(response, "usage_metadata"):
-        usage = response.usage_metadata
-        token_counts = {
-            "prompt_tokens": getattr(usage, "prompt_token_count", 0),
-            "total_tokens": getattr(usage, "total_token_count", 0),
-        }
-        token_tracker.add_usage(token_counts)
+        counts = _usage_counts(response.usage_metadata)
+        # Embedding responses carry no completion tokens.
+        counts.pop("completion_tokens")
+        token_tracker.add_usage(counts)
 
     logger.debug(
         f"Generated {len(embeddings)} Gemini embeddings with dimension {embeddings.shape[1]}"

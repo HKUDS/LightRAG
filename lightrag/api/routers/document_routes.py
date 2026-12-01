@@ -24,6 +24,7 @@ from lightrag.utils import (
     validate_workspace,
     _consume_future_exception,
     _wait_deferring_cancellation,
+    retract_cancellation_deferred,
 )
 import aiofiles
 import traceback
@@ -63,6 +64,7 @@ from pydantic import (
 from lightrag import LightRAG
 from lightrag.api.utils_api import internal_server_error, new_error_id
 from lightrag.base import (
+    BaseVectorStorage,
     CURSOR_START,
     CursorAfter,
     CursorPosition,
@@ -86,6 +88,7 @@ from lightrag.constants import (
     FULL_DOCS_FORMAT_PENDING_PARSE,
     MAX_R_SEPARATOR_CHARS,
     MAX_R_SEPARATORS,
+    MIN_CHUNK_TOKEN_SIZE,
     PARSED_ARTIFACT_DIR_SUFFIXES,
     PARSED_DIR_NAME,
     PROCESS_OPTION_CHUNK_CUSTOM,
@@ -116,6 +119,7 @@ from lightrag.parser.routing import (
     parse_process_options,
     resolve_chunk_options,
     resolve_parser_directives,
+    validate_new_hint_chunk_sizes,
 )
 from lightrag.utils import (
     generate_track_id,
@@ -637,7 +641,7 @@ class _StrictChunkParams(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    chunk_token_size: Optional[int] = Field(default=None, ge=1)
+    chunk_token_size: Optional[int] = Field(default=None, ge=MIN_CHUNK_TOKEN_SIZE)
 
 
 class _OverlapChunkParams(_StrictChunkParams):
@@ -1181,7 +1185,7 @@ class TrackStatusResponse(BaseModel):
                         "id": "doc_123456",
                         "content_summary": "Research paper on machine learning",
                         "content_length": 15240,
-                        "status": "PROCESSED",
+                        "status": "processed",
                         "created_at": "2025-03-31T12:34:56",
                         "updated_at": "2025-03-31T12:35:30",
                         "track_id": "upload_20250729_170612_abc123",
@@ -1192,7 +1196,7 @@ class TrackStatusResponse(BaseModel):
                     }
                 ],
                 "total_count": 1,
-                "status_summary": {"PROCESSED": 1},
+                "status_summary": {"processed": 1},
             }
         }
     )
@@ -1299,7 +1303,7 @@ class PaginatedDocsResponse(BaseModel):
                         "id": "doc_123456",
                         "content_summary": "Research paper on machine learning",
                         "content_length": 15240,
-                        "status": "PROCESSED",
+                        "status": "processed",
                         "created_at": "2025-03-31T12:34:56",
                         "updated_at": "2025-03-31T12:35:30",
                         "track_id": "upload_20250729_170612_abc123",
@@ -1318,11 +1322,11 @@ class PaginatedDocsResponse(BaseModel):
                     "has_prev": False,
                 },
                 "status_counts": {
-                    "PENDING": 10,
-                    "PROCESSING": 5,
-                    "PREPROCESSED": 5,
-                    "PROCESSED": 130,
-                    "FAILED": 5,
+                    "pending": 10,
+                    "processing": 5,
+                    "preprocessed": 5,
+                    "processed": 130,
+                    "failed": 5,
                 },
             }
         }
@@ -1342,11 +1346,11 @@ class StatusCountsResponse(BaseModel):
         json_schema_extra={
             "example": {
                 "status_counts": {
-                    "PENDING": 10,
-                    "PROCESSING": 5,
-                    "PREPROCESSED": 5,
-                    "PROCESSED": 130,
-                    "FAILED": 5,
+                    "pending": 10,
+                    "processing": 5,
+                    "preprocessed": 5,
+                    "processed": 130,
+                    "failed": 5,
                 }
             }
         }
@@ -1835,10 +1839,11 @@ async def check_pipeline_busy_or_raise(rag: LightRAG) -> None:
     takes the pipeline ``busy`` reservation (``kind="admin"``) for the
     duration of every admin write, deferring a pipeline start until the
     write commits, and refuses with its own 409 when the pipeline is
-    already busy or scanning. That gate runs only where the graph storage
-    declares ``requires_single_writer`` (``NetworkXStorage``, the one
-    backend whose reload discards uncommitted mutations); server-backed
-    graph stores never take it, so the cost once cited against holding
+    already busy or scanning. That reservation is taken only where the graph
+    storage declares ``requires_single_writer`` (``NetworkXStorage``, the one
+    backend whose reload discards uncommitted mutations) or chunk tracking
+    sits on a KV storage that buffers per process (``OpenSearchKVStorage``);
+    other server-backed stores take only its admin lock, for renames, merges and entity deletions, so the cost once cited against holding
     ``busy`` across a UI edit -- serialising every edit against ingestion --
     does not apply to them, and on the file backend it amounts to deferring
     a pipeline start by one short, LLM-free request. This router check is
@@ -2518,6 +2523,7 @@ async def pipeline_enqueue_file(
 
         try:
             directives = resolve_parser_directives(file_path)
+            validate_new_hint_chunk_sizes(file_path, directives.chunk_params)
         except FilenameParserHintError as e:
             error_files = [
                 {
@@ -5453,6 +5459,9 @@ def create_document_routes(
             # LIGHTRAG_PARSER rule scan.
             try:
                 upload_directives = resolve_parser_directives(safe_filename)
+                validate_new_hint_chunk_sizes(
+                    safe_filename, upload_directives.chunk_params
+                )
             except FilenameParserHintError as hint_error:
                 # Reject malformed hints synchronously with the detailed
                 # message (previously surfaced asynchronously as an error
@@ -5549,9 +5558,47 @@ def create_document_routes(
             out_file_context = aiofiles.open(file_path, "xb", opener=upload_opener)
 
             opened = False
+            out_file = None
+            pending_cancel = None
+
+            def is_name_conflict(error):
+                # The O_EXCL/O_NOFOLLOW refusal this opener exists to enforce:
+                # the name is already taken, or the path is a symlink.
+                return isinstance(error, OSError) and (
+                    isinstance(error, FileExistsError) or error.errno == errno.ELOOP
+                )
+
+            async def settle_file_io(operation):
+                # Cancelling aiofiles does not stop its executor thread. Settle
+                # each operation before closing/unlinking or releasing admission.
+                nonlocal pending_cancel
+                future = asyncio.ensure_future(operation)
+                future.add_done_callback(_consume_future_exception)
+                pending_cancel = await _wait_deferring_cancellation(
+                    future, pending_cancel
+                )
+                if pending_cancel is not None:
+                    io_error = None if future.cancelled() else future.exception()
+                    # A name conflict is the caller's ordinary 409, not a
+                    # server fault: the cancellation simply outranks it.
+                    if io_error is not None and not is_name_conflict(io_error):
+                        logger.error(
+                            f"File IO failed while cancelling upload {safe_filename}: "
+                            f"{io_error}"
+                        )
+                    raise pending_cancel
+                return future.result()
+
+            async def open_output():
+                nonlocal opened, out_file
+                out_file = await out_file_context.__aenter__()
+                # Record ownership inside the protected operation, including
+                # when cancellation arrives before __aenter__ returns to us.
+                opened = True
+
             try:
-                async with out_file_context as out_file:
-                    opened = True
+                try:
+                    await settle_file_io(open_output())
                     while True:
                         # Read chunk from upload stream
                         chunk = await file.read(chunk_size)
@@ -5569,14 +5616,20 @@ def create_document_routes(
                                 break
 
                         # Write chunk to file
-                        await out_file.write(chunk)
+                        await settle_file_io(out_file.write(chunk))
+                except asyncio.CancelledError as exc:
+                    pending_cancel = pending_cancel or exc
+                    raise
+                finally:
+                    if opened:
+                        await settle_file_io(
+                            out_file_context.__aexit__(None, None, None)
+                        )
 
-            except OSError as e:
+            except BaseException as e:
                 if not opened:
-                    if isinstance(e, FileExistsError) or e.errno == errno.ELOOP:
-                        # The O_EXCL/O_NOFOLLOW conflict this opener exists to
-                        # enforce (name already taken, or refused to follow a
-                        # symlink). No file was created.
+                    if is_name_conflict(e):
+                        # No file was created.
                         raise HTTPException(
                             status_code=409,
                             detail=(
@@ -5588,18 +5641,20 @@ def create_document_routes(
                     # ENOSPC/EDQUOT, read-only filesystem, ...) rather than a
                     # name conflict. No file was created, nothing to clean up.
                     raise
-                # Failure after the file was already created (e.g. ENOSPC/EIO
-                # during write or close) is a server-side fault, not a
-                # client-fixable conflict -- clean up the partial file so a
-                # retry isn't permanently blocked by the exclusive-create
-                # check, then let it propagate to the endpoint's
-                # internal_server_error(e) path.
+                # Every failed copy, including cancellation or a broken read
+                # stream, must remove the file this request exclusively created.
+                # Otherwise scan can ingest truncated bytes as a complete source.
                 try:
                     file_path.unlink()
                 except OSError as cleanup_error:
                     logger.error(
                         f"Error cleaning up partially written file {safe_filename}: {cleanup_error}"
                     )
+                else:
+                    # A write that settled after the cancel was requested left
+                    # the cancellation stamped as "durable". The file is gone,
+                    # so the stamp must not travel on with it.
+                    retract_cancellation_deferred(e)
                 raise
 
             # Cleanup after file is closed
@@ -6191,7 +6246,12 @@ def create_document_routes(
 
             for storage in storages:
                 if storage is not None:
-                    drop_tasks.append(storage.drop())
+                    # Vector stores clear every embedding model's container for
+                    # the workspace, not just the active model's.
+                    if isinstance(storage, BaseVectorStorage):
+                        drop_tasks.append(storage.drop_all_models())
+                    else:
+                        drop_tasks.append(storage.drop())
 
             # Wait for all drop tasks to complete
             drop_results = await asyncio.gather(*drop_tasks, return_exceptions=True)
@@ -6699,6 +6759,14 @@ def create_document_routes(
 
         This operation is irreversible and will interact with the pipeline status.
 
+        Entities and relations another document still supports are rebuilt from
+        the surviving chunks' extraction cache. A surviving chunk whose initial
+        extraction is no longer cached is re-extracted with the LLM, so the
+        deletion can call the LLM and fails, retryably, without it; the pipeline
+        history lists the surviving documents re-extracted this way.
+        ``delete_llm_cache=true`` can remove a cache row another document's
+        chunk shares, which costs that re-extraction later.
+
         **Concurrency Constraint:**
         - Atomically reserves the destructive slot (sets ``busy=True``
           and ``destructive_busy=True``) **synchronously** before
@@ -6861,9 +6929,8 @@ def create_document_routes(
                     )
                 )
 
-                # Build status summary
-                # Handle both DocStatus enum and string cases for robust deserialization
-                status_key = str(doc_status.status)
+                # Enum- and string-safe: str(DocStatus.X) renders "DocStatus.X".
+                status_key = get_doc_status_value(doc_status)
                 status_summary[status_key] = status_summary.get(status_key, 0) + 1
 
             return TrackStatusResponse(

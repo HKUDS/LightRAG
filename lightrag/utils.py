@@ -21,7 +21,7 @@ import threading
 import warnings
 from collections import deque
 from concurrent.futures import Future as ConcurrentFuture, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial, wraps
 from hashlib import md5
@@ -31,6 +31,7 @@ from typing import (
     Awaitable,
     Protocol,
     Callable,
+    Literal,
     TYPE_CHECKING,
     List,
     NamedTuple,
@@ -48,6 +49,7 @@ from lightrag.exceptions import (
     ChunkBlockMatchError,
     CommitBookkeepingError,
     EmptyTruncatedResponseError,
+    ReasoningOnlyResponseError,
 )
 from lightrag.constants import (
     DEFAULT_LOG_MAX_BYTES,
@@ -321,6 +323,39 @@ def validate_file_path_security(file_path_str: str, base_dir: Path) -> Optional[
         return None
 
 
+# Spellings accepted for boolean env values. A blank value counts as false,
+# matching the historical "anything not true is false" reading of ``KEY=``.
+ENV_BOOL_TRUE_WORDS = ("true", "1", "yes", "t", "on")
+ENV_BOOL_FALSE_WORDS = ("false", "0", "no", "f", "off", "")
+
+
+def parse_bool_setting(
+    name: str, value: str, default: bool, source: str = "Environment variable"
+) -> bool:
+    """Parse a boolean setting with the ``get_env_value(..., bool)`` rules.
+
+    ``value`` is matched trimmed and case-insensitively against
+    ``ENV_BOOL_TRUE_WORDS`` / ``ENV_BOOL_FALSE_WORDS`` (blank reads as
+    ``False``). Anything else logs a warning naming ``source`` and ``name``
+    and returns ``default``. Use it for settings read from somewhere other
+    than the environment alone, such as an env-over-``config.ini`` lookup.
+    """
+    text = value.strip().lower()
+    if text in ENV_BOOL_TRUE_WORDS:
+        return True
+    if text in ENV_BOOL_FALSE_WORDS:
+        return False
+    logger.warning(
+        f"{source} %s=%r is not a recognized boolean "
+        "(expected one of %s), using default %r",
+        name,
+        value,
+        "/".join(w for w in ENV_BOOL_TRUE_WORDS + ENV_BOOL_FALSE_WORDS if w),
+        default,
+    )
+    return default
+
+
 def get_env_value(
     env_key: str, default: any, value_type: type = str, special_none: bool = False
 ) -> any:
@@ -334,7 +369,13 @@ def get_env_value(
         special_none (bool): If True, return None when value is "None"
 
     Returns:
-        any: Converted value from environment or default
+        any: Converted value from environment or default. A value that does
+        not convert falls back to ``default``; a non-blank one also logs a
+        warning, a blank one (``KEY=`` in .env/Compose) does not.
+
+    For ``bool`` the accepted spellings are ``ENV_BOOL_TRUE_WORDS`` and
+    ``ENV_BOOL_FALSE_WORDS`` (blank reads as ``False``); anything else, such
+    as the typo ``ture``, warns and returns ``default``.
     """
     value = os.getenv(env_key)
     if value is None:
@@ -345,7 +386,7 @@ def get_env_value(
         return None
 
     if value_type is bool:
-        return value.strip().lower() in ("true", "1", "yes", "t", "on")
+        return parse_bool_setting(env_key, value, default)
 
     # Handle list type with JSON parsing
     if value_type is list:
@@ -370,6 +411,16 @@ def get_env_value(
     try:
         converted = value_type(value)
     except (ValueError, TypeError):
+        # A blank value is the usual "unset" idiom in .env/Compose and falls
+        # back quietly; anything else is a typo the operator should hear about.
+        if value.strip():
+            logger.warning(
+                "Environment variable %s=%r is not a valid %s, using default %r",
+                env_key,
+                value,
+                getattr(value_type, "__name__", value_type),
+                default,
+            )
         return default
 
     # Reject non-finite floats so env-backed thresholds cannot become NaN/Inf.
@@ -437,10 +488,8 @@ if TYPE_CHECKING:
 # the OS environment variables take precedence over the .env file
 load_dotenv(dotenv_path=".env", override=False)
 
-VERBOSE_DEBUG = os.getenv("VERBOSE", "false").lower() == "true"
-PERFORMANCE_TIMING_LOGS = (
-    os.getenv("LIGHTRAG_PERFORMANCE_TIMING_LOGS", "false").lower() == "true"
-)
+VERBOSE_DEBUG = get_env_value("VERBOSE", False, bool)
+PERFORMANCE_TIMING_LOGS = get_env_value("LIGHTRAG_PERFORMANCE_TIMING_LOGS", False, bool)
 
 
 def verbose_debug(msg: str, *args, **kwargs):
@@ -638,6 +687,23 @@ class TaskState:
     cleanup_done: bool = False
 
 
+class TokenCounter(Protocol):
+    """Count the full input without truncating it or needing to decode tokens."""
+
+    def count(self, text: str) -> int: ...
+
+
+def describe_token_counter(counter: Any) -> str:
+    """A short name for a tokenizer or token counter, for log lines."""
+    if isinstance(counter, TiktokenTokenizer):
+        encoding_name = getattr(counter.tokenizer, "name", None)
+        if isinstance(encoding_name, str):
+            return f"tiktoken:{encoding_name}"
+    model_name = getattr(counter, "model_name", None)
+    kind = type(counter).__name__
+    return f"{kind}({model_name})" if isinstance(model_name, str) else kind
+
+
 @dataclass
 class EmbeddingFunc:
     """Embedding function wrapper with dimension validation
@@ -697,10 +763,17 @@ class EmbeddingFunc:
     Args:
         embedding_dim: Expected dimension of the embeddings(For dimension checking and workspace data isolation in vector DB)
         func: The actual embedding function to wrap
-        max_token_size: Enable embedding token limit checking for description summarization(Set embedding_token_limit in LightRAG)
-        send_dimensions: Whether to inject embedding_dim argument to underlying function
+        max_token_size: Embedding token limit, also forwarded when the binding accepts it as a keyword and the call omits it.
+        send_dimensions: Whether to inject embedding_dim argument to underlying function. The declared value replaces one the caller passes, by keyword or by position.
         model_name: Model name for implementing workspace data isolation in vector DB
         supports_asymmetric: Whether the underlying function supports context parameter so it can be injected
+        tokenizer: Optional tokenizer spec or thread-safe, copyable token counter.
+        document_prefix: Prefix applied by the binding to document inputs.
+        query_prefix: Prefix applied by the binding to query inputs.
+        usage_monitor: Set by ``LightRAG``, not by callers. Compares the counter
+            with the token usage the provider reports. The wrapped function
+            reports it by calling ``lightrag.embedding_usage.report_embedding_usage``
+            after a response.
     """
 
     embedding_dim: int
@@ -713,6 +786,108 @@ class EmbeddingFunc:
     supports_asymmetric: bool = (
         False  # Whether underlying function accepts context parameter
     )
+
+    tokenizer: str | TokenCounter | None = None
+    document_prefix: str | None = None
+    query_prefix: str | None = None
+    usage_monitor: Any = field(default=None, repr=False, compare=False)
+
+    def resolve_tokenizer(
+        self, content_tokenizer: Tokenizer | None = None
+    ) -> TokenCounter:
+        """Return the counter for the embedding limit; first match wins.
+
+        Order: the explicit ``tokenizer`` (a ``tiktoken:<encoding>`` or
+        ``tiktoken-model:<model>`` spec, or a counter object), the tiktoken
+        encoding of ``model_name``, ``content_tokenizer``, then ``cl100k_base``.
+        An invalid spec raises ``ValueError``.
+
+        ``LightRAG`` calls this once at construction, with the tokenizer its
+        caller injected, and stores the result back in ``tokenizer``. Called
+        directly on an instance that still holds a spec or ``None``, it builds
+        a new counter on every call.
+        """
+        return self._resolve_tokenizer_with_source(content_tokenizer)[0]
+
+    def _resolve_tokenizer_with_source(
+        self, content_tokenizer: Tokenizer | None = None
+    ) -> tuple[TokenCounter, str]:
+        """``resolve_tokenizer`` plus which step of its order matched, for logs."""
+        if isinstance(self.tokenizer, str):
+            kind, _, value = self.tokenizer.partition(":")
+            if kind == "tiktoken" and value:
+                return TiktokenTokenizer(encoding_name=value), "explicit spec"
+            if kind == "tiktoken-model" and value:
+                return TiktokenTokenizer(value), "explicit spec"
+            raise ValueError(f"Invalid embedding tokenizer spec: {self.tokenizer!r}")
+        if self.tokenizer is not None:
+            return self.tokenizer, "explicit counter"
+        if self.model_name:
+            try:
+                return TiktokenTokenizer(self.model_name), "embedding model name"
+            except ValueError:
+                # Deployment names and non-OpenAI models need a fallback.
+                pass
+        if content_tokenizer is not None:
+            return content_tokenizer, "injected content tokenizer"
+        return TiktokenTokenizer(encoding_name="cl100k_base"), "fallback"
+
+    def check_limit_risk(self, token_count: int) -> None:
+        """Report a text of ``token_count`` embedding tokens that is about to be sent.
+
+        Enforcement sites call this with the count they already hold. It warns
+        (rate-limited) when the provider is known to count more than the local
+        counter and the text may therefore exceed the limit. A no-op on an
+        embedding function ``LightRAG`` has not attached a usage monitor to.
+        """
+        if self.usage_monitor is not None:
+            self.usage_monitor.check_limit_risk(token_count)
+
+    def _token_prefix(self, context: Literal["document", "query"]) -> str:
+        return (
+            self.document_prefix if context == "document" else self.query_prefix
+        ) or ""
+
+    def count_tokens(
+        self, text: str, context: Literal["document", "query"] = "document"
+    ) -> int:
+        """Count ``text`` as the binding sends it: the ``context`` prefix included.
+
+        On an instance ``LightRAG`` has not resolved, the content tokenizer is
+        not consulted (see ``resolve_tokenizer``).
+        """
+        return self.resolve_tokenizer().count(self._token_prefix(context) + text)
+
+    def split_by_token_limit(
+        self, text: str, limit: int, overlap_tokens: int = 0
+    ) -> list[TokenSpan]:
+        """Split ``text`` into spans that each fit ``limit`` as a document input.
+
+        The spans are character offsets into ``text`` and exclude the document
+        prefix; each ``token_count`` includes it.
+        """
+        tokenizer = self.resolve_tokenizer()
+        if isinstance(tokenizer, Tokenizer) and not self.document_prefix:
+            return tokenizer.split_by_token_limit(text, limit, overlap_tokens)
+        return Tokenizer._split_by_token_count(
+            text, limit, overlap_tokens, self.count_tokens
+        )
+
+    def truncate_by_token_limit(
+        self, text: str, limit: int, context: Literal["document", "query"] = "document"
+    ) -> TokenSpan:
+        """Return the longest leading span of ``text`` that fits ``limit``.
+
+        The ``context`` prefix counts against ``limit`` and is not part of the
+        span. Raises ``TokenBudgetError`` when not even the first code point fits.
+        """
+        tokenizer = self.resolve_tokenizer()
+        prefix = self._token_prefix(context)
+        if isinstance(tokenizer, Tokenizer) and not prefix:
+            return tokenizer.truncate_by_token_limit(text, limit)
+        return Tokenizer._truncate_by_token_count(
+            text, limit, lambda piece: tokenizer.count(prefix + piece)
+        )
 
     def __post_init__(self):
         """Unwrap nested EmbeddingFunc to prevent double wrapping issues.
@@ -776,24 +951,60 @@ class EmbeddingFunc:
             return None
         return None
 
+    def _positional_slot(self, name: str, args: tuple) -> int | None:
+        """Index in ``args`` that binds the wrapped function's ``name``.
+
+        None when the caller did not pass that parameter positionally, which
+        includes a signature that cannot be read: only then is it safe to
+        pass ``name`` as a keyword without binding it twice.
+        """
+        if not args:
+            return None
+        try:
+            params = inspect.signature(self.func).parameters.values()
+        except (TypeError, ValueError):
+            # Builtins and C-implemented callables expose no signature.
+            return None
+        for index, param in zip(range(len(args)), params):
+            if param.kind not in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            ):
+                # *args swallows every remaining positional argument.
+                return None
+            if param.name == name:
+                return index
+        return None
+
     async def __call__(self, *args, **kwargs) -> np.ndarray:
         # Only inject embedding_dim when send_dimensions is True
         if self.send_dimensions:
-            # Check if user provided embedding_dim parameter
-            if "embedding_dim" in kwargs:
-                user_provided_dim = kwargs["embedding_dim"]
-                # If user's value differs from class attribute, output warning
-                if (
-                    user_provided_dim is not None
-                    and user_provided_dim != self.embedding_dim
-                ):
-                    logger.warning(
-                        f"Ignoring user-provided embedding_dim={user_provided_dim}, "
-                        f"using declared embedding_dim={self.embedding_dim} from decorator"
-                    )
+            # The declared dimension always wins. A value the caller passed
+            # positionally is replaced in place: adding the keyword next to
+            # it would bind the parameter twice.
+            dim_slot = self._positional_slot("embedding_dim", args)
+            user_provided_dim = (
+                args[dim_slot] if dim_slot is not None else kwargs.get("embedding_dim")
+            )
+            # If user's value differs from class attribute, output warning
+            if (
+                user_provided_dim is not None
+                and user_provided_dim != self.embedding_dim
+            ):
+                logger.warning(
+                    f"Ignoring user-provided embedding_dim={user_provided_dim}, "
+                    f"using declared embedding_dim={self.embedding_dim} from decorator"
+                )
 
             # Inject embedding_dim from decorator
-            kwargs["embedding_dim"] = self.embedding_dim
+            if dim_slot is not None:
+                args = (
+                    *args[:dim_slot],
+                    self.embedding_dim,
+                    *args[dim_slot + 1 :],
+                )
+            else:
+                kwargs["embedding_dim"] = self.embedding_dim
 
         # Remove context parameter if underlying function does not support asymmetric embedding
         if "context" in kwargs and not self.supports_asymmetric:
@@ -803,14 +1014,43 @@ class EmbeddingFunc:
             )
             kwargs.pop("context")
 
-        # Check if underlying function supports max_token_size and inject if not provided
+        # Supply a default only when the caller did not bind the limit and
+        # the wrapped function accepts it as a keyword.
         if self.max_token_size is not None and "max_token_size" not in kwargs:
-            sig = inspect.signature(self.func)
-            if "max_token_size" in sig.parameters:
+            limit = inspect.signature(self.func).parameters.get("max_token_size")
+            if (
+                limit is not None
+                and limit.kind
+                in (
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.KEYWORD_ONLY,
+                )
+                and self._positional_slot("max_token_size", args) is None
+            ):
                 kwargs["max_token_size"] = self.max_token_size
 
-        # Call the actual embedding function
-        result = await self.func(*args, **kwargs)
+        # Collect the usage the provider reports for the counter check. The
+        # binding reports through ``lightrag.embedding_usage``; nothing is
+        # added to the call itself.
+        monitor = self.usage_monitor
+        if monitor is not None and monitor.wants_sample():
+            with monitor.collecting() as usage:
+                result = await self.func(*args, **kwargs)
+            input_texts = self._resolve_input_batch(args, kwargs)
+            if isinstance(input_texts, (list, tuple)) and usage.prompt_tokens > 0:
+                # The local count is CPU-bound: keep it off the event loop.
+                try:
+                    await run_in_tokenizer_executor(
+                        monitor.observe,
+                        self,
+                        input_texts,
+                        kwargs.get("context", "document"),
+                        usage.prompt_tokens,
+                    )
+                except Exception as exc:
+                    logger.debug(f"Embedding usage check skipped: {exc}")
+        else:
+            result = await self.func(*args, **kwargs)
 
         # Validate the result shape directly rather than inferring it from a
         # total-element count. A total-element check cannot tell a genuine
@@ -1029,7 +1269,12 @@ def get_unique_filename_in_parsed(target_dir: Path, original_name: str) -> str:
     """Generate a unique filename in target_dir, adding numeric suffixes on conflict.
 
     Tries the original name first, then `{stem}_001{ext}` ... `{stem}_999{ext}`,
-    falling back to a timestamp-suffixed name if all numeric slots are taken.
+    falling back to `{stem}_{unix_seconds}{ext}` if all numeric slots are taken;
+    an occupied timestamp name advances the suffix by one until a free name is
+    found, so the suffix may run ahead of the clock.
+
+    The name is only free when checked: the caller renames separately, so two
+    concurrent callers can still pick the same name.
     """
     original_path = Path(original_name)
     base_name = original_path.stem
@@ -1043,7 +1288,12 @@ def get_unique_filename_in_parsed(target_dir: Path, original_name: str) -> str:
         if not (target_dir / new_name).exists():
             return new_name
 
-    return f"{base_name}_{int(time.time())}{extension}"
+    # Probe existing timestamp names too. The caller still chooses and renames
+    # separately, so this only avoids overwriting a file already on disk.
+    suffix = int(time.time())
+    while (target_dir / f"{base_name}_{suffix}{extension}").exists():
+        suffix += 1
+    return f"{base_name}_{suffix}{extension}"
 
 
 async def move_file_to_parsed_dir(
@@ -1194,6 +1444,103 @@ class TokenBudgetError(Exception):
         )
 
 
+def provider_timeout(timeout: Any) -> Any:
+    """The timeout to hand a provider client, or None to keep the SDK default.
+
+    ``LLM_TIMEOUT`` / ``{ROLE}_LLM_TIMEOUT`` / ``default_llm_timeout`` of 0 (or
+    a negative value) mean "LightRAG sets no timeout; the provider SDK's own
+    default applies" -- never "wait forever". So a number <= 0 maps to None,
+    like an unset value; anything else (a positive number, an
+    ``httpx.Timeout``) is returned unchanged.
+
+    A provider must then OMIT the timeout when this returns None rather than
+    pass ``timeout=None`` on: OpenAI-style SDKs read an explicit None as "no
+    timeout at all", and httpx-based ones time out at once on 0.
+    """
+    if (
+        isinstance(timeout, (int, float))
+        and not isinstance(timeout, bool)
+        and timeout <= 0
+    ):
+        return None
+    return timeout
+
+
+# The effective embedding / rerank timeout of the LightRAG call running in this
+# context (``default_embedding_timeout`` / ``default_rerank_timeout``): the
+# value that call's queue is sized from. ``bind_embedding_timeout`` /
+# ``bind_rerank_timeout`` set it inside the queue worker around each call;
+# ``embedding_timeout`` / ``rerank_timeout`` read it so a bundled binding sizes
+# its client the same way, even when it is reached through a ``partial`` or a
+# custom function.
+_EMBEDDING_TIMEOUT: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "lightrag_embedding_timeout"
+)
+_RERANK_TIMEOUT: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "lightrag_rerank_timeout"
+)
+
+
+def _bind_call_timeout(
+    func: Callable[..., Any], timeout_var: contextvars.ContextVar, timeout: Any
+) -> Callable[..., Any]:
+    @wraps(func)
+    async def call_with_timeout(*args: Any, **kwargs: Any) -> Any:
+        token = timeout_var.set(timeout)
+        try:
+            return await func(*args, **kwargs)
+        finally:
+            timeout_var.reset(token)
+
+    return call_with_timeout
+
+
+def bind_embedding_timeout(
+    func: Callable[..., Any], timeout: Any
+) -> Callable[..., Any]:
+    """Wrap async ``func`` so :func:`embedding_timeout` sees ``timeout`` inside it.
+
+    Apply it BEFORE ``priority_limit_async_func_call``, so the value is set
+    inside the worker task that executes the call. ``timeout`` is never
+    passed to ``func`` as an argument, and ``func``'s signature stays
+    inspectable through ``__wrapped__`` (``EmbeddingFunc`` reads it).
+    """
+    return _bind_call_timeout(func, _EMBEDDING_TIMEOUT, timeout)
+
+
+def bind_rerank_timeout(func: Callable[..., Any], timeout: Any) -> Callable[..., Any]:
+    """Wrap async ``func`` so :func:`rerank_timeout` sees ``timeout`` inside it.
+
+    Same rules as :func:`bind_embedding_timeout`.
+    """
+    return _bind_call_timeout(func, _RERANK_TIMEOUT, timeout)
+
+
+def embedding_timeout(timeout: Any = None) -> Any:
+    """The timeout an embedding binding hands its client, or None for the SDK default.
+
+    ``timeout`` is the binding's own explicit argument and wins when given.
+    When it is None, the effective ``default_embedding_timeout`` of the
+    LightRAG embedding call in progress applies, and nothing outside one. The
+    result goes through :func:`provider_timeout`, so a number <= 0 also
+    returns None: the binding must then OMIT the timeout, not pass None on.
+    """
+    if timeout is None:
+        timeout = _EMBEDDING_TIMEOUT.get(None)
+    return provider_timeout(timeout)
+
+
+def rerank_timeout(timeout: Any = None) -> Any:
+    """The timeout a rerank binding hands its client, or None for the SDK default.
+
+    Same rules as :func:`embedding_timeout`, with ``default_rerank_timeout``
+    as the fallback inside a LightRAG rerank call.
+    """
+    if timeout is None:
+        timeout = _RERANK_TIMEOUT.get(None)
+    return provider_timeout(timeout)
+
+
 def priority_limit_async_func_call(
     max_size: int,
     llm_timeout: float = None,
@@ -1217,7 +1564,10 @@ def priority_limit_async_func_call(
     Args:
         max_size: Maximum number of concurrent calls
         max_queue_size: Maximum queue capacity to prevent memory overflow
-        llm_timeout: LLM provider timeout (from global config), used to calculate other timeouts
+        llm_timeout: LLM provider timeout (from global config), used to calculate other timeouts.
+            A value <= 0 means the provider SDK's default timeout applies (see
+            ``provider_timeout``): no execution or health-check cap is derived
+            from it, since the client's own timeout bounds the call.
         max_execution_timeout: Maximum time for worker to execute function (defaults to llm_timeout + 30s)
         max_task_duration: Maximum time before health check intervenes (defaults to llm_timeout + 60s)
         cleanup_timeout: Maximum time to wait for cleanup operations (defaults to 2.0s)
@@ -1256,6 +1606,15 @@ def priority_limit_async_func_call(
         # Ensure func is callable
         if not callable(func):
             raise TypeError(f"Expected a callable object, got {type(func)}")
+
+        # A non-positive ``llm_timeout`` means "LightRAG sets no timeout; the
+        # provider SDK's default bounds the call" (see ``provider_timeout``).
+        # Normalize it to the unset state here, otherwise the derivation below
+        # produces a 0s worker budget and ``asyncio.wait_for`` fails every call
+        # before the wrapped function starts.
+        nonlocal llm_timeout
+        if provider_timeout(llm_timeout) is None:
+            llm_timeout = None
 
         # Calculate timeout hierarchy if llm_timeout is provided (Dynamic Timeout Calculation)
         if llm_timeout is not None:
@@ -3086,6 +3445,23 @@ def mark_cancellation_deferred(exc: BaseException) -> None:
         setattr(exc, _DEFERRED_PAST_CANCEL_ATTR, True)
 
 
+def retract_cancellation_deferred(exc: BaseException) -> None:
+    """Withdraw the stamp after the caller ROLLED BACK what the region wrote.
+
+    ``_wait_deferring_cancellation`` judges only the future it was given: a
+    write that finished after the cancel was requested is stamped as durable.
+    A caller that then undoes that write on its way out -- the upload route
+    unlinking the file it was copying -- must call this once the undo has
+    SUCCEEDED, or the cancellation it re-raises claims a write that no longer
+    exists. Do not call it when the undo failed: what was written is still
+    there, and the stamp is then the truthful report.
+
+    A no-op for anything that is not a stamped cancellation.
+    """
+    if isinstance(exc, asyncio.CancelledError) and cancellation_was_deferred(exc):
+        setattr(exc, _DEFERRED_PAST_CANCEL_ATTR, False)
+
+
 async def _wait_deferring_cancellation(
     future: "asyncio.Future",
     pending_cancel: Optional[asyncio.CancelledError],
@@ -3698,6 +4074,9 @@ class Tokenizer:
         """
         return self.tokenizer.decode(tokens)
 
+    def count(self, text: str) -> int:
+        return len(self.encode(text))
+
     # -----------------------------------------------------------------------
     # Safe split/truncate contract
     # -----------------------------------------------------------------------
@@ -3731,8 +4110,13 @@ class Tokenizer:
     # multiple threads and under ``copy.deepcopy`` (see the class docstring),
     # and any mutable "observed retreat" state would violate both.
 
+    @staticmethod
     def _bounded_prefix_span(
-        self, content: str, start: int, max_tokens: int, chars_per_token: float
+        content: str,
+        start: int,
+        max_tokens: int,
+        chars_per_token: float,
+        count_tokens: Callable[[str], int],
     ) -> TokenSpan:
         """Find a safe ``TokenSpan`` starting at character offset ``start``.
 
@@ -3760,7 +4144,7 @@ class Tokenizer:
         good, good_count = 0, 0
         bad = remaining_len + 1
 
-        count = len(self.encode(content[start : start + seed]))
+        count = count_tokens(content[start : start + seed])
         if count <= max_tokens:
             good, good_count = seed, count
             if seed == remaining_len:
@@ -3768,7 +4152,7 @@ class Tokenizer:
             candidate = seed
             while True:  # double until a candidate overflows
                 candidate = min(remaining_len, candidate * 2)
-                probe_count = len(self.encode(content[start : start + candidate]))
+                probe_count = count_tokens(content[start : start + candidate])
                 if probe_count > max_tokens:
                     bad = candidate
                     break
@@ -3780,7 +4164,7 @@ class Tokenizer:
             candidate = seed
             while candidate > 1:  # halve until a candidate fits
                 candidate //= 2
-                probe_count = len(self.encode(content[start : start + candidate]))
+                probe_count = count_tokens(content[start : start + candidate])
                 if probe_count <= max_tokens:
                     good, good_count = candidate, probe_count
                     break
@@ -3788,7 +4172,7 @@ class Tokenizer:
 
         while bad - good > 1:  # bisect the bracket
             midpoint = (good + bad) // 2
-            probe_count = len(self.encode(content[start : start + midpoint]))
+            probe_count = count_tokens(content[start : start + midpoint])
             if probe_count <= max_tokens:
                 good, good_count = midpoint, probe_count
             else:
@@ -3798,7 +4182,7 @@ class Tokenizer:
             return TokenSpan(start, start + good, good_count)
 
         first_cp = content[start : start + 1]
-        first_cp_tokens = len(self.encode(first_cp))
+        first_cp_tokens = count_tokens(first_cp)
         if first_cp_tokens > max_tokens:
             raise TokenBudgetError(
                 max_tokens, first_cp_tokens, content[start : start + 80]
@@ -3816,17 +4200,25 @@ class Tokenizer:
         ``TokenBudgetError`` if not even the first complete Unicode code point
         fits.
         """
+        return self._truncate_by_token_count(content, max_tokens, self.count)
+
+    @staticmethod
+    def _truncate_by_token_count(
+        content: str, max_tokens: int, count_tokens: Callable[[str], int]
+    ) -> TokenSpan:
         if max_tokens <= 0:
             raise ValueError(f"max_tokens must be positive, got {max_tokens}")
         if not content:
             return TokenSpan(0, 0, 0)
 
-        full_tokens = len(self.encode(content))
+        full_tokens = count_tokens(content)
         if full_tokens <= max_tokens:
             return TokenSpan(0, len(content), full_tokens)
 
         chars_per_token = len(content) / full_tokens
-        return self._bounded_prefix_span(content, 0, max_tokens, chars_per_token)
+        return Tokenizer._bounded_prefix_span(
+            content, 0, max_tokens, chars_per_token, count_tokens
+        )
 
     def split_by_token_limit(
         self, content: str, max_tokens: int, overlap_tokens: int = 0
@@ -3842,6 +4234,17 @@ class Tokenizer:
         the target, retreating the target itself (by the same exponential
         steps) whenever the estimated overlap would fail to make progress.
         """
+        return self._split_by_token_count(
+            content, max_tokens, overlap_tokens, self.count
+        )
+
+    @staticmethod
+    def _split_by_token_count(
+        content: str,
+        max_tokens: int,
+        overlap_tokens: int,
+        count_tokens: Callable[[str], int],
+    ) -> List[TokenSpan]:
         if max_tokens <= 0:
             raise ValueError(f"max_tokens must be positive, got {max_tokens}")
         if overlap_tokens < 0:
@@ -3851,7 +4254,7 @@ class Tokenizer:
         if not content:
             return []
 
-        total_tokens = len(self.encode(content))
+        total_tokens = count_tokens(content)
         if total_tokens <= max_tokens:
             return [TokenSpan(0, len(content), total_tokens)]
 
@@ -3884,8 +4287,8 @@ class Tokenizer:
                 )
                 start = max(0, covered_end - overlap_chars)
                 try:
-                    candidate_span = self._bounded_prefix_span(
-                        content, start, max_tokens, chars_per_token
+                    candidate_span = Tokenizer._bounded_prefix_span(
+                        content, start, max_tokens, chars_per_token, count_tokens
                     )
                 except TokenBudgetError:
                     if target_overlap == 0:
@@ -3909,7 +4312,9 @@ class TiktokenTokenizer(Tokenizer):
     A Tokenizer implementation using the tiktoken library.
     """
 
-    def __init__(self, model_name: str = "gpt-4o-mini"):
+    def __init__(
+        self, model_name: str = "gpt-4o-mini", *, encoding_name: str | None = None
+    ):
         """
         Initializes the TiktokenTokenizer with a specified model name.
 
@@ -3931,9 +4336,15 @@ class TiktokenTokenizer(Tokenizer):
 
         try:
             tokenizer = load_tiktoken_encoding(
-                lambda: tiktoken.encoding_for_model(model_name)
+                lambda: (
+                    tiktoken.get_encoding(encoding_name)
+                    if encoding_name is not None
+                    else tiktoken.encoding_for_model(model_name)
+                )
             )
-            super().__init__(model_name=model_name, tokenizer=tokenizer)
+            super().__init__(
+                model_name=encoding_name or model_name, tokenizer=tokenizer
+            )
         except KeyError:
             raise ValueError(f"Invalid model_name: {model_name}.")
 
@@ -4390,20 +4801,13 @@ def _map_child_span(
     return {"start": abs_start, "end": abs_end}
 
 
-# U+FFFD. A token window whose boundary splits a multi-byte UTF-8 character
-# (any non-ASCII char: 2-byte Latin/Greek, 3-byte CJK and symbols, 4-byte emoji)
-# decodes the partial bytes to this character. Shared by the fixed-token chunker,
-# this function and sidecar backfill so the three agree on what a boundary
-# artifact is.
-_REPLACEMENT_CHAR = "\ufffd"
-
-
 def enforce_chunk_token_limit_before_embedding(
     chunking_result: list[dict[str, Any]] | tuple[dict[str, Any], ...],
     tokenizer: Tokenizer,
     max_tokens: int,
     overlap_tokens: int = 0,
     source_content: str | None = None,
+    embedding_func: EmbeddingFunc | None = None,
 ) -> list[dict[str, Any]]:
     """Hard fallback split before embedding while preserving heading hierarchy.
 
@@ -4413,6 +4817,10 @@ def enforce_chunk_token_limit_before_embedding(
     longer preserves sentence/paragraph boundaries — overlap is what now
     carries the "don't lose context at a cut" job that used to be the
     sentence-first packer's.
+
+    An explicit document counter measures the complete embedding input. Span
+    offsets still refer to the source text, and stored tokens still use the
+    content tokenizer for downstream context budgeting.
 
     ``source_content`` is the merged document text the chunker itself
     received (the same string :mod:`lightrag.sidecar.backfill` reconstructs
@@ -4428,14 +4836,9 @@ def enforce_chunk_token_limit_before_embedding(
     cannot be trusted at all, and this raises ``ChunkBlockMatchError`` rather
     than silently emitting a wrong span — the same failure sidecar backfill
     itself would eventually surface, just earlier and with better context.
-    A span recovered by stripping boundary U+FFFD, or a parent with no span
-    whose content still contains U+FFFD, is not that divergence: the children
-    are marked ``_source_span_unavailable`` (popped before the chunk dict is
-    stored) so backfill degrades them instead of failing the document. The
-    recovered case is recognized by the content minus its leading/trailing
-    U+FFFD matching the source slice; interior U+FFFD that the source itself
-    contains does not disqualify it. Content that does not reconcile with the
-    source slice still raises.
+    A parent without a usable span gives its children none either, whatever
+    its content holds; for a chunk eligible for backfill that fails the
+    document there.
 
     Known limitation -- ``sidecar`` is not re-scoped for pre-sidecar chunks:
     this function runs BEFORE :func:`lightrag.sidecar.backfill.backfill_chunk_sidecars`
@@ -4480,13 +4883,26 @@ def enforce_chunk_token_limit_before_embedding(
         # here would mean silently re-emitting the original, still-oversized
         # chunk instead of failing the document — exactly the unsafe
         # fallback this contract exists to remove.
-        spans = tokenizer.split_by_token_limit(
-            content, max_tokens, overlap_tokens=overlap_tokens
-        )
+        if embedding_func is None:
+            spans = tokenizer.split_by_token_limit(
+                content, max_tokens, overlap_tokens=overlap_tokens
+            )
+        else:
+            spans = embedding_func.split_by_token_limit(
+                content, max_tokens, overlap_tokens
+            )
+
+        if embedding_func is not None:
+            for span in spans:
+                embedding_func.check_limit_risk(span.token_count)
 
         if len(spans) == 1:
             ndp = dict(dp)
-            ndp["tokens"] = spans[0].token_count
+            ndp["tokens"] = (
+                spans[0].token_count
+                if embedding_func is None
+                else len(tokenizer.encode(content))
+            )
             normalized.append(ndp)
             continue
 
@@ -4509,7 +4925,6 @@ def enforce_chunk_token_limit_before_embedding(
         # O(parent length)).
         projection: list[int] | None = None
         parent_start = parent_end = None
-        span_unavailable = False
         if isinstance(parent_span, dict):
             try:
                 parent_start = int(parent_span["start"])
@@ -4522,32 +4937,7 @@ def enforce_chunk_token_limit_before_embedding(
                 parent_start = parent_end = None
 
             if parent_start is not None and parent_end - parent_start != len(content):
-                # A span recovered by stripping boundary U+FFFD is not a
-                # verbatim slice of the chunk beside it. Child offsets cannot
-                # be projected (a ZWJ sequence makes the width gap unequal to
-                # the replacement count). Mark the children unavailable
-                # instead of raising. Interior U+FFFD is allowed: the source
-                # comparison below proves it is the source's own character.
-                # Content that does not reconcile with the source slice is
-                # still a real divergence.
-                boundary_artifact = False
-                if source_content and (
-                    content.startswith(_REPLACEMENT_CHAR)
-                    or content.endswith(_REPLACEMENT_CHAR)
-                ):
-                    stripped = content.strip(_REPLACEMENT_CHAR)
-                    if stripped:
-                        source_slice = source_content[parent_start:parent_end]
-                        stripped_compact = "".join(stripped.split())
-                        if source_slice == stripped or (
-                            stripped_compact
-                            and stripped_compact == "".join(source_slice.split())
-                        ):
-                            boundary_artifact = True
-                if boundary_artifact:
-                    span_unavailable = True
-                    parent_start = parent_end = None
-                elif source_content:
+                if source_content:
                     projection = _parent_to_source_projection(
                         source_content, parent_start, parent_end, content
                     )
@@ -4564,19 +4954,16 @@ def enforce_chunk_token_limit_before_embedding(
                     # _map_child_span is never reached with an untrustworthy
                     # direct-arithmetic assumption).
                     parent_start = parent_end = None
-        if parent_start is None and _REPLACEMENT_CHAR in content:
-            # No usable parent span (probe failed, or a boundary-recovered
-            # span we refused to project). Children that no longer contain
-            # U+FFFD must degrade instead of failing backfill. A literal
-            # U+FFFD is not itself the marker.
-            span_unavailable = True
-
         total_parts = len(spans)
         for i, span in enumerate(spans, 1):
             piece = content[span.start : span.end]
             new_dp = dict(dp)
             new_dp["content"] = piece
-            new_dp["tokens"] = span.token_count
+            new_dp["tokens"] = (
+                span.token_count
+                if embedding_func is None
+                else len(tokenizer.encode(piece))
+            )
 
             # Shallow-copy preserves the nested heading dict and sidecar
             # block from the source chunk; only the payload (content/tokens
@@ -4588,19 +4975,15 @@ def enforce_chunk_token_limit_before_embedding(
             if isinstance(base_chunk_id, str) and base_chunk_id.strip():
                 new_dp["chunk_id"] = f"{base_chunk_id}-s{i:02d}"
 
-            if span_unavailable:
-                new_dp.pop("_source_span", None)
-                new_dp["_source_span_unavailable"] = True
+            child_span = None
+            if parent_start is not None:
+                child_span = _map_child_span(
+                    span.start, span.end, parent_start, parent_end, projection
+                )
+            if child_span is not None:
+                new_dp["_source_span"] = child_span
             else:
-                child_span = None
-                if parent_start is not None:
-                    child_span = _map_child_span(
-                        span.start, span.end, parent_start, parent_end, projection
-                    )
-                if child_span is not None:
-                    new_dp["_source_span"] = child_span
-                elif "_source_span" in new_dp:
-                    new_dp.pop("_source_span", None)
+                new_dp.pop("_source_span", None)
 
             new_dp["split_type"] = "hard_fallback"
             new_dp["split_part"] = i
@@ -4719,22 +5102,69 @@ async def save_to_cache(hashing_kv, cache_data: CacheData):
     await hashing_kv.upsert({flattened_key: cache_entry})
 
 
+_UNICODE_ESCAPE_RUN_PATTERN = re.compile(r"(?:\\u[0-9a-fA-F]{4})+")
+_LONE_SURROGATE_PATTERN = re.compile("[\ud800-\udfff]")
+# The longest suffix the next streamed chunk could still extend into another
+# decoding: a high-surrogate escape awaiting its low half, and/or an escape
+# cut before its fourth hex digit (down to a bare backslash).
+_OPEN_ESCAPE_SUFFIX_PATTERN = re.compile(
+    r"(?:\\u[dD][89abAB][0-9a-fA-F]{2})?(?:\\(?:u[0-9a-fA-F]{0,3})?)?\Z"
+)
+
+
 def safe_unicode_decode(content: bytes) -> str:
     r"""Decode complete \uXXXX runs, combining valid UTF-16 surrogate pairs.
 
-    Other escape sequences and already-decoded UTF-8 text are preserved.
+    Other escape sequences and already-decoded UTF-8 text are preserved. An
+    escaped surrogate with no partner in its run is dropped, as
+    ``sanitize_text_for_encoding`` drops surrogates: it cannot be encoded.
+    A streamed response must go through ``StreamingUnicodeDecoder`` instead,
+    or a pair split across two chunks is dropped as two lone halves.
     """
-    unicode_escape_pattern = re.compile(r"(?:\\u[0-9a-fA-F]{4})+")
 
     def replace_unicode_escape(match: re.Match[str]) -> str:
-        return json.loads(f'"{match.group(0)}"')
+        decoded = json.loads(f'"{match.group(0)}"')
+        return _LONE_SURROGATE_PATTERN.sub("", decoded)
 
-    # Perform the substitution
-    decoded_content = unicode_escape_pattern.sub(
+    return _UNICODE_ESCAPE_RUN_PATTERN.sub(
         replace_unicode_escape, content.decode("utf-8")
     )
 
-    return decoded_content
+
+class StreamingUnicodeDecoder:
+    r"""Apply ``safe_unicode_decode`` to a text that arrives in chunks.
+
+    ``feed`` returns the decodable part of each chunk and holds back a suffix
+    the next chunk may complete (a high-surrogate escape, a ``\u`` escape cut
+    short), so the joined output of ``feed`` calls plus ``flush`` equals
+    ``safe_unicode_decode`` of the joined input. Call ``flush`` once the text
+    ends, before anything else is emitted after it (such as ``</think>``).
+    Use one decoder per text: a reasoning stream and the answer stream are
+    two texts. A chunk without a backslash passes through unchanged.
+    """
+
+    def __init__(self) -> None:
+        self._pending = ""
+
+    def feed(self, text: str) -> str:
+        if self._pending:
+            text = self._pending + text
+            self._pending = ""
+        if "\\" not in text:
+            return text
+        match = _OPEN_ESCAPE_SUFFIX_PATTERN.search(text)
+        if match.start() < len(text):
+            self._pending = text[match.start() :]
+            text = text[: match.start()]
+        if r"\u" in text:
+            text = safe_unicode_decode(text.encode("utf-8"))
+        return text
+
+    def flush(self) -> str:
+        text, self._pending = self._pending, ""
+        if r"\u" in text:
+            text = safe_unicode_decode(text.encode("utf-8"))
+        return text
 
 
 def exists_func(obj, func_name: str) -> bool:
@@ -4910,6 +5340,20 @@ def always_get_an_event_loop() -> asyncio.AbstractEventLoop:
     return new_loop
 
 
+def _markdown_table_cell(value: Any) -> str:
+    """Render ``value`` as one cell of a Markdown table row.
+
+    A literal ``|`` ends a cell, so a value holding one (common in text
+    extracted from tables) would spill into the next column, and a line break
+    would end the row. Escape the pipe, doubling any backslashes right before
+    it so a stored ``\\|`` cannot cancel the escape, and turn line breaks into
+    ``<br>``. A value with neither is written unchanged, so any other Markdown
+    it holds renders as it always did.
+    """
+    text = re.sub(r"(\\*)\|", lambda m: m.group(1) * 2 + "\\|", str(value))
+    return re.sub(r"\r\n|\r|\n", "<br>", text)
+
+
 async def aexport_data(
     chunk_entity_relation_graph,
     entities_vdb,
@@ -4968,11 +5412,11 @@ async def aexport_data(
         entities_data.append(entity_row)
 
     # --- Relations ---
-    for src_entity in all_entities:
-        for tgt_entity in all_entities:
-            if src_entity == tgt_entity:
-                continue
-
+    # Relations are undirected: has_edge(a, b) and has_edge(b, a) answer for
+    # the same edge, so probe each unordered pair once. Probing ordered pairs
+    # exported every relation twice, once per orientation.
+    for src_index, src_entity in enumerate(all_entities):
+        for tgt_entity in all_entities[src_index + 1 :]:
             edge_exists = await chunk_entity_relation_graph.has_edge(
                 src_entity, tgt_entity
             )
@@ -5148,7 +5592,9 @@ async def aexport_data(
                 # Write rows
                 for entity in entities_data:
                     mdfile.write(
-                        "| " + " | ".join(str(v) for v in entity.values()) + " |\n"
+                        "| "
+                        + " | ".join(_markdown_table_cell(v) for v in entity.values())
+                        + " |\n"
                     )
                 mdfile.write("\n\n")
             else:
@@ -5166,7 +5612,9 @@ async def aexport_data(
                 # Write rows
                 for relation in relations_data:
                     mdfile.write(
-                        "| " + " | ".join(str(v) for v in relation.values()) + " |\n"
+                        "| "
+                        + " | ".join(_markdown_table_cell(v) for v in relation.values())
+                        + " |\n"
                     )
                 mdfile.write("\n\n")
             else:
@@ -5187,7 +5635,9 @@ async def aexport_data(
                 for relationship in relationships_data:
                     mdfile.write(
                         "| "
-                        + " | ".join(str(v) for v in relationship.values())
+                        + " | ".join(
+                            _markdown_table_cell(v) for v in relationship.values()
+                        )
                         + " |\n"
                     )
             else:
@@ -5680,6 +6130,67 @@ def _reject_empty_truncated_response(
     )
     logger.error(message)
     raise EmptyTruncatedResponseError(message)
+
+
+def is_reasoning_only_answer(response: Any) -> bool:
+    """Return True for a non-streaming answer that is a reasoning trace only.
+
+    True when nothing is left after ``remove_think_tags``, or when what is
+    left is an unclosed ``<think>`` block (inline reasoning cut off
+    mid-trace). False for streaming iterators, empty strings and any answer
+    that carries text outside the think block. Never raises.
+    """
+    if not isinstance(response, str) or not response.strip():
+        return False
+    cleaned = remove_think_tags(response)
+    unclosed_think = cleaned.startswith("<think>") and "</think>" not in cleaned
+    return not cleaned or unclosed_think
+
+
+def reject_reasoning_only_answer(response: Any) -> None:
+    """Fail a non-streaming query answer that is reasoning and nothing else.
+
+    Call it on the answering LLM's result BEFORE the query-cache write
+    (``kg_query``, ``naive_query``, bypass mode). The query paths pass
+    ``enable_cot=True``, and a ``<think>...</think>`` wrapper with no answer
+    after it is a NON-empty string, so without this check it is returned and
+    cached as the answer. The bindings with a retry policy (OpenAI, OpenAI
+    Responses, Gemini) already raise on that shape in their non-streaming
+    path; this is the safety net for every other source of it: Zhipu, models
+    that put the trace inline in ``content``, and custom LLM functions.
+
+    Raises :class:`EmptyTruncatedResponseError` for a ``TruncatedResponse``
+    and :class:`ReasoningOnlyResponseError` otherwise. Streaming responses and
+    answers with text outside the think block pass through. Only lengths are
+    logged, never content.
+    """
+    if not is_reasoning_only_answer(response):
+        return
+    truncated = is_truncated_response(response)
+    diagnostics = format_response_diagnostics(
+        truncated=truncated,
+        response_len=len(response),
+        answer_len=0,
+    )
+    if truncated:
+        hint = empty_length_truncated_hint(
+            "consider raising the LLM's output token limit or disabling "
+            "thinking mode for the query role",
+            reasoning_consumed_budget=True,
+        )
+    else:
+        hint = (
+            "model returned reasoning-only output; consider disabling thinking "
+            "mode or lowering the reasoning effort for the query role"
+        )
+    message = (
+        "Query answer carried no text outside the reasoning trace "
+        f"({diagnostics}): {hint}"
+    )
+    logger.error(message)
+    if truncated:
+        raise EmptyTruncatedResponseError(message)
+    raise ReasoningOnlyResponseError(message)
 
 
 def get_extract_cache_fence(text_chunks_storage) -> asyncio.Lock:
@@ -6764,23 +7275,44 @@ def repair_vlm_json_escape_damage_nested(obj: Any, *, context: str = "") -> Any:
     return obj
 
 
-_CODE_FENCE_PATTERN = re.compile(
-    r"^\s*```(?:json|JSON)?\s*\n?(.*?)\n?\s*```\s*$", re.DOTALL
+# Opening fence only: CommonMark backtick or tilde fence (3+), optional json
+# tag. Possessive quantifiers keep the match linear; the closing fence is found
+# with rstrip in strip_markdown_code_fence, never by a backtracking body group.
+_CODE_FENCE_OPEN_PATTERN = re.compile(
+    r"\s*+(?P<fence>`{3,}+|~{3,}+)(?:[jJ][sS][oO][nN](?![A-Za-z0-9_]))?[ \t]*+(?:\r?\n)?"
 )
 
 
 def strip_markdown_code_fence(text: str) -> str:
-    """Strip a surrounding markdown code fence (```json ... ``` or ``` ... ```).
+    """Strip a surrounding markdown code fence (``` / ```` / ~~~, optional json tag).
 
     Why: LLM training priors strongly associate "JSON output" with fenced code
     blocks, so providers routinely wrap responses despite explicit instructions
-    to the contrary. Stripping here avoids relying on ``json_repair`` and the
-    noisy warning it emits. The ``\\n?`` make the interior newlines optional so
-    single-line fences (```` ```json {...}``` ````) are handled too.
+    to the contrary (including 4+ backtick fences when values embed triple
+    backticks, or CommonMark tilde fences). Stripping here avoids relying on
+    ``json_repair`` and the noisy warning it emits.
+
+    Rules: the closing fence must use the opening character and be at least as
+    long; single-line fences (```` ```json {...}``` ````) are handled. Anything
+    else -- no fence, a shorter or mismatched closer, trailing prose -- returns
+    ``text`` itself (callers test ``is``). Runs in linear time: this sees raw
+    LLM output on the event loop, including degenerate whitespace runs.
     """
 
-    match = _CODE_FENCE_PATTERN.match(text)
-    return match.group(1) if match else text
+    match = _CODE_FENCE_OPEN_PATTERN.match(text)
+    if not match:
+        return text
+    fence = match.group("fence")
+    rest = text[match.end() :].rstrip()
+    closer_len = len(rest) - len(rest.rstrip(fence[0]))
+    if closer_len < len(fence):
+        return text
+    body = rest[: len(rest) - closer_len].rstrip(" \t")
+    if body.endswith("\n"):
+        body = body[:-1]
+    if body.endswith("\r"):
+        body = body[:-1]
+    return body
 
 
 def _first_structural_opener(text: str) -> tuple[str | None, int]:
@@ -7207,6 +7739,8 @@ class TokenTracker:
 
     def reset(self):
         self.prompt_tokens = 0
+        self.cached_prompt_tokens: int | None = None
+        self.cache_creation_tokens: int | None = None
         self.completion_tokens = 0
         self.total_tokens = 0
         self.call_count = 0
@@ -7215,38 +7749,58 @@ class TokenTracker:
         """Add token usage from one LLM call.
 
         Args:
-            token_counts: A dictionary containing prompt_tokens, completion_tokens, total_tokens
+            token_counts: Prompt, completion, and total token counts. A missing
+                or None total is estimated from the available component counts.
+                Optional ``cached_prompt_tokens`` (prompt tokens read from the
+                provider's cache) and ``cache_creation_tokens`` (prompt tokens
+                written to it) are both already part of ``prompt_tokens``.
         """
-        self.prompt_tokens += token_counts.get("prompt_tokens", 0)
-        self.completion_tokens += token_counts.get("completion_tokens", 0)
+        prompt_tokens = token_counts.get("prompt_tokens") or 0
+        completion_tokens = token_counts.get("completion_tokens") or 0
+        total_tokens = token_counts.get("total_tokens")
+        if total_tokens is None:
+            total_tokens = prompt_tokens + completion_tokens
 
-        # If total_tokens is provided, use it directly; otherwise calculate the sum
-        if "total_tokens" in token_counts:
-            self.total_tokens += token_counts["total_tokens"]
-        else:
-            self.total_tokens += token_counts.get(
-                "prompt_tokens", 0
-            ) + token_counts.get("completion_tokens", 0)
-
+        self.prompt_tokens += prompt_tokens
+        self.completion_tokens += completion_tokens
+        self.total_tokens += total_tokens
         self.call_count += 1
+        cached_tokens = token_counts.get("cached_prompt_tokens")
+        if cached_tokens is not None:
+            self.cached_prompt_tokens = (self.cached_prompt_tokens or 0) + cached_tokens
+        cache_creation = token_counts.get("cache_creation_tokens")
+        if cache_creation is not None:
+            self.cache_creation_tokens = (
+                self.cache_creation_tokens or 0
+            ) + cache_creation
 
     def get_usage(self):
         """Get current usage statistics."""
-        return {
+        usage = {
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
             "total_tokens": self.total_tokens,
             "call_count": self.call_count,
         }
+        if self.cached_prompt_tokens is not None:
+            usage["cached_prompt_tokens"] = self.cached_prompt_tokens
+        if self.cache_creation_tokens is not None:
+            usage["cache_creation_tokens"] = self.cache_creation_tokens
+        return usage
 
     def __str__(self):
         usage = self.get_usage()
-        return (
+        summary = (
             f"LLM call count: {usage['call_count']}, "
             f"Prompt tokens: {usage['prompt_tokens']}, "
             f"Completion tokens: {usage['completion_tokens']}, "
             f"Total tokens: {usage['total_tokens']}"
         )
+        if self.cached_prompt_tokens is not None:
+            summary += f", Cached prompt tokens: {self.cached_prompt_tokens}"
+        if self.cache_creation_tokens is not None:
+            summary += f", Cache write tokens: {self.cache_creation_tokens}"
+        return summary
 
 
 async def apply_rerank_if_enabled(
@@ -7269,15 +7823,35 @@ async def apply_rerank_if_enabled(
     Returns:
         Reranked documents if rerank is enabled, otherwise original documents
     """
+    docs, _ = await _rerank_documents(
+        query, retrieved_docs, global_config, enable_rerank, top_n
+    )
+    return docs
+
+
+async def _rerank_documents(
+    query: str,
+    retrieved_docs: list[dict],
+    global_config: dict,
+    enable_rerank: bool,
+    top_n: int | None,
+) -> tuple[list[dict], bool]:
+    """``apply_rerank_if_enabled`` plus whether the reranker's order was used.
+
+    The flag is False on every path that returns ``retrieved_docs`` unchanged:
+    reranking disabled, no reranker configured, or a reranker that raised or
+    returned nothing usable. Those paths yield the same chunks as a deployment
+    without a reranker, which is what the answer cache keys on.
+    """
     if not enable_rerank or not retrieved_docs:
-        return retrieved_docs
+        return retrieved_docs, False
 
     rerank_func = global_config.get("rerank_model_func")
     if not rerank_func:
         logger.warning(
             "Rerank is enabled but no rerank model is configured. Please set up a rerank model or set enable_rerank=False in query parameters."
         )
-        return retrieved_docs
+        return retrieved_docs, False
 
     try:
         # Extract document content for reranking
@@ -7292,6 +7866,11 @@ async def apply_rerank_if_enabled(
                 or str(doc)
             )
             document_texts.append(content)
+
+        # Custom rerank functions bypass generic_rerank_api's check, and the
+        # legacy-format slice below would treat a negative top_n as "drop N".
+        if top_n is not None and top_n < 0:
+            raise ValueError(f"top_n must be non-negative, got {top_n}")
 
         # Call the new rerank function that returns index-based results
         rerank_results = await rerank_func(
@@ -7309,7 +7888,11 @@ async def apply_rerank_if_enabled(
             # Check if results are in the new index-based format
             if first_object is not None and "index" in first_object:
                 # New format: [{"index": 0, "relevance_score": 0.85}, ...]
-                reranked_docs = []
+                # One entry per document: a repeated index would otherwise
+                # take several chunk_top_k slots. Keep its highest score,
+                # as chunk score aggregation does, because provider order
+                # is not trusted (see the sort below).
+                best_by_index: dict[int, dict] = {}
                 for result in rerank_results:
                     normalized_result, _ = normalize_rerank_result(
                         result, len(retrieved_docs)
@@ -7319,33 +7902,44 @@ async def apply_rerank_if_enabled(
 
                     index = normalized_result["index"]
                     relevance_score = normalized_result["relevance_score"]
+                    kept = best_by_index.get(index)
+                    if kept is not None and kept["rerank_score"] >= relevance_score:
+                        continue
 
                     # Get original document and add rerank score
                     doc = retrieved_docs[index].copy()
                     doc["rerank_score"] = relevance_score
-                    reranked_docs.append(doc)
+                    best_by_index[index] = doc
 
+                reranked_docs = list(best_by_index.values())
                 if not reranked_docs:
                     logger.warning(
                         "Rerank returned no usable results, using original chunks"
                     )
-                    return retrieved_docs
+                    return retrieved_docs, False
+
+                # Sort by score instead of trusting the provider already
+                # returned results in relevance order: callers slice this
+                # list positionally (chunk_top_k truncation), so an
+                # unsorted response would silently keep the wrong chunks
+                # despite every chunk carrying a correct rerank_score.
+                reranked_docs.sort(key=lambda d: d["rerank_score"], reverse=True)
 
                 logger.info(
                     f"Successfully reranked: {len(reranked_docs)} chunks from {len(retrieved_docs)} original chunks"
                 )
-                return reranked_docs
+                return reranked_docs, True
             else:
                 # Legacy format: assume it's already reranked documents
                 logger.info(f"Using legacy rerank format: {len(rerank_results)} chunks")
-                return rerank_results[:top_n] if top_n else rerank_results
+                return (rerank_results[:top_n] if top_n else rerank_results), True
         else:
             logger.warning("Rerank returned empty results, using original chunks")
-            return retrieved_docs
+            return retrieved_docs, False
 
     except Exception as e:
         logger.error(f"Error during reranking: {e}, using original chunks")
-        return retrieved_docs
+        return retrieved_docs, False
 
 
 def normalize_rerank_result(
@@ -7388,9 +7982,12 @@ async def process_chunks_unified(
     source_type: str = "mixed",
     chunk_token_limit: int = None,  # Add parameter for dynamic token limit
     progress_callback=None,
+    rerank_outcome: dict | None = None,
 ) -> list[dict]:
     """
     Unified processing for text chunks: deduplication, chunk_top_k limiting, reranking, and token truncation.
+
+    The rerank score cutoff applies only when reranking produced a usable result.
 
     Args:
         query: Search query for reranking
@@ -7399,30 +7996,39 @@ async def process_chunks_unified(
         global_config: Global configuration dictionary
         source_type: Source type for logging ("vector", "entity", "relationship", "mixed")
         chunk_token_limit: Dynamic token limit for chunks (if None, uses default)
+        rerank_outcome: When given, ``rerank_outcome["applied"]`` is set to
+            whether the reranker's order was used. It is False when no chunk
+            reached the reranker or the reranker fell back to the input order,
+            and the answer cache must key on it (see ``_rerank_cache_key``).
 
     Returns:
         Processed and filtered list of text chunks
     """
+    if rerank_outcome is not None:
+        rerank_outcome["applied"] = False
     if not unique_chunks:
         return []
 
     origin_count = len(unique_chunks)
 
     # 1. Apply reranking if enabled and query is provided
+    reranked = False
     if query_param.enable_rerank and query and unique_chunks:
         if progress_callback:
             await progress_callback("reranking")
         rerank_top_k = query_param.chunk_top_k or len(unique_chunks)
-        unique_chunks = await apply_rerank_if_enabled(
+        unique_chunks, reranked = await _rerank_documents(
             query=query,
             retrieved_docs=unique_chunks,
             global_config=global_config,
             enable_rerank=query_param.enable_rerank,
             top_n=rerank_top_k,
         )
+        if rerank_outcome is not None:
+            rerank_outcome["applied"] = reranked
 
-    # 2. Filter by minimum rerank score if reranking is enabled
-    if query_param.enable_rerank and unique_chunks:
+    # 2. Filter by minimum rerank score after a successful rerank
+    if reranked and unique_chunks:
         min_rerank_score = global_config.get("min_rerank_score", 0.5)
         if min_rerank_score > 0.0:
             original_count = len(unique_chunks)

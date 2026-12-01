@@ -9,12 +9,12 @@ pytestmark = pytest.mark.offline
 
 
 @pytest.mark.parametrize("raw", ["nan", "NaN", "inf", "+Infinity", "-inf", "1e999"])
-def test_nonfinite_deadline_uses_default(monkeypatch, caplog, raw):
+def test_nonfinite_deadline_uses_default(monkeypatch, lightrag_caplog, raw):
     monkeypatch.setenv("PARSER_RESULT_BUNDLE_DOWNLOAD_TIMEOUT", raw)
     assert download_deadline_seconds() == float(
         DEFAULT_PARSER_RESULT_BUNDLE_DOWNLOAD_TIMEOUT
     )
-    assert "PARSER_RESULT_BUNDLE_DOWNLOAD_TIMEOUT" in caplog.text
+    assert "PARSER_RESULT_BUNDLE_DOWNLOAD_TIMEOUT" in lightrag_caplog.text
 
 
 @pytest.mark.parametrize(

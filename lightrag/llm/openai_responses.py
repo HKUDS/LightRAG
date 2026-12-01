@@ -58,6 +58,8 @@ from openai import (
     InternalServerError,
     RateLimitError,
 )
+
+
 from tenacity import (
     retry,
     retry_if_exception,
@@ -66,13 +68,17 @@ from tenacity import (
     wait_exponential,
 )
 
-from lightrag.exceptions import EmptyTruncatedResponseError
+from lightrag.exceptions import ContentPolicyViolationError, EmptyTruncatedResponseError
+from lightrag.llm._error_utils import is_content_policy_error
+from lightrag.llm_roles import apply_llm_timeout
 from lightrag.utils import (
+    provider_timeout,
     VERBOSE_DEBUG,
     TruncatedResponse,
     empty_length_truncated_hint,
     logger,
     safe_unicode_decode,
+    StreamingUnicodeDecoder,
     verbose_debug,
 )
 
@@ -348,12 +354,22 @@ def _extract_refusal(response: Any) -> str:
 
 
 def _usage_counts(usage: Any) -> dict[str, int]:
-    """Map Responses usage onto the TokenTracker's Chat Completions key names."""
-    return {
+    """Map Responses usage onto the TokenTracker's Chat Completions key names.
+
+    ``cached_prompt_tokens`` (``input_tokens_details.cached_tokens``, a subset
+    of ``prompt_tokens``) is sent only when the provider reports it; a reported
+    zero is kept, as on the Chat Completions binding.
+    """
+    counts = {
         "prompt_tokens": getattr(usage, "input_tokens", 0) or 0,
         "completion_tokens": getattr(usage, "output_tokens", 0) or 0,
         "total_tokens": getattr(usage, "total_tokens", 0) or 0,
     }
+    details = getattr(usage, "input_tokens_details", None)
+    cached_tokens = getattr(details, "cached_tokens", None)
+    if cached_tokens is not None:
+        counts["cached_prompt_tokens"] = cached_tokens
+    return counts
 
 
 def _failure_reason(terminal: Any) -> str:
@@ -434,7 +450,9 @@ async def openai_responses_complete_if_cache(
         system_prompt: Sent as the Responses ``instructions`` parameter rather
             than as a system message.
         history_messages: Prior conversation turns.
-        enable_cot: Wrap reasoning-summary text in ``<think>`` tags.
+        enable_cot: Wrap reasoning-summary text in ``<think>`` tags on the
+            streaming path. A non-streaming result never carries reasoning;
+            one with no body text raises like any empty response.
         base_url: API base URL. Defaults to ``OPENAI_API_BASE`` or the public
             OpenAI endpoint.
         api_key: API key. Defaults to ``OPENAI_API_KEY``.
@@ -461,6 +479,8 @@ async def openai_responses_complete_if_cache(
             generation failed after the request was accepted, or it was
             stopped for a reason other than the output budget. Retried.
         ResponseRefusedError: The model refused. Not retried.
+        ContentPolicyViolationError: Provider moderation rejected the request
+            or stopped generation (``content_filter``). Not retried.
         EmptyTruncatedResponseError: Empty output caused by budget exhaustion.
             Not retried.
         RateLimitError: Retried, except a permanent spend stop
@@ -483,6 +503,8 @@ async def openai_responses_complete_if_cache(
 
     client_configs = kwargs.pop("openai_client_configs", {})
     kwargs.pop("hashing_kv", None)
+    # <= 0 means the SDK default: None is not passed on below.
+    timeout = provider_timeout(timeout)
     # Accepted for signature parity with the Chat Completions driver, which
     # uses it only to pick a default response_format.
     entity_extraction = kwargs.pop("entity_extraction", False)
@@ -562,6 +584,17 @@ async def openai_responses_complete_if_cache(
         raise
     except BadRequestError as e:
         await _close_quietly(client)
+        # Provider moderation verdicts (DashScope data_inspection_failed,
+        # Azure content_filter) are deterministic: fail fast with the typed
+        # non-retryable error, keeping the provider's reason in the message.
+        if is_content_policy_error(e):
+            logger.error(
+                f"OpenAI Responses content policy violation (not retrying): {e}"
+            )
+            raise ContentPolicyViolationError(
+                "Content policy violation (provider moderation rejected the "
+                f"request): {e}"
+            ) from e
         # Same transient-400 recovery as the Chat Completions driver: a
         # corrupted request body in transit surfaces as an unparseable-JSON
         # 400 and succeeds on retry. Genuine 400s still fail fast.
@@ -585,6 +618,13 @@ async def openai_responses_complete_if_cache(
             f"Params: {_loggable_kwargs(api_kwargs)}, Got: {e}{extra}"
         )
         await _close_quietly(client)
+        # Verdicts some providers send as HTTP 403 (Baidu Qianfan
+        # ``system_unsafe``, OpenRouter moderation flags) reach this branch.
+        if is_content_policy_error(e):
+            raise ContentPolicyViolationError(
+                "Content policy violation (provider moderation rejected the "
+                f"request): {e}"
+            ) from e
         raise
 
     if hasattr(response, "__aiter__"):
@@ -628,7 +668,9 @@ async def _stream_response(
     Stopped generations: ``response.incomplete`` also carries reasons other
     than the output budget, ``content_filter`` chief among them. Those are not
     truncation, so they raise rather than ending the iterator on whatever text
-    had been yielded.
+    had been yielded. ``content_filter`` is a provider moderation verdict and
+    raises the non-retryable ``ContentPolicyViolationError``; any other reason
+    raises the retryable ``InvalidResponseError``.
 
     Refusal: a refused turn streams ``response.refusal.*`` events and can still
     end with ``response.completed``. The refusal text is collected and raised
@@ -651,6 +693,8 @@ async def _stream_response(
     final_terminal = None
     terminal_seen = False
     final_usage = None
+    body_decoder = StreamingUnicodeDecoder()
+    reasoning_decoder = StreamingUnicodeDecoder()
     # Set on GeneratorExit and CancelledError: the finally block must not
     # yield on either, or cleanup is suspended before stream/client close.
     closing_without_yield = False
@@ -690,10 +734,9 @@ async def _stream_response(
                 if not cot_active:
                     yield "<think>"
                     cot_active = True
-                if r"\u" in delta:
-                    delta = safe_unicode_decode(delta.encode("utf-8"))
                 reasoning_text_seen = True
-                yield delta
+                if text := reasoning_decoder.feed(delta):
+                    yield text
                 continue
 
             if event_type == "response.output_text.delta":
@@ -703,12 +746,13 @@ async def _stream_response(
                 # First body text closes any open reasoning block, matching the
                 # Chat Completions rule that COT stops once content arrives.
                 if cot_active:
+                    if tail := reasoning_decoder.flush():
+                        yield tail
                     yield "</think>"
                     cot_active = False
                 body_text_seen = True
-                if r"\u" in delta:
-                    delta = safe_unicode_decode(delta.encode("utf-8"))
-                yield delta
+                if text := body_decoder.feed(delta):
+                    yield text
                 continue
 
             if event_type == "response.refusal.delta":
@@ -753,7 +797,11 @@ async def _stream_response(
                 message = getattr(event, "message", "") or "unknown streaming error"
                 raise InvalidResponseError(f"OpenAI Responses stream error: {message}")
 
+        if tail := body_decoder.flush():
+            yield tail
         if cot_active:
+            if tail := reasoning_decoder.flush():
+                yield tail
             yield "</think>"
             cot_active = False
 
@@ -797,6 +845,11 @@ async def _stream_response(
                 f"(incomplete_reason={incomplete_reason})"
             )
             logger.error(error_message)
+            # content_filter is a provider moderation verdict, deterministic
+            # for the prompt: the non-retryable typed error. Any other reason
+            # keeps the retryable InvalidResponseError.
+            if incomplete_reason == "content_filter":
+                raise ContentPolicyViolationError(error_message)
             raise InvalidResponseError(error_message)
 
         if truncated:
@@ -872,6 +925,14 @@ async def _stream_response(
             except Exception as close_error:  # noqa: BLE001 - cleanup only
                 logger.warning(f"Failed to close COT tag on error: {close_error}")
         logger.error(f"Error in Responses stream: {e}")
+        # A mid-stream moderation error (DashScope SSE verdict raised as
+        # APIError) is classified here too; the finally block still closes
+        # the stream and client.
+        if is_content_policy_error(e):
+            raise ContentPolicyViolationError(
+                "Content policy violation (provider moderation rejected "
+                f"the stream): {e}"
+            ) from e
         raise
     finally:
         if cot_active and not closing_without_yield:
@@ -936,21 +997,27 @@ async def _handle_non_streaming(
         # any other incomplete reason is a generation that was stopped, and
         # returning its tail would present it as a complete answer.
         if getattr(response, "status", None) == "incomplete" and not truncated:
+            incomplete_reason = _incomplete_reason(response)
             error_message = (
                 "OpenAI Responses request stopped before completion "
-                f"(incomplete_reason={_incomplete_reason(response)})"
+                f"(incomplete_reason={incomplete_reason})"
             )
             logger.error(error_message)
+            # content_filter is a provider moderation verdict, deterministic
+            # for the prompt: the non-retryable typed error. Any other reason
+            # keeps the retryable InvalidResponseError.
+            if incomplete_reason == "content_filter":
+                raise ContentPolicyViolationError(error_message)
             raise InvalidResponseError(error_message)
 
         content = _extract_text(response)
+        # Read for the diagnostics only. Non-streaming never returns reasoning:
+        # it is dropped once body text exists, and a response with NO body
+        # text is empty whatever enable_cot says, so it raises (and retries)
+        # below instead of returning a <think> trace as the answer.
         reasoning = _extract_reasoning(response) if enable_cot else ""
 
         final_content = content or ""
-        if enable_cot and reasoning.strip() and not final_content.strip():
-            if r"\u" in reasoning:
-                reasoning = safe_unicode_decode(reasoning.encode("utf-8"))
-            final_content = f"<think>{reasoning}</think>{final_content}"
 
         if not final_content or not final_content.strip():
             status = getattr(response, "status", None)
@@ -1017,6 +1084,7 @@ async def openai_responses_complete(
     **kwargs: Any,
 ) -> Union[str, AsyncIterator[str]]:
     """LightRAG ``llm_model_func`` entry point for the Responses binding."""
+    apply_llm_timeout(kwargs, client_config_keys=("openai_client_configs",))
     if history_messages is None:
         history_messages = []
     entity_extraction = kwargs.pop("entity_extraction", entity_extraction)

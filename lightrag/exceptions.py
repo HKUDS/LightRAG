@@ -68,8 +68,8 @@ class EmptyTruncatedResponseError(RuntimeError):
 
     Two raise surfaces share it:
 
-    - the provider bindings (OpenAI/Gemini), when the response is empty and
-      the finish reason is the output token limit;
+    - the provider bindings (OpenAI/Gemini/Anthropic), when the response is
+      empty and the finish reason is the output token limit;
     - ``use_llm_func_with_cache``, for the case no binding can see: a thinking
       model exhausts its budget inside the reasoning trace and returns
       ``<think>...</think>`` with no answer after it — NON-empty at the
@@ -82,6 +82,70 @@ class EmptyTruncatedResponseError(RuntimeError):
     Nothing was generated and generation was cut off — there is nothing to
     salvage. Failing (once) is what stops an empty knowledge graph from being
     indexed and reported as success.
+    """
+
+
+class ReasoningOnlyResponseError(RuntimeError):
+    """A query answer that carried a reasoning trace and no answer text.
+
+    A ``<think>...</think>`` trace with nothing after it is a NON-empty
+    string, so it would otherwise be returned, and cached, as the answer.
+    Raised by ``lightrag.utils.reject_reasoning_only_answer`` for the sources
+    no binding check sees (inline ``<think>`` in ``content``, Zhipu, custom
+    LLM functions); the token-limit variant raises
+    :class:`EmptyTruncatedResponseError` instead.
+    """
+
+
+class ContentPolicyViolationError(RuntimeError):
+    """A provider-side content-moderation verdict rejected the request or output.
+
+    Raised by the provider bindings when a documented moderation signal is
+    present: a verdict error code (HTTP 400/403 or an in-band stream error),
+    a moderation ``finish_reason`` / ``stop_reason`` / ``block_reason``, with
+    or without partial text. The provider's reason is preserved in the
+    message. Which signals count, per provider, and which look-alikes do not
+    (moderation-service outages stay retryable) is
+    docs/design/LLMContentModeration.md.
+
+    Deliberately absent from every binding's retry predicate, like
+    ``ResponseRefusedError``: the verdict is deterministic for a given prompt,
+    so repeating the same prompt buys the same verdict at full price. A caller
+    that wants another attempt must change the input.
+
+    Distinct from its neighbours:
+
+    - ``ResponseRefusedError`` is the model's own refusal text (Responses
+      API); this is the provider's moderation layer or safety classifier,
+      which can flag input the model never saw.
+    - ``EmptyTruncatedResponseError`` is the caller's token budget stopping
+      generation, and partial output there is salvageable because the stop was
+      the caller's own limit. A policy stop is not truncation: flagged partial
+      text must never be returned or cached as a complete answer.
+
+    Message-only constructor (a single positional string): ``lightrag.utils``
+    re-raises binding errors as ``type(e)(error_msg)`` and
+    ``create_prefixed_exception`` reconstructs via ``type(e)(*args)``, so
+    keyword-only structured fields would degrade to ``TypeError`` and lose the
+    type in doc_status.
+
+    Streaming may raise after partial text was already yielded — accepted
+    residue: the error tells the consumer the answer is flagged/incomplete.
+    """
+
+
+class EmptySummaryResponseError(RuntimeError):
+    """An entity or relation description summary that came back empty.
+
+    The summary replaces every description fragment it was asked to merge, so
+    storing an empty one would erase them. Raised by the summary step for an
+    answer that is empty after think-tag removal and sanitization, including
+    ``<think>...</think>`` with nothing after it; the token-limit variant
+    raises :class:`EmptyTruncatedResponseError` before it gets there.
+
+    A retry asks the LLM again, except for an answer of control characters
+    only: it is cached before sanitization empties it, so it keeps failing
+    until the LLM cache is cleared.
     """
 
 
@@ -116,6 +180,18 @@ class WorkingDirectoryInUseError(RuntimeError):
     directory each accumulate a private view and each publish it over the
     other's. Nothing inside either tree can observe that, which is why the
     claim lives on the directory. See ``lightrag/kg/working_dir_lock.py``.
+    """
+
+
+class PostgresSchemaProvisioningError(RuntimeError):
+    """``POSTGRES_AUTO_MIGRATE=false`` found the pre-provisioned schema unusable.
+
+    Raised at startup when a table, column, index, extension, grant or
+    migration the runtime needs is missing. The message names the object and
+    the administrator's way out, so the server prints it without a traceback.
+    Never a ``VectorSpaceMismatchError``: deleting rows cannot repair a schema,
+    so the rebuild tool must not offer its drop-and-retry recovery for it.
+    See docs/PostgreSQLNoDDL.md.
     """
 
 
@@ -226,21 +302,24 @@ class PipelineReservationConflictError(RuntimeError):
 class AdminWriteGateRefusedError(PipelineReservationConflictError):
     """The workspace admin-write gate refused an admin graph write (→ HTTP 409).
 
-    Raised by ``LightRAG._admin_write_gate`` on a graph storage
-    that declares ``requires_single_writer``, in exactly two situations, each
+    Raised by ``LightRAG._admin_write_gate`` in exactly two situations, each
     with its own stable leading phrase so a client can tell them apart from the
     ``detail`` text alone (text, not a machine-readable code,
     is the contract):
 
     * ``ADMIN_WRITE_LOCK_BUSY_PREFIX`` -- another admin write held the
       workspace admin lock for longer than ``ADMIN_WRITE_LOCK_ACQUIRE_TIMEOUT``.
-      Clears when that peer admin write finishes; retry the same request.
-      ``fence`` is ``"admin_lock"`` and ``conflict`` is ``None`` (no
-      ``pipeline_status`` flag refused).
+      Every writer where the reservation applies; elsewhere a rename, a merge
+      or an entity deletion. Clears when that peer admin write finishes; retry
+      the same request. ``fence`` is ``"admin_lock"`` and ``conflict`` is ``None``
+      (no ``pipeline_status`` flag refused).
     * ``ADMIN_WRITE_PIPELINE_BUSY_PREFIX`` -- the pipeline ``busy`` reservation
       was refused because a processing run, a destructive job or a scan holds
-      the workspace. Clears when ingestion finishes. ``conflict`` and
-      ``fence`` carry the refusing ``pipeline_status`` flag, as for the parent.
+      the workspace. Only where the reservation applies (a
+      ``requires_single_writer`` graph storage, or chunk tracking on a KV
+      storage that buffers per process). Clears when ingestion finishes.
+      ``conflict`` and ``fence`` carry the refusing ``pipeline_status`` flag,
+      as for the parent.
 
     A fenced workspace (``recovery_required``) is reported through the parent's
     ``recovery_required`` property and maps to 503, as everywhere else.

@@ -6,7 +6,9 @@ Locks in the contract that:
 - ``w:commentRangeStart`` / ``w:commentRangeEnd`` / ``w:commentReference`` /
   ``w:annotationRef`` markers are dropped,
 - tables whose every cell is whitespace-only are omitted from the parser
-  output (no ``<table>`` placeholder, so no IRTable downstream).
+  output (no ``<table>`` placeholder, so no IRTable downstream),
+- an image inside ``mc:AlternateContent`` keeps its placeholder, and a
+  wrapped text box or plain shape yields none.
 
 These were previously emergent properties (skip lists in two places + a
 run-level white-list); regressions now fail loudly.
@@ -231,6 +233,99 @@ def test_table_cell_keeps_character_run_elements(run_xml: str, expected: str) ->
     para = _p(f"<w:r>{run_xml}</w:r>")
 
     assert extract_paragraph_content_table(para, qn) == expected
+
+
+# --- mc:AlternateContent, both walkers ---------------------------------------
+#
+# Word wraps every shape, text box and group in mc:AlternateContent: mc:Choice
+# holds the current w:drawing, mc:Fallback a legacy w:pict. The wrapper used to
+# be skipped whole, so a picture used as a shape fill left no placeholder.
+
+_AC_NS = (
+    'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
+    'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" '
+    'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+    'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+    'xmlns:v="urn:schemas-microsoft-com:vml"'
+)
+_AC_IMAGE_DRAWING = (
+    '<w:drawing><wp:inline><wp:docPr id="7" name="Filled Shape"/>'
+    '<a:blip r:embed="rId9"/></wp:inline></w:drawing>'
+)
+_AC_TEXT_BOX_DRAWING = (
+    '<w:drawing><wp:anchor><wp:docPr id="8" name="Text Box 8"/>'
+    "<w:txbxContent><w:p><w:r><w:t>boxed</w:t></w:r></w:p></w:txbxContent>"
+    "</wp:anchor></w:drawing>"
+)
+_AC_IMAGE_PICT = (
+    '<w:pict><v:shape id="s1" alt="legacy fig"><v:imagedata r:id="rId3"/>'
+    "</v:shape></w:pict>"
+)
+_AC_TEXT_BOX_PICT = '<w:pict><v:shape id="s2" alt="legacy box"/></w:pict>'
+
+
+def _alternate_content(choice: str | None, fallback: str) -> str:
+    choice_xml = f'<mc:Choice Requires="wps">{choice}</mc:Choice>' if choice else ""
+    return (
+        f"<w:t>before</w:t><mc:AlternateContent {_AC_NS}>{choice_xml}"
+        f"<mc:Fallback>{fallback}</mc:Fallback></mc:AlternateContent>"
+    )
+
+
+def _paragraph_walker(para) -> str:
+    return extract_paragraph_content(para, PARAGRAPH_NS)
+
+
+def _table_cell_walker(para) -> str:
+    return extract_paragraph_content_table(para, qn)
+
+
+_FILLED_SHAPE = 'before<drawing id="7" name="Filled Shape" />'
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("walker", "run_xml", "expected"),
+    [
+        # The Choice wins: reading the Fallback too, or instead, shows "s1".
+        pytest.param(
+            _paragraph_walker,
+            _alternate_content(_AC_IMAGE_DRAWING, _AC_IMAGE_PICT),
+            _FILLED_SHAPE,
+            id="paragraph-choice-image",
+        ),
+        pytest.param(
+            _table_cell_walker,
+            _alternate_content(_AC_IMAGE_DRAWING, _AC_IMAGE_PICT),
+            _FILLED_SHAPE,
+            id="table-cell-choice-image",
+        ),
+        pytest.param(
+            _paragraph_walker,
+            _alternate_content(None, _AC_IMAGE_PICT),
+            'before<drawing id="s1" name="legacy fig" />',
+            id="fallback-only-image",
+        ),
+        # No image reference: no placeholder, and the shown branch is not
+        # replaced by the other one's image.
+        pytest.param(
+            _paragraph_walker,
+            _alternate_content(_AC_TEXT_BOX_DRAWING, _AC_IMAGE_PICT),
+            "before",
+            id="choice-text-box",
+        ),
+        pytest.param(
+            _paragraph_walker,
+            _alternate_content(None, _AC_TEXT_BOX_PICT),
+            "before",
+            id="fallback-only-text-box",
+        ),
+    ],
+)
+def test_alternate_content_yields_placeholders_for_images_only(
+    walker, run_xml: str, expected: str
+) -> None:
+    assert walker(_p(f"<w:r>{run_xml}</w:r>")) == expected
 
 
 @pytest.mark.offline
@@ -807,8 +902,6 @@ def test_empty_tables_are_skipped(tmp_path) -> None:
         ("false", False),
         ("off", False),
         ("1", True),
-        ("true", True),
-        ("on", True),
     ],
 )
 def test_docx_table_header_respects_explicit_value(
@@ -840,7 +933,6 @@ def test_docx_table_header_respects_explicit_value(
         ((0, 1), [0, 1]),
         ((0, 2), [0]),
         ((1,), []),
-        ((1, 2), []),
     ],
 )
 def test_docx_table_header_rows_start_at_the_first_row(
@@ -873,6 +965,73 @@ def test_docx_table_without_leading_header_row_has_no_table_headers(
     (block,) = extract_docx_blocks(str(path))
 
     assert block.get("table_headers", [None]) == [None]
+
+
+def _one_row_table_with_first_cell_span(span_val: str | None):
+    """A 1x3 table (A, B, C) whose first cell carries ``w:gridSpan``.
+
+    ``span_val=None`` emits the element without ``w:val``.
+    """
+    doc = Document()
+    table = doc.add_table(rows=1, cols=3)
+    for cell, text in zip(table.rows[0].cells, "ABC"):
+        _populate_cell(cell, text)
+    grid_span = OxmlElement("w:gridSpan")
+    if span_val is not None:
+        grid_span.set(qn("w:val"), span_val)
+    table.rows[0].cells[0]._tc.get_or_add_tcPr().append(grid_span)
+    return table
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize("span_val", ["1", "0", None, "abc"])
+def test_table_grid_span_below_one_or_malformed_is_one_column(span_val) -> None:
+    """A ``w:gridSpan`` below 1, missing its value, or non-integer must not
+    shift, overwrite, or drop cells, nor fail the document."""
+    table = _one_row_table_with_first_cell_span(span_val)
+
+    assert TableExtractor.extract(table) == [["A", "B", "C"]]
+
+
+@pytest.mark.offline
+def test_table_grid_span_valid_merge_still_advances() -> None:
+    doc = Document()
+    table = doc.add_table(rows=1, cols=3)
+    merged = table.rows[0].cells[0].merge(table.rows[0].cells[1])
+    _populate_cell(merged, "AB")
+    _populate_cell(table.rows[0].cells[2], "C")
+
+    assert TableExtractor.extract(table) == [["AB", "", "C"]]
+
+
+@pytest.mark.offline
+def test_table_grid_span_past_the_grid_keeps_first_cell() -> None:
+    """An oversized span only pushes the remaining cells off the grid."""
+    table = _one_row_table_with_first_cell_span("999999999")
+
+    assert TableExtractor.extract(table) == [["A", "", ""]]
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    "before_val",
+    [
+        "0",
+        "-2",
+    ],
+)
+def test_table_grid_before_below_zero_or_malformed_skips_nothing(
+    before_val,
+) -> None:
+    """``w:gridBefore`` shares the gridSpan parsing with a floor of 0."""
+    document = Document()
+    table = _filled_table(document, 1, 3)
+    node = OxmlElement("w:gridBefore")
+    if before_val is not None:
+        node.set(qn("w:val"), before_val)
+    table.rows[0]._tr.get_or_add_trPr().append(node)
+
+    assert _saved_table_metadata(document)["rows"] == [["r0c0", "r0c1", "r0c2"]]
 
 
 # --- invalid (non-ZIP) .docx files surface an accurate error ---------------

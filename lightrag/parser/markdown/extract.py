@@ -59,7 +59,12 @@ DRAWING_MARKER_RE = re.compile(r'<mddrawing ref="([^"]+)"/>')
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*$")
 # Trailing closing-hash run of an ATX heading (``## Foo ##`` → ``Foo``).
 _HEADING_TRAILING_HASHES_RE = re.compile(r"\s+#+\s*$")
-_FENCE_RE = re.compile(r"^(`{3,}|~{3,})(.*)$")
+# A fence opener or closer, with its leading whitespace in group 1. As in
+# CommonMark, the info string after a backtick run may not contain a backtick: a
+# line holding only an inline code span such as ```pip install x``` is text, not
+# a fence that swallows the rest of the file. Which indents open and close a
+# fence is decided in ``extract_markdown``: see ``_FENCE_MAX_INDENT``.
+_FENCE_RE = re.compile(r"^(\s*)(`{3,}(?=[^`]*$)|~{3,})(.*)$")
 # A GFM delimiter row: one or more ``---`` cells with optional ``:`` alignment.
 _DELIMITER_ROW_RE = re.compile(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$")
 # A single delimiter cell (after splitting on ``|``): ``---`` with optional
@@ -653,6 +658,13 @@ def extract_markdown(
 
     heading_stack: list[tuple[int, str]] = []  # (level, clean_text)
     counters = {"t": 0, "e": 0, "d": 0}
+    # Author-written marker examples must never alias generated side-table refs,
+    # including examples in later blocks or fenced code.
+    source_refs = {
+        match.group(1)
+        for pattern in (TABLE_MARKER_RE, EQUATION_MARKER_RE, DRAWING_MARKER_RE)
+        for match in pattern.finditer(text)
+    }
 
     cur_heading = PREFACE_HEADING
     cur_level = 0
@@ -686,8 +698,11 @@ def extract_markdown(
         cur_lines.append(render_heading_line(level, raw))
 
     def _next_ref(kind: str) -> str:
-        counters[kind] += 1
-        return f"{kind}{counters[kind]}"
+        while True:
+            counters[kind] += 1
+            ref = f"{kind}{counters[kind]}"
+            if ref not in source_refs:
+                return ref
 
     def _resolve_image(src: str) -> str:
         src = src.strip()
@@ -735,24 +750,40 @@ def extract_markdown(
 
     n = len(lines)
     i = 0
-    fence: tuple[str, int, bool] | None = None  # (char, length, is_open)
+    fence: tuple[str, int, int] | None = None  # (char, length, indent columns)
     while i < n:
         line = lines[i]
         stripped = line.strip()
 
         # --- fenced code blocks: verbatim, suppress all detection ----------
-        fence_match = _FENCE_RE.match(stripped)
+        fence_match = _FENCE_RE.match(line.rstrip())
         if fence is not None:
-            cur_lines.append(line)
-            if fence_match:
-                ch, run = fence_match.group(1)[0], len(fence_match.group(1))
-                # A closing fence is the same char, length >= opener, no info.
-                if ch == fence[0] and run >= fence[1] and not fence_match.group(2):
+            # A closing fence is the same char, length >= opener, no info, and
+            # at most three columns deeper than the opener.
+            closes = (
+                fence_match is not None
+                and fence_match.group(2)[0] == fence[0]
+                and len(fence_match.group(2)) >= fence[1]
+                and not fence_match.group(3)
+                and len(fence_match.group(1).expandtabs(4))
+                <= fence[2] + _FENCE_MAX_INDENT
+            )
+            if fence[2] > _FENCE_MAX_INDENT and line[:1].strip():
+                # An over-indented fence ends at column 0, even on a fence
+                # marker: dispatch this line normally.
+                fence = None
+            else:
+                cur_lines.append(line)
+                if closes:
                     fence = None
-            i += 1
-            continue
+                i += 1
+                continue
         if fence_match:
-            fence = (fence_match.group(1)[0], len(fence_match.group(1)), True)
+            fence = (
+                fence_match.group(2)[0],
+                len(fence_match.group(2)),
+                len(fence_match.group(1).expandtabs(4)),
+            )
             cur_lines.append(line)
             i += 1
             continue
@@ -847,6 +878,32 @@ def extract_markdown(
     return out
 
 
+# CommonMark indents a fence by at most three columns relative to its container
+# (the document, or a list item's content column). This extractor has no list
+# model, so it cannot know that column; the two rules below need only the
+# opener's own indent, which is never left of it.
+#
+# - A closer may be at most three columns deeper than its opener. That accepts
+#   every closer CommonMark accepts, and keeps a deeper marker inside the fence
+#   literal: a fence example in a docstring no longer closes the block around it.
+# - An opener indented four or more columns is either a list-nested fence or
+#   the text of an indented code block. It is kept verbatim like a fence, but
+#   also ends at the first non-blank line in column 0, which ends a list item
+#   and an indented code block alike. An unclosed indented fence example thus
+#   cannot swallow the rest of the document, and a later column-0 fence opens
+#   a block of its own instead of closing it.
+#
+# Accepted residues, both from the missing list model:
+# - After an unclosed indented example, lines indented one to three columns
+#   stay verbatim up to the next column-0 line (CommonMark would parse them).
+#   The direction is harmless: text is kept, only structure in them is missed.
+# - Inside a top-level fence that is itself indented one to three columns, a
+#   marker up to three columns deeper still closes it, because it cannot be told
+#   apart from the valid closer of a list-nested fence. The real closer then
+#   opens a fence of its own, so text up to the next marker is misread.
+_FENCE_MAX_INDENT = 3
+
+
 def _consume_block_equation(lines: list[str], start: int) -> tuple[int, str]:
     """Parse a ``$$``-delimited block equation starting at ``lines[start]``.
 
@@ -860,6 +917,9 @@ def _consume_block_equation(lines: list[str], start: int) -> tuple[int, str]:
     if inner_first.rstrip().endswith("$$") and len(inner_first.rstrip()) >= 2:
         latex = inner_first.rstrip()[:-2].strip()
         return 1, latex
+    # ``$$ … $$`` followed by prose closes on its own line: not a block.
+    if "$$" in inner_first:
+        return 0, ""
     # Multi-line: collect until a line whose stripped text ends with ``$$``.
     body: list[str] = []
     if inner_first.strip():
@@ -978,7 +1038,9 @@ def _consume_pipe_table(
     starts an ATX heading recognized by ``extract_markdown``. An escaped pipe
     counts as cell content once the table is established. This subset still
     requires a pipe in each body row and does not detect all GFM block types.
-    A row may carry fewer cells than the header; the IR builder pads it."""
+    Rows keep the cell count they were written with, shorter or longer than
+    the header; the IR builder pads every row, header included, to the widest
+    one."""
     header = _split_pipe_row(lines[start])
     body: list[list[str]] = []
     j = start + 2  # skip header + delimiter

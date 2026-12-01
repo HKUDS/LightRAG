@@ -109,6 +109,7 @@
       "generalError": "上传失败\n{{error}}",
       "fileTypes": "支持的文件类型：{{types}}",
       "fileUploader": {
+        "uploadProgress": "{{name}} 的上传进度",
         "singleFileLimit": "一次只能上传一个文件",
         "maxFilesLimit": "最多只能上传 {{count}} 个文件",
         "fileRejected": "文件 {{name}} 被拒绝",
@@ -122,6 +123,7 @@
       }
     },
     "documentManager": {
+      "selectDocument": "选择文档 {{name}}",
       "title": "文档管理",
       "scanButton": "扫描/重试",
       "scanTooltip": "扫描处理输入目录中的文档，同时重新处理所有失败的文档",
@@ -188,6 +190,9 @@
       }
     },
     "pipelineStatus": {
+      "positionLeft": "左对齐",
+      "positionCenter": "居中对齐",
+      "positionRight": "右对齐",
       "title": "流水线状态",
       "busy": "流水线忙碌",
       "cancellationRequested": "取消请求",
@@ -272,8 +277,6 @@
         "node": "节点",
         "edge": "边",
         "degree": "邻边",
-        "apiKey": "API密钥",
-        "enterYourAPIkey": "输入您的API密钥",
         "save": "保存",
         "refreshLayout": "刷新布局"
       },
@@ -449,7 +452,12 @@
       "queryModePrefixInvalid": "无效的查询模式前缀。请使用：/<模式> [空格] 查询内容",
       "queryEmpty": "发送前请先输入问题。",
       "queryTooShort": "查询内容太短。请至少输入 3 个英文字符或等效组合；每个中日韩字符按 2 个英文字符计算。",
-      "dismissError": "关闭错误提示"
+      "dismissError": "关闭错误提示",
+      "clearConfirmTitle": "清空对话？",
+      "clearConfirmDescription": "此操作将删除所有消息和已保存的聊天历史，且无法撤销。",
+      "clearConfirmCancel": "取消",
+      "clearConfirmButton": "清空对话",
+      "conversationLabel": "对话"
     },
     "querySettings": {
       "parametersTitle": "参数",
@@ -505,12 +513,6 @@
       "enableRerankTooltip": "为检索到的文本块启用重排。如果为True但未配置重排模型，将发出警告。默认为True。"
     }
   },
-  "apiKeyAlert": {
-    "title": "需要 API Key",
-    "description": "请输入您的 API Key 以访问服务",
-    "placeholder": "请输入 API Key",
-    "save": "保存"
-  },
   "pagination": {
     "showing": "显示第 {{start}} 到 {{end}} 条，共 {{total}} 条记录",
     "page": "页",
@@ -535,12 +537,20 @@
     "failedTitle": "本地设置准备失败",
     "failedBody": "您保存的设置暂时无法迁移到新的存储格式。数据未丢失——请刷新重试。",
     "dataLostTitle": "部分已保存的设置无法恢复",
-    "dataLostBody": "浏览器存储空间已满，您的部分设置（主题、语言、API 密钥）未能保留，且已无法恢复。继续将保留尚存的设置，其余使用默认值。",
+    "dataLostBody": "浏览器存储空间已满，您的部分设置（主题、语言、偏好设置）未能保留，且已无法恢复。继续将保留尚存的设置，其余使用默认值。",
     "continueAfterLoss": "继续",
     "retry": "重新加载",
     "historyDropped": "升级时聊天历史超出浏览器存储空间，已被放弃。其余设置已正常迁移。"
   },
   "retrievalHistory": {
     "quotaDropped": "浏览器存储空间已满：聊天历史已停止保存。当前对话在离开页面前仍然可见。"
+  },
+  "webuiAuth": {
+    "checking": "正在检查 WebUI 访问模式…",
+    "title": "需要配置用户账户",
+    "guidance": "此服务器仅配置了 API Key，尚未配置用户账户。要使用受保护的 WebUI，请配置 AUTH_ACCOUNTS 和高强度、非默认的 TOKEN_SECRET，重启服务器后登录。请保留 API Key 用于程序化访问，不要通过移除密钥启用访客访问。",
+    "unavailableTitle": "无法确定 WebUI 访问模式",
+    "unavailable": "服务器未返回 WebUI 访问模式：可能暂时无法连接，也可能后端版本比当前 WebUI 旧。请检查网络连接，并确认前后端版本配套，然后重新检查。缺少该信息时不会启用访客访问。",
+    "retry": "重新检查"
   }
 }

@@ -109,6 +109,7 @@
       "generalError": "アップロード失敗\n{{error}}",
       "fileTypes": "サポートされている形式: {{types}}",
       "fileUploader": {
+        "uploadProgress": "{{name}} のアップロード進捗",
         "singleFileLimit": "一度に1つ以上のファイルをアップロードできません",
         "maxFilesLimit": "{{count}}個を超えるファイルをアップロードできません",
         "fileRejected": "ファイル {{name}} は拒否されました",
@@ -122,6 +123,7 @@
       }
     },
     "documentManager": {
+      "selectDocument": "ドキュメント {{name}} を選択",
       "title": "ドキュメント管理",
       "scanButton": "スキャン/再試行",
       "scanTooltip": "入力フォルダ内のドキュメントをスキャンして処理し、失敗したすべてのドキュメントも再処理します",
@@ -188,6 +190,9 @@
       }
     },
     "pipelineStatus": {
+      "positionLeft": "左揃え",
+      "positionCenter": "中央揃え",
+      "positionRight": "右揃え",
       "title": "パイプラインステータス",
       "busy": "パイプラインがビジー",
       "cancellationRequested": "キャンセル要求済み",
@@ -272,8 +277,6 @@
         "node": "ノード",
         "edge": "エッジ",
         "degree": "次数",
-        "apiKey": "APIキー",
-        "enterYourAPIkey": "APIキーを入力してください",
         "save": "保存",
         "refreshLayout": "レイアウトを更新"
       },
@@ -449,7 +452,12 @@
       "queryModePrefixInvalid": "無効なクエリモードプレフィックス。使用: /<mode> [スペース] クエリ",
       "queryEmpty": "送信する前に質問を入力してください。",
       "queryTooShort": "クエリが短すぎます。英字3文字以上または同等の組み合わせを入力してください。日本語・中国語・韓国語の1文字は英字2文字として数えます。",
-      "dismissError": "エラーメッセージを閉じる"
+      "dismissError": "エラーメッセージを閉じる",
+      "clearConfirmTitle": "会話をクリアしますか？",
+      "clearConfirmDescription": "すべてのメッセージと保存されたチャット履歴が削除されます。この操作は元に戻せません。",
+      "clearConfirmCancel": "キャンセル",
+      "clearConfirmButton": "会話をクリア",
+      "conversationLabel": "会話"
     },
     "querySettings": {
       "parametersTitle": "パラメータ",
@@ -505,12 +513,6 @@
       "enableRerankTooltip": "取得されたテキストチャンクのリランクを有効にします。Trueに設定してもリランクモデルが設定されていない場合、警告が発行されます。デフォルトはTrueです。"
     }
   },
-  "apiKeyAlert": {
-    "title": "APIキーが必要です",
-    "description": "サービスにアクセスするには、APIキーを入力してください",
-    "placeholder": "APIキーを入力",
-    "save": "保存"
-  },
   "pagination": {
     "showing": "{{start}}から{{end}}まで、全{{total}}件を表示",
     "page": "ページ",
@@ -535,12 +537,20 @@
     "failedTitle": "ローカル設定の準備に失敗しました",
     "failedBody": "保存された設定を新しいストレージ形式に移行できませんでした。データは失われていません。再読み込みしてやり直してください。",
     "dataLostTitle": "一部の保存済み設定を復元できませんでした",
-    "dataLostBody": "ブラウザーのストレージが満杯だったため、一部の設定（テーマ、言語、API キー）を保持できず、復元もできません。続行すると、残っている設定はそのまま使用し、それ以外は既定値になります。",
+    "dataLostBody": "ブラウザーのストレージが満杯だったため、一部の設定（テーマ、言語）を保持できず、復元もできません。続行すると、残っている設定はそのまま使用し、それ以外は既定値になります。",
     "continueAfterLoss": "続行",
     "retry": "再読み込み",
     "historyDropped": "アップグレード時にチャット履歴がブラウザのストレージ容量を超えたため破棄されました。その他の設定は正常に移行されました。"
   },
   "retrievalHistory": {
     "quotaDropped": "ブラウザのストレージが満杯です。チャット履歴の保存を停止しました。現在の会話はページを離れるまで表示されます。"
+  },
+  "webuiAuth": {
+    "checking": "WebUI のアクセス方式を確認しています…",
+    "title": "ユーザーアカウントの設定が必要です",
+    "guidance": "このサーバーは API キーのみで構成され、ユーザーアカウントがありません。保護された WebUI を使うには、AUTH_ACCOUNTS と強力でデフォルト以外の TOKEN_SECRET を設定し、サーバーを再起動してからサインインしてください。API キーはプログラムからのアクセス用に残し、ゲストアクセスのために削除しないでください。",
+    "unavailableTitle": "WebUI のアクセス方式を判別できません",
+    "unavailable": "サーバーが WebUI のアクセス方式を返しませんでした。一時的に接続できないか、バックエンドがこの WebUI より古い可能性があります。接続とフロントエンド／バックエンドのバージョンが一致していることを確認してから、もう一度確認してください。この情報がない限り、ゲストアクセスは有効になりません。",
+    "retry": "再確認"
   }
 }

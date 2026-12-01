@@ -23,11 +23,21 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.username is not None:
+        if not args.username.strip():
+            parser.error("username cannot be blank")
+        if ":" in args.username or "," in args.username:
+            parser.error(
+                "username cannot contain ':' or ',' (AUTH_ACCOUNTS separators)"
+            )
     password = args.password or getpass.getpass("Password: ")
     if not password:
         parser.error("password cannot be empty")
 
-    hashed_password = hash_password(password)
+    try:
+        hashed_password = hash_password(password)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.username:
         print(f"{args.username}:{hashed_password}")
     else:

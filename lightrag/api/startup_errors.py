@@ -11,20 +11,23 @@ from lightrag.exceptions import (
     ConfigurationIdentityError,
     CorruptStorageSnapshotError,
     EmbeddingBaselineMismatchError,
+    PostgresSchemaProvisioningError,
     VectorSpaceMismatchError,
     VectorStorageEmptyError,
     WorkingDirectoryInUseError,
 )
 from lightrag.utils import logger
 
-# Refusals of the configuration binding or of a claim another process holds.
-# Their messages are self-contained -- each names its cause and its own way
-# out -- and neither vector recovery applies, so they get neither the storage
-# header nor ``_RECOVERY_LINES``.
+# Refusals of the configuration binding, of a claim another process holds, or
+# of a PostgreSQL schema the No-DDL runtime cannot use. Their messages are
+# self-contained -- each names its cause and its own way out -- and neither
+# vector recovery applies, so they get neither the storage header nor
+# ``_RECOVERY_LINES``.
 _SELF_DESCRIBING_REFUSALS = (
     ConfigurationIdentityError,
     ConfigurationAnchorLockError,
     WorkingDirectoryInUseError,
+    PostgresSchemaProvisioningError,
 )
 
 # The two ways out of every refusal below, in the order an operator should

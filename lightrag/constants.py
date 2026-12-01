@@ -151,6 +151,16 @@ DEFAULT_SENTENCE_SPLIT_REGEX = r"(?<=[.?!])\s+|(?<=[。？！])"
 # the strategy's purpose.
 DEFAULT_CHUNK_P_SIZE = 2000
 
+# MIN_CHUNK_TOKEN_SIZE: smallest chunk_token_size any configuration ingress
+# accepts, for every strategy (top level and F/R/V/P sub-dicts): env
+# (CHUNK_SIZE, CHUNK_{F,R,V,P}_SIZE), the LightRAG constructor,
+# addon_params['chunker'], REST chunking params and filename/rule hints.
+# A chunk this small carries no retrievable context and multiplies the
+# extraction LLM calls, so a smaller value is treated as a misconfiguration
+# and rejected rather than run. Chunker functions called directly only
+# reject values below 1, so tests and SDK callers can still use tiny sizes.
+MIN_CHUNK_TOKEN_SIZE = 64
+
 # Paragraph-semantic "drop references" detection defaults (the chunking="P"
 # drop_references option).  DEFAULT_P_REFERENCES_TAIL_N: 0 scans all content
 # blocks for reference headings; a positive value restricts detection to the
@@ -203,6 +213,13 @@ DEFAULT_DOCX_RATIO_FLOOR_BYTES = 16 * 1024 * 1024
 # Member-count ceiling. Its "checked after the central-directory walk" scope
 # note lives once, on the lightrag/parser/docx/zip_budget.py module docstring.
 DEFAULT_DOCX_MAX_ENTRIES = 10_000
+# Table output that no document byte pays for, per document: the text a
+# vertically merged cell repeats in each row it spans, and the empty slots of
+# w:gridBefore / w:gridAfter / w:gridSpan and of the native grid. The archive
+# budget above cannot bound it, because a few bytes of XML ask for it. Not an
+# env knob: real documents stay orders of magnitude below it.
+# See lightrag/parser/docx/zip_budget.py::DocxTableExpansionBudget.
+DOCX_MAX_TABLE_EXPANSION_CHARS = 16 * 1024 * 1024
 
 # Limits for the legacy PDF extractor (pypdf). pypdf caps every object it reads
 # but not the document, and repeats work for each page and each form XObject
