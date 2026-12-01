@@ -49,4 +49,41 @@ describe('useLightragGraph', () => {
       queryGraphs.mockRestore()
     }
   })
+
+  // The merge dialog's "keep current start point" refresh
+  // (EditablePropertyRow.handleMergeRefresh) clears the label and restores it.
+  // The second round runs after the hook has already handled an empty label.
+  test('clearing and restoring the label over a loaded graph reloads it', async () => {
+    const queryGraphs = spyOn(api, 'queryGraphs').mockResolvedValue({
+      nodes: [{ id: 'n1', labels: ['Alpha'], properties: {} }],
+      edges: []
+    })
+    const loaded = () => useGraphStore.getState().rawGraph?.nodes.map((node) => node.id) ?? null
+    const tick = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
+    try {
+      act(() => {
+        useSettingsStore.getState().setQueryLabel('Alpha')
+        useGraphStore.getState().setGraphDataFetchAttempted(false)
+      })
+      renderWithProviders(<GraphProbe />)
+      await waitFor(() => expect(loaded()).toEqual(['n1']))
+
+      for (const round of [1, 2]) {
+        act(() => {
+          useGraphStore.getState().setGraphDataFetchAttempted(false)
+          useSettingsStore.getState().setQueryLabel('')
+          useGraphStore.getState().incrementGraphDataVersion()
+        })
+        await tick()
+        expect([round, loaded()]).toEqual([round, null])
+
+        act(() => useSettingsStore.getState().setQueryLabel('Alpha'))
+        await waitFor(() => expect([round, loaded()]).toEqual([round, ['n1']]))
+        expect(queryGraphs.mock.calls.length).toBe(round + 1)
+        expect(useGraphStore.getState().graphIsEmpty).toBe(false)
+      }
+    } finally {
+      queryGraphs.mockRestore()
+    }
+  })
 })
