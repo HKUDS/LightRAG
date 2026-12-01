@@ -2,14 +2,17 @@
 
 import copy
 import logging
-from functools import partial
 
 import numpy as np
 import pytest
 
 import lightrag.embedding_usage as embedding_usage
 from lightrag import LightRAG
-from lightrag.embedding_usage import SAMPLE_EVERY, EmbeddingUsageMonitor
+from lightrag.embedding_usage import (
+    SAMPLE_EVERY,
+    EmbeddingUsageMonitor,
+    report_embedding_usage,
+)
 from lightrag.utils import EmbeddingFunc
 
 pytestmark = pytest.mark.offline
@@ -31,12 +34,11 @@ class _Provider:
         self.factor = factor
         self.tracked_calls = 0
 
-    async def __call__(self, texts, token_tracker=None):
-        if token_tracker is not None:
+    async def __call__(self, texts):
+        # What a binding does after a successful response.
+        if embedding_usage._COLLECTOR.get() is not None:
             self.tracked_calls += 1
-            token_tracker.add_usage(
-                {"prompt_tokens": round(self.factor * sum(map(len, texts)))}
-            )
+        report_embedding_usage(round(self.factor * sum(map(len, texts))))
         return np.ones((len(texts), 2), dtype=np.float32)
 
 
@@ -90,7 +92,9 @@ async def test_ratio_is_logged_once_per_verdict_and_never_warns(
         # Two sampled calls close a window; after the first verdict only every
         # SAMPLE_EVERY-th call is sampled.
         target = provider.tracked_calls + 2
-        while provider.tracked_calls < target:
+        for _ in range(SAMPLE_EVERY * 2):
+            if provider.tracked_calls == target:
+                break
             await embedding(_BATCH)
             calls += 1
 
@@ -155,37 +159,14 @@ async def test_only_a_text_at_risk_warns_and_warnings_are_rate_limited(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "case",
-    [
-        "near-limit-text",
-        "caller-tracks-usage",
-        "caller-positional-tracker",
-        "caller-bound-tracker",
-        "function-reports-nothing",
-    ],
-)
+@pytest.mark.parametrize("case", ["near-limit-text", "function-reports-nothing"])
 async def test_calls_that_cannot_be_compared_are_left_alone(lightrag_log_records, case):
     provider = _Provider(1.5)
-    batch, call_args, call_options, func = _BATCH, (), {}, provider
-    caller_usage = []
+    batch, func = _BATCH, provider
     if case == "near-limit-text":
         # 51 local tokens is over half the limit: a truncating provider would
         # report the truncated size, so the whole call is excluded.
         batch = ["x" * 20, "x" * 51]
-    elif case.startswith("caller-"):
-
-        class _CallerTracker:
-            def add_usage(self, counts):
-                caller_usage.append(counts["prompt_tokens"])
-
-        if case == "caller-tracks-usage":
-            call_options = {"token_tracker": _CallerTracker()}
-        elif case == "caller-positional-tracker":
-            call_args = (_CallerTracker(),)
-        else:
-            # Bound to the function itself, so no call ever passes it.
-            func = partial(provider.__call__, token_tracker=_CallerTracker())
     else:
 
         async def func(texts):
@@ -193,12 +174,14 @@ async def test_calls_that_cannot_be_compared_are_left_alone(lightrag_log_records
 
     embedding = _embedding(func)
     for _ in range(4):
-        await embedding(batch, *call_args, **call_options)
+        await embedding(batch)
 
     assert _reports(lightrag_log_records) == []
     assert embedding.usage_monitor.last_ratio is None
-    assert caller_usage == ([120] * 4 if case.startswith("caller-") else [])
-    assert provider.tracked_calls == (0 if case == "function-reports-nothing" else 4)
+    # Outside a call nothing is collecting, so a report goes nowhere.
+    assert embedding_usage._COLLECTOR.get() is None
+    report_embedding_usage(999)
+    assert provider.tracked_calls == (4 if case == "near-limit-text" else 0)
 
 
 @pytest.mark.asyncio

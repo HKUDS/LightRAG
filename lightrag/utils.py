@@ -771,9 +771,9 @@ class EmbeddingFunc:
         document_prefix: Prefix applied by the binding to document inputs.
         query_prefix: Prefix applied by the binding to query inputs.
         usage_monitor: Set by ``LightRAG``, not by callers. Compares the counter
-            with the token usage the provider reports (``lightrag.embedding_usage``).
-            It needs the wrapped function to declare a ``token_tracker`` parameter
-            and call its ``add_usage({"prompt_tokens": ...})`` after a response.
+            with the token usage the provider reports. The wrapped function
+            reports it by calling ``lightrag.embedding_usage.report_embedding_usage``
+            after a response.
     """
 
     embedding_dim: int
@@ -984,37 +984,13 @@ class EmbeddingFunc:
             if "max_token_size" in sig.parameters:
                 kwargs["max_token_size"] = self.max_token_size
 
-        # Collect the provider's reported usage for the counter check, unless
-        # the caller tracks usage itself or the function cannot report it.
-        usage = None
+        # Collect the usage the provider reports for the counter check. The
+        # binding reports through ``lightrag.embedding_usage``; nothing is
+        # added to the call itself.
         monitor = self.usage_monitor
-        # More than one positional argument may already bind ``token_tracker``
-        # by position, so only the plain ``func(texts, **kwargs)`` call shape
-        # is given a collector.
-        if (
-            monitor is not None
-            and len(args) <= 1
-            and "token_tracker" not in kwargs
-            and monitor.wants_sample()
-        ):
-            try:
-                tracker_param = inspect.signature(self.func).parameters.get(
-                    "token_tracker"
-                )
-            except (TypeError, ValueError):
-                tracker_param = None
-            # A default other than None is a tracker the caller bound to the
-            # function itself (``partial(func, token_tracker=...)``): keep it.
-            if tracker_param is not None and tracker_param.default in (
-                None,
-                inspect.Parameter.empty,
-            ):
-                usage = kwargs["token_tracker"] = monitor.new_collector()
-
-        # Call the actual embedding function
-        result = await self.func(*args, **kwargs)
-
-        if usage is not None:
+        if monitor is not None and monitor.wants_sample():
+            with monitor.collecting() as usage:
+                result = await self.func(*args, **kwargs)
             input_texts = self._resolve_input_batch(args, kwargs)
             if isinstance(input_texts, (list, tuple)) and usage.prompt_tokens > 0:
                 # The local count is CPU-bound: keep it off the event loop.
@@ -1028,6 +1004,8 @@ class EmbeddingFunc:
                     )
                 except Exception as exc:
                     logger.debug(f"Embedding usage check skipped: {exc}")
+        else:
+            result = await self.func(*args, **kwargs)
 
         # Validate the result shape directly rather than inferring it from a
         # total-element count. A total-element check cannot tell a genuine

@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, patch
 import numpy as np
 import pytest
 
+from lightrag.embedding_usage import EmbeddingUsageMonitor
 from lightrag.llm.ollama import (
     _ollama_model_if_cache,
     _ollama_usage_counts,
@@ -181,10 +182,15 @@ async def test_embed_records_prompt_tokens_only():
         _client=SimpleNamespace(aclose=AsyncMock()),
     )
 
-    with patch("lightrag.llm.ollama.ollama.AsyncClient", return_value=fake_client):
+    with (
+        patch("lightrag.llm.ollama.ollama.AsyncClient", return_value=fake_client),
+        EmbeddingUsageMonitor(limit=100).collecting() as reported,
+    ):
         vectors = await ollama_embed.func(["hello"], token_tracker=tracker)
 
     assert isinstance(vectors, np.ndarray)
+    # The same count reaches the embedding token counter check.
+    assert reported.prompt_tokens == 6
     assert tracker.get_usage() == {
         "prompt_tokens": 6,
         "completion_tokens": 0,

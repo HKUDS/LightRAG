@@ -32,6 +32,7 @@ from tenacity import (
     retry_if_exception,
     retry_if_exception_type,
 )
+from lightrag.embedding_usage import report_embedding_usage
 from lightrag.llm_roles import apply_llm_timeout
 from lightrag.utils import (
     embedding_timeout,
@@ -1395,6 +1396,10 @@ async def openai_embed(
                 "total_tokens": getattr(response.usage, "total_tokens", 0),
             }
             token_tracker.add_usage(token_counts)
+        # For the embedding token counter check; a no-op unless one is running.
+        report_embedding_usage(
+            getattr(getattr(response, "usage", None), "prompt_tokens", None)
+        )
 
         rows = response.data
         # Some compatible endpoints omit indices entirely. Preserve their

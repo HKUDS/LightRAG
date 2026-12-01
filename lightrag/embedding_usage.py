@@ -21,9 +21,11 @@ so where a text is split never depends on the calls a process happened to make.
 
 from __future__ import annotations
 
+import contextvars
 import threading
 import time
-from typing import TYPE_CHECKING, Any, Sequence
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any, Iterator, Sequence
 
 from lightrag.utils import logger
 
@@ -48,21 +50,39 @@ RISK_WARNING_INTERVAL_SECONDS = 600.0
 
 
 class UsageCollector:
-    """The ``token_tracker`` handed to one embedding call.
-
-    Bindings call ``add_usage`` with the provider's counters after a
-    successful response; ``prompt_tokens`` is the embedding input.
-    """
+    """Provider-reported input tokens of the one embedding call in progress."""
 
     def __init__(self) -> None:
         self.prompt_tokens = 0
 
-    def add_usage(self, token_counts: Any) -> None:
-        try:
-            self.prompt_tokens += int(token_counts.get("prompt_tokens") or 0)
-        except (AttributeError, TypeError, ValueError):
-            # A shape this collector cannot read is "no usage reported".
-            pass
+
+# Set by ``EmbeddingFunc.__call__`` around the wrapped function. A context
+# variable, not an argument: nothing is added to the embedding function's
+# call, so no signature or caller-owned ``token_tracker`` can be disturbed.
+# LightRAG's priority queue runs the call in a copy of the caller's context,
+# and the copy refers to the same collector object.
+_COLLECTOR: contextvars.ContextVar[UsageCollector | None] = contextvars.ContextVar(
+    "lightrag_embedding_usage_collector", default=None
+)
+
+
+def report_embedding_usage(prompt_tokens: Any) -> None:
+    """Report the input tokens a provider counted for the current embedding call.
+
+    An embedding binding calls this after a successful response with the
+    provider's own input-token count for the whole batch. It is a no-op when
+    nothing is collecting (no limit set, an unsampled call, or a call outside
+    ``LightRAG``) and for a value that is not a positive number.
+    """
+    collector = _COLLECTOR.get()
+    if collector is None:
+        return
+    try:
+        tokens = int(prompt_tokens)
+    except (TypeError, ValueError):
+        return
+    if tokens > 0:
+        collector.prompt_tokens += tokens
 
 
 class EmbeddingUsageMonitor:
@@ -101,8 +121,15 @@ class EmbeddingUsageMonitor:
         # observations are one shared record, not per-copy state.
         return self
 
-    def new_collector(self) -> UsageCollector:
-        return UsageCollector()
+    @contextmanager
+    def collecting(self) -> Iterator[UsageCollector]:
+        """Collect what ``report_embedding_usage`` reports inside the block."""
+        collector = UsageCollector()
+        token = _COLLECTOR.set(collector)
+        try:
+            yield collector
+        finally:
+            _COLLECTOR.reset(token)
 
     def wants_sample(self) -> bool:
         """Whether the next call should be measured. Counts the call."""
