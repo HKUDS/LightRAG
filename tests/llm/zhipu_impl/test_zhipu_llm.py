@@ -261,9 +261,11 @@ async def test_zhipu_complete_forwards_official_thinking(monkeypatch):
             id="zero-cached-prompt-tokens",
         ),
         pytest.param(
-            {"prompt_tokens_details": None},
+            # No attribute at all: an older or duck-typed usage object. The
+            # SDK's own ``prompt_tokens_details=None`` takes the same path.
+            {},
             {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
-            id="null-prompt-token-details",
+            id="no-prompt-token-details",
         ),
     ],
 )
