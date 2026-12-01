@@ -2122,6 +2122,27 @@ class Neo4JStorage(BaseGraphStorage):
                 labels = [record["label"] async for record in result]
                 await result.consume()
 
+                # The index cannot find every stored name as typed: its
+                # analyzer drops English stopwords, so "IT" or "AT&T" index no
+                # term at all, and the prefix wildcard is not analyzed, so a
+                # name whose punctuation the analyzer drops or splits on ("C#",
+                # ".NET", "hash#name") never matches. Look the exact name up
+                # through the entity_id range index (a seek, not a scan) and
+                # rank it first, as the scoring above would.
+                exact = await session.run(
+                    f"""
+                    MATCH (n:`{workspace_label}`)
+                    WHERE n.entity_id = $entity_id
+                    RETURN n.entity_id AS label
+                    LIMIT 1
+                    """,
+                    entity_id=query_strip,
+                )
+                exact_labels = [record["label"] async for record in exact]
+                await exact.consume()
+                if exact_labels:
+                    labels = list(dict.fromkeys(exact_labels + labels))[:limit]
+
                 logger.debug(
                     f"[{self.workspace}] Full-text search ({'CJK' if is_cjk else 'Latin'}) for '{query}' returned {len(labels)} results (limit: {limit})"
                 )

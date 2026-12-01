@@ -39,9 +39,10 @@ class _FakeResult:
 
 
 class _FakeSession:
-    def __init__(self, calls, fail_fulltext=False):
+    def __init__(self, calls, fail_fulltext=False, rows=None):
         self._calls = calls
         self._fail_fulltext = fail_fulltext
+        self._rows = rows or {}
 
     async def __aenter__(self):
         return self
@@ -51,21 +52,23 @@ class _FakeSession:
 
     async def run(self, query, **params):
         self._calls.append((query, params))
-        if self._fail_fulltext and "db.index.fulltext.queryNodes" in query:
+        fulltext = "db.index.fulltext.queryNodes" in query
+        if self._fail_fulltext and fulltext:
             raise RuntimeError("full-text index unavailable")
-        return _FakeResult([])
+        return _FakeResult(self._rows.get("fulltext" if fulltext else "other", []))
 
 
 class _FakeDriver:
-    def __init__(self, calls, fail_fulltext=False):
+    def __init__(self, calls, fail_fulltext=False, rows=None):
         self._calls = calls
         self._fail_fulltext = fail_fulltext
+        self._rows = rows
 
     def session(self, **kwargs):
-        return _FakeSession(self._calls, self._fail_fulltext)
+        return _FakeSession(self._calls, self._fail_fulltext, self._rows)
 
 
-def _make_storage(fail_fulltext=False):
+def _make_storage(fail_fulltext=False, rows=None):
     calls = []
     storage = Neo4JStorage(
         namespace="chunk_entity_relation",
@@ -73,7 +76,7 @@ def _make_storage(fail_fulltext=False):
         embedding_func=None,
         workspace="test",
     )
-    storage._driver = _FakeDriver(calls, fail_fulltext)
+    storage._driver = _FakeDriver(calls, fail_fulltext, rows)
     storage._DATABASE = "neo4j"
     return storage, calls
 
@@ -110,7 +113,6 @@ async def test_search_labels_sends_cjk_query_as_terms_plus_prefix(query):
 
     await storage.search_labels(query)
 
-    assert len(calls) == 1
     assert calls[0][1]["search_query"] == f"{query} {query}*"
 
 
@@ -119,8 +121,28 @@ async def test_search_labels_keeps_prefix_wildcard_for_latin_query():
 
     await storage.search_labels("Samsung")
 
-    assert len(calls) == 1
     assert calls[0][1]["search_query"] == "Samsung*"
+
+
+@pytest.mark.parametrize(
+    "fulltext_labels",
+    [
+        [],  # the analyzer indexed no term for the name ("IT", "AT&T")
+        ["C", "C++"],  # it matched other names, not the stored one ("C#")
+    ],
+)
+async def test_search_labels_ranks_an_exact_stored_name_first(fulltext_labels):
+    storage, calls = _make_storage(
+        rows={
+            "fulltext": [{"label": label} for label in fulltext_labels],
+            "other": [{"label": "C#"}],
+        }
+    )
+
+    result = await storage.search_labels("C#", limit=2)
+
+    assert result == ["C#", *fulltext_labels][:2]
+    assert calls[1][1] == {"entity_id": "C#"}
 
 
 async def test_fallback_matches_case_insensitively_for_every_script():
