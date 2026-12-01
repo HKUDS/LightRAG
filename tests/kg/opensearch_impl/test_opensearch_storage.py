@@ -3743,14 +3743,17 @@ class TestGraphStorage:
             {
                 "source_node_id": "A",
                 "target_node_id": "B",
+                "endpoints": ["A", "B"],
                 "relationship": "knows",
                 "weight": 1.0,
+                "source_ids": ["c1"],
             },
         )
         assert edge.source == "A"
         assert edge.target == "B"
         assert edge.type == "knows"
-        assert "source_node_id" not in edge.properties
+        # Storage-internal fields stay out of the API and the WebUI edge panel.
+        assert edge.properties == {"weight": 1.0}
 
     @pytest.mark.asyncio
     async def test_bfs_subgraph_start_not_found(

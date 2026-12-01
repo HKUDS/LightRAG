@@ -293,30 +293,15 @@ async def test_created_edges_index_maps_endpoints_and_stamps_the_flag():
     assert storage._edge_endpoints_ready is True
 
 
-def test_graph_edge_properties_omit_the_endpoints_field():
-    """`endpoints` is storage-internal and duplicates the top-level
-    source/target, so it must not reach the API or the WebUI edge panel."""
-    storage = OpenSearchGraphStorage.__new__(OpenSearchGraphStorage)
-
-    edge = storage._construct_graph_edge(
-        "edge-1",
-        {
-            "source_node_id": "A",
-            "target_node_id": "B",
-            _EDGE_ENDPOINTS_FIELD: _edge_endpoints("A", "B"),
-            "relationship": "r",
-            "weight": 1.0,
-            "description": "d",
-            "source_ids": ["c1"],
-        },
-    )
-
-    assert edge.source == "A"
-    assert edge.target == "B"
-    assert edge.properties == {"weight": 1.0, "description": "d"}
-
-
 # -- backfill --------------------------------------------------------------
+
+
+def _count(n, *, failed=0):
+    """A `_count` response; `failed` shards make it a partial answer."""
+    return {
+        "count": n,
+        "_shards": {"total": 2, "successful": 2 - failed, "failed": failed},
+    }
 
 
 def _counter(*, probe_missing=0, backfill_counts=()):
@@ -330,8 +315,8 @@ def _counter(*, probe_missing=0, backfill_counts=()):
 
     async def count(*, index=None, body=None, **kwargs):
         if kwargs.get("terminate_after"):
-            return {"count": min(probe_missing, 1)}
-        return {"count": remaining.pop(0)}
+            return _count(min(probe_missing, 1))
+        return _count(remaining.pop(0))
 
     return AsyncMock(side_effect=count)
 
@@ -340,6 +325,7 @@ def _migration_storage(*, flagged=False, missing_after_flag=0, backfill_counts=(
     storage = OpenSearchGraphStorage.__new__(OpenSearchGraphStorage)
     storage.workspace = "test"
     storage._edges_index = "test-edges"
+    storage._edge_endpoints_mapped = False
     storage._edge_endpoints_ready = False
     storage.client = AsyncMock()
     storage.client.indices.exists = AsyncMock(return_value=True)
@@ -369,9 +355,7 @@ def _migration_storage(*, flagged=False, missing_after_flag=0, backfill_counts=(
 @pytest.mark.asyncio
 async def test_backfill_lands_mapping_values_and_flag():
     storage = _migration_storage()
-    storage.client.count = AsyncMock(
-        side_effect=[{"count": 12}, {"count": 0}]  # before, after
-    )
+    storage.client.count = AsyncMock(side_effect=[_count(12), _count(0)])
 
     await storage._ensure_edge_endpoints_ready()
 
@@ -389,14 +373,25 @@ async def test_backfill_lands_mapping_values_and_flag():
     assert backfill["body"]["script"]["source"] == _EDGE_ENDPOINTS_BACKFILL_SCRIPT
     assert backfill["conflicts"] == "proceed"
     assert storage._edge_endpoints_ready is True
+    assert storage._edge_endpoints_mapped is True
 
 
 @pytest.mark.asyncio
-async def test_backfill_leaves_flag_unset_when_docs_remain():
-    """The flag is the promise the aggregation relies on. A partial backfill
-    must keep the legacy path rather than rank from an incomplete field."""
+@pytest.mark.parametrize(
+    "recount",
+    [
+        pytest.param(_count(3), id="docs-remain"),
+        # `_count` answers 200 with the shards that did respond: a zero over
+        # part of the index is not evidence that nothing is missing.
+        pytest.param(_count(0, failed=1), id="zero-from-partial-shards"),
+    ],
+)
+async def test_backfill_leaves_flag_unset_when_not_confirmed_complete(recount):
+    """The flag is the promise the aggregation relies on. A backfill that is
+    not confirmed complete must keep the legacy path rather than rank from an
+    incomplete field."""
     storage = _migration_storage()
-    storage.client.count = AsyncMock(side_effect=[{"count": 12}, {"count": 3}])
+    storage.client.count = AsyncMock(side_effect=[_count(12), recount])
 
     await storage._ensure_edge_endpoints_ready()
 
@@ -466,21 +461,56 @@ async def test_flagged_index_that_cannot_be_repaired_keeps_the_legacy_ranking():
 
 
 @pytest.mark.asyncio
-async def test_probe_failure_never_trusts_the_flag_unverified():
-    """ "Cannot verify" must not be treated as "verified clean". A search
-    rejection or transport error on the revalidation probe must not mark a
-    flagged index ready outright -- that would silently accept whatever a
-    rolling-deploy writer left behind on precisely the index the probe
-    exists to catch. It must fall through to the backfill path and, if that
-    path also cannot reach the store, degrade to the legacy ranking like
-    every other failure in this method."""
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param(OpenSearchException("rejected"), id="request-fails"),
+        pytest.param(_count(0, failed=1), id="zero-from-partial-shards"),
+    ],
+)
+async def test_unverifiable_coverage_never_trusts_the_flag(answer):
+    """ "Cannot verify" must not be treated as "verified clean": a flagged
+    index whose coverage cannot be read (the request fails, or some shards do
+    not answer) is not marked ready on the flag alone. It degrades to the
+    legacy ranking like every other failure in this method."""
     storage = _migration_storage(flagged=True)
-    storage.client.count = AsyncMock(side_effect=OpenSearchException("rejected"))
+    storage.client.count = AsyncMock(side_effect=[answer, answer])
 
     await storage._ensure_edge_endpoints_ready()
 
     assert storage._edge_endpoints_ready is False
     storage.client.update_by_query.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_non_keyword_mapping_never_becomes_ready_or_written():
+    """A write that reached a `dynamic: true` index before the mapping did
+    leaves `endpoints` mapped as `text`, which cannot be aggregated or changed
+    in place. Such an index must stay on the legacy ranking -- marking it ready
+    would make every ranking request fail -- and a process that has not
+    confirmed the keyword mapping must not emit the field at all, or a
+    transient mapping failure would create exactly that field."""
+    storage = _migration_storage(flagged=True)
+    storage.client.indices.get_mapping.return_value["test-edges"]["mappings"][
+        "properties"
+    ][_EDGE_ENDPOINTS_FIELD] = {"type": "text"}
+
+    await storage._ensure_edge_endpoints_ready()
+
+    assert storage._edge_endpoints_ready is False
+    storage.client.count.assert_not_awaited()
+    storage.client.indices.put_mapping.assert_not_awaited()
+    # A payload read from another edge carries that edge's value: it is
+    # dropped, not copied, while the mapping is unconfirmed...
+    stale = {"weight": 1.0, _EDGE_ENDPOINTS_FIELD: ["X", "Y"]}
+    assert storage._edge_document("A", "B", stale) == {
+        "weight": 1.0,
+        "source_node_id": "A",
+        "target_node_id": "B",
+    }
+    # ...and replaced by the ids being written once it is confirmed.
+    storage._edge_endpoints_mapped = True
+    assert storage._edge_document("A", "B", stale)[_EDGE_ENDPOINTS_FIELD] == ["A", "B"]
 
 
 @pytest.mark.asyncio
@@ -501,7 +531,7 @@ async def test_probe_failure_falls_through_to_the_backfill_count(recounts, backf
     async def count(*, index=None, body=None, **kwargs):
         if kwargs.get("terminate_after"):
             raise OpenSearchException("transient")
-        return {"count": next(answers)}
+        return _count(next(answers))
 
     storage.client.count = AsyncMock(side_effect=count)
 

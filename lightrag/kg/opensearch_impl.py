@@ -3939,6 +3939,7 @@ class OpenSearchGraphStorage(BaseGraphStorage):
     _nodes_dirty: bool = field(default=False, init=False)
     _edges_dirty: bool = field(default=False, init=False)
     _ppl_graphlookup_available: bool = field(default=False, init=False)
+    _edge_endpoints_mapped: bool = field(default=False, init=False)
     _edge_endpoints_ready: bool = field(default=False, init=False)
     _degree_error_bound_reported: bool = field(default=False, init=False)
 
@@ -4150,6 +4151,7 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                     },
                 }
                 await self.client.indices.create(index=self._edges_index, body=body)
+                self._edge_endpoints_mapped = True
                 self._edge_endpoints_ready = True
                 logger.info(
                     f"[{self.workspace}] Created edges index: {self._edges_index}"
@@ -4443,21 +4445,53 @@ class OpenSearchGraphStorage(BaseGraphStorage):
             }
         }
 
-    async def _edges_missing_endpoints_exist(self) -> bool:
-        """Whether any rankable edge doc still lacks ``endpoints``.
+    def _edge_document(
+        self, source_node_id: str, target_node_id: str, edge_data: dict[str, Any]
+    ) -> dict[str, Any]:
+        """The edge document both upsert paths write, minus ``source_ids``.
 
-        ``terminate_after`` bounds the documents collected, not the shards
-        consulted, so this is cheaper than the backfill's count only when the
-        answer is yes. That is the right way round: a clean index pays one
-        zero-hit query, and an index with a backlog stops at the first hit
-        instead of sizing a backlog it is about to refill anyway.
+        ``endpoints`` is set from the ids being written, never copied from
+        ``edge_data`` (a payload read from another edge carries that edge's
+        value), and only once the field's ``keyword`` mapping is confirmed:
+        see :meth:`_ensure_edge_endpoints_ready`.
         """
-        probe = await self.client.count(
+        doc = {
+            k: v
+            for k, v in edge_data.items()
+            if k not in ("_id", _EDGE_ENDPOINTS_FIELD)
+        }
+        doc["source_node_id"] = source_node_id
+        doc["target_node_id"] = target_node_id
+        if self._edge_endpoints_mapped:
+            doc[_EDGE_ENDPOINTS_FIELD] = _edge_endpoints(source_node_id, target_node_id)
+        return doc
+
+    async def _count_edges_missing_endpoints(
+        self, *, terminate_after: int | None = None
+    ) -> int:
+        """How many rankable edge docs still lack ``endpoints``.
+
+        Raises ``OpenSearchException`` unless every shard answered: ``_count``
+        returns 200 with the shards that did respond, and a zero over part of
+        the index is not evidence that nothing is missing.
+
+        ``terminate_after=1`` turns the count into the startup coverage probe.
+        It bounds the documents collected, not the shards consulted: a clean
+        index pays one zero-hit query, and an index with a backlog stops at
+        the first hit instead of sizing a backlog the backfill counts anyway.
+        """
+        kwargs: dict[str, Any] = {}
+        if terminate_after is not None:
+            kwargs["terminate_after"] = terminate_after
+        response = await self.client.count(
             index=self._edges_index,
             body={"query": self._edge_missing_endpoints_query()},
-            terminate_after=1,
+            **kwargs,
         )
-        return bool(probe["count"])
+        shards = response.get("_shards") or {}
+        if shards.get("failed") != 0 or shards.get("successful") != shards.get("total"):
+            raise OpenSearchException(f"partial_shard_count: {shards}")
+        return int(response["count"])
 
     async def _ensure_edge_endpoints_ready(self) -> None:
         """Land the ``endpoints`` mapping and backfill it on legacy edge docs.
@@ -4477,6 +4511,12 @@ class OpenSearchGraphStorage(BaseGraphStorage):
         - **"Cannot verify" is not "verified clean".** A coverage probe that
           fails falls through to the backfill's own count; it never sets the
           flag by itself.
+        - **Writes emit the field only once its ``keyword`` mapping is
+          confirmed** (:attr:`_edge_endpoints_mapped`). The index is
+          ``dynamic: true``: a first write without the mapping would create a
+          ``text`` field, which cannot be aggregated or changed in place. An
+          existing non-keyword mapping therefore never becomes ready.
+        - A count over part of the shards is a failed count, not a zero.
         - The ``_meta`` write must spread the existing ``_meta`` so the
           canonical-edge-id flag on the same index survives.
 
@@ -4495,10 +4535,39 @@ class OpenSearchGraphStorage(BaseGraphStorage):
             mapping = await self.client.indices.get_mapping(index=self._edges_index)
             index_mapping = mapping.get(self._edges_index, {}).get("mappings", {})
             meta = index_mapping.get("_meta", {})
+            field_mapping = index_mapping.get("properties", {}).get(
+                _EDGE_ENDPOINTS_FIELD
+            )
+            if field_mapping is None:
+                # Explicit keyword mapping, and BEFORE any write emits the
+                # field: the index is `dynamic: true`, and a dynamically mapped
+                # string array becomes `text`, which cannot be aggregated and
+                # cannot be changed in place.
+                await self.client.indices.put_mapping(
+                    index=self._edges_index,
+                    body={"properties": {_EDGE_ENDPOINTS_FIELD: {"type": "keyword"}}},
+                )
+                logger.info(
+                    f"[{self.workspace}] Added {_EDGE_ENDPOINTS_FIELD} mapping to "
+                    f"{self._edges_index}"
+                )
+            elif field_mapping.get("type") != "keyword":
+                logger.warning(
+                    f"[{self.workspace}] {_EDGE_ENDPOINTS_FIELD} on "
+                    f"{self._edges_index} is mapped as "
+                    f"{field_mapping.get('type')!r}, not 'keyword', and cannot "
+                    f"be aggregated; degree ranking stays on the legacy "
+                    f"approximate aggregations until the index is reindexed"
+                )
+                return
+            self._edge_endpoints_mapped = True
+
             flagged = bool(meta.get(_EDGE_ENDPOINTS_META_FLAG))
             if flagged:
                 try:
-                    dirty = await self._edges_missing_endpoints_exist()
+                    dirty = bool(
+                        await self._count_edges_missing_endpoints(terminate_after=1)
+                    )
                 except OpenSearchException as e:
                     # "Cannot verify" is not "verified clean": fall through
                     # to the backfill's own count. A clean index is re-stamped
@@ -4522,26 +4591,7 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                         f"usual cause. Re-running the backfill"
                     )
 
-            if _EDGE_ENDPOINTS_FIELD not in index_mapping.get("properties", {}):
-                # Explicit keyword mapping: the index is `dynamic: true`, and a
-                # dynamically mapped string array becomes `text` with a
-                # `.keyword` subfield, which cannot be aggregated under the
-                # bare field name.
-                await self.client.indices.put_mapping(
-                    index=self._edges_index,
-                    body={"properties": {_EDGE_ENDPOINTS_FIELD: {"type": "keyword"}}},
-                )
-                logger.info(
-                    f"[{self.workspace}] Added {_EDGE_ENDPOINTS_FIELD} mapping to "
-                    f"{self._edges_index}"
-                )
-
-            missing_query = self._edge_missing_endpoints_query()
-            remaining = (
-                await self.client.count(
-                    index=self._edges_index, body={"query": missing_query}
-                )
-            )["count"]
+            remaining = await self._count_edges_missing_endpoints()
             if remaining:
                 logger.info(
                     f"[{self.workspace}] Backfilling {_EDGE_ENDPOINTS_FIELD} on "
@@ -4553,7 +4603,7 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                 await self.client.update_by_query(
                     index=self._edges_index,
                     body={
-                        "query": missing_query,
+                        "query": self._edge_missing_endpoints_query(),
                         "script": {
                             "lang": "painless",
                             "source": _EDGE_ENDPOINTS_BACKFILL_SCRIPT,
@@ -4563,11 +4613,7 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                     refresh=True,
                     wait_for_completion=True,
                 )
-                remaining = (
-                    await self.client.count(
-                        index=self._edges_index, body={"query": missing_query}
-                    )
-                )["count"]
+                remaining = await self._count_edges_missing_endpoints()
                 if remaining:
                     logger.warning(
                         f"[{self.workspace}] {remaining} edge docs in "
@@ -5317,10 +5363,7 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                 if node_id not in existing_endpoints:
                     await self._create_placeholder_node(node_id)
 
-            doc = {k: v for k, v in edge_data.items() if k != "_id"}
-            doc["source_node_id"] = source_node_id
-            doc["target_node_id"] = target_node_id
-            doc[_EDGE_ENDPOINTS_FIELD] = _edge_endpoints(source_node_id, target_node_id)
+            doc = self._edge_document(source_node_id, target_node_id, edge_data)
             if edge_data.get("source_id", ""):
                 doc["source_ids"] = edge_data["source_id"].split(GRAPH_FIELD_SEP)
 
@@ -5494,10 +5537,7 @@ class OpenSearchGraphStorage(BaseGraphStorage):
             # logical edge regardless of direction.
             actions_by_id: dict[str, dict[str, Any]] = {}
             for src, tgt, edge_data in edges:
-                doc = {k: v for k, v in edge_data.items() if k != "_id"}
-                doc["source_node_id"] = src
-                doc["target_node_id"] = tgt
-                doc[_EDGE_ENDPOINTS_FIELD] = _edge_endpoints(src, tgt)
+                doc = self._edge_document(src, tgt, edge_data)
                 if edge_data.get("source_id", ""):
                     doc["source_ids"] = edge_data["source_id"].split(GRAPH_FIELD_SEP)
                 edge_id = _canonical_edge_id(src, tgt)

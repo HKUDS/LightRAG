@@ -9,16 +9,21 @@ changing `_edge_endpoints`, `_ensure_edge_endpoints_ready`,
 
 ## Rules at a glance
 
-- Every write of an edge document sets `endpoints` to both endpoint ids
-  (`_edge_endpoints`). A new write path that omits it silently drops those
-  edges from the ranking until the next startup backfills them.
+- Every write of an edge document goes through `_edge_document`, which sets
+  `endpoints` to both endpoint ids. A new write path that omits it silently
+  drops those edges from the ranking until the next startup backfills them.
+- A write emits `endpoints` only after the field's `keyword` mapping is
+  confirmed (`_edge_endpoints_mapped`). The index is `dynamic: true`, so a
+  write that came first would map the field as `text`, which cannot be
+  aggregated and cannot be changed without a reindex.
 - `endpoints` is storage-internal. It is filtered out of
   `KnowledgeGraphEdge.properties`, like `source_node_id` and `source_ids`.
 - The readiness check degrades to the legacy ranking; it never fails startup.
 - The index `_meta` flag `edge_endpoints_v1` means "a backfill completed". It
   is not proof that every document carries the field, so each startup
   re-checks coverage.
-- A coverage probe that fails is not a clean result.
+- A coverage probe that fails is not a clean result, and neither is a count
+  that some shards did not answer.
 
 ## The problem
 
@@ -54,19 +59,22 @@ the same backfill:
 
 1. An index this process creates is stamped with the flag in the create
    request: it is empty and built from the current mapping.
-2. On an existing index with the flag, a `count` with `terminate_after=1` asks
-   whether any document that has both endpoint ids lacks `endpoints`. None:
-   ready. Some, or the probe failed: continue with step 3.
-3. Add the `keyword` mapping if absent (the index is `dynamic: true`, and a
-   dynamically mapped string array would become `text`, which cannot be
-   aggregated), count the documents to fill, run one scripted
-   `update_by_query` with `conflicts=proceed`, and count again.
-4. Only a zero recount sets the `_meta` flag and the in-process
+2. On an existing index, add the `keyword` mapping if the field is absent.
+   From here on this process's writes emit the field. A field that is already
+   mapped as anything else stops here: the process keeps the legacy ranking
+   and emits nothing, and the index needs a reindex.
+3. With the flag set, a `count` with `terminate_after=1` asks whether any
+   document that has both endpoint ids lacks `endpoints`. None: ready. Some,
+   or the probe failed: continue with step 4.
+4. Count the documents to fill, run one scripted `update_by_query` with
+   `conflicts=proceed`, and count again.
+5. Only a zero recount sets the `_meta` flag and the in-process
    `_edge_endpoints_ready`. The `_meta` write spreads the existing `_meta` so
    the canonical-edge-id flag is kept.
 
-While `_edge_endpoints_ready` is false, `_degree_map_from_edge_index` uses the
-two legacy aggregations.
+Every count must be answered by all shards; a partial answer is treated as a
+failure. While `_edge_endpoints_ready` is false, `_degree_map_from_edge_index`
+uses the two legacy aggregations.
 
 ## Accepted residues
 
@@ -84,6 +92,11 @@ than its real one. None loses or corrupts an edge.
   same `update_by_query` again; with `conflicts=proceed` the two runs are
   harmless. The next startup finds the index filled. On a large legacy index,
   expect the exact ranking after one restart.
+- **A process that could not confirm the mapping writes edges without
+  `endpoints`** (the mapping request or the read before it failed). A process
+  that is ready meanwhile ranks without those edges until the next startup
+  backfills them. The alternative, emitting the field unmapped, turns a
+  transient failure into a `text` field that only a reindex removes.
 - **A degraded process stays degraded** until its next `initialize`, even if
   another process completes the backfill meanwhile. Workers of one server can
   therefore rank differently until they are restarted.
