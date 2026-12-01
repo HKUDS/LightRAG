@@ -26,6 +26,7 @@ from lightrag.exceptions import (
     ContentPolicyViolationError,
     EmptyTruncatedResponseError,
 )
+from lightrag.embedding_usage import report_embedding_usage
 from lightrag.llm_roles import apply_llm_timeout
 from lightrag.utils import (
     embedding_timeout,
@@ -506,6 +507,12 @@ async def zhipu_embedding(
                         **request_kwargs,
                     )
                     embeddings.append(response.data[0].embedding)
+                    # For the embedding token counter check; a no-op unless
+                    # one is running. This thread runs in a copy of the
+                    # caller's context, so the report reaches its collector.
+                    report_embedding_usage(
+                        getattr(getattr(response, "usage", None), "prompt_tokens", None)
+                    )
                 except Exception as e:
                     # Preserve SDK exception types for the retry decorator.
                     if _is_retryable_zhipu_error(e):

@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 from aiohttp import web
 
+from lightrag.embedding_usage import EmbeddingUsageMonitor
 from lightrag.llm.bedrock import bedrock_embed
 
 pytestmark = pytest.mark.offline
@@ -55,7 +56,11 @@ async def bedrock_endpoint(
             response = {"embedding": vector, "inputTextTokenCount": 1}
             if "v2" in model:
                 response["embeddingsByType"] = {"float": vector}
-        return web.json_response(response)
+        # Bedrock reports the request's input tokens in this header for
+        # every embedding model.
+        return web.json_response(
+            response, headers={"x-amzn-bedrock-input-token-count": "9"}
+        )
 
     app = web.Application()
     app.router.add_post("/model/{model}/invoke", invoke)
@@ -132,9 +137,12 @@ async def test_server_embedding_dimension(
     shaped_by = base_model or model
 
     texts = ["a document", "another document"]
-    result = await embedding(texts)
+    with EmbeddingUsageMonitor(limit=100).collecting() as reported:
+        result = await embedding(texts)
 
     assert result.shape == (2, dimension)
+    # Cohere takes the batch in one request, Titan one request per text.
+    assert reported.prompt_tokens == (9 if "cohere." in shaped_by else 18)
     if "cohere." in shaped_by:
         expected = {"texts": texts, "input_type": "search_document", "truncate": "NONE"}
         if "embed-v4" in shaped_by and send_dimensions:

@@ -160,7 +160,9 @@ async def test_only_a_text_at_risk_warns_and_warnings_are_rate_limited(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["near-limit-text", "function-reports-nothing"])
+@pytest.mark.parametrize(
+    "case", ["near-limit-text", "function-reports-nothing", "implausible-usage"]
+)
 async def test_calls_that_cannot_be_compared_are_left_alone(lightrag_log_records, case):
     provider = _Provider(1.5)
     batch, func = _BATCH, provider
@@ -168,21 +170,36 @@ async def test_calls_that_cannot_be_compared_are_left_alone(lightrag_log_records
         # 51 local tokens is over half the limit: a truncating provider would
         # report the truncated size, so the whole call is excluded.
         batch = ["x" * 20, "x" * 51]
+    elif case == "implausible-usage":
+        # Ten times the local count is not a tokenizer difference.
+        provider.factor = 10.0
     else:
 
         async def func(texts):
             return np.ones((len(texts), 2), dtype=np.float32)
 
     embedding = _embedding(func)
-    for _ in range(4):
+    # Calls 1-2 close a window; calls 16 and 32 are the next two samples.
+    calls = SAMPLE_EVERY * 2 if case == "implausible-usage" else 4
+    for _ in range(calls):
         await embedding(batch)
 
-    assert _reports(lightrag_log_records) == []
+    # Two windows closed in the implausible case: it is said once, at INFO,
+    # and no ratio is kept, so no text can be judged at risk by it.
+    reports = _reports(lightrag_log_records)
+    if case == "implausible-usage":
+        assert [level for level, _ in reports] == [logging.INFO]
+        assert "(ratio 10.00). That is not a plausible" in reports[0][1]
+        embedding.check_limit_risk(_LIMIT)
+    else:
+        assert reports == []
     assert embedding.usage_monitor.last_ratio is None
+    assert embedding.usage_monitor.worst_ratio is None
+    assert not [r for r in lightrag_log_records if r.levelno >= logging.WARNING]
     # Outside a call nothing is collecting, so a report goes nowhere.
     assert embedding_usage._COLLECTOR.get() is None
     report_embedding_usage(999)
-    assert provider.tracked_calls == (4 if case == "near-limit-text" else 0)
+    assert provider.tracked_calls == (0 if case == "function-reports-nothing" else 4)
 
 
 @pytest.mark.asyncio

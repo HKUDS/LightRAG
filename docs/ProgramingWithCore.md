@@ -685,8 +685,11 @@ the provider reports:
   texts are all at most half the limit, and after the first report it samples
   one call in 16.
 
-The `openai`, `azure_openai` and `ollama` bindings report usage. A custom
-embedding function takes part by calling
+The `openai`, `azure_openai`, `ollama`, `bedrock`, `jina`, `voyageai`, `zhipu`
+and `nvidia_openai` bindings report usage; `gemini`, `hf`, `lollms` and
+`llama_index` do not. A reported number that cannot be a tokenizer difference
+(a ratio outside 0.25 to 4) is logged once and not used. A custom embedding
+function takes part by calling
 `lightrag.embedding_usage.report_embedding_usage(n)` after each successful
 response, with the provider's input token count for the batch. The call is a
 no-op when nothing is collecting, so it is safe to leave in unconditionally.

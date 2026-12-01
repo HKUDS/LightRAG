@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 import numpy as np
 import pytest
 
+from lightrag.embedding_usage import EmbeddingUsageMonitor
 from lightrag.llm import jina
 
 pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
@@ -15,7 +16,12 @@ pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
 def serve_embeddings(monkeypatch):
     def serve(rows):
         response = MagicMock(status=200)
-        response.json = AsyncMock(return_value={"data": rows})
+        response.json = AsyncMock(
+            return_value={
+                "data": rows,
+                "usage": {"prompt_tokens": 11, "total_tokens": 13},
+            }
+        )
         session = MagicMock()
         session.post.return_value.__aenter__.return_value = response
         factory = MagicMock()
@@ -49,11 +55,14 @@ def embedding(value, **metadata):
 async def test_embeddings_follow_input_order(serve_embeddings, rows):
     post = serve_embeddings(rows)
 
-    result = await jina.jina_embed.func(
-        ["first", "second"], api_key="test-key", embedding_dim=2
-    )
+    with EmbeddingUsageMonitor(limit=100).collecting() as reported:
+        result = await jina.jina_embed.func(
+            ["first", "second"], api_key="test-key", embedding_dim=2
+        )
 
     np.testing.assert_array_equal(result, [[1, 0], [2, 0]])
+    # The response's input-token usage reaches the token counter check.
+    assert reported.prompt_tokens == 11
     assert post.call_args.kwargs["json"]["input"] == ["first", "second"]
 
 

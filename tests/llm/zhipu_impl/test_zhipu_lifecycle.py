@@ -10,6 +10,8 @@ import pytest
 import zai
 from tenacity import wait_none
 
+from lightrag.embedding_usage import EmbeddingUsageMonitor
+
 pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
 
 
@@ -41,7 +43,11 @@ def offline_sdk(monkeypatch):
 def _success_response(request):
     if request.url.path.endswith("/embeddings"):
         return httpx.Response(
-            200, json={"data": [{"index": 0, "embedding": [0.25, 0.75]}]}
+            200,
+            json={
+                "data": [{"index": 0, "embedding": [0.25, 0.75]}],
+                "usage": {"prompt_tokens": 5, "total_tokens": 6},
+            },
         )
     return httpx.Response(
         200,
@@ -97,11 +103,16 @@ async def test_zhipu_closes_every_attempt(offline_sdk, operation, statuses):
         )
         assert error.status_code == final_status
     else:
-        result = await _call(zhipu, operation)
+        with EmbeddingUsageMonitor(limit=100).collecting() as reported:
+            result = await _call(zhipu, operation)
         if operation == "chat":
             assert result == "answer"
+            assert reported.prompt_tokens == 0
         else:
             np.testing.assert_array_equal(result, [[0.25, 0.75], [0.25, 0.75]])
+            # One request per text, from a worker thread: both reports reach
+            # the caller's collector.
+            assert reported.prompt_tokens == 10
 
     assert all(client.is_closed() for client in clients)
     assert len(clients) == expected_attempts

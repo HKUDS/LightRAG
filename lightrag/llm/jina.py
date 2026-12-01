@@ -17,6 +17,7 @@ from tenacity import (
     retry_if_exception,
 )
 from lightrag.llm._aiohttp_retry import is_transient_aiohttp_error
+from lightrag.embedding_usage import report_embedding_usage
 from lightrag.utils import embedding_timeout, wrap_embedding_func_with_attrs, logger
 
 
@@ -60,6 +61,12 @@ async def fetch_data(url, headers, data, timeout=None):
                     message=f"Jina API error: {clean_error}",
                 )
             response_json = await response.json()
+            # For the embedding token counter check; a no-op unless one is running.
+            usage = response_json.get("usage")
+            if isinstance(usage, dict):
+                report_embedding_usage(
+                    usage.get("prompt_tokens") or usage.get("total_tokens")
+                )
             data_list = response_json.get("data", [])
             return data_list
 
