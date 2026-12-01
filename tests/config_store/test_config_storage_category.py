@@ -510,6 +510,10 @@ def test_the_public_init_table_documents_every_storage_selection():
     this one sends an SDK reader straight into a construction error with no
     documented remedy. Walks the storage fields rather than naming them, so a
     sixth category cannot be added without documenting it.
+
+    The table must also not drift from the constructor the other way: every
+    row names a real parameter, every listed backend is accepted, and every
+    plain integer default matches the field's default.
     """
     from pathlib import Path
 
@@ -532,8 +536,11 @@ def test_the_public_init_table_documents_every_storage_selection():
     # Every row must be a constructor parameter (``config_dir`` and the
     # node2vec settings were removed and raise TypeError), every storage it
     # lists must be one the constructor accepts, and a numeric default must
-    # be the field's real default.
+    # be the field's real default. Env-driven defaults are read at import
+    # (``lightrag.lightrag`` also loads ``.env`` then), so a row whose
+    # documented env var is set in this process cannot be compared.
     import inspect
+    import os
     import re
 
     from lightrag.kg import STORAGE_IMPLEMENTATIONS
@@ -549,9 +556,17 @@ def test_the_public_init_table_documents_every_storage_selection():
             allowed = STORAGE_IMPLEMENTATIONS[name.upper()]["implementations"]
             for backend in re.findall(r"`(\w+)`", supported):
                 assert backend in allowed, f"{name} lists unsupported {backend}"
+        if any(
+            var in os.environ
+            for var in re.findall(r"\b[A-Z][A-Z0-9]*_[A-Z0-9_]+\b", rest)
+        ):
+            continue
         default = re.match(r"\s*`(\d+)`", rest.rsplit("|", 2)[-2])
         if default and isinstance(params[name].default, int):
-            assert int(default.group(1)) == params[name].default, name
+            assert int(default.group(1)) == params[name].default, (
+                f"{name}: the table documents {default.group(1)}, the "
+                f"constructor defaults to {params[name].default}"
+            )
 
     # Document the Redis exception alongside the ordinary inherited default.
     row = next(line for line in table.splitlines() if "| **config_storage** |" in line)
