@@ -753,7 +753,7 @@ class EmbeddingFunc:
         embedding_dim: Expected dimension of the embeddings(For dimension checking and workspace data isolation in vector DB)
         func: The actual embedding function to wrap
         max_token_size: Embedding token limit, also forwarded when the binding accepts it as a keyword and the call omits it.
-        send_dimensions: Whether to inject embedding_dim argument to underlying function
+        send_dimensions: Whether to inject embedding_dim argument to underlying function. The declared value replaces one the caller passes, by keyword or by position.
         model_name: Model name for implementing workspace data isolation in vector DB
         supports_asymmetric: Whether the underlying function supports context parameter so it can be injected
         tokenizer: Optional tokenizer spec or thread-safe, copyable token counter.
@@ -918,24 +918,60 @@ class EmbeddingFunc:
             return None
         return None
 
+    def _positional_slot(self, name: str, args: tuple) -> int | None:
+        """Index in ``args`` that binds the wrapped function's ``name``.
+
+        None when the caller did not pass that parameter positionally, which
+        includes a signature that cannot be read: only then is it safe to
+        pass ``name`` as a keyword without binding it twice.
+        """
+        if not args:
+            return None
+        try:
+            params = inspect.signature(self.func).parameters.values()
+        except (TypeError, ValueError):
+            # Builtins and C-implemented callables expose no signature.
+            return None
+        for index, param in zip(range(len(args)), params):
+            if param.kind not in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            ):
+                # *args swallows every remaining positional argument.
+                return None
+            if param.name == name:
+                return index
+        return None
+
     async def __call__(self, *args, **kwargs) -> np.ndarray:
         # Only inject embedding_dim when send_dimensions is True
         if self.send_dimensions:
-            # Check if user provided embedding_dim parameter
-            if "embedding_dim" in kwargs:
-                user_provided_dim = kwargs["embedding_dim"]
-                # If user's value differs from class attribute, output warning
-                if (
-                    user_provided_dim is not None
-                    and user_provided_dim != self.embedding_dim
-                ):
-                    logger.warning(
-                        f"Ignoring user-provided embedding_dim={user_provided_dim}, "
-                        f"using declared embedding_dim={self.embedding_dim} from decorator"
-                    )
+            # The declared dimension always wins. A value the caller passed
+            # positionally is replaced in place: adding the keyword next to
+            # it would bind the parameter twice.
+            dim_slot = self._positional_slot("embedding_dim", args)
+            user_provided_dim = (
+                args[dim_slot] if dim_slot is not None else kwargs.get("embedding_dim")
+            )
+            # If user's value differs from class attribute, output warning
+            if (
+                user_provided_dim is not None
+                and user_provided_dim != self.embedding_dim
+            ):
+                logger.warning(
+                    f"Ignoring user-provided embedding_dim={user_provided_dim}, "
+                    f"using declared embedding_dim={self.embedding_dim} from decorator"
+                )
 
             # Inject embedding_dim from decorator
-            kwargs["embedding_dim"] = self.embedding_dim
+            if dim_slot is not None:
+                args = (
+                    *args[:dim_slot],
+                    self.embedding_dim,
+                    *args[dim_slot + 1 :],
+                )
+            else:
+                kwargs["embedding_dim"] = self.embedding_dim
 
         # Remove context parameter if underlying function does not support asymmetric embedding
         if "context" in kwargs and not self.supports_asymmetric:
@@ -948,14 +984,15 @@ class EmbeddingFunc:
         # Supply a default only when the caller did not bind the limit and
         # the wrapped function accepts it as a keyword.
         if self.max_token_size is not None and "max_token_size" not in kwargs:
-            parameters = inspect.signature(self.func).parameters
-            limit = parameters.get("max_token_size")
-            if limit is not None and (
-                limit.kind == inspect.Parameter.KEYWORD_ONLY
-                or (
-                    limit.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD
-                    and "max_token_size" not in tuple(parameters)[: len(args)]
+            limit = inspect.signature(self.func).parameters.get("max_token_size")
+            if (
+                limit is not None
+                and limit.kind
+                in (
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.KEYWORD_ONLY,
                 )
+                and self._positional_slot("max_token_size", args) is None
             ):
                 kwargs["max_token_size"] = self.max_token_size
 
