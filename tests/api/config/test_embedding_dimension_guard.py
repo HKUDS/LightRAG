@@ -54,11 +54,13 @@ async def test_openai_counter_counts_the_prefix_given_to_the_binding(
     monkeypatch, asymmetric
 ):
     requests = []
+    trackers = []
 
     async def capture(texts, context="document", **kwargs):
         requests.extend(
             (kwargs.get(f"{context}_prefix") or "") + text for text in texts
         )
+        trackers.append(kwargs.get("token_tracker"))
         return np.ones((len(texts), 2))
 
     monkeypatch.setattr(openai_embed, "func", capture)
@@ -70,8 +72,11 @@ async def test_openai_counter_counts_the_prefix_given_to_the_binding(
         query_prefix="query: ",
         asymmetric=asymmetric,
     )
-    await embedding(["工单驳回"], context="document")
+    tracker = object()
+    await embedding(["工单驳回"], context="document", token_tracker=tracker)
     await embedding(["工单驳回"], context="query")
+    # The usage tracker reaches the binding only when the caller passes one.
+    assert trackers == [tracker, None]
     assert requests == (
         ["passage: 工单驳回", "query: 工单驳回"] if asymmetric else ["工单驳回"] * 2
     )

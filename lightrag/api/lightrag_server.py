@@ -863,8 +863,10 @@ def create_optimized_embedding_function(
 
     # Step 3: Create optimized embedding function (calls underlying function directly)
     # Note: When model is None, each binding will use its own default model
+    # ``token_tracker`` is how EmbeddingFunc collects the provider's reported
+    # usage for the token counter check; it reaches the bindings that report it.
     async def optimized_embedding_function(
-        texts, embedding_dim=None, context="document"
+        texts, embedding_dim=None, context="document", token_tracker=None
     ):
         try:
             if binding == "lollms":
@@ -910,6 +912,8 @@ def create_optimized_embedding_function(
                     kwargs.update(prefix_kwargs)
                 if model:
                     kwargs["embed_model"] = model
+                if token_tracker is not None:
+                    kwargs["token_tracker"] = token_tracker
                 return await actual_func(**kwargs)
             elif binding == "azure_openai":
                 from lightrag.llm.azure_openai import azure_openai_embed
@@ -930,6 +934,8 @@ def create_optimized_embedding_function(
                 if provider_supports_asymmetric and asymmetric_opt_in:
                     kwargs["context"] = context
                     kwargs.update(prefix_kwargs)
+                if token_tracker is not None:
+                    kwargs["token_tracker"] = token_tracker
                 return await actual_func(**kwargs)
             elif binding == "bedrock":
                 from lightrag.llm.bedrock import bedrock_embed
@@ -1049,6 +1055,8 @@ def create_optimized_embedding_function(
                 if provider_supports_asymmetric and asymmetric_opt_in:
                     kwargs["context"] = context
                     kwargs.update(prefix_kwargs)
+                if token_tracker is not None:
+                    kwargs["token_tracker"] = token_tracker
                 return await actual_func(**kwargs)
         except ImportError as e:
             raise Exception(f"Failed to import {binding} embedding: {e}")

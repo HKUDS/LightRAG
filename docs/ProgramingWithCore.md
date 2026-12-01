@@ -668,6 +668,19 @@ The model-name and fallback steps load a `tiktoken` encoding (`cl100k_base` for
 OpenAI embedding models and for the fallback). An offline deployment needs it
 in the tiktoken cache: `lightrag-download-cache` fetches it.
 
+At startup LightRAG logs both tokenizers and how the embedding counter was
+selected (`Tokenizers: content=...; embedding limit counter=... (selected by: ...)`).
+When a limit is set, it also checks the counter against the token usage the
+provider reports: after about 20,000 tokens it logs the ratio once, as a warning
+when the provider counts more than 5% above the local counter. The warning gives
+the ratio and a lower `max_token_size` that compensates for it. The check only
+reports; it never changes the limit. It covers calls whose texts are all at most
+half the limit, and after the first report it samples one call in 16. The
+`openai`, `azure_openai` and `ollama` bindings report usage. A custom embedding
+function takes part by declaring a `token_tracker=None` parameter and calling
+`token_tracker.add_usage({"prompt_tokens": n})` with the provider's input token
+count after each successful response.
+
 > **Pitfall — switching embedding models**: existing vectors do not match the new model's space, and nothing re-embeds them. Run `lightrag-rebuild-vdb` with the new embedding configuration; it drops each vector storage and rebuilds it from the knowledge graph and `text_chunks`, which are the authoritative sources. Do NOT clear the data directory — that destroys the graph the rebuild reads from. See [Switching embedding models](#switching-embedding-models).
 
 ### Embedding Function Return Contract

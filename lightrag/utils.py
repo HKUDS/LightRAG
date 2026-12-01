@@ -21,7 +21,7 @@ import threading
 import warnings
 from collections import deque
 from concurrent.futures import Future as ConcurrentFuture, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial, wraps
 from hashlib import md5
@@ -693,6 +693,17 @@ class TokenCounter(Protocol):
     def count(self, text: str) -> int: ...
 
 
+def describe_token_counter(counter: Any) -> str:
+    """A short name for a tokenizer or token counter, for log lines."""
+    if isinstance(counter, TiktokenTokenizer):
+        encoding_name = getattr(counter.tokenizer, "name", None)
+        if isinstance(encoding_name, str):
+            return f"tiktoken:{encoding_name}"
+    model_name = getattr(counter, "model_name", None)
+    kind = type(counter).__name__
+    return f"{kind}({model_name})" if isinstance(model_name, str) else kind
+
+
 @dataclass
 class EmbeddingFunc:
     """Embedding function wrapper with dimension validation
@@ -759,6 +770,10 @@ class EmbeddingFunc:
         tokenizer: Optional tokenizer spec or thread-safe, copyable token counter.
         document_prefix: Prefix applied by the binding to document inputs.
         query_prefix: Prefix applied by the binding to query inputs.
+        usage_monitor: Set by ``LightRAG``, not by callers. Compares the counter
+            with the token usage the provider reports (``lightrag.embedding_usage``).
+            It needs the wrapped function to declare a ``token_tracker`` parameter
+            and call its ``add_usage({"prompt_tokens": ...})`` after a response.
     """
 
     embedding_dim: int
@@ -775,6 +790,7 @@ class EmbeddingFunc:
     tokenizer: str | TokenCounter | None = None
     document_prefix: str | None = None
     query_prefix: str | None = None
+    usage_monitor: Any = field(default=None, repr=False, compare=False)
 
     def resolve_tokenizer(
         self, content_tokenizer: Tokenizer | None = None
@@ -791,24 +807,30 @@ class EmbeddingFunc:
         directly on an instance that still holds a spec or ``None``, it builds
         a new counter on every call.
         """
+        return self._resolve_tokenizer_with_source(content_tokenizer)[0]
+
+    def _resolve_tokenizer_with_source(
+        self, content_tokenizer: Tokenizer | None = None
+    ) -> tuple[TokenCounter, str]:
+        """``resolve_tokenizer`` plus which step of its order matched, for logs."""
         if isinstance(self.tokenizer, str):
             kind, _, value = self.tokenizer.partition(":")
             if kind == "tiktoken" and value:
-                return TiktokenTokenizer(encoding_name=value)
+                return TiktokenTokenizer(encoding_name=value), "explicit spec"
             if kind == "tiktoken-model" and value:
-                return TiktokenTokenizer(value)
+                return TiktokenTokenizer(value), "explicit spec"
             raise ValueError(f"Invalid embedding tokenizer spec: {self.tokenizer!r}")
         if self.tokenizer is not None:
-            return self.tokenizer
+            return self.tokenizer, "explicit counter"
         if self.model_name:
             try:
-                return TiktokenTokenizer(self.model_name)
+                return TiktokenTokenizer(self.model_name), "embedding model name"
             except ValueError:
                 # Deployment names and non-OpenAI models need a fallback.
                 pass
         if content_tokenizer is not None:
-            return content_tokenizer
-        return TiktokenTokenizer(encoding_name="cl100k_base")
+            return content_tokenizer, "injected content tokenizer"
+        return TiktokenTokenizer(encoding_name="cl100k_base"), "fallback"
 
     def _token_prefix(self, context: Literal["document", "query"]) -> str:
         return (
@@ -951,8 +973,41 @@ class EmbeddingFunc:
             if "max_token_size" in sig.parameters:
                 kwargs["max_token_size"] = self.max_token_size
 
+        # Collect the provider's reported usage for the counter check, unless
+        # the caller tracks usage itself or the function cannot report it.
+        usage = None
+        monitor = self.usage_monitor
+        if (
+            monitor is not None
+            and "token_tracker" not in kwargs
+            and monitor.wants_sample()
+        ):
+            try:
+                reports_usage = (
+                    "token_tracker" in inspect.signature(self.func).parameters
+                )
+            except (TypeError, ValueError):
+                reports_usage = False
+            if reports_usage:
+                usage = kwargs["token_tracker"] = monitor.new_collector()
+
         # Call the actual embedding function
         result = await self.func(*args, **kwargs)
+
+        if usage is not None:
+            input_texts = self._resolve_input_batch(args, kwargs)
+            if isinstance(input_texts, (list, tuple)) and usage.prompt_tokens > 0:
+                # The local count is CPU-bound: keep it off the event loop.
+                try:
+                    await run_in_tokenizer_executor(
+                        monitor.observe,
+                        self,
+                        input_texts,
+                        kwargs.get("context", "document"),
+                        usage.prompt_tokens,
+                    )
+                except Exception as exc:
+                    logger.debug(f"Embedding usage check skipped: {exc}")
 
         # Validate the result shape directly rather than inferring it from a
         # total-element count. A total-element check cannot tell a genuine
