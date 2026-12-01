@@ -460,12 +460,11 @@ class RedisKVStorage(BaseKVStorage):
                         f"[{self.workspace}] Connected to Redis for namespace {self.namespace}"
                     )
                     self._initialized = True
-            except Exception as e:
-                logger.error(f"[{self.workspace}] Failed to connect to Redis: {e}")
-                # Clean up on connection failure
-                await self.close()
-                raise
-            except BaseException:
+            except BaseException as e:
+                # BaseException, so a cancelled initialize() gives its pool
+                # reference back too; only a real failure is logged.
+                if isinstance(e, Exception):
+                    logger.error(f"[{self.workspace}] Failed to connect to Redis: {e}")
                 await self.close()
                 raise
 
@@ -1121,14 +1120,13 @@ class RedisDocStatusStorage(DocStatusStorage):
                 # and the basename source index all depend on it.
                 await self._rebuild_scheduling_sidecar()
                 self._initialized = True
-            except Exception as e:
-                logger.error(
-                    f"[{self.workspace}] Failed to connect to Redis for doc status: {e}"
-                )
-                # Clean up on connection failure
-                await self.close()
-                raise
-            except BaseException:
+            except BaseException as e:
+                # BaseException, so a cancelled initialize() gives its pool
+                # reference back too; only a real failure is logged.
+                if isinstance(e, Exception):
+                    logger.error(
+                        f"[{self.workspace}] Failed to connect to Redis for doc status: {e}"
+                    )
                 await self.close()
                 raise
 
