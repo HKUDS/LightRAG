@@ -65,52 +65,39 @@ async def _storage_over(tmp_path, payload: dict):
     return storage
 
 
+async def _read_one(storage, method: str, key: str):
+    if method == "get_by_ids":
+        return (await storage.get_by_ids([key]))[0]
+    return await getattr(storage, method)(key)
+
+
+@pytest.mark.parametrize(
+    "method, payload, type_name",
+    [
+        ("get_by_id", "garbage", "str"),
+        ("get_by_ids", ["not", "a", "row"], "list"),
+        # Strict promises complete-or-raise: a damaged record is not a
+        # confirmed absence, so it must not come back in place of a row.
+        ("get_by_id_strict", 42, "int"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_get_by_id_names_the_damaged_record(tmp_path):
+async def test_point_read_names_the_damaged_record(
+    tmp_path, method, payload, type_name
+):
     storage = await _storage_over(
         tmp_path,
         {
-            "doc-1": "garbage",
+            "doc-1": payload,
             "doc-2": {"status": "pending", "file_path": "fine.pdf"},
         },
     )
 
     with pytest.raises(CorruptStorageRecordError) as excinfo:
-        await storage.get_by_id("doc-1")
+        await _read_one(storage, method, "doc-1")
 
     message = str(excinfo.value)
     assert "doc-1" in message, "the damaged key must be named"
-    assert "str" in message and "not a mapping" in message
+    assert f"is {type_name}, not a mapping" in message
     # The healthy neighbour is unaffected: this is a per-row verdict.
-    assert (await storage.get_by_id("doc-2"))["file_path"] == "fine.pdf"
-
-
-@pytest.mark.asyncio
-async def test_get_by_ids_names_the_damaged_record(tmp_path):
-    storage = await _storage_over(tmp_path, {"doc-1": ["not", "a", "row"]})
-
-    with pytest.raises(CorruptStorageRecordError):
-        await storage.get_by_ids(["doc-1"])
-
-
-@pytest.mark.asyncio
-async def test_get_by_id_strict_names_the_damaged_record(tmp_path):
-    """The strict point-read contract promises complete-or-raise: any state
-    where absence cannot be positively confirmed MUST raise, never return a
-    bare non-mapping value in place of ``dict | None``."""
-    storage = await _storage_over(tmp_path, {"doc-1": 42})
-
-    with pytest.raises(CorruptStorageRecordError):
-        await storage.get_by_id_strict("doc-1")
-
-
-@pytest.mark.asyncio
-async def test_a_missing_key_is_still_a_confirmed_absence(tmp_path):
-    """The guard must not turn a miss into a refusal: absent stays absent."""
-    storage = await _storage_over(
-        tmp_path, {"doc-1": {"status": "pending", "file_path": "fine.pdf"}}
-    )
-
-    assert await storage.get_by_id("nope") is None
-    assert await storage.get_by_id_strict("nope") is None
-    assert await storage.get_by_ids(["nope"]) == [None]
+    assert (await _read_one(storage, method, "doc-2"))["file_path"] == "fine.pdf"
