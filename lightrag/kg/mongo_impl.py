@@ -1873,9 +1873,13 @@ class MongoDocStatusStorage(DocStatusStorage):
 
 # Atlas Search index over the node labels (``_id``), used by ``search_labels``.
 _LABEL_SEARCH_INDEX_NAME = "entity_id_search_idx"
-# Sub-field of ``_id`` holding the whole label as one lowercased term.
+# Sub-field of ``_id`` holding the whole label as one case-folded term. ICU
+# folding rather than a lowercase filter: lowercasing keeps apart characters
+# the regex fallback's case-insensitive match treats as one (a final sigma and
+# a medial one), which would make an Atlas answer miss labels the scan finds.
+# It also folds diacritics, so Atlas Search matches a little more, never less.
 _LABEL_KEYWORD_MULTI = "keyword"
-_LABEL_KEYWORD_ANALYZER = "lightrag_lowercase_keyword"
+_LABEL_KEYWORD_ANALYZER = "lightrag_folded_keyword"
 
 
 def _escape_search_wildcard(text: str) -> str:
@@ -1884,7 +1888,7 @@ def _escape_search_wildcard(text: str) -> str:
 
 
 def _label_wildcard_clause(pattern: str, score: float) -> dict[str, Any]:
-    """A ``wildcard`` clause over the whole lowercased label, with a fixed score."""
+    """A ``wildcard`` clause over the whole case-folded label, with a fixed score."""
     return {
         "wildcard": {
             "query": pattern,
@@ -3908,8 +3912,8 @@ class MongoGraphStorage(BaseGraphStorage):
     async def _atlas_label_search(self, query_strip: str, limit: int) -> list[str]:
         """Find every label containing the query through Atlas Search.
 
-        The wildcard clauses run on the lowercased keyword sub-field, so they
-        match exactly what the regex fallback matches (a case-insensitive
+        The wildcard clauses run on the case-folded keyword sub-field, so they
+        match everything the regex fallback matches (a case-insensitive
         substring of the whole label); the text and autocomplete clauses add
         word and typo-tolerant hits below them. Raises on a failed query: the
         caller must be able to tell that from an empty result.
@@ -4122,12 +4126,15 @@ class MongoGraphStorage(BaseGraphStorage):
                     )
                     return True
 
-                # The compound search stage needs the lowercased keyword
+                # The compound search stage needs the case-folded keyword
                 # sub-field; an index built before it existed is rebuilt.
                 if not any(
                     isinstance(mapping, dict)
                     and mapping.get("type") == "string"
-                    and _LABEL_KEYWORD_MULTI in (mapping.get("multi") or {})
+                    and (mapping.get("multi") or {})
+                    .get(_LABEL_KEYWORD_MULTI, {})
+                    .get("analyzer")
+                    == _LABEL_KEYWORD_ANALYZER
                     for mapping in id_field
                 ):
                     logger.info(
@@ -4163,7 +4170,7 @@ class MongoGraphStorage(BaseGraphStorage):
                         "_id": [
                             {
                                 "type": "string",
-                                # The whole label as one lowercased term, for
+                                # The whole label as one case-folded term, for
                                 # the compound stage's substring wildcard.
                                 "multi": {
                                     _LABEL_KEYWORD_MULTI: {
@@ -4188,7 +4195,7 @@ class MongoGraphStorage(BaseGraphStorage):
                     {
                         "name": _LABEL_KEYWORD_ANALYZER,
                         "tokenizer": {"type": "keyword"},
-                        "tokenFilters": [{"type": "lowercase"}],
+                        "tokenFilters": [{"type": "icuFolding"}],
                     }
                 ],
             },

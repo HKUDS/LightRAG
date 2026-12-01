@@ -1645,6 +1645,10 @@ def _eval_label_search_pipeline(labels: list[str], pipeline: list[dict]) -> list
             rows = [r for r in rows if rx.search(r["_id"])]
         elif op == "$project":
             switch = arg["rank"]["$switch"]
+            # The tie key is read from the pipeline, not assumed: a projection
+            # that stopped lowercasing would otherwise go unnoticed here.
+            assert arg["label_lower"] in ({"$toLower": "$_id"}, "$_id")
+            lowercases = arg["label_lower"] != "$_id"
             projected = []
             for r in rows:
                 rank = switch["default"]
@@ -1653,8 +1657,9 @@ def _eval_label_search_pipeline(labels: list[str], pipeline: list[dict]) -> list
                     if regex(m["regex"], m.get("options", "")).search(r["_id"]):
                         rank = branch["then"]
                         break
+                tie_key = r["_id"].lower() if lowercases else r["_id"]
                 projected.append(
-                    {"_id": r["_id"], "rank": rank, "label_lower": r["_id"].lower()}
+                    {"_id": r["_id"], "rank": rank, "label_lower": tie_key}
                 )
             rows = projected
         elif op == "$sort":
@@ -1781,11 +1786,11 @@ class TestMongoSearchLabelsAtlas:
         await s._create_improved_search_index("entity_id_search_idx")
         model = s.collection.create_search_index.await_args.args[0].document
         current = {"name": model["name"], "latestDefinition": model["definition"]}
-        legacy_fields = [{"type": "string"}, {"type": "token"}]
-        legacy = {
-            "name": model["name"],
-            "latestDefinition": {"mappings": {"fields": {"_id": legacy_fields}}},
-        }
-
         assert await s._check_if_index_needs_rebuild([current], model["name"]) is False
-        assert await s._check_if_index_needs_rebuild([legacy], model["name"]) is True
+
+        # A sub-field built with another analyzer folds case differently.
+        string_mapping = model["definition"]["mappings"]["fields"]["_id"][0]
+        for string_mapping["multi"] in ({"keyword": {"analyzer": "other"}}, {}):
+            assert (
+                await s._check_if_index_needs_rebuild([current], model["name"]) is True
+            )
