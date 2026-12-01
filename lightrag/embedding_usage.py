@@ -45,6 +45,11 @@ WORSE_BY = 1.1
 # After the first verdict only every Nth call is counted locally: the count is
 # CPU-bound and shares the tokenizer worker thread with query-side counting.
 SAMPLE_EVERY = 16
+# A window outside this range is not a tokenizer difference: the endpoint is
+# reporting something else (characters, a constant, a billing unit). The widest
+# ratios measured between a real embedding tokenizer and cl100k_base are about
+# 0.5 and 2.0.
+PLAUSIBLE_RATIO_RANGE = (0.25, 4.0)
 # At most one at-risk warning per interval; a bulk ingest can hit thousands.
 RISK_WARNING_INTERVAL_SECONDS = 600.0
 
@@ -112,6 +117,9 @@ class EmbeddingUsageMonitor:
         self._largest_count = 0
         self._at_risk = 0
         self._last_warning: float | None = None
+        self._implausible = False
+        # Closed windows, plausible or not: sampling slows down after the first.
+        self._windows = 0
         self.last_ratio: float | None = None
         # The largest ratio of any window; what a text at risk is judged by.
         self.worst_ratio: float | None = None
@@ -135,7 +143,7 @@ class EmbeddingUsageMonitor:
         """Whether the next call should be measured. Counts the call."""
         with self._lock:
             self._calls += 1
-            return self._verdicts == 0 or self._calls % SAMPLE_EVERY == 0
+            return self._windows == 0 or self._calls % SAMPLE_EVERY == 0
 
     def observe(
         self,
@@ -165,6 +173,24 @@ class EmbeddingUsageMonitor:
             ratio = self._reported / self._local
             window_local, window_reported = self._local, self._reported
             self._local = self._reported = 0
+            self._windows += 1
+            if not PLAUSIBLE_RATIO_RANGE[0] <= ratio <= PLAUSIBLE_RATIO_RANGE[1]:
+                implausible_first, self._implausible = not self._implausible, True
+                ratio_used = False
+            else:
+                ratio_used = True
+        if not ratio_used:
+            # No ratio is stored, so no text is judged by this number.
+            if implausible_first:
+                logger.info(
+                    f"Embedding token counter check{self._model_note()}: the "
+                    f"provider reported {window_reported} tokens where the local "
+                    f"counter counted {window_local} (ratio {ratio:.2f}). That is "
+                    f"not a plausible tokenizer difference, so the reported "
+                    f"usage is not used."
+                )
+            return
+        with self._lock:
             self.last_ratio = ratio
             first = self._verdicts == 0
             self._verdicts += 1

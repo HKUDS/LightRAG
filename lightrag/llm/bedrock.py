@@ -25,6 +25,7 @@ from collections.abc import AsyncIterator
 from typing import Any, Union
 
 from lightrag.exceptions import ContentPolicyViolationError
+from lightrag.embedding_usage import report_embedding_usage
 from lightrag.llm_roles import apply_llm_timeout
 from lightrag.utils import (
     embedding_timeout,
@@ -755,6 +756,20 @@ async def bedrock_complete(
     return result
 
 
+def _report_embedding_input_tokens(response: Any) -> None:
+    """Report Bedrock's input token count for one ``invoke_model`` response.
+
+    Bedrock returns it for every embedding model in the
+    ``x-amzn-bedrock-input-token-count`` header, as the total for the request.
+    A no-op unless an embedding token counter check is running.
+    """
+    try:
+        headers = response["ResponseMetadata"]["HTTPHeaders"]
+    except (KeyError, TypeError):
+        return
+    report_embedding_usage(headers.get("x-amzn-bedrock-input-token-count"))
+
+
 async def _titan_embed_one(
     client: Any,
     model: str,
@@ -785,6 +800,7 @@ async def _titan_embed_one(
         )
 
         response_body = await response.get("body").json()
+        _report_embedding_input_tokens(response)
 
         # Validate response structure
         if not response_body or "embedding" not in response_body:
@@ -942,6 +958,7 @@ async def bedrock_embed(
                     )
 
                     response_body = await response.get("body").json()
+                    _report_embedding_input_tokens(response)
 
                     # Validate response structure
                     if not response_body or "embeddings" not in response_body:

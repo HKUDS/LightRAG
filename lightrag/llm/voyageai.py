@@ -22,6 +22,7 @@ from tenacity import (
     wait_exponential,
     retry_if_exception_type,
 )
+from lightrag.embedding_usage import report_embedding_usage
 from lightrag.utils import embedding_timeout, wrap_embedding_func_with_attrs, logger
 
 
@@ -175,6 +176,9 @@ async def voyageai_embed(
             err_msg = f"VoyageAI API returned {len(result.embeddings)} embeddings for {len(texts)} texts"
             logger.error(err_msg)
             raise VoyageAIError(err_msg)
+
+        # For the embedding token counter check; a no-op unless one is running.
+        report_embedding_usage(getattr(result, "total_tokens", None))
 
         # Convert to numpy array with timing
         embeddings = np.array(result.embeddings, dtype=np.float32)

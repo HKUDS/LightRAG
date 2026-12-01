@@ -10,6 +10,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import numpy as np
 import pytest
 
+from lightrag.embedding_usage import EmbeddingUsageMonitor
+
 
 pytestmark = pytest.mark.offline
 
@@ -23,6 +25,7 @@ def fake_voyage_response():
         rows = [rng.tolist() for _ in range(n)]
         resp = MagicMock()
         resp.embeddings = rows
+        resp.total_tokens = 17
         return resp
 
     return _make
@@ -52,14 +55,17 @@ async def test_voyageai_embed_passes_model(patched_async_client):
     captured, _ = patched_async_client
     from lightrag.llm.voyageai import voyageai_embed
 
-    out = await voyageai_embed.func(
-        texts=["hello", "world"], model="voyage-3-lite", api_key="fake"
-    )
+    with EmbeddingUsageMonitor(limit=100).collecting() as reported:
+        out = await voyageai_embed.func(
+            texts=["hello", "world"], model="voyage-3-lite", api_key="fake"
+        )
 
     assert isinstance(out, np.ndarray)
     assert out.shape[0] == 2
     assert len(captured) == 1
     assert captured[0]["model"] == "voyage-3-lite"
+    # The SDK's token total reaches the embedding token counter check.
+    assert reported.prompt_tokens == 17
 
 
 @pytest.mark.parametrize(
