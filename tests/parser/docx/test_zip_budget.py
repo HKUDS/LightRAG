@@ -896,3 +896,108 @@ def test_parser_shutdown_stops_the_worker_before_cleanup(tmp_path, monkeypatch):
     assert not reached_extract.is_set(), "worker continued into extraction"
     assert parsed_dir.is_dir(), "shutdown destroyed the previous sidecar"
     assert sorted(p.name for p in parsed_dir.iterdir()) == survivors
+
+
+# --- Table expansion budget -------------------------------------------------
+#
+# The archive budget above bounds the XML. These documents are a few hundred
+# kilobytes of XML at most, and ask for output through a number instead: the
+# rows a vertically merged cell repeats its text in, or a grid attribute.
+
+_TEXT_CELL = "<w:tc><w:p><w:r><w:t>{}</w:t></w:r></w:p></w:tc>"
+_MERGE_RESTART = (
+    "<w:tr><w:tc><w:tcPr><w:vMerge w:val='restart'/></w:tcPr>{}</w:tc></w:tr>"
+)
+_MERGE_CONTINUE = "<w:tr><w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc></w:tr>"
+
+
+def _table(rows: str, columns: int = 1) -> str:
+    return (
+        f"<w:tbl><w:tblPr/><w:tblGrid>{'<w:gridCol/>' * columns}</w:tblGrid>"
+        f"{rows}</w:tbl>"
+    )
+
+
+def _merged_table(text_chars: int, continued_rows: int) -> str:
+    """One cell of ``text_chars`` characters, repeated in ``continued_rows``."""
+    paragraph = f"<w:p><w:r><w:t>{'x' * text_chars}</w:t></w:r></w:p>"
+    return _table(_MERGE_RESTART.format(paragraph) + _MERGE_CONTINUE * continued_rows)
+
+
+def _grid_row(row_property: str = "", cell_property: str = "") -> str:
+    return _table(
+        f"<w:tr><w:trPr>{row_property}</w:trPr>"
+        f"<w:tc><w:tcPr>{cell_property}</w:tcPr><w:p/></w:tc></w:tr>"
+    )
+
+
+def _extract_legacy(path: Path) -> str:
+    from lightrag.parser.legacy.extractors import extract_text
+
+    return extract_text(path.read_bytes(), "docx")
+
+
+def _extract_native(path: Path) -> str:
+    from lightrag.parser.docx.parse_document import extract_docx_blocks
+
+    return "".join(block["content"] for block in extract_docx_blocks(str(path)))
+
+
+_OVER_BUDGET = 16 * 1024 * 1024 + 1
+
+
+@pytest.mark.parametrize(
+    ("extract", "body_xml"),
+    [
+        pytest.param(_extract_legacy, _merged_table(200_000, 90), id="legacy-merge"),
+        # Two tables under the budget, nested in one cell of an unmerged table:
+        # nested tables spend the document's budget, not one of their own.
+        pytest.param(
+            _extract_legacy,
+            _table(f"<w:tr><w:tc>{_merged_table(100_000, 99) * 2}<w:p/></w:tc></w:tr>"),
+            id="legacy-nested",
+        ),
+        pytest.param(
+            _extract_legacy,
+            _grid_row(row_property=f"<w:gridBefore w:val='{_OVER_BUDGET}'/>"),
+            id="legacy-gridBefore",
+        ),
+        pytest.param(
+            _extract_legacy,
+            _grid_row(row_property=f"<w:gridAfter w:val='{_OVER_BUDGET}'/>"),
+            id="legacy-gridAfter",
+        ),
+        pytest.param(
+            _extract_legacy,
+            _grid_row(cell_property=f"<w:gridSpan w:val='{_OVER_BUDGET + 1}'/>"),
+            id="legacy-gridSpan",
+        ),
+        pytest.param(_extract_native, _merged_table(200_000, 90), id="native-merge"),
+        pytest.param(
+            _extract_native,
+            _table("<w:tr/>" * 65, columns=262_144),
+            id="native-grid",
+        ),
+    ],
+)
+def test_table_expansion_over_budget_is_refused(tmp_path, extract, body_xml):
+    """Output a table asks for by number, not by XML size, is refused."""
+    path = _write_docx(tmp_path / "expanding.docx", body_xml=body_xml)
+    assert path.stat().st_size < 100_000
+
+    with pytest.raises(DocxDecompressionBudgetError, match="tables expand"):
+        extract(path)
+
+
+@pytest.mark.parametrize("extract", [_extract_legacy, _extract_native])
+def test_table_expansion_budget_is_per_document(tmp_path, extract):
+    """One table under the budget is extracted whole; two such tables in one
+    document exceed it together."""
+    table = _merged_table(100_000, 99)  # repeats 9.9 million characters
+
+    one = _write_docx(tmp_path / "one.docx", body_xml=table)
+    assert extract(one).count("x") == 100_000 * 100
+
+    two = _write_docx(tmp_path / "two.docx", body_xml=f"{table}<w:p/>{table}")
+    with pytest.raises(DocxDecompressionBudgetError, match="tables expand"):
+        extract(two)

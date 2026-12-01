@@ -12,6 +12,7 @@ from typing import List
 
 from .content_controls import is_hidden_inline_control, iter_blocks, iter_cells
 from .ooxml import is_on
+from .zip_budget import DocxTableExpansionBudget
 from .drawing_image_extractor import (
     DrawingExtractionContext,
     extract_alternate_content_image_text,
@@ -289,6 +290,7 @@ class TableExtractor:
         drawing_context: DrawingExtractionContext = None,
         style_attributes=None,
         styles_outline=None,
+        expansion_budget: DocxTableExpansionBudget | None = None,
     ) -> dict:
         """
         Extract table to 2D string array with metadata (paraIds, header info).
@@ -320,6 +322,9 @@ class TableExtractor:
                 title-block table channel (smart-only; legacy passes None)
             styles_outline: Optional style-id -> outline-level map used for
                 the cell ``has_outline`` feature
+            expansion_budget: The document's ``DocxTableExpansionBudget``,
+                charged for each grid row and each repeated merged text; pass
+                one per document. Without it the table gets its own.
 
         Returns:
             Dict with:
@@ -338,6 +343,8 @@ class TableExtractor:
         """
         tbl = table._tbl
         collect_features = style_attributes is not None
+        if expansion_budget is None:
+            expansion_budget = DocxTableExpansionBudget()
 
         # Get number of columns from tblGrid
         tbl_grid = tbl.find(qn("w:tblGrid"))
@@ -373,6 +380,8 @@ class TableExtractor:
         vmerge_content = {}  # Track vertical merge by column: {col: {'text': str, 'para_id': str, 'para_id_end': str}}
 
         for tr in iter_blocks(tbl, _ROW_TAGS):
+            # The grid row is num_cols wide whatever cells the row has.
+            expansion_budget.spend(num_cols)
             row_data = [""] * num_cols  # Pre-fill with empty strings
             row_para_ids = [None] * num_cols  # Pre-fill with None
             row_para_ids_end = [None] * num_cols  # Pre-fill with None for last paraId
@@ -526,6 +535,7 @@ class TableExtractor:
                         # Copy content and the restart's paraId (edit target)
                         merged_cols.add(grid_col)
                         cell_text = vmerge_content[grid_col]["text"]
+                        expansion_budget.spend(len(cell_text))
                         cell_para_id = vmerge_content[grid_col]["para_id"]
                     # Otherwise no merge reaches it: Word draws a separate
                     # empty cell, so it keeps no text and its own paraIds.

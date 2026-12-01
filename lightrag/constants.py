@@ -213,6 +213,13 @@ DEFAULT_DOCX_RATIO_FLOOR_BYTES = 16 * 1024 * 1024
 # Member-count ceiling. Its "checked after the central-directory walk" scope
 # note lives once, on the lightrag/parser/docx/zip_budget.py module docstring.
 DEFAULT_DOCX_MAX_ENTRIES = 10_000
+# Table output that no document byte pays for, per document: the text a
+# vertically merged cell repeats in each row it spans, and the empty slots of
+# w:gridBefore / w:gridAfter / w:gridSpan and of the native grid. The archive
+# budget above cannot bound it, because a few bytes of XML ask for it. Not an
+# env knob: real documents stay orders of magnitude below it.
+# See lightrag/parser/docx/zip_budget.py::DocxTableExpansionBudget.
+DOCX_MAX_TABLE_EXPANSION_CHARS = 16 * 1024 * 1024
 
 # Limits for the legacy PDF extractor (pypdf). pypdf caps every object it reads
 # but not the document, and repeats work for each page and each form XObject
