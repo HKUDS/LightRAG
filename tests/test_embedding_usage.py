@@ -270,8 +270,19 @@ async def test_light_rag_checks_its_embedding_function(tmp_path, lightrag_log_re
     # config build: the copies must share the one record (and its lock).
     assert copy.deepcopy(rag.embedding_func).usage_monitor is monitor
 
+    # A text enforced before any ratio is known: 90 * 1.25 > 100 once it is.
+    rag.embedding_func.check_limit_risk(90)
+    rag.embedding_func.check_limit_risk(10)
+    assert not [r for r in lightrag_log_records if r.levelno >= logging.WARNING]
+
     for _ in range(2):
         await rag.embedding_func(_BATCH)
 
     assert [level for level, _ in _reports(lightrag_log_records)] == [logging.INFO]
     assert monitor.worst_ratio == pytest.approx(1.25)
+    # The first ratio judges the largest count remembered from before it.
+    assert [
+        "a text of 90 tokens by the local counter is about 112" in r.getMessage()
+        for r in lightrag_log_records
+        if r.levelno == logging.WARNING
+    ] == [True]
