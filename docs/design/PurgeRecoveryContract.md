@@ -50,8 +50,13 @@ back to graph provenance only when tracking is absent. Missing chunk rows are
 filtered before rebuilding, so stale sources never enter a rebuilt tracking row.
 A target whose recorded sources are all dangling is kept untouched in the
 graph, vectors and tracking. It is reported as degraded recovery and does not
-block document deletion. The report is persisted in `kg_recovery_warnings` on
-surviving document owners; when none can be found, it remains in the returned
+block document deletion. Staging may already have narrowed its tracking row;
+the untouched graph `source_id` can still name deleted documents' chunks, and
+its description can retain their contributions until a later rebuild or edit
+rewrites the object. This case is not fully sequential-equivalent: tracking
+remains authoritative and queries filter missing chunk rows, so the retained
+graph provenance is harmless in direction. The report is persisted in
+`kg_recovery_warnings` on surviving document owners; when none can be found, it remains in the returned
 report and pipeline history. Intentionally source-less objects are preserved.
 Tracking and chunk-existence reads are batched across the target set.
 
