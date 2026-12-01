@@ -44,7 +44,9 @@ def _chunks(count):
     ]
 
 
-async def _naive_query(tokenizer, chunks, max_total_tokens, system_prompt=None):
+async def _naive_query(
+    tokenizer, chunks, max_total_tokens, system_prompt=None, **param_fields
+):
     answer_model = AsyncMock(return_value="answer")
     config = {"tokenizer": tokenizer, "role_llm_funcs": {"query": answer_model}}
     chunks_vdb = SimpleNamespace(
@@ -56,6 +58,7 @@ async def _naive_query(tokenizer, chunks, max_total_tokens, system_prompt=None):
         max_total_tokens=max_total_tokens,
         chunk_top_k=len(chunks),
         enable_rerank=False,
+        **param_fields,
     )
     result = await operate.naive_query(
         QUERY, chunks_vdb, param, config, system_prompt=system_prompt
@@ -125,3 +128,20 @@ async def test_naive_returns_no_result_when_no_rendered_chunk_fits(
     ]
     assert len(warnings) == 1
     assert "rendered into the prompt" in warnings[0]
+
+
+@pytest.mark.parametrize("response_type", [None, ""], ids=["none", "empty"])
+async def test_naive_sent_prompt_defaults_blank_response_type(tokenizer, response_type):
+    """A blank ``response_type`` falls back to the default in the prompt sent.
+
+    The KG modes and the naive overhead estimate already apply that fallback;
+    the rendered prompt must use the same value. The budget test above cannot
+    take this case: it runs the default ``response_type``, which hides the bug.
+    """
+    result, answer_model = await _naive_query(
+        tokenizer, _chunks(1), 4000, response_type=response_type
+    )
+
+    assert result.content == "answer"
+    sent_system_prompt = answer_model.await_args.kwargs["system_prompt"]
+    assert "presented in Multiple Paragraphs." in sent_system_prompt

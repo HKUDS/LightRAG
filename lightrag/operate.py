@@ -8036,7 +8036,7 @@ async def naive_query(
     # max_total_tokens bounds naive queries the same way it bounds graph modes.
     def render_sys_prompt(context: str) -> str:
         return sys_prompt_template.format(
-            response_type=query_param.response_type,
+            response_type=response_type,
             user_prompt=effective_user_prompt.slot,
             content_data=context,
         )
