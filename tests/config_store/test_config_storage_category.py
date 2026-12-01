@@ -535,10 +535,13 @@ def test_the_public_init_table_documents_every_storage_selection():
 
     # Every row must be a constructor parameter (``config_dir`` and the
     # node2vec settings were removed and raise TypeError), every storage it
-    # lists must be one the constructor accepts, and a numeric default must
+    # lists must be one the constructor accepts, a function parameter without
+    # a default must not advertise one (``openai_embed`` /
+    # ``gpt_4o_mini_complete`` used to be shown), and a numeric default must
     # be the field's real default. Env-driven defaults are read at import
     # (``lightrag.lightrag`` also loads ``.env`` then), so a row whose
-    # documented env var is set in this process cannot be compared.
+    # documented env var is set in this process is not compared. Mismatches
+    # are collected so one run names every drifted row.
     import inspect
     import os
     import re
@@ -549,24 +552,40 @@ def test_the_public_init_table_documents_every_storage_selection():
     section = table.split("## LightRAG Init Parameters", 1)[1].split("\n## ", 1)[0]
     rows = re.findall(r"^\| \*\*([a-z][a-z0-9_]*)\*\* \|(.*)$", section, re.MULTILINE)
     assert len(rows) > 20
+    drift = []
     for name, rest in rows:
-        assert name in params, f"Init Parameters table documents unknown {name!r}"
+        if name not in params:
+            drift.append(f"{name}: not a LightRAG parameter")
+            continue
+        type_cell = rest.split("|", 1)[0]
+        default_cell = rest.rsplit("|", 2)[-2].strip()
+        real_default = params[name].default
         if name.endswith("_storage"):
             supported = re.search(r"Supported types: ([^.;|]*)", rest).group(1)
             allowed = STORAGE_IMPLEMENTATIONS[name.upper()]["implementations"]
-            for backend in re.findall(r"`(\w+)`", supported):
-                assert backend in allowed, f"{name} lists unsupported {backend}"
+            drift += [
+                f"{name}: lists unsupported {backend}"
+                for backend in re.findall(r"`(\w+)`", supported)
+                if backend not in allowed
+            ]
+        if (
+            real_default is None
+            and re.search(r"func|callable", type_cell, re.IGNORECASE)
+            and default_cell not in ("", "`None`")
+        ):
+            drift.append(f"{name}: documents {default_cell}, has no default")
         if any(
             var in os.environ
             for var in re.findall(r"\b[A-Z][A-Z0-9]*_[A-Z0-9_]+\b", rest)
         ):
             continue
-        default = re.match(r"\s*`(\d+)`", rest.rsplit("|", 2)[-2])
-        if default and isinstance(params[name].default, int):
-            assert int(default.group(1)) == params[name].default, (
-                f"{name}: the table documents {default.group(1)}, the "
-                f"constructor defaults to {params[name].default}"
-            )
+        default = re.match(r"`(\d+)`", default_cell)
+        if default and isinstance(real_default, int):
+            if int(default.group(1)) != real_default:
+                drift.append(
+                    f"{name}: documents {default.group(1)}, defaults to {real_default}"
+                )
+    assert drift == [], "Init Parameters table drifted:\n" + "\n".join(drift)
 
     # Document the Redis exception alongside the ordinary inherited default.
     row = next(line for line in table.splitlines() if "| **config_storage** |" in line)
