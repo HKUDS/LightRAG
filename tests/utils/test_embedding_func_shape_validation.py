@@ -36,13 +36,54 @@ def _make(func, embedding_dim=4):
     return EmbeddingFunc(embedding_dim=embedding_dim, func=func)
 
 
+@pytest.mark.parametrize(
+    "args, kwargs, signature, expected_limit",
+    [
+        ((), {}, "regular", 64),
+        ((32,), {}, "regular", 32),
+        ((), {"max_token_size": 32}, "regular", 32),
+        ((None,), {}, "regular", None),
+        ((32,), {}, "positional-only", 32),
+        ((), {}, "positional-only", None),
+        ((), {}, "keyword-only", 64),
+    ],
+    ids=[
+        "default",
+        "positional",
+        "keyword",
+        "positional-none",
+        "positional-only-explicit",
+        "positional-only-default",
+        "keyword-only-default",
+    ],
+)
 @pytest.mark.asyncio
-async def test_correct_shape_passes_through_unchanged():
-    async def embed(texts):
+async def test_correct_shape_passes_through_unchanged(
+    args, kwargs, signature, expected_limit
+):
+    seen = []
+
+    async def embed(texts, max_token_size=None):
+        seen.append(max_token_size)
         return np.zeros((len(texts), 4), dtype=np.float32)
 
-    result = await _make(embed)(["a", "b", "c"])
+    async def embed_positional_only(texts, max_token_size=None, /):
+        return await embed(texts, max_token_size)
+
+    async def embed_keyword_only(texts, *, max_token_size=None):
+        return await embed(texts, max_token_size)
+
+    bindings = {
+        "regular": embed,
+        "positional-only": embed_positional_only,
+        "keyword-only": embed_keyword_only,
+    }
+    wrapper = EmbeddingFunc(
+        embedding_dim=4, func=bindings[signature], max_token_size=64
+    )
+    result = await wrapper(["a", "b", "c"], *args, **kwargs)
     assert result.shape == (3, 4)
+    assert seen == [expected_limit]
 
 
 @pytest.mark.asyncio

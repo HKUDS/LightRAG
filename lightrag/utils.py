@@ -752,7 +752,7 @@ class EmbeddingFunc:
     Args:
         embedding_dim: Expected dimension of the embeddings(For dimension checking and workspace data isolation in vector DB)
         func: The actual embedding function to wrap
-        max_token_size: Enable embedding token limit checking for description summarization(Set embedding_token_limit in LightRAG)
+        max_token_size: Embedding token limit, also forwarded when the binding accepts it as a keyword and the call omits it.
         send_dimensions: Whether to inject embedding_dim argument to underlying function
         model_name: Model name for implementing workspace data isolation in vector DB
         supports_asymmetric: Whether the underlying function supports context parameter so it can be injected
@@ -945,10 +945,18 @@ class EmbeddingFunc:
             )
             kwargs.pop("context")
 
-        # Check if underlying function supports max_token_size and inject if not provided
+        # Supply a default only when the caller did not bind the limit and
+        # the wrapped function accepts it as a keyword.
         if self.max_token_size is not None and "max_token_size" not in kwargs:
-            sig = inspect.signature(self.func)
-            if "max_token_size" in sig.parameters:
+            parameters = inspect.signature(self.func).parameters
+            limit = parameters.get("max_token_size")
+            if limit is not None and (
+                limit.kind == inspect.Parameter.KEYWORD_ONLY
+                or (
+                    limit.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD
+                    and "max_token_size" not in tuple(parameters)[: len(args)]
+                )
+            ):
                 kwargs["max_token_size"] = self.max_token_size
 
         # Call the actual embedding function
