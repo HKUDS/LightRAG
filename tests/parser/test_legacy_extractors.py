@@ -653,7 +653,20 @@ def test_extract_text_docx_keeps_document_order_and_reads_one_alternate_branch()
 
 
 @pytest.mark.offline
-def test_extract_text_docx_reads_nested_runs_in_table_cells():
+def test_extract_text_docx_reads_nested_runs_and_tables_in_table_cells():
+    def cell(text: str) -> str:
+        return (
+            f"<w:tc><w:p>{_run(text)}</w:p></w:tc>" if text else "<w:tc><w:p/></w:tc>"
+        )
+
+    # A table nested in a cell, with an empty row that is left out.
+    nested_table = (
+        f"<w:tbl {_W_DECL}><w:tblPr/><w:tblGrid><w:gridCol/><w:gridCol/></w:tblGrid>"
+        f"<w:tr>{cell('Born')}{cell('1990')}</w:tr>"
+        f"<w:tr>{cell('')}{cell('')}</w:tr>"
+        f"<w:tr>{cell('City')}{cell('Paris')}</w:tr></w:tbl>"
+    )
+
     def build(document):
         table = document.add_table(rows=1, cols=2)
         table.cell(0, 0).text = "Name"
@@ -670,10 +683,12 @@ def test_extract_text_docx_reads_nested_runs_in_table_cells():
                 f"<w:p>{_run('second line')}</w:p></w:sdtContent></w:sdt>"
             )
         )
+        tc.append(parse_xml(nested_table))
+        tc.append(parse_xml(f"<w:p {_W_DECL}>{_run('last line')}</w:p>"))
 
-    assert (
-        extract_text(_built_docx_bytes(build), "docx")
-        == "Name\tJane Doe<br>second line"
+    assert extract_text(_built_docx_bytes(build), "docx") == (
+        "Name\tJane Doe<br>second line<br>Born&emsp;&emsp;1990"
+        "<br>City&emsp;&emsp;Paris<br>last line"
     )
 
 
