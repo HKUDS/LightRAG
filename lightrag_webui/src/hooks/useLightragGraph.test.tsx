@@ -1,0 +1,89 @@
+import { afterEach, describe, expect, spyOn, test } from 'bun:test'
+import { act, cleanup, waitFor } from '@testing-library/react'
+
+import * as api from '@/api/lightrag'
+import useLightragGraph from '@/hooks/useLightragGraph'
+import { useGraphStore } from '@/stores/graph'
+import { useSettingsStore } from '@/stores/settings'
+import { renderWithProviders } from '@/test/render'
+
+const GraphProbe = () => {
+  useLightragGraph()
+  return null
+}
+
+const initialLabel = useSettingsStore.getState().queryLabel
+
+afterEach(() => {
+  cleanup()
+  act(() => {
+    useGraphStore.getState().reset()
+    useGraphStore.getState().setGraphDataFetchAttempted(false)
+    useSettingsStore.getState().setQueryLabel(initialLabel)
+  })
+})
+
+describe('useLightragGraph', () => {
+  test('an empty graph for the selected label keeps the empty placeholder', async () => {
+    const queryGraphs = spyOn(api, 'queryGraphs').mockResolvedValue({ nodes: [], edges: [] })
+    try {
+      // The state GraphLabels leaves behind when a label is picked.
+      act(() => {
+        useSettingsStore.getState().setQueryLabel('Alpha')
+        useGraphStore.getState().setGraphDataFetchAttempted(false)
+      })
+
+      renderWithProviders(<GraphProbe />)
+
+      await waitFor(() => expect(useSettingsStore.getState().queryLabel).toBe(''))
+      // Let the effects that react to the cleared label run.
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
+
+      const state = useGraphStore.getState()
+      expect(state.isFetching).toBe(false)
+      expect(state.graphIsEmpty).toBe(true)
+      expect(state.sigmaGraph?.nodes() ?? []).toEqual(['empty-graph-node'])
+      expect([state.graphNodeCount, state.graphEdgeCount]).toEqual([0, 0])
+      expect(queryGraphs.mock.calls).toEqual([['Alpha', expect.any(Number), expect.any(Number)]])
+    } finally {
+      queryGraphs.mockRestore()
+    }
+  })
+
+  // The merge dialog's "keep current start point" refresh
+  // (EditablePropertyRow.handleMergeRefresh) clears the label and restores it.
+  // The second round runs after the hook has already handled an empty label.
+  test('clearing and restoring the label over a loaded graph reloads it', async () => {
+    const queryGraphs = spyOn(api, 'queryGraphs').mockResolvedValue({
+      nodes: [{ id: 'n1', labels: ['Alpha'], properties: {} }],
+      edges: []
+    })
+    const loaded = () => useGraphStore.getState().rawGraph?.nodes.map((node) => node.id) ?? null
+    const tick = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
+    try {
+      act(() => {
+        useSettingsStore.getState().setQueryLabel('Alpha')
+        useGraphStore.getState().setGraphDataFetchAttempted(false)
+      })
+      renderWithProviders(<GraphProbe />)
+      await waitFor(() => expect(loaded()).toEqual(['n1']))
+
+      for (const round of [1, 2]) {
+        act(() => {
+          useGraphStore.getState().setGraphDataFetchAttempted(false)
+          useSettingsStore.getState().setQueryLabel('')
+          useGraphStore.getState().incrementGraphDataVersion()
+        })
+        await tick()
+        expect([round, loaded()]).toEqual([round, null])
+
+        act(() => useSettingsStore.getState().setQueryLabel('Alpha'))
+        await waitFor(() => expect([round, loaded()]).toEqual([round, ['n1']]))
+        expect(queryGraphs.mock.calls.length).toBe(round + 1)
+        expect(useGraphStore.getState().graphIsEmpty).toBe(false)
+      }
+    } finally {
+      queryGraphs.mockRestore()
+    }
+  })
+})
