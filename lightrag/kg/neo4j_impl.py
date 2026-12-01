@@ -280,6 +280,7 @@ class Neo4JStorage(BaseGraphStorage):
             )
 
             # Try to connect to the database and create it if it doesn't exist
+            last_client_error = None
             for database in (DATABASE, None):
                 self._DATABASE = database
                 connected = False
@@ -305,6 +306,7 @@ class Neo4JStorage(BaseGraphStorage):
                     )
                     raise e
                 except neo4jExceptions.ClientError as e:
+                    last_client_error = e
                     if e.code == "Neo.ClientError.Database.DatabaseNotFound":
                         logger.info(
                             f"[{self.workspace}] "
@@ -362,6 +364,16 @@ class Neo4JStorage(BaseGraphStorage):
                         self._driver, self._DATABASE, workspace_label
                     )
                     break
+
+            # Neither the configured nor the default database is usable (for
+            # example a rate-limited login). Fail here rather than report a
+            # storage that will fail on its first read or write.
+            if not connected:
+                logger.error(
+                    f"[{self.workspace}] Could not connect to database {DATABASE} "
+                    f"or the default database at {URI}: {last_client_error.code}"
+                )
+                raise last_client_error
 
     async def _create_fulltext_index(
         self, driver: AsyncDriver, database: str, workspace_label: str
