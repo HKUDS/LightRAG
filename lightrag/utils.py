@@ -983,12 +983,17 @@ class EmbeddingFunc:
             and monitor.wants_sample()
         ):
             try:
-                reports_usage = (
-                    "token_tracker" in inspect.signature(self.func).parameters
+                tracker_param = inspect.signature(self.func).parameters.get(
+                    "token_tracker"
                 )
             except (TypeError, ValueError):
-                reports_usage = False
-            if reports_usage:
+                tracker_param = None
+            # A default other than None is a tracker the caller bound to the
+            # function itself (``partial(func, token_tracker=...)``): keep it.
+            if tracker_param is not None and tracker_param.default in (
+                None,
+                inspect.Parameter.empty,
+            ):
                 usage = kwargs["token_tracker"] = monitor.new_collector()
 
         # Call the actual embedding function

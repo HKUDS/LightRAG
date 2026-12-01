@@ -2,6 +2,7 @@
 
 import copy
 import logging
+from functools import partial
 
 import numpy as np
 import pytest
@@ -114,7 +115,13 @@ async def test_counter_is_reported_once_per_verdict(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "case", ["near-limit-text", "caller-tracks-usage", "function-reports-nothing"]
+    "case",
+    [
+        "near-limit-text",
+        "caller-tracks-usage",
+        "caller-bound-tracker",
+        "function-reports-nothing",
+    ],
 )
 async def test_calls_that_cannot_be_compared_are_left_alone(lightrag_log_records, case):
     provider = _Provider(1.5)
@@ -124,13 +131,17 @@ async def test_calls_that_cannot_be_compared_are_left_alone(lightrag_log_records
         # 51 local tokens is over half the limit: a truncating provider would
         # report the truncated size, so the whole call is excluded.
         batch = ["x" * 20, "x" * 51]
-    elif case == "caller-tracks-usage":
+    elif case in ("caller-tracks-usage", "caller-bound-tracker"):
 
         class _CallerTracker:
             def add_usage(self, counts):
                 caller_usage.append(counts["prompt_tokens"])
 
-        call_options = {"token_tracker": _CallerTracker()}
+        if case == "caller-tracks-usage":
+            call_options = {"token_tracker": _CallerTracker()}
+        else:
+            # Bound to the function itself, so no call ever passes it.
+            func = partial(provider.__call__, token_tracker=_CallerTracker())
     else:
 
         async def func(texts):
@@ -142,7 +153,7 @@ async def test_calls_that_cannot_be_compared_are_left_alone(lightrag_log_records
 
     assert _reports(lightrag_log_records) == []
     assert embedding.usage_monitor.last_ratio is None
-    assert caller_usage == ([120] * 4 if case == "caller-tracks-usage" else [])
+    assert caller_usage == ([120] * 4 if case.startswith("caller-") else [])
     assert provider.tracked_calls == (0 if case == "function-reports-nothing" else 4)
 
 
