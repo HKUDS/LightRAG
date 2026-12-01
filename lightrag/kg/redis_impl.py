@@ -863,7 +863,7 @@ class RedisKVStorage(BaseKVStorage):
         """
         if not cache_types:
             return 0
-        pattern = f"{self.final_namespace}:*"
+        pattern = _scan_match(f"{self.final_namespace}:")
         prefix_len = len(self.final_namespace) + 1
         deleted = 0
         async with self._get_redis_connection() as redis:

@@ -73,9 +73,20 @@ _ROWS = {
 }
 
 
-async def test_only_matching_rows_in_this_workspace_are_deleted(fake):
-    storage = await _storage("ws-a")
-    other = await _storage("ws-b")
+@pytest.mark.parametrize(
+    ("workspace", "sibling"),
+    [
+        pytest.param("ws-a", "ws-b", id="distinct-names"),
+        # A glob character in the workspace must not widen the SCAN pattern
+        # onto a sibling whose name it would match.
+        pytest.param("a*", "ab", id="glob-in-workspace"),
+    ],
+)
+async def test_only_matching_rows_in_this_workspace_are_deleted(
+    fake, workspace, sibling
+):
+    storage = await _storage(workspace)
+    other = await _storage(sibling)
     rows = {k: {"return": "x", "cache_type": t} for k, t in _ROWS.items()}
     await storage.upsert(rows)
     await other.upsert(rows)
