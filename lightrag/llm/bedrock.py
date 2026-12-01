@@ -298,7 +298,7 @@ _RETRYABLE_BEDROCK_ERRORS = (
 def _embed_retry_unspent(exc: BaseException) -> bool:
     """``bedrock_embed``'s retry predicate: a retryable error not yet retried.
 
-    The Titan path retries each request on its own and marks the error that
+    Each provider request retries on its own and marks the error that
     exhausts it, so the batch-level ``@retry`` does not resend the batch.
     """
     return isinstance(exc, _RETRYABLE_BEDROCK_ERRORS) and not getattr(
@@ -819,6 +819,48 @@ async def _titan_embed_one(
         _handle_bedrock_exception(e, "Bedrock embedding (amazon, text chunk)")
 
 
+_COHERE_EMBED_MAX_TEXTS = 96  # Bedrock request limit for Cohere Embed v3 and v4.
+
+
+async def _cohere_embed_batch(
+    client: Any,
+    model: str,
+    model_id: str,
+    texts: list[str],
+    embedding_dim: int | None,
+) -> list[list[float]]:
+    """Embed a single Cohere request, returning one vector per input text."""
+    request_body: dict[str, Any] = {
+        "texts": texts,
+        "input_type": "search_document",
+        "truncate": "NONE",
+    }
+    if embedding_dim is not None and "embed-v4" in model_id:
+        request_body["output_dimension"] = embedding_dim
+    try:
+        response = await client.invoke_model(
+            modelId=model,
+            body=json.dumps(request_body),
+            accept="application/json",
+            contentType="application/json",
+        )
+        response_body = await response.get("body").json()
+        _report_embedding_input_tokens(response)
+        if not response_body or "embeddings" not in response_body:
+            raise BedrockError("Invalid embedding response structure from Cohere")
+        embeddings = response_body["embeddings"]
+        if isinstance(embeddings, dict):
+            embeddings = embeddings.get("float")
+        if not embeddings or len(embeddings) != len(texts):
+            raise BedrockError(
+                f"Invalid embeddings count: expected {len(texts)} "
+                f"float vectors, got {len(embeddings) if embeddings else 0}"
+            )
+        return embeddings
+    except Exception as e:
+        _handle_bedrock_exception(e, "Bedrock embedding (cohere)")
+
+
 @wrap_embedding_func_with_attrs(
     embedding_dim=1024, max_token_size=8192, model_name="amazon.titan-embed-text-v2:0"
 )
@@ -849,7 +891,8 @@ async def bedrock_embed(
     (``dimensions``) and Cohere Embed v4 (``output_dimension``: 256, 512,
     1024 or 1536); Bedrock rejects a value the model does not offer. Titan V1
     and Cohere Embed v3 keep their model-defined dimensions. The API server
-    forwards this option when ``EMBEDDING_SEND_DIM=true``.
+    forwards this option when ``EMBEDDING_SEND_DIM=true``. Cohere inputs
+    are sent in batches of at most 96 texts.
 
     The request body depends on the model behind ``model``, which must be one
     of: a model ID (``cohere.embed-v4:0``), a system inference profile ID
@@ -915,17 +958,14 @@ async def bedrock_embed(
             ):
                 model_provider = model_parts[1]
 
+            # Botocore retries are disabled. Retry each request individually
+            # so accepted earlier inputs are not submitted again.
+            request_retrying = bedrock_embed.func.retry.copy()
+            embed_texts = []
             if model_provider == "amazon":
-                # Titan takes one text per request, and botocore's retries are
-                # off, so each request is retried on its own with this
-                # function's own policy: retrying the batch would resend the
-                # texts already embedded. The error that exhausts a request's
-                # retries is marked so that the batch is not retried as well.
-                request_retrying = bedrock_embed.func.retry.copy()
-                embed_texts = []
                 for text in texts:
-                    try:
-                        embedding = await request_retrying(
+                    embed_texts.append(
+                        await request_retrying(
                             _titan_embed_one,
                             bedrock_async_client,
                             model,
@@ -933,54 +973,20 @@ async def bedrock_embed(
                             text,
                             embedding_dim,
                         )
-                    except _RETRYABLE_BEDROCK_ERRORS as e:
-                        e._bedrock_retries_spent = True
-                        raise
-                    embed_texts.append(embedding)
-
-            elif model_provider == "cohere":
-                try:
-                    request_body = {
-                        "texts": texts,
-                        "input_type": "search_document",
-                        "truncate": "NONE",
-                    }
-                    # Embed v3 has one fixed dimension, so only v4 gets the field.
-                    if embedding_dim is not None and "embed-v4" in model_id:
-                        request_body["output_dimension"] = embedding_dim
-                    body = json.dumps(request_body)
-
-                    response = await bedrock_async_client.invoke_model(
-                        modelId=model,
-                        body=body,
-                        accept="application/json",
-                        contentType="application/json",
                     )
-
-                    response_body = await response.get("body").json()
-                    _report_embedding_input_tokens(response)
-
-                    # Validate response structure
-                    if not response_body or "embeddings" not in response_body:
-                        raise BedrockError(
-                            "Invalid embedding response structure from Cohere"
+            elif model_provider == "cohere":
+                for start in range(0, len(texts), _COHERE_EMBED_MAX_TEXTS):
+                    batch = texts[start : start + _COHERE_EMBED_MAX_TEXTS]
+                    embed_texts.extend(
+                        await request_retrying(
+                            _cohere_embed_batch,
+                            bedrock_async_client,
+                            model,
+                            model_id,
+                            batch,
+                            embedding_dim,
                         )
-
-                    embeddings = response_body["embeddings"]
-                    if isinstance(embeddings, dict):
-                        # Embed v4 keys its vectors by embedding type.
-                        embeddings = embeddings.get("float")
-                    if not embeddings or len(embeddings) != len(texts):
-                        raise BedrockError(
-                            f"Invalid embeddings count: expected {len(texts)} "
-                            f"float vectors, got {len(embeddings) if embeddings else 0}"
-                        )
-
-                    embed_texts = embeddings
-
-                except Exception as e:
-                    # Convert to appropriate exception type
-                    _handle_bedrock_exception(e, "Bedrock embedding (cohere)")
+                    )
 
             else:
                 raise BedrockError(
@@ -999,6 +1005,8 @@ async def bedrock_embed(
 
             return np.array(embed_texts)
 
+        except _RETRYABLE_BEDROCK_ERRORS as e:
+            e._bedrock_retries_spent = True
+            raise
         except Exception as e:
-            # Convert to appropriate exception type
             _handle_bedrock_exception(e, "Bedrock embedding")
