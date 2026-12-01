@@ -381,15 +381,17 @@ async def bedrock_complete_if_cache(
                         elif "metadata" in event and token_tracker is not None:
                             usage = event["metadata"].get("usage") or {}
                             if usage:
-                                token_tracker.add_usage(
-                                    {
-                                        "prompt_tokens": usage.get("inputTokens", 0),
-                                        "completion_tokens": usage.get(
-                                            "outputTokens", 0
-                                        ),
-                                        "total_tokens": usage.get("totalTokens", 0),
-                                    }
-                                )
+                                # A total Converse did not report is left out
+                                # so TokenTracker.add_usage estimates it from
+                                # the components.
+                                token_counts = {
+                                    "prompt_tokens": usage.get("inputTokens", 0),
+                                    "completion_tokens": usage.get("outputTokens", 0),
+                                }
+                                total_tokens = usage.get("totalTokens")
+                                if total_tokens is not None:
+                                    token_counts["total_tokens"] = total_tokens
+                                token_tracker.add_usage(token_counts)
 
                 except Exception as e:
                     # Convert to appropriate exception type
@@ -460,13 +462,16 @@ async def bedrock_complete_if_cache(
 
             usage = response.get("usage") or {}
             if token_tracker is not None and usage:
-                token_tracker.add_usage(
-                    {
-                        "prompt_tokens": usage.get("inputTokens", 0),
-                        "completion_tokens": usage.get("outputTokens", 0),
-                        "total_tokens": usage.get("totalTokens", 0),
-                    }
-                )
+                # A total Converse did not report is left out so
+                # TokenTracker.add_usage estimates it from the components.
+                token_counts = {
+                    "prompt_tokens": usage.get("inputTokens", 0),
+                    "completion_tokens": usage.get("outputTokens", 0),
+                }
+                total_tokens = usage.get("totalTokens")
+                if total_tokens is not None:
+                    token_counts["total_tokens"] = total_tokens
+                token_tracker.add_usage(token_counts)
 
             if not content or content.strip() == "":
                 # Already a failure before this change; what was missing is the

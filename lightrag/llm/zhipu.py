@@ -168,13 +168,17 @@ async def zhipu_complete_if_cache(
     # and response.usage is already populated at this point, regardless of
     # whether the response has a usable choice below.
     if token_tracker and getattr(response, "usage", None):
-        token_tracker.add_usage(
-            {
-                "prompt_tokens": getattr(response.usage, "prompt_tokens", 0),
-                "completion_tokens": getattr(response.usage, "completion_tokens", 0),
-                "total_tokens": getattr(response.usage, "total_tokens", 0),
-            }
-        )
+        # A total the provider did not report is left out so
+        # TokenTracker.add_usage estimates it from the components; a reported
+        # total, including zero, is kept as-is.
+        token_counts = {
+            "prompt_tokens": getattr(response.usage, "prompt_tokens", 0),
+            "completion_tokens": getattr(response.usage, "completion_tokens", 0),
+        }
+        total_tokens = getattr(response.usage, "total_tokens", None)
+        if total_tokens is not None:
+            token_counts["total_tokens"] = total_tokens
+        token_tracker.add_usage(token_counts)
 
     if not response.choices or response.choices[0].message is None:
         return ""

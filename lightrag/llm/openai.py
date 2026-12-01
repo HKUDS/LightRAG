@@ -665,14 +665,18 @@ async def openai_complete_if_cache(
 
                 # After streaming is complete, track token usage
                 if token_tracker and final_chunk_usage:
-                    # Use actual usage from the API
+                    # Use actual usage from the API. A total the provider did
+                    # not report is left out so TokenTracker.add_usage
+                    # estimates it from the components.
                     token_counts = {
                         "prompt_tokens": getattr(final_chunk_usage, "prompt_tokens", 0),
                         "completion_tokens": getattr(
                             final_chunk_usage, "completion_tokens", 0
                         ),
-                        "total_tokens": getattr(final_chunk_usage, "total_tokens", 0),
                     }
+                    total_tokens = getattr(final_chunk_usage, "total_tokens", None)
+                    if total_tokens is not None:
+                        token_counts["total_tokens"] = total_tokens
                     token_tracker.add_usage(token_counts)
                     logger.debug(f"Streaming token usage (from API): {token_counts}")
                 elif token_tracker:
@@ -779,13 +783,17 @@ async def openai_complete_if_cache(
             # trace is exactly the case that raises, and omitting it would
             # under-report by a full-budget generation.
             if token_tracker and hasattr(response, "usage"):
+                # A total the provider did not report is left out so
+                # TokenTracker.add_usage estimates it from the components.
                 token_counts = {
                     "prompt_tokens": getattr(response.usage, "prompt_tokens", 0),
                     "completion_tokens": getattr(
                         response.usage, "completion_tokens", 0
                     ),
-                    "total_tokens": getattr(response.usage, "total_tokens", 0),
                 }
+                total_tokens = getattr(response.usage, "total_tokens", None)
+                if total_tokens is not None:
+                    token_counts["total_tokens"] = total_tokens
                 token_tracker.add_usage(token_counts)
 
             if (
@@ -1196,10 +1204,15 @@ async def openai_embed(
         response = await openai_async_client.embeddings.create(**api_params)
 
         if token_tracker and hasattr(response, "usage"):
+            # A total the provider did not report is left out so
+            # TokenTracker.add_usage estimates it from the prompt tokens;
+            # embeddings have no completion tokens to add.
             token_counts = {
                 "prompt_tokens": getattr(response.usage, "prompt_tokens", 0),
-                "total_tokens": getattr(response.usage, "total_tokens", 0),
             }
+            total_tokens = getattr(response.usage, "total_tokens", None)
+            if total_tokens is not None:
+                token_counts["total_tokens"] = total_tokens
             token_tracker.add_usage(token_counts)
 
         return np.array(

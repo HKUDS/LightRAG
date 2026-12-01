@@ -133,9 +133,30 @@ async def test_zhipu_complete_forwards_official_thinking(monkeypatch):
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_zhipu_complete_records_token_usage(monkeypatch):
-    usage = SimpleNamespace(prompt_tokens=10, completion_tokens=4, total_tokens=14)
-
+@pytest.mark.parametrize(
+    ("usage", "expected_usage"),
+    [
+        pytest.param(
+            SimpleNamespace(prompt_tokens=10, completion_tokens=4, total_tokens=14),
+            {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
+            id="reported-total",
+        ),
+        pytest.param(
+            # No total at all: the producer leaves the key out, and
+            # TokenTracker.add_usage estimates it from the components.
+            SimpleNamespace(prompt_tokens=10, completion_tokens=4),
+            {"prompt_tokens": 10, "completion_tokens": 4},
+            id="missing-total-is-left-out",
+        ),
+        pytest.param(
+            # A reported zero is kept, not estimated over.
+            SimpleNamespace(prompt_tokens=10, completion_tokens=4, total_tokens=0),
+            {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 0},
+            id="reported-zero-is-kept",
+        ),
+    ],
+)
+async def test_zhipu_complete_records_token_usage(monkeypatch, usage, expected_usage):
     class FakeClient:
         def __init__(self, api_key=None):
             self.api_key = api_key
@@ -159,9 +180,7 @@ async def test_zhipu_complete_records_token_usage(monkeypatch):
     )
 
     assert result == "answer"
-    assert tracker.calls == [
-        {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}
-    ]
+    assert tracker.calls == [expected_usage]
 
 
 @pytest.mark.offline

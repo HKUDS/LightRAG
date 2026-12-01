@@ -56,13 +56,35 @@ class _Session:
         return self.client_instance
 
 
-async def test_non_streaming_usage_is_tracked_without_reaching_sdk():
+@pytest.mark.parametrize(
+    ("usage", "expected"),
+    [
+        pytest.param(
+            {"inputTokens": 10, "outputTokens": 4, "totalTokens": 14},
+            {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
+            id="reported-total",
+        ),
+        pytest.param(
+            # No total at all: the tracker estimates it from the components.
+            {"inputTokens": 10, "outputTokens": 4},
+            {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
+            id="missing-total-is-summed",
+        ),
+        pytest.param(
+            # A reported zero is kept, not estimated over.
+            {"inputTokens": 10, "outputTokens": 4, "totalTokens": 0},
+            {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 0},
+            id="reported-zero-is-kept",
+        ),
+    ],
+)
+async def test_non_streaming_usage_is_tracked_without_reaching_sdk(usage, expected):
     tracker = TokenTracker()
     client = _Client(
         {
             "output": {"message": {"content": [{"text": "answer"}]}},
             "stopReason": "end_turn",
-            "usage": {"inputTokens": 10, "outputTokens": 4, "totalTokens": 14},
+            "usage": usage,
         }
     )
 
@@ -77,30 +99,39 @@ async def test_non_streaming_usage_is_tracked_without_reaching_sdk():
         )
 
     assert result == "answer"
-    assert tracker.get_usage() == {
-        "prompt_tokens": 10,
-        "completion_tokens": 4,
-        "total_tokens": 14,
-        "call_count": 1,
-    }
+    assert tracker.get_usage() == {**expected, "call_count": 1}
     assert "token_tracker" not in client.request
 
 
-async def test_streaming_usage_is_tracked_after_message_stop():
+@pytest.mark.parametrize(
+    ("usage", "expected"),
+    [
+        pytest.param(
+            {"inputTokens": 8, "outputTokens": 3, "totalTokens": 11},
+            {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11},
+            id="reported-total",
+        ),
+        pytest.param(
+            # No total at all: the tracker estimates it from the components.
+            {"inputTokens": 8, "outputTokens": 3},
+            {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11},
+            id="missing-total-is-summed",
+        ),
+        pytest.param(
+            # A reported zero is kept, not estimated over.
+            {"inputTokens": 8, "outputTokens": 3, "totalTokens": 0},
+            {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 0},
+            id="reported-zero-is-kept",
+        ),
+    ],
+)
+async def test_streaming_usage_is_tracked_after_message_stop(usage, expected):
     tracker = TokenTracker()
     event_stream = _EventStream(
         [
             {"contentBlockDelta": {"delta": {"text": "answer"}}},
             {"messageStop": {"stopReason": "end_turn"}},
-            {
-                "metadata": {
-                    "usage": {
-                        "inputTokens": 8,
-                        "outputTokens": 3,
-                        "totalTokens": 11,
-                    }
-                }
-            },
+            {"metadata": {"usage": usage}},
         ]
     )
     client = _Client({"stream": event_stream})
@@ -118,11 +149,6 @@ async def test_streaming_usage_is_tracked_after_message_stop():
         chunks = [chunk async for chunk in result]
 
     assert chunks == ["answer"]
-    assert tracker.get_usage() == {
-        "prompt_tokens": 8,
-        "completion_tokens": 3,
-        "total_tokens": 11,
-        "call_count": 1,
-    }
+    assert tracker.get_usage() == {**expected, "call_count": 1}
     assert "token_tracker" not in client.request
     assert event_stream.closed is True
