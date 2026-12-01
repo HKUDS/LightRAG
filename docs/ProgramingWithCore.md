@@ -678,9 +678,14 @@ the provider reports:
   once, at INFO. A ratio above 1 means the local counter under-counts.
 - It warns only when a text is actually at risk: one whose local count times
   the worst ratio observed exceeds the limit, so the provider may reject or
-  truncate it. The warning gives the ratio and a lower `max_token_size` that
-  compensates for it. At most one warning is logged per 10 minutes, with the
-  number of texts at risk since the last one.
+  truncate it. The warning is logged once per process, and again only if the
+  ratio gets at least 10% worse.
+- The fix for that warning is a tokenizer that matches the model. Until one is
+  configured, lower `max_token_size` (`EMBEDDING_TOKEN_LIMIT` on the API
+  server) to the model's real limit divided by the ratio in the warning: texts
+  then stay within the real limit. The warning still appears once after each
+  start, because LightRAG knows the configured limit, not the model's real
+  one, and cannot tell that it has been lowered on purpose.
 - The check only reports; it never changes the limit. It compares calls whose
   texts are all at most half the limit, and after the first report it samples
   one call in 16.

@@ -112,14 +112,9 @@ async def test_ratio_is_logged_once_per_verdict_and_never_warns(
 
 
 @pytest.mark.asyncio
-async def test_only_a_text_at_risk_warns_and_warnings_are_rate_limited(
-    lightrag_log_records,
-):
+async def test_only_a_text_at_risk_warns_once_per_ratio(lightrag_log_records):
     provider = _Provider(1.25)
     embedding = _embedding(provider)
-    monitor = embedding.usage_monitor
-    now = [1000.0]
-    monitor._clock = lambda: now[0]
 
     def warnings() -> list[str]:
         return [
@@ -128,35 +123,46 @@ async def test_only_a_text_at_risk_warns_and_warnings_are_rate_limited(
             if record.levelno == logging.WARNING
         ]
 
-    # Before a ratio is known nothing can be judged; the count is remembered.
-    embedding.check_limit_risk(90)
+    async def close_a_window() -> None:
+        target = provider.tracked_calls + 2
+        for _ in range(SAMPLE_EVERY * 2):
+            if provider.tracked_calls == target:
+                break
+            await embedding(_BATCH)
+
+    # Before a ratio is known nothing can be judged; the largest count is
+    # remembered. 80 * 1.25 is exactly the limit, so the first ratio does not
+    # put it at risk.
+    embedding.check_limit_risk(80)
     embedding.check_limit_risk(10)
+    await close_a_window()
     assert warnings() == []
 
-    # The first ratio judges the largest text already seen: 90 * 1.25 > 100.
-    for _ in range(2):
-        await embedding(_BATCH)
+    # 81 * 1.25 > 100.
+    embedding.check_limit_risk(81)
     assert len(warnings()) == 1
-    assert "a text of 90 tokens by the local counter is about 112" in warnings()[0]
+    assert "a text of 81 tokens by the local counter is about 101" in warnings()[0]
     assert "(ratio 1.25, limit 100)" in warnings()[0]
-    assert "1 such text(s)" in warnings()[0]
-    assert "lower the limit to about 80 " in warnings()[0]
+    # It names the fix, and does not suggest a limit: lowering the limit
+    # cannot silence a check that only knows the configured one.
+    assert "EmbeddingFunc(tokenizer=...)" in warnings()[0]
+    assert "lower" not in warnings()[0]
 
-    # 80 * 1.25 is exactly the limit: not at risk. 81 is, but inside the
-    # interval it is only counted.
-    embedding.check_limit_risk(80)
-    for _ in range(3):
-        embedding.check_limit_risk(81)
-    now[0] += embedding_usage.RISK_WARNING_INTERVAL_SECONDS - 1
-    embedding.check_limit_risk(95)
+    # Further texts at risk are not logged again for the same ratio, however
+    # many there are, and a slightly worse window (under 10%) does not reopen it.
+    for count in (95, 99, 100):
+        embedding.check_limit_risk(count)
+    provider.factor = 1.3
+    await close_a_window()
     assert len(warnings()) == 1
 
-    # Once the interval has passed the next one reports all of them.
-    now[0] += 1
-    embedding.check_limit_risk(99)
+    # A materially worse ratio does, once, and it judges the largest text
+    # already seen without waiting for another one.
+    provider.factor = 1.5
+    await close_a_window()
     assert len(warnings()) == 2
-    assert "a text of 99 tokens" in warnings()[1]
-    assert "5 such text(s)" in warnings()[1]
+    assert "a text of 100 tokens" in warnings()[1]
+    assert "(ratio 1.50, limit 100)" in warnings()[1]
 
 
 @pytest.mark.asyncio
@@ -264,8 +270,19 @@ async def test_light_rag_checks_its_embedding_function(tmp_path, lightrag_log_re
     # config build: the copies must share the one record (and its lock).
     assert copy.deepcopy(rag.embedding_func).usage_monitor is monitor
 
+    # A text enforced before any ratio is known: 90 * 1.25 > 100 once it is.
+    rag.embedding_func.check_limit_risk(90)
+    rag.embedding_func.check_limit_risk(10)
+    assert not [r for r in lightrag_log_records if r.levelno >= logging.WARNING]
+
     for _ in range(2):
         await rag.embedding_func(_BATCH)
 
     assert [level for level, _ in _reports(lightrag_log_records)] == [logging.INFO]
     assert monitor.worst_ratio == pytest.approx(1.25)
+    # The first ratio judges the largest count remembered from before it.
+    assert [
+        "a text of 90 tokens by the local counter is about 112" in r.getMessage()
+        for r in lightrag_log_records
+        if r.levelno == logging.WARNING
+    ] == [True]
