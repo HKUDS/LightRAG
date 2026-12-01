@@ -683,6 +683,38 @@ def test_placeholder_cell_content_is_not_extracted(
     assert any("r0c0" in entry for entry in touched)
 
 
+@pytest.mark.offline
+@pytest.mark.parametrize("with_numbering", [False, True])
+def test_nested_table_text_is_part_of_its_cell(with_numbering: bool) -> None:
+    class NoLabelResolver:
+        def reset_tracking_state(self) -> None:
+            pass
+
+        def get_label(self, para_elem) -> str:
+            return ""
+
+    document = Document()
+    table = _filled_table(document, 1, 2)
+    cell = table.cell(0, 1)
+    cell.paragraphs[0].text = "Contacts"
+    nested = _filled_table(cell, 3, 2)
+    # A vertical merge in the nested table, and an empty row left out.
+    nested.cell(0, 0).merge(nested.cell(1, 0)).text = "Office"
+    _populate_cell(nested.cell(0, 1), "Phone")
+    _populate_cell(nested.cell(1, 1), "Email")
+    for column in range(2):
+        _populate_cell(nested.cell(2, column), "")
+    cell.add_paragraph("Updated 2024")
+
+    result = _saved_table_metadata(
+        document, numbering_resolver=NoLabelResolver() if with_numbering else None
+    )
+
+    assert result["rows"] == [
+        ["r0c0", "Contacts\nOffice\tPhone\nOffice\tEmail\nUpdated 2024"]
+    ]
+
+
 # --- end-to-end: every heading becomes its own block ----------------------
 
 
