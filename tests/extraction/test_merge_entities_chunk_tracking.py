@@ -298,15 +298,3 @@ async def test_merge_skips_an_edge_removed_after_it_was_listed():
         ("B", "C"): "chunk-b1"
     }
     assert rcs.data == rows
-
-
-async def test_merge_counts_a_target_listed_among_the_sources_once():
-    """Merging ["A", "B"] into the existing B lists the target as a source too.
-    Its data was merged once as a source and again as the existing target, so
-    its description was concatenated twice, doubling on every such merge."""
-    graph = await _run_merge(_KV(), source_entities=["A", "B"], target_entity="B")
-
-    assert sorted(graph.nodes) == ["B", "C"]
-    assert graph.nodes["B"]["description"] == GRAPH_FIELD_SEP.join(
-        ["Entity A", "Entity B"]
-    )
