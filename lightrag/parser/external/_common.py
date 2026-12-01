@@ -194,20 +194,10 @@ def download_deadline_seconds() -> float | None:
     ``httpx.Timeout(120.0, connect=30.0)`` already uses for the per-read
     timeout it complements.
     """
-    raw = os.getenv("PARSER_RESULT_BUNDLE_DOWNLOAD_TIMEOUT", "").strip()
-    if not raw:
-        seconds = float(DEFAULT_PARSER_RESULT_BUNDLE_DOWNLOAD_TIMEOUT)
-    else:
-        try:
-            seconds = float(raw)
-        except ValueError:
-            logger.warning(
-                "[external_parser] PARSER_RESULT_BUNDLE_DOWNLOAD_TIMEOUT=%r "
-                "is not a number; using %s",
-                raw,
-                DEFAULT_PARSER_RESULT_BUNDLE_DOWNLOAD_TIMEOUT,
-            )
-            seconds = float(DEFAULT_PARSER_RESULT_BUNDLE_DOWNLOAD_TIMEOUT)
+    seconds = env_float(
+        "PARSER_RESULT_BUNDLE_DOWNLOAD_TIMEOUT",
+        float(DEFAULT_PARSER_RESULT_BUNDLE_DOWNLOAD_TIMEOUT),
+    )
     return seconds if seconds > 0 else None
 
 
