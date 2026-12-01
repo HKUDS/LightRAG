@@ -909,12 +909,13 @@ async def test_gemini_embed_exhausted_retries_reraise_the_sdk_error(
 
     gemini_module = _load_gemini_module(monkeypatch, request)
     monkeypatch.setattr(gemini_module.gemini_embed.func.retry, "wait", wait_none())
-    monkeypatch.setattr(
-        gemini_module.types,
-        "EmbedContentConfig",
-        lambda **kwargs: SimpleNamespace(**kwargs),
-        raising=False,
-    )
+    for request_type in ("EmbedContentConfig", "Content", "Part"):
+        monkeypatch.setattr(
+            gemini_module.types,
+            request_type,
+            lambda **kwargs: SimpleNamespace(**kwargs),
+            raising=False,
+        )
 
     calls = {"n": 0}
 

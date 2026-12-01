@@ -1014,9 +1014,13 @@ async def gemini_embed(
     # Create config object if we have parameters
     config_obj = types.EmbedContentConfig(**config_kwargs) if config_kwargs else None
 
+    # One ``Content`` per text. A plain list of strings is one request for one
+    # vector per string only on the older models: ``gemini-embedding-2`` reads
+    # it as the parts of a single content and returns one aggregated vector.
+    # Separate ``Content`` objects mean one vector each on every model.
     request_kwargs: dict[str, Any] = {
         "model": model,
-        "contents": texts,
+        "contents": [types.Content(parts=[types.Part(text=text)]) for text in texts],
     }
     if config_obj is not None:
         request_kwargs["config"] = config_obj
