@@ -267,7 +267,9 @@ async def generic_rerank_api(
         api_key: API key for authentication
         top_n: Number of top results to return
         return_documents: Whether to return document text (Jina only)
-        extra_body: Additional body parameters
+        extra_body: Additional body parameters. With chunking enabled, its
+            ``top_n`` is ignored and the explicit ``top_n`` limits documents
+            after aggregation.
         response_format: Response format type ("standard" for Jina/Cohere, "aliyun" for Aliyun)
         request_format: Request format type
         enable_chunking: Whether to chunk documents exceeding token limit
@@ -324,6 +326,9 @@ async def generic_rerank_api(
                 f"Chunking enabled: disabled API-level top_n={top_n} to ensure complete document coverage"
             )
             top_n = None
+        if extra_body is not None and "top_n" in extra_body:
+            extra_body = extra_body.copy()
+            del extra_body["top_n"]
 
     # Build request payload based on request format
     if request_format == "aliyun":
