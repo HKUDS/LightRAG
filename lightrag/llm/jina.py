@@ -125,6 +125,8 @@ async def jina_embed(
         A numpy array of embeddings in input order. Indexed responses are
         validated and reordered; responses without indices retain
         their response order for compatibility with custom endpoints.
+        Each row's embedding is read as base64 or a plain float list,
+        whichever a custom endpoint actually returns.
 
     Raises:
         aiohttp.ClientError: If there is a connection error with the Jina API.
@@ -198,9 +200,13 @@ async def jina_embed(
                 )
             data_list = sorted(data_list, key=lambda row: row["index"])
 
+        # A custom endpoint may ignore "embedding_type" and return plain float
+        # lists, so decode each row by its own shape.
         embeddings = np.array(
             [
-                np.frombuffer(base64.b64decode(dp["embedding"]), dtype=np.float32)
+                np.array(dp["embedding"], dtype=np.float32)
+                if isinstance(dp["embedding"], list)
+                else np.frombuffer(base64.b64decode(dp["embedding"]), dtype=np.float32)
                 for dp in data_list
             ]
         )

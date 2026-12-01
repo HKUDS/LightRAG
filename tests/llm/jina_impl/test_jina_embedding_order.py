@@ -36,6 +36,14 @@ def embedding(value, **metadata):
     [
         pytest.param([embedding(2, index=1), embedding(1, index=0)], id="reversed"),
         pytest.param([embedding(1), embedding(2)], id="unindexed"),
+        # A custom endpoint may ignore "embedding_type": "base64".
+        pytest.param(
+            [
+                {"embedding": [2.0, 0.0], "index": 1},
+                {"embedding": [1.0, 0.0], "index": 0},
+            ],
+            id="plain-float",
+        ),
     ],
 )
 async def test_embeddings_follow_input_order(serve_embeddings, rows):
