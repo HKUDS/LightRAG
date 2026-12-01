@@ -3141,10 +3141,15 @@ async def _merge_entities_impl(
             target_entity
         )
 
-    # 3. Merge entity data
+    # 3. Merge entity data. A target listed among the sources is already in
+    # source_entities_data; adding it again would concatenate its description
+    # twice, doubling it on every such merge.
+    target_listed = target_entity in source_entities_data
     merged_entity_data = _merge_attributes(
         list(source_entities_data.values())
-        + ([existing_target_entity_data] if target_exists else []),
+        + (
+            [existing_target_entity_data] if target_exists and not target_listed else []
+        ),
         effective_entity_merge_strategy,
         filter_none_only=False,  # Use entity behavior: filter falsy values
     )
