@@ -535,8 +535,6 @@ class TableExtractor:
                         # Copy content and the restart's paraId (edit target)
                         merged_cols.add(grid_col)
                         cell_text = vmerge_content[grid_col]["text"]
-                        if not hidden:  # a hidden cell keeps no text
-                            expansion_budget.spend(len(cell_text))
                         cell_para_id = vmerge_content[grid_col]["para_id"]
                     # Otherwise no merge reaches it: Word draws a separate
                     # empty cell, so it keeps no text and its own paraIds.
@@ -546,6 +544,10 @@ class TableExtractor:
 
                 # Place content at starting grid position only
                 if grid_col < num_cols:
+                    if is_vmerge_continue:
+                        # Charged where the repeated text enters the grid: a
+                        # hidden or off-grid continuation adds none.
+                        expansion_budget.spend(len(cell_text))
                     row_data[grid_col] = cell_text
                     row_para_ids[grid_col] = cell_para_id
                     row_para_ids_end[grid_col] = cell_para_id_end

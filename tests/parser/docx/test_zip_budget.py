@@ -1003,16 +1003,38 @@ def test_table_expansion_budget_is_per_document(tmp_path, extract):
         extract(two)
 
 
-def test_hidden_merge_continuation_spends_no_table_budget(tmp_path):
-    """A continuation cell inside a placeholder control keeps no text, so the
-    text it would have repeated is not charged."""
-    hidden_continuation = (
-        "<w:tr><w:sdt><w:sdtPr><w:showingPlcHdr/></w:sdtPr><w:sdtContent>"
-        "<w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>"
-        "</w:sdtContent></w:sdt></w:tr>"
-    )
-    paragraph = f"<w:p><w:r><w:t>{'x' * 200_000}</w:t></w:r></w:p>"
-    table = _table(_MERGE_RESTART.format(paragraph) + hidden_continuation * 90)
+_BIG_PARAGRAPH = f"<w:p><w:r><w:t>{'x' * 200_000}</w:t></w:r></w:p>"
+_KEPT_CELL = _TEXT_CELL.format("kept")
 
-    path = _write_docx(tmp_path / "hidden.docx", body_xml=table)
-    assert _extract_native(path).count("x") == 200_000
+
+@pytest.mark.parametrize(
+    ("restart_row", "continuation_row", "repeated_chars"),
+    [
+        # The continuation sits in a placeholder control, which hides its text.
+        pytest.param(
+            _MERGE_RESTART.format(_BIG_PARAGRAPH),
+            "<w:tr><w:sdt><w:sdtPr><w:showingPlcHdr/></w:sdtPr><w:sdtContent>"
+            "<w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>"
+            "</w:sdtContent></w:sdt></w:tr>",
+            200_000,
+            id="hidden",
+        ),
+        # The merged column lies past the one-column grid, so it is dropped.
+        pytest.param(
+            f"<w:tr>{_KEPT_CELL}<w:tc><w:tcPr><w:vMerge w:val='restart'/></w:tcPr>"
+            f"{_BIG_PARAGRAPH}</w:tc></w:tr>",
+            f"<w:tr>{_KEPT_CELL}<w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc></w:tr>",
+            0,
+            id="off-grid",
+        ),
+    ],
+)
+def test_native_merge_text_that_is_not_output_spends_no_table_budget(
+    tmp_path, restart_row, continuation_row, repeated_chars
+):
+    """Only repeated text that reaches the grid is charged: 90 continuations
+    of 200,000 characters would otherwise be refused."""
+    table = _table(restart_row + continuation_row * 90)
+
+    path = _write_docx(tmp_path / "unrepeated.docx", body_xml=table)
+    assert _extract_native(path).count("x") == repeated_chars
