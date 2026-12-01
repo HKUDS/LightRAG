@@ -121,6 +121,36 @@ async def test_zhipu_closes_every_attempt(offline_sdk, operation, statuses):
     )
 
 
+async def test_zhipu_embedding_usage_excludes_an_abandoned_attempt(offline_sdk):
+    """A retry repeats the whole batch, so usage is reported per batch.
+
+    ``test_zhipu_closes_every_attempt`` cannot take this case: it derives its
+    request count from one status per attempt, and here the first attempt
+    spends two requests (the first text succeeds, the second fails).
+    """
+    zhipu, install = offline_sdk
+    statuses = [200, 503, 200, 200]
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        status = statuses.pop(0)
+        if status != 200:
+            return httpx.Response(
+                status, json={"error": {"code": str(status), "message": "unavailable"}}
+            )
+        return _success_response(request)
+
+    install(respond)
+    with EmbeddingUsageMonitor(limit=100).collecting() as reported:
+        await _call(zhipu, "embedding")
+
+    assert len(requests) == 4
+    # Two texts of 5 tokens: the text embedded in the failed attempt is not
+    # counted a second time.
+    assert reported.prompt_tokens == 10
+
+
 @pytest.mark.parametrize("operation", ["chat", "embedding"])
 @pytest.mark.parametrize("fail", [False, True], ids=["success", "failure"])
 async def test_zhipu_cancel_closes_after_inflight_request(offline_sdk, operation, fail):
