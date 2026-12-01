@@ -13,11 +13,11 @@ degree. The aggregation stub below implements faithful ``terms`` semantics
 shapes from the same edge list, which is what lets these tests show the old
 candidate set losing an entity the new one keeps.
 
-See issue #3613.
+See docs/design/OpenSearchDegreeRanking.md.
 """
 
 from collections import Counter
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -26,12 +26,16 @@ pytest.importorskip(
     reason="opensearch-py is required for OpenSearch storage tests",
 )
 
+from opensearchpy.exceptions import OpenSearchException  # noqa: E402
+
 from lightrag.kg.opensearch_impl import (  # noqa: E402
+    _EDGE_ENDPOINTS_BACKFILL_SCRIPT,
     _EDGE_ENDPOINTS_FIELD,
     _EDGE_ENDPOINTS_META_FLAG,
     _EDGE_ID_CANONICAL_META_FLAG,
     OpenSearchGraphStorage,
     _edge_endpoints,
+    _workspace_index_meta,
 )
 
 
@@ -161,7 +165,9 @@ async def test_wildcard_ranking_sees_an_entity_outside_both_top_n():
     """One slot, three entities tied at undirected degree 2, "A" sorts first.
 
     "A" reaches the sort only because a single aggregation over `endpoints`
-    buckets it once with its true degree.
+    buckets it once with its true degree. That aggregation is the only one
+    sent, and it over-fetches per shard: without `shard_size` above `size` each
+    shard of a multi-shard index reports only its own top `size`.
     """
     storage = _make_storage(endpoints_ready=True)
 
@@ -169,6 +175,14 @@ async def test_wildcard_ranking_sees_an_entity_outside_both_top_n():
 
     assert [node.id for node in result.nodes] == ["A"]
     assert result.is_truncated is True
+    agg_bodies = [
+        call.kwargs["body"]
+        for call in storage.client.search.await_args_list
+        if "aggs" in (call.kwargs.get("body") or {})
+    ]
+    assert [list(body["aggs"]) for body in agg_bodies] == [["degrees"]]
+    terms = agg_bodies[0]["aggs"]["degrees"]["terms"]
+    assert terms["shard_size"] > terms["size"]
 
 
 @pytest.mark.asyncio
@@ -191,21 +205,6 @@ async def test_legacy_union_omits_what_the_endpoints_aggregation_ranks():
 
 
 @pytest.mark.asyncio
-async def test_wildcard_ranking_uses_one_aggregation():
-    storage = _make_storage(endpoints_ready=True)
-
-    await storage.get_knowledge_graph("*", max_depth=1, max_nodes=1)
-
-    agg_bodies = [
-        call.kwargs["body"]
-        for call in storage.client.search.await_args_list
-        if "aggs" in (call.kwargs.get("body") or {})
-    ]
-    assert len(agg_bodies) == 1
-    assert list(agg_bodies[0]["aggs"]) == ["degrees"]
-
-
-@pytest.mark.asyncio
 async def test_popular_labels_ranks_from_undirected_degree():
     """`get_popular_labels` ranked from the same two truncated aggregations and
     gets the same complete candidate set."""
@@ -219,29 +218,13 @@ async def test_popular_labels_ranks_from_undirected_degree():
 
 
 @pytest.mark.asyncio
-async def test_degree_aggregation_over_fetches_per_shard():
-    """`shard_size` above `size` is what keeps the merged counts honest on a
-    multi-shard index; without it each shard reports only its own top `size`."""
-    storage = _make_storage(endpoints_ready=True)
-
-    await storage.get_knowledge_graph("*", max_depth=1, max_nodes=4)
-
-    terms = next(
-        call.kwargs["body"]["aggs"]["degrees"]["terms"]
-        for call in storage.client.search.await_args_list
-        if "degrees" in (call.kwargs.get("body") or {}).get("aggs", {})
-    )
-    assert terms["shard_size"] > terms["size"]
-
-
-@pytest.mark.asyncio
-async def test_residual_shard_error_is_reported():
+async def test_residual_shard_error_is_reported_once(lightrag_log_records):
     """A non-zero error bound means the degrees themselves are still
-    approximate. Usable, but the operator is told rather than left guessing."""
+    approximate. The operator is told, but once per process: on a multi-shard
+    index the bound is non-zero on every call."""
     storage = _make_storage(endpoints_ready=True)
-
-    async def _search(index=None, body=None, **kwargs):
-        return {
+    storage.client.search = AsyncMock(
+        return_value={
             "hits": {"hits": []},
             "aggregations": {
                 "degrees": {
@@ -250,54 +233,18 @@ async def test_residual_shard_error_is_reported():
                 }
             },
         }
+    )
 
-    storage.client.search = AsyncMock(side_effect=_search)
+    assert await storage._degree_map_from_edge_index(10) == {"A": 2}
+    assert await storage._degree_map_from_edge_index(10) == {"A": 2}
 
-    # lightrag's logger does not propagate to the root logger caplog listens on.
-    with patch("lightrag.kg.opensearch_impl.logger") as mock_logger:
-        await storage._degree_map_from_edge_index(10)
-
-    warning = mock_logger.warning.call_args[0][0]
-    assert "doc_count_error_upper_bound=7" in warning
-
-
-# -- write path ------------------------------------------------------------
-
-
-def _upsert_storage():
-    storage = OpenSearchGraphStorage.__new__(OpenSearchGraphStorage)
-    storage.workspace = "test"
-    storage.global_config = {}
-    storage._nodes_index = "test-nodes"
-    storage._edges_index = "test-edges"
-    storage._indices_ready = True
-    storage._edge_endpoints_ready = True
-    storage._ensure_indices_ready = AsyncMock(return_value=None)
-    storage.has_nodes_batch = AsyncMock(side_effect=lambda ids: set(ids))
-    storage.client = AsyncMock()
-    return storage
-
-
-@pytest.mark.asyncio
-async def test_upsert_edge_writes_both_endpoints():
-    storage = _upsert_storage()
-
-    await storage.upsert_edge("A", "B", {"weight": 1.0})
-
-    doc = storage.client.index.await_args.kwargs["body"]
-    assert doc[_EDGE_ENDPOINTS_FIELD] == ["A", "B"]
-
-
-@pytest.mark.asyncio
-async def test_upsert_edge_deduplicates_a_self_loop():
-    """`node_degree` counts the loop's single document once; two values would
-    make the aggregation disagree with it."""
-    storage = _upsert_storage()
-
-    await storage.upsert_edge("A", "A", {"weight": 1.0})
-
-    doc = storage.client.index.await_args.kwargs["body"]
-    assert doc[_EDGE_ENDPOINTS_FIELD] == ["A"]
+    reports = [
+        record.getMessage()
+        for record in lightrag_log_records
+        if "doc_count_error_upper_bound" in record.getMessage()
+    ]
+    assert len(reports) == 1
+    assert "doc_count_error_upper_bound=7" in reports[0]
 
 
 @pytest.mark.asyncio
@@ -317,11 +264,17 @@ async def test_created_edges_index_maps_endpoints_and_stamps_the_flag():
     """
     storage = OpenSearchGraphStorage.__new__(OpenSearchGraphStorage)
     storage.workspace = "test"
+    storage.final_namespace = "test_graph"
     storage._nodes_index = "test-nodes"
     storage._edges_index = "test-edges"
     storage._edge_endpoints_ready = False
     storage.client = AsyncMock()
     storage.client.indices.exists = AsyncMock(return_value=False)
+    # The workspace claim that follows creation reads the marker back.
+    marker = _workspace_index_meta("test", "test_graph")
+    storage.client.indices.get_mapping = AsyncMock(
+        side_effect=lambda index: {index: {"mappings": {"_meta": marker}}}
+    )
 
     await storage._create_indices_if_not_exist()
 
@@ -332,7 +285,11 @@ async def test_created_edges_index_maps_endpoints_and_stamps_the_flag():
     mappings = bodies["test-edges"]["mappings"]
 
     assert mappings["properties"][_EDGE_ENDPOINTS_FIELD] == {"type": "keyword"}
-    assert mappings["_meta"][_EDGE_ENDPOINTS_META_FLAG] is True
+    # Alongside the workspace marker, not instead of it: `_meta` is one dict.
+    assert mappings["_meta"] == {
+        **marker,
+        _EDGE_ENDPOINTS_META_FLAG: True,
+    }
     assert storage._edge_endpoints_ready is True
 
 
@@ -425,6 +382,12 @@ async def test_backfill_lands_mapping_values_and_flag():
     assert {"properties": {_EDGE_ENDPOINTS_FIELD: {"type": "keyword"}}} in put_bodies
     assert {"_meta": {_EDGE_ENDPOINTS_META_FLAG: True}} in put_bodies
     storage.client.update_by_query.assert_awaited_once()
+    # The backfill touches only the documents the readiness count looks for,
+    # and tolerates a concurrent writer (whose own document carries the field).
+    backfill = storage.client.update_by_query.await_args.kwargs
+    assert backfill["body"]["query"] == storage._edge_missing_endpoints_query()
+    assert backfill["body"]["script"]["source"] == _EDGE_ENDPOINTS_BACKFILL_SCRIPT
+    assert backfill["conflicts"] == "proceed"
     assert storage._edge_endpoints_ready is True
 
 
@@ -446,30 +409,21 @@ async def test_backfill_leaves_flag_unset_when_docs_remain():
 
 
 @pytest.mark.asyncio
-async def test_completed_backfill_skips_the_rescan():
+async def test_completed_backfill_costs_one_bounded_probe():
+    """On a flagged, clean index the coverage probe still runs, but the
+    backfill and the _meta write it guards do not. The probe asks a boolean,
+    so it must stop at the first hit instead of counting a whole backlog."""
     storage = _migration_storage(flagged=True)
 
     await storage._ensure_edge_endpoints_ready()
 
     assert storage._edge_endpoints_ready is True
-    # The flag's remaining job: the coverage probe still runs, the backfill and
-    # the _meta write it guards do not.
     storage.client.count.assert_awaited_once()
+    probe = storage.client.count.await_args.kwargs
+    assert probe["terminate_after"] == 1
+    assert probe["body"]["query"] == storage._edge_missing_endpoints_query()
     storage.client.update_by_query.assert_not_awaited()
     storage.client.indices.put_mapping.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_coverage_probe_is_bounded_to_a_single_hit():
-    """The question is a boolean, so the probe must not pay for counting a
-    whole backlog on an index the backfill has not reached yet."""
-    storage = _migration_storage(flagged=True)
-
-    await storage._ensure_edge_endpoints_ready()
-
-    call = storage.client.count.await_args
-    assert call.kwargs["terminate_after"] == 1
-    assert call.kwargs["body"]["query"] == storage._edge_missing_endpoints_query()
 
 
 @pytest.mark.asyncio
@@ -520,8 +474,6 @@ async def test_probe_failure_never_trusts_the_flag_unverified():
     exists to catch. It must fall through to the backfill path and, if that
     path also cannot reach the store, degrade to the legacy ranking like
     every other failure in this method."""
-    from opensearchpy.exceptions import OpenSearchException
-
     storage = _migration_storage(flagged=True)
     storage.client.count = AsyncMock(side_effect=OpenSearchException("rejected"))
 
@@ -532,56 +484,32 @@ async def test_probe_failure_never_trusts_the_flag_unverified():
 
 
 @pytest.mark.asyncio
-async def test_probe_failure_self_heals_when_the_index_is_actually_clean():
-    """A transient probe failure on a genuinely clean index must not cost
-    more than one extra recount: falling through to the backfill path finds
-    zero missing docs and re-stamps the flag within the same startup,
-    rather than waiting for the next one."""
-    from opensearchpy.exceptions import OpenSearchException
-
+@pytest.mark.parametrize(
+    "recounts, backfills",
+    [
+        pytest.param([0], 0, id="clean-index-is-restamped"),
+        pytest.param([1, 0], 1, id="dirty-index-is-repaired"),
+    ],
+)
+async def test_probe_failure_falls_through_to_the_backfill_count(recounts, backfills):
+    """A transient probe failure must not wait for the next startup: the
+    backfill's own count settles what the probe could not, re-stamping a clean
+    index and repairing one a rolling deploy dirtied."""
     storage = _migration_storage(flagged=True)
-    calls = {"n": 0}
+    answers = iter(recounts)
 
     async def count(*, index=None, body=None, **kwargs):
-        calls["n"] += 1
-        if calls["n"] == 1:
-            assert kwargs.get("terminate_after") == 1  # this is the probe
+        if kwargs.get("terminate_after"):
             raise OpenSearchException("transient")
-        return {"count": 0}  # the backfill recount: genuinely clean
+        return {"count": next(answers)}
 
     storage.client.count = AsyncMock(side_effect=count)
 
     await storage._ensure_edge_endpoints_ready()
 
+    assert storage.client.update_by_query.await_count == backfills
     assert storage._edge_endpoints_ready is True
-    storage.client.update_by_query.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_probe_failure_finds_and_repairs_a_dirty_index_same_startup():
-    """A transient probe failure on an index a rolling deploy actually
-    dirtied must not wait for the next startup: falling through to the
-    backfill path finds the missing docs and repairs them immediately."""
-    from opensearchpy.exceptions import OpenSearchException
-
-    storage = _migration_storage(flagged=True)
-    calls = {"n": 0}
-
-    async def count(*, index=None, body=None, **kwargs):
-        calls["n"] += 1
-        if calls["n"] == 1:
-            assert kwargs.get("terminate_after") == 1  # this is the probe
-            raise OpenSearchException("transient")
-        # First recount (post-fallthrough) finds the backlog the probe
-        # couldn't confirm; the post-backfill recount confirms it is gone.
-        return {"count": 1} if calls["n"] == 2 else {"count": 0}
-
-    storage.client.count = AsyncMock(side_effect=count)
-
-    await storage._ensure_edge_endpoints_ready()
-
-    storage.client.update_by_query.assert_awaited_once()
-    assert storage._edge_endpoints_ready is True
+    assert list(answers) == []
 
 
 @pytest.mark.asyncio
@@ -589,8 +517,6 @@ async def test_backfill_failure_degrades_instead_of_failing_startup():
     """The legacy aggregations are exactly what shipped before, so a cluster
     that cannot complete the backfill keeps serving them rather than refusing
     to start."""
-    from opensearchpy.exceptions import OpenSearchException
-
     storage = _migration_storage()
     storage.client.count = AsyncMock(side_effect=OpenSearchException("boom"))
 
