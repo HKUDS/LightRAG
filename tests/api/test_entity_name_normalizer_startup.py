@@ -1,39 +1,46 @@
-"""Validate the environment selection at each actual app startup entry point."""
+"""Pin where the environment selection is resolved at each startup entry point.
+
+Two properties, and each needs its own kind of test:
+
+* *before storage construction* — the selected normalizer must be resolved
+  before ``LightRAG()`` runs. Only an in-process test can pin this: in a
+  subprocess ``LightRAG.__post_init__`` raises the same "unknown normalizer"
+  message a moment later, so the test stays green with the server-side call
+  deleted and proves nothing. ``startup`` (``test_custom_chunker_startup.py``)
+  stubs the constructor, so reaching it at all fails the test.
+* *entry-point discovery* — genuine installed distributions are found without
+  registration. That one needs a real process with a real ``dist-info``.
+"""
 
 import subprocess
 import sys
 
 import pytest
 
+from lightrag import entity_name_normalizer as names
+from tests.api.test_custom_chunker_startup import startup  # noqa: F401
+
 pytestmark = pytest.mark.offline
 
 
-@pytest.mark.parametrize("factory", ["create_app", "get_application"])
-def test_invalid_selection_fails_server_startup(monkeypatch, tmp_path, factory):
+@pytest.fixture
+def selection(monkeypatch):
+    """Select an unresolvable name and drop any cached resolution before/after."""
+    names.get_entity_name_normalizer.cache_clear()
     monkeypatch.setenv("CUSTOM_ENTITY_NAME_NORMALIZER", "missing-normalizer")
-    monkeypatch.setenv("AUTH_ACCOUNTS", "")
-    monkeypatch.setenv("LLM_BINDING", "openai")
-    monkeypatch.setenv("EMBEDDING_BINDING", "openai")
-    monkeypatch.setenv("EMBEDDING_MODEL", "text-embedding-3-small")
-    monkeypatch.setenv("UI_TEMPLATES_DIR", "")
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "from lightrag.api.config import parse_args; "
-            f"from lightrag.api.lightrag_server import {factory}; "
-            f"{factory}(parse_args())",
-            "--working-dir",
-            str(tmp_path / "rag"),
-            "--input-dir",
-            str(tmp_path / "inputs"),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    assert result.returncode != 0
-    assert "unknown normalizer 'missing-normalizer'" in result.stderr
+    monkeypatch.setattr(names, "entry_points", lambda **kwargs: [])
+    yield
+    names.get_entity_name_normalizer.cache_clear()
+
+
+@pytest.mark.parametrize("factory", ["create_app", "get_application"])
+def test_invalid_selection_fails_before_constructor(startup, selection, factory):  # noqa: F811
+    server, args, captured, constructed = startup
+    with pytest.raises(ValueError, match="unknown normalizer 'missing-normalizer'"):
+        getattr(server, factory)(args)
+    # The stubbed constructor records every call: resolving later than the
+    # server code would raise the same message from ``__post_init__`` instead.
+    assert captured == []
 
 
 def test_installed_entry_point_is_discovered_without_registration(
