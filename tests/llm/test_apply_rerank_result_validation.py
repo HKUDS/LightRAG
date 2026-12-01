@@ -31,8 +31,8 @@ async def test_malformed_results_fall_back_to_the_original_documents(rerank_resu
 
 @pytest.mark.parametrize(
     "malformed",
-    [None, {}, {"relevance_score": 0.99}],
-    ids=["null", "empty-object", "score-without-index"],
+    [None, {"content": None, "relevance_score": 0.99}],
+    ids=["null", "no-index-no-text"],
 )
 @pytest.mark.asyncio
 async def test_valid_results_survive_malformed_items(malformed):

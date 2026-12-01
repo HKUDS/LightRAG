@@ -160,6 +160,10 @@ async def _rerank_unusable(query, documents, top_n=None):
     return [{"index": len(documents), "relevance_score": 0.9}]
 
 
+async def _rerank_no_format(query, documents, top_n=None):
+    return [{"relevance_score": 0.9}]
+
+
 @pytest.mark.parametrize(
     "reranker,applied,order",
     [
@@ -167,6 +171,7 @@ async def _rerank_unusable(query, documents, top_n=None):
         pytest.param(_rerank_raises, False, ["c1", "c2"], id="raises"),
         pytest.param(_rerank_empty, False, ["c1", "c2"], id="empty"),
         pytest.param(_rerank_unusable, False, ["c1", "c2"], id="unusable"),
+        pytest.param(_rerank_no_format, False, ["c1", "c2"], id="no-format"),
     ],
 )
 async def test_processing_info_reports_whether_chunks_were_reranked(
