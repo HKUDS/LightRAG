@@ -1230,6 +1230,156 @@ async def _process_json_extraction_result(
     return dict(maybe_nodes), dict(maybe_edges)
 
 
+@dataclass
+class KGRebuildEvidence:
+    """Validated per-chunk records shared by purge classification and rebuilding."""
+
+    report: KGRebuildReport = field(default_factory=KGRebuildReport)
+    chunks: dict[str, dict] = field(default_factory=dict)
+    entities: dict[str, dict[str, list[dict]]] = field(default_factory=dict)
+    relations: dict[str, dict[tuple[str, str], list[dict]]] = field(
+        default_factory=dict
+    )
+
+    async def load(
+        self,
+        chunk_ids: set[str],
+        *,
+        text_chunks_storage: BaseKVStorage,
+        llm_response_cache: BaseKVStorage,
+        global_config: dict,
+        pipeline_status: dict | None,
+        pipeline_status_lock,
+        rebuild_policy: KGRebuildPolicy,
+        doc_status_storage: BaseKVStorage | None,
+    ) -> None:
+        chunk_ids = chunk_ids - self.report.referenced_chunk_ids
+        if not chunk_ids:
+            return
+        extract_rows, chunk_data_by_id = await _load_chunk_extract_rows(
+            llm_response_cache,
+            chunk_ids,
+            text_chunks_storage=text_chunks_storage,
+        )
+
+        # chunk_id -> unparseable initial row to delete before re-extracting it
+        to_reextract: dict[str, str | None] = {}
+        custom_kg_chunk_ids = (
+            await _find_custom_kg_chunks(
+                chunk_data_by_id, extract_rows, doc_status_storage
+            )
+            if rebuild_policy == "best_effort"
+            else set()
+        )
+
+        kg_extraction_validator = global_config.get("kg_extraction_validator")
+
+        async def _finish_cached_chunk(chunk_id, chunk_data, nodes, edges) -> None:
+            # Cached rows hold the raw LLM output, from before the validator ran
+            # (it runs after the cache write), so they get the same hook and the
+            # same core-generated multimodal records as a fresh extraction. A hook
+            # failure fails the rebuild, which is retryable.
+            if kg_extraction_validator is not None:
+                nodes, edges = await _apply_kg_extraction_validator(
+                    kg_extraction_validator, chunk_id, chunk_data, nodes, edges
+                )
+            _inject_multimodal_records(chunk_id, chunk_data, nodes, edges)
+            self.entities[chunk_id] = nodes
+            self.relations[chunk_id] = edges
+
+        for chunk_id in sorted(chunk_ids):
+            chunk_data = chunk_data_by_id.get(chunk_id)
+            if chunk_data is None:
+                # No chunk text: nothing to parse or re-extract from.
+                self.report.missing_cache_chunk_ids.add(chunk_id)
+                continue
+            entries = extract_rows.get(chunk_id, [])
+            nodes: dict[str, list[dict]] = defaultdict(list)
+            edges: dict[tuple[str, str], list[dict]] = defaultdict(list)
+
+            if rebuild_policy == "rollback":
+                present = [(key, row) for key, row in entries if row is not None]
+                if not present:
+                    self.report.missing_cache_chunk_ids.add(chunk_id)
+                    continue
+                try:
+                    for _, row in present:
+                        _merge_chunk_records(
+                            nodes,
+                            edges,
+                            *await _parse_extract_row(
+                                text_chunks_storage, row, chunk_id, chunk_data
+                            ),
+                        )
+                except Exception as e:
+                    self.report.unusable_cache_chunk_ids.add(chunk_id)
+                    status_message = f"Failed to parse cached extraction result for chunk {chunk_id}: {e}"
+                    logger.warning(status_message)
+                    PipelineStatusLogger(pipeline_status).log(status_message)
+                await _finish_cached_chunk(chunk_id, chunk_data, nodes, edges)
+                continue
+
+            if chunk_id in custom_kg_chunk_ids:
+                # User-supplied content: never sent to the LLM on someone else's
+                # deletion. Its objects fall back like any unattested object.
+                self.report.missing_cache_chunk_ids.add(chunk_id)
+                continue
+            initial_key, initial_row = entries[0] if entries else (None, None)
+            if initial_row is None or _is_gleaning_extract_row(initial_row):
+                to_reextract[chunk_id] = None
+                continue
+            try:
+                _merge_chunk_records(
+                    nodes,
+                    edges,
+                    *await _parse_extract_row(
+                        text_chunks_storage, initial_row, chunk_id, chunk_data
+                    ),
+                )
+            except Exception as e:
+                logger.warning(
+                    f"Unparseable initial extraction row {initial_key} for chunk "
+                    f"{chunk_id}; re-extracting: {e}"
+                )
+                to_reextract[chunk_id] = initial_key
+                continue
+            for gleaning_key, gleaning_row in entries[1:]:
+                if gleaning_row is None:
+                    continue  # lost gleaning: accepted, see the contract
+                try:
+                    _merge_chunk_records(
+                        nodes,
+                        edges,
+                        *await _parse_extract_row(
+                            text_chunks_storage, gleaning_row, chunk_id, chunk_data
+                        ),
+                    )
+                except Exception as e:
+                    logger.warning(
+                        f"Ignoring unparseable gleaning row {gleaning_key} for chunk "
+                        f"{chunk_id}: {e}"
+                    )
+            await _finish_cached_chunk(chunk_id, chunk_data, nodes, edges)
+
+        if to_reextract:
+            reextracted = await _reextract_chunks(
+                to_reextract,
+                chunk_data_by_id,
+                extract_rows,
+                text_chunks_storage=text_chunks_storage,
+                llm_response_cache=llm_response_cache,
+                global_config=global_config,
+                pipeline_status=pipeline_status,
+                pipeline_status_lock=pipeline_status_lock,
+            )
+            for chunk_id, (nodes, edges) in reextracted.items():
+                self.entities[chunk_id] = nodes
+                self.relations[chunk_id] = edges
+            self.report.reextracted_chunk_ids.update(reextracted)
+        self.chunks.update(chunk_data_by_id)
+        self.report.referenced_chunk_ids.update(chunk_ids)
+
+
 async def rebuild_knowledge_from_chunks(
     entities_to_rebuild: dict[str, list[str]],
     relationships_to_rebuild: dict[tuple[str, str], list[str]],
@@ -1245,6 +1395,7 @@ async def rebuild_knowledge_from_chunks(
     relation_chunks_storage: BaseKVStorage | None = None,
     rebuild_policy: KGRebuildPolicy = "best_effort",
     doc_status_storage: BaseKVStorage | None = None,
+    evidence: KGRebuildEvidence | None = None,
 ) -> KGRebuildReport:
     """Rebuild entities and relations from their surviving chunks' extractions.
 
@@ -1282,6 +1433,8 @@ async def rebuild_knowledge_from_chunks(
             ``best_effort`` policy may re-extract (``LightRAG._build_global_config``).
         entity_chunks_storage / relation_chunks_storage: chunk tracking.
         rebuild_policy: see above.
+        evidence: records already read during this purge, including results
+            of re-extraction when the extraction cache is disabled.
         doc_status_storage: tells ``ainsert_custom_kg`` chunks from pipeline
             chunks on backends that do not keep the chunk row's ``source_id``
             (see ``_find_custom_kg_chunks``). Pass it whenever the
@@ -1290,7 +1443,9 @@ async def rebuild_knowledge_from_chunks(
     if rebuild_policy not in ("best_effort", "rollback"):
         raise ValueError(f"Unsupported KG rebuild policy: {rebuild_policy}")
 
-    report = KGRebuildReport()
+    if evidence is None:
+        evidence = KGRebuildEvidence()
+    report = evidence.report
     if not entities_to_rebuild and not relationships_to_rebuild:
         return report
 
@@ -1312,141 +1467,28 @@ async def rebuild_knowledge_from_chunks(
         all_referenced_chunk_ids.update(chunk_ids)
     for chunk_ids in relationships_to_rebuild.values():
         all_referenced_chunk_ids.update(chunk_ids)
-    report.referenced_chunk_ids.update(all_referenced_chunk_ids)
 
     await _publish(
         f"Rebuilding knowledge from {len(all_referenced_chunk_ids)} cached chunk "
         "extractions (parallel processing)"
     )
 
-    extract_rows, chunk_data_by_id = await _load_chunk_extract_rows(
-        llm_response_cache,
+    await evidence.load(
         all_referenced_chunk_ids,
         text_chunks_storage=text_chunks_storage,
+        llm_response_cache=llm_response_cache,
+        global_config=global_config,
+        pipeline_status=pipeline_status,
+        pipeline_status_lock=pipeline_status_lock,
+        rebuild_policy=rebuild_policy,
+        doc_status_storage=doc_status_storage,
     )
-
-    # chunk_id -> {entity_name: [entity_data]} / {(src, tgt): [relationship_data]}
-    chunk_entities: dict[str, dict[str, list[dict]]] = {}
-    chunk_relationships: dict[str, dict[tuple[str, str], list[dict]]] = {}
-    # chunk_id -> unparseable initial row to delete before re-extracting it
-    to_reextract: dict[str, str | None] = {}
-    custom_kg_chunk_ids = (
-        await _find_custom_kg_chunks(chunk_data_by_id, extract_rows, doc_status_storage)
-        if rebuild_policy == "best_effort"
-        else set()
-    )
-
-    kg_extraction_validator = global_config.get("kg_extraction_validator")
-
-    async def _finish_cached_chunk(chunk_id, chunk_data, nodes, edges) -> None:
-        # Cached rows hold the raw LLM output, from before the validator ran
-        # (it runs after the cache write), so they get the same hook and the
-        # same core-generated multimodal records as a fresh extraction. A hook
-        # failure fails the rebuild, which is retryable.
-        if kg_extraction_validator is not None:
-            nodes, edges = await _apply_kg_extraction_validator(
-                kg_extraction_validator, chunk_id, chunk_data, nodes, edges
-            )
-        _inject_multimodal_records(chunk_id, chunk_data, nodes, edges)
-        chunk_entities[chunk_id] = nodes
-        chunk_relationships[chunk_id] = edges
-
-    for chunk_id in sorted(all_referenced_chunk_ids):
-        chunk_data = chunk_data_by_id.get(chunk_id)
-        if chunk_data is None:
-            # No chunk text: nothing to parse or re-extract from.
-            report.missing_cache_chunk_ids.add(chunk_id)
-            continue
-        entries = extract_rows.get(chunk_id, [])
-        nodes: dict[str, list[dict]] = defaultdict(list)
-        edges: dict[tuple[str, str], list[dict]] = defaultdict(list)
-
-        if rebuild_policy == "rollback":
-            present = [(key, row) for key, row in entries if row is not None]
-            if not present:
-                report.missing_cache_chunk_ids.add(chunk_id)
-                continue
-            try:
-                for _, row in present:
-                    _merge_chunk_records(
-                        nodes,
-                        edges,
-                        *await _parse_extract_row(
-                            text_chunks_storage, row, chunk_id, chunk_data
-                        ),
-                    )
-            except Exception as e:
-                report.unusable_cache_chunk_ids.add(chunk_id)
-                status_message = f"Failed to parse cached extraction result for chunk {chunk_id}: {e}"
-                logger.warning(status_message)
-                status_logger.log(status_message)
-            await _finish_cached_chunk(chunk_id, chunk_data, nodes, edges)
-            continue
-
-        if chunk_id in custom_kg_chunk_ids:
-            # User-supplied content: never sent to the LLM on someone else's
-            # deletion. Its objects fall back like any unattested object.
-            report.missing_cache_chunk_ids.add(chunk_id)
-            continue
-        initial_key, initial_row = entries[0] if entries else (None, None)
-        if initial_row is None or _is_gleaning_extract_row(initial_row):
-            to_reextract[chunk_id] = None
-            continue
-        try:
-            _merge_chunk_records(
-                nodes,
-                edges,
-                *await _parse_extract_row(
-                    text_chunks_storage, initial_row, chunk_id, chunk_data
-                ),
-            )
-        except Exception as e:
-            logger.warning(
-                f"Unparseable initial extraction row {initial_key} for chunk "
-                f"{chunk_id}; re-extracting: {e}"
-            )
-            to_reextract[chunk_id] = initial_key
-            continue
-        for gleaning_key, gleaning_row in entries[1:]:
-            if gleaning_row is None:
-                continue  # lost gleaning: accepted, see the contract
-            try:
-                _merge_chunk_records(
-                    nodes,
-                    edges,
-                    *await _parse_extract_row(
-                        text_chunks_storage, gleaning_row, chunk_id, chunk_data
-                    ),
-                )
-            except Exception as e:
-                logger.warning(
-                    f"Ignoring unparseable gleaning row {gleaning_key} for chunk "
-                    f"{chunk_id}: {e}"
-                )
-        await _finish_cached_chunk(chunk_id, chunk_data, nodes, edges)
-
-    if to_reextract:
-        reextracted = await _reextract_chunks(
-            to_reextract,
-            chunk_data_by_id,
-            extract_rows,
-            text_chunks_storage=text_chunks_storage,
-            llm_response_cache=llm_response_cache,
-            global_config=global_config,
-            pipeline_status=pipeline_status,
-            pipeline_status_lock=pipeline_status_lock,
-            publish=_publish,
-        )
-        for chunk_id, (nodes, edges) in reextracted.items():
-            chunk_entities[chunk_id] = nodes
-            chunk_relationships[chunk_id] = edges
-        report.reextracted_chunk_ids.update(reextracted)
 
     if report.missing_cache_chunk_ids:
         await _publish(
             f"Extraction evidence unavailable for "
             f"{len(report.missing_cache_chunk_ids)} of "
-            f"{len(all_referenced_chunk_ids)} referenced chunk(s) (no cache row "
+            f"{len(report.referenced_chunk_ids)} referenced chunk(s) (no cache row "
             "to read, or a custom KG / missing chunk that is never re-extracted); "
             "rebuild may use structural fallback",
             logging.WARNING,
@@ -1477,14 +1519,14 @@ async def rebuild_knowledge_from_chunks(
                         entities_vdb=entities_vdb,
                         entity_name=entity_name,
                         chunk_ids=chunk_ids,
-                        chunk_entities=chunk_entities,
+                        chunk_entities=evidence.entities,
                         llm_response_cache=llm_response_cache,
                         global_config=global_config,
                         entity_chunks_storage=entity_chunks_storage,
-                        chunk_data_by_id=chunk_data_by_id,
+                        chunk_data_by_id=evidence.chunks,
                         structural_fallback=structural_fallback,
                         summarize_from_edges=_named_as_endpoint(
-                            entity_name, chunk_ids, chunk_relationships
+                            entity_name, chunk_ids, evidence.relations
                         ),
                     )
                     rebuilt_entities_count += 1
@@ -1515,12 +1557,12 @@ async def rebuild_knowledge_from_chunks(
                         src=src,
                         tgt=tgt,
                         chunk_ids=chunk_ids,
-                        chunk_relationships=chunk_relationships,
+                        chunk_relationships=evidence.relations,
                         llm_response_cache=llm_response_cache,
                         global_config=global_config,
                         relation_chunks_storage=relation_chunks_storage,
                         entity_chunks_storage=entity_chunks_storage,
-                        chunk_data_by_id=chunk_data_by_id,
+                        chunk_data_by_id=evidence.chunks,
                         structural_fallback=structural_fallback,
                     )
                     rebuilt_relationships_count += 1
@@ -1778,7 +1820,6 @@ async def _reextract_chunks(
     global_config: dict[str, Any],
     pipeline_status: dict | None,
     pipeline_status_lock,
-    publish: Callable[..., Awaitable[None]],
 ) -> dict[str, tuple[dict, dict]]:
     """Run surviving chunks whose initial extraction is missing through
     ``extract_entities`` and return their records.
@@ -1797,12 +1838,16 @@ async def _reextract_chunks(
     sample = ", ".join(doc_ids[:_REBUILD_SUMMARY_SAMPLE])
     if len(doc_ids) > _REBUILD_SUMMARY_SAMPLE:
         sample += f" (+{len(doc_ids) - _REBUILD_SUMMARY_SAMPLE} more)"
-    await publish(
+    message = (
         f"Re-extracting {len(to_reextract)} surviving chunk(s) whose initial "
         f"extraction cache is missing or unusable, from document(s): {sample}. "
-        "Reprocess these documents if the knowledge graph lost facts.",
-        logging.WARNING,
+        "Reprocess these documents if the knowledge graph lost facts."
     )
+    logger.warning(message)
+    if pipeline_status is not None and pipeline_status_lock is not None:
+        async with pipeline_status_lock:
+            pipeline_status["latest_message"] = message
+            append_pipeline_history(pipeline_status, message)
 
     stale_rows = [key for key in to_reextract.values() if key]
     if stale_rows:
@@ -3425,6 +3470,129 @@ async def _merge_edges_then_upsert(
         else:  # In FIFO mode, keep all edges - truncation happens at source_ids level only
             edges_data = list(edges_data)
 
+        async def merge_endpoints(edge_description: str, edge_file_path: str) -> None:
+            """Record the incoming chunks for each endpoint before returning the edge."""
+            entity_limit = global_config.get("max_source_ids_per_entity")
+            for name in (src_id, tgt_id):
+                existing_node = await knowledge_graph_inst.get_node(name)
+                tracking_changed = False
+                if existing_node is None:
+                    endpoint_chunks = full_source_ids
+                    node_data = {
+                        "entity_id": name,
+                        "description": edge_description,
+                        "entity_type": "UNKNOWN",
+                        "file_path": edge_file_path,
+                        "created_at": int(time.time()),
+                        "truncate": "",
+                    }
+                else:
+                    node_data = existing_node
+                    row = None
+                    if entity_chunks_storage is not None:
+                        row = await entity_chunks_storage.get_by_id(name)
+                    # An empty tracking row is authoritative. Only this batch's
+                    # records attest the endpoint anew, even when the edge is capped.
+                    if has_chunk_tracking_row(row):
+                        baseline = row["chunk_ids"]
+                    else:
+                        previous = existing_node.get("source_id")
+                        baseline = previous.split(GRAPH_FIELD_SEP) if previous else []
+                    endpoint_chunks = merge_source_ids(baseline, new_source_ids)
+                    if (
+                        entity_chunks_storage is not None
+                        and endpoint_chunks != baseline
+                    ):
+                        await entity_chunks_storage.upsert(
+                            {
+                                name: {
+                                    "chunk_ids": endpoint_chunks,
+                                    "count": len(endpoint_chunks),
+                                }
+                            }
+                        )
+                        tracking_changed = True
+
+                endpoint_source_id = GRAPH_FIELD_SEP.join(
+                    apply_source_ids_limit(
+                        endpoint_chunks,
+                        entity_limit,
+                        limit_method,
+                        identifier=f"`{name}`",
+                    )
+                )
+                update_node = (
+                    existing_node is None
+                    or endpoint_source_id != existing_node.get("source_id", "")
+                )
+                if update_node:
+                    node_data = {**node_data, "source_id": endpoint_source_id}
+                    # Verify vector content before publishing the corresponding node.
+                    if entity_vdb is not None:
+                        content = _truncate_vdb_content(
+                            f"{name}\n{node_data.get('description', '')}",
+                            global_config,
+                            f"entity:{name}",
+                        )
+                        vdb_data = {
+                            compute_mdhash_id(name, prefix="ent-"): {
+                                "content": content,
+                                "entity_name": name,
+                                "source_id": endpoint_source_id,
+                                "entity_type": node_data.get("entity_type", "UNKNOWN"),
+                                "file_path": node_data.get(
+                                    "file_path", "unknown_source"
+                                ),
+                            }
+                        }
+                    await knowledge_graph_inst.upsert_node(name, node_data=node_data)
+                    if (
+                        existing_node is None
+                        and entity_chunks_storage is not None
+                        and endpoint_chunks
+                    ):
+                        await entity_chunks_storage.upsert(
+                            {
+                                name: {
+                                    "chunk_ids": endpoint_chunks,
+                                    "count": len(endpoint_chunks),
+                                }
+                            }
+                        )
+                    if entity_vdb is not None:
+                        await safe_vdb_operation_with_exception(
+                            operation=lambda payload=vdb_data: entity_vdb.upsert(
+                                payload
+                            ),
+                            operation_name="added_entity_upsert"
+                            if existing_node is None
+                            else "existing_entity_update",
+                            entity_name=f"{name} [relation:{relation_key}]",
+                            max_retries=3,
+                            retry_delay=0.1,
+                            timeout_seconds=_get_relationship_vdb_timeout_seconds(
+                                global_config
+                            ),
+                            log_start=False,
+                            success_log_threshold_seconds=5.0,
+                        )
+
+                if existing_node is None and added_entities is not None:
+                    added_entities.append(
+                        {
+                            "entity_name": name,
+                            "entity_type": "UNKNOWN",
+                            "description": edge_description,
+                            "source_id": endpoint_source_id,
+                            "file_path": edge_file_path,
+                            "created_at": node_data["created_at"],
+                        }
+                    )
+                elif existing_node is not None and (tracking_changed or update_node):
+                    message = f"Chunks appended from relation: `{name}`"
+                    logger.info(message)
+                    status_logger.log(message)
+
         # 5. Check if we need to skip summary due to source_ids limit
         if (
             limit_method == SOURCE_IDS_LIMIT_METHOD_KEEP
@@ -3436,8 +3604,11 @@ async def _merge_edges_then_upsert(
                     f"Skipped `{src_id}`~`{tgt_id}`: KEEP old chunks "
                     f"{len(existing_full_source_ids)}/{len(full_source_ids)} (limit {max_source_limit})"
                 )
-                existing_edge_data = dict(already_edge)
-                return existing_edge_data
+                await merge_endpoints(
+                    already_edge.get("description", ""),
+                    already_edge.get("file_path", ""),
+                )
+                return dict(already_edge)
             else:
                 logger.error(
                     f"Internal Error: already_node missing for `{src_id}`~`{tgt_id}`"
@@ -3658,219 +3829,7 @@ async def _merge_edges_then_upsert(
         else:
             logger.debug(status_message)
 
-        # 11. Update both graph and vector db.
-        for need_insert_id in [src_id, tgt_id]:
-            # Optimization: Use get_node instead of has_node + get_node
-            existing_node = await knowledge_graph_inst.get_node(need_insert_id)
-
-            if existing_node is None:
-                # Node doesn't exist - create new node
-                node_created_at = int(time.time())
-                node_data = {
-                    "entity_id": need_insert_id,
-                    "source_id": source_id,
-                    "description": description,
-                    "entity_type": "UNKNOWN",
-                    "file_path": file_path,
-                    "created_at": node_created_at,
-                    "truncate": "",
-                }
-
-                # Construct and verify the VDB payload BEFORE the first
-                # graph mutation: if truncation fails (a deterministic,
-                # non-retryable content-shape problem), nothing has been
-                # written yet. The actual VDB I/O call still happens after
-                # the graph write below.
-                vdb_data = None
-                if entity_vdb is not None:
-                    entity_vdb_id = compute_mdhash_id(need_insert_id, prefix="ent-")
-                    entity_content = _truncate_vdb_content(
-                        f"{need_insert_id}\n{description}",
-                        global_config,
-                        f"entity:{need_insert_id}",
-                    )
-                    vdb_data = {
-                        entity_vdb_id: {
-                            "content": entity_content,
-                            "entity_name": need_insert_id,
-                            "source_id": source_id,
-                            "entity_type": "UNKNOWN",
-                            "file_path": file_path,
-                        }
-                    }
-
-                await knowledge_graph_inst.upsert_node(
-                    need_insert_id, node_data=node_data
-                )
-
-                # Update entity_chunks_storage for the newly created entity
-                if entity_chunks_storage is not None:
-                    chunk_ids = [chunk_id for chunk_id in full_source_ids if chunk_id]
-                    if chunk_ids:
-                        await entity_chunks_storage.upsert(
-                            {
-                                need_insert_id: {
-                                    "chunk_ids": chunk_ids,
-                                    "count": len(chunk_ids),
-                                }
-                            }
-                        )
-
-                if entity_vdb is not None:
-                    await safe_vdb_operation_with_exception(
-                        operation=lambda payload=vdb_data: entity_vdb.upsert(payload),
-                        operation_name="added_entity_upsert",
-                        entity_name=f"{need_insert_id} [relation:{relation_key}]",
-                        max_retries=3,
-                        retry_delay=0.1,
-                        timeout_seconds=_get_relationship_vdb_timeout_seconds(
-                            global_config
-                        ),
-                        log_start=False,
-                        success_log_threshold_seconds=5.0,
-                    )
-
-                # Track entities added during edge processing
-                if added_entities is not None:
-                    added_entities.append(
-                        {
-                            "entity_name": need_insert_id,
-                            "entity_type": "UNKNOWN",
-                            "description": description,
-                            "source_id": source_id,
-                            "file_path": file_path,
-                            "created_at": node_created_at,
-                        }
-                    )
-            else:
-                # Node exists - update its source_ids by merging with new source_ids
-                updated = False  # Track if any update occurred
-
-                # 1. Get existing full source_ids from entity_chunks_storage
-                existing_full_source_ids = []
-                has_tracking_row = False
-                if entity_chunks_storage is not None:
-                    stored_chunks = await entity_chunks_storage.get_by_id(
-                        need_insert_id
-                    )
-                    # Row presence by schema, never list truthiness (see
-                    # has_chunk_tracking_row): a present-but-empty row is
-                    # authoritative and must NOT be reseeded from the graph
-                    # node's possibly-stale source_id.
-                    has_tracking_row = has_chunk_tracking_row(stored_chunks)
-                    if has_tracking_row:
-                        existing_full_source_ids = [
-                            chunk_id
-                            for chunk_id in stored_chunks.get("chunk_ids", [])
-                            if chunk_id
-                        ]
-
-                # If no tracking row exists at all, fall back to graph database
-                if not has_tracking_row:
-                    if existing_node.get("source_id"):
-                        existing_full_source_ids = existing_node["source_id"].split(
-                            GRAPH_FIELD_SEP
-                        )
-
-                # 2. Merge with new source_ids from this relationship
-                new_source_ids_from_relation = [
-                    chunk_id for chunk_id in source_ids if chunk_id
-                ]
-                merged_full_source_ids = merge_source_ids(
-                    existing_full_source_ids, new_source_ids_from_relation
-                )
-
-                # 3. Save merged full list to entity_chunks_storage (conditional)
-                if (
-                    entity_chunks_storage is not None
-                    and merged_full_source_ids != existing_full_source_ids
-                ):
-                    updated = True
-                    await entity_chunks_storage.upsert(
-                        {
-                            need_insert_id: {
-                                "chunk_ids": merged_full_source_ids,
-                                "count": len(merged_full_source_ids),
-                            }
-                        }
-                    )
-
-                # 4. Apply source_ids limit for graph and vector db
-                limit_method = global_config.get(
-                    "source_ids_limit_method", SOURCE_IDS_LIMIT_METHOD_KEEP
-                )
-                max_source_limit = global_config.get("max_source_ids_per_entity")
-                limited_source_ids = apply_source_ids_limit(
-                    merged_full_source_ids,
-                    max_source_limit,
-                    limit_method,
-                    identifier=f"`{need_insert_id}`",
-                )
-
-                # 5. Update graph database and vector database with limited source_ids (conditional)
-                limited_source_id_str = GRAPH_FIELD_SEP.join(limited_source_ids)
-
-                if limited_source_id_str != existing_node.get("source_id", ""):
-                    updated = True
-                    updated_node_data = {
-                        **existing_node,
-                        "source_id": limited_source_id_str,
-                    }
-
-                    # Construct and verify the VDB payload BEFORE the first
-                    # graph mutation: if truncation fails, nothing has been
-                    # written yet. The actual VDB I/O call still happens
-                    # after the graph write below.
-                    vdb_data = None
-                    if entity_vdb is not None:
-                        entity_vdb_id = compute_mdhash_id(need_insert_id, prefix="ent-")
-                        entity_content = _truncate_vdb_content(
-                            f"{need_insert_id}\n{existing_node.get('description', '')}",
-                            global_config,
-                            f"entity:{need_insert_id}",
-                        )
-                        vdb_data = {
-                            entity_vdb_id: {
-                                "content": entity_content,
-                                "entity_name": need_insert_id,
-                                "source_id": limited_source_id_str,
-                                "entity_type": existing_node.get(
-                                    "entity_type", "UNKNOWN"
-                                ),
-                                "file_path": existing_node.get(
-                                    "file_path", "unknown_source"
-                                ),
-                            }
-                        }
-
-                    await knowledge_graph_inst.upsert_node(
-                        need_insert_id, node_data=updated_node_data
-                    )
-
-                    # Update vector database
-                    if entity_vdb is not None:
-                        await safe_vdb_operation_with_exception(
-                            operation=lambda payload=vdb_data: entity_vdb.upsert(
-                                payload
-                            ),
-                            operation_name="existing_entity_update",
-                            entity_name=f"{need_insert_id} [relation:{relation_key}]",
-                            max_retries=3,
-                            retry_delay=0.1,
-                            timeout_seconds=_get_relationship_vdb_timeout_seconds(
-                                global_config
-                            ),
-                            log_start=False,
-                            success_log_threshold_seconds=5.0,
-                        )
-
-                # 6. Log once at the end if any update occurred
-                if updated:
-                    status_message = (
-                        f"Chunks appended from relation: `{need_insert_id}`"
-                    )
-                    logger.info(status_message)
-                    status_logger.log(status_message)
+        await merge_endpoints(description, file_path)
 
         edge_created_at = int(time.time())
 
