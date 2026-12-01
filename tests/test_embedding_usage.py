@@ -119,19 +119,20 @@ async def test_counter_is_reported_once_per_verdict(
     [
         "near-limit-text",
         "caller-tracks-usage",
+        "caller-positional-tracker",
         "caller-bound-tracker",
         "function-reports-nothing",
     ],
 )
 async def test_calls_that_cannot_be_compared_are_left_alone(lightrag_log_records, case):
     provider = _Provider(1.5)
-    batch, call_options, func = _BATCH, {}, provider
+    batch, call_args, call_options, func = _BATCH, (), {}, provider
     caller_usage = []
     if case == "near-limit-text":
         # 51 local tokens is over half the limit: a truncating provider would
         # report the truncated size, so the whole call is excluded.
         batch = ["x" * 20, "x" * 51]
-    elif case in ("caller-tracks-usage", "caller-bound-tracker"):
+    elif case.startswith("caller-"):
 
         class _CallerTracker:
             def add_usage(self, counts):
@@ -139,6 +140,8 @@ async def test_calls_that_cannot_be_compared_are_left_alone(lightrag_log_records
 
         if case == "caller-tracks-usage":
             call_options = {"token_tracker": _CallerTracker()}
+        elif case == "caller-positional-tracker":
+            call_args = (_CallerTracker(),)
         else:
             # Bound to the function itself, so no call ever passes it.
             func = partial(provider.__call__, token_tracker=_CallerTracker())
@@ -149,7 +152,7 @@ async def test_calls_that_cannot_be_compared_are_left_alone(lightrag_log_records
 
     embedding = _embedding(func)
     for _ in range(4):
-        await embedding(batch, **call_options)
+        await embedding(batch, *call_args, **call_options)
 
     assert _reports(lightrag_log_records) == []
     assert embedding.usage_monitor.last_ratio is None

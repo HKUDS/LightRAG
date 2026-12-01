@@ -977,8 +977,12 @@ class EmbeddingFunc:
         # the caller tracks usage itself or the function cannot report it.
         usage = None
         monitor = self.usage_monitor
+        # More than one positional argument may already bind ``token_tracker``
+        # by position, so only the plain ``func(texts, **kwargs)`` call shape
+        # is given a collector.
         if (
             monitor is not None
+            and len(args) <= 1
             and "token_tracker" not in kwargs
             and monitor.wants_sample()
         ):
