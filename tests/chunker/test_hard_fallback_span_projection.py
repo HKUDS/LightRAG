@@ -14,6 +14,8 @@ that case, and its explicit fail-fast/soft-drop rules.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from lightrag.exceptions import ChunkBlockMatchError
@@ -48,11 +50,13 @@ def test_document_budget_includes_prefix_and_keeps_content_tokens_and_spans():
     text = "工单驳回"
     parent = {"content": text, "_source_span": {"start": 0, "end": len(text)}}
     short = {"content": "回", "_source_span": {"start": 3, "end": 4}}
+    risk_checked = []
     embedding = EmbeddingFunc(
         embedding_dim=1,
         func=lambda: None,
         tokenizer=CountOnly(),
         document_prefix="D:",
+        usage_monitor=SimpleNamespace(check_limit_risk=risk_checked.append),
     )
 
     children = enforce_chunk_token_limit_before_embedding(
@@ -70,6 +74,9 @@ def test_document_budget_includes_prefix_and_keeps_content_tokens_and_spans():
         ("驳回", 2, {"start": 2, "end": 4}),
         ("回", 1, {"start": 3, "end": 4}),
     ]
+    # Every emitted chunk's embedding count (prefix included) goes to the
+    # at-risk check, split or not.
+    assert risk_checked == [4, 4, 3]
 
 
 @pytest.mark.parametrize(("limit", "expected_chunks"), [(27, 1), (26, 2)])

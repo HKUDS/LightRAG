@@ -11,6 +11,8 @@ actual candidate substring.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from lightrag.operate import _truncate_vdb_content
@@ -77,15 +79,19 @@ def test_oversized_content_is_truncated_to_an_independently_verified_prefix(
 ):
     tok = _tok()
     gc = {"embedding_token_limit": limit, "tokenizer": tok}
+    risk_checked = []
     if prefix:
         gc["embedding_func"] = EmbeddingFunc(
             embedding_dim=1,
             func=lambda: None,
             tokenizer=_CountOnly(),
             document_prefix=prefix,
+            usage_monitor=SimpleNamespace(check_limit_risk=risk_checked.append),
         )
     out = _truncate_vdb_content(content, gc, "entity:x")
     assert out == expected
+    # The kept payload's embedding count goes to the at-risk check.
+    assert risk_checked == ([limit] if prefix else [])
     assert len(tok.encode((prefix or "") + out)) <= limit
 
 

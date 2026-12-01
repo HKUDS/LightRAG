@@ -668,6 +668,29 @@ The model-name and fallback steps load a `tiktoken` encoding (`cl100k_base` for
 OpenAI embedding models and for the fallback). An offline deployment needs it
 in the tiktoken cache: `lightrag-download-cache` fetches it.
 
+At startup LightRAG logs both tokenizers and how the embedding counter was
+selected (`Tokenizers: content=...; embedding limit counter=... (selected by: ...)`).
+
+When a limit is set, LightRAG also checks the counter against the token usage
+the provider reports:
+
+- After about 20,000 tokens it logs the ratio (provider tokens / local tokens)
+  once, at INFO. A ratio above 1 means the local counter under-counts.
+- It warns only when a text is actually at risk: one whose local count times
+  the worst ratio observed exceeds the limit, so the provider may reject or
+  truncate it. The warning gives the ratio and a lower `max_token_size` that
+  compensates for it. At most one warning is logged per 10 minutes, with the
+  number of texts at risk since the last one.
+- The check only reports; it never changes the limit. It compares calls whose
+  texts are all at most half the limit, and after the first report it samples
+  one call in 16.
+
+The `openai`, `azure_openai` and `ollama` bindings report usage. A custom
+embedding function takes part by calling
+`lightrag.embedding_usage.report_embedding_usage(n)` after each successful
+response, with the provider's input token count for the batch. The call is a
+no-op when nothing is collecting, so it is safe to leave in unconditionally.
+
 > **Pitfall — switching embedding models**: existing vectors do not match the new model's space, and nothing re-embeds them. Run `lightrag-rebuild-vdb` with the new embedding configuration; it drops each vector storage and rebuilds it from the knowledge graph and `text_chunks`, which are the authoritative sources. Do NOT clear the data directory — that destroys the graph the rebuild reads from. See [Switching embedding models](#switching-embedding-models).
 
 ### Embedding Function Return Contract

@@ -359,6 +359,8 @@ def _truncate_vdb_content(content: str, global_config: dict, content_label: str)
             if embedding_func is not None
             else tokenizer.truncate_by_token_limit(content, threshold)
         )
+        if embedding_func is not None:
+            embedding_func.check_limit_risk(span.token_count)
     except TokenBudgetError as e:
         # Only possible if even the first Unicode code point can't fit the
         # embedding model's own context limit — not a real-world budget.

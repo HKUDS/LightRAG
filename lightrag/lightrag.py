@@ -216,6 +216,7 @@ from lightrag.utils import (
     mark_cancellation_deferred,
     TiktokenTokenizer,
     EmbeddingFunc,
+    describe_token_counter,
     always_get_an_event_loop,
     compute_mdhash_id,
     priority_limit_async_func_call,
@@ -248,6 +249,7 @@ from lightrag.types import KnowledgeGraph
 from dotenv import load_dotenv
 from lightrag.pipeline import _PipelineMixin
 from lightrag.kg.factory import get_storage_class
+from lightrag.embedding_usage import EmbeddingUsageMonitor
 from lightrag.addon_params import (
     ObservableAddonParams,
     normalize_addon_params,
@@ -2163,15 +2165,38 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     "Embedding tokenizer is configured without a positive max_token_size; "
                     "the embedding token limit is disabled."
                 )
+            embedding_counter_note = "not used (no embedding token limit)"
             if explicit_embedding_tokenizer or (
                 embedding_max_token_size and embedding_max_token_size > 0
             ):
+                (
+                    embedding_counter,
+                    counter_source,
+                ) = self.embedding_func._resolve_tokenizer_with_source(
+                    injected_content_tokenizer
+                )
+                has_limit = bool(
+                    embedding_max_token_size and embedding_max_token_size > 0
+                )
                 self.embedding_func = replace(
                     self.embedding_func,
-                    tokenizer=self.embedding_func.resolve_tokenizer(
-                        injected_content_tokenizer
-                    ),
+                    tokenizer=embedding_counter,
+                    # Without a limit nothing is enforced, so nothing is checked.
+                    usage_monitor=EmbeddingUsageMonitor(
+                        embedding_max_token_size, self.embedding_func.model_name
+                    )
+                    if has_limit
+                    else None,
                 )
+                embedding_counter_note = (
+                    f"{describe_token_counter(embedding_counter)} "
+                    f"(selected by: {counter_source}), "
+                    f"limit={embedding_max_token_size if has_limit else 'none'}"
+                )
+            logger.info(
+                f"Tokenizers: content={describe_token_counter(self.tokenizer)}; "
+                f"embedding limit counter={embedding_counter_note}"
+            )
 
         # Fix global_config now
         global_config = self._build_global_config()
@@ -3439,6 +3464,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                                 chunk_preview=content,
                                 limit_name="the embedding token limit",
                             )
+                        if embedding is not None:
+                            embedding.check_limit_risk(embedding_count)
                     counts[chunk_id] = count
                 return counts
 

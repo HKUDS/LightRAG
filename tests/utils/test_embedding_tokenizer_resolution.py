@@ -18,18 +18,36 @@ class CharacterCounter:
 
 
 @pytest.mark.parametrize(
-    "spec,model,use_injected,expected",
+    "spec,model,use_injected,expected,source",
     [
-        ("tiktoken:o200k_base", "text-embedding-3-large", True, "o200k_base"),
-        ("tiktoken-model:gpt-4o-mini", "text-embedding-3-large", True, "o200k_base"),
-        (None, "text-embedding-3-large", True, "cl100k_base"),
-        (None, "encoder-with-no-tiktoken-mapping", True, "character"),
-        (None, "encoder-with-no-tiktoken-mapping", False, "cl100k_base"),
+        (
+            "tiktoken:o200k_base",
+            "text-embedding-3-large",
+            True,
+            "o200k_base",
+            "explicit spec",
+        ),
+        (
+            "tiktoken-model:gpt-4o-mini",
+            "text-embedding-3-large",
+            True,
+            "o200k_base",
+            "explicit spec",
+        ),
+        (None, "text-embedding-3-large", True, "cl100k_base", "embedding model name"),
+        (
+            None,
+            "encoder-with-no-tiktoken-mapping",
+            True,
+            "character",
+            "injected content tokenizer",
+        ),
+        (None, "encoder-with-no-tiktoken-mapping", False, "cl100k_base", "fallback"),
     ],
     ids=["encoding-spec", "model-spec", "model-name", "injected-content", "fallback"],
 )
 def test_light_rag_resolves_the_document_budget_counter(
-    tmp_path, spec, model, use_injected, expected
+    tmp_path, lightrag_log_records, spec, model, use_injected, expected, source
 ):
     injected = Tokenizer("character", CharacterCounter()) if use_injected else None
     rag = LightRAG(
@@ -53,6 +71,20 @@ def test_light_rag_resolves_the_document_budget_counter(
         rag._build_global_config()["embedding_func"].count_tokens(TEXT)
         == expected_count
     )
+    # The startup line names both tokenizers and the step that selected the
+    # embedding counter.
+    content = "Tokenizer(character)" if use_injected else "tiktoken:o200k_base"
+    counter = (
+        "Tokenizer(character)" if expected == "character" else f"tiktoken:{expected}"
+    )
+    assert [
+        record.getMessage()
+        for record in lightrag_log_records
+        if record.getMessage().startswith("Tokenizers:")
+    ] == [
+        f"Tokenizers: content={content}; embedding limit counter={counter} "
+        f"(selected by: {source}), limit=19"
+    ]
 
 
 def test_explicit_counter_without_limit_logs_warning(tmp_path, lightrag_caplog):
