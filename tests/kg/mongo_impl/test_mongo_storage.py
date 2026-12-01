@@ -1776,21 +1776,42 @@ class TestMongoSearchLabelsAtlas:
         ]
         assert wildcards == ["a\\*b\\?", "a\\*b\\?*", "*a\\*b\\?*"]
 
+    @pytest.mark.parametrize(
+        "keyword_multi, needs_rebuild",
+        [
+            pytest.param(None, False, id="as-created"),
+            # A sub-field built with another analyzer folds case differently.
+            pytest.param({"keyword": {"analyzer": "other"}}, True, id="other-analyzer"),
+            pytest.param({}, True, id="no-keyword-sub-field"),
+        ],
+    )
     @pytest.mark.asyncio
-    async def test_an_index_without_the_keyword_sub_field_is_rebuilt(self):
-        """The search needs the keyword sub-field, so an index built before it
-        existed must be replaced, and the one created now must not be."""
+    async def test_an_index_without_the_folded_keyword_sub_field_is_rebuilt(
+        self, keyword_multi, needs_rebuild
+    ):
+        """The search needs the case-folded keyword sub-field, so an index
+        built without it must be replaced, and the one created now must not be."""
         s = self._make_storage([], [])
         s.collection.create_search_index = AsyncMock()
 
         await s._create_improved_search_index("entity_id_search_idx")
         model = s.collection.create_search_index.await_args.args[0].document
-        current = {"name": model["name"], "latestDefinition": model["definition"]}
-        assert await s._check_if_index_needs_rebuild([current], model["name"]) is False
+        definition = model["definition"]
+        string_mapping = definition["mappings"]["fields"]["_id"][0]
+        # A lowercase filter would keep a final sigma apart from a medial one,
+        # which the regex fallback's case-insensitive match treats as one.
+        assert definition["analyzers"] == [
+            {
+                "name": string_mapping["multi"]["keyword"]["analyzer"],
+                "tokenizer": {"type": "keyword"},
+                "tokenFilters": [{"type": "icuFolding"}],
+            }
+        ]
+        if keyword_multi is not None:
+            string_mapping["multi"] = keyword_multi
+        index = {"name": model["name"], "latestDefinition": definition}
 
-        # A sub-field built with another analyzer folds case differently.
-        string_mapping = model["definition"]["mappings"]["fields"]["_id"][0]
-        for string_mapping["multi"] in ({"keyword": {"analyzer": "other"}}, {}):
-            assert (
-                await s._check_if_index_needs_rebuild([current], model["name"]) is True
-            )
+        assert (
+            await s._check_if_index_needs_rebuild([index], model["name"])
+            is needs_rebuild
+        )
