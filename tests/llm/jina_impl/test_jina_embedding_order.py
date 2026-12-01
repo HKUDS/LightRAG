@@ -36,6 +36,14 @@ def embedding(value, **metadata):
     [
         pytest.param([embedding(2, index=1), embedding(1, index=0)], id="reversed"),
         pytest.param([embedding(1), embedding(2)], id="unindexed"),
+        # A custom endpoint may ignore "embedding_type": "base64".
+        pytest.param(
+            [
+                {"embedding": [2.0, 0.0], "index": 1},
+                {"embedding": [1.0, 0.0], "index": 0},
+            ],
+            id="plain-float",
+        ),
     ],
 )
 async def test_embeddings_follow_input_order(serve_embeddings, rows):
@@ -68,24 +76,3 @@ async def test_invalid_indices_do_not_return_misaligned_vectors(
         await jina.jina_embed.func(
             ["first", "second"], api_key="test-key", embedding_dim=2
         )
-
-
-async def test_custom_endpoint_plain_float_rows_are_decoded(serve_embeddings):
-    """A custom, Jina-compatible ``base_url`` may ignore the requested
-    "embedding_type": "base64" and return plain float lists instead -- the
-    same compatibility gap the missing-index handling above already covers.
-    """
-    rows = [
-        {"embedding": [1.0, 0.0], "index": 0},
-        {"embedding": [2.0, 0.0], "index": 1},
-    ]
-    serve_embeddings(rows)
-
-    result = await jina.jina_embed.func(
-        ["first", "second"],
-        api_key="test-key",
-        embedding_dim=2,
-        base_url="https://jina-compatible.example.com/v1/embeddings",
-    )
-
-    np.testing.assert_array_equal(result, [[1.0, 0.0], [2.0, 0.0]])

@@ -200,13 +200,8 @@ async def jina_embed(
                 )
             data_list = sorted(data_list, key=lambda row: row["index"])
 
-        # api.jina.ai always honors the requested "embedding_type": "base64".
-        # A custom, Jina-compatible ``base_url`` may not implement that field
-        # and fall back to its own default of plain float lists instead --
-        # the same compatibility concern the index handling above already
-        # accounts for. Branch on the row's own shape rather than assuming
-        # base64, matching openai_embed's handling of OpenAI-compatible
-        # endpoints.
+        # A custom endpoint may ignore "embedding_type" and return plain float
+        # lists, so decode each row by its own shape.
         embeddings = np.array(
             [
                 np.array(dp["embedding"], dtype=np.float32)
