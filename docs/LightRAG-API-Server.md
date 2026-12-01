@@ -834,6 +834,20 @@ AWS_REGION=us-west-2
 # or set AWS_BEARER_TOKEN_BEDROCK before starting the server.
 ```
 
+For Bedrock embeddings through an [application inference profile](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-use.html), set `EMBEDDING_MODEL` to the profile ARN. When the ARN ends in an opaque identifier, set `BEDROCK_EMBEDDING_BASE_MODEL` to the model the profile serves. LightRAG uses the base model ID to build the embedding payload and sends the profile ARN to Bedrock as `modelId`.
+
+This example uses a profile for Titan Text Embeddings V2. Replace the example ARN and set `AWS_REGION` to the Region from which you invoke your profile.
+
+```env
+EMBEDDING_BINDING=bedrock
+EMBEDDING_BINDING_HOST=DEFAULT_BEDROCK_ENDPOINT
+EMBEDDING_MODEL=arn:aws:bedrock:us-west-2:111122223333:application-inference-profile/abc123
+BEDROCK_EMBEDDING_BASE_MODEL=amazon.titan-embed-text-v2:0
+EMBEDDING_DIM=512
+EMBEDDING_SEND_DIM=true
+AWS_REGION=us-west-2
+```
+
 Asymmetric embedding is explicit opt-in. Set `EMBEDDING_ASYMMETRIC=true` only when the selected embedding backend supports either provider task parameters or task prefixes. See [Asymmetric Embedding Configuration](./AsymmetricEmbedding.md) before changing these settings, because existing data must be cleared and files re-indexed after any change.
 
 For LLM and embedding configuration examples, please refer to the `env.example` file in the project's root directory. To view the complete list of configurable options for OpenAI and Ollama-compatible LLM interfaces, use the following commands:
