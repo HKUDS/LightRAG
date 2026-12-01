@@ -15,6 +15,7 @@ import os
 import re
 import sys
 import time
+import unicodedata
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, cast
@@ -252,8 +253,9 @@ def normalize_document_file_path(file_path: Any) -> str:
     """Return the canonical basename stored as ``file_path``.
 
     Strips any supported ``[hint]`` segment so ``abc.docx`` and
-    ``abc.[native-iet].docx`` map to the same key. Collapses placeholders to
-    ``"unknown_source"``. Idempotent.
+    ``abc.[native-iet].docx`` map to the same key, and normalizes Unicode to
+    NFC so precomposed and decomposed spellings map to the same identity.
+    Collapses placeholders to ``"unknown_source"``. Idempotent.
     """
     source = str(file_path or "").strip()
     if source in PLACEHOLDER_DOCUMENT_SOURCES:
@@ -261,7 +263,7 @@ def normalize_document_file_path(file_path: Any) -> str:
     canonical = canonicalize_parser_hinted_basename(source).strip()
     if canonical in PLACEHOLDER_DOCUMENT_SOURCES:
         return "unknown_source"
-    return canonical or "unknown_source"
+    return unicodedata.normalize("NFC", canonical) if canonical else "unknown_source"
 
 
 # Back-compat alias retained until call sites that import the old name are

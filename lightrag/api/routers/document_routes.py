@@ -13,6 +13,7 @@ import shutil
 import sqlite3
 import tempfile
 import time
+import unicodedata
 from dataclasses import dataclass
 from enum import Enum
 from uuid import uuid4
@@ -257,7 +258,10 @@ def normalize_file_path(file_path: str | None) -> str:
     if normalized in LEGACY_EMPTY_FILE_PATH_SENTINELS:
         return UNKNOWN_FILE_SOURCE
 
-    return canonicalize_parser_hinted_basename(normalized) or UNKNOWN_FILE_SOURCE
+    canonical = canonicalize_parser_hinted_basename(normalized)
+    if not canonical:
+        return UNKNOWN_FILE_SOURCE
+    return unicodedata.normalize("NFC", canonical)
 
 
 def is_valid_file_source(file_source: str | None) -> bool:
@@ -312,6 +316,11 @@ def sanitize_filename(filename: str, input_dir: Path) -> str:
 
     if filename in {".", ".."}:
         raise HTTPException(status_code=400, detail="Unsafe filename detected")
+
+    # Canonicalize to NFC so the uploaded file written to disk matches the
+    # NFC-normalized file_path stored in doc_status on normalization-sensitive
+    # filesystems (e.g. ext4).
+    filename = unicodedata.normalize("NFC", filename)
 
     # Verify the final path stays within the input directory. This is a
     # defense-in-depth check for platform-specific path parsing edge cases.
