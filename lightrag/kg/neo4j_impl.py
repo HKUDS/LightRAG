@@ -2043,11 +2043,39 @@ class Neo4JStorage(BaseGraphStorage):
                     await result.consume()
                 raise
 
+    async def _find_exact_label(
+        self, session, workspace_label: str, name: str
+    ) -> list[str]:
+        """Return ``[name]`` if a node in this workspace has that entity_id, else ``[]``.
+
+        Runs through the entity_id range index (a seek, not a scan). The
+        full-text index cannot find every stored name as typed: its ``cjk``
+        analyzer drops English stopwords, so "IT" or "AT&T" index no term at
+        all, the prefix wildcard is not analyzed, so a name whose punctuation
+        the analyzer drops or splits on ("C#", ".NET") never matches, and a
+        name made only of Lucene reserved characters cannot be queried at all.
+        """
+        result = await session.run(
+            f"""
+            MATCH (n:`{workspace_label}`)
+            WHERE n.entity_id = $entity_id
+            RETURN n.entity_id AS label
+            LIMIT 1
+            """,
+            entity_id=name,
+        )
+        labels = [record["label"] async for record in result]
+        await result.consume()
+        return labels
+
     async def search_labels(self, query: str, limit: int = 50) -> list[str]:
         """
         Search labels(entity names) with fuzzy matching, using a full-text index for performance if available.
         Enhanced with Chinese, Japanese and Korean support using the CJK analyzer.
         Falls back to a slower CONTAINS search if the index is not available or fails.
+        A label equal to the stripped query is always ranked first, through an
+        exact entity_id lookup: the index misses some names (see
+        _find_exact_label). The lookup is case-sensitive.
         """
         workspace_label = self._get_workspace_label()
         query_strip = query.strip()
@@ -2064,8 +2092,14 @@ class Neo4JStorage(BaseGraphStorage):
         sanitized_query = self._sanitize_fulltext_query(query_strip)
         if not sanitized_query:
             # Query was composed entirely of reserved characters (e.g. "---").
-            # Return empty rather than falling back to a full-graph CONTAINS scan.
-            return []
+            # Only an exact name can match; never fall back to a full-graph
+            # CONTAINS scan.
+            async with self._driver.session(
+                database=self._DATABASE, default_access_mode="READ"
+            ) as session:
+                return await self._find_exact_label(
+                    session, workspace_label, query_strip
+                )
 
         # Attempt to use the full-text index first
         try:
@@ -2122,24 +2156,9 @@ class Neo4JStorage(BaseGraphStorage):
                 labels = [record["label"] async for record in result]
                 await result.consume()
 
-                # The index cannot find every stored name as typed: its
-                # analyzer drops English stopwords, so "IT" or "AT&T" index no
-                # term at all, and the prefix wildcard is not analyzed, so a
-                # name whose punctuation the analyzer drops or splits on ("C#",
-                # ".NET", "hash#name") never matches. Look the exact name up
-                # through the entity_id range index (a seek, not a scan) and
-                # rank it first, as the scoring above would.
-                exact = await session.run(
-                    f"""
-                    MATCH (n:`{workspace_label}`)
-                    WHERE n.entity_id = $entity_id
-                    RETURN n.entity_id AS label
-                    LIMIT 1
-                    """,
-                    entity_id=query_strip,
+                exact_labels = await self._find_exact_label(
+                    session, workspace_label, query_strip
                 )
-                exact_labels = [record["label"] async for record in exact]
-                await exact.consume()
                 if exact_labels:
                     labels = list(dict.fromkeys(exact_labels + labels))[:limit]
 

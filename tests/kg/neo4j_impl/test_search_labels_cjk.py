@@ -125,24 +125,33 @@ async def test_search_labels_keeps_prefix_wildcard_for_latin_query():
 
 
 @pytest.mark.parametrize(
-    "fulltext_labels",
+    "query, fulltext_labels, expected",
     [
-        [],  # the analyzer indexed no term for the name ("IT", "AT&T")
-        ["C", "C++"],  # it matched other names, not the stored one ("C#")
+        # the analyzer indexed no term for the name ("IT", "AT&T")
+        ("C#", [], ["C#"]),
+        # it matched other names, not the stored one; still capped at limit
+        ("C#", ["C", "C++", "F#"], ["C#", "C", "C++"]),
+        # it found the name but ranked it lower: moved up, not repeated
+        ("C#", ["C", "C#"], ["C#", "C"]),
+        # only reserved characters: no full-text query, only the exact lookup
+        ("++", None, ["++"]),
     ],
 )
-async def test_search_labels_ranks_an_exact_stored_name_first(fulltext_labels):
+async def test_search_labels_ranks_an_exact_stored_name_first(
+    query, fulltext_labels, expected
+):
     storage, calls = _make_storage(
         rows={
-            "fulltext": [{"label": label} for label in fulltext_labels],
-            "other": [{"label": "C#"}],
+            "fulltext": [{"label": label} for label in fulltext_labels or []],
+            "other": [{"label": query}],
         }
     )
 
-    result = await storage.search_labels("C#", limit=2)
+    result = await storage.search_labels(query, limit=3)
 
-    assert result == ["C#", *fulltext_labels][:2]
-    assert calls[1][1] == {"entity_id": "C#"}
+    assert result == expected
+    assert len(calls) == (1 if fulltext_labels is None else 2)
+    assert calls[-1][1] == {"entity_id": query}
 
 
 async def test_fallback_matches_case_insensitively_for_every_script():
