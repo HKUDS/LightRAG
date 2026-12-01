@@ -1230,156 +1230,6 @@ async def _process_json_extraction_result(
     return dict(maybe_nodes), dict(maybe_edges)
 
 
-@dataclass
-class KGRebuildEvidence:
-    """Validated per-chunk records shared by purge classification and rebuilding."""
-
-    report: KGRebuildReport = field(default_factory=KGRebuildReport)
-    chunks: dict[str, dict] = field(default_factory=dict)
-    entities: dict[str, dict[str, list[dict]]] = field(default_factory=dict)
-    relations: dict[str, dict[tuple[str, str], list[dict]]] = field(
-        default_factory=dict
-    )
-
-    async def load(
-        self,
-        chunk_ids: set[str],
-        *,
-        text_chunks_storage: BaseKVStorage,
-        llm_response_cache: BaseKVStorage,
-        global_config: dict,
-        pipeline_status: dict | None,
-        pipeline_status_lock,
-        rebuild_policy: KGRebuildPolicy,
-        doc_status_storage: BaseKVStorage | None,
-    ) -> None:
-        chunk_ids = chunk_ids - self.report.referenced_chunk_ids
-        if not chunk_ids:
-            return
-        extract_rows, chunk_data_by_id = await _load_chunk_extract_rows(
-            llm_response_cache,
-            chunk_ids,
-            text_chunks_storage=text_chunks_storage,
-        )
-
-        # chunk_id -> unparseable initial row to delete before re-extracting it
-        to_reextract: dict[str, str | None] = {}
-        custom_kg_chunk_ids = (
-            await _find_custom_kg_chunks(
-                chunk_data_by_id, extract_rows, doc_status_storage
-            )
-            if rebuild_policy == "best_effort"
-            else set()
-        )
-
-        kg_extraction_validator = global_config.get("kg_extraction_validator")
-
-        async def _finish_cached_chunk(chunk_id, chunk_data, nodes, edges) -> None:
-            # Cached rows hold the raw LLM output, from before the validator ran
-            # (it runs after the cache write), so they get the same hook and the
-            # same core-generated multimodal records as a fresh extraction. A hook
-            # failure fails the rebuild, which is retryable.
-            if kg_extraction_validator is not None:
-                nodes, edges = await _apply_kg_extraction_validator(
-                    kg_extraction_validator, chunk_id, chunk_data, nodes, edges
-                )
-            _inject_multimodal_records(chunk_id, chunk_data, nodes, edges)
-            self.entities[chunk_id] = nodes
-            self.relations[chunk_id] = edges
-
-        for chunk_id in sorted(chunk_ids):
-            chunk_data = chunk_data_by_id.get(chunk_id)
-            if chunk_data is None:
-                # No chunk text: nothing to parse or re-extract from.
-                self.report.missing_cache_chunk_ids.add(chunk_id)
-                continue
-            entries = extract_rows.get(chunk_id, [])
-            nodes: dict[str, list[dict]] = defaultdict(list)
-            edges: dict[tuple[str, str], list[dict]] = defaultdict(list)
-
-            if rebuild_policy == "rollback":
-                present = [(key, row) for key, row in entries if row is not None]
-                if not present:
-                    self.report.missing_cache_chunk_ids.add(chunk_id)
-                    continue
-                try:
-                    for _, row in present:
-                        _merge_chunk_records(
-                            nodes,
-                            edges,
-                            *await _parse_extract_row(
-                                text_chunks_storage, row, chunk_id, chunk_data
-                            ),
-                        )
-                except Exception as e:
-                    self.report.unusable_cache_chunk_ids.add(chunk_id)
-                    status_message = f"Failed to parse cached extraction result for chunk {chunk_id}: {e}"
-                    logger.warning(status_message)
-                    PipelineStatusLogger(pipeline_status).log(status_message)
-                await _finish_cached_chunk(chunk_id, chunk_data, nodes, edges)
-                continue
-
-            if chunk_id in custom_kg_chunk_ids:
-                # User-supplied content: never sent to the LLM on someone else's
-                # deletion. Its objects fall back like any unattested object.
-                self.report.missing_cache_chunk_ids.add(chunk_id)
-                continue
-            initial_key, initial_row = entries[0] if entries else (None, None)
-            if initial_row is None or _is_gleaning_extract_row(initial_row):
-                to_reextract[chunk_id] = None
-                continue
-            try:
-                _merge_chunk_records(
-                    nodes,
-                    edges,
-                    *await _parse_extract_row(
-                        text_chunks_storage, initial_row, chunk_id, chunk_data
-                    ),
-                )
-            except Exception as e:
-                logger.warning(
-                    f"Unparseable initial extraction row {initial_key} for chunk "
-                    f"{chunk_id}; re-extracting: {e}"
-                )
-                to_reextract[chunk_id] = initial_key
-                continue
-            for gleaning_key, gleaning_row in entries[1:]:
-                if gleaning_row is None:
-                    continue  # lost gleaning: accepted, see the contract
-                try:
-                    _merge_chunk_records(
-                        nodes,
-                        edges,
-                        *await _parse_extract_row(
-                            text_chunks_storage, gleaning_row, chunk_id, chunk_data
-                        ),
-                    )
-                except Exception as e:
-                    logger.warning(
-                        f"Ignoring unparseable gleaning row {gleaning_key} for chunk "
-                        f"{chunk_id}: {e}"
-                    )
-            await _finish_cached_chunk(chunk_id, chunk_data, nodes, edges)
-
-        if to_reextract:
-            reextracted = await _reextract_chunks(
-                to_reextract,
-                chunk_data_by_id,
-                extract_rows,
-                text_chunks_storage=text_chunks_storage,
-                llm_response_cache=llm_response_cache,
-                global_config=global_config,
-                pipeline_status=pipeline_status,
-                pipeline_status_lock=pipeline_status_lock,
-            )
-            for chunk_id, (nodes, edges) in reextracted.items():
-                self.entities[chunk_id] = nodes
-                self.relations[chunk_id] = edges
-            self.report.reextracted_chunk_ids.update(reextracted)
-        self.chunks.update(chunk_data_by_id)
-        self.report.referenced_chunk_ids.update(chunk_ids)
-
-
 async def rebuild_knowledge_from_chunks(
     entities_to_rebuild: dict[str, list[str]],
     relationships_to_rebuild: dict[tuple[str, str], list[str]],
@@ -1395,7 +1245,6 @@ async def rebuild_knowledge_from_chunks(
     relation_chunks_storage: BaseKVStorage | None = None,
     rebuild_policy: KGRebuildPolicy = "best_effort",
     doc_status_storage: BaseKVStorage | None = None,
-    evidence: KGRebuildEvidence | None = None,
 ) -> KGRebuildReport:
     """Rebuild entities and relations from their surviving chunks' extractions.
 
@@ -1433,8 +1282,6 @@ async def rebuild_knowledge_from_chunks(
             ``best_effort`` policy may re-extract (``LightRAG._build_global_config``).
         entity_chunks_storage / relation_chunks_storage: chunk tracking.
         rebuild_policy: see above.
-        evidence: records already read during this purge, including results
-            of re-extraction when the extraction cache is disabled.
         doc_status_storage: tells ``ainsert_custom_kg`` chunks from pipeline
             chunks on backends that do not keep the chunk row's ``source_id``
             (see ``_find_custom_kg_chunks``). Pass it whenever the
@@ -1443,9 +1290,7 @@ async def rebuild_knowledge_from_chunks(
     if rebuild_policy not in ("best_effort", "rollback"):
         raise ValueError(f"Unsupported KG rebuild policy: {rebuild_policy}")
 
-    if evidence is None:
-        evidence = KGRebuildEvidence()
-    report = evidence.report
+    report = KGRebuildReport()
     if not entities_to_rebuild and not relationships_to_rebuild:
         return report
 
@@ -1467,28 +1312,141 @@ async def rebuild_knowledge_from_chunks(
         all_referenced_chunk_ids.update(chunk_ids)
     for chunk_ids in relationships_to_rebuild.values():
         all_referenced_chunk_ids.update(chunk_ids)
+    report.referenced_chunk_ids.update(all_referenced_chunk_ids)
 
     await _publish(
         f"Rebuilding knowledge from {len(all_referenced_chunk_ids)} cached chunk "
         "extractions (parallel processing)"
     )
 
-    await evidence.load(
+    extract_rows, chunk_data_by_id = await _load_chunk_extract_rows(
+        llm_response_cache,
         all_referenced_chunk_ids,
         text_chunks_storage=text_chunks_storage,
-        llm_response_cache=llm_response_cache,
-        global_config=global_config,
-        pipeline_status=pipeline_status,
-        pipeline_status_lock=pipeline_status_lock,
-        rebuild_policy=rebuild_policy,
-        doc_status_storage=doc_status_storage,
     )
+
+    # chunk_id -> {entity_name: [entity_data]} / {(src, tgt): [relationship_data]}
+    chunk_entities: dict[str, dict[str, list[dict]]] = {}
+    chunk_relationships: dict[str, dict[tuple[str, str], list[dict]]] = {}
+    # chunk_id -> unparseable initial row to delete before re-extracting it
+    to_reextract: dict[str, str | None] = {}
+    custom_kg_chunk_ids = (
+        await _find_custom_kg_chunks(chunk_data_by_id, extract_rows, doc_status_storage)
+        if rebuild_policy == "best_effort"
+        else set()
+    )
+
+    kg_extraction_validator = global_config.get("kg_extraction_validator")
+
+    async def _finish_cached_chunk(chunk_id, chunk_data, nodes, edges) -> None:
+        # Cached rows hold the raw LLM output, from before the validator ran
+        # (it runs after the cache write), so they get the same hook and the
+        # same core-generated multimodal records as a fresh extraction. A hook
+        # failure fails the rebuild, which is retryable.
+        if kg_extraction_validator is not None:
+            nodes, edges = await _apply_kg_extraction_validator(
+                kg_extraction_validator, chunk_id, chunk_data, nodes, edges
+            )
+        _inject_multimodal_records(chunk_id, chunk_data, nodes, edges)
+        chunk_entities[chunk_id] = nodes
+        chunk_relationships[chunk_id] = edges
+
+    for chunk_id in sorted(all_referenced_chunk_ids):
+        chunk_data = chunk_data_by_id.get(chunk_id)
+        if chunk_data is None:
+            # No chunk text: nothing to parse or re-extract from.
+            report.missing_cache_chunk_ids.add(chunk_id)
+            continue
+        entries = extract_rows.get(chunk_id, [])
+        nodes: dict[str, list[dict]] = defaultdict(list)
+        edges: dict[tuple[str, str], list[dict]] = defaultdict(list)
+
+        if rebuild_policy == "rollback":
+            present = [(key, row) for key, row in entries if row is not None]
+            if not present:
+                report.missing_cache_chunk_ids.add(chunk_id)
+                continue
+            try:
+                for _, row in present:
+                    _merge_chunk_records(
+                        nodes,
+                        edges,
+                        *await _parse_extract_row(
+                            text_chunks_storage, row, chunk_id, chunk_data
+                        ),
+                    )
+            except Exception as e:
+                report.unusable_cache_chunk_ids.add(chunk_id)
+                status_message = f"Failed to parse cached extraction result for chunk {chunk_id}: {e}"
+                logger.warning(status_message)
+                status_logger.log(status_message)
+            await _finish_cached_chunk(chunk_id, chunk_data, nodes, edges)
+            continue
+
+        if chunk_id in custom_kg_chunk_ids:
+            # User-supplied content: never sent to the LLM on someone else's
+            # deletion. Its objects fall back like any unattested object.
+            report.missing_cache_chunk_ids.add(chunk_id)
+            continue
+        initial_key, initial_row = entries[0] if entries else (None, None)
+        if initial_row is None or _is_gleaning_extract_row(initial_row):
+            to_reextract[chunk_id] = None
+            continue
+        try:
+            _merge_chunk_records(
+                nodes,
+                edges,
+                *await _parse_extract_row(
+                    text_chunks_storage, initial_row, chunk_id, chunk_data
+                ),
+            )
+        except Exception as e:
+            logger.warning(
+                f"Unparseable initial extraction row {initial_key} for chunk "
+                f"{chunk_id}; re-extracting: {e}"
+            )
+            to_reextract[chunk_id] = initial_key
+            continue
+        for gleaning_key, gleaning_row in entries[1:]:
+            if gleaning_row is None:
+                continue  # lost gleaning: accepted, see the contract
+            try:
+                _merge_chunk_records(
+                    nodes,
+                    edges,
+                    *await _parse_extract_row(
+                        text_chunks_storage, gleaning_row, chunk_id, chunk_data
+                    ),
+                )
+            except Exception as e:
+                logger.warning(
+                    f"Ignoring unparseable gleaning row {gleaning_key} for chunk "
+                    f"{chunk_id}: {e}"
+                )
+        await _finish_cached_chunk(chunk_id, chunk_data, nodes, edges)
+
+    if to_reextract:
+        reextracted = await _reextract_chunks(
+            to_reextract,
+            chunk_data_by_id,
+            extract_rows,
+            text_chunks_storage=text_chunks_storage,
+            llm_response_cache=llm_response_cache,
+            global_config=global_config,
+            pipeline_status=pipeline_status,
+            pipeline_status_lock=pipeline_status_lock,
+            publish=_publish,
+        )
+        for chunk_id, (nodes, edges) in reextracted.items():
+            chunk_entities[chunk_id] = nodes
+            chunk_relationships[chunk_id] = edges
+        report.reextracted_chunk_ids.update(reextracted)
 
     if report.missing_cache_chunk_ids:
         await _publish(
             f"Extraction evidence unavailable for "
             f"{len(report.missing_cache_chunk_ids)} of "
-            f"{len(report.referenced_chunk_ids)} referenced chunk(s) (no cache row "
+            f"{len(all_referenced_chunk_ids)} referenced chunk(s) (no cache row "
             "to read, or a custom KG / missing chunk that is never re-extracted); "
             "rebuild may use structural fallback",
             logging.WARNING,
@@ -1519,14 +1477,14 @@ async def rebuild_knowledge_from_chunks(
                         entities_vdb=entities_vdb,
                         entity_name=entity_name,
                         chunk_ids=chunk_ids,
-                        chunk_entities=evidence.entities,
+                        chunk_entities=chunk_entities,
                         llm_response_cache=llm_response_cache,
                         global_config=global_config,
                         entity_chunks_storage=entity_chunks_storage,
-                        chunk_data_by_id=evidence.chunks,
+                        chunk_data_by_id=chunk_data_by_id,
                         structural_fallback=structural_fallback,
                         summarize_from_edges=_named_as_endpoint(
-                            entity_name, chunk_ids, evidence.relations
+                            entity_name, chunk_ids, chunk_relationships
                         ),
                     )
                     rebuilt_entities_count += 1
@@ -1557,12 +1515,12 @@ async def rebuild_knowledge_from_chunks(
                         src=src,
                         tgt=tgt,
                         chunk_ids=chunk_ids,
-                        chunk_relationships=evidence.relations,
+                        chunk_relationships=chunk_relationships,
                         llm_response_cache=llm_response_cache,
                         global_config=global_config,
                         relation_chunks_storage=relation_chunks_storage,
                         entity_chunks_storage=entity_chunks_storage,
-                        chunk_data_by_id=evidence.chunks,
+                        chunk_data_by_id=chunk_data_by_id,
                         structural_fallback=structural_fallback,
                     )
                     rebuilt_relationships_count += 1
@@ -1820,6 +1778,7 @@ async def _reextract_chunks(
     global_config: dict[str, Any],
     pipeline_status: dict | None,
     pipeline_status_lock,
+    publish: Callable[..., Awaitable[None]],
 ) -> dict[str, tuple[dict, dict]]:
     """Run surviving chunks whose initial extraction is missing through
     ``extract_entities`` and return their records.
@@ -1838,16 +1797,12 @@ async def _reextract_chunks(
     sample = ", ".join(doc_ids[:_REBUILD_SUMMARY_SAMPLE])
     if len(doc_ids) > _REBUILD_SUMMARY_SAMPLE:
         sample += f" (+{len(doc_ids) - _REBUILD_SUMMARY_SAMPLE} more)"
-    message = (
+    await publish(
         f"Re-extracting {len(to_reextract)} surviving chunk(s) whose initial "
         f"extraction cache is missing or unusable, from document(s): {sample}. "
-        "Reprocess these documents if the knowledge graph lost facts."
+        "Reprocess these documents if the knowledge graph lost facts.",
+        logging.WARNING,
     )
-    logger.warning(message)
-    if pipeline_status is not None and pipeline_status_lock is not None:
-        async with pipeline_status_lock:
-            pipeline_status["latest_message"] = message
-            append_pipeline_history(pipeline_status, message)
 
     stale_rows = [key for key in to_reextract.values() if key]
     if stale_rows:

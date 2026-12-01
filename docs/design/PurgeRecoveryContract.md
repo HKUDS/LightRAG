@@ -244,6 +244,16 @@ A document's anchors are a candidate superset, and nothing rewrites them: they s
 
 Accepted residue: an object whose sources `aedit_entity` / `aedit_relation` cleared (for a relation, the documented way to lower a weight below its evidence count) is kept by the deletion of the document it came from, as a hand-made object. Retaining direction. The deletion's pipeline history names every candidate kept this way (`kept N candidate(s) with no source: ...`); delete them with `adelete_by_entity` / `adelete_by_relation` if they must go.
 
+### Endpoints kept by their edges
+
+A relation's chunks support both of its endpoints. `_merge_edges_then_upsert` therefore records every chunk of the incoming relation records on both endpoints' `entity_chunks` rows, including a chunk the relation's own source limit left out of the edge's `source_id` and a batch that the KEEP limit skips entirely. Each endpoint applies its own limit to its `source_id`.
+
+Versions before this rule recorded an over-limit chunk on the relation row alone. The endpoint's row can then lack a chunk of a surviving document, so deleting the documents it does name would remove the entity and, with it, an edge that the surviving document still supports. Nothing rewrites those rows, so the purge checks at the point of loss: before it deletes an entity, it reads the tracking rows of the entity's incident edges (the edge's `source_id` only when a row is absent). If one still names a chunk that is stored in `text_chunks` and is not being deleted, the entity is kept and rebuilt from those chunks, which also become its tracking row.
+
+Anchors built by `_migrate_entity_relation_data` have the same gap, because they were derived from the same rows: a document's `full_entities` anchor can omit an endpoint that its `full_relations` anchor names. The purge therefore adds the endpoints of the document's candidate relations to its candidate entities. Each one is still classified by its own tracking row.
+
+Accepted residue: the check does not verify that the cited chunk attests the entity. A hand-made relation that cites a live chunk (`acreate_relation` or `aedit_relation` with a `source_id`) keeps an endpoint whose own documents are all deleted. Retaining direction; the entity goes with the last such chunk, or through `adelete_by_entity`. Verifying the citation against anchors was rejected: a rename leaves the anchors naming the old pair, so the check needs the chunk's extraction records and can call the LLM during classification, and its only gain is deleting a curated edge that cites a live chunk.
+
 ### Failure propagation
 
 Relations are rebuilt first, and entities only after every relation task succeeded; within a phase the first failure cancels and drains its siblings (`wait_tasks_with_drain`). Any per-object failure is raised under both policies, after a `KG rebuild failed: ...` summary reaches the pipeline history, and surfaces through the same `rebuild_knowledge_graph` purge stage. Logging it and reporting the deletion as `success` left the same stale state as a missing extraction.

@@ -153,7 +153,6 @@ from lightrag.namespace import NameSpace
 from lightrag.query_validation import validate_query_not_empty, validate_rag_query
 from lightrag.chunker import chunking_by_token_size
 from lightrag.operate import (
-    KGRebuildEvidence,
     KGRebuildReport,
     _truncate_vdb_content,
     collect_kg_merge_candidates,
@@ -7671,16 +7670,15 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         return rebuild_report
 
     async def _surviving_endpoint_chunks(
-        self,
-        endpoints: set[str],
-        deleted_chunks: set[str],
-        *,
-        evidence: KGRebuildEvidence,
-        rebuild_policy: Literal["best_effort", "rollback"],
-        pipeline_status: dict,
-        pipeline_status_lock: Any,
+        self, endpoints: set[str], deleted_chunks: set[str]
     ) -> dict[str, list[str]]:
-        """Find live chunks on incident edges before a purge cascades through a node."""
+        """Stored chunks that the incident edges of ``endpoints`` still cite.
+
+        A purge calls this for the entities it is about to delete: an edge
+        that keeps a live chunk needs both of its endpoints. The rule and its
+        residue are *Endpoints kept by their edges* in
+        docs/design/PurgeRecoveryContract.md.
+        """
         incident = await self.chunk_entity_relation_graph.get_nodes_edges_batch(
             list(endpoints)
         )
@@ -7705,83 +7703,31 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             if untracked
             else {}
         )
-        pairs_by_chunk: dict[str, list[tuple[str, str]]] = {}
+        cited: dict[str, list[str]] = {}
         for pair, row in zip(pairs, tracking, strict=True):
-            source_id = graph_edges.get(pair, {}).get("source_id")
-            for chunk in _tracked_chunk_ids(row, source_id):
-                if chunk not in deleted_chunks:
-                    pairs_by_chunk.setdefault(chunk, []).append(pair)
-        if not pairs_by_chunk:
+            source_id = (graph_edges.get(pair) or {}).get("source_id")
+            remaining = [
+                chunk_id
+                for chunk_id in _tracked_chunk_ids(row, source_id)
+                if chunk_id not in deleted_chunks
+            ]
+            for name in endpoints.intersection(pair):
+                cited[name] = merge_source_ids(cited.get(name, []), remaining)
+
+        # A tracking row can name a chunk that is gone; only a stored chunk
+        # supports an endpoint.
+        chunk_ids = list(dict.fromkeys(c for ids in cited.values() for c in ids))
+        if not chunk_ids:
             return {}
-
-        # An admin edge can cite an unrelated chunk. Check its document's
-        # relation anchor before attributing that chunk to an endpoint.
-        chunk_ids = list(pairs_by_chunk)
-        chunks = await self.text_chunks.get_by_ids(chunk_ids)
-        owners = {
-            chunk_id: chunk["full_doc_id"]
-            for chunk_id, chunk in zip(chunk_ids, chunks, strict=True)
-            if chunk and chunk.get("full_doc_id")
+        stored = await self.text_chunks.get_by_ids(chunk_ids)
+        live = {
+            chunk_id for chunk_id, chunk in zip(chunk_ids, stored, strict=True) if chunk
         }
-        if not owners:
-            return {}
-        doc_ids = list(dict.fromkeys(owners.values()))
-        anchors = await self.full_relations.get_by_ids(doc_ids)
-        anchored_pairs = {
-            doc_id: {tuple(sorted(pair)) for pair in anchor["relation_pairs"]}
-            for doc_id, anchor in zip(doc_ids, anchors, strict=True)
-            if anchor and "relation_pairs" in anchor
+        return {
+            name: kept
+            for name, ids in cited.items()
+            if (kept := [chunk_id for chunk_id in ids if chunk_id in live])
         }
-        anchored_names = {
-            doc_id: {name for pair in pairs for name in pair}
-            for doc_id, pairs in anchored_pairs.items()
-        }
-        confirmed: dict[str, set[str]] = {}
-        ambiguous: dict[str, set[str]] = {}
-        for chunk_id, doc_id in owners.items():
-            if doc_id not in anchored_pairs:
-                continue
-            names = set()
-            unchecked = set()
-            for pair in pairs_by_chunk[chunk_id]:
-                if pair in anchored_pairs[doc_id]:
-                    names.update(endpoints.intersection(pair))
-                else:
-                    unchecked.update(
-                        endpoints.intersection(pair, anchored_names[doc_id])
-                    )
-            confirmed[chunk_id] = names
-            unchecked.difference_update(names)
-            if unchecked:
-                ambiguous[chunk_id] = unchecked
-
-        # A rename changes the graph pair but leaves the old anchor intact.
-        # The unchanged endpoint can still be attested by this chunk. Read
-        # its own records: another chunk in the same document may name it.
-        if ambiguous:
-            await evidence.load(
-                set(ambiguous),
-                text_chunks_storage=self.text_chunks,
-                llm_response_cache=self.llm_response_cache,
-                global_config=self._build_global_config(),
-                pipeline_status=pipeline_status,
-                pipeline_status_lock=pipeline_status_lock,
-                rebuild_policy=rebuild_policy,
-                doc_status_storage=self.doc_status,
-            )
-            for chunk_id, names in ambiguous.items():
-                records = (
-                    evidence.entities.get(chunk_id, {}),
-                    evidence.relations.get(chunk_id, {}),
-                )
-                attested, _ = collect_kg_merge_candidates([records])
-                confirmed[chunk_id].update(names & attested)
-
-        surviving: dict[str, list[str]] = {}
-        for chunk_id, names in confirmed.items():
-            for name in names:
-                surviving.setdefault(name, []).append(chunk_id)
-        return surviving
 
     async def _purge_derived_kg_contributions(
         self,
@@ -7823,8 +7769,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         ``source_id`` need not name the deleted chunks either, so every
         candidate with remaining sources is rebuilt, as under ``rollback``.
         """
-        evidence = KGRebuildEvidence()
-        rebuild_report = evidence.report
+        rebuild_report = KGRebuildReport()
         rebuild_every_survivor = resuming or rebuild_policy == "rollback"
 
         # Set view for membership/intersection checks below (chunk_ids stays a list
@@ -7983,15 +7928,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     entity_chunk_updates[node_label] = remaining_sources
 
             # Older KEEP merges recorded over-cap chunks on the edge alone.
-            # Removing its endpoint would also remove a surviving document's edge.
+            # Removing its endpoint would also remove a surviving document's
+            # edge (*Endpoints kept by their edges* in
+            # docs/design/PurgeRecoveryContract.md).
             if entities_to_delete and self.relation_chunks:
                 surviving = await self._surviving_endpoint_chunks(
-                    entities_to_delete,
-                    chunk_ids_set,
-                    evidence=evidence,
-                    rebuild_policy=rebuild_policy,
-                    pipeline_status=pipeline_status,
-                    pipeline_status_lock=pipeline_status_lock,
+                    entities_to_delete, chunk_ids_set
                 )
                 entities_to_delete.difference_update(surviving)
                 entities_to_rebuild.update(surviving)
@@ -8276,7 +8218,6 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     relation_chunks_storage=self.relation_chunks,
                     rebuild_policy=rebuild_policy,
                     doc_status_storage=self.doc_status,
-                    evidence=evidence,
                 )
             except Exception as e:
                 logger.error(f"[purge] Failed to rebuild knowledge from chunks: {e}")
