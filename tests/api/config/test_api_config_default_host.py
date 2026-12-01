@@ -35,6 +35,7 @@ def test_default_host_and_its_override(monkeypatch, binding, default):
         ("azure_openai", "https://azure.example"),
         # Embedding-only: an LLM gateway URL must never become its endpoint.
         ("voyageai", "DEFAULT_VOYAGEAI_ENDPOINT"),
+        ("nvidia", "https://integrate.api.nvidia.com/v1"),
     ],
 )
 def test_default_ignores_llm_host(monkeypatch, binding, expected):

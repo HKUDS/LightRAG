@@ -24,7 +24,6 @@ import pytest
 
 from lightrag.api import config as api_config
 
-pytestmark = pytest.mark.offline
 
 pytestmark = pytest.mark.offline
 

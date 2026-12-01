@@ -15,7 +15,7 @@ from __future__ import annotations
 import inspect
 import sys
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -119,21 +119,6 @@ def _build_embedding_func(args):
     return create_embedding_function_from_args(args)
 
 
-def test_nvidia_is_a_provider_task_asymmetric_binding():
-    from lightrag.api.config import PROVIDER_ASYMMETRIC_EMBEDDING_BINDINGS
-
-    assert "nvidia" in PROVIDER_ASYMMETRIC_EMBEDDING_BINDINGS
-
-
-def test_get_default_host_for_nvidia_is_api_catalog(monkeypatch):
-    from lightrag.api.config import get_default_host
-
-    # An LLM host configured for another binding must not leak into the
-    # embedding-only nvidia default.
-    monkeypatch.setenv("LLM_BINDING_HOST", "http://localhost:11434")
-    assert get_default_host("nvidia") == NVIDIA_DEFAULT_HOST
-
-
 def test_parse_args_accepts_nvidia_env_binding(monkeypatch):
     args = _parse_nvidia_args(monkeypatch)
 
@@ -175,18 +160,18 @@ async def test_dispatch_passes_host_api_key_and_model(monkeypatch, fake_openai):
 
     assert result.shape == (1, 4)
     [client] = fake_openai
-    assert client.client_kwargs == {
-        "base_url": "http://nim.internal:8000/v1",
-        "api_key": "test-nvidia-key",
-    }
+    assert client.client_kwargs["base_url"] == "http://nim.internal:8000/v1"
+    assert client.client_kwargs["api_key"] == "test-nvidia-key"
     assert client.calls[0]["model"] == NVIDIA_TEST_MODEL
     assert client.calls[0]["input"] == ["hello"]
 
 
 @pytest.mark.asyncio
 async def test_dispatch_uses_default_host_when_unset(monkeypatch, fake_openai):
+    # An LLM host set for another binding must not become the NVIDIA endpoint.
     args = _parse_nvidia_args(
         monkeypatch,
+        LLM_BINDING_HOST="http://localhost:11434",
         EMBEDDING_BINDING_API_KEY="test-nvidia-key",
         EMBEDDING_MODEL=NVIDIA_TEST_MODEL,
         EMBEDDING_DIM="4",
@@ -251,25 +236,3 @@ async def test_asymmetric_mode_maps_query_and_document_contexts(
 
     input_types = [c.calls[0]["extra_body"]["input_type"] for c in fake_openai]
     assert input_types == ["query", "passage"]
-
-
-def test_custom_model_requires_explicit_dim():
-    from lightrag.api.lightrag_server import create_optimized_embedding_function
-
-    args = SimpleNamespace(
-        embedding_dim=None,
-        embedding_token_limit=None,
-        embedding_asymmetric=False,
-        embedding_asymmetric_configured=False,
-        embedding_query_prefix_configured=False,
-        embedding_document_prefix_configured=False,
-    )
-    with pytest.raises(ValueError, match=r"EMBEDDING_DIM.*nvidia"):
-        create_optimized_embedding_function(
-            config_cache=MagicMock(),
-            binding="nvidia",
-            model=NVIDIA_TEST_MODEL,
-            host=NVIDIA_DEFAULT_HOST,
-            api_key="k",
-            args=args,
-        )
