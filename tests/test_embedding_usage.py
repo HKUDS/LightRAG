@@ -2,6 +2,7 @@
 
 import copy
 import logging
+from functools import partial
 
 import numpy as np
 import pytest
@@ -182,6 +183,53 @@ async def test_calls_that_cannot_be_compared_are_left_alone(lightrag_log_records
     assert embedding_usage._COLLECTOR.get() is None
     report_embedding_usage(999)
     assert provider.tracked_calls == (4 if case == "near-limit-text" else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["partial-bound", "positional", "positional-only"])
+async def test_a_callers_own_tracker_is_untouched_while_usage_is_collected(shape):
+    """Nothing is added to the call, whatever way the caller passes a tracker.
+
+    Each shape broke when the collector was passed as a ``token_tracker``
+    keyword: it replaced a tracker bound with ``partial``, and raised
+    ``TypeError`` beside a positional one or a positional-only parameter.
+    """
+    caller_usage = []
+
+    class _CallerTracker:
+        def add_usage(self, counts):
+            caller_usage.append(counts["prompt_tokens"])
+
+    def account(texts, token_tracker):
+        reported = round(1.25 * sum(map(len, texts)))
+        if token_tracker is not None:
+            token_tracker.add_usage({"prompt_tokens": reported})
+        report_embedding_usage(reported)
+        return np.ones((len(texts), 2), dtype=np.float32)
+
+    async def embed(texts, token_tracker=None):
+        return account(texts, token_tracker)
+
+    async def embed_positional_only(texts, token_tracker=None, /):
+        return account(texts, token_tracker)
+
+    tracker = _CallerTracker()
+    func, call_args = embed, ()
+    if shape == "partial-bound":
+        func = partial(embed, token_tracker=tracker)
+    elif shape == "positional":
+        call_args = (tracker,)
+    else:
+        func = embed_positional_only
+
+    embedding = _embedding(func)
+    for _ in range(2):
+        await embedding(_BATCH, *call_args)
+
+    # The caller's tracker saw every call (the last shape passes none), and
+    # the two calls still gave the monitor its verdict.
+    assert caller_usage == ([] if shape == "positional-only" else [100, 100])
+    assert embedding.usage_monitor.last_ratio == pytest.approx(1.25)
 
 
 @pytest.mark.asyncio
