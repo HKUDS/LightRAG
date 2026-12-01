@@ -834,6 +834,8 @@ AWS_REGION=us-west-2
 # or set AWS_BEARER_TOKEN_BEDROCK before starting the server.
 ```
 
+For Bedrock's Cohere Embed v3 models, LightRAG sends at most the first 2,048 characters of each text for embedding. This applies only to the embedding request. The stored chunk retains its full text, and `EMBEDDING_TOKEN_LIMIT` still controls the separate token budget.
+
 Asymmetric embedding is explicit opt-in. Set `EMBEDDING_ASYMMETRIC=true` only when the selected embedding backend supports either provider task parameters or task prefixes. See [Asymmetric Embedding Configuration](./AsymmetricEmbedding.md) before changing these settings, because existing data must be cleared and files re-indexed after any change.
 
 For LLM and embedding configuration examples, please refer to the `env.example` file in the project's root directory. To view the complete list of configurable options for OpenAI and Ollama-compatible LLM interfaces, use the following commands:

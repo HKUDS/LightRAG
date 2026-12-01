@@ -818,6 +818,8 @@ AWS_REGION=us-west-2
 # 或在启动服务器前设置 AWS_BEARER_TOKEN_BEDROCK。
 ```
 
+使用 Bedrock 的 Cohere Embed v3 模型时，LightRAG 在嵌入请求中最多发送每条文本的前 2,048 个字符。存储的分块仍保留完整文本，`EMBEDDING_TOKEN_LIMIT` 仍用于控制独立的 token 上限。
+
 非对称嵌入需要显式开启。仅当所选嵌入后端支持 provider task 参数或任务前缀时，才设置 `EMBEDDING_ASYMMETRIC=true`。修改这些设置前请先阅读 [Asymmetric Embedding Configuration](./AsymmetricEmbedding.md)，因为任何变更后都必须清空已有数据并重新索引文件。
 
 LLM和Embedding配置例子请查看项目根目录的 env.example 文件。OpenAI和Ollama兼容LLM接口的支持的完整配置选型可以通过一下命令查看：

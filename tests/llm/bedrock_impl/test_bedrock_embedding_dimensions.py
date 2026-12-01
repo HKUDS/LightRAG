@@ -45,7 +45,16 @@ async def bedrock_endpoint(
                 "embeddings": {"float": vectors},
                 "response_type": "embeddings_by_type",
             }
-        elif model == "cohere.embed-english-v3":
+        elif model in ("cohere.embed-english-v3", "cohere.embed-multilingual-v3"):
+            for index, value in enumerate(body["texts"]):
+                if len(value) > 2048:
+                    return web.json_response(
+                        {
+                            "message": f"#/texts/{index}: expected maxLength: 2048, actual: {len(value)}"
+                        },
+                        status=400,
+                        headers={"x-amzn-errortype": "ValidationException"},
+                    )
             vectors = [
                 [0.25 * index] * 1024 for index, _ in enumerate(body["texts"], 1)
             ]
@@ -81,6 +90,13 @@ async def bedrock_endpoint(
         ("amazon.titan-embed-text-v2:0", 1024, False, None),
         ("amazon.titan-embed-text-v1", 1536, True, None),
         ("cohere.embed-english-v3", 1024, True, None),
+        pytest.param(
+            "cohere.embed-multilingual-v3",
+            1024,
+            False,
+            None,
+            id="cohere-v3-multilingual",
+        ),
         # One case per branch: typed response, profile prefix, ARN path.
         pytest.param("cohere.embed-v4:0", 512, True, None, id="cohere-v4"),
         pytest.param("us.cohere.embed-v4:0", 1536, False, None, id="cohere-v4-profile"),
@@ -122,7 +138,7 @@ async def test_server_embedding_dimension(
         embedding_query_prefix=None,
         embedding_send_dim=send_dimensions,
         embedding_dim=dimension,
-        embedding_token_limit=None,
+        embedding_token_limit=380,
         embedding_asymmetric=False,
         embedding_asymmetric_configured=False,
         embedding_query_prefix_configured=False,
@@ -136,15 +152,25 @@ async def test_server_embedding_dimension(
     embedding = create_embedding_function_from_args(args)
     shaped_by = base_model or model
 
-    texts = ["a document", "another document"]
+    cohere_v3 = shaped_by in ("cohere.embed-english-v3", "cohere.embed-multilingual-v3")
+    # Both texts fit 380 cl100k_base tokens. Include a multibyte character so
+    # the boundary also distinguishes character slicing from UTF-8 byte slicing.
+    at_limit = ("café" + " document" * 228)[:2048]
+    over_limit = (" another document" * 121)[:2049]
+    texts = [at_limit, over_limit]
     with EmbeddingUsageMonitor(limit=100).collecting() as reported:
         result = await embedding(texts)
 
+    assert texts == [at_limit, over_limit]
     assert result.shape == (2, dimension)
     # Cohere takes the batch in one request, Titan one request per text.
     assert reported.prompt_tokens == (9 if "cohere." in shaped_by else 18)
     if "cohere." in shaped_by:
-        expected = {"texts": texts, "input_type": "search_document", "truncate": "NONE"}
+        expected = {
+            "texts": [at_limit, over_limit[:2048]] if cohere_v3 else texts,
+            "input_type": "search_document",
+            "truncate": "NONE",
+        }
         if "embed-v4" in shaped_by and send_dimensions:
             expected["output_dimension"] = dimension
         assert [r["body"] for r in requests] == [expected]

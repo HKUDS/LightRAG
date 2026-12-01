@@ -851,6 +851,9 @@ async def bedrock_embed(
     and Cohere Embed v3 keep their model-defined dimensions. The API server
     forwards this option when ``EMBEDDING_SEND_DIM=true``.
 
+    For Cohere Embed v3 the request uses the first 2,048 characters of each
+    text. Bedrock applies a separate token limit.
+
     The request body depends on the model behind ``model``, which must be one
     of: a model ID (``cohere.embed-v4:0``), a system inference profile ID
     (``us.cohere.embed-v4:0``), or an ARN ending in either. An ARN ending in
@@ -940,6 +943,14 @@ async def bedrock_embed(
 
             elif model_provider == "cohere":
                 try:
+                    # Cohere Embed v3 validates the character limit separately
+                    # from its token limit, before model-side truncation.
+                    cohere_model_name = model_parts[-1].partition(":")[0]
+                    if cohere_model_name in (
+                        "embed-english-v3",
+                        "embed-multilingual-v3",
+                    ):
+                        texts = [text[:2048] for text in texts]
                     request_body = {
                         "texts": texts,
                         "input_type": "search_document",
