@@ -5679,6 +5679,7 @@ class _PipelineMixin:
                         max_tokens=self.embedding_token_limit,
                         overlap_tokens=self.embedding_chunk_overlap_token_size,
                         source_content=content,
+                        embedding_func=self.embedding_func,
                     )
                     if len(chunking_result) != original_chunk_count:
                         logger.info(

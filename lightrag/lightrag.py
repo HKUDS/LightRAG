@@ -1851,6 +1851,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # instance's, so every "independent" copy already shared one CoreBPE. Now
         # that the injection contract is thread safety, sharing is what it asks for.
         global_config["tokenizer"] = self.tokenizer
+        global_config["embedding_func"] = self.embedding_func
         # Same identity restoration for the extraction-quality hook, for a
         # different reason: a validator is allowed to be STATEFUL (an audit log
         # of reject reasons, say). asdict deep-copies a bound method's __self__,
@@ -2113,6 +2114,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         # Init Tokenizer
         # Post-initialization hook to handle backward compatabile tokenizer initialization based on provided parameters
+        injected_content_tokenizer = self.tokenizer
         if self.tokenizer is None:
             if self.tiktoken_model_name:
                 self.tokenizer = TiktokenTokenizer(self.tiktoken_model_name)
@@ -2150,7 +2152,6 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         # Init Embedding
         # Step 1: Capture embedding_func and max_token_size before applying rate_limit decorator
-        original_embedding_func = self.embedding_func
         embedding_max_token_size = None
         if self.embedding_func and hasattr(self.embedding_func, "max_token_size"):
             embedding_max_token_size = self.embedding_func.max_token_size
@@ -2158,11 +2159,27 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 f"Captured embedding max_token_size: {embedding_max_token_size}"
             )
         self.embedding_token_limit = embedding_max_token_size
+        if self.embedding_func is not None:
+            explicit_embedding_tokenizer = self.embedding_func.tokenizer is not None
+            if explicit_embedding_tokenizer and not (
+                embedding_max_token_size and embedding_max_token_size > 0
+            ):
+                logger.warning(
+                    "Embedding tokenizer is configured without a positive max_token_size; "
+                    "the embedding token limit is disabled."
+                )
+            if explicit_embedding_tokenizer or (
+                embedding_max_token_size and embedding_max_token_size > 0
+            ):
+                self.embedding_func = replace(
+                    self.embedding_func,
+                    tokenizer=self.embedding_func.resolve_tokenizer(
+                        injected_content_tokenizer
+                    ),
+                )
 
         # Fix global_config now
         global_config = self._build_global_config()
-        # Restore original EmbeddingFunc object (asdict converts it to dict)
-        global_config["embedding_func"] = original_embedding_func
 
         _print_config = ",\n  ".join([f"{k} = {v}" for k, v in global_config.items()])
         logger.debug(f"LightRAG init with param:\n  {_print_config}\n")
@@ -3399,21 +3416,34 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             embedding_token_limit = self.embedding_token_limit
             if embedding_token_limit is not None and embedding_token_limit <= 0:
                 embedding_token_limit = None
+            embedding = self.embedding_func
+            count_embedding_tokens = (
+                embedding.count_tokens
+                if embedding is not None
+                and (
+                    embedding.tokenizer is not self.tokenizer
+                    or embedding.document_prefix
+                )
+                else None
+            )
 
             def _count_chunk_tokens() -> dict[str, int]:
                 counts = {}
                 for chunk_id, content, _ in chunk_entries:
                     count = len(self.tokenizer.encode(content))
-                    if (
-                        embedding_token_limit is not None
-                        and count > embedding_token_limit
-                    ):
-                        raise ChunkTokenLimitExceededError(
-                            count,
-                            embedding_token_limit,
-                            chunk_preview=content,
-                            limit_name="the embedding token limit",
+                    if embedding_token_limit is not None:
+                        embedding_count = (
+                            count_embedding_tokens(content)
+                            if count_embedding_tokens is not None
+                            else count
                         )
+                        if embedding_count > embedding_token_limit:
+                            raise ChunkTokenLimitExceededError(
+                                embedding_count,
+                                embedding_token_limit,
+                                chunk_preview=content,
+                                limit_name="the embedding token limit",
+                            )
                     counts[chunk_id] = count
                 return counts
 

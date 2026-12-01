@@ -18,6 +18,8 @@ import pytest
 
 from lightrag.exceptions import ChunkBlockMatchError
 from lightrag.utils import (
+    EmbeddingFunc,
+    TiktokenTokenizer,
     Tokenizer,
     TokenizerInterface,
     enforce_chunk_token_limit_before_embedding,
@@ -36,6 +38,68 @@ class _CharTokenizer(TokenizerInterface):
 
 def _tok() -> Tokenizer:
     return Tokenizer("char", _CharTokenizer())
+
+
+def test_document_budget_includes_prefix_and_keeps_content_tokens_and_spans():
+    class CountOnly:
+        def count(self, content: str) -> int:
+            return len(content)
+
+    text = "工单驳回"
+    parent = {"content": text, "_source_span": {"start": 0, "end": len(text)}}
+    short = {"content": "回", "_source_span": {"start": 3, "end": 4}}
+    embedding = EmbeddingFunc(
+        embedding_dim=1,
+        func=lambda: None,
+        tokenizer=CountOnly(),
+        document_prefix="D:",
+    )
+
+    children = enforce_chunk_token_limit_before_embedding(
+        [parent, short],
+        _tok(),
+        max_tokens=4,
+        source_content=text,
+        embedding_func=embedding,
+    )
+
+    assert [
+        (child["content"], child["tokens"], child["_source_span"]) for child in children
+    ] == [
+        ("工单", 2, {"start": 0, "end": 2}),
+        ("驳回", 2, {"start": 2, "end": 4}),
+        ("回", 1, {"start": 3, "end": 4}),
+    ]
+
+
+@pytest.mark.parametrize(("limit", "expected_chunks"), [(27, 1), (26, 2)])
+def test_embedding_budget_with_a_smaller_count_than_the_content_tokenizer(
+    limit, expected_chunks
+):
+    text = (
+        "Record 41. The interoperability and parametrization of decentralized "
+        "authentication systems depend on synchronization, reproducibility, "
+        "and cross-organizational governance."
+    )
+    content_tokenizer = TiktokenTokenizer("text-embedding-3-large")
+    embedding_tokenizer = TiktokenTokenizer("gpt-4o-mini")
+    embedding = EmbeddingFunc(
+        embedding_dim=1, func=lambda: None, tokenizer=embedding_tokenizer
+    )
+    assert content_tokenizer.count(text) > embedding_tokenizer.count(text) == 27
+
+    children = enforce_chunk_token_limit_before_embedding(
+        [{"content": text}],
+        content_tokenizer,
+        max_tokens=limit,
+        embedding_func=embedding,
+    )
+
+    assert len(children) == expected_chunks
+    assert "".join(child["content"] for child in children) == text
+    for child in children:
+        assert embedding_tokenizer.count(child["content"]) <= limit
+        assert child["tokens"] == content_tokenizer.count(child["content"])
 
 
 def test_projection_fixes_the_double_space_regression_example():
@@ -238,6 +302,22 @@ def test_overlap_tokens_produce_real_overlap_and_still_pass_backfill():
             source_content=document,
         )
         assert len(out) > 1
+        # An embedding counter that is the content tokenizer, with no prefix,
+        # must leave the split exactly as it is without one.
+        tokenizer = _tok()
+        assert (
+            enforce_chunk_token_limit_before_embedding(
+                chunking_result,
+                tokenizer,
+                max_tokens=10,
+                overlap_tokens=3,
+                source_content=document,
+                embedding_func=EmbeddingFunc(
+                    embedding_dim=1, func=lambda: None, tokenizer=tokenizer
+                ),
+            )
+            == out
+        )
         # Real overlap: consecutive spans share characters.
         spans = [dp["_source_span"] for dp in out]
         assert any(

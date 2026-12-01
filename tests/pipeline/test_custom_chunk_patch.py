@@ -16,6 +16,7 @@ monkeypatched to a deterministic fake (one entity per staged chunk), covering:
 
 from __future__ import annotations
 
+from dataclasses import replace
 from threading import get_ident
 from uuid import uuid4
 
@@ -83,17 +84,27 @@ def _embedding_func(max_token_size: int | None) -> EmbeddingFunc:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["create", "patch"])
-@pytest.mark.parametrize("chunk_token_size", [64, 128])
+@pytest.mark.parametrize(
+    ("chunk_token_size", "document_prefix", "over_limit_chunk"),
+    [
+        pytest.param(64, None, _OVER_LIMIT_CHUNK, id="64"),
+        pytest.param(128, None, _OVER_LIMIT_CHUNK, id="128"),
+        # 79 tokens of text fit the limit; the binding's 2-token document
+        # prefix is what takes the embedding input to 81.
+        pytest.param(128, "D:", "1" * 79, id="prefix"),
+    ],
+)
 async def test_oversized_custom_chunk_rejected_before_journal(
-    tmp_path, monkeypatch, mode, chunk_token_size
+    tmp_path, monkeypatch, mode, chunk_token_size, document_prefix, over_limit_chunk
 ):
     """A chunk over the embedding limit is refused before anything is written,
-    whatever ``chunk_token_size`` is (below or above the chunk's size)."""
+    whatever ``chunk_token_size`` is (below or above the chunk's size). The
+    limit applies to the embedding input, document prefix included."""
     rag = await _build_rag(
         tmp_path,
         chunk_token_size=chunk_token_size,
         chunk_overlap_token_size=0,
-        embedding_func=_embedding_func(80),
+        embedding_func=replace(_embedding_func(80), document_prefix=document_prefix),
     )
     try:
         _fake_extraction(rag, monkeypatch)
@@ -108,7 +119,7 @@ async def test_oversized_custom_chunk_rejected_before_journal(
         monkeypatch.setattr(rag, "_process_extract_entities", unexpected_extraction)
         with pytest.raises(ChunkTokenLimitExceededError) as exc:
             await rag.ainsert_custom_chunks(
-                "changed", ["bob", _OVER_LIMIT_CHUNK], doc_id="doc-1"
+                "changed", ["bob", over_limit_chunk], doc_id="doc-1"
             )
 
         assert exc.value.chunk_tokens == 81
@@ -116,7 +127,7 @@ async def test_oversized_custom_chunk_rejected_before_journal(
         assert "embedding token limit" in str(exc.value)
         assert await rag.doc_status.get_by_id("doc-1") == before
         assert await rag.full_docs.get_by_id("doc-1") == full_doc_before
-        for text in ("bob", _OVER_LIMIT_CHUNK):
+        for text in ("bob", over_limit_chunk):
             assert await rag.text_chunks.get_by_id(_chunk_id("doc-1", text)) is None
     finally:
         await rag.finalize_storages()

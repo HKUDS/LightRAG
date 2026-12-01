@@ -31,6 +31,7 @@ from typing import (
     Awaitable,
     Protocol,
     Callable,
+    Literal,
     TYPE_CHECKING,
     List,
     NamedTuple,
@@ -686,6 +687,12 @@ class TaskState:
     cleanup_done: bool = False
 
 
+class TokenCounter(Protocol):
+    """Count the full input without truncating it or needing to decode tokens."""
+
+    def count(self, text: str) -> int: ...
+
+
 @dataclass
 class EmbeddingFunc:
     """Embedding function wrapper with dimension validation
@@ -749,6 +756,9 @@ class EmbeddingFunc:
         send_dimensions: Whether to inject embedding_dim argument to underlying function
         model_name: Model name for implementing workspace data isolation in vector DB
         supports_asymmetric: Whether the underlying function supports context parameter so it can be injected
+        tokenizer: Optional tokenizer spec or thread-safe, copyable token counter.
+        document_prefix: Prefix applied by the binding to document inputs.
+        query_prefix: Prefix applied by the binding to query inputs.
     """
 
     embedding_dim: int
@@ -761,6 +771,90 @@ class EmbeddingFunc:
     supports_asymmetric: bool = (
         False  # Whether underlying function accepts context parameter
     )
+
+    tokenizer: str | TokenCounter | None = None
+    document_prefix: str | None = None
+    query_prefix: str | None = None
+
+    def resolve_tokenizer(
+        self, content_tokenizer: Tokenizer | None = None
+    ) -> TokenCounter:
+        """Return the counter for the embedding limit; first match wins.
+
+        Order: the explicit ``tokenizer`` (a ``tiktoken:<encoding>`` or
+        ``tiktoken-model:<model>`` spec, or a counter object), the tiktoken
+        encoding of ``model_name``, ``content_tokenizer``, then ``cl100k_base``.
+        An invalid spec raises ``ValueError``.
+
+        ``LightRAG`` calls this once at construction, with the tokenizer its
+        caller injected, and stores the result back in ``tokenizer``. Called
+        directly on an instance that still holds a spec or ``None``, it builds
+        a new counter on every call.
+        """
+        if isinstance(self.tokenizer, str):
+            kind, _, value = self.tokenizer.partition(":")
+            if kind == "tiktoken" and value:
+                return TiktokenTokenizer(encoding_name=value)
+            if kind == "tiktoken-model" and value:
+                return TiktokenTokenizer(value)
+            raise ValueError(f"Invalid embedding tokenizer spec: {self.tokenizer!r}")
+        if self.tokenizer is not None:
+            return self.tokenizer
+        if self.model_name:
+            try:
+                return TiktokenTokenizer(self.model_name)
+            except ValueError:
+                # Deployment names and non-OpenAI models need a fallback.
+                pass
+        if content_tokenizer is not None:
+            return content_tokenizer
+        return TiktokenTokenizer(encoding_name="cl100k_base")
+
+    def _token_prefix(self, context: Literal["document", "query"]) -> str:
+        return (
+            self.document_prefix if context == "document" else self.query_prefix
+        ) or ""
+
+    def count_tokens(
+        self, text: str, context: Literal["document", "query"] = "document"
+    ) -> int:
+        """Count ``text`` as the binding sends it: the ``context`` prefix included.
+
+        On an instance ``LightRAG`` has not resolved, the content tokenizer is
+        not consulted (see ``resolve_tokenizer``).
+        """
+        return self.resolve_tokenizer().count(self._token_prefix(context) + text)
+
+    def split_by_token_limit(
+        self, text: str, limit: int, overlap_tokens: int = 0
+    ) -> list[TokenSpan]:
+        """Split ``text`` into spans that each fit ``limit`` as a document input.
+
+        The spans are character offsets into ``text`` and exclude the document
+        prefix; each ``token_count`` includes it.
+        """
+        tokenizer = self.resolve_tokenizer()
+        if isinstance(tokenizer, Tokenizer) and not self.document_prefix:
+            return tokenizer.split_by_token_limit(text, limit, overlap_tokens)
+        return Tokenizer._split_by_token_count(
+            text, limit, overlap_tokens, self.count_tokens
+        )
+
+    def truncate_by_token_limit(
+        self, text: str, limit: int, context: Literal["document", "query"] = "document"
+    ) -> TokenSpan:
+        """Return the longest leading span of ``text`` that fits ``limit``.
+
+        The ``context`` prefix counts against ``limit`` and is not part of the
+        span. Raises ``TokenBudgetError`` when not even the first code point fits.
+        """
+        tokenizer = self.resolve_tokenizer()
+        prefix = self._token_prefix(context)
+        if isinstance(tokenizer, Tokenizer) and not prefix:
+            return tokenizer.truncate_by_token_limit(text, limit)
+        return Tokenizer._truncate_by_token_count(
+            text, limit, lambda piece: tokenizer.count(prefix + piece)
+        )
 
     def __post_init__(self):
         """Unwrap nested EmbeddingFunc to prevent double wrapping issues.
@@ -3882,6 +3976,9 @@ class Tokenizer:
         """
         return self.tokenizer.decode(tokens)
 
+    def count(self, text: str) -> int:
+        return len(self.encode(text))
+
     # -----------------------------------------------------------------------
     # Safe split/truncate contract
     # -----------------------------------------------------------------------
@@ -3915,8 +4012,13 @@ class Tokenizer:
     # multiple threads and under ``copy.deepcopy`` (see the class docstring),
     # and any mutable "observed retreat" state would violate both.
 
+    @staticmethod
     def _bounded_prefix_span(
-        self, content: str, start: int, max_tokens: int, chars_per_token: float
+        content: str,
+        start: int,
+        max_tokens: int,
+        chars_per_token: float,
+        count_tokens: Callable[[str], int],
     ) -> TokenSpan:
         """Find a safe ``TokenSpan`` starting at character offset ``start``.
 
@@ -3944,7 +4046,7 @@ class Tokenizer:
         good, good_count = 0, 0
         bad = remaining_len + 1
 
-        count = len(self.encode(content[start : start + seed]))
+        count = count_tokens(content[start : start + seed])
         if count <= max_tokens:
             good, good_count = seed, count
             if seed == remaining_len:
@@ -3952,7 +4054,7 @@ class Tokenizer:
             candidate = seed
             while True:  # double until a candidate overflows
                 candidate = min(remaining_len, candidate * 2)
-                probe_count = len(self.encode(content[start : start + candidate]))
+                probe_count = count_tokens(content[start : start + candidate])
                 if probe_count > max_tokens:
                     bad = candidate
                     break
@@ -3964,7 +4066,7 @@ class Tokenizer:
             candidate = seed
             while candidate > 1:  # halve until a candidate fits
                 candidate //= 2
-                probe_count = len(self.encode(content[start : start + candidate]))
+                probe_count = count_tokens(content[start : start + candidate])
                 if probe_count <= max_tokens:
                     good, good_count = candidate, probe_count
                     break
@@ -3972,7 +4074,7 @@ class Tokenizer:
 
         while bad - good > 1:  # bisect the bracket
             midpoint = (good + bad) // 2
-            probe_count = len(self.encode(content[start : start + midpoint]))
+            probe_count = count_tokens(content[start : start + midpoint])
             if probe_count <= max_tokens:
                 good, good_count = midpoint, probe_count
             else:
@@ -3982,7 +4084,7 @@ class Tokenizer:
             return TokenSpan(start, start + good, good_count)
 
         first_cp = content[start : start + 1]
-        first_cp_tokens = len(self.encode(first_cp))
+        first_cp_tokens = count_tokens(first_cp)
         if first_cp_tokens > max_tokens:
             raise TokenBudgetError(
                 max_tokens, first_cp_tokens, content[start : start + 80]
@@ -4000,17 +4102,25 @@ class Tokenizer:
         ``TokenBudgetError`` if not even the first complete Unicode code point
         fits.
         """
+        return self._truncate_by_token_count(content, max_tokens, self.count)
+
+    @staticmethod
+    def _truncate_by_token_count(
+        content: str, max_tokens: int, count_tokens: Callable[[str], int]
+    ) -> TokenSpan:
         if max_tokens <= 0:
             raise ValueError(f"max_tokens must be positive, got {max_tokens}")
         if not content:
             return TokenSpan(0, 0, 0)
 
-        full_tokens = len(self.encode(content))
+        full_tokens = count_tokens(content)
         if full_tokens <= max_tokens:
             return TokenSpan(0, len(content), full_tokens)
 
         chars_per_token = len(content) / full_tokens
-        return self._bounded_prefix_span(content, 0, max_tokens, chars_per_token)
+        return Tokenizer._bounded_prefix_span(
+            content, 0, max_tokens, chars_per_token, count_tokens
+        )
 
     def split_by_token_limit(
         self, content: str, max_tokens: int, overlap_tokens: int = 0
@@ -4026,6 +4136,17 @@ class Tokenizer:
         the target, retreating the target itself (by the same exponential
         steps) whenever the estimated overlap would fail to make progress.
         """
+        return self._split_by_token_count(
+            content, max_tokens, overlap_tokens, self.count
+        )
+
+    @staticmethod
+    def _split_by_token_count(
+        content: str,
+        max_tokens: int,
+        overlap_tokens: int,
+        count_tokens: Callable[[str], int],
+    ) -> List[TokenSpan]:
         if max_tokens <= 0:
             raise ValueError(f"max_tokens must be positive, got {max_tokens}")
         if overlap_tokens < 0:
@@ -4035,7 +4156,7 @@ class Tokenizer:
         if not content:
             return []
 
-        total_tokens = len(self.encode(content))
+        total_tokens = count_tokens(content)
         if total_tokens <= max_tokens:
             return [TokenSpan(0, len(content), total_tokens)]
 
@@ -4068,8 +4189,8 @@ class Tokenizer:
                 )
                 start = max(0, covered_end - overlap_chars)
                 try:
-                    candidate_span = self._bounded_prefix_span(
-                        content, start, max_tokens, chars_per_token
+                    candidate_span = Tokenizer._bounded_prefix_span(
+                        content, start, max_tokens, chars_per_token, count_tokens
                     )
                 except TokenBudgetError:
                     if target_overlap == 0:
@@ -4093,7 +4214,9 @@ class TiktokenTokenizer(Tokenizer):
     A Tokenizer implementation using the tiktoken library.
     """
 
-    def __init__(self, model_name: str = "gpt-4o-mini"):
+    def __init__(
+        self, model_name: str = "gpt-4o-mini", *, encoding_name: str | None = None
+    ):
         """
         Initializes the TiktokenTokenizer with a specified model name.
 
@@ -4115,9 +4238,15 @@ class TiktokenTokenizer(Tokenizer):
 
         try:
             tokenizer = load_tiktoken_encoding(
-                lambda: tiktoken.encoding_for_model(model_name)
+                lambda: (
+                    tiktoken.get_encoding(encoding_name)
+                    if encoding_name is not None
+                    else tiktoken.encoding_for_model(model_name)
+                )
             )
-            super().__init__(model_name=model_name, tokenizer=tokenizer)
+            super().__init__(
+                model_name=encoding_name or model_name, tokenizer=tokenizer
+            )
         except KeyError:
             raise ValueError(f"Invalid model_name: {model_name}.")
 
@@ -4580,6 +4709,7 @@ def enforce_chunk_token_limit_before_embedding(
     max_tokens: int,
     overlap_tokens: int = 0,
     source_content: str | None = None,
+    embedding_func: EmbeddingFunc | None = None,
 ) -> list[dict[str, Any]]:
     """Hard fallback split before embedding while preserving heading hierarchy.
 
@@ -4589,6 +4719,10 @@ def enforce_chunk_token_limit_before_embedding(
     longer preserves sentence/paragraph boundaries — overlap is what now
     carries the "don't lose context at a cut" job that used to be the
     sentence-first packer's.
+
+    An explicit document counter measures the complete embedding input. Span
+    offsets still refer to the source text, and stored tokens still use the
+    content tokenizer for downstream context budgeting.
 
     ``source_content`` is the merged document text the chunker itself
     received (the same string :mod:`lightrag.sidecar.backfill` reconstructs
@@ -4651,13 +4785,22 @@ def enforce_chunk_token_limit_before_embedding(
         # here would mean silently re-emitting the original, still-oversized
         # chunk instead of failing the document — exactly the unsafe
         # fallback this contract exists to remove.
-        spans = tokenizer.split_by_token_limit(
-            content, max_tokens, overlap_tokens=overlap_tokens
-        )
+        if embedding_func is None:
+            spans = tokenizer.split_by_token_limit(
+                content, max_tokens, overlap_tokens=overlap_tokens
+            )
+        else:
+            spans = embedding_func.split_by_token_limit(
+                content, max_tokens, overlap_tokens
+            )
 
         if len(spans) == 1:
             ndp = dict(dp)
-            ndp["tokens"] = spans[0].token_count
+            ndp["tokens"] = (
+                spans[0].token_count
+                if embedding_func is None
+                else len(tokenizer.encode(content))
+            )
             normalized.append(ndp)
             continue
 
@@ -4714,7 +4857,11 @@ def enforce_chunk_token_limit_before_embedding(
             piece = content[span.start : span.end]
             new_dp = dict(dp)
             new_dp["content"] = piece
-            new_dp["tokens"] = span.token_count
+            new_dp["tokens"] = (
+                span.token_count
+                if embedding_func is None
+                else len(tokenizer.encode(piece))
+            )
 
             # Shallow-copy preserves the nested heading dict and sidecar
             # block from the source chunk; only the payload (content/tokens
