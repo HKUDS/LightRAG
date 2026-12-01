@@ -1001,3 +1001,18 @@ def test_table_expansion_budget_is_per_document(tmp_path, extract):
     two = _write_docx(tmp_path / "two.docx", body_xml=f"{table}<w:p/>{table}")
     with pytest.raises(DocxDecompressionBudgetError, match="tables expand"):
         extract(two)
+
+
+def test_hidden_merge_continuation_spends_no_table_budget(tmp_path):
+    """A continuation cell inside a placeholder control keeps no text, so the
+    text it would have repeated is not charged."""
+    hidden_continuation = (
+        "<w:tr><w:sdt><w:sdtPr><w:showingPlcHdr/></w:sdtPr><w:sdtContent>"
+        "<w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>"
+        "</w:sdtContent></w:sdt></w:tr>"
+    )
+    paragraph = f"<w:p><w:r><w:t>{'x' * 200_000}</w:t></w:r></w:p>"
+    table = _table(_MERGE_RESTART.format(paragraph) + hidden_continuation * 90)
+
+    path = _write_docx(tmp_path / "hidden.docx", body_xml=table)
+    assert _extract_native(path).count("x") == 200_000

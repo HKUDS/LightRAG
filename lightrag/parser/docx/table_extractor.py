@@ -535,7 +535,8 @@ class TableExtractor:
                         # Copy content and the restart's paraId (edit target)
                         merged_cols.add(grid_col)
                         cell_text = vmerge_content[grid_col]["text"]
-                        expansion_budget.spend(len(cell_text))
+                        if not hidden:  # a hidden cell keeps no text
+                            expansion_budget.spend(len(cell_text))
                         cell_para_id = vmerge_content[grid_col]["para_id"]
                     # Otherwise no merge reaches it: Word draws a separate
                     # empty cell, so it keeps no text and its own paraIds.
