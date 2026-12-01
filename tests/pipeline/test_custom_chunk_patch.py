@@ -188,9 +188,16 @@ async def test_exact_limit_custom_chunk_keeps_caller_boundaries(tmp_path, monkey
             return original_encode(content)
 
         monkeypatch.setattr(rag.tokenizer, "encode", recording_encode)
+        risk_checked = []
+        monkeypatch.setattr(
+            rag.embedding_func.usage_monitor, "check_limit_risk", risk_checked.append
+        )
         await rag.ainsert_custom_chunks(
             full_text, [exact, "", exact, "bob"], doc_id="doc-1"
         )
+        # Each accepted chunk's embedding count goes to the at-risk check
+        # first; the entity and relation payloads of the same run follow.
+        assert risk_checked[:2] == [72, 3]
 
         row = await rag.doc_status.get_by_id("doc-1")
         assert _status_text(row) == DocStatus.PROCESSED.value

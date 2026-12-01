@@ -832,6 +832,17 @@ class EmbeddingFunc:
             return content_tokenizer, "injected content tokenizer"
         return TiktokenTokenizer(encoding_name="cl100k_base"), "fallback"
 
+    def check_limit_risk(self, token_count: int) -> None:
+        """Report a text of ``token_count`` embedding tokens that is about to be sent.
+
+        Enforcement sites call this with the count they already hold. It warns
+        (rate-limited) when the provider is known to count more than the local
+        counter and the text may therefore exceed the limit. A no-op on an
+        embedding function ``LightRAG`` has not attached a usage monitor to.
+        """
+        if self.usage_monitor is not None:
+            self.usage_monitor.check_limit_risk(token_count)
+
     def _token_prefix(self, context: Literal["document", "query"]) -> str:
         return (
             self.document_prefix if context == "document" else self.query_prefix
@@ -4857,6 +4868,10 @@ def enforce_chunk_token_limit_before_embedding(
             spans = embedding_func.split_by_token_limit(
                 content, max_tokens, overlap_tokens
             )
+
+        if embedding_func is not None:
+            for span in spans:
+                embedding_func.check_limit_risk(span.token_count)
 
         if len(spans) == 1:
             ndp = dict(dp)

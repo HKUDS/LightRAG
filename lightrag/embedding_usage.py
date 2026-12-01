@@ -3,9 +3,17 @@
 ``EmbeddingFunc.count_tokens`` decides where the embedding limit cuts. When no
 tokenizer matches the embedding model, that count is an approximation, and
 nothing local can tell how good it is. The provider can: every embedding
-response carries the number of tokens it actually consumed. This module
-compares the two and reports the ratio once, so a wrong or missing tokenizer
-shows up in the log instead of as a rejected or silently truncated input.
+response carries the number of tokens it actually consumed.
+
+Two steps, kept apart on purpose:
+
+- **Learn the ratio** (provider tokens / local tokens) from ordinary embedding
+  calls, and log it once at INFO. A ratio alone is not a problem: a deployment
+  whose texts stay far below the limit is unaffected by an under-count.
+- **Warn only on a text at risk**: one whose local count times the worst ratio
+  observed exceeds the limit, so the provider may reject or truncate it. The
+  enforcement sites already hold that count, so the check costs a multiply.
+  Warnings are rate-limited.
 
 It only reports. The embedding limit is never adjusted from what was observed,
 so where a text is split never depends on the calls a process happened to make.
@@ -14,6 +22,7 @@ so where a text is split never depends on the calls a process happened to make.
 from __future__ import annotations
 
 import threading
+import time
 from typing import TYPE_CHECKING, Any, Sequence
 
 from lightrag.utils import logger
@@ -24,17 +33,18 @@ if TYPE_CHECKING:
 # Local tokens to observe before a ratio is trusted. Small batches are noisy:
 # a model that adds two special tokens per text reads 1.4x on five-token texts.
 VERDICT_WINDOW_TOKENS = 20_000
-# The provider counting this much more than the local counter is reported as a
-# warning. Different tiktoken encodings agree within 3% on Latin text.
+# Outside this band the ratio report says which way the counter is off.
+# Different tiktoken encodings agree within 3% on Latin text.
 UNDER_COUNT_RATIO = 1.05
-# Below this the counter over-counts enough to be worth naming in the report.
 OVER_COUNT_RATIO = 0.95
-# A later window is reported again only when it is this much worse than the
-# worst ratio already reported (the ratio depends on the script of the text).
+# A later window is logged again only when it is this much worse than the
+# worst ratio already logged (the ratio depends on the script of the text).
 WORSE_BY = 1.1
 # After the first verdict only every Nth call is counted locally: the count is
 # CPU-bound and shares the tokenizer worker thread with query-side counting.
 SAMPLE_EVERY = 16
+# At most one at-risk warning per interval; a bulk ingest can hit thousands.
+RISK_WARNING_INTERVAL_SECONDS = 600.0
 
 
 class UsageCollector:
@@ -65,18 +75,26 @@ class EmbeddingUsageMonitor:
     A call is compared only when every text counts at most half the limit
     locally: a provider that truncates over-long input reports the truncated
     size, which would hide exactly the under-count this looks for.
+
+    ``check_limit_risk`` is the only source of warnings; see the module
+    docstring for why the ratio alone is reported at INFO.
     """
 
     def __init__(self, limit: int, model_name: str | None = None) -> None:
         self.limit = limit
         self.model_name = model_name
         self._lock = threading.Lock()
+        self._clock = time.monotonic
         self._calls = 0
         self._local = 0
         self._reported = 0
         self._verdicts = 0
-        self._worst_reported_ratio = 0.0
+        self._largest_count = 0
+        self._at_risk = 0
+        self._last_warning: float | None = None
         self.last_ratio: float | None = None
+        # The largest ratio of any window; what a text at risk is judged by.
+        self.worst_ratio: float | None = None
 
     def __deepcopy__(self, memo: dict) -> "EmbeddingUsageMonitor":
         # ``dataclasses.asdict`` deep-copies the owning EmbeddingFunc; the
@@ -123,38 +141,65 @@ class EmbeddingUsageMonitor:
             self.last_ratio = ratio
             first = self._verdicts == 0
             self._verdicts += 1
-            worse = ratio >= UNDER_COUNT_RATIO and ratio >= (
-                self._worst_reported_ratio * WORSE_BY
-            )
-            if worse:
-                self._worst_reported_ratio = ratio
-        if worse:
-            self._warn_under_count(ratio, window_local, window_reported)
-        elif first:
-            note = (
-                " The counter over-counts, which is safe: texts are split or "
-                "truncated earlier than the model requires."
-                if ratio <= OVER_COUNT_RATIO
-                else ""
-            )
+            previous_worst = self.worst_ratio
+            if previous_worst is None or ratio > previous_worst:
+                self.worst_ratio = ratio
+            largest_count = self._largest_count
+        if first or ratio >= (previous_worst or 0.0) * WORSE_BY:
+            if ratio >= UNDER_COUNT_RATIO:
+                note = (
+                    " The counter under-counts: a text sent near the embedding "
+                    f"token limit ({self.limit}) will be reported when one occurs."
+                )
+            elif ratio <= OVER_COUNT_RATIO:
+                note = (
+                    " The counter over-counts, which is safe: texts are split or "
+                    "truncated earlier than the model requires."
+                )
+            else:
+                note = ""
             logger.info(
                 f"Embedding token counter checked against provider usage"
                 f"{self._model_note()}: the provider reported {window_reported} "
                 f"tokens where the local counter counted {window_local} "
                 f"(ratio {ratio:.2f}).{note}"
             )
+        # Texts enforced before this ratio was known were not judged by it.
+        if previous_worst is None or ratio > previous_worst:
+            self.check_limit_risk(largest_count)
+
+    def check_limit_risk(self, token_count: int) -> None:
+        """Warn when a text of ``token_count`` local tokens may exceed the limit.
+
+        Call it with the embedding token count of a text that is about to be
+        embedded, where that count is already known. Cheap and thread-safe.
+        """
+        if token_count > self._largest_count:
+            self._largest_count = token_count
+        ratio = self.worst_ratio
+        if ratio is None or token_count * ratio <= self.limit:
+            return
+        with self._lock:
+            self._at_risk += 1
+            now = self._clock()
+            if (
+                self._last_warning is not None
+                and now - self._last_warning < RISK_WARNING_INTERVAL_SECONDS
+            ):
+                return
+            at_risk, self._at_risk = self._at_risk, 0
+            self._last_warning = now
+        logger.warning(
+            f"Embedding input may exceed the model's limit{self._model_note()}: "
+            f"a text of {token_count} tokens by the local counter is about "
+            f"{int(token_count * ratio)} as the provider counts (ratio "
+            f"{ratio:.2f}, limit {self.limit}), so the provider may reject or "
+            f"truncate it. {at_risk} such text(s) since the last warning. "
+            f"Configure a tokenizer that matches the model "
+            f"(EmbeddingFunc(tokenizer=...)), or lower the limit to about "
+            f"{int(self.limit / ratio)} (EMBEDDING_TOKEN_LIMIT on the API "
+            f"server, max_token_size on the embedding function)."
+        )
 
     def _model_note(self) -> str:
         return f" for model {self.model_name}" if self.model_name else ""
-
-    def _warn_under_count(self, ratio: float, local: int, reported: int) -> None:
-        logger.warning(
-            f"Embedding token counter under-counts by {ratio:.2f}x"
-            f"{self._model_note()}: the provider reported {reported} tokens where "
-            f"the local counter counted {local}. A text near the embedding token "
-            f"limit ({self.limit}) can exceed the model's real limit and be "
-            f"rejected or truncated by the provider. Configure a tokenizer that "
-            f"matches the model (EmbeddingFunc(tokenizer=...)), or lower the "
-            f"limit to about {int(self.limit / ratio)} (EMBEDDING_TOKEN_LIMIT on "
-            f"the API server, max_token_size on the embedding function)."
-        )

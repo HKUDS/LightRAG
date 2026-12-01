@@ -67,27 +67,19 @@ def _two_calls_per_window(monkeypatch):
 @pytest.mark.parametrize(
     ("factors", "expected"),
     [
-        pytest.param([1.0], [(logging.INFO, "(ratio 1.00).")], id="match"),
+        pytest.param([1.0], ["(ratio 1.00)."], id="match"),
         pytest.param(
-            [1.25],
-            [(logging.WARNING, "under-counts by 1.25x for model test-model")],
-            id="under-count",
+            [1.25], ["(ratio 1.25). The counter under-counts"], id="under-count"
         ),
+        pytest.param([0.5], ["(ratio 0.50). The counter over-counts"], id="over-count"),
+        # A later window is logged again only when it is materially worse,
+        # and the worst ratio outlives a better window after it.
         pytest.param(
-            [0.5], [(logging.INFO, "The counter over-counts")], id="over-count"
-        ),
-        # A later window is reported again only when it is materially worse.
-        pytest.param(
-            [1.25, 1.3, 1.5],
-            [
-                (logging.WARNING, "under-counts by 1.25x"),
-                (logging.WARNING, "under-counts by 1.50x"),
-            ],
-            id="worse-later",
+            [1.25, 1.5, 1.3], ["(ratio 1.25).", "(ratio 1.50)."], id="worse-later"
         ),
     ],
 )
-async def test_counter_is_reported_once_per_verdict(
+async def test_ratio_is_logged_once_per_verdict_and_never_warns(
     lightrag_log_records, factors, expected
 ):
     provider = _Provider(factors[0])
@@ -103,14 +95,63 @@ async def test_counter_is_reported_once_per_verdict(
             calls += 1
 
     reports = _reports(lightrag_log_records)
-    assert [level for level, _ in reports] == [level for level, _ in expected]
-    for (_, message), (_, fragment) in zip(reports, expected):
+    # A ratio alone is never a warning: no text was at risk.
+    assert [level for level, _ in reports] == [logging.INFO] * len(expected)
+    for (_, message), fragment in zip(reports, expected):
         assert fragment in message
-    assert embedding.usage_monitor.last_ratio == pytest.approx(factors[-1])
+    monitor = embedding.usage_monitor
+    assert monitor.last_ratio == pytest.approx(factors[-1])
+    assert monitor.worst_ratio == pytest.approx(max(factors))
     # Calls 1 and 2 give the first verdict; later samples are calls 16, 32, ...
     assert calls == 2 if len(factors) == 1 else calls == SAMPLE_EVERY * 4
-    if expected[0][0] == logging.WARNING:
-        assert f"lower the limit to about {int(_LIMIT / factors[0])} " in reports[0][1]
+
+
+@pytest.mark.asyncio
+async def test_only_a_text_at_risk_warns_and_warnings_are_rate_limited(
+    lightrag_log_records,
+):
+    provider = _Provider(1.25)
+    embedding = _embedding(provider)
+    monitor = embedding.usage_monitor
+    now = [1000.0]
+    monitor._clock = lambda: now[0]
+
+    def warnings() -> list[str]:
+        return [
+            record.getMessage()
+            for record in lightrag_log_records
+            if record.levelno == logging.WARNING
+        ]
+
+    # Before a ratio is known nothing can be judged; the count is remembered.
+    embedding.check_limit_risk(90)
+    embedding.check_limit_risk(10)
+    assert warnings() == []
+
+    # The first ratio judges the largest text already seen: 90 * 1.25 > 100.
+    for _ in range(2):
+        await embedding(_BATCH)
+    assert len(warnings()) == 1
+    assert "a text of 90 tokens by the local counter is about 112" in warnings()[0]
+    assert "(ratio 1.25, limit 100)" in warnings()[0]
+    assert "1 such text(s)" in warnings()[0]
+    assert "lower the limit to about 80 " in warnings()[0]
+
+    # 80 * 1.25 is exactly the limit: not at risk. 81 is, but inside the
+    # interval it is only counted.
+    embedding.check_limit_risk(80)
+    for _ in range(3):
+        embedding.check_limit_risk(81)
+    now[0] += embedding_usage.RISK_WARNING_INTERVAL_SECONDS - 1
+    embedding.check_limit_risk(95)
+    assert len(warnings()) == 1
+
+    # Once the interval has passed the next one reports all of them.
+    now[0] += 1
+    embedding.check_limit_risk(99)
+    assert len(warnings()) == 2
+    assert "a text of 99 tokens" in warnings()[1]
+    assert "5 such text(s)" in warnings()[1]
 
 
 @pytest.mark.asyncio
@@ -178,5 +219,5 @@ async def test_light_rag_checks_its_embedding_function(tmp_path, lightrag_log_re
     for _ in range(2):
         await rag.embedding_func(_BATCH)
 
-    assert [level for level, _ in _reports(lightrag_log_records)] == [logging.WARNING]
-    assert monitor.last_ratio == pytest.approx(1.25)
+    assert [level for level, _ in _reports(lightrag_log_records)] == [logging.INFO]
+    assert monitor.worst_ratio == pytest.approx(1.25)

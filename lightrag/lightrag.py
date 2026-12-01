@@ -3469,6 +3469,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                                 chunk_preview=content,
                                 limit_name="the embedding token limit",
                             )
+                        if embedding is not None:
+                            embedding.check_limit_risk(embedding_count)
                     counts[chunk_id] = count
                 return counts
 
