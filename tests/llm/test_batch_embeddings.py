@@ -47,40 +47,6 @@ def _make_mock_graph():
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_hybrid_mode_batches_embeddings():
-    """In hybrid mode with both keywords, embedding_func should be called exactly once."""
-    from lightrag.operate import _perform_kg_search
-
-    embed_func = _make_mock_embedding_func()
-    text_chunks_db = _make_mock_kv_storage(embed_func)
-    entities_vdb = _make_mock_vdb()
-    relationships_vdb = _make_mock_vdb()
-    knowledge_graph = _make_mock_graph()
-
-    query_param = QueryParam(mode="hybrid", top_k=5)
-
-    await _perform_kg_search(
-        query="test query",
-        ll_keywords="entity1, entity2",
-        hl_keywords="theme1, theme2",
-        knowledge_graph_inst=knowledge_graph,
-        entities_vdb=entities_vdb,
-        relationships_vdb=relationships_vdb,
-        text_chunks_db=text_chunks_db,
-        query_param=query_param,
-    )
-
-    # The embedding function should be called exactly once with all 3 texts batched
-    assert embed_func.call_count == 1, (
-        f"Expected 1 batched embedding call, got {embed_func.call_count}"
-    )
-    call_args = embed_func.call_args[0][0]
-    assert len(call_args) == 3, f"Expected 3 texts in batch, got {len(call_args)}"
-    assert call_args == ["test query", "entity1, entity2", "theme1, theme2"]
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "mode,pick_method,expected_texts",
     [
@@ -136,68 +102,6 @@ async def test_batch_embeddings_cover_only_active_retrieval_paths(
         assert np.all(result["query_embedding"] == 1.0)
     else:
         assert result["query_embedding"] is None
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
-async def test_local_mode_skips_hl_keywords():
-    """In local mode, should only embed query + ll_keywords (skip hl_keywords)."""
-    from lightrag.operate import _perform_kg_search
-
-    embed_func = _make_mock_embedding_func()
-    text_chunks_db = _make_mock_kv_storage(embed_func)
-    entities_vdb = _make_mock_vdb()
-    relationships_vdb = _make_mock_vdb()
-    knowledge_graph = _make_mock_graph()
-
-    query_param = QueryParam(mode="local", top_k=5)
-
-    await _perform_kg_search(
-        query="test query",
-        ll_keywords="entity keywords",
-        hl_keywords="theme keywords",
-        knowledge_graph_inst=knowledge_graph,
-        entities_vdb=entities_vdb,
-        relationships_vdb=relationships_vdb,
-        text_chunks_db=text_chunks_db,
-        query_param=query_param,
-    )
-
-    assert embed_func.call_count == 1
-    call_args = embed_func.call_args[0][0]
-    assert len(call_args) == 2, f"Expected 2 texts (query + ll), got {len(call_args)}"
-    assert "theme keywords" not in call_args
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
-async def test_global_mode_skips_ll_keywords():
-    """In global mode, should only embed query + hl_keywords (skip ll_keywords)."""
-    from lightrag.operate import _perform_kg_search
-
-    embed_func = _make_mock_embedding_func()
-    text_chunks_db = _make_mock_kv_storage(embed_func)
-    entities_vdb = _make_mock_vdb()
-    relationships_vdb = _make_mock_vdb()
-    knowledge_graph = _make_mock_graph()
-
-    query_param = QueryParam(mode="global", top_k=5)
-
-    await _perform_kg_search(
-        query="test query",
-        ll_keywords="entity keywords",
-        hl_keywords="theme keywords",
-        knowledge_graph_inst=knowledge_graph,
-        entities_vdb=entities_vdb,
-        relationships_vdb=relationships_vdb,
-        text_chunks_db=text_chunks_db,
-        query_param=query_param,
-    )
-
-    assert embed_func.call_count == 1
-    call_args = embed_func.call_args[0][0]
-    assert len(call_args) == 2, f"Expected 2 texts (query + hl), got {len(call_args)}"
-    assert "entity keywords" not in call_args
 
 
 @pytest.mark.offline
