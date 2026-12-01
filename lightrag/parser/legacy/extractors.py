@@ -151,7 +151,7 @@ def _collect_docx_inline_text(element, parts: list[str]) -> None:
             _collect_docx_inline_text(child, parts)
 
 
-def _docx_cell_text(tc) -> str:
+def _docx_cell_text(tc, budget) -> str:
     """Text of a ``w:tc`` element, in document order: one line per paragraph,
     like ``_Cell.text``, and one line per non-empty row of a table nested in
     the cell, its cells joined by tabs."""
@@ -162,7 +162,7 @@ def _docx_cell_text(tc) -> str:
         else:
             lines.extend(
                 "\t".join(row)
-                for row in _docx_table_grid_rows(block)
+                for row in _docx_table_grid_rows(block, budget)
                 if any(cell for cell in row)
             )
     return "\n".join(lines)
@@ -172,8 +172,11 @@ def _extract_docx(file_bytes: bytes) -> str:
     """Extract DOCX content including tables in document order (synchronous)."""
     from docx import Document  # type: ignore
 
+    from lightrag.parser.docx.zip_budget import DocxTableExpansionBudget
+
     docx_file = BytesIO(file_bytes)
     doc = Document(docx_file)
+    budget = DocxTableExpansionBudget()
 
     def escape_cell(cell_value: str | None) -> str:
         if cell_value is None:
@@ -199,11 +202,17 @@ def _extract_docx(file_bytes: bytes) -> str:
             if content_parts and not in_table:
                 content_parts.append("")
             in_table = True
-            for row in _docx_table_grid_rows(element):
+            for row in _docx_table_grid_rows(element, budget):
                 row_text = [escape_cell(cell) for cell in row]
                 if any(cell for cell in row_text):
                     content_parts.append("\t".join(row_text))
     return "\n".join(content_parts)
+
+
+def _docx_empty_slots(count: int, budget) -> list[str]:
+    """Return ``count`` empty slots, charged to ``budget`` before they exist."""
+    budget.spend(count)
+    return [""] * count
 
 
 def _docx_grid_skip(tr, tag: str) -> int:
@@ -220,7 +229,7 @@ def _docx_grid_skip(tr, tag: str) -> int:
         return 0
 
 
-def _docx_table_grid_rows(tbl) -> Iterator[list[str]]:
+def _docx_table_grid_rows(tbl, budget) -> Iterator[list[str]]:
     """Yield each row of a ``w:tbl`` element as one text slot per grid column.
 
     - A row that starts or ends late (``w:gridBefore`` / ``w:gridAfter``)
@@ -236,6 +245,10 @@ def _docx_table_grid_rows(tbl) -> Iterator[list[str]]:
 
     The two merge rules are the native table extractor's.
 
+    ``budget`` is the document's ``DocxTableExpansionBudget``: every repeated
+    text and empty slot is charged to it first, so a document whose tables
+    expand past it is refused instead of exhausting memory.
+
     Walks the ``w:tr`` / ``w:tc`` XML instead of ``python-docx``'s
     ``row.cells``: that omits the ``w:gridBefore`` / ``w:gridAfter`` columns,
     and it raises ``ValueError`` on a vertical-merge continuation with no
@@ -245,7 +258,7 @@ def _docx_table_grid_rows(tbl) -> Iterator[list[str]]:
 
     above: dict[int, str] = {}
     for tr in _iter_docx_children(tbl, frozenset({qn("w:tr")})):
-        row = [""] * _docx_grid_skip(tr, "w:gridBefore")
+        row = _docx_empty_slots(_docx_grid_skip(tr, "w:gridBefore"), budget)
         current: dict[int, str] = {}
         for tc, hidden in _iter_docx_row_cells(tr):
             column = len(row)
@@ -253,13 +266,14 @@ def _docx_table_grid_rows(tbl) -> Iterator[list[str]]:
                 text = ""
             elif tc.vMerge == "continue":
                 text = above.get(column, "")
+                budget.spend(len(text))
             else:
-                text = _docx_cell_text(tc)
+                text = _docx_cell_text(tc, budget)
             span = max(tc.grid_span, 1)
             row.append(text)
-            row.extend([""] * (span - 1))
+            row.extend(_docx_empty_slots(span - 1, budget))
             current[column] = text
-        row.extend([""] * _docx_grid_skip(tr, "w:gridAfter"))
+        row.extend(_docx_empty_slots(_docx_grid_skip(tr, "w:gridAfter"), budget))
         above = current
         yield row
 
