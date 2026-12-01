@@ -1871,6 +1871,32 @@ class MongoDocStatusStorage(DocStatusStorage):
         )
 
 
+# Atlas Search index over the node labels (``_id``), used by ``search_labels``.
+_LABEL_SEARCH_INDEX_NAME = "entity_id_search_idx"
+# Sub-field of ``_id`` holding the whole label as one lowercased term.
+_LABEL_KEYWORD_MULTI = "keyword"
+_LABEL_KEYWORD_ANALYZER = "lightrag_lowercase_keyword"
+
+
+def _escape_search_wildcard(text: str) -> str:
+    """Escape the characters the Atlas Search ``wildcard`` operator interprets."""
+    return re.sub(r"([\\*?])", r"\\\1", text)
+
+
+def _label_wildcard_clause(pattern: str, score: float) -> dict[str, Any]:
+    """A ``wildcard`` clause over the whole lowercased label, with a fixed score."""
+    return {
+        "wildcard": {
+            "query": pattern,
+            "path": {"value": "_id", "multi": _LABEL_KEYWORD_MULTI},
+            # A custom analyzer counts as analyzed even with the keyword
+            # tokenizer, and the operator refuses an analyzed field otherwise.
+            "allowAnalyzedField": True,
+            "score": {"constant": {"value": score}},
+        }
+    }
+
+
 @final
 @dataclass
 class MongoGraphStorage(BaseGraphStorage):
@@ -3879,115 +3905,61 @@ class MongoGraphStorage(BaseGraphStorage):
             logger.error(f"[{self.workspace}] Error getting popular labels: {str(e)}")
             raise
 
-    async def _try_atlas_text_search(self, query_strip: str, limit: int) -> list[str]:
-        """Try Atlas Search using simple text search."""
-        try:
-            pipeline = [
-                {
-                    "$search": {
-                        "index": "entity_id_search_idx",
-                        "text": {"query": query_strip, "path": "_id"},
-                    }
-                },
-                {"$project": {"_id": 1, "score": {"$meta": "searchScore"}}},
-                {"$limit": limit},
-            ]
-            cursor = await self.collection.aggregate(pipeline)
-            labels = [doc["_id"] async for doc in cursor if doc.get("_id")]
-            if labels:
-                logger.debug(
-                    f"[{self.workspace}] Atlas text search returned {len(labels)} results"
-                )
-                return labels
-            return []
-        except PyMongoError as e:
-            logger.debug(f"[{self.workspace}] Atlas text search failed: {e}")
-            return []
+    async def _atlas_label_search(self, query_strip: str, limit: int) -> list[str]:
+        """Find every label containing the query through Atlas Search.
 
-    async def _try_atlas_autocomplete_search(
-        self, query_strip: str, limit: int
-    ) -> list[str]:
-        """Try Atlas Search using autocomplete for prefix matching."""
-        try:
-            pipeline = [
-                {
-                    "$search": {
-                        "index": "entity_id_search_idx",
-                        "autocomplete": {
-                            "query": query_strip,
-                            "path": "_id",
-                            "fuzzy": {"maxEdits": 1, "prefixLength": 1},
-                        },
-                    }
-                },
-                {"$project": {"_id": 1, "score": {"$meta": "searchScore"}}},
-                {"$limit": limit},
-            ]
-            cursor = await self.collection.aggregate(pipeline)
-            labels = [doc["_id"] async for doc in cursor if doc.get("_id")]
-            if labels:
-                logger.debug(
-                    f"[{self.workspace}] Atlas autocomplete search returned {len(labels)} results"
-                )
-                return labels
-            return []
-        except PyMongoError as e:
-            logger.debug(f"[{self.workspace}] Atlas autocomplete search failed: {e}")
-            return []
-
-    async def _try_atlas_compound_search(
-        self, query_strip: str, limit: int
-    ) -> list[str]:
-        """Try Atlas Search using compound query for comprehensive matching."""
-        try:
-            pipeline = [
-                {
-                    "$search": {
-                        "index": "entity_id_search_idx",
-                        "compound": {
-                            "should": [
-                                {
-                                    "text": {
-                                        "query": query_strip,
-                                        "path": "_id",
-                                        "score": {"boost": {"value": 10}},
-                                    }
-                                },
-                                {
-                                    "autocomplete": {
-                                        "query": query_strip,
-                                        "path": "_id",
-                                        "score": {"boost": {"value": 5}},
-                                        "fuzzy": {"maxEdits": 1, "prefixLength": 1},
-                                    }
-                                },
-                                {
-                                    "wildcard": {
-                                        "query": f"*{query_strip}*",
-                                        "path": "_id",
-                                        "score": {"boost": {"value": 2}},
-                                    }
-                                },
-                            ],
-                            "minimumShouldMatch": 1,
-                        },
-                    }
-                },
-                {"$project": {"_id": 1, "score": {"$meta": "searchScore"}}},
-                {"$sort": {"score": {"$meta": "searchScore"}}},
-                {"$limit": limit},
-            ]
-            cursor = await self.collection.aggregate(pipeline)
-            labels = [doc["_id"] async for doc in cursor if doc.get("_id")]
-            if labels:
-                logger.debug(
-                    f"[{self.workspace}] Atlas compound search returned {len(labels)} results"
-                )
-                return labels
-            return []
-        except PyMongoError as e:
-            logger.debug(f"[{self.workspace}] Atlas compound search failed: {e}")
-            return []
+        The wildcard clauses run on the lowercased keyword sub-field, so they
+        match exactly what the regex fallback matches (a case-insensitive
+        substring of the whole label); the text and autocomplete clauses add
+        word and typo-tolerant hits below them. Raises on a failed query: the
+        caller must be able to tell that from an empty result.
+        """
+        escaped = _escape_search_wildcard(query_strip)
+        pipeline = [
+            {
+                "$search": {
+                    "index": _LABEL_SEARCH_INDEX_NAME,
+                    "compound": {
+                        "should": [
+                            {
+                                "text": {
+                                    "query": query_strip,
+                                    "path": "_id",
+                                    "score": {"boost": {"value": 10}},
+                                }
+                            },
+                            {
+                                "autocomplete": {
+                                    "query": query_strip,
+                                    "path": "_id",
+                                    "score": {"boost": {"value": 5}},
+                                    "fuzzy": {"maxEdits": 1, "prefixLength": 1},
+                                }
+                            },
+                            # The same three ranks as the regex fallback. The
+                            # scores are far enough apart that the relevance
+                            # scores above only order labels within a rank,
+                            # and put word-only hits below every substring hit.
+                            _label_wildcard_clause(escaped, 1e8),  # Exact
+                            _label_wildcard_clause(f"{escaped}*", 1e6),  # Prefix
+                            _label_wildcard_clause(f"*{escaped}*", 1e4),  # Contains
+                        ],
+                        "minimumShouldMatch": 1,
+                    },
+                }
+            },
+            # No $sort: $search already returns hits in score order, and a
+            # $sort stage makes mongod fetch every hit before the limit.
+            {"$project": {"_id": 1, "score": {"$meta": "searchScore"}}},
+            {"$limit": limit},
+        ]
+        cursor = await self.collection.aggregate(pipeline)
+        labels = [doc["_id"] async for doc in cursor if doc.get("_id")]
+        if labels:
+            logger.debug(
+                f"[{self.workspace}] Atlas Search returned {len(labels)} results"
+            )
+        return labels
 
     async def _fallback_regex_search(self, query_strip: str, limit: int) -> list[str]:
         """Fallback to regex-based search when Atlas Search fails."""
@@ -4059,12 +4031,18 @@ class MongoGraphStorage(BaseGraphStorage):
             raise
 
     async def search_labels(self, query: str, limit: int = 50) -> list[str]:
-        """
-        Search labels(entity names) with progressive fallback strategy:
-        1. Atlas text search (simple and fast)
-        2. Atlas autocomplete search (prefix matching with fuzzy)
-        3. Atlas compound search (comprehensive matching)
-        4. Regex fallback (when Atlas Search is unavailable)
+        """Search labels (entity names) containing ``query``, case-insensitively.
+
+        Ranked exact match first, then labels starting with the query, then
+        the rest. Atlas Search answers when its index is queryable; otherwise
+        (no Atlas Search, or the index is still being built) a regex scan of
+        the whole ``_id`` index does.
+
+        The regex scan is not used to confirm an empty Atlas result: once the
+        search has run without error on a queryable index, "no hit" is the
+        answer. Accepted residue: Atlas Search follows the collection
+        asynchronously, so a label written moments ago can be missing from
+        the result until the index catches up.
         """
         query_strip = query.strip()
         if not query_strip:
@@ -4084,37 +4062,36 @@ class MongoGraphStorage(BaseGraphStorage):
             logger.error(f"[{self.workspace}] Error counting nodes: {e}")
             raise
 
-        # Progressive search strategy
-        search_methods = [
-            ("text", self._try_atlas_text_search),
-            ("autocomplete", self._try_atlas_autocomplete_search),
-            ("compound", self._try_atlas_compound_search),
-        ]
+        try:
+            labels = await self._atlas_label_search(query_strip, limit)
+        except PyMongoError as e:
+            # No Atlas Search on this deployment, or the index is being
+            # (re)built or predates the keyword sub-field.
+            logger.debug(f"[{self.workspace}] Atlas Search unavailable: {e}")
+        else:
+            # A missing index makes $search return nothing without an error,
+            # so an empty answer counts only if the index is queryable.
+            if labels or await self._label_search_index_is_queryable():
+                return labels
 
-        # Try Atlas Search methods in order
-        for method_name, search_method in search_methods:
-            try:
-                labels = await search_method(query_strip, limit)
-                if labels:
-                    logger.debug(
-                        f"[{self.workspace}] Search successful using {method_name} method: {len(labels)} results"
-                    )
-                    return labels
-                else:
-                    logger.debug(
-                        f"[{self.workspace}] {method_name} search returned no results, trying next method"
-                    )
-            except Exception as e:
-                logger.debug(
-                    f"[{self.workspace}] {method_name} search failed: {e}, trying next method"
-                )
-                continue
-
-        # If all Atlas Search methods fail, use regex fallback
         logger.info(
-            f"[{self.workspace}] All Atlas Search methods failed, using regex fallback search for: '{query_strip}'"
+            f"[{self.workspace}] Atlas Search unavailable, using regex fallback search for: '{query_strip}'"
         )
         return await self._fallback_regex_search(query_strip, limit)
+
+    async def _label_search_index_is_queryable(self) -> bool:
+        """Whether the label search index exists and serves queries.
+
+        A failed lookup reads as "not queryable": the caller then falls back
+        to the regex scan, which needs no search index.
+        """
+        try:
+            cursor = await self.collection.list_search_indexes(_LABEL_SEARCH_INDEX_NAME)
+            indexes = [index async for index in cursor]
+        except PyMongoError as e:
+            logger.debug(f"[{self.workspace}] Could not read search index state: {e}")
+            return False
+        return any(index.get("queryable") is True for index in indexes)
 
     async def _check_if_index_needs_rebuild(
         self, indexes: list, index_name: str
@@ -4142,6 +4119,19 @@ class MongoGraphStorage(BaseGraphStorage):
                 if not isinstance(id_field, list):
                     logger.info(
                         f"[{self.workspace}] Index '{index_name}' needs upgrade to multi-type configuration"
+                    )
+                    return True
+
+                # The compound search stage needs the lowercased keyword
+                # sub-field; an index built before it existed is rebuilt.
+                if not any(
+                    isinstance(mapping, dict)
+                    and mapping.get("type") == "string"
+                    and _LABEL_KEYWORD_MULTI in (mapping.get("multi") or {})
+                    for mapping in id_field
+                ):
+                    logger.info(
+                        f"[{self.workspace}] Index '{index_name}' lacks the keyword sub-field, will rebuild"
                     )
                     return True
 
@@ -4173,6 +4163,14 @@ class MongoGraphStorage(BaseGraphStorage):
                         "_id": [
                             {
                                 "type": "string",
+                                # The whole label as one lowercased term, for
+                                # the compound stage's substring wildcard.
+                                "multi": {
+                                    _LABEL_KEYWORD_MULTI: {
+                                        "type": "string",
+                                        "analyzer": _LABEL_KEYWORD_ANALYZER,
+                                    }
+                                },
                             },
                             {
                                 "type": "token",
@@ -4186,6 +4184,13 @@ class MongoGraphStorage(BaseGraphStorage):
                     },
                 },
                 "analyzer": "lucene.standard",  # Index-level analyzer for text processing
+                "analyzers": [
+                    {
+                        "name": _LABEL_KEYWORD_ANALYZER,
+                        "tokenizer": {"type": "keyword"},
+                        "tokenFilters": [{"type": "lowercase"}],
+                    }
+                ],
             },
             name=index_name,
             type="search",
@@ -4201,7 +4206,7 @@ class MongoGraphStorage(BaseGraphStorage):
 
     async def create_search_index_if_not_exists(self):
         """Creates an improved Atlas Search index for entity search, rebuilding if necessary."""
-        index_name = "entity_id_search_idx"
+        index_name = _LABEL_SEARCH_INDEX_NAME
 
         try:
             # Check if we're using MongoDB Atlas (has search index capabilities)

@@ -1608,14 +1608,11 @@ class TestMongoLabelHelpersFailLoud:
         """
         s = self._make_storage()
         s.collection.count_documents = AsyncMock(return_value=3)
-        s._try_atlas_text_search = AsyncMock(side_effect=PyMongoError("no atlas"))
-        s._try_atlas_autocomplete_search = AsyncMock(
-            side_effect=PyMongoError("no atlas")
+        s.collection.aggregate = AsyncMock(
+            side_effect=[PyMongoError("no atlas"), PyMongoError("scan failed")]
         )
-        s._try_atlas_compound_search = AsyncMock(side_effect=PyMongoError("no atlas"))
-        s.collection.aggregate = AsyncMock(side_effect=PyMongoError("scan failed"))
 
-        with pytest.raises(PyMongoError):
+        with pytest.raises(PyMongoError, match="scan failed"):
             await s.search_labels("alpha")
 
     @pytest.mark.asyncio
@@ -1680,35 +1677,115 @@ class TestMongoSearchLabelsRegexFallback:
         containing the query, the exact and prefix matches were never returned.
         """
         labels = [f"A{i:03d} apple supplier" for i in range(120)]
-        labels += ["Apple", "Apple Inc", "apple pie", "Pineapple"]
+        # "apple Aardvark" sorts after "Apple Inc" by raw ``_id`` and before it
+        # by lowercased label, so it pins the tie order within a rank.
+        labels += ["Apple", "Apple Inc", "apple pie", "apple Aardvark", "Pineapple"]
 
         s = MongoGraphStorage.__new__(MongoGraphStorage)
         s.workspace = "test"
         s._collection_name = "test_nodes"
         s.collection = SimpleNamespace()
         s.collection.count_documents = AsyncMock(return_value=len(labels))
-        for name in ("text", "autocomplete", "compound"):
-            setattr(s, f"_try_atlas_{name}_search", AsyncMock(return_value=[]))
-
-        def _find(query, projection=None):
-            # The server scans the _id index in order and stops at the limit.
-            rx = re.compile(query["_id"]["$regex"], re.IGNORECASE)
-            cursor = _AsyncCursor(
-                [{"_id": label} for label in sorted(labels) if rx.search(label)]
-            )
-            cursor.to_list = AsyncMock(side_effect=lambda length: cursor._docs)
-            return cursor
+        s._atlas_label_search = AsyncMock(side_effect=PyMongoError("no atlas"))
 
         async def _aggregate(pipeline, **kwargs):
             return _AsyncCursor(_eval_label_search_pipeline(labels, pipeline))
 
-        s.collection.find = _find
         s.collection.aggregate = _aggregate
 
         assert await s.search_labels("apple", limit=5) == [
             "Apple",
+            "apple Aardvark",
             "Apple Inc",
             "apple pie",
             "A000 apple supplier",
-            "A001 apple supplier",
         ]
+
+
+class TestMongoSearchLabelsAtlas:
+    """``search_labels`` with an Atlas Search answer in play."""
+
+    @staticmethod
+    def _make_storage(atlas_hits, search_indexes):
+        s = MongoGraphStorage.__new__(MongoGraphStorage)
+        s.workspace = "test"
+        s._collection_name = "test_nodes"
+        s.collection = SimpleNamespace()
+        s.collection.count_documents = AsyncMock(return_value=3)
+        s.pipelines = []
+
+        async def _aggregate(pipeline, **kwargs):
+            s.pipelines.append(pipeline)
+            if "$search" in pipeline[0]:
+                return _AsyncCursor([{"_id": label} for label in atlas_hits])
+            return _AsyncCursor([{"_id": "from regex scan"}])
+
+        async def _list_search_indexes(name):
+            if isinstance(search_indexes, Exception):
+                raise search_indexes
+            return _AsyncCursor(search_indexes)
+
+        s.collection.aggregate = _aggregate
+        s.collection.list_search_indexes = AsyncMock(side_effect=_list_search_indexes)
+        return s
+
+    @pytest.mark.parametrize(
+        "atlas_hits, search_indexes, expected, index_lookups",
+        [
+            pytest.param(["a*b? corp"], [], ["a*b? corp"], 0, id="hits"),
+            pytest.param([], [{"queryable": True}], [], 1, id="no-hit-is-final"),
+            # $search on a missing index returns nothing without an error.
+            pytest.param([], [], ["from regex scan"], 1, id="missing-index"),
+            pytest.param(
+                [], [{"queryable": False}], ["from regex scan"], 1, id="not-queryable"
+            ),
+            pytest.param(
+                [], PyMongoError("boom"), ["from regex scan"], 1, id="lookup-fails"
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_regex_scan_runs_only_when_atlas_cannot_answer(
+        self, atlas_hits, search_indexes, expected, index_lookups
+    ):
+        """An empty Atlas result is final once the index is known to be
+        queryable; the full regex scan is not run to confirm it."""
+        s = self._make_storage(atlas_hits, search_indexes)
+
+        assert await s.search_labels("a*b?", limit=7) == expected
+
+        assert s.collection.list_search_indexes.await_count == index_lookups
+        ran_regex_scan = any("$match" in p[0] for p in s.pipelines)
+        assert ran_regex_scan == (expected == ["from regex scan"])
+        # Sorting the hits again makes mongod fetch every one before the limit.
+        assert [next(iter(stage)) for stage in s.pipelines[0]] == [
+            "$search",
+            "$project",
+            "$limit",
+        ]
+        # Wildcard metacharacters in the query stay literal.
+        wildcards = [
+            clause["wildcard"]["query"]
+            for clause in s.pipelines[0][0]["$search"]["compound"]["should"]
+            if "wildcard" in clause
+        ]
+        assert wildcards == ["a\\*b\\?", "a\\*b\\?*", "*a\\*b\\?*"]
+
+    @pytest.mark.asyncio
+    async def test_an_index_without_the_keyword_sub_field_is_rebuilt(self):
+        """The search needs the keyword sub-field, so an index built before it
+        existed must be replaced, and the one created now must not be."""
+        s = self._make_storage([], [])
+        s.collection.create_search_index = AsyncMock()
+
+        await s._create_improved_search_index("entity_id_search_idx")
+        model = s.collection.create_search_index.await_args.args[0].document
+        current = {"name": model["name"], "latestDefinition": model["definition"]}
+        legacy_fields = [{"type": "string"}, {"type": "token"}]
+        legacy = {
+            "name": model["name"],
+            "latestDefinition": {"mappings": {"fields": {"_id": legacy_fields}}},
+        }
+
+        assert await s._check_if_index_needs_rebuild([current], model["name"]) is False
+        assert await s._check_if_index_needs_rebuild([legacy], model["name"]) is True
