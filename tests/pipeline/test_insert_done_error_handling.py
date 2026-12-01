@@ -16,31 +16,26 @@ backend flush is exercised — this is pure lightrag.py logic.
 from __future__ import annotations
 
 import asyncio
-import logging
 from uuid import uuid4
 
 import numpy as np
 import pytest
 
 from lightrag import LightRAG
-from lightrag.exceptions import IndexFlushError
+from lightrag.exceptions import (
+    IndexFlushError,
+    ReferencesIntactFlushError,
+    flush_may_have_lost_reference,
+)
 from lightrag.utils import EmbeddingFunc, Tokenizer
 
 pytestmark = pytest.mark.offline
 
 
 @pytest.fixture(autouse=True)
-def _propagate_lightrag_logs():
-    """The ``lightrag`` logger sets ``propagate=False``, so caplog's root
-    handler would miss its records. Re-enable propagation for these tests so
-    ``caplog`` can capture the best-effort error logs we assert on."""
-    lg = logging.getLogger("lightrag")
-    old = lg.propagate
-    lg.propagate = True
-    try:
-        yield
-    finally:
-        lg.propagate = old
+def _lightrag_records_reach_caplog(lightrag_caplog):
+    """Tests here assert on ``lightrag`` records through caplog."""
+    yield
 
 
 class _SimpleTokenizerImpl:
@@ -91,30 +86,52 @@ class _SpyStorage:
         namespace: str = "ns",
         final_namespace=_UNSET,
         flush_error: BaseException | None = None,
+        flush_result=None,
         drop_error: BaseException | None = None,
         recorder: list | None = None,
+        pending_index_ops: bool = False,
+        dropped_upsert_count: int | None = None,
     ):
         self.label = label
         self.namespace = namespace
         if final_namespace is not _UNSET:
             self.final_namespace = final_namespace
         self._flush_error = flush_error
+        self._flush_result = flush_result
         self._drop_error = drop_error
         self._recorder = recorder if recorder is not None else []
+        self._pending_index_ops = pending_index_ops
+        self._dropped_upsert_count = dropped_upsert_count
         self.index_done_calls = 0
         self.drop_calls = 0
+        self.drop_upsert_calls = 0
+        self.drop_upsert_cache_types: list = []
+        self.has_pending_calls = 0
 
     async def index_done_callback(self):
         self.index_done_calls += 1
         self._recorder.append((self.label, "flush"))
         if self._flush_error is not None:
             raise self._flush_error
+        return self._flush_result
 
     async def drop_pending_index_ops(self):
         self.drop_calls += 1
         self._recorder.append((self.label, "drop"))
         if self._drop_error is not None:
             raise self._drop_error
+
+    async def drop_pending_upserts(self, *, cache_types=None) -> int | None:
+        self.drop_upsert_calls += 1
+        self.drop_upsert_cache_types.append(cache_types)
+        self._recorder.append((self.label, "drop_upserts"))
+        if self._drop_error is not None:
+            raise self._drop_error
+        return self._dropped_upsert_count
+
+    async def has_pending_index_ops(self) -> bool:
+        self.has_pending_calls += 1
+        return self._pending_index_ops
 
     async def finalize(self):
         # No-op: keeps finalize_storages() quiet when a spy is bound onto a
@@ -317,68 +334,46 @@ def _bind_enqueue_owned_spies(rag, recorder):
     return full, status, cache, other
 
 
+@pytest.mark.parametrize("skip_enqueue_owned", [True, False])
 @pytest.mark.asyncio
-async def test_discard_skip_enqueue_owned_true(tmp_path, monkeypatch):
+async def test_discard_on_a_healthy_abort(tmp_path, monkeypatch, skip_enqueue_owned):
+    """The ordinary abort cleanup: commit the pair, then drop every buffer.
+
+    ``full_docs`` / ``doc_status`` belong to the concurrent enqueue and are
+    skipped by default; direct callers pass ``False`` and clear them too. The
+    chunk references commit first -- the loop only DROPS ``text_chunks``, so a
+    reference not committed before the cache flush is discarded outright --
+    and the LLM cache, expensive to recompute, gets its final flush before its
+    buffer goes. That drop is upserts-only and untyped: a buffered cache
+    delete is a tombstone an already-returned deletion promised. Regenerable
+    storages are only dropped, never flushed.
+    """
     rag = await _make_rag(tmp_path)
     try:
         rec: list = []
         full, status, cache, other = _bind_enqueue_owned_spies(rag, rec)
+        chunks = _SpyStorage("text_chunks", recorder=rec)
+        rag.text_chunks = chunks
+        # Cache ahead of chunks: the order must come from the pair, not the list.
         monkeypatch.setattr(
-            rag, "_index_storages", lambda: [full, status, cache, other]
+            rag, "_index_storages", lambda: [full, status, cache, other, chunks]
         )
 
-        await rag._discard_pending_index_ops()  # skip_enqueue_owned=True default
+        await rag._discard_pending_index_ops(skip_enqueue_owned=skip_enqueue_owned)
 
-        # full_docs / doc_status are skipped.
-        assert full.drop_calls == 0
-        assert status.drop_calls == 0
-        # cache + other are dropped.
-        assert cache.drop_calls == 1
-        assert other.drop_calls == 1
-    finally:
-        await rag.finalize_storages()
-
-
-@pytest.mark.asyncio
-async def test_discard_skip_enqueue_owned_false(tmp_path, monkeypatch):
-    rag = await _make_rag(tmp_path)
-    try:
-        rec: list = []
-        full, status, cache, other = _bind_enqueue_owned_spies(rag, rec)
-        monkeypatch.setattr(
-            rag, "_index_storages", lambda: [full, status, cache, other]
+        expected_enqueue_drops = 0 if skip_enqueue_owned else 1
+        assert full.drop_calls == expected_enqueue_drops
+        assert status.drop_calls == expected_enqueue_drops
+        assert rec.index(("text_chunks", "flush")) < rec.index(("llm_cache", "flush"))
+        assert rec.index(("text_chunks", "flush")) < rec.index(("text_chunks", "drop"))
+        assert rec.index(("llm_cache", "flush")) < rec.index(
+            ("llm_cache", "drop_upserts")
         )
-
-        await rag._discard_pending_index_ops(skip_enqueue_owned=False)
-
-        # Now full_docs / doc_status are ALSO dropped.
-        assert full.drop_calls == 1
-        assert status.drop_calls == 1
-        assert cache.drop_calls == 1
-        assert other.drop_calls == 1
-    finally:
-        await rag.finalize_storages()
-
-
-@pytest.mark.asyncio
-async def test_discard_llm_cache_flush_before_drop(tmp_path, monkeypatch):
-    rag = await _make_rag(tmp_path)
-    try:
-        rec: list = []
-        full, status, cache, other = _bind_enqueue_owned_spies(rag, rec)
-        monkeypatch.setattr(
-            rag, "_index_storages", lambda: [full, status, cache, other]
-        )
-
-        await rag._discard_pending_index_ops()
-
-        # The LLM cache is flushed (index_done_callback) BEFORE its buffer is
-        # dropped — expensive cached results are persisted maximally first.
-        assert ("llm_cache", "flush") in rec
-        assert rec.index(("llm_cache", "flush")) < rec.index(("llm_cache", "drop"))
-        # Non-cache storages are only dropped, never flushed here.
-        assert ("other_vdb", "flush") not in rec
         assert cache.index_done_calls == 1
+        assert cache.drop_upsert_cache_types == [None]
+        assert cache.drop_calls == 0
+        assert other.drop_calls == 1
+        assert ("other_vdb", "flush") not in rec
     finally:
         await rag.finalize_storages()
 
@@ -429,7 +424,7 @@ async def test_discard_llm_cache_flush_error_swallowed_still_drops(
         # Flush failed (logged), but the drop still ran so a poisoned cache
         # item cannot wedge the next batch.
         assert cache.index_done_calls == 1
-        assert cache.drop_calls == 1
+        assert cache.drop_upsert_calls == 1
         assert any(
             "Failed to persist LLM cache on abort" in r.message for r in caplog.records
         )
@@ -504,4 +499,868 @@ async def test_insert_done_with_cleanup_cancelled_propagates_no_discard(
             await rag._insert_done_with_cleanup()
         assert discard_calls == 0
     finally:
+        await rag.finalize_storages()
+
+
+# ---------------------------------------------------------------------------
+# A DECLINED commit is not a successful flush (issue #3854)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_insert_done_rejects_a_declined_commit(tmp_path, monkeypatch):
+    """``False`` means the backend refused to write and DISCARDED the pending
+    mutation to converge on a newer file (``NetworkXStorage``'s decline
+    branch). The flush used to ignore the return value, so the document was
+    marked PROCESSED with its graph writes dropped and nothing left to recover
+    them from. It has to fail, so the FAILED path's reprocessing re-extracts
+    and re-writes the work."""
+    rag = await _make_rag(tmp_path)
+    try:
+        spies = [_SpyStorage("ok"), _SpyStorage("declined", flush_result=False)]
+        monkeypatch.setattr(rag, "_index_storages", lambda: spies)
+
+        with pytest.raises(IndexFlushError) as ei:
+            await rag._insert_done()
+        assert "declined the commit" in str(ei.value)
+        # Every flush still ran to completion before the raise.
+        assert spies[0].index_done_calls == 1
+    finally:
+        await rag.finalize_storages()
+
+
+@pytest.mark.parametrize("flush_result", [None, True])
+@pytest.mark.asyncio
+async def test_insert_done_accepts_none_and_true(tmp_path, monkeypatch, flush_result):
+    """Identity, not truthiness: ``BaseGraphStorage.index_done_callback`` is
+    declared ``-> None`` and most backends return nothing, so only an explicit
+    ``False`` is an answer. Testing ``None`` for falsiness would fail every
+    flush in the project."""
+    rag = await _make_rag(tmp_path)
+    try:
+        spies = [_SpyStorage("plain", flush_result=flush_result)]
+        monkeypatch.setattr(rag, "_index_storages", lambda: spies)
+
+        await rag._insert_done()
+        assert spies[0].index_done_calls == 1
+    finally:
+        await rag.finalize_storages()
+
+
+# ---------------------------------------------------------------------------
+# Reference-before-row at the commit layer
+#
+# An extract cache row is reachable only through the owning chunk's
+# llm_cache_list, so text_chunks is chained AHEAD of llm_response_cache instead
+# of gathered beside it. See *LLM extraction cache reachability* in
+# docs/design/PurgeRecoveryContract.md.
+# ---------------------------------------------------------------------------
+
+
+def _bind_cache_pair_spies(rag, recorder, *, chunks_flush_error=None):
+    chunks = _SpyStorage(
+        "text_chunks", recorder=recorder, flush_error=chunks_flush_error
+    )
+    cache = _SpyStorage("llm_cache", recorder=recorder)
+    other = _SpyStorage("other_vdb", recorder=recorder)
+    rag.text_chunks = chunks
+    rag.llm_response_cache = cache
+    return chunks, cache, other
+
+
+@pytest.mark.asyncio
+async def test_insert_done_commits_chunk_references_before_cache_rows(
+    tmp_path, monkeypatch
+):
+    """The pair is ordered; everything else still flushes concurrently."""
+    rag = await _make_rag(tmp_path)
+    try:
+        rec: list = []
+        # Cache first in the list, to prove the ordering comes from the chain
+        # rather than from _index_storages' declaration order.
+        chunks, cache, other = _bind_cache_pair_spies(rag, rec)
+        monkeypatch.setattr(rag, "_index_storages", lambda: [cache, other, chunks])
+
+        await rag._insert_done()
+
+        assert rec.index(("text_chunks", "flush")) < rec.index(("llm_cache", "flush"))
+        assert other.index_done_calls == 1
+    finally:
+        await rag.finalize_storages()
+
+
+@pytest.mark.asyncio
+async def test_insert_done_skips_the_cache_flush_when_chunks_fail(
+    tmp_path, monkeypatch
+):
+    """A failed chunk flush must not be followed by the rows it would strand.
+
+    On OpenSearch a permanent bulk failure DROPS the chunk operation before
+    raising, so a cache row committed beside it has no reference left at all,
+    and deferring is not enough: the next successful pair commit would publish
+    it. The buffered extract rows are quarantined instead -- upserts only.
+    ``adelete_by_doc_id(delete_llm_cache=True)`` buffers its cache deletes and
+    reports success after merely LOGGING a flush error, so a quarantine that
+    took the deletes too would leave the prompt-holding rows on disk with
+    nothing left that names them.
+    """
+    rag = await _make_rag(tmp_path)
+    try:
+        rec: list = []
+        chunks, cache, other = _bind_cache_pair_spies(
+            rag, rec, chunks_flush_error=RuntimeError("permanent bulk failure")
+        )
+        monkeypatch.setattr(rag, "_index_storages", lambda: [chunks, cache, other])
+
+        with pytest.raises(IndexFlushError):
+            await rag._insert_done()
+
+        assert cache.index_done_calls == 0, (
+            "the cache rows were committed behind a chunk flush that failed"
+        )
+        assert cache.drop_upsert_calls == 1, (
+            "the orphaned cache rows stayed buffered for the next pair commit "
+            "to publish"
+        )
+        assert cache.drop_calls == 0, (
+            "the quarantine took the buffered cache DELETES with the upserts"
+        )
+        # Unrelated namespaces are unaffected: only the pair is serialised.
+        assert other.index_done_calls == 1
+    finally:
+        await rag.finalize_storages()
+
+
+@pytest.mark.asyncio
+async def test_discard_skips_the_cache_flush_when_references_fail(
+    tmp_path, monkeypatch, caplog
+):
+    """Losing the cached results is the accepted side of this trade.
+
+    They are recomputed on the next run. A cache row published here behind a
+    reference that just failed to commit -- with both buffers dropped on the
+    very next lines -- is an unreachable row holding document text, which is
+    permanent. The cache drop stays upserts-only: a completed
+    ``adelete_by_doc_id(delete_llm_cache=True)`` may have left its tombstone
+    buffered, and with the document already gone nothing could reissue it.
+    """
+    rag = await _make_rag(tmp_path)
+    try:
+        rec: list = []
+        chunks, cache, other = _bind_cache_pair_spies(
+            rag, rec, chunks_flush_error=RuntimeError("chunk store is down")
+        )
+        monkeypatch.setattr(rag, "_index_storages", lambda: [chunks, cache, other])
+
+        with caplog.at_level("ERROR", logger="lightrag"):
+            await rag._discard_pending_index_ops()
+
+        assert cache.index_done_calls == 0, (
+            "cache rows were published behind references that did not commit, "
+            "and the next lines drop the buffer"
+        )
+        assert cache.drop_upsert_calls == 1
+        assert cache.drop_calls == 0, (
+            "the buffered cache DELETES were discarded on an aborting batch, "
+            "and a completed deletion has no way to reissue them"
+        )
+        # Every other namespace still gets the full drop.
+        assert other.drop_calls == 1
+        assert any(
+            "Failed to persist chunk cache references on abort" in rec_.message
+            for rec_ in caplog.records
+        )
+    finally:
+        await rag.finalize_storages()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_chunk_commit_is_remembered_across_the_cleanup(
+    tmp_path, monkeypatch, caplog
+):
+    """The cleanup must not re-read a buffer the backend already drained.
+
+    OpenSearch removes a permanently-failed operation before raising, so the
+    cleanup's own retry of text_chunks returns normally over a reference that
+    is gone. Without the recorded failure it would then publish the cache rows.
+    """
+    rag = await _make_rag(tmp_path)
+    try:
+        rec: list = []
+        chunks, cache, other = _bind_cache_pair_spies(
+            rag, rec, chunks_flush_error=RuntimeError("permanent bulk failure")
+        )
+        monkeypatch.setattr(rag, "_index_storages", lambda: [chunks, cache, other])
+
+        with pytest.raises(IndexFlushError):
+            await rag._insert_done()
+
+        # The backend dropped the failed op: a retry now reports success.
+        chunks._flush_error = None
+
+        with caplog.at_level("ERROR", logger="lightrag"):
+            await rag._discard_pending_index_ops()
+
+        assert cache.index_done_calls == 0, (
+            "the cleanup trusted its own retry of a drained buffer and "
+            "published cache rows behind a dropped reference"
+        )
+        assert any(
+            "this batch's chunk references are not on disk" in rec_.message.lower()
+            for rec_ in caplog.records
+        )
+    finally:
+        await rag.finalize_storages()
+
+
+@pytest.mark.asyncio
+async def test_the_chunk_failure_is_reported_over_an_unrelated_one(
+    tmp_path, monkeypatch
+):
+    """gather appends the chained pair last, so the chunk failure would rank
+    second on its own — and it is the one an operator has to act on."""
+    rag = await _make_rag(tmp_path)
+    try:
+        rec: list = []
+        chunks, cache, other = _bind_cache_pair_spies(
+            rag, rec, chunks_flush_error=RuntimeError("chunk store is down")
+        )
+        chunks.namespace = "text_chunks"
+        other._flush_error = RuntimeError("an unrelated vdb is down")
+        monkeypatch.setattr(rag, "_index_storages", lambda: [chunks, cache, other])
+
+        with pytest.raises(IndexFlushError) as excinfo:
+            await rag._insert_done()
+
+        assert excinfo.value.namespace == "text_chunks", excinfo.value
+    finally:
+        await rag.finalize_storages()
+
+
+@pytest.mark.asyncio
+async def test_an_ordered_pair_commit_retires_the_recorded_failure(
+    tmp_path, monkeypatch
+):
+    """Only both flushes landing in order proves the namespaces agree again."""
+    rag = await _make_rag(tmp_path)
+    try:
+        rec: list = []
+        chunks, cache, other = _bind_cache_pair_spies(
+            rag, rec, chunks_flush_error=RuntimeError("transient outage")
+        )
+        monkeypatch.setattr(rag, "_index_storages", lambda: [chunks, cache, other])
+
+        with pytest.raises(IndexFlushError):
+            await rag._insert_done()
+        assert rag._chunk_reference_commit_failed is True
+
+        chunks._flush_error = None
+        await rag._insert_done()
+
+        assert rag._chunk_reference_commit_failed is False
+        assert cache.index_done_calls == 1
+    finally:
+        await rag.finalize_storages()
+
+
+@pytest.mark.asyncio
+async def test_a_concurrent_writer_cannot_land_between_the_two_flushes(
+    tmp_path, monkeypatch
+):
+    """Chaining orders the commits; the fence keeps writers out of the gap.
+
+    On a backend that publishes a snapshot taken at commit time, a document
+    attaching and writing between the two flushes gets its cache row into the
+    cache snapshot while the chunk snapshot predates its reference. The writer
+    here stands for another in-flight document: it must be observed to finish
+    only after BOTH flushes, never between them.
+    """
+    from lightrag.utils import get_extract_cache_fence
+
+    rag = await _make_rag(tmp_path)
+    try:
+        rec: list = []
+        chunks, cache, other = _bind_cache_pair_spies(rag, rec)
+        monkeypatch.setattr(rag, "_index_storages", lambda: [chunks, cache, other])
+
+        in_the_gap = asyncio.Event()
+
+        original_chunk_flush = chunks.index_done_callback
+
+        async def _flush_then_yield():
+            await original_chunk_flush()
+            # The gap: hand the loop to the writer before the cache flush.
+            in_the_gap.set()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+
+        chunks.index_done_callback = _flush_then_yield
+
+        async def _concurrent_writer():
+            # Bounded: without the fix the gap never opens, and an unbounded
+            # wait would HANG the run instead of failing it.
+            try:
+                await asyncio.wait_for(in_the_gap.wait(), timeout=2)
+            except asyncio.TimeoutError:
+                pass
+            async with get_extract_cache_fence(rag.text_chunks):
+                rec.append(("writer", "attach+write"))
+
+        writer = asyncio.create_task(_concurrent_writer())
+        await rag._insert_done()
+        await writer
+
+        assert ("llm_cache", "flush") in rec, rec
+        assert rec.index(("writer", "attach+write")) > rec.index(
+            ("llm_cache", "flush")
+        ), (
+            "a writer attached and wrote inside the commit pair: its cache row "
+            "is in the cache snapshot, its reference is not in the chunk one"
+        )
+    finally:
+        await rag.finalize_storages()
+
+
+# ---------------------------------------------------------------------------
+# The quarantine is gated on what the raise could have lost (issue #3924)
+# ---------------------------------------------------------------------------
+
+
+def test_the_predicate_assumes_a_loss_unless_the_backend_says_otherwise():
+    """The safe answer is the absence of a claim, not a claim to remember."""
+    assert flush_may_have_lost_reference(RuntimeError("permanent")) is True
+    assert flush_may_have_lost_reference(ReferencesIntactFlushError("intact")) is False
+    assert flush_may_have_lost_reference(None) is False
+
+
+def test_the_predicate_unwraps_the_flush_wrapper_and_nothing_else():
+    """``_flush_storages`` wraps every failure; a re-raise is a new claim.
+
+    ``IndexFlushError`` carries no meaning of its own, so the answer is its
+    cause's. Anything else chained onto an intact raise has spoken for itself
+    -- ``OpenSearchKVStorage.finalize`` chains a "these writes have been lost"
+    ``RuntimeError`` onto a flush whose buffers were intact, because it then
+    releases the client and nothing will ever replay them.
+    """
+    intact = ReferencesIntactFlushError("bulk died mid-stream")
+    wrapped = IndexFlushError("OpenSearchKVStorage", "text_chunks", intact)
+    wrapped.__cause__ = intact
+    assert flush_may_have_lost_reference(wrapped) is False
+
+    lost = IndexFlushError("OpenSearchKVStorage", "text_chunks", RuntimeError("4xx"))
+    lost.__cause__ = RuntimeError("4xx")
+    assert flush_may_have_lost_reference(lost) is True
+
+    # A wrapper with no cause knows nothing, so it answers the safe way.
+    assert (
+        flush_may_have_lost_reference(
+            IndexFlushError("Spy", "text_chunks", RuntimeError("x"))
+        )
+        is True
+    )
+
+    finalize_error = RuntimeError("these writes have been lost")
+    finalize_error.__cause__ = intact
+    assert flush_may_have_lost_reference(finalize_error) is True
+
+
+def test_the_predicate_terminates_on_a_cause_cycle():
+    """A ``__cause__`` cycle must not turn a diagnostic into a hang.
+
+    The unwrap loop is bounded for exactly this input; a cycle of wrappers
+    never reaches an intact claim, so the answer is the safe one.
+    """
+    self_loop = IndexFlushError("Self", "ns", RuntimeError("x"))
+    self_loop.__cause__ = self_loop
+    a = IndexFlushError("A", "ns", RuntimeError("x"))
+    b = IndexFlushError("B", "ns", RuntimeError("x"))
+    a.__cause__, b.__cause__ = b, a
+    assert flush_may_have_lost_reference(self_loop) is True
+    assert flush_may_have_lost_reference(a) is True
+
+
+@pytest.mark.asyncio
+async def test_a_reference_safe_chunk_failure_does_not_quarantine(
+    tmp_path, monkeypatch
+):
+    """Nothing was dropped, so nothing can be orphaned -- and nothing is discarded.
+
+    Quarantine exists because a per-item backend drains the buffer behind the
+    caller's back. A backend that proves it did not leaves the cache rows
+    exactly where they were: they are paid-for LLM calls, and the next ordered
+    pair publishes them behind references that are still there.
+    """
+    rag = await _make_rag(tmp_path)
+    try:
+        rec: list = []
+        chunks, cache, other = _bind_cache_pair_spies(
+            rag,
+            rec,
+            chunks_flush_error=ReferencesIntactFlushError("bulk died mid-stream"),
+        )
+        monkeypatch.setattr(rag, "_index_storages", lambda: [chunks, cache, other])
+
+        with pytest.raises(IndexFlushError):
+            await rag._insert_done()
+
+        assert cache.drop_upsert_calls == 0, (
+            "buffered extract rows were discarded over a flush that dropped "
+            "nothing -- completed LLM calls thrown away"
+        )
+        assert rag._chunk_reference_commit_failed is False, (
+            "the sticky record would defer every later cache commit and make "
+            "the abort cleanup distrust its own truthful retry"
+        )
+        # Still deferred HERE: the chain, not the flag, withholds the cache.
+        assert cache.index_done_calls == 0
+    finally:
+        await rag.finalize_storages()
+
+
+@pytest.mark.parametrize(
+    "cause, expected_committed, expected_retries",
+    [
+        pytest.param(
+            ReferencesIntactFlushError("bulk died mid-stream"), True, 1, id="intact"
+        ),
+        pytest.param(RuntimeError("permanent bulk failure"), False, 0, id="lost"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_the_epilogue_retries_only_a_chunk_flush_that_dropped_nothing(
+    tmp_path, monkeypatch, cause, expected_committed, expected_retries
+):
+    """The reason to distrust a retry is a drained buffer; without one it is truthful.
+
+    The epilogue exists to save the partial cache of a document that failed
+    midway. Believing a reference-safe exception over its own retry would
+    withhold exactly that, on a transport blip that has since cleared. An
+    unclassified raise is still believed: the retry would read a drained
+    buffer.
+    """
+    rag = await _make_rag(tmp_path)
+    try:
+        rec: list = []
+        chunks, cache, other = _bind_cache_pair_spies(rag, rec)
+        monkeypatch.setattr(rag, "_index_storages", lambda: [chunks, cache, other])
+
+        error = IndexFlushError("OpenSearchKVStorage", chunks.namespace, cause)
+        error.__cause__ = cause
+
+        committed = await rag._persist_chunk_cache_references_best_effort(
+            stage_label="extract failure", doc_id="doc", error=error
+        )
+
+        assert committed is expected_committed
+        assert chunks.index_done_calls == expected_retries
+        assert cache.drop_upsert_calls == 0
+    finally:
+        await rag.finalize_storages()
+
+
+@pytest.mark.parametrize(
+    "flush_error, flush_result, expected_recorded",
+    [
+        pytest.param(
+            ReferencesIntactFlushError("chunk store blipped"), None, False, id="intact"
+        ),
+        pytest.param(RuntimeError("chunk store is down"), None, True, id="lost"),
+        pytest.param(None, False, True, id="declined"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_the_epilogue_records_a_failed_chunk_commit_of_its_own(
+    tmp_path, monkeypatch, flush_error, flush_result, expected_recorded
+):
+    """The epilogue's standalone flush is a chunk commit like any other.
+
+    Unrecorded, the aborting-batch cleanup that follows reads an unset flag,
+    retries the drained buffer, and publishes what the epilogue had just
+    withheld; a DECLINED commit discarded the mutation, so it counts too. A
+    raise that proved it dropped nothing still withholds the cache but neither
+    records nor quarantines: the rows wait for the next ordered pair.
+    """
+    rag = await _make_rag(tmp_path)
+    try:
+        rec: list = []
+        chunks, cache, other = _bind_cache_pair_spies(
+            rag, rec, chunks_flush_error=flush_error
+        )
+        chunks._flush_result = flush_result
+        monkeypatch.setattr(rag, "_index_storages", lambda: [chunks, cache, other])
+
+        committed = await rag._persist_chunk_cache_references_best_effort(
+            stage_label="extract failure", doc_id="doc-epilogue"
+        )
+
+        assert committed is False
+        assert rag._chunk_reference_commit_failed is expected_recorded
+        assert cache.drop_upsert_calls == (1 if expected_recorded else 0)
+    finally:
+        await rag.finalize_storages()
+
+
+@pytest.mark.asyncio
+async def test_clearing_the_cache_holds_the_fence_across_the_drop(tmp_path):
+    """``drop`` commits after releasing its own namespace lock, so a writer's
+    attach+write fits in the gap and the drop's commit publishes the row."""
+    from lightrag.utils import get_extract_cache_fence
+
+    rag = await _make_rag(tmp_path)
+    try:
+        order: list = []
+        in_the_gap = asyncio.Event()
+
+        class _DroppableCache:
+            namespace = "llm_response_cache"
+
+            async def drop(self):
+                # Stands for drop's lock-released window before its commit.
+                in_the_gap.set()
+                # A real sleep rather than a bare yield: the writer has to get
+                # a genuine chance to take an UNCONTENDED fence here, or the
+                # test would pass for want of scheduling rather than because
+                # the fence held. With the fence in place the writer blocks
+                # for this whole window; without it, it wins the race.
+                await asyncio.sleep(0.05)
+                order.append("drop")
+                # ``BaseKVStorage.drop`` requires the implementation to
+                # persist immediately, and ``JsonKVStorage.drop`` does it
+                # exactly here -- inside its own drop, after releasing the
+                # namespace lock. ``aclear_cache`` adds no second commit of
+                # its own (one would be redundant, and propagating ITS failure
+                # would report a durably cleared cache as a failed one), so
+                # the publish point the fence has to cover is this one.
+                await self.index_done_callback()
+                return {"status": "success"}
+
+            async def index_done_callback(self):
+                order.append("drop_commit")
+
+            async def finalize(self):
+                return None
+
+        rag.llm_response_cache = _DroppableCache()
+
+        async def _concurrent_writer():
+            # Bounded: without the fix the gap never opens, and an unbounded
+            # wait would HANG the run instead of failing it.
+            try:
+                await asyncio.wait_for(in_the_gap.wait(), timeout=2)
+            except asyncio.TimeoutError:
+                pass
+            async with get_extract_cache_fence(rag.text_chunks):
+                order.append("writer")
+
+        writer = asyncio.create_task(_concurrent_writer())
+        await rag.aclear_cache()
+        await writer
+
+        assert "drop_commit" in order, order
+        assert order.index("writer") > order.index("drop_commit"), order
+    finally:
+        await rag.finalize_storages()
+
+
+# ---------------------------------------------------------------------------
+# Reference-before-row: a successful chunk commit is not always proof
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_quarantine_names_only_the_reference_carrying_cache_types(tmp_path):
+    """The shared buffer also holds the query answers nobody's chunk names.
+
+    An untyped discard on a chunk-reference failure would take them too — on
+    the query path, the answer the very query that triggered it just paid an
+    LLM call for.
+    """
+    rag = await _make_rag(tmp_path)
+    try:
+        cache = _SpyStorage("llm_cache", dropped_upsert_count=2)
+        rag.llm_response_cache = cache
+
+        await rag._record_chunk_reference_commit_failure("unit test")
+
+        assert rag._chunk_reference_commit_failed is True
+        assert cache.drop_upsert_cache_types == [{"extract"}]
+        assert cache.drop_calls == 0
+    finally:
+        await rag.finalize_storages()
+
+
+# ---------------------------------------------------------------------------
+# finalize_storages — the one commit site with no next run
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_finalize_commits_the_ordered_pair_before_the_loop(tmp_path):
+    """``JsonKVStorage.finalize`` flushes ``*_cache`` and nothing else.
+
+    So without an ordered commit first, shutdown publishes the whole cache
+    namespace while a dirty ``text_chunks`` is never written at all — an
+    orphan on the default backend with no failure involved.
+    """
+    rag = await _make_rag(tmp_path)
+    rec: list = []
+    chunks = _SpyStorage("text_chunks", recorder=rec)
+    cache = _SpyStorage("llm_cache", recorder=rec)
+    rag.text_chunks = chunks
+    rag.llm_response_cache = cache
+
+    await rag.finalize_storages()
+
+    flushes = [entry for entry in rec if entry[1] == "flush"]
+    assert flushes == [("text_chunks", "flush"), ("llm_cache", "flush")]
+    # No quarantine: the references landed.
+    assert cache.drop_upsert_calls == 0
+
+
+@pytest.mark.parametrize(
+    "dropped, expected_log, forbidden_log",
+    [
+        pytest.param(
+            4, "none is left unreachable", "nothing will heal them", id="discarded"
+        ),
+        # 0, not None: the ordered pair already quarantined the rows.
+        pytest.param(
+            0, "none is left unreachable", "nothing will heal them", id="already-empty"
+        ),
+        # None: a snapshot backend cannot separate the upserts out at all.
+        pytest.param(
+            None, "nothing will heal them", "none is left unreachable", id="snapshot"
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_finalize_quarantines_extract_rows_when_the_chunk_commit_failed(
+    tmp_path, caplog, dropped, expected_log, forbidden_log
+):
+    """The process is exiting, so a published orphan is permanent.
+
+    The cache's ``finalize`` flushes its buffer, which publishes the whole
+    namespace; the extract rows it holds are discarded first when the
+    references did not reach disk. Where the backend cannot discard them --
+    the one site with no heal path -- it says so instead of logging a discard
+    that did not happen, and an already-emptied buffer raises no such alarm.
+    """
+    rag = await _make_rag(tmp_path)
+    rec: list = []
+    chunks = _SpyStorage(
+        "text_chunks", recorder=rec, flush_error=RuntimeError("chunks down")
+    )
+    cache = _SpyStorage("llm_cache", recorder=rec, dropped_upsert_count=dropped)
+    rag.text_chunks = chunks
+    rag.llm_response_cache = cache
+
+    with caplog.at_level("ERROR", logger="lightrag"):
+        await rag.finalize_storages()
+
+    # Recorded once by the failed ordered pair, once by the finalize gate;
+    # every one of them names the reference-carrying types only.
+    assert cache.drop_upsert_calls >= 1
+    assert all(names == {"extract"} for names in cache.drop_upsert_cache_types)
+    # Quarantined BEFORE the cache's own finalize, which is what publishes.
+    last_drop = len(rec) - 1 - rec[::-1].index(("llm_cache", "drop_upserts"))
+    assert ("llm_cache", "flush") not in rec[last_drop:]
+    messages = [r.message for r in caplog.records]
+    assert any(expected_log in m for m in messages)
+    assert not any(forbidden_log in m for m in messages)
+
+
+class _BufferedCacheStorage:
+    """A cache storage with a real per-item buffer, like OpenSearchKVStorage.
+
+    Enough of one to observe WHICH rows a discard takes: ``drop_pending_upserts``
+    filters on the ``{mode}:{cache_type}:{hash}`` key and keeps the deletes,
+    and the flush publishes whatever is still buffered.
+    """
+
+    def __init__(
+        self,
+        rows: dict[str, dict],
+        deletes: set[str] | None = None,
+        *,
+        retain_deletes: bool = False,
+    ):
+        self.namespace = "llm_response_cache"
+        self.pending_upserts = dict(rows)
+        self.pending_deletes = set(deletes or set())
+        self.published: dict[str, dict] = {}
+        # ``retain_deletes`` models a retryable per-item delete failure: the
+        # flush keeps it buffered and returns NORMALLY, which is what makes a
+        # returning flush no proof that the tombstone landed.
+        self._retain_deletes = retain_deletes
+
+    async def index_done_callback(self):
+        self.published.update(self.pending_upserts)
+        self.pending_upserts.clear()
+        if not self._retain_deletes:
+            self.pending_deletes.clear()
+
+    async def drop_pending_index_ops(self):
+        self.pending_upserts.clear()
+        self.pending_deletes.clear()
+
+    async def drop_pending_upserts(self, *, cache_types=None) -> int | None:
+        if cache_types is None:
+            dropped = len(self.pending_upserts)
+            self.pending_upserts.clear()
+            return dropped
+        doomed = [
+            key
+            for key in self.pending_upserts
+            if len(key.split(":", 2)) == 3 and key.split(":", 2)[1] in cache_types
+        ]
+        for key in doomed:
+            self.pending_upserts.pop(key)
+        return len(doomed)
+
+    async def has_pending_index_ops(self) -> bool:
+        return bool(self.pending_upserts)
+
+    async def finalize(self):
+        return None
+
+
+@pytest.mark.asyncio
+async def test_the_aborting_cleanup_keeps_the_answer_rows_it_cannot_orphan(
+    tmp_path, monkeypatch
+):
+    """The shared buffer also holds query answers, which name no chunk.
+
+    When the references did not land -- here a per-item backend RETAINED a
+    retryable chunk failure and returned normally, which this cleanup cannot
+    accept because it drops that buffer next -- it withholds the cache flush
+    and discards the buffer instead of publishing it. Discarding it untyped
+    takes the answer rows too — full LLM responses that nothing can orphan and
+    that the next cache commit would have published for free.
+    """
+    rag = await _make_rag(tmp_path)
+    try:
+        chunks = _SpyStorage("text_chunks", pending_index_ops=True)
+        cache = _BufferedCacheStorage(
+            {
+                "default:extract:aaa": {"return": "e1"},
+                "default:query:bbb": {"return": "an expensive answer"},
+                "default:keywords:ccc": {"return": "kw"},
+            },
+            deletes={"default:extract:gone"},
+        )
+        rag.text_chunks = chunks
+        rag.llm_response_cache = cache
+        monkeypatch.setattr(rag, "_index_storages", lambda: [chunks, cache])
+
+        await rag._discard_pending_index_ops()
+
+        # The unreachable rows are gone, the rest survive for the next commit.
+        assert set(cache.pending_upserts) == {
+            "default:query:bbb",
+            "default:keywords:ccc",
+        }
+        # Nothing was published behind a reference that is not on disk.
+        assert cache.published == {}
+        # The chunk commit was attempted and returned; only the retained ops
+        # made it untrustworthy.
+        assert chunks.index_done_calls == 1
+        # The tombstone an already-returned deletion promised is still there.
+        assert cache.pending_deletes == {"default:extract:gone"}
+    finally:
+        rag.text_chunks = None
+        await rag.finalize_storages()
+
+
+@pytest.mark.asyncio
+async def test_the_shutdown_pair_withholds_the_cache_over_retained_chunk_ops(
+    tmp_path,
+):
+    """A returning chunk commit that kept operations buffered is not proof here.
+
+    A per-item backend retains its retryable failures and returns normally.
+    Everywhere with a next commit that is an accepted residue: the retained
+    operations replay and the pair converges. Shutdown has no next commit, and
+    the gate before the cache's own finalize cannot undo this — a row this
+    pair publishes is already on disk, where no quarantine reaches it.
+    """
+    rag = await _make_rag(tmp_path)
+    rec: list = []
+    chunks = _SpyStorage("text_chunks", recorder=rec, pending_index_ops=True)
+    cache = _SpyStorage("llm_cache", recorder=rec, dropped_upsert_count=3)
+    rag.text_chunks = chunks
+    rag.llm_response_cache = cache
+
+    await rag.finalize_storages()
+
+    # Asserted first: a regression fails on the published row, not on a
+    # missing call to the mechanism that prevents it.
+    assert ("llm_cache", "flush") not in rec
+    assert cache.index_done_calls == 0
+    # The still-buffered extract rows are quarantined instead.
+    assert cache.drop_upsert_calls >= 1
+    assert all(names == {"extract"} for names in cache.drop_upsert_cache_types)
+    assert ("text_chunks", "flush") in rec
+
+
+@pytest.mark.asyncio
+async def test_the_runtime_pair_still_accepts_retained_chunk_ops(tmp_path):
+    """Stability: the strict gate must not leak into the runtime path.
+
+    There the retained operations replay on the next flush, and withholding
+    the cache would make this ordering stricter than the pipeline's own
+    PROCESSED write, which acknowledges the identical buffered flush.
+    """
+    rag = await _make_rag(tmp_path)
+    try:
+        rec: list = []
+        chunks = _SpyStorage("text_chunks", recorder=rec, pending_index_ops=True)
+        cache = _SpyStorage("llm_cache", recorder=rec)
+        rag.text_chunks = chunks
+        rag.llm_response_cache = cache
+
+        await rag._flush_storages([chunks, cache])
+
+        assert cache.index_done_calls == 1
+        assert cache.drop_upsert_calls == 0
+        assert rag._chunk_reference_commit_failed is False
+    finally:
+        rag.text_chunks = None
+        await rag.finalize_storages()
+
+
+@pytest.mark.asyncio
+async def test_the_aborting_cleanup_keeps_a_tombstone_a_healthy_flush_retained(
+    tmp_path, monkeypatch
+):
+    """A returning cache flush does not prove the tombstone landed.
+
+    ``adelete_by_doc_id(delete_llm_cache=True)`` buffers the delete, verifies
+    through a read that is buffer-aware (so a merely-buffered tombstone reads
+    as gone), and flushes with a plain ``_insert_done`` that RETURNS when the
+    backend retains a retryable delete. The deletion is reported successful
+    with the tombstone still buffered, and the document, its status and its
+    chunks are already gone. A later abort must not discard it: nothing can
+    reissue it, and the row holds the document prompt.
+    """
+    rag = await _make_rag(tmp_path)
+    try:
+        chunks = _SpyStorage("text_chunks")
+        cache = _BufferedCacheStorage(
+            {"default:extract:aaa": {"return": "e1"}},
+            deletes={"default:extract:promised"},
+            retain_deletes=True,
+        )
+        rag.text_chunks = chunks
+        rag.llm_response_cache = cache
+        monkeypatch.setattr(rag, "_index_storages", lambda: [chunks, cache])
+
+        await rag._discard_pending_index_ops()
+
+        # The promise survives the abort.
+        assert cache.pending_deletes == {"default:extract:promised"}
+        # The references landed, so the flush ran and the upserts still go.
+        assert set(cache.published) == {"default:extract:aaa"}
+        assert cache.pending_upserts == {}
+    finally:
+        rag.text_chunks = None
         await rag.finalize_storages()

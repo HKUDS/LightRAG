@@ -20,10 +20,10 @@ LIGHTRAG_PARSER=*:legacy-F
 
 - `ENTITY_TYPES` is no longer supported. Use `ENTITY_TYPE_PROMPT_FILE` instead, with a YAML profile stored under `PROMPT_DIR/entity_type` (`PROMPT_DIR` defaults to `./prompts`). A sample template is available at `prompts/samples/entity_type_prompt.sample.yml`.
 - If you use OpenSearch storage and the cluster is older than OpenSearch 3.3.0, upgrade OpenSearch before enabling the v1.5 storage path and validate existing indices. For new deployments, use OpenSearch 3.3.0 or later.
-- Changing the embedding model, embedding dimension, asymmetric embedding behavior, or query/document prefixes changes vector semantics. Clear the affected LightRAG workspace/vector data and re-index source files.
+- Changing the embedding model, embedding dimension, asymmetric embedding behavior, or query/document prefixes changes vector semantics. Stop the server and run `lightrag-rebuild-vdb` with the new embedding configuration to rebuild the vectors from the knowledge graph and text chunks; see [Switching embedding models](ProgramingWithCore.md#switching-embedding-models). Do not clear the workspace or the data directory: that destroys the graph and chunks the rebuild reads from.
 - Changing parser routing (`LIGHTRAG_PARSER`) or filename hints affects newly uploaded files. To switch an existing document to another parser engine, delete that document and upload it again.
 - Changing chunker settings (`CHUNK_*`) affects documents enqueued after the server restarts. Reprocess older documents if you want their stored `chunk_options` snapshot to match the new settings.
-- Enabling multimodal options (`i/t/e`) requires parsed sidecars plus `VLM_PROCESS_ENABLE=true`. Existing documents can be reprocessed to run VLM analysis on available sidecars; switching extraction engines still requires delete + re-upload.
+- Enabling multimodal options (`i/t/e`) requires parsed sidecars; `VLM_PROCESS_ENABLE=true` gates image analysis only, while tables and equations use the `EXTRACT` role. Existing documents can be reprocessed to analyze available sidecars; switching extraction engines still requires delete + re-upload.
 
 ## Upgrading to bounded request sizes
 
@@ -117,6 +117,7 @@ LightRAG supports these LLM backends:
 * ollama
 * lollms
 * openai or openai compatible
+* openai_responses (`/v1/responses`; opt-in sibling of `openai`)
 * azure_openai
 * bedrock
 * gemini
@@ -174,6 +175,23 @@ EMBEDDING_DIM=1024
 # EMBEDDING_BINDING_API_KEY=your_api_key
 ```
 
+* OpenAI LLM + VoyageAI Embedding:
+
+```
+LLM_BINDING=openai
+LLM_MODEL=gpt-4o
+LLM_BINDING_HOST=https://api.openai.com/v1
+LLM_BINDING_API_KEY=your_api_key
+
+EMBEDDING_BINDING=voyageai
+EMBEDDING_BINDING_HOST=DEFAULT_VOYAGEAI_ENDPOINT
+EMBEDDING_MODEL=voyage-3
+EMBEDDING_DIM=1024
+EMBEDDING_BINDING_API_KEY=your_voyage_api_key
+```
+
+> `DEFAULT_VOYAGEAI_ENDPOINT` (or leaving `EMBEDDING_BINDING_HOST` unset or empty) lets the VoyageAI SDK pick the endpoint from the key type: MongoDB Atlas keys (`al-...`) go to `https://ai.mongodb.com/v1`, other keys to `https://api.voyageai.com/v1`. `LLM_BINDING_HOST` is never used for VoyageAI. Set a URL only to route requests through a gateway or proxy, and do not leave another provider's URL here: requests would be sent to it.
+
 > **Important Note**: The embedding model and asymmetric embedding configuration must be determined before document indexing, and the same settings must be used during the query phase. For certain storage solutions (e.g., PostgreSQL), the vector dimension must be defined upon initial table creation. When changing the embedding model, embedding dimension, `EMBEDDING_ASYMMETRIC`, query/document prefixes, or provider task behavior, clear the existing LightRAG workspace/vector data and re-index the source files.
 
 #### Asymmetric Embedding Configuration
@@ -221,7 +239,7 @@ During startup, configurations in the `.env` file can be overridden by command-l
 
 - `--host`: Server listening address (default: 0.0.0.0)
 - `--port`: Server listening port (default: 9621)
-- `--timeout`: LLM request timeout (default: 150 seconds)
+- `--timeout`: Base of the Gunicorn worker timeout, in seconds; the worker timeout is this value + 30 (default: 150). Ignored by `lightrag-server`; LLM requests use `LLM_TIMEOUT`
 - `--log-level`: Log level (default: INFO)
 - `--working-dir`: Database persistence directory (default: ./rag_storage)
 - `--input-dir`: Directory for uploaded files (default: ./inputs)
@@ -240,6 +258,19 @@ lightrag-server --port 9621
 
 The backend passes this value to FastAPI as `root_path` and injects the same runtime prefix into the WebUI. The WebUI is always mounted at `/webui` inside the server, so one frontend build can serve any prefix. See [Single-Server Multi-Site Deployment](./MultiSiteDeployment.md) for full Nginx, Docker, and Kubernetes examples.
 
+### The `/workspace` Query Entry
+
+Besides the admin WebUI at `/webui`, the server mounts a second entry at `/workspace`: a query-only UI for everyday knowledge-base users. It shows nothing but the chat surface (no document management, no knowledge graph, no query-parameter sidebar, no API-docs links) and is built for mobile use. Unauthenticated visitors see a customizable welcome page first; `/webui` keeps showing its login page directly. Both entries come from the same frontend build (`index.html` + `workspace.html`) and both honor `LIGHTRAG_API_PREFIX`.
+
+- `LIGHTRAG_DEFAULT_UI` / `--default-ui` (`webui` by default, or `workspace`) controls exactly one behavior: which entry the root path `/` redirects to. Both entries stay mounted regardless; an illegal value fails startup.
+- Query parameters on `/workspace` are **inherited, not editable**: each query uses the `querySettings` saved by `/webui` in the same browser (frontend defaults when none were saved). **This is per-browser local state, not a server-wide policy** — the two entries share one browser's storage, so an end user opening `/workspace` on their own device gets the frontend defaults, not the parameters an admin saved elsewhere. The browser scopes that storage by ORIGIN and the keys are not namespaced by `LIGHTRAG_API_PREFIX`, so sites sharing one host share these parameters too — see [MultiSiteDeployment.md](./MultiSiteDeployment.md). **Within one browser, the admin's saved query `mode` therefore decides the query entry's behavior too** — including `bypass`, which skips retrieval and sends the last 3 conversation turns straight to the LLM. The two debug switches `only_need_context` / `only_need_prompt` are the exception: `/workspace` always sends them as `false`, so a debug switch left on in `/webui` can never turn end-user answers into raw context dumps.
+- Query histories are separate per entry: admins' debugging conversations never appear in (or get sent as context from) the query entry, and vice versa.
+- `UI_TEMPLATES_DIR` points at an optional read-only, multi-language UI bundle that replaces the welcome page text, the query empty-state text and the brand logo without rebuilding the frontend, and can add a login-page blurb, a consent gate and a copyright line — see [UserDefinedUI.md](./UserDefinedUI.md) for the complete guide and `docs/ui_templates_example/` for a copyable bundle. Unset means the frontend's built-in branding, and so does a directory that holds no `manifest.json` yet — the unpopulated-mount state the shipped compose files start in, logged as a warning naming the directory. Once a `manifest.json` is there, an invalid bundle fails startup. Content changes require a restart; text is served `no-store` and logos through content-hashed immutable URLs, so no manual cache purge is needed. A locale that declares BOTH `login` (a login-page blurb) and `agreements` (one document holding the privacy policy and the model service agreement) turns on the login consent gate: the login page then shows a checkbox — "I agree to the Privacy Policy and Model Service Agreement" — whose single link opens that document, and sign-in is refused until it is ticked. Declaring only one of the two leaves the gate off, and a declared-but-empty file fails startup. The gate covers credentialed sign-in only: a deployment with authentication disabled (`AUTH_ACCOUNTS` unset) admits visitors as guests without it, because there is no identified user to hold to an agreement — configure `AUTH_ACCOUNTS` if the agreement must be accepted. Bundle locales are independent of the WebUI's own interface languages (`en`, `zh`, `zh-TW`, `fr`, `ar`, `ru`, `ja`, `de`, `uk`, `ko`, `vi`): a bundle may declare any valid BCP 47 locale, but content in a locale outside that set renders beside controls that stay in the visitor's resolved UI language, and startup logs a warning naming those locales.
+- `ENABLE_AI_CONTENT_NOTICE=true` labels every answer as AI-generated in BOTH query UIs (`/workspace` and the `/webui` retrieval panel): appended to the response-time line under each answer, worded in the interface language ("AI-generated content — please verify."). Off by default. The label is a UI element only — it is never appended to the `/query` response, to the copied message text, or to the stored chat history. The setting reaches the frontend on `/auth-status`, `/login` and `/health` as `ai_content_notice_enabled`, so both entries pick it up at boot. Only text an LLM actually wrote is labelled: `/query` and `/query/stream` report `llm_generated` per response, which is false for the canned no-context reply and for the `only_need_context` / `only_need_prompt` debug output.
+- `/health` reports `webui_available` and `workspace_available` independently; an older prebuilt frontend without `workspace.html` keeps `/webui` fully functional while `/workspace` answers with a fixed JSON notice (never a redirect to the API docs).
+
+Hiding the admin UI from query users is a UX split, **not** a security boundary: API authorization is still enforced server-side for every endpoint.
+
 > **`WHITELIST_PATHS` is written without the prefix.** Its entries are internal route paths, exactly as the routes are declared. The mount prefix is removed before matching, in both forwarding styles, so with `LIGHTRAG_API_PREFIX=/site01` the shipped default `WHITELIST_PATHS=/health,/api/*` is already correct and exempts `/site01/health` as the browser sees it. Writing the browser-visible form (`WHITELIST_PATHS=/site01/health`) matches nothing and makes those paths require authentication.
 
 ### Launching LightRAG Server with Docker
@@ -248,7 +279,7 @@ Using Docker Compose is the most convenient way to deploy and run the LightRAG S
 
 - Create a project directory.
 - Copy the `docker-compose.yml` file from the LightRAG repository into your project directory.
-- Prepare the `.env` file: Duplicate the sample file [`env.example`](https://ai.znipower.com:5013/c/env.example)to create a customized `.env` file, and configure the LLM and embedding parameters according to your specific requirements.
+- Prepare the `.env` file: Duplicate the sample file [`env.example`](../env.example) to create a customized `.env` file, and configure the LLM and embedding parameters according to your specific requirements.
 - Start the LightRAG Server with the following command:
 
 ```shell
@@ -296,10 +327,10 @@ VLM_PROCESS_ENABLE=false
 LLM_BINDING=openai
 LLM_BINDING_HOST=https://api.openai.com/v1
 LLM_BINDING_API_KEY=your_api_key
-LLM_MODEL=gpt-5-mini
+LLM_MODEL=gpt-6.1-terra
 
-KEYWORD_LLM_MODEL=gpt-5-nano
-QUERY_LLM_MODEL=gpt-5
+KEYWORD_LLM_MODEL=gpt-6-luna
+QUERY_LLM_MODEL=gpt-6.1-sol
 
 #######################################################################################
 ### Embedding Configuration (do not change after the first file is processed)
@@ -367,7 +398,7 @@ Use this after the basic document flow works. The MinerU official API avoids run
 LIGHTRAG_PARSER=*:native-iteP,*:mineru-iteP,*:legacy-R
 
 VLM_PROCESS_ENABLE=true
-VLM_LLM_MODEL=gpt-5-mini
+VLM_LLM_MODEL=gpt-6.1-terra
 
 MINERU_API_MODE=official
 MINERU_API_TOKEN=your_mineru_api_token
@@ -376,7 +407,7 @@ MINERU_MODEL_VERSION=vlm
 MINERU_IS_OCR=false
 ```
 
-This routing uses the built-in `native` parser for supported DOCX files, MinerU for other MinerU-supported files such as PDFs and images, and `legacy` as the fallback. The `i`, `t`, and `e` options enable VLM analysis for image, table, and equation sidecars when the parser produces them.
+This routing uses the built-in `native` parser for supported DOCX, Markdown, and textpack files, MinerU for other MinerU-supported files such as PDFs and images, and `legacy` as the fallback. The `i`, `t`, and `e` options enable analysis for image, table, and equation sidecars when the parser produces them; image analysis uses VLM, while tables and equations use the `EXTRACT` role.
 
 For official mode, Docker does not need a host-loopback MinerU endpoint. The container only needs outbound network access to `MINERU_OFFICIAL_ENDPOINT`.
 
@@ -502,6 +533,8 @@ server {
 
      Setting `MAX_REQUEST_BODY_BYTES` to any positive value makes it govern every non-upload route, ingestion included — including when that value happens to equal the 1 MiB default, which is the behaviour this knob had before the tiers existed. Setting it to `0` turns off every ceiling, including the derived upload one, and the server warns at startup.
    - **Input field ceilings** apply to the model-facing fields of `/query*`, `/api/chat` and `/api/generate`: 64 KiB per query or prompt, 32 KiB per message, 128 KiB of model-facing text per request, 128 messages, and upper bounds on `top_k` / `chunk_top_k` (1000) and the `max_*_tokens` budgets (1,000,000). These are fixed rather than configurable — a limit that keeps an unauthenticated caller from choosing how much CPU the server spends is worth nothing if it can be misconfigured away. `/query*` answers **422** for an over-limit field (FastAPI's own validation response); `/api/*` answers **413**.
+   - **Non-empty query**: every path refuses a query that is empty or only whitespace after trimming — `bypass`, Open WebUI metadata tasks and `/api/generate` included. Exemption from the RAG minimum below is not exemption from having to carry a prompt.
+   - **RAG query minimum**: retrieval modes require an English-equivalent query length of at least 3 after trimming outer whitespace. Each Chinese, Japanese or Korean character counts as 2 and every other Unicode character counts as 1. This applies to the core query APIs, `/query*`, and the RAG branches of `/api/chat`; `bypass`, Open WebUI metadata tasks forwarded directly to the LLM, and `/api/generate` are exempt from the minimum only. `/query` and `/query/stream` answer **422**, `/query/data` **400**, and `/api/*` **400**.
    - `MAX_TEXTS_PER_REQUEST` bounds how many texts one `/documents/texts` request may carry, answering **413** before any per-text storage lookup. It bounds the fan-out of a single request, so — unlike the capacity limit below — it is not a "retry later" condition: an oversized batch never fits and must be split.
    - `MAX_PENDING_DOCUMENTS` bounds how many documents may be active (`PENDING`/`PARSING`/`ANALYZING`/`PROCESSING`) or reserved by an in-flight request. Over capacity the server answers **429** with a `Retry-After` header and a detail naming the current count, the requested count and the capacity — refused *before* the body is transferred. `/documents/scan` and manual retries exceed the cap on purpose; the documents they create make ordinary uploads wait.
 
@@ -553,7 +586,8 @@ Though LightRAG Server uses one worker to process the document indexing pipeline
 WORKERS=2
 ### Number of parallel files to process in one batch
 MAX_PARALLEL_INSERT=3
-### Max concurrent requests to the LLM (MAX_ASYNC is still accepted as a deprecated alias)
+### Base LLM concurrency and the per-document chunk-extraction task limit
+### (MAX_ASYNC is still accepted as a deprecated alias)
 MAX_ASYNC_LLM=4
 ```
 
@@ -594,7 +628,7 @@ We provide Ollama-compatible interfaces for LightRAG, aiming to emulate LightRAG
 
 ### Connect Open WebUI to LightRAG
 
-After starting the lightrag-server, you can add an Ollama-type connection in the Open WebUI admin panel. And then a model named `lightrag:latest` will appear in Open WebUI's model management interface. Users can then send queries to LightRAG through the chat interface. You should install LightRAG as a service for this use case.
+After starting the lightrag-server, you can add an Ollama-type connection in the Open WebUI admin panel. And then a model named `lightrag:latest` will appear in Open WebUI's model management interface. Users can then send queries to LightRAG through the chat interface. You should install LightRAG as a service for this use case. If `LIGHTRAG_API_KEY` is set, enter it as the connection's API key: the Ollama endpoints then require it, and the client sends it as `Authorization: Bearer <key>`.
 
 Open WebUI uses an LLM to do the session title and session keyword generation task. So the Ollama chat completion API detects and forwards OpenWebUI session-related requests directly to the underlying LLM. Screenshot from Open WebUI:
 
@@ -605,6 +639,8 @@ Open WebUI uses an LLM to do the session title and session keyword generation ta
 The default query mode is `mix` if you send a message (query) from the Ollama interface of LightRAG. You can select query mode by sending a message with a query prefix.
 
 A query prefix in the query string can determine which LightRAG query mode is used to generate the response for the query. The supported prefixes include:
+
+RAG queries must have an English-equivalent length of at least 3 after the prefix is removed; each Chinese, Japanese or Korean character counts as 2. Direct-LLM `/bypass` requests do not use this minimum, but no request may carry an empty query — a prefix that consumes the whole message (`/local[hint]`, or a bare `/bypass`) is refused with **400**.
 
 ```
 /local
@@ -622,7 +658,7 @@ A query prefix in the query string can determine which LightRAG query mode is us
 /mixcontext
 ```
 
-For example, the chat message `/hybrid What's LightRAG?` will trigger a hybrid mode query for LightRAG. A chat message without a query prefix will trigger a mix mode query by default.
+For example, the chat message `/hybrid What's LightRAG?` will trigger a hybrid mode query for LightRAG. A chat message without a query prefix will trigger a mix mode query by default. The prefix must be followed by whitespace or by the end of the message: a space, a tab or a line break all work, so the question may start on the next line. A longer word that merely starts with a prefix, such as `/localize`, is not a prefix and is sent as an ordinary query.
 
 `/bypass` is not a LightRAG query mode; it will tell the API Server to pass the query directly to the underlying LLM, including the chat history. So the user can use the LLM to answer questions based on the chat history. If you are using Open WebUI as a front end, you can just switch the model to a normal LLM instead of using the `/bypass` prefix.
 
@@ -645,10 +681,9 @@ By default, the LightRAG Server can be accessed without any authentication. We c
 
 ```
 LIGHTRAG_API_KEY=your-secure-api-key-here
-WHITELIST_PATHS=/health,/api/*
 ```
 
-> Health check and Ollama emulation endpoints are excluded from API Key check by default. For security reasons, remove `/api/*` from `WHITELIST_PATHS` if the Ollama service is not required. `/health` stays whitelisted as a liveness probe but only returns its full configuration to authenticated callers — unauthenticated requests get liveness signals only.
+> When `WHITELIST_PATHS` is unset, its default follows `LIGHTRAG_API_KEY`: with a key it is `/health`, so the Ollama emulation endpoints require the key like every other route; without one it is `/health,/api/*`, so they stay open (also when only `AUTH_ACCOUNTS` is set, because an Ollama client cannot log in). The Ollama endpoints accept the key both as `X-API-Key` and as `Authorization: Bearer <key>`, which is how Ollama clients send it; the other routes accept `X-API-Key` only. To keep the Ollama endpoints open next to a key, set `WHITELIST_PATHS=/health,/api/*` explicitly. `/health` stays whitelisted as a liveness probe but only returns its full configuration to authenticated callers — unauthenticated requests get liveness signals only.
 >
 > **Entries are internal route paths, never prefixed.** A `/*` suffix matches on path-segment boundaries, so `/api/*` covers `/api` and everything under `/api/` and nothing else. If `LIGHTRAG_API_PREFIX` is set, do **not** include it here: the prefix is removed before matching, so `WHITELIST_PATHS=/health` exempts `/site01/health` and `WHITELIST_PATHS=/site01/health` exempts nothing. See [Path Prefix and Multi-Site WebUI](#path-prefix-and-multi-site-webui).
 
@@ -679,13 +714,45 @@ Passwords without a prefix are treated as plaintext. To store a bcrypt password,
 lightrag-hash-password --username admin
 ```
 
-The command prompts for the password and prints an `admin:{bcrypt}...` entry ready to paste into `.env`.
+The command prompts for the password and prints an `admin:{bcrypt}...` entry ready to paste into `.env`. bcrypt only uses the first 72 bytes of a password, so the command refuses a longer one (UTF-8 bytes, not characters); choose a shorter password instead.
 
 > Currently, only the configuration of an administrator account and password is supported. A comprehensive account system is yet to be developed and implemented.
 
-If Account credentials are not configured, the Web UI will access the system as a Guest. Therefore, even if only an API Key is configured, all APIs can still be accessed through the Guest account, which remains insecure. Hence, to safeguard the API, it is necessary to configure both authentication methods simultaneously.
+### WebUI compatibility change: account-only protected access
 
-> Although the server can be configured with **both** an API key and account credentials, a single request should send **either** `X-API-Key` **or** `Authorization: Bearer <token>` — not both. When both headers are present, the `Authorization` token is validated first; if it is invalid or expired the request is rejected with `401 Invalid token` even when a valid `X-API-Key` is also supplied.
+Both `/webui` and `/workspace` no longer prompt for, store, or send API keys.
+API keys remain supported for programmatic API access; this transition does not
+change backend credential acceptance, dual-credential failures, or token renewal.
+
+| Accounts (`AUTH_ACCOUNTS`) | Effective API key (`LIGHTRAG_API_KEY` or `--key`) | WebUI |
+| --- | --- | --- |
+| Not configured | Not configured | Existing guest-token acquisition, transmission, refresh and renewal |
+| Configured | Not configured | Account login; user token only |
+| Configured | Configured | Account login; user token only |
+| Not configured | Configured | Configuration guidance; no guest application access or API-key prompt |
+
+**Migration for existing API-key-only WebUI users:** keep the API key, configure
+`AUTH_ACCOUNTS` and a strong, non-default `TOKEN_SECRET`, restart, reload all WebUI
+tabs, and sign in. Do not remove API-key protection to regain WebUI access.
+Deploy matching frontend/backend builds. A new WebUI cannot safely distinguish
+fully open from API-key-only on an older server without the discovery field and
+shows guidance instead of guessing guest access. Known legacy browser settings
+have only their `apiKey` removed; unrelated settings are retained. Unknown future
+storage versions remain untouched and are never used as credentials.
+
+Fully open WebUI access still uses guest tokens; a guest is not an authenticated
+account. Tokenless programmatic requests remain supported in fully open mode.
+A guest token alone does **not** bypass API-key protection on protected routes.
+The server still starts and serves programmatic clients in API-key-only mode.
+
+`GET /auth-status` adds the non-secret boolean `api_key_configured`, calculated
+from the effective server key. Existing fields, including `auth_configured`
+(account configuration only), retain their meanings; `/login` is unchanged.
+The browser uses discovery to choose its supported flow, not to enforce a new
+backend authorization policy. This migration does not change `WHITELIST_PATHS`
+handling either.
+
+> Although the server can be configured with **both** an API key and account credentials, a single programmatic request should send **either** `X-API-Key` **or** `Authorization: Bearer <token>` — not both. When both headers are present, the `Authorization` token is validated first; if it is invalid or expired the request is rejected with `401 Invalid token` even when a valid `X-API-Key` is also supplied. This WebUI migration does not change that behavior.
 
 ## For Azure OpenAI Backend
 
@@ -737,6 +804,7 @@ LightRAG supports binding to various LLM backends:
 
 * ollama
 * openai (including openai compatible)
+* openai_responses (`/v1/responses`; opt-in sibling of `openai`)
 * azure_openai
 * lollms
 * bedrock
@@ -785,13 +853,13 @@ lightrag-server --embedding-binding gemini --help
 Set the max_tokens to **prevent excessively long or endless output loop** during the entity relationship extraction phase for Large Language Model (LLM) responses.  The purpose of setting max_tokens parameter is to truncate LLM output before timeouts occur, thereby preventing document extraction failures. This addresses issues where certain text blocks (e.g., tables or citations) containing numerous entities and relationships can lead to overly long or even endless loop outputs from LLMs. This setting is particularly crucial for locally deployed, smaller-parameter models. Max tokens value can be calculated by this formula: `LLM_TIMEOUT * llm_output_tokens/second` (i.e. `240s * 50 tokens/s = 12000`, max_tokens should smaller than 12000)
 
 ```
-# For vLLM/SGLang doployed models, or most of OpenAI compatible API provider
+# For vLLM/SGLang deployed models, or most of OpenAI compatible API provider
 OPENAI_LLM_MAX_TOKENS=9000
 
-# For Ollama Deployed Modeles
+# For Ollama Deployed Models
 OLLAMA_LLM_NUM_PREDICT=9000
 
-# For OpenAI o1-mini or newer modles
+# For OpenAI o1-mini or newer models
 OPENAI_LLM_MAX_COMPLETION_TOKENS=9000
 ```
 
@@ -804,20 +872,20 @@ The server can use different models for different stages without changing client
 | `EXTRACT` | Entity/relation extraction and merge summaries |
 | `KEYWORD` | Query keyword generation before retrieval |
 | `QUERY` | Final answers, bypass queries, and Ollama-compatible chat responses |
-| `VLM` | Multimodal analysis for images, tables, equations, and similar sidecar items |
+| `VLM` | Image/drawing analysis for eligible sidecar items |
 
 If a role is not configured, it inherits the base `LLM_*` settings. Minimal same-provider example:
 
 ```bash
 LLM_BINDING=openai
-LLM_MODEL=gpt-5-mini
+LLM_MODEL=gpt-6.1-terra
 LLM_BINDING_HOST=https://api.openai.com/v1
 LLM_BINDING_API_KEY=your_api_key
 
-EXTRACT_LLM_MODEL=gpt-5-mini
-KEYWORD_LLM_MODEL=gpt-5-nano
-QUERY_LLM_MODEL=gpt-5
-VLM_LLM_MODEL=gpt-5-mini
+EXTRACT_LLM_MODEL=gpt-6.1-terra
+KEYWORD_LLM_MODEL=gpt-6-luna
+QUERY_LLM_MODEL=gpt-6.1-sol
+VLM_LLM_MODEL=gpt-6.1-terra
 ```
 
 **Recommended models by role:**
@@ -838,7 +906,7 @@ The parser can produce sidecars for drawings/images, tables, and equations. Anal
 
 `VLM_PROCESS_ENABLE` gates **images only**. Tables and equations are analyzed by the `EXTRACT` role and run regardless of this switch, so `*:native-teP` works without any VLM configured. With `i` enabled and the VLM unavailable, an image that survives the pre-filters (file present, raster format, both sides at least `VLM_MIN_IMAGE_PIXEL`) **fails the document** rather than being skipped — it lands in `FAILED` with `error_msg` "VLM analysis required but VLM role is not available".
 
-Current vision-capable providers are `openai`, `azure_openai`, `gemini`, `bedrock`, `ollama`, and `anthropic`; `lollms` is rejected for VLM use. Typical configuration:
+Current vision-capable providers are `openai`, `openai_responses`, `azure_openai`, `gemini`, `bedrock`, `ollama`, and `anthropic`; `lollms` is rejected for VLM use. Typical configuration:
 
 ```bash
 VLM_PROCESS_ENABLE=true
@@ -876,6 +944,18 @@ MAX_EXTRACTION_ENTITIES=40
 
 If an old `.env` still contains `ENTITY_TYPES`, remove it before startup. The server fails fast because this variable has been replaced by prompt profiles.
 
+### Query Keyword Extraction Configuration
+
+Keyword extraction runs on the query path (the `KEYWORD` role LLM) for the `hybrid`, `local` and `global` modes. Its structured-output policy is independent of `ENTITY_EXTRACTION_USE_JSON`:
+
+- `KEYWORD_EXTRACTION_JSON_MODE`: `auto` (default) requests `response_format={"type": "json_object"}` and retries the same prompt once without it, but only when the provider rejects that field itself; `json_object` always sends it; `none` never sends it. Set `json_object` or `none` only when you know your provider's position: servers such as LM Studio accept only `json_schema`/`text` and answer HTTP 400, which the query path surfaces as an empty retrieval result.
+
+Example:
+
+```bash
+KEYWORD_EXTRACTION_JSON_MODE=auto
+```
+
 ### Storage Types Supported
 
 LightRAG uses 4 types of storage for different purposes:
@@ -885,7 +965,7 @@ LightRAG uses 4 types of storage for different purposes:
 * GRAPH_STORAGE: entity relation graph
 * DOC_STATUS_STORAGE: document indexing status
 
-Each storage type offers multiple implementations. By default, LightRAG Server uses in-memory databases with data persisted to the WORKING_DIR directory. This is suitable for quickly evaluating the project but is not recommended for production. The implementations currently available for each storage type are listed below:
+Each storage type offers multiple implementations. By default, LightRAG Server uses in-memory databases with data persisted to the WORKING_DIR directory: the whole dataset resides in the server process's memory and the files serve only as persistence, so capacity is bounded by available RAM. The defaults are suitable **only for small-scale testing, evaluation, and debugging, and are not recommended for production** — for production, PostgreSQL is the recommended backend. The implementations currently available for each storage type are listed below:
 
 | Storage Type | Available Implementations (Default First) |
 |---|---|
@@ -894,9 +974,29 @@ Each storage type offers multiple implementations. By default, LightRAG Server u
 | GRAPH_STORAGE | `NetworkXStorage`, `Neo4JStorage`, `PGTableGraphStorage`, `PGGraphStorage`, `MongoGraphStorage`, `MemgraphStorage`, `OpenSearchGraphStorage` |
 | DOC_STATUS_STORAGE | `JsonDocStatusStorage`, `RedisDocStatusStorage`, `PGDocStatusStorage`, `MongoDocStatusStorage`, `OpenSearchDocStatusStorage` |
 
-For production deployments, PostgreSQL, MongoDB, or OpenSearch can provide all four storage types through a single backend. You can also select a specialized database for each storage type, such as Milvus or Qdrant for vector storage and Neo4j or Memgraph for graph storage.
+> **Deprecated:** `RedisKVStorage`, `RedisDocStatusStorage` and `PGGraphStorage` are deprecated and will be removed in a future release. They still work, but startup logs a warning and the server splash screen marks them. Migrate to `PGKVStorage` / `PGDocStatusStorage` / `PGTableGraphStorage` (PostgreSQL). For the graph, see *Graph Migration From Apache AGE To PostgreSQL Tables* below.
 
-**PostgreSQL Graph Storage — prefer `PGTableGraphStorage`:** For new PostgreSQL deployments, `PGTableGraphStorage` is the recommended `GRAPH_STORAGE` implementation and supersedes `PGGraphStorage`. It keeps the entity-relation graph in ordinary tables — JSONB properties plus B-tree indexes — instead of going through Apache AGE, which brings two practical advantages:
+For production deployments, PostgreSQL (recommended), MongoDB, or OpenSearch can provide all four storage types through a single backend. You can also select a specialized database for each storage type, such as Milvus or Qdrant for vector storage and Neo4j or Memgraph for graph storage.
+
+**Configuration Storage — a fifth category, selected separately.** Besides the four storage types above, the server keeps a small **configuration storage**: one namespace holding each workspace's embedding baselines, the record that lets a start refuse a changed embedding model *before* it writes vectors the existing ones cannot be compared with. It is chosen with `LIGHTRAG_CONFIG_STORAGE` and admits four implementations:
+
+| Storage Type | Available Implementations |
+|---|---|
+| CONFIG_STORAGE | `JsonKVStorage`, `PGKVStorage`, `MongoKVStorage`, `OpenSearchKVStorage` |
+
+* **Left unset it follows `LIGHTRAG_KV_STORAGE` (JSON for Redis)**, so an ordinary deployment needs no new connection variables.
+* **`RedisKVStorage` is not admitted.** When business KV is Redis and `LIGHTRAG_CONFIG_STORAGE` is unset, configuration defaults to `JsonKVStorage` with a startup warning. Explicitly selecting Redis for configuration is still refused. This default needs no new connection settings and does not migrate old Redis configuration rows or bypass baseline validation. Persist `WORKING_DIR`, where the JSON configuration lives.
+* **JSON configuration lives beside each workspace's data**, at the fixed path `<WORKING_DIR>/<workspace>/kv_workspace_config.json` (`<WORKING_DIR>/kv_workspace_config.json` for the empty workspace). No setting moves it. Several servers may share one `WORKING_DIR` with JSON configuration when each serves its own workspace: each workspace registers itself on its first start, and a second server on the **same** workspace is refused. In a container, keep `WORKING_DIR` on a persistent volume.
+* **The first start binds the deployment to its configuration container.** It records the backend type and the container's UUID (for JSON, also the registered workspaces) in `<WORKING_DIR>/config_storage_anchor.json`, a fixed path. Every later start checks both before reading any baseline. If changing `LIGHTRAG_KV_STORAGE` while `LIGHTRAG_CONFIG_STORAGE` is unset selects a different configuration container, the start is **refused** instead of silently losing the records. Recover in one of two ways:
+  * set `LIGHTRAG_CONFIG_STORAGE` to the anchored backend explicitly (no migration needed);
+  * move the container with `lightrag-migrate-config` (see *Configuration Storage Migration Between Backend Types* below).
+
+  A container with the same type but another UUID (another or an emptied database, a JSON snapshot from another deployment) is refused too. Connection details (host, port, credentials) are not compared.
+* **Deployments that share one configuration database must not make their first start at the same time.** Each `WORKING_DIR` binds on its own, so two first starts can each create the container's identity; only the later one stays, and the other deployment is refused at its next restart (a different UUID). Start one deployment first and the others after it. If it already happened, stop the refused deployment, delete its anchor file and start it again: it adopts the identity that stayed.
+* **Deleting the anchor file, with every server and maintenance tool stopped, is the sanctioned rebind.** Use it for a container intentionally emptied, replaced or restored from an old backup: the next start binds to whatever is selected (for JSON, the surviving consistent workspace snapshots), with a WARNING. Do not delete it while servers are running.
+* **`WORKING_DIR` must persist, whichever backends are selected**, and belongs in backup, restore and volume migration. An ephemeral `WORKING_DIR`, such as the Helm chart with `persistence.enabled=false`, loses the anchor on every restart, so the check never runs.
+
+**PostgreSQL Graph Storage — use `PGTableGraphStorage`:** `PGTableGraphStorage` is the PostgreSQL `GRAPH_STORAGE` implementation and supersedes `PGGraphStorage`, which is deprecated. It keeps the entity-relation graph in ordinary tables — JSONB properties plus B-tree indexes — instead of going through Apache AGE, which brings two practical advantages:
 
 * **No extension to install.** `PGGraphStorage` requires the Apache AGE extension, which most managed PostgreSQL services (Amazon RDS, Cloud SQL, Supabase, Neon) do not offer — so the graph layer frequently could not run on the same database as the other three storage types. `PGTableGraphStorage` runs on any stock PostgreSQL 14+ and creates the tables it needs during `initialize()`. For a Docker deployment this means the official `pgvector/pgvector:pg18` image is sufficient; the AGE-bundled `gzdaniel/postgres-for-rag:pg18-age-pgvector` image is only needed by `PGGraphStorage`.
 * **Substantially faster.** Queries are plain indexed SQL rather than Cypher over `agtype`, and `get_knowledge_graph` uses a frontier-capped BFS bounded by `max_nodes`. From the measurements published with [PR #3103](https://github.com/HKUDS/LightRAG/pull/3103) (PostgreSQL 18, an 8k-node / ~40k-edge graph, both backends `VACUUM ANALYZE`d before measuring): `get_knowledge_graph` p50 **39 ms vs 1,099 ms (~28×)**, bulk graph load **3.0 s vs 434 s**, mixed-workload throughput **1,431 vs 73 RPS**.
@@ -916,6 +1016,8 @@ The environment variables required at startup for each storage implementation ar
 | `MemgraphStorage` | `MEMGRAPH_URI` |
 | `OpenSearchKVStorage` / `OpenSearchVectorDBStorage` / `OpenSearchGraphStorage` / `OpenSearchDocStatusStorage` | `OPENSEARCH_HOSTS` |
 
+By default the PostgreSQL storages create and migrate their tables at startup, so the configured role needs DDL privileges. For a schema provisioned by an administrator and a runtime role limited to `SELECT`, `INSERT`, `UPDATE` and `DELETE`, set `POSTGRES_AUTO_MIGRATE=false` (not supported by `PGGraphStorage`); provisioning, upgrades and startup refusals are described in [PostgreSQLNoDDL.md](./PostgreSQLNoDDL.md).
+
 The `WORKSPACE` environment variable isolates data for multiple LightRAG instances on the same backend (valid characters are `a-z`, `A-Z`, `0-9`, and `_`). Each storage backend also provides a backend-specific override such as `POSTGRES_WORKSPACE` or `NEO4J_WORKSPACE`. These overrides are retained only for compatibility with legacy configurations; under normal circumstances, use `WORKSPACE` consistently.
 
 The table above lists only the connection parameters required at startup. Each storage implementation also provides many optional tuning environment variables, including connection pool sizes, SSL settings, sharding thresholds for batch writes and deletions, and vector index parameters. For the complete list and default values, see the repository's root-level `env.example`, where the variables are grouped by storage backend and include detailed comments.
@@ -929,15 +1031,41 @@ LIGHTRAG_KV_STORAGE=PGKVStorage
 LIGHTRAG_VECTOR_STORAGE=PGVectorStorage
 LIGHTRAG_GRAPH_STORAGE=PGTableGraphStorage
 LIGHTRAG_DOC_STATUS_STORAGE=PGDocStatusStorage
+# Configuration storage follows LIGHTRAG_KV_STORAGE when unset, as it does here.
+# Name one explicitly when the KV selection is RedisKVStorage, which it does not admit:
+# LIGHTRAG_CONFIG_STORAGE=JsonKVStorage
 ```
 
-You cannot change storage implementation selection after adding documents to LightRAG. Data migration from one storage implementation to another is not supported yet, except for the graph moving from `PGGraphStorage` to `PGTableGraphStorage` (see *Graph Migration From Apache AGE To PostgreSQL Tables* below) and the LLM cache (see *LLM Cache Migration Between Storage Types* below). For further information, please read the sample `env.example` file.
+You cannot change storage implementation selection after adding documents to LightRAG. Data migration from one storage implementation to another is not supported yet, except for:
+- the graph moving from `PGGraphStorage` to `PGTableGraphStorage` (see *Graph Migration From Apache AGE To PostgreSQL Tables* below);
+- the LLM cache (see *LLM Cache Migration Between Storage Types* below);
+- the configuration storage (see *Configuration Storage Migration Between Backend Types* below). For further information, please read the sample `env.example` file.
 
 > The [dev-lancedb](https://github.com/HKUDS/LightRAG/tree/dev-lancedb) development branch provides community-contributed LanceDB storage implementations for all four storage types: key-value (KV), vector, graph, and document status. The [dev-nebula-graph](https://github.com/HKUDS/LightRAG/tree/dev-nebula-graph) development branch provides a community-contributed Nebula graph storage implementation. Developers who need these storage options are welcome to try them and help improve them.
 
 ### LLM Cache Migration Between Storage Types
 
 When switching the storage implementation in LightRAG, the LLM cache can be migrated from the existing storage to the new one. Subsequently, when re-uploading files to the new storage, the pre-existing LLM cache will significantly accelerate file processing. For detailed instructions on using the LLM cache migration tool, please refer to [README_MIGRATE_LLM_CACHE.md](../lightrag/tools/README_MIGRATE_LLM_CACHE.md)
+
+### Configuration Storage Migration Between Backend Types
+
+The configuration storage (embedding baselines and the server's own settings) can be moved to a configuration backend of a **different type**, offline, with `lightrag-migrate-config`:
+
+```bash
+# Stop every server, SDK process and maintenance tool using this WORKING_DIR first.
+lightrag-migrate-config --target-backend MongoKVStorage --dry-run   # report only
+lightrag-migrate-config --target-backend MongoKVStorage
+# Then set LIGHTRAG_CONFIG_STORAGE=MongoKVStorage explicitly and start the server.
+```
+
+How it works:
+- The tool keeps the container's UUID.
+- It copies every workspace's rows, verifies the copy, and only then moves the anchor.
+- It never modifies the source or edits `.env`.
+- A failed run leaves the anchor on the source, and re-running it resumes.
+- An **indeterminate** run is the exception: the anchor replace raised and the anchor could not be read back, so it may already name the target. Start nothing until the anchor reads back. If it names the target, the migration is complete; if it names the source, re-run.
+
+A same-type move (PostgreSQL to another PostgreSQL, and so on) is done with the backend's own dump/restore: the identity travels with the data. See [README_MIGRATE_CONFIG.md](../lightrag/tools/README_MIGRATE_CONFIG.md).
 
 ### Graph Migration From Apache AGE To PostgreSQL Tables
 
@@ -951,6 +1079,8 @@ python -m lightrag.tools.migrate_graph_storage --apply
 
 Only the graph moves; vector and KV data are untouched and stay valid, because the migrated graph keeps the same entity and relation identities. The tool requires an empty target graph slice and refuses, before writing anything, on every construct it can see that would not survive the move — a node without a usable identity, a duplicate node id, a reciprocal edge pair, or a value PostgreSQL `jsonb` cannot store. If a write fails it removes exactly what that run wrote. One limit worth knowing: Apache AGE enumerates edges with `SELECT DISTINCT`, so two byte-identical relationships between the same pair arrive as one row and the tool cannot see that the graph's degree will change. Re-indexing remains the general guidance for changing storage backends — this is an advanced path for one specific pair. For preconditions, the report format, and the failure handling, refer to [README_MIGRATE_GRAPH_STORAGE.md](../lightrag/tools/README_MIGRATE_GRAPH_STORAGE.md)
 
+In a Docker Compose deployment, run the tool in a one-off container of the `lightrag` service and follow [Migrate from PGGraphStorage to PGTableGraphStorage](DockerDeployment.md#migrate-from-pggraphstorage-to-pgtablegraphstorage), which also removes the AGE graph before the PostgreSQL image is switched.
+
 ### LightRAG API Server Command Line Options
 
 | Parameter | Default | Description |
@@ -959,18 +1089,18 @@ Only the graph moves; vector and KV data are untouched and stay valid, because t
 | `--port` | `9621` | Server port |
 | `--working-dir` | `./rag_storage` | Working directory for RAG storage |
 | `--input-dir` | `./inputs` | Directory containing uploaded/input documents |
-| `--timeout` | `150` | Gunicorn worker timeout and fallback request timeout |
-| `--max-async` | `4` | Maximum concurrent LLM operations |
+| `--timeout` | `150` | Base of the Gunicorn worker timeout in seconds (worker timeout = value + 30); not an LLM request timeout |
+| `--max-async` | `4` | Base maximum LLM concurrency; also the per-document chunk-extraction task limit (each entity/relation merge phase uses twice this task limit) |
 | `--log-level` | `INFO` | Logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`) |
 | `--verbose` | `False` | Verbose debug output, effective with debug logging |
 | `--key` | `None` | API key for authentication |
 | `--ssl` | `False` | Enable HTTPS |
 | `--ssl-certfile` | `None` | Path to SSL certificate file, required if `--ssl` is enabled |
 | `--ssl-keyfile` | `None` | Path to SSL private key file, required if `--ssl` is enabled |
-| `--workspace` | `""` | Default workspace for storage isolation |
+| `--workspace` | `""` | Default workspace for storage isolation; names starting with `$` are reserved and rejected before normalization |
 | `--api-prefix` | `""` | Reverse-proxy path prefix, also configurable with `LIGHTRAG_API_PREFIX` |
 | `--workers` | `1` | Gunicorn worker count |
-| `--llm-binding` | `ollama` | LLM binding type (`lollms`, `ollama`, `openai`, `openai-ollama`, `azure_openai`, `bedrock`, `gemini`) |
+| `--llm-binding` | `ollama` | LLM binding type (`lollms`, `ollama`, `openai`, `openai-ollama`, `openai_responses`, `azure_openai`, `bedrock`, `gemini`) |
 | `--embedding-binding` | `ollama` | Embedding binding type (`lollms`, `ollama`, `openai`, `azure_openai`, `bedrock`, `jina`, `gemini`, `voyageai`) |
 | `--rerank-binding` | `null` | Rerank binding type (`null`, `cohere`, `jina`, `aliyun`) |
 
@@ -1197,7 +1327,7 @@ Supported engines:
 | Engine | Use case |
 | --- | --- |
 | `legacy` | Original extraction behavior. Good for compatibility and simple text-like files. |
-| `native` | Built-in structured parser, currently focused on `.docx` and LightRAG Document sidecars. |
+| `native` | Built-in structured parser for `.docx`, `.md`, and `.textpack`; emits LightRAG Document sidecars. |
 | `mineru` | External MinerU parser for PDFs, Office files, and images. Requires `MINERU_API_MODE` plus `MINERU_LOCAL_ENDPOINT` or `MINERU_API_TOKEN`. |
 | `docling` | External docling-serve parser for PDFs, Office files, Markdown/HTML, and images. Requires `DOCLING_ENDPOINT`. |
 
@@ -1218,15 +1348,16 @@ Processing options are appended after the engine with a hyphen, or supplied alon
 | Option | Meaning |
 | --- | --- |
 | `i` | Run VLM analysis for image/drawing sidecars when present |
-| `t` | Run VLM analysis for table sidecars when present |
-| `e` | Run VLM analysis for equation sidecars when present |
+| `t` | Analyze table sidecars with the `EXTRACT` role when present |
+| `e` | Analyze equation sidecars with the `EXTRACT` role when present |
 | `!` | Skip entity/relation extraction and graph writes; chunk vectors are still stored |
 | `F` | Fixed token chunking, the legacy chunking method |
 | `R` | Recursive character chunking with configurable separator cascade |
 | `V` | Semantic vector chunking; oversize chunks are re-split by `R` |
 | `P` | Paragraph semantic chunking for structured LightRAG Document content; falls back to `R` when structured content is unavailable |
+| `C` | Custom chunker callback; uses its fixed-token fallback when no callback is configured |
 
-At most one of `F`, `R`, `V`, and `P` should be selected for a file. Chunker parameters are configured with `CHUNK_SIZE`, `CHUNK_OVERLAP_SIZE`, and strategy-specific variables such as `CHUNK_R_SEPARATORS`, `CHUNK_V_BREAKPOINT_THRESHOLD_TYPE`, `CHUNK_P_SIZE`, and `CHUNK_P_OVERLAP_SIZE`. These values are read at server startup and stored as a per-document `chunk_options` snapshot when a document is enqueued.
+At most one of `F`, `R`, `V`, `P`, and `C` should be selected for a file. Chunker parameters are configured with `CHUNK_SIZE`, `CHUNK_OVERLAP_SIZE`, and strategy-specific variables such as `CHUNK_R_SEPARATORS`, `CHUNK_V_BREAKPOINT_THRESHOLD_TYPE`, `CHUNK_P_SIZE`, and `CHUNK_P_OVERLAP_SIZE`. These values are read at server startup and stored as a per-document `chunk_options` snapshot when a document is enqueued.
 
 The `V` strategy's sentence splitter is the one chunker parameter that cannot be set per request: `CHUNK_V_SENTENCE_SPLIT_REGEX` (or the SDK's `addon_params`) is the only way to change it. `/documents/text` and `/documents/texts` reject a `sentence_split_regex` key inside `chunking.params` with HTTP 422. A caller-supplied pattern is applied to that same request's text, and CPython's regex engine holds the GIL while backtracking, so a pattern such as `(a+)+$` can freeze an entire worker process — see [GHSA-32jh-39m7-8x84](https://github.com/HKUDS/LightRAG/security/advisories/GHSA-32jh-39m7-8x84). A value already stored in a document's `chunk_options` snapshot is discarded at processing time as well (logged at `WARNING`), so a pattern persisted by an older build cannot freeze the worker after an upgrade.
 
@@ -1236,13 +1367,13 @@ For the full routing syntax, supported extensions, parser cache behavior, chunke
 
 ### Pipeline Concurrency
 
-`MAX_PARALLEL_INSERT` controls how many files are processed in parallel. `MAX_ASYNC_LLM` (deprecated alias: `MAX_ASYNC`) controls concurrent LLM calls, including extraction, merging, query keyword generation, and final answer generation. Optional staged-pipeline variables such as `MAX_PARALLEL_PARSE_NATIVE`, `MAX_PARALLEL_PARSE_MINERU`, `MAX_PARALLEL_PARSE_DOCLING`, and `MAX_PARALLEL_ANALYZE` can be used for parser-heavy deployments.
+`MAX_PARALLEL_INSERT` controls how many files are processed in parallel; it does not set the per-document chunk or graph-merge task limit. `MAX_ASYNC_LLM` (deprecated alias: `MAX_ASYNC`) is the base LLM concurrency and, for each document, caps chunk entity/relation extraction tasks at `MAX_ASYNC_LLM` and each entity-merge or relation-merge phase at `2 × MAX_ASYNC_LLM` tasks. The Extract role's actual LLM requests use `EXTRACT_MAX_ASYNC_LLM` when configured, otherwise `MAX_ASYNC_LLM`; this role override does not change the pipeline task limits. Optional staged-pipeline variables such as `MAX_PARALLEL_PARSE_NATIVE`, `MAX_PARALLEL_PARSE_MINERU`, `MAX_PARALLEL_PARSE_DOCLING`, and `MAX_PARALLEL_ANALYZE` can be used for parser-heavy deployments. See [File Processing Pipeline Specification](./FileProcessingPipeline.md#86-pipeline-concurrency-parameters) for the complete topology.
 
 Uploads and text inserts can be accepted while the processing loop is busy; the running loop is nudged to pick up the new pending work. Destructive jobs such as document clear/delete and the classification phase of `/documents/scan` still reject concurrent enqueues to protect storage consistency. Failed files can be reprocessed from the WebUI or by triggering `/documents/scan`.
 
 ## API Endpoints
 
-All supported backends (`lollms`, `ollama`, `openai` / OpenAI-compatible, `azure_openai`, `bedrock`, and `gemini`) expose the same LightRAG REST API surface. When the API Server is running, visit:
+All supported backends (`lollms`, `ollama`, `openai` / OpenAI-compatible, `openai_responses`, `azure_openai`, `bedrock`, and `gemini`) expose the same LightRAG REST API surface. When the API Server is running, visit:
 
 - Swagger UI: http://localhost:9621/docs
 - ReDoc: http://localhost:9621/redoc

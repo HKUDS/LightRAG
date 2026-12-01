@@ -1,5 +1,6 @@
 import Button from '@/components/ui/Button'
-import { SiteInfo, backendBaseUrl, webuiPrefix } from '@/lib/constants'
+import { entryHomeHref } from '@/lib/pathPrefix'
+import { SiteInfo, backendBaseUrl } from '@/lib/constants'
 import AppSettings from '@/components/AppSettings'
 import { TabsList, TabsTrigger } from '@/components/ui/Tabs'
 import { useSettingsStore } from '@/stores/settings'
@@ -10,6 +11,7 @@ import { navigationService } from '@/services/navigation'
 import { ZapIcon, LogOutIcon, BookOpenIcon } from 'lucide-react'
 import GithubIcon from '@/components/icons/GithubIcon'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/Tooltip'
+import TouchDescriptionPopover from '@/components/ui/TouchDescriptionPopover'
 
 interface NavigationTabProps {
   value: string
@@ -74,35 +76,38 @@ export default function SiteHeader() {
     : versionDisplay ? `v${versionDisplay}` : '';
 
   const handleLogout = () => {
-    navigationService.navigateToLogin();
+    navigationService.navigateToUnauthenticated();
   }
 
   return (
     <header className="border-border/40 bg-background/95 supports-[backdrop-filter]:bg-background/60 sticky top-0 z-50 flex h-10 w-full border-b px-4 backdrop-blur">
       <div className="min-w-[200px] w-auto flex items-center">
-        <a href={webuiPrefix} className="flex items-center gap-2">
-          <ZapIcon className="size-4 text-emerald-400" aria-hidden="true" />
-          <span className="font-bold md:inline-block">{SiteInfo.name}</span>
-        </a>
-        {webuiTitle && (
-          <div className="flex items-center">
-            <span className="mx-1 text-xs text-gray-500 dark:text-gray-400">|</span>
-            <TooltipProvider>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <span className="font-medium text-sm cursor-default">
-                    {webuiTitle}
-                  </span>
-                </TooltipTrigger>
-                {webuiDescription && (
-                  <TooltipContent side="bottom">
-                    {webuiDescription}
-                  </TooltipContent>
+        {/* Document-relative brand link: under HashRouter the pathname always
+            names this entry, so this resolves back to THIS entry — never a
+            cross-entry jump, under any proxy prefix or the dev server's
+            file-per-entry layout (see entryHomeHref). */}
+        <TooltipProvider>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <a href={entryHomeHref(window.location.pathname)} className="flex items-center">
+                <ZapIcon className="mr-2 size-4 text-emerald-400" aria-hidden="true" />
+                <span className="font-bold md:inline-block">{SiteInfo.name}</span>
+                {webuiTitle && (
+                  <>
+                    <span className="mx-1 text-xs text-gray-500 dark:text-gray-400" aria-hidden="true">|</span>
+                    <span className="text-sm font-medium">{webuiTitle}</span>
+                  </>
                 )}
-              </Tooltip>
-            </TooltipProvider>
-          </div>
-        )}
+              </a>
+            </TooltipTrigger>
+            {webuiDescription && (
+              <TooltipContent side="bottom">
+                {webuiDescription}
+              </TooltipContent>
+            )}
+          </Tooltip>
+        </TooltipProvider>
+        <TouchDescriptionPopover description={webuiDescription} />
       </div>
 
       <div className="flex h-10 flex-1 items-center justify-center">
@@ -130,15 +135,28 @@ export default function SiteHeader() {
               </Tooltip>
             </TooltipProvider>
           )}
+          {/* asChild makes the ANCHOR the single interactive control — a
+              <button> wrapping an <a> is invalid nested interactive content.
+              The aria-label names the link itself, not only its tooltip. */}
           {apiDocsCapability === 'available' && (
-            <Button variant="ghost" size="icon" side="bottom" tooltip={t('header.apiDocs')}>
-              <a href={apiDocsUrl} target="_blank" rel="noopener noreferrer">
+            <Button asChild variant="ghost" size="icon" side="bottom" tooltip={t('header.apiDocs')}>
+              <a
+                href={apiDocsUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label={t('header.apiDocs')}
+              >
                 <BookOpenIcon className="size-4" aria-hidden="true" />
               </a>
             </Button>
           )}
-          <Button variant="ghost" size="icon" side="bottom" tooltip={t('header.projectRepository')}>
-            <a href={SiteInfo.github} target="_blank" rel="noopener noreferrer">
+          <Button asChild variant="ghost" size="icon" side="bottom" tooltip={t('header.projectRepository')}>
+            <a
+              href={SiteInfo.github}
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label={t('header.projectRepository')}
+            >
               <GithubIcon className="size-4" />
             </a>
           </Button>

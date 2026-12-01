@@ -15,7 +15,7 @@ from tenacity import (
 )
 
 import logging
-from ..utils import logger, validate_workspace
+from ..utils import logger, parse_bool_setting, validate_workspace
 from ..base import BaseGraphStorage
 from ..types import KnowledgeGraph, KnowledgeGraphNode, KnowledgeGraphEdge
 from ..kg.shared_storage import get_data_init_lock
@@ -63,7 +63,31 @@ READ_RETRY = retry(
 )
 
 
-# @final (removed per request in Issue #3130)
+class WorkspaceIndexCollisionError(ValueError):
+    """A full-text index name is already claimed by a different workspace.
+
+    ``_get_fulltext_index_name`` is lossy, so distinct workspace labels (e.g.
+    ``foo-bar`` and ``foo_bar``) can resolve to one index name. Raised from
+    index initialization so the instance refuses to start instead of reusing,
+    or dropping and recreating, the other workspace's index. Never catch it to
+    continue; rename one workspace instead. The colliding names and the
+    accepted first-start race are listed in
+    docs/design/ServerInstanceContract.md.
+    """
+
+
+# Deliberately NOT ``@final``, unlike every other storage class in this package:
+# the decorator was removed by request so this backend can be subclassed. What
+# the tree can show is that nothing in it subclasses this class, so the
+# extension point exists for code outside the repository and cannot be verified
+# from here -- which is a reason to leave it alone, not evidence that restoring
+# it is safe.
+#
+# Before restoring it, note what it would and would not do. ``typing.final`` has
+# no runtime effect: a downstream subclass keeps working, and only a type
+# checker starts rejecting it. So the restore breaks nobody's deployment and
+# silences nobody's tests; it re-asserts the constraint whose removal was asked
+# for, somewhere its author will not see it.
 @dataclass
 class Neo4JStorage(BaseGraphStorage):
     # Lucene query-syntax reserved characters. The full-text query parser
@@ -107,10 +131,9 @@ class Neo4JStorage(BaseGraphStorage):
         """Return the actual Neo4j label name for this workspace (no escaping).
 
         This is the un-escaped label as it is stored on nodes. It is safe to
-        bind as a query parameter (for example, APOC ``labelFilter``), where
-        Neo4j handles the value without string interpolation and therefore
-        without any risk of Cypher injection. It must NOT be interpolated
-        directly into a query string.
+        bind as a query parameter, where Neo4j handles the value without string
+        interpolation and therefore without any risk of Cypher injection. It
+        must NOT be interpolated directly into a query string.
         """
         workspace = self.workspace.strip()
         return workspace if workspace else "base"
@@ -124,9 +147,8 @@ class Neo4JStorage(BaseGraphStorage):
         inside backticks (for example, MATCH (n:`{label}`)) and is not
         validated as a standalone unquoted identifier.
 
-        For string-literal contexts (such as the APOC ``labelFilter`` config),
-        do NOT interpolate this value; bind ``_get_raw_workspace_label()`` as a
-        query parameter instead.
+        For string-literal contexts, do NOT interpolate this value; bind
+        ``_get_raw_workspace_label()`` as a query parameter instead.
         """
         return self._get_raw_workspace_label().replace("`", "``")
 
@@ -144,19 +166,34 @@ class Neo4JStorage(BaseGraphStorage):
         suffix = self._normalize_index_suffix(workspace_label)
         return f"entity_id_fulltext_idx_{suffix}"
 
-    def _is_chinese_text(self, text: str) -> bool:
-        """Check if text contains Chinese/CJK characters.
+    # Scripts the Lucene `cjk` analyzer indexes as overlapping bigrams. A query
+    # in these scripts cannot rely on a bare trailing `*`: a wildcard term is
+    # normalized but not split into bigrams, so `삼성전자*` is compared against
+    # 2-character terms and silently matches nothing once the query is longer
+    # than one bigram. `search_labels` therefore sends `<query> <query>*`: the
+    # analyzed part matches multi-character queries, the prefix part a single
+    # character (`서*` matches the bigram `서울`).
+    _CJK_BIGRAM_PATTERN = re.compile(
+        r"[\u1100-\u11ff"  # Hangul Jamo
+        r"\u3040-\u30ff"  # Hiragana, Katakana
+        r"\u3130-\u318f"  # Hangul Compatibility Jamo
+        r"\u31f0-\u31ff"  # Katakana Phonetic Extensions
+        r"\u3400-\u4dbf"  # CJK Unified Ideographs Extension A
+        r"\u4e00-\u9fff"  # CJK Unified Ideographs
+        r"\ua960-\ua97f"  # Hangul Jamo Extended-A
+        r"\uac00-\ud7ff"  # Hangul Syllables, Hangul Jamo Extended-B
+        r"\uf900-\ufaff"  # CJK Compatibility Ideographs
+        r"\uff66-\uffdc]"  # Halfwidth Katakana and Hangul
+        r"|[\U00020000-\U0002fa1f]"  # CJK Extension B-F, Compatibility Supplement
+    )
 
-        Covers:
-        - CJK Unified Ideographs (U+4E00-U+9FFF)
-        - CJK Extension A (U+3400-U+4DBF)
-        - CJK Compatibility Ideographs (U+F900-U+FAFF)
-        - CJK Extension B-F (U+20000-U+2FA1F) - supplementary planes
+    def _is_cjk_text(self, text: str) -> bool:
+        """Check if text contains Chinese, Japanese or Korean characters.
+
+        True routes ``search_labels`` to the CJK query path; see
+        ``_CJK_BIGRAM_PATTERN`` for why Korean and kana must take it too.
         """
-        cjk_pattern = re.compile(
-            r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]|[\U00020000-\U0002fa1f]"
-        )
-        return bool(cjk_pattern.search(text))
+        return bool(self._CJK_BIGRAM_PATTERN.search(text))
 
     @classmethod
     def _sanitize_fulltext_query(cls, text: str) -> str:
@@ -216,10 +253,15 @@ class Neo4JStorage(BaseGraphStorage):
                     config.get("neo4j", "liveness_check_timeout", fallback=30.0),
                 ),
             )
-            KEEP_ALIVE = os.environ.get(
+            KEEP_ALIVE = parse_bool_setting(
                 "NEO4J_KEEP_ALIVE",
-                config.get("neo4j", "keep_alive", fallback="true"),
-            ).lower() in ("true", "1", "yes", "on")
+                os.environ.get(
+                    "NEO4J_KEEP_ALIVE",
+                    config.get("neo4j", "keep_alive", fallback="true"),
+                ),
+                True,
+                source="Neo4j setting",
+            )
             DATABASE = os.environ.get(
                 "NEO4J_DATABASE", re.sub(r"[^a-zA-Z0-9-]", "-", self.namespace)
             )
@@ -324,7 +366,13 @@ class Neo4JStorage(BaseGraphStorage):
     async def _create_fulltext_index(
         self, driver: AsyncDriver, database: str, workspace_label: str
     ):
-        """Create a full-text index on the entity_id property with Chinese tokenizer support."""
+        """Create a full-text index on the entity_id property with the CJK analyzer.
+
+        Raises:
+            WorkspaceIndexCollisionError: an index of this name already exists
+                and is scoped to a different workspace's label. See the
+                Neo4JStorage row in docs/design/ServerInstanceContract.md.
+        """
         index_name = self._get_fulltext_index_name(workspace_label)
         legacy_index_name = "entity_id_fulltext_idx"
         try:
@@ -362,6 +410,29 @@ class Neo4JStorage(BaseGraphStorage):
                     except Exception as drop_error:
                         logger.warning(
                             f"[{self.workspace}] Failed to drop legacy index: {str(drop_error)}"
+                        )
+
+                # An index of this name may belong to a different workspace:
+                # _get_fulltext_index_name's normalization is lossy, so two
+                # distinct workspace labels can resolve to the same index
+                # name. Compare the index's actual labels against this
+                # workspace's BEFORE deciding to skip (ONLINE) or recreate
+                # (not ONLINE) it below -- either path would otherwise reuse
+                # or drop an index that holds another workspace's data.
+                if existing_index is not None:
+                    raw_label = self._get_raw_workspace_label()
+                    stored_labels = existing_index.get("labelsOrTypes") or []
+                    if list(stored_labels) != [raw_label]:
+                        raise WorkspaceIndexCollisionError(
+                            f"Full-text index '{index_name}' is scoped to label(s) "
+                            f"{list(stored_labels)!r}, but this instance's workspace "
+                            f"resolves to label {raw_label!r}. Both labels normalize to "
+                            f"the same index name, so this instance would reuse -- or, "
+                            f"if the index is not ONLINE, drop and recreate -- an index "
+                            f"that holds a different workspace's data. Rename one of the "
+                            f"workspaces so they no longer normalize to the same index "
+                            f"name, or point this instance at a different Neo4j database. "
+                            f"Do NOT drop the index -- it holds the other workspace's data."
                         )
 
                 # Check if index exists and is online
@@ -409,7 +480,7 @@ class Neo4JStorage(BaseGraphStorage):
 
                     # Create new index with CJK analyzer
                     logger.info(
-                        f"[{self.workspace}] Creating full-text index '{index_name}' with Chinese tokenizer support."
+                        f"[{self.workspace}] Creating full-text index '{index_name}' with CJK analyzer support."
                     )
 
                     try:
@@ -444,6 +515,10 @@ class Neo4JStorage(BaseGraphStorage):
                             f"[{self.workspace}] Successfully created full-text index '{index_name}' with standard analyzer."
                         )
 
+        except WorkspaceIndexCollisionError:
+            # Must propagate: this is a refusal to start, not a verification
+            # failure the caller can fall back from.
+            raise
         except Exception as e:
             # Handle cases where the command might not be supported
             if "Unknown command" in str(e) or "invalid syntax" in str(e).lower():
@@ -1060,6 +1135,7 @@ class Neo4JStorage(BaseGraphStorage):
                 OSError,
             )
         ),
+        reraise=True,
     )
     async def upsert_node(self, node_id: str, node_data: dict[str, str]) -> None:
         """
@@ -1106,6 +1182,7 @@ class Neo4JStorage(BaseGraphStorage):
                 OSError,
             )
         ),
+        reraise=True,
     )
     async def upsert_nodes_batch(self, nodes: list[tuple[str, dict[str, str]]]) -> None:
         """Batch insert/update multiple nodes using a single UNWIND Cypher query.
@@ -1190,6 +1267,7 @@ class Neo4JStorage(BaseGraphStorage):
                 OSError,
             )
         ),
+        reraise=True,
     )
     async def upsert_edges_batch(
         self, edges: list[tuple[str, str, dict[str, str]]]
@@ -1240,6 +1318,7 @@ class Neo4JStorage(BaseGraphStorage):
                 OSError,
             )
         ),
+        reraise=True,
     )
     async def upsert_edge(
         self, source_node_id: str, target_node_id: str, edge_data: dict[str, str]
@@ -1303,7 +1382,8 @@ class Neo4JStorage(BaseGraphStorage):
 
         Returns:
             KnowledgeGraph object containing nodes and edges, with an is_truncated flag
-            indicating whether the graph was truncated due to max_nodes limit
+            indicating whether nodes were left out: by the max_nodes cap or, on the
+            plain-Cypher fallback (no APOC), by its per-node neighbor scan limit.
         """
         # Get max_nodes from global_config if not provided
         if max_nodes is None:
@@ -1313,9 +1393,6 @@ class Neo4JStorage(BaseGraphStorage):
             max_nodes = min(max_nodes, self.global_config.get("max_graph_nodes", 1000))
 
         workspace_label = self._get_workspace_label()
-        # Raw (un-escaped) label bound as a query parameter for APOC labelFilter,
-        # which lives inside a Cypher string literal and must not be interpolated.
-        workspace_label_raw = self._get_raw_workspace_label()
         result = KnowledgeGraph()
         seen_nodes = set()
         seen_edges = set()
@@ -1375,14 +1452,18 @@ class Neo4JStorage(BaseGraphStorage):
 
                 else:
                     # return await self._robust_fallback(node_label, max_depth, max_nodes)
-                    # First try without limit to check if we need to truncate
+                    # First try without limit to check if we need to truncate.
+                    # The subgraph calls pass no APOC labelFilter: APOC parses it with
+                    # its own syntax (':', ',', '|', '+', '>' ...), so a workspace
+                    # name containing those characters filtered out its own nodes.
+                    # Edges are only created between nodes of the same workspace
+                    # (see upsert_edge), so the traversal cannot leave it anyway.
                     full_query = f"""
                     MATCH (start:`{workspace_label}`)
                     WHERE start.entity_id = $entity_id
                     WITH start
                     CALL apoc.path.subgraphAll(start, {{
                         relationshipFilter: '',
-                        labelFilter: $label_filter,
                         minLevel: 0,
                         maxLevel: $max_depth,
                         bfs: true
@@ -1402,7 +1483,6 @@ class Neo4JStorage(BaseGraphStorage):
                             {
                                 "entity_id": node_label,
                                 "max_depth": max_depth,
-                                "label_filter": workspace_label_raw,
                             },
                         )
                         full_record = await full_result.single()
@@ -1424,45 +1504,29 @@ class Neo4JStorage(BaseGraphStorage):
                             )
                             record = full_record
                         else:
-                            # If node count exceeds limit, set truncated flag and run limited query
+                            # If node count exceeds limit, set truncated flag and
+                            # keep the first max_nodes nodes of the walk in hand.
+                            # subgraphAll lists nodes in traversal order, the same
+                            # nodes its `limit` key keeps, so walking again with
+                            # `limit` would return this. Do not reintroduce that
+                            # second walk: Neo4j Aura (5.27-aura) fails it with
+                            # Neo.DatabaseError.Database.Unknown, which the
+                            # ClientError fallback below does not catch.
                             result.is_truncated = True
                             logger.info(
                                 f"[{self.workspace}] Graph truncated: {total_nodes} nodes found, breadth-first search limited to {max_nodes}"
                             )
-
-                            # Run limited query
-                            limited_query = f"""
-                            MATCH (start:`{workspace_label}`)
-                            WHERE start.entity_id = $entity_id
-                            WITH start
-                            CALL apoc.path.subgraphAll(start, {{
-                                relationshipFilter: '',
-                                labelFilter: $label_filter,
-                                minLevel: 0,
-                                maxLevel: $max_depth,
-                                limit: $max_nodes,
-                                bfs: true
-                            }})
-                            YIELD nodes, relationships
-                            UNWIND nodes AS node
-                            WITH collect({{node: node}}) AS node_info, relationships
-                            RETURN node_info, relationships
-                            """
-                            result_set = None
-                            try:
-                                result_set = await session.run(
-                                    limited_query,
-                                    {
-                                        "entity_id": node_label,
-                                        "max_depth": max_depth,
-                                        "max_nodes": max_nodes,
-                                        "label_filter": workspace_label_raw,
-                                    },
-                                )
-                                record = await result_set.single()
-                            finally:
-                                if result_set:
-                                    await result_set.consume()
+                            node_info = full_record["node_info"][:max_nodes]
+                            kept_ids = {info["node"].id for info in node_info}
+                            record = {
+                                "node_info": node_info,
+                                "relationships": [
+                                    rel
+                                    for rel in full_record["relationships"]
+                                    if rel.start_node.id in kept_ids
+                                    and rel.end_node.id in kept_ids
+                                ],
+                            }
                     finally:
                         if full_result:
                             await full_result.consume()
@@ -1559,6 +1623,7 @@ class Neo4JStorage(BaseGraphStorage):
         # Initialize queue for BFS with (node, edge, depth) tuples
         # edge is None for the starting node
         queue = deque([(start_node, None, 0)])
+        max_neighbor_records = 1000
 
         # True BFS implementation using a queue
         while queue:
@@ -1576,9 +1641,8 @@ class Neo4JStorage(BaseGraphStorage):
                 continue
 
             # This is a real, not-yet-visited, in-depth-limit node that cannot
-            # be added because the cap is already full -- that's the only
-            # condition that proves truncation. Checking the cap here (rather
-            # than after appending, or via the while-loop condition) means a
+            # be added because the node cap is already full. Checking the cap
+            # here (rather than after appending or in the while condition) means a
             # queue that runs dry exactly at max_nodes never reaches this
             # check and is never falsely reported as truncated.
             if len(visited_nodes) >= max_nodes:
@@ -1609,9 +1673,17 @@ class Neo4JStorage(BaseGraphStorage):
                 """
                 results = await session.run(query, entity_id=current_node.id)
 
-                # Get all records and release database connection
-                records = await results.fetch(1000)  # Max neighbor nodes we can handle
+                # Probe one extra row to distinguish an exact fit from an incomplete scan.
+                records = await results.fetch(max_neighbor_records + 1)
                 await results.consume()  # Ensure results are consumed
+                if len(records) > max_neighbor_records:
+                    records.pop()
+                    # Only a cut below max_depth can drop a node: neighbors of a
+                    # max_depth node are never queued. A cut there can still drop
+                    # an edge between two max_depth nodes; that residue is
+                    # accepted rather than flagging every max_depth hub.
+                    if current_depth < max_depth:
+                        result.is_truncated = True
 
                 # Process all neighbors - capture all edges but only queue unvisited nodes
                 for record in records:
@@ -1644,7 +1716,7 @@ class Neo4JStorage(BaseGraphStorage):
 
                             # Check if the same edge already exists (considering undirectedness)
                             if sorted_pair not in visited_edge_pairs:
-                                # Only add the edge if the target node is already in the result or will be added
+                                # Keep edges to visited nodes and candidates within the depth limit.
                                 if target_id in visited_nodes or (
                                     target_id not in visited_nodes
                                     and current_depth < max_depth
@@ -1661,20 +1733,25 @@ class Neo4JStorage(BaseGraphStorage):
                                     # Edge is already added to result, so we pass None as edge
                                     queue.append((target_node, None, current_depth + 1))
                                 else:
-                                    # At max depth, we've already added the edge but we don't add the node
-                                    # This prevents adding nodes beyond max_depth to the result
                                     logger.debug(
-                                        f"[{self.workspace}] Node {target_id} beyond max depth {max_depth}, edge added but node not included"
+                                        f"[{self.workspace}] Node {target_id} beyond max depth {max_depth}, skipping node and edge"
                                     )
                             else:
-                                # If target node already exists in result, we don't need to add it again
                                 logger.debug(
-                                    f"[{self.workspace}] Node {target_id} already visited, edge added but node not queued"
+                                    f"[{self.workspace}] Node {target_id} already visited, not queued"
                                 )
                         else:
                             logger.warning(
                                 f"[{self.workspace}] Skipping edge {edge_id} due to missing entity_id on target node"
                             )
+
+        # Queued neighbors can be excluded by the node cap. Filter after
+        # traversal so edges seen before both endpoints were admitted survive.
+        result.edges = [
+            edge
+            for edge in result.edges
+            if edge.source in visited_nodes and edge.target in visited_nodes
+        ]
 
         logger.info(
             f"[{self.workspace}] BFS subgraph query successful | Node count: {len(result.nodes)} | Edge count: {len(result.edges)}"
@@ -1712,6 +1789,33 @@ class Neo4JStorage(BaseGraphStorage):
                 )  # Ensure results are consumed even if processing fails
             return labels
 
+    async def iter_labels(self, batch_size: int):
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
+        workspace_label = self._get_workspace_label()
+        async with self._driver.session(
+            database=self._DATABASE, default_access_mode="READ"
+        ) as session:
+            result = await session.run(
+                f"""
+                MATCH (n:`{workspace_label}`)
+                WHERE n.entity_id IS NOT NULL
+                RETURN DISTINCT n.entity_id AS label
+                ORDER BY label
+                """
+            )
+            batch: list[str] = []
+            try:
+                async for record in result:
+                    batch.append(record["label"])
+                    if len(batch) == batch_size:
+                        yield batch
+                        batch = []
+                if batch:
+                    yield batch
+            finally:
+                await result.consume()
+
     @retry(
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=4, max=10),
@@ -1726,6 +1830,7 @@ class Neo4JStorage(BaseGraphStorage):
                 OSError,
             )
         ),
+        reraise=True,
     )
     async def delete_node(self, node_id: str) -> None:
         """Delete a node with the specified label
@@ -1751,21 +1856,6 @@ class Neo4JStorage(BaseGraphStorage):
             logger.error(f"[{self.workspace}] Error during node deletion: {str(e)}")
             raise
 
-    @retry(
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=1, min=4, max=10),
-        retry=retry_if_exception_type(
-            (
-                neo4jExceptions.ServiceUnavailable,
-                neo4jExceptions.TransientError,
-                neo4jExceptions.WriteServiceUnavailable,
-                neo4jExceptions.ClientError,
-                neo4jExceptions.SessionExpired,
-                ConnectionResetError,
-                OSError,
-            )
-        ),
-    )
     async def remove_nodes(self, nodes: list[str]):
         """Delete multiple nodes
 
@@ -1789,6 +1879,7 @@ class Neo4JStorage(BaseGraphStorage):
                 OSError,
             )
         ),
+        reraise=True,
     )
     async def remove_edges(self, edges: list[tuple[str, str]]):
         """Delete multiple edges
@@ -1854,9 +1945,18 @@ class Neo4JStorage(BaseGraphStorage):
         async with self._driver.session(
             database=self._DATABASE, default_access_mode="READ"
         ) as session:
+            # `-[r]-` is undirected with both endpoints free, so the pattern
+            # matcher yields one row per orientation of every relationship --
+            # {a:X, b:Y} and {a:Y, b:X}. Every edge is created through an
+            # undirected MERGE (see upsert_edge), which still gives the
+            # relationship exactly one physical direction in storage, so a
+            # DIRECTED match (`-[r]->`) returns it exactly once with no
+            # DISTINCT and no client-side dedup set -- unlike id(r)-based
+            # dedup, this stays O(1) client memory regardless of graph size,
+            # which iter_edges' batch/yield contract requires.
             query = f"""
-            MATCH (a:`{workspace_label}`)-[r]-(b:`{workspace_label}`)
-            RETURN DISTINCT a.entity_id AS source, b.entity_id AS target, properties(r) AS properties
+            MATCH (a:`{workspace_label}`)-[r]->(b:`{workspace_label}`)
+            RETURN a.entity_id AS source, b.entity_id AS target, properties(r) AS properties
             """
             result = await session.run(query)
             edges = []
@@ -1867,6 +1967,39 @@ class Neo4JStorage(BaseGraphStorage):
                 edges.append(edge_properties)
             await result.consume()
             return edges
+
+    async def iter_edges(self, batch_size: int):
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
+        workspace_label = self._get_workspace_label()
+        async with self._driver.session(
+            database=self._DATABASE, default_access_mode="READ"
+        ) as session:
+            # Same undirected-double-count trap as get_all_edges, same fix:
+            # a DIRECTED match returns each relationship exactly once with
+            # no client-side dedup set, keeping this generator's memory use
+            # bounded by batch_size regardless of graph size.
+            result = await session.run(
+                f"""
+                MATCH (a:`{workspace_label}`)-[r]->(b:`{workspace_label}`)
+                RETURN a.entity_id AS source, b.entity_id AS target,
+                       properties(r) AS properties
+                """
+            )
+            batch: list[dict] = []
+            try:
+                async for record in result:
+                    edge = dict(record["properties"])
+                    edge["source"] = record["source"]
+                    edge["target"] = record["target"]
+                    batch.append(edge)
+                    if len(batch) == batch_size:
+                        yield batch
+                        batch = []
+                if batch:
+                    yield batch
+            finally:
+                await result.consume()
 
     async def get_popular_labels(self, limit: int = 300) -> list[str]:
         """Get popular labels(entity names) by node degree (most connected entities)
@@ -1910,11 +2043,39 @@ class Neo4JStorage(BaseGraphStorage):
                     await result.consume()
                 raise
 
+    async def _find_exact_label(
+        self, session, workspace_label: str, name: str
+    ) -> list[str]:
+        """Return ``[name]`` if a node in this workspace has that entity_id, else ``[]``.
+
+        Runs through the entity_id range index (a seek, not a scan). The
+        full-text index cannot find every stored name as typed: its ``cjk``
+        analyzer drops English stopwords, so "IT" or "AT&T" index no term at
+        all, the prefix wildcard is not analyzed, so a name whose punctuation
+        the analyzer drops or splits on ("C#", ".NET") never matches, and a
+        name made only of Lucene reserved characters cannot be queried at all.
+        """
+        result = await session.run(
+            f"""
+            MATCH (n:`{workspace_label}`)
+            WHERE n.entity_id = $entity_id
+            RETURN n.entity_id AS label
+            LIMIT 1
+            """,
+            entity_id=name,
+        )
+        labels = [record["label"] async for record in result]
+        await result.consume()
+        return labels
+
     async def search_labels(self, query: str, limit: int = 50) -> list[str]:
         """
         Search labels(entity names) with fuzzy matching, using a full-text index for performance if available.
-        Enhanced with Chinese text support using CJK analyzer.
+        Enhanced with Chinese, Japanese and Korean support using the CJK analyzer.
         Falls back to a slower CONTAINS search if the index is not available or fails.
+        A label equal to the stripped query is always ranked first, through an
+        exact entity_id lookup: the index misses some names (see
+        _find_exact_label). The lookup is case-sensitive.
         """
         workspace_label = self._get_workspace_label()
         query_strip = query.strip()
@@ -1922,44 +2083,51 @@ class Neo4JStorage(BaseGraphStorage):
             return []
 
         query_lower = query_strip.lower()
-        is_chinese = self._is_chinese_text(query_strip)
+        is_cjk = self._is_cjk_text(query_strip)
         index_name = self._get_fulltext_index_name(workspace_label)
 
         # Strip Lucene reserved characters before handing the text to the
         # full-text query parser (see _sanitize_fulltext_query). The CASE-based
-        # scoring below still uses the raw query_strip / query_lower.
+        # scoring below uses the unsanitized query_lower.
         sanitized_query = self._sanitize_fulltext_query(query_strip)
         if not sanitized_query:
             # Query was composed entirely of reserved characters (e.g. "---").
-            # Return empty rather than falling back to a full-graph CONTAINS scan.
-            return []
+            # Only an exact name can match; never fall back to a full-graph
+            # CONTAINS scan.
+            async with self._driver.session(
+                database=self._DATABASE, default_access_mode="READ"
+            ) as session:
+                return await self._find_exact_label(
+                    session, workspace_label, query_strip
+                )
 
         # Attempt to use the full-text index first
         try:
             async with self._driver.session(
                 database=self._DATABASE, default_access_mode="READ"
             ) as session:
-                if is_chinese:
-                    # For Chinese text, use different search strategies
+                if is_cjk:
+                    # For CJK text, boost any containing label, not just a
+                    # prefix; compare lowercased for mixed queries (`lg전자`)
                     cypher_query = f"""
                     CALL db.index.fulltext.queryNodes($index_name, $search_query) YIELD node, score
                     WITH node, score
                     WHERE node:`{workspace_label}`
-                    WITH node.entity_id AS label, score
+                    WITH node.entity_id AS label, toLower(node.entity_id) AS label_lower, score
                     WITH label, score,
                          CASE
-                             WHEN label = $query_strip THEN score + 1000
-                             WHEN label CONTAINS $query_strip THEN score + 500
+                             WHEN label_lower = $query_lower THEN score + 1000
+                             WHEN label_lower CONTAINS $query_lower THEN score + 500
                              ELSE score
                          END AS final_score
                     RETURN label
                     ORDER BY final_score DESC, label ASC
                     LIMIT $limit
                     """
-                    # For Chinese, don't add wildcard as it may not work properly with CJK analyzer
-                    search_query = sanitized_query
+                    # Analyzed terms plus a prefix wildcard (see _CJK_BIGRAM_PATTERN)
+                    search_query = f"{sanitized_query} {sanitized_query}*"
                 else:
-                    # For non-Chinese text, use the original logic with wildcard
+                    # For non-CJK text, use the original logic with wildcard
                     cypher_query = f"""
                     CALL db.index.fulltext.queryNodes($index_name, $search_query) YIELD node, score
                     WITH node, score
@@ -1983,14 +2151,19 @@ class Neo4JStorage(BaseGraphStorage):
                     index_name=index_name,
                     search_query=search_query,
                     query_lower=query_lower,
-                    query_strip=query_strip,
                     limit=limit,
                 )
                 labels = [record["label"] async for record in result]
                 await result.consume()
 
+                exact_labels = await self._find_exact_label(
+                    session, workspace_label, query_strip
+                )
+                if exact_labels:
+                    labels = list(dict.fromkeys(exact_labels + labels))[:limit]
+
                 logger.debug(
-                    f"[{self.workspace}] Full-text search ({'Chinese' if is_chinese else 'Latin'}) for '{query}' returned {len(labels)} results (limit: {limit})"
+                    f"[{self.workspace}] Full-text search ({'CJK' if is_cjk else 'Latin'}) for '{query}' returned {len(labels)} results (limit: {limit})"
                 )
                 return labels
 
@@ -2005,51 +2178,32 @@ class Neo4JStorage(BaseGraphStorage):
             async with self._driver.session(
                 database=self._DATABASE, default_access_mode="READ"
             ) as session:
-                if is_chinese:
-                    # For Chinese text, use direct CONTAINS without case conversion
-                    cypher_query = f"""
-                    MATCH (n:`{workspace_label}`)
-                    WHERE n.entity_id IS NOT NULL
-                    WITH n.entity_id AS label
-                    WHERE label CONTAINS $query_strip
-                    WITH label,
-                         CASE
-                             WHEN label = $query_strip THEN 1000
-                             WHEN label STARTS WITH $query_strip THEN 500
-                             ELSE 100 - size(label)
-                         END AS score
-                    ORDER BY score DESC, label ASC
-                    LIMIT $limit
-                    RETURN label
-                    """
-                    result = await session.run(
-                        cypher_query, query_strip=query_strip, limit=limit
-                    )
-                else:
-                    # For non-Chinese text, use the original fallback logic
-                    cypher_query = f"""
-                    MATCH (n:`{workspace_label}`)
-                    WHERE n.entity_id IS NOT NULL
-                    WITH n.entity_id AS label, toLower(n.entity_id) AS label_lower
-                    WHERE label_lower CONTAINS $query_lower
-                    WITH label, label_lower,
-                         CASE
-                             WHEN label_lower = $query_lower THEN 1000
-                             WHEN label_lower STARTS WITH $query_lower THEN 500
-                             ELSE 100 - size(label)
-                         END AS score
-                    ORDER BY score DESC, label ASC
-                    LIMIT $limit
-                    RETURN label
-                    """
-                    result = await session.run(
-                        cypher_query, query_lower=query_lower, limit=limit
-                    )
+                # One case-insensitive query for every script: toLower leaves
+                # CJK characters unchanged, and a mixed query such as
+                # `lg전자` must still match a stored `LG전자`.
+                cypher_query = f"""
+                MATCH (n:`{workspace_label}`)
+                WHERE n.entity_id IS NOT NULL
+                WITH n.entity_id AS label, toLower(n.entity_id) AS label_lower
+                WHERE label_lower CONTAINS $query_lower
+                WITH label, label_lower,
+                     CASE
+                         WHEN label_lower = $query_lower THEN 1000
+                         WHEN label_lower STARTS WITH $query_lower THEN 500
+                         ELSE 100 - size(label)
+                     END AS score
+                ORDER BY score DESC, label ASC
+                LIMIT $limit
+                RETURN label
+                """
+                result = await session.run(
+                    cypher_query, query_lower=query_lower, limit=limit
+                )
 
                 labels = [record["label"] async for record in result]
                 await result.consume()
                 logger.debug(
-                    f"[{self.workspace}] Fallback search ({'Chinese' if is_chinese else 'Latin'}) for '{query}' returned {len(labels)} results (limit: {limit})"
+                    f"[{self.workspace}] Fallback search ({'CJK' if is_cjk else 'Latin'}) for '{query}' returned {len(labels)} results (limit: {limit})"
                 )
                 return labels
 

@@ -130,7 +130,11 @@ def load_manifest(raw_dir: Path, *, expected_engine: str) -> Manifest | None:
         return None
     try:
         payload = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        # UnicodeDecodeError is a ValueError, not an OSError: a manifest
+        # holding invalid UTF-8 is a stale bundle like a malformed one. The
+        # miss heals on its own: ExternalParserBase.parse clears raw_dir
+        # before re-downloading, so the bad file never outlives that parse.
         return None
     if not isinstance(payload, dict):
         return None
@@ -140,7 +144,12 @@ def load_manifest(raw_dir: Path, *, expected_engine: str) -> Manifest | None:
         return None
     try:
         return Manifest.from_dict(payload)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, AttributeError, OverflowError):
+        # A hand-edited or corrupted field reads as a stale bundle: a
+        # non-object ``critical_file`` has no ``.get`` (AttributeError), and
+        # JSON ``Infinity`` in a size field fails ``int()`` (OverflowError).
+        # Raising instead would fail every retry, because the parse template
+        # checks the bundle before it clears raw_dir.
         return None
 
 

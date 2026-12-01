@@ -42,14 +42,18 @@ lightrag/evaluation/
 
 ### 1. Install Dependencies
 
-```bash
-pip install ragas datasets langfuse
-```
-
-Or use your project dependencies (already included in pyproject.toml):
+Use the project's `evaluation` extra (recommended; it carries the version floor
+RAGAS needs):
 
 ```bash
 pip install -e ".[evaluation]"
+```
+
+Or install the packages by hand, keeping the same floor on `ragas`
+(see *Troubleshooting* below for why):
+
+```bash
+pip install "ragas>=0.4.4" datasets langfuse
 ```
 
 ### 2. Run Evaluation
@@ -62,6 +66,11 @@ python lightrag/evaluation/offline_retrieval_check.py --strict
 This checks whether the bundled sample questions can lexically retrieve their
 expected sample documents before running LightRAG, embeddings, LLM calls, or
 RAGAS.
+
+To check your own corpus instead, pass `--dataset`, `--oracle` and `--docs-dir`
+(a folder of Markdown files), shaped like the bundled samples. English words and
+CJK text are both tokenized; CJK runs are indexed as overlapping character
+bigrams, after NFKC normalization (so full-width `ＲＡＧ` matches `RAG`).
 
 **Basic usage (uses defaults):**
 ```bash
@@ -353,8 +362,21 @@ EVAL_LLM_TIMEOUT=180     # 3-minute timeout per request
 ### "ModuleNotFoundError: No module named 'ragas'"
 
 ```bash
-pip install ragas datasets
+pip install -e ".[evaluation]"
 ```
+
+### "No module named 'langchain_community.chat_models.vertexai'"
+
+RAGAS is installed but cannot be imported. ragas (up to 0.4.3) imports
+`langchain_community.chat_models.vertexai`, which `langchain-community` 0.4.2
+deleted; ragas 0.4.4 made that import optional. Upgrade ragas:
+
+```bash
+pip install "ragas>=0.4.4"
+```
+
+The evaluator reports the underlying import error in its `ImportError`
+message, so any other version mismatch in the RAGAS stack shows up the same way.
 
 ### "Warning: LM returned 1 generations instead of requested 3" or Context Precision NaN
 
@@ -427,7 +449,7 @@ The evaluator queries a running LightRAG API server at `http://localhost:9621`. 
 ## 📝 Next Steps
 
 1. Start LightRAG API server
-2. Upload sample documents into LightRAG  throught  WebUI
+2. Upload sample documents into LightRAG  through  WebUI
 3. Run `python lightrag/evaluation/eval_rag_quality.py`
 4. Review results (JSON/CSV) in `results/` folder
 

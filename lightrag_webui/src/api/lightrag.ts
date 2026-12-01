@@ -1,10 +1,21 @@
 import axios, { AxiosError } from 'axios'
-import { backendBaseUrl, popularLabelsDefaultLimit, searchLabelsDefaultLimit } from '@/lib/constants'
+import {
+  backendBaseUrl,
+  documentFetchTimeoutMessage,
+  healthCheckTimeout,
+  pipelineStatusTimeout,
+  popularLabelsDefaultLimit,
+  searchLabelsDefaultLimit
+} from '@/lib/constants'
 import type { SupportedFileTypes } from '@/lib/fileTypes'
 import { errorMessage } from '@/lib/utils'
-import { useSettingsStore } from '@/stores/settings'
+import { decodeBase64Url } from '@/lib/base64url'
+import { webuiAuthMode } from '@/lib/webuiAuthMode'
+import { applyWebUIAuthStatus } from '@/stores/webuiAuth'
 import { useAuthStore } from '@/stores/state'
+import { applyAiContentNoticeFlag } from '@/stores/aiContentNotice'
 import { navigationService } from '@/services/navigation'
+import { AuthenticationRequiredError, isAuthenticationRequiredError } from '@/api/errors'
 
 // Types
 export type LightragNodeType = {
@@ -154,6 +165,8 @@ export type LightragStatus = {
   }
   webui_title?: string
   webui_description?: string
+  /** Whether answers are labelled as AI-generated in the query UIs. */
+  ai_content_notice_enabled?: boolean
 }
 
 /**
@@ -206,8 +219,19 @@ export type QueryRequest = {
   conversation_history?: Message[]
   /** Number of complete conversation turns (user-assistant pairs) to consider in the response context. */
   history_turns?: number
-  /** User-provided prompt for the query. If provided, this will be used instead of the default value from prompt template. */
+  /**
+   * Additional instructions for the LLM, injected into the "Additional
+   * Instructions" section of the answer prompt. Does not affect retrieval.
+   * The server may prepend a global prefix; see disable_user_prompt_prefix.
+   */
   user_prompt?: string
+  /**
+   * If true, the server-side global prompt prefix is not prepended to
+   * user_prompt, leaving this client in full control of the final instruction
+   * text. The prefix itself is server configuration and cannot be read or
+   * replaced from here. Default: false.
+   */
+  disable_user_prompt_prefix?: boolean
   /** Enable reranking for retrieved text chunks. If True but no rerank model is configured, a warning will be issued. Default is True. */
   enable_rerank?: boolean
   /** If True, emits retrieval progress events and a final response-time metadata line (streaming only). Default: false. */
@@ -217,6 +241,13 @@ export type QueryRequest = {
 export type QueryResponse = {
   response: string
   response_time?: number
+  /**
+   * Whether the answering LLM actually wrote this response. False for text a
+   * query path produced without calling it — the canned no-context reply and
+   * the only_need_context / only_need_prompt debug output. Absent on servers
+   * older than the field.
+   */
+  llm_generated?: boolean
 }
 
 export type EntityUpdateResponse = {
@@ -265,6 +296,7 @@ export type DocStatus =
   | 'processing'
   | 'preprocessed'
   | 'processed'
+  | 'deleting'
   | 'failed'
 
 export type DocStatusResponse = {
@@ -279,10 +311,6 @@ export type DocStatusResponse = {
   error_msg?: string
   metadata?: Record<string, any>
   file_path: string
-}
-
-export type DocsStatusesResponse = {
-  statuses: Partial<Record<DocStatus, DocStatusResponse[]>>
 }
 
 export type TrackStatusResponse = {
@@ -316,12 +344,9 @@ export type PaginatedDocsResponse = {
   status_counts: Record<string, number>
 }
 
-export type StatusCountsResponse = {
-  status_counts: Record<string, number>
-}
-
 export type AuthStatusResponse = {
   auth_configured: boolean
+  api_key_configured?: boolean
   access_token?: string
   token_type?: string
   auth_mode?: 'enabled' | 'disabled'
@@ -330,6 +355,8 @@ export type AuthStatusResponse = {
   api_version?: string
   webui_title?: string
   webui_description?: string
+  /** Whether answers are labelled as AI-generated in the query UIs. */
+  ai_content_notice_enabled?: boolean
 }
 
 export type PipelineStatusResponse = {
@@ -354,6 +381,8 @@ export type LoginResponse = {
   api_version?: string
   webui_title?: string
   webui_description?: string
+  /** Whether answers are labelled as AI-generated in the query UIs. */
+  ai_content_notice_enabled?: boolean
 }
 
 export const InvalidApiKeyError = 'Invalid API Key'
@@ -382,25 +411,19 @@ const silentRefreshGuestToken = async (): Promise<string> => {
   isRefreshingGuestToken = true;
   refreshTokenPromise = (async () => {
     try {
-      // Call /auth-status to get new guest token
-      const response = await axios.get('/auth-status', {
-        baseURL: backendBaseUrl,
-        // This request must skip the interceptor to avoid adding expired token
-        headers: { 'X-Skip-Interceptor': 'true' }
-      });
-
-      if (response.data.access_token && !response.data.auth_configured) {
-        const newToken = response.data.access_token;
+      const status = await getAuthStatus();
+      if (status.access_token && webuiAuthMode(status) === 'guest') {
+        const newToken = status.access_token;
         // Update localStorage
         localStorage.setItem('LIGHTRAG-API-TOKEN', newToken);
         // Update auth state
         useAuthStore.getState().login(
           newToken,
           true,
-          response.data.core_version,
-          response.data.api_version,
-          response.data.webui_title || null,
-          response.data.webui_description || null
+          status.core_version,
+          status.api_version,
+          status.webui_title || null,
+          status.webui_description || null
         );
         return newToken;
       } else {
@@ -415,28 +438,50 @@ const silentRefreshGuestToken = async (): Promise<string> => {
   return refreshTokenPromise;
 };
 
-// Interceptor: add api key and check authentication
+// Supported WebUI requests carry only the current user or guest token.
 axiosInstance.interceptors.request.use((config) => {
-  // Skip interceptor for token refresh requests
+  // Never retain credentials from a legacy or retried request config.
+  config.headers.delete('X-API-Key')
+  config.headers.delete('Authorization')
+  // Public discovery and login must not carry a stale session.
   if (config.headers['X-Skip-Interceptor']) {
     delete config.headers['X-Skip-Interceptor'];
     return config;
   }
 
-  const apiKey = useSettingsStore.getState().apiKey
   const token = localStorage.getItem('LIGHTRAG-API-TOKEN');
 
   // Always include token if it exists, regardless of path
   if (token) {
     config.headers['Authorization'] = `Bearer ${token}`
   }
-  if (apiKey) {
-    config.headers['X-API-Key'] = apiKey
-  }
   return config
 })
 
 // Interceptor：handle token renewal and authentication errors
+/**
+ * An HTTP error surfaced by the response interceptor.
+ *
+ * The status is carried as a property, not only inside the message: callers
+ * branch on it (e.g. the document list treats a 4xx as a permanent client
+ * error that must not trip its circuit breaker), and a plain Error left them
+ * unable to tell a 404 from a network failure.
+ */
+export type HttpRequestError = Error & { status?: number }
+
+export const toHttpRequestError = (
+  status: number,
+  statusText: string,
+  data: unknown,
+  url?: string
+): HttpRequestError => {
+  const error = new Error(
+    `${status} ${statusText}\n${JSON.stringify(data)}\n${url}`
+  ) as HttpRequestError
+  error.status = status
+  return error
+}
+
 axiosInstance.interceptors.response.use(
   (response) => {
     // ========== Check for new token from backend ==========
@@ -449,9 +494,17 @@ axiosInstance.interceptors.response.use(
         console.log('[Auth] Token auto-renewed by backend');
       }
 
-      // Update auth state with renewal tracking
+      // Update auth state with renewal tracking.
+      //
+      // The payload MUST go through decodeBase64Url, like every other reader
+      // of a JWT here (stores/state.ts, lib/loginIdentity.ts). Bare `atob`
+      // rejects the `-`/`_` alphabet, and the catch below swallows that: the
+      // renewed token is already in localStorage by then, so the session
+      // would carry the NEW token while `lastTokenRenewal` and
+      // `tokenExpiresAt` still described the OLD one.
       try {
-        const payload = JSON.parse(atob(newToken.split('.')[1]));
+        const decodedPayload = decodeBase64Url(newToken.split('.')[1] ?? '');
+        const payload = decodedPayload === null ? {} : JSON.parse(decodedPayload);
         const authStore = useAuthStore.getState();
         if (authStore.isAuthenticated) {
           // Track token renewal time and expiration
@@ -476,6 +529,8 @@ axiosInstance.interceptors.response.use(
   },
   async (error: AxiosError) => {
     if (error.response) {
+      // Discovery failures must not recursively refresh or rediscover themselves.
+      if (error.config?.url === '/auth-status') throw error;
       if (error.response?.status === 401) {
         const originalRequest = error.config;
 
@@ -486,8 +541,8 @@ axiosInstance.interceptors.response.use(
 
         // 2. Prevent infinite retry
         if (originalRequest && (originalRequest as any)._retry) {
-          navigationService.navigateToLogin();
-          return Promise.reject(new Error('Authentication required'));
+          navigationService.navigateToUnauthenticated();
+          return Promise.reject(new AuthenticationRequiredError());
         }
 
         // 3. Check if in guest mode
@@ -511,19 +566,27 @@ axiosInstance.interceptors.response.use(
           } catch (refreshError) {
             console.error('Failed to refresh guest token:', refreshError);
             // Refresh failed, navigate to login
-            navigationService.navigateToLogin();
-            return Promise.reject(new Error('Failed to refresh authentication'));
+            navigationService.navigateToUnauthenticated();
+            return Promise.reject(
+              new AuthenticationRequiredError('Failed to refresh authentication', {
+                cause: refreshError,
+              })
+            );
           }
         }
 
         // 5. Non-guest mode: navigate to login page
-        navigationService.navigateToLogin();
-        return Promise.reject(new Error('Authentication required'));
+        navigationService.navigateToUnauthenticated();
+        return Promise.reject(new AuthenticationRequiredError());
       }
-      throw new Error(
-        `${error.response.status} ${error.response.statusText}\n${JSON.stringify(
-          error.response.data
-        )}\n${error.config?.url}`
+      if (error.response.status === 403) {
+        await rediscoverOnKeyFailure(error.response.data);
+      }
+      throw toHttpRequestError(
+        error.response.status,
+        error.response.statusText,
+        error.response.data,
+        error.config?.url
       )
     }
     throw error
@@ -559,7 +622,13 @@ export const checkHealth = async (): Promise<
   LightragStatus | { status: 'error'; message: string }
 > => {
   try {
-    const response = await axiosInstance.get('/health')
+    // Explicit timeout: the axios instance sets none, so a backend whose
+    // event loop is blocked would leave this request hanging and the health
+    // state would neither succeed nor fail. Kept below healthCheckInterval
+    // so probes cannot pile up.
+    const response = await axiosInstance.get('/health', {
+      timeout: healthCheckTimeout * 1000
+    })
     return response.data
   } catch (error) {
     return {
@@ -569,9 +638,9 @@ export const checkHealth = async (): Promise<
   }
 }
 
-export const getDocuments = async (): Promise<DocsStatusesResponse> => {
-  const response = await axiosInstance.get('/documents')
-  return response.data
+/** Verify the current bearer on a protected route; /health is whitelisted. */
+export const verifyCredentials = async (): Promise<void> => {
+  await axiosInstance.get('/auth/verify')
 }
 
 export const getSupportedFileTypes = async (signal?: AbortSignal): Promise<SupportedFileTypes> => {
@@ -619,11 +688,33 @@ async function _readNdjsonStream(
   onChunk: (chunk: string) => void,
   onError: ((error: string) => void) | undefined,
   onResponseTime?: (seconds: number) => void,
-  onProgress?: (event: string) => void
+  onProgress?: (event: string) => void,
+  onLlmGenerated?: (llmGenerated: boolean) => void
 ): Promise<void> {
   if (!response.body) {
     throw new Error('Response body is null');
   }
+
+  // One dispatcher for both readers below (the loop and the trailing buffer).
+  // `llm_generated` is checked FIRST and separately: the server carries it on
+  // the SAME line as a complete (non-streamed) response, and the caller must
+  // know what the content is before the content arrives.
+  const dispatch = (parsed: any): void => {
+    if (typeof parsed.llm_generated === 'boolean') {
+      onLlmGenerated?.(parsed.llm_generated);
+    }
+    if (parsed.response) {
+      onChunk(parsed.response);
+    } else if (parsed.error) {
+      onError?.(parsed.error);
+    } else if (parsed.response_time !== undefined && onResponseTime) {
+      onResponseTime(parsed.response_time);
+    } else if (parsed.progress && onProgress) {
+      onProgress(parsed.progress);
+    }
+    // references-only lines are silently consumed —
+    // the caller only cares about response chunks and errors.
+  };
 
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
@@ -645,18 +736,7 @@ async function _readNdjsonStream(
         if (!trimmed) continue;
 
         try {
-          const parsed = JSON.parse(trimmed);
-          if (parsed.response) {
-            onChunk(parsed.response);
-          } else if (parsed.error) {
-            onError?.(parsed.error);
-          } else if (parsed.response_time !== undefined && onResponseTime) {
-            onResponseTime(parsed.response_time);
-          } else if (parsed.progress && onProgress) {
-            onProgress(parsed.progress);
-          }
-          // references-only lines are silently consumed —
-          // the caller only cares about response chunks and errors.
+          dispatch(JSON.parse(trimmed));
         } catch {
           // Truncated or malformed JSON — log and skip the line so one
           // bad line does not kill the whole stream.
@@ -676,16 +756,7 @@ async function _readNdjsonStream(
   // Process any remaining data in the buffer after the stream ends
   if (buffer.trim()) {
     try {
-      const parsed = JSON.parse(buffer);
-      if (parsed.response) {
-        onChunk(parsed.response);
-      } else if (parsed.error) {
-        onError?.(parsed.error);
-      } else if (parsed.response_time !== undefined && onResponseTime) {
-        onResponseTime(parsed.response_time);
-      } else if (parsed.progress && onProgress) {
-        onProgress(parsed.progress);
-      }
+      dispatch(JSON.parse(buffer));
     } catch {
       console.warn('Failed to parse final NDJSON buffer:', buffer.substring(0, 120));
       onError?.(
@@ -699,7 +770,6 @@ async function _readNdjsonStream(
  * Build auth headers for the streaming fetch request.
  */
 function _buildStreamHeaders(): HeadersInit {
-  const apiKey = useSettingsStore.getState().apiKey;
   const token = localStorage.getItem('LIGHTRAG-API-TOKEN');
   const headers: HeadersInit = {
     'Content-Type': 'application/json',
@@ -707,9 +777,6 @@ function _buildStreamHeaders(): HeadersInit {
   };
   if (token) {
     headers['Authorization'] = `Bearer ${token}`;
-  }
-  if (apiKey) {
-    headers['X-API-Key'] = apiKey;
   }
   return headers;
 }
@@ -729,15 +796,19 @@ function _classifyStreamError(
 
   const message = errorMessage(error);
 
-  if (message === 'Authentication required') {
-    return 'Authentication required';
-  }
-
   const statusCodeMatch = message.match(/^(\d{3})\s/);
   if (statusCodeMatch) {
     const statusCode = parseInt(statusCodeMatch[1], 10);
     switch (statusCode) {
       case 403:
+        // Keep useful backend diagnostics; capability rediscovery happens
+        // before classification, never by retrying with another credential.
+        if (message.includes(InvalidApiKeyError)) {
+          return `${InvalidApiKeyError} (403 Forbidden)`;
+        }
+        if (message.includes(RequireApiKeError)) {
+          return `${RequireApiKeError} (403 Forbidden)`;
+        }
         return 'You do not have permission to access this resource (403 Forbidden)';
       case 404:
         return 'The requested resource does not exist (404 Not Found)';
@@ -768,6 +839,15 @@ function _classifyStreamError(
   return message;
 }
 
+/** Re-discover deployment capabilities, without retrying the failed request. */
+async function rediscoverOnKeyFailure(data: unknown): Promise<void> {
+  const detail = data && typeof data === 'object' ? (data as { detail?: unknown }).detail : null;
+  if (detail === InvalidApiKeyError || detail === RequireApiKeError) {
+    // The capability response, not a 403 by itself, selects the UI flow.
+    try { await getAuthStatus(); } catch { /* Preserve the original request error. */ }
+  }
+}
+
 /**
  * Format a non-ok streaming ``Response`` into the canonical error string that
  * ``_classifyStreamError`` understands (``"<status> <statusText>\n{...}\n<url>"``)
@@ -780,6 +860,9 @@ async function _throwStreamHttpError(response: Response): Promise<never> {
   let errorBody = 'Unknown error';
   try {
     errorBody = await response.text();
+    if (response.status === 403) {
+      try { await rediscoverOnKeyFailure(JSON.parse(errorBody)); } catch { /* Non-JSON error. */ }
+    }
   } catch {
     /* ignore */
   }
@@ -794,7 +877,11 @@ export const queryTextStream = async (
   onError?: (error: string) => void,
   signal?: AbortSignal,
   onResponseTime?: (seconds: number) => void,
-  onProgress?: (event: string) => void
+  onProgress?: (event: string) => void,
+  // Reports the server's verdict on whether the answering LLM wrote the
+  // content of a complete (non-streamed) response line. Streamed chunks carry
+  // no flag — they always come from the LLM.
+  onLlmGenerated?: (llmGenerated: boolean) => void
 ) => {
   const headers = _buildStreamHeaders();
 
@@ -844,8 +931,8 @@ export const queryTextStream = async (
               'Failed to refresh guest token for streaming:',
               refreshError
             );
-            navigationService.navigateToLogin();
-            throw new Error('Failed to refresh authentication', {
+            navigationService.navigateToUnauthenticated();
+            throw new AuthenticationRequiredError('Failed to refresh authentication', {
               cause: refreshError,
             });
           }
@@ -853,8 +940,8 @@ export const queryTextStream = async (
           if (!retryResponse.ok) {
             if (retryResponse.status === 401) {
               // Refreshed token still rejected → genuine auth failure
-              navigationService.navigateToLogin();
-              throw new Error('Authentication required');
+              navigationService.navigateToUnauthenticated();
+              throw new AuthenticationRequiredError();
             }
             // Non-auth HTTP error on retry → classify like the first response
             await _throwStreamHttpError(retryResponse);
@@ -863,8 +950,8 @@ export const queryTextStream = async (
           activeResponse = retryResponse;
         } else {
           // Non-guest 401 → login
-          navigationService.navigateToLogin();
-          throw new Error('Authentication required');
+          navigationService.navigateToUnauthenticated();
+          throw new AuthenticationRequiredError();
         }
       } else {
         // --- Other HTTP errors ---------------------------------------------
@@ -873,8 +960,22 @@ export const queryTextStream = async (
     }
 
     // --- Read the NDJSON stream (happy path or refreshed retry) ------------
-    await _readNdjsonStream(activeResponse, onChunk, onError, onResponseTime, onProgress);
+    await _readNdjsonStream(
+      activeResponse,
+      onChunk,
+      onError,
+      onResponseTime,
+      onProgress,
+      onLlmGenerated
+    );
   } catch (error) {
+    // Auth termination is NOT an answer failure: navigation to the entry's
+    // unauthenticated route already happened above. Rethrow the typed error
+    // so the query session ends quietly instead of rendering it as an
+    // assistant error via onError.
+    if (isAuthenticationRequiredError(error)) {
+      throw error;
+    }
     const classified = _classifyStreamError(error, signal);
     if (classified === null) {
       return; // User abort — silent exit
@@ -930,16 +1031,21 @@ export const batchUploadDocuments = async (
   )
 }
 
-export const clearDocuments = async (): Promise<DocActionResponse> => {
-  const response = await axiosInstance.delete('/documents')
-  return response.data
-}
-
-export const clearCache = async (): Promise<{
-  status: 'success' | 'fail'
-  message: string
-}> => {
-  const response = await axiosInstance.post('/documents/clear_cache', {})
+/**
+ * Clears every document from the RAG system.
+ *
+ * `clearLlmCache` folds what used to be a separate POST /documents/clear_cache
+ * into this call, so dropping the cache runs inside the destructive pipeline
+ * reservation this endpoint already takes. Off by default: the cache survives
+ * a clear so re-adding the same documents reuses the extraction results
+ * already paid for.
+ */
+export const clearDocuments = async (
+  clearLlmCache: boolean = false
+): Promise<DocActionResponse> => {
+  const response = await axiosInstance.delete('/documents', {
+    params: { clear_llm_cache: clearLlmCache }
+  })
   return response.data
 }
 
@@ -960,60 +1066,32 @@ export const getAuthStatus = async (): Promise<AuthStatusResponse> => {
     const response = await axiosInstance.get('/auth-status', {
       timeout: 5000, // 5 second timeout
       headers: {
-        'Accept': 'application/json' // Explicitly request JSON
+        'Accept': 'application/json',
+        'X-Skip-Interceptor': 'true'
       }
     });
 
-    // Check if response is HTML (which indicates a redirect or wrong endpoint)
-    const contentTypeHeader = response.headers['content-type'];
-    const contentType = typeof contentTypeHeader === 'string' ? contentTypeHeader : '';
-    if (contentType.includes('text/html')) {
-      console.warn('Received HTML response instead of JSON for auth-status endpoint');
-      return {
-        auth_configured: true,
-        auth_mode: 'enabled'
-      };
+    const data = response.data;
+    if (!data || typeof data !== 'object' || typeof data.auth_configured !== 'boolean') {
+      throw new Error('Invalid authentication discovery response');
     }
-
-    // Strict validation of the response data
-    if (response.data &&
-        typeof response.data === 'object' &&
-        'auth_configured' in response.data &&
-        typeof response.data.auth_configured === 'boolean') {
-
-      // For unconfigured auth, ensure we have an access token
-      if (!response.data.auth_configured) {
-        if (response.data.access_token && typeof response.data.access_token === 'string') {
-          return response.data;
-        } else {
-          console.warn('Auth not configured but no valid access token provided');
-        }
-      } else {
-        // For configured auth, just return the data
-        return response.data;
-      }
+    if (webuiAuthMode(data) === 'guest' &&
+        (typeof data.access_token !== 'string' || !data.access_token.trim())) {
+      throw new Error('Guest access requires a guest token');
     }
-
-    // If response data is invalid but we got a response, log it
-    console.warn('Received invalid auth status response:', response.data);
-
-    // Default to auth configured if response is invalid
-    return {
-      auth_configured: true,
-      auth_mode: 'enabled'
-    };
+    applyAiContentNoticeFlag(data.ai_content_notice_enabled);
+    applyWebUIAuthStatus(data);
+    return data;
   } catch (error) {
-    // If the request fails, assume authentication is configured
     console.error('Failed to get auth status:', errorMessage(error));
-    return {
-      auth_configured: true,
-      auth_mode: 'enabled'
-    };
+    throw error;
   }
 }
 
 export const getPipelineStatus = async (): Promise<PipelineStatusResponse> => {
-  const response = await axiosInstance.get('/documents/pipeline_status')
+  const response = await axiosInstance.get('/documents/pipeline_status', {
+    timeout: pipelineStatusTimeout * 1000
+  })
   return response.data
 }
 
@@ -1032,8 +1110,14 @@ export const loginToServer = async (username: string, password: string): Promise
   formData.append('grant_type', 'password');
 
   const response = await axiosInstance.post('/login', formData, {
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      // Login establishes a new identity; do not send a stale session token.
+      'X-Skip-Interceptor': 'true'
+    }
   });
+
+  applyAiContentNoticeFlag(response.data?.ai_content_notice_enabled);
 
   return response.data;
 }
@@ -1229,6 +1313,14 @@ export const __setPaginatedDocumentsPostForTests = (
 }
 
 /**
+ * Swap the axios adapter so a test can drive a response (or an HTTP failure)
+ * through the real request/response interceptors. Pass undefined to restore.
+ */
+export const __setAxiosAdapterForTests = (adapter: any): void => {
+  axiosInstance.defaults.adapter = adapter
+}
+
+/**
  * Get documents with pagination support
  * @param request The pagination request parameters
  * @returns Promise with paginated documents response
@@ -1246,7 +1338,7 @@ export const getDocumentsPaginated = async (request: DocumentsRequest): Promise<
 export const getDocumentsPaginatedWithTimeout = (
   request: DocumentsRequest,
   timeoutMs: number = 30000,
-  errorMsg: string = 'Document fetch timeout'
+  errorMsg: string = documentFetchTimeoutMessage
 ): Promise<PaginatedDocsResponse> => {
   const { requestEntry, release } = subscribeToPaginatedDocumentsRequest(request)
 
@@ -1276,13 +1368,4 @@ export const getDocumentsPaginatedWithTimeout = (
         reject(error)
       })
   })
-}
-
-/**
- * Get counts of documents by status
- * @returns Promise with status counts response
- */
-export const getDocumentStatusCounts = async (): Promise<StatusCountsResponse> => {
-  const response = await axiosInstance.get('/documents/status_counts')
-  return response.data
 }

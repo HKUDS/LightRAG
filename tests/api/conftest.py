@@ -1,47 +1,83 @@
-"""Shared isolation for the API test package.
+"""Shared fixtures for the API server tests."""
 
-``lightrag.api.config`` / ``auth`` / ``utils_api`` compute module-level state at
-IMPORT time (``auth_handler.accounts``, ``whitelist_patterns``,
-``auth_configured``) and the router modules capture
-``get_combined_auth_dependency`` by value — so its closure reads whatever module
-object was live when the router was imported, for the rest of the session.
-
-Several tests here deliberately re-import those modules under a mocked config to
-exercise a different auth profile. That leaves a DIFFERENT object in
-``sys.modules`` than the one the routers actually read, and the next test that
-tries to open up auth by patching ``sys.modules["lightrag.api.utils_api"]``
-patches a module nobody consults: with ``AUTH_ACCOUNTS`` set in a developer
-``.env``, the stale ``auth_configured=True`` then answers its requests with 401
-(seen as order-dependent failures in ``tests/api/routes/test_query_stream_routes.py``).
-"""
+from __future__ import annotations
 
 import sys
+from types import SimpleNamespace
 
 import pytest
 
-_API_MODULE_PREFIX = "lightrag.api"
+from lightrag.api import config
 
 
-@pytest.fixture(autouse=True)
-def _restore_lightrag_api_module_identity():
-    """Restore ``lightrag.api.*`` entries a test replaced or removed.
+class LightRAGConstructed(Exception):
+    """Stops startup once the stubbed LightRAG constructor captured its kwargs."""
 
-    Only REPLACEMENTS and REMOVALS are healed (identity comparison): a module
-    imported for the first time during a test is left in place, so this never
-    creates a fresh duplicate of its own. Parent-package attributes are re-pointed
-    too, because the re-import helpers ``delattr`` them to dodge the shadowing.
+
+# The smallest environment create_app starts with offline. Tests override
+# entries through ``prepare_startup(env)``; a value of None deletes the key.
+_STARTUP_ENV = {
+    "LLM_BINDING": "openai",
+    "EMBEDDING_BINDING": "openai",
+    "RERANK_BINDING": "null",
+    "UI_TEMPLATES_DIR": "",
+    "AUTH_ACCOUNTS": "",
+}
+
+
+@pytest.fixture
+def prepare_startup(monkeypatch, tmp_path):
+    """Parse the server config and replace ``LightRAG`` with a recorder.
+
+    ``prepare_startup(env)`` returns a namespace with ``server`` (the
+    ``lightrag_server`` module), ``args`` (the parsed config) and ``captured``
+    (the kwargs of every constructor call). ``constructor_kwargs()`` runs
+    ``create_app`` up to the constructor and returns the kwargs it received.
     """
-    saved = {
-        name: module
-        for name, module in sys.modules.items()
-        if name == _API_MODULE_PREFIX or name.startswith(_API_MODULE_PREFIX + ".")
-    }
-    yield
-    for name, module in saved.items():
-        if sys.modules.get(name) is module:
-            continue
-        sys.modules[name] = module
-        parent_name, _, child = name.rpartition(".")
-        parent = sys.modules.get(parent_name)
-        if parent is not None and child and getattr(parent, child, None) is not module:
-            setattr(parent, child, module)
+
+    def prepare(env: dict[str, str | None] | None = None) -> SimpleNamespace:
+        monkeypatch.setattr(config, "_global_args", None)
+        monkeypatch.setattr(config, "_initialized", False)
+        for key, value in {**_STARTUP_ENV, **(env or {})}.items():
+            if value is None:
+                monkeypatch.delenv(key, raising=False)
+            else:
+                monkeypatch.setenv(key, value)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "lightrag-server",
+                "--working-dir",
+                str(tmp_path / "rag"),
+                "--input-dir",
+                str(tmp_path / "inputs"),
+            ],
+        )
+        args = config.initialize_config(force=True)
+        from lightrag.api import lightrag_server as server
+
+        captured: list[dict] = []
+
+        def construct(**kwargs):
+            captured.append(kwargs)
+            raise LightRAGConstructed
+
+        monkeypatch.setattr(server, "LightRAG", construct)
+        monkeypatch.setattr(server, "check_frontend_build", lambda: (False, False))
+        monkeypatch.setattr(server, "check_workspace_frontend_build", lambda: False)
+
+        def constructor_kwargs() -> dict:
+            with pytest.raises(LightRAGConstructed):
+                server.create_app(args)
+            assert len(captured) == 1
+            return captured[0]
+
+        return SimpleNamespace(
+            server=server,
+            args=args,
+            captured=captured,
+            constructor_kwargs=constructor_kwargs,
+        )
+
+    return prepare

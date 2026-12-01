@@ -16,6 +16,9 @@ import pytest
 from fastapi import APIRouter
 from fastapi.testclient import TestClient
 
+
+pytestmark = pytest.mark.offline
+
 # Every route the flag governs. The static asset is a Starlette Mount, not an
 # APIRoute — it is listed explicitly so a regression that conditions only the
 # documented routes still fails here.
@@ -35,6 +38,7 @@ _ENV_VARS_TO_ISOLATE = (
     "LIGHTRAG_API_KEY",
     "WHITELIST_PATHS",
     "LIGHTRAG_API_PREFIX",
+    "LIGHTRAG_DEFAULT_UI",
     "ENABLE_API_DOCS",
 )
 
@@ -42,6 +46,10 @@ _ENV_VARS_TO_ISOLATE = (
 @pytest.fixture(autouse=True)
 def _isolate_env(monkeypatch):
     """Keep tests hermetic from developer-local .env and global config state."""
+    # Import first: config loads .env at module import time.  Clearing before
+    # this import would let the loader immediately repopulate the variables.
+    import lightrag.api.config as config
+
     for var in _ENV_VARS_TO_ISOLATE:
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("AUTH_ACCOUNTS", "")
@@ -49,8 +57,10 @@ def _isolate_env(monkeypatch):
     monkeypatch.setenv("TOKEN_SECRET", "")
     monkeypatch.setenv("LLM_BINDING", "ollama")
     monkeypatch.setenv("EMBEDDING_BINDING", "ollama")
-
-    import lightrag.api.config as config
+    # Part of the minimal viable server config since create_app began
+    # refusing to start without a named embedding model. The ollama
+    # binding's own default, so no EMBEDDING_DIM is implied.
+    monkeypatch.setenv("EMBEDDING_MODEL", "bge-m3:latest")
 
     config._global_args = None
     config._initialized = False

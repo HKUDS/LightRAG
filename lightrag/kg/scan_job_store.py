@@ -579,6 +579,7 @@ class AsyncioScanJobStore:
             rec = self._jobs.get(track_id)
             if rec is None:
                 return ScanJobUpdateResult(False, ScanJobUpdateConflict.NOT_FOUND)
+            self._maybe_abandon_locked(rec, now)
             if rec.owner_token != owner_token:
                 return ScanJobUpdateResult(False, ScanJobUpdateConflict.OWNER)
             if rec.status != ScanJobStatus.RUNNING.value:
@@ -596,11 +597,18 @@ class AsyncioScanJobStore:
         """Remove one job only if it is terminal (destructive clear support).
 
         A valid RUNNING job is never removed directly — the caller must
-        owner-checked cancel/abandon it first (LR2 §8.6). Returns True iff a
-        terminal record was removed."""
+        owner-checked cancel/abandon it first (LR2 §8.6). A RUNNING job whose
+        lease has already expired is reaped to ABANDONED first, the same way
+        every other mutating/reading method on this store treats a stale
+        owner, so a caller that skips a prior ``snapshot()``/``get()`` still
+        sees it as terminal. Returns True iff a terminal record was removed."""
         with self._lock:
+            now = self._clock()
             rec = self._jobs.get(track_id)
-            if rec is None or rec.status not in _TERMINAL_STATUSES:
+            if rec is None:
+                return False
+            self._maybe_abandon_locked(rec, now)
+            if rec.status not in _TERMINAL_STATUSES:
                 return False
             del self._jobs[track_id]
             return True

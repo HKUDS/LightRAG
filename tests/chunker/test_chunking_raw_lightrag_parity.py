@@ -104,7 +104,17 @@ def _new_rag(tmp_path: Path, **kwargs) -> LightRAG:
 
     return LightRAG(
         working_dir=str(tmp_path),
-        workspace=f"chunking-parity-{tmp_path.name}",
+        # The parent is in the name because every caller here passes a
+        # SUBDIRECTORY of pytest's tmp_path (`tmp_path / "work"`), so
+        # `tmp_path.name` alone is "work" for most tests in this file and they
+        # would all share one workspace. That matters because the two stores
+        # this collides across do not have the same lifetime: JsonKVStorage
+        # keeps its data in a process-wide `Manager().dict()` keyed by
+        # workspace, while NanoVectorDBStorage writes files under working_dir.
+        # One test's text chunks therefore survive into the next test's fresh,
+        # empty chunk vectors -- a shape no deployment produces, and one the
+        # startup gate correctly refuses.
+        workspace=f"chunking-parity-{tmp_path.parent.name}-{tmp_path.name}",
         llm_model_func=_mock_llm,
         embedding_func=EmbeddingFunc(
             embedding_dim=32,
@@ -175,16 +185,25 @@ async def _seed_lightrag_row(rag: LightRAG, doc_id: str, *, body: str, file_path
 
 
 @pytest.mark.offline
-def test_chunking_input_parity_raw_vs_lightrag(tmp_path):
+@pytest.mark.parametrize(
+    "expected_merged",
+    [
+        pytest.param(
+            "Alpha paragraph with enough words to make it look real.\n\n"
+            "Beta paragraph extends the body so chunking has substance.\n\n"
+            "Gamma paragraph closes the document with a few more sentences.",
+            id="plain-text",
+        ),
+        pytest.param(
+            "Callback: https://example.com/cb?id=7&section=2&copy=1&not=5\n"
+            "Write &lt;b&gt; for bold.",
+            id="literal-entities",
+        ),
+    ],
+)
+def test_chunking_input_parity_raw_vs_lightrag(tmp_path, expected_merged):
     """Same body text must reach ``chunking_func`` with byte-identical input
     whether it arrives as raw or as a resumed lightrag full_docs row."""
-
-    paragraphs = [
-        "Alpha paragraph with enough words to make it look real.",
-        "Beta paragraph extends the body so chunking has substance.",
-        "Gamma paragraph closes the document with a few more sentences.",
-    ]
-    expected_merged = "\n\n".join(paragraphs)
 
     async def _run():
         # ---- RAW path ----
@@ -192,14 +211,19 @@ def test_chunking_input_parity_raw_vs_lightrag(tmp_path):
         await rag_raw.initialize_storages()
         spy_raw = _attach_chunking_spy(rag_raw)
         try:
-            await rag_raw.apipeline_enqueue_documents(
-                expected_merged,
+            await rag_raw.ainsert(
+                f" \x00{expected_merged}\ud800 ",
                 file_paths="parity_raw.txt",
                 track_id="track-raw",
             )
-            await rag_raw.apipeline_process_enqueue_documents()
         finally:
             await rag_raw.finalize_storages()
+
+        snapshot = tmp_path / "raw" / rag_raw.workspace / "kv_store_text_chunks.json"
+        stored_chunks = json.loads(snapshot.read_text(encoding="utf-8"))
+        assert [chunk["content"] for chunk in stored_chunks.values()] == [
+            expected_merged
+        ]
 
         # ---- LIGHTRAG path (resume: seeded parsed row → ReuseParser) ----
         rag_lr = _new_rag(tmp_path / "lr")

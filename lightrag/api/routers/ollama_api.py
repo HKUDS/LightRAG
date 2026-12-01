@@ -21,8 +21,17 @@ from lightrag.constants import (
     MAX_REQUEST_TEXT_CHARS,
     MAX_ROLE_CHARS,
 )
+from lightrag.query_validation import (
+    QueryValidationError,
+    validate_query_not_empty,
+    validate_rag_query,
+)
 from lightrag.utils import TiktokenTokenizer, acount_tokens
-from lightrag.api.utils_api import get_combined_auth_dependency, internal_server_error
+from lightrag.api.utils_api import (
+    get_combined_auth_dependency,
+    internal_server_error,
+    stream_error_message,
+)
 from fastapi import Depends
 
 
@@ -44,6 +53,31 @@ class PayloadTooLargeError(ValueError):
     ``parse_request_body`` from having to match on error strings, which would
     silently stop working the next time a message is reworded.
     """
+
+
+def _require_nonempty_ollama_query(query: str) -> None:
+    """Reject an empty prompt on every branch, RAG or direct-LLM.
+
+    Checks the stripped text but does not return it: these are compatibility
+    paths that forward the prompt to the provider VERBATIM, and leading or
+    trailing whitespace is meaningful there — a completion prompt ending in a
+    newline, an indented code block. Only the emptiness question is asked; the
+    caller keeps the text it was given.
+    """
+
+    try:
+        validate_query_not_empty(query)
+    except QueryValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _validate_ollama_rag_query(query: str) -> str:
+    """Validate only chat branches that enter the RAG retrieval pipeline."""
+
+    try:
+        return validate_rag_query(query)
+    except QueryValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 def _bound_input_chars(total: int) -> None:
@@ -281,6 +315,10 @@ def parse_query_mode(query: str) -> tuple[str, SearchMode, bool, Optional[str]]:
     """Parse query prefix to determine search mode
     Returns tuple of (cleaned_query, search_mode, only_need_context, user_prompt)
 
+    A mode key matches only at a word boundary: what follows it must be
+    whitespace or the end of the query, so "/context" does not prefix-match
+    "/contextualize".
+
     Examples:
     - "/local[use mermaid format for diagrams] query string" -> (cleaned_query, SearchMode.local, False, "use mermaid format for diagrams")
     - "/[use mermaid format for diagrams] query string" -> (cleaned_query, SearchMode.mix, False, "use mermaid format for diagrams")
@@ -301,21 +339,22 @@ def parse_query_mode(query: str) -> tuple[str, SearchMode, bool, Optional[str]]:
         user_prompt = bracket_match.group(2)
         remaining_query = bracket_match.group(3).lstrip()
 
-        # Reconstruct query, removing the bracket part. Keep the separator the
-        # space-suffixed mode keys match on, and emit no bare "/" without a mode.
+        # Reconstruct query, removing the bracket part. Keep a separator so the
+        # mode key still ends at a word boundary, and emit no bare "/" without a
+        # mode.
         query = f"/{mode_prefix} {remaining_query}" if mode_prefix else remaining_query
 
     # Unified handling of mode and only_need_context determination
     mode_map = {
-        "/local ": (SearchMode.local, False),
-        "/global ": (
+        "/local": (SearchMode.local, False),
+        "/global": (
             SearchMode.global_,
             False,
         ),  # global_ is used because 'global' is a Python keyword
-        "/naive ": (SearchMode.naive, False),
-        "/hybrid ": (SearchMode.hybrid, False),
-        "/mix ": (SearchMode.mix, False),
-        "/bypass ": (SearchMode.bypass, False),
+        "/naive": (SearchMode.naive, False),
+        "/hybrid": (SearchMode.hybrid, False),
+        "/mix": (SearchMode.mix, False),
+        "/bypass": (SearchMode.bypass, False),
         "/context": (
             SearchMode.mix,
             True,
@@ -329,8 +368,16 @@ def parse_query_mode(query: str) -> tuple[str, SearchMode, bool, Optional[str]]:
 
     for prefix, (mode, only_need_context) in mode_map.items():
         if query.startswith(prefix):
+            rest = query[len(prefix) :]
+            # A key must stop at a word boundary: end of the query or
+            # whitespace of any kind, so a question can start on the next line.
+            # Without the check "/context" also prefixes "/contextualize",
+            # cutting the word out of the query and forcing context-only
+            # retrieval.
+            if rest and not rest[0].isspace():
+                continue
             # After removing prefix and leading spaces
-            cleaned_query = query[len(prefix) :].lstrip()
+            cleaned_query = rest.lstrip()
             return cleaned_query, mode, only_need_context, user_prompt
 
     return query, SearchMode.mix, False, user_prompt
@@ -346,8 +393,12 @@ class OllamaAPI:
         self.setup_routes()
 
     def setup_routes(self):
-        # Create combined auth dependency for Ollama API routes
-        combined_auth = get_combined_auth_dependency(self.api_key)
+        # Ollama clients send the API key as a bearer token, so accept it there.
+        # Whether these routes need credentials at all is WHITELIST_PATHS'
+        # decision, whose default follows LIGHTRAG_API_KEY (see config.py).
+        combined_auth = get_combined_auth_dependency(
+            self.api_key, accept_bearer_api_key=True
+        )
 
         @self.router.get("/version", dependencies=[Depends(combined_auth)])
         async def get_version():
@@ -414,6 +465,9 @@ class OllamaAPI:
                 # Parse the request body manually
                 request = await parse_request_body(raw_request, OllamaGenerateRequest)
 
+                # Direct-LLM path: exempt from the RAG minimum, not from
+                # having to carry a prompt. Forwarded verbatim — see the helper.
+                _require_nonempty_ollama_query(request.prompt)
                 query = request.prompt
                 start_time = time.time_ns()
                 prompt_tokens = await aestimate_tokens(query)
@@ -492,13 +546,13 @@ class OllamaAPI:
                                         }
                                         yield f"{json.dumps(data, ensure_ascii=False)}\n"
                             except (asyncio.CancelledError, Exception) as e:
-                                error_msg = str(e)
                                 if isinstance(e, asyncio.CancelledError):
                                     error_msg = "Stream was cancelled by server"
+                                    logger.error(f"Stream error: {error_msg}")
                                 else:
-                                    error_msg = f"Provider error: {error_msg}"
-
-                                logger.error(f"Stream error: {error_msg}")
+                                    error_msg = stream_error_message(
+                                        e, "Stream error: provider error"
+                                    )
 
                                 # Send error message to client
                                 error_data = {
@@ -627,6 +681,13 @@ class OllamaAPI:
                     query
                 )
 
+                # A mode prefix can consume the whole message ("/local[hint]"),
+                # so the cleaned query is checked before either branch runs.
+                # `cleaned_query` itself is left alone: the bypass and Open WebUI
+                # metadata branches below forward it to the LLM unchanged, and
+                # the RAG branches normalize it themselves.
+                _require_nonempty_ollama_query(cleaned_query)
+
                 start_time = time.time_ns()
                 prompt_tokens = await aestimate_tokens(cleaned_query)
 
@@ -662,6 +723,7 @@ class OllamaAPI:
                             **role_kwargs,
                         )
                     else:
+                        cleaned_query = _validate_ollama_rag_query(cleaned_query)
                         response = await self.rag.aquery(
                             cleaned_query, param=query_param
                         )
@@ -735,13 +797,13 @@ class OllamaAPI:
                                         }
                                         yield f"{json.dumps(data, ensure_ascii=False)}\n"
                             except (asyncio.CancelledError, Exception) as e:
-                                error_msg = str(e)
                                 if isinstance(e, asyncio.CancelledError):
                                     error_msg = "Stream was cancelled by server"
+                                    logger.error(f"Stream error: {error_msg}")
                                 else:
-                                    error_msg = f"Provider error: {error_msg}"
-
-                                logger.error(f"Stream error: {error_msg}")
+                                    error_msg = stream_error_message(
+                                        e, "Stream error: provider error"
+                                    )
 
                                 # Send error message to client
                                 error_data = {
@@ -831,6 +893,7 @@ class OllamaAPI:
                             **role_kwargs,
                         )
                     else:
+                        cleaned_query = _validate_ollama_rag_query(cleaned_query)
                         response_text = await self.rag.aquery(
                             cleaned_query, param=query_param
                         )

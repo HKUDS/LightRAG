@@ -10,6 +10,11 @@ from starlette.status import HTTP_403_FORBIDDEN
 from lightrag.api.passwords import BCRYPT_PASSWORD_PREFIX, hash_password
 from lightrag.tools.hash_password import main as hash_password_main
 from lightrag.utils import logger as lightrag_logger
+from tests.api._cheap_bcrypt import CHEAP_DUMMY_SPEC, cheap_bcrypt_salts
+
+# Every test here checks which verification ran and its result, never its
+# cost, so hashes and the dummy spec use bcrypt's minimum cost.
+pytestmark = [pytest.mark.offline, pytest.mark.usefixtures(cheap_bcrypt_salts.__name__)]
 
 
 def import_real_api_module(module_name: str):
@@ -28,7 +33,7 @@ def auth_module(monkeypatch):
     config = import_real_api_module("lightrag.api.config")
 
     mock_global_args = SimpleNamespace(
-        token_secret="test-jwt-secret",
+        token_secret="test-jwt-secret-that-is-at-least-32-bytes",
         jwt_algorithm="HS256",
         token_expire_hours=48,
         guest_token_expire_hours=24,
@@ -39,6 +44,7 @@ def auth_module(monkeypatch):
 
     module = import_real_api_module("lightrag.api.auth")
     module = importlib.reload(module)
+    monkeypatch.setattr(module, "_DUMMY_VERIFY_SPEC", CHEAP_DUMMY_SPEC)
     yield module
     sys.modules.pop("lightrag.api.auth", None)
 
@@ -177,7 +183,7 @@ def test_invalid_auth_accounts_raises(monkeypatch):
     config = import_real_api_module("lightrag.api.config")
 
     mock_global_args = SimpleNamespace(
-        token_secret="test-jwt-secret",
+        token_secret="test-jwt-secret-that-is-at-least-32-bytes",
         jwt_algorithm="HS256",
         token_expire_hours=48,
         guest_token_expire_hours=24,
@@ -190,6 +196,68 @@ def test_invalid_auth_accounts_raises(monkeypatch):
         import_real_api_module("lightrag.api.auth")
 
     sys.modules.pop("lightrag.api.auth", None)
+
+
+def load_auth_handler(monkeypatch, auth_accounts: str):
+    """Build the module-level AuthHandler from an AUTH_ACCOUNTS value."""
+    config = import_real_api_module("lightrag.api.config")
+
+    mock_global_args = SimpleNamespace(
+        token_secret="test-jwt-secret-that-is-at-least-32-bytes",
+        jwt_algorithm="HS256",
+        token_expire_hours=48,
+        guest_token_expire_hours=24,
+        auth_accounts=auth_accounts,
+    )
+
+    monkeypatch.setattr(config, "global_args", mock_global_args)
+
+    try:
+        module = import_real_api_module("lightrag.api.auth")
+        monkeypatch.setattr(module, "_DUMMY_VERIFY_SPEC", CHEAP_DUMMY_SPEC)
+        return module.auth_handler
+    finally:
+        sys.modules.pop("lightrag.api.auth", None)
+
+
+def test_auth_accounts_ignore_whitespace_around_usernames(monkeypatch):
+    """A space after the comma (``admin:a, user1:b``) or before the colon must
+    not become part of the username: the account would be registered as
+    `` user1`` and every login as ``user1`` would fail with no hint why.
+    """
+    handler = load_auth_handler(monkeypatch, "admin:admin_pass, user1 :user_pass")
+
+    assert handler.accounts == {"admin": "admin_pass", "user1": "user_pass"}
+
+
+@pytest.mark.parametrize(
+    ("auth_accounts", "expected"),
+    [
+        ("admin:secret ", {"admin": "secret "}),
+        ("admin: secret", {"admin": " secret"}),
+        ("admin:   ", {"admin": "   "}),
+        ("admin:a:b, user1:c", {"admin": "a:b", "user1": "c"}),
+    ],
+)
+def test_auth_accounts_keep_password_bytes(monkeypatch, auth_accounts, expected):
+    """Everything after the first ``:`` is the credential, whitespace included.
+    Plaintext verification compares exact bytes, so trimming ``secret `` to
+    ``secret`` would reject the configured password (PR #3944 review).
+    """
+    handler = load_auth_handler(monkeypatch, auth_accounts)
+
+    assert handler.accounts == expected
+    for username, password in expected.items():
+        assert handler.verify_password(username, password)
+    assert not handler.verify_password("admin", "secret")
+
+
+def test_auth_accounts_bcrypt_entry_after_comma_space(monkeypatch):
+    spec = hash_password("user_pass")
+    handler = load_auth_handler(monkeypatch, f"admin:admin_pass, user1:{spec}")
+
+    assert handler.accounts["user1"] == spec
+    assert handler.verify_password("user1", "user_pass")
 
 
 def test_initialize_config_rejects_default_token_secret_with_auth_accounts():
@@ -209,7 +277,7 @@ def test_initialize_config_allows_custom_token_secret_with_auth_accounts():
 
     secure_args = SimpleNamespace(
         auth_accounts="admin:admin_pass",
-        token_secret="custom-jwt-secret",
+        token_secret="custom-jwt-secret-that-is-at-least-32-bytes",
     )
 
     initialized = config.initialize_config(secure_args, force=True)
@@ -361,13 +429,79 @@ def test_hash_password_returns_prefixed_value(auth_module):
     assert bcrypt.checkpw("new_password".encode("utf-8"), raw_hash.encode("utf-8"))
 
 
-def test_hash_password_cli_outputs_auth_accounts_entry(capsys):
-    exit_code = hash_password_main(["--username", "admin", "secret"])
+@pytest.mark.parametrize(
+    ("argv", "entry_prefix"),
+    [
+        pytest.param(["--username", "admin", "secret"], "admin:", id="with-username"),
+        pytest.param(["secret"], "", id="without-username"),
+    ],
+)
+def test_hash_password_cli_outputs_auth_accounts_entry(argv, entry_prefix, capsys):
+    exit_code = hash_password_main(argv)
 
     assert exit_code == 0
     output = capsys.readouterr().out.strip()
-    username, hashed = output.split(":", 1)
-    assert username == "admin"
-    assert hashed.startswith(BCRYPT_PASSWORD_PREFIX)
-    raw_hash = hashed[len(BCRYPT_PASSWORD_PREFIX) :]
+    assert output.startswith(entry_prefix + BCRYPT_PASSWORD_PREFIX)
+    raw_hash = output[len(entry_prefix) + len(BCRYPT_PASSWORD_PREFIX) :]
     assert bcrypt.checkpw("secret".encode("utf-8"), raw_hash.encode("utf-8"))
+
+
+@pytest.mark.parametrize(
+    "password",
+    [
+        pytest.param("a" * 73, id="ascii-73-bytes"),
+        # 37 two-byte characters: 37 characters but 74 bytes in UTF-8.
+        pytest.param("é" * 37, id="utf8-74-bytes"),
+    ],
+)
+def test_hash_password_rejects_password_over_bcrypt_limit(password):
+    with pytest.raises(ValueError, match="at most 72"):
+        hash_password(password)
+
+
+def test_hash_password_accepts_password_at_bcrypt_limit():
+    password = "a" * 72
+    hashed = hash_password(password)
+
+    raw_hash = hashed[len(BCRYPT_PASSWORD_PREFIX) :]
+    assert bcrypt.checkpw(password.encode("utf-8"), raw_hash.encode("utf-8"))
+
+
+def test_hash_password_cli_reports_password_over_bcrypt_limit(capsys):
+    with pytest.raises(SystemExit) as exc_info:
+        hash_password_main(["--username", "admin", "a" * 73])
+
+    assert exc_info.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "password is 73 bytes in UTF-8; bcrypt accepts at most 72" in captured.err
+
+
+@pytest.mark.parametrize(
+    ("username", "message"),
+    [
+        ("a:b", "username cannot contain ':' or ',' (AUTH_ACCOUNTS separators)"),
+        ("a,b", "username cannot contain ':' or ',' (AUTH_ACCOUNTS separators)"),
+        ("   ", "username cannot be blank"),
+        ("", "username cannot be blank"),
+    ],
+)
+def test_hash_password_cli_rejects_invalid_username_before_prompt(
+    username, message, monkeypatch, capsys
+):
+    prompts = []
+
+    def fail_if_called(prompt):
+        prompts.append(prompt)
+        pytest.fail("password prompt should not be called")
+
+    monkeypatch.setattr("lightrag.tools.hash_password.getpass.getpass", fail_if_called)
+
+    with pytest.raises(SystemExit) as exc_info:
+        hash_password_main(["--username", username])
+
+    assert exc_info.value.code == 2
+    assert prompts == []
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.endswith(f"error: {message}\n")

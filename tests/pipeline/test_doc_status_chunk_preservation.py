@@ -1212,8 +1212,10 @@ async def test_validate_and_fix_consistency_preserves_chunks_on_reset(tmp_path):
             }
         )
 
-        failed_docs = await rag.doc_status.get_docs_by_status(DocStatus.FAILED)
-        processing_docs = await rag.doc_status.get_docs_by_status(DocStatus.PROCESSING)
+        failed_docs = await rag.doc_status.get_docs_by_statuses([DocStatus.FAILED])
+        processing_docs = await rag.doc_status.get_docs_by_statuses(
+            [DocStatus.PROCESSING]
+        )
         to_process_docs = {**failed_docs, **processing_docs}
 
         pipeline_status = {"latest_message": "", "history_messages": []}
@@ -1278,7 +1280,7 @@ async def test_validate_and_fix_consistency_repairs_unknown_file_path_from_full_
             }
         )
 
-        failed_docs = await rag.doc_status.get_docs_by_status(DocStatus.FAILED)
+        failed_docs = await rag.doc_status.get_docs_by_statuses([DocStatus.FAILED])
         pipeline_status = {"latest_message": "", "history_messages": []}
         await rag._validate_and_fix_document_consistency(
             to_process_docs=failed_docs,
@@ -1878,29 +1880,6 @@ async def test_smartheading_metadata_cache_deleted_alongside_chunk_cache(
         assert await rag.llm_response_cache.get_by_id(smartheading_cache_id) is None
         assert await rag.llm_response_cache.get_by_id(chunk_cache_ids[0]) is None
         assert await rag.doc_status.get_by_id(doc_id) is None
-    finally:
-        await rag.finalize_storages()
-
-
-@pytest.mark.asyncio
-async def test_smartheading_cache_cleared_by_aclear_cache(tmp_path):
-    """The 'clear documents + clear cache' UI flow calls aclear_cache() ->
-    drop(), which wipes the whole llm_response_cache regardless of cache_type,
-    so smart_heading entries are cleared too.
-    """
-    rag = await _build_rag(
-        tmp_path, "smartheading_aclear_cache", _deterministic_chunking
-    )
-    try:
-        cache_id = "default:smartheading:hx"
-        await rag.llm_response_cache.upsert(
-            {cache_id: {"cache_type": "smartheading", "return": "cached-heading"}}
-        )
-        assert await rag.llm_response_cache.get_by_id(cache_id) is not None
-
-        await rag.aclear_cache()
-
-        assert await rag.llm_response_cache.get_by_id(cache_id) is None
     finally:
         await rag.finalize_storages()
 

@@ -10,7 +10,38 @@ from typing import Dict
 
 from lightrag.utils import logger
 
+from .ooxml import is_on
+
 NSMAP = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+
+
+def _parse_lvl_restart(lvl, ilvl: int) -> tuple[int | None, bool]:
+    """Return ``(restartAfter, hidden)`` for an abstract w:lvl's w:lvlRestart.
+
+    ``restartAfter`` is None for the default restart, 0 for never, else N:
+    restart only after one-based levels 1..N. ``hidden`` means Word shows no
+    number for the level. The mapping is in ``get_label``'s docstring.
+    """
+    restart_elem = lvl.find("w:lvlRestart", NSMAP)
+    if restart_elem is None:
+        return None, False
+    try:
+        value = int(restart_elem.get(f"{{{NSMAP['w']}}}val", ""))
+    except ValueError:
+        return None, False
+    if value < 0:
+        return None, False
+    if value == 0 or value > ilvl + 1:
+        return 0, False
+    if value >= ilvl:
+        return None, True
+    return value, False
+
+
+# Stored for a style whose w:ilvl is not an integer. It lies outside the OOXML
+# 0-8 range, so get_label rejects it like any other out-of-range level, and as
+# an explicit value it stops the basedOn chain from lending a parent's level.
+_INVALID_ILVL = -1
 
 
 class NumberingResolver:
@@ -35,8 +66,9 @@ class NumberingResolver:
     # (not chineseCounting), which is why both are mapped here.
     FORMAT_CONVERTERS = {
         "decimal": lambda n: str(n),
-        "lowerLetter": lambda n: chr(ord("a") + (n - 1) % 26),
-        "upperLetter": lambda n: chr(ord("A") + (n - 1) % 26),
+        # Word repeats a letter after each alphabet: a...z, aa...zz, aaa...
+        "lowerLetter": lambda n: NumberingResolver._to_alpha(n),
+        "upperLetter": lambda n: NumberingResolver._to_alpha(n).upper(),
         "lowerRoman": lambda n: NumberingResolver._to_roman(n).lower(),
         "upperRoman": lambda n: NumberingResolver._to_roman(n),
         "chineseCounting": lambda n: NumberingResolver._to_chinese(n),
@@ -44,13 +76,13 @@ class NumberingResolver:
         "japaneseCounting": lambda n: NumberingResolver._to_chinese(n),
         "taiwaneseCounting": lambda n: NumberingResolver._to_chinese(n),
         "ideographDigital": lambda n: NumberingResolver._to_ideograph_digital(n),
-        "ideographTraditional": lambda n: "甲乙丙丁戊己庚辛壬癸"[(n - 1) % 10],
+        "ideographTraditional": lambda n: NumberingResolver._to_heavenly_stem(n),
         "bullet": lambda n: "•",
         "none": lambda n: "",
     }
 
-    #: numFmt -> the largest count its converter actually renders. Above the
-    #: limit the label degrades to the decimal string, which is legible and
+    #: numFmt -> the largest count its converter actually renders. Outside the
+    #: domain the label degrades to the decimal string, which is legible and
     #: obviously not a Chinese numeral (unlike the silent decimal default for an
     #: UNMAPPED numFmt, where `（1）` passes for `（一）`). The counting families
     #: all share ``_to_chinese``'s 1-99 domain, but they do NOT share a single
@@ -59,12 +91,39 @@ class NumberingResolver:
     #: while chineseCountingThousand keeps counting (一百) — three renderings, no
     #: corpus document that reaches any of them, so none is implemented. This
     #: table exists to make the event FINDABLE: a real document that gets there
-    #: is the evidence needed to implement the right one.
+    #: is the evidence needed to implement the right one. The Roman cutoff is
+    #: the converter's own (standard Roman numerals stop at 3999), not a
+    #: rendering choice; ideographTraditional renders only the ten Heavenly
+    #: Stems, and what Word shows past 癸 is likewise unimplemented.
+    #:
+    #: This table carries the UPPER bound only; the lower one is shared by
+    #: every converter and lives in :data:`POSITIVE_DOMAIN_FORMATS`.
     LIMITED_DOMAIN_FORMATS = {
+        "lowerLetter": 78,
+        "upperLetter": 78,
+        "lowerRoman": 3999,
+        "upperRoman": 3999,
+        "ideographTraditional": 10,
         "chineseCounting": 99,
         "chineseCountingThousand": 99,
         "japaneseCounting": 99,
         "taiwaneseCounting": 99,
+    }
+
+    #: numFmts whose converter renders from 1 upward and degrades to the decimal
+    #: string below that, exactly as an over-limit count degrades above the
+    #: LIMITED_DOMAIN_FORMATS entry. A zero or negative counter is reachable from
+    #: an untrusted w:start / w:startOverride, so the fallback is load-bearing —
+    #: and, like the upper bound, must be RECORDED rather than silent.
+    #:
+    #: Derived by exclusion so a newly mapped numFmt is covered by default: only
+    #: decimal / bullet / none render any count faithfully and are left out. A
+    #: future converter that genuinely renders 0 must be excluded here too — the
+    #: derivation errs toward a spurious warning rather than a silent wrong label.
+    POSITIVE_DOMAIN_FORMATS = frozenset(FORMAT_CONVERTERS) - {
+        "decimal",
+        "bullet",
+        "none",
     }
 
     def __init__(self, docx_path: str, *, warnings: Dict | None = None):
@@ -88,6 +147,10 @@ class NumberingResolver:
         self.last_numId: str = None  # Previous paragraph's numId
         self.last_abstract_id: str = None  # Previous paragraph's abstractNumId
         self.last_style_id: str = None  # Previous paragraph's style ID
+        # numFmt of the label get_label() rendered most recently; None when
+        # that paragraph carried no automatic numbering. Reset on every
+        # get_label call, so a reader never sees an earlier paragraph's value.
+        self.last_label_format: str | None = None
         # numFmt values this resolver cannot render, collected the first time
         # each is hit. An unknown numFmt is a legitimate OOXML value we simply
         # do not implement (not corruption), so the label still degrades to
@@ -95,8 +158,9 @@ class NumberingResolver:
         # harder to notice than an outright error.
         self.unsupported_formats: set[str] = set()
         # numFmt values that ARE implemented but were asked for a count outside
-        # their converter's domain (see LIMITED_DOMAIN_FORMATS), collected the
-        # first time each is hit.
+        # their converter's domain — above LIMITED_DOMAIN_FORMATS or, for a
+        # POSITIVE_DOMAIN_FORMATS member, below 1 — collected the first time
+        # each is hit.
         self.out_of_range_formats: set[str] = set()
         self._warnings = warnings
         self._parse_numbering_xml(docx_path)
@@ -122,21 +186,28 @@ class NumberingResolver:
     def _note_out_of_range(self, num_fmt: str, count: int) -> None:
         """Record a count a SUPPORTED numFmt cannot render, once per numFmt.
 
+        BOTH ends of the domain count: a converter degrades to decimal below 1
+        just as it does above its LIMITED_DOMAIN_FORMATS limit, and a caller
+        reading the warnings must be able to see either.
+
         Same contract as :meth:`_note_unsupported_format`: must never raise
         (the callers swallow exceptions, so a raise here would be invisible),
         and the label still renders — as decimal — rather than failing the
         document.
         """
         limit = self.LIMITED_DOMAIN_FORMATS.get(num_fmt)
-        if limit is None or count <= limit or num_fmt in self.out_of_range_formats:
+        out_of_range = (count < 1 and num_fmt in self.POSITIVE_DOMAIN_FORMATS) or (
+            limit is not None and count > limit
+        )
+        if not out_of_range or num_fmt in self.out_of_range_formats:
             return
         self.out_of_range_formats.add(num_fmt)
         logger.warning(
-            "Numbering format '%s' cannot render count %d (supported up to %d); "
+            "Numbering format '%s' cannot render count %d (renders %s); "
             "those labels fall back to decimal",
             num_fmt,
             count,
-            limit,
+            f"1-{limit}" if limit is not None else "1 and up",
         )
         if self._warnings is not None:
             self._warnings["numbering_out_of_range_formats"] = len(
@@ -191,17 +262,18 @@ class NumberingResolver:
                             else "%1."
                         )
 
+                        restart_after, hidden = _parse_lvl_restart(lvl, ilvl)
+
                         is_lgl_elem = lvl.find("w:isLgl", NSMAP)
-                        is_lgl = False
-                        if is_lgl_elem is not None:
-                            val = is_lgl_elem.get(f"{{{NSMAP['w']}}}val")
-                            is_lgl = val is None or val not in ("0", "false")
+                        is_lgl = is_lgl_elem is not None and is_on(is_lgl_elem)
 
                         levels[ilvl] = {
                             "start": start,
                             "numFmt": num_fmt,
                             "lvlText": lvl_text,
                             "isLgl": is_lgl,
+                            "restartAfter": restart_after,
+                            "hidden": hidden,
                         }
 
                     self.abstract_nums[abstract_id] = levels
@@ -253,24 +325,31 @@ class NumberingResolver:
                         if parent_id:
                             self.style_based_on[style_id] = parent_id
 
-                    # Check for numPr in style's pPr
+                    # Check for numPr in style's pPr. numId and ilvl are
+                    # recorded independently: a style may write only one of
+                    # them and inherit the other down the basedOn chain. None
+                    # marks "absent" (distinct from an explicit ilvl=0).
                     pPr = style.find("w:pPr", NSMAP)
                     if pPr is not None:
                         numPr = pPr.find("w:numPr", NSMAP)
                         if numPr is not None:
                             num_id_elem = numPr.find("w:numId", NSMAP)
                             ilvl_elem = numPr.find("w:ilvl", NSMAP)
-
-                            if num_id_elem is not None:
-                                num_id = num_id_elem.get(f"{{{NSMAP['w']}}}val")
-                                # ilvl=None marks "absent" (distinct from an
-                                # explicit 0) so _get_numbering_from_style can
-                                # inherit an explicit ilvl from the basedOn chain.
-                                ilvl = (
-                                    int(ilvl_elem.get(f"{{{NSMAP['w']}}}val"))
-                                    if ilvl_elem is not None
-                                    else None
-                                )
+                            num_id = (
+                                num_id_elem.get(f"{{{NSMAP['w']}}}val")
+                                if num_id_elem is not None
+                                else None
+                            )
+                            ilvl = None
+                            if ilvl_elem is not None:
+                                try:
+                                    ilvl = int(ilvl_elem.get(f"{{{NSMAP['w']}}}val"))
+                                except (TypeError, ValueError):
+                                    # Treated like an out-of-range level: the
+                                    # style's paragraphs get no label, and the
+                                    # rest of styles.xml is still parsed.
+                                    ilvl = _INVALID_ILVL
+                            if num_id is not None or ilvl is not None:
                                 self.style_numpr[style_id] = {
                                     "numId": num_id,
                                     "ilvl": ilvl,
@@ -284,18 +363,20 @@ class NumberingResolver:
         Get numbering definition from style, following the basedOn chain.
 
         numId and ilvl are inherited INDEPENDENTLY (OOXML numPr child-level
-        merge): a derived style that overrides only numId still inherits the
-        parent's explicit ilvl. ``numId`` is taken from the nearest ancestor
-        (incl. self) that defines it; ``ilvl`` from the nearest ancestor that
-        defines it EXPLICITLY (styles that omit w:ilvl store ilvl=None).
+        merge), as Word renders it: a derived style that writes only numId
+        keeps the parent's ilvl, and one that writes only ilvl keeps the
+        parent's numId. ``numId`` is taken from the nearest ancestor (incl.
+        self) that defines it; ``ilvl`` from the nearest ancestor that defines
+        it EXPLICITLY (styles that omit w:ilvl store ilvl=None).
 
         Args:
             style_id: Style ID to look up
             visited: Set of visited style IDs (to prevent circular references)
 
         Returns:
-            dict with 'numId' and 'ilvl' (ilvl may be None), or None if no
-            style in the chain declares a numId.
+            dict with 'numId' and 'ilvl', either of which may be None (a chain
+            that writes only ilvl still lends it to a paragraph's direct
+            numId), or None if no style in the chain writes either.
         """
         if visited is None:
             visited = set()
@@ -315,7 +396,7 @@ class NumberingResolver:
                 break
             sid = self.style_based_on.get(sid)
 
-        if num_id is None:
+        if num_id is None and ilvl is None:
             return None
         return {"numId": num_id, "ilvl": ilvl}
 
@@ -368,12 +449,46 @@ class NumberingResolver:
         paragraph; subsequent paragraphs that carry only pStyle fall back to
         the style's numPr declared in styles.xml.
 
+        These rules match Microsoft Word's rendering (checked by opening probe
+        documents in Word); keep them when changing this method:
+
+        - numId and ilvl are independent overrides: a paragraph that writes
+          only ``w:ilvl`` keeps the numId of its style and renders at its own
+          level (style list ``1.``/``a)``, paragraph ilvl=1 -> ``a)``). The
+          same holds down the style's basedOn chain: each of the two comes
+          from the nearest style that writes it, so a style that writes only
+          ilvl lends its level to an inherited or direct numId (base style
+          numId, child style ilvl=1: base, child, child, base -> ``1. a) b)
+          2.``). With no numId anywhere there is no label.
+        - A list may start below level 0. The skipped parent levels take their
+          start value and count as used, so the next parent-level item shows
+          the following number: ``a) b)`` then ``2.``, and ``1.1.1.`` then
+          ``2.`` then ``2.1.``. Do not "fix" this to restart at ``1.``.
+        - By default, a deeper level restarts after any item at a higher level
+          (``a) b) 2. a)``).
+        - ``w:lvlRestart`` on abstract level ``i`` (zero-based) changes that,
+          as Word for Mac renders it: ``0`` never restarts (``a) b) 2. c)``);
+          ``N`` below ``i`` restarts only after an item at one-based levels
+          1..N (only N = 1 checked); ``N`` equal to ``i`` or ``i + 1`` hides
+          the level's number, in its own label and as a placeholder of a
+          deeper level (``1.1..1.``); a larger ``N`` never restarts. Word
+          ignores the element inside ``w:lvlOverride/w:lvl``. WPS Office
+          differs: it renders ``N`` equal to ``i`` as the default.
+
+        By design, not from Word: a direct ilvl that is not an integer or lies
+        outside 0-8 yields no label. It does not fall back to the style's
+        level, which would show a number the document never asked for. A
+        style's ilvl is treated the same way: an unusable one yields no label
+        for that style's paragraphs (not its parent's level), unless the
+        paragraph writes a valid ilvl of its own.
+
         Args:
             para_element: lxml Element for <w:p>
 
         Returns:
             Rendered label string (e.g., "1.1", "a)", "第一章") or empty string
         """
+        self.last_label_format = None
         try:
             pPr = para_element.find(f"{{{NSMAP['w']}}}pPr")
             if pPr is None:
@@ -388,10 +503,8 @@ class NumberingResolver:
             if pStyle is not None:
                 style_id = pStyle.get(f"{{{NSMAP['w']}}}val")
 
-            # Check for direct numPr in paragraph. numId is the authoritative
-            # paragraph-local override; ilvl may be absent (kept None so the
-            # style-chain / pStyle-link fallbacks below can supply it — an
-            # explicit ilvl=0 is NOT treated as absent).
+            # numId and ilvl are independent paragraph-local overrides. Either
+            # may inherit from the style when absent; explicit ilvl=0 is kept.
             numPr = pPr.find(f"{{{NSMAP['w']}}}numPr")
             if numPr is not None:
                 num_id_elem = numPr.find(f"{{{NSMAP['w']}}}numId")
@@ -399,8 +512,8 @@ class NumberingResolver:
 
                 if num_id_elem is not None:
                     num_id = num_id_elem.get(f"{{{NSMAP['w']}}}val")
-                    if ilvl_elem is not None:
-                        ilvl = int(ilvl_elem.get(f"{{{NSMAP['w']}}}val"))
+                if ilvl_elem is not None:
+                    ilvl = int(ilvl_elem.get(f"{{{NSMAP['w']}}}val"))
 
             # Fall back to style-inherited numbering for a MISSING numId AND/OR
             # a missing ilvl. Gating on ``ilvl is None`` too (not just num_id)
@@ -428,6 +541,18 @@ class NumberingResolver:
                 ilvl = self._resolve_ilvl_by_pstyle(num_id, style_id)
             if ilvl is None:
                 ilvl = 0
+
+            # OOXML defines w:ilvl over 0-8 (ECMA-376 ST_DecimalNumber for
+            # numbering levels). ilvl can reach here from numbering.xml,
+            # styles.xml, or a direct paragraph numPr -- none of those parse
+            # sites bound it, so a crafted document can smuggle an
+            # arbitrarily large value through. Below, it drives range(ilvl)
+            # and _format_label's range(ilvl + 1): unbounded, that turns one
+            # tiny paragraph into a CPU-bound loop of that many iterations.
+            if not 0 <= ilvl <= 8:
+                self.last_numId = None
+                self.last_abstract_id = None
+                return ""
 
             # Get abstract definition
             abstract_id = self.num_to_abstract.get(num_id)
@@ -462,7 +587,8 @@ class NumberingResolver:
             if num_id not in self.counters:
                 self.counters[num_id] = {}
 
-            # Initialize all parent levels if not present (for deep nested numbering)
+            # Initialize all parent levels if not present (for deep nested
+            # numbering). They count as used, as in Word: see the docstring.
             for i in range(ilvl):
                 if i not in self.counters[num_id] and i in levels:
                     # Use startOverride if exists, otherwise use abstractNum's start value
@@ -474,10 +600,12 @@ class NumberingResolver:
                     else:
                         self.counters[num_id][i] = levels[i]["start"]
 
-            # Reset lower levels when higher level increments
+            # Reset the deeper levels this item restarts: every one by
+            # default; one with w:lvlRestart N only when ilvl < N (0 = never).
             for i in range(ilvl + 1, 10):
-                if i in self.counters[num_id]:
-                    del self.counters[num_id][i]
+                restart_after = levels.get(i, {}).get("restartAfter")
+                if restart_after is None or ilvl < restart_after:
+                    self.counters[num_id].pop(i, None)
 
             # Initialize current level if needed
             if ilvl not in self.counters[num_id]:
@@ -492,8 +620,14 @@ class NumberingResolver:
             else:
                 self.counters[num_id][ilvl] += 1
 
-            # Format the label using lvlText template
-            label = self._format_label(num_id, ilvl, levels)
+            # Format the label using lvlText template. _format_label records
+            # last_label_format itself: only it knows which placeholder
+            # actually supplied the leading token.
+            label = (
+                ""
+                if levels[ilvl].get("hidden")
+                else self._format_label(num_id, ilvl, levels)
+            )
 
             # Update tracking state for next paragraph
             self.last_numId = num_id
@@ -506,14 +640,35 @@ class NumberingResolver:
             return ""
 
     def _format_label(self, num_id: str, ilvl: int, levels: dict) -> str:
-        """Format label string by replacing %1, %2, etc."""
+        """Format label string by replacing %1, %2, etc.
+
+        Also records :attr:`last_label_format`: the numFmt of the placeholder
+        that supplied the label's LEADING token. That is not necessarily the
+        current level's numFmt — a valid lvlText may reference only an
+        ancestor level (an ilvl-1 lowerLetter level with lvlText "%1." renders
+        its lowerRoman parent), and the heading classifier reads the leading
+        token, so tagging it with the current level's format makes it read
+        "ii" as alphabetic 35 instead of Roman 2.
+
+        A placeholder that renders empty (numFmt "none") contributes no token
+        and is skipped, so the leading token of "%1%2." with a "none" level 0
+        is still attributed to level 1.
+        """
         try:
             lvl_text = levels[ilvl]["lvlText"]
             result = lvl_text
             current_is_lgl = levels[ilvl].get("isLgl", False)
+            # numFmt of the leftmost placeholder that actually substituted a
+            # NON-EMPTY token, by its position in the ORIGINAL template
+            # (earlier substitutions shift offsets in `result`).
+            leading_fmt: str | None = None
+            leading_pos: int | None = None
 
             for i in range(ilvl + 1):
-                if i in levels and i in self.counters.get(num_id, {}):
+                if levels.get(i, {}).get("hidden"):
+                    # A level Word hides renders empty in deeper templates.
+                    result = result.replace(f"%{i + 1}", "")
+                elif i in levels and i in self.counters.get(num_id, {}):
                     num_fmt = levels[i]["numFmt"]
                     if current_is_lgl and i < ilvl:
                         num_fmt = "decimal"
@@ -525,11 +680,41 @@ class NumberingResolver:
                     else:
                         self._note_out_of_range(num_fmt, count)
                     formatted = converter(count)
-                    result = result.replace(f"%{i + 1}", formatted)
+                    placeholder = f"%{i + 1}"
+                    pos = lvl_text.find(placeholder)
+                    if (
+                        formatted
+                        and pos != -1
+                        and (leading_pos is None or pos < leading_pos)
+                    ):
+                        leading_pos = pos
+                        leading_fmt = num_fmt
+                    result = result.replace(placeholder, formatted)
 
+            # An empty render carries no token to attribute a format to.
+            self.last_label_format = leading_fmt if result else None
             return result
         except Exception:
             return ""
+
+    @staticmethod
+    def _to_alpha(n: int) -> str:
+        """Render Word's repeated letters within the classifier's 1-78 domain.
+
+        Check before multiplying: an untrusted DOCX startOverride can be a
+        32-bit integer, which must not allocate a label proportional to it.
+        """
+        if not 1 <= n <= 78:
+            return str(n)
+        return chr(ord("a") + (n - 1) % 26) * ((n - 1) // 26 + 1)
+
+    @staticmethod
+    def _to_heavenly_stem(n: int) -> str:
+        """Render the ten Heavenly Stems (甲…癸) and fall back to the decimal
+        string outside 1-10. Never wrap: item 11 must not pass for item 1."""
+        if not 1 <= n <= 10:
+            return str(n)
+        return "甲乙丙丁戊己庚辛壬癸"[n - 1]
 
     @staticmethod
     def _to_roman(n: int) -> str:

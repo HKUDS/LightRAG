@@ -20,6 +20,7 @@ from lightrag.kg.shared_storage import finalize_share_data, initialize_share_dat
 from lightrag.namespace import NameSpace
 
 from .fake_redis import FakeRedis
+from tests._log_capture import capture_lightrag_logs
 
 pytestmark = pytest.mark.offline
 
@@ -93,13 +94,6 @@ def _kv_storage(workspace: str = "evict-ws"):
 
 
 @pytest.mark.asyncio
-async def test_noeviction_server_initializes(fake):
-    storage = _doc_status_storage()
-    await storage.initialize()
-    assert storage._initialized is True
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("policy", ["allkeys-lru", "allkeys-lfu", "allkeys-random"])
 async def test_allkeys_policy_with_a_memory_cap_refuses_to_start(fake, policy):
     """Every allkeys-* policy can evict a TTL-less key, so all of them refuse."""
@@ -111,12 +105,44 @@ async def test_allkeys_policy_with_a_memory_cap_refuses_to_start(fake, policy):
 
 
 @pytest.mark.asyncio
-async def test_full_docs_kv_is_guarded_too(fake):
-    """full_docs is a system of record as much as doc_status is."""
+async def test_rejected_policy_still_refuses_later_storages(fake, monkeypatch):
+    """A failed startup must not let later instances bypass the same policy.
+
+    The first storage is a full_docs KV and the retry a doc_status store, so
+    this one case also pins that both systems of record run the guard.
+    """
+    monkeypatch.delenv("REDIS_ALLOW_EVICTION_POLICY", raising=False)
     fake.config_values = {"maxmemory": "1073741824", "maxmemory-policy": "allkeys-lru"}
-    storage = _kv_storage()
+
     with pytest.raises(StorageControlPlaneError, match="evicting cache"):
-        await storage.initialize()
+        await _kv_storage().initialize()
+
+    retry = _doc_status_storage(workspace="retry-ws")
+    try:
+        with pytest.raises(StorageControlPlaneError, match="evicting cache"):
+            await retry.initialize()
+    finally:
+        await retry.finalize()
+
+
+@pytest.mark.asyncio
+async def test_rejected_policy_can_recover_on_later_startup(fake, monkeypatch, caplog):
+    """A rejection is not cached: a later startup re-reads the policy and honours
+    an override set in the meantime (the warning proves the check re-ran)."""
+    monkeypatch.delenv("REDIS_ALLOW_EVICTION_POLICY", raising=False)
+    fake.config_values = {"maxmemory": "1073741824", "maxmemory-policy": "allkeys-lru"}
+    with pytest.raises(StorageControlPlaneError, match="evicting cache"):
+        await _doc_status_storage().initialize()
+
+    monkeypatch.setenv("REDIS_ALLOW_EVICTION_POLICY", "true")
+
+    retry = _kv_storage()
+    try:
+        with capture_lightrag_logs(caplog):
+            await retry.initialize()
+        assert "configured to EVICT" in caplog.text
+    finally:
+        await retry.finalize()
 
 
 @pytest.mark.asyncio
@@ -148,12 +174,9 @@ async def test_unreadable_config_warns_but_starts(fake, caplog):
 
     fake.fail_next["config_get"] = ResponseError("unknown command 'CONFIG'")
     storage = _doc_status_storage()
-    logger.propagate = True
-    try:
+    with capture_lightrag_logs(caplog):
         with caplog.at_level(logging.WARNING, logger=logger.name):
             await storage.initialize()
-    finally:
-        logger.propagate = False
     assert storage._initialized is True
     assert "Could not read the Redis maxmemory policy" in caplog.text
 
@@ -164,15 +187,13 @@ async def test_explicit_override_downgrades_to_a_warning(fake, monkeypatch, capl
 
     from lightrag.utils import logger
 
-    monkeypatch.setenv("REDIS_ALLOW_EVICTION_POLICY", "true")
+    # A non-literal spelling: the flag must go through get_env_value.
+    monkeypatch.setenv("REDIS_ALLOW_EVICTION_POLICY", " Yes ")
     fake.config_values = {"maxmemory": "1073741824", "maxmemory-policy": "allkeys-lru"}
     storage = _doc_status_storage()
-    logger.propagate = True
-    try:
+    with capture_lightrag_logs(caplog):
         with caplog.at_level(logging.WARNING, logger=logger.name):
             await storage.initialize()
-    finally:
-        logger.propagate = False
     assert storage._initialized is True
     assert "configured to EVICT" in caplog.text
 

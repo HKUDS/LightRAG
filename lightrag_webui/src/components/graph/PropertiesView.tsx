@@ -7,6 +7,7 @@ import useLightragGraph from '@/hooks/useLightragGraph'
 import { useTranslation } from 'react-i18next'
 import { GitBranchPlus, Scissors, Lock } from 'lucide-react'
 import EditablePropertyRow from './EditablePropertyRow'
+import { getPropertyNameTranslation } from './propertyNames'
 
 /**
  * Component that view properties of elements in graph.
@@ -191,12 +192,6 @@ const PropertyRow = ({
 }) => {
   const { t } = useTranslation()
 
-  const getPropertyNameTranslation = (name: string) => {
-    const translationKey = `graphPanel.propertiesView.node.propertyNames.${name}`
-    const translation = t(translationKey)
-    return translation === translationKey ? name : translation
-  }
-
   // Utility function to convert <SEP> to newlines
   const formatValueWithSeparators = (value: any): string => {
     if (typeof value === 'string') {
@@ -239,12 +234,12 @@ const PropertyRow = ({
   return (
     <div className="flex items-center gap-2">
       <span className="text-primary/60 tracking-wide whitespace-nowrap">
-        {getPropertyNameTranslation(name)}
+        {getPropertyNameTranslation(t, name)}
         {name === 'source_id' && truncate && <sup className="text-red-500">†</sup>}
       </span>:
       <Text
         className="hover:bg-primary/20 rounded p-1 overflow-hidden text-ellipsis"
-        tooltipClassName="max-w-96 -translate-x-13"
+        tooltipClassName="max-w-[min(24rem,calc(100vw-2rem))] -translate-x-13"
         text={formattedValue}
         tooltip={formattedTooltip}
         side="left"

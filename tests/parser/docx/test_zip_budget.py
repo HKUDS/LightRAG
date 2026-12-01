@@ -78,14 +78,28 @@ def _bomb_bytes(uncompressed_mib: int) -> bytes:
     unbounded expansion this guard exists to stop. Many ordinary-sized nodes
     is both the realistic worst case and the one that actually expands.
 
-    Cached because deflating a ~200 MiB body at level 9 costs ~1s and six
+    Cached because deflating a ~200 MiB body at level 9 costs ~0.5s and six
     tests build the byte-identical fixture — the cache turns six builds into
-    one with no loss of coverage.
+    one with no loss of coverage. The body is streamed into the member, so
+    the build never holds the whole body in memory.
     """
-    para = "<w:p><w:r><w:t>" + ("A" * 900) + "</w:t></w:r></w:p>"
-    body_xml = para * ((uncompressed_mib * 1024 * 1024) // len(para))
+    para = ("<w:p><w:r><w:t>" + ("A" * 900) + "</w:t></w:r></w:p>").encode()
+    count = (uncompressed_mib * 1024 * 1024) // len(para)
     buf = io.BytesIO()
-    _write_docx(buf, body_xml=body_xml)
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        zf.writestr("[Content_Types].xml", _CONTENT_TYPES)
+        zf.writestr("_rels/.rels", _ROOT_RELS)
+        with zf.open("word/document.xml", "w") as member:
+            member.write(
+                b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                b'<w:document xmlns:w="http://schemas.openxmlformats.org/'
+                b'wordprocessingml/2006/main"><w:body>'
+            )
+            batch = para * 1024
+            for _ in range(count // 1024):
+                member.write(batch)
+            member.write(para * (count % 1024))
+            member.write(b"</w:body></w:document>")
     return buf.getvalue()
 
 
@@ -371,9 +385,11 @@ def test_limits_are_read_live_and_can_be_disabled(tmp_path, monkeypatch):
 
 def test_ordinary_docx_passes_untouched(tmp_path):
     src = _benign(tmp_path / "ok.docx")
+    original = src.read_bytes()
     parser = NativeDocxParser()
     parser.validate_source(src, "ok.docx")
     parser.validate_source_blocking(src, "ok.docx")
+    assert src.read_bytes() == original
 
 
 def test_non_zip_named_docx_is_passed_through_not_rejected_here(tmp_path):
@@ -512,11 +528,17 @@ def test_budget_accepts_bytes_and_path_equivalently(tmp_path):
 def test_validate_source_does_not_open_the_archive(tmp_path, monkeypatch):
     src = _benign(tmp_path / "ok.docx")
 
+    opened: list[tuple] = []
+
     def _explode(*args, **kwargs):  # pragma: no cover - only on regression
-        raise AssertionError("validate_source opened the zip on the event loop")
+        opened.append(args)
+        raise RuntimeError("validate_source opened the zip on the event loop")
 
     monkeypatch.setattr(zipfile, "ZipFile", _explode)
     NativeDocxParser().validate_source(src, "ok.docx")
+    # Recorded as well as raised, so a broad except in validate_source cannot
+    # swallow the regression.
+    assert opened == []
 
 
 def test_budget_runs_in_the_executor_before_artifact_cleanup():
@@ -708,11 +730,12 @@ def test_cancel_during_validation_does_not_destroy_a_prior_sidecar(
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
-            # Let the abandoned worker run on past validation.
+            # Let the abandoned worker run on past validation, then wait for
+            # it to finish: the debug rag has no parser executor, so the
+            # worker runs in the loop's default executor. Pre-fix it proceeds
+            # into extract; post-fix it stops at the checkpoint.
             release.set()
-            # Pre-fix it proceeds into extract; post-fix it stops at the
-            # checkpoint and this simply times out.
-            await asyncio.to_thread(reached_extract.wait, 2)
+            await asyncio.get_running_loop().shutdown_default_executor()
 
     asyncio.run(_run())
 
@@ -873,3 +896,170 @@ def test_parser_shutdown_stops_the_worker_before_cleanup(tmp_path, monkeypatch):
     assert not reached_extract.is_set(), "worker continued into extraction"
     assert parsed_dir.is_dir(), "shutdown destroyed the previous sidecar"
     assert sorted(p.name for p in parsed_dir.iterdir()) == survivors
+
+
+# --- Table expansion budget -------------------------------------------------
+#
+# The archive budget above bounds the XML. These documents are a few hundred
+# kilobytes of XML at most, and ask for output through a number instead: the
+# rows a vertically merged cell repeats its text in, or a grid attribute.
+
+_TEXT_CELL = "<w:tc><w:p><w:r><w:t>{}</w:t></w:r></w:p></w:tc>"
+_MERGE_RESTART = (
+    "<w:tr><w:tc><w:tcPr><w:vMerge w:val='restart'/></w:tcPr>{}</w:tc></w:tr>"
+)
+_MERGE_CONTINUE = "<w:tr><w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc></w:tr>"
+
+
+def _table(rows: str, columns: int = 1) -> str:
+    return (
+        f"<w:tbl><w:tblPr/><w:tblGrid>{'<w:gridCol/>' * columns}</w:tblGrid>"
+        f"{rows}</w:tbl>"
+    )
+
+
+def _merged_table(text_chars: int, continued_rows: int) -> str:
+    """One cell of ``text_chars`` characters, repeated in ``continued_rows``."""
+    paragraph = f"<w:p><w:r><w:t>{'x' * text_chars}</w:t></w:r></w:p>"
+    return _table(_MERGE_RESTART.format(paragraph) + _MERGE_CONTINUE * continued_rows)
+
+
+def _grid_row(row_property: str = "", cell_property: str = "") -> str:
+    return _table(
+        f"<w:tr><w:trPr>{row_property}</w:trPr>"
+        f"<w:tc><w:tcPr>{cell_property}</w:tcPr><w:p/></w:tc></w:tr>"
+    )
+
+
+def _extract_legacy(path: Path) -> str:
+    from lightrag.parser.legacy.extractors import extract_text
+
+    return extract_text(path.read_bytes(), "docx")
+
+
+def _extract_native(path: Path) -> str:
+    from lightrag.parser.docx.parse_document import extract_docx_blocks
+
+    return "".join(block["content"] for block in extract_docx_blocks(str(path)))
+
+
+_OVER_BUDGET = 16 * 1024 * 1024 + 1
+
+
+@pytest.mark.parametrize(
+    ("extract", "body_xml"),
+    [
+        pytest.param(_extract_legacy, _merged_table(200_000, 90), id="legacy-merge"),
+        # Two tables under the budget, nested in one cell of an unmerged table:
+        # nested tables spend the document's budget, not one of their own.
+        pytest.param(
+            _extract_legacy,
+            _table(f"<w:tr><w:tc>{_merged_table(100_000, 99) * 2}<w:p/></w:tc></w:tr>"),
+            id="legacy-nested",
+        ),
+        pytest.param(
+            _extract_legacy,
+            _grid_row(row_property=f"<w:gridBefore w:val='{_OVER_BUDGET}'/>"),
+            id="legacy-gridBefore",
+        ),
+        pytest.param(
+            _extract_legacy,
+            _grid_row(row_property=f"<w:gridAfter w:val='{_OVER_BUDGET}'/>"),
+            id="legacy-gridAfter",
+        ),
+        pytest.param(
+            _extract_legacy,
+            _grid_row(cell_property=f"<w:gridSpan w:val='{_OVER_BUDGET + 1}'/>"),
+            id="legacy-gridSpan",
+        ),
+        pytest.param(_extract_native, _merged_table(200_000, 90), id="native-merge"),
+    ],
+)
+def test_table_expansion_over_budget_is_refused(tmp_path, extract, body_xml):
+    """Output a table asks for by number, not by XML size, is refused."""
+    path = _write_docx(tmp_path / "expanding.docx", body_xml=body_xml)
+    assert path.stat().st_size < 100_000
+
+    with pytest.raises(DocxDecompressionBudgetError, match="tables expand"):
+        extract(path)
+
+
+@pytest.mark.parametrize(("limit", "refused"), [(12, False), (11, True)])
+def test_native_grid_rows_spend_the_table_budget(tmp_path, limit, refused):
+    """The native grid is ``w:tblGrid`` wide in every row, whatever cells the
+    row has: four cell-less rows of three columns spend twelve slots.
+
+    Driven with a small budget because the production one is only reached
+    after hundreds of megabytes of grid rows.
+    """
+    from docx import Document
+
+    from lightrag.parser.docx.table_extractor import TableExtractor
+    from lightrag.parser.docx.zip_budget import DocxTableExpansionBudget
+
+    path = _write_docx(
+        tmp_path / "grid.docx", body_xml=_table("<w:tr/>" * 4, columns=3)
+    )
+    table = Document(str(path)).tables[0]
+
+    def extract():
+        return TableExtractor.extract_with_metadata(
+            table, expansion_budget=DocxTableExpansionBudget(limit)
+        )["rows"]
+
+    if refused:
+        with pytest.raises(DocxDecompressionBudgetError, match="tables expand"):
+            extract()
+    else:
+        assert extract() == [["", "", ""]] * 4
+
+
+@pytest.mark.parametrize("extract", [_extract_legacy, _extract_native])
+def test_table_expansion_budget_is_per_document(tmp_path, extract):
+    """One table under the budget is extracted whole; two such tables in one
+    document exceed it together."""
+    table = _merged_table(100_000, 99)  # repeats 9.9 million characters
+
+    one = _write_docx(tmp_path / "one.docx", body_xml=table)
+    assert extract(one).count("x") == 100_000 * 100
+
+    two = _write_docx(tmp_path / "two.docx", body_xml=f"{table}<w:p/>{table}")
+    with pytest.raises(DocxDecompressionBudgetError, match="tables expand"):
+        extract(two)
+
+
+_BIG_PARAGRAPH = f"<w:p><w:r><w:t>{'x' * 200_000}</w:t></w:r></w:p>"
+_KEPT_CELL = _TEXT_CELL.format("kept")
+
+
+@pytest.mark.parametrize(
+    ("restart_row", "continuation_row", "repeated_chars"),
+    [
+        # The continuation sits in a placeholder control, which hides its text.
+        pytest.param(
+            _MERGE_RESTART.format(_BIG_PARAGRAPH),
+            "<w:tr><w:sdt><w:sdtPr><w:showingPlcHdr/></w:sdtPr><w:sdtContent>"
+            "<w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>"
+            "</w:sdtContent></w:sdt></w:tr>",
+            200_000,
+            id="hidden",
+        ),
+        # The merged column lies past the one-column grid, so it is dropped.
+        pytest.param(
+            f"<w:tr>{_KEPT_CELL}<w:tc><w:tcPr><w:vMerge w:val='restart'/></w:tcPr>"
+            f"{_BIG_PARAGRAPH}</w:tc></w:tr>",
+            f"<w:tr>{_KEPT_CELL}<w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc></w:tr>",
+            0,
+            id="off-grid",
+        ),
+    ],
+)
+def test_native_merge_text_that_is_not_output_spends_no_table_budget(
+    tmp_path, restart_row, continuation_row, repeated_chars
+):
+    """Only repeated text that reaches the grid is charged: 90 continuations
+    of 200,000 characters would otherwise be refused."""
+    table = _table(restart_row + continuation_row * 90)
+
+    path = _write_docx(tmp_path / "unrepeated.docx", body_xml=table)
+    assert _extract_native(path).count("x") == repeated_chars

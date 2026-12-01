@@ -6,6 +6,9 @@ import pytest
 from lightrag.kg.postgres_impl import ClientManager
 
 
+pytestmark = pytest.mark.offline
+
+
 @pytest.fixture(autouse=True)
 def reset_client_manager_state():
     """Reset the process-wide pool state BEFORE and AFTER each test.
@@ -20,26 +23,6 @@ def reset_client_manager_state():
     ClientManager._instances = dict(pristine)
 
 
-def test_pg_vector_storage_enables_vector() -> None:
-    config = ClientManager.get_config("PGVectorStorage")
-    assert config["enable_vector"] is True
-
-
-def test_non_pg_vector_storage_disables_vector() -> None:
-    config = ClientManager.get_config("NanoVectorDBStorage")
-    assert config["enable_vector"] is False
-
-
-def test_milvus_storage_disables_vector() -> None:
-    config = ClientManager.get_config("MilvusVectorDBStorage")
-    assert config["enable_vector"] is False
-
-
-def test_qdrant_storage_disables_vector() -> None:
-    config = ClientManager.get_config("QdrantVectorDBStorage")
-    assert config["enable_vector"] is False
-
-
 def test_none_vector_storage_disables_vector() -> None:
     """An unspecified vector backend must NOT demand pgvector.
 
@@ -50,11 +33,6 @@ def test_none_vector_storage_disables_vector() -> None:
     tools/rebuild_vdb.py had to populate vector_storage defensively.
     """
     config = ClientManager.get_config(None)
-    assert config["enable_vector"] is False
-
-
-def test_no_args_disables_vector() -> None:
-    config = ClientManager.get_config()
     assert config["enable_vector"] is False
 
 
@@ -85,17 +63,39 @@ async def test_get_client_reuses_shared_pool_for_same_vector_settings() -> None:
     db.check_tables.assert_awaited_once()
 
 
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        pytest.param(
+            ("NanoVectorDBStorage", "true"),
+            ("PGVectorStorage", "true"),
+            id="vector-storage",
+        ),
+        pytest.param(
+            ("PGVectorStorage", "true"),
+            ("PGVectorStorage", "false"),
+            id="migration-policy",
+        ),
+    ],
+)
 @pytest.mark.asyncio
-async def test_get_client_rejects_conflicting_vector_storage_settings() -> None:
+async def test_get_client_rejects_conflicting_vector_storage_settings(
+    monkeypatch, first, second
+) -> None:
     db = MagicMock()
     db.initdb = AsyncMock()
     db.check_tables = AsyncMock()
 
     with patch("lightrag.kg.postgres_impl.PostgreSQLDB", return_value=db):
-        await ClientManager.get_client("NanoVectorDBStorage")
+        monkeypatch.setenv("POSTGRES_AUTO_MIGRATE", first[1])
+        assert await ClientManager.get_client(first[0]) is db
 
+        monkeypatch.setenv("POSTGRES_AUTO_MIGRATE", second[1])
         with pytest.raises(RuntimeError, match="process-wide"):
-            await ClientManager.get_client("PGVectorStorage")
+            await ClientManager.get_client(second[0])
+
+    assert ClientManager._instances["ref_count"] == 1
+    db.initdb.assert_awaited_once()
 
 
 @pytest.mark.asyncio

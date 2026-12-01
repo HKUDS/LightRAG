@@ -1,0 +1,184 @@
+"""Offline tests for Bedrock token usage tracking."""
+
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from lightrag.llm.bedrock import bedrock_complete_if_cache
+from lightrag.utils import TokenTracker
+
+pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
+
+
+class _EventStream:
+    def __init__(self, events):
+        self._events = iter(events)
+        self.closed = False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        try:
+            return next(self._events)
+        except StopIteration as exc:
+            raise StopAsyncIteration from exc
+
+    def close(self):
+        self.closed = True
+
+
+class _Client:
+    def __init__(self, response):
+        self.response = response
+        self.request = None
+        # Every request, in order: attempt counts for the moderation tests.
+        self.requests: list[dict] = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+    async def converse(self, **kwargs):
+        self.request = kwargs
+        self.requests.append(kwargs)
+        return self.response
+
+    async def converse_stream(self, **kwargs):
+        self.request = kwargs
+        self.requests.append(kwargs)
+        return self.response
+
+
+class _Session:
+    def __init__(self, client):
+        self.client_instance = client
+
+    def client(self, *_args, **_kwargs):
+        return self.client_instance
+
+
+@pytest.mark.parametrize(
+    ("cache_fields", "cache_system_prompt", "expected", "system"),
+    [
+        pytest.param(
+            {},
+            False,
+            {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
+            [{"text": "rules"}],
+            id="no-cache-fields",
+        ),
+        # With a cachePoint Converse reports inputTokens for the uncached tokens
+        # only: the tracker's prompt_tokens must be the whole prompt.
+        pytest.param(
+            {"cacheReadInputTokens": 1500, "cacheWriteInputTokens": 0},
+            True,
+            {
+                "prompt_tokens": 1510,
+                "completion_tokens": 4,
+                "total_tokens": 1514,
+                "cached_prompt_tokens": 1500,
+                "cache_creation_tokens": 0,
+            },
+            [{"text": "rules"}, {"cachePoint": {"type": "default"}}],
+            id="cache-read",
+        ),
+        pytest.param(
+            {"cacheWriteInputTokens": 1500},
+            True,
+            {
+                "prompt_tokens": 1510,
+                "completion_tokens": 4,
+                "total_tokens": 1514,
+                "cache_creation_tokens": 1500,
+            },
+            [{"text": "rules"}, {"cachePoint": {"type": "default"}}],
+            id="cache-write-only",
+        ),
+    ],
+)
+async def test_non_streaming_usage_is_tracked_without_reaching_sdk(
+    cache_fields, cache_system_prompt, expected, system
+):
+    tracker = TokenTracker()
+    # Spy on the raw payload: TokenTracker drops a None cache count, so only
+    # the payload shows whether an unreported count was left out.
+    add_usage = MagicMock(wraps=tracker.add_usage)
+    tracker.add_usage = add_usage
+    client = _Client(
+        {
+            "output": {"message": {"content": [{"text": "answer"}]}},
+            "stopReason": "end_turn",
+            "usage": {
+                "inputTokens": 10,
+                "outputTokens": 4,
+                "totalTokens": 14,
+                **cache_fields,
+            },
+        }
+    )
+
+    with patch(
+        "lightrag.llm.bedrock.aioboto3.Session",
+        return_value=_Session(client),
+    ):
+        result = await bedrock_complete_if_cache.__wrapped__(
+            model="bedrock-model",
+            prompt="hello",
+            system_prompt="rules",
+            cache_system_prompt=cache_system_prompt,
+            token_tracker=tracker,
+        )
+
+    assert result == "answer"
+    assert add_usage.call_args.args[0] == expected
+    assert tracker.get_usage() == {**expected, "call_count": 1}
+    assert client.request["system"] == system
+    assert "token_tracker" not in client.request
+    assert "cache_system_prompt" not in client.request
+
+
+async def test_streaming_usage_is_tracked_after_message_stop():
+    tracker = TokenTracker()
+    event_stream = _EventStream(
+        [
+            {"contentBlockDelta": {"delta": {"text": "answer"}}},
+            {"messageStop": {"stopReason": "end_turn"}},
+            {
+                "metadata": {
+                    "usage": {
+                        "inputTokens": 8,
+                        "outputTokens": 3,
+                        "totalTokens": 11,
+                        "cacheReadInputTokens": 20,
+                    }
+                }
+            },
+        ]
+    )
+    client = _Client({"stream": event_stream})
+
+    with patch(
+        "lightrag.llm.bedrock.aioboto3.Session",
+        return_value=_Session(client),
+    ):
+        result = await bedrock_complete_if_cache.__wrapped__(
+            model="bedrock-model",
+            prompt="hello",
+            stream=True,
+            token_tracker=tracker,
+        )
+        chunks = [chunk async for chunk in result]
+
+    assert chunks == ["answer"]
+    assert tracker.get_usage() == {
+        "prompt_tokens": 28,
+        "completion_tokens": 3,
+        "total_tokens": 31,
+        "cached_prompt_tokens": 20,
+        "call_count": 1,
+    }
+    assert "token_tracker" not in client.request
+    assert event_stream.closed is True

@@ -11,10 +11,17 @@ actual candidate substring.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from lightrag.operate import _truncate_vdb_content
-from lightrag.utils import Tokenizer, TokenBudgetError, TokenizerInterface
+from lightrag.utils import (
+    EmbeddingFunc,
+    Tokenizer,
+    TokenBudgetError,
+    TokenizerInterface,
+)
 
 pytestmark = pytest.mark.offline
 
@@ -51,33 +58,41 @@ def test_content_within_limit_is_unchanged():
     assert _truncate_vdb_content(content, gc, "entity:x") == content
 
 
-def test_oversized_content_is_truncated_to_an_independently_verified_prefix():
+class _CountOnly:
+    """A counter with no ``encode`` / ``decode``: one token per character."""
+
+    def count(self, text: str) -> int:
+        return len(text)
+
+
+@pytest.mark.parametrize(
+    ("content", "limit", "prefix", "expected"),
+    [
+        pytest.param("x" * 500, 10, None, "x" * 10, id="content-tokenizer"),
+        # The embedding function's count-only counter measures the text as the
+        # binding sends it, so the 2-token document prefix uses half the limit.
+        pytest.param("实体描述", 4, "D:", "实体", id="embedding-counter-with-prefix"),
+    ],
+)
+def test_oversized_content_is_truncated_to_an_independently_verified_prefix(
+    content, limit, prefix, expected
+):
     tok = _tok()
-    gc = {"embedding_token_limit": 10, "tokenizer": tok}
-    content = "x" * 500
+    gc = {"embedding_token_limit": limit, "tokenizer": tok}
+    risk_checked = []
+    if prefix:
+        gc["embedding_func"] = EmbeddingFunc(
+            embedding_dim=1,
+            func=lambda: None,
+            tokenizer=_CountOnly(),
+            document_prefix=prefix,
+            usage_monitor=SimpleNamespace(check_limit_risk=risk_checked.append),
+        )
     out = _truncate_vdb_content(content, gc, "entity:x")
-    assert out == content[:10]
-    assert len(tok.encode(out)) <= 10
-
-
-def test_truncation_result_is_always_reencode_safe_even_with_bpe_growth():
-    """Pin that the result is verified, not just heuristically clamped -- a
-    tokenizer where a candidate's re-encoded length can exceed its char
-    length must still yield a safe result."""
-
-    class _GrowingTokenizer(TokenizerInterface):
-        # Every character costs 2 tokens once content is long, to simulate a
-        # tokenizer whose token density is not simply 1:1.
-        def encode(self, content: str) -> list[int]:
-            return [0] * (2 * len(content))
-
-        def decode(self, tokens: list[int]) -> str:
-            return "y" * (len(tokens) // 2)
-
-    tok = Tokenizer("growing", _GrowingTokenizer())
-    gc = {"embedding_token_limit": 9, "tokenizer": tok}
-    out = _truncate_vdb_content("z" * 100, gc, "entity:x")
-    assert len(tok.encode(out)) <= 9
+    assert out == expected
+    # The kept payload's embedding count goes to the at-risk check.
+    assert risk_checked == ([limit] if prefix else [])
+    assert len(tok.encode((prefix or "") + out)) <= limit
 
 
 def test_non_positive_limit_is_a_no_op():

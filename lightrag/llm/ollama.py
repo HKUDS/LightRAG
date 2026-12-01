@@ -9,12 +9,14 @@ import pipmaster as pm
 if not pm.is_installed("ollama"):
     pm.install("ollama")
 
+import httpx
 import ollama
 
 from tenacity import (
     retry,
     stop_after_attempt,
     wait_exponential,
+    retry_if_exception,
     retry_if_exception_type,
 )
 from lightrag.exceptions import (
@@ -26,7 +28,11 @@ from lightrag.api import __api_version__
 
 import numpy as np
 from typing import Any, Optional, Union
+from lightrag.embedding_usage import report_embedding_usage
+from lightrag.llm_roles import apply_llm_timeout
 from lightrag.utils import (
+    embedding_timeout,
+    provider_timeout,
     TruncatedResponse,
     empty_length_truncated_hint,
     format_response_diagnostics,
@@ -167,12 +173,95 @@ def _normalize_ollama_response_format(kwargs: dict) -> None:
     kwargs["format"] = response_format
 
 
+def _ollama_usage_counts(payload: Any) -> dict[str, int] | None:
+    """Map Ollama's eval counters onto the TokenTracker's key names, or None.
+
+    Ollama reports ``prompt_eval_count`` / ``eval_count`` and has no combined
+    total, so the total is their sum. ``.get`` works on both the raw dict
+    (ollama<0.4) and the ``SubscriptableBaseModel`` ChatResponse (ollama>=0.4)
+    -- the same accessor the truncation diagnostics below already rely on --
+    and a payload that has no ``.get`` at all degrades to ``None`` rather than
+    raising, for the reason :func:`_response_message_field` gives: a shape this
+    helper cannot read must not take down a response the caller could have used.
+
+    ``None`` means the payload reported no counters *at all*, which is an older
+    or non-conforming server rather than a call that consumed nothing. A
+    payload reporting one of the two is real usage, and the absent half counts
+    as zero.
+    """
+    get = getattr(payload, "get", None)
+    if not callable(get):
+        return None
+    prompt_tokens = get("prompt_eval_count")
+    completion_tokens = get("eval_count")
+    if prompt_tokens is None and completion_tokens is None:
+        return None
+    prompt_tokens = prompt_tokens or 0
+    completion_tokens = completion_tokens or 0
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+    }
+
+
+# Statuses worth another attempt besides 5xx: 429 is the documented
+# rate-limit status (https://docs.ollama.com/api/errors), mainly relevant to
+# Ollama Cloud models. 408 / 409 are not documented for Ollama, so they stay
+# fail-fast like every other 4xx.
+_RETRYABLE_OLLAMA_4XX_STATUS_CODES = frozenset({429})
+
+# Transport failures ollama.AsyncClient lets through unwrapped (it converts only
+# httpx.ConnectError, into the builtin ConnectionError). NetworkError covers a
+# read/write failing on an established connection; RemoteProtocolError is the
+# server closing the connection without a complete response -- what the client
+# sees when the `ollama serve` process itself dies mid-request.
+_RETRYABLE_OLLAMA_TRANSPORT_ERRORS = (
+    ConnectionError,
+    httpx.TimeoutException,
+    httpx.NetworkError,
+    httpx.RemoteProtocolError,
+)
+
+
+def _is_retryable_ollama_response_error(exc: BaseException) -> bool:
+    """True for an ``ollama.ResponseError`` with a 5xx or 429 status.
+
+    The Ollama server itself can fail mid-request -- its llama-server runner
+    subprocess dying under memory pressure from a large embedding batch is
+    the common case -- and reports that as an HTTP 500 whose body is the
+    runner's own error text (e.g. "Post http://127.0.0.1:PORT/embedding:
+    EOF"). ``ollama.AsyncClient`` converts that into
+    ``ollama.ResponseError(body, status_code=500)``, not a raw connection
+    exception, so this has to read the status code rather than rely on
+    exception type alone. Any other 4xx (bad model name, bad request) is a
+    caller error, not a transient one, and must not be retried.
+
+    A 429 is retried without distinguishing a short throttle from an exhausted
+    Ollama Cloud usage allowance: the docs give no field to tell them apart,
+    and the cost of a wrong retry is bounded at the two backoff waits.
+    """
+    if not isinstance(exc, ollama.ResponseError):
+        return False
+    status = exc.status_code
+    return status >= 500 or status in _RETRYABLE_OLLAMA_4XX_STATUS_CODES
+
+
 @retry(
     stop=stop_after_attempt(3),
     wait=wait_exponential(multiplier=1, min=4, max=10),
-    retry=retry_if_exception_type(
-        (RateLimitError, APIConnectionError, APITimeoutError)
+    # Same transient set as ollama_embed: see _RETRYABLE_OLLAMA_TRANSPORT_ERRORS
+    # and _is_retryable_ollama_response_error.
+    retry=(
+        retry_if_exception_type(
+            (RateLimitError, APIConnectionError, APITimeoutError)
+            + _RETRYABLE_OLLAMA_TRANSPORT_ERRORS
+        )
+        | retry_if_exception(_is_retryable_ollama_response_error)
     ),
+    # Surface the last attempt's own error (e.g. "Failed to connect to
+    # Ollama...") instead of an opaque tenacity.RetryError.
+    reraise=True,
 )
 async def _ollama_model_if_cache(
     model,
@@ -181,9 +270,17 @@ async def _ollama_model_if_cache(
     history_messages=[],
     enable_cot: bool = False,
     image_inputs: list[Any] | None = None,
+    token_tracker: Any | None = None,
     **kwargs,
 ) -> Union[str, AsyncIterator[str]]:
     """Call Ollama chat API with OpenAI-style structured-output compatibility.
+
+    ``token_tracker`` matches the OpenAI binding's contract: an object with
+    ``add_usage(dict)``, called once per completed call with the counts Ollama
+    reports. It has to be an explicit parameter rather than a ``kwargs`` key,
+    because everything left in ``kwargs`` is forwarded verbatim to
+    ``AsyncClient.chat()``, which declares no ``**kwargs`` -- an unconsumed
+    ``token_tracker`` is a ``TypeError`` on the wire call, not a no-op.
 
     Structured output note:
     - This adapter accepts OpenAI-style ``response_format`` and translates it
@@ -209,8 +306,10 @@ async def _ollama_model_if_cache(
             kwargs["options"] = options.model_copy(update={"num_predict": max_tokens})
     # Deprecation shims: map legacy boolean flags to response_format only when
     # an explicit response_format was not supplied by the caller.
+    keyword_extraction = kwargs.pop("keyword_extraction", False)
+    entity_extraction = kwargs.pop("entity_extraction", False)
     if kwargs.get("response_format") is None:
-        if kwargs.pop("entity_extraction", False):
+        if entity_extraction:
             warnings.warn(
                 "_ollama_model_if_cache(entity_extraction=True) is deprecated; "
                 "pass response_format={'type': 'json_object'} instead.",
@@ -218,7 +317,7 @@ async def _ollama_model_if_cache(
                 stacklevel=2,
             )
             kwargs["response_format"] = {"type": "json_object"}
-        elif kwargs.pop("keyword_extraction", False):
+        elif keyword_extraction:
             warnings.warn(
                 "_ollama_model_if_cache(keyword_extraction=True) is deprecated; "
                 "pass response_format={'type': 'json_object'} instead.",
@@ -226,10 +325,6 @@ async def _ollama_model_if_cache(
                 stacklevel=2,
             )
             kwargs["response_format"] = {"type": "json_object"}
-    else:
-        # response_format was supplied explicitly; drop legacy flags silently.
-        kwargs.pop("entity_extraction", None)
-        kwargs.pop("keyword_extraction", None)
 
     _normalize_ollama_response_format(kwargs)
 
@@ -250,9 +345,8 @@ async def _ollama_model_if_cache(
         kwargs["options"] = {k: v for k, v in options.items() if k != "think"}
 
     host = kwargs.pop("host", None)
-    timeout = kwargs.pop("timeout", None)
-    if timeout == 0:
-        timeout = None
+    # <= 0 or unset: None, which is the Ollama client's own default.
+    timeout = provider_timeout(kwargs.pop("timeout", None))
     kwargs.pop("hashing_kv", None)
     api_key = kwargs.pop("api_key", None)
     # fallback to environment variable when not provided explicitly
@@ -268,7 +362,9 @@ async def _ollama_model_if_cache(
     host = _coerce_host_for_cloud_model(host, model)
 
     ollama_client = ollama.AsyncClient(host=host, timeout=timeout, headers=headers)
-
+    # This function closes the client on every exit except a successful stream
+    # setup, which hands it to inner(): that generator's finally closes it.
+    stream_owns_client = False
     try:
         messages = []
         if system_prompt:
@@ -287,9 +383,30 @@ async def _ollama_model_if_cache(
             """cannot cache stream response and process reasoning"""
 
             async def inner():
+                usage_counts = None
                 try:
                     async for chunk in response:
+                        if token_tracker:
+                            # The terminal chunk (done=true) is the one carrying
+                            # the counters; earlier chunks have none. Keep the
+                            # last set seen rather than assuming which chunk it
+                            # is. Guarded so an untracked stream does not pay
+                            # the lookup once per token.
+                            chunk_usage = _ollama_usage_counts(chunk)
+                            if chunk_usage is not None:
+                                usage_counts = chunk_usage
                         yield chunk["message"]["content"]
+                    # After the loop, inside the try: a consumer that
+                    # disconnects mid-stream (GeneratorExit) is not billed,
+                    # matching the OpenAI binding. The Gemini binding accounts
+                    # in a `finally` and does bill a disconnect; the two
+                    # upstream bindings already disagree, and this follows the
+                    # one whose usage semantics this file otherwise mirrors.
+                    if token_tracker and usage_counts is not None:
+                        token_tracker.add_usage(usage_counts)
+                        logger.debug(f"Streaming token usage: {usage_counts}")
+                    elif token_tracker:
+                        logger.debug("No usage information in Ollama stream response")
                 except Exception as e:
                     logger.error(f"Error in stream response: {str(e)}")
                     raise
@@ -300,9 +417,22 @@ async def _ollama_model_if_cache(
                     except Exception as close_error:
                         logger.warning(f"Failed to close Ollama client: {close_error}")
 
+            stream_owns_client = True
             return inner()
         else:
             model_response = response["message"]["content"]
+
+            # Account before the truncation checks below: the request burned
+            # its budget whether or not the output turned out to be usable, and
+            # the empty-and-cut-off case that raises is exactly the one that
+            # spent it. Matches the OpenAI binding, which counts usage before
+            # its own empty-response validation.
+            if token_tracker:
+                usage_counts = _ollama_usage_counts(response)
+                if usage_counts is not None:
+                    token_tracker.add_usage(usage_counts)
+                else:
+                    logger.debug("No usage information in Ollama response")
 
             """
             If the model also wraps its thoughts in a specific tag,
@@ -320,7 +450,7 @@ async def _ollama_model_if_cache(
                     # Empty AND cut off: nothing was generated at all, which is
                     # structurally broken rather than merely short. Returning ""
                     # here indexed an empty knowledge graph and still reported
-                    # the document PROCESSED (issue #3601 gap 4, seen with
+                    # the document PROCESSED (seen with
                     # thinking models burning the whole num_predict budget on
                     # the reasoning trace). Raise like the OpenAI binding does,
                     # so the document ends FAILED and stays retryable.
@@ -355,26 +485,13 @@ async def _ollama_model_if_cache(
                 model_response = TruncatedResponse(model_response)
 
             return model_response
-    except Exception as e:
-        try:
-            await ollama_client._client.aclose()
-            logger.debug("Successfully closed Ollama client after exception")
-        except Exception as close_error:
-            logger.warning(
-                f"Failed to close Ollama client after exception: {close_error}"
-            )
-        raise e
     finally:
-        if not stream:
+        if not stream_owns_client:
             try:
                 await ollama_client._client.aclose()
-                logger.debug(
-                    "Successfully closed Ollama client for non-streaming response"
-                )
+                logger.debug("Successfully closed Ollama client")
             except Exception as close_error:
-                logger.warning(
-                    f"Failed to close Ollama client in finally block: {close_error}"
-                )
+                logger.warning(f"Failed to close Ollama client: {close_error}")
 
 
 async def ollama_model_complete(
@@ -384,8 +501,10 @@ async def ollama_model_complete(
     enable_cot: bool = False,
     keyword_extraction=False,
     entity_extraction=False,
+    token_tracker: Any | None = None,
     **kwargs,
 ) -> Union[str, AsyncIterator[str]]:
+    apply_llm_timeout(kwargs)
     # Forward legacy extraction flags as kwargs so _ollama_model_if_cache can
     # emit a single DeprecationWarning with the correct stack frame.
     if keyword_extraction:
@@ -393,12 +512,17 @@ async def ollama_model_complete(
     if entity_extraction:
         kwargs.setdefault("entity_extraction", True)
     model_name = kwargs["hashing_kv"].global_config["llm_model_name"]
+    # Declared and forwarded by name rather than left to ride in **kwargs: this
+    # is the entry point the API server binds and the one library users read,
+    # so the parameter has to be visible in its signature. The OpenAI binding's
+    # wrappers do the same.
     return await _ollama_model_if_cache(
         model_name,
         prompt,
         system_prompt=system_prompt,
         history_messages=history_messages,
         enable_cot=enable_cot,
+        token_tracker=token_tracker,
         **kwargs,
     )
 
@@ -409,6 +533,24 @@ async def ollama_model_complete(
     model_name="bge-m3:latest",
     supports_asymmetric=True,
 )
+@retry(
+    stop=stop_after_attempt(3),
+    wait=wait_exponential(multiplier=1, min=4, max=10),
+    # Transport errors: see _RETRYABLE_OLLAMA_TRANSPORT_ERRORS. Its
+    # httpx.TimeoutException member fires on the client ``timeout``, which
+    # defaults to LightRAG's embedding timeout inside a LightRAG call. With
+    # none set (0, or outside a LightRAG call) the outer embedding worker's
+    # ``wait_for`` is the only deadline, and it cancels this whole retry loop
+    # rather than one attempt.
+    # ollama.ResponseError(5xx / 429): see _is_retryable_ollama_response_error.
+    retry=(
+        retry_if_exception_type(_RETRYABLE_OLLAMA_TRANSPORT_ERRORS)
+        | retry_if_exception(_is_retryable_ollama_response_error)
+    ),
+    # Surface the last attempt's own error (e.g. "... EOF (status code: 500)")
+    # instead of an opaque tenacity.RetryError in the document's error_msg.
+    reraise=True,
+)
 async def ollama_embed(
     texts: list[str],
     embed_model: str = "bge-m3:latest",
@@ -417,6 +559,7 @@ async def ollama_embed(
     query_prefix: str | None = None,
     document_prefix: str | None = None,
     embedding_dim: int | None = None,
+    token_tracker: Any | None = None,
     **kwargs,
 ) -> np.ndarray:
     """Generate embeddings using Ollama's API.
@@ -435,10 +578,18 @@ async def ollama_embed(
         query_prefix: Optional prefix to prepend to texts when context="query" (e.g., "search_query: ").
         document_prefix: Optional prefix to prepend to texts when context="document" (e.g., "search_document: ").
         embedding_dim: Optional target dimension. When set, forwarded to Ollama's
-            embed API so the model actually returns a vector of that size. Kept as
-            the last named parameter (before **kwargs) so existing positional
-            callers of the pre-existing parameters are unaffected.
-        **kwargs: Additional arguments passed to the Ollama client.
+            embed API so the model actually returns a vector of that size. New
+            named parameters are appended after the existing ones rather than
+            inserted among them, so positional callers stay unaffected.
+        token_tracker: Optional token usage tracker, as on the LLM path. Ollama
+            reports ``prompt_eval_count`` for an embed call and no
+            ``eval_count``, so a tracked embedding contributes prompt tokens
+            only.
+        **kwargs: Additional arguments passed to the Ollama client. A
+            ``timeout`` (seconds) here is the client's request timeout; without
+            one, LightRAG's ``default_embedding_timeout`` applies inside a
+            LightRAG embedding call. 0 or a negative value, or no timeout
+            outside one, keeps the Ollama client's default.
 
     Returns:
         A numpy array of embeddings, one per input text.
@@ -467,7 +618,7 @@ async def ollama_embed(
         headers["Authorization"] = f"Bearer {api_key}"
 
     host = kwargs.pop("host", None)
-    timeout = kwargs.pop("timeout", None)
+    timeout = embedding_timeout(kwargs.pop("timeout", None))
 
     host = _coerce_host_for_cloud_model(host, embed_model)
 
@@ -479,17 +630,16 @@ async def ollama_embed(
         if embedding_dim is not None:
             embed_kwargs["dimensions"] = embedding_dim
         data = await ollama_client.embed(**embed_kwargs)
+        usage_counts = _ollama_usage_counts(data)
+        if token_tracker and usage_counts is not None:
+            token_tracker.add_usage(usage_counts)
+        # For the embedding token counter check; a no-op unless one is running.
+        if usage_counts is not None:
+            report_embedding_usage(usage_counts.get("prompt_tokens"))
         return np.array(data["embeddings"])
     except Exception as e:
         logger.error(f"Error in ollama_embed: {str(e)}")
-        try:
-            await ollama_client._client.aclose()
-            logger.debug("Successfully closed Ollama client after exception in embed")
-        except Exception as close_error:
-            logger.warning(
-                f"Failed to close Ollama client after exception in embed: {close_error}"
-            )
-        raise e
+        raise
     finally:
         try:
             await ollama_client._client.aclose()

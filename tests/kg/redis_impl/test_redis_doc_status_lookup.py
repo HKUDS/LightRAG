@@ -13,6 +13,7 @@ import json
 from unittest.mock import MagicMock
 
 import pytest
+from redis.exceptions import ConnectionError as RedisConnectionError
 
 from lightrag.base import DocStatus
 
@@ -52,7 +53,7 @@ def redis_doc_status(monkeypatch):
     fake in-memory store. No network I/O occurs."""
     fake = FakeRedis()
 
-    # Stub out the connection pool factory so __post_init__ does not invoke
+    # Stub out the connection pool factory so initialize() does not invoke
     # the real redis-py ConnectionPool.from_url (which is lazy but still
     # parses URLs and caches state we don't want).
     monkeypatch.setattr(
@@ -63,7 +64,7 @@ def redis_doc_status(monkeypatch):
         "lightrag.kg.redis_impl.RedisConnectionManager.release_pool",
         lambda redis_url: None,
     )
-    # Swap the Redis client class used in __post_init__ so any call site that
+    # Swap the Redis client class used in initialize() so any call site that
     # reaches self._redis hits the fake.
     monkeypatch.setattr(
         "lightrag.kg.redis_impl.Redis", lambda connection_pool=None, **_: fake
@@ -77,7 +78,11 @@ def redis_doc_status(monkeypatch):
         embedding_func=_DummyEmbeddingFunc(),
         workspace="test",
     )
-    storage._initialized = True  # skip the real ping in initialize()
+    # The constructor no longer connects, so stand in for initialize():
+    # attach the fake client and mark the storage ready (skips the real ping).
+    storage._pool = MagicMock(name="fake_pool")
+    storage._redis = fake
+    storage._initialized = True
     return storage
 
 
@@ -87,6 +92,30 @@ def _store_raw(storage, doc_id: str, payload: dict) -> None:
     a content_hash field)."""
     key = f"{storage.final_namespace}:{doc_id}"
     storage._redis.store[key] = json.dumps(payload)
+
+
+async def test_get_by_id_reraises_redis_error_after_retry_limit(
+    redis_doc_status, monkeypatch
+):
+    from lightrag.kg.redis_impl import RETRY_ATTEMPTS, RedisDocStatusStorage
+
+    attempts = 0
+
+    async def failing_get(_key):
+        nonlocal attempts
+        attempts += 1
+        raise RedisConnectionError("connection lost")
+
+    async def no_sleep(_delay):
+        pass
+
+    monkeypatch.setattr(redis_doc_status._redis, "get", failing_get)
+    monkeypatch.setattr(RedisDocStatusStorage.get_by_id.retry, "sleep", no_sleep)
+
+    with pytest.raises(RedisConnectionError):
+        await redis_doc_status.get_by_id("doc-1")
+
+    assert attempts == RETRY_ATTEMPTS
 
 
 async def test_get_doc_by_file_basename_returns_tuple_on_hit(redis_doc_status):

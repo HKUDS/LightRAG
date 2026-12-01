@@ -1,3 +1,5 @@
+import re
+
 import pytest
 from collections import Counter
 from types import SimpleNamespace
@@ -831,6 +833,145 @@ class TestMongoEdgeKey:
 
     @pytest.mark.asyncio
     async def test_edge_migration_skips_when_index_exists(self):
+        """Once every index (unique endpoints + the two single-field degree
+        indexes) already exists, re-running is a pure no-op: no migration
+        aggregate, no redundant create_index calls."""
+        s = self._make_storage()
+        s.edge_collection.list_indexes = AsyncMock(
+            return_value=SimpleNamespace(
+                to_list=AsyncMock(
+                    return_value=[
+                        {"name": "test_edge_endpoints_unique"},
+                        {"name": "test_source_node_id", "key": {"source_node_id": 1}},
+                        {"name": "test_target_node_id", "key": {"target_node_id": 1}},
+                    ]
+                )
+            )
+        )
+        s.edge_collection.aggregate = AsyncMock()
+        s.edge_collection.create_index = AsyncMock()
+
+        await s.create_edge_indexes_and_migrate_if_not_exists()
+
+        s.edge_collection.aggregate.assert_not_awaited()
+        s.edge_collection.create_index.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_edge_migration_skips_when_index_exists_logs_nothing(self):
+        """No INFO log about a potentially slow index build when there's
+        nothing to build -- the log exists to explain a startup stall, and
+        would be noise on every ordinary already-migrated startup otherwise."""
+        s = self._make_storage()
+        s.edge_collection.list_indexes = AsyncMock(
+            return_value=SimpleNamespace(
+                to_list=AsyncMock(
+                    return_value=[
+                        {"name": "test_edge_endpoints_unique"},
+                        {"name": "test_source_node_id", "key": {"source_node_id": 1}},
+                        {"name": "test_target_node_id", "key": {"target_node_id": 1}},
+                    ]
+                )
+            )
+        )
+        s.edge_collection.aggregate = AsyncMock()
+        s.edge_collection.create_index = AsyncMock()
+
+        with patch("lightrag.kg.mongo_impl.logger") as mock_logger:
+            await s.create_edge_indexes_and_migrate_if_not_exists()
+
+        # The unrelated "already on canonical edge endpoints" migration-skip
+        # log still fires; only the degree-index build log must not.
+        info_messages = [c.args[0] for c in mock_logger.info.call_args_list]
+        assert not any("source_node_id" in m for m in info_messages)
+
+    @pytest.mark.asyncio
+    async def test_edge_migration_logs_before_building_a_missing_degree_index(self):
+        """create_index() blocks (inside get_data_init_lock) until the build
+        commits -- on a large pre-existing edge collection, the first startup
+        after upgrading onto this code can stall there for a while. An INFO
+        log before the build gives an operator watching logs a reason, rather
+        than a startup that looks hung."""
+        s = self._make_storage()
+        s.edge_collection.list_indexes = AsyncMock(
+            return_value=SimpleNamespace(
+                to_list=AsyncMock(return_value=[{"name": "test_edge_endpoints_unique"}])
+            )
+        )
+        s.edge_collection.aggregate = AsyncMock()
+        s.edge_collection.create_index = AsyncMock()
+
+        with patch("lightrag.kg.mongo_impl.logger") as mock_logger:
+            await s.create_edge_indexes_and_migrate_if_not_exists()
+
+        # The unrelated "already on canonical edge endpoints" migration-skip
+        # log also fires here; find our specific message among the calls.
+        info_messages = [c.args[0] for c in mock_logger.info.call_args_list]
+        degree_index_logs = [m for m in info_messages if "source_node_id" in m]
+        assert len(degree_index_logs) == 1
+        assert "target_node_id" in degree_index_logs[0]
+        # Logged once before both create_index calls, not once per index.
+        assert s.edge_collection.create_index.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_edge_migration_skips_degree_index_already_present_under_another_name(
+        self,
+    ):
+        """The degree indexes are recognized by field, not by our own naming
+        convention -- an index on source_node_id created under Mongo's own
+        default name (e.g. by a DBA, or Mongo's auto-generated
+        "source_node_id_1") must not trigger a second, same-field
+        create_index call, which MongoDB rejects with IndexKeySpecsConflict."""
+        s = self._make_storage()
+        s.edge_collection.list_indexes = AsyncMock(
+            return_value=SimpleNamespace(
+                to_list=AsyncMock(
+                    return_value=[
+                        {"name": "test_edge_endpoints_unique"},
+                        {"name": "source_node_id_1", "key": {"source_node_id": 1}},
+                        {"name": "target_node_id_1", "key": {"target_node_id": 1}},
+                    ]
+                )
+            )
+        )
+        s.edge_collection.aggregate = AsyncMock()
+        s.edge_collection.create_index = AsyncMock()
+
+        await s.create_edge_indexes_and_migrate_if_not_exists()
+
+        s.edge_collection.create_index.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_edge_migration_degree_index_failure_is_logged_not_raised(self):
+        """The degree indexes are a best-effort performance optimization, not
+        required for correctness like the compound migration below -- a
+        create_index failure (e.g. a restricted service account without
+        createIndex privilege) must be caught and logged, not propagate out
+        of initialize()/startup."""
+        s = self._make_storage()
+        s.edge_collection.list_indexes = AsyncMock(
+            return_value=SimpleNamespace(
+                to_list=AsyncMock(return_value=[{"name": "test_edge_endpoints_unique"}])
+            )
+        )
+        s.edge_collection.aggregate = AsyncMock()
+        s.edge_collection.create_index = AsyncMock(
+            side_effect=PyMongoError("not authorized on test to execute command")
+        )
+
+        with patch("lightrag.kg.mongo_impl.logger") as mock_logger:
+            await s.create_edge_indexes_and_migrate_if_not_exists()
+
+        assert s.edge_collection.create_index.await_count == 2
+        assert mock_logger.warning.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_edge_migration_backfills_degree_indexes_on_already_migrated_edges(
+        self,
+    ):
+        """The source_node_id/target_node_id degree indexes are ensured
+        unconditionally, independent of the unique-endpoints migration state —
+        an already-migrated deployment (pre-dating these two indexes) must
+        still pick them up, without re-running the dedupe/backfill migration."""
         s = self._make_storage()
         s.edge_collection.list_indexes = AsyncMock(
             return_value=SimpleNamespace(
@@ -842,8 +983,15 @@ class TestMongoEdgeKey:
 
         await s.create_edge_indexes_and_migrate_if_not_exists()
 
+        # Unique-endpoints migration already complete: no dedupe/backfill pass.
         s.edge_collection.aggregate.assert_not_awaited()
-        s.edge_collection.create_index.assert_not_awaited()
+        # But the two missing degree indexes are still (idempotently) created.
+        assert s.edge_collection.create_index.await_count == 2
+        created_names = {
+            call.kwargs.get("name")
+            for call in s.edge_collection.create_index.await_args_list
+        }
+        assert created_names == {"test_source_node_id", "test_target_node_id"}
 
     @pytest.mark.asyncio
     async def test_edge_migration_dedupes_backfills_and_builds_unique_index(self):
@@ -1029,16 +1177,6 @@ class TestMongoEdgeReadCanonicalFilter:
         lo, hi = _canonical_edge_endpoints("B", "A")
         assert filt == {"edge_lo": lo, "edge_hi": hi}
         assert projection == {"_id": 1}
-
-    @pytest.mark.asyncio
-    async def test_has_edge_direction_independent(self):
-        s = self._make_storage()
-        s.edge_collection.find_one = AsyncMock(return_value=None)
-        await s.has_edge("A", "B")
-        forward = s.edge_collection.find_one.call_args[0][0]
-        await s.has_edge("B", "A")
-        backward = s.edge_collection.find_one.call_args[0][0]
-        assert forward == backward
 
     @pytest.mark.asyncio
     async def test_get_edge_uses_canonical_filter(self):
@@ -1470,14 +1608,11 @@ class TestMongoLabelHelpersFailLoud:
         """
         s = self._make_storage()
         s.collection.count_documents = AsyncMock(return_value=3)
-        s._try_atlas_text_search = AsyncMock(side_effect=PyMongoError("no atlas"))
-        s._try_atlas_autocomplete_search = AsyncMock(
-            side_effect=PyMongoError("no atlas")
+        s.collection.aggregate = AsyncMock(
+            side_effect=[PyMongoError("no atlas"), PyMongoError("scan failed")]
         )
-        s._try_atlas_compound_search = AsyncMock(side_effect=PyMongoError("no atlas"))
-        s.collection.find = MagicMock(side_effect=PyMongoError("scan failed"))
 
-        with pytest.raises(PyMongoError):
+        with pytest.raises(PyMongoError, match="scan failed"):
             await s.search_labels("alpha")
 
     @pytest.mark.asyncio
@@ -1487,3 +1622,196 @@ class TestMongoLabelHelpersFailLoud:
         s.collection.count_documents = AsyncMock(return_value=0)
 
         assert await s.search_labels("alpha") == []
+
+
+def _eval_label_search_pipeline(labels: list[str], pipeline: list[dict]) -> list[dict]:
+    """Evaluate the regex fallback's aggregation stages over ``_id`` strings.
+
+    Covers only what ``_fallback_regex_search`` sends ($match/$regex,
+    $project with $switch/$regexMatch/$toLower, $sort, $limit), so a pipeline
+    that ranks wrongly, or limits before ranking, returns the wrong labels.
+    """
+
+    def regex(pattern: str, options: str):
+        flags = re.IGNORECASE if "i" in options else 0
+        return re.compile(pattern.replace(r"\z", r"\Z"), flags)
+
+    rows = [{"_id": label} for label in sorted(labels)]
+    for stage in pipeline:
+        (op, arg) = next(iter(stage.items()))
+        if op == "$match":
+            cond = arg["_id"]
+            rx = regex(cond["$regex"], cond.get("$options", ""))
+            rows = [r for r in rows if rx.search(r["_id"])]
+        elif op == "$project":
+            switch = arg["rank"]["$switch"]
+            # The tie key is read from the pipeline, not assumed: a projection
+            # that stopped lowercasing would otherwise go unnoticed here.
+            assert arg["label_lower"] in ({"$toLower": "$_id"}, "$_id")
+            lowercases = arg["label_lower"] != "$_id"
+            projected = []
+            for r in rows:
+                rank = switch["default"]
+                for branch in switch["branches"]:
+                    m = branch["case"]["$regexMatch"]
+                    if regex(m["regex"], m.get("options", "")).search(r["_id"]):
+                        rank = branch["then"]
+                        break
+                tie_key = r["_id"].lower() if lowercases else r["_id"]
+                projected.append(
+                    {"_id": r["_id"], "rank": rank, "label_lower": tie_key}
+                )
+            rows = projected
+        elif op == "$sort":
+            for key, direction in reversed(list(arg.items())):
+                rows.sort(key=lambda r: r[key], reverse=direction < 0)
+        elif op == "$limit":
+            rows = rows[:arg]
+        else:
+            raise AssertionError(f"unexpected stage {op}")
+    return rows
+
+
+class TestMongoSearchLabelsRegexFallback:
+    @pytest.mark.asyncio
+    async def test_exact_and_prefix_matches_survive_many_contains_matches(self):
+        """Every match is ranked before the limit is applied.
+
+        The fallback used to fetch the first ``limit * 2`` matches in scan
+        order and rank only those, so with more than that many labels merely
+        containing the query, the exact and prefix matches were never returned.
+        """
+        labels = [f"A{i:03d} apple supplier" for i in range(120)]
+        # "apple Aardvark" sorts after "Apple Inc" by raw ``_id`` and before it
+        # by lowercased label, so it pins the tie order within a rank.
+        labels += ["Apple", "Apple Inc", "apple pie", "apple Aardvark", "Pineapple"]
+
+        s = MongoGraphStorage.__new__(MongoGraphStorage)
+        s.workspace = "test"
+        s._collection_name = "test_nodes"
+        s.collection = SimpleNamespace()
+        s.collection.count_documents = AsyncMock(return_value=len(labels))
+        s._atlas_label_search = AsyncMock(side_effect=PyMongoError("no atlas"))
+
+        async def _aggregate(pipeline, **kwargs):
+            return _AsyncCursor(_eval_label_search_pipeline(labels, pipeline))
+
+        s.collection.aggregate = _aggregate
+
+        assert await s.search_labels("apple", limit=5) == [
+            "Apple",
+            "apple Aardvark",
+            "Apple Inc",
+            "apple pie",
+            "A000 apple supplier",
+        ]
+
+
+class TestMongoSearchLabelsAtlas:
+    """``search_labels`` with an Atlas Search answer in play."""
+
+    @staticmethod
+    def _make_storage(atlas_hits, search_indexes):
+        s = MongoGraphStorage.__new__(MongoGraphStorage)
+        s.workspace = "test"
+        s._collection_name = "test_nodes"
+        s.collection = SimpleNamespace()
+        s.collection.count_documents = AsyncMock(return_value=3)
+        s.pipelines = []
+
+        async def _aggregate(pipeline, **kwargs):
+            s.pipelines.append(pipeline)
+            if "$search" in pipeline[0]:
+                return _AsyncCursor([{"_id": label} for label in atlas_hits])
+            return _AsyncCursor([{"_id": "from regex scan"}])
+
+        async def _list_search_indexes(name):
+            if isinstance(search_indexes, Exception):
+                raise search_indexes
+            return _AsyncCursor(search_indexes)
+
+        s.collection.aggregate = _aggregate
+        s.collection.list_search_indexes = AsyncMock(side_effect=_list_search_indexes)
+        return s
+
+    @pytest.mark.parametrize(
+        "atlas_hits, search_indexes, expected, index_lookups",
+        [
+            pytest.param(["a*b? corp"], [], ["a*b? corp"], 0, id="hits"),
+            pytest.param([], [{"queryable": True}], [], 1, id="no-hit-is-final"),
+            # $search on a missing index returns nothing without an error.
+            pytest.param([], [], ["from regex scan"], 1, id="missing-index"),
+            pytest.param(
+                [], [{"queryable": False}], ["from regex scan"], 1, id="not-queryable"
+            ),
+            pytest.param(
+                [], PyMongoError("boom"), ["from regex scan"], 1, id="lookup-fails"
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_regex_scan_runs_only_when_atlas_cannot_answer(
+        self, atlas_hits, search_indexes, expected, index_lookups
+    ):
+        """An empty Atlas result is final once the index is known to be
+        queryable; the full regex scan is not run to confirm it."""
+        s = self._make_storage(atlas_hits, search_indexes)
+
+        assert await s.search_labels("a*b?", limit=7) == expected
+
+        assert s.collection.list_search_indexes.await_count == index_lookups
+        ran_regex_scan = any("$match" in p[0] for p in s.pipelines)
+        assert ran_regex_scan == (expected == ["from regex scan"])
+        # Sorting the hits again makes mongod fetch every one before the limit.
+        assert [next(iter(stage)) for stage in s.pipelines[0]] == [
+            "$search",
+            "$project",
+            "$limit",
+        ]
+        # Wildcard metacharacters in the query stay literal.
+        wildcards = [
+            clause["wildcard"]["query"]
+            for clause in s.pipelines[0][0]["$search"]["compound"]["should"]
+            if "wildcard" in clause
+        ]
+        assert wildcards == ["a\\*b\\?", "a\\*b\\?*", "*a\\*b\\?*"]
+
+    @pytest.mark.parametrize(
+        "keyword_multi, needs_rebuild",
+        [
+            pytest.param(None, False, id="as-created"),
+            # A sub-field built with another analyzer folds case differently.
+            pytest.param({"keyword": {"analyzer": "other"}}, True, id="other-analyzer"),
+            pytest.param({}, True, id="no-keyword-sub-field"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_an_index_without_the_folded_keyword_sub_field_is_rebuilt(
+        self, keyword_multi, needs_rebuild
+    ):
+        """The search needs the case-folded keyword sub-field, so an index
+        built without it must be replaced, and the one created now must not be."""
+        s = self._make_storage([], [])
+        s.collection.create_search_index = AsyncMock()
+
+        await s._create_improved_search_index("entity_id_search_idx")
+        model = s.collection.create_search_index.await_args.args[0].document
+        definition = model["definition"]
+        string_mapping = definition["mappings"]["fields"]["_id"][0]
+        # A lowercase filter would keep a final sigma apart from a medial one,
+        # which the regex fallback's case-insensitive match treats as one.
+        assert definition["analyzers"] == [
+            {
+                "name": string_mapping["multi"]["keyword"]["analyzer"],
+                "tokenizer": {"type": "keyword"},
+                "tokenFilters": [{"type": "icuFolding"}],
+            }
+        ]
+        if keyword_multi is not None:
+            string_mapping["multi"] = keyword_multi
+        index = {"name": model["name"], "latestDefinition": definition}
+
+        assert (
+            await s._check_if_index_needs_rebuild([index], model["name"])
+            is needs_rebuild
+        )

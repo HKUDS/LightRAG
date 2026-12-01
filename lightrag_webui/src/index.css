@@ -1,7 +1,64 @@
-@import 'tailwindcss';
+/* Automatic source detection is off: it follows git ignore rules, so the
+   same tree scanned more files and emitted ~146 KB more utilities when it sat
+   under a path an ENCLOSING repository ignores, failing the first-load budget.
+   The `@source` lines below are the complete list of files whose classes
+   count; a new place that writes class names must be added there. */
+@import 'tailwindcss' source(none);
 
 @plugin 'tailwindcss-animate';
 @plugin 'tailwind-scrollbar';
+/* The `prose` tier the Markdown surfaces are written against: the login
+   page's user-agreement dialog, the customized welcome / query-empty texts
+   and the chat messages all carry `prose dark:prose-invert`. Tailwind v4
+   does not read `tailwind.config.js` unless it is pointed at it, so the
+   plugin has to be registered here — without this line every one of those
+   classes resolves to nothing and the Markdown renders as unstyled text
+   with no heading sizes, list markers, table rules or vertical rhythm. */
+@plugin '@tailwindcss/typography';
+
+/* The typography plugin wraps inline code in literal backticks through
+   `content`. Every Markdown surface here renders `code` as a styled chip
+   (the chat's own <code> classes, the prose tier's monospace run), so the
+   quoting is duplicate punctuation the reader has to look past. Unlayered on
+   purpose: plugin rules live in the `components` layer, and an unlayered
+   rule beats them without a specificity fight. */
+.prose code::before,
+.prose code::after {
+  content: '';
+}
+
+/* Markdown whose colors must come from the CONTAINER, not from the prose
+   palette. A chat bubble picks its text color by role — the user's is
+   `text-primary-foreground` on `bg-primary` — but prose paints headings,
+   bold, links, code and quotes with its own body-tier colors, which were
+   chosen against the page background and not against that bubble: on the
+   primary bubble they land near-black in light mode and near-white in dark,
+   i.e. invisible. Pointing the palette at `currentColor` restores plain
+   inheritance for exactly those runs, leaving the typography (sizes, weights,
+   spacing) untouched.
+
+   Unlayered on purpose: it has to outrank both `.prose` and `.prose-invert`,
+   which the plugin emits in the `components` layer. */
+.prose-inherit-color {
+  --tw-prose-body: currentColor;
+  --tw-prose-headings: currentColor;
+  --tw-prose-lead: currentColor;
+  --tw-prose-links: currentColor;
+  --tw-prose-bold: currentColor;
+  --tw-prose-counters: currentColor;
+  --tw-prose-bullets: currentColor;
+  --tw-prose-quotes: currentColor;
+  --tw-prose-captions: currentColor;
+  --tw-prose-kbd: currentColor;
+  --tw-prose-code: currentColor;
+  --tw-prose-pre-code: currentColor;
+  /* Rules and borders keep the same relationship to the text they separate
+     as the bubble's own `border-primary-foreground/30` footnote rule. */
+  --tw-prose-hr: color-mix(in oklab, currentColor 30%, transparent);
+  --tw-prose-quote-borders: color-mix(in oklab, currentColor 30%, transparent);
+  --tw-prose-th-borders: color-mix(in oklab, currentColor 30%, transparent);
+  --tw-prose-td-borders: color-mix(in oklab, currentColor 30%, transparent);
+}
 
 @source '../index.html';
 @source './**/*.{ts,tsx}';
@@ -9,6 +66,9 @@
 @custom-variant dark (&:is(.dark *));
 
 :root {
+  /* Tell the browser which palette native form controls and scrollbars
+     should render with; the .dark class below flips it. */
+  color-scheme: light;
   --background: hsl(0 0% 100%);
   --foreground: hsl(240 10% 3.9%);
   --card: hsl(0 0% 100%);
@@ -23,7 +83,10 @@
   --muted-foreground: hsl(240 3.8% 46.1%);
   --accent: hsl(240 4.8% 95.9%);
   --accent-foreground: hsl(240 5.9% 10%);
-  --destructive: hsl(0 84.2% 60.2%);
+  /* Dark enough for the 98% foreground to reach WCAG AA (4.5:1) on it —
+     including the /80 hover tint — and for the token itself to read as text
+     on --background. */
+  --destructive: hsl(0 72% 41%);
   --destructive-foreground: hsl(0 0% 98%);
   --border: hsl(240 5.9% 90%);
   --input: hsl(240 5.9% 90%);
@@ -45,6 +108,7 @@
 }
 
 .dark {
+  color-scheme: dark;
   --background: hsl(240 10% 3.9%);
   --foreground: hsl(0 0% 98%);
   --card: hsl(240 10% 3.9%);
@@ -59,8 +123,11 @@
   --muted-foreground: hsl(240 5% 64.9%);
   --accent: hsl(240 3.7% 15.9%);
   --accent-foreground: hsl(0 0% 98%);
-  --destructive: hsl(0 62.8% 30.6%);
-  --destructive-foreground: hsl(0 0% 98%);
+  /* Light enough to read as text on the near-black --background (Alert);
+     the foreground flips to near-black so Badge/Button text stays AA on it,
+     including the /80 hover tint. */
+  --destructive: hsl(0 70% 72%);
+  --destructive-foreground: hsl(0 0% 9%);
   --border: hsl(240 3.7% 15.9%);
   --input: hsl(240 3.7% 15.9%);
   --ring: hsl(240 4.9% 83.9%);
@@ -151,6 +218,47 @@
 
   ::-webkit-scrollbar-track {
     background-color: hsl(0 0% 0%);
+  }
+}
+
+/* Reduced motion: stop looping and spatial movement, keep non-motion
+   feedback. Scoped overrides, NOT a blanket animation-duration reset (which
+   can make some animations more jarring). Unlayered rules beat Tailwind's
+   utilities layer; Radix Presence unmounts immediately when animation-name
+   computes to none, so dialogs/popovers still close. The !important lets the
+   universal selector outrank higher-specificity unlayered transition rules
+   (sonner does not rely on it: it ships its own prefers-reduced-motion block
+   for its toasts). Canvas/WebGL graph rendering is JS-driven and out of reach
+   of CSS. */
+@media (prefers-reduced-motion: reduce) {
+  /* Each utility is matched bare AND variant-qualified: the Radix wrappers
+     use data-[state=open]:animate-in / data-[state=closed]:animate-out,
+     whose class token is not .animate-in. */
+
+  /* Looping indicators complete one cycle, then hold still: a static spinner
+     icon still marks the pending state, so nothing is lost but the motion. */
+  .animate-spin,
+  .animate-pulse,
+  [class*=':animate-spin'],
+  [class*=':animate-pulse'] {
+    animation-iteration-count: 1;
+  }
+
+  /* Spatial enter/exit keyframes (zoom/slide) resolve straight to the final
+     state instead of moving; nothing is left hidden at opacity 0. */
+  .animate-in,
+  .animate-out,
+  [class*=':animate-in'],
+  [class*=':animate-out'] {
+    animation: none;
+  }
+
+  /* Transitions keep color/opacity/shadow feedback; movement becomes instant. */
+  *,
+  *::before,
+  *::after {
+    transition-property: color, background-color, border-color, opacity, box-shadow, fill,
+      stroke !important;
   }
 }
 

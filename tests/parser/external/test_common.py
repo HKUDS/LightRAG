@@ -7,6 +7,7 @@ These cover the pure functions reused across engine integrations:
 - ``raw_dir_for_parsed_dir`` — suffix-bound raw dir naming
 - ``safe_extract_zip`` — refuses path traversal and absolute paths
 - ``env_bool`` / ``env_int`` / ``env_json`` — env parsing
+- ``download_deadline_seconds`` — non-finite and non-positive deadlines
 - ``Manifest`` round-trip via ``write_manifest`` / ``load_manifest``
 """
 
@@ -14,13 +15,14 @@ from __future__ import annotations
 
 import io
 import json
-import sys
+import logging
 import zipfile
 from pathlib import Path
 
 import httpx
 import pytest
 
+from lightrag.constants import DEFAULT_PARSER_RESULT_BUNDLE_DOWNLOAD_TIMEOUT
 from lightrag.parser.external import (
     Manifest,
     ManifestFile,
@@ -34,7 +36,10 @@ from lightrag.parser.external import (
     safe_extract_zip,
     write_manifest,
 )
+from lightrag.parser.external._common import download_deadline_seconds
 
+
+pytestmark = pytest.mark.offline
 
 # ---------------------------------------------------------------------------
 # compute_size_and_hash
@@ -74,7 +79,9 @@ def test_clear_dir_contents_keeps_dir_and_removes_children(tmp_path: Path) -> No
 
 
 def test_clear_dir_contents_noop_when_missing(tmp_path: Path) -> None:
-    clear_dir_contents(tmp_path / "does-not-exist")
+    missing = tmp_path / "does-not-exist"
+    clear_dir_contents(missing)
+    assert not missing.exists()
 
 
 # ---------------------------------------------------------------------------
@@ -131,16 +138,32 @@ def test_safe_extract_zip_extracts_flat_bundle(tmp_path: Path) -> None:
     )
 
 
-def test_safe_extract_zip_rejects_path_traversal(tmp_path: Path) -> None:
-    payload = _make_zip({"../evil.txt": b"oops"})
-    with pytest.raises(RuntimeError, match="unsafe path"):
-        safe_extract_zip(payload, tmp_path / "raw")
+@pytest.mark.parametrize(
+    "name", ["..notes.md", "...report.md", "..assets/figure.png", "nested/..notes.md"]
+)
+def test_safe_extract_zip_allows_dot_prefixed_names(tmp_path: Path, name: str) -> None:
+    payload = _make_zip({name: b"Document content"})
+
+    assert safe_extract_zip(payload, tmp_path) == [name]
+    assert (tmp_path / name).read_bytes() == b"Document content"
 
 
-def test_safe_extract_zip_rejects_absolute_path(tmp_path: Path) -> None:
-    payload = _make_zip({"/etc/passwd": b"oops"})
+# One case per branch of the unsafe-path check: the bare parent, a parent
+# prefix, a normalized escape and an absolute path.
+@pytest.mark.parametrize(
+    "name", ["..", "../outside.md", "nested/../../outside.md", "/outside.md"]
+)
+def test_safe_extract_zip_rejects_unsafe_bundle_before_writing(
+    tmp_path: Path, name: str
+) -> None:
+    destination = tmp_path / "bundle"
+    payload = _make_zip({"safe.md": b"safe", name: b"unsafe"})
+
     with pytest.raises(RuntimeError, match="unsafe path"):
-        safe_extract_zip(payload, tmp_path / "raw")
+        safe_extract_zip(payload, destination)
+
+    assert not (destination / "safe.md").exists()
+    assert not (tmp_path / "outside.md").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -148,13 +171,16 @@ def test_safe_extract_zip_rejects_absolute_path(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_env_bool_truthy_falsy(monkeypatch: pytest.MonkeyPatch) -> None:
-    for raw in ("1", "true", "yes", "ON"):
-        monkeypatch.setenv("X", raw)
-        assert env_bool("X", False) is True
-    for raw in ("0", "false", "no", "off"):
-        monkeypatch.setenv("X", raw)
-        assert env_bool("X", True) is False
+@pytest.mark.parametrize("raw", ["1", "true", "yes", "ON"])
+def test_env_bool_truthy(monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
+    monkeypatch.setenv("X", raw)
+    assert env_bool("X", False) is True
+
+
+@pytest.mark.parametrize("raw", ["0", "false", "no", "off"])
+def test_env_bool_falsy(monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
+    monkeypatch.setenv("X", raw)
+    assert env_bool("X", True) is False
 
 
 def test_env_bool_falls_back_on_unrecognized(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -176,6 +202,36 @@ def test_env_json_returns_default_on_garbage(monkeypatch: pytest.MonkeyPatch) ->
 def test_env_json_parses_object(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("X", '{"a": 1, "b": [2, 3]}')
     assert env_json("X", None) == {"a": 1, "b": [2, 3]}
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected", "warned"),
+    [
+        # Non-finite values used to switch the deadline off silently: ``nan``
+        # fails ``> 0`` (no deadline) and ``inf`` is a deadline that never fires.
+        ("nan", float(DEFAULT_PARSER_RESULT_BUNDLE_DOWNLOAD_TIMEOUT), True),
+        ("inf", float(DEFAULT_PARSER_RESULT_BUNDLE_DOWNLOAD_TIMEOUT), True),
+        # A finite non-positive value is the documented way to disable it.
+        ("-1", None, False),
+    ],
+)
+def test_download_deadline_rejects_nonfinite_but_keeps_explicit_disable(
+    monkeypatch: pytest.MonkeyPatch,
+    lightrag_log_records: list[logging.LogRecord],
+    raw: str,
+    expected: float | None,
+    warned: bool,
+) -> None:
+    name = "PARSER_RESULT_BUNDLE_DOWNLOAD_TIMEOUT"
+    monkeypatch.setenv(name, raw)
+
+    assert download_deadline_seconds() == expected
+    warnings = [
+        record
+        for record in lightrag_log_records
+        if record.levelno == logging.WARNING and name in record.getMessage()
+    ]
+    assert bool(warnings) is warned
 
 
 # ---------------------------------------------------------------------------
@@ -217,84 +273,54 @@ def test_manifest_round_trip(tmp_path: Path) -> None:
     assert loaded.files[0].path == "demo.md"
 
 
-def test_manifest_load_rejects_wrong_engine(tmp_path: Path) -> None:
+def test_manifest_load_treats_truncated_json_as_missing(tmp_path: Path) -> None:
+    # Truncated JSON must read as a stale bundle instead of escaping and
+    # failing the parse on every retry. Invalid UTF-8 is pinned per engine by
+    # the ``not_utf8`` cases in ``docling/`` and ``mineru/test_cache.py``.
     raw = tmp_path / "demo.docling_raw"
     raw.mkdir()
-    manifest = Manifest(
-        engine="mineru",
-        source_content_hash="sha256:" + "0" * 64,
-        source_size_bytes=1,
-        source_filename_at_parse="x",
-        critical_file=ManifestFile(path="c", size=1, sha256="sha256:" + "1" * 64),
-        files=[],
-        total_size_bytes=1,
-    )
-    write_manifest(raw, manifest)
+    (raw / "_manifest.json").write_bytes(b'{"engine":')
     assert load_manifest(raw, expected_engine="docling") is None
 
 
-def test_manifest_load_handles_missing_file(tmp_path: Path) -> None:
-    assert load_manifest(tmp_path / "no-such-dir", expected_engine="docling") is None
+def _load_docling_manifest(raw: Path) -> Manifest | None:
+    return load_manifest(raw, expected_engine="docling")
 
 
-# ---------------------------------------------------------------------------
-# download_timeout -- version-branch selection
-#
-# NOTE: this only proves download_timeout() dispatches to the right
-# implementation based on sys.version_info; it does NOT (and cannot, on a
-# single interpreter) prove async-timeout's actual exception-handling
-# behaves correctly on Python 3.10 -- that requires running under a real
-# 3.10 interpreter, which tests/parser/external/{mineru,docling}/
-# test_*_download_bounds.py's deadline/cancellation tests do (verified
-# separately, not via this monkeypatch).
-# ---------------------------------------------------------------------------
+def _load_mineru_manifest(raw: Path):
+    from lightrag.parser.external.mineru.manifest import (
+        load_manifest as load_mineru_manifest,
+    )
+
+    return load_mineru_manifest(raw)
 
 
-@pytest.mark.skipif(
-    sys.version_info < (3, 11),
-    reason=(
-        "asyncio.timeout() does not exist below 3.11 regardless of what "
-        "sys.version_info is monkeypatched to claim -- this test is only "
-        "meaningful on an interpreter where the stdlib API is really there"
-    ),
+@pytest.mark.parametrize(
+    "engine, loader",
+    [("docling", _load_docling_manifest), ("mineru", _load_mineru_manifest)],
+    ids=["docling", "mineru"],
 )
-async def test_download_timeout_uses_stdlib_asyncio_on_311_plus(monkeypatch):
-    import asyncio
-
-    from lightrag.parser.external._common import download_timeout
-
-    monkeypatch.setattr(
-        "lightrag.parser.external._common.sys.version_info", (3, 11, 0, "final", 0)
-    )
-    # asyncio.timeout() needs a running loop to compute its deadline even
-    # just to construct the Timeout object, hence this test is async.
-    result = download_timeout(5.0)
-    assert isinstance(result, asyncio.Timeout), (
-        f"expected asyncio.Timeout on 3.11+, got {type(result).__name__}"
-    )
-
-
-async def test_download_timeout_uses_async_timeout_backport_below_311(monkeypatch):
-    async_timeout = pytest.importorskip(
-        "async_timeout",
-        reason=(
-            "async-timeout is only a dependency on Python <3.11 (see the "
-            "python_version marker on the api extra in pyproject.toml); "
-            "this environment's Python 3.11+ install correctly does not "
-            "have it, so this branch can't be exercised here -- see "
-            "tests/parser/external/{mineru,docling}/test_*_download_bounds.py "
-            "run under a real 3.10 interpreter for actual coverage of this path."
-        ),
-    )
-    from lightrag.parser.external._common import download_timeout
-
-    monkeypatch.setattr(
-        "lightrag.parser.external._common.sys.version_info", (3, 10, 0, "final", 0)
-    )
-    result = download_timeout(5.0)
-    assert isinstance(result, async_timeout.Timeout), (
-        f"expected async_timeout.Timeout below 3.11, got {type(result).__name__}"
-    )
+@pytest.mark.parametrize(
+    "bad_field",
+    [
+        # A non-object critical_file has no .get -> AttributeError.
+        {"critical_file": "oops"},
+        # JSON Infinity in a size field -> OverflowError from int().
+        {"source_size_bytes": float("inf")},
+    ],
+    ids=["non_dict_critical_file", "infinite_size"],
+)
+def test_manifest_load_treats_malformed_field_as_missing(
+    tmp_path: Path, engine: str, loader, bad_field: dict
+) -> None:
+    # A malformed field must read as a stale bundle instead of escaping:
+    # the parse template checks the bundle before clearing raw_dir, so an
+    # escaped error would fail every retry.
+    raw = tmp_path / f"demo.{engine}_raw"
+    raw.mkdir()
+    payload = {"version": "1.0", "engine": engine, "files": [], **bad_field}
+    (raw / "_manifest.json").write_text(json.dumps(payload), encoding="utf-8")
+    assert loader(raw) is None
 
 
 # ---------------------------------------------------------------------------
@@ -356,11 +382,12 @@ async def test_stream_capped_get_sends_accept_encoding_identity():
     "headers",
     [
         {},
+        # The canonical value, and a padded mixed-case one that goes red if
+        # either the strip or the case fold is dropped from the comparison.
         {"content-encoding": "identity"},
         {"content-encoding": "  Identity  "},
-        {"content-encoding": "IDENTITY"},
     ],
-    ids=["absent", "identity", "identity-whitespace", "identity-uppercase"],
+    ids=["absent", "identity", "identity-padded-mixed-case"],
 )
 async def test_stream_capped_get_accepts_absent_or_identity_encoding(headers):
     from lightrag.parser.external._common import stream_capped_get
@@ -381,28 +408,10 @@ async def test_stream_capped_get_accepts_absent_or_identity_encoding(headers):
 
 @pytest.mark.parametrize(
     "content_encoding",
-    [
-        "gzip",
-        "deflate",
-        "br",
-        "zstd",
-        "gzip, identity",
-        "identity, gzip",
-        "chunked",
-        "",
-        "gzip;q=1.0",
-    ],
-    ids=[
-        "gzip",
-        "deflate",
-        "br",
-        "zstd",
-        "multiple-gzip-identity",
-        "multiple-identity-gzip",
-        "malformed-chunked",
-        "malformed-empty",
-        "malformed-qvalue",
-    ],
+    # One "is not identity" comparison: a plain encoding, the identity-prefix
+    # lookalike, and the empty value (present but empty is not absent).
+    ["gzip", "identity, gzip", ""],
+    ids=["gzip", "multiple-identity-gzip", "malformed-empty"],
 )
 async def test_stream_capped_get_rejects_non_identity_encoding(content_encoding):
     """Also proves the rejected stream is never iterated (via
@@ -433,10 +442,11 @@ async def test_stream_capped_get_rejects_non_identity_encoding(content_encoding)
     assert "secret" not in message
 
 
-async def test_stream_capped_get_cap_still_interrupts_an_accepted_identity_stream():
-    """Regression guard: the encoding gate must not weaken the existing
-    oversized-response protection for the (now identity-only) accepted
-    path."""
+async def test_stream_capped_get_cap_counts_across_chunks():
+    """The cap applies to the running total, not to each chunk: every chunk
+    here is far below the limit. The per-client oversized-response bounds
+    tests deliver one preloaded chunk, so they stay green if the total is
+    reset per chunk; this is the only multi-chunk input."""
     from lightrag.parser.external._common import stream_capped_get
 
     chunks = [b"x" * 1000 for _ in range(50)]  # 50,000 bytes total

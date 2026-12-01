@@ -12,26 +12,32 @@ import json
 import logging
 import logging.handlers
 import math
+import configparser
 import os
 import re
 import time
 import uuid
 import threading
 import warnings
+from collections import deque
 from concurrent.futures import Future as ConcurrentFuture, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial, wraps
 from hashlib import md5
 from pathlib import Path
 from typing import (
     Any,
+    Awaitable,
     Protocol,
     Callable,
+    Literal,
     TYPE_CHECKING,
     List,
+    NamedTuple,
     Optional,
     Iterable,
+    Iterator,
     Sequence,
     Collection,
 )
@@ -39,7 +45,12 @@ import numpy as np
 from dotenv import load_dotenv
 import json_repair
 
-from lightrag.exceptions import ChunkBlockMatchError, EmptyTruncatedResponseError
+from lightrag.exceptions import (
+    ChunkBlockMatchError,
+    CommitBookkeepingError,
+    EmptyTruncatedResponseError,
+    ReasoningOnlyResponseError,
+)
 from lightrag.constants import (
     DEFAULT_LOG_MAX_BYTES,
     DEFAULT_LOG_BACKUP_COUNT,
@@ -312,6 +323,39 @@ def validate_file_path_security(file_path_str: str, base_dir: Path) -> Optional[
         return None
 
 
+# Spellings accepted for boolean env values. A blank value counts as false,
+# matching the historical "anything not true is false" reading of ``KEY=``.
+ENV_BOOL_TRUE_WORDS = ("true", "1", "yes", "t", "on")
+ENV_BOOL_FALSE_WORDS = ("false", "0", "no", "f", "off", "")
+
+
+def parse_bool_setting(
+    name: str, value: str, default: bool, source: str = "Environment variable"
+) -> bool:
+    """Parse a boolean setting with the ``get_env_value(..., bool)`` rules.
+
+    ``value`` is matched trimmed and case-insensitively against
+    ``ENV_BOOL_TRUE_WORDS`` / ``ENV_BOOL_FALSE_WORDS`` (blank reads as
+    ``False``). Anything else logs a warning naming ``source`` and ``name``
+    and returns ``default``. Use it for settings read from somewhere other
+    than the environment alone, such as an env-over-``config.ini`` lookup.
+    """
+    text = value.strip().lower()
+    if text in ENV_BOOL_TRUE_WORDS:
+        return True
+    if text in ENV_BOOL_FALSE_WORDS:
+        return False
+    logger.warning(
+        f"{source} %s=%r is not a recognized boolean "
+        "(expected one of %s), using default %r",
+        name,
+        value,
+        "/".join(w for w in ENV_BOOL_TRUE_WORDS + ENV_BOOL_FALSE_WORDS if w),
+        default,
+    )
+    return default
+
+
 def get_env_value(
     env_key: str, default: any, value_type: type = str, special_none: bool = False
 ) -> any:
@@ -325,7 +369,13 @@ def get_env_value(
         special_none (bool): If True, return None when value is "None"
 
     Returns:
-        any: Converted value from environment or default
+        any: Converted value from environment or default. A value that does
+        not convert falls back to ``default``; a non-blank one also logs a
+        warning, a blank one (``KEY=`` in .env/Compose) does not.
+
+    For ``bool`` the accepted spellings are ``ENV_BOOL_TRUE_WORDS`` and
+    ``ENV_BOOL_FALSE_WORDS`` (blank reads as ``False``); anything else, such
+    as the typo ``ture``, warns and returns ``default``.
     """
     value = os.getenv(env_key)
     if value is None:
@@ -336,7 +386,7 @@ def get_env_value(
         return None
 
     if value_type is bool:
-        return value.strip().lower() in ("true", "1", "yes", "t", "on")
+        return parse_bool_setting(env_key, value, default)
 
     # Handle list type with JSON parsing
     if value_type is list:
@@ -361,6 +411,16 @@ def get_env_value(
     try:
         converted = value_type(value)
     except (ValueError, TypeError):
+        # A blank value is the usual "unset" idiom in .env/Compose and falls
+        # back quietly; anything else is a typo the operator should hear about.
+        if value.strip():
+            logger.warning(
+                "Environment variable %s=%r is not a valid %s, using default %r",
+                env_key,
+                value,
+                getattr(value_type, "__name__", value_type),
+                default,
+            )
         return default
 
     # Reject non-finite floats so env-backed thresholds cannot become NaN/Inf.
@@ -378,6 +438,47 @@ def get_env_value(
     return converted
 
 
+class EffectiveUserPrompt(NamedTuple):
+    """The instruction text a query actually sends, and how it renders."""
+
+    text: str
+    """Composed instructions, ``""`` when there are none. Cache-key material."""
+
+    slot: str
+    """Value for the ``{user_prompt}`` placeholder; ``"n/a"`` when there are none."""
+
+
+def resolve_user_prompt(
+    user_prompt: str | None,
+    prefix: str | None,
+    disable_prefix: bool = False,
+) -> EffectiveUserPrompt:
+    """Compose the server-side prompt prefix with a request's ``user_prompt``.
+
+    ``prefix`` is operator configuration (``USER_PROMPT_PREFIX`` or
+    ``USER_PROMPT_PREFIX_FILE``); ``user_prompt`` is what the caller sent.
+
+    Neither side is normalized: no stripping, no separator inserted. The
+    operator owns the formatting and ends the prefix with its own ``\n\n``
+    when it should not run into the caller's text — stripping here would eat
+    exactly that. Not stripping ``user_prompt`` matters too: it keeps
+    ``text`` byte-identical to the pre-prefix ``user_prompt or ""`` whenever no
+    prefix is configured, so existing answer-cache entries keep hitting (see
+    :func:`compute_args_hash` call sites in ``operate.py``).
+
+    **An empty ``user_prompt`` does not disable the prefix.** When the caller
+    sends nothing, the prefix alone becomes the instructions sent to the LLM --
+    it is indistinguishable downstream from a caller having sent exactly that
+    text, which is also why the prompt templates need no second placeholder.
+    Only ``disable_prefix`` suppresses it. ``"n/a"`` is reached solely when
+    BOTH sides are empty.
+    """
+
+    resolved_prefix = "" if disable_prefix else (prefix or "")
+    text = resolved_prefix + (user_prompt or "")
+    return EffectiveUserPrompt(text=text, slot=f"\n\n{text}" if text else "n/a")
+
+
 # Use TYPE_CHECKING to avoid circular imports
 if TYPE_CHECKING:
     from lightrag.base import BaseKVStorage, BaseVectorStorage, QueryParam
@@ -387,10 +488,8 @@ if TYPE_CHECKING:
 # the OS environment variables take precedence over the .env file
 load_dotenv(dotenv_path=".env", override=False)
 
-VERBOSE_DEBUG = os.getenv("VERBOSE", "false").lower() == "true"
-PERFORMANCE_TIMING_LOGS = (
-    os.getenv("LIGHTRAG_PERFORMANCE_TIMING_LOGS", "false").lower() == "true"
-)
+VERBOSE_DEBUG = get_env_value("VERBOSE", False, bool)
+PERFORMANCE_TIMING_LOGS = get_env_value("LIGHTRAG_PERFORMANCE_TIMING_LOGS", False, bool)
 
 
 def verbose_debug(msg: str, *args, **kwargs):
@@ -444,9 +543,11 @@ def safe_log_value(value: str, max_length: int = 200) -> str:
     submitted username, and operator-supplied identifiers in audited admin
     actions (source-conflict repair).
     """
-    sanitized = "".join(ch if ch.isprintable() else "?" for ch in value)
-    if len(sanitized) > max_length:
-        sanitized = sanitized[:max_length] + "…(truncated)"
+    # Truncate BEFORE the per-character pass: the value can be as large as a
+    # request body, and the replacement is one-for-one, so the result is the same.
+    sanitized = "".join(ch if ch.isprintable() else "?" for ch in value[:max_length])
+    if len(value) > max_length:
+        sanitized += "…(truncated)"
     return sanitized
 
 
@@ -460,7 +561,6 @@ class LightragPathFilter(logging.Filter):
         super().__init__()
         # Define paths to be filtered
         self.filtered_paths = [
-            "/documents",
             "/documents/paginated",
             "/health",
             "/webui/",
@@ -587,6 +687,23 @@ class TaskState:
     cleanup_done: bool = False
 
 
+class TokenCounter(Protocol):
+    """Count the full input without truncating it or needing to decode tokens."""
+
+    def count(self, text: str) -> int: ...
+
+
+def describe_token_counter(counter: Any) -> str:
+    """A short name for a tokenizer or token counter, for log lines."""
+    if isinstance(counter, TiktokenTokenizer):
+        encoding_name = getattr(counter.tokenizer, "name", None)
+        if isinstance(encoding_name, str):
+            return f"tiktoken:{encoding_name}"
+    model_name = getattr(counter, "model_name", None)
+    kind = type(counter).__name__
+    return f"{kind}({model_name})" if isinstance(model_name, str) else kind
+
+
 @dataclass
 class EmbeddingFunc:
     """Embedding function wrapper with dimension validation
@@ -619,13 +736,44 @@ class EmbeddingFunc:
             embeddings = await embed_func(texts, context="document")  # For indexing
             embeddings = await embed_func([query], context="query")   # For search
 
+    Return shape contract:
+        The wrapped function MUST return a 2D numpy array of shape
+        ``(len(texts), embedding_dim)`` -- exactly one row per input text, in
+        input order. Every storage backend consumes the result positionally
+        (``embeddings[i]`` belongs to ``texts[i]``), so any other shape is
+        rejected with a ValueError; the wrapper never reshapes, slices or pads
+        the result, because the row-to-input mapping cannot be recovered once
+        it is wrong.
+
+        Rank and dimension are always checked. The row count is checked
+        against the input batch, resolved from the first positional argument
+        or from the kwarg named after the wrapped function's first parameter;
+        when neither applies the row count is left unverified rather than
+        guessed at. In particular:
+
+        - A single input still returns ``(1, embedding_dim)``, not
+          ``(embedding_dim,)``.
+        - A provider that returns more vectors than inputs (e.g. one vector
+          per internally split segment of an over-long text) needs its token
+          limit declared via ``max_token_size``, or a dedicated adapter that
+          normalizes the output to one vector per input.
+        - An empty input list may return any empty array, including a bare
+          ``np.array([])``.
+
     Args:
         embedding_dim: Expected dimension of the embeddings(For dimension checking and workspace data isolation in vector DB)
         func: The actual embedding function to wrap
-        max_token_size: Enable embedding token limit checking for description summarization(Set embedding_token_limit in LightRAG)
-        send_dimensions: Whether to inject embedding_dim argument to underlying function
+        max_token_size: Embedding token limit, also forwarded when the binding accepts it as a keyword and the call omits it.
+        send_dimensions: Whether to inject embedding_dim argument to underlying function. The declared value replaces one the caller passes, by keyword or by position.
         model_name: Model name for implementing workspace data isolation in vector DB
         supports_asymmetric: Whether the underlying function supports context parameter so it can be injected
+        tokenizer: Optional tokenizer spec or thread-safe, copyable token counter.
+        document_prefix: Prefix applied by the binding to document inputs.
+        query_prefix: Prefix applied by the binding to query inputs.
+        usage_monitor: Set by ``LightRAG``, not by callers. Compares the counter
+            with the token usage the provider reports. The wrapped function
+            reports it by calling ``lightrag.embedding_usage.report_embedding_usage``
+            after a response.
     """
 
     embedding_dim: int
@@ -638,6 +786,108 @@ class EmbeddingFunc:
     supports_asymmetric: bool = (
         False  # Whether underlying function accepts context parameter
     )
+
+    tokenizer: str | TokenCounter | None = None
+    document_prefix: str | None = None
+    query_prefix: str | None = None
+    usage_monitor: Any = field(default=None, repr=False, compare=False)
+
+    def resolve_tokenizer(
+        self, content_tokenizer: Tokenizer | None = None
+    ) -> TokenCounter:
+        """Return the counter for the embedding limit; first match wins.
+
+        Order: the explicit ``tokenizer`` (a ``tiktoken:<encoding>`` or
+        ``tiktoken-model:<model>`` spec, or a counter object), the tiktoken
+        encoding of ``model_name``, ``content_tokenizer``, then ``cl100k_base``.
+        An invalid spec raises ``ValueError``.
+
+        ``LightRAG`` calls this once at construction, with the tokenizer its
+        caller injected, and stores the result back in ``tokenizer``. Called
+        directly on an instance that still holds a spec or ``None``, it builds
+        a new counter on every call.
+        """
+        return self._resolve_tokenizer_with_source(content_tokenizer)[0]
+
+    def _resolve_tokenizer_with_source(
+        self, content_tokenizer: Tokenizer | None = None
+    ) -> tuple[TokenCounter, str]:
+        """``resolve_tokenizer`` plus which step of its order matched, for logs."""
+        if isinstance(self.tokenizer, str):
+            kind, _, value = self.tokenizer.partition(":")
+            if kind == "tiktoken" and value:
+                return TiktokenTokenizer(encoding_name=value), "explicit spec"
+            if kind == "tiktoken-model" and value:
+                return TiktokenTokenizer(value), "explicit spec"
+            raise ValueError(f"Invalid embedding tokenizer spec: {self.tokenizer!r}")
+        if self.tokenizer is not None:
+            return self.tokenizer, "explicit counter"
+        if self.model_name:
+            try:
+                return TiktokenTokenizer(self.model_name), "embedding model name"
+            except ValueError:
+                # Deployment names and non-OpenAI models need a fallback.
+                pass
+        if content_tokenizer is not None:
+            return content_tokenizer, "injected content tokenizer"
+        return TiktokenTokenizer(encoding_name="cl100k_base"), "fallback"
+
+    def check_limit_risk(self, token_count: int) -> None:
+        """Report a text of ``token_count`` embedding tokens that is about to be sent.
+
+        Enforcement sites call this with the count they already hold. It warns
+        (rate-limited) when the provider is known to count more than the local
+        counter and the text may therefore exceed the limit. A no-op on an
+        embedding function ``LightRAG`` has not attached a usage monitor to.
+        """
+        if self.usage_monitor is not None:
+            self.usage_monitor.check_limit_risk(token_count)
+
+    def _token_prefix(self, context: Literal["document", "query"]) -> str:
+        return (
+            self.document_prefix if context == "document" else self.query_prefix
+        ) or ""
+
+    def count_tokens(
+        self, text: str, context: Literal["document", "query"] = "document"
+    ) -> int:
+        """Count ``text`` as the binding sends it: the ``context`` prefix included.
+
+        On an instance ``LightRAG`` has not resolved, the content tokenizer is
+        not consulted (see ``resolve_tokenizer``).
+        """
+        return self.resolve_tokenizer().count(self._token_prefix(context) + text)
+
+    def split_by_token_limit(
+        self, text: str, limit: int, overlap_tokens: int = 0
+    ) -> list[TokenSpan]:
+        """Split ``text`` into spans that each fit ``limit`` as a document input.
+
+        The spans are character offsets into ``text`` and exclude the document
+        prefix; each ``token_count`` includes it.
+        """
+        tokenizer = self.resolve_tokenizer()
+        if isinstance(tokenizer, Tokenizer) and not self.document_prefix:
+            return tokenizer.split_by_token_limit(text, limit, overlap_tokens)
+        return Tokenizer._split_by_token_count(
+            text, limit, overlap_tokens, self.count_tokens
+        )
+
+    def truncate_by_token_limit(
+        self, text: str, limit: int, context: Literal["document", "query"] = "document"
+    ) -> TokenSpan:
+        """Return the longest leading span of ``text`` that fits ``limit``.
+
+        The ``context`` prefix counts against ``limit`` and is not part of the
+        span. Raises ``TokenBudgetError`` when not even the first code point fits.
+        """
+        tokenizer = self.resolve_tokenizer()
+        prefix = self._token_prefix(context)
+        if isinstance(tokenizer, Tokenizer) and not prefix:
+            return tokenizer.truncate_by_token_limit(text, limit)
+        return Tokenizer._truncate_by_token_count(
+            text, limit, lambda piece: tokenizer.count(prefix + piece)
+        )
 
     def __post_init__(self):
         """Unwrap nested EmbeddingFunc to prevent double wrapping issues.
@@ -667,24 +917,94 @@ class EmbeddingFunc:
                 "Consider using .func to access the unwrapped function directly."
             )
 
+    def _resolve_input_batch(self, args: tuple, kwargs: dict) -> Any:
+        """Return the sequence of texts the caller passed, or None if unknown.
+
+        The vector count can only be checked against something. Positional is
+        the overwhelmingly common path and costs nothing to read. A keyword
+        call needs the wrapped function's first parameter name to know which
+        kwarg holds the texts, so the signature is inspected only on that
+        path -- and only the parameter name is read, never a full bind(),
+        which would raise on the extra kwargs this wrapper and its priority
+        decorator pass through (``_priority``, ``context``, ...).
+
+        Returning None means "not resolvable", which downgrades the vector
+        count check to unverifiable rather than guessing at a mapping.
+        """
+        if args:
+            return args[0]
+        if not kwargs:
+            return None
+        try:
+            params = inspect.signature(self.func).parameters
+        except (TypeError, ValueError):
+            # Builtins and C-implemented callables expose no signature.
+            return None
+        for param in params.values():
+            if param.kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            ):
+                return kwargs.get(param.name)
+            # A positional-only or *args first parameter cannot be addressed
+            # by keyword at all, so the batch stays unknown.
+            return None
+        return None
+
+    def _positional_slot(self, name: str, args: tuple) -> int | None:
+        """Index in ``args`` that binds the wrapped function's ``name``.
+
+        None when the caller did not pass that parameter positionally, which
+        includes a signature that cannot be read: only then is it safe to
+        pass ``name`` as a keyword without binding it twice.
+        """
+        if not args:
+            return None
+        try:
+            params = inspect.signature(self.func).parameters.values()
+        except (TypeError, ValueError):
+            # Builtins and C-implemented callables expose no signature.
+            return None
+        for index, param in zip(range(len(args)), params):
+            if param.kind not in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            ):
+                # *args swallows every remaining positional argument.
+                return None
+            if param.name == name:
+                return index
+        return None
+
     async def __call__(self, *args, **kwargs) -> np.ndarray:
         # Only inject embedding_dim when send_dimensions is True
         if self.send_dimensions:
-            # Check if user provided embedding_dim parameter
-            if "embedding_dim" in kwargs:
-                user_provided_dim = kwargs["embedding_dim"]
-                # If user's value differs from class attribute, output warning
-                if (
-                    user_provided_dim is not None
-                    and user_provided_dim != self.embedding_dim
-                ):
-                    logger.warning(
-                        f"Ignoring user-provided embedding_dim={user_provided_dim}, "
-                        f"using declared embedding_dim={self.embedding_dim} from decorator"
-                    )
+            # The declared dimension always wins. A value the caller passed
+            # positionally is replaced in place: adding the keyword next to
+            # it would bind the parameter twice.
+            dim_slot = self._positional_slot("embedding_dim", args)
+            user_provided_dim = (
+                args[dim_slot] if dim_slot is not None else kwargs.get("embedding_dim")
+            )
+            # If user's value differs from class attribute, output warning
+            if (
+                user_provided_dim is not None
+                and user_provided_dim != self.embedding_dim
+            ):
+                logger.warning(
+                    f"Ignoring user-provided embedding_dim={user_provided_dim}, "
+                    f"using declared embedding_dim={self.embedding_dim} from decorator"
+                )
 
             # Inject embedding_dim from decorator
-            kwargs["embedding_dim"] = self.embedding_dim
+            if dim_slot is not None:
+                args = (
+                    *args[:dim_slot],
+                    self.embedding_dim,
+                    *args[dim_slot + 1 :],
+                )
+            else:
+                kwargs["embedding_dim"] = self.embedding_dim
 
         # Remove context parameter if underlying function does not support asymmetric embedding
         if "context" in kwargs and not self.supports_asymmetric:
@@ -694,36 +1014,130 @@ class EmbeddingFunc:
             )
             kwargs.pop("context")
 
-        # Check if underlying function supports max_token_size and inject if not provided
+        # Supply a default only when the caller did not bind the limit and
+        # the wrapped function accepts it as a keyword.
         if self.max_token_size is not None and "max_token_size" not in kwargs:
-            sig = inspect.signature(self.func)
-            if "max_token_size" in sig.parameters:
+            limit = inspect.signature(self.func).parameters.get("max_token_size")
+            if (
+                limit is not None
+                and limit.kind
+                in (
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.KEYWORD_ONLY,
+                )
+                and self._positional_slot("max_token_size", args) is None
+            ):
                 kwargs["max_token_size"] = self.max_token_size
 
-        # Call the actual embedding function
-        result = await self.func(*args, **kwargs)
+        # Collect the usage the provider reports for the counter check. The
+        # binding reports through ``lightrag.embedding_usage``; nothing is
+        # added to the call itself.
+        monitor = self.usage_monitor
+        if monitor is not None and monitor.wants_sample():
+            with monitor.collecting() as usage:
+                result = await self.func(*args, **kwargs)
+            input_texts = self._resolve_input_batch(args, kwargs)
+            if isinstance(input_texts, (list, tuple)) and usage.prompt_tokens > 0:
+                # The local count is CPU-bound: keep it off the event loop.
+                try:
+                    await run_in_tokenizer_executor(
+                        monitor.observe,
+                        self,
+                        input_texts,
+                        kwargs.get("context", "document"),
+                        usage.prompt_tokens,
+                    )
+                except Exception as exc:
+                    logger.debug(f"Embedding usage check skipped: {exc}")
+        else:
+            result = await self.func(*args, **kwargs)
 
-        # Validate embedding dimensions using total element count
-        total_elements = result.size  # Total number of elements in the numpy array
+        # Validate the result shape directly rather than inferring it from a
+        # total-element count. A total-element check cannot tell a genuine
+        # vector-count mismatch (2N, D) apart from a dimension mismatch
+        # (N, 2D) -- both divide out to the same "actual vectors" number, so
+        # the wrong one of the two gets reported. Checking ndim/shape[0]/
+        # shape[1] directly identifies which one actually happened.
+        #
+        # Every mismatch is fatal: the wrapper never reshapes, slices or pads
+        # the result. Each raise is preceded by a logger.error carrying the
+        # likely cause and the fix, so the short exception message stays
+        # readable while the diagnosis is still available in the logs.
         expected_dim = self.embedding_dim
+        # None means the input batch could not be resolved from the call, so
+        # the vector count is unverifiable -- see _resolve_input_batch.
+        input_batch = self._resolve_input_batch(args, kwargs)
+        expected_vectors = (
+            len(input_batch) if isinstance(input_batch, (list, tuple)) else None
+        )
 
-        # Check if total elements can be evenly divided by embedding_dim
-        if total_elements % expected_dim != 0:
+        # An empty batch carries no vectors and no dimension to validate. A
+        # provider that short-circuits with `if not texts: return np.array([])`
+        # yields a 1D (0,) array, which is a correct answer to a zero-input
+        # request and must not be rejected by the 2D check below. An empty
+        # input paired with a non-empty result still falls through and fails.
+        if expected_vectors == 0 and result.size == 0:
+            return result
+
+        if result.ndim != 2:
+            logger.error(
+                f"Embedding result has unexpected shape {result.shape}: this "
+                f"wrapper requires a 2D array of exactly one row per input "
+                f"text, i.e. (len(texts), {expected_dim}). A single input "
+                f"must still come back as (1, {expected_dim}), not "
+                f"({expected_dim},); a flattened or nested array is rejected "
+                f"rather than reshaped, because the row-to-input mapping "
+                f"cannot be recovered from it."
+            )
             raise ValueError(
-                f"Embedding dimension mismatch detected: "
-                f"total elements ({total_elements}) cannot be evenly divided by "
-                f"expected dimension ({expected_dim}). "
+                f"Embedding result has unexpected shape: expected a 2D "
+                f"array (vectors, dimension) but got ndim={result.ndim} "
+                f"(shape={result.shape})."
             )
 
-        # Optional: Verify vector count matches input text count
-        actual_vectors = total_elements // expected_dim
-        if args and isinstance(args[0], (list, tuple)):
-            expected_vectors = len(args[0])
-            if actual_vectors != expected_vectors:
-                raise ValueError(
-                    f"Vector count mismatch: "
-                    f"expected {expected_vectors} vectors but got {actual_vectors} vectors (from embedding result)."
-                )
+        if expected_vectors is not None and result.shape[0] != expected_vectors:
+            logger.error(
+                f"Embedding vector count mismatch: {expected_vectors} text(s) "
+                f"in, {result.shape[0]} vector(s) out (shape={result.shape}). "
+                f"The usual cause is an embedding service that splits an "
+                f"over-long input internally and returns one vector per "
+                f"segment: declare the model's real token limit so texts are "
+                f"truncated before the call -- EMBEDDING_TOKEN_LIMIT on the "
+                f"API server, or max_token_size on "
+                f"@wrap_embedding_func_with_attrs for a custom embedding "
+                f"function. A provider that legitimately returns multiple "
+                f"vectors per input needs a dedicated adapter that normalizes "
+                f"its output to one vector per input before it reaches this "
+                f"wrapper; nothing is reshaped or truncated here, since there "
+                f"is no general contract for which rows correspond to which "
+                f"inputs."
+            )
+            raise ValueError(
+                f"Vector count mismatch: expected {expected_vectors} vectors "
+                f"(one per input text) but got {result.shape[0]} "
+                f"(shape={result.shape})."
+            )
+
+        if result.shape[1] != expected_dim:
+            logger.error(
+                f"Embedding dimension mismatch: the model returned "
+                f"{result.shape[1]}-dimensional vectors but this embedding "
+                f"function declares {expected_dim} (shape={result.shape}). "
+                f"Check that EMBEDDING_DIM (or the embedding_dim passed to "
+                f"@wrap_embedding_func_with_attrs / EmbeddingFunc) matches "
+                f"the model actually being called, and that the endpoint "
+                f"honours the requested output dimension. Vectors already "
+                f"stored under the previously declared dimension do not match "
+                f"the corrected one; unless nothing has been indexed yet, "
+                f"rebuild them with `lightrag-rebuild-vdb` after fixing the "
+                f"configuration. Do NOT clear the working directory -- that "
+                f"destroys the knowledge graph and text chunks the rebuild "
+                f"reads from."
+            )
+            raise ValueError(
+                f"Embedding dimension mismatch: expected dimension "
+                f"{expected_dim} but got {result.shape[1]} (shape={result.shape})."
+            )
 
         return result
 
@@ -855,7 +1269,12 @@ def get_unique_filename_in_parsed(target_dir: Path, original_name: str) -> str:
     """Generate a unique filename in target_dir, adding numeric suffixes on conflict.
 
     Tries the original name first, then `{stem}_001{ext}` ... `{stem}_999{ext}`,
-    falling back to a timestamp-suffixed name if all numeric slots are taken.
+    falling back to `{stem}_{unix_seconds}{ext}` if all numeric slots are taken;
+    an occupied timestamp name advances the suffix by one until a free name is
+    found, so the suffix may run ahead of the clock.
+
+    The name is only free when checked: the caller renames separately, so two
+    concurrent callers can still pick the same name.
     """
     original_path = Path(original_name)
     base_name = original_path.stem
@@ -869,7 +1288,12 @@ def get_unique_filename_in_parsed(target_dir: Path, original_name: str) -> str:
         if not (target_dir / new_name).exists():
             return new_name
 
-    return f"{base_name}_{int(time.time())}{extension}"
+    # Probe existing timestamp names too. The caller still chooses and renames
+    # separately, so this only avoids overwriting a file already on disk.
+    suffix = int(time.time())
+    while (target_dir / f"{base_name}_{suffix}{extension}").exists():
+        suffix += 1
+    return f"{base_name}_{suffix}{extension}"
 
 
 async def move_file_to_parsed_dir(
@@ -954,13 +1378,26 @@ class QueueFullError(Exception):
 
 
 class VectorStorageConsistencyError(Exception):
-    """Raised when a vector storage write fails after the graph has already been updated.
+    """Raised when a step AFTER a durable graph update fails.
 
     The knowledge graph (plus the text_chunks KV store) is the authoritative data
-    source, so no data is lost — but the vector storage no longer mirrors the graph
-    and query results may be incomplete until it is rebuilt. Stop the LightRAG
-    server and run the offline rebuild tool (``lightrag-rebuild-vdb``) to restore
-    consistency.
+    source, so no data is lost — but something that mirrors or annotates it did
+    not complete:
+
+    * a **vector storage** write, so the vector records no longer mirror the
+      graph and query results may be incomplete until they are rebuilt. Stop the
+      LightRAG server and run the offline rebuild tool (``lightrag-rebuild-vdb``)
+      to restore consistency.
+    * a **chunk-tracking** retirement, so rows survive for graph objects a merge
+      or rename has removed. Those are dead bookkeeping until the same key
+      recurs; the message names the keys.
+
+    What every case shares is the reason this type exists at all: the graph
+    mutation IS durable, so the failure must not be reported as one that did not
+    happen. ``_edit_entity_impl``'s ``allow_merge`` handler re-raises exactly
+    this type and folds every other exception into a partial-success summary
+    answering HTTP 200 — which for a landed merge would name the source entity
+    it just deleted as the surviving one.
     """
 
     pass
@@ -1007,6 +1444,103 @@ class TokenBudgetError(Exception):
         )
 
 
+def provider_timeout(timeout: Any) -> Any:
+    """The timeout to hand a provider client, or None to keep the SDK default.
+
+    ``LLM_TIMEOUT`` / ``{ROLE}_LLM_TIMEOUT`` / ``default_llm_timeout`` of 0 (or
+    a negative value) mean "LightRAG sets no timeout; the provider SDK's own
+    default applies" -- never "wait forever". So a number <= 0 maps to None,
+    like an unset value; anything else (a positive number, an
+    ``httpx.Timeout``) is returned unchanged.
+
+    A provider must then OMIT the timeout when this returns None rather than
+    pass ``timeout=None`` on: OpenAI-style SDKs read an explicit None as "no
+    timeout at all", and httpx-based ones time out at once on 0.
+    """
+    if (
+        isinstance(timeout, (int, float))
+        and not isinstance(timeout, bool)
+        and timeout <= 0
+    ):
+        return None
+    return timeout
+
+
+# The effective embedding / rerank timeout of the LightRAG call running in this
+# context (``default_embedding_timeout`` / ``default_rerank_timeout``): the
+# value that call's queue is sized from. ``bind_embedding_timeout`` /
+# ``bind_rerank_timeout`` set it inside the queue worker around each call;
+# ``embedding_timeout`` / ``rerank_timeout`` read it so a bundled binding sizes
+# its client the same way, even when it is reached through a ``partial`` or a
+# custom function.
+_EMBEDDING_TIMEOUT: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "lightrag_embedding_timeout"
+)
+_RERANK_TIMEOUT: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "lightrag_rerank_timeout"
+)
+
+
+def _bind_call_timeout(
+    func: Callable[..., Any], timeout_var: contextvars.ContextVar, timeout: Any
+) -> Callable[..., Any]:
+    @wraps(func)
+    async def call_with_timeout(*args: Any, **kwargs: Any) -> Any:
+        token = timeout_var.set(timeout)
+        try:
+            return await func(*args, **kwargs)
+        finally:
+            timeout_var.reset(token)
+
+    return call_with_timeout
+
+
+def bind_embedding_timeout(
+    func: Callable[..., Any], timeout: Any
+) -> Callable[..., Any]:
+    """Wrap async ``func`` so :func:`embedding_timeout` sees ``timeout`` inside it.
+
+    Apply it BEFORE ``priority_limit_async_func_call``, so the value is set
+    inside the worker task that executes the call. ``timeout`` is never
+    passed to ``func`` as an argument, and ``func``'s signature stays
+    inspectable through ``__wrapped__`` (``EmbeddingFunc`` reads it).
+    """
+    return _bind_call_timeout(func, _EMBEDDING_TIMEOUT, timeout)
+
+
+def bind_rerank_timeout(func: Callable[..., Any], timeout: Any) -> Callable[..., Any]:
+    """Wrap async ``func`` so :func:`rerank_timeout` sees ``timeout`` inside it.
+
+    Same rules as :func:`bind_embedding_timeout`.
+    """
+    return _bind_call_timeout(func, _RERANK_TIMEOUT, timeout)
+
+
+def embedding_timeout(timeout: Any = None) -> Any:
+    """The timeout an embedding binding hands its client, or None for the SDK default.
+
+    ``timeout`` is the binding's own explicit argument and wins when given.
+    When it is None, the effective ``default_embedding_timeout`` of the
+    LightRAG embedding call in progress applies, and nothing outside one. The
+    result goes through :func:`provider_timeout`, so a number <= 0 also
+    returns None: the binding must then OMIT the timeout, not pass None on.
+    """
+    if timeout is None:
+        timeout = _EMBEDDING_TIMEOUT.get(None)
+    return provider_timeout(timeout)
+
+
+def rerank_timeout(timeout: Any = None) -> Any:
+    """The timeout a rerank binding hands its client, or None for the SDK default.
+
+    Same rules as :func:`embedding_timeout`, with ``default_rerank_timeout``
+    as the fallback inside a LightRAG rerank call.
+    """
+    if timeout is None:
+        timeout = _RERANK_TIMEOUT.get(None)
+    return provider_timeout(timeout)
+
+
 def priority_limit_async_func_call(
     max_size: int,
     llm_timeout: float = None,
@@ -1030,7 +1564,10 @@ def priority_limit_async_func_call(
     Args:
         max_size: Maximum number of concurrent calls
         max_queue_size: Maximum queue capacity to prevent memory overflow
-        llm_timeout: LLM provider timeout (from global config), used to calculate other timeouts
+        llm_timeout: LLM provider timeout (from global config), used to calculate other timeouts.
+            A value <= 0 means the provider SDK's default timeout applies (see
+            ``provider_timeout``): no execution or health-check cap is derived
+            from it, since the client's own timeout bounds the call.
         max_execution_timeout: Maximum time for worker to execute function (defaults to llm_timeout + 30s)
         max_task_duration: Maximum time before health check intervenes (defaults to llm_timeout + 60s)
         cleanup_timeout: Maximum time to wait for cleanup operations (defaults to 2.0s)
@@ -1052,12 +1589,32 @@ def priority_limit_async_func_call(
 
     Returns:
         Decorator function
+
+    Raises:
+        ValueError: ``max_size`` is below 1. Exactly ``max_size`` workers are
+            dispatched, so a non-positive limit would leave every wrapped
+            call queued forever.
     """
+    if max_size < 1:
+        raise ValueError(
+            f"{queue_name}: max_size must be >= 1 (a non-positive limit "
+            "dispatches no workers, so the wrapped calls would never run); "
+            f"got {max_size}"
+        )
 
     def final_dec(func):
         # Ensure func is callable
         if not callable(func):
             raise TypeError(f"Expected a callable object, got {type(func)}")
+
+        # A non-positive ``llm_timeout`` means "LightRAG sets no timeout; the
+        # provider SDK's default bounds the call" (see ``provider_timeout``).
+        # Normalize it to the unset state here, otherwise the derivation below
+        # produces a 0s worker budget and ``asyncio.wait_for`` fails every call
+        # before the wrapped function starts.
+        nonlocal llm_timeout
+        if provider_timeout(llm_timeout) is None:
+            llm_timeout = None
 
         # Calculate timeout hierarchy if llm_timeout is provided (Dynamic Timeout Calculation)
         if llm_timeout is not None:
@@ -1102,6 +1659,7 @@ def priority_limit_async_func_call(
         publish_stats = False
         shared = None  # lazily imported lightrag.kg.shared_storage module
         work_available = asyncio.Event()
+        queue_waiters: deque[asyncio.Future] = deque()
         admission_cond = asyncio.Condition()
         # Logical queued count: live tasks waiting in the queue (excludes
         # running tasks and cancelled zombies) — same capacity semantics as
@@ -1364,6 +1922,91 @@ def priority_limit_async_func_call(
             if publish_stats:
                 await _publish_stats(force=True)
 
+        async def _execute_call(
+            task_state: TaskState, args: tuple, kwargs: dict, ctx: contextvars.Context
+        ):
+            # Execute the call under the enqueuer's captured
+            # context, not the worker's creation-time context
+            # (asyncio.Task snapshots contextvars once, at
+            # create_task() time, and this worker task is
+            # long-lived — reused across many unrelated
+            # calls). ctx.run(asyncio.ensure_future, ...)
+            # schedules the coroutine as a fresh Task whose
+            # own context is copied from ctx (works on
+            # Python 3.10, unlike create_task's context=
+            # kwarg which needs 3.11+).
+            exec_task = ctx.run(asyncio.ensure_future, func(*args, **kwargs))
+
+            # A running call has three cancellation sources: the caller
+            # abandoning it, the execution timeout, and the worker being
+            # cancelled by a forced shutdown. All three go through
+            # cancel_once, so the call is cancelled once: a second cancel
+            # would land in the cleanup the first one started (an async
+            # finally / __aexit__ closing the provider client) and abort it.
+            # This is why the timeout is a timer owned here rather than
+            # asyncio.wait_for, and why the await below is shielded: both
+            # would otherwise cancel the call without consulting the guard.
+            # The one exception is a worker cancelled while the call is
+            # already unwinding: it waits cleanup_timeout, then forces.
+            cancel_sent = False
+            timed_out = False
+
+            def cancel_once() -> bool:
+                nonlocal cancel_sent
+                if cancel_sent or exec_task.done():
+                    return False
+                cancel_sent = True
+                exec_task.cancel()
+                return True
+
+            def cancel_execution(future):
+                if future.cancelled():
+                    cancel_once()
+
+            def expire_execution():
+                nonlocal timed_out
+                timed_out = cancel_once()
+
+            # The caller awaits a separate result future, not the execution task.
+            task_state.future.add_done_callback(cancel_execution)
+            timeout_handle = None
+            if max_execution_timeout is not None:
+                timeout_handle = asyncio.get_running_loop().call_later(
+                    max_execution_timeout, expire_execution
+                )
+            try:
+                return await asyncio.shield(exec_task)
+            except asyncio.CancelledError:
+                if not exec_task.done():
+                    # The call is still running, so this is the worker
+                    # itself being cancelled (a forced shutdown).
+                    if not cancel_once():
+                        # Already unwinding from an earlier cancel: let the
+                        # cleanup finish, and force it only if it overruns.
+                        await asyncio.wait({exec_task}, timeout=cleanup_timeout)
+                        if not exec_task.done():
+                            exec_task.cancel()
+                    # The worker holds the call's slot until the call is gone.
+                    await asyncio.wait({exec_task})
+                    if not exec_task.cancelled():
+                        exec_task.exception()  # mark retrieved
+                    raise
+                # Report the timeout only when it is what cancelled the call.
+                if timed_out and exec_task.cancelled():
+                    raise asyncio.TimeoutError from None
+                raise
+            finally:
+                if timeout_handle is not None:
+                    timeout_handle.cancel()
+                task_state.future.remove_done_callback(cancel_execution)
+
+        def _wake_next_submitter():
+            while queue_waiters:
+                waiter = queue_waiters.popleft()
+                if not waiter.done():
+                    waiter.set_result(None)
+                    break
+
         async def worker():
             """Enhanced worker that processes tasks with proper timeout and state management"""
             try:
@@ -1381,6 +2024,8 @@ def priority_limit_async_func_call(
                             ) = await asyncio.wait_for(queue.get(), timeout=1.0)
                         except asyncio.TimeoutError:
                             continue
+
+                        _wake_next_submitter()
 
                         # Get task state and mark worker as started
                         async with task_states_lock:
@@ -1405,25 +2050,7 @@ def priority_limit_async_func_call(
                             continue
 
                         try:
-                            # Execute the call under the enqueuer's captured
-                            # context, not the worker's creation-time context
-                            # (asyncio.Task snapshots contextvars once, at
-                            # create_task() time, and this worker task is
-                            # long-lived — reused across many unrelated
-                            # calls). ctx.run(asyncio.ensure_future, ...)
-                            # schedules the coroutine as a fresh Task whose
-                            # own context is copied from ctx (works on
-                            # Python 3.10, unlike create_task's context=
-                            # kwarg which needs 3.11+).
-                            exec_task = ctx.run(
-                                asyncio.ensure_future, func(*args, **kwargs)
-                            )
-                            if max_execution_timeout is not None:
-                                result = await asyncio.wait_for(
-                                    exec_task, timeout=max_execution_timeout
-                                )
-                            else:
-                                result = await exec_task
+                            result = await _execute_call(task_state, args, kwargs, ctx)
 
                             # Set result if future is still valid
                             if not task_state.future.done():
@@ -1665,19 +2292,7 @@ def priority_limit_async_func_call(
                             ):
                                 continue  # finally cleans up + returns slot
 
-                            # Run under the enqueuer's captured context, not
-                            # this long-lived worker's creation-time context
-                            # — see the matching comment in worker().
-                            exec_task = ctx.run(
-                                asyncio.ensure_future, func(*args, **kwargs)
-                            )
-                            if max_execution_timeout is not None:
-                                result = await asyncio.wait_for(
-                                    exec_task,
-                                    timeout=max_execution_timeout,
-                                )
-                            else:
-                                result = await exec_task
+                            result = await _execute_call(task_state, args, kwargs, ctx)
 
                             if not task_state.future.done():
                                 task_state.future.set_result(result)
@@ -1983,6 +2598,8 @@ def priority_limit_async_func_call(
                     admission_cond.notify_all()
             else:
                 accepting_new_tasks = False
+                while queue_waiters:
+                    _wake_next_submitter()
 
             drain_timed_out = False
             if graceful and queue is not None:
@@ -2163,6 +2780,7 @@ def priority_limit_async_func_call(
             # From here the reservation belongs to the exactly-once rule
             # (worker_started transfer, or the finally cleanup below).
 
+            submitted = False
             try:
                 active_futures.add(future)
 
@@ -2182,6 +2800,7 @@ def priority_limit_async_func_call(
                 # (priority, count, ...) tuple keeps heap ordering intact.
                 queue.put_nowait((_priority, current_count, task_id, args, kwargs, ctx))
                 submitted_total += 1
+                submitted = True
                 work_available.set()
                 await _publish_stats()
 
@@ -2230,7 +2849,17 @@ def priority_limit_async_func_call(
                     failed_total += 1
                     raise
 
+            except asyncio.CancelledError:
+                # Count cancellation before the result wait starts, without
+                # counting a future already cancelled by the inner handlers
+                # or a call cancelled before it was submitted (still waiting
+                # to enter the queue): cancelled_total covers submitted calls.
+                if future.cancel() and submitted:
+                    cancelled_total += 1
+                raise
             finally:
+                if not future.done():
+                    future.cancel()
                 active_futures.discard(future)
                 notify_needed = False
                 async with task_states_lock:
@@ -2253,7 +2882,12 @@ def priority_limit_async_func_call(
             **kwargs,
         ):
             """
-            Execute function with enhanced priority-based concurrency control and timeout handling
+            Execute function with enhanced priority-based concurrency control and timeout handling.
+
+            Caller cancellation and _timeout are propagated to the running coroutine.
+            Cancellation is cooperative: capacity is released when that coroutine
+            exits, which can be before synchronous SDK work in a background thread
+            or an already accepted remote request stops.
 
             Args:
                 *args: Positional arguments passed to the function
@@ -2268,6 +2902,7 @@ def priority_limit_async_func_call(
             Raises:
                 TimeoutError: If the function call times out at any level
                 QueueFullError: If the queue is full and waiting times out
+                RuntimeError: If shutdown closes admission, including while waiting for queue capacity
                 Any exception raised by the decorated function
             """
             nonlocal submitted_total, completed_total, cancelled_total, failed_total
@@ -2294,6 +2929,7 @@ def priority_limit_async_func_call(
                 future=future, start_time=asyncio.get_running_loop().time()
             )
 
+            submitted = False
             try:
                 # Register task state
                 async with task_states_lock:
@@ -2315,32 +2951,52 @@ def priority_limit_async_func_call(
                 # limited_worker / shutdown drain).
                 ctx = contextvars.copy_context()
 
-                # Queue the task with timeout handling
-                try:
+                async def enqueue():
+                    nonlocal rejected_total
+                    # Queue.shutdown() only exists from Python 3.13, so before
+                    # that nothing can wake a blocked bounded Queue.put() when
+                    # shutdown starts. Wait for capacity or closure, then admit
+                    # without yielding so shutdown cannot race the final check.
+                    while queue.full() and accepting_new_tasks:
+                        waiter = asyncio.get_running_loop().create_future()
+                        queue_waiters.append(waiter)
+                        try:
+                            await waiter
+                        except BaseException:
+                            waiter.cancel()
+                            try:
+                                queue_waiters.remove(waiter)
+                            except ValueError:
+                                pass
+                            # A selected submitter can be cancelled before
+                            # using its slot. Pass it on, as Queue.put() does.
+                            if not queue.full() and not waiter.cancelled():
+                                _wake_next_submitter()
+                            raise
                     if not accepting_new_tasks:
                         rejected_total += 1
                         raise RuntimeError(f"{queue_name}: Queue is shutting down")
+                    queue.put_nowait(
+                        (_priority, current_count, task_id, args, kwargs, ctx)
+                    )
+
+                # Queue the task with timeout handling
+                try:
                     if _queue_timeout is not None:
-                        await asyncio.wait_for(
-                            queue.put(
-                                (_priority, current_count, task_id, args, kwargs, ctx)
-                            ),
-                            timeout=_queue_timeout,
-                        )
+                        await asyncio.wait_for(enqueue(), timeout=_queue_timeout)
                     else:
-                        await queue.put(
-                            (_priority, current_count, task_id, args, kwargs, ctx)
-                        )
+                        await enqueue()
                     submitted_total += 1
+                    submitted = True
                     await _publish_stats()
                 except asyncio.TimeoutError:
                     raise QueueFullError(
                         f"{queue_name}: Queue full, timeout after {_queue_timeout} seconds"
                     )
-                except Exception as e:
-                    # Clean up on queue error
+                except Exception:
+                    # Admission failed: no worker will consume this future.
                     if not future.done():
-                        future.set_exception(e)
+                        future.cancel()
                     raise
 
                 # Wait for result with timeout handling
@@ -2391,8 +3047,18 @@ def priority_limit_async_func_call(
                     failed_total += 1
                     raise
 
+            except asyncio.CancelledError:
+                # Count cancellation before the result wait starts, without
+                # counting a future already cancelled by the inner handlers
+                # or a call cancelled before it was submitted (still waiting
+                # to enter the queue): cancelled_total covers submitted calls.
+                if future.cancel() and submitted:
+                    cancelled_total += 1
+                raise
             finally:
                 # Ensure cleanup
+                if not future.done():
+                    future.cancel()
                 active_futures.discard(future)
                 async with task_states_lock:
                     task_states.pop(task_id, None)
@@ -2725,28 +3391,202 @@ def _consume_future_exception(fut: "asyncio.Future") -> None:
         fut.exception()
 
 
-async def bounded_submit(
+# Marker stamped on a ``CancelledError`` that was WITHHELD while a region which
+# must not be interrupted ran to its end -- see
+# :func:`_wait_deferring_cancellation`. It states one narrow fact: the operation
+# kept running AFTER its cancellation was requested, so the storage write that
+# region was performing had the chance to become durable even though the
+# operation is about to report failure.
+#
+# Read it through :func:`cancellation_was_deferred`. A caller that converts a
+# cancellation into an error of its own MUST NOT describe such an operation as
+# one that did not happen -- ``AGENTS.md`` *Consistency without transactions*:
+# "a durable write must never be reported as one that did not happen". The
+# admin-write hold ceiling (``LightRAG._AdminHoldCeiling``) is the reference
+# consumer.
+_DEFERRED_PAST_CANCEL_ATTR = "lightrag_deferred_past_cancel"
+
+
+def cancellation_was_deferred(exc: BaseException) -> bool:
+    """Whether ``exc`` is a cancellation that was held while an uninterruptible
+    region ran to a SUCCESSFUL end, so what that region wrote is durable.
+
+    Success is part of the claim, not an approximation of it. A region whose
+    work RAISED (a full disk, an I/O error) also withholds the cancellation, and
+    ``_bounded_submit_impl`` gives the cancellation precedence over that failure
+    -- it only logs it -- so the exception the caller sees looks the same in both
+    cases. Reporting the failed one as durable is the mirror of the defect this
+    stamp exists to prevent: it would tell a caller their write landed when
+    nothing did, and a caller told that does not retry.
+
+    See :data:`_DEFERRED_PAST_CANCEL_ATTR`. ``False`` for any other exception,
+    for a cancellation delivered at an ordinary suspension point, and for one
+    withheld across work that failed.
+    """
+    return getattr(exc, _DEFERRED_PAST_CANCEL_ATTR, False) is True
+
+
+def mark_cancellation_deferred(exc: BaseException) -> None:
+    """Record on ``exc`` that a storage commit completed despite it.
+
+    The stamp normally comes from an uninterruptible region WITHHOLDING a
+    pending cancellation (``_wait_deferring_cancellation``) or from the
+    operation-level view of one (``_bounded_submit_impl``). This is the third
+    author, for the case neither can see: a commit that STARTS after the
+    cancellation has already been delivered, from a ``finally`` unwinding on it.
+    No cancellation is pending there for those two to notice, yet the write is
+    just as durable, and a caller told otherwise retries a change that landed.
+
+    A no-op unless ``exc`` is a cancellation: nothing else carries this claim,
+    and stamping an arbitrary exception would put a durability promise on an
+    object no reader of the stamp expects to find one on.
+    """
+    if isinstance(exc, asyncio.CancelledError):
+        setattr(exc, _DEFERRED_PAST_CANCEL_ATTR, True)
+
+
+def retract_cancellation_deferred(exc: BaseException) -> None:
+    """Withdraw the stamp after the caller ROLLED BACK what the region wrote.
+
+    ``_wait_deferring_cancellation`` judges only the future it was given: a
+    write that finished after the cancel was requested is stamped as durable.
+    A caller that then undoes that write on its way out -- the upload route
+    unlinking the file it was copying -- must call this once the undo has
+    SUCCEEDED, or the cancellation it re-raises claims a write that no longer
+    exists. Do not call it when the undo failed: what was written is still
+    there, and the stamp is then the truthful report.
+
+    A no-op for anything that is not a stamped cancellation.
+    """
+    if isinstance(exc, asyncio.CancelledError) and cancellation_was_deferred(exc):
+        setattr(exc, _DEFERRED_PAST_CANCEL_ATTR, False)
+
+
+async def _wait_deferring_cancellation(
+    future: "asyncio.Future",
+    pending_cancel: Optional[asyncio.CancelledError],
+) -> Optional[asyncio.CancelledError]:
+    """Await ``future`` to completion, deferring cancellation of the caller.
+
+    Loop + shield, not a single shield: a lone ``await asyncio.shield(...)``
+    returns immediately on RE-cancellation, so a second cancel would let the
+    caller escape while the work is still running. Same shape and same reason as
+    ``_KeyedLockContext.__aexit__`` in ``lightrag/kg/shared_storage.py``.
+
+    Returns the cancellation to re-raise once every step is done (the first one
+    seen, if any), STAMPED with :data:`_DEFERRED_PAST_CANCEL_ATTR` **when this
+    future completed successfully**, so the caller that re-raises it -- and
+    anything upstream that rewrites it into an error of its own -- can tell it
+    apart both from a cancellation delivered at an ordinary await and from one
+    withheld across work that FAILED. That distinction is not cosmetic: this
+    function's whole purpose is to let a write finish after the cancel was
+    requested, so the operation reporting failure may have committed; but a
+    write that raised committed nothing, and ``_bounded_submit_impl`` gives the
+    cancellation precedence over that failure, so without this the two are
+    indistinguishable downstream.
+
+    An incoming stamp is never cleared. The second call in
+    ``_bounded_submit_impl`` passes the same instance for the commit hook: the
+    write already succeeded and IS durable, so a failing hook must not retract
+    that -- and when the cancel arrived only during that failing hook, so that
+    no call here ever saw a successful future, ``_bounded_submit_impl`` stamps
+    it itself. This function judges the future it was given; only the caller
+    knows what the operation as a whole committed. Cancelling ``future`` ITSELF
+    still propagates immediately: it did not run to completion and we must not
+    pretend it did.
+    """
+    while not future.done():
+        try:
+            await asyncio.shield(future)
+        except asyncio.CancelledError as exc:
+            if future.cancelled():
+                raise
+            pending_cancel = pending_cancel or exc
+        except BaseException:
+            # The awaited work failed. Do NOT let that exception out from here: a
+            # cancellation recorded on an earlier round has to take precedence,
+            # and deciding that is the caller's job. The exception stays on
+            # ``future`` for the caller to re-raise or log. Anything raised while
+            # the future is still pending came from elsewhere and propagates.
+            if not future.done():
+                raise
+            break
+    if pending_cancel is not None and _completed_successfully(future):
+        # Stamp the very instance the caller is about to re-raise. The exception
+        # object is the natural carrier: it is what travelled through the region,
+        # nothing between here and the caller replaces it (the admin flows catch
+        # ``Exception``, not ``BaseException``), and it needs neither a contextvar
+        # nor a shared counter to reach whoever ends up reporting the failure.
+        #
+        # Gated on success: see the docstring. Never cleared, so a stamp an
+        # earlier round put on this instance survives a later step that fails.
+        setattr(pending_cancel, _DEFERRED_PAST_CANCEL_ATTR, True)
+    return pending_cancel
+
+
+def _completed_successfully(future: "asyncio.Future") -> bool:
+    """Whether ``future`` finished with a result rather than an error.
+
+    Reads the future without raising: a cancelled or still-pending one is not a
+    success, and ``exception()`` would raise on the former.
+    """
+    if not future.done() or future.cancelled():
+        return False
+    return future.exception() is None
+
+
+async def _bounded_submit_impl(
     executor: ThreadPoolExecutor,
     semaphore: asyncio.Semaphore,
     fn: Callable[..., Any],
-    /,
-    *args: Any,
-    **kwargs: Any,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    *,
+    wait_for_completion: bool,
+    on_committed: Optional[Callable[[], Awaitable[Any]]] = None,
 ) -> Any:
-    """Run ``fn`` in ``executor`` under a permit owned by the executor future.
+    """Shared body of :func:`bounded_submit` and :func:`run_in_storage_io`.
 
-    Args:
-        executor: destination pool.
-        semaphore: submission ceiling for this pool, from :func:`get_loop_semaphore`.
-        fn: synchronous callable to run in the pool.
-        *args, **kwargs: forwarded to ``fn``.
+    Private, and takes ``args`` / ``kwargs`` as explicit containers rather than
+    ``*args, **kwargs``, so the control flag can never collide with an argument
+    meant for ``fn``. ``bounded_submit`` forwards its ``**kwargs`` verbatim, so
+    putting ``wait_for_completion`` on its own signature would either make it
+    positional-only (before the ``/``, where passing it by keyword would silently
+    forward it to ``fn`` instead of setting it) or steal a legitimate argument of
+    ``fn`` (after ``*args``).
 
-    Returns:
-        Whatever ``fn`` returns.
+    ``wait_for_completion`` selects what happens AFTER the work is submitted:
 
-    Cancelling the caller does not cancel the thread: the work runs to completion
-    and only then is the permit returned. That is deliberate — see the module
-    comment above.
+    * ``False`` — cancelling the caller returns immediately. The thread still
+      runs to completion and still owns the permit; the caller just stops
+      waiting for it.
+    * ``True`` — the caller refuses to return until the worker is done, because
+      the worker may be halfway through mutating state the caller's lock is
+      protecting (see :func:`run_in_storage_io`).
+
+    Either way the permit wait itself stays cancellable: nothing has been
+    submitted at that point, so a cancelled caller leaves no work in flight and
+    can release whatever lock it holds immediately.
+
+    ``on_committed`` (requires ``wait_for_completion``) is the bookkeeping that
+    must not be separated from a write that already landed — flipping other
+    processes' reload flags, retiring a redo log. It runs inside the SAME
+    uncancellable region as the write, and only when the write actually
+    succeeded:
+
+    * write succeeded → ``on_committed`` runs to completion, and only then is a
+      deferred cancellation re-raised;
+    * ``fn`` raised → ``on_committed`` does NOT run and the exception
+      propagates; the write did not land, so its bookkeeping must not either;
+    * cancelled while waiting for a permit → ``on_committed`` does NOT run,
+      because nothing was ever submitted. That is load-bearing, not tidiness:
+      Nano's bookkeeping retires the redo log, and running it without a write
+      would discard rows that were never persisted.
+    * ``on_committed`` raised → the write is already durable, so the failure is
+      re-raised as :class:`CommitBookkeepingError`, which says exactly that. The
+      hook's own exception must NOT reach the caller unwrapped: it is then
+      indistinguishable from a write that never landed, and every call site's
+      ``except Exception`` handles it by reasoning that only holds for that case.
     """
     await semaphore.acquire()
     try:
@@ -2772,7 +3612,101 @@ async def bounded_submit(
 
     async_future = asyncio.wrap_future(concurrent_future)
     async_future.add_done_callback(_consume_future_exception)
-    return await asyncio.shield(async_future)
+
+    if not wait_for_completion:
+        if on_committed is not None:
+            raise ValueError("on_committed requires wait_for_completion")
+        return await asyncio.shield(async_future)
+
+    pending_cancel = await _wait_deferring_cancellation(async_future, None)
+
+    write_exc = None if async_future.cancelled() else async_future.exception()
+
+    commit_exc: Optional[BaseException] = None
+    if write_exc is None and on_committed is not None:
+        # The write landed, so its bookkeeping is no longer optional: a cancel
+        # here would leave the file published with the other processes never told
+        # to reload it. Deferred through this step too — without the second wait
+        # the gap simply moves one layer down, onto whatever this awaits.
+        commit_future = asyncio.ensure_future(on_committed())
+        commit_future.add_done_callback(_consume_future_exception)
+        pending_cancel = await _wait_deferring_cancellation(
+            commit_future, pending_cancel
+        )
+        if not commit_future.cancelled():
+            commit_exc = commit_future.exception()
+
+    if pending_cancel is not None and _completed_successfully(async_future):
+        # The stamp describes the OPERATION's durability, not one future's
+        # outcome. ``_wait_deferring_cancellation`` can only see the future it
+        # was handed, so the case "the write landed, the cancel arrived during
+        # the commit hook, and the HOOK failed" would leave the cancellation
+        # unstamped -- and every reader of the stamp (the ceiling's message,
+        # ``NetworkXStorage.index_done_callback``) would then treat a durable
+        # write as one that never happened, which is what the stamp exists to
+        # prevent. The write succeeded here, so say so; the hook's failure is
+        # logged just below.
+        setattr(pending_cancel, _DEFERRED_PAST_CANCEL_ATTR, True)
+
+    if pending_cancel is not None:
+        # The caller gets CancelledError, so nobody will ever see these.
+        # ``_consume_future_exception`` already marked them retrieved (no
+        # "exception was never retrieved" noise at GC time); log them so the
+        # failure is not lost entirely.
+        for label, exc in (("Offloaded work", write_exc), ("Commit hook", commit_exc)):
+            if exc is not None:
+                logger.error(f"{label} failed while its caller was cancelled: {exc}")
+        raise pending_cancel
+    if commit_exc is not None:
+        if isinstance(commit_exc, Exception):
+            # Typed, because the two failures this function can report want
+            # opposite handling and used to look identical: ``fn`` raising means
+            # nothing was persisted, while reaching HERE means the write is on
+            # disk and only its publication failed. A caller that cannot tell
+            # them apart rolls back in-memory state the file already has, and
+            # reports a durable mutation as one that never happened.
+            raise CommitBookkeepingError(
+                f"The offloaded write landed, but its commit bookkeeping "
+                f"failed: {commit_exc}",
+                result=async_future.result(),
+            ) from commit_exc
+        # A BaseException that is not an Exception (SystemExit, KeyboardInterrupt)
+        # is interpreter-level control flow, not a bookkeeping failure, and
+        # wrapping it would demote a shutdown request into a storage error. A
+        # cancelled hook never arrives here — ``commit_future.cancelled()`` is
+        # tested above, and that case is the caller's cancellation path.
+        raise commit_exc
+    return async_future.result()
+
+
+async def bounded_submit(
+    executor: ThreadPoolExecutor,
+    semaphore: asyncio.Semaphore,
+    fn: Callable[..., Any],
+    /,
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
+    """Run ``fn`` in ``executor`` under a permit owned by the executor future.
+
+    Args:
+        executor: destination pool.
+        semaphore: submission ceiling for this pool, from :func:`get_loop_semaphore`.
+        fn: synchronous callable to run in the pool.
+        *args, **kwargs: forwarded to ``fn`` verbatim. This function declares no
+            keyword arguments of its own, so ``fn`` may use any parameter name.
+
+    Returns:
+        Whatever ``fn`` returns.
+
+    Cancelling the caller does not cancel the thread: the work runs to completion
+    and only then is the permit returned. That is deliberate — see the module
+    comment above. Callers that must not RETURN before the thread finishes use
+    :func:`run_in_storage_io` instead.
+    """
+    return await _bounded_submit_impl(
+        executor, semaphore, fn, args, kwargs, wait_for_completion=False
+    )
 
 
 # Semaphores are per event loop, executors are per process. ``asyncio.Semaphore``
@@ -2888,6 +3822,155 @@ async def run_in_chunking_executor(fn: Callable[..., Any], *args: Any, **kwargs)
     )
 
 
+# ---------------------------------------------------------------------------
+# File-backend persistence off the event loop
+# ---------------------------------------------------------------------------
+#
+# The file backends rewrite their whole file on every commit, synchronously, on
+# the event loop: ``write_json`` for the JSON KV / doc-status stores,
+# ``nx.write_graphml`` for NetworkX, ``NanoVectorDB.save`` for nano. A single
+# ``_insert_done`` flushes every storage, and a document purge issues several of
+# them, so on a large corpus the loop stops serving HTTP for seconds at a time —
+# the same failure mode as GHSA-26pm-px5v-8c4w, in a different place.
+#
+# One worker. Those commits are ALREADY serialized today: ``_flush_storages``
+# gathers them, but each synchronous write runs to completion without yielding,
+# so they happen one after another anyway. A single worker preserves that
+# concurrency exactly while freeing the loop. More workers would only make the
+# pure-Python encoders (``json.dump`` with ``indent``, GraphML's per-element
+# loop) contend for the GIL with each other AND with the loop — turning "the
+# loop is blocked for N seconds" into "the loop is starved for N seconds",
+# which is worse.
+#
+# Not the default executor: that one is shared with
+# ``UnifiedLock._acquire_mp_lock_in_executor``, password hashing and ``stat``
+# calls, and parking it behind a multi-second file write would delay work that
+# has to run promptly.
+#
+# Invariants for anything submitted here:
+#   * no nested submission to this pool — one worker plus a held permit
+#     deadlocks;
+#   * no calling back into the storage layer (``_get_client`` / ``_get_graph``):
+#     they take ``NamespaceLock``, which the caller already holds and which is
+#     not reentrant;
+#   * therefore the pool holds no locks, so it cannot take part in a cycle.
+
+_STORAGE_IO_EXECUTOR: Optional[ThreadPoolExecutor] = None
+_STORAGE_IO_EXECUTOR_GUARD = threading.Lock()
+
+
+def get_storage_io_executor() -> ThreadPoolExecutor:
+    """The process-wide single-worker pool used for file-backend persistence."""
+    global _STORAGE_IO_EXECUTOR
+    if _STORAGE_IO_EXECUTOR is None:
+        with _STORAGE_IO_EXECUTOR_GUARD:
+            if _STORAGE_IO_EXECUTOR is None:
+                _STORAGE_IO_EXECUTOR = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="lightrag-storage-io"
+                )
+    return _STORAGE_IO_EXECUTOR
+
+
+async def run_in_storage_io(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Run a synchronous storage-persistence callable off the event loop.
+
+    Uncancellable once submitted, unlike :func:`bounded_submit`. Callers hold
+    their storage lock across this call and the worker may be halfway through
+    mutating shared state — ``NanoVectorDBStorage`` points its client's
+    ``storage_file`` at the temporary sibling for the duration of the save.
+    Returning early would release the lock with that state still swapped, a
+    window the synchronous write being replaced here did not have, because it
+    could not be cancelled at all.
+
+    The wait for a submission permit stays cancellable: at that point nothing has
+    been submitted, so a cancelled caller leaves no half-written file behind and
+    releases its lock immediately.
+    """
+    from lightrag.constants import STORAGE_IO_SUBMIT_LIMIT
+
+    semaphore = get_loop_semaphore("storage_io", STORAGE_IO_SUBMIT_LIMIT)
+    return await _bounded_submit_impl(
+        get_storage_io_executor(),
+        semaphore,
+        fn,
+        args,
+        kwargs,
+        wait_for_completion=True,
+    )
+
+
+def log_without_raising(emit: Callable[[str], Any], message: str) -> None:
+    """Emit a log line that must never propagate a sink failure to its caller.
+
+    For code past a point of no return, where the caller's status no longer has
+    the right to change. The file backends' ``drop`` commit hooks are the
+    motivating case: once the file is gone the destruction happened, and a
+    broken handler, formatter or output target must not turn it into
+    ``{"status": "error"}`` — the exact misreport those hooks exist to prevent.
+    Their outer ``except`` needs it for the mirror reason: a sink failure there
+    must not swallow the ``"error"`` a real destructive failure has to report.
+
+    Pass the log method itself (``log_without_raising(logger.info, msg)``)
+    rather than wrapping the call in a lambda: an ``except X as e`` name is
+    unbound at the end of its block, so a closure over it reads as undefined to
+    static analysis even though it resolves at call time.
+
+    The failure is deliberately **swallowed, not re-reported**: any report would
+    travel the same broken sink. This is the narrow exception to *fail loud* —
+    it applies to logging alone, never to the work being logged about.
+    """
+    try:
+        emit(message)
+    except Exception:
+        pass
+
+
+async def commit_in_storage_io(
+    fn: Callable[[], Any],
+    on_committed: Callable[[], Awaitable[Any]],
+) -> Any:
+    """``run_in_storage_io`` for a write whose bookkeeping must not be orphaned.
+
+    Backends that publish a file and then tell the other processes to reload it
+    (``set_all_update_flags``) have two steps that must not come apart. A cancel
+    landing between them leaves the file published while every other worker keeps
+    reading the previous snapshot, until some later commit happens to fix it.
+
+    The synchronous writes this replaces had the same gap — with the loop frozen
+    for the whole write, cancellation could only be delivered at the first
+    suspension point after it, which in multiprocess mode is the lock acquire
+    inside ``set_all_update_flags``, before any flag is flipped. Freeing the
+    event loop makes the window far easier to hit, so it is closed here rather
+    than left to grow.
+
+    ``fn`` takes no arguments (wrap it in a lambda or ``partial``), which keeps
+    this signature clear of the keyword-forwarding hazard ``run_in_storage_io``
+    has to live with. ``on_committed`` runs ONLY if ``fn`` succeeded — see
+    ``_bounded_submit_impl`` for why running it otherwise would lose data.
+
+    Raises:
+        CommitBookkeepingError: ``fn`` succeeded and ``on_committed`` did not.
+            The write is DURABLE; only its publication failed. Every call site
+            must handle this separately from a write failure and report the
+            commit as landed — see the exception's own docstring for the
+            contract, and ``NetworkXStorage.index_done_callback`` for the
+            reference handler.
+        Exception: whatever ``fn`` raised. Nothing was persisted.
+    """
+    from lightrag.constants import STORAGE_IO_SUBMIT_LIMIT
+
+    semaphore = get_loop_semaphore("storage_io", STORAGE_IO_SUBMIT_LIMIT)
+    return await _bounded_submit_impl(
+        get_storage_io_executor(),
+        semaphore,
+        fn,
+        (),
+        {},
+        wait_for_completion=True,
+        on_committed=on_committed,
+    )
+
+
 class Tokenizer:
     """
     A wrapper around a tokenizer to provide a consistent interface for encoding and decoding.
@@ -2991,6 +4074,9 @@ class Tokenizer:
         """
         return self.tokenizer.decode(tokens)
 
+    def count(self, text: str) -> int:
+        return len(self.encode(text))
+
     # -----------------------------------------------------------------------
     # Safe split/truncate contract
     # -----------------------------------------------------------------------
@@ -3005,20 +4091,32 @@ class Tokenizer:
     # the cost of a handful of extra ``encode()`` calls per span compared to
     # the tiktoken fast path.
     #
-    # BPE token count is not monotonic in character-prefix length, so this is
-    # a bounded, STRICTLY ONE-DIRECTIONAL retreat: candidate length only ever
-    # decreases (by exponential character steps: 1, 2, 4, 8, ...), never
-    # re-expands. That rules out oscillation and bounds the number of
-    # re-encodes to O(log max_tokens) regardless of how good the initial
-    # char/token ratio estimate turns out to be for a given region of text.
+    # BPE token count is not monotonic in character-prefix length, so no
+    # candidate is ever trusted without encoding it. The search brackets the
+    # answer between a length verified to fit and one verified to overflow --
+    # reached by doubling or halving from the ratio estimate -- and then
+    # bisects that bracket. The bracket only ever narrows, which rules out
+    # oscillation, and both phases are logarithmic in the remaining character
+    # count, so the number of re-encodes stays bounded however wrong the
+    # initial char/token ratio estimate is for a given region of text.
+    #
+    # Bracketing is an assumption about the sampled lengths, not a proof about
+    # every length between them: the span returned is always verified to fit,
+    # but under a sufficiently non-monotonic tokenizer a longer one may exist
+    # that the bisection never sampled.
     #
     # No cross-call state: nothing here is written back onto ``self``. An
     # injected tokenizer must remain safe under concurrent calls from
     # multiple threads and under ``copy.deepcopy`` (see the class docstring),
     # and any mutable "observed retreat" state would violate both.
 
+    @staticmethod
     def _bounded_prefix_span(
-        self, content: str, start: int, max_tokens: int, chars_per_token: float
+        content: str,
+        start: int,
+        max_tokens: int,
+        chars_per_token: float,
+        count_tokens: Callable[[str], int],
     ) -> TokenSpan:
         """Find a safe ``TokenSpan`` starting at character offset ``start``.
 
@@ -3026,22 +4124,65 @@ class Tokenizer:
         whole-content encode) used only to pick a starting candidate length;
         the result is always independently verified by encoding the exact
         candidate substring.
+
+        That estimate is a whole-content average, so wherever token density
+        varies it is wrong in one of two directions at ``start``: a region
+        sparser than the average makes the seed too short, a denser one makes
+        it too long. Accepting the first candidate that happens to fit leaves
+        most of the budget unspent in the first case; stepping down from an
+        over-long seed by exponentially growing amounts overshoots the whole
+        remainder in the second, which is why that step-down had to clamp at
+        one character. Both are avoided by bracketing the answer between a
+        length verified to fit and one verified to overflow, then bisecting.
         """
         remaining_len = len(content) - start
-        candidate_len = min(remaining_len, max(1, int(max_tokens * chars_per_token)))
-        step = 1
-        while True:
-            candidate = content[start : start + candidate_len]
-            count = len(self.encode(candidate))
-            if count <= max_tokens:
-                return TokenSpan(start, start + candidate_len, count)
-            if candidate_len <= 1:
-                break
-            candidate_len = max(1, candidate_len - step)
-            step *= 2
+        seed = min(remaining_len, max(1, int(max_tokens * chars_per_token)))
+
+        # ``good`` is the longest length verified to fit, ``bad`` the shortest
+        # verified not to; ``bad`` starts one past the end as a sentinel for
+        # "nothing has overflowed yet".
+        good, good_count = 0, 0
+        bad = remaining_len + 1
+
+        count = count_tokens(content[start : start + seed])
+        if count <= max_tokens:
+            good, good_count = seed, count
+            if seed == remaining_len:
+                return TokenSpan(start, start + good, good_count)
+            candidate = seed
+            while True:  # double until a candidate overflows
+                candidate = min(remaining_len, candidate * 2)
+                probe_count = count_tokens(content[start : start + candidate])
+                if probe_count > max_tokens:
+                    bad = candidate
+                    break
+                good, good_count = candidate, probe_count
+                if candidate == remaining_len:
+                    return TokenSpan(start, start + good, good_count)
+        else:
+            bad = seed
+            candidate = seed
+            while candidate > 1:  # halve until a candidate fits
+                candidate //= 2
+                probe_count = count_tokens(content[start : start + candidate])
+                if probe_count <= max_tokens:
+                    good, good_count = candidate, probe_count
+                    break
+                bad = candidate
+
+        while bad - good > 1:  # bisect the bracket
+            midpoint = (good + bad) // 2
+            probe_count = count_tokens(content[start : start + midpoint])
+            if probe_count <= max_tokens:
+                good, good_count = midpoint, probe_count
+            else:
+                bad = midpoint
+
+        if good > 0:
+            return TokenSpan(start, start + good, good_count)
 
         first_cp = content[start : start + 1]
-        first_cp_tokens = len(self.encode(first_cp))
+        first_cp_tokens = count_tokens(first_cp)
         if first_cp_tokens > max_tokens:
             raise TokenBudgetError(
                 max_tokens, first_cp_tokens, content[start : start + 80]
@@ -3049,24 +4190,35 @@ class Tokenizer:
         return TokenSpan(start, start + 1, first_cp_tokens)
 
     def truncate_by_token_limit(self, content: str, max_tokens: int) -> TokenSpan:
-        """Return the longest safe prefix of ``content`` that fits ``max_tokens``.
+        """Return a verified safe prefix of ``content`` that fits ``max_tokens``.
 
         The result always starts at character offset 0. If the whole string
-        already fits, the returned span covers it entirely. Raises
-        ``ValueError`` for a non-positive budget, and ``TokenBudgetError`` if
-        not even the first complete Unicode code point fits.
+        already fits, the returned span covers it entirely. Otherwise the
+        bracketed search aims to use the available budget efficiently, but a
+        non-monotonic tokenizer may have a longer fitting prefix that was not
+        sampled. Raises ``ValueError`` for a non-positive budget, and
+        ``TokenBudgetError`` if not even the first complete Unicode code point
+        fits.
         """
+        return self._truncate_by_token_count(content, max_tokens, self.count)
+
+    @staticmethod
+    def _truncate_by_token_count(
+        content: str, max_tokens: int, count_tokens: Callable[[str], int]
+    ) -> TokenSpan:
         if max_tokens <= 0:
             raise ValueError(f"max_tokens must be positive, got {max_tokens}")
         if not content:
             return TokenSpan(0, 0, 0)
 
-        full_tokens = len(self.encode(content))
+        full_tokens = count_tokens(content)
         if full_tokens <= max_tokens:
             return TokenSpan(0, len(content), full_tokens)
 
         chars_per_token = len(content) / full_tokens
-        return self._bounded_prefix_span(content, 0, max_tokens, chars_per_token)
+        return Tokenizer._bounded_prefix_span(
+            content, 0, max_tokens, chars_per_token, count_tokens
+        )
 
     def split_by_token_limit(
         self, content: str, max_tokens: int, overlap_tokens: int = 0
@@ -3082,6 +4234,17 @@ class Tokenizer:
         the target, retreating the target itself (by the same exponential
         steps) whenever the estimated overlap would fail to make progress.
         """
+        return self._split_by_token_count(
+            content, max_tokens, overlap_tokens, self.count
+        )
+
+    @staticmethod
+    def _split_by_token_count(
+        content: str,
+        max_tokens: int,
+        overlap_tokens: int,
+        count_tokens: Callable[[str], int],
+    ) -> List[TokenSpan]:
         if max_tokens <= 0:
             raise ValueError(f"max_tokens must be positive, got {max_tokens}")
         if overlap_tokens < 0:
@@ -3091,7 +4254,7 @@ class Tokenizer:
         if not content:
             return []
 
-        total_tokens = len(self.encode(content))
+        total_tokens = count_tokens(content)
         if total_tokens <= max_tokens:
             return [TokenSpan(0, len(content), total_tokens)]
 
@@ -3124,8 +4287,8 @@ class Tokenizer:
                 )
                 start = max(0, covered_end - overlap_chars)
                 try:
-                    candidate_span = self._bounded_prefix_span(
-                        content, start, max_tokens, chars_per_token
+                    candidate_span = Tokenizer._bounded_prefix_span(
+                        content, start, max_tokens, chars_per_token, count_tokens
                     )
                 except TokenBudgetError:
                     if target_overlap == 0:
@@ -3149,7 +4312,9 @@ class TiktokenTokenizer(Tokenizer):
     A Tokenizer implementation using the tiktoken library.
     """
 
-    def __init__(self, model_name: str = "gpt-4o-mini"):
+    def __init__(
+        self, model_name: str = "gpt-4o-mini", *, encoding_name: str | None = None
+    ):
         """
         Initializes the TiktokenTokenizer with a specified model name.
 
@@ -3164,12 +4329,22 @@ class TiktokenTokenizer(Tokenizer):
             import tiktoken
         except ImportError:
             raise ImportError(
-                "tiktoken is not installed. Please install it with `pip install tiktoken` or define custom `tokenizer_func`."
+                "tiktoken is not installed. Please install it with `pip install tiktoken` or pass a custom `tokenizer`."
             )
 
+        from lightrag.tiktoken_cache import load_tiktoken_encoding
+
         try:
-            tokenizer = tiktoken.encoding_for_model(model_name)
-            super().__init__(model_name=model_name, tokenizer=tokenizer)
+            tokenizer = load_tiktoken_encoding(
+                lambda: (
+                    tiktoken.get_encoding(encoding_name)
+                    if encoding_name is not None
+                    else tiktoken.encoding_for_model(model_name)
+                )
+            )
+            super().__init__(
+                model_name=encoding_name or model_name, tokenizer=tokenizer
+            )
         except KeyError:
             raise ValueError(f"Invalid model_name: {model_name}.")
 
@@ -3454,7 +4629,7 @@ def truncate_list_by_token_size(
 
     Counts the real serialized text — every item's ``key(item)`` joined by
     ``separator`` — so the separator's own tokens are part of the budget
-    (the previous per-item-only count silently missed them; see #3559).
+    (the previous per-item-only count silently missed them).
     Never partially truncates an item: the result is always "keep the first
     K complete items, drop the rest", never a half-rendered item.
 
@@ -3632,6 +4807,7 @@ def enforce_chunk_token_limit_before_embedding(
     max_tokens: int,
     overlap_tokens: int = 0,
     source_content: str | None = None,
+    embedding_func: EmbeddingFunc | None = None,
 ) -> list[dict[str, Any]]:
     """Hard fallback split before embedding while preserving heading hierarchy.
 
@@ -3641,6 +4817,10 @@ def enforce_chunk_token_limit_before_embedding(
     longer preserves sentence/paragraph boundaries — overlap is what now
     carries the "don't lose context at a cut" job that used to be the
     sentence-first packer's.
+
+    An explicit document counter measures the complete embedding input. Span
+    offsets still refer to the source text, and stored tokens still use the
+    content tokenizer for downstream context budgeting.
 
     ``source_content`` is the merged document text the chunker itself
     received (the same string :mod:`lightrag.sidecar.backfill` reconstructs
@@ -3656,6 +4836,9 @@ def enforce_chunk_token_limit_before_embedding(
     cannot be trusted at all, and this raises ``ChunkBlockMatchError`` rather
     than silently emitting a wrong span — the same failure sidecar backfill
     itself would eventually surface, just earlier and with better context.
+    A parent without a usable span gives its children none either, whatever
+    its content holds; for a chunk eligible for backfill that fails the
+    document there.
 
     Known limitation -- ``sidecar`` is not re-scoped for pre-sidecar chunks:
     this function runs BEFORE :func:`lightrag.sidecar.backfill.backfill_chunk_sidecars`
@@ -3700,13 +4883,26 @@ def enforce_chunk_token_limit_before_embedding(
         # here would mean silently re-emitting the original, still-oversized
         # chunk instead of failing the document — exactly the unsafe
         # fallback this contract exists to remove.
-        spans = tokenizer.split_by_token_limit(
-            content, max_tokens, overlap_tokens=overlap_tokens
-        )
+        if embedding_func is None:
+            spans = tokenizer.split_by_token_limit(
+                content, max_tokens, overlap_tokens=overlap_tokens
+            )
+        else:
+            spans = embedding_func.split_by_token_limit(
+                content, max_tokens, overlap_tokens
+            )
+
+        if embedding_func is not None:
+            for span in spans:
+                embedding_func.check_limit_risk(span.token_count)
 
         if len(spans) == 1:
             ndp = dict(dp)
-            ndp["tokens"] = spans[0].token_count
+            ndp["tokens"] = (
+                spans[0].token_count
+                if embedding_func is None
+                else len(tokenizer.encode(content))
+            )
             normalized.append(ndp)
             continue
 
@@ -3758,13 +4954,16 @@ def enforce_chunk_token_limit_before_embedding(
                     # _map_child_span is never reached with an untrustworthy
                     # direct-arithmetic assumption).
                     parent_start = parent_end = None
-
         total_parts = len(spans)
         for i, span in enumerate(spans, 1):
             piece = content[span.start : span.end]
             new_dp = dict(dp)
             new_dp["content"] = piece
-            new_dp["tokens"] = span.token_count
+            new_dp["tokens"] = (
+                span.token_count
+                if embedding_func is None
+                else len(tokenizer.encode(piece))
+            )
 
             # Shallow-copy preserves the nested heading dict and sidecar
             # block from the source chunk; only the payload (content/tokens
@@ -3783,7 +4982,7 @@ def enforce_chunk_token_limit_before_embedding(
                 )
             if child_span is not None:
                 new_dp["_source_span"] = child_span
-            elif "_source_span" in new_dp:
+            else:
                 new_dp.pop("_source_span", None)
 
             new_dp["split_type"] = "hard_fallback"
@@ -3903,21 +5102,69 @@ async def save_to_cache(hashing_kv, cache_data: CacheData):
     await hashing_kv.upsert({flattened_key: cache_entry})
 
 
-def safe_unicode_decode(content):
-    # Regular expression to find all Unicode escape sequences of the form \uXXXX
-    unicode_escape_pattern = re.compile(r"\\u([0-9a-fA-F]{4})")
+_UNICODE_ESCAPE_RUN_PATTERN = re.compile(r"(?:\\u[0-9a-fA-F]{4})+")
+_LONE_SURROGATE_PATTERN = re.compile("[\ud800-\udfff]")
+# The longest suffix the next streamed chunk could still extend into another
+# decoding: a high-surrogate escape awaiting its low half, and/or an escape
+# cut before its fourth hex digit (down to a bare backslash).
+_OPEN_ESCAPE_SUFFIX_PATTERN = re.compile(
+    r"(?:\\u[dD][89abAB][0-9a-fA-F]{2})?(?:\\(?:u[0-9a-fA-F]{0,3})?)?\Z"
+)
 
-    # Function to replace the Unicode escape with the actual character
-    def replace_unicode_escape(match):
-        # Convert the matched hexadecimal value into the actual Unicode character
-        return chr(int(match.group(1), 16))
 
-    # Perform the substitution
-    decoded_content = unicode_escape_pattern.sub(
+def safe_unicode_decode(content: bytes) -> str:
+    r"""Decode complete \uXXXX runs, combining valid UTF-16 surrogate pairs.
+
+    Other escape sequences and already-decoded UTF-8 text are preserved. An
+    escaped surrogate with no partner in its run is dropped, as
+    ``sanitize_text_for_encoding`` drops surrogates: it cannot be encoded.
+    A streamed response must go through ``StreamingUnicodeDecoder`` instead,
+    or a pair split across two chunks is dropped as two lone halves.
+    """
+
+    def replace_unicode_escape(match: re.Match[str]) -> str:
+        decoded = json.loads(f'"{match.group(0)}"')
+        return _LONE_SURROGATE_PATTERN.sub("", decoded)
+
+    return _UNICODE_ESCAPE_RUN_PATTERN.sub(
         replace_unicode_escape, content.decode("utf-8")
     )
 
-    return decoded_content
+
+class StreamingUnicodeDecoder:
+    r"""Apply ``safe_unicode_decode`` to a text that arrives in chunks.
+
+    ``feed`` returns the decodable part of each chunk and holds back a suffix
+    the next chunk may complete (a high-surrogate escape, a ``\u`` escape cut
+    short), so the joined output of ``feed`` calls plus ``flush`` equals
+    ``safe_unicode_decode`` of the joined input. Call ``flush`` once the text
+    ends, before anything else is emitted after it (such as ``</think>``).
+    Use one decoder per text: a reasoning stream and the answer stream are
+    two texts. A chunk without a backslash passes through unchanged.
+    """
+
+    def __init__(self) -> None:
+        self._pending = ""
+
+    def feed(self, text: str) -> str:
+        if self._pending:
+            text = self._pending + text
+            self._pending = ""
+        if "\\" not in text:
+            return text
+        match = _OPEN_ESCAPE_SUFFIX_PATTERN.search(text)
+        if match.start() < len(text):
+            self._pending = text[match.start() :]
+            text = text[: match.start()]
+        if r"\u" in text:
+            text = safe_unicode_decode(text.encode("utf-8"))
+        return text
+
+    def flush(self) -> str:
+        text, self._pending = self._pending, ""
+        if r"\u" in text:
+            text = safe_unicode_decode(text.encode("utf-8"))
+        return text
 
 
 def exists_func(obj, func_name: str) -> bool:
@@ -3942,6 +5189,33 @@ async def _cooperative_yield(iteration: int, every: int = 64) -> None:
         await asyncio.sleep(0)
 
 
+async def cancel_and_drain_tasks(tasks: Iterable[asyncio.Task]) -> None:
+    """Cancel every unfinished task in *tasks* and wait until all have ended.
+
+    Use it on the exit path of any coroutine that owns child tasks and waits
+    on them with ``asyncio.wait`` (or has not started waiting yet): neither
+    stops the children, so without this a cancelled or failed parent leaves
+    them running after it has returned. Every child's outcome is retrieved,
+    so none is reported as "Task exception was never retrieved".
+
+    Never raises for a child's failure or cancellation. It awaits only when a
+    child was still running, so on an exit where every child has finished it
+    adds no await point -- safe in a ``finally`` that must not open a fresh
+    cancellation window on the success path. A cancellation of the caller
+    while it does wait propagates as usual (``gather`` then cancels the
+    children it was still waiting on).
+    """
+    tasks = list(tasks)
+    running = [task for task in tasks if not task.done()]
+    for task in running:
+        task.cancel()
+    if running:
+        await asyncio.gather(*running, return_exceptions=True)
+    for task in tasks:
+        if not task.cancelled():
+            task.exception()  # mark retrieved; never raises for a done task
+
+
 async def wait_tasks_with_drain(
     tasks: list[asyncio.Task],
     *,
@@ -3953,7 +5227,7 @@ async def wait_tasks_with_drain(
     Concurrent multi-store writers (entity/relation merge, rebuild) must never
     leave a sibling task writing in the background after a failure — a failed
     ``gather``/``wait`` does not by itself imply the other write tasks stopped
-    (issue #3400, "incomplete async failure coordination").
+    ("incomplete async failure coordination").
 
     Behavior:
       - All tasks succeed: returns their results (completion order).
@@ -4019,9 +5293,7 @@ async def wait_tasks_with_drain(
         # propagating so no task keeps writing in the background. Per-task
         # CancelledError stored in a task's own result is caught by the
         # inner handler and does NOT take this path.
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await cancel_and_drain_tasks(tasks)
         raise
 
     if first_exception is not None:
@@ -4066,6 +5338,20 @@ def always_get_an_event_loop() -> asyncio.AbstractEventLoop:
     new_loop = asyncio.new_event_loop()
     asyncio.set_event_loop(new_loop)
     return new_loop
+
+
+def _markdown_table_cell(value: Any) -> str:
+    """Render ``value`` as one cell of a Markdown table row.
+
+    A literal ``|`` ends a cell, so a value holding one (common in text
+    extracted from tables) would spill into the next column, and a line break
+    would end the row. Escape the pipe, doubling any backslashes right before
+    it so a stored ``\\|`` cannot cancel the escape, and turn line breaks into
+    ``<br>``. A value with neither is written unchanged, so any other Markdown
+    it holds renders as it always did.
+    """
+    text = re.sub(r"(\\*)\|", lambda m: m.group(1) * 2 + "\\|", str(value))
+    return re.sub(r"\r\n|\r|\n", "<br>", text)
 
 
 async def aexport_data(
@@ -4126,11 +5412,11 @@ async def aexport_data(
         entities_data.append(entity_row)
 
     # --- Relations ---
-    for src_entity in all_entities:
-        for tgt_entity in all_entities:
-            if src_entity == tgt_entity:
-                continue
-
+    # Relations are undirected: has_edge(a, b) and has_edge(b, a) answer for
+    # the same edge, so probe each unordered pair once. Probing ordered pairs
+    # exported every relation twice, once per orientation.
+    for src_index, src_entity in enumerate(all_entities):
+        for tgt_entity in all_entities[src_index + 1 :]:
             edge_exists = await chunk_entity_relation_graph.has_edge(
                 src_entity, tgt_entity
             )
@@ -4166,13 +5452,76 @@ async def aexport_data(
                 relations_data.append(relation_row)
 
     # --- Relationships (from VectorDB) ---
-    all_relationships = await relationships_vdb.client_storage
-    for rel in all_relationships["data"]:
-        relationships_data.append(
-            {
-                "relationship_id": rel["__id__"],
-                "data": str(rel),  # Convert to string for compatibility
-            }
+    # ``client_storage`` is a debug/snapshot escape hatch, not part of the
+    # BaseVectorStorage contract: only NanoVectorDBStorage (async property)
+    # and FaissVectorDBStorage (sync property) implement it. Every other
+    # backend (Milvus, Qdrant, Postgres, Redis, MongoDB, OpenSearch) has no
+    # such attribute at all. This section is a supplementary raw-record
+    # dump; the entity/relation data above already carries the authoritative
+    # graph content, so skip it rather than fail the whole export on a
+    # backend that doesn't support it.
+    #
+    # Check the class, not the instance, for attribute presence:
+    # ``hasattr(relationships_vdb, ...)`` would call the getter to answer
+    # the question, and for NanoVectorDB's *async* property that getter
+    # returns a coroutine that ``hasattr`` immediately discards --
+    # "coroutine was never awaited" plus doing the (wasted) work twice.
+    # Attribute access on the class itself returns the property descriptor
+    # without invoking it.
+    if hasattr(type(relationships_vdb), "client_storage"):
+        # The two implementations disagree on sync vs. async (NanoVectorDB's
+        # is async, Faiss's is a plain sync property), so the value itself
+        # decides whether to await -- a fixed isinstance/backend-name check
+        # would silently break the moment either changes.
+        client_storage = relationships_vdb.client_storage
+        if inspect.isawaitable(client_storage):
+            # Freshness-aware shape (NanoVectorDBStorage): awaiting the
+            # property funnels through the backend's reload-if-stale path,
+            # so the snapshot picks up whatever another process committed.
+            client_storage = await client_storage
+        else:
+            # Synchronous shape (FaissVectorDBStorage), which is documented
+            # as deliberately NOT going through `_get_index`: in a reader
+            # process it can hand back a snapshot older than the latest
+            # committed one until some other call triggers a reload. That
+            # is fine in the single-process case a local file-backed store
+            # usually runs in, and this section is a supplementary raw dump
+            # -- the authoritative entity/relation content above comes from
+            # the graph storage -- so the export proceeds. But it must not
+            # pass silently: exports get used for backups, and a section
+            # that quietly omits recent records is worse than one whose
+            # limits are stated.
+            logger.warning(
+                f"{type(relationships_vdb).__name__}.client_storage is a "
+                "synchronous snapshot that does not check for a newer "
+                "on-disk commit; in a multi-process deployment the raw "
+                "VectorDB relationships section of this export may lag "
+                "records committed by another process."
+            )
+        for rel in client_storage["data"]:
+            # Faiss materializes the embedding INTO its metadata rows -- at
+            # flush time, and again by reconstruction when loading a
+            # persisted index -- so a raw `str(rel)` would carry the full
+            # vector even for the default vector-free export, inflating the
+            # file by orders of magnitude and emitting embeddings the caller
+            # asked to leave out. Faiss's own read paths filter the key for
+            # exactly this reason. NanoVectorDB is unaffected either way: it
+            # keeps vectors in a separate `matrix`, not in these rows.
+            #
+            # Build a new dict rather than popping: these rows are live
+            # references into the backend's own metadata store.
+            if not include_vector_data:
+                rel = {k: v for k, v in rel.items() if k != "__vector__"}
+            relationships_data.append(
+                {
+                    "relationship_id": rel["__id__"],
+                    "data": str(rel),  # Convert to string for compatibility
+                }
+            )
+    else:
+        logger.debug(
+            f"{type(relationships_vdb).__name__} does not expose client_storage; "
+            "skipping the raw VectorDB relationships dump in the export."
         )
 
     # Export based on format
@@ -4243,7 +5592,9 @@ async def aexport_data(
                 # Write rows
                 for entity in entities_data:
                     mdfile.write(
-                        "| " + " | ".join(str(v) for v in entity.values()) + " |\n"
+                        "| "
+                        + " | ".join(_markdown_table_cell(v) for v in entity.values())
+                        + " |\n"
                     )
                 mdfile.write("\n\n")
             else:
@@ -4261,7 +5612,9 @@ async def aexport_data(
                 # Write rows
                 for relation in relations_data:
                     mdfile.write(
-                        "| " + " | ".join(str(v) for v in relation.values()) + " |\n"
+                        "| "
+                        + " | ".join(_markdown_table_cell(v) for v in relation.values())
+                        + " |\n"
                     )
                 mdfile.write("\n\n")
             else:
@@ -4282,7 +5635,9 @@ async def aexport_data(
                 for relationship in relationships_data:
                     mdfile.write(
                         "| "
-                        + " | ".join(str(v) for v in relationship.values())
+                        + " | ".join(
+                            _markdown_table_cell(v) for v in relationship.values()
+                        )
                         + " |\n"
                     )
             else:
@@ -4439,7 +5794,7 @@ async def update_chunk_cache_list(
     text_chunks_storage: "BaseKVStorage",
     cache_keys: list[str],
     cache_scenario: str = "batch_update",
-) -> None:
+) -> bool:
     """Update chunk's llm_cache_list with the given cache keys
 
     Args:
@@ -4447,33 +5802,55 @@ async def update_chunk_cache_list(
         text_chunks_storage: Text chunks storage instance
         cache_keys: List of cache keys to add to the list
         cache_scenario: Description of the cache scenario for logging
+
+    Returns:
+        True when the keys are recorded on the chunk row, were already there,
+        or there was nothing to record. False when they could not be recorded
+        -- the chunk row is missing, or the read/write failed. True means
+        RECORDED, not yet durable: on a deferred KV backend the upsert reaches
+        shared memory only, and the commit order is what makes the ordering
+        durable.
+
+        Never raises. A caller that must not create an unreachable cache row
+        checks this BEFORE writing the row -- see *LLM extraction cache
+        reachability* in the contract doc,
+        ``docs/design/PurgeRecoveryContract.md``.
     """
     if not cache_keys:
-        return
+        return True
 
     try:
         chunk_data = await text_chunks_storage.get_by_id(chunk_id)
-        if chunk_data:
-            # Ensure llm_cache_list exists
-            if "llm_cache_list" not in chunk_data:
-                chunk_data["llm_cache_list"] = []
+        if not chunk_data:
+            # Not a silent no-op: the caller may be about to write a cache row
+            # whose only reachable reference would have been this one.
+            logger.warning(
+                f"Cannot record cache references on missing chunk {chunk_id} ({cache_scenario})"
+            )
+            return False
 
-            # Add cache keys to the list if not already present
-            existing_keys = set(chunk_data["llm_cache_list"])
-            new_keys = [key for key in cache_keys if key not in existing_keys]
+        # Ensure llm_cache_list exists
+        if "llm_cache_list" not in chunk_data:
+            chunk_data["llm_cache_list"] = []
 
-            if new_keys:
-                chunk_data["llm_cache_list"].extend(new_keys)
+        # Add cache keys to the list if not already present
+        existing_keys = set(chunk_data["llm_cache_list"])
+        new_keys = [key for key in cache_keys if key not in existing_keys]
 
-                # Update the chunk in storage
-                await text_chunks_storage.upsert({chunk_id: chunk_data})
-                logger.debug(
-                    f"Updated chunk {chunk_id} with {len(new_keys)} cache keys ({cache_scenario})"
-                )
+        if new_keys:
+            chunk_data["llm_cache_list"].extend(new_keys)
+
+            # Update the chunk in storage
+            await text_chunks_storage.upsert({chunk_id: chunk_data})
+            logger.debug(
+                f"Updated chunk {chunk_id} with {len(new_keys)} cache keys ({cache_scenario})"
+            )
+        return True
     except Exception as e:
         logger.warning(
             f"Failed to update chunk {chunk_id} with cache references on {cache_scenario}: {e}"
         )
+        return False
 
 
 class TruncatedResponse(str):
@@ -4522,8 +5899,7 @@ def empty_length_truncated_hint(
     identically. This is the structurally-broken case, not "ran a bit long":
     generation stopped before producing a single content token, so there is
     nothing to salvage and nothing to cache — the caller raises rather than
-    returning "" and letting the document be indexed as an empty graph
-    (issue #3601 gap 4).
+    returning "" and letting the document be indexed as an empty graph.
 
     ``budget_hint`` names the provider's own output-budget knob, since that is
     the actionable part and only the binding knows it.
@@ -4756,6 +6132,103 @@ def _reject_empty_truncated_response(
     raise EmptyTruncatedResponseError(message)
 
 
+def is_reasoning_only_answer(response: Any) -> bool:
+    """Return True for a non-streaming answer that is a reasoning trace only.
+
+    True when nothing is left after ``remove_think_tags``, or when what is
+    left is an unclosed ``<think>`` block (inline reasoning cut off
+    mid-trace). False for streaming iterators, empty strings and any answer
+    that carries text outside the think block. Never raises.
+    """
+    if not isinstance(response, str) or not response.strip():
+        return False
+    cleaned = remove_think_tags(response)
+    unclosed_think = cleaned.startswith("<think>") and "</think>" not in cleaned
+    return not cleaned or unclosed_think
+
+
+def reject_reasoning_only_answer(response: Any) -> None:
+    """Fail a non-streaming query answer that is reasoning and nothing else.
+
+    Call it on the answering LLM's result BEFORE the query-cache write
+    (``kg_query``, ``naive_query``, bypass mode). The query paths pass
+    ``enable_cot=True``, and a ``<think>...</think>`` wrapper with no answer
+    after it is a NON-empty string, so without this check it is returned and
+    cached as the answer. The bindings with a retry policy (OpenAI, OpenAI
+    Responses, Gemini) already raise on that shape in their non-streaming
+    path; this is the safety net for every other source of it: Zhipu, models
+    that put the trace inline in ``content``, and custom LLM functions.
+
+    Raises :class:`EmptyTruncatedResponseError` for a ``TruncatedResponse``
+    and :class:`ReasoningOnlyResponseError` otherwise. Streaming responses and
+    answers with text outside the think block pass through. Only lengths are
+    logged, never content.
+    """
+    if not is_reasoning_only_answer(response):
+        return
+    truncated = is_truncated_response(response)
+    diagnostics = format_response_diagnostics(
+        truncated=truncated,
+        response_len=len(response),
+        answer_len=0,
+    )
+    if truncated:
+        hint = empty_length_truncated_hint(
+            "consider raising the LLM's output token limit or disabling "
+            "thinking mode for the query role",
+            reasoning_consumed_budget=True,
+        )
+    else:
+        hint = (
+            "model returned reasoning-only output; consider disabling thinking "
+            "mode or lowering the reasoning effort for the query role"
+        )
+    message = (
+        "Query answer carried no text outside the reasoning trace "
+        f"({diagnostics}): {hint}"
+    )
+    logger.error(message)
+    if truncated:
+        raise EmptyTruncatedResponseError(message)
+    raise ReasoningOnlyResponseError(message)
+
+
+def get_extract_cache_fence(text_chunks_storage) -> asyncio.Lock:
+    """Mutual exclusion between an extract cache attach+write and its commit.
+
+    Hold it around the ``update_chunk_cache_list`` / ``save_to_cache`` pair, and
+    around the chained ``text_chunks`` -> ``llm_response_cache`` commit in
+    ``LightRAG._flush_storages``. Without it the commit pair can straddle a
+    writer's pair on a backend that publishes a snapshot taken at commit time,
+    so the cache snapshot carries a row whose reference postdates the chunk
+    snapshot.
+
+    A plain ``asyncio.Lock``, NOT a cross-process one, and that is load-bearing:
+    extract cache rows are written only by the ingestion pipeline, which runs in
+    exactly one process per workspace (the ``busy`` reservation in *Pipeline
+    concurrency contract*, ``docs/design/PipelineConcurrencyContract.md``).
+    Other processes write only query-cache rows, which name no owning chunk and
+    need no reference. Relaxing that exclusivity silently un-fences this.
+
+    Lives on the storage instance rather than in a module registry so its
+    lifetime is the storage's, and so both sides reach the same object without
+    agreeing on a key. Created lazily with no await in between, so two
+    coroutines cannot build two locks.
+
+    That placement carries a second precondition, alongside the one above:
+    **one ``LightRAG`` instance per workspace per process.** Two instances on
+    one workspace hold two storage objects over the same shared data, so they
+    would build two locks and fence nothing. Constructing them is neither
+    supported nor necessary — see *Writers are fenced out of the commit pair*
+    in ``docs/design/PurgeRecoveryContract.md``.
+    """
+    fence = getattr(text_chunks_storage, "_extract_cache_fence", None)
+    if fence is None:
+        fence = asyncio.Lock()
+        text_chunks_storage._extract_cache_fence = fence
+    return fence
+
+
 async def use_llm_func_with_cache(
     user_prompt: str,
     use_llm_func: callable,
@@ -4769,6 +6242,8 @@ async def use_llm_func_with_cache(
     response_format: Any | None = None,
     entity_extraction: bool = False,
     llm_cache_identity: Any | None = None,
+    text_chunks_storage: "BaseKVStorage | None" = None,
+    on_cache_skipped: Callable[[str], None] | None = None,
 ) -> tuple[str, int]:
     """Call LLM function with cache support and text sanitization
 
@@ -4778,14 +6253,14 @@ async def use_llm_func_with_cache(
     This function applies text sanitization to prevent UTF-8 encoding errors for all LLM providers.
 
     Args:
-        input_text: Input text to send to LLM
+        user_prompt: Input text to send to LLM
         use_llm_func: LLM function with higher priority
         llm_response_cache: Cache storage instance
         max_tokens: Maximum tokens for generation
         history_messages: History messages list
         cache_type: Type of cache
         chunk_id: Chunk identifier to store in cache
-        text_chunks_storage: Text chunks storage to update llm_cache_list
+        system_prompt: Optional system prompt sent alongside the user prompt
         cache_keys_collector: Optional list to collect cache keys for batch processing
         response_format: Structured output control forwarded to the LLM provider.
             Providers translate this to their native structured-output surface
@@ -4799,6 +6274,22 @@ async def use_llm_func_with_cache(
             ``response_format`` directly.
         llm_cache_identity: Non-secret model/provider identity used to partition
             cache entries across role model, binding, or host changes.
+        text_chunks_storage: Storage holding the owning chunk. When given
+            together with ``chunk_id``, the cache key is attached to that chunk
+            BEFORE the cache row is written, so the row is never ordered ahead
+            of the only reference that reaches it, and the write is skipped
+            when the reference cannot be recorded -- see *LLM extraction cache
+            reachability* in the contract doc,
+            ``docs/design/PurgeRecoveryContract.md``. Omit it -- as the parse
+            stage and the summary path do, having no owning chunk -- to keep the
+            legacy order and the ``cache_keys_collector`` batch instead.
+        on_cache_skipped: Called with ``cache_type`` when the cache write was
+            skipped because the reference could not be recorded, i.e. caching is
+            effectively off for this call. Lets the caller surface that to the
+            operator instead of leaving it in the server log. Must be
+            synchronous and must not raise: the extraction path publishes its
+            summary from an await-free ``finally`` that also runs during a
+            cancellation unwind.
 
     Returns:
         tuple[str, int]: (LLM response text, timestamp)
@@ -4855,6 +6346,22 @@ async def use_llm_func_with_cache(
         # Generate cache key for this LLM call
         cache_key = generate_cache_key("default", cache_type, arg_hash)
 
+        async def _record_reference(scenario: str) -> bool:
+            """Record this chunk's reference to ``cache_key``.
+
+            Returns True when the caller may write the row: either the
+            reference is recorded, or the caller opted out of the invariant by
+            not naming an owning chunk (parse stage, summaries).
+            """
+            if chunk_id is None or text_chunks_storage is None:
+                return True
+            return await update_chunk_cache_list(
+                chunk_id,
+                text_chunks_storage,
+                [cache_key],
+                scenario,
+            )
+
         cached_result = await handle_cache(
             llm_response_cache,
             arg_hash,
@@ -4866,6 +6373,13 @@ async def use_llm_func_with_cache(
             content, timestamp = cached_result
             logger.debug(f"Found cache for {arg_hash}")
             statistic_data["llm_cache"] += 1
+
+            # Re-attach on a hit. The row predates this call, so ordering is
+            # moot here; this is the reprocess self-heal that re-points a
+            # rewritten chunk row at rows the purge orphaned. A failure is
+            # logged, not fatal: it fails to repair an orphan rather than
+            # creating one.
+            await _record_reference(f"{cache_type}_cache_hit")
 
             # Add cache key to collector if provided
             if cache_keys_collector is not None:
@@ -4900,15 +6414,40 @@ async def use_llm_func_with_cache(
         # Generate timestamp for cache miss (LLM call completion time)
         current_timestamp = int(time.time())
 
-        if llm_response_cache.global_config.get("enable_llm_cache_for_entity_extract"):
+        # An extract cache row is reachable only through the owning chunk's
+        # llm_cache_list, so the reference is recorded BEFORE the row is
+        # written: attaching first can lose the reference, which every reader
+        # tolerates, while writing first lost the row itself. On a deferred KV
+        # backend this only orders the two writes in memory -- the commit order
+        # that makes it durable is the failure epilogue's, not this function's.
+        # The residues, both layers and what this ordering does not close are in
+        # *LLM extraction cache reachability* in the contract doc.
+        async def _attach_then_write() -> None:
             if res_truncated:
                 # Do not persist truncated extraction output: a cached partial
                 # payload would be replayed on every later run, even when a
                 # larger token budget would have completed the extraction.
+                # Nothing is attached either, so no reference is left dangling.
                 logger.warning(
                     f"Skipping LLM cache write for truncated {cache_type} response "
                     f"(finish_reason=length, chunk_id={chunk_id})"
                 )
+            # Attach BEFORE the write, never after -- the ordering rule above.
+            # ``save_to_cache`` is a no-op on falsy content, so attaching for an
+            # empty response would leave a reference to a row that is never
+            # written. Its other two no-ops cannot happen here: hashing_kv is
+            # non-None inside this branch, and a streaming response would
+            # already have failed the ``len(res)`` above.
+            elif res and not await _record_reference(f"{cache_type}_cache_write"):
+                logger.warning(
+                    f"Skipping LLM cache write for {cache_type} response: could not "
+                    f"record its reference on chunk {chunk_id}. The result is "
+                    "returned; it will be recomputed on the next run."
+                )
+                # Caching is effectively off for this call. Hand that to the
+                # caller so it reaches the operator, not just the server log.
+                if on_cache_skipped is not None:
+                    on_cache_skipped(cache_type)
             else:
                 await save_to_cache(
                     llm_response_cache,
@@ -4924,6 +6463,17 @@ async def use_llm_func_with_cache(
                 # Add cache key to collector if provided
                 if cache_keys_collector is not None:
                     cache_keys_collector.append(cache_key)
+
+        if llm_response_cache.global_config.get("enable_llm_cache_for_entity_extract"):
+            if chunk_id is not None and text_chunks_storage is not None:
+                # Fence the pair against the commit that publishes both
+                # namespaces; see ``get_extract_cache_fence``. Callers that
+                # name no owning chunk need no reference, so they need no
+                # fence either.
+                async with get_extract_cache_fence(text_chunks_storage):
+                    await _attach_then_write()
+            else:
+                await _attach_then_write()
 
         return res, current_timestamp
 
@@ -4972,60 +6522,163 @@ def get_content_summary(content: str, max_length: int = 250) -> str:
     return content[:max_length] + "..."
 
 
+def remove_spaces_next_to_chinese(text: str, *, multiline: bool = False) -> str:
+    """Remove the spaces between Chinese characters, and between Chinese and
+    Latin text (letters, digits and ``()[]@#$%!&*-=+_``).
+
+    These are the space rules of :func:`normalize_extracted_info`, which runs
+    them itself. In free text (``multiline``) only horizontal whitespace is a
+    space, so a line break between two Chinese characters stays.
+    """
+    space = r"[^\S\n]+" if multiline else r"\s+"
+    # Use regex to remove spaces between Chinese characters
+    # Regex explanation:
+    # (?<=[\u4e00-\u9fa5]): Positive lookbehind for Chinese character
+    # {space}: One or more whitespace characters
+    # (?=[\u4e00-\u9fa5]): Positive lookahead for Chinese character
+    text = re.sub(rf"(?<=[\u4e00-\u9fa5]){space}(?=[\u4e00-\u9fa5])", "", text)
+
+    # Remove spaces between Chinese and English/numbers/symbols
+    text = re.sub(
+        rf"(?<=[\u4e00-\u9fa5]){space}(?=[a-zA-Z0-9\(\)\[\]@#$%!&\*\-=+_])",
+        "",
+        text,
+    )
+    return re.sub(
+        rf"(?<=[a-zA-Z0-9\(\)\[\]@#$%!&\*\-=+_]){space}(?=[\u4e00-\u9fa5])",
+        "",
+        text,
+    )
+
+
 def sanitize_and_normalize_extracted_text(
-    input_text: str, remove_inner_quotes=False
+    input_text: str,
+    remove_inner_quotes=False,
+    *,
+    multiline: bool = False,
+    final_space_pass: bool = True,
 ) -> str:
-    """Santitize and normalize extracted text
+    """Sanitize and normalize extracted text
+
     Args:
         input_text: text string to be processed
-        is_name: whether the input text is a entity or relation name
+        remove_inner_quotes: whether to remove Chinese quotation marks and
+            English quotation marks adjacent to Chinese characters, and to
+            normalize non-breaking spaces. Matching outer quotation marks are
+            removed independently of this option only when the enclosed text
+            contains no corresponding quote characters.
+        multiline: ``True`` for free text (descriptions), whose line breaks
+            are kept; ``False`` (default) for single-line values such as
+            names, types and keywords. See :func:`normalize_extracted_info`.
+        final_space_pass: see :func:`normalize_extracted_info`.
 
     Returns:
-        Santitized and normalized text string
+        Sanitized and normalized text string
     """
+    if multiline and input_text:
+        # Vertical tab (a soft line break in a PowerPoint text box) and form
+        # feed are control characters the sanitizer deletes. In free text they
+        # are line breaks, so convert them first. In a single-line value they
+        # stay deleted: turning them into a space would split a name the
+        # current rule already merges (see normalize_extracted_info).
+        input_text = input_text.replace("\v", "\n").replace("\f", "\n")
     safe_input_text = sanitize_text_for_encoding(input_text)
     if safe_input_text:
         normalized_text = normalize_extracted_info(
-            safe_input_text, remove_inner_quotes=remove_inner_quotes
+            safe_input_text,
+            remove_inner_quotes=remove_inner_quotes,
+            multiline=multiline,
+            final_space_pass=final_space_pass,
         )
         return normalized_text
     return ""
 
 
-def normalize_entity_name(input_text: str) -> str:
-    """Normalize an entity identifier using the extraction naming contract."""
-    return sanitize_and_normalize_extracted_text(input_text, remove_inner_quotes=True)
+def normalize_entity_name(input_text: str, *, final_space_pass: bool = True) -> str:
+    """Normalize an entity identifier using the extraction naming contract.
+
+    A caller that caps the identifier's length must pass
+    ``final_space_pass=False`` and run :func:`remove_spaces_next_to_chinese`
+    on the capped result, as the extraction parsers in ``lightrag.operate`` do
+    (see :func:`normalize_extracted_info`).
+    """
+    return sanitize_and_normalize_extracted_text(
+        input_text, remove_inner_quotes=True, final_space_pass=final_space_pass
+    )
 
 
-def normalize_extracted_info(name: str, remove_inner_quotes=False) -> str:
+def normalize_extracted_info(
+    name: str,
+    remove_inner_quotes=False,
+    *,
+    multiline: bool = False,
+    final_space_pass: bool = True,
+) -> str:
     """Normalize entity/relation names and description with the following rules:
-    - Clean HTML tags (paragraph and line break tags)
+    - Paragraph and line break tags (``<p>``, ``</p>``, ``<br>``, ``<br/>``,
+      ``<br />`` ...): removed in a single-line value, a line break when
+      ``multiline`` is set
+    - multiline = False (names, types, keywords): once the rules below have
+      rewritten the value, and before the numeric filters and the final space
+      pass, collapse every run of spaces, tabs and line breaks (``\\n``,
+      ``\\r``, U+0085, U+2028, U+2029) into one space, so a value never carries
+      a line break
+    - multiline = True (descriptions): those line breaks, vertical tab and
+      form feed become ``\\n``; spaces and tabs around a line break are
+      dropped, and at most one blank line is kept in a row
     - Convert Chinese symbols to English symbols
     - Remove spaces between Chinese characters
     - Remove spaces between Chinese characters and English letters/numbers
     - Preserve spaces within English text and numbers
     - Replace Chinese parentheses with English parentheses
     - Replace Chinese dash with English dash
-    - Remove English quotation marks from the beginning and end of the text
-    - Remove English quotation marks in and around chinese
-    - Remove Chinese quotation marks
+    - Remove a matching outer English/Chinese quote or book title mark pair only
+      when the enclosed text contains no corresponding mark characters
     - Filter out short numeric-only text (length < 3 and only digits/dots)
     - remove_inner_quotes = True
-        remove Chinese quotes
-        remove English quotes in and around chinese
-        Convert non-breaking spaces to regular spaces
-        Convert narrow non-breaking spaces after non-digits to regular spaces
+        - Remove Chinese quotation marks
+        - Remove English quotation marks adjacent to Chinese characters
+        - Convert non-breaking spaces to regular spaces
+        - Convert narrow non-breaking spaces after non-digits to regular spaces
+        - Last, in a single-line value: remove the spaces this leaves between
+          Chinese characters and between Chinese and Latin text
+          (``Apple "苹果"`` gives ``Apple苹果``, as ``Apple 苹果`` does)
 
     Args:
         name: Entity name to normalize
-        is_entity: Whether this is an entity name (affects quote handling)
+        remove_inner_quotes: whether to apply the optional quote and
+            non-breaking-space rules above. Matching outer quotation marks are
+            removed independently of this option only when the enclosed text
+            contains no corresponding quote characters.
+        multiline: whether the value is free text whose line breaks are
+            kept (descriptions) or a single-line value (the default).
+        final_space_pass: ``False`` leaves out the last rule above (the
+            second run of the space rules). A caller that cuts the value to a
+            length limit passes ``False`` and runs
+            :func:`remove_spaces_next_to_chinese` on the cut value: the pass
+            shortens a value, so running it before the cut lets two spellings
+            that used to be cut to the same key be cut to different ones.
 
     Returns:
         Normalized entity name
+
+    A change to what a single-line value normalizes to may only MERGE names
+    that used to differ, never split names that used to be equal: rebuilding
+    an entity after a document deletion re-parses the cached LLM output with
+    the current rules and matches it by the stored name, so a split drops the
+    facts of the records that no longer match. See "Entity name normalization
+    changes" in docs/design/PurgeRecoveryContract.md.
     """
-    # Clean HTML tags - remove paragraph and line break tags
-    name = re.sub(r"</p\s*>|<p\s*>|<p/>", "", name, flags=re.IGNORECASE)
-    name = re.sub(r"</br\s*>|<br\s*>|<br/>", "", name, flags=re.IGNORECASE)
+    # Paragraph and line break tags stand for a line break: the delimited
+    # extraction format is one record per line, so an LLM cannot emit a real
+    # one. In free text they become one. In a single-line value they are
+    # removed, which glues "Acme<br>Corp" into "AcmeCorp": a space would read
+    # better, but it would split "Acme<br>Corp" from a stored "AcmeCorp" (see
+    # the merge-only rule in the docstring). A self-closing tag may have a
+    # space before its slash (<br />, <p />).
+    tag_replacement = "\n" if multiline else ""
+    name = re.sub(r"</p\s*>|<p\s*/?>", tag_replacement, name, flags=re.IGNORECASE)
+    name = re.sub(r"</br\s*>|<br\s*/?>", tag_replacement, name, flags=re.IGNORECASE)
 
     # Chinese full-width letters to half-width (A-Z, a-z)
     name = name.translate(
@@ -5053,20 +6706,20 @@ def normalize_extracted_info(name: str, remove_inner_quotes=False) -> str:
     # Chinese full-width space to regular space (after other replacements)
     name = name.replace("　", " ")
 
-    # Use regex to remove spaces between Chinese characters
-    # Regex explanation:
-    # (?<=[\u4e00-\u9fa5]): Positive lookbehind for Chinese character
-    # \s+: One or more whitespace characters
-    # (?=[\u4e00-\u9fa5]): Positive lookahead for Chinese character
-    name = re.sub(r"(?<=[\u4e00-\u9fa5])\s+(?=[\u4e00-\u9fa5])", "", name)
+    # Free text: one spelling for every line break, no spaces around one, at
+    # most one blank line in a row. Strip here, so the outer-quote removal
+    # below still sees a quote a tag sat next to. Single-line values are
+    # collapsed further down instead, after the quote and non-breaking space
+    # rules, which keeps the merge-only rule.
+    if multiline:
+        name = re.sub(r"\r\n?|[\v\f\x85\u2028\u2029]", "\n", name)
+        name = re.sub(r"[ \t]*\n[ \t]*", "\n", name)
+        name = re.sub(r"\n{3,}", "\n\n", name)
+        name = name.strip()
 
-    # Remove spaces between Chinese and English/numbers/symbols
-    name = re.sub(
-        r"(?<=[\u4e00-\u9fa5])\s+(?=[a-zA-Z0-9\(\)\[\]@#$%!&\*\-=+_])", "", name
-    )
-    name = re.sub(
-        r"(?<=[a-zA-Z0-9\(\)\[\]@#$%!&\*\-=+_])\s+(?=[\u4e00-\u9fa5])", "", name
-    )
+    # In free text only horizontal whitespace is a "space" to remove: a line
+    # break between two Chinese characters is content and stays.
+    name = remove_spaces_next_to_chinese(name, multiline=multiline)
 
     # Remove outer quotes
     if len(name) >= 2:
@@ -5098,16 +6751,28 @@ def normalize_extracted_info(name: str, remove_inner_quotes=False) -> str:
             if "《" not in inner_content and "》" not in inner_content:
                 name = inner_content
 
+    removed_inner_quotes = False
     if remove_inner_quotes:
+        before_quote_removal = name
         # Remove Chinese quotes
         name = name.replace("“", "").replace("”", "").replace("‘", "").replace("’", "")
         # Remove English queotes in and around chinese
         name = re.sub(r"['\"]+(?=[\u4e00-\u9fa5])", "", name)
         name = re.sub(r"(?<=[\u4e00-\u9fa5])['\"]+", "", name)
+        removed_inner_quotes = name != before_quote_removal
         # Convert non-breaking space to regular space
         name = name.replace("\u00a0", " ")
         # Convert narrow non-breaking space to regular space when after non-digits
         name = re.sub(r"(?<=[^\d])\u202F", " ", name)
+
+    # Single-line value: collapse spaces, tabs and line breaks into one space.
+    # This runs after the non-breaking space conversions, so its result
+    # is a function of what the previous rules produced: it only merges names,
+    # and running the collapse again finds no whitespace left to change.
+    # U+00A0 / U+202F are left to the rules above (a U+202F after a digit is
+    # kept on purpose).
+    if not multiline:
+        name = re.sub(r"[ \t\n\r\x85\u2028\u2029]+", " ", name)
 
     # Remove spaces from the beginning and end of the text
     name = name.strip()
@@ -5127,10 +6792,26 @@ def normalize_extracted_info(name: str, remove_inner_quotes=False) -> str:
         # Filter out mixed numeric and dot content with length < 6, requiring at least one dot
         return ""
 
+    # Removing the inner quotes can leave a space the rules above ran too early
+    # to see: 'Apple "苹果"' became "Apple 苹果", while "Apple 苹果" gives
+    # "Apple苹果". Run them once more on the final single-line result. This
+    # comes after everything else, so it is a function of the previous result
+    # and only merges names (see the merge-only rule in the docstring).
+    # Only a removed inner quote can expose such a space: the other rules
+    # either keep the characters on both sides of a space, or (the outer
+    # quotes) leave it at an edge for the strip. So the pass is skipped when
+    # no inner quote was removed, which gives the same result. A caller that
+    # cuts the value to a length limit runs the pass after the cut instead
+    # (final_space_pass=False), so the merge-only rule holds for the cut key.
+    if final_space_pass and removed_inner_quotes and not multiline:
+        name = remove_spaces_next_to_chinese(name)
+
     return name
 
 
-def sanitize_text_for_encoding(text: str, replacement_char: str = "") -> str:
+def sanitize_text_for_encoding(
+    text: str, replacement_char: str = "", *, strip: bool = True
+) -> str:
     """Sanitize text to ensure safe UTF-8 encoding by removing or replacing problematic characters.
 
     This function handles:
@@ -5139,11 +6820,19 @@ def sanitize_text_for_encoding(text: str, replacement_char: str = "") -> str:
     - Control characters that might cause issues
     - Unescape HTML escapes
     - Remove control characters
-    - Whitespace trimming
+    - Whitespace trimming (see ``strip``)
 
     Args:
         text: Input text to sanitize
         replacement_char: Character to use for replacing invalid sequences
+        strip: Trim leading/trailing whitespace. Default ``True``, which is
+            what every caller sanitizing a whole payload wants. Pass ``False``
+            when the text is a FRAGMENT that will sit inside a larger
+            sanitized string: its boundary whitespace is interior to that
+            string and survives there, so trimming the fragment in isolation
+            would produce something the consumer of the larger string never
+            saw. ``kg_extraction_validator`` is the case in point — the chunk
+            sits inside a fenced ``---Input Text---`` section of the prompt.
 
     Returns:
         Sanitized text that can be safely encoded as UTF-8
@@ -5152,7 +6841,8 @@ def sanitize_text_for_encoding(text: str, replacement_char: str = "") -> str:
         return text
 
     # First, strip whitespace
-    text = text.strip()
+    if strip:
+        text = text.strip()
 
     # Early return if text is empty after basic cleaning
     if not text:
@@ -5168,7 +6858,7 @@ def sanitize_text_for_encoding(text: str, replacement_char: str = "") -> str:
     # 3. Remove control characters but preserve common whitespace (\t, \n, \r)
     text = _CONTROL_CHAR_PATTERN_ALL.sub(replacement_char, text)
 
-    return text.strip()
+    return text.strip() if strip else text
 
 
 def strip_control_characters(text: str, replacement_char: str = "") -> str:
@@ -5198,19 +6888,309 @@ def strip_control_characters(text: str, replacement_char: str = "") -> str:
 # destroyed. Form feed (\x0c) and backspace (\x08) followed by a letter have
 # no legitimate use in LLM-generated prose, so restoring the backslash is
 # unconditionally safe. The other three decodable escapes (\t, \n, \r) map to
-# legitimate whitespace and cannot be restored without guessing; they are only
-# *detected* (see _WS_LATEX_SUSPECT_PATTERN) so real-world frequency can be
-# observed before deciding on heuristic restoration.
+# legitimate whitespace and cannot be restored globally without guessing. They
+# are repaired only inside paired dollar-math spans and merely detected
+# elsewhere (see _WS_LATEX_SUSPECT_PATTERN).
 _FORMFEED_LATEX_PATTERN = re.compile(r"\x0c(?=[A-Za-z])")
 _BACKSPACE_LATEX_PATTERN = re.compile(r"\x08(?=[A-Za-z])")
-# Whitespace + residue spelling that completes a common LaTeX command whose
-# remainder collides with no English word ("eq"/"o"/"exists" are deliberately
-# absent: "eq." abbreviations, the word "o"/"exists" would false-positive).
-_WS_LATEX_SUSPECT_PATTERN = re.compile(
-    r"\t(?=(?:au|heta|imes|ext|ilde|herefore|riangle)\b)"
-    r"|\r(?=(?:ho|ight|angle|ceil)\b)"
-    r"|\n(?=(?:abla|otin)\b)"
+# Whitespace + residue spelling that completes a common LaTeX command. Two
+# variants of one whitelist: _WS_LATEX_SUSPECT_PATTERN (a word boundary OR a
+# following non-ASCII character) only warns, about prose;
+# _WS_LATEX_MATH_PATTERN ((?![A-Za-z])) is the one that rewrites, and only
+# inside a confirmed math span. Never swap their guards -- see *Residue
+# whitelist and its two boundaries* in the contract doc,
+# docs/design/LatexEscapeRepairContract.md.
+# ``__END__`` is substituted with the trailing guard; a plain placeholder
+# rather than ``str.format`` so that adding a ``{n}`` quantifier to the
+# residue alternation below cannot break the substitution.
+_WS_LATEX_RESIDUES = (
+    r"\t(?=(?:au|heta|imes|ext|ilde|herefore|riangle)__END__)"
+    r"|\r(?=(?:ho|ight|angle|ceil)__END__)"
+    r"|\n(?=(?:abla|otin)__END__)"
 )
+# A bare ``\b`` reports nothing when a word character follows, and Python's
+# ``re`` counts a CJK ideograph as a word character -- so a damaged command
+# sitting in Chinese prose with no dollar math around it was neither repaired
+# nor warned about. Hence the second alternative: a Latin fragment pressed
+# against a non-ASCII character with no space between them is essentially only
+# produced by this damage. ASCII word characters stay excluded -- in
+# tab-separated data ``col<tab>ext_id`` and ``<tab>au2`` are plausible values,
+# and the log noise is not worth them.
+_WS_LATEX_SUSPECT_PATTERN = re.compile(
+    _WS_LATEX_RESIDUES.replace("__END__", r"(?:\b|(?=[^\x00-\x7F]))")
+)
+_WS_LATEX_MATH_PATTERN = re.compile(
+    _WS_LATEX_RESIDUES.replace("__END__", r"(?![A-Za-z])")
+)
+
+
+# Markdown regions whose content is verbatim: a fenced block (closed, or
+# running to the end of the text when the model never closed it) and a closed
+# inline code span. An unclosed single backtick matches nothing, so it cannot
+# suppress repairs in the rest of the text -- the same reading CommonMark
+# gives it.
+#
+# Fences and inline spans are matched in SEPARATE passes, fences first, because
+# CommonMark settles block structure before it looks for inline spans: an
+# inline span can never cross a fence boundary. One alternation cannot express
+# that -- the inline branch wins by POSITION, not by branch order, so a stray
+# backtick anywhere earlier in the text pairs with one inside the block, eats
+# the opening fence, and leaves the rest of the code exposed to the scanner.
+_MD_FENCE_REGION_PATTERN = re.compile(
+    # One branch per fence character because their info strings differ: a
+    # backtick fence may not carry a backtick in its info string (CommonMark,
+    # to keep it unambiguous with an inline span), a tilde fence may. Closing
+    # fence: only whitespace may follow, and it may be longer than the opener
+    # -- accepting a trailing info string on the closer lets a fence-like line
+    # INSIDE the block end the region early. The optional \r keeps CRLF text
+    # working: MULTILINE "$" matches before the \n, with the \r still ahead of
+    # it. Fence indentation is SPACES only -- a leading tab advances to the
+    # fourth column and is code content, so accepting one lets a tab-indented
+    # fence-like line close a real block early.
+    r"^ {0,3}(?P<bfence>`{3,})[^\n`]*$[\s\S]*?"
+    r"(?:^ {0,3}(?P=bfence)`*[ \t]*\r?$|\Z)"
+    r"|^ {0,3}(?P<tfence>~{3,})[^\n]*$[\s\S]*?"
+    r"(?:^ {0,3}(?P=tfence)~*[ \t]*\r?$|\Z)",
+    re.MULTILINE,
+)
+# A blank line ends a paragraph, and a code span is an inline inside ONE leaf
+# block, so backtick runs in two different paragraphs cannot pair. The blank
+# line must tolerate a \r or CRLF text keeps the exposure -- the same trap a
+# closing fence fell into.
+_MD_BLANK_LINE_PATTERN = re.compile(r"\n[ \t\r]*\n")
+# Inline span, searched only within one paragraph of one gap between fences.
+# Opening and closing
+# runs must be the same length, so BOTH are bounded on BOTH sides: without a
+# left guard the regex restarts inside a longer run -- as an opener, swallowing
+# the text after an unmatched run; as a closer, ending the span early.
+#
+# The opener also honours backslash escapes, by parity: ``\` `` is a literal
+# backtick and opens nothing, ``\\` `` is a literal backslash followed by a
+# real opener. The leading backslashes fall inside the region, which is
+# harmless. The CLOSER deliberately does NOT honour them -- CommonMark gives
+# backslash escapes no effect inside a code span, so ``\` `` closes it. Adding
+# parity there would leave such a span unclosed, and an unclosed run protects
+# nothing: its code would be handed straight to the scanner.
+_MD_INLINE_CODE_PATTERN = re.compile(
+    r"(?<![\\`])(?:\\\\)*(?P<ticks>`+)(?!`)[\s\S]*?(?<!`)(?P=ticks)(?!`)"
+)
+
+
+def _iter_inline_code_regions(
+    text: str, start: int, end: int
+) -> Iterator[tuple[int, int]]:
+    """Yield inline code spans in ``text[start:end]``, one paragraph at a time.
+
+    Searched in place rather than on a sliced copy so the opener's lookbehind
+    still sees the character before each range.
+    """
+    cursor = start
+    for blank in _MD_BLANK_LINE_PATTERN.finditer(text, start, end):
+        yield from (
+            span.span()
+            for span in _MD_INLINE_CODE_PATTERN.finditer(text, cursor, blank.start())
+        )
+        cursor = blank.end()
+    yield from (
+        span.span() for span in _MD_INLINE_CODE_PATTERN.finditer(text, cursor, end)
+    )
+
+
+def _iter_md_code_regions(text: str) -> Iterator[tuple[int, int]]:
+    """Yield (start, end) of every Markdown code region, left to right.
+
+    Block structure first: fences, then inline spans within each paragraph of
+    the text the fences leave behind. Both boundaries are there for the same
+    reason -- an inline span cannot cross either, and letting one cross lets a
+    stray backtick eat a real span's opener and expose that span's own code.
+    """
+    cursor = 0
+    for fence in _MD_FENCE_REGION_PATTERN.finditer(text):
+        yield from _iter_inline_code_regions(text, cursor, fence.start())
+        yield fence.span()
+        cursor = fence.end()
+    yield from _iter_inline_code_regions(text, cursor, len(text))
+
+
+# A span whose body carries these is code, not math: a double quote or a
+# backtick is ordinary in shell and ~absent from LaTeX math. Together with the
+# inline-only newline and length limits below, this is the general defense
+# against dollars that pair for some reason other than math -- it does not
+# grow with Markdown's grammar the way a list of code constructs does.
+_CODE_MARKS_IN_MATH_SPAN = ('"', "`")
+# No formula in a VLM description runs this long on one line; a shell command
+# between two "$VAR" expansions frequently does. Display math is exempt --
+# "$$...$$" is routinely long and multi-line.
+_MAX_INLINE_MATH_CHARS = 200
+# How much of a rewritten span reaches the log. A count alone tells an
+# operator that text changed but not what changed, which is no way to spot
+# a wrong rewrite in a real corpus.
+_LOGGED_SPAN_CHARS = 80
+
+
+def _span_is_plausibly_math(span: str, delimiter: str) -> bool:
+    """Content gate: pairing says *where* a span is, this says whether it is math.
+
+    See *Content gate* in the contract doc,
+    docs/design/LatexEscapeRepairContract.md, for what it costs.
+    """
+    body = span[len(delimiter) : -len(delimiter)]
+    if any(mark in body for mark in _CODE_MARKS_IN_MATH_SPAN):
+        return False
+    if delimiter != "$":
+        return True
+    if len(body) > _MAX_INLINE_MATH_CHARS:
+        return False
+    # Line breaks are rejected by CHARACTER CLASS, not by example: any CR or
+    # LF, whichever line ending the text uses. The exemption is equally
+    # general -- a decoded "\nabla" / "\rho" IS a line break followed by its
+    # residue, so a break the residue pattern matches is damage, not a break.
+    return all(
+        _WS_LATEX_MATH_PATTERN.match(body, offset) is not None
+        for offset, char in enumerate(body)
+        if char in "\r\n"
+    )
+
+
+def _scan_dollar_spans(text: str) -> tuple[str, int, list[str]]:
+    """Restore whitespace-class LaTeX escapes inside paired dollar math.
+
+    Tab, CR and LF are legitimate whitespace outside an explicit ``$...$`` /
+    ``$$...$$`` span, so they are restored only inside one. Callers get back
+    the repaired text and the number of replacements; damage this function
+    declines to repair is reported by ``repair_vlm_json_escape_damage``
+    through the prose detector instead.
+
+    Rules a change here must keep:
+
+    - **Never rewrite text a Pandoc-style parser would not call math.**
+      Dollar delimiters are ambiguous, so this is a one-sided bias: a missed
+      repair leaves damage that was already there, a wrong one corrupts prose
+      on its way to storage.
+    - An inline ``$`` opens only before a non-whitespace character, EXCEPT
+      when the damage itself sits there. Removing that exception rejects
+      ``"$<tab>au$"`` -- the shape this function exists to repair.
+    - Only the very next unescaped delimiter may close a span, and a
+      delimiter that cannot pair is skipped as an ordinary character (a
+      failed ``$$`` whole, not one dollar at a time) rather than ending the
+      scan.
+    - The function operates on already-decoded strings, so a correct LaTeX
+      command still contains a real backslash and cannot match the damage
+      pattern. Repairing twice equals repairing once.
+
+    The mechanism, the accepted misses and two already-rejected pairing
+    designs are in docs/design/LatexEscapeRepairContract.md -- read
+    *Delimiter policy* and *Rejected alternatives* in the contract doc before
+    changing how spans pair.
+    """
+
+    def _is_escaped(index: int) -> bool:
+        backslashes = 0
+        cursor = index - 1
+        while cursor >= 0 and text[cursor] == "\\":
+            backslashes += 1
+            cursor -= 1
+        return backslashes % 2 == 1
+
+    def _opens_inline_math(index: int) -> bool:
+        """Non-whitespace after the opener, or the damage itself there."""
+        if index + 1 >= len(text):
+            return False
+        return (
+            not text[index + 1].isspace()
+            or _WS_LATEX_MATH_PATTERN.match(text, index + 1) is not None
+        )
+
+    def _closes_inline_math(index: int) -> bool:
+        """Pandoc's closer rule: no whitespace before, no digit after."""
+        if index == 0 or text[index - 1].isspace():
+            return False
+        return not (index + 1 < len(text) and text[index + 1].isdigit())
+
+    def _next_delimiter(start: int, delimiter: str) -> int:
+        cursor = start
+        while cursor < len(text):
+            if text.startswith(delimiter, cursor) and not _is_escaped(cursor):
+                return cursor
+            cursor += 1
+        return -1
+
+    def _restore(match: re.Match[str]) -> str:
+        return {"\t": r"\t", "\r": r"\r", "\n": r"\n"}[match.group(0)]
+
+    pieces: list[str] = []
+    repaired_spans: list[str] = []
+    replacements = 0
+    cursor = 0
+    while cursor < len(text):
+        if text[cursor] != "$" or _is_escaped(cursor):
+            pieces.append(text[cursor])
+            cursor += 1
+            continue
+
+        delimiter = "$$" if text.startswith("$$", cursor) else "$"
+        close = -1
+        if delimiter == "$$" or _opens_inline_math(cursor):
+            # Only the very next unescaped delimiter may close: a span that
+            # has to reach over another dollar is not one span but a stray
+            # dollar plus a real span, and consuming it swallows the prose
+            # (and the real span's opener) in between.
+            close = _next_delimiter(cursor + len(delimiter), delimiter)
+            if delimiter == "$" and close >= 0 and not _closes_inline_math(close):
+                close = -1
+        if close < 0:
+            # Not a usable delimiter here: emit it and keep scanning, so a
+            # later well-formed span is still reached. A failed "$$" is
+            # skipped whole -- letting its second dollar open an inline span
+            # pairs it with the next single "$" and rewrites the prose in
+            # between.
+            pieces.append(delimiter)
+            cursor += len(delimiter)
+            continue
+
+        span_end = close + len(delimiter)
+        math_span = text[cursor:span_end]
+        if _span_is_plausibly_math(math_span, delimiter):
+            repaired_span, count = _WS_LATEX_MATH_PATTERN.subn(_restore, math_span)
+        else:
+            repaired_span, count = math_span, 0
+        pieces.append(repaired_span)
+        if count:
+            replacements += count
+            repaired_spans.append(repaired_span[:_LOGGED_SPAN_CHARS])
+        cursor = span_end
+
+    return "".join(pieces), replacements, repaired_spans
+
+
+def _repair_ws_latex_in_dollar_math(text: str) -> tuple[str, int, list[str]]:
+    """Repair dollar math outside Markdown code, which is read verbatim.
+
+    Code quotes dollars for its own reasons -- ``echo "$HOME" ... "$PATH"``
+    pairs as neatly as a formula does -- so a fenced block or an inline code
+    span is copied through untouched and no span may cross one. Callers get
+    back the repaired text and the number of replacements.
+
+    See docs/design/LatexEscapeRepairContract.md for what this does and does
+    not cover; code written without Markdown markers is indistinguishable
+    from prose here and is listed there among the accepted misses.
+    """
+    pieces: list[str] = []
+    spans: list[str] = []
+    replacements = 0
+    last = 0
+    for start, end in _iter_md_code_regions(text):
+        repaired, count, repaired_spans = _scan_dollar_spans(text[last:start])
+        pieces.append(repaired)
+        replacements += count
+        spans.extend(repaired_spans)
+        pieces.append(text[start:end])
+        last = end
+    repaired, count, repaired_spans = _scan_dollar_spans(text[last:])
+    pieces.append(repaired)
+    replacements += count
+    spans.extend(repaired_spans)
+    return "".join(pieces), replacements, spans
 
 
 def repair_vlm_json_escape_damage(text: str, *, context: str = "") -> str:
@@ -5225,8 +7205,9 @@ def repair_vlm_json_escape_damage(text: str, *, context: str = "") -> str:
 
     Isolated control characters (not followed by a letter) are left alone for
     downstream sanitization to drop. Whitespace-class damage (``\\tau`` ->
-    tab + ``au`` etc.) is ambiguous with legitimate whitespace and is only
-    logged at WARNING level, never rewritten.
+    tab + ``au`` etc.) is repaired only inside paired dollar-math spans.
+    Outside explicit math it remains ambiguous with legitimate whitespace and
+    is only logged, never rewritten.
 
     Args:
         text: Parsed string value to repair.
@@ -5242,6 +7223,19 @@ def repair_vlm_json_escape_damage(text: str, *, context: str = "") -> str:
         logger.warning(
             "Repaired LaTeX escape damage (\\f/\\b decoded by JSON parser)%s",
             f" in {context}" if context else "",
+        )
+
+    repaired, ws_repair_count, ws_repaired_spans = _repair_ws_latex_in_dollar_math(
+        repaired
+    )
+    if ws_repair_count:
+        logger.warning(
+            "Repaired whitespace-class LaTeX escape damage inside dollar math%s "
+            "(%d occurrence%s): %s",
+            f" in {context}" if context else "",
+            ws_repair_count,
+            "" if ws_repair_count == 1 else "s",
+            " | ".join(repr(span) for span in ws_repaired_spans),
         )
 
     suspect = _WS_LATEX_SUSPECT_PATTERN.search(repaired)
@@ -5281,23 +7275,44 @@ def repair_vlm_json_escape_damage_nested(obj: Any, *, context: str = "") -> Any:
     return obj
 
 
-_CODE_FENCE_PATTERN = re.compile(
-    r"^\s*```(?:json|JSON)?\s*\n?(.*?)\n?\s*```\s*$", re.DOTALL
+# Opening fence only: CommonMark backtick or tilde fence (3+), optional json
+# tag. Possessive quantifiers keep the match linear; the closing fence is found
+# with rstrip in strip_markdown_code_fence, never by a backtracking body group.
+_CODE_FENCE_OPEN_PATTERN = re.compile(
+    r"\s*+(?P<fence>`{3,}+|~{3,}+)(?:[jJ][sS][oO][nN](?![A-Za-z0-9_]))?[ \t]*+(?:\r?\n)?"
 )
 
 
 def strip_markdown_code_fence(text: str) -> str:
-    """Strip a surrounding markdown code fence (```json ... ``` or ``` ... ```).
+    """Strip a surrounding markdown code fence (``` / ```` / ~~~, optional json tag).
 
     Why: LLM training priors strongly associate "JSON output" with fenced code
     blocks, so providers routinely wrap responses despite explicit instructions
-    to the contrary. Stripping here avoids relying on ``json_repair`` and the
-    noisy warning it emits. The ``\\n?`` make the interior newlines optional so
-    single-line fences (```` ```json {...}``` ````) are handled too.
+    to the contrary (including 4+ backtick fences when values embed triple
+    backticks, or CommonMark tilde fences). Stripping here avoids relying on
+    ``json_repair`` and the noisy warning it emits.
+
+    Rules: the closing fence must use the opening character and be at least as
+    long; single-line fences (```` ```json {...}``` ````) are handled. Anything
+    else -- no fence, a shorter or mismatched closer, trailing prose -- returns
+    ``text`` itself (callers test ``is``). Runs in linear time: this sees raw
+    LLM output on the event loop, including degenerate whitespace runs.
     """
 
-    match = _CODE_FENCE_PATTERN.match(text)
-    return match.group(1) if match else text
+    match = _CODE_FENCE_OPEN_PATTERN.match(text)
+    if not match:
+        return text
+    fence = match.group("fence")
+    rest = text[match.end() :].rstrip()
+    closer_len = len(rest) - len(rest.rstrip(fence[0]))
+    if closer_len < len(fence):
+        return text
+    body = rest[: len(rest) - closer_len].rstrip(" \t")
+    if body.endswith("\n"):
+        body = body[:-1]
+    if body.endswith("\r"):
+        body = body[:-1]
+    return body
 
 
 def _first_structural_opener(text: str) -> tuple[str | None, int]:
@@ -5599,11 +7614,12 @@ async def pick_by_vector_similarity(
     if not entity_info or num_of_chunks <= 0:
         return []
 
-    # Collect all unique chunk IDs from entity info
-    all_chunk_ids = set()
-    for i, entity in enumerate(entity_info):
-        chunk_ids = entity.get("sorted_chunks", [])
-        all_chunk_ids.update(chunk_ids)
+    # Preserve first occurrence order for similarity ties and fallback selection.
+    all_chunk_ids = dict.fromkeys(
+        chunk_id
+        for entity in entity_info
+        for chunk_id in entity.get("sorted_chunks", [])
+    )
 
     if not all_chunk_ids:
         logger.warning(
@@ -5723,6 +7739,8 @@ class TokenTracker:
 
     def reset(self):
         self.prompt_tokens = 0
+        self.cached_prompt_tokens: int | None = None
+        self.cache_creation_tokens: int | None = None
         self.completion_tokens = 0
         self.total_tokens = 0
         self.call_count = 0
@@ -5731,38 +7749,58 @@ class TokenTracker:
         """Add token usage from one LLM call.
 
         Args:
-            token_counts: A dictionary containing prompt_tokens, completion_tokens, total_tokens
+            token_counts: Prompt, completion, and total token counts. A missing
+                or None total is estimated from the available component counts.
+                Optional ``cached_prompt_tokens`` (prompt tokens read from the
+                provider's cache) and ``cache_creation_tokens`` (prompt tokens
+                written to it) are both already part of ``prompt_tokens``.
         """
-        self.prompt_tokens += token_counts.get("prompt_tokens", 0)
-        self.completion_tokens += token_counts.get("completion_tokens", 0)
+        prompt_tokens = token_counts.get("prompt_tokens") or 0
+        completion_tokens = token_counts.get("completion_tokens") or 0
+        total_tokens = token_counts.get("total_tokens")
+        if total_tokens is None:
+            total_tokens = prompt_tokens + completion_tokens
 
-        # If total_tokens is provided, use it directly; otherwise calculate the sum
-        if "total_tokens" in token_counts:
-            self.total_tokens += token_counts["total_tokens"]
-        else:
-            self.total_tokens += token_counts.get(
-                "prompt_tokens", 0
-            ) + token_counts.get("completion_tokens", 0)
-
+        self.prompt_tokens += prompt_tokens
+        self.completion_tokens += completion_tokens
+        self.total_tokens += total_tokens
         self.call_count += 1
+        cached_tokens = token_counts.get("cached_prompt_tokens")
+        if cached_tokens is not None:
+            self.cached_prompt_tokens = (self.cached_prompt_tokens or 0) + cached_tokens
+        cache_creation = token_counts.get("cache_creation_tokens")
+        if cache_creation is not None:
+            self.cache_creation_tokens = (
+                self.cache_creation_tokens or 0
+            ) + cache_creation
 
     def get_usage(self):
         """Get current usage statistics."""
-        return {
+        usage = {
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
             "total_tokens": self.total_tokens,
             "call_count": self.call_count,
         }
+        if self.cached_prompt_tokens is not None:
+            usage["cached_prompt_tokens"] = self.cached_prompt_tokens
+        if self.cache_creation_tokens is not None:
+            usage["cache_creation_tokens"] = self.cache_creation_tokens
+        return usage
 
     def __str__(self):
         usage = self.get_usage()
-        return (
+        summary = (
             f"LLM call count: {usage['call_count']}, "
             f"Prompt tokens: {usage['prompt_tokens']}, "
             f"Completion tokens: {usage['completion_tokens']}, "
             f"Total tokens: {usage['total_tokens']}"
         )
+        if self.cached_prompt_tokens is not None:
+            summary += f", Cached prompt tokens: {self.cached_prompt_tokens}"
+        if self.cache_creation_tokens is not None:
+            summary += f", Cache write tokens: {self.cache_creation_tokens}"
+        return summary
 
 
 async def apply_rerank_if_enabled(
@@ -5785,15 +7823,35 @@ async def apply_rerank_if_enabled(
     Returns:
         Reranked documents if rerank is enabled, otherwise original documents
     """
+    docs, _ = await _rerank_documents(
+        query, retrieved_docs, global_config, enable_rerank, top_n
+    )
+    return docs
+
+
+async def _rerank_documents(
+    query: str,
+    retrieved_docs: list[dict],
+    global_config: dict,
+    enable_rerank: bool,
+    top_n: int | None,
+) -> tuple[list[dict], bool]:
+    """``apply_rerank_if_enabled`` plus whether the reranker's order was used.
+
+    The flag is False on every path that returns ``retrieved_docs`` unchanged:
+    reranking disabled, no reranker configured, or a reranker that raised or
+    returned nothing usable. Those paths yield the same chunks as a deployment
+    without a reranker, which is what the answer cache keys on.
+    """
     if not enable_rerank or not retrieved_docs:
-        return retrieved_docs
+        return retrieved_docs, False
 
     rerank_func = global_config.get("rerank_model_func")
     if not rerank_func:
         logger.warning(
             "Rerank is enabled but no rerank model is configured. Please set up a rerank model or set enable_rerank=False in query parameters."
         )
-        return retrieved_docs
+        return retrieved_docs, False
 
     try:
         # Extract document content for reranking
@@ -5809,6 +7867,11 @@ async def apply_rerank_if_enabled(
             )
             document_texts.append(content)
 
+        # Custom rerank functions bypass generic_rerank_api's check, and the
+        # legacy-format slice below would treat a negative top_n as "drop N".
+        if top_n is not None and top_n < 0:
+            raise ValueError(f"top_n must be non-negative, got {top_n}")
+
         # Call the new rerank function that returns index-based results
         rerank_results = await rerank_func(
             query=query,
@@ -5818,14 +7881,30 @@ async def apply_rerank_if_enabled(
 
         # Process rerank results based on return format
         if rerank_results and len(rerank_results) > 0:
-            first_object = next(
-                (result for result in rerank_results if isinstance(result, dict)),
+            # An incomplete result without an index or document content cannot
+            # distinguish the two formats. Ignore it when selecting the parser.
+            first_candidate = next(
+                (
+                    result
+                    for result in rerank_results
+                    if isinstance(result, dict)
+                    and ("index" in result or isinstance(result.get("content"), str))
+                ),
                 None,
             )
-            # Check if results are in the new index-based format
-            if first_object is not None and "index" in first_object:
+            if first_candidate is None:
+                logger.warning(
+                    "Rerank returned no usable results, using original chunks"
+                )
+                return retrieved_docs, False
+
+            if "index" in first_candidate:
                 # New format: [{"index": 0, "relevance_score": 0.85}, ...]
-                reranked_docs = []
+                # One entry per document: a repeated index would otherwise
+                # take several chunk_top_k slots. Keep its highest score,
+                # as chunk score aggregation does, because provider order
+                # is not trusted (see the sort below).
+                best_by_index: dict[int, dict] = {}
                 for result in rerank_results:
                     normalized_result, _ = normalize_rerank_result(
                         result, len(retrieved_docs)
@@ -5835,33 +7914,50 @@ async def apply_rerank_if_enabled(
 
                     index = normalized_result["index"]
                     relevance_score = normalized_result["relevance_score"]
+                    kept = best_by_index.get(index)
+                    if kept is not None and kept["rerank_score"] >= relevance_score:
+                        continue
 
                     # Get original document and add rerank score
                     doc = retrieved_docs[index].copy()
                     doc["rerank_score"] = relevance_score
-                    reranked_docs.append(doc)
+                    best_by_index[index] = doc
 
+                reranked_docs = list(best_by_index.values())
                 if not reranked_docs:
                     logger.warning(
                         "Rerank returned no usable results, using original chunks"
                     )
-                    return retrieved_docs
+                    return retrieved_docs, False
+
+                # Sort by score instead of trusting the provider already
+                # returned results in relevance order: callers slice this
+                # list positionally (chunk_top_k truncation), so an
+                # unsorted response would silently keep the wrong chunks
+                # despite every chunk carrying a correct rerank_score.
+                reranked_docs.sort(key=lambda d: d["rerank_score"], reverse=True)
 
                 logger.info(
                     f"Successfully reranked: {len(reranked_docs)} chunks from {len(retrieved_docs)} original chunks"
                 )
-                return reranked_docs
+                return reranked_docs, True
             else:
-                # Legacy format: assume it's already reranked documents
-                logger.info(f"Using legacy rerank format: {len(rerank_results)} chunks")
-                return rerank_results[:top_n] if top_n else rerank_results
+                # Legacy results carry document text directly, in rank order.
+                reranked_docs = [
+                    result
+                    for result in rerank_results
+                    if isinstance(result, dict)
+                    and isinstance(result.get("content"), str)
+                ]
+                logger.info(f"Using legacy rerank format: {len(reranked_docs)} chunks")
+                return (reranked_docs[:top_n] if top_n else reranked_docs), True
         else:
             logger.warning("Rerank returned empty results, using original chunks")
-            return retrieved_docs
+            return retrieved_docs, False
 
     except Exception as e:
         logger.error(f"Error during reranking: {e}, using original chunks")
-        return retrieved_docs
+        return retrieved_docs, False
 
 
 def normalize_rerank_result(
@@ -5904,41 +8000,53 @@ async def process_chunks_unified(
     source_type: str = "mixed",
     chunk_token_limit: int = None,  # Add parameter for dynamic token limit
     progress_callback=None,
+    rerank_outcome: dict | None = None,
 ) -> list[dict]:
     """
     Unified processing for text chunks: deduplication, chunk_top_k limiting, reranking, and token truncation.
 
+    The rerank score cutoff applies only when reranking produced a usable result.
+
     Args:
         query: Search query for reranking
-        chunks: List of text chunks to process
+        unique_chunks: List of deduplicated text chunks to process
         query_param: Query parameters containing configuration
         global_config: Global configuration dictionary
         source_type: Source type for logging ("vector", "entity", "relationship", "mixed")
         chunk_token_limit: Dynamic token limit for chunks (if None, uses default)
+        rerank_outcome: When given, ``rerank_outcome["applied"]`` is set to
+            whether the reranker's order was used. It is False when no chunk
+            reached the reranker or the reranker fell back to the input order,
+            and the answer cache must key on it (see ``_rerank_cache_key``).
 
     Returns:
         Processed and filtered list of text chunks
     """
+    if rerank_outcome is not None:
+        rerank_outcome["applied"] = False
     if not unique_chunks:
         return []
 
     origin_count = len(unique_chunks)
 
     # 1. Apply reranking if enabled and query is provided
+    reranked = False
     if query_param.enable_rerank and query and unique_chunks:
         if progress_callback:
             await progress_callback("reranking")
         rerank_top_k = query_param.chunk_top_k or len(unique_chunks)
-        unique_chunks = await apply_rerank_if_enabled(
+        unique_chunks, reranked = await _rerank_documents(
             query=query,
             retrieved_docs=unique_chunks,
             global_config=global_config,
             enable_rerank=query_param.enable_rerank,
             top_n=rerank_top_k,
         )
+        if rerank_outcome is not None:
+            rerank_outcome["applied"] = reranked
 
-    # 2. Filter by minimum rerank score if reranking is enabled
-    if query_param.enable_rerank and unique_chunks:
+    # 2. Filter by minimum rerank score after a successful rerank
+    if reranked and unique_chunks:
         min_rerank_score = global_config.get("min_rerank_score", 0.5)
         if min_rerank_score > 0.0:
             original_count = len(unique_chunks)
@@ -5995,6 +8103,20 @@ async def process_chunks_unified(
             f"Token truncation: {len(unique_chunks)} chunks from {original_count} "
             f"(chunk available tokens: {chunk_token_limit}, source: {source_type})"
         )
+        if not unique_chunks:
+            # Every candidate survived rerank and top-k, so only the token
+            # budget can have emptied the list: make that visible.
+            hint = (
+                "raise max_total_tokens"
+                if source_type == "vector"
+                else "raise max_total_tokens or lower max_entity_tokens / "
+                "max_relation_tokens so the graph context leaves room for chunks"
+            )
+            logger.warning(
+                f"Token budget left no room for any of {original_count} retrieved "
+                f"chunks (available for chunks: {chunk_token_limit} tokens, "
+                f"source: {source_type}); {hint}"
+            )
 
     # 5. add id field to each chunk
     final_chunks = []
@@ -6216,7 +8338,7 @@ def has_chunk_tracking_row(stored_data: Any) -> bool:
     caller fall back to the graph object's ``source_id`` — a truncated view that
     can still name chunks a previous purge already pruned (see
     ``compute_incremental_chunk_ids``); reseeding a present-but-empty row from
-    it resurrects stale attribution (issue #3609).
+    it resurrects stale attribution.
     """
 
     return isinstance(stored_data, dict) and isinstance(
@@ -6386,7 +8508,7 @@ def fix_tuple_delimiter_corruption(
         record,
     )
 
-    # Fix: <|#|>| -> <|#|>  ( this is a fix for: <|#|| -> <|#|> )
+    # Fix: <|#|>| -> <|#|>  (this is a fix for: <|#|| -> <|#|>)
     record = re.sub(
         rf"<\|{escaped_delimiter_core}\|>\|",
         tuple_delimiter,
@@ -6718,6 +8840,141 @@ def _truncate_chunks_for_unified_context(
     return approx[:k]
 
 
+def validate_workspace_override(env_var: str, value: str | None) -> str | None:
+    """The workspace a ``*_WORKSPACE`` environment variable remaps TENANT data
+    to, stripped and validated, or ``None`` / the empty value when it sets
+    nothing.
+
+    The override is applied INSIDE a backend's constructor, after
+    ``validate_workspace()`` has already passed the constructor argument, so
+    the value a variable supplies would otherwise never be validated at all.
+    It is held to the same rules as a constructor argument here.
+
+    Nothing about the configuration container depends on this any more: its
+    container is named in code rather than by a workspace, and no backend in
+    the category consults an override for it. See
+    docs/design/ConfigurationStorageContract.md.
+
+    Raises:
+        ValueError: the override is not a legal workspace name.
+    """
+    if value is None:
+        return None
+    effective = str(value).strip()
+    if not effective:
+        return effective
+    try:
+        return validate_workspace(effective)
+    except ValueError as e:
+        raise ValueError(f"{env_var}: {e}") from None
+
+
+# Every ``*_WORKSPACE`` override, with the ``config.ini`` section that can set
+# it instead where one exists. Beside ``validate_workspace_override`` so a new
+# backend's override gets added to both at once.
+WORKSPACE_OVERRIDE_SOURCES: tuple[tuple[str, str | None], ...] = (
+    ("POSTGRES_WORKSPACE", "postgres"),
+    ("NEO4J_WORKSPACE", "neo4j"),
+    ("MEMGRAPH_WORKSPACE", None),
+    ("MILVUS_WORKSPACE", None),
+    ("MONGODB_WORKSPACE", None),
+    ("OPENSEARCH_WORKSPACE", None),
+    ("QDRANT_WORKSPACE", None),
+    ("REDIS_WORKSPACE", None),
+)
+
+_workspace_override_warning_emitted = False
+
+
+def warn_about_workspace_overrides() -> list[str]:
+    """Warn ONCE per process about every ``*_WORKSPACE`` override in effect.
+
+    These variables exist to keep LEGACY data reachable, and nothing above the
+    storage layer knows one is set: a backend applies it inside its own
+    constructor, so the workspace a caller asked for and the container its data
+    lands in can differ, and every record keyed by the caller's workspace --
+    the embedding baselines among them -- stays under the name the caller gave.
+
+    That is tolerable while the override never moves. Using one to MOVE data --
+    setting, changing or clearing it on a deployment that already has some --
+    points the same instance at a different container while those records stay
+    behind, and no check below can tell that apart from an ordinary start. So
+    the rule is stated where an operator will see it rather than enforced:
+    a storage's workspace follows the server's, and switching data location by
+    editing one of these is unsupported.
+
+    Called from the APPLICATION's startup, not from ``LightRAG``: the uvicorn
+    entry point (``lightrag_server.main``) and the Gunicorn master's
+    ``on_starting`` hook, which runs before it forks. That is once per server
+    start rather than once per worker or once per instance, which is what an
+    operator-facing deprecation wants. The once-per-process guard below only
+    keeps a second call quiet; it is not what makes the count right.
+
+    Returns the variables it warned about, so a caller can report them.
+    """
+    global _workspace_override_warning_emitted
+
+    file_config = configparser.ConfigParser()
+    try:
+        file_config.read("config.ini", "utf-8")
+    except (OSError, configparser.Error):  # pragma: no cover - unreadable file
+        pass
+
+    in_effect: list[str] = []
+    for env_var, section in WORKSPACE_OVERRIDE_SOURCES:
+        value = os.environ.get(env_var)
+        if (value is None or not value.strip()) and section is not None:
+            value = file_config.get(section, "workspace", fallback=None)
+        if value is not None and value.strip():
+            in_effect.append(env_var)
+
+    if in_effect and not _workspace_override_warning_emitted:
+        _workspace_override_warning_emitted = True
+        logger.warning(
+            f"Workspace override(s) in effect: {', '.join(in_effect)}. These "
+            f"exist only to keep legacy data reachable and are deprecated: a "
+            f"storage's workspace should follow the server's. They are applied "
+            f"inside the storage layer, so nothing above it sees one -- do NOT "
+            f"set, change or clear one to move an existing deployment's data. "
+            f"Doing so points this instance at a different container while the "
+            f"records keyed by the server's workspace, including the recorded "
+            f"embedding baselines, stay where they are."
+        )
+    return in_effect
+
+
+def server_workspace_spelling(workspace: str) -> str:
+    """The name the server would serve ``workspace`` under, without
+    validating or logging: every character outside ``[A-Za-z0-9_]`` becomes
+    ``_``. The rule ``normalize_server_workspace`` applies; use that one for
+    a ``WORKSPACE`` a start actually serves."""
+    return re.sub(r"[^a-zA-Z0-9_]", "_", workspace)
+
+
+def normalize_server_workspace(workspace: str | None) -> str | None:
+    """The workspace the server serves: only alphanumeric characters and
+    underscores survive, every other character becomes ``_``.
+    A leading ``$`` is reserved and rejected before normalization.
+
+    The one rule the server, the Gunicorn master (which claims the
+    workspace's JSON configuration directory before forking) and
+    ``lightrag-rebuild-vdb`` all apply to ``WORKSPACE``, so they resolve the
+    same workspace and the same directory.
+    """
+    if not workspace:
+        return workspace
+    if workspace.startswith("$"):
+        validate_workspace(workspace)
+    sanitized = server_workspace_spelling(workspace)
+    if sanitized != workspace:
+        logging.warning(
+            f"Workspace name '{workspace}' contains invalid characters. "
+            f"It has been sanitized to '{sanitized}'. "
+            "Only alphanumeric characters and underscores are allowed."
+        )
+    return sanitized
+
+
 def validate_workspace(workspace: str) -> str:
     """Validate a workspace name used to build per-workspace directories.
 
@@ -6731,6 +8988,16 @@ def validate_workspace(workspace: str) -> str:
     while unsafe names are rejected so the caller fails fast instead of
     silently reading or writing outside the intended directory.
 
+    Names starting with ``$`` are reserved for internal configuration keys.
+    A tenant may still be called ``_lightrag_config`` and
+    still shares nothing with the configuration container. Where a storage
+    keeps a workspace directory under ``working_dir``, ``LightRAG``
+    additionally applies ``config_shards.validate_config_workspace``
+    (through ``validate_deployment_workspace``), which refuses the five names
+    of the deployment-wide files directly under ``working_dir`` (a workspace
+    directory so named would collide with one of them). See
+    docs/design/ConfigurationStorageContract.md.
+
     Args:
         workspace: Workspace name from configuration or environment variables.
 
@@ -6738,8 +9005,8 @@ def validate_workspace(workspace: str) -> str:
         The workspace name unchanged when it is valid.
 
     Raises:
-        ValueError: If the workspace contains ``/`` or ``\\``, or is ``"."`` or
-            ``".."``.
+        ValueError: If the workspace starts with ``$``, contains ``/`` or
+            ``\\``, or is ``"."`` or ``".."``.
 
     Examples:
         >>> validate_workspace("my_workspace")
@@ -6751,6 +9018,11 @@ def validate_workspace(workspace: str) -> str:
             ...
         ValueError: Invalid workspace name '../../../etc': must not contain path separators ('/', '\\') or be a relative path reference ('.', '..')
     """
+    if workspace.startswith("$"):
+        raise ValueError(
+            f"Invalid workspace name {workspace!r}: names starting with '$' "
+            "are reserved for internal configuration keys"
+        )
     if "/" in workspace or "\\" in workspace or workspace in (".", ".."):
         raise ValueError(
             f"Invalid workspace name {workspace!r}: must not contain path "

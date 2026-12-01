@@ -3,12 +3,11 @@ Configs for the LightRAG API.
 """
 
 import os
-import re
 import argparse
 import logging
 from dotenv import load_dotenv
 from lightrag import ROLES
-from lightrag.utils import get_env_value, logger
+from lightrag.utils import get_env_value, logger, normalize_server_workspace
 from lightrag.llm.binding_options import (
     BedrockLLMOptions,
     GeminiEmbeddingOptions,
@@ -16,12 +15,14 @@ from lightrag.llm.binding_options import (
     OllamaEmbeddingOptions,
     OllamaLLMOptions,
     OpenAILLMOptions,
+    OpenAIResponsesLLMOptions,
 )
 from lightrag.base import OllamaServerInfos
-import sys
 
 from lightrag.constants import (
     DEFAULT_WOKERS,
+    DEFAULT_WORKING_DIR,
+    DEFAULT_INPUT_DIR,
     DEFAULT_TIMEOUT,
     DEFAULT_TOP_K,
     DEFAULT_CHUNK_TOP_K,
@@ -75,22 +76,24 @@ class DefaultRAGStorageConfig:
     DOC_STATUS_STORAGE = "JsonDocStatusStorage"
 
 
-def get_default_host(binding_type: str) -> str:
-    default_hosts = {
-        "ollama": os.getenv("LLM_BINDING_HOST", "http://localhost:11434"),
-        "lollms": os.getenv("LLM_BINDING_HOST", "http://localhost:9600"),
+def get_default_host(binding_type: str, *, use_llm_host: bool = True) -> str:
+    """Resolve a binding's endpoint, optionally applying the base host override."""
+    defaults = {
+        "ollama": "http://localhost:11434",
+        "lollms": "http://localhost:9600",
         "azure_openai": os.getenv("AZURE_OPENAI_ENDPOINT", "https://api.openai.com/v1"),
-        "openai": os.getenv("LLM_BINDING_HOST", "https://api.openai.com/v1"),
-        # Let boto3 select the regional Bedrock endpoint unless the user
-        # explicitly overrides LLM_BINDING_HOST / EMBEDDING_BINDING_HOST.
-        "bedrock": os.getenv("LLM_BINDING_HOST", "DEFAULT_BEDROCK_ENDPOINT"),
-        # Let google-genai pick the correct default endpoint/version unless the
-        # user explicitly overrides LLM_BINDING_HOST / EMBEDDING_BINDING_HOST.
-        "gemini": os.getenv("LLM_BINDING_HOST", "DEFAULT_GEMINI_ENDPOINT"),
+        "openai": "https://api.openai.com/v1",
+        "openai_responses": "https://api.openai.com/v1",
+        # Let the SDK choose its regional endpoint unless explicitly overridden.
+        "bedrock": "DEFAULT_BEDROCK_ENDPOINT",
+        "gemini": "DEFAULT_GEMINI_ENDPOINT",
+        "voyageai": "DEFAULT_VOYAGEAI_ENDPOINT",
     }
-    return default_hosts.get(
-        binding_type, os.getenv("LLM_BINDING_HOST", "http://localhost:11434")
-    )  # fallback to ollama if unknown
+    default_host = defaults.get(binding_type, "http://localhost:11434")
+    # voyageai is embedding-only, so LLM_BINDING_HOST never names its endpoint.
+    if use_llm_host and binding_type not in {"azure_openai", "voyageai"}:
+        return os.getenv("LLM_BINDING_HOST", default_host)
+    return default_host
 
 
 def resolve_asymmetric_embedding_opt_in(
@@ -248,13 +251,14 @@ def _is_set(value: str | None) -> bool:
 
 
 def validate_bedrock_auth_configuration(args: argparse.Namespace) -> None:
-    """Reject Bedrock configuration with no explicit supported auth source."""
-    bearer_token = os.getenv("AWS_BEARER_TOKEN_BEDROCK")
+    """Validate explicitly configured Bedrock credentials.
 
-    def has_valid_auth(prefix: str | None = None) -> bool:
-        if _is_set(bearer_token):
-            return True
+    When no explicit credentials or bearer token is provided, boto3 resolves
+    credentials through its default provider chain, including web identity
+    tokens used by Kubernetes IRSA.
+    """
 
+    def has_no_partial_explicit_credentials(prefix: str | None = None) -> bool:
         if prefix:
             role_access_key = getattr(args, f"{prefix}_aws_access_key_id", None)
             role_secret_key = getattr(args, f"{prefix}_aws_secret_access_key", None)
@@ -263,42 +267,46 @@ def validate_bedrock_auth_configuration(args: argparse.Namespace) -> None:
 
         access_key = getattr(args, "aws_access_key_id", None)
         secret_key = getattr(args, "aws_secret_access_key", None)
-        return _is_set(access_key) and _is_set(secret_key)
+        return not (_is_set(access_key) or _is_set(secret_key)) or (
+            _is_set(access_key) and _is_set(secret_key)
+        )
 
     if getattr(args, "llm_binding", None) == "bedrock":
-        if not has_valid_auth():
+        if not has_no_partial_explicit_credentials():
             raise ValueError(
-                "Bedrock LLM binding requires AWS_ACCESS_KEY_ID and "
-                "AWS_SECRET_ACCESS_KEY, or process-level AWS_BEARER_TOKEN_BEDROCK."
+                "Bedrock LLM binding requires both AWS_ACCESS_KEY_ID and "
+                "AWS_SECRET_ACCESS_KEY when either explicit credential is set."
             )
         if _is_set(getattr(args, "llm_binding_api_key", None)):
             logging.warning(
                 "LLM_BINDING_API_KEY is set but ignored for Bedrock LLM binding. "
-                "Use SigV4 AWS_* variables or process-level AWS_BEARER_TOKEN_BEDROCK instead."
+                "Use AWS credentials, the default AWS credential provider chain, or "
+                "process-level AWS_BEARER_TOKEN_BEDROCK instead."
             )
 
     if getattr(args, "embedding_binding", None) == "bedrock":
-        if not has_valid_auth():
+        if not has_no_partial_explicit_credentials():
             raise ValueError(
-                "Bedrock embedding binding requires AWS_ACCESS_KEY_ID and "
-                "AWS_SECRET_ACCESS_KEY, or process-level AWS_BEARER_TOKEN_BEDROCK."
+                "Bedrock embedding binding requires both AWS_ACCESS_KEY_ID and "
+                "AWS_SECRET_ACCESS_KEY when either explicit credential is set."
             )
         if _is_set(getattr(args, "embedding_binding_api_key", None)):
             logging.warning(
                 "EMBEDDING_BINDING_API_KEY is set but ignored for Bedrock embedding binding. "
-                "Use SigV4 AWS_* variables or process-level AWS_BEARER_TOKEN_BEDROCK instead."
+                "Use AWS credentials, the default AWS credential provider chain, or "
+                "process-level AWS_BEARER_TOKEN_BEDROCK instead."
             )
 
     for spec in ROLES:
         role = spec.name
         if getattr(
             args, f"{role}_llm_binding", None
-        ) == "bedrock" and not has_valid_auth(role):
+        ) == "bedrock" and not has_no_partial_explicit_credentials(role):
             raise ValueError(
-                f"Bedrock role '{role}' requires {spec.env_prefix}_AWS_ACCESS_KEY_ID "
-                f"and {spec.env_prefix}_AWS_SECRET_ACCESS_KEY, global "
-                "AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY, or process-level "
-                "AWS_BEARER_TOKEN_BEDROCK."
+                f"Bedrock role '{role}' requires both "
+                f"{spec.env_prefix}_AWS_ACCESS_KEY_ID and "
+                f"{spec.env_prefix}_AWS_SECRET_ACCESS_KEY when either explicit "
+                "credential is set."
             )
 
 
@@ -338,18 +346,36 @@ def normalize_api_prefix(value: str | None) -> str:
     return value.rstrip("/")
 
 
+def default_whitelist_paths(api_key: str | None) -> str:
+    """``WHITELIST_PATHS`` when the operator has not set it.
+
+    The Ollama-compatible ``/api/*`` routes follow ``LIGHTRAG_API_KEY``: exempt
+    while no key is configured, protected by it once one is. The key, not
+    ``AUTH_ACCOUNTS``, decides because it is the only credential an Ollama client
+    can carry -- it cannot run the ``/login`` flow a JWT needs -- so requiring
+    authentication there without a key would lock every Ollama client out.
+
+    An explicit ``WHITELIST_PATHS`` always wins, ``/health,/api/*`` included,
+    which is how an operator keeps the routes open next to a key.
+    """
+    return "/health" if api_key else "/health,/api/*"
+
+
 def parse_args() -> argparse.Namespace:
     """
     Parse command line arguments with environment variable fallback
-
-    Args:
-        is_uvicorn_mode: Whether running under uvicorn mode
 
     Returns:
         argparse.Namespace: Parsed arguments
     """
 
     parser = argparse.ArgumentParser(description="LightRAG API Server")
+
+    parser.add_argument(
+        "--custom-chunker",
+        default=get_env_value("CUSTOM_CHUNKER", ""),
+        help="Registered third-party chunker name (CUSTOM_CHUNKER); not a Python import path",
+    )
 
     # Server configuration
     parser.add_argument(
@@ -367,20 +393,24 @@ def parse_args() -> argparse.Namespace:
     # Directory configuration
     parser.add_argument(
         "--working-dir",
-        default=get_env_value("WORKING_DIR", "./rag_storage"),
-        help="Working directory for RAG storage (default: from env or ./rag_storage)",
+        default=get_env_value("WORKING_DIR", DEFAULT_WORKING_DIR),
+        help=f"Working directory for RAG storage (default: from env or {DEFAULT_WORKING_DIR})",
     )
     parser.add_argument(
         "--input-dir",
-        default=get_env_value("INPUT_DIR", "./inputs"),
-        help="Directory containing input documents (default: from env or ./inputs)",
+        default=get_env_value("INPUT_DIR", DEFAULT_INPUT_DIR),
+        help=f"Directory containing input documents (default: from env or {DEFAULT_INPUT_DIR})",
     )
 
     parser.add_argument(
         "--timeout",
         default=get_env_value("TIMEOUT", DEFAULT_TIMEOUT, int, special_none=True),
         type=int,
-        help="Timeout in seconds (useful when using slow AI). Use None for infinite timeout",
+        help=(
+            "Base of the Gunicorn worker timeout in integer seconds "
+            "(worker timeout = value + 30; 0 does not disable it). "
+            "Ignored by lightrag-server; LLM requests use LLM_TIMEOUT"
+        ),
     )
 
     # RAG configuration
@@ -412,7 +442,7 @@ def parse_args() -> argparse.Namespace:
         default=get_env_value(
             "SUMMARY_LENGTH_RECOMMENDED", DEFAULT_SUMMARY_LENGTH_RECOMMENDED, int
         ),
-        help=f"LLM Summary Context size (default: from env or {DEFAULT_SUMMARY_LENGTH_RECOMMENDED})",
+        help=f"Recommended length of the LLM summary output (default: from env or {DEFAULT_SUMMARY_LENGTH_RECOMMENDED})",
     )
 
     # Logging configuration
@@ -485,6 +515,22 @@ def parse_args() -> argparse.Namespace:
         help="API path prefix (e.g., /api/v1). Prepended to all API routes. Default: none (root).",
     )
 
+    # Root-path default UI entry. Scope is pinned to exactly one behavior: the
+    # redirect target of '/'. It does NOT control whether either UI entry is
+    # mounted, and it is an enum on purpose (a free URL would open a redirect
+    # surface and could not participate in the availability degradation logic).
+    parser.add_argument(
+        "--default-ui",
+        type=str,
+        choices=["webui", "workspace"],
+        default=get_env_value("LIGHTRAG_DEFAULT_UI", "webui"),
+        help=(
+            "UI entry the root path '/' redirects to: 'webui' (admin UI, "
+            "default) or 'workspace' (query-user entry). Controls only the "
+            "'/' redirect target."
+        ),
+    )
+
     # Server workers configuration
     parser.add_argument(
         "--workers",
@@ -503,6 +549,7 @@ def parse_args() -> argparse.Namespace:
             "ollama",
             "openai",
             "openai-ollama",
+            "openai_responses",
             "azure_openai",
             "bedrock",
             "gemini",
@@ -537,43 +584,39 @@ def parse_args() -> argparse.Namespace:
     # This registers command line arguments (e.g., --openai-llm-temperature)
     # and reads corresponding environment variables (e.g., OPENAI_LLM_TEMPERATURE)
 
-    # Determine LLM binding value consistently from command line or environment
-    llm_binding_value = None
-    if "--llm-binding" in sys.argv:
-        try:
-            idx = sys.argv.index("--llm-binding")
-            if idx + 1 < len(sys.argv) and not sys.argv[idx + 1].startswith("-"):
-                llm_binding_value = sys.argv[idx + 1]
-        except IndexError:
-            pass
-
-    # Fall back to environment variable using same function as argparse default
-    if llm_binding_value is None:
-        llm_binding_value = get_binding_env_value("LLM_BINDING", "ollama")
+    # Pre-parse the two selectors with argparse itself, so the provider options
+    # registered below follow the binding the final parse will report: equals
+    # syntax, the last of repeated options and abbreviations (``allow_abbrev``
+    # stays on, as on ``parser``) all resolve the same way. ``add_help=False``
+    # keeps --help for the final parse, which lists the provider options. A
+    # malformed selector (e.g. a missing value) falls back to the defaults and
+    # is reported by the final parse, with the full usage text.
+    binding_parser = argparse.ArgumentParser(add_help=False, exit_on_error=False)
+    binding_parser.add_argument(
+        "--llm-binding", default=parser.get_default("llm_binding")
+    )
+    binding_parser.add_argument(
+        "--embedding-binding", default=parser.get_default("embedding_binding")
+    )
+    try:
+        binding_args, _ = binding_parser.parse_known_args()
+    except argparse.ArgumentError:
+        binding_args = binding_parser.parse_known_args([])[0]
+    llm_binding_value = binding_args.llm_binding
 
     # Add LLM binding options based on determined value
     if llm_binding_value == "ollama":
         OllamaLLMOptions.add_args(parser)
     elif llm_binding_value in ["openai", "azure_openai"]:
         OpenAILLMOptions.add_args(parser)
+    elif llm_binding_value == "openai_responses":
+        OpenAIResponsesLLMOptions.add_args(parser)
     elif llm_binding_value == "gemini":
         GeminiLLMOptions.add_args(parser)
     elif llm_binding_value == "bedrock":
         BedrockLLMOptions.add_args(parser)
 
-    # Determine embedding binding value consistently from command line or environment
-    embedding_binding_value = None
-    if "--embedding-binding" in sys.argv:
-        try:
-            idx = sys.argv.index("--embedding-binding")
-            if idx + 1 < len(sys.argv) and not sys.argv[idx + 1].startswith("-"):
-                embedding_binding_value = sys.argv[idx + 1]
-        except IndexError:
-            pass
-
-    # Fall back to environment variable using same function as argparse default
-    if embedding_binding_value is None:
-        embedding_binding_value = get_binding_env_value("EMBEDDING_BINDING", "ollama")
+    embedding_binding_value = binding_args.embedding_binding
 
     # Add embedding binding options based on determined value
     if embedding_binding_value == "ollama":
@@ -582,6 +625,17 @@ def parse_args() -> argparse.Namespace:
         GeminiEmbeddingOptions.add_args(parser)
 
     args = parser.parse_args()
+
+    # argparse ``choices`` validates only values explicitly passed on the
+    # command line — an env-provided default bypasses it (same shape as
+    # --rerank-binding). Validate explicitly so a typo like
+    # LIGHTRAG_DEFAULT_UI=workspaces fails at startup instead of silently
+    # falling back to the webui redirect.
+    if args.default_ui not in ("webui", "workspace"):
+        parser.error(
+            "--default-ui / LIGHTRAG_DEFAULT_UI must be 'webui' or "
+            f"'workspace', got {args.default_ui!r}"
+        )
 
     # convert relative path to absolute path
     args.working_dir = os.path.abspath(args.working_dir)
@@ -600,6 +654,12 @@ def parse_args() -> argparse.Namespace:
     args.vector_storage = get_env_value(
         "LIGHTRAG_VECTOR_STORAGE", DefaultRAGStorageConfig.VECTOR_STORAGE
     )
+    # The configuration storage is its own category. Passed through
+    # UNRESOLVED: empty means "follow kv_storage", and LightRAG resolves it
+    # once so there is a single answer to report. The JSON backend's
+    # location is derived from WORKING_DIR and the workspace; no setting
+    # moves it.
+    args.config_storage = get_env_value("LIGHTRAG_CONFIG_STORAGE", "")
 
     # Get MAX_PARALLEL_INSERT from environment
     args.max_parallel_insert = get_env_value(
@@ -687,6 +747,11 @@ def parse_args() -> argparse.Namespace:
     # EMBEDDING_MODEL defaults to None - each binding will use its own default model
     # e.g., OpenAI uses "text-embedding-3-small", Jina uses "jina-embeddings-v4"
     args.embedding_model = get_env_value("EMBEDDING_MODEL", None, special_none=True)
+    # Model behind an opaque Bedrock ARN (application inference profile,
+    # provisioned throughput); shapes the request, EMBEDDING_MODEL is invoked.
+    args.bedrock_embedding_base_model = get_env_value(
+        "BEDROCK_EMBEDDING_BASE_MODEL", None, special_none=True
+    )
     # EMBEDDING_DIM defaults to None - each binding will use its own default dimension
     # Value is inherited from provider defaults via wrap_embedding_func_with_attrs decorator
     args.embedding_dim = get_env_value("EMBEDDING_DIM", None, int, special_none=True)
@@ -777,8 +842,13 @@ def parse_args() -> argparse.Namespace:
             if not role_model:
                 missing.append(model_key)
             if not role_host:
-                role_host = get_default_host(role_binding)
+                role_host = get_default_host(role_binding, use_llm_host=False)
                 setattr(args, f"{attr_prefix}_llm_binding_host", role_host)
+                logger.warning(
+                    f"Role '{spec.name}' ({role_binding}) has no {host_key}; "
+                    f"using the {role_binding} default host {role_host}, "
+                    "not LLM_BINDING_HOST"
+                )
             if role_binding != "bedrock" and not role_apikey:
                 missing.append(apikey_key)
             if missing:
@@ -806,19 +876,38 @@ def parse_args() -> argparse.Namespace:
                 f"VLM_PROCESS_ENABLE=true but the effective VLM binding "
                 f"'{effective_vlm_binding}' does not support image inputs. "
                 "Configure VLM_LLM_BINDING (or LLM_BINDING) to one of: "
-                "openai, azure_openai, gemini, bedrock, ollama."
+                "openai, openai_responses, azure_openai, gemini, bedrock, ollama."
             )
 
     # Add environment variables that were previously read directly
     args.cors_origins = get_env_value("CORS_ORIGINS", "*")
     args.summary_language = get_env_value("SUMMARY_LANGUAGE", DEFAULT_SUMMARY_LANGUAGE)
-    args.whitelist_paths = get_env_value("WHITELIST_PATHS", "/health,/api/*")
+    args.whitelist_paths = get_env_value(
+        "WHITELIST_PATHS", default_whitelist_paths(args.key)
+    )
 
     # Single authoritative switch for the interactive API documentation
     # surfaces (/docs, /docs/oauth2-redirect, /redoc, /openapi.json and the
-    # /static/swagger-ui mount). When False all five return 404 (issue #3666,
-    # RFC #3671). Any route audit must condition the same set on this flag.
+    # /static/swagger-ui mount). When False all five return 404 (one flag). Any route audit must condition the same set on this flag.
     args.enable_api_docs = get_env_value("ENABLE_API_DOCS", True, bool)
+
+    # AI-generated content notice shown under every answer in the two query
+    # UIs (the admin /webui retrieval panel and the /workspace query entry).
+    # Deployments that must label machine-generated output (a regulatory
+    # requirement in several jurisdictions) turn it on here; the default keeps
+    # the existing chat appearance untouched. The flag is deployment-level
+    # display configuration like WEBUI_TITLE, so it travels to the frontend on
+    # the same responses (/auth-status, /login, /health) and never in the
+    # answer text itself.
+    args.enable_ai_content_notice = get_env_value(
+        "ENABLE_AI_CONTENT_NOTICE", False, bool
+    )
+
+    # Optional external UI customization bundle (workspace-entry PRD §8).
+    # Empty/unset means "no customization" — the normal state, not an error;
+    # a set value must point at a bundle that validates completely or the
+    # server refuses to start (see lightrag/api/ui_customization.py).
+    args.ui_templates_dir = get_env_value("UI_TEMPLATES_DIR", "", str)
 
     # For JWT Auth
     args.auth_accounts = get_env_value("AUTH_ACCOUNTS", "")
@@ -924,16 +1013,12 @@ def parse_args() -> argparse.Namespace:
     ollama_server_infos.LIGHTRAG_NAME = args.simulated_model_name
     ollama_server_infos.LIGHTRAG_TAG = args.simulated_model_tag
 
-    # Sanitize workspace: only alphanumeric characters and underscores are allowed
-    if args.workspace:
-        sanitized = re.sub(r"[^a-zA-Z0-9_]", "_", args.workspace)
-        if sanitized != args.workspace:
-            logging.warning(
-                f"Workspace name '{args.workspace}' contains invalid characters. "
-                f"It has been sanitized to '{sanitized}'. "
-                "Only alphanumeric characters and underscores are allowed."
-            )
-            args.workspace = sanitized
+    try:
+        args.workspace = normalize_server_workspace(args.workspace)
+    except ValueError as e:
+        # A configuration refusal, reported like the others in this parser:
+        # one line naming the setting, no traceback.
+        raise SystemExit(f"WORKSPACE: {e}") from None
 
     validate_auth_configuration(args)
     validate_bedrock_auth_configuration(args)

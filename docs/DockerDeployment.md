@@ -57,8 +57,8 @@ validation rules and provider-specific behavior.
 
 **RAG Configuration**
 
-- `MAX_ASYNC_LLM`: Maximum async operations (deprecated alias: `MAX_ASYNC`)
-- `MAX_TOKENS`: Maximum token size
+- `MAX_ASYNC_LLM`: Base maximum LLM concurrency (deprecated alias: `MAX_ASYNC`). It also sets the per-document chunk-extraction task limit, while each entity/relation merge phase uses twice that task limit; see [File Processing Pipeline Specification](./FileProcessingPipeline.md) for the full pipeline and role-override rules.
+- `MAX_TOTAL_TOKENS`: Maximum total token budget for query context (entities, relations, and text chunks).
 - `EMBEDDING_DIM`: Embedding dimensions
 
 ## 🐳 Docker Deployment
@@ -74,7 +74,7 @@ The Dockerfile uses BuildKit cache mounts to significantly improve build perform
 - **Efficient package caching**: UV and Bun package downloads are cached across builds
 - **No manual configuration needed**: Works out of the box in Docker Compose and GitHub Actions
 
-### Start LightRAG  server:
+### Start LightRAG server:
 
 ```bash
 docker compose up -d
@@ -248,17 +248,89 @@ Those templates already pin the matching vLLM `--dtype` (`float32` on CPU, `floa
 The setup wizard stages TLS certificate files under `./data/certs/` before generating the compose file.
 This keeps generated host mounts under the same `./data` root used by the default Docker deployment.
 
+### Custom UI content
+
+`docker-compose.yml` and `docker-compose-full.yml` mount `./data/ui_templates`
+read-only at `/app/data/ui_templates` and set `UI_TEMPLATES_DIR` to it. That
+entry overrides the same key in `.env`, like `WORKING_DIR` and `INPUT_DIR`, so
+one `.env` full of host paths keeps serving a source run as well. Both stay
+inert until the directory actually holds a bundle: with no `manifest.json`
+in it the server logs a warning naming the directory and serves its built-in
+branding, so the default deployment starts normally. Drop a bundle in and
+restart, and the server replaces the welcome page, the login-page text and user
+agreement, the query empty state, the copyright line and the brand logo with the
+bundle's content — per language, without rebuilding the frontend. From that point on the bundle
+is validated in full: an invalid one makes the server refuse to start.
+
+Create the directory before the first `up` so it is not created root-owned by
+Docker:
+
+```bash
+mkdir -p ./data/ui_templates
+cp -r docs/ui_templates_example/* ./data/ui_templates/
+```
+
+**Podman**: `docker-compose.podman.yml` keeps the mount and `UI_TEMPLATES_DIR`
+commented out, because Podman is stricter than Docker about a bind mount whose
+host source is missing. There, create the directory first and then uncomment
+**both** — uncommenting the environment entry alone leaves the server pointed
+at a path that is not mounted, and it refuses to start.
+
+See [UserDefinedUI.md](./UserDefinedUI.md) ([中文](./UserDefinedUI-zh.md)) for
+the bundle format and the full deployment guide.
+
 ### PostgreSQL image
 
-The interactive setup defaults PostgreSQL to `gzdaniel/postgres-for-rag:pg18-age-pgvector`. This image bundles both Apache AGE and pgvector so the generated stack works with `PGGraphStorage` and `PGVectorStorage` without extra extension setup. The published tag is a multi-architecture manifest covering `linux/amd64` and `linux/arm64`.
+The interactive setup defaults PostgreSQL to the official pgvector image, `pgvector/pgvector:pg18-trixie`. pgvector is the only extension the PostgreSQL storages need: `PGVectorStorage` uses it, and `PGTableGraphStorage`, the PostgreSQL graph storage, keeps the entity-relation graph in ordinary indexed tables. The tag is a multi-architecture manifest covering `linux/amd64` and `linux/arm64`.
 
-The image no longer ships fixed credentials; on first start it creates the user, password, and database from the `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` environment variables. The setup wizard prompts for these values (defaulting to `rag` / `rag` / `lightrag`) and injects them into the generated `docker-compose.final.yml`, so you can choose any user, password, and database name.
+On first start the image creates the user, password, and database from the `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` environment variables. The setup wizard prompts for these values (defaulting to `rag` / `rag` / `lightrag`) and injects them into the generated `docker-compose.final.yml`, so you can choose any user, password, and database name.
 
-**Prefer the official pgvector image when you don't need AGE**: Apache AGE is required only by `PGGraphStorage`. The recommended PostgreSQL graph storage is `PGTableGraphStorage`, which keeps the entity-relation graph in ordinary indexed tables and needs no extension at all — so if graph storage is `PGTableGraphStorage` (or lives on another backend such as Neo4j entirely), replace the image above with the latest official pgvector image `pgvector/pgvector:pg18`. Only `PGGraphStorage` still requires the AGE-bundled image. Please note that data file formats are incompatible across different PostgreSQL major versions; once this Docker image is deployed, it cannot be rolled back to a previous version.
+**Deployments on `PGGraphStorage`.** `PGGraphStorage` is deprecated and will be removed in a future release. It needs Apache AGE, which the pgvector image does not have. The wizard offers `PGGraphStorage` only to a deployment whose `.env` already selects it. Such a deployment can keep it: the wizard then generates the PostgreSQL service with `gzdaniel/postgres-for-rag:pg18-age-pgvector`, the image earlier versions used for everyone, and a rerun keeps the image of a PostgreSQL service it already manages. To leave AGE behind, follow [Migrate from PGGraphStorage to PGTableGraphStorage](#migrate-from-pggraphstorage-to-pgtablegraphstorage) below.
 
-#### Build the PostgreSQL image
+Please note that data file formats are incompatible across different PostgreSQL major versions; once this Docker image is deployed, it cannot be rolled back to a previous version.
 
-The default PostgreSQL image can be rebuilt from the repository root with `Dockerfile.postgres`. The Dockerfile starts from `pgvector/pgvector:pg18-trixie`, builds Apache AGE for PostgreSQL 18, and installs an init script that creates both the `vector` and `age` extensions for new databases.
+#### Migrate from PGGraphStorage to PGTableGraphStorage
+
+The graph is copied without re-indexing the documents, and every step that reads or removes the AGE graph needs the AGE image, so the image is switched last. Run the steps in order from the directory that holds `docker-compose.final.yml`. The commands use the wizard's default user `rag` and database `lightrag`; substitute the `POSTGRES_USER` and `POSTGRES_DB` of your `postgres` service.
+
+1. **Back up the database.** `pg_dump` needs AGE to read the graph tables, so take the backup now, on the AGE image:
+
+   ```bash
+   docker compose -f docker-compose.final.yml exec -T postgres \
+     pg_dump -U rag -d lightrag -Fc > lightrag-before-graph-migration.dump
+   ```
+
+2. **Copy the graph.** The tool ships with LightRAG 1.5.7 and later, so update the LightRAG image first (`pull`, or `build` for an image you build locally). Stop the server, then run the tool in a one-off container of the `lightrag` service. That container reads the mounted `.env` and the service's `environment:` block, so it reaches the `postgres` service and the workspace the server uses. Run it without `--apply` first: the dry run reports what the real run will do.
+
+   ```bash
+   docker compose -f docker-compose.final.yml pull lightrag
+   docker compose -f docker-compose.final.yml stop lightrag
+   docker compose -f docker-compose.final.yml run --rm --no-deps lightrag \
+     python -m lightrag.tools.migrate_graph_storage
+   docker compose -f docker-compose.final.yml run --rm --no-deps lightrag \
+     python -m lightrag.tools.migrate_graph_storage --apply
+   ```
+
+   Go on only when the apply run exits 0 and reports `'verified': True`. If other servers keep their graphs in the same database under other workspaces, migrate each of them the same way (`--workspace <name>`) before step 4. [README_MIGRATE_GRAPH_STORAGE.md](../lightrag/tools/README_MIGRATE_GRAPH_STORAGE.md) has the preconditions, the refusals and the report fields.
+
+3. **Switch the server.** Choose `PGTableGraphStorage` with `make env-storage`, start the stack with `docker compose -f docker-compose.final.yml up -d`, and check the graph, for example in the WebUI graph view. The wizard keeps the image of the PostgreSQL service it already manages, so the database still runs the AGE image and the old graph is untouched. To roll back, do it before the server ingests new documents, because anything written after the switch exists only in the new tables. The wizard no longer offers `PGGraphStorage` once `.env` selects another graph storage, so set `LIGHTRAG_GRAPH_STORAGE=PGGraphStorage` in `.env` by hand and restart the server with `docker compose -f docker-compose.final.yml up -d --force-recreate lightrag`.
+
+4. **Remove the AGE graph** once you no longer need to roll back, still on the AGE image. This drops the AGE graph of every workspace in the database, so every workspace must have been migrated:
+
+   ```bash
+   docker compose -f docker-compose.final.yml exec -T postgres \
+     psql -U rag -d lightrag -v ON_ERROR_STOP=1 \
+     -c "SELECT ag_catalog.drop_graph(name::text, true) FROM ag_catalog.ag_graph" \
+     -c "DROP EXTENSION age"
+   ```
+
+   Do not skip this step. PostgreSQL and LightRAG both start on the pgvector image with the AGE graph still in the database, but the graph tables use AGE's column type, so every later `pg_dump` fails with `could not access file "age"`. If the image was already switched, remove the graph without AGE instead: each AGE graph is a schema of the same name, listed by `SELECT name FROM ag_catalog.ag_graph`; run `DROP SCHEMA <name> CASCADE` for each one, then `DROP EXTENSION age`.
+
+5. **Switch the image.** The wizard never replaces the image of a PostgreSQL service it already manages, so edit the `image:` line of the `postgres` service in `docker-compose.final.yml` to `pgvector/pgvector:pg18-trixie` by hand, then recreate the container with `docker compose -f docker-compose.final.yml up -d postgres`. (`make env-storage-rewrite` also writes the template image, but it regenerates every wizard-managed service and drops your other edits to them.) That tag has the same Debian base as the AGE image, so the existing data volume opens as it is. The plain `pgvector/pgvector:pg18` tag is built on an older Debian, and PostgreSQL then warns about a collation version mismatch on every connection to a database the AGE image created.
+
+#### Build the AGE-enabled PostgreSQL image
+
+Only `PGGraphStorage` needs Apache AGE. An AGE-enabled image can be built from the repository root with `Dockerfile.postgres`. The Dockerfile starts from `pgvector/pgvector:pg18-trixie`, builds Apache AGE for PostgreSQL 18, and installs an init script that creates both the `vector` and `age` extensions for new databases.
 
 For local development or single-host deployment:
 

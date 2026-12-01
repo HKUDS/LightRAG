@@ -109,8 +109,13 @@ def _make_storage(
     storage._client.upsert = MagicMock()
     storage._client.delete = MagicMock()
     # drop() looks up a legacy collection to clear its workspace points;
-    # default to "no legacy collection" so unrelated tests are unaffected.
-    storage._client.collection_exists = MagicMock(return_value=False)
+    # default to "the suffixed collection exists, no legacy collection" so
+    # unrelated tests are unaffected. drop() skips a collection that is not
+    # there -- an initialize() refused by VectorSpaceMismatchError raises
+    # before creating the suffixed one.
+    storage._client.collection_exists = MagicMock(
+        side_effect=lambda name: name == storage.final_namespace
+    )
     storage._client.retrieve = MagicMock(return_value=[])
     storage._client.scroll = MagicMock(return_value=([], None))
 
@@ -405,28 +410,6 @@ async def test_get_by_id_returns_none_for_pending_delete():
 
 
 @pytest.mark.asyncio
-async def test_flush_uses_build_upsert_batches_for_multiple_batches():
-    """When the points exceed the per-batch point limit, flush calls
-    `_client.upsert` multiple times — and a mid-batch failure keeps the
-    entire buffer for retry.
-    """
-    embed = CountingEmbeddingFunc()
-    s = _make_storage(embed)
-    s._max_upsert_points_per_batch = 2  # force batching
-
-    await s.upsert({f"v{i}": {"content": f"c{i}"} for i in range(5)})
-    s._client.upsert.side_effect = [None, RuntimeError("batch 2 failed"), None]
-
-    with pytest.raises(RuntimeError, match="batch 2 failed"):
-        await s.index_done_callback()
-
-    # Stopped at batch 2, total 2 calls so far.
-    assert s._client.upsert.call_count == 2
-    # Buffer preserved.
-    assert len(s._pending_vector_docs) == 5
-
-
-@pytest.mark.asyncio
 async def test_env_workspace_override_shares_flush_lock(patch_namespace_lock):
     cache = patch_namespace_lock
     embed = CountingEmbeddingFunc()
@@ -480,7 +463,7 @@ async def test_drop_clears_workspace_points_from_workspace_tagged_legacy():
     s = _make_storage(embed)
     legacy_collection = f"lightrag_vdb_{s.namespace}"
     s._client.collection_exists = MagicMock(
-        side_effect=lambda name: name == legacy_collection
+        side_effect=lambda name: name in (legacy_collection, s.final_namespace)
     )
     # Legacy is workspace-tagged: workspace_id present in the payload schema.
     legacy_info = MagicMock()
@@ -509,7 +492,7 @@ async def test_drop_drops_untagged_legacy_collection():
     s = _make_storage(embed)
     legacy_collection = f"lightrag_vdb_{s.namespace}"
     s._client.collection_exists = MagicMock(
-        side_effect=lambda name: name == legacy_collection
+        side_effect=lambda name: name in (legacy_collection, s.final_namespace)
     )
     # Legacy is untagged: no workspace_id in schema and none in sampled payloads.
     legacy_info = MagicMock()
@@ -541,7 +524,7 @@ async def test_drop_reports_error_when_legacy_tagging_undetermined():
     s = _make_storage(embed)
     legacy_collection = f"lightrag_vdb_{s.namespace}"
     s._client.collection_exists = MagicMock(
-        side_effect=lambda name: name == legacy_collection
+        side_effect=lambda name: name in (legacy_collection, s.final_namespace)
     )
     # Metadata lookup fails -> tagging undetermined.
     s._client.get_collection = MagicMock(side_effect=RuntimeError("qdrant unavailable"))

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, fields
 from typing import (
     Any,
     ClassVar,
+    Collection,
     Literal,
     Sequence,
     TypedDict,
@@ -17,7 +18,7 @@ from typing import (
     List,
     AsyncIterator,
 )
-from .utils import EmbeddingFunc, get_env_value
+from .utils import EmbeddingFunc, get_env_value, logger
 from .types import KnowledgeGraph
 from .exceptions import (
     StorageCapabilityError,
@@ -150,9 +151,20 @@ class QueryParam:
     """User-provided prompt for the query.
     Additional instructions for LLM. If provided, this will be injected into the prompt template.
     Its purpose is to let the user customize the way LLM generates the response.
+
+    The server may prepend a global prefix (``USER_PROMPT_PREFIX`` /
+    ``LightRAG.user_prompt_prefix``) to this value. **If this field is empty,
+    the prefix alone becomes the instructions sent to the LLM** -- an empty
+    ``user_prompt`` does not disable the prefix. Set
+    ``disable_user_prompt_prefix`` (declared at the end of this class) to opt
+    out instead.
+
+    Two paths do not receive the prefix: ``bypass`` mode ignores this field
+    entirely (empty or not), and a caller-supplied ``system_prompt`` without a
+    ``{user_prompt}`` placeholder silently drops it.
     """
 
-    enable_rerank: bool = os.getenv("RERANK_BY_DEFAULT", "true").lower() == "true"
+    enable_rerank: bool = get_env_value("RERANK_BY_DEFAULT", True, bool)
     """Enable reranking for retrieved text chunks. If True but no rerank model is configured, a warning will be issued.
     Default is True to enable reranking when rerank model is available.
     """
@@ -161,6 +173,20 @@ class QueryParam:
     """If True, includes reference list in the response for supported endpoints.
     This parameter controls whether the API response includes a references field
     containing citation information for the retrieved content.
+    """
+
+    # Declared last on purpose. QueryParam is a plain dataclass, so SDK callers
+    # may construct it positionally; inserting a field beside `user_prompt`
+    # would silently rebind every positional argument after it (a positional
+    # `False` meant for `enable_rerank` would land here instead). New fields
+    # belong at the end.
+    disable_user_prompt_prefix: bool = False
+    """Do not prepend the server-side global prompt prefix to ``user_prompt``.
+
+    The prefix is operator configuration: a request can only opt out of it, it
+    can never read or replace it. Default ``False``, i.e. the prefix applies --
+    including when ``user_prompt`` is empty, where the prefix alone becomes the
+    instructions. Set this to True to take full control of the final text.
     """
 
 
@@ -180,7 +206,26 @@ class StorageNameSpace(ABC):
 
     @abstractmethod
     async def index_done_callback(self) -> None:
-        """Commit the storage operations after indexing"""
+        """Commit the storage operations after indexing.
+
+        **On a raise, say whether a durable reference could be gone.** A
+        backend able to prove this failure discarded nothing -- every
+        buffered operation still buffered, or the commit itself landed and
+        only a step after it failed -- raises
+        ``lightrag.exceptions.ReferencesIntactFlushError`` (a subclass is
+        fine, so a backend may keep its own hierarchy). Any other exception
+        tells the caller to assume an operation was dropped and to quarantine
+        whatever named it, which is what a backend that implements nothing
+        keeps.
+
+        Prove it for the WHOLE flush: one that dropped a permanently-rejected
+        operation while retaining a retryable one has lost a reference, and
+        the honest answer for that flush is the default.
+
+        Why a caller needs the answer and what it costs when it cannot have
+        it: *LLM extraction cache reachability* in
+        ``docs/design/PurgeRecoveryContract.md``.
+        """
 
     async def drop_pending_index_ops(self) -> None:
         """Discard any not-yet-flushed buffered index ops.
@@ -195,6 +240,77 @@ class StorageNameSpace(ABC):
         the next batch. Immediate-write backends keep the default no-op.
         """
         return None
+
+    async def drop_pending_upserts(
+        self, *, cache_types: set[str] | None = None
+    ) -> int | None:
+        """Discard buffered UPSERTS, keeping buffered deletes.
+
+        The narrow counterpart of ``drop_pending_index_ops``, for a caller
+        abandoning writes that must NOT abandon deletions: a buffered delete
+        is a tombstone some already-returned operation promised, and dropping
+        one is unrecoverable.
+
+        ``cache_types`` restricts the discard to LLM-cache rows of those
+        types; a buffer key that does not parse as a cache key is KEPT. Pass
+        it whenever the reason to discard is reachability, so the discard
+        cannot reach rows no reference can orphan. ``None`` discards every
+        buffered upsert, for a caller abandoning the batch outright.
+
+        Returns tri-state, and a caller MUST distinguish all three by
+        identity, not truthiness: an ``int`` is the number discarded, ``0``
+        means this backend can discard and had nothing buffered, and ``None``
+        means it cannot discard at all, so the caller's writes are still
+        pending and its fallback is to defer them. Reading ``0`` as ``None``
+        reports a loss that did not happen; the reverse reports safety that
+        does not hold.
+
+        Backends that cannot separate upserts from deletes keep the default
+        ``None``. Only ``OpenSearchKVStorage`` overrides it today.
+
+        Why the tombstones, the cache types and the fallback are what they
+        are: *LLM extraction cache reachability* in
+        ``docs/design/PurgeRecoveryContract.md``.
+        """
+        return None
+
+    async def has_pending_index_ops(self, *, include_deletes: bool = False) -> bool:
+        """Whether buffered upserts are still waiting for a commit.
+
+        For a caller that is about to DROP this buffer, or to publish another
+        namespace that depends on it, and must not read a successful
+        ``index_done_callback`` as proof that everything landed: a per-item
+        backend can retain retryable failures (408/429/5xx) and return
+        normally. Everywhere that residue heals on the next flush it is
+        accepted (see *LLM extraction cache reachability* in
+        ``docs/design/PurgeRecoveryContract.md``) — ask here only where the
+        buffer is about to be discarded or the process is about to exit.
+
+        "About to exit" means every commit from there on, not just the last
+        one: a shutdown that publishes a dependent namespace BEFORE a later
+        gate can quarantine it has already put the row on disk, where no
+        quarantine reaches it.
+
+        UPSERTS only by default. A retained tombstone carries no reference and
+        does not make another namespace's rows unreachable, which is all the
+        reachability caller asks. ``include_deletes=True`` counts retained
+        tombstones too, for a caller that must know whether a DELETE landed:
+        the configuration store confirms a drop by strict read-back, and a
+        buffered tombstone answers that read as "gone" before the server
+        agrees (*Claiming a baseline atomically* in
+        ``docs/design/ConfigurationStorageContract.md``).
+
+        The default is ``False``, which is the truth for an immediate-write or
+        snapshot backend (no per-operation buffer, nothing to retain) and an
+        UNIMPLEMENTED answer for a deferred per-item backend, which does buffer
+        and does retain. The two OpenSearch storages that are asked today --
+        ``OpenSearchKVStorage`` (the configuration store's flush) and
+        ``OpenSearchVectorDBStorage`` (the rebuild tool, before it records a
+        baseline) -- override it. Before querying this on any other buffering
+        backend, implement it there: a confident ``False`` over a non-empty
+        buffer is worse than no method at all.
+        """
+        return False
 
     @abstractmethod
     async def drop(self) -> dict[str, str]:
@@ -247,6 +363,24 @@ class BaseVectorStorage(StorageNameSpace, ABC):
                 "Please provide a valid EmbeddingFunc instance."
             )
 
+    @staticmethod
+    def _collection_suffix_for(model_name: Any, embedding_dim: Any) -> str | None:
+        """Fold a model name and dimension into a container-name suffix.
+
+        The single definition of the fold, shared by the container this
+        instance is configured for and by ``model_container_name``. Returns
+        ``None`` when the name is not a non-blank string.
+        """
+        import re
+
+        if not isinstance(model_name, str):
+            return None
+        model_name = model_name.strip()
+        if not model_name:
+            return None
+        safe_model_name = re.sub(r"[^a-zA-Z0-9_]", "_", model_name.lower())
+        return f"{safe_model_name}_{embedding_dim}d"
+
     def _generate_collection_suffix(self) -> str | None:
         """Generates collection/table suffix from embedding_func.
 
@@ -256,23 +390,84 @@ class BaseVectorStorage(StorageNameSpace, ABC):
         Returns:
             str | None: Suffix string e.g. "text_embedding_3_large_3072d", or None if model_name not available
         """
-        import re
+        # model_name is optional in EmbeddingFunc; embedding_dim is required.
+        return self._collection_suffix_for(
+            getattr(self.embedding_func, "model_name", None),
+            self.embedding_func.embedding_dim,
+        )
 
-        # Check if model_name exists (model_name is optional in EmbeddingFunc)
-        model_name = getattr(self.embedding_func, "model_name", None)
-        if not isinstance(model_name, str):
-            return None
+    def model_container_name(self, model_name: str, embedding_dim: int) -> str | None:
+        """Name of this workspace+namespace's container for ANOTHER model.
 
-        model_name = model_name.strip()
-        if not model_name:
-            return None
+        ``None`` on a backend whose container name does not encode the model
+        (the default), or when the arguments cannot name one. The rebuild tool
+        uses it to vouch for the container a recorded baseline names.
+        """
+        return None
 
-        # embedding_dim is required in EmbeddingFunc
-        embedding_dim = self.embedding_func.embedding_dim
+    async def unvouched_sibling_containers(self) -> list[str]:
+        """Sibling-shaped containers ``drop_sibling_models`` would refuse to touch.
 
-        # Generate suffix: clean model name and append dimension
-        safe_model_name = re.sub(r"[^a-zA-Z0-9_]", "_", model_name.lower())
-        return f"{safe_model_name}_{embedding_dim}d"
+        Read-only. These match this workspace's naming pattern but carry no
+        evidence of who owns them; an operator who confirms them passes the
+        names back as ``vouched``. Empty on every backend whose ownership
+        evidence is always present (the default). Raises on a backend error.
+        """
+        return []
+
+    async def drop_sibling_models(
+        self, vouched: Collection[str] = ()
+    ) -> dict[str, str]:
+        """Clear this workspace's data from every OTHER embedding model's container.
+
+        ``drop()`` empties only the container of the model this instance is
+        configured for. That is what ``lightrag-rebuild-vdb`` needs: until a
+        target's rebuild succeeds its baseline has not moved, and the previous
+        model's container is what the operator falls back to by reverting the
+        configuration. A workspace clear has no such fallback to keep, and a
+        container left behind is adopted by the next start that names its
+        model -- see *Workspace clear and sibling model containers* in
+        ``docs/design/VectorSpaceProvenance.md``.
+
+        Rules:
+          - Call it only under the same precondition as ``drop()``, and only
+            once nothing can still fall back to a sibling: after ``drop()`` in
+            a clear, after the baseline moved in a rebuild.
+          - Containers are selected by evidence of ownership (see each
+            override), never by name pattern alone. ``vouched`` names
+            containers the CALLER has evidence for (a recorded baseline, an
+            operator's confirmation); a backend whose own evidence is always
+            present ignores it.
+          - A candidate left in place for want of evidence is an ERROR
+            result, never a silent success.
+
+        Backends whose containers are named per model override this; the
+        default has no siblings.
+
+        Returns:
+            dict[str, str]: ``{"status": "success"|"error", "message": str}``
+        """
+        return {"status": "success", "message": "no sibling model containers"}
+
+    async def drop_all_models(self, vouched: Collection[str] = ()) -> dict[str, str]:
+        """``drop()`` plus ``drop_sibling_models()``: the workspace-clear contract.
+
+        Siblings are only touched once the active container is cleared, so a
+        failed ``drop()`` is reported as is. Both results are surfaced when the
+        sibling step fails, since the active model's data is already gone then.
+        Never call it from a rebuild: it removes the containers a failed
+        rebuild falls back to.
+        """
+        result = await self.drop()
+        if result.get("status") != "success":
+            return result
+        sibling_result = await self.drop_sibling_models(vouched=vouched)
+        if sibling_result.get("status") != "success":
+            return {
+                "status": "error",
+                "message": f"active model cleared; {sibling_result.get('message')}",
+            }
+        return result
 
     @abstractmethod
     async def query(
@@ -298,7 +493,7 @@ class BaseVectorStorage(StorageNameSpace, ABC):
 
         Multi-worker note:
             Backends that buffer writes in process memory (e.g.
-            OpenSearchVectorDBStorage as of #3043) keep the buffer
+            OpenSearchVectorDBStorage) keep the buffer
             process-local. In a multi-worker deployment (e.g.
             lightrag-gunicorn) other workers will not observe these writes
             until the writing worker has called index_done_callback().
@@ -359,6 +554,52 @@ class BaseVectorStorage(StorageNameSpace, ABC):
         """
         pass
 
+    async def get_by_ids_strict(self, ids: list[str]) -> list[dict[str, Any] | None]:
+        """Point read with complete-or-raise semantics, one entry per id.
+
+        Returns a list aligned with ``ids``: the record, in the shape
+        ``get_by_ids`` returns (``id`` included), or ``None`` only when the
+        backend positively determined that the id is absent. A transport or
+        server error, a response that failed for some items, or a container
+        that cannot be read MUST raise -- never a ``None`` slot and never a
+        short list. Writes this instance still buffers are served the way
+        ``get_by_ids`` serves them.
+
+        It exists because ``get_by_ids`` may answer a failed read with a miss
+        (logged, then ``[]`` or ``None`` slots), which is harmless where a miss
+        only defers or displays something. Use this one wherever a miss drives
+        a decision, as the offline ``lightrag-rebuild-vdb`` check does.
+
+        The default raises :class:`~lightrag.exceptions.StorageCapabilityError`:
+        a backend without it cannot prove a miss, and callers must treat that
+        as "unknown", never as "absent".
+        """
+        raise StorageCapabilityError(
+            f"{type(self).__name__} does not support strict point reads"
+        )
+
+    async def get_exact_count(self) -> int:
+        """Return the exact number of persisted records ``get_by_ids`` can address.
+
+        An optional maintenance capability, consumed by the offline
+        consistency check in ``lightrag/tools/rebuild_vdb.py``. Rules for
+        implementers:
+
+        * count this namespace and workspace only, in the id space
+          ``get_by_ids`` answers;
+        * exact or raise: a transport error, an unreadable container, writes
+          still buffered in this process, or an index whose parts disagree
+          raise ``StorageCapabilityError`` -- never return an estimate, and
+          never return zero for "could not tell";
+        * read-only: never repair what the count finds.
+
+        The default raises ``StorageCapabilityError``, so the check reports
+        the target ``inconclusive`` rather than guessing.
+        """
+        raise StorageCapabilityError(
+            f"{type(self).__name__} does not support exact persisted counts"
+        )
+
     @abstractmethod
     async def delete(self, ids: list[str]):
         """Delete vectors with specified IDs
@@ -388,6 +629,116 @@ class BaseVectorStorage(StorageNameSpace, ABC):
         """
         pass
 
+    async def is_empty(self) -> bool:
+        """Whether this container holds no vectors at all.
+
+        **This is the opposite contract from** ``BaseKVStorage.is_empty`` and
+        the difference is not cosmetic. That one catches its errors and answers
+        ``True``; this one MUST answer ``True`` only when it positively read
+        the container and found nothing, and MUST raise otherwise. The reason
+        is the direction each answer is used in: the startup gate refuses a
+        deployment on ``True`` here, so an error reported as "empty" is a
+        false outage, while the same error on the source side merely skips a
+        check. Never borrow a KV implementation for this.
+
+        The same rule rules out ``get_by_ids`` as a substitute: every
+        server-backed implementation catches its transport errors, logs, and
+        returns an empty list, so a miss and an outage arrive as one value.
+
+        The default raises :class:`~lightrag.exceptions.StorageCapabilityError`
+        -- the fail-closed compatibility rule used by ``iter_labels`` and
+        ``iter_edges``. A backend that has not implemented this is one the gate
+        cannot question, which is where every backend stood before the gate
+        existed; it must never be read as an answer.
+
+        Returns:
+            ``True`` if the container holds no vectors, ``False`` if it holds
+            at least one.
+
+        Raises:
+            StorageCapabilityError: this backend cannot answer the question.
+            Exception: the container could not be read. The caller treats any
+                raise as "no evidence" and does not refuse on it.
+        """
+        raise StorageCapabilityError(
+            f"{type(self).__name__} does not support emptiness checks"
+        )
+
+    async def vector_space_adoption_pending(self) -> bool:
+        """Whether this container holds vectors whose embedding model is unrecorded.
+
+        Answered from state ``initialize()`` already computed, so asking is
+        cheap enough for every startup. ``True`` means two things at once: the
+        container records no model, AND this process can name one -- a process
+        with no ``model_name`` has nothing to record and must answer ``False``,
+        or it would invite a caller to pay for evidence no one can act on.
+
+        The default is ``False``, which is the right answer for every backend
+        whose container NAME carries the model (Milvus, Qdrant, PostgreSQL):
+        there is no marker to adopt, and a second copy of a fact the name
+        already carries would only drift.
+
+        Read ``docs/design/VectorSpaceProvenance.md`` before changing what
+        counts as pending. In particular this must NOT report a container that
+        is merely empty: an empty container is adopted by the backend itself,
+        without evidence, because there are no vectors to misdescribe.
+        """
+        return False
+
+    async def adopt_vector_space(self) -> bool:
+        """Record this process's embedding model over a container recording none.
+
+        Called by ``LightRAG.initialize_storages()`` only after a round-trip
+        probe has confirmed the stored vectors really came from this model.
+        Never call it on unexamined evidence: the recorded name is believed by
+        every later start, so a false one disables the gate permanently.
+
+        MUST NOT raise. A marker this process cannot write (a read-only
+        account, a denied ``collMod``, a full disk) leaves the container
+        exactly where it was -- unmarked, which is where every container was
+        before this feature existed. Returning ``False`` costs one more probe
+        at the next start; raising would turn a safety feature into an outage.
+
+        Returns:
+            Whether the container now records this process's embedding model.
+        """
+        return False
+
+
+def normalize_kv_create_time(value: Any) -> int:
+    """Coerce a stored ``create_time`` into the int the KV contract promises.
+
+    Stored rows are not always written by the current release: an older
+    LightRAG could store ``time.time()`` unrounded (a float), a hand-edited
+    ``JsonKVStorage`` file can carry ``null``, and external tooling can leave
+    the field a string. Every backend that preserves ``create_time`` across a
+    replacement upsert funnels the stored value through here, so the backends
+    agree on malformed input instead of each writing its own shape back.
+
+    ``None`` -- the documented "unknown" marker -- maps to ``0`` silently.
+    Anything that will not coerce is data corruption rather than a legacy
+    shape, so it is logged before falling back to ``0``.
+    """
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        # bool is an int subclass, so int(True) would record 1. A boolean
+        # timestamp is corruption, not a legacy shape -- and OpenSearch's
+        # server-side equivalent cannot coerce it either, so both answer 0.
+        logger.warning(f"KV create_time is a boolean ({value!r}); recording 0")
+        return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError is not a ValueError: JSON ``1e309`` decodes to float
+        # infinity, and ``int(inf)`` raises it. Without it here a single
+        # hand-edited row would abort the whole upsert instead of taking this
+        # documented fallback.
+        logger.warning(
+            f"KV create_time is not a number ({value!r}); recording 0 (unknown)"
+        )
+        return 0
+
 
 @dataclass
 class BaseKVStorage(StorageNameSpace, ABC):
@@ -406,6 +757,49 @@ class BaseKVStorage(StorageNameSpace, ABC):
     unconfirmed miss). Callers MUST gate on this flag before calling
     :meth:`get_by_id_strict`.
     """
+
+    buffers_writes_per_process: ClassVar[bool] = False
+    """Class-level declaration: ``upsert`` stays in a buffer only THIS process
+    can read until ``index_done_callback`` flushes it.
+
+    ``LightRAG._admin_write_gate`` keys off this for the chunk-tracking
+    namespaces. The document pipeline updates a tracking row under a keyed
+    lock but flushes only at the end of the document, so on such a backend an
+    admin graph write on another worker would read the row without that
+    addition and overwrite it. Where this is ``True`` the admin writers
+    therefore take the pipeline ``busy`` reservation, so the two never
+    overlap. An immediate-write backend, and one whose buffer every worker
+    shares (``JsonKVStorage``), leave it ``False``. See *Admin graph writes*
+    in ``docs/design/PipelineConcurrencyContract.md``.
+    """
+
+    def discard_buffered_writes(self) -> int:
+        """Drop every buffered, uncommitted operation; return how many.
+
+        The synchronous counterpart of ``drop_pending_index_ops``, for
+        ``LightRAG._admin_write_gate``: it runs while a cancellation is
+        propagating, where an ``await`` could be interrupted by a second one
+        and leave the buffer in place. A backend that declares
+        ``buffers_writes_per_process`` MUST override it; the default has
+        nothing buffered and returns ``0``.
+        """
+        return 0
+
+    async def has_retained_writes(self) -> bool:
+        """Whether a commit returned normally but kept operations it could not write.
+
+        A per-item backend keeps a retryable bulk failure (408/429/5xx) in its
+        buffer and returns from ``index_done_callback`` without raising. This
+        answers "did the latest commit leave something behind", and must NOT
+        count operations buffered after that commit, which no commit has tried
+        yet: ``has_pending_index_ops`` does count them, so a caller running
+        beside concurrent writers cannot use it for this question.
+
+        A backend that declares ``buffers_writes_per_process`` MUST override
+        it; the default has nothing buffered and returns ``False``. See
+        ``LightRAG._require_tracking_commit_landed`` for the caller.
+        """
+        return False
 
     @abstractmethod
     async def get_by_id(self, id: str) -> dict[str, Any] | None:
@@ -451,10 +845,45 @@ class BaseKVStorage(StorageNameSpace, ABC):
         1. Changes will be persisted to disk during the next index_done_callback
         2. update flags to notify other processes that data persistence is needed
 
+        Storage-managed timestamps (binding on every backend):
+            1. A key that does not exist yet is stamped with both
+               ``create_time`` and ``update_time``. Under concurrency the
+               FIRST creation defines ``create_time``: a backend whose insert
+               is not naturally atomic must make it so (Mongo's
+               ``$setOnInsert``, PG's ``ON CONFLICT``, Redis's ``SET ... NX``)
+               instead of letting the last writer's clock win.
+            2. A key that already exists keeps its stored ``create_time`` and
+               only advances ``update_time`` -- including when ``data``
+               replaces the whole value with business fields only, which is
+               what the chunk-tracking writers send.
+            3. A stored row carrying no ``create_time`` (written before the
+               field existed) records ``0`` = unknown. Never invent an
+               original timestamp for it: ``0`` is what every read path
+               already substitutes, so the row keeps the meaning it had.
+            4. A caller-supplied ``create_time`` is ignored on the update
+               path. The timestamp is storage-managed, so preserving it must
+               not depend on callers round-tripping metadata fields.
+            5. Stored values reach ``int`` through
+               :func:`normalize_kv_create_time` so the backends agree on
+               legacy and malformed shapes.
+
+            ``MongoKVStorage`` (``$setOnInsert``) and ``PGKVStorage``
+            (``ON CONFLICT ... DO UPDATE`` that never assigns
+            ``create_time``) are the reference implementations: the
+            conditional write belongs on the server, not in a client-side
+            read-modify-write: a client-side read-then-write cannot keep a
+            concurrent first insert or a concurrent delete from moving the
+            timestamp, and no later write repairs it, because every update
+            preserves what it finds. A backend without such a primitive
+            reconstructs one -- ``OpenSearchKVStorage`` with a
+            ``scripted_upsert`` bulk action, ``RedisKVStorage`` with a Lua
+            script that reads a bounded prefix and writes in the same step --
+            rather than reading whole values back.
+
         Multi-worker note:
             Backends that buffer writes in process memory (e.g.
-            OpenSearchKVStorage as of the KV-batching change derived from
-            #2822) keep the buffer process-local. In a multi-worker
+            OpenSearchKVStorage, since its KV writes were batched) keep the
+            buffer process-local. In a multi-worker
             deployment (e.g. lightrag-gunicorn) other workers will not
             observe these writes until the writing worker has called
             index_done_callback(). Callers that depend on cross-worker
@@ -489,12 +918,85 @@ class BaseKVStorage(StorageNameSpace, ABC):
             bool: True if storage contains no data, False otherwise
         """
 
+    def iter_rows(self, *, page_size: int = 200) -> AsyncIterator[dict[str, Any]]:
+        """Stream every row of this namespace, a page at a time.
+
+        The enumeration surface the configuration inventory consumes (see
+        *Enumeration, and what the inventory really costs* in
+        ``docs/design/ConfigurationStorageContract.md``). Rules for implementers:
+
+        * never materialize the whole namespace -- read ``page_size`` rows per
+          backend round trip and yield them as they arrive;
+        * yield rows in the same shape ``get_by_id`` returns, ``_id`` included;
+        * a row inserted or deleted while the scan runs may or may not be
+          seen -- callers get a best-effort snapshot, not isolation;
+        * raise on a backend failure rather than ending the stream early, so
+          a partial listing is never mistaken for a complete one.
+
+        The default raises ``StorageCapabilityError`` on first iteration. It
+        is NOT a hot-path API: a startup path must never scan a namespace.
+
+        Returns:
+            An async iterator over row dicts. ``page_size`` bounds the rows
+            fetched per round trip, not the total.
+        """
+
+        async def _unsupported() -> AsyncIterator[dict[str, Any]]:
+            raise StorageCapabilityError(
+                f"{type(self).__name__} does not support row enumeration"
+            )
+            yield {}  # pragma: no cover - makes this an async generator
+
+        return _unsupported()
+
 
 @dataclass
 class BaseGraphStorage(StorageNameSpace, ABC):
     """All operations related to edges in graph should be undirected."""
 
     embedding_func: EmbeddingFunc
+
+    # Whether this backend can lose an uncommitted in-memory mutation when a
+    # peer commit makes it reload. ``True`` means the backend
+    # holds the whole graph in process memory, commits it as one unit, and has
+    # no pending buffer or redo log to replay over a reloaded snapshot -- so
+    # concurrent writers on one workspace must be serialized above it.
+    # ``LightRAG._admin_write_gate`` keys off this: where it is ``True`` the
+    # admin graph writers take the workspace admin lock and the pipeline
+    # ``busy`` reservation; where it is ``False`` (every server-backed store,
+    # which has row/transaction-level concurrency of its own) only a rename, a
+    # merge or an entity deletion takes the admin lock, unless a chunk-tracking
+    # KV storage asks for the whole gate through
+    # ``BaseKVStorage.buffers_writes_per_process``.
+    #
+    # ``ClassVar`` on purpose: the storage bases are dataclasses, so a bare
+    # annotated attribute would become an ``__init__`` field and change the
+    # constructor signature and field order of every backend.
+    requires_single_writer: ClassVar[bool] = False
+
+    def discard_uncommitted_mutations(self, reason: str) -> bool:
+        """Give up in-memory graph mutations no commit has published.
+
+        For a backend that buffers the whole graph in process memory
+        (``requires_single_writer``), an operation that dies between its
+        ``upsert_node`` / ``remove_nodes`` and its commit leaves those
+        mutations sitting in that buffer with nothing owing anything about
+        them, so the next unrelated commit publishes them -- making an
+        operation that was reported as FAILED durable after the fact. Called
+        by ``LightRAG._admin_write_gate`` on the one exit where the operation's
+        own ``except Exception`` handlers cannot run (a cancellation, including
+        the hold ceiling's), while the gate still holds the admin lock and the
+        pipeline reservation, so no other writer can be mid-mutation.
+
+        **Synchronous on purpose.** It runs on an already-cancelled task where
+        every ``await`` is a place the cleanup can be interrupted a second
+        time; a plain attribute write cannot be.
+
+        Returns True when something was actually given up (worth logging),
+        False when there was nothing unpublished. The default is False: a
+        server-backed store commits per statement and holds no such buffer.
+        """
+        return False
 
     @abstractmethod
     async def has_node(self, node_id: str) -> bool:
@@ -528,6 +1030,37 @@ class BaseGraphStorage(StorageNameSpace, ABC):
 
         Returns:
             The number of edges connected to the node
+
+        **A self-loop must not be in the store, so its degree is not
+        contracted.** Every LightRAG ingress refuses one -- extraction,
+        ``create_relation`` via ``_reject_self_loop_relation``
+        (``lightrag/utils_graph.py``), custom-KG insert -- and
+        ``tools/migrate_graph_storage.py`` refuses a source graph that holds
+        one, rather than dropping it and orphaning the relation's vector row.
+        A self-loop
+        carries no connectivity for graph retrieval, and degree is exactly the
+        connectivity measure that feeds relation ``rank``, BFS truncation
+        priority and ``get_popular_labels``, so an edge reaching nothing has no
+        meaningful degree to report. A store still holding one holds
+        invariant-violating data to be removed, not data to be ranked.
+
+        Backends therefore use the cheapest natural query for degree and may
+        answer differently from each other -- and from their own
+        ``node_degrees_batch`` -- on such an edge. That divergence is
+        unreachable for any graph the contract admits.
+
+        **Do not "fix" this by filtering self-loops out of the degree
+        queries.** It was implemented across all seven backends and reverted
+        for cost: it takes Neo4j's ``node_degrees_batch`` off its O(1)
+        ``GetDegree`` plan and onto an expand per requested node, and it turns
+        OpenSearch's ``get_popular_labels`` and ``get_knowledge_graph('*')``
+        into a script evaluation per document in the edge index, because
+        OpenSearch cannot compare two fields with a term query. Both sit on the
+        retrieval hot path. The invariant is enforced where it costs nothing --
+        at the boundary -- rather than on every query.
+
+        Edge LISTINGS are governed separately, and a self-loop IS listed there
+        -- see ``get_node_edges``.
         """
 
     @abstractmethod
@@ -578,6 +1111,11 @@ class BaseGraphStorage(StorageNameSpace, ABC):
             A list of (source_id, target_id) tuples representing edges,
             or None if the node doesn't exist
 
+        **The queried node is not guaranteed to come first.** NetworkX, Neo4j
+        and PostgreSQL list it first; MongoDB, Memgraph and OpenSearch return
+        each edge in its stored direction. Relations are undirected, so a
+        caller must match the queried node on either side of the tuple.
+
         Three outcomes, three answers — implementations must not merge them:
 
         * ``[]``   — the node exists and has no relations.
@@ -590,6 +1128,31 @@ class BaseGraphStorage(StorageNameSpace, ABC):
         ``get_nodes_edges_batch`` cannot express the middle case (it returns a
         dict of lists) and flattens ``None`` to ``[]`` by design; callers that
         need the distinction must use this single-node form.
+
+        **A self-loop appears ONCE** -- listed, never hidden, here and in
+        ``get_nodes_edges_batch``. :meth:`node_degree` says the store must not
+        hold one; this method is how a store that does is repaired, so the two
+        are not in tension: a self-loop the listing hides cannot be found and
+        cannot be deleted.
+
+        Hiding it would be a data-loss bug, not a tidier contract. Entity
+        deletion, entity rename, entity merge and the purge of a document's
+        contributions all enumerate a node's incident edges HERE to delete or
+        rewrite the matching relation rows; an edge this method omits leaves an
+        orphan relation vector row behind a deleted entity, or a dangling
+        endpoint behind a renamed one.
+
+        A backend that walks its outbound and inbound matches separately must
+        skip the second occurrence of ``src == tgt``, or it reports one edge
+        twice. ``pgtable``, ``mongo``, ``opensearch`` and the AGE backend's
+        batch form all carry that guard.
+
+        The single-node form on the Cypher family (``neo4j``, ``memgraph``, and
+        AGE) instead resolves one undirected ``(n)-[]-(m)`` match, where how
+        many rows a self-loop produces is the SERVER's answer, not the query's.
+        No offline test settles it, so treat those three as unverified on this
+        rule rather than as compliant -- the batch forms, which issue two
+        directed matches, are the ones pinned here.
         """
 
     async def get_nodes_batch(self, node_ids: list[str]) -> dict[str, dict]:
@@ -612,6 +1175,12 @@ class BaseGraphStorage(StorageNameSpace, ABC):
         Default implementation fetches node degrees one by one.
         Override this method for better performance in storage backends
         that support batch operations.
+
+        **Answer every requested id.** A node with no edges gets ``0``, not a
+        missing key -- an override that builds its result from aggregation
+        buckets sees no bucket for such a node and drops it unless it seeds the
+        dict first. Callers then need no "absent means zero" rule of their own,
+        and the batch agrees with :meth:`node_degree` on an isolated node.
         """
         result = {}
         for node_id in node_ids:
@@ -625,8 +1194,17 @@ class BaseGraphStorage(StorageNameSpace, ABC):
         """Edge degrees as a batch using UNWIND also uses node_degrees_batch
 
         Default implementation calculates edge degrees one by one.
-        Override this method for better performance in storage backends
-        that support batch operations.
+
+        **Override this on any backend whose ``node_degree`` is a round trip.**
+        The default is not merely "slower": it is two AWAITED ``node_degree``
+        calls per pair, issued serially, and retrieval hands it the whole
+        incident-edge set of the top entities rather than ``top_k`` of them --
+        so a single query became thousands of sequential requests on the
+        backends that inherited it. Overriding is eight lines: collect the
+        DISTINCT endpoint ids, resolve them with one ``node_degrees_batch``,
+        sum per pair (``pgtable_impl`` and ``opensearch_impl`` both carry the
+        same shape). Doing so also takes the scalar ``node_degree`` off the
+        retrieval path entirely.
         """
         result = {}
         for src_id, tgt_id in edge_pairs:
@@ -828,6 +1406,20 @@ class BaseGraphStorage(StorageNameSpace, ABC):
             A list of all node labels in the graph, sorted alphabetically
         """
 
+    async def iter_labels(self, batch_size: int) -> AsyncIterator[list[str]]:
+        """Yield all graph labels in bounded batches.
+
+        Whole-graph maintenance tools use this instead of ``get_all_labels`` so
+        their client-side memory does not grow with the graph. Backends must
+        override this method with native cursor, keyset, or in-memory graph
+        iteration; the default fails closed because collecting
+        ``get_all_labels`` and slicing it would violate that contract.
+        """
+        raise StorageCapabilityError(
+            f"{type(self).__name__} does not support bounded label iteration"
+        )
+        yield []  # pragma: no cover - make this an async generator
+
     @abstractmethod
     async def get_knowledge_graph(
         self, node_label: str, max_depth: int = 3, max_nodes: int = 1000
@@ -892,7 +1484,7 @@ class BaseGraphStorage(StorageNameSpace, ABC):
         admit in traversal order. A new backend should rank its levels where
         its query language makes that free, and is under no obligation to
         reshape a traversal to achieve it.
-        This is the resolution of issue #3612, not an outstanding gap in it.
+        This is a resolved decision, not an outstanding gap.
 
         **Known deviation -- PGGraphStorage (Apache AGE)** ranks the ``*`` view
         on ``degree DESC, v.id ASC``, the internal vertex id, not the label.
@@ -907,17 +1499,14 @@ class BaseGraphStorage(StorageNameSpace, ABC):
         its graph view at the same cutoff. Every other backend orders its ``*``
         ranking on the label; do not copy the deviation into a new one.
 
-        **OpenSearchGraphStorage** ranks from a single terms aggregation over
-        an ``endpoints`` field carrying both ids of each edge document, so one
-        bucket per entity holds its true undirected degree and the candidate
-        set is the global top by degree. This replaced a union of two
-        per-field aggregations, each separately capped, which omitted any
-        entity whose in- and out-degree both fell outside their respective
-        top-N however high its total degree was (issue #3613). An index
-        predating the ``endpoints`` backfill keeps the old union until startup
-        completes it, and on a multi-shard index the merged bucket counts stay
-        subject to the usual terms-aggregation error, which that backend logs
-        when the reported bound is non-zero.
+        **OpenSearchGraphStorage** ranks from one terms aggregation over an
+        ``endpoints`` field holding both ids of each edge document, so the
+        candidate set is the global top by undirected degree. An index whose
+        ``endpoints`` backfill has not completed keeps the older union of two
+        per-field aggregations, which omits an entity whose in- and out-degree
+        both fall outside their respective top-N; and on a multi-shard index
+        the bucket counts keep the usual terms-aggregation error. See
+        docs/design/OpenSearchDegreeRanking.md.
 
         This constrains WHICH nodes survive truncation, not the order of
         :class:`KnowledgeGraph.nodes` in the response — implementations
@@ -941,6 +1530,18 @@ class BaseGraphStorage(StorageNameSpace, ABC):
         Returns:
             A list of all edges, where each edge is a dictionary of its properties
         """
+
+    async def iter_edges(self, batch_size: int) -> AsyncIterator[list[dict]]:
+        """Yield all graph edges in bounded batches.
+
+        The returned dictionaries follow ``get_all_edges`` and carry
+        ``source`` and ``target``. See :meth:`iter_labels` for the fail-closed
+        compatibility rule.
+        """
+        raise StorageCapabilityError(
+            f"{type(self).__name__} does not support bounded edge iteration"
+        )
+        yield []  # pragma: no cover - make this an async generator
 
     @abstractmethod
     async def get_popular_labels(self, limit: int = 300) -> list[str]:
@@ -1016,6 +1617,7 @@ class DocStatus(str, Enum):
     PREPROCESSED = "preprocessed"  # Deprecated: use ANALYZING in new pipeline
     PROCESSED = "processed"
     FAILED = "failed"
+    DELETING = "deleting"  # User-driven deletion recovery; never ingestion work.
 
 
 @dataclass
@@ -1273,12 +1875,6 @@ class DocStatusStorage(BaseKVStorage, ABC):
     @abstractmethod
     async def get_status_counts(self) -> dict[str, int]:
         """Get counts of documents in each status"""
-
-    @abstractmethod
-    async def get_docs_by_status(
-        self, status: DocStatus
-    ) -> dict[str, DocProcessingStatus]:
-        """Get all documents with a specific status"""
 
     @abstractmethod
     async def get_docs_by_statuses(
@@ -1786,12 +2382,21 @@ class QueryResult:
         response_iterator: Streaming response iterator for streaming responses
         raw_data: Complete structured data including references and metadata
         is_streaming: Whether this is a streaming result
+        llm_generated: Whether the answering LLM actually wrote this result.
+            False for every result a query path produces WITHOUT calling it:
+            the canned ``PROMPTS["fail_response"]`` returned when no context
+            could be built, and the ``only_need_context`` / ``only_need_prompt``
+            debug outputs (retrieved context and constructed prompt). Consumers
+            that must label machine-written text (the WebUI's AI-content
+            notice) need this distinction, and no consumer can recover it from
+            the text alone.
     """
 
     content: Optional[str] = None
     response_iterator: Optional[AsyncIterator[str]] = None
     raw_data: Optional[Dict[str, Any]] = None
     is_streaming: bool = False
+    llm_generated: bool = True
 
     @property
     def reference_list(self) -> List[Dict[str, str]]:

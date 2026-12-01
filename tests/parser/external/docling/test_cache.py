@@ -26,6 +26,9 @@ from lightrag.parser.external.docling.cache import (
 from lightrag.parser.external.docling.client import FIXED_CONSTANTS
 
 
+pytestmark = pytest.mark.offline
+
+
 @pytest.fixture(autouse=True)
 def _clear_envs(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in (
@@ -37,6 +40,8 @@ def _clear_envs(monkeypatch: pytest.MonkeyPatch) -> None:
         "DOCLING_DO_FORMULA_ENRICHMENT",
         "DOCLING_ENGINE_VERSION",
         "DOCLING_ENDPOINT",
+        "DOCLING_PIPELINE",
+        "DOCLING_VLM_PRESET",
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("DOCLING_ENDPOINT", "http://docling.test")
@@ -119,6 +124,12 @@ def test_is_bundle_valid_missing_manifest(tmp_path: Path, source_file: Path) -> 
     assert is_bundle_valid(raw, source_file) is False
 
 
+def test_is_bundle_valid_manifest_not_utf8(tmp_path: Path, source_file: Path) -> None:
+    raw = _build_valid_bundle(tmp_path, source_file)
+    (raw / "_manifest.json").write_bytes(b"\xff\xfe")
+    assert is_bundle_valid(raw, source_file) is False
+
+
 def test_is_bundle_valid_wrong_engine(tmp_path: Path, source_file: Path) -> None:
     raw = _build_valid_bundle(tmp_path, source_file)
     manifest_path = raw / "_manifest.json"
@@ -130,6 +141,8 @@ def test_is_bundle_valid_wrong_engine(tmp_path: Path, source_file: Path) -> None
 def test_is_bundle_valid_source_size_mismatch(
     tmp_path: Path, source_file: Path
 ) -> None:
+    # The size check returns before hashing, so the same-size hash case below
+    # cannot see a fast path that wrongly accepts.
     raw = _build_valid_bundle(tmp_path, source_file)
     source_file.write_bytes(source_file.read_bytes() + b"!")
     assert is_bundle_valid(raw, source_file) is False
@@ -175,6 +188,22 @@ def test_is_bundle_valid_legacy_bundle_misses_with_overrides(
     assert is_bundle_valid(raw, source_file, overrides={"force_ocr": True}) is False
 
 
+def test_is_bundle_valid_legacy_bundle_misses_under_vlm_pipeline(
+    tmp_path: Path, source_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An unsigned legacy bundle can only come from the standard pipeline (every
+    # VLM bundle records a signature). Reusing it under DOCLING_PIPELINE=vlm
+    # would rebuild the sidecar from OCR output and never call the requested
+    # VLM model, so it must miss; under standard it keeps its lenient hit.
+    raw = _build_valid_bundle(tmp_path, source_file, options_signature="")
+    assert is_bundle_valid(raw, source_file) is True
+    monkeypatch.setenv("DOCLING_PIPELINE", "vlm")
+    monkeypatch.setenv("DOCLING_VLM_PRESET", "minicpm_ocr")
+    assert is_bundle_valid(raw, source_file) is False
+    monkeypatch.setenv("DOCLING_PIPELINE", "standard")
+    assert is_bundle_valid(raw, source_file) is True
+
+
 def test_is_bundle_valid_fixed_constants_code_change(
     tmp_path: Path, source_file: Path
 ) -> None:
@@ -211,6 +240,24 @@ def test_is_bundle_valid_critical_file_corrupt(
     # so the sha256 path must catch it.
     current = (raw / "src.json").read_bytes()
     (raw / "src.json").write_bytes(b"X" * len(current))
+    assert is_bundle_valid(raw, source_file) is False
+
+
+def test_is_bundle_valid_critical_file_size_mismatch_without_hash(
+    tmp_path: Path, source_file: Path
+) -> None:
+    # A manifest without a critical sha256 leaves the size check as the only
+    # guard on the main JSON; with a sha256 recorded, the hash would catch a
+    # size change too and hide a dropped or inverted size check.
+    import json as _json
+
+    raw = _build_valid_bundle(tmp_path, source_file)
+    mp = raw / "_manifest.json"
+    data = _json.loads(mp.read_text(encoding="utf-8"))
+    data["critical_file"]["sha256"] = None
+    mp.write_text(_json.dumps(data), encoding="utf-8")
+    assert is_bundle_valid(raw, source_file) is True
+    (raw / "src.json").write_text('{"schema_name": "DoclingDocument", "x": 1}')
     assert is_bundle_valid(raw, source_file) is False
 
 

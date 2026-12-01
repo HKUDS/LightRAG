@@ -2,7 +2,7 @@ import sys
 
 import pytest
 
-from lightrag.api.config import get_default_host, parse_args
+from lightrag.api.config import parse_args
 
 
 pytestmark = pytest.mark.offline
@@ -18,22 +18,12 @@ def _clear_bedrock_auth_env(monkeypatch):
         "AWS_SECRET_ACCESS_KEY",
         "AWS_SESSION_TOKEN",
         "AWS_BEARER_TOKEN_BEDROCK",
+        "AWS_ROLE_ARN",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
         "QUERY_AWS_ACCESS_KEY_ID",
         "QUERY_AWS_SECRET_ACCESS_KEY",
     ):
         monkeypatch.delenv(key, raising=False)
-
-
-def test_bedrock_default_host_uses_sdk_default_endpoint(monkeypatch):
-    monkeypatch.delenv("LLM_BINDING_HOST", raising=False)
-
-    assert get_default_host("bedrock") == "DEFAULT_BEDROCK_ENDPOINT"
-
-
-def test_bedrock_custom_host_is_returned(monkeypatch):
-    monkeypatch.setenv("LLM_BINDING_HOST", "https://proxy.example.com")
-
-    assert get_default_host("bedrock") == "https://proxy.example.com"
 
 
 def test_bedrock_env_binding_alias_is_normalized(monkeypatch):
@@ -41,12 +31,15 @@ def test_bedrock_env_binding_alias_is_normalized(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["lightrag-server"])
     monkeypatch.setenv("LLM_BINDING", "aws_bedrock")
     monkeypatch.setenv("EMBEDDING_BINDING", "aws_bedrock")
+    # Also the case that a bearer token alone is accepted.
     monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "absk-test")
+    monkeypatch.setenv("BEDROCK_EMBEDDING_BASE_MODEL", "cohere.embed-v4:0")
 
     args = parse_args()
 
     assert args.llm_binding == "bedrock"
     assert args.embedding_binding == "bedrock"
+    assert args.bedrock_embedding_base_model == "cohere.embed-v4:0"
 
 
 def test_bedrock_cli_binding_alias_is_not_supported(monkeypatch):
@@ -84,21 +77,51 @@ def test_bedrock_role_api_key_is_rejected(monkeypatch):
         parse_args()
 
 
-def test_bedrock_binding_requires_sigv4_pair_or_bearer_token(monkeypatch):
+def test_bedrock_binding_accepts_default_aws_credential_provider_chain(monkeypatch):
     _clear_bedrock_auth_env(monkeypatch)
     monkeypatch.setattr(sys, "argv", ["lightrag-server"])
     monkeypatch.setenv("LLM_BINDING", "bedrock")
     monkeypatch.setenv("EMBEDDING_BINDING", "ollama")
+    monkeypatch.setenv(
+        "AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/lightrag-bedrock"
+    )
+    monkeypatch.setenv(
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "/var/run/secrets/eks.amazonaws.com/serviceaccount/token",
+    )
 
-    with pytest.raises(ValueError, match="Bedrock LLM binding requires"):
-        parse_args()
+    args = parse_args()
+
+    assert args.llm_binding == "bedrock"
 
 
-def test_bedrock_binding_rejects_partial_sigv4_pair(monkeypatch):
+def test_bedrock_role_accepts_default_aws_credential_provider_chain(monkeypatch):
+    _clear_bedrock_auth_env(monkeypatch)
+    monkeypatch.setattr(sys, "argv", ["lightrag-server"])
+    monkeypatch.setenv("QUERY_LLM_BINDING", "bedrock")
+    monkeypatch.setenv("QUERY_LLM_MODEL", "us.amazon.nova-lite-v1:0")
+    monkeypatch.setenv(
+        "AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/lightrag-bedrock"
+    )
+    monkeypatch.setenv(
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "/var/run/secrets/eks.amazonaws.com/serviceaccount/token",
+    )
+
+    args = parse_args()
+
+    assert args.query_llm_binding == "bedrock"
+
+
+# A bearer token does not excuse a half-configured SigV4 pair.
+@pytest.mark.parametrize("bearer_token", [None, "absk-test"])
+def test_bedrock_binding_rejects_partial_sigv4_pair(monkeypatch, bearer_token):
     _clear_bedrock_auth_env(monkeypatch)
     monkeypatch.setattr(sys, "argv", ["lightrag-server"])
     monkeypatch.setenv("LLM_BINDING", "bedrock")
     monkeypatch.setenv("EMBEDDING_BINDING", "ollama")
+    if bearer_token:
+        monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", bearer_token)
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "akid")
 
     with pytest.raises(ValueError, match="Bedrock LLM binding requires"):
@@ -118,23 +141,14 @@ def test_bedrock_binding_accepts_sigv4_pair(monkeypatch):
     assert args.llm_binding == "bedrock"
 
 
-def test_bedrock_binding_accepts_bearer_token(monkeypatch):
-    _clear_bedrock_auth_env(monkeypatch)
-    monkeypatch.setattr(sys, "argv", ["lightrag-server"])
-    monkeypatch.setenv("LLM_BINDING", "bedrock")
-    monkeypatch.setenv("EMBEDDING_BINDING", "ollama")
-    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "absk-test")
-
-    args = parse_args()
-
-    assert args.llm_binding == "bedrock"
-
-
-def test_bedrock_role_requires_complete_role_sigv4_pair(monkeypatch):
+@pytest.mark.parametrize("bearer_token", [None, "absk-test"])
+def test_bedrock_role_requires_complete_role_sigv4_pair(monkeypatch, bearer_token):
     _clear_bedrock_auth_env(monkeypatch)
     monkeypatch.setattr(sys, "argv", ["lightrag-server"])
     monkeypatch.setenv("QUERY_LLM_BINDING", "bedrock")
     monkeypatch.setenv("QUERY_LLM_MODEL", "us.amazon.nova-lite-v1:0")
+    if bearer_token:
+        monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", bearer_token)
     monkeypatch.setenv("QUERY_AWS_ACCESS_KEY_ID", "akid")
 
     with pytest.raises(ValueError, match="Bedrock role 'query' requires"):

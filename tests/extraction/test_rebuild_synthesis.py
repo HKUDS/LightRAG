@@ -1,7 +1,11 @@
 import pytest
 from lightrag.base import BaseGraphStorage, BaseVectorStorage, BaseKVStorage
+from lightrag.constants import GRAPH_FIELD_SEP
 from lightrag.operate import _rebuild_single_entity, _rebuild_single_relationship
 from lightrag.utils import Tokenizer, TokenizerInterface
+
+
+pytestmark = pytest.mark.offline
 
 
 class _DummyTokenizer(TokenizerInterface):
@@ -282,4 +286,164 @@ async def test_rebuild_single_relationship_keyword_deduplication_and_formatting(
     )
 
     updated_edge = await graph.get_edge("A", "B")
-    assert updated_edge["keywords"] == "AI, Deep Learning, Machine Learning"
+    # Joined like ingestion (no space after the comma), in the graph and in
+    # the relation's vector content alike.
+    assert updated_edge["keywords"] == "AI,Deep Learning,Machine Learning"
+    (record,) = relationships_vdb.data.values()
+    assert record["content"].startswith("AI,Deep Learning,Machine Learning\tA\nB\n")
+
+
+@pytest.mark.asyncio
+async def test_rebuild_single_entity_from_edges_takes_file_paths_from_surviving_chunks():
+    """An entity named only as a relation endpoint is re-summarized from its
+    edges, but its file_path follows the surviving chunks like its source_id:
+    capped at max_file_paths, in chunk order, and never copied from the
+    edges, whose file_path names other files and its own truncation marker.
+    """
+    graph = DummyGraph()
+    global_config = {
+        "max_source_ids_per_entity": 10,
+        "max_file_paths": 2,
+        "file_path_more_placeholder": "more",
+        "source_ids_limit_method": "KEEP",
+        "tokenizer": Tokenizer("dummy", _DummyTokenizer()),
+        "summary_context_size": 1_000_000,
+        "summary_max_tokens": 1_000_000,
+        "force_llm_summary_on_merge": 6,
+    }
+    await graph.upsert_node(
+        "ALICE",
+        {
+            "description": "Initial description",
+            "entity_type": "PERSON",
+            "source_id": "c0",
+            "file_path": "deleted.txt",
+        },
+    )
+    for other in ("BOB", "CARL"):
+        await graph.upsert_edge(
+            "ALICE",
+            other,
+            {
+                "description": f"Alice knows {other}",
+                "file_path": GRAPH_FIELD_SEP.join(
+                    [f"{other}-1.txt", f"{other}-2.txt", "...more...(KEEP 2/5)"]
+                ),
+            },
+        )
+
+    degraded = await _rebuild_single_entity(
+        knowledge_graph_inst=graph,
+        entities_vdb=DummyVector(),
+        entity_name="ALICE",
+        chunk_ids=["c3", "c1", "c2"],
+        chunk_entities={},
+        llm_response_cache=DummyKV(),
+        global_config=global_config,
+        chunk_data_by_id={
+            "c1": {"file_path": "f1.txt"},
+            "c2": {"file_path": "f2.txt"},
+            "c3": {"file_path": "f3.txt"},
+        },
+    )
+
+    node = await graph.get_node("ALICE")
+    assert degraded is False
+    assert node["description"] != "Initial description"
+    assert node["source_id"] == GRAPH_FIELD_SEP.join(["c3", "c1", "c2"])
+    assert node["file_path"].split(GRAPH_FIELD_SEP) == [
+        "f3.txt",
+        "f1.txt",
+        "...more...(KEEP 2/3)",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("limit_method", "record_chunks", "source_chunks"),
+    [
+        ("KEEP", ["c1", "c2"], ["c1", "c2"]),
+        ("FIFO", ["c1", "c2", "c3"], ["c2", "c3"]),
+    ],
+)
+async def test_capped_rebuild_reads_records_from_the_chunks_the_merge_reads(
+    limit_method, record_chunks, source_chunks
+):
+    """Under the source-id cap a rebuild must produce what inserting the
+    surviving chunks produces. The merge caps ``source_id`` in both modes, but
+    keeps only the capped chunks' records under KEEP and every chunk's records
+    under FIFO; a FIFO rebuild from the capped list dropped the facts and the
+    weight of surviving chunks outside the window.
+
+    New test: ``test_rebuild_single_entity_most_common_type`` and
+    ``test_rebuild_single_relationship_keyword_deduplication_and_formatting``
+    run under a cap no input reaches, and lowering it there changes what they
+    pin.
+    """
+    graph = DummyGraph()
+    global_config = {
+        "max_source_ids_per_entity": 2,
+        "max_source_ids_per_relation": 2,
+        "max_file_paths": 10,
+        "source_ids_limit_method": limit_method,
+        "tokenizer": Tokenizer("dummy", _DummyTokenizer()),
+        "summary_context_size": 1_000_000,
+        "summary_max_tokens": 1_000_000,
+        "force_llm_summary_on_merge": 6,
+    }
+    for name in ("A", "B"):
+        await graph.upsert_node(
+            name,
+            {"entity_type": "ENT", "description": f"stale {name}", "source_id": "c0"},
+        )
+    await graph.upsert_edge(
+        "A",
+        "B",
+        {"description": "stale AB", "keywords": "stale", "weight": 4.0},
+    )
+    chunk_ids = ["c1", "c2", "c3"]
+    chunk_entities = {
+        cid: {"A": [{"entity_type": "ENT", "description": f"A in {cid}"}]}
+        for cid in chunk_ids
+    }
+    chunk_relationships = {
+        cid: {
+            ("A", "B"): [
+                {"keywords": f"k{cid}", "description": f"AB in {cid}", "weight": 1.0}
+            ]
+        }
+        for cid in chunk_ids
+    }
+
+    await _rebuild_single_relationship(
+        knowledge_graph_inst=graph,
+        relationships_vdb=DummyVector(),
+        entities_vdb=DummyVector(),
+        src="A",
+        tgt="B",
+        chunk_ids=chunk_ids,
+        chunk_relationships=chunk_relationships,
+        llm_response_cache=DummyKV(),
+        global_config=global_config,
+    )
+    await _rebuild_single_entity(
+        knowledge_graph_inst=graph,
+        entities_vdb=DummyVector(),
+        entity_name="A",
+        chunk_ids=chunk_ids,
+        chunk_entities=chunk_entities,
+        llm_response_cache=DummyKV(),
+        global_config=global_config,
+    )
+
+    edge = await graph.get_edge("A", "B")
+    node = await graph.get_node("A")
+    assert edge["description"].split(GRAPH_FIELD_SEP) == [
+        f"AB in {cid}" for cid in record_chunks
+    ]
+    assert edge["weight"] == float(len(record_chunks))
+    assert edge["source_id"].split(GRAPH_FIELD_SEP) == source_chunks
+    assert node["description"].split(GRAPH_FIELD_SEP) == [
+        f"A in {cid}" for cid in record_chunks
+    ]
+    assert node["source_id"].split(GRAPH_FIELD_SEP) == source_chunks

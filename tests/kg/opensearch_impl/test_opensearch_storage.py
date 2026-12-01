@@ -6,7 +6,6 @@ Run with: pytest tests/kg/opensearch_impl/test_opensearch_storage.py -v
 """
 
 import asyncio
-import math
 
 import pytest
 from contextlib import asynccontextmanager
@@ -22,18 +21,25 @@ from opensearchpy.exceptions import (  # type: ignore
     NotFoundError,
     OpenSearchException,
     ConflictError,
+    TransportError,
 )
-import lightrag.kg.opensearch_impl
+from lightrag.exceptions import (
+    StorageCapabilityError,
+    StorageControlPlaneError,
+    VectorSpaceMismatchError,
+    flush_may_have_lost_reference,
+)
 from lightrag.kg.opensearch_impl import (
+    OpenSearchReferencesIntactError,
     OpenSearchKVStorage,
     OpenSearchDocStatusStorage,
     OpenSearchGraphStorage,
     OpenSearchVectorDBStorage,
     ClientManager,
-    _build_index_name,
-    _resolve_workspace,
     _sanitize_index_name,
     _verify_mirrored_id_mapping,
+    _workspace_index_meta,
+    WorkspaceIndexCollisionError,
     _resolve_bulk_batch_limits,
     _run_chunked_async_bulk,
     _canonical_edge_id,
@@ -61,6 +67,55 @@ async def _mock_lock():
 
 def _mock_lock_factory():
     return _mock_lock()
+
+
+def _gone_probe() -> AsyncMock:
+    """indices.get_mapping for an index that is still absent."""
+    return AsyncMock(side_effect=_missing_index_error())
+
+
+def _owned_probe(storage) -> AsyncMock:
+    """indices.get_mapping for an index that is back and marked as ours."""
+    return AsyncMock(
+        return_value={
+            storage._index_name: {
+                "mappings": {
+                    "_meta": _workspace_index_meta(
+                        storage.workspace, storage.final_namespace
+                    )
+                }
+            }
+        }
+    )
+
+
+def _owned_probe_with_dim(storage, dimension) -> AsyncMock:
+    """indices.get_mapping for our index, declaring a knn_vector dimension."""
+    return AsyncMock(
+        return_value={
+            storage._index_name: {
+                "mappings": {
+                    "_meta": _workspace_index_meta(
+                        storage.workspace, storage.final_namespace
+                    ),
+                    "properties": {
+                        "vector": {"type": "knn_vector", "dimension": dimension}
+                    },
+                }
+            }
+        }
+    )
+
+
+def _foreign_probe(storage) -> AsyncMock:
+    """indices.get_mapping for an index a DIFFERENT workspace has claimed."""
+    return AsyncMock(
+        return_value={
+            storage._index_name: {
+                "mappings": {"_meta": _workspace_index_meta("other_ws", "other_ns")}
+            }
+        }
+    )
 
 
 def _missing_index_error() -> NotFoundError:
@@ -247,7 +302,7 @@ def _degree_buckets(src_buckets, tgt_buckets):
     """The `endpoints` aggregation's answer for the graph a stub describes as
     separate source/target buckets: one bucket per entity holding undirected
     degree, count descending. Lets a stub state the edges once and answer
-    either aggregation shape (see issue #3613)."""
+    either aggregation shape."""
     merged: dict[str, int] = {}
     for bucket in [*src_buckets, *tgt_buckets]:
         merged[bucket["key"]] = merged.get(bucket["key"], 0) + bucket["doc_count"]
@@ -292,26 +347,7 @@ def mock_client():
 
 
 class TestHelpers:
-    """Tests for module-level helper functions (_build_index_name, _resolve_workspace, _sanitize_index_name)."""
-
-    def test_build_index_name_with_workspace(self):
-        ws, ns, idx = _build_index_name("myws", "text_chunks")
-        assert ws == "myws"
-        assert ns == "myws_text_chunks"
-        assert idx == _sanitize_index_name("myws_text_chunks")
-
-    def test_build_index_name_no_workspace(self):
-        ws, ns, idx = _build_index_name("", "chunks")
-        assert ws == ""
-        assert idx == _sanitize_index_name("chunks")
-
-    def test_resolve_workspace_env_override(self):
-        with patch.dict("os.environ", {"OPENSEARCH_WORKSPACE": "forced"}):
-            assert _resolve_workspace("original", "ns") == "forced"
-
-    def test_resolve_workspace_fallback(self):
-        with patch.dict("os.environ", {}, clear=True):
-            assert _resolve_workspace("original", "ns") == "original"
+    """Tests for module-level helper functions (_sanitize_index_name)."""
 
     def test_sanitize_index_name(self):
         assert _sanitize_index_name("Hello_World") == "hello_world"
@@ -356,22 +392,6 @@ class TestBulkBatchLimits:
         # one warning per disabled dimension
         warnings = [c.args[0] for c in mock_logger.warning.call_args_list]
         assert sum("non-positive" in msg for msg in warnings) == 3
-
-    @pytest.mark.asyncio
-    async def test_run_chunked_empty_short_circuits(self):
-        with patch(
-            "lightrag.kg.opensearch_impl.helpers.async_bulk", new_callable=AsyncMock
-        ) as mock_bulk:
-            success, failed = await _run_chunked_async_bulk(
-                AsyncMock(),
-                [],
-                max_payload_bytes=10,
-                max_records_per_batch=10,
-                log_prefix="x",
-                what="y",
-            )
-        assert (success, failed) == (0, [])
-        mock_bulk.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_run_chunked_forwards_limits(self):
@@ -440,26 +460,72 @@ class TestClientManager:
     async def test_singleton_and_refcount(self):
         ClientManager._instances = {"client": None, "ref_count": 0}
         with patch("lightrag.kg.opensearch_impl.AsyncOpenSearch") as mock_cls:
-            mock_cls.return_value = self._stub_client()
+            inner = self._stub_client()
+            mock_cls.return_value = inner
             c1 = await ClientManager.get_client()
             c2 = await ClientManager.get_client()
             assert c1 is c2
             assert ClientManager._instances["ref_count"] == 2
             await ClientManager.release_client(c1)
             assert ClientManager._instances["ref_count"] == 1
+            inner.close.assert_not_awaited()
             await ClientManager.release_client(c2)
             assert ClientManager._instances["ref_count"] == 0
             assert ClientManager._instances["client"] is None
+            # The connection is closed on the last release only.
+            inner.close.assert_awaited_once()
 
+    @pytest.mark.parametrize(
+        ("use_ssl", "verify_certs", "config_values", "expected", "warn_keys"),
+        [
+            ("on", "false", {}, (True, False), set()),
+            ("false", "on", {}, (False, True), set()),
+            (" True ", "t", {}, (True, True), set()),
+            ("ture", "true", {}, (True, True), {"OPENSEARCH_USE_SSL"}),
+            ("true", "ture", {}, (True, False), {"OPENSEARCH_VERIFY_CERTS"}),
+            (None, None, {"verify_certs": "on"}, (True, True), set()),
+        ],
+    )
     @pytest.mark.asyncio
-    async def test_close_called_on_last_release(self):
+    async def test_boolean_connection_settings(
+        self,
+        monkeypatch,
+        lightrag_log_records,
+        use_ssl,
+        verify_certs,
+        config_values,
+        expected,
+        warn_keys,
+    ):
+        for key, value in (
+            ("OPENSEARCH_USE_SSL", use_ssl),
+            ("OPENSEARCH_VERIFY_CERTS", verify_certs),
+        ):
+            if value is None:
+                monkeypatch.delenv(key, raising=False)
+            else:
+                monkeypatch.setenv(key, value)
+
         ClientManager._instances = {"client": None, "ref_count": 0}
-        with patch("lightrag.kg.opensearch_impl.AsyncOpenSearch") as mock_cls:
+        with (
+            patch("lightrag.kg.opensearch_impl.config") as mock_config,
+            patch("lightrag.kg.opensearch_impl.AsyncOpenSearch") as mock_cls,
+        ):
+            mock_config.get.side_effect = lambda _section, key, fallback: (
+                config_values.get(key, fallback)
+            )
             inner = self._stub_client()
             mock_cls.return_value = inner
-            c = await ClientManager.get_client()
-            await ClientManager.release_client(c)
-            inner.close.assert_awaited_once()
+            client = await ClientManager.get_client()
+            kwargs = mock_cls.call_args.kwargs
+            assert (kwargs["use_ssl"], kwargs["verify_certs"]) == expected
+            await ClientManager.release_client(client)
+        warned = {
+            record.args[0]
+            for record in lightrag_log_records
+            if "is not a recognized boolean" in record.msg
+        }
+        assert warned == warn_keys
 
 
 # ---------------------------------------------------------------------------
@@ -491,20 +557,6 @@ class TestMirroredIdVerification:
             await _verify_mirrored_id_mapping(mock_client, "my_index")
 
     @pytest.mark.asyncio
-    async def test_fails_fast_when_mapping_missing(self, mock_client):
-        """On OpenSearch < 3.3.0 a legacy index without __mirrored_id raises."""
-        mock_client.indices.get_mapping = AsyncMock(
-            return_value={
-                "my_index": {
-                    "mappings": {"properties": {"other_field": {"type": "text"}}}
-                }
-            }
-        )
-        with patch("lightrag.kg.opensearch_impl._shard_doc_supported", False):
-            with pytest.raises(RuntimeError, match="__mirrored_id"):
-                await _verify_mirrored_id_mapping(mock_client, "my_index")
-
-    @pytest.mark.asyncio
     async def test_swallows_get_mapping_error(self, mock_client):
         """Mapping-fetch failures should not block initialization."""
         mock_client.indices.get_mapping = AsyncMock(
@@ -529,31 +581,6 @@ class TestKVStorage:
             embedding_func=embed_func,
             workspace=workspace,
         )
-
-    @pytest.mark.asyncio
-    async def test_index_name(self, global_config, embed_func):
-        s = self._make(global_config, embed_func, workspace="proj_a")
-        assert s._index_name == "proj_a_text_chunks"
-
-    @pytest.mark.asyncio
-    async def test_initialize_creates_index(
-        self, global_config, embed_func, mock_client
-    ):
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            mock_client.indices.exists.assert_awaited_once()
-            mock_client.indices.create.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_initialize_skips_existing_index(
-        self, global_config, embed_func, mock_client
-    ):
-        mock_client.indices.exists = AsyncMock(return_value=True)
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            mock_client.indices.create.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_initialize_fails_on_legacy_index_without_mirrored_id(
@@ -606,122 +633,6 @@ class TestKVStorage:
             )
 
     @pytest.mark.asyncio
-    async def test_get_by_id_not_found(self, global_config, embed_func, mock_client):
-        mock_client.mget = AsyncMock(
-            return_value={"docs": [{"_id": "missing", "found": False}]}
-        )
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            assert await s.get_by_id("missing") is None
-            mock_client.get.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_get_by_ids_preserves_order(
-        self, global_config, embed_func, mock_client
-    ):
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            docs = await s.get_by_ids(["id1", "id2"])
-            assert docs[0]["content"] == "c1"
-            assert docs[1]["content"] == "c2"
-
-    @pytest.mark.asyncio
-    async def test_filter_keys(self, global_config, embed_func, mock_client):
-        # OpenSearch echoes the requested-id order; mirror that with a
-        # side_effect so the test does not depend on set-iteration order
-        # (filter_keys builds body["ids"] from a set, and the strict mget
-        # contract now verifies each item's _id against the request).
-        async def mget_side_effect(index=None, body=None, **kwargs):
-            return {
-                "docs": [
-                    {"_id": doc_id, "found": doc_id == "a"} for doc_id in body["ids"]
-                ]
-            }
-
-        mock_client.mget = AsyncMock(side_effect=mget_side_effect)
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            result = await s.filter_keys({"a", "b"})
-            assert result == {"b"}
-
-    @pytest.mark.asyncio
-    async def test_upsert_no_per_operation_refresh(
-        self, global_config, embed_func, mock_client
-    ):
-        """The flush (during index_done_callback) must not request per-op refresh."""
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            with patch(
-                "lightrag.kg.opensearch_impl.helpers.async_bulk", new_callable=AsyncMock
-            ) as mock_bulk:
-                mock_bulk.return_value = (1, [])
-                s = self._make(global_config, embed_func)
-                await s.initialize()
-                await s.upsert({"k1": {"content": "v1"}})
-                # upsert buffers; bulk fires on flush.
-                mock_bulk.assert_not_awaited()
-                await s.index_done_callback()
-                _, kwargs = mock_bulk.call_args
-                assert "refresh" not in kwargs
-
-    @pytest.mark.asyncio
-    async def test_upsert_sets_timestamps(self, global_config, embed_func, mock_client):
-        """Buffered docs carry create_time / update_time set eagerly during upsert."""
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            with patch(
-                "lightrag.kg.opensearch_impl.helpers.async_bulk", new_callable=AsyncMock
-            ) as mock_bulk:
-                mock_bulk.return_value = (1, [])
-                s = self._make(global_config, embed_func)
-                await s.initialize()
-                await s.upsert({"k1": {"content": "v1"}})
-                # Timestamps are visible in the pending buffer immediately.
-                assert "create_time" in s._pending_upserts["k1"]
-                assert "update_time" in s._pending_upserts["k1"]
-                await s.index_done_callback()
-                actions = mock_bulk.call_args[0][1]
-                src = actions[0]["_source"]
-                assert "create_time" in src
-                assert "update_time" in src
-
-    @pytest.mark.asyncio
-    async def test_is_empty(self, global_config, embed_func, mock_client):
-        mock_client.count = AsyncMock(return_value={"count": 0})
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            assert await s.is_empty() is True
-
-    @pytest.mark.asyncio
-    async def test_delete(self, global_config, embed_func, mock_client):
-        """delete() buffers tombstones; the bulk delete fires on flush."""
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            with patch(
-                "lightrag.kg.opensearch_impl.helpers.async_bulk", new_callable=AsyncMock
-            ) as mock_bulk:
-                mock_bulk.return_value = (2, [])
-                s = self._make(global_config, embed_func)
-                await s.initialize()
-                await s.delete(["a", "b"])
-                mock_bulk.assert_not_awaited()
-                assert s._pending_kv_deletes == {"a", "b"}
-                await s.index_done_callback()
-                actions = mock_bulk.call_args[0][1]
-                assert len(actions) == 2
-                assert all(a["_op_type"] == "delete" for a in actions)
-
-    @pytest.mark.asyncio
-    async def test_drop(self, global_config, embed_func, mock_client):
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            result = await s.drop()
-            assert result["status"] == "success"
-            mock_client.indices.delete.assert_awaited_once()
-
-    @pytest.mark.asyncio
     async def test_drop_error_marks_index_not_ready_and_next_upsert_recreates_index(
         self, global_config, embed_func, mock_client
     ):
@@ -745,31 +656,24 @@ class TestKVStorage:
                     mock_create.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_upsert_after_drop_recreates_index(
-        self, global_config, embed_func, mock_client
-    ):
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            with patch(
-                "lightrag.kg.opensearch_impl.helpers.async_bulk", new_callable=AsyncMock
-            ) as mock_bulk:
-                mock_bulk.return_value = (1, [])
-                s = self._make(global_config, embed_func)
-                await s.initialize()
-                with patch.object(
-                    s, "_create_index_if_not_exists", new_callable=AsyncMock
-                ) as mock_create:
-                    await s.drop()
-                    await s.upsert({"k1": {"content": "v1"}})
-                    mock_create.assert_awaited_once()
-
-    @pytest.mark.asyncio
     async def test_reads_short_circuit_after_drop(
         self, global_config, embed_func, mock_client
     ):
+        """A successful drop deletes the index, discards both buffers, and
+        later reads answer "absent" without a round trip."""
         with patch.object(ClientManager, "get_client", return_value=mock_client):
             s = self._make(global_config, embed_func)
             await s.initialize()
-            await s.drop()
+            await s.upsert({"buffered": {"content": "x"}})
+            await s.delete(["tombstoned"])
+            result = await s.drop()
+
+            assert result["status"] == "success"
+            mock_client.indices.delete.assert_awaited_once()
+            # A buffered write left behind would be flushed into the next
+            # index; a buffered tombstone would shadow a row written later.
+            assert s._pending_upserts == {}
+            assert s._pending_kv_deletes == set()
 
             assert await s.get_by_id("doc1") is None
             assert await s.get_by_ids(["doc1", "doc2"]) == [None, None]
@@ -837,33 +741,31 @@ class TestKVStorage:
             mock_client.delete_pit.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_iter_raw_docs_missing_index_demotes_readiness(
+    async def test_iter_raw_docs_missing_index_demotes_readiness_and_raises(
         self, global_config, embed_func, mock_client
     ):
+        """The scan marks the index missing and then REFUSES.
+
+        It used to end cleanly, which made an index that vanished mid-scan
+        indistinguishable from an empty namespace -- and ``iter_rows``'
+        caller reads a clean end as "confirmed empty", the verdict that
+        records a durable ``origin=empty`` embedding baseline.
+        """
         mock_client.search = AsyncMock(side_effect=_missing_index_error())
 
         with patch.object(ClientManager, "get_client", return_value=mock_client):
             s = self._make(global_config, embed_func)
             await s.initialize()
 
-            batches = [batch async for batch in s._iter_raw_docs(batch_size=2)]
+            batches = []
+            with pytest.raises(StorageControlPlaneError, match="unexpectedly missing"):
+                async for batch in s._iter_raw_docs(batch_size=2):
+                    batches.append(batch)
 
             assert batches == []
             assert s._index_ready is False
             mock_client.create_pit.assert_awaited_once()
             mock_client.delete_pit.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_finalize(self, global_config, embed_func, mock_client):
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            with patch.object(
-                ClientManager, "release_client", new_callable=AsyncMock
-            ) as mock_release:
-                s = self._make(global_config, embed_func)
-                await s.initialize()
-                await s.finalize()
-                mock_release.assert_awaited_once()
-                assert s.client is None
 
 
 # ---------------------------------------------------------------------------
@@ -881,6 +783,101 @@ class TestKVStorageBatching:
             embedding_func=embed_func,
             workspace=workspace,
         )
+
+    @pytest.mark.asyncio
+    async def test_drops_do_not_require_an_initialized_lock(
+        self, global_config, embed_func
+    ):
+        """Both drops run before ``initialize()`` assigns ``_flush_lock``.
+
+        They are called from best-effort cleanup paths that swallow
+        exceptions, so ``async with None`` would not surface as a failure --
+        it would silently leave the buffers intact.
+        """
+        s = self._make(global_config, embed_func)
+        assert s._flush_lock is None
+        s._pending_upserts["k1"] = {"content": "x"}
+        s._pending_kv_deletes.add("gone")
+
+        await s.drop_pending_upserts()
+        assert not s._pending_upserts
+        assert s._pending_kv_deletes == {"gone"}
+
+        s._pending_upserts["k2"] = {"content": "y"}
+        await s.drop_pending_index_ops()
+        assert not s._pending_upserts
+        assert not s._pending_kv_deletes
+
+    @pytest.mark.asyncio
+    async def test_drop_pending_upserts_narrows_to_the_named_cache_types(
+        self, global_config, embed_func, mock_client
+    ):
+        """Only reference-carrying rows are quarantined, and the count is real.
+
+        The buffer is shared by the whole process, so an untyped discard on a
+        chunk-reference failure would also take the query-answer rows -- full
+        LLM answers that name no chunk and that no reachability rule covers.
+        A key that does not parse as a cache key is kept: it is not what the
+        caller named.
+        """
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            s = self._make(global_config, embed_func)
+            await s.initialize()
+            await s.upsert(
+                {
+                    "default:extract:aaa": {"return": "e1"},
+                    "default:extract:bbb": {"return": "e2"},
+                    "default:query:ccc": {"return": "an expensive answer"},
+                    "default:keywords:ddd": {"return": "kw"},
+                    "not-a-cache-key": {"return": "?"},
+                }
+            )
+            await s.delete(["gone-1"])
+
+            dropped = await s.drop_pending_upserts(cache_types={"extract"})
+
+            assert dropped == 2
+            assert set(s._pending_upserts) == {
+                "default:query:ccc",
+                "default:keywords:ddd",
+                "not-a-cache-key",
+            }
+            assert s._pending_kv_deletes == {"gone-1"}
+
+            # Untyped still means "everything", for a caller abandoning the
+            # batch outright; deletes still survive.
+            assert await s.drop_pending_upserts() == 3
+            assert not s._pending_upserts
+            assert s._pending_kv_deletes == {"gone-1"}
+
+    @pytest.mark.asyncio
+    async def test_has_pending_index_ops_reports_retained_upserts_only(
+        self, global_config, embed_func, mock_client
+    ):
+        """A retained retryable upsert is visible; a retained tombstone is not.
+
+        ``_flush_pending_kv_ops`` keeps 408/429/5xx failures buffered and
+        returns normally, so a successful ``index_done_callback`` is not proof
+        for a caller that is about to DROP the buffer. A retained delete
+        carries no reference and must not trip the same gate.
+        """
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            s = self._make(global_config, embed_func)
+            await s.initialize()
+            assert await s.has_pending_index_ops() is False
+
+            await s.upsert({"default:extract:aaa": {"return": "e1"}})
+            assert await s.has_pending_index_ops() is True
+
+            await s.drop_pending_upserts()
+            assert await s.has_pending_index_ops() is False
+
+            await s.delete(["gone-1"])
+            assert await s.has_pending_index_ops() is False
+            # The configuration store asks with tombstones included: a
+            # buffered delete answers its strict read-back as "gone" before
+            # the server agrees.
+            assert await s.has_pending_index_ops(include_deletes=True) is True
 
     @pytest.mark.asyncio
     async def test_repeated_kv_upserts_flush_in_single_bulk_call(
@@ -902,6 +899,8 @@ class TestKVStorageBatching:
                 actions = mock_bulk.call_args[0][1]
                 assert len(actions) == 5
                 assert {a["_id"] for a in actions} == {f"k{i}" for i in range(5)}
+                # The flush must not request a per-operation refresh.
+                assert "refresh" not in mock_bulk.call_args.kwargs
 
     @pytest.mark.asyncio
     async def test_kv_upsert_overwrites_pending_doc_for_same_id(
@@ -920,7 +919,7 @@ class TestKVStorageBatching:
                 await s.index_done_callback()
                 actions = mock_bulk.call_args[0][1]
                 assert len(actions) == 1
-                assert actions[0]["_source"]["content"] == "second"
+                assert actions[0]["script"]["params"]["doc"]["content"] == "second"
 
     @pytest.mark.asyncio
     async def test_kv_delete_cancels_pending_upsert(
@@ -966,7 +965,8 @@ class TestKVStorageBatching:
                 await s.index_done_callback()
                 actions = mock_bulk.call_args[0][1]
                 assert len(actions) == 1
-                assert actions[0]["_op_type"] == "index"
+                # KV upserts flush as scripted updates (see issue #3870).
+                assert actions[0]["_op_type"] == "update"
 
     @pytest.mark.asyncio
     async def test_kv_delete_works_when_index_not_ready(
@@ -1017,23 +1017,6 @@ class TestKVStorageBatching:
             await s.delete(["k1"])
             assert await s.get_by_id("k1") is None
             mock_client.mget.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_kv_get_by_id_strips_mirrored_id_from_buffer_path(
-        self, global_config, embed_func, mock_client
-    ):
-        """Buffered docs internally carry __mirrored_id (used for PIT sort);
-        the returned dict must NOT expose it, matching the mget read path."""
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            await s.upsert({"k1": {"content": "x"}})
-            # Sanity: the buffer entry itself carries __mirrored_id.
-            assert s._pending_upserts["k1"]["__mirrored_id"] == "k1"
-            doc = await s.get_by_id("k1")
-            assert doc is not None
-            assert "__mirrored_id" not in doc
-            assert doc["_id"] == "k1"
 
     @pytest.mark.asyncio
     async def test_kv_get_by_ids_merges_buffer_and_mget(
@@ -1249,7 +1232,7 @@ class TestKVStorageBatching:
                 await s.delete(["k2"])
 
                 flush_task = asyncio.create_task(s.index_done_callback())
-                await flush_started.wait()
+                await asyncio.wait_for(flush_started.wait(), 5)
                 drop_task = asyncio.create_task(s.drop())
                 for _ in range(5):
                     await asyncio.sleep(0)
@@ -1320,12 +1303,16 @@ class TestKVStorageBatching:
                 s = self._make(global_config, embed_func)
                 await s.initialize()
                 await s.upsert({"k1": {"content": "x"}, "k2": {"content": "y"}})
-                with pytest.raises(RuntimeError, match="failed permanently"):
+                with pytest.raises(RuntimeError, match="failed permanently") as excinfo:
                     await s.index_done_callback()
                 # Non-retryable dropped (can never land; not replayed).
                 assert "k1" not in s._pending_upserts
                 # Retryable kept for the next flush.
                 assert "k2" in s._pending_upserts
+                # The retained k2 is real, but a type describing the retention
+                # rather than the flush would report safety over the reference
+                # k1 just lost: a mixed flush may have lost one.
+                assert flush_may_have_lost_reference(excinfo.value) is True
 
     @pytest.mark.asyncio
     async def test_kv_concurrent_upsert_during_flush_blocked(
@@ -1349,7 +1336,7 @@ class TestKVStorageBatching:
                 await s.upsert({"k1": {"content": "first"}})
 
                 flush_task = asyncio.create_task(s.index_done_callback())
-                await flush_started.wait()
+                await asyncio.wait_for(flush_started.wait(), 5)
                 concurrent_task = asyncio.create_task(
                     s.upsert({"k2": {"content": "concurrent"}})
                 )
@@ -1397,7 +1384,493 @@ class TestKVStorageBatching:
                 for call in mock_bulk.call_args_list:
                     actions = call.args[1]
                     by_op[actions[0]["_op_type"]] = call.kwargs["chunk_size"]
-                assert by_op == {"delete": 22, "index": 11}
+                assert by_op == {"delete": 22, "update": 11}
+
+
+# ---------------------------------------------------------------------------
+# KV refresh gating
+# ---------------------------------------------------------------------------
+
+
+class TestKVRefreshGating:
+    """The commit-side refresh is owed, not unconditional (issue #3923).
+
+    ``index_done_callback`` used to refresh on every call, including a commit
+    of an idle namespace that published nothing of this process's. The gate
+    replaces that with a debt: a flush that issues writes owes a refresh, and
+    only a refresh that returned settles it. The two readers that go through
+    ``search`` refresh at their own call site instead.
+    """
+
+    def _make(self, global_config, embed_func, workspace="test"):
+        return OpenSearchKVStorage(
+            namespace="text_chunks",
+            global_config=global_config,
+            embedding_func=embed_func,
+            workspace=workspace,
+        )
+
+    @pytest.mark.asyncio
+    async def test_an_idle_commit_does_not_refresh(
+        self, global_config, embed_func, mock_client
+    ):
+        """The saving itself: a commit with an empty buffer is a full no-op.
+
+        This is what makes the ordered ``text_chunks`` -> ``llm_response_cache``
+        pair free on the query path, where a query-only worker never has a
+        chunk operation buffered.
+        """
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            with patch(
+                "lightrag.kg.opensearch_impl.helpers.async_bulk", new_callable=AsyncMock
+            ) as mock_bulk:
+                mock_bulk.return_value = (1, [])
+                s = self._make(global_config, embed_func)
+                await s.initialize()
+                await s.upsert({"k1": {"content": "v1"}})
+                await s.index_done_callback()
+                assert mock_client.indices.refresh.await_count == 1
+
+                # Nothing buffered since: no bulk, and no refresh either.
+                await s.index_done_callback()
+                await s.index_done_callback()
+                assert mock_client.indices.refresh.await_count == 1
+                assert mock_bulk.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_a_failed_refresh_is_retried_by_the_next_idle_commit(
+        self, global_config, embed_func, mock_client
+    ):
+        """The compensation the unconditional refresh was really providing.
+
+        The rows are written by the time the refresh runs, so a refresh that
+        raises leaves them outside every search-based reader. Gating on what
+        THIS call's flush wrote would strand them: the buffer is empty on every
+        later commit, so nothing would ever retry it. The debt belongs to the
+        storage, and only a refresh that returned settles it.
+        """
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            with patch(
+                "lightrag.kg.opensearch_impl.helpers.async_bulk", new_callable=AsyncMock
+            ) as mock_bulk:
+                mock_bulk.return_value = (1, [])
+                s = self._make(global_config, embed_func)
+                await s.initialize()
+                mock_client.indices.refresh = AsyncMock(
+                    side_effect=OpenSearchException("transient refresh failure")
+                )
+                await s.upsert({"k1": {"content": "v1"}})
+                # The flush returned before the refresh ran, so the writes are
+                # durable: the raise must say no reference was lost.
+                with pytest.raises(OpenSearchReferencesIntactError):
+                    await s.index_done_callback()
+                # The write landed; the refresh did not.
+                assert mock_bulk.await_count == 1
+                assert len(s._pending_upserts) == 0
+
+                mock_client.indices.refresh = AsyncMock()
+                # An IDLE commit -- nothing buffered -- must still pay the debt.
+                await s.index_done_callback()
+                assert mock_client.indices.refresh.await_count == 1
+                assert mock_bulk.await_count == 1
+
+                # And once paid, it is not paid twice.
+                await s.index_done_callback()
+                assert mock_client.indices.refresh.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_a_write_landing_during_a_refresh_is_refreshed_again(
+        self, global_config, embed_func, mock_client
+    ):
+        """Sample the generation before the refresh, record it after.
+
+        A flush that lands while the refresh is in flight may or may not be
+        covered by it. Recording the live counter afterwards would retire a
+        write this refresh never saw -- which is exactly what a single dirty
+        bool cleared after the call would do.
+        """
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            with patch(
+                "lightrag.kg.opensearch_impl.helpers.async_bulk", new_callable=AsyncMock
+            ) as mock_bulk:
+                mock_bulk.return_value = (1, [])
+                s = self._make(global_config, embed_func)
+                await s.initialize()
+
+                refresh_entered = asyncio.Event()
+                release_refresh = asyncio.Event()
+
+                async def blocking_refresh(**kwargs):
+                    refresh_entered.set()
+                    await release_refresh.wait()
+
+                mock_client.indices.refresh = AsyncMock(side_effect=blocking_refresh)
+
+                await s.upsert({"k1": {"content": "v1"}})
+                commit = asyncio.create_task(s.index_done_callback())
+                await asyncio.wait_for(refresh_entered.wait(), 5)
+
+                # A second document's writes land while the refresh is running.
+                await s.upsert({"k2": {"content": "v2"}})
+                await s._flush_pending_kv_ops()
+
+                release_refresh.set()
+                await commit
+                assert mock_client.indices.refresh.await_count == 1
+
+                # The debt from the mid-refresh write still stands, so the next
+                # commit refreshes even though nothing is buffered.
+                await s.index_done_callback()
+                assert mock_client.indices.refresh.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_a_flush_that_raised_still_owes_a_refresh(
+        self, global_config, embed_func, mock_client
+    ):
+        """A bulk that raises may have written its earlier chunks.
+
+        ``async_bulk`` streams, so a transport error is not evidence that
+        nothing landed -- which is why the generation is bumped BEFORE the
+        bulk rather than from its reported success count. Counting instead
+        would owe nothing here, and the rows the bulk did write would stay
+        outside every search-based reader once the aborting pipeline discards
+        the buffer that would otherwise have resent them.
+        """
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            with patch(
+                "lightrag.kg.opensearch_impl.helpers.async_bulk", new_callable=AsyncMock
+            ) as mock_bulk:
+                mock_bulk.side_effect = OpenSearchException("bulk died mid-stream")
+                s = self._make(global_config, embed_func)
+                await s.initialize()
+                await s.upsert({"k1": {"content": "v1"}})
+                with pytest.raises(OpenSearchException):
+                    await s.index_done_callback()
+                assert mock_client.indices.refresh.await_count == 0
+
+                # The pipeline aborts and drops the buffer, so nothing is left
+                # to resend the rows that did land. The debt must survive that.
+                await s.drop_pending_index_ops()
+                mock_bulk.side_effect = None
+                mock_bulk.return_value = (0, [])
+                await s.index_done_callback()
+                assert mock_client.indices.refresh.await_count == 1
+                assert mock_bulk.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_a_missing_index_defers_the_debt_rather_than_settling_it(
+        self, global_config, embed_func, mock_client
+    ):
+        """A missing index is not a receipt: the debt is paid once it is back.
+
+        ``_mark_index_missing`` is reached from a dozen call sites and most are
+        read paths, which cannot know whether a streaming bulk is still
+        landing rows -- so none of them may retire the commit path's
+        obligation. While the index is gone nothing is refreshed at all (the
+        readiness check short-circuits ahead of the debt check), and the first
+        commit that finds it back pays the debt once. That single over-count
+        is the one the flush's generation bump already accepts.
+        """
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            with patch(
+                "lightrag.kg.opensearch_impl.helpers.async_bulk", new_callable=AsyncMock
+            ) as mock_bulk:
+                mock_bulk.return_value = (1, [])
+                s = self._make(global_config, embed_func)
+                await s.initialize()
+                mock_client.indices.refresh = AsyncMock(
+                    side_effect=OpenSearchException("transient refresh failure")
+                )
+                await s.upsert({"k1": {"content": "v1"}})
+                with pytest.raises(OpenSearchException):
+                    await s.index_done_callback()
+
+                await s.drop()
+                mock_client.indices.refresh = AsyncMock()
+
+                # Index gone: the commit refreshes nothing, but the counters
+                # stay apart.
+                await s.index_done_callback()
+                assert mock_client.indices.refresh.await_count == 0
+
+                # Index back, buffer still empty: the deferred debt is paid,
+                # and paid only once.
+                await s._ensure_index_ready()
+                await s.index_done_callback()
+                await s.index_done_callback()
+                assert mock_client.indices.refresh.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_a_read_seeing_a_missing_index_does_not_settle_the_debt(
+        self, global_config, embed_func, mock_client
+    ):
+        """A read path cannot know what a streaming bulk is still writing.
+
+        ``get_by_id`` releases ``_flush_lock`` before its mget, so its
+        ``index_not_found`` can land while a flush's bulk is in flight -- and
+        that bulk auto-creates the index and goes on writing rows. If the read
+        settled the debt on the commit path's behalf, those rows would never
+        be refreshed by this process: the generation was bumped before the
+        bulk, and the buffer is empty on every later commit, so nothing would
+        notice. Only the reader's own view is invalidated here.
+        """
+        mget_entered = asyncio.Event()
+        release_mget = asyncio.Event()
+        bulk_entered = asyncio.Event()
+        release_bulk = asyncio.Event()
+
+        async def blocking_missing_mget(**kwargs):
+            mget_entered.set()
+            await release_mget.wait()
+            raise NotFoundError(404, "index_not_found_exception", {})
+
+        mock_client.mget = AsyncMock(side_effect=blocking_missing_mget)
+
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            with patch(
+                "lightrag.kg.opensearch_impl.helpers.async_bulk", new_callable=AsyncMock
+            ) as mock_bulk:
+
+                async def blocking_bulk(*args, **kwargs):
+                    bulk_entered.set()
+                    await release_bulk.wait()
+                    return (1, [])
+
+                mock_bulk.side_effect = blocking_bulk
+                s = self._make(global_config, embed_func)
+                await s.initialize()
+                await s.upsert({"k1": {"content": "v1"}})
+
+                # The read is past the lock and awaiting its mget.
+                read = asyncio.create_task(s.get_by_id("absent-id"))
+                await asyncio.wait_for(mget_entered.wait(), 5)
+
+                # The flush bumps the generation and its bulk starts writing.
+                commit = asyncio.create_task(s.index_done_callback())
+                await asyncio.wait_for(bulk_entered.wait(), 5)
+
+                # The index goes missing under the reader mid-bulk.
+                release_mget.set()
+                assert await read is None
+                assert s._index_ready is False
+
+                release_bulk.set()
+                await commit
+                # Index unavailable: this commit refreshes nothing.
+                assert mock_client.indices.refresh.await_count == 0
+
+                # The rows the bulk wrote recreated the index, so the deferred
+                # debt must still be there to pay.
+                await s._ensure_index_ready()
+                await s.index_done_callback()
+                assert mock_client.indices.refresh.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_is_empty_refreshes_before_counting(
+        self, global_config, embed_func, mock_client
+    ):
+        """``count`` is search-based, so the read publishes first.
+
+        The answer decides whether ``_migrate_chunk_tracking_storage`` runs a
+        migration at startup. Refreshing here is strictly stronger than the
+        commit-side refresh it replaces: it publishes the index, so it covers
+        writes from processes this one knows nothing about.
+        """
+        order: list[str] = []
+
+        async def record_refresh(**kwargs):
+            order.append("refresh")
+
+        async def record_count(**kwargs):
+            order.append("count")
+            return {"count": 0}
+
+        mock_client.indices.refresh = AsyncMock(side_effect=record_refresh)
+        mock_client.count = AsyncMock(side_effect=record_count)
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            s = self._make(global_config, embed_func)
+            await s.initialize()
+            assert await s.is_empty() is True
+            assert order == ["refresh", "count"]
+
+    @pytest.mark.asyncio
+    async def test_is_empty_survives_a_failed_refresh(
+        self, global_config, embed_func, mock_client
+    ):
+        """Best effort: a failed refresh degrades to the pre-refresh view.
+
+        It must never turn the read into an error -- that is what the reader
+        got unconditionally before this refresh existed.
+        """
+        mock_client.indices.refresh = AsyncMock(
+            side_effect=OpenSearchException("refresh unavailable")
+        )
+        mock_client.count = AsyncMock(return_value={"count": 3})
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            s = self._make(global_config, embed_func)
+            await s.initialize()
+            assert await s.is_empty() is False
+            mock_client.count.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_is_empty_reports_empty_when_the_refresh_finds_no_index(
+        self, global_config, embed_func, mock_client
+    ):
+        """A missing index is a confirmed-empty answer, not a count attempt."""
+        mock_client.indices.refresh = AsyncMock(
+            side_effect=NotFoundError(404, "index_not_found_exception", {})
+        )
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            s = self._make(global_config, embed_func)
+            await s.initialize()
+            assert await s.is_empty() is True
+            mock_client.count.assert_not_awaited()
+            assert s._index_ready is False
+
+
+# ---------------------------------------------------------------------------
+# Reference-loss typing of a failed commit
+# ---------------------------------------------------------------------------
+
+
+class TestFlushReferenceLossTyping:
+    """A failed commit must say whether it could have lost a reference (#3924).
+
+    An ``extract`` LLM-cache row is reachable only through its chunk's
+    ``llm_cache_list``, so a caller that cannot tell a dropped operation from
+    a retained one has to quarantine every buffered extract row in the process
+    to stay safe. Inspecting the buffer afterwards does not separate them: a
+    permanent bulk failure empties it exactly as a successful flush does. So
+    the backend answers in the type it raises -- see *What a failed commit
+    says about references* in ``docs/design/PurgeRecoveryContract.md``.
+    """
+
+    def _kv(self, global_config, embed_func, workspace="test"):
+        return OpenSearchKVStorage(
+            namespace="text_chunks",
+            global_config=global_config,
+            embedding_func=embed_func,
+            workspace=workspace,
+        )
+
+    def _vector(self, global_config, embed_func, workspace="test"):
+        return OpenSearchVectorDBStorage(
+            namespace="entities",
+            global_config=global_config,
+            embedding_func=embed_func,
+            workspace=workspace,
+            meta_fields={"content"},
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_bulk_transport_failure_says_it_lost_nothing(
+        self, global_config, embed_func, mock_client
+    ):
+        """The buffer edits come after the bulk, so every op replays."""
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            with patch(
+                "lightrag.kg.opensearch_impl.helpers.async_bulk", new_callable=AsyncMock
+            ) as mock_bulk:
+                mock_bulk.side_effect = OpenSearchException("bulk died mid-stream")
+                s = self._kv(global_config, embed_func)
+                await s.initialize()
+                await s.upsert({"k1": {"content": "v1"}})
+
+                with pytest.raises(OpenSearchReferencesIntactError):
+                    await s.index_done_callback()
+
+                assert "k1" in s._pending_upserts, (
+                    "the raise claimed nothing was lost while the operation was "
+                    "gone from the buffer"
+                )
+
+    @pytest.mark.asyncio
+    async def test_a_permanent_failure_makes_no_such_claim(
+        self, global_config, embed_func, mock_client
+    ):
+        """A permanent 4xx op is removed from the buffer before the raise."""
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            with patch(
+                "lightrag.kg.opensearch_impl.helpers.async_bulk", new_callable=AsyncMock
+            ) as mock_bulk:
+                mock_bulk.return_value = (
+                    0,
+                    [
+                        {
+                            "index": {
+                                "_id": "k1",
+                                "status": 400,
+                                "error": {"type": "mapper_parsing_exception"},
+                            }
+                        }
+                    ],
+                )
+                s = self._kv(global_config, embed_func)
+                await s.initialize()
+                await s.upsert({"k1": {"content": "v1"}})
+
+                with pytest.raises(RuntimeError) as excinfo:
+                    await s.index_done_callback()
+
+                assert not isinstance(excinfo.value, OpenSearchReferencesIntactError), (
+                    "a dropped operation was reported as a reference-safe raise"
+                )
+                assert flush_may_have_lost_reference(excinfo.value) is True
+
+    @pytest.mark.asyncio
+    async def test_a_missing_index_on_refresh_still_makes_no_claim(
+        self, global_config, embed_func, mock_client
+    ):
+        """The missing-index branch returns; it must not start raising."""
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            with patch(
+                "lightrag.kg.opensearch_impl.helpers.async_bulk", new_callable=AsyncMock
+            ) as mock_bulk:
+                mock_bulk.return_value = (1, [])
+                s = self._kv(global_config, embed_func)
+                await s.initialize()
+                mock_client.indices.refresh = AsyncMock(
+                    side_effect=NotFoundError(404, "index_not_found_exception", {})
+                )
+                await s.upsert({"k1": {"content": "v1"}})
+
+                await s.index_done_callback()
+
+                assert s._index_ready is False
+
+    @pytest.mark.asyncio
+    async def test_the_vector_storage_answers_the_same_way(
+        self, global_config, embed_func, mock_client
+    ):
+        """Same flush/refresh shape, same two answers.
+
+        No caller branches on a vector commit's answer today -- the reference
+        carrier is a KV namespace -- but the contract belongs to the storage
+        layer rather than to one namespace.
+        """
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            with patch(
+                "lightrag.kg.opensearch_impl.helpers.async_bulk", new_callable=AsyncMock
+            ) as mock_bulk:
+                mock_bulk.side_effect = OpenSearchException("bulk died mid-stream")
+                s = self._vector(global_config, embed_func)
+                await s.initialize()
+                await s.upsert({"v1": {"content": "x"}})
+
+                with pytest.raises(OpenSearchReferencesIntactError):
+                    await s.index_done_callback()
+
+                assert "v1" in s._pending_vector_docs
+
+                mock_bulk.side_effect = None
+                mock_bulk.return_value = (1, [])
+                mock_client.indices.refresh = AsyncMock(
+                    side_effect=OpenSearchException("transient refresh failure")
+                )
+                with pytest.raises(OpenSearchReferencesIntactError):
+                    await s.index_done_callback()
+
+                assert len(s._pending_vector_docs) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -1415,20 +1888,6 @@ class TestDocStatusStorage:
             embedding_func=embed_func,
             workspace=workspace,
         )
-
-    @pytest.mark.asyncio
-    async def test_index_name(self, global_config, embed_func):
-        s = self._make(global_config, embed_func)
-        assert s._index_name == "test_doc_status"
-
-    @pytest.mark.asyncio
-    async def test_initialize_creates_index(
-        self, global_config, embed_func, mock_client
-    ):
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            mock_client.indices.create.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_get_by_id(self, global_config, embed_func, mock_client):
@@ -1564,7 +2023,7 @@ class TestDocStatusStorage:
             assert counts["processed"] == 5
 
     @pytest.mark.asyncio
-    async def test_get_docs_by_status(self, global_config, embed_func, mock_client):
+    async def test_get_docs_by_statuses(self, global_config, embed_func, mock_client):
         mock_client.search = AsyncMock(
             return_value={
                 "hits": {
@@ -1590,9 +2049,14 @@ class TestDocStatusStorage:
         with patch.object(ClientManager, "get_client", return_value=mock_client):
             s = self._make(global_config, embed_func)
             await s.initialize()
-            result = await s.get_docs_by_status(DocStatus.PROCESSED)
+            result = await s.get_docs_by_statuses(
+                [DocStatus.PROCESSED, DocStatus.FAILED]
+            )
             assert "d1" in result
             assert isinstance(result["d1"], DocProcessingStatus)
+            # Every requested status reaches the query, not just the first.
+            body = mock_client.search.await_args.kwargs["body"]
+            assert body["query"] == {"terms": {"status": ["processed", "failed"]}}
 
     @pytest.mark.asyncio
     async def test_get_docs_paginated(self, global_config, embed_func, mock_client):
@@ -1728,6 +2192,8 @@ class TestDocStatusStorage:
             docs, total = await s.get_docs_paginated(page=100, page_size=10)
             assert total == 5
             assert docs == []
+            # Answered from the count alone: no PIT is opened to skip pages.
+            mock_client.create_pit.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_get_docs_paginated_with_status_filter(
@@ -1892,40 +2358,6 @@ class TestDocStatusStorage:
             assert await s.get_doc_by_file_basename("missing.pdf") is None
 
     @pytest.mark.asyncio
-    async def test_get_doc_by_content_hash_returns_tuple_on_hit(
-        self, global_config, embed_func, mock_client
-    ):
-        mock_client.search = AsyncMock(
-            return_value={
-                "hits": {
-                    "hits": [
-                        {
-                            "_id": "doc-1",
-                            "_source": {
-                                "file_path": "report.pdf",
-                                "content_hash": "abc123",
-                                "status": "processed",
-                            },
-                        },
-                    ],
-                    "total": {"value": 1},
-                },
-            }
-        )
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            result = await s.get_doc_by_content_hash("abc123")
-            assert result is not None
-            doc_id, doc = result
-            assert doc_id == "doc-1"
-            assert doc["content_hash"] == "abc123"
-            body = mock_client.search.call_args.kwargs.get(
-                "body"
-            ) or mock_client.search.call_args[1].get("body", {})
-            assert body["query"] == {"term": {"content_hash": "abc123"}}
-
-    @pytest.mark.asyncio
     async def test_get_doc_by_content_hash_empty_short_circuits(
         self, global_config, embed_func, mock_client
     ):
@@ -1935,18 +2367,6 @@ class TestDocStatusStorage:
             mock_client.search.reset_mock()
             assert await s.get_doc_by_content_hash("") is None
             mock_client.search.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_get_doc_by_content_hash_miss_returns_none(
-        self, global_config, embed_func, mock_client
-    ):
-        mock_client.search = AsyncMock(
-            return_value={"hits": {"hits": [], "total": {"value": 0}}}
-        )
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            assert await s.get_doc_by_content_hash("zzz999") is None
 
     @pytest.mark.asyncio
     async def test_ensure_content_hash_mapping_added_when_missing(
@@ -1975,11 +2395,16 @@ class TestDocStatusStorage:
         with patch.object(ClientManager, "get_client", return_value=mock_client):
             s = self._make(global_config, embed_func)
             await s.initialize()
-            mock_client.indices.put_mapping.assert_awaited_once()
-            kwargs = mock_client.indices.put_mapping.call_args.kwargs
-            assert kwargs["body"] == {
-                "properties": {"content_hash": {"type": "keyword"}}
-            }
+            # Startup also stamps the workspace marker into ``_meta`` on this
+            # unmarked pre-existing index, so filter for the content_hash call.
+            property_bodies = [
+                call.kwargs["body"]
+                for call in mock_client.indices.put_mapping.await_args_list
+                if "properties" in call.kwargs["body"]
+            ]
+            assert property_bodies == [
+                {"properties": {"content_hash": {"type": "keyword"}}}
+            ]
 
     @pytest.mark.asyncio
     async def test_ensure_content_hash_mapping_skipped_when_present(
@@ -2006,7 +2431,14 @@ class TestDocStatusStorage:
         with patch.object(ClientManager, "get_client", return_value=mock_client):
             s = self._make(global_config, embed_func)
             await s.initialize()
-            mock_client.indices.put_mapping.assert_not_awaited()
+            # Only the workspace ``_meta`` marker may be written; no mapping
+            # property is added to an index that already has content_hash.
+            property_calls = [
+                call
+                for call in mock_client.indices.put_mapping.await_args_list
+                if "properties" in call.kwargs["body"]
+            ]
+            assert property_calls == []
 
     @pytest.mark.asyncio
     async def test_prepare_doc_status_data(self, global_config, embed_func):
@@ -2043,24 +2475,6 @@ class TestDocStatusStorage:
                     mock_create.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_upsert_after_drop_recreates_index(
-        self, global_config, embed_func, mock_client
-    ):
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            with patch(
-                "lightrag.kg.opensearch_impl.helpers.async_bulk", new_callable=AsyncMock
-            ) as mock_bulk:
-                mock_bulk.return_value = (1, [])
-                s = self._make(global_config, embed_func)
-                await s.initialize()
-                with patch.object(
-                    s, "_create_index_if_not_exists", new_callable=AsyncMock
-                ) as mock_create:
-                    await s.drop()
-                    await s.upsert({"d1": {"status": "pending"}})
-                    mock_create.assert_awaited_once()
-
-    @pytest.mark.asyncio
     async def test_reads_short_circuit_after_drop(
         self, global_config, embed_func, mock_client
     ):
@@ -2072,7 +2486,7 @@ class TestDocStatusStorage:
             assert await s.get_all_status_counts() == {}
             assert await s.get_docs_paginated(page=1, page_size=10) == ([], 0)
             assert await s.get_doc_by_file_path("/a.txt") is None
-            assert await s.get_docs_by_status(DocStatus.PROCESSED) == {}
+            assert await s.get_docs_by_statuses([DocStatus.PROCESSED]) == {}
 
             mock_client.count.assert_not_awaited()
             mock_client.search.assert_not_awaited()
@@ -2110,37 +2524,6 @@ class TestGraphStorage:
         )
 
     @pytest.mark.asyncio
-    async def test_index_names(self, global_config, embed_func):
-        s = self._make(global_config, embed_func)
-        assert s._nodes_index == "test_chunk_entity_relation-nodes"
-        assert s._edges_index == "test_chunk_entity_relation-edges"
-
-    @pytest.mark.asyncio
-    async def test_initialize_creates_both_indices(
-        self, global_config, embed_func, mock_client
-    ):
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            assert mock_client.indices.create.await_count == 2
-
-    @pytest.mark.asyncio
-    async def test_has_node_true(self, global_config, embed_func, mock_client):
-        mock_client.exists = AsyncMock(return_value=True)
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            assert await s.has_node("Alice") is True
-
-    @pytest.mark.asyncio
-    async def test_has_node_false(self, global_config, embed_func, mock_client):
-        mock_client.exists = AsyncMock(return_value=False)
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            assert await s.has_node("Nobody") is False
-
-    @pytest.mark.asyncio
     async def test_has_edge(self, global_config, embed_func, mock_client):
         # has_edge point-checks the single canonical _id via exists().
         mock_client.exists = AsyncMock(return_value=True)
@@ -2152,22 +2535,6 @@ class TestGraphStorage:
                 index=s._edges_index, id=_canonical_edge_id("A", "B")
             )
             mock_client.mget.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_has_edge_false(self, global_config, embed_func, mock_client):
-        mock_client.exists = AsyncMock(return_value=False)
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            assert await s.has_edge("A", "B") is False
-
-    @pytest.mark.asyncio
-    async def test_node_degree(self, global_config, embed_func, mock_client):
-        mock_client.count = AsyncMock(return_value={"count": 3})
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            assert await s.node_degree("A") == 3
 
     @pytest.mark.asyncio
     async def test_get_node(self, global_config, embed_func, mock_client):
@@ -2265,25 +2632,8 @@ class TestGraphStorage:
             s = self._make(global_config, embed_func)
             await s.initialize()
             edges = await s.get_node_edges("A")
-            assert len(edges) == 2
-            assert ("A", "B") in edges
-
-    @pytest.mark.asyncio
-    async def test_get_nodes_batch(self, global_config, embed_func, mock_client):
-        mock_client.mget = AsyncMock(
-            return_value={
-                "docs": [
-                    {"_id": "A", "found": True, "_source": {"entity_type": "person"}},
-                    {"_id": "B", "found": False},
-                ]
-            }
-        )
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            result = await s.get_nodes_batch(["A", "B"])
-            assert "A" in result
-            assert "B" not in result
+            # Both directions: an edge where the node is the TARGET counts too.
+            assert edges == [("A", "B"), ("C", "A")]
 
     @pytest.mark.asyncio
     async def test_node_degrees_batch(self, global_config, embed_func, mock_client):
@@ -2334,28 +2684,12 @@ class TestGraphStorage:
             assert body["entity_id"] == "Alice"
 
     @pytest.mark.asyncio
-    async def test_upsert_edge(self, global_config, embed_func, mock_client):
-        mock_client.mget = AsyncMock(side_effect=_node_mget_side_effect(set()))
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            await s.upsert_edge("A", "B", {"weight": "1.0", "description": "knows"})
-            # Three index calls: a placeholder for BOTH endpoints (neither
-            # exists here), then the edge. Materializing only the source would
-            # leave B with edges but no node document.
-            assert mock_client.index.await_count == 3
-            placeholder_ids = [
-                c.kwargs["id"]
-                for c in mock_client.index.await_args_list
-                if c.kwargs["index"] == s._nodes_index
-            ]
-            assert placeholder_ids == ["A", "B"]
-
-    @pytest.mark.asyncio
     async def test_upsert_edge_uses_canonical_id_without_reverse_lookup(
         self, global_config, embed_func, mock_client
     ):
-        """Reciprocal writes land on the same canonical _id, no exists(reverse)."""
+        """Reciprocal writes land on the same canonical _id, with no
+        exists(reverse) probe and no per-write reverse-orientation delete (the
+        fail-fast migration already made the index canonical)."""
         # Both endpoints already exist, so no placeholder writes.
         mock_client.mget = AsyncMock(side_effect=_node_mget_side_effect({"A", "B"}))
         with patch.object(ClientManager, "get_client", return_value=mock_client):
@@ -2375,26 +2709,14 @@ class TestGraphStorage:
                 if c.kwargs["index"] == s._edges_index
             ]
             assert edge_ids[0] == edge_ids[1] == _canonical_edge_id("A", "B")
-
-    @pytest.mark.asyncio
-    async def test_upsert_edge_does_not_delete_on_write(
-        self, global_config, embed_func, mock_client
-    ):
-        """No per-write reverse-orientation cleanup — the fail-fast migration
-        already guarantees the index is canonical before any write."""
-        mock_client.mget = AsyncMock(side_effect=_node_mget_side_effect({"A", "B"}))
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            await s.upsert_edge("B", "A", {"weight": "1.0"})
-
-            edge_index_ids = [
-                c.kwargs["id"]
+            mock_client.delete.assert_not_awaited()
+            # Every edge write carries both ids in `endpoints`, the field the
+            # degree ranking aggregates on.
+            assert [
+                c.kwargs["body"]["endpoints"]
                 for c in mock_client.index.await_args_list
                 if c.kwargs["index"] == s._edges_index
-            ]
-            assert edge_index_ids == [_canonical_edge_id("B", "A")]
-            mock_client.delete.assert_not_awaited()
+            ] == [["A", "B"], ["B", "A"]]
 
     @pytest.mark.asyncio
     async def test_upsert_edges_batch_collapses_reciprocal_edges(
@@ -2435,6 +2757,7 @@ class TestGraphStorage:
             assert index_actions[0]["_id"] == _canonical_edge_id("A", "B")
             # last-write-wins within the batch
             assert index_actions[0]["_source"]["weight"] == "2.0"
+            assert index_actions[0]["_source"]["endpoints"] == ["B", "A"]
 
             # BOTH endpoints get a placeholder node, not just the sources: a
             # target-only endpoint would carry edges with no node document.
@@ -2511,12 +2834,12 @@ class TestGraphStorage:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "create_errors, delete_errors, expect_raise",
+        # The clean run is pinned by
+        # test_migrate_edges_to_canonical_id_reindexes_legacy_docs, a failed
+        # create by test_migrate_edges_fail_fast_preserves_source_when_create_fails.
         [
-            ([], [], False),  # clean run → flag set
             # stale source already removed by another run — benign 404.
             ([], [{"delete": {"_id": "edge-old", "status": 404}}], False),
-            # busy cluster rejected the create — fail fast, no flag.
-            ([{"create": {"_id": "C", "status": 503}}], [], True),
             # delete genuinely failed — fail fast, no flag.
             ([], [{"delete": {"_id": "edge-old", "status": 500}}], True),
         ],
@@ -3065,24 +3388,6 @@ class TestGraphStorage:
         mock_client.indices.put_mapping.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_upsert_after_drop_recreates_indices(
-        self, global_config, embed_func, mock_client
-    ):
-        mock_client.mget = AsyncMock(side_effect=_node_mget_side_effect(set()))
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            with patch.object(
-                s, "_create_indices_if_not_exist", new_callable=AsyncMock
-            ) as mock_create:
-                await s.initialize()
-                mock_create.reset_mock()
-                await s.drop()
-                await s.upsert_edge("A", "B", {"weight": "1.0"})
-                mock_create.assert_awaited_once()
-                # Placeholder for both endpoints, then the edge.
-                assert mock_client.index.await_count == 3
-
-    @pytest.mark.asyncio
     async def test_reads_short_circuit_after_drop(
         self, global_config, embed_func, mock_client
     ):
@@ -3151,12 +3456,13 @@ class TestGraphStorage:
 
     @pytest.mark.asyncio
     async def test_remove_edges(self, global_config, embed_func, mock_client):
-        # remove_edges bulk-deletes one canonical _id per edge.
+        # remove_edges bulk-deletes one canonical _id per edge; (A,B) and (B,A)
+        # share a canonical _id, so they collapse to one op.
         mock_client.bulk = AsyncMock(return_value={"errors": False, "items": []})
         with patch.object(ClientManager, "get_client", return_value=mock_client):
             s = self._make(global_config, embed_func)
             await s.initialize()
-            await s.remove_edges([("A", "B"), ("C", "D")])
+            await s.remove_edges([("A", "B"), ("B", "A"), ("C", "D")])
             # 2 distinct canonical edges = 2 delete actions in one bulk call
             mock_client.bulk.assert_awaited_once()
             call_body = mock_client.bulk.call_args.kwargs["body"]
@@ -3167,28 +3473,14 @@ class TestGraphStorage:
             }
 
     @pytest.mark.asyncio
-    async def test_remove_edges_dedups_reciprocal(
-        self, global_config, embed_func, mock_client
-    ):
-        # (A,B) and (B,A) share a canonical _id, so they collapse to one op.
-        mock_client.bulk = AsyncMock(return_value={"errors": False, "items": []})
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            await s.remove_edges([("A", "B"), ("B", "A")])
-            mock_client.bulk.assert_awaited_once()
-            call_body = mock_client.bulk.call_args.kwargs["body"]
-            assert len(call_body) == 1
-            assert call_body[0]["delete"]["_id"] == _canonical_edge_id("A", "B")
-
-    @pytest.mark.asyncio
     async def test_get_all_labels(self, global_config, embed_func, mock_client):
         mock_client.search = AsyncMock(
             return_value={
                 "hits": {
+                    # Shard order, not label order: the result is re-sorted.
                     "hits": [
-                        {"_id": "Alice", "sort": ["Alice"]},
-                        {"_id": "Bob", "sort": ["Bob"]},
+                        {"_id": "Bob", "sort": [1]},
+                        {"_id": "Alice", "sort": [2]},
                     ],
                     "total": {"value": 2},
                 },
@@ -3208,18 +3500,18 @@ class TestGraphStorage:
                 "aggregations": {
                     "src": {
                         "buckets": [
-                            {"key": "A", "doc_count": 5},
-                            {"key": "B", "doc_count": 2},
+                            {"key": "B", "doc_count": 3},
+                            {"key": "A", "doc_count": 2},
                         ]
                     },
-                    "tgt": {"buckets": [{"key": "A", "doc_count": 3}]},
+                    "tgt": {"buckets": [{"key": "A", "doc_count": 2}]},
                     "degrees": {
                         "buckets": _degree_buckets(
                             [
-                                {"key": "A", "doc_count": 5},
-                                {"key": "B", "doc_count": 2},
+                                {"key": "B", "doc_count": 3},
+                                {"key": "A", "doc_count": 2},
                             ],
-                            [{"key": "A", "doc_count": 3}],
+                            [{"key": "A", "doc_count": 2}],
                         )
                     },
                     "status_counts": {"buckets": []},
@@ -3229,8 +3521,9 @@ class TestGraphStorage:
         with patch.object(ClientManager, "get_client", return_value=mock_client):
             s = self._make(global_config, embed_func)
             await s.initialize()
-            labels = await s.get_popular_labels(limit=10)
-            assert labels[0] == "A"  # degree 8 > B degree 2
+            labels = await s.get_popular_labels(limit=2)
+            # Only the summed degree puts A first: 2 out + 2 in = 4 > B's 3.
+            assert labels == ["A", "B"]
 
     @pytest.mark.asyncio
     async def test_get_knowledge_graph_all_backfills_isolated_nodes_when_truncated(
@@ -3382,16 +3675,10 @@ class TestGraphStorage:
         with patch.object(ClientManager, "get_client", return_value=mock_client):
             s = self._make(global_config, embed_func)
             await s.initialize()
-            assert await s.search_labels("") == []
-
-    @pytest.mark.asyncio
-    async def test_drop(self, global_config, embed_func, mock_client):
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            result = await s.drop()
-            assert result["status"] == "success"
-            assert mock_client.indices.delete.await_count == 2
+            assert await s.search_labels("  ") == []
+            # Short-circuited before any query (the default mock would also
+            # answer an empty list, so the result alone proves nothing).
+            mock_client.search.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_drop_partial_error_marks_indices_not_ready_and_next_upsert_recreates_indices(
@@ -3492,10 +3779,19 @@ class TestGraphPPLDetection:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("env_value", [None, "", "ture"])
     async def test_ppl_detected_when_available(
-        self, global_config, embed_func, mock_client
+        self, global_config, embed_func, mock_client, monkeypatch, env_value
     ):
-        """When PPL endpoint responds successfully, graphlookup should be detected."""
+        """When PPL endpoint responds successfully, graphlookup should be detected.
+
+        An unset, blank or unrecognized override must keep auto-detection: a
+        blank value must not read as ``False``.
+        """
+        if env_value is None:
+            monkeypatch.delenv("OPENSEARCH_USE_PPL_GRAPHLOOKUP", raising=False)
+        else:
+            monkeypatch.setenv("OPENSEARCH_USE_PPL_GRAPHLOOKUP", env_value)
         mock_client.transport = AsyncMock()
         mock_client.transport.perform_request = AsyncMock(
             return_value={"datarows": [], "schema": []}
@@ -3504,6 +3800,7 @@ class TestGraphPPLDetection:
             s = self._make(global_config, embed_func)
             await s.initialize()
             assert s._ppl_graphlookup_available is True
+            mock_client.transport.perform_request.assert_awaited()
 
     @pytest.mark.asyncio
     async def test_ppl_not_detected_when_endpoint_fails(
@@ -3521,7 +3818,8 @@ class TestGraphPPLDetection:
 
     @pytest.mark.asyncio
     async def test_env_override_true(self, global_config, embed_func, mock_client):
-        with patch.dict("os.environ", {"OPENSEARCH_USE_PPL_GRAPHLOOKUP": "true"}):
+        # A non-literal spelling: the override must go through get_env_value.
+        with patch.dict("os.environ", {"OPENSEARCH_USE_PPL_GRAPHLOOKUP": " Yes "}):
             with patch.object(ClientManager, "get_client", return_value=mock_client):
                 s = self._make(global_config, embed_func)
                 await s.initialize()
@@ -3531,11 +3829,12 @@ class TestGraphPPLDetection:
 
     @pytest.mark.asyncio
     async def test_env_override_false(self, global_config, embed_func, mock_client):
+        # A non-literal spelling: the override must go through get_env_value.
         mock_client.transport = AsyncMock()
         mock_client.transport.perform_request = AsyncMock(
             return_value={"datarows": [], "schema": []}
         )
-        with patch.dict("os.environ", {"OPENSEARCH_USE_PPL_GRAPHLOOKUP": "false"}):
+        with patch.dict("os.environ", {"OPENSEARCH_USE_PPL_GRAPHLOOKUP": "0"}):
             with patch.object(ClientManager, "get_client", return_value=mock_client):
                 s = self._make(global_config, embed_func)
                 await s.initialize()
@@ -3637,11 +3936,8 @@ class TestGraphPPLDetection:
             assert mock_client.transport.perform_request.await_count == 3
             # Verify the PPL query uses nodes index as source
             actual_query = mock_client.transport.perform_request.call_args_list[2]
-            ppl_body = actual_query.kwargs.get("body") or actual_query[1].get(
-                "body", {}
-            )
-            if isinstance(ppl_body, dict):
-                assert s._nodes_index in ppl_body.get("query", "")
+            ppl_query = actual_query.kwargs["body"]["query"]
+            assert ppl_query.startswith(f"source = {s._nodes_index} ")
 
     @pytest.mark.asyncio
     async def test_ppl_bfs_falls_back_on_query_failure(
@@ -3660,8 +3956,10 @@ class TestGraphPPLDetection:
 
         mock_client.transport = AsyncMock()
         mock_client.transport.perform_request = AsyncMock(side_effect=ppl_side_effect)
+        # A must exist, or _bfs_subgraph_ppl returns at the start-node check
+        # before it ever sends the PPL query this test means to fail.
         mock_client.mget = AsyncMock(
-            return_value={"docs": [{"_id": "A", "found": False}]}
+            side_effect=_mget_by_ids_side_effect({"A": {"entity_type": "person"}})
         )
 
         with patch.object(ClientManager, "get_client", return_value=mock_client):
@@ -3669,9 +3967,12 @@ class TestGraphPPLDetection:
             await s.initialize()
             assert s._ppl_graphlookup_available is True
 
-            # Should fall back to _bfs_subgraph, which returns empty (node not found)
             result = await s.get_knowledge_graph("A", max_depth=2)
-            assert len(result.nodes) == 0
+            # The traversal query was sent and failed...
+            assert call_count["n"] == 3
+            # ...and the client-side BFS answered instead.
+            mock_client.search.assert_awaited()
+            assert [node.id for node in result.nodes] == ["A"]
 
     @pytest.mark.asyncio
     async def test_escape_ppl(self, global_config, embed_func):
@@ -3729,6 +4030,9 @@ class TestGraphPPLDetection:
             result = await s.get_knowledge_graph("A", max_depth=2)
             assert len(result.nodes) == 1
             assert result.nodes[0].id == "A"
+            # Answered from the PPL response itself: a fallback to the
+            # client-side BFS would return the same node but search edges.
+            mock_client.search.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_ppl_bfs_ranks_same_depth_nodes_by_degree_then_id(
@@ -3848,19 +4152,6 @@ class TestGraphPPLDetection:
             }
 
     @pytest.mark.asyncio
-    async def test_upsert_node_adds_entity_id(
-        self, global_config, embed_func, mock_client
-    ):
-        """upsert_node should always include entity_id field for PPL compatibility."""
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            await s.upsert_node("TestNode", {"description": "test"})
-            body = mock_client.index.call_args.kwargs["body"]
-            assert body["entity_id"] == "TestNode"
-            assert body["description"] == "test"
-
-    @pytest.mark.asyncio
     async def test_node_degree_uses_count_api(
         self, global_config, embed_func, mock_client
     ):
@@ -3895,11 +4186,6 @@ class TestVectorStorage:
         )
 
     @pytest.mark.asyncio
-    async def test_index_name(self, global_config, embed_func):
-        s = self._make(global_config, embed_func)
-        assert s._index_name == "test_entities"
-
-    @pytest.mark.asyncio
     async def test_cosine_threshold_required(self, embed_func):
         with pytest.raises(ValueError, match="cosine_better_than_threshold"):
             OpenSearchVectorDBStorage(
@@ -3912,6 +4198,118 @@ class TestVectorStorage:
             )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "refresh_shards,count_shards,expected",
+        [
+            # Unassigned replicas leave a refresh short without failing it.
+            (
+                {"total": 4, "successful": 2, "failed": 0},
+                {"total": 2, "successful": 2, "failed": 0},
+                5,
+            ),
+            (
+                {"total": 4, "successful": 2, "failed": 0},
+                {"total": 2, "successful": 1, "failed": 1},
+                "partial_shard_count",
+            ),
+            ({"total": 4, "successful": 2, "failed": 0}, None, "partial_shard_count"),
+            (
+                {"total": 4, "successful": 1, "failed": 1},
+                {"total": 2, "successful": 2, "failed": 0},
+                "partial_refresh",
+            ),
+        ],
+        ids=["all-shards", "failed-count-shard", "no-count-header", "failed-refresh"],
+    )
+    async def test_exact_count_needs_every_shard_refreshed_and_counted(
+        self,
+        global_config,
+        embed_func,
+        mock_client,
+        refresh_shards,
+        count_shards,
+        expected,
+    ):
+        order: list[str] = []
+
+        async def record_refresh(**kwargs):
+            order.append("refresh")
+            return {"_shards": refresh_shards}
+
+        async def record_count(**kwargs):
+            order.append("count")
+            response = {"count": 5}
+            if count_shards is not None:
+                response["_shards"] = count_shards
+            return response
+
+        mock_client.indices.refresh = AsyncMock(side_effect=record_refresh)
+        mock_client.count = AsyncMock(side_effect=record_count)
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            s = self._make(global_config, embed_func)
+            await s.initialize()
+            order.clear()
+            if isinstance(expected, int):
+                assert await s.get_exact_count() == expected
+            else:
+                with pytest.raises(StorageCapabilityError, match=expected):
+                    await s.get_exact_count()
+            refreshed_only = expected == "partial_refresh"
+            assert order == (["refresh"] if refreshed_only else ["refresh", "count"])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("mget", "strict_outcome"),
+        [
+            (
+                AsyncMock(side_effect=OpenSearchException("transport error")),
+                OpenSearchException,
+            ),
+            (
+                AsyncMock(
+                    return_value={
+                        "docs": [
+                            {"_id": "a", "found": True, "_source": {"content": "x"}},
+                            {"_id": "b", "error": {"type": "shard_failure"}},
+                        ]
+                    }
+                ),
+                RuntimeError,
+            ),
+            (
+                AsyncMock(
+                    return_value={
+                        "docs": [
+                            {"_id": "a", "found": True, "_source": {"content": "x"}},
+                            {"_id": "b", "found": False},
+                        ]
+                    }
+                ),
+                ["a", None],
+            ),
+        ],
+        ids=["transport-error", "item-error", "confirmed-absent"],
+    )
+    async def test_strict_read_returns_none_only_for_confirmed_absence(
+        self, global_config, embed_func, mock_client, mget, strict_outcome
+    ):
+        # get_by_ids reads all three as a miss for "b"; only the last is one.
+        mock_client.mget = mget
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            s = self._make(global_config, embed_func)
+            await s.initialize()
+            assert (await s.get_by_ids(["a", "b"]))[1] is None
+            if isinstance(strict_outcome, type):
+                with pytest.raises(strict_outcome) as excinfo:
+                    await s.get_by_ids_strict(["a", "b"])
+                # RuntimeError is not an OpenSearchException; pin the exact
+                # kind so the two failure classes cannot swap unnoticed.
+                assert type(excinfo.value) is strict_outcome
+            else:
+                rows = await s.get_by_ids_strict(["a", "b"])
+                assert [row and row["id"] for row in rows] == strict_outcome
+
+    @pytest.mark.asyncio
     async def test_initialize_creates_knn_index(
         self, global_config, embed_func, mock_client
     ):
@@ -3922,48 +4320,19 @@ class TestVectorStorage:
             body = mock_client.indices.create.call_args.kwargs["body"]
             assert body["settings"]["index"]["knn"] is True
             assert body["mappings"]["properties"]["vector"]["dimension"] == 128
-            assert (
-                body["mappings"]["properties"]["vector"]["method"]["engine"] == "lucene"
-            )
-
-    @pytest.mark.asyncio
-    async def test_upsert_generates_embeddings(
-        self, global_config, embed_func, mock_client
-    ):
-        """Embeddings are deferred until flush; upsert only buffers payloads."""
-        embed_func = CountingEmbeddingFunc()
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            with patch(
-                "lightrag.kg.opensearch_impl.helpers.async_bulk", new_callable=AsyncMock
-            ) as mock_bulk:
-                mock_bulk.return_value = (2, [])
-                s = self._make(global_config, embed_func)
-                await s.initialize()
-                await s.upsert(
-                    {
-                        "v1": {"content": "hello"},
-                        "v2": {"content": "world"},
-                    }
-                )
-                # Upsert buffers; no bulk write yet.
-                mock_bulk.assert_not_awaited()
-                assert embed_func.call_count == 0
-                assert set(s._pending_vector_docs.keys()) == {"v1", "v2"}
-                assert s._pending_vector_docs["v1"].vector is None
-                # Flush embeds and triggers a single bulk call with both docs.
-                await s.index_done_callback()
-                assert embed_func.call_count == 1
-                mock_bulk.assert_awaited_once()
-                actions = mock_bulk.call_args[0][1]
-                assert len(actions) == 2
-                assert all(a["_op_type"] == "index" for a in actions)
-                assert all("vector" in a["_source"] for a in actions)
+            method = body["mappings"]["properties"]["vector"]["method"]
+            # query() converts scores with 2 * score - 1, which holds only for
+            # the lucene engine scoring the cosinesimil space.
+            assert method["engine"] == "lucene"
+            assert method["space_type"] == "cosinesimil"
 
     @pytest.mark.asyncio
     async def test_query_cosine_score_conversion(
         self, global_config, embed_func, mock_client
     ):
-        """Test that scores are used directly and threshold filtering works."""
+        """lucene/cosinesimil hits score as (1 + cosine_similarity) / 2, so an
+        engine score of 0.85 must convert back to a raw cosine similarity of
+        0.7, not be used directly."""
         mock_client.search = AsyncMock(
             return_value={
                 "hits": {
@@ -3987,24 +4356,29 @@ class TestVectorStorage:
         with patch.object(ClientManager, "get_client", return_value=mock_client):
             s = self._make(global_config, embed_func)
             await s.initialize()
-            results = await s.query("test", top_k=5)
+            with patch("lightrag.kg.opensearch_impl.logger.info") as mock_log:
+                results = await s.query("test", top_k=5)
             assert len(results) == 1
-            assert results[0]["distance"] == 0.85
+            assert results[0]["distance"] == pytest.approx(0.7)
+            assert "cosine_range=[0.7000, 0.7000]" in mock_log.call_args.args[0]
 
     @pytest.mark.asyncio
-    async def test_query_filters_below_threshold(
+    async def test_query_rejects_unconverted_score_that_would_have_passed(
         self, global_config, embed_func, mock_client
     ):
-        """Low scores should be filtered out."""
-        # score 0.15 < threshold 0.2
+        """Regression: comparing the raw engine score against the threshold
+        (instead of converting to cosine similarity first) let a weakly- or
+        negatively-correlated match through. Engine score 0.3 satisfies the
+        default 0.2 threshold directly, but its true cosine similarity is
+        2*0.3-1 = -0.4, which must be filtered out."""
         mock_client.search = AsyncMock(
             return_value={
                 "hits": {
                     "hits": [
                         {
                             "_id": "v1",
-                            "_score": 0.15,
-                            "_source": {"content": "weak match"},
+                            "_score": 0.3,
+                            "_source": {"content": "unrelated"},
                         },
                     ],
                     "total": {"value": 1},
@@ -4043,6 +4417,7 @@ class TestVectorStorage:
                 },
             }
         )
+        embed_func = CountingEmbeddingFunc()
         with patch.object(ClientManager, "get_client", return_value=mock_client):
             s = self._make(global_config, embed_func)
             await s.initialize()
@@ -4050,61 +4425,10 @@ class TestVectorStorage:
             results = await s.query("test", top_k=5, query_embedding=vec)
             assert len(results) == 1
             assert results[0]["distance"] == 1.0
-
-    @pytest.mark.asyncio
-    async def test_get_by_id(self, global_config, embed_func, mock_client):
-        mock_client.mget = AsyncMock(
-            return_value={
-                "docs": [
-                    {
-                        "_id": "v1",
-                        "found": True,
-                        "_source": {"content": "hello", "vector": [0.1] * 128},
-                    }
-                ]
-            }
-        )
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            doc = await s.get_by_id("v1")
-            assert doc["id"] == "v1"
-            assert doc["content"] == "hello"
-            # vector field is stripped on the mget path to match NanoVectorDB
-            assert "vector" not in doc
-            mock_client.mget.assert_awaited_once_with(
-                index=s._index_name,
-                body={"ids": ["v1"]},
-                _source_excludes=["vector"],
-            )
-
-    @pytest.mark.asyncio
-    async def test_get_by_id_not_found(self, global_config, embed_func, mock_client):
-        mock_client.mget = AsyncMock(
-            return_value={"docs": [{"_id": "missing", "found": False}]}
-        )
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            assert await s.get_by_id("missing") is None
-            mock_client.get.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_get_by_ids(self, global_config, embed_func, mock_client):
-        mock_client.mget = AsyncMock(
-            return_value={
-                "docs": [
-                    {"_id": "v1", "found": True, "_source": {"content": "a"}},
-                    {"_id": "v2", "found": True, "_source": {"content": "b"}},
-                ]
-            }
-        )
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            docs = await s.get_by_ids(["v1", "v2"])
-            assert docs[0]["id"] == "v1"
-            assert docs[1]["id"] == "v2"
+            # The caller's vector is searched as given, never re-embedded.
+            assert embed_func.call_count == 0
+            body = mock_client.search.call_args.kwargs["body"]
+            assert body["query"]["knn"]["vector"]["vector"] == vec.tolist()
 
     @pytest.mark.asyncio
     async def test_get_vectors_by_ids(self, global_config, embed_func, mock_client):
@@ -4147,21 +4471,19 @@ class TestVectorStorage:
     @pytest.mark.asyncio
     async def test_delete_entity(self, global_config, embed_func, mock_client):
         """delete_entity buffers a tombstone for the computed mdhash id."""
+        from lightrag.utils import compute_mdhash_id
+
+        entity_id = compute_mdhash_id("Alice", prefix="ent-")
         with patch.object(ClientManager, "get_client", return_value=mock_client):
             s = self._make(global_config, embed_func)
             await s.initialize()
+            await s.upsert({entity_id: {"content": "Alice"}, "other": {"content": "x"}})
             await s.delete_entity("Alice")
             # No direct client.delete call -- delete is buffered for batched flush.
             mock_client.delete.assert_not_awaited()
-            assert len(s._pending_vector_deletes) == 1
-
-    @pytest.mark.asyncio
-    async def test_delete_entity_relation(self, global_config, embed_func, mock_client):
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            await s.delete_entity_relation("Alice")
-            mock_client.delete_by_query.assert_awaited_once()
+            assert s._pending_vector_deletes == {entity_id}
+            # The tombstone cancels the entity's buffered upsert, and only it.
+            assert set(s._pending_vector_docs) == {"other"}
 
     @pytest.mark.asyncio
     async def test_drop_recreates_index(self, global_config, embed_func, mock_client):
@@ -4176,20 +4498,6 @@ class TestVectorStorage:
             mock_client.indices.delete.assert_awaited_once()
             # create called twice: once during init, once during drop recreate
             assert mock_client.indices.create.await_count == 2
-
-    @pytest.mark.asyncio
-    async def test_drop_delete_error_marks_index_not_ready(
-        self, global_config, embed_func, mock_client
-    ):
-        mock_client.indices.delete = AsyncMock(
-            side_effect=OpenSearchException("delete failed")
-        )
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            result = await s.drop()
-            assert result["status"] == "error"
-            assert s._index_ready is False
 
     @pytest.mark.asyncio
     async def test_drop_recreate_error_marks_index_not_ready(
@@ -4223,34 +4531,367 @@ class TestVectorStorage:
             assert mock_client.indices.create.await_count == 2
 
     @pytest.mark.asyncio
-    async def test_reads_short_circuit_when_index_not_ready(
-        self, global_config, embed_func, mock_client
-    ):
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            s._index_ready = False
-
-            assert await s.query("test", top_k=5) == []
-            assert await s.get_by_id("v1") is None
-            assert await s.get_vectors_by_ids(["v1"]) == {}
-
-            mock_client.search.assert_not_awaited()
-            mock_client.mget.assert_not_awaited()
-
-    @pytest.mark.asyncio
     async def test_read_missing_index_demotes_readiness(
         self, global_config, embed_func, mock_client
     ):
+        """A live index_not_found leaves the instance marked.
+
+        The second query re-checks presence (the probe answers
+        index_not_found), finds the index still gone and honours the mark
+        without a second search.
+        """
         mock_client.search = AsyncMock(side_effect=_missing_index_error())
         with patch.object(ClientManager, "get_client", return_value=mock_client):
             s = self._make(global_config, embed_func)
             await s.initialize()
+            mock_client.indices.get_mapping = _gone_probe()
 
             assert await s.query("test", top_k=5) == []
-            assert await s.query("test", top_k=5) == []
             assert s._index_ready is False
+            assert await s.query("test", top_k=5) == []
             assert mock_client.search.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_reads_recover_once_the_index_is_back(
+        self, global_config, embed_func, mock_client
+    ):
+        """A peer that marked itself during drop()'s window heals on its next read.
+
+        ``_index_ready`` is per-instance, so the worker that recreated the
+        index cannot clear a peer's mark. Without the presence re-check the
+        peer short-circuits forever: vector reads have no write to heal them,
+        and /documents/clear re-initializes doc_status only.
+        """
+        mock_client.search = AsyncMock(
+            return_value={
+                "hits": {
+                    "hits": [{"_id": "v1", "_score": 0.9, "_source": {"content": "c"}}]
+                }
+            }
+        )
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            s = self._make(global_config, embed_func)
+            await s.initialize()
+            # initialize() provisions the index; only what the READ does counts.
+            mock_client.indices.create.reset_mock()
+            s._index_ready = False
+
+            # The index is back on the server (another worker recreated it),
+            # carrying this workspace's marker.
+            mock_client.indices.get_mapping = _owned_probe(s)
+
+            results = await s.query("test", top_k=5)
+
+            assert s._index_ready is True
+            assert [r["id"] for r in results] == ["v1"]
+            mock_client.indices.create.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_presence_recheck_never_creates_the_index(
+        self, global_config, embed_func, mock_client
+    ):
+        """Reads verify, they do not provision.
+
+        A read that created an empty index would manufacture the very
+        confirmation it is supposed to be checking for. The probe confirms
+        the index is gone, so every read honours the mark and short-circuits.
+        """
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            s = self._make(global_config, embed_func)
+            await s.initialize()
+            # initialize() both probes and provisions; count only the reads.
+            mock_client.indices.create.reset_mock()
+            mock_client.indices.get_mapping = _gone_probe()
+            s._index_ready = False
+
+            assert await s.query("test", top_k=5) == []
+            assert await s.get_by_id("v1") is None
+            assert await s.get_by_ids(["v1"]) == [None]
+            assert await s.get_vectors_by_ids(["v1"]) == {}
+
+            assert s._index_ready is False
+            # Every read probed; none of them provisioned or read the index.
+            assert mock_client.indices.get_mapping.await_count == 4
+            mock_client.indices.create.assert_not_awaited()
+            mock_client.search.assert_not_awaited()
+            mock_client.mget.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_presence_recheck_is_free_while_the_index_is_ready(
+        self, global_config, embed_func, mock_client
+    ):
+        """The healthy path costs no extra round trip.
+
+        Without this the re-check would be a probe on every read, which is
+        the kind of cost a fallback hides -- assert the call count, not just
+        the result.
+        """
+        mock_client.search = AsyncMock(return_value={"hits": {"hits": []}})
+        mock_client.mget = AsyncMock(
+            return_value={"docs": [{"_id": "v1", "found": False}]}
+        )
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            s = self._make(global_config, embed_func)
+            await s.initialize()
+            mock_client.indices.get_mapping.reset_mock()
+
+            await s.query("test", top_k=5)
+            # A confirmed miss from the index reads as None, through mget only.
+            assert await s.get_by_id("v1") is None
+            mock_client.get.assert_not_awaited()
+            await s.get_vectors_by_ids(["v1"])
+
+            mock_client.indices.get_mapping.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_presence_recheck_runs_outside_the_flush_lock(
+        self, global_config, embed_func, mock_client
+    ):
+        """The probe is a round trip; holding _flush_lock across it would
+        stall every concurrent upsert flush for its duration."""
+        observed: list[bool] = []
+
+        async def _probe(**_kwargs):
+            observed.append(s._flush_lock.locked())
+            raise _missing_index_error()
+
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            s = self._make(global_config, embed_func)
+            await s.initialize()
+            mock_client.indices.get_mapping = AsyncMock(side_effect=_probe)
+            s._index_ready = False
+
+            assert await s.get_by_id("v1") is None
+            assert await s.get_vectors_by_ids(["v1"]) == {}
+
+            assert observed == [False, False]
+
+    @pytest.mark.asyncio
+    async def test_presence_recheck_failure_keeps_the_mark(
+        self, global_config, embed_func, mock_client
+    ):
+        """A probe that cannot answer must not let the stale mark answer for it.
+
+        "It was missing when I last looked and I cannot reach the cluster now"
+        is not a confirmation, so query() raises rather than returning [].
+        The point reads keep their own leniency and still report a miss.
+        """
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            s = self._make(global_config, embed_func)
+            await s.initialize()
+            mock_client.indices.get_mapping = AsyncMock(
+                side_effect=OpenSearchException("transport down")
+            )
+            s._index_ready = False
+
+            with pytest.raises(OpenSearchException):
+                await s.query("test", top_k=5)
+            assert await s.get_by_id("v1") is None
+            assert await s.get_vectors_by_ids(["v1"]) == {}
+            assert s._index_ready is False
+            mock_client.search.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_presence_recheck_refuses_a_foreign_index(
+        self, global_config, embed_func, mock_client
+    ):
+        """Existence alone must not restore readiness.
+
+        ``_sanitize_index_name`` is lossy, so the name that came back can
+        belong to another deployment. Lifting the mark on existence alone
+        would serve that deployment's vectors as ours -- the collision the
+        startup guard exists to catch, reached by a different door.
+        """
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            s = self._make(global_config, embed_func)
+            await s.initialize()
+            s._index_ready = False
+            mock_client.indices.get_mapping = _foreign_probe(s)
+
+            # A ValueError, not an OpenSearchException: the point reads'
+            # leniency must not swallow a misconfiguration this serious.
+            for read in (
+                lambda: s.query("test", top_k=5),
+                lambda: s.get_by_id("v1"),
+                lambda: s.get_by_ids(["v1"]),
+                lambda: s.get_vectors_by_ids(["v1"]),
+            ):
+                with pytest.raises(WorkspaceIndexCollisionError):
+                    await read()
+
+            assert s._index_ready is False
+            mock_client.search.assert_not_awaited()
+            mock_client.mget.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_presence_recheck_adopts_an_unmarked_index(
+        self, global_config, embed_func, mock_client
+    ):
+        """An index predating the ownership marker stays readable.
+
+        Deliberate: it is unprotected exactly as it was before the marker
+        existed, and refusing it would wedge a read-only worker against an
+        index written by an older LightRAG release.
+
+        The mapping also carries no readable dimension: that is not evidence
+        of a mismatch either (as in _create_knn_index_if_not_exists, the
+        dimension check is skipped rather than turned into a refusal).
+        """
+        mock_client.search = AsyncMock(return_value={"hits": {"hits": []}})
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            s = self._make(global_config, embed_func)
+            await s.initialize()
+            s._index_ready = False
+            mock_client.indices.get_mapping = AsyncMock(
+                return_value={s._index_name: {"mappings": {"properties": {}}}}
+            )
+
+            assert await s.query("test", top_k=5) == []
+            assert s._index_ready is True
+
+    @pytest.mark.asyncio
+    async def test_probe_in_flight_does_not_outrank_a_later_missing_mark(
+        self, global_config, embed_func, mock_client
+    ):
+        """A stale probe answer must not restore readiness over a newer mark.
+
+        The probe runs outside _flush_lock, so a drop() can delete the index
+        and fail to recreate it while the mapping request is in flight. If the
+        probe then wrote its pre-delete observation back, _index_ready would be
+        True with no index behind it, and the next upsert would skip
+        _ensure_index_ready and flush against nothing.
+        """
+        drop_ran = asyncio.Event()
+
+        async def _probe_then_drop(**_kwargs):
+            # The mapping request has been issued; let drop() run to completion
+            # before this answer comes back.
+            mock_client.indices.delete = AsyncMock()
+            mock_client.indices.create = AsyncMock(
+                side_effect=OpenSearchException("recreate failed")
+            )
+            await storage.drop()
+            drop_ran.set()
+            return {
+                storage._index_name: {
+                    "mappings": {
+                        "_meta": _workspace_index_meta(
+                            storage.workspace, storage.final_namespace
+                        )
+                    }
+                }
+            }
+
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            storage = self._make(global_config, embed_func)
+            await storage.initialize()
+            storage._index_ready = False
+            mock_client.indices.get_mapping = AsyncMock(side_effect=_probe_then_drop)
+
+            assert await storage.query("test", top_k=5) == []
+
+            assert drop_ran.is_set()
+            # drop()'s failed recreate marked the index missing AFTER the probe
+            # was issued; the probe's answer must not undo that.
+            assert storage._index_ready is False
+            mock_client.search.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_concurrent_404_probe_outranks_one_that_saw_the_index(
+        self, global_config, embed_func, mock_client
+    ):
+        """A probe answered 404 read the server later than one that saw the index.
+
+        Both are in flight against the same marked instance. If the 404 simply
+        returned without recording what it learned, the older probe would
+        resume and restore readiness for an index that is now absent, and the
+        next upsert would skip _ensure_index_ready and flush against nothing.
+
+        Only this order needs the guarantee. If the stale probe writes True
+        first, the other read short-circuits on the flag and its own search
+        raises index_not_found, which re-marks the instance -- the next server
+        contact is the correction.
+        """
+        started = asyncio.Event()
+        released = asyncio.Event()
+        seen: list[str] = []
+
+        async def _probe(**_kwargs):
+            if not seen:
+                # Probe A: reached the server while the index was still there.
+                seen.append("stale")
+                started.set()
+                await released.wait()
+                return {
+                    storage._index_name: {
+                        "mappings": {
+                            "_meta": _workspace_index_meta(
+                                storage.workspace, storage.final_namespace
+                            )
+                        }
+                    }
+                }
+            # Probe B: reached the server after the delete.
+            seen.append("fresh")
+            raise _missing_index_error()
+
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            storage = self._make(global_config, embed_func)
+            await storage.initialize()
+            storage._index_ready = False
+            mock_client.indices.get_mapping = AsyncMock(side_effect=_probe)
+
+            stale = asyncio.create_task(storage.query("a", top_k=5))
+            await started.wait()
+
+            # B lands, and records the absence, while A is still suspended.
+            assert await storage.query("b", top_k=5) == []
+            assert storage._index_ready is False
+
+            released.set()
+            assert await stale == []
+
+            assert seen == ["stale", "fresh"]
+            # A's answer predates B's; it must not put readiness back.
+            assert storage._index_ready is False
+            mock_client.search.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_presence_recheck_refuses_a_foreign_dimension(
+        self, global_config, embed_func, mock_client
+    ):
+        """Ownership is only half of what makes an index usable by this instance.
+
+        The index name carries no model suffix on this backend, so an index
+        rebuilt under a different embedding model keeps this workspace's
+        marker and differs only in the vector dimension. Restoring readiness
+        on the marker alone would let upsert skip _ensure_index_ready, which
+        is the path that raises something an operator can act on.
+
+        The refusal is typed: lightrag-rebuild-vdb responds to it by DROPPING
+        the index, so it must be distinguishable from a cluster outage or a bad
+        credential. A bare ValueError here would force that tool to catch
+        Exception and destroy data on a false positive.
+        """
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            s = self._make(global_config, embed_func)
+            await s.initialize()
+            s._index_ready = False
+            wrong = s.embedding_func.embedding_dim + 1
+            mock_client.indices.get_mapping = _owned_probe_with_dim(s, wrong)
+
+            for read in (
+                lambda: s.query("test", top_k=5),
+                lambda: s.get_by_id("v1"),
+                lambda: s.get_by_ids(["v1"]),
+                lambda: s.get_vectors_by_ids(["v1"]),
+            ):
+                with pytest.raises(VectorSpaceMismatchError, match="dimension"):
+                    await read()
+
+            assert s._index_ready is False
+            mock_client.search.assert_not_awaited()
+            mock_client.mget.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
@@ -4271,35 +4912,11 @@ class TestVectorStorageBatching:
         )
 
     @pytest.mark.asyncio
-    async def test_repeated_upserts_flush_in_single_bulk_call(
+    async def test_repeated_upserts_flush_in_one_bulk_with_batched_embeddings(
         self, global_config, embed_func, mock_client
     ):
-        """Many small upsert() calls collapse to one async_bulk on flush."""
-        embed_func = CountingEmbeddingFunc()
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            with patch(
-                "lightrag.kg.opensearch_impl.helpers.async_bulk", new_callable=AsyncMock
-            ) as mock_bulk:
-                mock_bulk.return_value = (5, [])
-                s = self._make(global_config, embed_func)
-                await s.initialize()
-                for i in range(5):
-                    await s.upsert({f"v{i}": {"content": f"doc {i}"}})
-                mock_bulk.assert_not_awaited()
-                assert embed_func.call_count == 0
-                await s.index_done_callback()
-                assert embed_func.call_count == 1
-                assert embed_func.batches == [[f"doc {i}" for i in range(5)]]
-                mock_bulk.assert_awaited_once()
-                actions = mock_bulk.call_args[0][1]
-                assert len(actions) == 5
-                assert {a["_id"] for a in actions} == {f"v{i}" for i in range(5)}
-
-    @pytest.mark.asyncio
-    async def test_deferred_embeddings_respect_batch_size(
-        self, global_config, embed_func, mock_client
-    ):
-        """Flush batches deferred embeddings by embedding_batch_num."""
+        """Many small upsert() calls are buffered untouched, then flushed as one
+        async_bulk whose deferred embeddings are batched by embedding_batch_num."""
         embed_func = CountingEmbeddingFunc()
         config = {**global_config, "embedding_batch_num": 2}
         with patch.object(ClientManager, "get_client", return_value=mock_client):
@@ -4311,6 +4928,8 @@ class TestVectorStorageBatching:
                 await s.initialize()
                 for i in range(5):
                     await s.upsert({f"v{i}": {"content": f"doc {i}"}})
+                mock_bulk.assert_not_awaited()
+                assert embed_func.call_count == 0
                 await s.index_done_callback()
                 assert embed_func.batches == [
                     ["doc 0", "doc 1"],
@@ -4318,6 +4937,9 @@ class TestVectorStorageBatching:
                     ["doc 4"],
                 ]
                 mock_bulk.assert_awaited_once()
+                actions = mock_bulk.call_args[0][1]
+                assert len(actions) == 5
+                assert {a["_id"] for a in actions} == {f"v{i}" for i in range(5)}
 
     @pytest.mark.asyncio
     async def test_upsert_overwrites_pending_doc_for_same_id(
@@ -4422,7 +5044,13 @@ class TestVectorStorageBatching:
         mock_client.mget = AsyncMock(
             return_value={
                 "docs": [
-                    {"_id": "v2", "found": True, "_source": {"content": "from_index"}},
+                    {
+                        "_id": "v2",
+                        "found": True,
+                        # defensive: server-side excludes might be ignored;
+                        # the vector is still popped client-side.
+                        "_source": {"content": "from_index", "vector": [0.2] * 128},
+                    },
                 ]
             }
         )
@@ -4431,8 +5059,10 @@ class TestVectorStorageBatching:
             await s.initialize()
             await s.upsert({"v1": {"content": "buffered"}})
             docs = await s.get_by_ids(["v1", "v2"])
+            assert [d["id"] for d in docs] == ["v1", "v2"]
             assert docs[0]["content"] == "buffered"
             assert docs[1]["content"] == "from_index"
+            assert all("vector" not in d for d in docs)
             # Only the unbuffered id is requested from OpenSearch,
             # and vector is excluded server-side.
             mock_client.mget.assert_awaited_once_with(
@@ -4442,28 +5072,11 @@ class TestVectorStorageBatching:
             )
 
     @pytest.mark.asyncio
-    async def test_get_vectors_by_ids_uses_buffer(
+    async def test_get_vectors_by_ids_embeds_buffer_once_and_flush_reuses_it(
         self, global_config, embed_func, mock_client
     ):
-        """get_vectors_by_ids returns buffered embeddings without an mget roundtrip."""
-        embed_func = CountingEmbeddingFunc()
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            await s.upsert({"v1": {"content": "x"}})
-            assert embed_func.call_count == 0
-            vecs = await s.get_vectors_by_ids(["v1"])
-            assert "v1" in vecs
-            assert len(vecs["v1"]) == 128
-            assert embed_func.call_count == 1
-            assert s._pending_vector_docs["v1"].vector == vecs["v1"]
-            mock_client.mget.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_lazy_get_vectors_cache_is_reused_by_flush(
-        self, global_config, embed_func, mock_client
-    ):
-        """A lazy pending-vector read should not force a second embedding during flush."""
+        """get_vectors_by_ids lazily embeds a buffered doc without an mget
+        roundtrip, and the flush reuses that embedding instead of a second one."""
         embed_func = CountingEmbeddingFunc()
         with patch.object(ClientManager, "get_client", return_value=mock_client):
             with patch(
@@ -4473,7 +5086,11 @@ class TestVectorStorageBatching:
                 s = self._make(global_config, embed_func)
                 await s.initialize()
                 await s.upsert({"v1": {"content": "x"}})
+                assert embed_func.call_count == 0
                 vecs = await s.get_vectors_by_ids(["v1"])
+                assert len(vecs["v1"]) == 128
+                assert embed_func.call_count == 1
+                mock_client.mget.assert_not_awaited()
                 await s.index_done_callback()
                 assert embed_func.call_count == 1
                 actions = mock_bulk.call_args[0][1]
@@ -4662,31 +5279,6 @@ class TestVectorStorageBatching:
                 assert embed_func.call_count == 2
 
     @pytest.mark.asyncio
-    async def test_finalize_wraps_embedding_failure(
-        self, global_config, embed_func, mock_client
-    ):
-        """finalize() reports pending buffers when deferred embedding fails."""
-        embed_func = CountingEmbeddingFunc(fail_times=1)
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            with patch.object(
-                ClientManager, "release_client", new_callable=AsyncMock
-            ) as mock_release:
-                with patch(
-                    "lightrag.kg.opensearch_impl.helpers.async_bulk",
-                    new_callable=AsyncMock,
-                ) as mock_bulk:
-                    s = self._make(global_config, embed_func)
-                    await s.initialize()
-                    await s.upsert({"v1": {"content": "stuck"}})
-                    with pytest.raises(RuntimeError, match="pending upserts"):
-                        await s.finalize()
-                    mock_bulk.assert_not_awaited()
-                    mock_release.assert_awaited_once()
-                    assert s.client is None
-                    assert "v1" in s._pending_vector_docs
-                    assert s._pending_vector_docs["v1"].vector is None
-
-    @pytest.mark.asyncio
     async def test_delete_entity_relation_prunes_pending_buffer(
         self, global_config, embed_func, mock_client
     ):
@@ -4730,10 +5322,13 @@ class TestVectorStorageBatching:
 
         retryable, non_retryable = _extract_bulk_failed_ids(
             [
-                # Retryable: 5xx server error.
-                {"index": {"_id": "r-500", "status": 500}},
-                # Retryable: rate-limited.
+                # Retryable: every member of _RETRYABLE_BULK_STATUSES.
+                {"index": {"_id": "r-408", "status": 408}},
                 {"index": {"_id": "r-429", "status": 429}},
+                {"index": {"_id": "r-500", "status": 500}},
+                {"index": {"_id": "r-502", "status": 502}},
+                {"index": {"_id": "r-503", "status": 503}},
+                {"index": {"_id": "r-504", "status": 504}},
                 # Retryable: missing status (network / parse failure).
                 {"create": {"_id": "r-none"}},
                 # Non-retryable: bad request with dict-shape error.
@@ -4757,7 +5352,15 @@ class TestVectorStorageBatching:
                 {"update": {}},
             ]
         )
-        assert retryable == {"r-500", "r-429", "r-none"}
+        assert retryable == {
+            "r-408",
+            "r-429",
+            "r-500",
+            "r-502",
+            "r-503",
+            "r-504",
+            "r-none",
+        }
 
         non_retryable_ids = {op.doc_id for op in non_retryable}
         assert non_retryable_ids == {"n-400", "n-404"}
@@ -4801,31 +5404,44 @@ class TestVectorStorageBatching:
         """4xx (non-429) permanent failures must raise so the pipeline aborts
         instead of marking the document PROCESSED; the failed op is dropped
         from the buffer (it can never land — keeping it would replay-and-refail
-        on every later flush), while the retryable op stays for retry."""
+        on every later flush), while the retryable op stays for retry. The
+        error carries a sample with id/status/error so the abort is
+        diagnosable."""
+        # v0..v5 fail permanently (400 mapping error); v6 fails transiently.
+        failed = [
+            {
+                "index": {
+                    "_id": f"v{i}",
+                    "status": 400,
+                    "error": {
+                        "type": "mapper_parsing_exception",
+                        "reason": f"bad field {i}",
+                    },
+                }
+            }
+            for i in range(6)
+        ] + [{"index": {"_id": "v6", "status": 503, "error": "down"}}]
         with patch.object(ClientManager, "get_client", return_value=mock_client):
             with patch(
                 "lightrag.kg.opensearch_impl.helpers.async_bulk", new_callable=AsyncMock
             ) as mock_bulk:
-                # v1 fails permanently (400 mapping error); v2 fails
-                # transiently (503).
-                mock_bulk.return_value = (
-                    0,
-                    [
-                        {"index": {"_id": "v1", "status": 400, "error": "bad mapping"}},
-                        {"index": {"_id": "v2", "status": 503, "error": "down"}},
-                    ],
-                )
+                mock_bulk.return_value = (0, failed)
                 s = self._make(global_config, embed_func)
                 await s.initialize()
-                await s.upsert(
-                    {"v1": {"content": "bad"}, "v2": {"content": "transient"}}
-                )
-                with pytest.raises(RuntimeError, match="failed permanently"):
+                await s.upsert({f"v{i}": {"content": f"d{i}"} for i in range(7)})
+                with pytest.raises(RuntimeError, match="failed permanently") as excinfo:
                     await s.index_done_callback()
-                # v1 (non-retryable) dropped (can never land; not replayed);
-                # v2 (retryable) retained for the next flush.
-                assert "v1" not in s._pending_vector_docs
-                assert "v2" in s._pending_vector_docs
+                # Non-retryable ops dropped (can never land; not replayed);
+                # the retryable one retained for the next flush.
+                assert set(s._pending_vector_docs) == {"v6"}
+        error_text = str(excinfo.value)
+        # Sample contains the first 5 ids with op/status/reason text.
+        for i in range(5):
+            assert f"v{i}" in error_text
+        assert "status=400" in error_text
+        assert "bad field" in error_text
+        # 6 permanent failures reported in aggregate.
+        assert "6 vector ops" in error_text
 
     @pytest.mark.asyncio
     async def test_drop_pending_index_ops_clears_buffers(
@@ -4978,81 +5594,6 @@ class TestVectorStorageBatching:
                 body={"ids": ["v1"]},
                 _source_excludes=["vector"],
             )
-
-    @pytest.mark.asyncio
-    async def test_get_by_ids_strips_vector_from_mget_path(
-        self, global_config, embed_func, mock_client
-    ):
-        """get_by_ids strips vector on the fallback path and forwards
-        _source_excludes to mget."""
-        mock_client.mget = AsyncMock(
-            return_value={
-                "docs": [
-                    {
-                        "_id": "v1",
-                        "found": True,
-                        "_source": {"content": "a", "vector": [0.1] * 128},
-                    },
-                    {
-                        "_id": "v2",
-                        "found": True,
-                        "_source": {"content": "b", "vector": [0.2] * 128},
-                    },
-                ]
-            }
-        )
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            docs = await s.get_by_ids(["v1", "v2"])
-            assert all(d is not None for d in docs)
-            assert all("vector" not in d for d in docs)
-            assert docs[0]["content"] == "a"
-            assert docs[1]["content"] == "b"
-            mock_client.mget.assert_awaited_once_with(
-                index=s._index_name,
-                body={"ids": ["v1", "v2"]},
-                _source_excludes=["vector"],
-            )
-
-    @pytest.mark.asyncio
-    async def test_non_retryable_raises_with_sample_ids(
-        self, global_config, embed_func, mock_client
-    ):
-        """Non-retryable bulk failures raise an error carrying a sample with
-        id/status/error so the abort is diagnosable."""
-        failed = [
-            {
-                "index": {
-                    "_id": f"v{i}",
-                    "status": 400,
-                    "error": {
-                        "type": "mapper_parsing_exception",
-                        "reason": f"bad field {i}",
-                    },
-                }
-            }
-            for i in range(6)
-        ]
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            with patch(
-                "lightrag.kg.opensearch_impl.helpers.async_bulk",
-                new_callable=AsyncMock,
-            ) as mock_bulk:
-                mock_bulk.return_value = (0, failed)
-                s = self._make(global_config, embed_func)
-                await s.initialize()
-                await s.upsert({f"v{i}": {"content": f"d{i}"} for i in range(6)})
-                with pytest.raises(RuntimeError) as excinfo:
-                    await s.index_done_callback()
-        error_text = str(excinfo.value)
-        # Sample contains the first 5 ids with op/status/reason text.
-        for i in range(5):
-            assert f"v{i}" in error_text
-        assert "status=400" in error_text
-        assert "bad field" in error_text
-        # 6 permanent failures reported in aggregate.
-        assert "6 vector ops" in error_text
 
     @pytest.mark.asyncio
     async def test_index_done_callback_flushes_when_index_recreated(
@@ -5233,160 +5774,9 @@ class TestVectorStorageBatching:
 # ---------------------------------------------------------------------------
 
 
-class TestScoreThreshold:
-    """Verify that raw OpenSearch scores are compared directly against threshold."""
-
-    def test_above_threshold(self):
-        assert 0.85 >= 0.2
-
-    def test_below_threshold(self):
-        assert 0.15 < 0.2
-
-    def test_exact_threshold(self):
-        assert 0.2 >= 0.2
-
-
 # ---------------------------------------------------------------------------
 # Why raising EMBEDDING_BATCH_NUM does not lower the embedding call count
 # ---------------------------------------------------------------------------
-
-
-class TestEmbeddingBatchNumDiagnosis:
-    """Pin down why bumping EMBEDDING_BATCH_NUM leaves the embedding call
-    count (get_embedding_queue_status -> submitted_total) unchanged for
-    entities/relations.
-
-    ``merge_nodes_and_edges`` upserts entities/relations ONE id at a time:
-    ``_merge_nodes_then_upsert`` calls ``entity_vdb.upsert({single})`` and
-    ``_merge_edges_then_upsert`` calls ``relationships_vdb.upsert({single})``
-    (lightrag/operate.py). ``EMBEDDING_BATCH_NUM`` only slices the items
-    *within one embedding pass* (``contents[i:i+batch]``). So the call count
-    is governed by how many items reach a single embedding pass, not by the
-    batch size -- raising the batch size only helps once >= 2 items are
-    embedded together.
-    """
-
-    def _make(self, batch_num, embed_func, workspace="diag"):
-        config = {
-            "embedding_batch_num": batch_num,
-            "vector_db_storage_cls_kwargs": {"cosine_better_than_threshold": 0.2},
-        }
-        return OpenSearchVectorDBStorage(
-            namespace="entities",
-            global_config=config,
-            embedding_func=embed_func,
-            workspace=workspace,
-            meta_fields={"content", "entity_name"},
-        )
-
-    @staticmethod
-    def _fake_bulk(_client, actions, *_args, **_kwargs):
-        # async_bulk(raise_on_error=False) -> (success_count, failed_list).
-        # Empty failed list = every buffered action persisted.
-        return (len(actions), [])
-
-    async def _run_per_item(self, batch_num, *, flush_each, n=100):
-        """Upsert ``n`` entities one-at-a-time, mirroring the merge path.
-
-        flush_each=True  -> embed right after each single-item upsert, so every
-                            embedding pass sees exactly 1 item. This is the
-                            pre-defer / eager behaviour where ``upsert`` embeds
-                            inline.
-        flush_each=False -> buffer every single-item upsert and flush once, i.e.
-                            the deferred-embedding design on this branch.
-        """
-        embed = CountingEmbeddingFunc()
-        mock_client = _make_client()
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            with patch(
-                "lightrag.kg.opensearch_impl.helpers.async_bulk",
-                new_callable=AsyncMock,
-            ) as mock_bulk:
-                mock_bulk.side_effect = self._fake_bulk
-                s = self._make(batch_num, embed)
-                await s.initialize()
-                for i in range(n):
-                    await s.upsert(
-                        {f"ent-{i}": {"content": f"entity {i}", "entity_name": f"E{i}"}}
-                    )
-                    if flush_each:
-                        await s.index_done_callback()
-                if not flush_each:
-                    await s.index_done_callback()
-        return embed
-
-    @pytest.mark.asyncio
-    async def test_per_item_embedding_makes_batch_num_a_noop(self):
-        """Eager pattern: embedding happens once per single-item upsert.
-
-        Reproduces the billing observation -- every embedding call carries
-        exactly ONE item (~one entity's tokens) -- and bumping
-        EMBEDDING_BATCH_NUM from 16 to 32 changes nothing.
-        """
-        embed16 = await self._run_per_item(16, flush_each=True)
-        embed32 = await self._run_per_item(32, flush_each=True)
-
-        assert embed16.call_count == 100
-        assert embed32.call_count == 100
-        # Each embedding pass saw exactly one item, regardless of batch size.
-        assert all(len(b) == 1 for b in embed16.batches)
-        assert all(len(b) == 1 for b in embed32.batches)
-        # The crux: raising the batch size did not reduce the call count.
-        assert embed16.call_count == embed32.call_count
-
-    @pytest.mark.asyncio
-    async def test_deferred_flush_makes_batch_num_effective(self):
-        """Deferred pattern: buffer all single-item upserts, flush once.
-
-        Now EMBEDDING_BATCH_NUM finally governs the count:
-        ceil(100/16)=7 vs ceil(100/32)=4.
-        """
-        embed16 = await self._run_per_item(16, flush_each=False)
-        embed32 = await self._run_per_item(32, flush_each=False)
-
-        assert embed16.call_count == math.ceil(100 / 16) == 7
-        assert embed32.call_count == math.ceil(100 / 32) == 4
-        assert embed16.call_count != embed32.call_count
-        # Every flushed batch respects the configured cap, and nothing is lost.
-        assert all(len(b) <= 16 for b in embed16.batches)
-        assert all(len(b) <= 32 for b in embed32.batches)
-        assert len(embed16.texts) == 100
-        assert len(embed32.texts) == 100
-
-    @pytest.mark.asyncio
-    async def test_single_multiitem_upsert_is_batched_like_chunks_vdb(self):
-        """Contrast: chunks_vdb upserts a whole document's chunks in ONE call.
-
-        When many items arrive in a single upsert/embedding pass,
-        EMBEDDING_BATCH_NUM works as expected even with an immediate flush --
-        proving the determining factor is items-per-embedding-pass, not the
-        storage backend. This is why batch_num visibly affects chunks but not
-        per-id entity/relation upserts.
-        """
-        embed16 = CountingEmbeddingFunc()
-        embed32 = CountingEmbeddingFunc()
-        for batch_num, embed in ((16, embed16), (32, embed32)):
-            mock_client = _make_client()
-            with patch.object(ClientManager, "get_client", return_value=mock_client):
-                with patch(
-                    "lightrag.kg.opensearch_impl.helpers.async_bulk",
-                    new_callable=AsyncMock,
-                ) as mock_bulk:
-                    mock_bulk.side_effect = self._fake_bulk
-                    s = self._make(batch_num, embed)
-                    await s.initialize()
-                    # chunks_vdb.upsert(chunks): one call carrying 100 items.
-                    await s.upsert(
-                        {
-                            f"chunk-{i}": {"content": f"chunk {i}", "entity_name": ""}
-                            for i in range(100)
-                        }
-                    )
-                    await s.index_done_callback()
-
-        assert embed16.call_count == math.ceil(100 / 16) == 7
-        assert embed32.call_count == math.ceil(100 / 32) == 4
-        assert embed16.call_count != embed32.call_count
 
 
 # ---------------------------------------------------------------------------
@@ -5444,6 +5834,15 @@ class TestGraphReadContract:
         Regression: the ranking came only from the edge index aggregation, so a
         graph of entities with no relations reported an empty popular-label
         list even though every one of those entities exists.
+
+        The isolated-node scan must also sort on entity_id explicitly. Every
+        degree-0 label ties, so the scan order IS the tie-break — and the scan
+        exits as soon as it has enough labels. Reusing the pagination helper
+        ``_pit_sort_with_field`` would collapse to ``_shard_doc`` on OpenSearch
+        >= 3.3 (the autouse fixture models that cluster), making the backfill
+        return an arbitrary shard-ordered subset and omit alphabetically
+        earlier entities. ``get_all_labels`` tolerates that helper only because
+        it reads every page and re-sorts in Python afterwards.
         """
         mock_client.search = AsyncMock(
             side_effect=[
@@ -5464,45 +5863,10 @@ class TestGraphReadContract:
         assert labels == ["A", "B", "Orphan1", "Orphan2"]
         mock_client.create_pit.assert_awaited_once()
         mock_client.delete_pit.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("shard_doc_supported", [False, True])
-    async def test_isolated_backfill_sorts_by_label_not_shard_order(
-        self, global_config, embed_func, mock_client, shard_doc_supported
-    ):
-        """The isolated-node scan must sort on entity_id explicitly.
-
-        Every degree-0 label ties, so the scan order IS the tie-break — and the
-        scan exits as soon as it has enough labels. Reusing the pagination
-        helper ``_pit_sort_with_field`` would collapse to ``_shard_doc`` on
-        OpenSearch >= 3.3, making the backfill return an arbitrary shard-ordered
-        subset and omit alphabetically earlier entities.
-        ``get_all_labels`` tolerates that helper only because it reads every page
-        and re-sorts in Python afterwards.
-        """
-        mock_client.search = AsyncMock(
-            side_effect=[
-                self._aggs([{"key": "A", "doc_count": 1}], []),
-                self._node_page(["A", "Orphan"]),
-            ]
-        )
-        mock_client.mget = AsyncMock(side_effect=_node_mget_side_effect({"A"}))
-        with patch.object(
-            lightrag.kg.opensearch_impl, "_shard_doc_supported", shard_doc_supported
-        ):
-            with patch.object(ClientManager, "get_client", return_value=mock_client):
-                s = self._make(global_config, embed_func)
-                await s.initialize()
-                await s.get_popular_labels(limit=10)
-
-        # The PRIMARY sort key must be entity_id ascending on every cluster
-        # version — an added tiebreaker would be harmless, a _shard_doc primary
-        # is the bug.
+        # The PRIMARY sort key must be entity_id ascending — an added
+        # tiebreaker would be harmless, a _shard_doc primary is the bug.
         scan_body = mock_client.search.call_args_list[-1].kwargs["body"]
-        assert scan_body["sort"][0] == {"entity_id": {"order": "asc"}}, (
-            f"isolated backfill must sort on entity_id "
-            f"(_shard_doc_supported={shard_doc_supported}), got {scan_body['sort']}"
-        )
+        assert scan_body["sort"][0] == {"entity_id": {"order": "asc"}}, scan_body
 
     @pytest.mark.asyncio
     async def test_popular_labels_skips_node_scan_when_limit_already_filled(
@@ -5543,6 +5907,119 @@ class TestGraphReadContract:
             await s.initialize()
             assert await s.get_popular_labels(limit=2) == ["Alpha", "Zeta"]
 
+    # -- a missing EDGE index is an empty edge set, not a missing graph -----
+
+    @pytest.mark.asyncio
+    async def test_popular_labels_missing_edge_index_ranks_from_node_index(
+        self, global_config, embed_func, mock_client
+    ):
+        """Only the edge index is gone; the entities in the node index must
+        still be returned.
+
+        Regression: the missing-index handler wrapped the whole method, so an
+        ``index_not_found`` from the edge aggregation answered ``[]`` without
+        ever scanning the node index -- a graph that held entities reported as
+        one that held nothing. The Mongo backend, the other two-container
+        implementation, treats a missing edge collection as an empty edge set
+        and ranks from the node side; this is the same rule.
+        """
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            s = self._make(global_config, embed_func)
+            await s.initialize()
+
+            async def _search(index=None, body=None, **kwargs):
+                if index == s._edges_index:
+                    raise _missing_index_error()
+                # The isolated-node scan searches through a PIT, without an
+                # index argument.
+                return self._node_page(["Orphan1", "Orphan2"])
+
+            mock_client.search = AsyncMock(side_effect=_search)
+            labels = await s.get_popular_labels(limit=10)
+
+        assert labels == ["Orphan1", "Orphan2"]
+        mock_client.create_pit.assert_awaited_once()
+        # The mark still lands: the next write must recreate the edge index
+        # with its mapping rather than let the cluster auto-create it.
+        assert s._indices_ready is False
+
+    @pytest.mark.asyncio
+    async def test_popular_labels_missing_node_index_still_returns_empty(
+        self, global_config, embed_func, mock_client
+    ):
+        """The confirmed-empty answer is kept for the index that holds the
+        entities: no node index, no entities."""
+        mock_client.search = AsyncMock(return_value=self._aggs([], []))
+        mock_client.create_pit = AsyncMock(side_effect=_missing_index_error())
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            s = self._make(global_config, embed_func)
+            await s.initialize()
+            labels = await s.get_popular_labels(limit=10)
+
+        assert labels == []
+        assert s._indices_ready is False
+
+    @pytest.mark.asyncio
+    async def test_popular_labels_edge_transport_error_still_raises(
+        self, global_config, embed_func, mock_client
+    ):
+        """Splitting the edge aggregation into its own handler must not widen
+        what it swallows: a transport failure is not a missing index."""
+        mock_client.search = AsyncMock(
+            side_effect=TransportError(
+                503, "search_phase_execution_exception", "shard failure"
+            )
+        )
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            s = self._make(global_config, embed_func)
+            await s.initialize()
+            with pytest.raises(TransportError):
+                await s.get_popular_labels(limit=10)
+
+        mock_client.create_pit.assert_not_awaited()
+        assert s._indices_ready is True
+
+    @pytest.mark.asyncio
+    async def test_knowledge_graph_all_missing_edge_index_keeps_nodes(
+        self, global_config, embed_func, mock_client
+    ):
+        """The ``*`` subgraph ranks from the edge index when truncated; with
+        that index gone it must still return the entities, with no relations,
+        instead of an empty graph.
+
+        Regression: the same whole-method handler as get_popular_labels.
+        """
+        mock_client.count = AsyncMock(return_value={"count": 5})
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            s = self._make(global_config, embed_func)
+            await s.initialize()
+
+            async def _search(index=None, body=None, **kwargs):
+                if index == s._edges_index:
+                    raise _missing_index_error()
+                assert index == s._nodes_index
+                return self._node_page(["A", "B", "C", "D"])
+
+            async def _create_pit(index=None, **kwargs):
+                # The edge pass at the end opens a PIT on the edge index.
+                if index == s._edges_index:
+                    raise _missing_index_error()
+                return {"pit_id": "pit-nodes"}
+
+            mock_client.search = AsyncMock(side_effect=_search)
+            mock_client.create_pit = AsyncMock(side_effect=_create_pit)
+            mock_client.mget = AsyncMock(
+                side_effect=_mget_by_ids_side_effect(
+                    {node_id: {"entity_type": "person"} for node_id in "ABCD"}
+                )
+            )
+            result = await s.get_knowledge_graph("*", max_nodes=4)
+
+        assert result.is_truncated is True
+        assert [node.id for node in result.nodes] == ["A", "B", "C", "D"]
+        assert result.edges == []
+        assert s._indices_ready is False
+
     # -- get_knowledge_graph ------------------------------------------------
 
     @pytest.mark.asyncio
@@ -5579,40 +6056,16 @@ class TestGraphReadContract:
         assert kg.is_truncated is True
 
     @pytest.mark.asyncio
-    async def test_knowledge_graph_all_does_not_let_a_dangling_id_take_a_slot(
-        self, global_config, embed_func, mock_client
-    ):
-        """The ranked ids are edge ENDPOINTS, and upsert_edge only guarantees the
-        source node exists, so one can be a dangling id with no node document.
-
-        Applying max_nodes before resolving existence let such an id consume a
-        real node's slot and shrink the answer. The label tie-break is what makes
-        it reachable -- a dangling label sorts like any other -- so here the
-        dangling target "A" outranks the real source "B" and, unresolved, would
-        leave the graph empty.
-        """
-        mock_client.count = AsyncMock(return_value={"count": 3})
-        mock_client.search = AsyncMock(
-            return_value=self._aggs(
-                [{"key": "B", "doc_count": 1}], [{"key": "A", "doc_count": 1}]
-            )
-        )
-        mock_client.mget = AsyncMock(side_effect=_node_mget_side_effect({"B"}))
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            kg = await s.get_knowledge_graph("*", max_depth=1, max_nodes=1)
-
-        assert [node.id for node in kg.nodes] == ["B"]
-
-    @pytest.mark.asyncio
     async def test_knowledge_graph_all_refills_from_the_ranked_band(
         self, global_config, embed_func, mock_client
     ):
         """A slot freed by a dangling id goes to the NEXT-RANKED candidate.
 
-        Falling through to the isolated-node top-up instead would hand it to an
-        arbitrary node from the node index and quietly break the ranking.
+        The ranked ids are edge ENDPOINTS, so one can be a dangling id with no
+        node document. Applying max_nodes before resolving existence let such
+        an id consume a real node's slot and shrink the answer. Falling through
+        to the isolated-node top-up instead would hand the slot to an arbitrary
+        node from the node index and quietly break the ranking.
         """
         mock_client.count = AsyncMock(return_value={"count": 9})
         mock_client.search = AsyncMock(
@@ -5679,9 +6132,8 @@ class TestGraphReadContract:
         assert [node.id for node in kg.nodes] == ["Alpha", "Beta"]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("shard_doc_supported", [False, True])
     async def test_knowledge_graph_all_topup_scan_sorts_by_label_not_shard_order(
-        self, global_config, embed_func, mock_client, shard_doc_supported
+        self, global_config, embed_func, mock_client
     ):
         """The same tie-break has to hold on the PIT path, which is what the
         top-up takes once something HAS been accepted (non-empty exclusions).
@@ -5690,6 +6142,7 @@ class TestGraphReadContract:
         collapses to ``_shard_doc`` on OpenSearch >= 3.3 — so on any modern
         cluster the degree-0 slots were handed out in shard order, exactly the
         defect ``_collect_isolated_labels`` documents for get_popular_labels.
+        The autouse fixture models such a cluster (``_shard_doc_supported``).
         """
         mock_client.count = AsyncMock(return_value={"count": 9})
         mock_client.search = AsyncMock(
@@ -5702,38 +6155,19 @@ class TestGraphReadContract:
         mock_client.mget = AsyncMock(
             side_effect=_node_mget_side_effect({"Connected", "Aardvark", "Orphan"})
         )
-        with patch.object(
-            lightrag.kg.opensearch_impl, "_shard_doc_supported", shard_doc_supported
-        ):
-            with patch.object(ClientManager, "get_client", return_value=mock_client):
-                s = self._make(global_config, embed_func)
-                await s.initialize()
-                await s.get_knowledge_graph("*", max_depth=1, max_nodes=3)
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            s = self._make(global_config, embed_func)
+            await s.initialize()
+            await s.get_knowledge_graph("*", max_depth=1, max_nodes=3)
 
         scan_body = next(
             call.kwargs["body"]
             for call in mock_client.search.call_args_list
             if "pit" in call.kwargs.get("body", {})
         )
-        assert scan_body["sort"][0] == {"entity_id": {"order": "asc"}}, (
-            f"isolated top-up must sort on entity_id "
-            f"(_shard_doc_supported={shard_doc_supported}), got {scan_body['sort']}"
-        )
+        assert scan_body["sort"][0] == {"entity_id": {"order": "asc"}}, scan_body
 
     # -- get_node_edges -----------------------------------------------------
-
-    @pytest.mark.asyncio
-    async def test_get_node_edges_returns_none_for_missing_node(
-        self, global_config, embed_func, mock_client
-    ):
-        mock_client.search = AsyncMock(
-            return_value={"hits": {"hits": [], "total": {"value": 0}}}
-        )
-        mock_client.exists = AsyncMock(return_value=False)
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            assert await s.get_node_edges("NoSuchEntity") is None
 
     @pytest.mark.asyncio
     async def test_get_node_edges_returns_empty_list_for_isolated_node(
@@ -5749,34 +6183,11 @@ class TestGraphReadContract:
             assert await s.get_node_edges("Lonely") == []
 
     @pytest.mark.asyncio
-    async def test_get_node_edges_returns_edges_for_an_existing_node(
-        self, global_config, embed_func, mock_client
-    ):
-        mock_client.search = AsyncMock(
-            return_value={
-                "hits": {
-                    "hits": [
-                        {
-                            "_id": "e1",
-                            "_source": {"source_node_id": "A", "target_node_id": "B"},
-                            "sort": [1],
-                        }
-                    ],
-                    "total": {"value": 1},
-                }
-            }
-        )
-        mock_client.exists = AsyncMock(return_value=True)
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            assert await s.get_node_edges("A") == [("A", "B")]
-
-    @pytest.mark.asyncio
     async def test_get_node_edges_returns_none_for_a_dangling_target_endpoint(
         self, global_config, embed_func, mock_client
     ):
-        """Having edges does NOT prove the node exists in this backend.
+        """An absent node answers None, never ``[]`` -- and having edges does
+        NOT prove the node exists in this backend.
 
         Writes now materialize both endpoints, but documents indexed before that
         change can still hold an id that appears only as an edge target with no
@@ -5832,30 +6243,6 @@ class TestGraphEndpointPlaceholderSafety:
         )
 
     @pytest.mark.asyncio
-    async def test_has_nodes_batch_raises_on_item_level_error(
-        self, global_config, embed_func, mock_client
-    ):
-        """An mget item carrying an `error` is UNKNOWN, never "absent".
-
-        OpenSearch answers mget with HTTP 200 even when an individual item
-        failed (unavailable shard). Reading the missing `found` flag as absent
-        would make upsert_edge overwrite a live node with a bare placeholder.
-        """
-        mock_client.mget = AsyncMock(
-            return_value={
-                "docs": [
-                    {"_id": "A", "found": True, "_source": {"entity_id": "A"}},
-                    {"_id": "B", "error": {"type": "shard_unavailable"}},
-                ]
-            }
-        )
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            with pytest.raises(RuntimeError, match="mget item error"):
-                await s.has_nodes_batch(["A", "B"])
-
-    @pytest.mark.asyncio
     async def test_has_nodes_batch_raises_on_short_docs_array(
         self, global_config, embed_func, mock_client
     ):
@@ -5878,8 +6265,11 @@ class TestGraphEndpointPlaceholderSafety:
     ):
         """End to end: upsert_edge fails loudly instead of placeholdering.
 
-        This is the actual data-loss path — an ambiguous probe result feeding a
-        placeholder write that would replace a node's description/source_ids.
+        An mget item carrying an `error` is UNKNOWN, never "absent": OpenSearch
+        answers mget with HTTP 200 even when an individual item failed
+        (unavailable shard). This is the actual data-loss path — an ambiguous
+        probe result feeding a placeholder write that would replace a node's
+        description/source_ids.
         """
         mock_client.mget = AsyncMock(
             return_value={

@@ -13,11 +13,13 @@ import hashlib
 import json
 import os
 import re
+import sys
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, cast
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import unquote, urlsplit
+from urllib.request import url2pathname
 
 from lightrag.base import (
     DocProcessingStatus,
@@ -28,6 +30,8 @@ from lightrag.base import (
 )
 from lightrag.constants import (
     CUSTOM_CHUNK_PATCH_METADATA_KEY,
+    DEFAULT_INPUT_DIR,
+    DOC_STATUS_CONTENT_SUMMARY_MAX_LENGTH,
     DUPLICATE_DEMOTION_METADATA_KEYS,
     FILE_EXTRACTION_SUMMARY_PREFIX,
     FULL_DOCS_FORMAT_LIGHTRAG,
@@ -52,6 +56,15 @@ from lightrag.utils import (
     move_file_to_parsed_dir,
 )
 
+
+# Character budget for the error description inside a generated
+# ``[File Extraction]`` summary: the column ceiling minus the prefix and minus
+# the ellipsis ``get_content_summary`` appends when it truncates. Keeps the
+# concatenated summary within PostgreSQL's ``varchar(255)`` for an error
+# message of any length.
+_FILE_EXTRACTION_SUMMARY_ERROR_BUDGET = (
+    DOC_STATUS_CONTENT_SUMMARY_MAX_LENGTH - len(FILE_EXTRACTION_SUMMARY_PREFIX) - 3
+)
 
 PLACEHOLDER_DOCUMENT_SOURCES = {"", "no-file-path", "unknown_source"}
 SIDECAR_LOCATION_UNKNOWN = "unknown_source"
@@ -366,6 +379,9 @@ _DOC_STATUS_METADATA_CARRY_OVER_KEYS: tuple[str, ...] = (
     "source_file",
     "parse_warnings",
     "chunk_opts",
+    # Last attempted registry identity, explicitly non-authoritative. Retained
+    # for drift diagnostics, never for admission or dispatch decisions.
+    "custom_chunker",
     "parse_start_time",
     "parse_end_time",
     "parse_stage_skipped",
@@ -382,8 +398,8 @@ _DOC_STATUS_METADATA_CARRY_OVER_KEYS: tuple[str, ...] = (
     # in-flight/failed ainsert_custom_chunks operation. Must survive every
     # status transition until the operation commits or is rolled back.
     CUSTOM_CHUNK_PATCH_METADATA_KEY,
-    # KG write-progress marker and whole-document purge journal (issue #3400
-    # fail-closed purge). Both are load-bearing recovery state, not display
+    # KG write-progress marker and whole-document purge journal, both read by
+    # the fail-closed purge. Both are load-bearing recovery state, not display
     # fields: ``kg_write_state`` is the proof that lets a purge clean up an
     # anchor-less document that never reached the graph, and ``kg_purge`` is
     # what distinguishes "anchors already deleted by a purge that got that far"
@@ -403,7 +419,7 @@ _DOC_STATUS_METADATA_CARRY_OVER_KEYS: tuple[str, ...] = (
 
 
 def make_custom_chunk_id(doc_key: str, chunk_text: str) -> str:
-    """Deterministic, document-scoped custom-chunk id (issue #3400 Phase 3).
+    """Deterministic, document-scoped custom-chunk id.
 
     The components are length-prefixed so the ``(doc, text)`` pair is
     unambiguous: plain concatenation would give ``doc_id="a", chunk="bc"``
@@ -444,7 +460,7 @@ def doc_status_custom_chunk_patch(status_doc: Any) -> dict[str, Any] | None:
 
 
 def make_kg_purge_operation_id(doc_key: str, chunk_ids: list[str]) -> str:
-    """Deterministic operation id for one whole-document purge (issue #3400).
+    """Deterministic operation id for one whole-document purge.
 
     Identifies "the same logical purge" across retries so a resumed run can
     trust the journaled phase. Derived from the document key plus its chunk-id
@@ -463,7 +479,7 @@ def make_kg_purge_operation_id(doc_key: str, chunk_ids: list[str]) -> str:
 def doc_status_kg_write_state(status_doc: Any) -> str | None:
     """Return how far this document's KG write progressed, if recorded.
 
-    ``None`` means UNKNOWN — a pre-#3416 document. The marker is monotonic
+    ``None`` means UNKNOWN — a document predating the marker, which is monotonic
     and never cleared: a PROCESSED document keeps ``graph_mutation_started``
     (its anchors serve as the proof from then on). A fail-closed purge
     treats UNKNOWN as "may have touched the graph".
@@ -510,7 +526,7 @@ async def require_doc_status_record(
     the read path, ``None`` raises ``StorageRecordNotFoundError``: proceeding
     silently is how the marker stays ``pre_graph`` while the graph is written,
     or how a destructive purge runs unjournaled — both of which manufacture
-    exactly the unprovable states issue #3400's fail-closed contract exists to
+    exactly the unprovable states the fail-closed purge contract exists to
     prevent. Callers abort instead: an aborted merge (anchors already durable)
     or an aborted purge (nothing deleted yet) is always the safe direction.
     """
@@ -589,7 +605,7 @@ _DOC_STATUS_METADATA_DIRECTIVE_KEYS: tuple[str, ...] = (
     # Defense in depth: journaled custom-chunk patch rows are excluded from
     # pipeline processing/reset entirely, but if one ever reaches a reset the
     # journal must survive — stripping it would orphan the operation's staged
-    # data with no recovery anchor (issue #3400).
+    # data with no recovery anchor.
     CUSTOM_CHUNK_PATCH_METADATA_KEY,
     # A FAILED→PENDING reset is exactly the case that must not strip these: the
     # retry re-runs extraction, and if a previous attempt's purge is half-done
@@ -644,6 +660,16 @@ _DOC_STATUS_METADATA_ATTEMPT_KEYS: frozenset[str] = frozenset(
 )
 
 
+# Per-attempt OBSERVATIONS that must nevertheless survive a reset back to
+# PENDING.  A directive tells the next attempt what to do and is therefore
+# honoured; these only tell it what the previous attempt saw, so nothing may be
+# gated on one -- they exist to be reported (the custom-chunker drift WARNING),
+# never obeyed.  Kept as a named list rather than a special case in
+# ``doc_status_reset_metadata`` so the next field of this kind is one entry
+# here instead of a second bespoke branch there.
+_DOC_STATUS_METADATA_OBSERVATION_KEYS: tuple[str, ...] = ("custom_chunker",)
+
+
 def doc_status_reset_metadata(status_doc: Any) -> dict[str, Any]:
     """Build the ``metadata`` payload for a reset back to PENDING.
 
@@ -670,6 +696,15 @@ def doc_status_reset_metadata(status_doc: Any) -> dict[str, Any]:
         else:
             value = raw_metadata.get(key)
         if value not in (None, ""):
+            payload[key] = value
+    # Observations are neither directives nor per-attempt results: they carry
+    # nothing the next attempt must obey, but the next attempt compares against
+    # them, so they have to survive the reset the result fields are dropped by.
+    for key in _DOC_STATUS_METADATA_OBSERVATION_KEYS:
+        value = raw_metadata.get(key)
+        if isinstance(value, dict):
+            payload[key] = dict(value)
+        elif value not in (None, ""):
             payload[key] = value
     return payload
 
@@ -699,6 +734,13 @@ def doc_status_parse_failure_fields(
     directive whitelists, so the next transition (retry reset, PARSING)
     drops them automatically — mirroring how ``error_msg`` is cleared.
 
+    The generated summary is budgeted so that prefix + description +
+    ellipsis never exceeds ``DOC_STATUS_CONTENT_SUMMARY_MAX_LENGTH``.
+    ``get_content_summary``'s own 250-char default would overflow
+    PostgreSQL's ``varchar(255)`` once the prefix is prepended, and the
+    upsert that fails is the FAILED transition itself — the document would
+    silently stay in its previous in-flight status with no error recorded.
+
     ``engine_hint`` (the parse worker's resolved engine key, falling back
     to its queue-group id) is stamped as ``parse_engine`` only when the
     failure happened before the post-parse stamp put one on
@@ -717,8 +759,10 @@ def doc_status_parse_failure_fields(
     if not current_summary or current_summary.startswith(
         FILE_EXTRACTION_SUMMARY_PREFIX
     ):
-        extra_fields["content_summary"] = (
-            FILE_EXTRACTION_SUMMARY_PREFIX + get_content_summary(error_text)
+        extra_fields["content_summary"] = FILE_EXTRACTION_SUMMARY_PREFIX + (
+            get_content_summary(
+                error_text, max_length=_FILE_EXTRACTION_SUMMARY_ERROR_BUDGET
+            )
         )
     metadata_extra: dict[str, Any] = {
         "error_type": "file_extraction_error",
@@ -970,7 +1014,7 @@ def compute_file_content_hash(path_str: str) -> str | None:
 
 def configured_input_dir() -> Path:
     input_dir = os.getenv("INPUT_DIR", "").strip()
-    return Path(input_dir) if input_dir else Path.cwd() / "inputs"
+    return Path(input_dir) if input_dir else Path.cwd() / DEFAULT_INPUT_DIR
 
 
 async def resolve_existing_doc_source(
@@ -1190,9 +1234,38 @@ def parsed_artifact_dir_for(
 #
 # Sidecar URI scheme conventions:
 #   - Local:  ``file:///abs/path/to/abc.parsed/``   (trailing slash required)
+#             On Windows: ``file:///C:/path/to/abc.parsed/``. UNC paths
+#             (``\\server\share\...``) are not supported: the resolver
+#             returns None for a URI with a host, so readers skip the sidecar.
+#   - Legacy Windows form, read but never written: the writer before the
+#             canonical form percent-encoded the whole native path into the
+#             authority (``file://C%3A%5Cpath%5Cabc.parsed/``). Rows persisted
+#             in that form resolve without a migration.
 #   - Remote: ``s3://bucket/workspace/abc.parsed/`` (future; resolver returns
 #             None today so local readers gracefully skip)
 #   - Unknown sentinel: literal string ``"unknown_source"``
+
+_LEGACY_WINDOWS_AUTHORITY_RE = re.compile(r"[A-Za-z]:\\")
+# A literal drive marker (``C:`` or the legacy ``C|``), which is what
+# ``url2pathname`` reads as a drive. Whatever follows it decides whether the
+# path is rooted: see ``_is_drive_relative_uri_path``.
+_URI_DRIVE_MARKER_RE = re.compile(r"^/*[A-Za-z][:|](.*)$", re.DOTALL)
+
+
+def _is_drive_relative_uri_path(path: str) -> bool:
+    """Return True for a URI path naming a drive with no separator after it.
+
+    Such a path (``/C:tmp/x/``) depends on the drive's current directory. It
+    is detected before ``url2pathname`` because CPython < 3.12 inserts a
+    separator after the drive and silently returns the absolute ``C:\\tmp\\x``.
+    The rest is decoded once, so an encoded separator (``%2F``, ``%5C``) still
+    counts as one, exactly as the converter reads it.
+    """
+    m = _URI_DRIVE_MARKER_RE.match(path)
+    if m is None:
+        return False
+    rest = unquote(m.group(1))
+    return bool(rest) and rest[0] not in "/\\"
 
 
 def sidecar_uri_for(parsed_artifact_dir: Path | str) -> str:
@@ -1200,24 +1273,61 @@ def sidecar_uri_for(parsed_artifact_dir: Path | str) -> str:
 
     The result always ends with ``/`` so a reader can distinguish a directory
     from a file at the URI level. Non-ASCII characters are percent-encoded.
+    Built with ``Path.as_uri()``: on POSIX that is byte-identical to the
+    previous hand-built form, on Windows it keeps the drive in the path
+    (``file:///C:/...``) instead of the authority.
     """
     p = Path(parsed_artifact_dir).resolve()
-    encoded = quote(str(p), safe="/")
-    return f"file://{encoded}/"
+    uri = p.as_uri()
+    return uri if uri.endswith("/") else uri + "/"
+
+
+def _windows_sidecar_path(netloc: str, path: str) -> str | None:
+    """Map the authority and path of a ``file:`` URI to a Windows path string."""
+    if netloc and netloc.lower() != "localhost":
+        legacy = unquote(netloc)
+        if path == "/" and _LEGACY_WINDOWS_AUTHORITY_RE.match(legacy):
+            return legacy
+        return None  # A UNC host: not supported, see the conventions above.
+    if _is_drive_relative_uri_path(path):
+        logger.warning(f"Unresolvable sidecar URI path {path!r}: drive-relative")
+        return None
+    try:
+        # Decodes exactly once and drops the slash before the drive letter.
+        return url2pathname(path)
+    except OSError as exc:  # CPython < 3.14 rejects a misplaced ':' this way.
+        logger.warning(f"Unresolvable sidecar URI path {path!r}: {exc}")
+        return None
 
 
 def resolve_sidecar_uri(uri: str | None) -> Path | None:
     """Decode a sidecar URI into a local filesystem Path.
 
-    Returns None for the unknown sentinel, empty input, or any non-``file://``
-    scheme (remote schemes will get their own resolvers).
+    Returns None for the unknown sentinel, empty input, any non-``file://``
+    scheme (remote schemes will get their own resolvers), and, on Windows, a
+    URI naming a UNC host or a path the platform converter rejects.
+
+    The path is percent-decoded exactly once: a second decode would turn a
+    literal ``%20`` in a directory name into a space. On POSIX the reader is
+    a plain ``unquote`` in the filesystem encoding, deliberately not
+    ``url2pathname``, which on Python 3.14 raises for a path starting with
+    ``//``. On Windows it also reads the legacy authority form.
     """
     if not uri or uri == SIDECAR_LOCATION_UNKNOWN:
         return None
     parts = urlsplit(uri)
     if parts.scheme != "file":
         return None
-    path_str = unquote(parts.path)
+    if os.name == "nt":
+        path_str = _windows_sidecar_path(parts.netloc, parts.path)
+        if path_str is None:
+            return None
+    else:
+        path_str = unquote(
+            parts.path,
+            encoding=sys.getfilesystemencoding(),
+            errors=sys.getfilesystemencodeerrors(),
+        )
     if path_str.endswith("/") and len(path_str) > 1:
         path_str = path_str[:-1]
     return Path(path_str)

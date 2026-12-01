@@ -177,9 +177,36 @@ class _MemGraph:
     async def has_nodes_batch(self, names: list[str]) -> set[str]:
         return {name for name in names if name in self.nodes}
 
+    async def get_nodes_batch(self, names: list[str]) -> dict[str, dict]:
+        return {name: self.nodes[name] for name in names if name in self.nodes}
+
+    async def get_edges_batch(self, pairs: list[dict]) -> dict:
+        result = {}
+        for pair in pairs:
+            edge = await self.get_edge(pair["src"], pair["tgt"])
+            if edge is not None:
+                result[(pair["src"], pair["tgt"])] = edge
+        return result
+
     async def upsert_edges_batch(self, edges: list[tuple[str, str, dict]]):
         for s, t, edge_data in edges:
             await self.upsert_edge(s, t, edge_data)
+
+
+class _MemKV:
+    """Minimal in-memory KV storage for the chunk-tracking namespaces."""
+
+    def __init__(self):
+        self.rows: dict[str, dict] = {}
+
+    async def get_by_ids(self, ids):
+        return [self.rows.get(_id) for _id in ids]
+
+    async def upsert(self, payload: dict):
+        self.rows.update(payload)
+
+    async def index_done_callback(self):
+        return None
 
 
 class _MemVDB:
@@ -701,6 +728,9 @@ async def test_edit_relation_truncates_content():
     rel_id = operate.compute_mdhash_id("A" + "B", prefix="rel-")
     record = relationships_vdb.records[rel_id]
     assert len(cfg["tokenizer"].encode(record["content"])) <= 20
+    # Re-embedded from the same layout ingestion writes, so an edit does not
+    # move the relation's vector just by reordering its text.
+    assert f"k\tA\nB\n{LONG_DESCRIPTION}".startswith(record["content"])
 
 
 async def test_edit_relation_truncation_failure_leaves_edge_and_vdb_untouched():
@@ -740,10 +770,12 @@ async def test_edit_relation_truncation_failure_leaves_edge_and_vdb_untouched():
 
 async def test_edit_relation_vdb_delete_failure_still_leaves_graph_updated():
     """A *transient* VDB I/O failure (unlike a TokenBudgetError) must not
-    prevent the graph write: the graph write happens before the VDB delete,
-    so a delete failure still leaves the new relation content saved in the
-    graph -- the recoverable (graph-updated, VDB-stale) window the offline
-    rebuild tool is for."""
+    prevent the graph write: the vector records are written after the graph
+    commit and after the chunk-tracking shrink that commit justifies (issue
+    #3895), so a delete failure still leaves the new relation content saved in
+    the graph -- the recoverable (graph-updated, VDB-stale) window the offline
+    rebuild tool is for. It surfaces as `VectorStorageConsistencyError`, the
+    type that says the graph update IS durable, matching the entity path."""
     graph = _MemGraph()
     for name in ("A", "B"):
         await graph.upsert_node(name, {"entity_id": name, "description": name})
@@ -764,7 +796,9 @@ async def test_edit_relation_vdb_delete_failure_still_leaves_graph_updated():
 
     relationships_vdb.delete = _boom
 
-    with pytest.raises(RuntimeError, match="transient VDB backend error"):
+    with pytest.raises(
+        VectorStorageConsistencyError, match="transient VDB backend error"
+    ):
         await aedit_relation(
             graph,
             entities_vdb,
@@ -784,6 +818,14 @@ async def test_edit_entity_rename_truncates_content():
     await graph.upsert_node(
         "ALICE", {"entity_id": "ALICE", "description": "short", "source_id": "c1"}
     )
+    await graph.upsert_node(
+        "BOB", {"entity_id": "BOB", "description": "bob", "source_id": "c1"}
+    )
+    await graph.upsert_edge(
+        "ALICE",
+        "BOB",
+        {"description": "met", "keywords": "k", "weight": 1.0, "source_id": "c1"},
+    )
     cfg = _cfg(_tok(), embedding_token_limit=20)
     entities_vdb = _MemVDB(cfg)
     relationships_vdb = _MemVDB(cfg)
@@ -797,6 +839,11 @@ async def test_edit_entity_rename_truncates_content():
     )
     record = entities_vdb.records[operate.compute_mdhash_id("ALICIA", prefix="ent-")]
     assert len(cfg["tokenizer"].encode(record["content"])) <= 20
+    # The cascade re-embeds the moved relation from the ingestion layout.
+    relation = relationships_vdb.records[
+        operate.compute_mdhash_id("ALICIA" + "BOB", prefix="rel-")
+    ]
+    assert relation["content"] == "k\tALICIA\nBOB\nmet"
 
 
 async def test_edit_entity_rename_truncation_failure_raises_consistency_error():
@@ -892,6 +939,8 @@ def _make_custom_kg_rag(global_config: dict):
     rag.chunk_entity_relation_graph = _MemGraph()
     rag.entities_vdb = _MemVDB(global_config)
     rag.relationships_vdb = _MemVDB(global_config)
+    rag.entity_chunks = _MemKV()
+    rag.relation_chunks = _MemKV()
     rag._insert_done = AsyncMock(return_value=None)
     return rag
 

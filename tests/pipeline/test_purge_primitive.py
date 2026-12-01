@@ -219,15 +219,40 @@ def _status():
 async def test_whole_doc_purge_from_recovery_rows():
     """Wrapper path (regression): candidates come from the per-doc rows;
     fully-owned entity/relation are removed from graph, vector, and tracking,
-    and the recovery rows are deleted at the end."""
+    and the recovery rows are deleted at the end. A source-less candidate
+    (hand-made under a key the stale anchors still name) is kept and named in
+    the history, unless its endpoint is deleted (the edge goes with it)."""
     graph = _Graph(
-        nodes={"ALICE": _node("ALICE", ["c1"]), "ACME": _node("ACME", ["c1"])},
-        edges={("ACME", "ALICE"): _edge(["c1"])},
+        nodes={
+            "ALICE": _node("ALICE", ["c1"]),
+            "ACME": _node("ACME", ["c1"]),
+            # Hand-made under keys the stale anchors still name: no source.
+            "CURATED": _node("CURATED", []),
+            "BOB": _node("BOB", ["c2"]),
+        },
+        edges={
+            ("ACME", "ALICE"): _edge(["c1"]),
+            ("BOB", "CURATED"): _edge([]),
+            ("ALICE", "CURATED"): _edge([]),
+        },
     )
     rag = _make_rag(
         graph=graph,
-        full_entities=_KV({"d1": {"entity_names": ["ALICE", "ACME"], "count": 2}}),
-        full_relations=_KV({"d1": {"relation_pairs": [["ACME", "ALICE"]], "count": 1}}),
+        full_entities=_KV(
+            {"d1": {"entity_names": ["ALICE", "ACME", "CURATED"], "count": 3}}
+        ),
+        full_relations=_KV(
+            {
+                "d1": {
+                    "relation_pairs": [
+                        ["ACME", "ALICE"],
+                        ["BOB", "CURATED"],
+                        ["ALICE", "CURATED"],
+                    ],
+                    "count": 3,
+                }
+            }
+        ),
         entity_chunks=_KV(
             {
                 "ALICE": {"chunk_ids": ["c1"]},
@@ -246,6 +271,10 @@ async def test_whole_doc_purge_from_recovery_rows():
 
     assert set(graph.removed_nodes) == {"ALICE", "ACME"}
     assert graph.removed_edges == [("ACME", "ALICE")]
+    assert (
+        "[purge] d1: kept 2 candidate(s) with no source: CURATED, BOB~CURATED"
+        in status["history_messages"]
+    )
     assert rag.chunks_vdb.deleted == ["c1"]
     assert rag.text_chunks.deleted == ["c1"]
     assert set(rag.entities_vdb.deleted) == {
@@ -713,18 +742,47 @@ async def test_rollback_relation_vdb_delete_failure_retries_to_convergence(
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_best_effort_rebuild_keeps_historical_behavior():
-    """Same partial-cache scenario with default policy: historical
-    best-effort behavior (warn + continue) is preserved for existing callers."""
+async def test_best_effort_rebuild_reextracts_surviving_chunk(monkeypatch):
+    """Same partial-cache scenario with the default policy: the surviving
+    chunk without an initial extraction is re-extracted (RFC #4491), and its
+    records drive the rebuild."""
+    calls = []
+
+    async def fake_extract(chunks, global_config, **kwargs):
+        calls.append(sorted(chunks))
+        return [
+            (
+                {
+                    "ALICE": [
+                        {
+                            "entity_name": "ALICE",
+                            "entity_type": "person",
+                            "description": "Alice re-extracted",
+                            "source_id": chunk_id,
+                            "file_path": "base.txt",
+                        }
+                    ]
+                },
+                {},
+            )
+            for chunk_id in chunks
+        ]
+
+    monkeypatch.setattr(operate_module, "extract_entities", fake_extract)
     graph = _Graph(nodes={"ALICE": _node("ALICE", ["c1", "c2"])})
     rag = _make_rag(
         graph=graph,
         entity_chunks=_KV({"ALICE": {"chunk_ids": ["c1", "c2"]}}),
-        text_chunks=_KV({"c2": {"content": "x", "llm_cache_list": []}}),
+        # c2 belongs to a surviving document with a status record, which is
+        # what marks it as a pipeline chunk rather than custom KG content.
+        text_chunks=_KV(
+            {"c2": {"content": "x", "full_doc_id": "d2", "llm_cache_list": []}}
+        ),
+        doc_status=_DocStatus({"d1": {"metadata": {}}, "d2": {"metadata": {}}}),
     )
     status, lock = _status()
 
-    await rag._purge_kg_contributions(
+    report = await rag._purge_kg_contributions(
         "d1",
         ["c1"],
         candidate_entities=["ALICE"],
@@ -734,6 +792,11 @@ async def test_best_effort_rebuild_keeps_historical_behavior():
     )
     # Tracking narrowed to the surviving source.
     assert rag.entity_chunks.data["ALICE"]["chunk_ids"] == ["c2"]
+    assert calls == [["c2"]]
+    assert report.reextracted_chunk_ids == {"c2"}
+    assert report.missing_cache_chunk_ids == set()
+    assert graph.nodes["ALICE"]["description"] == "Alice re-extracted"
+    assert graph.nodes["ALICE"]["source_id"] == "c2"
 
 
 @pytest.mark.offline

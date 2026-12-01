@@ -15,13 +15,15 @@ LightRAG 支持为不同处理阶段配置不同的 LLM 或 VLM。这个机制�
 
 如果某个角色没有专门配置，LightRAG 会使用基础 `LLM_*` 配置。
 
+直接使用 OpenAI API 时，如配置仍固定在 GPT-5、GPT-5 mini 或 GPT-5 nano，请在 [2026 年 12 月 11 日停用](https://developers.openai.com/api/docs/deprecations)前更新模型。后续模型不接受 `minimal`；请仅在支持的模型上使用 `none`，例如 GPT-6.1 Terra 或 GPT-6 Luna。
+
 ## 基础 LLM 配置
 
 基础配置定义默认 LLM provider、模型、服务地址、认证信息和并发控制：
 
 ```env
 LLM_BINDING=openai
-LLM_MODEL=gpt-5-mini
+LLM_MODEL=gpt-6.1-terra
 LLM_BINDING_HOST=https://api.openai.com/v1
 LLM_BINDING_API_KEY=your_api_key
 
@@ -36,12 +38,18 @@ MAX_ASYNC_LLM=4
 
 | 变量 | 说明 |
 | --- | --- |
-| `LLM_BINDING` | 基础 LLM provider。支持 `openai`、`ollama`、`lollms`、`azure_openai`、`bedrock`、`gemini`。 |
+| `LLM_BINDING` | 基础 LLM provider。支持 `openai`、`openai_responses`、`ollama`、`lollms`、`azure_openai`、`bedrock`、`gemini`。 |
 | `LLM_MODEL` | 基础模型名。对 Azure OpenAI 通常使用 deployment 名称。 |
 | `LLM_BINDING_HOST` | 基础 provider endpoint。对于 SDK 默认 endpoint，可使用对应 sentinel，例如 `DEFAULT_GEMINI_ENDPOINT` 或 `DEFAULT_BEDROCK_ENDPOINT`。 |
 | `LLM_BINDING_API_KEY` | 基础 API key。Bedrock 不使用这个字段。 |
-| `LLM_TIMEOUT` | 基础 LLM timeout。角色未设置 timeout 时继承它。 |
+| `LLM_TIMEOUT` | 基础 LLM timeout。角色未设置 timeout 时继承它。`0` 表示使用 provider SDK 的默认超时。 |
 | `MAX_ASYNC_LLM` | 基础 LLM 最大并发。角色未设置 `{ROLE}_MAX_ASYNC_LLM` 时继承它。`MAX_ASYNC` 作为兼容旧名仍可用。 |
+
+### 与文件处理的关系
+
+`MAX_ASYNC_LLM` 还是文件处理调度器使用的基础值：对单个文档，文本块的实体/关系抽取最多并发运行这么多 task；每个实体合并或关系合并阶段最多运行其两倍数量的 task。这些是流水线 task 上限，不会替代角色级请求限流。
+
+Extract 角色既处理文本块抽取，也在图合并时生成描述摘要。设置 `EXTRACT_MAX_ASYNC_LLM` 后，它会限制该角色实际发出的 LLM 请求；未设置时继承 `MAX_ASYNC_LLM`。调整此角色覆盖值不会改变调度器的单文档 task 上限。完整 worker 拓扑见[文件处理流水线规格](FileProcessingPipeline-zh.md#86-流水线并发参数)。
 
 ## 角色覆盖变量
 
@@ -49,7 +57,7 @@ MAX_ASYNC_LLM=4
 
 ```env
 QUERY_LLM_BINDING=openai
-QUERY_LLM_MODEL=gpt-5
+QUERY_LLM_MODEL=gpt-6.1-sol
 QUERY_LLM_BINDING_HOST=https://api.openai.com/v1
 QUERY_LLM_BINDING_API_KEY=your_query_api_key
 QUERY_MAX_ASYNC_LLM=2
@@ -65,7 +73,7 @@ QUERY_LLM_TIMEOUT=240
 | `{ROLE}_LLM_BINDING_HOST` | 覆盖角色 endpoint。 |
 | `{ROLE}_LLM_BINDING_API_KEY` | 覆盖角色 API key。Bedrock 不支持。 |
 | `{ROLE}_MAX_ASYNC_LLM` | 覆盖角色最大并发。未设置时继承 `MAX_ASYNC_LLM`。 |
-| `{ROLE}_LLM_TIMEOUT` | 覆盖角色 timeout。未设置时继承 `LLM_TIMEOUT`。 |
+| `{ROLE}_LLM_TIMEOUT` | 覆盖角色 timeout。未设置时继承 `LLM_TIMEOUT`；`0` 表示该角色使用 provider SDK 的默认超时。 |
 
 ## Provider 参数覆盖
 
@@ -95,6 +103,7 @@ VLM_GEMINI_LLM_TEMPERATURE=0.2
 | Provider | 基础参数前缀 | 角色参数示例 |
 | --- | --- | --- |
 | `openai` / `azure_openai` | `OPENAI_LLM_*` | `QUERY_OPENAI_LLM_REASONING_EFFORT` |
+| `openai_responses` | `OPENAI_RESPONSES_LLM_*`（独立命名空间，`OPENAI_LLM_*` 不生效） | `QUERY_OPENAI_RESPONSES_LLM_REASONING_EFFORT` |
 | `ollama` | `OLLAMA_LLM_*` | `EXTRACT_OLLAMA_LLM_NUM_PREDICT` |
 | `lollms` | 使用 Ollama 兼容参数集合 | `QUERY_OLLAMA_LLM_TEMPERATURE` |
 | `bedrock` | `BEDROCK_LLM_*` | `EXTRACT_BEDROCK_LLM_MAX_TOKENS` |
@@ -121,13 +130,14 @@ VLM_GEMINI_LLM_TEMPERATURE=0.2
 
 ```env
 LLM_BINDING=openai
-LLM_MODEL=gpt-5-mini
+LLM_MODEL=gpt-6.1-terra
 LLM_BINDING_HOST=https://api.openai.com/v1
 LLM_BINDING_API_KEY=your_api_key
-OPENAI_LLM_REASONING_EFFORT=minimal
+OPENAI_LLM_REASONING_EFFORT=none
 
-# QUERY 继承 host、API key、timeout、并发和 OPENAI_LLM_REASONING_EFFORT
-QUERY_LLM_MODEL=gpt-5
+# QUERY 继承 host、API key、timeout 和并发
+QUERY_LLM_MODEL=gpt-6.1-sol
+QUERY_OPENAI_LLM_REASONING_EFFORT=low
 ```
 
 ### 跨 provider 覆盖
@@ -136,7 +146,7 @@ QUERY_LLM_MODEL=gpt-5
 
 - 必须设置 `{ROLE}_LLM_MODEL`。
 - 非 Bedrock provider 必须设置 `{ROLE}_LLM_BINDING_API_KEY`。
-- 如果没有设置 `{ROLE}_LLM_BINDING_HOST`，LightRAG 会尝试使用该 provider 的默认 host。
+- 如果没有设置 `{ROLE}_LLM_BINDING_HOST`，LightRAG 使用该 provider 的默认 host，不会继承 `LLM_BINDING_HOST`，即使 `openai` 与 `openai_responses` 走同一个网关也是如此；每次回落到该默认值时启动都会记录一条 warning。
 - provider 参数不继承基础 provider options，而是从空配置开始，只叠加角色专属 provider options。
 
 示例：基础使用 Ollama，本地抽取；最终回答改用 OpenAI：
@@ -148,10 +158,10 @@ LLM_BINDING_HOST=http://localhost:11434
 OLLAMA_LLM_NUM_CTX=32768
 
 QUERY_LLM_BINDING=openai
-QUERY_LLM_MODEL=gpt-5-mini
+QUERY_LLM_MODEL=gpt-6.1-terra
 QUERY_LLM_BINDING_HOST=https://api.openai.com/v1
 QUERY_LLM_BINDING_API_KEY=your_openai_api_key
-QUERY_OPENAI_LLM_REASONING_EFFORT=minimal
+QUERY_OPENAI_LLM_REASONING_EFFORT=none
 ```
 
 跨 provider 时建议显式设置 `{ROLE}_LLM_BINDING_HOST`，避免默认 host 与基础 provider 的 endpoint 混淆。
@@ -168,7 +178,7 @@ Bedrock 不使用 `LLM_BINDING_API_KEY`，也不支持 `{ROLE}_LLM_BINDING_API_K
 
 ```env
 LLM_BINDING=openai
-LLM_MODEL=gpt-5-mini
+LLM_MODEL=gpt-6.1-terra
 LLM_BINDING_HOST=https://api.openai.com/v1
 LLM_BINDING_API_KEY=your_openai_api_key
 
@@ -188,6 +198,7 @@ EXTRACT_BEDROCK_LLM_MAX_TOKENS=2048
 | Provider | 角色级 host/base_url | 角色级 API key | 认证限制 |
 | --- | --- | --- | --- |
 | `openai` | 支持，通过 `{ROLE}_LLM_BINDING_HOST` 传给 OpenAI-compatible client。 | 支持 `{ROLE}_LLM_BINDING_API_KEY`，未设置时同 provider 继承基础 `LLM_BINDING_API_KEY`。 | 当前主要是 API key / Bearer 模式。 |
+| `openai_responses` | 同 `openai`；host 必须实现 `/v1/responses`。 | 同 `openai`。 | 同 `openai`。 |
 | `ollama` | 支持，通过 `{ROLE}_LLM_BINDING_HOST` 传给 Ollama client。 | 支持 `{ROLE}_LLM_BINDING_API_KEY`，未设置时同 provider 继承基础 key；底层未收到 key 时会再回退 `OLLAMA_API_KEY`。 | Bearer header。 |
 | `lollms` | 支持，通过 `{ROLE}_LLM_BINDING_HOST` 作为 `base_url`。 | 支持 `{ROLE}_LLM_BINDING_API_KEY`，未设置时同 provider 继承基础 key。 | Bearer header。 |
 | `azure_openai` | 支持，通过 `{ROLE}_LLM_BINDING_HOST` 作为 Azure endpoint。 | 支持 `{ROLE}_LLM_BINDING_API_KEY`，未设置时同 provider 继承基础 key，也可能回退 `AZURE_OPENAI_API_KEY`。 | `AZURE_OPENAI_API_VERSION` 是全局环境变量，不支持角色级覆盖。 |
@@ -202,16 +213,17 @@ EXTRACT_BEDROCK_LLM_MAX_TOKENS=2048
 
 ```env
 LLM_BINDING=openai
-LLM_MODEL=gpt-5-mini
+LLM_MODEL=gpt-6.1-terra
 LLM_BINDING_HOST=https://api.openai.com/v1
 LLM_BINDING_API_KEY=your_api_key
-OPENAI_LLM_REASONING_EFFORT=minimal
+OPENAI_LLM_REASONING_EFFORT=none
 
-QUERY_LLM_MODEL=gpt-5
+QUERY_LLM_MODEL=gpt-6.1-sol
+QUERY_OPENAI_LLM_REASONING_EFFORT=low
 QUERY_MAX_ASYNC_LLM=2
 ```
 
-`QUERY` 会继承基础 host、API key 和 `OPENAI_LLM_REASONING_EFFORT`。
+`QUERY` 会继承基础 host 和 API key，但将推理强度覆盖为 `low`，因为 GPT-6.1 Sol 不接受 `none`。
 
 ### 2. 同 provider 更换模型并调整参数
 
@@ -219,13 +231,13 @@ QUERY_MAX_ASYNC_LLM=2
 
 ```env
 LLM_BINDING=openai
-LLM_MODEL=gpt-5-mini
+LLM_MODEL=gpt-6.1-terra
 LLM_BINDING_HOST=https://api.openai.com/v1
 LLM_BINDING_API_KEY=your_api_key
-OPENAI_LLM_REASONING_EFFORT=minimal
+OPENAI_LLM_REASONING_EFFORT=none
 OPENAI_LLM_MAX_COMPLETION_TOKENS=4096
 
-QUERY_LLM_MODEL=gpt-5
+QUERY_LLM_MODEL=gpt-6.1-sol
 QUERY_OPENAI_LLM_REASONING_EFFORT=medium
 QUERY_OPENAI_LLM_MAX_COMPLETION_TOKENS=9000
 QUERY_LLM_TIMEOUT=240
@@ -235,7 +247,7 @@ QUERY_LLM_TIMEOUT=240
 
 适合所有角色都走 `openai` binding，但其中一些角色访问 OpenAI 官方接口，另一些角色访问本地 vLLM、SGLang 或 OpenRouter 等 OpenAI-compatible endpoint。下面的例子中：
 
-- `EXTRACT` 使用 OpenAI 官方 `gpt-5-mini`。
+- `EXTRACT` 使用 OpenAI 官方 `gpt-6.1-terra`。
 - `QUERY` 使用 OpenAI 官方 `gpt-5.4`，并使用单独的 OpenAI key。
 - `KEYWORD` 使用本地 vLLM 部署的 `Qwen3.5-35B-A3B`。
 
@@ -245,7 +257,7 @@ QUERY_LLM_TIMEOUT=240
 # have a valid OpenAI configuration.
 ###########################################################################
 LLM_BINDING=openai
-LLM_MODEL=gpt-5-mini
+LLM_MODEL=gpt-6.1-terra
 LLM_BINDING_HOST=https://api.openai.com/v1
 LLM_BINDING_API_KEY=your_extract_openai_api_key
 LLM_TIMEOUT=240
@@ -260,10 +272,10 @@ MAX_ASYNC_LLM=4
 # OPENAI_LLM_REASONING_EFFORT=none
 
 ###########################################################################
-# EXTRACT: OpenAI official API, gpt-5-mini
+# EXTRACT: OpenAI official API, gpt-6.1-terra
 ###########################################################################
 EXTRACT_LLM_BINDING=openai
-EXTRACT_LLM_MODEL=gpt-5-mini
+EXTRACT_LLM_MODEL=gpt-6.1-terra
 EXTRACT_LLM_BINDING_HOST=https://api.openai.com/v1
 EXTRACT_LLM_BINDING_API_KEY=your_extract_openai_api_key
 EXTRACT_OPENAI_LLM_REASONING_EFFORT=low
@@ -310,7 +322,7 @@ KEYWORD_LLM_TIMEOUT=60
 
 ```env
 LLM_BINDING=openai
-LLM_MODEL=gpt-5-mini
+LLM_MODEL=gpt-6.1-terra
 LLM_BINDING_HOST=https://api.openai.com/v1
 LLM_BINDING_API_KEY=your_openai_api_key
 OPENAI_LLM_REASONING_EFFORT=medium
@@ -332,7 +344,7 @@ KEYWORD_OLLAMA_LLM_NUM_CTX=32768
 VLM_PROCESS_ENABLE=true
 
 LLM_BINDING=openai
-LLM_MODEL=gpt-5-mini
+LLM_MODEL=gpt-6.1-terra
 LLM_BINDING_HOST=https://api.openai.com/v1
 LLM_BINDING_API_KEY=your_api_key
 
@@ -345,7 +357,7 @@ VLM_LLM_TIMEOUT=240
 
 如果 VLM 使用同一个 provider 和 key，可以省略 `VLM_LLM_BINDING_HOST` 与 `VLM_LLM_BINDING_API_KEY`。
 
-`VLM_PROCESS_ENABLE` 是多模态分析的总开关：设为 `false` 时，pipeline 会对每个多模态 item 输出 warning 并跳过，不调用 VLM；设为 `true` 时，生效的 VLM binding（设置了 `VLM_LLM_BINDING` 时取该值，否则取 `LLM_BINDING`）必须支持图片输入。当前支持视觉输入的 provider 包括：`openai`、`azure_openai`、`gemini`、`bedrock`、`ollama`、`anthropic`。`lollms` 无法接收图片输入，会在启动时直接报错。
+`VLM_PROCESS_ENABLE` 只控制图片/绘图分析；表格和公式无论其取值如何都由 `EXTRACT` role 分析。它不是跳过开关：文档带 `i` 选项且包含通过预过滤的图片时，`VLM_PROCESS_ENABLE=false` 或 VLM role 不可用都会让该文档失败，而不是跳过图片（见[失败与跳过](FileProcessingPipeline-zh.md#43-失败与跳过)）。设为 `true` 时，生效的 VLM binding（设置了 `VLM_LLM_BINDING` 时取该值，否则取 `LLM_BINDING`）必须支持图片输入。当前支持视觉输入的 provider 包括：`openai`、`openai_responses`、`azure_openai`、`gemini`、`bedrock`、`ollama`、`anthropic`。`lollms` 无法接收图片输入，会在启动时直接报错。
 
 ### 6. Bedrock 角色级 SigV4 凭证
 
@@ -353,7 +365,7 @@ VLM_LLM_TIMEOUT=240
 
 ```env
 LLM_BINDING=openai
-LLM_MODEL=gpt-5-mini
+LLM_MODEL=gpt-6.1-terra
 LLM_BINDING_HOST=https://api.openai.com/v1
 LLM_BINDING_API_KEY=your_openai_api_key
 

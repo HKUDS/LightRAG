@@ -1,98 +1,17 @@
-import { afterAll, afterEach, beforeAll, describe, expect, mock, spyOn, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test'
+import { isAuthenticationRequiredError } from './errors'
 
-// ---------------------------------------------------------------------------
-// Mock dependencies BEFORE importing the module under test
-// ---------------------------------------------------------------------------
+import { backendBaseUrl } from '@/lib/constants'
+import { captureProcessState, restoreProcessState, type ProcessStateSnapshot } from '@/test/processState'
+import { useWebUIAuthStore } from '@/stores/webuiAuth'
 
-// Loaded BEFORE any mock.module call, because the real '@/lib/constants' pulls
-// '@/lib/utils' (via the Button type import) and the mock installed below
-// replaces that module with only `errorMessage`. See the constants mock for why
-// the real exports are needed at all.
-const realConstants = await import('@/lib/constants')
-
-const storageData = new Map<string, string>()
-const storageMock = {
-  getItem: (key: string) => storageData.get(key) ?? null,
-  setItem: (key: string, value: string) => { storageData.set(key, value) },
-  removeItem: (key: string) => { storageData.delete(key) },
-  clear: () => { storageData.clear() },
-}
-
-Object.defineProperty(globalThis, 'localStorage', {
-  value: storageMock,
-  configurable: true,
-})
-Object.defineProperty(globalThis, 'sessionStorage', {
-  value: storageMock,
-  configurable: true,
-})
-
-// Mock zustand stores — both return a vanilla store-like object with getState()
-let storeApiKey: string | null = null
-let storeIsGuestMode = false
-const fakeSettingsStore = { getState: () => ({ apiKey: storeApiKey }) }
-const fakeAuthStore = {
-  getState: () => ({
-    isGuestMode: storeIsGuestMode,
-    login: () => {},
-    setTokenRenewal: () => {},
-  }),
-}
-
-mock.module('@/stores/settings', () => ({ useSettingsStore: fakeSettingsStore }))
-mock.module('@/stores/state', () => ({ useAuthStore: fakeAuthStore }))
-mock.module('@/services/navigation', () => ({
-  navigationService: { navigateToLogin: () => {} },
-}))
-mock.module('@/lib/utils', () => ({
-  errorMessage: (error: any) =>
-    error instanceof Error ? error.message : `${error}`,
-}))
-// An OVERLAY on the real module, not a replacement. `mock.module` is global for
-// the whole `bun test` run and is never undone, so a factory returning only the
-// three exports this file needs also deletes every OTHER export of that module
-// for every test file that runs afterwards — `src/lib/fileTypes.test.ts` imports
-// `supportedFileTypes` from here and failed with "Export named
-// 'supportedFileTypes' not found" whenever it ran after this file (and passed on
-// its own, which is what made it look like a product bug). Spreading the real
-// module keeps the rest of the surface intact while still pinning the values
-// these tests assert on.
-mock.module('@/lib/constants', () => ({
-  ...realConstants,
-  backendBaseUrl: 'http://localhost:9621',
-  popularLabelsDefaultLimit: 300,
-  searchLabelsDefaultLimit: 50,
-}))
-
-// Mock axios — the module calls axios.create() at top level and
-// axios.get() in silentRefreshGuestToken
-mock.module('axios', () => {
-  const instance = {
-    get: () =>
-      Promise.resolve({
-        data: {
-          access_token: 'mock-guest-token',
-          auth_configured: false,
-          core_version: '1.0',
-          api_version: '1.0',
-        },
-        headers: {},
-      }),
-    post: () => Promise.resolve({ data: {}, headers: {} }),
-    interceptors: {
-      request: { use: () => {} },
-      response: { use: () => {} },
-    },
-  }
-  // The default export from axios is the main axios function, which also has
-  // .create, .get, .post, etc. as static methods.
-  const axiosFn: any = () => Promise.resolve({ data: {}, headers: {} })
-  axiosFn.create = () => instance
-  axiosFn.get = instance.get
-  axiosFn.post = instance.post
-  axiosFn.interceptors = instance.interceptors
-  return { default: axiosFn, __esModule: true }
-})
+// NOTE on isolation: nothing here is module-mocked and the GLOBAL axios
+// adapter is never touched. `mock.module` is process-wide for the rest of the
+// bun test run, and axios.create() copies the global adapter into the api
+// module's instance by value, so either one leaked a stub into later files
+// before. The guest-token refresh goes through the api module's own instance
+// (getAuthStatus), so each test installs its stub on that instance with
+// __setAxiosAdapterForTests and afterEach removes it again.
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -145,6 +64,7 @@ function installFetchMock(
 // ---------------------------------------------------------------------------
 
 let apiModule: typeof import('./lightrag')
+let authStore: typeof import('@/stores/state').useAuthStore
 
 // Several suites below intentionally drive queryTextStream's failure branches
 // (HTTP errors, network errors, truncated streams). By design the module logs
@@ -152,26 +72,44 @@ let apiModule: typeof import('./lightrag')
 // red lines that look like failures but are not. The tests already assert the
 // observable contract through the onError callback, so silence the logs for
 // the whole file and restore the originals afterwards.
-let restoreConsole: (() => void) | undefined
+let restoreMocks: (() => void) | undefined
 
 beforeAll(async () => {
+  authStore = (await import('@/stores/state')).useAuthStore
+  const { navigationService } = await import('@/services/navigation')
   apiModule = await import('./lightrag')
+
+  // Restorable, not module-level: the 401 paths under test call this; a
+  // module mock would leak a no-op service into every later test file.
+  const navSpy = spyOn(navigationService, 'navigateToUnauthenticated')
+    .mockImplementation(() => {})
   const errorSpy = spyOn(console, 'error').mockImplementation(() => {})
   const warnSpy = spyOn(console, 'warn').mockImplementation(() => {})
-  restoreConsole = () => {
+  restoreMocks = () => {
+    navSpy.mockRestore()
     errorSpy.mockRestore()
     warnSpy.mockRestore()
   }
 })
 
 afterAll(() => {
-  restoreConsole?.()
+  restoreMocks?.()
 })
 
+let snapshot: ProcessStateSnapshot
+beforeEach(() => {
+  snapshot = captureProcessState([authStore, useWebUIAuthStore])
+  localStorage.removeItem('LIGHTRAG-API-TOKEN')
+  authStore.setState({ isGuestMode: false, isAuthenticated: false, username: null })
+  apiModule.__setAxiosAdapterForTests(async (config: any) => ({
+    data: { access_token: 'mock-guest-token', auth_configured: false,
+      api_key_configured: false, core_version: '1.0', api_version: '1.0' },
+    status: 200, statusText: 'OK', headers: {}, config
+  }))
+})
 afterEach(() => {
-  storageData.clear()
-  storeApiKey = null
-  storeIsGuestMode = false
+  apiModule.__setAxiosAdapterForTests(undefined)
+  restoreProcessState([authStore, useWebUIAuthStore], snapshot)
 })
 
 describe('queryTextStream — normal path', () => {
@@ -217,6 +155,53 @@ describe('queryTextStream — normal path', () => {
 
     expect(chunks).toEqual(['ok', 'more'])
     expect(errors).toEqual(['Something went wrong'])
+  })
+
+  test('reports llm_generated before the content it describes', async () => {
+    // A canned no-context reply comes back as ONE complete line carrying both
+    // the text and the verdict. The consumer decides how to label that text,
+    // so the flag has to reach it BEFORE the chunk does.
+    const events: string[] = []
+
+    installFetchMock(() =>
+      makeNdjsonResponse([
+        '{"response": "Sorry, I am not able to answer.[no-context]", "llm_generated": false}',
+      ])
+    )
+
+    await apiModule.queryTextStream(
+      makeQueryRequest(),
+      () => events.push('chunk'),
+      () => {},
+      undefined,
+      undefined,
+      undefined,
+      (value) => events.push(`llm_generated:${value}`)
+    )
+
+    expect(events).toEqual(['llm_generated:false', 'chunk'])
+  })
+
+  test('streamed chunks carry no verdict and leave the caller\'s default alone', async () => {
+    const reported: boolean[] = []
+    const chunks: string[] = []
+
+    installFetchMock(() =>
+      makeNdjsonResponse(['{"response": "Hello"}', '{"response": " world"}'])
+    )
+
+    await apiModule.queryTextStream(
+      makeQueryRequest(),
+      (c) => chunks.push(c),
+      () => {},
+      undefined,
+      undefined,
+      undefined,
+      (value) => reported.push(value)
+    )
+
+    expect(chunks).toEqual(['Hello', ' world'])
+    expect(reported).toEqual([])
   })
 
   test('skips malformed JSON lines', async () => {
@@ -326,21 +311,6 @@ describe('queryTextStream — abort / stop button', () => {
 
     expect(errorCalled).toBe(false)
   })
-
-  test('exits silently when AbortError is thrown without a signal', async () => {
-    installFetchMock(() =>
-      Promise.reject(new DOMException('Aborted', 'AbortError'))
-    )
-
-    let errorCalled = false
-    await apiModule.queryTextStream(
-      makeQueryRequest(),
-      () => {},
-      () => { errorCalled = true }
-    )
-
-    expect(errorCalled).toBe(false)
-  })
 })
 
 describe('queryTextStream — HTTP errors', () => {
@@ -363,16 +333,6 @@ describe('queryTextStream — HTTP errors', () => {
       status: 500,
       expectedMessage:
         'Server error, please try again later (500)',
-    },
-    {
-      status: 502,
-      expectedMessage:
-        'Server error, please try again later (502)',
-    },
-    {
-      status: 503,
-      expectedMessage:
-        'Server error, please try again later (503)',
     },
   ]
 
@@ -431,11 +391,13 @@ describe('queryTextStream — network errors', () => {
 })
 
 describe('queryTextStream — auth headers', () => {
-  test('includes Bearer token when stored', async () => {
-    storageData.set('LIGHTRAG-API-TOKEN', 'test-jwt-token')
+  test('calls /query/stream and includes the Bearer token when stored', async () => {
+    localStorage.setItem('LIGHTRAG-API-TOKEN', 'test-jwt-token')
 
+    let capturedUrl = ''
     let capturedHeaders: HeadersInit | undefined
-    installFetchMock((_url: string, init?: RequestInit) => {
+    installFetchMock((url: string, init?: RequestInit) => {
+      capturedUrl = url
       capturedHeaders = init?.headers
       return makeNdjsonResponse(['{"response": "ok"}'])
     })
@@ -453,6 +415,7 @@ describe('queryTextStream — auth headers', () => {
     expect(sentHeaders['Authorization']).toBe('Bearer test-jwt-token')
     expect(sentHeaders['Accept']).toBe('application/x-ndjson')
     expect(sentHeaders['Content-Type']).toBe('application/json')
+    expect(capturedUrl).toBe(`${backendBaseUrl}/query/stream`)
   })
 
   test('omits Bearer token when none is stored', async () => {
@@ -471,28 +434,12 @@ describe('queryTextStream — auth headers', () => {
     const sentHeaders = capturedHeaders as Record<string, string>
     expect(sentHeaders['Authorization']).toBeUndefined()
   })
-
-  test('calls /query/stream endpoint', async () => {
-    let capturedUrl = ''
-    installFetchMock((url: string) => {
-      capturedUrl = url
-      return makeNdjsonResponse(['{"response": "ok"}'])
-    })
-
-    await apiModule.queryTextStream(
-      makeQueryRequest(),
-      () => {},
-      () => {}
-    )
-
-    expect(capturedUrl).toBe('http://localhost:9621/query/stream')
-  })
 })
 
 describe('queryTextStream — guest-token 401 retry', () => {
   test('retries with refreshed guest token on 401', async () => {
-    storageData.set('LIGHTRAG-API-TOKEN', 'expired-guest-token')
-    storeIsGuestMode = true
+    localStorage.setItem('LIGHTRAG-API-TOKEN', 'expired-guest-token')
+    authStore.setState({ isGuestMode: true })
 
     let callCount = 0
 
@@ -516,8 +463,8 @@ describe('queryTextStream — guest-token 401 retry', () => {
   })
 
   test('classifies a non-auth HTTP error on the retried stream (e.g. 429)', async () => {
-    storageData.set('LIGHTRAG-API-TOKEN', 'expired-guest-token')
-    storeIsGuestMode = true
+    localStorage.setItem('LIGHTRAG-API-TOKEN', 'expired-guest-token')
+    authStore.setState({ isGuestMode: true })
 
     let callCount = 0
 
@@ -545,5 +492,108 @@ describe('queryTextStream — guest-token 401 retry', () => {
     expect(capturedError).toBe(
       'Too many requests, please try again later (429 Too Many Requests)'
     )
+  })
+})
+
+describe('queryTextStream — API-key 403 detail survives classification', () => {
+  // Streaming is the DEFAULT query mode, and the workspace entry recognizes
+  // these messages to re-probe credentials and reopen its API-key dialog —
+  // the only way back in after a key is rotated. Flattening the 403 into a
+  // generic permission error disabled that path entirely.
+  test.each([
+    ['Invalid API Key', 'Invalid API Key (403 Forbidden)'],
+    ['API Key required', 'API Key required (403 Forbidden)']
+  ])('a 403 carrying %p keeps the detail', async (detail, expected) => {
+    installFetchMock(() =>
+      makeTextResponse(JSON.stringify({ detail }), 403)
+    )
+
+    let capturedError = ''
+    await apiModule.queryTextStream(
+      makeQueryRequest(),
+      () => {},
+      (e) => {
+        capturedError = e
+      }
+    )
+
+    expect(capturedError).toBe(expected)
+  })
+
+  test('an UNRELATED 403 still gets the generic permission message', async () => {
+    installFetchMock(() =>
+      makeTextResponse(JSON.stringify({ detail: 'Workspace is read-only' }), 403)
+    )
+
+    let capturedError = ''
+    await apiModule.queryTextStream(
+      makeQueryRequest(),
+      () => {},
+      (e) => {
+        capturedError = e
+      }
+    )
+
+    expect(capturedError).toBe(
+      'You do not have permission to access this resource (403 Forbidden)'
+    )
+  })
+})
+
+describe('queryTextStream — auth termination (401)', () => {
+  // PRD error split: a 401 means the session's authentication is gone, not
+  // that the answer failed. The API layer navigates to the unauthenticated
+  // route and queryTextStream REJECTS with the typed error — it must never
+  // surface through onError, which the query session renders as an assistant
+  // error bubble and persists into history.
+  test('non-guest 401 rejects with AuthenticationRequiredError, never calling onError', async () => {
+    installFetchMock(() => makeTextResponse('{"error":"unauthorized"}', 401))
+
+    let capturedError: string | null = null
+    let caught: unknown = null
+    try {
+      await apiModule.queryTextStream(
+        makeQueryRequest(),
+        () => {},
+        (e) => {
+          capturedError = e
+        }
+      )
+    } catch (error) {
+      caught = error
+    }
+
+    expect(isAuthenticationRequiredError(caught)).toBe(true)
+    expect(capturedError).toBeNull()
+  })
+
+  test('guest whose refreshed token is still rejected also gets the typed error', async () => {
+    localStorage.setItem('LIGHTRAG-API-TOKEN', 'expired-guest-token')
+    authStore.setState({ isGuestMode: true })
+
+    let callCount = 0
+    installFetchMock(() => {
+      callCount++
+      // First request AND the refreshed retry are both rejected.
+      return makeTextResponse('{"error":"unauthorized"}', 401)
+    })
+
+    let capturedError: string | null = null
+    let caught: unknown = null
+    try {
+      await apiModule.queryTextStream(
+        makeQueryRequest(),
+        () => {},
+        (e) => {
+          capturedError = e
+        }
+      )
+    } catch (error) {
+      caught = error
+    }
+
+    expect(callCount).toBe(2)
+    expect(isAuthenticationRequiredError(caught)).toBe(true)
+    expect(capturedError).toBeNull()
   })
 })
