@@ -529,12 +529,29 @@ def test_the_public_init_table_documents_every_storage_selection():
             f"LightRAG Init Parameters table"
         )
 
-    # ``config_dir`` is no longer a constructor parameter: the table must not
-    # advertise a setting that raises TypeError.
-    assert "| **config_dir** |" not in table, (
-        "config_dir was removed from LightRAG but the Init Parameters table "
-        "still documents it"
-    )
+    # Every row must be a constructor parameter (``config_dir`` and the
+    # node2vec settings were removed and raise TypeError), every storage it
+    # lists must be one the constructor accepts, and a numeric default must
+    # be the field's real default.
+    import inspect
+    import re
+
+    from lightrag.kg import STORAGE_IMPLEMENTATIONS
+
+    params = inspect.signature(LightRAG).parameters
+    section = table.split("## LightRAG Init Parameters", 1)[1].split("\n## ", 1)[0]
+    rows = re.findall(r"^\| \*\*([a-z][a-z0-9_]*)\*\* \|(.*)$", section, re.MULTILINE)
+    assert len(rows) > 20
+    for name, rest in rows:
+        assert name in params, f"Init Parameters table documents unknown {name!r}"
+        if name.endswith("_storage"):
+            supported = re.search(r"Supported types: ([^.;|]*)", rest).group(1)
+            allowed = STORAGE_IMPLEMENTATIONS[name.upper()]["implementations"]
+            for backend in re.findall(r"`(\w+)`", supported):
+                assert backend in allowed, f"{name} lists unsupported {backend}"
+        default = re.match(r"\s*`(\d+)`", rest.rsplit("|", 2)[-2])
+        if default and isinstance(params[name].default, int):
+            assert int(default.group(1)) == params[name].default, name
 
     # Document the Redis exception alongside the ordinary inherited default.
     row = next(line for line in table.splitlines() if "| **config_storage** |" in line)
