@@ -3437,6 +3437,129 @@ async def _merge_edges_then_upsert(
         else:  # In FIFO mode, keep all edges - truncation happens at source_ids level only
             edges_data = list(edges_data)
 
+        async def merge_endpoints(edge_description: str, edge_file_path: str) -> None:
+            """Record the incoming chunks for each endpoint before returning the edge."""
+            entity_limit = global_config.get("max_source_ids_per_entity")
+            for name in (src_id, tgt_id):
+                existing_node = await knowledge_graph_inst.get_node(name)
+                tracking_changed = False
+                if existing_node is None:
+                    endpoint_chunks = full_source_ids
+                    node_data = {
+                        "entity_id": name,
+                        "description": edge_description,
+                        "entity_type": "UNKNOWN",
+                        "file_path": edge_file_path,
+                        "created_at": int(time.time()),
+                        "truncate": "",
+                    }
+                else:
+                    node_data = existing_node
+                    row = None
+                    if entity_chunks_storage is not None:
+                        row = await entity_chunks_storage.get_by_id(name)
+                    # An empty tracking row is authoritative. Only this batch's
+                    # records attest the endpoint anew, even when the edge is capped.
+                    if has_chunk_tracking_row(row):
+                        baseline = row["chunk_ids"]
+                    else:
+                        previous = existing_node.get("source_id")
+                        baseline = previous.split(GRAPH_FIELD_SEP) if previous else []
+                    endpoint_chunks = merge_source_ids(baseline, new_source_ids)
+                    if (
+                        entity_chunks_storage is not None
+                        and endpoint_chunks != baseline
+                    ):
+                        await entity_chunks_storage.upsert(
+                            {
+                                name: {
+                                    "chunk_ids": endpoint_chunks,
+                                    "count": len(endpoint_chunks),
+                                }
+                            }
+                        )
+                        tracking_changed = True
+
+                endpoint_source_id = GRAPH_FIELD_SEP.join(
+                    apply_source_ids_limit(
+                        endpoint_chunks,
+                        entity_limit,
+                        limit_method,
+                        identifier=f"`{name}`",
+                    )
+                )
+                update_node = (
+                    existing_node is None
+                    or endpoint_source_id != existing_node.get("source_id", "")
+                )
+                if update_node:
+                    node_data = {**node_data, "source_id": endpoint_source_id}
+                    # Verify vector content before publishing the corresponding node.
+                    if entity_vdb is not None:
+                        content = _truncate_vdb_content(
+                            f"{name}\n{node_data.get('description', '')}",
+                            global_config,
+                            f"entity:{name}",
+                        )
+                        vdb_data = {
+                            compute_mdhash_id(name, prefix="ent-"): {
+                                "content": content,
+                                "entity_name": name,
+                                "source_id": endpoint_source_id,
+                                "entity_type": node_data.get("entity_type", "UNKNOWN"),
+                                "file_path": node_data.get(
+                                    "file_path", "unknown_source"
+                                ),
+                            }
+                        }
+                    await knowledge_graph_inst.upsert_node(name, node_data=node_data)
+                    if (
+                        existing_node is None
+                        and entity_chunks_storage is not None
+                        and endpoint_chunks
+                    ):
+                        await entity_chunks_storage.upsert(
+                            {
+                                name: {
+                                    "chunk_ids": endpoint_chunks,
+                                    "count": len(endpoint_chunks),
+                                }
+                            }
+                        )
+                    if entity_vdb is not None:
+                        await safe_vdb_operation_with_exception(
+                            operation=lambda payload=vdb_data: entity_vdb.upsert(
+                                payload
+                            ),
+                            operation_name="added_entity_upsert"
+                            if existing_node is None
+                            else "existing_entity_update",
+                            entity_name=f"{name} [relation:{relation_key}]",
+                            max_retries=3,
+                            retry_delay=0.1,
+                            timeout_seconds=_get_relationship_vdb_timeout_seconds(
+                                global_config
+                            ),
+                            log_start=False,
+                            success_log_threshold_seconds=5.0,
+                        )
+
+                if existing_node is None and added_entities is not None:
+                    added_entities.append(
+                        {
+                            "entity_name": name,
+                            "entity_type": "UNKNOWN",
+                            "description": edge_description,
+                            "source_id": endpoint_source_id,
+                            "file_path": edge_file_path,
+                            "created_at": node_data["created_at"],
+                        }
+                    )
+                elif existing_node is not None and (tracking_changed or update_node):
+                    message = f"Chunks appended from relation: `{name}`"
+                    logger.info(message)
+                    status_logger.log(message)
+
         # 5. Check if we need to skip summary due to source_ids limit
         if (
             limit_method == SOURCE_IDS_LIMIT_METHOD_KEEP
@@ -3448,8 +3571,11 @@ async def _merge_edges_then_upsert(
                     f"Skipped `{src_id}`~`{tgt_id}`: KEEP old chunks "
                     f"{len(existing_full_source_ids)}/{len(full_source_ids)} (limit {max_source_limit})"
                 )
-                existing_edge_data = dict(already_edge)
-                return existing_edge_data
+                await merge_endpoints(
+                    already_edge.get("description", ""),
+                    already_edge.get("file_path", ""),
+                )
+                return dict(already_edge)
             else:
                 logger.error(
                     f"Internal Error: already_node missing for `{src_id}`~`{tgt_id}`"
@@ -3670,219 +3796,7 @@ async def _merge_edges_then_upsert(
         else:
             logger.debug(status_message)
 
-        # 11. Update both graph and vector db.
-        for need_insert_id in [src_id, tgt_id]:
-            # Optimization: Use get_node instead of has_node + get_node
-            existing_node = await knowledge_graph_inst.get_node(need_insert_id)
-
-            if existing_node is None:
-                # Node doesn't exist - create new node
-                node_created_at = int(time.time())
-                node_data = {
-                    "entity_id": need_insert_id,
-                    "source_id": source_id,
-                    "description": description,
-                    "entity_type": "UNKNOWN",
-                    "file_path": file_path,
-                    "created_at": node_created_at,
-                    "truncate": "",
-                }
-
-                # Construct and verify the VDB payload BEFORE the first
-                # graph mutation: if truncation fails (a deterministic,
-                # non-retryable content-shape problem), nothing has been
-                # written yet. The actual VDB I/O call still happens after
-                # the graph write below.
-                vdb_data = None
-                if entity_vdb is not None:
-                    entity_vdb_id = compute_mdhash_id(need_insert_id, prefix="ent-")
-                    entity_content = _truncate_vdb_content(
-                        f"{need_insert_id}\n{description}",
-                        global_config,
-                        f"entity:{need_insert_id}",
-                    )
-                    vdb_data = {
-                        entity_vdb_id: {
-                            "content": entity_content,
-                            "entity_name": need_insert_id,
-                            "source_id": source_id,
-                            "entity_type": "UNKNOWN",
-                            "file_path": file_path,
-                        }
-                    }
-
-                await knowledge_graph_inst.upsert_node(
-                    need_insert_id, node_data=node_data
-                )
-
-                # Update entity_chunks_storage for the newly created entity
-                if entity_chunks_storage is not None:
-                    chunk_ids = [chunk_id for chunk_id in full_source_ids if chunk_id]
-                    if chunk_ids:
-                        await entity_chunks_storage.upsert(
-                            {
-                                need_insert_id: {
-                                    "chunk_ids": chunk_ids,
-                                    "count": len(chunk_ids),
-                                }
-                            }
-                        )
-
-                if entity_vdb is not None:
-                    await safe_vdb_operation_with_exception(
-                        operation=lambda payload=vdb_data: entity_vdb.upsert(payload),
-                        operation_name="added_entity_upsert",
-                        entity_name=f"{need_insert_id} [relation:{relation_key}]",
-                        max_retries=3,
-                        retry_delay=0.1,
-                        timeout_seconds=_get_relationship_vdb_timeout_seconds(
-                            global_config
-                        ),
-                        log_start=False,
-                        success_log_threshold_seconds=5.0,
-                    )
-
-                # Track entities added during edge processing
-                if added_entities is not None:
-                    added_entities.append(
-                        {
-                            "entity_name": need_insert_id,
-                            "entity_type": "UNKNOWN",
-                            "description": description,
-                            "source_id": source_id,
-                            "file_path": file_path,
-                            "created_at": node_created_at,
-                        }
-                    )
-            else:
-                # Node exists - update its source_ids by merging with new source_ids
-                updated = False  # Track if any update occurred
-
-                # 1. Get existing full source_ids from entity_chunks_storage
-                existing_full_source_ids = []
-                has_tracking_row = False
-                if entity_chunks_storage is not None:
-                    stored_chunks = await entity_chunks_storage.get_by_id(
-                        need_insert_id
-                    )
-                    # Row presence by schema, never list truthiness (see
-                    # has_chunk_tracking_row): a present-but-empty row is
-                    # authoritative and must NOT be reseeded from the graph
-                    # node's possibly-stale source_id.
-                    has_tracking_row = has_chunk_tracking_row(stored_chunks)
-                    if has_tracking_row:
-                        existing_full_source_ids = [
-                            chunk_id
-                            for chunk_id in stored_chunks.get("chunk_ids", [])
-                            if chunk_id
-                        ]
-
-                # If no tracking row exists at all, fall back to graph database
-                if not has_tracking_row:
-                    if existing_node.get("source_id"):
-                        existing_full_source_ids = existing_node["source_id"].split(
-                            GRAPH_FIELD_SEP
-                        )
-
-                # 2. Merge with new source_ids from this relationship
-                new_source_ids_from_relation = [
-                    chunk_id for chunk_id in source_ids if chunk_id
-                ]
-                merged_full_source_ids = merge_source_ids(
-                    existing_full_source_ids, new_source_ids_from_relation
-                )
-
-                # 3. Save merged full list to entity_chunks_storage (conditional)
-                if (
-                    entity_chunks_storage is not None
-                    and merged_full_source_ids != existing_full_source_ids
-                ):
-                    updated = True
-                    await entity_chunks_storage.upsert(
-                        {
-                            need_insert_id: {
-                                "chunk_ids": merged_full_source_ids,
-                                "count": len(merged_full_source_ids),
-                            }
-                        }
-                    )
-
-                # 4. Apply source_ids limit for graph and vector db
-                limit_method = global_config.get(
-                    "source_ids_limit_method", SOURCE_IDS_LIMIT_METHOD_KEEP
-                )
-                max_source_limit = global_config.get("max_source_ids_per_entity")
-                limited_source_ids = apply_source_ids_limit(
-                    merged_full_source_ids,
-                    max_source_limit,
-                    limit_method,
-                    identifier=f"`{need_insert_id}`",
-                )
-
-                # 5. Update graph database and vector database with limited source_ids (conditional)
-                limited_source_id_str = GRAPH_FIELD_SEP.join(limited_source_ids)
-
-                if limited_source_id_str != existing_node.get("source_id", ""):
-                    updated = True
-                    updated_node_data = {
-                        **existing_node,
-                        "source_id": limited_source_id_str,
-                    }
-
-                    # Construct and verify the VDB payload BEFORE the first
-                    # graph mutation: if truncation fails, nothing has been
-                    # written yet. The actual VDB I/O call still happens
-                    # after the graph write below.
-                    vdb_data = None
-                    if entity_vdb is not None:
-                        entity_vdb_id = compute_mdhash_id(need_insert_id, prefix="ent-")
-                        entity_content = _truncate_vdb_content(
-                            f"{need_insert_id}\n{existing_node.get('description', '')}",
-                            global_config,
-                            f"entity:{need_insert_id}",
-                        )
-                        vdb_data = {
-                            entity_vdb_id: {
-                                "content": entity_content,
-                                "entity_name": need_insert_id,
-                                "source_id": limited_source_id_str,
-                                "entity_type": existing_node.get(
-                                    "entity_type", "UNKNOWN"
-                                ),
-                                "file_path": existing_node.get(
-                                    "file_path", "unknown_source"
-                                ),
-                            }
-                        }
-
-                    await knowledge_graph_inst.upsert_node(
-                        need_insert_id, node_data=updated_node_data
-                    )
-
-                    # Update vector database
-                    if entity_vdb is not None:
-                        await safe_vdb_operation_with_exception(
-                            operation=lambda payload=vdb_data: entity_vdb.upsert(
-                                payload
-                            ),
-                            operation_name="existing_entity_update",
-                            entity_name=f"{need_insert_id} [relation:{relation_key}]",
-                            max_retries=3,
-                            retry_delay=0.1,
-                            timeout_seconds=_get_relationship_vdb_timeout_seconds(
-                                global_config
-                            ),
-                            log_start=False,
-                            success_log_threshold_seconds=5.0,
-                        )
-
-                # 6. Log once at the end if any update occurred
-                if updated:
-                    status_message = (
-                        f"Chunks appended from relation: `{need_insert_id}`"
-                    )
-                    logger.info(status_message)
-                    status_logger.log(status_message)
+        await merge_endpoints(description, file_path)
 
         edge_created_at = int(time.time())
 

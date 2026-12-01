@@ -766,7 +766,7 @@ def _run_sync(
 _REFERENCE_CARRYING_CACHE_TYPES: frozenset[str] = frozenset({"extract"})
 
 
-def _custom_kg_chunk_ids(source_id: Any) -> list[str]:
+def _real_graph_chunk_ids(source_id: Any) -> list[str]:
     """Split a stored ``source_id`` into real chunk ids, dropping the
     no-source placeholders (``UNKNOWN`` / ``manual_creation``)."""
     if not isinstance(source_id, str):
@@ -778,20 +778,15 @@ def _custom_kg_chunk_ids(source_id: Any) -> list[str]:
     ]
 
 
-def _custom_kg_tracking_baseline(stored_row: Any, existing_source_id: Any) -> list[str]:
-    """The chunk list an ``ainsert_custom_kg`` write merges its chunk into.
-
-    The tracking row is authoritative whenever it is present, even empty; the
-    graph object's ``source_id`` is the baseline only when no row exists, the
-    same order the pipeline merge and the purge read them in.
-    """
+def _tracked_chunk_ids(stored_row: Any, existing_source_id: Any) -> list[str]:
+    """Use the tracking row, including an empty one, before graph provenance."""
     if has_chunk_tracking_row(stored_row):
         return [
             chunk_id
             for chunk_id in stored_row["chunk_ids"]
             if chunk_id and chunk_id not in RELATION_NO_EVIDENCE_SOURCE_IDS
         ]
-    return _custom_kg_chunk_ids(existing_source_id)
+    return _real_graph_chunk_ids(existing_source_id)
 
 
 def _merge_custom_kg_file_paths(
@@ -5716,9 +5711,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     def _merge_tracking(
                         stored_row: Any, stored_source_id: Any, new_ids: list[str]
                     ) -> tuple[list[str], bool]:
-                        baseline = _custom_kg_tracking_baseline(
-                            stored_row, stored_source_id
-                        )
+                        baseline = _tracked_chunk_ids(stored_row, stored_source_id)
                         full = merge_source_ids(baseline, new_ids)
                         changed = bool(full) and (
                             not has_chunk_tracking_row(stored_row) or full != baseline
@@ -5728,7 +5721,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     # Every chunk this call attributes to each entity: its own
                     # declaration first, then each relationship naming it.
                     entity_new_ids: dict[str, list[str]] = {
-                        name: _custom_kg_chunk_ids(node_data["source_id"])
+                        name: _real_graph_chunk_ids(node_data["source_id"])
                         for name, node_data in entity_nodes
                     }
                     first_relation_source: dict[str, str] = {}
@@ -5738,7 +5731,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                             relationship_data["tgt_id"],
                         ):
                             entity_new_ids.setdefault(name, []).extend(
-                                _custom_kg_chunk_ids(relationship_data["source_id"])
+                                _real_graph_chunk_ids(relationship_data["source_id"])
                             )
                             first_relation_source.setdefault(
                                 name, relationship_data["source_id"]
@@ -5838,7 +5831,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         full, changed = _merge_tracking(
                             relation_rows.get(row_key),
                             stored_edge.get("source_id") if stored_edge else None,
-                            _custom_kg_chunk_ids(relationship_data["source_id"]),
+                            _real_graph_chunk_ids(relationship_data["source_id"]),
                         )
                         if changed:
                             relation_tracking[row_key] = {
@@ -7706,6 +7699,66 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         return rebuild_report
 
+    async def _surviving_endpoint_chunks(
+        self, endpoints: set[str], deleted_chunks: set[str]
+    ) -> dict[str, list[str]]:
+        """Stored chunks that the incident edges of ``endpoints`` still cite.
+
+        A purge calls this for the entities it is about to delete: an edge
+        that keeps a live chunk needs both of its endpoints. The rule and its
+        residue are *Endpoints kept by their edges* in
+        docs/design/PurgeRecoveryContract.md.
+        """
+        incident = await self.chunk_entity_relation_graph.get_nodes_edges_batch(
+            list(endpoints)
+        )
+        pairs = sorted(
+            {tuple(sorted(pair)) for edges in incident.values() for pair in edges}
+        )
+        if not pairs:
+            return {}
+
+        tracking = await self.relation_chunks.get_by_ids(
+            [make_relation_chunk_key(src, tgt) for src, tgt in pairs]
+        )
+        # Legacy relations can have graph provenance but no tracking row.
+        # A present, empty row still wins over the graph's capped source_id.
+        untracked = [
+            {"src": src, "tgt": tgt}
+            for (src, tgt), row in zip(pairs, tracking, strict=True)
+            if not has_chunk_tracking_row(row)
+        ]
+        graph_edges = (
+            await self.chunk_entity_relation_graph.get_edges_batch(untracked)
+            if untracked
+            else {}
+        )
+        cited: dict[str, list[str]] = {}
+        for pair, row in zip(pairs, tracking, strict=True):
+            source_id = (graph_edges.get(pair) or {}).get("source_id")
+            remaining = [
+                chunk_id
+                for chunk_id in _tracked_chunk_ids(row, source_id)
+                if chunk_id not in deleted_chunks
+            ]
+            for name in endpoints.intersection(pair):
+                cited[name] = merge_source_ids(cited.get(name, []), remaining)
+
+        # A tracking row can name a chunk that is gone; only a stored chunk
+        # supports an endpoint.
+        chunk_ids = list(dict.fromkeys(c for ids in cited.values() for c in ids))
+        if not chunk_ids:
+            return {}
+        stored = await self.text_chunks.get_by_ids(chunk_ids)
+        live = {
+            chunk_id for chunk_id, chunk in zip(chunk_ids, stored, strict=True) if chunk
+        }
+        return {
+            name: kept
+            for name, ids in cited.items()
+            if (kept := [chunk_id for chunk_id in ids if chunk_id in live])
+        }
+
     async def _purge_derived_kg_contributions(
         self,
         doc_id: str,
@@ -7762,13 +7815,6 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         kept_without_source: list[str] = []
 
         try:
-            if candidate_entities is None:
-                doc_entities_data = await self.full_entities.get_by_id(doc_id)
-                candidate_entities = (
-                    doc_entities_data["entity_names"]
-                    if doc_entities_data and "entity_names" in doc_entities_data
-                    else []
-                )
             if candidate_relations is None:
                 doc_relations_data = await self.full_relations.get_by_id(doc_id)
                 candidate_relations = (
@@ -7776,6 +7822,21 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     if doc_relations_data and "relation_pairs" in doc_relations_data
                     else []
                 )
+
+            if candidate_entities is None:
+                doc_entities_data = await self.full_entities.get_by_id(doc_id)
+                entity_names = (
+                    doc_entities_data["entity_names"]
+                    if doc_entities_data and "entity_names" in doc_entities_data
+                    else []
+                )
+                # Migrated anchors can name an endpoint only in full_relations.
+                # Its own tracking still decides whether to remove or rebuild it.
+                names = dict.fromkeys(entity_names)
+                names.update(
+                    (name, None) for pair in candidate_relations for name in pair
+                )
+                candidate_entities = list(names)
 
             # Union the anchor-independent extras (order-preserving dedup).
             if extra_candidate_entities:
@@ -7895,6 +7956,18 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 ):
                     entities_to_rebuild[node_label] = remaining_sources
                     entity_chunk_updates[node_label] = remaining_sources
+
+            # Older KEEP merges recorded over-cap chunks on the edge alone.
+            # Removing its endpoint would also remove a surviving document's
+            # edge (*Endpoints kept by their edges* in
+            # docs/design/PurgeRecoveryContract.md).
+            if entities_to_delete and self.relation_chunks:
+                surviving = await self._surviving_endpoint_chunks(
+                    entities_to_delete, chunk_ids_set
+                )
+                entities_to_delete.difference_update(surviving)
+                entities_to_rebuild.update(surviving)
+                entity_chunk_updates.update(surviving)
 
             async with pipeline_status_lock:
                 log_message = (
