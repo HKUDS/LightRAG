@@ -973,11 +973,6 @@ _OVER_BUDGET = 16 * 1024 * 1024 + 1
             id="legacy-gridSpan",
         ),
         pytest.param(_extract_native, _merged_table(200_000, 90), id="native-merge"),
-        pytest.param(
-            _extract_native,
-            _table("<w:tr/>" * 65, columns=262_144),
-            id="native-grid",
-        ),
     ],
 )
 def test_table_expansion_over_budget_is_refused(tmp_path, extract, body_xml):
@@ -987,6 +982,36 @@ def test_table_expansion_over_budget_is_refused(tmp_path, extract, body_xml):
 
     with pytest.raises(DocxDecompressionBudgetError, match="tables expand"):
         extract(path)
+
+
+@pytest.mark.parametrize(("limit", "refused"), [(12, False), (11, True)])
+def test_native_grid_rows_spend_the_table_budget(tmp_path, limit, refused):
+    """The native grid is ``w:tblGrid`` wide in every row, whatever cells the
+    row has: four cell-less rows of three columns spend twelve slots.
+
+    Driven with a small budget because the production one is only reached
+    after hundreds of megabytes of grid rows.
+    """
+    from docx import Document
+
+    from lightrag.parser.docx.table_extractor import TableExtractor
+    from lightrag.parser.docx.zip_budget import DocxTableExpansionBudget
+
+    path = _write_docx(
+        tmp_path / "grid.docx", body_xml=_table("<w:tr/>" * 4, columns=3)
+    )
+    table = Document(str(path)).tables[0]
+
+    def extract():
+        return TableExtractor.extract_with_metadata(
+            table, expansion_budget=DocxTableExpansionBudget(limit)
+        )["rows"]
+
+    if refused:
+        with pytest.raises(DocxDecompressionBudgetError, match="tables expand"):
+            extract()
+    else:
+        assert extract() == [["", "", ""]] * 4
 
 
 @pytest.mark.parametrize("extract", [_extract_legacy, _extract_native])
