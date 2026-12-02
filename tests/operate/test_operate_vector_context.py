@@ -37,7 +37,14 @@ class _HitVDB:
     cosine_better_than_threshold = 0.2
 
     async def query(self, *args, **kwargs):
-        return [{"content": "hello", "id": "chunk-1", "file_path": "a.txt"}]
+        return [
+            {
+                "content": "hello",
+                "id": "chunk-1",
+                "file_path": "a.txt",
+                "distance": 0.83,
+            }
+        ]
 
 
 async def test_get_vector_context_propagates_backend_error():
@@ -63,3 +70,5 @@ async def test_get_vector_context_happy_path_unaffected():
     assert len(result) == 1
     assert result[0]["content"] == "hello"
     assert result[0]["chunk_id"] == "chunk-1"
+    # The backend's score is kept for /query/data (``vector_score``).
+    assert result[0]["vector_score"] == 0.83
