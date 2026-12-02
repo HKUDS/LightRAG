@@ -113,6 +113,7 @@ def _load_nano_storage(file_name):
     It must stay a drop-in for the library's loader: the same return shape, and
     the same exceptions for a truncated file, a damaged matrix or a foreign
     payload, because ``_build_client`` classifies a refusal by exception type.
+    One departure, by design: a leading UTF-8 BOM is dropped instead of refused.
     Why the library's text-mode read is replaced: *Reading a snapshot file* in
     ``docs/design/FileBackedSnapshotContract.md``.
     """

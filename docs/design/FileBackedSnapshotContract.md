@@ -885,6 +885,12 @@ Read this way, each of the three files above peaks at 625 MiB.
     valid escaped backslash and load a different string;
   - a file with no printable ASCII byte holds no JSON token and is left to the
     plain read, so `load_json` still treats a blank file as missing.
+  - one deliberate exception: the vector store now accepts a snapshot with a
+    leading UTF-8 BOM. `nano_vectordb.dbs.load_storage` opened the file as
+    `utf-8` and refused one with `json.JSONDecodeError`; `read_json_text`
+    drops it, as `load_json` always has. The library never writes a BOM, so
+    only a hand-edited file sees the difference, and it moves from refused to
+    loaded.
 - **Dense text does not pay.** A file the price rule does not favour is read by
   the unchanged code path. The counting pass before it holds one 1 MiB window.
 
@@ -900,6 +906,14 @@ Read this way, each of the three files above peaks at 625 MiB.
 - `_read_stored_dimension`, the failure path of `_build_client`, still reads in
   text mode. It runs only after a load has already been refused.
 - Memory held after the load is unchanged. Only the transient shrinks.
+- The rewriting read can be slower than the plain one. Each run of adjacent
+  rewritten characters costs a Python-level step, so a file just past the price
+  rule with many short runs (CJK text interleaved with ASCII words in every
+  row) pays for them: a 237 MiB vector snapshot of 1024-dimension rows, each
+  with about 600 CJK characters in mixed text, loaded in 2.1 s instead of
+  1.05 s, with its peak down from 1158 MiB to 694 MiB. Files with few runs
+  (a matrix-dominated snapshot, a stray emoji) load faster than before.
+  Load time is not what these storages are kept for (see [Scope](#scope)).
 
 ### Rejected alternatives
 
