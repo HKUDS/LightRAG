@@ -14,6 +14,8 @@ import pytest
 
 nano_vectordb = pytest.importorskip("nano_vectordb")  # noqa: F841
 
+import lightrag.kg.nano_vector_db_impl as nano_impl  # noqa: E402
+from lightrag import utils as lightrag_utils  # noqa: E402
 from lightrag.kg.nano_vector_db_impl import NanoVectorDBStorage  # noqa: E402
 from lightrag.kg.shared_storage import (  # noqa: E402
     finalize_share_data,
@@ -97,7 +99,9 @@ async def test_poisoned_row_no_longer_wedges_namespace(tmp_path):
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_clean_content_and_nested_values_unchanged_except_surrogates(tmp_path):
+async def test_clean_content_and_nested_values_unchanged_except_surrogates(
+    tmp_path, monkeypatch
+):
     storage = _make_storage(tmp_path)
     await storage.initialize()
 
@@ -123,10 +127,24 @@ async def test_clean_content_and_nested_values_unchanged_except_surrogates(tmp_p
     row = await storage.get_by_id("id1")
     assert {k: row[k] for k in expected} == expected
 
+    # The reload parses the snapshot through ``read_json_text``, which returns
+    # the emoji and U+FFFE / U+FFFF as escapes so they do not widen the whole
+    # text. This file is far below the size where that starts, so lift the
+    # floor: the parsed text must be free of them and the row still equal.
+    parsed = []
+
+    def _spy(file_name):
+        parsed.append(lightrag_utils.read_json_text(file_name))
+        return parsed[-1]
+
+    monkeypatch.setattr(lightrag_utils, "_JSON_NARROW_MIN_BYTES", 0)
+    monkeypatch.setattr(nano_impl, "read_json_text", _spy)
+
     reloaded = _make_storage(tmp_path)
     await reloaded.initialize()
     row = await reloaded.get_by_id("id1")
     assert {k: row[k] for k in expected} == expected
+    assert [text.isascii() for text in parsed] == [True]
 
 
 @pytest.mark.offline
