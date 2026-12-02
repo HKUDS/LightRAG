@@ -414,6 +414,14 @@ FULL_DOCS_FORMAT_LIGHTRAG = "lightrag"  # content in LightRAG Document files
 FULL_DOCS_FORMAT_PENDING_PARSE = (
     "pending_parse"  # file saved but not yet parsed; parse_native will read from disk
 )
+# full_docs rows created by ``ainsert_custom_chunks``. The caller owns the
+# segmentation, so the row stores the caller's chunks joined by
+# CUSTOM_CHUNK_SEPARATOR plus the fixed-token options that split them back
+# exactly. Only documents in this format accept a custom-chunk patch.
+FULL_DOCS_FORMAT_CUSTOM_CHUNKS = "custom_chunks"
+# Reserved separator between caller chunks in a custom-chunk document's
+# full_docs content. Chunk text containing it is rejected at ingress.
+CUSTOM_CHUNK_SEPARATOR = "<|CHUNK_SEP|>"
 # Marker prefix for full_docs.content when format=lightrag.
 # Per docs/FileProcessingPipeline.md, the content is "{{LRdoc}}" + a
 # leading summary of the parsed document so paginated APIs can show a real
