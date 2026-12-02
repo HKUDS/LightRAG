@@ -1,14 +1,15 @@
-"""``Neo4JStorage.initialize()`` must not report success without a connection.
+"""``Neo4JStorage.initialize()`` uses the configured database or raises.
 
 The connection loop tries ``NEO4J_DATABASE`` and then the server's default
 database. A ``ClientError`` other than ``DatabaseNotFound`` used to be passed
-over on both attempts, so ``initialize()`` returned normally with no usable
-database and the first graph operation failed instead (reproduced with a
-rate-limited login: ``Neo.ClientError.Security.AuthenticationRateLimit``).
+over, so ``initialize()`` either moved to the default database without saying
+why or, when both attempts failed, returned with no usable database
+(reproduced with a rate-limited login:
+``Neo.ClientError.Security.AuthenticationRateLimit``).
 
-The documented fallback for a server that cannot create the configured
-database (Neo4j Community) must keep working. Runs without a live Neo4j: the
-driver factory is patched.
+The one fallback kept is the documented one: the configured database does not
+exist and the server cannot create it (Neo4j Community). Runs without a live
+Neo4j: the driver factory is patched.
 """
 
 import logging
@@ -27,6 +28,8 @@ CONFIGURED_DB = "configured-db"
 RATE_LIMIT = "Neo.ClientError.Security.AuthenticationRateLimit"
 NOT_FOUND = "Neo.ClientError.Database.DatabaseNotFound"
 CANNOT_CREATE = "Neo.ClientError.Statement.UnsupportedAdministrationCommand"
+FORBIDDEN = "Neo.ClientError.Security.Forbidden"
+PROBE = "MATCH (n) RETURN n LIMIT 0"
 
 
 class _CodedClientError(ClientError):
@@ -92,27 +95,48 @@ async def _initialize(monkeypatch, driver: _FakeDriver) -> Neo4JStorage:
     return storage
 
 
-async def test_initialize_raises_when_no_database_connects(monkeypatch):
-    """A rate-limited login fails both attempts: raise, never report success.
+@pytest.mark.parametrize(
+    ("errors", "expected_code", "expected_queries"),
+    [
+        pytest.param(
+            {(CONFIGURED_DB, "MATCH (n)"): RATE_LIMIT},
+            RATE_LIMIT,
+            [(CONFIGURED_DB, PROBE)],
+            id="probe-error",
+        ),
+        pytest.param(
+            {
+                (CONFIGURED_DB, "MATCH (n)"): NOT_FOUND,
+                (None, "CREATE DATABASE"): FORBIDDEN,
+            },
+            FORBIDDEN,
+            [
+                (CONFIGURED_DB, PROBE),
+                (None, f"CREATE DATABASE `{CONFIGURED_DB}` IF NOT EXISTS"),
+            ],
+            id="create-error",
+        ),
+    ],
+)
+async def test_initialize_raises_instead_of_leaving_configured_database(
+    monkeypatch, errors, expected_code, expected_queries
+):
+    """Any error on the configured database other than "not found and cannot
+    be created" is raised: the default database is never tried, and no index
+    is created anywhere.
 
     Considered extending ``test_neo4j_keep_alive_setting.py``, the only other
-    test that runs ``initialize()``: its fake session never fails and it pins a
-    driver setting, while this case needs a per-database error and asserts on
-    the connection attempts.
+    offline test that runs ``initialize()``: its fake session never fails and
+    it pins a driver setting, while this case needs a per-database error and
+    asserts on the connection attempts.
     """
-    driver = _FakeDriver(
-        {(CONFIGURED_DB, "MATCH (n)"): RATE_LIMIT, (None, "MATCH (n)"): RATE_LIMIT}
-    )
+    driver = _FakeDriver(errors)
 
     with pytest.raises(ClientError) as exc_info:
         await _initialize(monkeypatch, driver)
 
-    assert exc_info.value.code == RATE_LIMIT
-    # Both databases were tried, and no index was created on either.
-    assert driver.queries == [
-        (CONFIGURED_DB, "MATCH (n) RETURN n LIMIT 0"),
-        (None, "MATCH (n) RETURN n LIMIT 0"),
-    ]
+    assert exc_info.value.code == expected_code
+    assert driver.queries == expected_queries
 
 
 async def test_initialize_keeps_default_database_fallback(
@@ -123,8 +147,7 @@ async def test_initialize_keeps_default_database_fallback(
 
     No existing test covers this fallback. It is kept separate from the test
     above because it pins the opposite outcome: a fix that raised on every
-    ``ClientError`` would pass that test and fail this one. Considered
-    ``test_neo4j_keep_alive_setting.py`` for the same reason as above.
+    ``ClientError`` would pass that test and fail this one.
     """
     driver = _FakeDriver(
         {
@@ -136,7 +159,7 @@ async def test_initialize_keeps_default_database_fallback(
     storage = await _initialize(monkeypatch, driver)
 
     assert storage._DATABASE is None
-    assert (None, "MATCH (n) RETURN n LIMIT 0") in driver.queries
+    assert (None, PROBE) in driver.queries
     assert any(
         "does not support creating databases" in record.getMessage()
         for record in lightrag_log_records
