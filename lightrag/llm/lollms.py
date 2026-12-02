@@ -1,4 +1,5 @@
 import codecs
+import json
 import sys
 import warnings
 
@@ -29,6 +30,35 @@ from lightrag.utils import (
     provider_timeout,
     wrap_embedding_func_with_attrs,
 )
+
+
+class InvalidResponseError(RuntimeError):
+    """Raised when the LoLLMs server returns an error envelope inside HTTP 200."""
+
+
+def _raise_if_error_envelope(payload: object) -> None:
+    """Raise :class:`InvalidResponseError` for LoLLMs's HTTP-200 error envelope."""
+    if isinstance(payload, dict) and payload.get("status") is False:
+        error = payload.get("error")
+        detail = str(error).strip() if error is not None else ""
+        message = (
+            f"LoLLMs server returned an error: {detail}"
+            if detail
+            else "LoLLMs server returned an error (status=false)"
+        )
+        raise InvalidResponseError(message)
+
+
+def _check_text_error_envelope(text: str) -> str:
+    """Inspect a text response body for a LoLLMs HTTP-200 error envelope."""
+    stripped = text.lstrip()
+    if stripped.startswith("{"):
+        try:
+            payload = json.loads(stripped)
+        except ValueError:
+            return text
+        _raise_if_error_envelope(payload)
+    return text
 
 
 @retry(
@@ -161,6 +191,11 @@ async def lollms_model_if_cache(
                 async with session.post(
                     f"{base_url}/lollms_generate", json=request_data
                 ) as response:
+                    if getattr(response, "content_type", None) == "application/json":
+                        text = _check_text_error_envelope(await response.text())
+                        if text:
+                            yield text
+                        return
                     decoder = codecs.getincrementaldecoder("utf-8")()
                     async for chunk in response.content.iter_any():
                         text = decoder.decode(chunk)
@@ -176,7 +211,7 @@ async def lollms_model_if_cache(
         async with session.post(
             f"{base_url}/lollms_generate", json=request_data
         ) as response:
-            return await response.text()
+            return _check_text_error_envelope(await response.text())
 
 
 async def lollms_model_complete(
@@ -254,6 +289,7 @@ async def lollms_embed(
                 json=request_data,
             ) as response:
                 result = await response.json()
+                _raise_if_error_envelope(result)
                 embeddings.append(result["vector"])
 
         return np.array(embeddings)

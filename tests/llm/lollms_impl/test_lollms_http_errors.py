@@ -14,7 +14,11 @@ from aiohttp import ClientResponseError, web
 from aiohttp.test_utils import TestServer
 from tenacity import wait_none
 
-from lightrag.llm.lollms import lollms_embed, lollms_model_if_cache
+from lightrag.llm.lollms import (
+    InvalidResponseError,
+    lollms_embed,
+    lollms_model_if_cache,
+)
 
 pytestmark = pytest.mark.offline
 
@@ -98,3 +102,66 @@ async def test_embedding_raises_before_parsing_the_body(
 
     assert exc_info.value.status == 503
     assert auth_headers == [expected_authorization]
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_msg"),
+    [
+        pytest.param(
+            '{"status": false, "error": "Model not loaded"}',
+            "Model not loaded",
+            id="error-message",
+        ),
+        pytest.param(
+            '{"status": false}',
+            "status=false",
+            id="status-false-without-error",
+        ),
+    ],
+)
+async def test_generation_raises_on_http_200_error_envelope(payload, expected_msg):
+    async with _error_server(200, payload) as (base_url, auth_headers):
+        with pytest.raises(InvalidResponseError, match=expected_msg):
+            await lollms_model_if_cache("test-model", "hello", base_url=base_url)
+
+    assert len(auth_headers) == 1
+
+
+async def test_stream_raises_on_http_200_error_envelope():
+    chunks = []
+    async with _error_server(200, '{"status": false, "error": "Model not loaded"}') as (
+        base_url,
+        auth_headers,
+    ):
+        stream = await lollms_model_if_cache(
+            "test-model", "hello", base_url=base_url, stream=True
+        )
+        with pytest.raises(InvalidResponseError, match="Model not loaded"):
+            async for chunk in stream:
+                chunks.append(chunk)
+
+    assert chunks == []
+    assert len(auth_headers) == 1
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param('{"status": true, "answer": "ok"}', id="status-true"),
+        pytest.param('{"answer": "ok"}', id="json-without-status"),
+    ],
+)
+async def test_generation_preserves_valid_json_completions(body):
+    async with _error_server(200, body) as (base_url, _):
+        result = await lollms_model_if_cache("test-model", "hello", base_url=base_url)
+
+    assert result == body
+
+
+async def test_embedding_raises_on_http_200_error_envelope():
+    async with _error_server(200, '{"status": false, "error": "Model not loaded"}') as (
+        base_url,
+        _,
+    ):
+        with pytest.raises(InvalidResponseError, match="Model not loaded"):
+            await lollms_embed.func(["hello"], base_url=base_url)
