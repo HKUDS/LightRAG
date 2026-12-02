@@ -49,7 +49,14 @@ class _HitVDB:
 
     async def query(self, *args, **kwargs):
         self.kwargs = kwargs
-        return [{"content": "hello", "id": "chunk-1", "file_path": "a.txt"}]
+        return [
+            {
+                "content": "hello",
+                "id": "chunk-1",
+                "file_path": "a.txt",
+                "distance": 0.83,
+            }
+        ]
 
 
 async def _mix_search(query, graph, progress=None):
@@ -196,6 +203,8 @@ async def test_get_vector_context_happy_path_unaffected():
     assert result[0]["content"] == "hello"
     assert result[0]["chunk_id"] == "chunk-1"
     assert "doc_ids" not in vdb.kwargs  # an unfiltered search stays unfiltered
+    # The backend's score is kept for /query/data (``vector_score``).
+    assert result[0]["vector_score"] == 0.83
 
 
 async def test_the_chunk_search_is_filtered_in_the_store_and_a_leak_is_dropped(
