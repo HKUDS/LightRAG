@@ -67,6 +67,8 @@ pytestmark = pytest.mark.offline
 
 _NFC_DOCX = unicodedata.normalize("NFC", "rapport-été.docx")
 _NFD_DOCX = unicodedata.normalize("NFD", _NFC_DOCX)
+# Neither NFC nor NFD: the first é precomposed, the second decomposed.
+_MIXED_DOCX = "caf\u00e9-e\u0301.docx"
 
 
 async def _await_managed(managed_tasks):
@@ -1092,6 +1094,7 @@ async def test_scan_failed_with_full_docs_resumes_normally(tmp_path, monkeypatch
         pytest.param(_NFC_DOCX, _NFD_DOCX, id="nfd-upload-of-nfc-record"),
         # A record written before NFC normalization keeps the NFD spelling.
         pytest.param(_NFD_DOCX, _NFD_DOCX, id="legacy-nfd-record"),
+        pytest.param(_MIXED_DOCX, _MIXED_DOCX, id="legacy-mixed-record"),
     ],
 )
 async def test_upload_rejects_same_name_failed_doc_status_without_full_docs(
@@ -1133,6 +1136,36 @@ async def test_upload_rejects_same_name_failed_doc_status_without_full_docs(
     assert unicodedata.normalize("NFC", upload_name) in excinfo.value.detail
     assert "Status: failed" in excinfo.value.detail
     assert [p.name for p in tmp_path.iterdir() if p.is_file()] == []
+
+
+@pytest.mark.parametrize("endpoint_name", ["insert_text", "insert_texts"])
+async def test_text_insert_rejects_a_legacy_spelling_of_an_existing_record(
+    tmp_path, endpoint_name
+):
+    """The text endpoints look up the spelling received, not only its NFC form."""
+    rag = _DuplicateUploadRag(
+        {_MIXED_DOCX: {"status": DocStatus.PROCESSED.value, "file_path": _MIXED_DOCX}}
+    )
+    router = create_document_routes(rag, DocumentManager(str(tmp_path)))
+    endpoint = [
+        route.endpoint
+        for route in router.routes
+        if getattr(route, "name", "") == endpoint_name
+    ][-1]
+    if endpoint_name == "insert_text":
+        request = _document_routes.InsertTextRequest(
+            text="hello", file_source=_MIXED_DOCX
+        )
+    else:
+        request = _document_routes.InsertTextsRequest(
+            texts=["hello", "world"], file_sources=["other.md", _MIXED_DOCX]
+        )
+
+    with pytest.raises(_document_routes.HTTPException) as excinfo:
+        await endpoint(request, set())
+
+    assert excinfo.value.status_code == 409
+    assert unicodedata.normalize("NFC", _MIXED_DOCX) in excinfo.value.detail
 
 
 @pytest.mark.parametrize(
@@ -3410,6 +3443,18 @@ async def _run_background_delete(tmp_path, rag, doc_id):
             {f"{_NFC_ETE}_001.pdf", f"{_NFC_ETE}_001_001.pdf"},
             {f"{_NFC_ETE}.pdf", f"{_NFC_ETE}_002.pdf"},
             id="legacy-nfd-live-source",
+        ),
+        # The live source and its archives carry a legacy spelling that is
+        # neither NFC nor NFD.
+        pytest.param(
+            tuple(
+                name.replace("scan", "caf\u00e9-e\u0301") for name in _ARCHIVE_FAMILY
+            ),
+            unicodedata.normalize("NFC", "caf\u00e9-e\u0301.pdf"),
+            "caf\u00e9-e\u0301_001.pdf",
+            {"caf\u00e9-e\u0301_001.pdf", "caf\u00e9-e\u0301_001_001.pdf"},
+            {"caf\u00e9-e\u0301.pdf", "caf\u00e9-e\u0301_002.pdf"},
+            id="legacy-mixed-live-source",
         ),
         # The live source's canonical key keeps a literal hint, which a second
         # canonicalization pass would strip.

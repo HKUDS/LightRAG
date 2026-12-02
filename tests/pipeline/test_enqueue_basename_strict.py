@@ -212,6 +212,7 @@ async def test_enqueue_refuses_when_the_identity_query_fails(tmp_path, monkeypat
         pytest.param(NFD_NAME, None, NFC_NAME, id="nfd-then-nfc"),
         # A row written before NFC normalization keeps the client's NFD spelling.
         pytest.param(NFD_NAME, NFD_NAME, NFD_NAME, id="legacy-nfd-row"),
+        pytest.param(MIXED_NAME, MIXED_NAME, MIXED_NAME, id="legacy-mixed-row"),
     ],
 )
 @pytest.mark.asyncio

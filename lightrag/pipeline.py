@@ -151,6 +151,7 @@ from lightrag.utils_pipeline import (
     get_existing_doc_by_content_hash,
     has_known_document_source,
     input_dir_path,
+    document_source_spelling,
     normalize_document_file_path,
     doc_status_metadata_has_attempt_fields,
     doc_status_reset_metadata,
@@ -1065,6 +1066,9 @@ class _PipelineMixin:
         file_paths_canonical = [
             normalize_document_file_path(path) for path in file_paths
         ]
+        # The spelling each name arrived in, for the filename dedup lookup only:
+        # a row stored before NFC normalization keeps that spelling.
+        source_spelling_by_doc_id: dict[str, str] = {}
         contents: dict[str, dict[str, Any]] = {}
         source_to_doc_id: dict[str, str] = {}
         content_hash_to_doc_id: dict[str, str] = {}
@@ -1126,6 +1130,9 @@ class _PipelineMixin:
 
             if known_source:
                 source_to_doc_id[file_path_canonical] = doc_id
+                source_spelling_by_doc_id[doc_id] = document_source_spelling(
+                    file_paths[index]
+                )
             if content_hash:
                 content_hash_to_doc_id[content_hash] = doc_id
 
@@ -1280,7 +1287,8 @@ class _PipelineMixin:
                 # "not a duplicate" and admit a second row for a filename that
                 # already exists.
                 resolution = await resolve_existing_doc_source(
-                    self.doc_status, content_data["file_path"]
+                    self.doc_status,
+                    source_spelling_by_doc_id.get(doc_id, content_data["file_path"]),
                 )
                 if isinstance(resolution, SourceConflict):
                     # Several primaries already share this basename (a historical

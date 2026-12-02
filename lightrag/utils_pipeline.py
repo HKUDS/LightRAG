@@ -251,13 +251,12 @@ def resolve_doc_file_path(
     return "unknown_source"
 
 
-def normalize_document_file_path(file_path: Any) -> str:
-    """Return the canonical basename stored as ``file_path``.
+def document_source_spelling(file_path: Any) -> str:
+    """Return the hint-stripped basename in the spelling the caller sent.
 
-    Strips any supported ``[hint]`` segment so ``abc.docx`` and
-    ``abc.[native-iet].docx`` map to the same key, and normalizes Unicode to
-    NFC so precomposed and decomposed spellings map to the same identity.
-    Collapses placeholders to ``"unknown_source"``. Idempotent.
+    Same as :func:`normalize_document_file_path` without the NFC step. Identity
+    lookups need it: rows stored before NFC normalization keep this spelling,
+    which NFC would lose when it is neither NFC nor NFD.
     """
     source = str(file_path or "").strip()
     if source in PLACEHOLDER_DOCUMENT_SOURCES:
@@ -265,23 +264,40 @@ def normalize_document_file_path(file_path: Any) -> str:
     canonical = canonicalize_parser_hinted_basename(source).strip()
     if canonical in PLACEHOLDER_DOCUMENT_SOURCES:
         return "unknown_source"
-    return unicodedata.normalize("NFC", canonical) if canonical else "unknown_source"
+    return canonical or "unknown_source"
 
 
-def document_source_spellings(canonical_source_key: str) -> tuple[str, ...]:
-    """Every stored ``file_path`` spelling one canonical source key may have.
+def normalize_document_file_path(file_path: Any) -> str:
+    """Return the canonical basename stored as ``file_path``.
 
-    The key itself comes first, unchanged, then its NFC and NFD forms when they
-    differ. New rows store the NFC form (:func:`normalize_document_file_path`),
-    but rows written before that rule keep whatever form the client sent, which
-    for macOS clients is usually NFD. Identity lookups must query both, or a
-    legacy NFD row stops colliding with its own name. A row stored in some
-    other mixture is found only by that exact spelling (see
-    docs/FileProcessingPipeline.md, section 7.1).
+    Strips any supported ``[hint]`` segment so ``abc.docx`` and
+    ``abc.[native-iet].docx`` map to the same key, and normalizes Unicode to
+    NFC so precomposed and decomposed spellings map to the same identity.
+    Collapses placeholders to ``"unknown_source"``. To look a name up, use
+    :func:`resolve_existing_doc_source`, which also queries the spelling sent.
     """
-    nfc = unicodedata.normalize("NFC", canonical_source_key)
-    nfd = unicodedata.normalize("NFD", nfc)
-    return tuple(dict.fromkeys((canonical_source_key, nfc, nfd)))
+    spelling = document_source_spelling(file_path)
+    if spelling == "unknown_source":
+        return spelling
+    return unicodedata.normalize("NFC", spelling)
+
+
+def document_source_spellings(*source_keys: str) -> tuple[str, ...]:
+    """Every stored ``file_path`` spelling the given source keys may have.
+
+    Each key comes unchanged, followed by its NFC and NFD forms, without
+    repeats. New rows store the NFC form (:func:`normalize_document_file_path`),
+    but rows written before that rule keep whatever form the client sent:
+    usually NFD from macOS clients, occasionally a mixture of the two. Passing
+    the spelling the caller actually received keeps every row the exact lookup
+    found before; a row stored in a mixture is found only by that exact
+    spelling (see docs/FileProcessingPipeline.md, section 7.1).
+    """
+    spellings: dict[str, None] = {}
+    for key in source_keys:
+        nfc = unicodedata.normalize("NFC", key)
+        spellings.update(dict.fromkeys((key, nfc, unicodedata.normalize("NFD", nfc))))
+    return tuple(spellings)
 
 
 def merge_source_resolutions(
@@ -1089,26 +1105,28 @@ async def resolve_existing_doc_source(
     resolver raises instead of guessing, and distinguishes Absent / Unique /
     Conflict so the caller can refuse the ambiguous case explicitly.
     """
-    basename = normalize_document_file_path(file_path)
-    if basename == "unknown_source":
+    spelling = document_source_spelling(file_path)
+    if spelling == "unknown_source":
         return SourceAbsent()
-    return await resolve_source_key_spellings(doc_status, basename)
+    return await resolve_source_key_spellings(doc_status, spelling)
 
 
 async def resolve_source_key_spellings(
-    doc_status: DocStatusStorage, canonical_source_key: str
+    doc_status: DocStatusStorage, *source_keys: str
 ) -> SourceResolution:
-    """Strictly resolve an already-canonical key in every stored spelling.
+    """Strictly resolve already-canonical keys in every stored spelling.
 
-    Pass a key exactly as stored or computed; it is NOT canonicalized again.
+    Pass keys exactly as stored or as hint-stripped from the name received
+    (:func:`document_source_spelling`); they are NOT canonicalized again.
     Canonicalization strips one parser hint per pass, so re-canonicalizing
-    ``scan.[native].docx`` would query ``scan.docx``. Callers holding a raw
-    file name use :func:`resolve_existing_doc_source` instead.
+    ``scan.[native].docx`` would query ``scan.docx``, and NFC alone loses a
+    legacy spelling that is neither NFC nor NFD. Callers holding a raw file
+    name use :func:`resolve_existing_doc_source` instead.
     """
     return merge_source_resolutions(
         [
             await doc_status.resolve_doc_source_strict(spelling)
-            for spelling in document_source_spellings(canonical_source_key)
+            for spelling in document_source_spellings(*source_keys)
         ]
     )
 

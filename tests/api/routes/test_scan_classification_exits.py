@@ -230,6 +230,13 @@ def test_conflict_reports_bounded_candidate_sample():
             unicodedata.normalize("NFC", "été.txt"),
             id="legacy-nfd-row",
         ),
+        # Neither NFC nor NFD: only the physical name's own spelling finds it.
+        pytest.param(
+            "caf\u00e9-e\u0301.txt",
+            "caf\u00e9-e\u0301.txt",
+            unicodedata.normalize("NFC", "caf\u00e9-e\u0301.txt"),
+            id="legacy-mixed-row",
+        ),
     ],
 )
 def test_processed_wins_over_alias_comparison(stored_key, physical_name, canonical_key):

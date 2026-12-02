@@ -254,8 +254,12 @@ def describe_rejected_document_source(value: str) -> str:
     return ascii(value)
 
 
-def normalize_file_path(file_path: str | None) -> str:
-    """Normalize missing document sources to a single non-null sentinel."""
+def file_source_spelling(file_path: str | None) -> str:
+    """Hint-stripped basename in the spelling received, without NFC.
+
+    For identity lookups (rows stored before NFC normalization keep this
+    spelling) and for what is handed to enqueue, which stores the NFC form.
+    """
     if file_path is None:
         return UNKNOWN_FILE_SOURCE
 
@@ -263,10 +267,21 @@ def normalize_file_path(file_path: str | None) -> str:
     if normalized in LEGACY_EMPTY_FILE_PATH_SENTINELS:
         return UNKNOWN_FILE_SOURCE
 
-    canonical = canonicalize_parser_hinted_basename(normalized)
-    if not canonical:
-        return UNKNOWN_FILE_SOURCE
-    return unicodedata.normalize("NFC", canonical)
+    return canonicalize_parser_hinted_basename(normalized) or UNKNOWN_FILE_SOURCE
+
+
+def normalize_file_path(file_path: str | None) -> str:
+    """Normalize missing document sources to a single non-null sentinel.
+
+    The result is NFC, the form doc_status stores. Look a name up through
+    :func:`get_existing_doc_by_file_path_candidates` or
+    :func:`resolve_source_key_spellings` with :func:`file_source_spelling`, not
+    with this alone.
+    """
+    spelling = file_source_spelling(file_path)
+    if spelling == UNKNOWN_FILE_SOURCE:
+        return spelling
+    return unicodedata.normalize("NFC", spelling)
 
 
 def is_valid_file_source(file_source: str | None) -> bool:
@@ -865,7 +880,9 @@ class InsertTextRequest(BaseModel):
         # non-raising -- a document already holding a bad source has to remain
         # listable and deletable.
         reject_unsafe_document_source(file_source)
-        return normalize_file_path(file_source)
+        # Keep the spelling received: enqueue stores the NFC form, and the
+        # duplicate lookup needs the original to find a legacy row.
+        return file_source_spelling(file_source)
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -926,7 +943,7 @@ class InsertTextsRequest(BaseModel):
         # and not inside normalize_file_path.
         for file_source in file_sources:
             reject_unsafe_document_source(file_source)
-        return [normalize_file_path(file_source) for file_source in file_sources]
+        return [file_source_spelling(file_source) for file_source in file_sources]
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -1628,13 +1645,23 @@ def get_doc_track_id(doc_status: Any) -> str:
 
 
 async def get_existing_doc_by_file_path_candidates(
-    doc_status: Any, file_path: Path | str
+    doc_status: Any, file_path: Path | str, *received_names: str
 ) -> dict[str, Any] | None:
-    """Find an existing document by canonical basename, in any stored spelling."""
-    basename = normalize_file_path(str(file_path))
-    if basename == UNKNOWN_FILE_SOURCE:
+    """Find an existing document by canonical basename, in any stored spelling.
+
+    Pass the name as the client sent it in ``received_names`` when
+    ``file_path`` was rewritten (``sanitize_filename`` returns NFC).
+    """
+    keys = [
+        key
+        for key in (
+            file_source_spelling(str(name)) for name in (file_path, *received_names)
+        )
+        if key != UNKNOWN_FILE_SOURCE
+    ]
+    if not keys:
         return None
-    for spelling in document_source_spellings(basename):
+    for spelling in document_source_spellings(*keys):
         match = await doc_status.get_doc_by_file_basename(spelling)
         if match:
             _, existing_doc_data = match
@@ -2212,9 +2239,15 @@ def find_existing_file_by_file_path(input_dir: Path, file_path: str) -> Path | N
 
 
 def canonicalize_archived_file_variant_basename(
-    file_path: Path | str, *, strip_archive_suffix: bool = False
+    file_path: Path | str,
+    *,
+    strip_archive_suffix: bool = False,
+    keep_spelling: bool = False,
 ) -> str:
-    """Canonical basename for original files and numbered archive variants."""
+    """Canonical basename for original files and numbered archive variants.
+
+    ``keep_spelling`` skips the NFC step (see :func:`file_source_spelling`).
+    """
     name = Path(file_path).name
     path = Path(name)
     stem = (
@@ -2222,7 +2255,8 @@ def canonicalize_archived_file_variant_basename(
         if strip_archive_suffix
         else path.stem
     )
-    return normalize_file_path(f"{stem}{path.suffix}")
+    normalize = file_source_spelling if keep_spelling else normalize_file_path
+    return normalize(f"{stem}{path.suffix}")
 
 
 def _file_path_for_parsed_artifact_dir(dir_name: str) -> str | None:
@@ -2249,7 +2283,7 @@ def _file_path_for_parsed_artifact_dir(dir_name: str) -> str | None:
     return None
 
 
-def _archived_file_readings(name: str) -> set[str]:
+def _archived_file_readings(name: str, *, keep_spelling: bool = False) -> set[str]:
     """Every canonical source a file under ``__parsed__`` may have been archived from.
 
     An archived ``scan_001.pdf`` is either a numbered copy of ``scan.pdf`` or
@@ -2258,8 +2292,10 @@ def _archived_file_readings(name: str) -> set[str]:
     alone cannot tell which, so both readings are returned.
     """
     return {
-        canonicalize_archived_file_variant_basename(name),
-        canonicalize_archived_file_variant_basename(name, strip_archive_suffix=True),
+        canonicalize_archived_file_variant_basename(name, keep_spelling=keep_spelling),
+        canonicalize_archived_file_variant_basename(
+            name, strip_archive_suffix=True, keep_spelling=keep_spelling
+        ),
     }
 
 
@@ -2312,9 +2348,16 @@ async def resolve_archived_variants_to_preserve(
     preserve: dict[str, str] = {}
     shared = find_archived_variants_shared_with_other_sources(input_dir, file_path)
     for other_source, names in shared.items():
+        # The archive's own name may carry a legacy spelling NFC would lose.
+        received = {
+            reading
+            for name in names
+            for reading in _archived_file_readings(name, keep_spelling=True)
+            if unicodedata.normalize("NFC", reading) == other_source
+        }
         try:
             resolution = await resolve_source_key_spellings(
-                rag.doc_status, other_source
+                rag.doc_status, *sorted(received), other_source
             )
         except Exception as e:
             # Raw error in the log only; the reason reaches pipeline_status.
@@ -2950,6 +2993,9 @@ async def pipeline_index_texts(
         raise ValueError("A valid file source is required for each text")
     if len(set(normalized_file_sources)) != len(normalized_file_sources):
         raise ValueError("File sources must be unique by filename")
+    # Enqueue stores the NFC form itself; its duplicate lookup needs the
+    # spelling received.
+    file_source_spellings = [file_source_spelling(source) for source in file_sources]
 
     if resolved_chunking is None:
         process_options, chunk_options = _resolve_text_chunking(chunking, rag)
@@ -2957,7 +3003,7 @@ async def pipeline_index_texts(
         process_options, chunk_options = resolved_chunking
     enqueue_kwargs: dict[str, Any] = {
         "input": texts,
-        "file_paths": normalized_file_sources,
+        "file_paths": file_source_spellings,
         "track_id": track_id,
         "process_options": process_options,
         "chunk_options": chunk_options,
@@ -3288,7 +3334,7 @@ async def classify_scan_file(
         return _ScanFileDecision(_ScanFileClass.CLAIMED_NEW)
 
     resolution = await resolve_source_key_spellings(
-        rag.doc_status, canonical_source_key
+        rag.doc_status, file_source_spelling(file_path.name), canonical_source_key
     )
 
     if isinstance(resolution, SourceAbsent):
@@ -5539,7 +5585,7 @@ def create_document_routes(
             # explicit DELETE first; we no longer write a "duplicated" 200
             # response that silently no-ops.
             existing_doc_data = await get_existing_doc_by_file_path_candidates(
-                rag.doc_status, file_path
+                rag.doc_status, file_path, file.filename
             )
             if existing_doc_data:
                 status = get_doc_status_value(existing_doc_data) or "unknown"
@@ -5810,7 +5856,7 @@ def create_document_routes(
 
             normalized_file_source = normalize_file_path(request.file_source)
             existing_doc_data = await get_existing_doc_by_file_path_candidates(
-                rag.doc_status, normalized_file_source
+                rag.doc_status, request.file_source
             )
             if existing_doc_data:
                 status = get_doc_status_value(existing_doc_data) or "unknown"
@@ -5965,9 +6011,11 @@ def create_document_routes(
                     detail="file_sources must be unique by filename",
                 )
 
-            for file_source in normalized_file_sources:
+            for file_source, received in zip(
+                normalized_file_sources, request.file_sources
+            ):
                 existing_doc_data = await get_existing_doc_by_file_path_candidates(
-                    rag.doc_status, file_source
+                    rag.doc_status, received
                 )
                 if existing_doc_data:
                     status = get_doc_status_value(existing_doc_data) or "unknown"
