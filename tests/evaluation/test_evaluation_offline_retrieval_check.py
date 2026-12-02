@@ -208,10 +208,6 @@ class OfflineRetrievalCheckTests(unittest.TestCase):
 )
 def test_main_rejects_duplicate_oracle_questions(tmp_path, capsys, duplicate_question):
     question = "Which file explains vector search?"
-    docs_dir = tmp_path / "docs"
-    docs_dir.mkdir()
-    (docs_dir / "alpha.md").write_text("Vector search and filtering.", encoding="utf-8")
-    (docs_dir / "beta.md").write_text("Deployment and monitoring.", encoding="utf-8")
     dataset = tmp_path / "dataset.json"
     dataset.write_text(
         json.dumps({"test_cases": [{"question": question}]}), encoding="utf-8"
@@ -236,19 +232,7 @@ def test_main_rejects_duplicate_oracle_questions(tmp_path, capsys, duplicate_que
         encoding="utf-8",
     )
 
-    exit_code = main(
-        [
-            "--dataset",
-            str(dataset),
-            "--oracle",
-            str(oracle),
-            "--docs-dir",
-            str(docs_dir),
-            "--top-k",
-            "1",
-            "--strict",
-        ]
-    )
+    exit_code = main(["--dataset", str(dataset), "--oracle", str(oracle)])
 
     captured = capsys.readouterr()
     assert exit_code == 2
