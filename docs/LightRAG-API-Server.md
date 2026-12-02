@@ -836,6 +836,20 @@ AWS_REGION=us-west-2
 
 Bedrock embedding supports Amazon Titan and Cohere Embed v4. Cohere Embed v3 (`cohere.embed-english-v3`, `cohere.embed-multilingual-v3`) is not supported and the server refuses to start with it: Bedrock rejects any text over 2,048 characters for these models, which is shorter than LightRAG's chunks. With a Cohere model, keep `EMBEDDING_BATCH_NUM` at 96 or less, the number of texts Bedrock accepts per request.
 
+For Bedrock embeddings through an [application inference profile](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-use.html), set `EMBEDDING_MODEL` to the profile ARN. When the ARN ends in an opaque identifier, set `BEDROCK_EMBEDDING_BASE_MODEL` to the model the profile serves. LightRAG uses the base model ID to build the embedding payload and sends the profile ARN to Bedrock as `modelId`.
+
+This example uses a profile for Titan Text Embeddings V2. Replace the example ARN and set `AWS_REGION` to the Region in the profile ARN: an application inference profile can be invoked only in that Region.
+
+```env
+EMBEDDING_BINDING=bedrock
+EMBEDDING_BINDING_HOST=DEFAULT_BEDROCK_ENDPOINT
+EMBEDDING_MODEL=arn:aws:bedrock:us-west-2:111122223333:application-inference-profile/abc123
+BEDROCK_EMBEDDING_BASE_MODEL=amazon.titan-embed-text-v2:0
+EMBEDDING_DIM=512
+EMBEDDING_SEND_DIM=true
+AWS_REGION=us-west-2
+```
+
 Asymmetric embedding is explicit opt-in. Set `EMBEDDING_ASYMMETRIC=true` only when the selected embedding backend supports either provider task parameters or task prefixes. See [Asymmetric Embedding Configuration](./AsymmetricEmbedding.md) before changing these settings, because existing data must be cleared and files re-indexed after any change.
 
 For LLM and embedding configuration examples, please refer to the `env.example` file in the project's root directory. To view the complete list of configurable options for OpenAI and Ollama-compatible LLM interfaces, use the following commands:
