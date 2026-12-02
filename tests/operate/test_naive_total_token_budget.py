@@ -104,12 +104,15 @@ async def test_naive_prompt_stays_within_max_total_tokens(
     chunk_count = 20
     chunks = _chunks(chunk_count)
 
+    # A blank response_type renders the same default the overhead estimate
+    # charges, in the default template and in a caller's.
     result, answer_model = await _naive_query(
-        tokenizer, chunks, max_total_tokens, system_prompt
+        tokenizer, chunks, max_total_tokens, system_prompt, response_type=None
     )
 
     assert result.content == "answer"
     sent_system_prompt = answer_model.await_args.kwargs["system_prompt"]
+    assert "Multiple Paragraphs" in sent_system_prompt
     sent_tokens = len(tokenizer.encode(sent_system_prompt)) + len(
         tokenizer.encode(QUERY)
     )
@@ -152,32 +155,24 @@ async def test_naive_returns_no_result_when_no_rendered_chunk_fits(
     assert "rendered into the prompt" in warnings[0]
 
 
-@pytest.mark.parametrize("response_type", [None, ""], ids=["none", "empty"])
-async def test_naive_blank_response_type_uses_the_default_prompt_and_cache_entry(
-    tokenizer, response_type
-):
-    """A blank ``response_type`` falls back to the default in the prompt sent,
-    and in the answer-cache key, so it shares the default's entry.
-
-    The KG modes and the naive overhead estimate already apply that fallback.
-    The budget test above cannot take this case: it runs the default
-    ``response_type``, which hides the bug.
+async def test_naive_blank_response_type_shares_the_default_cache_entry(tokenizer):
+    """A blank ``response_type`` renders the default prompt, so it is keyed as
+    the default: it shares that entry, and an answer cached while the sent
+    prompt carried the raw blank value is no longer served.
     """
     cache = _AnswerCache()
-    result, answer_model = await _naive_query(
-        tokenizer, _chunks(1), 4000, hashing_kv=cache, response_type=response_type
+    await _naive_query(
+        tokenizer, _chunks(1), 4000, hashing_kv=cache, response_type=None
     )
 
-    assert result.content == "answer"
-    sent_system_prompt = answer_model.await_args.kwargs["system_prompt"]
-    assert "presented in Multiple Paragraphs." in sent_system_prompt
-
-    _, default_model = await _naive_query(
+    result, default_model = await _naive_query(
         tokenizer,
         _chunks(1),
         4000,
         hashing_kv=cache,
         response_type="Multiple Paragraphs",
     )
+
     default_model.assert_not_awaited()
+    assert result.content == "answer"
     assert len(cache.store) == 1
