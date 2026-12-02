@@ -3,6 +3,7 @@ import importlib
 import io
 import sys
 import threading
+import unicodedata
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -63,6 +64,9 @@ DocumentManager = _document_routes.DocumentManager
 create_document_routes = _document_routes.create_document_routes
 
 pytestmark = pytest.mark.offline
+
+_NFC_DOCX = unicodedata.normalize("NFC", "rapport-été.docx")
+_NFD_DOCX = unicodedata.normalize("NFD", _NFC_DOCX)
 
 
 async def _await_managed(managed_tasks):
@@ -1081,8 +1085,17 @@ async def test_scan_failed_with_full_docs_resumes_normally(tmp_path, monkeypatch
     assert file_path.exists()
 
 
+@pytest.mark.parametrize(
+    "stored_path, upload_name",
+    [
+        pytest.param("failed.docx", "failed.docx", id="same-spelling"),
+        pytest.param(_NFC_DOCX, _NFD_DOCX, id="nfd-upload-of-nfc-record"),
+        # A record written before NFC normalization keeps the NFD spelling.
+        pytest.param(_NFD_DOCX, _NFD_DOCX, id="legacy-nfd-record"),
+    ],
+)
 async def test_upload_rejects_same_name_failed_doc_status_without_full_docs(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, stored_path, upload_name
 ):
     # Other tests (e.g. test_auth.py) may replace global_args with a SimpleNamespace
     # that lacks max_upload_size; pin a known state so the upload endpoint runs.
@@ -1092,9 +1105,9 @@ async def test_upload_rejects_same_name_failed_doc_status_without_full_docs(
     doc_manager = DocumentManager(str(tmp_path))
     rag = _DuplicateUploadRag(
         {
-            "failed.docx": {
+            stored_path: {
                 "status": DocStatus.FAILED.value,
-                "file_path": "failed.docx",
+                "file_path": stored_path,
                 "track_id": "track-failed",
                 "metadata": {"error_type": "file_extraction_error"},
             }
@@ -1107,7 +1120,7 @@ async def test_upload_rejects_same_name_failed_doc_status_without_full_docs(
         if getattr(route, "name", "") == "upload_to_input_dir"
     ][-1]
     upload_file = _document_routes.UploadFile(
-        filename="failed.docx",
+        filename=upload_name,
         file=BytesIO(b"replacement docx bytes"),
     )
 
@@ -1117,16 +1130,25 @@ async def test_upload_rejects_same_name_failed_doc_status_without_full_docs(
     with pytest.raises(_document_routes.HTTPException) as excinfo:
         await upload_endpoint(set(), upload_file)
     assert excinfo.value.status_code == 409
-    assert "failed.docx" in excinfo.value.detail
+    assert unicodedata.normalize("NFC", upload_name) in excinfo.value.detail
     assert "Status: failed" in excinfo.value.detail
-    assert not (tmp_path / "failed.docx").exists()
+    assert [p.name for p in tmp_path.iterdir() if p.is_file()] == []
 
 
-async def test_upload_rejects_parser_hinted_filesystem_duplicate(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "existing_name, upload_name",
+    [
+        pytest.param("existing.docx", "existing.[native].docx", id="hinted"),
+        pytest.param(_NFD_DOCX, _NFC_DOCX, id="nfd-file-on-disk"),
+    ],
+)
+async def test_upload_rejects_parser_hinted_filesystem_duplicate(
+    tmp_path, monkeypatch, existing_name, upload_name
+):
     monkeypatch.setattr(
         _document_routes, "global_args", SimpleNamespace(max_upload_size=None)
     )
-    (tmp_path / "existing.docx").write_bytes(b"existing docx bytes")
+    (tmp_path / existing_name).write_bytes(b"existing docx bytes")
     doc_manager = DocumentManager(str(tmp_path))
     rag = _DuplicateUploadRag({})
     router = create_document_routes(rag, doc_manager)
@@ -1136,7 +1158,7 @@ async def test_upload_rejects_parser_hinted_filesystem_duplicate(tmp_path, monke
         if getattr(route, "name", "") == "upload_to_input_dir"
     ][-1]
     upload_file = _document_routes.UploadFile(
-        filename="existing.[native].docx",
+        filename=upload_name,
         file=BytesIO(b"replacement docx bytes"),
     )
 
@@ -1145,8 +1167,8 @@ async def test_upload_rejects_parser_hinted_filesystem_duplicate(tmp_path, monke
     with pytest.raises(_document_routes.HTTPException) as excinfo:
         await upload_endpoint(set(), upload_file)
     assert excinfo.value.status_code == 409
-    assert "existing.docx" in excinfo.value.detail
-    assert not (tmp_path / "existing.[native].docx").exists()
+    assert existing_name in excinfo.value.detail
+    assert [p.name for p in tmp_path.iterdir() if p.is_file()] == [existing_name]
 
 
 async def test_upload_opener_construction_failure_returns_500_not_409(
@@ -1607,6 +1629,43 @@ async def test_upload_accepts_c_when_custom_callback_is_injected(tmp_path, monke
 
     assert response.status == "success"
     assert (tmp_path / "custom.[native-C].docx").exists()
+
+
+async def test_upload_writes_the_nfc_spelling_to_disk(tmp_path, monkeypatch):
+    """doc_status stores the NFC name, so the file written for it must use the
+    same code points on a normalization-sensitive filesystem; the hint stays."""
+    monkeypatch.setattr(
+        _document_routes, "global_args", SimpleNamespace(max_upload_size=None)
+    )
+    doc_manager = DocumentManager(str(tmp_path))
+    rag = _DuplicateUploadRag({})
+    shared_storage = importlib.import_module("lightrag.kg.shared_storage")
+    await shared_storage.initialize_pipeline_status(workspace=rag.workspace)
+    indexed = []
+
+    async def _record_index(rag_arg, file_path, track_id=None, admission_token=None):
+        indexed.append(file_path)
+
+    monkeypatch.setattr(_document_routes, "pipeline_index_file", _record_index)
+    router = create_document_routes(rag, doc_manager)
+    upload_endpoint = [
+        route.endpoint
+        for route in router.routes
+        if getattr(route, "name", "") == "upload_to_input_dir"
+    ][-1]
+    nfd_name = unicodedata.normalize("NFD", "école.[native].docx")
+    nfc_name = unicodedata.normalize("NFC", nfd_name)
+    upload_file = _document_routes.UploadFile(
+        filename=nfd_name, file=BytesIO(b"docx bytes")
+    )
+
+    managed: set = set()
+    response = await upload_endpoint(managed, upload_file)
+    await _await_managed(managed)
+
+    assert response.status == "success"
+    assert [p.name for p in tmp_path.iterdir() if p.is_file()] == [nfc_name]
+    assert indexed == [tmp_path / nfc_name]
 
 
 async def test_upload_returns_409_when_scanning_classification(tmp_path, monkeypatch):
@@ -3460,8 +3519,21 @@ async def test_background_delete_removes_parser_hint_file_variants(tmp_path):
     assert unrelated_file.exists()
 
 
+@pytest.mark.parametrize(
+    "marker_path, primary_path",
+    [
+        pytest.param("paper.pdf", "paper.pdf", id="same-spelling"),
+        # A marker written before NFC normalization keeps the NFD spelling the
+        # client sent; the primary and its file use NFC.
+        pytest.param(
+            unicodedata.normalize("NFD", "café.pdf"),
+            unicodedata.normalize("NFC", "café.pdf"),
+            id="legacy-nfd-marker",
+        ),
+    ],
+)
 async def test_background_delete_duplicate_marker_preserves_shared_source_file(
-    tmp_path,
+    tmp_path, marker_path, primary_path
 ):
     """Deleting a ``dup-*`` status row must not delete the primary's file.
 
@@ -3470,7 +3542,7 @@ async def test_background_delete_duplicate_marker_preserves_shared_source_file(
     of the physical source file.
     """
     shared_storage = importlib.import_module("lightrag.kg.shared_storage")
-    source_file = tmp_path / "paper.pdf"
+    source_file = tmp_path / primary_path
     source_file.write_bytes(b"primary source")
     doc_manager = DocumentManager(str(tmp_path))
     duplicate_id = "dup-attempt"
@@ -3479,18 +3551,18 @@ async def test_background_delete_duplicate_marker_preserves_shared_source_file(
             status="success",
             doc_id=duplicate_id,
             message="deleted duplicate marker",
-            file_path="paper.pdf",
+            file_path=marker_path,
         ),
         status_rows={
             duplicate_id: {
-                "file_path": "paper.pdf",
+                "file_path": marker_path,
                 "metadata": {
                     "is_duplicate": True,
                     "original_doc_id": "doc-primary",
                 },
             },
             "doc-primary": {
-                "file_path": "paper.pdf",
+                "file_path": primary_path,
                 "metadata": {},
             },
         },

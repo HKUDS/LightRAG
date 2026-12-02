@@ -11,6 +11,7 @@ archived, what is deleted, and what the bounded job counters say.
 import asyncio
 import importlib
 import sys
+import unicodedata
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -210,20 +211,34 @@ def test_conflict_reports_bounded_candidate_sample():
     asyncio.run(_run())
 
 
-def test_processed_wins_over_alias_comparison():
+@pytest.mark.parametrize(
+    "stored_key, physical_name, canonical_key",
+    [
+        pytest.param("done.txt", "done.[native].txt", "done.txt", id="hinted-alias"),
+        # A row written before NFC normalization keeps the client's NFD spelling;
+        # the scan's NFC canonical key must still find it.
+        pytest.param(
+            unicodedata.normalize("NFD", "été.txt"),
+            unicodedata.normalize("NFD", "été.txt"),
+            unicodedata.normalize("NFC", "été.txt"),
+            id="legacy-nfd-row",
+        ),
+    ],
+)
+def test_processed_wins_over_alias_comparison(stored_key, physical_name, canonical_key):
     """§8.3.C precedes F/G: a PROCESSED row means archive, even for a physical
     name that differs from the row's ``source_file``."""
 
     async def _run():
         rag = _ClassifyRag(
-            {"done.txt": _unique("doc-done", DocStatus.PROCESSED)},
+            {stored_key: _unique("doc-done", DocStatus.PROCESSED)},
             rows={
                 "doc-done": _row(
                     "doc-done", DocStatus.PROCESSED, {"source_file": "done.txt"}
                 )
             },
         )
-        decision = await classify_scan_file(rag, Path("done.[native].txt"), "done.txt")
+        decision = await classify_scan_file(rag, Path(physical_name), canonical_key)
         assert decision.kind is _ScanFileClass.PROCESSED
         assert decision.doc_id == "doc-done"
 

@@ -128,7 +128,12 @@ from lightrag.utils import (
     validate_file_path_security,
 )
 from lightrag.kg.shared_storage import append_pipeline_history
-from lightrag.utils_pipeline import count_active_documents, read_source_file_basename
+from lightrag.utils_pipeline import (
+    count_active_documents,
+    document_source_spellings,
+    read_source_file_basename,
+    resolve_existing_doc_source,
+)
 from lightrag.api.admission import adopt_admission_ticket
 from lightrag.api.utils_api import get_combined_auth_dependency
 from ..config import global_args
@@ -1625,15 +1630,16 @@ def get_doc_track_id(doc_status: Any) -> str:
 async def get_existing_doc_by_file_path_candidates(
     doc_status: Any, file_path: Path | str
 ) -> dict[str, Any] | None:
-    """Find an existing document by canonical basename."""
+    """Find an existing document by canonical basename, in any stored spelling."""
     basename = normalize_file_path(str(file_path))
     if basename == UNKNOWN_FILE_SOURCE:
         return None
-    match = await doc_status.get_doc_by_file_basename(basename)
-    if not match:
-        return None
-    _, existing_doc_data = match
-    return existing_doc_data
+    for spelling in document_source_spellings(basename):
+        match = await doc_status.get_doc_by_file_basename(spelling)
+        if match:
+            _, existing_doc_data = match
+            return existing_doc_data
+    return None
 
 
 def _admission_capacity(rag: LightRAG) -> int:
@@ -2307,7 +2313,7 @@ async def resolve_archived_variants_to_preserve(
     shared = find_archived_variants_shared_with_other_sources(input_dir, file_path)
     for other_source, names in shared.items():
         try:
-            resolution = await rag.doc_status.resolve_doc_source_strict(other_source)
+            resolution = await resolve_existing_doc_source(rag.doc_status, other_source)
         except Exception as e:
             # Raw error in the log only; the reason reaches pipeline_status.
             logger.warning(
@@ -3252,7 +3258,8 @@ async def classify_scan_file(
     settled before any code path formats the raw name (see
     ``describe_rejected_document_source``).
 
-    Identity is resolved with ``resolve_doc_source_strict``: the doc ID is the
+    Identity is resolved with ``resolve_existing_doc_source`` (the strict
+    backend resolver over every stored spelling of the key): the doc ID is the
     identity every later operation uses, and the canonical basename only LOCATES
     candidates — it is not assumed unique (custom-ID inserts, legacy ids and
     historical collisions can share one), which is why two primary candidates
@@ -3278,7 +3285,7 @@ async def classify_scan_file(
         # name turns out to be unusable.
         return _ScanFileDecision(_ScanFileClass.CLAIMED_NEW)
 
-    resolution = await rag.doc_status.resolve_doc_source_strict(canonical_source_key)
+    resolution = await resolve_existing_doc_source(rag.doc_status, canonical_source_key)
 
     if isinstance(resolution, SourceAbsent):
         return _ScanFileDecision(_ScanFileClass.CLAIMED_NEW)
@@ -4373,14 +4380,15 @@ async def background_delete_documents(
                             # content duplicate, which owns its unique archive,
                             # still removes that archive normally.
                             #
-                            # resolve_doc_source_strict is the fail-closed
+                            # resolve_existing_doc_source (the strict resolver
+                            # over every stored spelling) is the fail-closed
                             # contract: a backend failure RAISES here. The
                             # legacy get_doc_by_file_basename lookup swallows
                             # query failures into a best-effort None on some
                             # backends, which would read as "unreferenced" and
                             # delete a file a live primary still uses.
-                            resolution = await rag.doc_status.resolve_doc_source_strict(
-                                result.file_path
+                            resolution = await resolve_existing_doc_source(
+                                rag.doc_status, result.file_path
                             )
                             if isinstance(resolution, SourceUnique):
                                 if resolution.doc_id == doc_id:

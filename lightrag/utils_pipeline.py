@@ -27,7 +27,9 @@ from lightrag.base import (
     DocStatus,
     DocStatusStorage,
     SourceAbsent,
+    SourceConflict,
     SourceResolution,
+    SourceUnique,
 )
 from lightrag.constants import (
     CUSTOM_CHUNK_PATCH_METADATA_KEY,
@@ -264,6 +266,48 @@ def normalize_document_file_path(file_path: Any) -> str:
     if canonical in PLACEHOLDER_DOCUMENT_SOURCES:
         return "unknown_source"
     return unicodedata.normalize("NFC", canonical) if canonical else "unknown_source"
+
+
+def document_source_spellings(canonical_source_key: str) -> tuple[str, ...]:
+    """Every stored ``file_path`` spelling one canonical source key may have.
+
+    New rows store the NFC form (:func:`normalize_document_file_path`), but rows
+    written before that rule keep whatever form the client sent, which for
+    macOS clients is usually NFD. Identity lookups must query both, or a legacy
+    NFD row stops colliding with its own name. Other non-normalized mixtures
+    are not matched (see docs/FileProcessingPipeline.md, section 7.1).
+    """
+    nfc = unicodedata.normalize("NFC", canonical_source_key)
+    nfd = unicodedata.normalize("NFD", nfc)
+    return (nfc,) if nfd == nfc else (nfc, nfd)
+
+
+def merge_source_resolutions(
+    resolutions: list[SourceResolution],
+) -> SourceResolution:
+    """Combine per-spelling resolutions of one key into one resolution.
+
+    Distinct spellings never share a row, so primaries found under each are
+    distinct candidates: one in total is Unique, two or more a Conflict.
+    """
+    uniques = [r for r in resolutions if isinstance(r, SourceUnique)]
+    conflicts = [r for r in resolutions if isinstance(r, SourceConflict)]
+    if not conflicts:
+        if not uniques:
+            return SourceAbsent()
+        if len(uniques) == 1:
+            return uniques[0]
+    counts = [c.candidate_count for c in conflicts]
+    candidate_count = (
+        None if None in counts else sum(cast(list[int], counts)) + len(uniques)
+    )
+    sample_doc_ids = sorted(
+        {doc_id for c in conflicts for doc_id in c.sample_doc_ids}
+        | {u.doc_id for u in uniques}
+    )
+    return SourceConflict(
+        candidate_count=candidate_count, sample_doc_ids=tuple(sample_doc_ids)
+    )
 
 
 # Back-compat alias retained until call sites that import the old name are
@@ -1028,7 +1072,10 @@ async def resolve_existing_doc_source(
     may pass either the bare canonical name (``abc.docx``) or a hint-bearing
     variant (``abc.[native-iet].docx``); both resolve to the same logical
     document. A name with no usable identity (``unknown_source``) collides with
-    nothing and is reported :class:`SourceAbsent` without querying.
+    nothing and is reported :class:`SourceAbsent` without querying. Every
+    stored spelling of the key is queried (:func:`document_source_spellings`),
+    so callers that need source identity must use this, not the backend's
+    ``resolve_doc_source_strict`` directly.
 
     Replaces ``get_doc_by_file_basename`` for the enqueue duplicate check. That
     method is best-effort by contract — several backends swallow transport
@@ -1042,7 +1089,12 @@ async def resolve_existing_doc_source(
     basename = normalize_document_file_path(file_path)
     if basename == "unknown_source":
         return SourceAbsent()
-    return await doc_status.resolve_doc_source_strict(basename)
+    return merge_source_resolutions(
+        [
+            await doc_status.resolve_doc_source_strict(spelling)
+            for spelling in document_source_spellings(basename)
+        ]
+    )
 
 
 @asynccontextmanager

@@ -13,6 +13,7 @@ collision is refused explicitly instead of guessed.
 
 from __future__ import annotations
 
+import unicodedata
 from uuid import uuid4
 
 import numpy as np
@@ -21,10 +22,14 @@ import pytest
 from lightrag import LightRAG
 from lightrag.base import DocStatus, SourceAbsent, SourceConflict, SourceUnique
 from lightrag.exceptions import StorageControlPlaneError
-from lightrag.utils import EmbeddingFunc, Tokenizer
+from lightrag.utils import EmbeddingFunc, Tokenizer, compute_mdhash_id
 from lightrag.utils_pipeline import resolve_existing_doc_source
 
 pytestmark = pytest.mark.offline
+
+NFC_NAME = unicodedata.normalize("NFC", "école.txt")
+NFD_NAME = unicodedata.normalize("NFD", "école.txt")
+assert NFC_NAME != NFD_NAME
 
 
 class _SimpleTokenizerImpl:
@@ -87,6 +92,66 @@ async def test_resolver_treats_unknown_source_as_absent_without_querying():
     assert doc_status.calls == 0
 
 
+class _SpellingDocStatus:
+    """Answers each stored spelling from a map and records what was queried."""
+
+    def __init__(self, resolutions):
+        self.resolutions = resolutions
+        self.queried: list[str] = []
+
+    async def resolve_doc_source_strict(self, canonical_source_key):
+        self.queried.append(canonical_source_key)
+        return self.resolutions.get(canonical_source_key, SourceAbsent())
+
+
+def _unique(doc_id):
+    return SourceUnique(doc_id=doc_id, doc=None)
+
+
+@pytest.mark.parametrize(
+    "file_path, resolutions, expected_queries, expected",
+    [
+        pytest.param(
+            "report.pdf",
+            {"report.pdf": _unique("doc-a")},
+            ["report.pdf"],
+            _unique("doc-a"),
+            id="ascii-queries-once",
+        ),
+        pytest.param(
+            NFC_NAME,
+            {NFC_NAME: _unique("doc-b"), NFD_NAME: _unique("doc-a")},
+            [NFC_NAME, NFD_NAME],
+            SourceConflict(candidate_count=2, sample_doc_ids=("doc-a", "doc-b")),
+            id="one-row-per-spelling-is-a-conflict",
+        ),
+        pytest.param(
+            NFC_NAME,
+            {
+                NFC_NAME: SourceConflict(
+                    candidate_count=None, sample_doc_ids=("doc-a", "doc-b")
+                ),
+                NFD_NAME: _unique("doc-c"),
+            },
+            [NFC_NAME, NFD_NAME],
+            SourceConflict(
+                candidate_count=None, sample_doc_ids=("doc-a", "doc-b", "doc-c")
+            ),
+            id="unknown-count-stays-unknown",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_resolver_queries_every_stored_spelling(
+    file_path, resolutions, expected_queries, expected
+):
+    """Rows written before NFC normalization keep the client's spelling, so the
+    resolver must find a legacy NFD row and count one row per spelling."""
+    doc_status = _SpellingDocStatus(resolutions)
+    assert await resolve_existing_doc_source(doc_status, file_path) == expected
+    assert doc_status.queried == expected_queries
+
+
 # ---------------------------------------------------------------------------
 # enqueue behaviour
 # ---------------------------------------------------------------------------
@@ -116,17 +181,37 @@ async def test_enqueue_refuses_when_the_identity_query_fails(tmp_path, monkeypat
         await rag.finalize_storages()
 
 
+@pytest.mark.parametrize(
+    "first_name, stored_spelling, second_name",
+    [
+        pytest.param("report.pdf", None, "report.pdf", id="same-name"),
+        pytest.param(NFD_NAME, None, NFC_NAME, id="nfd-then-nfc"),
+        # A row written before NFC normalization keeps the client's NFD spelling.
+        pytest.param(NFD_NAME, NFD_NAME, NFD_NAME, id="legacy-nfd-row"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_enqueue_marks_a_unique_existing_basename_as_duplicate(tmp_path):
+async def test_enqueue_marks_a_unique_existing_basename_as_duplicate(
+    tmp_path, first_name, stored_spelling, second_name
+):
     rag = await _build_rag(tmp_path)
     try:
         await rag.apipeline_enqueue_documents(
-            "hello world", file_paths="report.pdf", track_id="t-1"
+            "hello world", file_paths=first_name, track_id="t-1"
         )
-        original_id = next(iter(await _rows(rag)))
+        original_id, original_row = next(iter((await _rows(rag)).items()))
+        assert original_row["file_path"] == unicodedata.normalize("NFC", first_name)
+        if stored_spelling is not None:
+            # Re-key the row as it was written before NFC normalization: the
+            # stored spelling also seeded its doc id.
+            await rag.doc_status.delete([original_id])
+            original_id = compute_mdhash_id(stored_spelling, prefix="doc-")
+            await rag.doc_status.upsert(
+                {original_id: {**original_row, "file_path": stored_spelling}}
+            )
 
         await rag.apipeline_enqueue_documents(
-            "different body", file_paths="report.pdf", track_id="t-2"
+            "different body", file_paths=second_name, track_id="t-2"
         )
         rows = await _rows(rag)
         dup_rows = {k: v for k, v in rows.items() if k.startswith("dup-")}
