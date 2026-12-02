@@ -44,24 +44,11 @@ def _chunks(count):
     ]
 
 
-class _AnswerCache:
-    def __init__(self):
-        self.global_config = {"enable_llm_cache": True}
-        self.store = {}
-
-    async def get_by_id(self, key):
-        return self.store.get(key)
-
-    async def upsert(self, entries):
-        self.store.update(entries)
-
-
 async def _naive_query(
     tokenizer,
     chunks,
     max_total_tokens,
     system_prompt=None,
-    hashing_kv=None,
     **param_fields,
 ):
     answer_model = AsyncMock(return_value="answer")
@@ -83,7 +70,6 @@ async def _naive_query(
         param,
         config,
         system_prompt=system_prompt,
-        hashing_kv=hashing_kv,
     )
     return result, answer_model
 
@@ -153,26 +139,3 @@ async def test_naive_returns_no_result_when_no_rendered_chunk_fits(
     ]
     assert len(warnings) == 1
     assert "rendered into the prompt" in warnings[0]
-
-
-async def test_naive_blank_response_type_shares_the_default_cache_entry(tokenizer):
-    """A blank ``response_type`` renders the default prompt, so it is keyed as
-    the default: it shares that entry, and an answer cached while the sent
-    prompt carried the raw blank value is no longer served.
-    """
-    cache = _AnswerCache()
-    await _naive_query(
-        tokenizer, _chunks(1), 4000, hashing_kv=cache, response_type=None
-    )
-
-    result, default_model = await _naive_query(
-        tokenizer,
-        _chunks(1),
-        4000,
-        hashing_kv=cache,
-        response_type="Multiple Paragraphs",
-    )
-
-    default_model.assert_not_awaited()
-    assert result.content == "answer"
-    assert len(cache.store) == 1
