@@ -96,8 +96,10 @@ def write_sidecar(
 
     Returns:
         Dict shaped like the pipeline's existing ``parsed_data`` payload:
-        ``{doc_id, file_path, parse_format, content, blocks_path, drawing_paths, hash_content}``.
-        ``hash_content`` is populated for tables with source-identified image paths.
+        ``{doc_id, file_path, parse_format, content, blocks_path,
+        drawing_paths}``. ``drawing_paths`` lists the materialized local asset
+        of every declared drawing, in drawing-id order, for the content
+        fingerprint; the pipeline must not persist it.
         ``file_path`` is ``ir.document_name``; the caller resolves it to the
         actual on-disk path it wants persisted.
     """
@@ -142,8 +144,6 @@ def write_sidecar(
     equations: dict[str, dict[str, Any]] = {}
     blocks_lines: list[str] = []
     merged_parts: list[str] = []
-    hash_parts: list[str] = []
-    table_drawing_paths: list[str] = []
 
     table_seq = 0
     drawing_seq = 0
@@ -181,7 +181,8 @@ def write_sidecar(
             equation_id_by_key[equation.placeholder_key] = eq_id
 
         # Render placeholder template.
-        render_options = dict(
+        rendered = _render_block_content(
+            block,
             table_id_by_key=table_id_by_key,
             drawing_id_by_key=drawing_id_by_key,
             equation_id_by_key=equation_id_by_key,
@@ -189,8 +190,6 @@ def write_sidecar(
             asset_prefix=asset_prefix,
             block_drawing_path_style=block_drawing_path_style,
         )
-
-        rendered = _render_block_content(block, **render_options)
 
         # Strip C0 control/separator chars (incl. \x1c-\x1f FS/GS/RS/US) before
         # whitespace-trimming so they cannot survive into blockid, blocks.jsonl
@@ -290,13 +289,6 @@ def write_sidecar(
             row["is_title_block"] = True
         blocks_lines.append(json.dumps(row, ensure_ascii=False))
         merged_parts.append(rendered)
-        if any(table.drawing_fingerprint for table in block.tables):
-            hash_rendered = _render_block_content(
-                block, **render_options, table_drawing_paths=table_drawing_paths
-            )
-            hash_parts.append(strip_control_characters(hash_rendered).strip())
-        else:
-            hash_parts.append(rendered)
 
     # Stage 3: doc-level metadata.
     merged_text = "\n\n".join(p for p in merged_parts if p.strip())
@@ -407,13 +399,11 @@ def write_sidecar(
         "parse_format": FULL_DOCS_FORMAT_LIGHTRAG,
         "content": merged_text,
         "blocks_path": str(blocks_path),
-        "hash_content": "\n\n".join(hash_parts) if table_drawing_paths else None,
-        # Writer-resolved local assets in drawing-id order. Never interpret
-        # paths in user-authored markup as files to read for deduplication.
+        # Only writer-materialized assets: a path written in source text is
+        # never read as a file.
         "drawing_paths": [
             str(parsed_dir / item["path"]) for item in drawings.values() if item["path"]
-        ]
-        + table_drawing_paths,
+        ],
     }
 
 
@@ -552,7 +542,6 @@ def _render_block_content(
     asset_paths: dict[str, str],
     asset_prefix: str,
     block_drawing_path_style: str = "with_prefix",
-    table_drawing_paths: list[str] | None = None,
 ) -> str:
     """Expand declared placeholders, preserving undeclared source literals."""
 
@@ -565,10 +554,6 @@ def _render_block_content(
         if table is None:
             return f"{{{{TBL:{key}}}}}"
         tb_id = table_id_by_key.get(key, "")
-        if table_drawing_paths is not None and table.drawing_fingerprint:
-            body, paths = table.drawing_fingerprint
-            table_drawing_paths.extend(paths)
-            return render_table_tag(tb_id, "json", body)
         if table.body_override is not None:
             # Verbatim block-text body — used by adapters that need to
             # preserve the parser's original whitespace/escaping (native

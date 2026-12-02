@@ -954,33 +954,19 @@ _SIDECAR_ID_PATTERN = re.compile(r"\b(tb|im|eq)-[0-9a-f]{32}-(\d{4})\b")
 _ASSET_PATH_PATTERN = re.compile(r'(?<=path=")[^"]*\.blocks\.assets/')
 
 
-# Only the wrapper of a rendered JSON table carries a generated id. Its
-# JSON-escaped cell strings can contain literal examples of those same ids.
-_JSON_TABLE_FOR_HASH = re.compile(
-    r'<table id="[^"]*" format="json"(?: caption="[^"]*")?>'
-    r"(?P<body>.*?)</table>",
-    re.DOTALL,
-)
-
-
 def normalize_merged_text_for_hash(content: str) -> str:
-    """Remove filename-derived IDs and asset directories for legacy text hashes."""
+    """Strip filename-derived prefixes from sidecar ids and asset paths.
+
+    Idempotent and safe on plain text (matches the doc_hash literal only —
+    32 lowercase hex digits between the modality prefix and a 4-digit
+    sequence). RAW text bodies without sidecar markup pass through
+    unchanged.
+    """
+    if not content:
+        return content
     content = _SIDECAR_ID_PATTERN.sub(r"\1-<DOC>-\2", content)
-    return _ASSET_PATH_PATTERN.sub("<ASSETS>/", content)
-
-
-def _normalize_parsed_body_for_hash(content: str) -> str:
-    """Normalize filename-derived markup while preserving literal JSON cells."""
-    parts = []
-    start = 0
-    for table in _JSON_TABLE_FOR_HASH.finditer(content):
-        parts.append(
-            normalize_merged_text_for_hash(content[start : table.start("body")])
-        )
-        parts.append(table["body"])
-        start = table.end("body")
-    parts.append(normalize_merged_text_for_hash(content[start:]))
-    return "".join(parts)
+    content = _ASSET_PATH_PATTERN.sub("<ASSETS>/", content)
+    return content
 
 
 def compute_text_content_hash(content: str) -> str:
@@ -993,15 +979,27 @@ def compute_text_content_hash(content: str) -> str:
     return compute_mdhash_id(normalize_merged_text_for_hash(content), prefix="")
 
 
+# ``content_hash`` value of a parse that dropped an embedded image: unique per
+# document, so it never matches another row and content dedup is skipped.
+INCOMPLETE_CONTENT_HASH_PREFIX = "incomplete:"
+
+
 def compute_parsed_content_hash(content: str, drawing_paths: list[str]) -> str:
-    """Hash a sidecar body and its source-identified local drawings."""
-    normalized = _normalize_parsed_body_for_hash(content)
+    """Fingerprint a sidecar body together with its local drawing assets.
+
+    ``drawing_paths`` must come from the sidecar writer, in drawing-id order,
+    never from paths found in the text. Without drawings the result equals
+    :func:`compute_text_content_hash`, so text-only documents keep their
+    fingerprint. Blocking file I/O: call it off the event loop.
+    """
     if not drawing_paths:
-        return compute_mdhash_id(normalized, prefix="")
+        return compute_text_content_hash(content)
     digest = hashlib.sha256(b"lightrag-drawings-v1\0")
-    # Fixed-width fields bind each image to its position in the document.
-    body = normalized.encode("utf-8")
-    digest.update(hashlib.sha256(body).digest())
+    # Fixed-width digests keep the fields unambiguous; position binds each
+    # image to its placeholder, so swapped images give another fingerprint.
+    digest.update(
+        hashlib.sha256(normalize_merged_text_for_hash(content).encode("utf-8")).digest()
+    )
     asset_digests: dict[str, bytes] = {}
     for path in drawing_paths:
         if path not in asset_digests:

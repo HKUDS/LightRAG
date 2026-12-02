@@ -628,17 +628,6 @@ def _build_unsplit_block(
     table_headers = _collect_table_headers(paragraphs)
     if table_headers:
         block["table_headers"] = table_headers
-        # Offsets in the joined content identify actual table records even if
-        # an earlier paragraph contains a literal <table> example.
-        offset = 0
-        fingerprints = {}
-        for paragraph in paragraphs:
-            fingerprint = paragraph.get("_drawing_fingerprint")
-            if fingerprint:
-                fingerprints[offset] = fingerprint
-            offset += len(paragraph["text"]) + 1
-        if fingerprints:
-            block["table_drawing_fingerprints"] = fingerprints
     return block
 
 
@@ -689,7 +678,6 @@ class ParagraphRecord:
     outline_level: int | None = None  # post-policy, 0-based
     demoted_body_text: str | None = None  # oversize soft-break remainder
     table_header_rows: list | None = None
-    drawing_fingerprint: tuple[str, list[str]] | None = None
     ends_section: bool = False  # paragraph-level w:pPr/w:sectPr
     # Inside a bibliography content control: the assemblers give such records
     # their own block, marked session_type="references" (drop_references).
@@ -988,7 +976,6 @@ def _read_document_records(
                     para_id=find_first_valid_para_id(para_ids),
                     para_id_end=find_last_valid_para_id(para_ids_end),
                     table_header_rows=header_rows_or_none,
-                    drawing_fingerprint=table_metadata.get("drawing_fingerprint"),
                     table_cell_features=table_metadata.get("cell_features"),
                 )
             )
@@ -1055,7 +1042,6 @@ def _assemble_blocks_legacy(
                     "para_id_end": rec.para_id_end,  # Store end paraId for uuid_end calculation
                     "is_table": True,
                     "_table_header": rec.table_header_rows,
-                    "_drawing_fingerprint": rec.drawing_fingerprint,
                 }
             )
             continue
@@ -1557,7 +1543,6 @@ def _assemble_blocks_smart(
                     "para_id_end": rec.para_id_end,
                     "is_table": True,
                     "_table_header": rec.table_header_rows,
-                    "_drawing_fingerprint": rec.drawing_fingerprint,
                 }
             )
             continue

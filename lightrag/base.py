@@ -1656,9 +1656,11 @@ class DocProcessingStatus:
     """Additional metadata"""
     multimodal_processed: bool | None = field(default=None, repr=False)
     content_hash: str | None = None
-    """Fingerprint of the parsed text and referenced local drawings.
+    """Content fingerprint: MD5 of the normalized text, or SHA-256 when the
+    document's sidecar drawings are hashed with it.
 
-    An incomplete:<doc_id> marker excludes a partial image export from dedup.
+    ``incomplete:<doc_id>`` marks a parse that dropped an embedded image; it
+    matches no other document, so content dedup is skipped.
 
     Used together with file_path basename for duplicate detection. Empty for
     pending_parse records whose content has not been extracted yet.

@@ -25,7 +25,12 @@ from lightrag.constants import (
 )
 from lightrag.parser.base import ParseContext
 from lightrag.parser.registry import get_parser
-from lightrag.utils import Tokenizer, TokenizerInterface, compute_args_hash
+from lightrag.utils import (
+    Tokenizer,
+    TokenizerInterface,
+    compute_args_hash,
+    compute_mdhash_id,
+)
 
 
 async def _parse_via_registry(rag, engine, doc_id, file_path, content_data):
@@ -376,16 +381,25 @@ def test_native_lightrag_path_writes_image_assets_to_blocks_assets_dir(
     """Native parsing must drop image bytes into ``<base>.blocks.assets/``
     after the adapter creates the parsed dir (which it wipes at the start),
     and the drawings sidecar must reference the rewritten ids.
+
+    The image bytes also join ``content_hash``: equal text with another image
+    is not a content duplicate, a renamed copy still is, and a parse that
+    dropped an image gets the document-scoped ``incomplete:`` marker.
     """
     from pathlib import Path
+
+    # source stem -> (image bytes, image skipped by the byte budget)
+    sources = {
+        "with_pics": (b"PNG-BYTES", False),
+        "renamed": (b"PNG-BYTES", False),
+        "other_pic": (b"PNG-OTHER", False),
+        "skipped": (b"PNG-BYTES", True),
+    }
 
     async def _run():
         input_dir = tmp_path / "input"
         input_dir.mkdir()
         monkeypatch.setenv("INPUT_DIR", str(input_dir))
-
-        source_path = input_dir / "with_pics.docx"
-        source_path.write_bytes(b"fake")
 
         def _stub_extract(file_path, drawing_context=None, **kwargs):
             # The adapter already created the asset dir before calling us;
@@ -393,12 +407,16 @@ def test_native_lightrag_path_writes_image_assets_to_blocks_assets_dir(
             # a block whose content references that asset via <drawing .../>.
             assert drawing_context is not None
             assert drawing_context.export_dir_path is not None
-            (drawing_context.export_dir_path / "pic.png").write_bytes(b"PNG-BYTES")
+            stem = Path(file_path).stem
+            image, skipped = sources[stem]
+            (drawing_context.export_dir_path / "pic.png").write_bytes(image)
+            if skipped:
+                kwargs["parse_warnings"]["docx_image_budget_skipped_count"] = 1
             return [
                 _block(
                     "intro\n"
                     '<drawing id="1" name="pic" format="png" '
-                    'path="with_pics.blocks.assets/pic.png" />\n'
+                    f'path="{stem}.blocks.assets/pic.png" />\n'
                     "outro",
                     heading="intro",
                     level=1,
@@ -411,15 +429,21 @@ def test_native_lightrag_path_writes_image_assets_to_blocks_assets_dir(
         )
 
         rag = _MiniRag(tmp_path / "work")
-        result = await _parse_via_registry(
-            rag,
-            "native",
-            "doc-pic",
-            str(source_path),
-            {"parse_format": FULL_DOCS_FORMAT_PENDING_PARSE, "content": ""},
-        )
+        # Real upload ids: the sidecar ids embed them and dedup normalizes them.
+        doc_ids = {stem: compute_mdhash_id(stem, prefix="doc-") for stem in sources}
+        results = {}
+        for stem in sources:
+            source_path = input_dir / f"{stem}.docx"
+            source_path.write_bytes(b"fake")
+            results[stem] = await _parse_via_registry(
+                rag,
+                "native",
+                doc_ids[stem],
+                str(source_path),
+                {"parse_format": FULL_DOCS_FORMAT_PENDING_PARSE, "content": ""},
+            )
 
-        blocks_path = Path(result["blocks_path"])
+        blocks_path = Path(results["with_pics"]["blocks_path"])
         parsed_dir = blocks_path.parent
         asset_dir = parsed_dir / "with_pics.blocks.assets"
         # Asset dir must exist alongside .blocks.jsonl and survive the
@@ -432,5 +456,16 @@ def test_native_lightrag_path_writes_image_assets_to_blocks_assets_dir(
         # And drawings.json sidecar should also be there since the block
         # contained a <drawing .../> markup the adapter had to record.
         assert (parsed_dir / "with_pics.drawings.json").is_file()
+
+        stored = {stem: rag.full_docs.data[doc_ids[stem]] for stem in sources}
+        hashes = {stem: row["content_hash"] for stem, row in stored.items()}
+        assert hashes["renamed"] == hashes["with_pics"]
+        assert hashes["other_pic"] != hashes["with_pics"]
+        assert hashes["skipped"] == f"incomplete:{doc_ids['skipped']}"
+        # The fingerprint inputs are transient: local paths never persist.
+        assert all(
+            "drawing_paths" not in row and "incomplete_drawings" not in row
+            for row in stored.values()
+        )
 
     asyncio.run(_run())

@@ -877,17 +877,17 @@ Uploads, directory scans and the text endpoints all deduplicate. Ingesting the s
 
 **Rule one: duplicate filename.** Only the filename itself is compared (no directory, no workspace path), so `/data/a.pdf`, `inputs/a.pdf` and `a.pdf` are the same name. Any recognized `[engine-options]` hint is stripped first, so `abc.docx`, `abc.[native].docx` and `abc.[native-iet].docx` all count as the same name; an unrecognized hint is not stripped, so `abc.[draft].docx` is still a different name. If `doc_status` already holds a record under that name, the attempt is a duplicate **whatever state that record is in — `PENDING`, `PARSING`, `ANALYZING`, `PROCESSING`, `FAILED` or `PROCESSED`**.
 
-**Rule two: duplicate content.** LightRAG compares the normalized extracted text and, for sidecar documents, the local images it references.
+**Rule two: duplicate content.** What is compared is the **extracted text**, not the raw file bytes, plus, for sidecar documents, the local images that text references. Rename the file, or convert it to another format — as long as the extraction produces the same content it is still a duplicate. The value depends on the content format:
 
 | `parse_format` | The content hash comes from |
 | --- | --- |
 | `raw` | MD5 of the normalized text after control-character and surrogate cleanup. HTML escapes are preserved. Direct text insertion also trims outer whitespace. |
-| `lightrag` | MD5 of the normalized merged text when it references no local images. Otherwise, SHA-256 over a version tag, the normalized text digest and the local image digests (sidecar drawings in ID order, then embedded DOCX table drawings in cell order). |
+| `lightrag` | MD5 of the normalized merged text when it references no local images. Otherwise, SHA-256 over a version tag, the normalized text digest and the digests of the sidecar drawings' local image files in drawing-ID order. |
 | `pending_parse` | Not computed yet; filled in once parsing actually completes (so empty content cannot cause a false match) |
 
 When native DOCX extraction skips an embedded image because of a byte limit or a read failure, the pipeline writes `incomplete:<doc_id>` and skips cross-filename content deduplication for that parse. Filename checks still apply.
 
-For images in DOCX tables, the fingerprint follows the embedded image nodes. A drawing tag typed as cell text contributes its literal text. When a retry reuses parsed content, its first parsing-status write restores the fingerprint already saved in `full_docs` before checking for duplicates.
+Images inside native DOCX table cells are not sidecar drawings, so their bytes are not hashed; the table body keeps their asset path, which still names the document. Such a document never matches a copy under another name: the renamed copy is ingested again instead of being rejected. Likewise, an image that MinerU or Docling did not deliver has no local file and contributes only its placeholder text.
 
 Existing image-bearing documents retain their previous text-only fingerprint until reparsed. After an upgrade, an identical file under a new name can therefore be accepted once.
 

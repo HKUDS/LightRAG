@@ -132,8 +132,6 @@ class IRTable:
     # ``body_override`` holds that table's *inner* body so the writer's own
     # ``<table …>`` wrapper is not nested.
     body_override: str | None = None
-    # Transient normalized table body and local paths of its source image nodes.
-    drawing_fingerprint: tuple[str, list[str]] | None = None
 
 
 @dataclass

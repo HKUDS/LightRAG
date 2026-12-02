@@ -142,6 +142,7 @@ from lightrag.utils_pipeline import (
     archive_source_after_full_docs_sync,
     build_chunks_dict_from_chunking_result,
     chunk_fields_from_status_doc,
+    INCOMPLETE_CONTENT_HASH_PREFIX,
     compute_parsed_content_hash,
     compute_text_content_hash,
     doc_status_custom_chunk_patch,
@@ -4474,15 +4475,6 @@ class _PipelineMixin:
                     raise Exception(
                         f"Document content not found in full_docs for doc_id: {doc_id_w}"
                     )
-                # A parser commits full_docs before patching doc_status. On
-                # resume the PARSING transition repairs a missed patch before
-                # reuse/passthrough reaches the duplicate check.
-                doc_format_w = content_data_w.get("parse_format", FULL_DOCS_FORMAT_RAW)
-                if (
-                    doc_format_w != FULL_DOCS_FORMAT_PENDING_PARSE
-                    and content_data_w.get("content_hash")
-                ):
-                    status_doc_w.content_hash = content_data_w["content_hash"]
                 if isinstance(status_doc_w.metadata, dict):
                     source_file_w = _read_source_file(status_doc_w.metadata)
                     if source_file_w:
@@ -4524,6 +4516,7 @@ class _PipelineMixin:
                 # (snapshot-consistent: a mid-batch register_parser cannot be
                 # picked up here). ``engine`` is only the queue-group/pool id.
                 specs = ctx.parser_specs
+                doc_format_w = content_data_w.get("parse_format", FULL_DOCS_FORMAT_RAW)
                 key = resolve_stored_document_parser_engine(
                     file_path=file_path_w, content_data=content_data_w
                 )
@@ -6574,6 +6567,12 @@ class _PipelineMixin:
         ``parse_format`` / ``sidecar_location`` / ``parse_engine`` /
         ``update_time``) take precedence, while pre-existing fields are
         preserved.
+
+        Two optional keys are inputs to the fingerprint and are never
+        persisted: ``drawing_paths`` (the sidecar writer's local drawing
+        assets, hashed with the body) and ``incomplete_drawings`` (the parser
+        dropped an image, so this parse gets a document-scoped
+        ``incomplete:<doc_id>`` marker and skips cross-filename content dedup).
         """
         # Strip C0 control/separator chars (incl. \x1c-\x1f FS/GS/RS/US) from the
         # parsed body before it lands in full_docs — this is the single
@@ -6582,30 +6581,31 @@ class _PipelineMixin:
         # chunks; for sidecar engines it is an idempotent backstop (the sidecar
         # writer already cleaned the same text). Done before content_hash so the
         # dedup hash is computed on the sanitized body. No-op for clean input.
-        record = record.copy()
+        record = dict(record)
         record_content = record.get("content")
         if isinstance(record_content, str):
             record["content"] = strip_control_characters(record_content)
+        drawing_paths = record.pop("drawing_paths", None) or []
+        incomplete_drawings = bool(record.pop("incomplete_drawings", False))
 
         fmt = record.get("parse_format")
         content_hash: str | None = None
-        # Local paths are transient parser output, never full_docs metadata.
-        drawing_paths = record.pop("drawing_paths", ())
-        hash_content = record.pop("hash_content", None)
-        if record.pop("incomplete_drawings", False):
-            # A nonempty, document-scoped marker also replaces an older hash
-            # on backends that preserve stored hashes on null/empty upserts.
-            content_hash = f"incomplete:{doc_id}"
+        # Hash the bare merged text (after stripping the ``{{LRdoc}}`` marker
+        # for lightrag-format) so cross-filename dedup fires regardless of
+        # whether the same body was ingested as raw text or via a sidecar.
+        # ``strip_lightrag_doc_prefix`` is a no-op for non-lightrag formats.
+        # Local drawings join the hash, so equal text with other images is not
+        # a duplicate; a text-only body keeps its MD5.
+        if incomplete_drawings:
+            # Non-empty and unique: it also replaces an older hash on backends
+            # that keep the stored value when an upsert carries none.
+            content_hash = f"{INCOMPLETE_CONTENT_HASH_PREFIX}{doc_id}"
         elif fmt in (FULL_DOCS_FORMAT_RAW, FULL_DOCS_FORMAT_LIGHTRAG):
             body = strip_lightrag_doc_prefix(record.get("content") or "", fmt)
             if drawing_paths:
                 content_hash = await asyncio.to_thread(
-                    compute_parsed_content_hash,
-                    body if hash_content is None else hash_content,
-                    drawing_paths,
+                    compute_parsed_content_hash, body, drawing_paths
                 )
-            elif fmt == FULL_DOCS_FORMAT_LIGHTRAG:
-                content_hash = compute_parsed_content_hash(body, [])
             else:
                 content_hash = compute_text_content_hash(body)
 
@@ -6693,7 +6693,7 @@ class _PipelineMixin:
         as cheap as before: no keyed lock is acquired for a document that has no
         content twin.
         """
-        if not content_hash or content_hash.startswith("incomplete:"):
+        if not content_hash or content_hash.startswith(INCOMPLETE_CONTENT_HASH_PREFIX):
             return False
 
         match = await get_duplicate_doc_by_content_hash(
