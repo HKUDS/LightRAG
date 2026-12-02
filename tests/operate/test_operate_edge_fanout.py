@@ -7,8 +7,14 @@ import random
 import networkx as nx
 import pytest
 
+import lightrag.operate as operate
+from lightrag.base import QueryParam
 from lightrag.kg.networkx_impl import NetworkXStorage
 from lightrag.kg.shared_storage import finalize_share_data, initialize_share_data
+from lightrag.operate import (
+    _find_most_related_edges_from_entities,
+    _relation_candidate_limit,
+)
 
 pytestmark = pytest.mark.offline
 
@@ -68,3 +74,60 @@ async def test_default_ranked_edges_match_edge_degrees(tmp_path):
     degrees = await storage.edge_degrees_batch(pairs)
     assert [rank for *_, rank in edges] == [degrees[p] for p in pairs]
     assert await storage.get_ranked_edges_batch(seeds, 3) == (edges[:3], total)
+
+
+async def _pairs(storage, seeds):
+    edges = await _find_most_related_edges_from_entities(
+        [{"entity_name": s} for s in seeds], QueryParam(), storage
+    )
+    return [e["src_tgt"] for e in edges]
+
+
+def _force_limit(monkeypatch, limit):
+    monkeypatch.setattr(operate, "RELATION_CANDIDATE_LIMIT_FLOOR", limit)
+    monkeypatch.setattr(operate, "RELATION_CANDIDATE_LIMIT_MULTIPLIER", 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [1, 40, None])
+async def test_bounded_result_is_the_top_of_the_unbounded_one(
+    tmp_path, monkeypatch, lightrag_log_records, limit
+):
+    graph = _ba_graph()
+    seeds = _seeds(graph)
+    unbounded = await _pairs(await _storage(tmp_path, graph, False), seeds)
+    limit = limit or len(unbounded)
+    storage = await _storage(tmp_path, graph)
+    fetched = []
+    get_edges_batch = storage.get_edges_batch
+
+    async def spy(pairs):
+        fetched.extend(pairs)
+        return await get_edges_batch(pairs)
+
+    monkeypatch.setattr(storage, "get_edges_batch", spy)
+    _force_limit(monkeypatch, limit)
+
+    bounded = await _pairs(storage, seeds)
+
+    # Independent of the storage: rank is the sum of the endpoint degrees.
+    ranked = sorted(
+        set(unbounded), key=lambda p: (-graph.degree[p[0]] - graph.degree[p[1]], p)
+    )
+    kept = set(ranked[:limit])
+    assert bounded == [p for p in unbounded if p in kept]
+    assert len(fetched) == len(kept)
+    hits = [r for r in lightrag_log_records if "limit hit" in r.getMessage()]
+    assert len(hits) == (limit < len(unbounded))
+
+
+@pytest.mark.parametrize(
+    "enabled,max_relation_tokens,expected",
+    [(True, 8000, 2000), (True, 16000, 4000), (False, 8000, None)],
+)
+def test_relation_candidate_limit(enabled, max_relation_tokens, expected):
+    class _Storage:
+        global_config = {"enable_relation_candidate_limit": enabled}
+
+    param = QueryParam(max_relation_tokens=max_relation_tokens)
+    assert _relation_candidate_limit(param, _Storage()) == expected

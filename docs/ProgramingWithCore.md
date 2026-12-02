@@ -95,6 +95,7 @@ Notes:
 | **vector_db_storage_cls_kwargs** | `dict` | Additional parameters for vector database, like setting the threshold for nodes and relations retrieval | cosine_better_than_threshold: 0.2（default value changed by env var COSINE_THRESHOLD) |
 | **enable_llm_cache** | `bool` | If `TRUE`, stores LLM results in cache; repeated prompts return cached responses | `TRUE` |
 | **enable_llm_cache_for_entity_extract** | `bool` | If `TRUE`, stores LLM results in cache for entity extraction; Good for beginners to debug your application | `TRUE` |
+| **enable_relation_candidate_limit** | `bool` | Bound the relations local retrieval reads from the graph storage. See [Relation candidate limit](#relation-candidate-limit) | `True` (configured by env var ENABLE_RELATION_CANDIDATE_LIMIT) |
 | **addon_params** | `dict` | Runtime knobs for extraction prompts and chunking. See [addon_params](#addon_params). | Env-backed defaults from `SUMMARY_LANGUAGE`, `ENTITY_TYPE_PROMPT_FILE`, and `CHUNK_*` |
 | **embedding_cache_config** | `dict` | Configuration for question-answer caching. Contains three parameters: `enabled`: Boolean value to enable/disable cache lookup functionality. When enabled, the system will check cached responses before generating new answers. `similarity_threshold`: Float value (0-1), similarity threshold. When a new question's similarity with a cached question exceeds this threshold, the cached answer will be returned directly without calling the LLM. `use_llm_check`: Boolean value to enable/disable LLM similarity verification. When enabled, LLM will be used as a secondary check to verify the similarity between questions before returning cached answers. | Default: `{"enabled": False, "similarity_threshold": 0.95, "use_llm_check": False}` |
 
@@ -312,6 +313,21 @@ are filled before chunks: when they use up the budget, no chunk is sent, the ans
 relies on the graph context alone, and a "Token budget left no room" warning is
 logged. Conversation history and provider-specific message framing are outside
 this context budget.
+
+#### Relation candidate limit
+
+Local retrieval (`local`, `hybrid`, `mix`) reads at most
+`max(2000, 4 * (max_relation_tokens // 16))` relations of the matched entities
+from the graph storage, ranked by `degree(src) + degree(tgt)`. No relation
+record is shorter than 16 tokens, so this stays well above what the token
+truncation can keep. `ENABLE_RELATION_CANDIDATE_LIMIT=false` turns it off.
+
+Edges tied on rank at the cut are kept by entity name, not weight. This changes
+the context only when one rank group is larger than the limit, such as a hub
+with thousands of leaf neighbours; a "Relation candidate limit hit" log line
+shows when the limit applies, and turning it off restores the full set. The
+limit bounds what the storage returns, not what it reads, and once it applies
+`processing_info.total_relations_found` reports the bounded count.
 
 `naive` mode applies the same final check to its text chunks: trailing chunks are
 dropped, and the reference list is rebuilt from the chunks that are kept, until
