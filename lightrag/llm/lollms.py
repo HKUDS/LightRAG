@@ -1,4 +1,5 @@
 import codecs
+import json
 import sys
 import warnings
 
@@ -29,6 +30,26 @@ from lightrag.utils import (
     provider_timeout,
     wrap_embedding_func_with_attrs,
 )
+
+
+def _raise_if_lollms_error_body(text: str) -> None:
+    """Raise if a 200 ``/lollms_generate`` body is the server's own error envelope.
+
+    The lollms server answers a generation failure that happens inside its
+    own request handler (model not loaded, a callback exception, a crash
+    mid-generation) with HTTP 200 and the plain dict
+    ``{"status": False, "error": "..."}`` -- FastAPI serializes a returned
+    dict as a 2xx JSON body rather than raising an HTTP error status, so
+    ``raise_for_status`` never fires for it. Left unchecked, that error
+    message would be cached and handed back to the caller as if it were
+    the model's own completion.
+    """
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return
+    if isinstance(parsed, dict) and parsed.get("status") is False:
+        raise RuntimeError(f"lollms generation failed: {parsed.get('error', text)}")
 
 
 @retry(
@@ -77,6 +98,14 @@ async def lollms_model_if_cache(
       other error fails on the first attempt.
     - A streaming request is not retried: its connection is opened only when
       the caller starts iterating, after this function has returned.
+
+    Server-side error note:
+    - A non-streaming request whose body is the server's own
+      ``{"status": False, "error": ...}`` envelope (an internal generation
+      failure answered with HTTP 200) raises :class:`RuntimeError` instead
+      of returning that text as the completion. This check does not cover
+      the streaming path, whose body is read incrementally by the caller
+      after this function returns.
     """
     if image_inputs:
         raise NotImplementedError(
@@ -176,7 +205,9 @@ async def lollms_model_if_cache(
         async with session.post(
             f"{base_url}/lollms_generate", json=request_data
         ) as response:
-            return await response.text()
+            text = await response.text()
+            _raise_if_lollms_error_body(text)
+            return text
 
 
 async def lollms_model_complete(
