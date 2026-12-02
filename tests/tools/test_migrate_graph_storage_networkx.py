@@ -139,6 +139,15 @@ class TestRealRoundTrip:
         )
         # Instance isolation: the source slice is intact after migration.
         assert set(_node_map(await source.get_all_nodes())) == set(_NODES)
+        # Durable, not just in memory: a fresh instance loads the GraphML file
+        # the run reported as verified. NetworkX writes it only on commit.
+        reloaded = await _storage(tmp_path, "migration_tgt")
+        assert _node_map(await reloaded.get_all_nodes()) == _node_map(
+            await source.get_all_nodes()
+        )
+        assert _canonical_edge_map(await reloaded.get_all_edges()) == (
+            _canonical_edge_map(await source.get_all_edges())
+        )
 
     @pytest.mark.usefixtures("allow_networkx_pair")
     async def test_self_loop_in_source_is_refused_and_writes_nothing(self, tmp_path):
@@ -159,6 +168,23 @@ class TestRealRoundTrip:
 
         assert await target.get_all_nodes() == []
         assert await target.get_all_edges() == []
+
+    @pytest.mark.usefixtures("allow_networkx_pair")
+    async def test_force_empty_target_replaces_real_target_on_disk(self, tmp_path):
+        # NetworkX drop() deletes the GraphML file; the migrated graph must
+        # then be committed over it, not left in memory only. Considered
+        # test_non_empty_real_target_rejected (same setup, opposite outcome:
+        # it pins the refusal) and TestForceModeOrdering (fake target, no file).
+        source = await _seeded_source(tmp_path)
+        target = await _storage(tmp_path, "migration_tgt")
+        await target.upsert_nodes_batch([("pre", {"entity_id": "pre"})])
+        assert await target.index_done_callback() is True
+
+        report = await migrate_graph(source, target, force_empty_target=True)
+
+        assert report.verified and report.dropped_target_slice
+        reloaded = await _storage(tmp_path, "migration_tgt")
+        assert set(_node_map(await reloaded.get_all_nodes())) == set(_NODES)
 
     @pytest.mark.usefixtures("allow_networkx_pair")
     async def test_non_empty_real_target_rejected(self, tmp_path):
@@ -185,6 +211,45 @@ class TestRealRoundTrip:
 
 
 class TestRealCompensation:
+    @pytest.mark.usefixtures("allow_networkx_pair")
+    async def test_declined_commit_is_not_reported_as_verified(
+        self, tmp_path, monkeypatch
+    ):
+        # A second writer commits to the same GraphML file mid-run (what a
+        # server left running would do). NetworkXStorage's file fence then
+        # declines the tool's commit and discards its in-memory writes. The
+        # run must fail rather than report a graph that is not on disk, and
+        # the other writer's data must survive. Considered
+        # test_edge_batch_failure_compensates_on_real_target: it injects an
+        # exception before any commit, so the file fence never runs.
+        source = await _seeded_source(tmp_path)
+        target = await _storage(tmp_path, "migration_tgt")
+        other_writer = await _storage(tmp_path, "migration_tgt")
+        real_upsert_edges = target.upsert_edges_batch
+
+        async def upsert_then_other_writer_commits(edges):
+            await real_upsert_edges(edges)
+            # Same id as a migrated node: compensation must not delete the
+            # other writer's copy from disk.
+            await other_writer.upsert_nodes_batch(
+                [("alice", {"entity_id": "alice", "description": "theirs"})]
+            )
+            assert await other_writer.index_done_callback() is True
+
+        monkeypatch.setattr(
+            target, "upsert_edges_batch", upsert_then_other_writer_commits
+        )
+
+        with pytest.raises(MigrationWriteError, match="commit was skipped") as excinfo:
+            await migrate_graph(source, target)
+        report = excinfo.value.report
+        assert not report.verified
+        assert report.compensated
+        reloaded = await _storage(tmp_path, "migration_tgt")
+        assert _node_map(await reloaded.get_all_nodes()) == {
+            "alice": {"entity_id": "alice", "description": "theirs"}
+        }
+
     @pytest.mark.usefixtures("allow_networkx_pair")
     async def test_edge_batch_failure_compensates_on_real_target(
         self, tmp_path, monkeypatch
@@ -257,3 +322,20 @@ class TestRealCompensation:
         assert report.compensation_error is None
         assert await target.get_all_nodes() == []
         assert await target.get_all_edges() == []
+
+
+class TestRealBuild:
+    async def test_tool_builds_networkx_under_working_dir(self, tmp_path, monkeypatch):
+        # The tool used to pass global_config={}, and NetworkXStorage reads
+        # working_dir from it: KeyError before anything could be migrated.
+        # Considered the CLI tests (they patch the factory, so no real storage
+        # is built) and _storage() above (it builds the storage itself).
+        monkeypatch.setenv("WORKING_DIR", str(tmp_path))
+        initialize_share_data()
+        storage = await mgs._build_graph_storage("NetworkXStorage", "ws")
+        try:
+            await storage.upsert_nodes_batch([("a", {"entity_id": "a"})])
+            assert await storage.index_done_callback() is True
+        finally:
+            await storage.finalize()
+        assert (tmp_path / "ws" / "graph_chunk_entity_relation.graphml").is_file()
