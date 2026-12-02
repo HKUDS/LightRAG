@@ -1121,6 +1121,38 @@ class Neo4JStorage(BaseGraphStorage):
             await result.consume()  # Ensure results are fully consumed
             return edges_dict
 
+    @READ_RETRY
+    async def get_ranked_edges_batch(
+        self, node_ids: list[str], limit: int | None
+    ) -> tuple[list[tuple[str, str, int]], int]:
+        """Rank and cut in one query; only the kept rows come back."""
+        workspace_label = self._get_workspace_label()
+        async with self._driver.session(
+            database=self._DATABASE, default_access_mode="READ"
+        ) as session:
+            query = f"""
+                UNWIND $node_ids AS id
+                MATCH (n:`{workspace_label}` {{entity_id: id}})--(m:`{workspace_label}`)
+                WITH DISTINCT
+                    CASE WHEN n.entity_id <= m.entity_id THEN n ELSE m END AS a,
+                    CASE WHEN n.entity_id <= m.entity_id THEN m ELSE n END AS b
+                WITH a.entity_id AS src, b.entity_id AS tgt,
+                     count {{ (a)--() }} + count {{ (b)--() }} AS rank
+                ORDER BY rank DESC, src ASC, tgt ASC
+                WITH collect([src, tgt, rank]) AS edges
+                RETURN size(edges) AS total,
+                       CASE WHEN $limit IS NULL THEN edges ELSE edges[..$limit] END AS kept
+            """
+            result = await session.run(query, node_ids=node_ids, limit=limit)
+            record = await result.single()
+            await result.consume()
+
+        if record is None:
+            return [], 0
+        # Re-sort each pair: Cypher orders strings differently outside the BMP.
+        kept = [(*sorted((src, tgt)), rank) for src, tgt, rank in record["kept"]]
+        return kept, record["total"]
+
     @retry(
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=4, max=10),
