@@ -7299,9 +7299,9 @@ async def _find_most_related_edges_from_entities(
             }
             all_edges_data.append(combined)
 
-    all_edges_data = sorted(
-        all_edges_data, key=lambda x: (x["rank"], x["weight"]), reverse=True
-    )
+    # Pair first, so (rank, weight) ties don't follow the storage's order.
+    all_edges_data.sort(key=lambda x: x["src_tgt"])
+    all_edges_data.sort(key=lambda x: (x["rank"], x["weight"]), reverse=True)
 
     return all_edges_data
 

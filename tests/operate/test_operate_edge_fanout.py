@@ -131,3 +131,29 @@ def test_relation_candidate_limit(enabled, max_relation_tokens, expected):
 
     param = QueryParam(max_relation_tokens=max_relation_tokens)
     assert _relation_candidate_limit(param, _Storage()) == expected
+
+
+class _ShufflingStorage(NetworkXStorage):
+    """Returns the right edges in any order, as an override may."""
+
+    shuffle_seed = 0
+
+    async def get_ranked_edges_batch(self, node_ids, limit):
+        edges, total = await super().get_ranked_edges_batch(node_ids, limit)
+        random.Random(self.shuffle_seed).shuffle(edges)
+        return edges, total
+
+
+@pytest.mark.asyncio
+async def test_order_does_not_depend_on_storage_order(tmp_path):
+    graph = _ba_graph()
+    seeds = _seeds(graph)
+    storage = await _storage(tmp_path, graph)
+    storage.__class__ = _ShufflingStorage
+
+    results = []
+    for seed in range(3):
+        storage.shuffle_seed = seed
+        results.append(await _pairs(storage, seeds))
+
+    assert results[0] == results[1] == results[2]
