@@ -478,6 +478,12 @@ class NativeParserBase(BaseParser):
             ctx.doc_id,
             {
                 "content": make_lightrag_doc_content(parsed_data["content"]),
+                "drawing_paths": parsed_data["drawing_paths"],
+                "hash_content": parsed_data["hash_content"],
+                "incomplete_drawings": bool(
+                    warnings.get("docx_image_budget_skipped_count")
+                    or warnings.get("docx_image_read_failed_count")
+                ),
                 "file_path": ctx.file_path,
                 "parse_format": FULL_DOCS_FORMAT_LIGHTRAG,
                 "sidecar_location": sidecar_uri_for(parsed_dir),

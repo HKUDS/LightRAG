@@ -6,10 +6,14 @@ ABOUTME: Horizontally merged cells: content in first cell only
 ABOUTME: Preserves superscript/subscript formatting with <sup>/<sub> markup
 """
 
+import re
+from html import unescape
+
 from docx.table import Table
 from docx.oxml.ns import qn
 from typing import List
 
+from lightrag.table_markup import dumps_json_table_body
 from .content_controls import is_hidden_inline_control, iter_blocks, iter_cells
 from .ooxml import is_on
 from .zip_budget import DocxTableExpansionBudget
@@ -38,6 +42,8 @@ def extract_text_from_run_table(
     run_elem,
     qn_func,
     drawing_context: DrawingExtractionContext = None,
+    *,
+    mark_image_paths: bool = False,
 ) -> str:
     """
     Extract text from a run element in table cell, preserving superscript/subscript with markup.
@@ -82,26 +88,23 @@ def extract_text_from_run_table(
         elif tag == "noBreakHyphen":
             # Non-breaking hyphen, written as a plain hyphen like the body walker.
             text += "-"
-        elif tag == "drawing":
-            text += extract_drawing_placeholder_from_element(
-                child,
-                context=drawing_context,
-                include_extended_attrs=True,
-            )
-        elif tag in ("pict", "object"):
-            text += extract_vml_image_placeholder_from_element(
-                child,
-                context=drawing_context,
-                include_extended_attrs=True,
-            )
-        elif tag == "AlternateContent":
-            # Word's wrapper around a shape, text box or group; only an
-            # image inside it yields a placeholder.
-            text += extract_alternate_content_image_text(
-                child,
-                context=drawing_context,
-                include_extended_attrs=True,
-            )
+        elif tag in ("drawing", "pict", "object", "AlternateContent"):
+            if tag == "drawing":
+                extract = extract_drawing_placeholder_from_element
+            elif tag == "AlternateContent":
+                extract = extract_alternate_content_image_text
+            else:
+                extract = extract_vml_image_placeholder_from_element
+            image = extract(child, context=drawing_context, include_extended_attrs=True)
+            if mark_image_paths:
+                # XML 1.0 source text cannot contain NUL. Keep actual image
+                # paths identifiable through formatting, trimming and vMerge.
+                image = re.sub(
+                    r' path="([^"]+)"',
+                    lambda match: f' path="\0{match[1]}\0"',
+                    image,
+                )
+            text += image
 
     # Apply superscript/subscript markup if needed
     if text and vert_align == "superscript":
@@ -116,6 +119,8 @@ def extract_paragraph_content_table(
     para_elem,
     qn_func,
     drawing_context: DrawingExtractionContext = None,
+    *,
+    mark_image_paths: bool = False,
 ) -> str:
     """
     Extract text and equations from a table cell paragraph in document order.
@@ -147,6 +152,7 @@ def extract_paragraph_content_table(
                     node,
                     qn_func,
                     drawing_context=drawing_context,
+                    mark_image_paths=mark_image_paths,
                 )
             )
             return
@@ -469,6 +475,7 @@ class TableExtractor:
                                 para_elem,
                                 qn,
                                 drawing_context=drawing_context,
+                                mark_image_paths=True,
                             )
 
                             # Get numbering label
@@ -505,6 +512,7 @@ class TableExtractor:
                                 para_elem,
                                 qn,
                                 drawing_context=drawing_context,
+                                mark_image_paths=True,
                             )
 
                             if para_text:
@@ -547,7 +555,7 @@ class TableExtractor:
                     if is_vmerge_continue:
                         # Charged where the repeated text enters the grid: a
                         # hidden or off-grid continuation adds none.
-                        expansion_budget.spend(len(cell_text))
+                        expansion_budget.spend(len(cell_text) - cell_text.count("\0"))
                     row_data[grid_col] = cell_text
                     row_para_ids[grid_col] = cell_para_id
                     row_para_ids_end[grid_col] = cell_para_id_end
@@ -566,8 +574,33 @@ class TableExtractor:
             if collect_features:
                 cell_features_grid.append(row_cell_features)
 
+        # Build the hash-only table body from the emitted grid (including
+        # repeated merged cells). The public rows keep the original paths.
+        hash_rows = None
+        image_paths = []
+        for row_index, row in enumerate(grid):
+            for col, cell in enumerate(row):
+                if "\0" not in cell:
+                    continue
+                if hash_rows is None:
+                    hash_rows = [list(values) for values in grid]
+                parts = cell.split("\0")
+                row[col] = "".join(parts)
+                for i in range(1, len(parts), 2):
+                    name = parts[i].rsplit("/", 1)[-1]
+                    image_paths.append(
+                        str(drawing_context.export_dir_path / unescape(name))
+                    )
+                    # JSON encodes NUL distinctly from anything a w:t can
+                    # contain, including a literal copy of the rendered tag.
+                    parts[i] = "\0" + name
+                hash_rows[row_index][col] = "".join(parts)
+
         return {
             "rows": grid,
+            "drawing_fingerprint": (dumps_json_table_body(hash_rows), image_paths)
+            if image_paths
+            else None,
             "para_ids": para_ids_grid,
             "para_ids_end": para_ids_end_grid,
             "header_indices": header_indices,

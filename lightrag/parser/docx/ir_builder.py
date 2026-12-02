@@ -114,6 +114,9 @@ class _BlockBuilder:
     seen_asset_refs: set[str]
     asset_prefix: str
     block_table_headers: list[Any]
+    table_drawing_fingerprints: dict[int, tuple[str, list[str]]] = field(
+        default_factory=dict
+    )
     tables: list[IRTable] = field(default_factory=list)
     drawings: list[IRDrawing] = field(default_factory=list)
     equations: list[IREquation] = field(default_factory=list)
@@ -164,6 +167,7 @@ class _BlockBuilder:
                 footnotes=[],
                 table_header=table_header,
                 body_override=table_body_raw,
+                drawing_fingerprint=self.table_drawing_fingerprints.get(match.start()),
             )
         )
         return f"{{{{TBL:{placeholder}}}}}"
@@ -277,6 +281,7 @@ class NativeDocxIRBuilder:
                 seen_asset_refs=seen_asset_refs,
                 asset_prefix=asset_prefix,
                 block_table_headers=list(block.get("table_headers") or []),
+                table_drawing_fingerprints=block.get("table_drawing_fingerprints", {}),
             )
 
             # Rewrite order matches the legacy native flow: tables, then

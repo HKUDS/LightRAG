@@ -954,19 +954,33 @@ _SIDECAR_ID_PATTERN = re.compile(r"\b(tb|im|eq)-[0-9a-f]{32}-(\d{4})\b")
 _ASSET_PATH_PATTERN = re.compile(r'(?<=path=")[^"]*\.blocks\.assets/')
 
 
-def normalize_merged_text_for_hash(content: str) -> str:
-    """Strip filename-derived prefixes from sidecar ids and asset paths.
+# Only the wrapper of a rendered JSON table carries a generated id. Its
+# JSON-escaped cell strings can contain literal examples of those same ids.
+_JSON_TABLE_FOR_HASH = re.compile(
+    r'<table id="[^"]*" format="json"(?: caption="[^"]*")?>'
+    r"(?P<body>.*?)</table>",
+    re.DOTALL,
+)
 
-    Idempotent and safe on plain text (matches the doc_hash literal only —
-    32 lowercase hex digits between the modality prefix and a 4-digit
-    sequence). RAW text bodies without sidecar markup pass through
-    unchanged.
-    """
-    if not content:
-        return content
+
+def normalize_merged_text_for_hash(content: str) -> str:
+    """Remove filename-derived IDs and asset directories for legacy text hashes."""
     content = _SIDECAR_ID_PATTERN.sub(r"\1-<DOC>-\2", content)
-    content = _ASSET_PATH_PATTERN.sub("<ASSETS>/", content)
-    return content
+    return _ASSET_PATH_PATTERN.sub("<ASSETS>/", content)
+
+
+def _normalize_parsed_body_for_hash(content: str) -> str:
+    """Normalize filename-derived markup while preserving literal JSON cells."""
+    parts = []
+    start = 0
+    for table in _JSON_TABLE_FOR_HASH.finditer(content):
+        parts.append(
+            normalize_merged_text_for_hash(content[start : table.start("body")])
+        )
+        parts.append(table["body"])
+        start = table.end("body")
+    parts.append(normalize_merged_text_for_hash(content[start:]))
+    return "".join(parts)
 
 
 def compute_text_content_hash(content: str) -> str:
@@ -977,6 +991,24 @@ def compute_text_content_hash(content: str) -> str:
     filename-derived item ids and asset paths.
     """
     return compute_mdhash_id(normalize_merged_text_for_hash(content), prefix="")
+
+
+def compute_parsed_content_hash(content: str, drawing_paths: list[str]) -> str:
+    """Hash a sidecar body and its source-identified local drawings."""
+    normalized = _normalize_parsed_body_for_hash(content)
+    if not drawing_paths:
+        return compute_mdhash_id(normalized, prefix="")
+    digest = hashlib.sha256(b"lightrag-drawings-v1\0")
+    # Fixed-width fields bind each image to its position in the document.
+    body = normalized.encode("utf-8")
+    digest.update(hashlib.sha256(body).digest())
+    asset_digests: dict[str, bytes] = {}
+    for path in drawing_paths:
+        if path not in asset_digests:
+            with open(path, "rb") as image:
+                asset_digests[path] = hashlib.file_digest(image, "sha256").digest()
+        digest.update(asset_digests[path])
+    return digest.hexdigest()
 
 
 def compute_file_content_hash(path_str: str) -> str | None:

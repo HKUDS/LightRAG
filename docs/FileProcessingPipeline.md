@@ -780,7 +780,7 @@ File enqueue and extraction results are written into `full_docs`:
 | `source_path` | The original path provided at enqueue time (written only when it contains a directory separator or is an absolute path), used by the `native` / `mineru` / `docling` parsers to locate the actual file. |
 | `parse_format` | Content format: `pending_parse`, `raw`, `lightrag`. |
 | `content` | When `raw`, holds the extracted text; when `pending_parse`, it is an empty string; when `lightrag`, holds the **complete merged text** starting with `{{LRdoc}}` (concatenated body segments of all `type=="content"` lines in `.blocks.jsonl`). At the parse stage, the reuse handler (`ReuseParser`) strips the prefix and hands it to the chunking_func, going through exactly the same code path as `raw`. |
-| `content_hash` | MD5 of the content, used for cross-filename deduplication. For `parse_format=raw`, hashes the text after control character and surrogate cleanup, preserving HTML escapes; direct text insertion also trims outer whitespace. For `parse_format=lightrag`, hashes the `*.blocks.jsonl` file; for `parse_format=pending_parse`, not written, filled in after extraction completes. |
+| `content_hash` | Cross-filename deduplication fingerprint (see §7.1). |
 | `lightrag_document_path` | When `parse_format=lightrag`, saves the path to the structured LightRAG Document; new records prefer to save the path relative to `INPUT_DIR`, e.g., `__parsed__/report.docx.parsed/report.blocks.jsonl`. Note that the subdirectories and the blocks filename in the path both use the canonicalized basename (without hint). |
 | `parse_engine` | The engine that actually completed extraction: `legacy`, `native`, `mineru`, `docling`. For files awaiting extraction, can also temporarily store the target engine. |
 | `process_options` | The original processing options string recorded at enqueue time (without engine name and the separator `-`), e.g., `"iet"`, `"R!"`, `"C"`, `""`. Downstream stages take this field as the authoritative source for deciding whether to enable image / table / equation analysis (`i/t/e`), whether to disable knowledge graph construction (`!`), and the chunking method (`F/R/V/P/C`). An empty string is equivalent to all defaults. |
@@ -877,13 +877,19 @@ Uploads, directory scans and the text endpoints all deduplicate. Ingesting the s
 
 **Rule one: duplicate filename.** Only the filename itself is compared (no directory, no workspace path), so `/data/a.pdf`, `inputs/a.pdf` and `a.pdf` are the same name. Any recognized `[engine-options]` hint is stripped first, so `abc.docx`, `abc.[native].docx` and `abc.[native-iet].docx` all count as the same name; an unrecognized hint is not stripped, so `abc.[draft].docx` is still a different name. If `doc_status` already holds a record under that name, the attempt is a duplicate **whatever state that record is in — `PENDING`, `PARSING`, `ANALYZING`, `PROCESSING`, `FAILED` or `PROCESSED`**.
 
-**Rule two: duplicate content.** What is compared is the **extracted text**, not the raw file bytes. Rename the file, or convert it to another format — as long as the extraction produces the same content it is still a duplicate. The value depends on the content format:
+**Rule two: duplicate content.** LightRAG compares the normalized extracted text and, for sidecar documents, the local images it references.
 
 | `parse_format` | The content hash comes from |
 | --- | --- |
-| `raw` | MD5 of the text after encoding sanitization |
-| `lightrag` | MD5 of the sidecar's `*.blocks.jsonl` file (relative paths resolve against `INPUT_DIR`) |
+| `raw` | MD5 of the normalized text after control-character and surrogate cleanup. HTML escapes are preserved. Direct text insertion also trims outer whitespace. |
+| `lightrag` | MD5 of the normalized merged text when it references no local images. Otherwise, SHA-256 over a version tag, the normalized text digest and the local image digests (sidecar drawings in ID order, then embedded DOCX table drawings in cell order). |
 | `pending_parse` | Not computed yet; filled in once parsing actually completes (so empty content cannot cause a false match) |
+
+When native DOCX extraction skips an embedded image because of a byte limit or a read failure, the pipeline writes `incomplete:<doc_id>` and skips cross-filename content deduplication for that parse. Filename checks still apply.
+
+For images in DOCX tables, the fingerprint follows the embedded image nodes. A drawing tag typed as cell text contributes its literal text. When a retry reuses parsed content, its first parsing-status write restores the fingerprint already saved in `full_docs` before checking for duplicates.
+
+Existing image-bearing documents retain their previous text-only fingerprint until reparsed. After an upgrade, an identical file under a new name can therefore be accepted once.
 
 That also decides *when* the content check happens: `legacy` extracts text locally and can check at enqueue time; `native` / `mineru` / `docling` can only check once parsing has really finished, and at that point the attempt **stops before anything is built** — no chunking, no entity extraction, no graph writes — and the `full_docs` row written for this attempt is deleted.
 
