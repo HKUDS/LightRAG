@@ -822,7 +822,7 @@ Bedrock 嵌入支持 Amazon Titan 和 Cohere Embed v4。不支持 Cohere Embed v
 
 通过 Bedrock 的[应用推理配置](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-use.html)生成嵌入时，将 `EMBEDDING_MODEL` 设为该配置的 ARN。如果 ARN 末尾是无法识别模型的标识符，将 `BEDROCK_EMBEDDING_BASE_MODEL` 设为该配置实际使用的模型 ID。LightRAG 根据底层模型 ID 构建嵌入请求体，并把配置 ARN 作为 `modelId` 发送给 Bedrock。
 
-以下示例使用 Titan Text Embeddings V2 的应用推理配置。请替换示例 ARN，并将 `AWS_REGION` 设为发起调用的 AWS 区域。
+以下示例使用 Titan Text Embeddings V2 的应用推理配置。请替换示例 ARN，并将 `AWS_REGION` 设为配置 ARN 中的区域：应用推理配置只能在该区域调用。
 
 ```env
 EMBEDDING_BINDING=bedrock

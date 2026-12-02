@@ -838,7 +838,7 @@ Bedrock embedding supports Amazon Titan and Cohere Embed v4. Cohere Embed v3 (`c
 
 For Bedrock embeddings through an [application inference profile](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-use.html), set `EMBEDDING_MODEL` to the profile ARN. When the ARN ends in an opaque identifier, set `BEDROCK_EMBEDDING_BASE_MODEL` to the model the profile serves. LightRAG uses the base model ID to build the embedding payload and sends the profile ARN to Bedrock as `modelId`.
 
-This example uses a profile for Titan Text Embeddings V2. Replace the example ARN and set `AWS_REGION` to the Region from which you invoke your profile.
+This example uses a profile for Titan Text Embeddings V2. Replace the example ARN and set `AWS_REGION` to the Region in the profile ARN: an application inference profile can be invoked only in that Region.
 
 ```env
 EMBEDDING_BINDING=bedrock
