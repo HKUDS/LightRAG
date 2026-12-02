@@ -167,19 +167,26 @@ from lightrag.operate import (
 from lightrag.utils_pipeline import (
     CUSTOM_CHUNK_PATCH_METADATA_KEY,
     KG_RECOVERY_WARNINGS_METADATA_KEY,
+    build_custom_chunk_full_doc,
     compute_text_content_hash,
     doc_status_custom_chunk_patch,
     doc_status_field,
     doc_status_kg_purge_journal,
     doc_status_kg_write_state,
     enforce_strict_storage_capabilities,
+    is_custom_chunk_full_doc,
     make_custom_chunk_id,
     make_custom_chunk_operation_id,
     make_kg_purge_operation_id,
     normalize_document_file_path,
     require_doc_status_record,
+    split_custom_chunks,
 )
-from lightrag.constants import GRAPH_FIELD_SEP, RELATION_NO_EVIDENCE_SOURCE_IDS
+from lightrag.constants import (
+    CUSTOM_CHUNK_SEPARATOR,
+    GRAPH_FIELD_SEP,
+    RELATION_NO_EVIDENCE_SOURCE_IDS,
+)
 from lightrag.vector_space_gate import StartupEvidence, check_vector_space_at_startup
 from lightrag.config_store import (
     BaselineOrigin,
@@ -3345,9 +3352,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         - Target document absent → **create** mode: the document is created
           with full doc_status bookkeeping (the legacy behavior of this
           deprecated API, now crash-discoverable).
-        - Target document ``PROCESSED`` → **patch** mode: the chunks are added
-          to the document; recovery anchors and ``chunks_list`` are unioned at
-          commit, never overwritten.
+        - Target document ``PROCESSED`` and created by this method → **patch**
+          mode: the chunks are added to the document; recovery anchors and
+          ``chunks_list`` are unioned at commit, never overwritten. A document
+          that came in through the file pipeline (or a legacy row without the
+          ``custom_chunks`` marker) is refused: its source file, not the
+          index, is its source of truth.
         - Target document carrying a journal for the SAME operation (same
           doc + same chunk set) → resume/roll-forward; for a DIFFERENT
           operation → rejected until the original is retried or rolled back
@@ -3363,6 +3373,14 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         marked ``FAILED`` with the journal (and any staged data) retained —
         the same call can be retried by the SDK caller, and ``/documents/scan``
         can roll the operation back. Partial work is never blind-flushed.
+
+        The document's ``full_docs`` row is self-describing: ``content`` holds
+        the caller's chunks joined by ``CUSTOM_CHUNK_SEPARATOR`` (create writes
+        it, a committed patch appends to it), with ``parse_format`` set to
+        ``custom_chunks`` and ``chunk_options`` naming the fixed-token
+        split that reproduces the chunks exactly. ``full_text`` only derives
+        the default ``doc_id``; chunk text containing the separator raises
+        ``ValueError``.
 
         Caller boundaries are preserved: when the embedding function declares a
         positive ``max_token_size``, a chunk over it raises
@@ -3396,6 +3414,15 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 strip_control_characters(chunk).strip() for chunk in text_chunks
             ]
             file_path = normalize_document_file_path("")
+            # The separator joins the chunks in full_docs.content, so a chunk
+            # that contains it could not be split back out. Rejected before
+            # anything is reserved or written; escaping it would defeat the
+            # point of storing the segmentation.
+            if any(CUSTOM_CHUNK_SEPARATOR in chunk for chunk in text_chunks):
+                raise ValueError(
+                    f"Custom chunk text must not contain the reserved "
+                    f"separator {CUSTOM_CHUNK_SEPARATOR!r}."
+                )
 
             # Process cleaned texts
             if doc_id is None:
@@ -3583,6 +3610,23 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         "operation) can receive a custom-chunk insert."
                     )
 
+                # Patch mode only appends to documents this method created
+                # (the caller owns their segmentation). A resume finishes the
+                # document's own journaled operation, so it is not re-gated;
+                # an operation journaled before the marker existed commits
+                # without touching full_docs (base_full_doc is not marked).
+                base_full_doc: dict[str, Any] | None = None
+                if mode == "patch":
+                    base_full_doc = await self.full_docs.get_by_id(doc_key)
+                    if not resume and not is_custom_chunk_full_doc(base_full_doc):
+                        raise RuntimeError(
+                            f"Document {doc_key} was not created by "
+                            "ainsert_custom_chunks; custom chunks can only be "
+                            "added to documents created by "
+                            "ainsert_custom_chunks. For an ingested file, "
+                            "replace the source file and re-ingest it instead."
+                        )
+
                 if mode == "create" and not resume:
                     # Legacy dedup: a document created by an earlier call (or
                     # an old build without doc_status bookkeeping) is a
@@ -3682,12 +3726,46 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     "created_at": (existing_journal or {}).get("created_at") or now_iso,
                     "updated_at": now_iso,
                 }
+                # full_docs row this operation writes: create stores the
+                # chunk set; a patch appends to the base row at commit.
+                # Segments already present (a resume after the commit's
+                # full_docs write landed) are not appended twice.
+                if mode == "create":
+                    full_doc_record: dict[str, Any] | None = (
+                        build_custom_chunk_full_doc(
+                            [content for _, content, _ in chunk_entries],
+                            file_path,
+                        )
+                    )
+                elif is_custom_chunk_full_doc(base_full_doc):
+                    base_segments = split_custom_chunks(
+                        (base_full_doc or {}).get("content")
+                    )
+                    present = {
+                        compute_text_content_hash(segment) for segment in base_segments
+                    }
+                    full_doc_record = build_custom_chunk_full_doc(
+                        base_segments
+                        + [
+                            content
+                            for _, content, content_hash in chunk_entries
+                            if content_hash not in present
+                        ],
+                        file_path,
+                        base=base_full_doc,
+                    )
+                else:
+                    full_doc_record = None
                 status_row = await self._upsert_custom_chunk_status(
                     doc_key,
                     DocStatus.PROCESSING,
                     base_row=existing_row,
                     journal=journal,
-                    full_text=full_text,
+                    full_text=(
+                        full_doc_record["content"]
+                        if mode == "create" and full_doc_record
+                        else full_text
+                    ),
                     file_path=file_path,
                 )
                 # Operation-scoped truncation record, fed by both KG stages
@@ -3793,14 +3871,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     ]
                     if mode == "create":
                         stage1_writes.append(
-                            self.full_docs.upsert(
-                                {
-                                    doc_key: {
-                                        "content": full_text,
-                                        "file_path": file_path,
-                                    }
-                                }
-                            )
+                            self.full_docs.upsert({doc_key: full_doc_record})
                         )
                     await asyncio.gather(*stage1_writes)
 
@@ -3946,12 +4017,25 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     else:
                         final_chunks_list = list(inserting_chunks.keys())
 
+                    content_override: str | None = None
+                    if mode == "patch" and full_doc_record is not None:
+                        # Record the appended chunks in full_docs before the
+                        # commit clears the journal: if this write lands and
+                        # the status write below does not, the journal still
+                        # names the staged chunks, and a rollback strips
+                        # their segments again (see the rollback's patch
+                        # branch).
+                        await self.full_docs.upsert({doc_key: full_doc_record})
+                        await self._flush_storages([self.full_docs])
+                        content_override = full_doc_record["content"]
+
                     await self._upsert_custom_chunk_status(
                         doc_key,
                         DocStatus.PROCESSED,
                         base_row=status_row,
                         journal=None,
                         chunks_list=final_chunks_list,
+                        content=content_override,
                         **_terminal_truncation_kwargs(),
                     )
                 except BaseException as op_exc:
@@ -4148,6 +4232,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         error_msg: str | None = None,
         metadata_extra: dict[str, Any] | None = None,
         metadata_drop: tuple[str, ...] = (),
+        content: str | None = None,
     ) -> dict[str, Any]:
         """Upsert the doc_status row for a custom-chunk operation.
 
@@ -4158,6 +4243,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         (``journal``) or removed (``journal=None``, at commit). Returns the
         upserted payload so consecutive transitions can pass it back in as
         ``base_row`` without refetching.
+
+        ``content`` (the document's new ``full_docs`` content) recomputes
+        ``content_summary`` / ``content_length`` / ``content_hash`` instead of
+        carrying them from ``base_row``; a committed patch passes it so the
+        row describes the document's actual chunk set.
         """
         now_iso = datetime.now(timezone.utc).isoformat()
         if base_row:
@@ -4194,6 +4284,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             }
             existing_chunks = []
 
+        if content is not None:
+            payload["content_summary"] = get_content_summary(content)
+            payload["content_length"] = len(content)
+            payload["content_hash"] = compute_text_content_hash(content)
+
         effective_chunks = chunks_list if chunks_list is not None else existing_chunks
         payload["chunks_list"] = list(effective_chunks)
         payload["chunks_count"] = len(effective_chunks)
@@ -4224,6 +4319,35 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         await self.doc_status.upsert({doc_key: payload})
         return payload
+
+    async def _strip_staged_custom_chunk_content(
+        self, doc_id: str, journal: dict[str, Any]
+    ) -> None:
+        """Remove a rolled-back patch's chunks from ``full_docs.content``."""
+        staged_hashes = {
+            h for h in (journal.get("content_hashes") or []) if isinstance(h, str) and h
+        }
+        if not staged_hashes:
+            return
+        full_doc = await self.full_docs.get_by_id(doc_id)
+        if not is_custom_chunk_full_doc(full_doc):
+            return
+        segments = split_custom_chunks(full_doc.get("content"))
+        kept = [
+            segment
+            for segment in segments
+            if compute_text_content_hash(segment) not in staged_hashes
+        ]
+        if len(kept) == len(segments):
+            return
+        await self.full_docs.upsert(
+            {
+                doc_id: build_custom_chunk_full_doc(
+                    kept, full_doc.get("file_path") or "", base=full_doc
+                )
+            }
+        )
+        await self._flush_storages([self.full_docs])
 
     async def _union_doc_recovery_anchors(
         self,
@@ -4515,6 +4639,15 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             await self.doc_status.delete([doc_id])
             await self._flush_storages([self.full_docs, self.doc_status])
             return
+
+        # Patch mode: a previous attempt may have appended the staged chunks
+        # to full_docs.content before its commit failed. Strip those segments
+        # so the base document describes its committed chunks again. Staged
+        # content never duplicates a base chunk (patch drops chunks whose
+        # content the base already owns), so matching by content hash removes
+        # only this operation's segments. Rows without the custom-chunk
+        # marker were never appended to and are left alone.
+        await self._strip_staged_custom_chunk_content(doc_id, journal)
 
         # Patch mode: prune anchor unions this document no longer owns (a
         # previous attempt may have failed after the commit union), then
