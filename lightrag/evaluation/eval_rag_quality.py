@@ -950,7 +950,13 @@ class RAGEvaluator:
         logger.info("Failed:         %s", benchmark_stats["failed_tests"])
         logger.info("Success Rate:   %.2f%%", benchmark_stats["success_rate"])
         logger.info("Elapsed Time:   %.2f seconds", elapsed_time)
-        logger.info("Avg Time/Test:  %.2f seconds", elapsed_time / len(results))
+        # An empty test dataset (e.g. a misconfigured or fully-filtered
+        # "test_cases" list) makes results empty; report that instead of
+        # raising ZeroDivisionError after the run has otherwise completed.
+        if results:
+            logger.info("Avg Time/Test:  %.2f seconds", elapsed_time / len(results))
+        else:
+            logger.info("Avg Time/Test:  N/A (no test cases)")
 
         # Print benchmark metrics
         logger.info("")

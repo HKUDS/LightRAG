@@ -242,3 +242,27 @@ async def test_run_completes_when_every_case_is_all_nan(tmp_path, monkeypatch):
     assert stats["successful_tests"] == 0
     assert stats["failed_tests"] == 1
     assert stats["average_metrics"]["ragas_score"] == 0.0
+
+
+async def test_run_completes_when_test_dataset_is_empty(tmp_path):
+    """Regression test for the run() ZeroDivisionError on an empty dataset.
+
+    An empty "test_cases" list (a misconfigured or fully-filtered dataset
+    file) makes evaluate_responses() return an empty results list. Before
+    the fix, run() unconditionally computed elapsed_time / len(results) for
+    the "Avg Time/Test" log line, raising ZeroDivisionError after every
+    other summary line had already printed. It must now finish and report
+    a zeroed summary, the same shape as the all-failed-cases case above.
+    """
+    evaluator = object.__new__(RAGEvaluator)
+    evaluator.results_dir = tmp_path
+    evaluator.test_cases = []
+
+    summary = await evaluator.run()
+
+    assert summary["total_tests"] == 0
+    assert summary["results"] == []
+    stats = summary["benchmark_stats"]
+    assert stats["successful_tests"] == 0
+    assert stats["failed_tests"] == 0
+    assert stats["average_metrics"]["ragas_score"] == 0.0
