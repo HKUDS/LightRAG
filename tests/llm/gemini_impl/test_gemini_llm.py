@@ -934,3 +934,50 @@ async def test_gemini_embed_exhausted_retries_reraise_the_sdk_error(
         await gemini_module.gemini_embed.func(["hello"], api_key="test-key")
 
     assert calls["n"] == 3
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_gemini_embed_default_dimension_matches_declared_embedding_dim(
+    monkeypatch, request
+):
+    """Called with no ``embedding_dim`` override at all -- the way plugging
+    ``gemini_embed`` directly in as ``embedding_func=gemini_embed`` reaches
+    it, exactly as ``openai_embed`` and ``jina_embed`` support -- the
+    function must return vectors matching its own declared ``embedding_dim``
+    (1536 from @wrap_embedding_func_with_attrs), not the real API's
+    bare-default 3072-wide output. Returning 3072 here makes every such call
+    fail ``EmbeddingFunc``'s own dimension check against
+    ``gemini_embed.embedding_dim``.
+    """
+    import numpy as np
+
+    gemini_module = _load_gemini_module(monkeypatch, request)
+    for request_type in ("EmbedContentConfig", "Content", "Part"):
+        monkeypatch.setattr(
+            gemini_module.types,
+            request_type,
+            lambda **kwargs: SimpleNamespace(**kwargs),
+            raising=False,
+        )
+
+    async def _embed_content(**kwargs):
+        # Real Gemini behavior: omitting output_dimensionality yields the
+        # model's own native 3072-wide vector, not the binding's declared
+        # dimension.
+        config = kwargs.get("config")
+        dim = getattr(config, "output_dimensionality", None) or 3072
+        return SimpleNamespace(
+            embeddings=[SimpleNamespace(values=[1.0] * dim) for _ in kwargs["contents"]]
+        )
+
+    fake_client = SimpleNamespace(
+        aio=SimpleNamespace(models=SimpleNamespace(embed_content=_embed_content))
+    )
+    monkeypatch.setattr(gemini_module, "_get_gemini_client", lambda *args: fake_client)
+
+    result = await gemini_module.gemini_embed.func(["hello"], api_key="test-key")
+
+    assert result.shape == (1, gemini_module.gemini_embed.embedding_dim)
+    # Dimensions below 3072 must come back L2-normalized.
+    assert np.isclose(np.linalg.norm(result, axis=1), 1.0).all()
