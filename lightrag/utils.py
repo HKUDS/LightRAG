@@ -3168,11 +3168,182 @@ def wrap_embedding_func_with_attrs(**kwargs):
     return final_dec
 
 
+_UTF8_BOM = b"\xef\xbb\xbf"
+# Bytes examined per numpy pass. It bounds the scratch arrays of a scan, not
+# the size of the file that can be read.
+_JSON_SCAN_WINDOW = 1 << 20
+# Below this size the plain read is kept: its transient is too small to matter.
+_JSON_NARROW_MIN_BYTES = 1 << 20
+# Leave the plain read only when the text shrinks to this share of it or less,
+# so a marginal gain never trades the unchanged path for the rewriting one.
+_JSON_NARROW_GAIN = 0.75
+# Every JSON token holds a printable ASCII byte. A file without one is blank or
+# invalid; it keeps the plain read, so ``load_json`` still sees whitespace it
+# can strip (an escaped U+3000 would not strip) and reports the file as before.
+_JSON_TOKEN_BYTE = re.compile(rb"[!-~]")
+
+
+def _count_json_char_classes(file_name: str) -> tuple[int, int, int, int]:
+    """Count a UTF-8 file's characters by the ``str`` width they force.
+
+    Returns ``(ascii, latin1, bmp, astral)``: U+0000..U+007F, U+0080..U+00FF,
+    U+0100..U+FFFF and U+10000 and above, read off the UTF-8 lead bytes one
+    window at a time so the file is never held whole. A leading BOM is not
+    counted. Invalid UTF-8 only skews the counts; the read that follows is the
+    one that rejects it.
+    """
+    total = continuation = latin1 = bmp = astral = 0
+    with open(file_name, "rb") as f:
+        if f.read(len(_UTF8_BOM)) != _UTF8_BOM:
+            f.seek(0)
+        while True:
+            chunk = f.read(_JSON_SCAN_WINDOW)
+            if not chunk:
+                break
+            total += len(chunk)
+            if chunk.isascii():
+                continue
+            window = np.frombuffer(chunk, dtype=np.uint8)
+            high = int(np.count_nonzero(window >= 0x80))
+            lead = int(np.count_nonzero(window >= 0xC0))
+            wide = int(np.count_nonzero(window >= 0xC4))
+            window_astral = int(np.count_nonzero(window >= 0xF0))
+            continuation += high - lead
+            latin1 += lead - wide
+            bmp += wide - window_astral
+            astral += window_astral
+    chars = total - continuation
+    return chars - latin1 - bmp - astral, latin1, bmp, astral
+
+
+def _narrowest_json_read(ascii_: int, latin1: int, bmp: int, astral: int) -> int:
+    """Pick the read that leaves the smallest ``str``; 0 means the plain one.
+
+    The answer is the first UTF-8 lead byte of the characters to escape: 0xF0
+    escapes U+10000 and above, 0xC4 escapes U+0100 and above. Each plan is
+    priced in bytes of the resulting ``str`` -- characters times the width the
+    widest remaining one forces, an escape costing 6 characters (12 for a
+    surrogate pair). Escaping U+0080..U+00FF never pays, since those already
+    fit a one-byte ``str``, and a text-dense file keeps the plain read because
+    escaping its characters costs more than widening the rest.
+    """
+    chars = ascii_ + latin1 + bmp + astral
+    plain = (4 if astral else 2 if bmp else 1) * chars
+    plan, best = 0, plain
+    if astral:
+        cost = (2 if bmp else 1) * (chars + 11 * astral)
+        if cost < best:
+            plan, best = 0xF0, cost
+    if bmp or astral:
+        cost = ascii_ + latin1 + 6 * bmp + 12 * astral
+        if cost < best:
+            plan, best = 0xC4, cost
+    return plan if best <= _JSON_NARROW_GAIN * plain else 0
+
+
+def _wide_char_runs(raw: bytes, lead_min: int, skip: int):
+    """Yield (start, end) for each run of adjacent characters led by >= lead_min.
+
+    ``skip`` bytes at the start (a BOM) are not scanned. One window is scanned
+    at a time, so the scratch arrays stay bounded however many such characters
+    the file holds. A run that crosses a window edge is yielded in two parts:
+    the edge never falls inside a character, since only lead bytes are
+    located, and the parts rewrite to the same bytes the whole run would.
+    """
+    scanned = np.frombuffer(raw, dtype=np.uint8)
+    for offset in range(skip, len(raw), _JSON_SCAN_WINDOW):
+        window = scanned[offset : offset + _JSON_SCAN_WINDOW]
+        positions = np.flatnonzero(window >= lead_min) + offset
+        if not positions.size:
+            continue
+        lead = scanned[positions]
+        ends = positions + 2 + (lead >= 0xE0) + (lead >= 0xF0)
+        breaks = np.flatnonzero(positions[1:] != ends[:-1]) + 1
+        starts = positions[np.concatenate(([0], breaks))]
+        stops = ends[np.concatenate((breaks - 1, [positions.size - 1]))]
+        yield from zip(starts.tolist(), stops.tolist())
+
+
+def _escape_wide_json(raw: bytes, lead_min: int) -> bytearray:
+    """Rewrite the characters led by >= ``lead_min`` as ``\\uXXXX`` escapes.
+
+    Non-ASCII bytes are legal in JSON only inside string literals, where the
+    escape is an exact equivalent, so the result parses to the same value.
+    Narrower non-ASCII characters stay as UTF-8 and a leading BOM is dropped.
+
+    Failure modes match a text-mode read of the same bytes. Invalid UTF-8 in a
+    rewritten run raises ``UnicodeDecodeError`` here and anywhere else in the
+    caller's strict decode. A backslash directly in front of a rewritten run is
+    an invalid escape that the rewrite would turn into a valid ``\\\\`` pair,
+    silently changing the value, so it raises ``json.JSONDecodeError`` -- after
+    the whole buffer has been decoded, because a text-mode read reports invalid
+    UTF-8 before ``json`` ever sees the text.
+    """
+    skip = len(_UTF8_BOM) if raw.startswith(_UTF8_BOM) else 0
+    view = memoryview(raw)
+    escaped = bytearray()
+    last = skip
+    bad_escape_at = None
+    for start, stop in _wide_char_runs(raw, lead_min, skip):
+        text = str(view[start:stop], "utf-8")
+        if bad_escape_at is None and start and raw[start - 1] == 0x5C:
+            first = start - 1
+            while first and raw[first - 1] == 0x5C:
+                first -= 1
+            if (start - first) % 2:
+                bad_escape_at = start - 1
+        escaped += view[last:start]
+        escaped += json.dumps(text)[1:-1].encode("ascii")
+        last = stop
+    escaped += view[last:]
+    view.release()
+    if bad_escape_at is not None:
+        escaped.decode("utf-8")
+        raise json.JSONDecodeError(
+            f"Invalid \\escape before non-ASCII text at byte {bad_escape_at}", "", 0
+        )
+    return escaped
+
+
+def read_json_text(file_name: str) -> str:
+    """Read a UTF-8 JSON file as the narrowest ``str`` holding the same JSON.
+
+    Use it, not a text-mode read, for a snapshot that is handed whole to
+    ``json.loads``. Parsing the result gives the value a ``utf-8-sig`` text-mode
+    read gives, and a file that read cannot load fails here with the same
+    exception (see ``_escape_wide_json``). A leading BOM is dropped.
+
+    The text itself is not always the file's: CPython stores a ``str`` at the
+    width of its widest character, so the characters that would widen a mostly
+    ASCII document come back as ``\\uXXXX`` escapes when that leaves a clearly
+    smaller string (``_narrowest_json_read``). Do not compare, hash or write
+    back the returned text as if it were the file's content. A small file, a
+    pure ASCII one and one too dense in text to gain take the plain read,
+    unchanged.
+
+    Mechanism, measurements and rejected alternatives: *Reading a snapshot
+    file* in ``docs/design/FileBackedSnapshotContract.md``.
+    """
+    if os.path.getsize(file_name) >= _JSON_NARROW_MIN_BYTES:
+        lead_min = _narrowest_json_read(*_count_json_char_classes(file_name))
+        if lead_min:
+            with open(file_name, "rb") as f:
+                raw = f.read()
+            if _JSON_TOKEN_BYTE.search(raw):
+                escaped = _escape_wide_json(raw, lead_min)
+                # Drop the raw bytes before the decode allocates the text: only
+                # one extra copy of the document is alive next to the one built.
+                del raw
+                return escaped.decode("utf-8")
+            del raw
+    with open(file_name, encoding="utf-8-sig") as f:
+        return f.read()
+
+
 def load_json(file_name):
     if not os.path.exists(file_name):
         return None
-    with open(file_name, encoding="utf-8-sig") as f:
-        content = f.read()
+    content = read_json_text(file_name)
     # Empty/whitespace existing file: same contract as missing (callers use or {}).
     if not content.strip():
         logger.warning("Empty JSON file treated as missing: %s", file_name)

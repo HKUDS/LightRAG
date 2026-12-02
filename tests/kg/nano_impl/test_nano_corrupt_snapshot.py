@@ -253,7 +253,8 @@ async def test_initialize_refuses_a_snapshot_it_cannot_reconstitute(tmp_path, pa
 
 
 @pytest.mark.asyncio
-async def test_a_dimension_mismatch_is_not_reported_as_corruption(tmp_path):
+@pytest.mark.parametrize("bom", [False, True], ids=["plain", "leading_bom"])
+async def test_a_dimension_mismatch_is_not_reported_as_corruption(tmp_path, bom):
     """The widened catch must not swallow the refusal that owns dimensions.
 
     ``NanoVectorDB`` asserts on the dimension, and the branch below the
@@ -263,6 +264,11 @@ async def test_a_dimension_mismatch_is_not_reported_as_corruption(tmp_path):
     is sent to back up and drop a container that is perfectly readable.
     """
     storage = await _seeded_storage(tmp_path)
+    if bom:
+        # The loader accepts a hand-added BOM; the dimension probe that runs
+        # after the assert must read the same file, or the refusal goes bare.
+        client_file = Path(storage._client_file_name)
+        client_file.write_bytes(b"\xef\xbb\xbf" + client_file.read_bytes())
 
     wider = NanoVectorDBStorage(
         namespace="test_vectors",

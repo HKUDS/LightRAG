@@ -22,12 +22,14 @@ from lightrag.utils import (
     compute_mdhash_id,
     log_without_raising,
     logger,
+    read_json_text,
     validate_workspace,
 )
 
 from lightrag.base import BaseVectorStorage
 from lightrag.constants import DEFAULT_QUERY_PRIORITY
 from nano_vectordb import NanoVectorDB
+from nano_vectordb import dbs as _nano_dbs
 from . import file_fingerprint
 from .vector_space import (
     assert_vector_space_matches,
@@ -103,6 +105,32 @@ def _sanitize_record_value(value: Any) -> Any:
             for k, v in value.items()
         }
     return value
+
+
+def _load_nano_storage(file_name):
+    """``nano_vectordb.dbs.load_storage``, reading through ``read_json_text``.
+
+    It must stay a drop-in for the library's loader: the same return shape, and
+    the same exceptions for a truncated file, a damaged matrix or a foreign
+    payload, because ``_build_client`` classifies a refusal by exception type.
+    One departure, by design: a leading UTF-8 BOM is dropped instead of refused.
+    Why the library's text-mode read is replaced: *Reading a snapshot file* in
+    ``docs/design/FileBackedSnapshotContract.md``.
+    """
+    if not os.path.exists(file_name):
+        return None
+    data = json.loads(read_json_text(file_name))
+    data["matrix"] = _nano_dbs.buffer_string_to_array(data["matrix"]).reshape(
+        -1, data["embedding_dim"]
+    )
+    _nano_dbs.logger.info(f"Load {data['matrix'].shape} data")
+    return data
+
+
+# ``NanoVectorDB.__post_init__`` resolves ``load_storage`` from its module
+# globals at call time and offers no hook, so the module attribute is the one
+# place a loader can be supplied without re-implementing the constructor.
+_nano_dbs.load_storage = _load_nano_storage
 
 
 @final
@@ -378,7 +406,9 @@ class NanoVectorDBStorage(BaseVectorStorage):
         treats as absent evidence rather than as a mismatch.
         """
         try:
-            with open(self._client_file_name, encoding="utf-8") as f:
+            # ``utf-8-sig``: the loader drops a leading BOM, so this probe must
+            # too, or a BOM file's mismatch is reported as a bare assert.
+            with open(self._client_file_name, encoding="utf-8-sig") as f:
                 stored = json.load(f)
         except (OSError, ValueError):
             return None

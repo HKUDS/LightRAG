@@ -822,6 +822,115 @@ Because nothing here can discard an uncommitted write, neither class carries a
   etc.) — safe under the shared-lock model, but consumers should still respect
   the pipeline gate to avoid interleaving with batched ingest work.
 
+## Reading a snapshot file
+
+`JsonKVStorage`, `JsonDocStatusStorage` and `NanoVectorDBStorage` parse a whole
+snapshot with `json.loads`, which takes the document as one `str`. All three
+read it through `lightrag.utils.read_json_text`: the first two by way of
+`load_json`, the vector store by way of `_load_nano_storage`, which stands in
+for `nano_vectordb.dbs.load_storage`. `FaissVectorDBStorage` is not involved:
+its metadata file is written with `json.dump`'s default `ensure_ascii=True` and
+holds no character above U+007F.
+
+### One character sets the width of the whole text
+
+CPython stores a `str` at the width of its widest code point (PEP 393): one
+byte per character up to U+00FF, two up to U+FFFF, four above. A snapshot is
+mostly ASCII (base64 vectors, keys, punctuation) and is written with
+`ensure_ascii=False`, so a single character of ingested text decides what every
+other character costs. Loading a 200 MiB vector snapshot through a text-mode
+read peaks at 625 MiB when the file is pure ASCII, 713 MiB with one CJK
+character in one row and 1114 MiB with one emoji in one row (CPython 3.12,
+Linux, peak RSS of a fresh process). The transient text, not the parsed data,
+sets the peak of a load, and the vector store pays it again on every reload.
+
+This is not the scaling limit [Scope](#scope) already accepts for these
+storages. It multiplies the cost of a file of any size by up to four, on the
+strength of one character.
+
+### What `read_json_text` does
+
+1. A file under 1 MiB takes the plain `utf-8-sig` text-mode read.
+2. Otherwise one streaming pass counts its characters by the width they force,
+   read off the UTF-8 lead bytes: ASCII, U+0080..U+00FF, U+0100..U+FFFF, above.
+3. Three reads are priced in bytes of the `str` they produce: the plain one; one
+   that returns each character above U+FFFF as a `\uXXXX` surrogate pair (12
+   characters); one that returns each character above U+00FF as an escape (6 or
+   12 characters).
+4. The cheapest is taken if it is at most 75% of the plain read's size.
+   Otherwise the plain read runs, exactly as before.
+5. The rewriting read takes the file as bytes, replaces the chosen characters
+   and decodes the result. JSON defines the escape as the same character, and
+   bytes above 0x7F are valid only inside string literals, so the document
+   parses to the same value.
+
+Text that is dense in wide characters therefore keeps the plain read: a CJK
+character costs two bytes in the `str` it forces and six as an escape.
+
+Read this way, each of the three files above peaks at 625 MiB.
+
+### Invariants
+
+- **Same value.** `json.loads` of the returned text equals `json.loads` of a
+  text-mode read of the file. The returned text is not the file's text and must
+  not be compared, hashed or written back as if it were.
+- **Same failures.** A file the text-mode read cannot load raises the same
+  exception type here. The vector store depends on that to tell a corrupt
+  snapshot from other refusals
+  ([Unreadable state is fail-loud](#unreadable-state-is-fail-loud-nano-and-faiss)):
+  - invalid UTF-8 raises `UnicodeDecodeError` and wins over any JSON error, as
+    it does when decoding precedes parsing;
+  - a lone backslash in front of a rewritten character raises
+    `json.JSONDecodeError`. Rewriting it would turn an invalid escape into a
+    valid escaped backslash and load a different string;
+  - a file with no printable ASCII byte holds no JSON token and is left to the
+    plain read, so `load_json` still treats a blank file as missing.
+  - one deliberate exception: the vector store now accepts a snapshot with a
+    leading UTF-8 BOM. `nano_vectordb.dbs.load_storage` opened the file as
+    `utf-8` and refused one with `json.JSONDecodeError`; `read_json_text`
+    drops it, as `load_json` always has. The library never writes a BOM, so
+    only a hand-edited file sees the difference, and it moves from refused to
+    loaded.
+- **Dense text does not pay.** A file the price rule does not favour is read by
+  the unchanged code path. The counting pass before it holds one 1 MiB window.
+
+### Accepted residues
+
+- A file of 1 MiB or more is read twice, once to count and once to load.
+  A writer may swap the file between the two (`atomic_write`); the read is then
+  priced on the older file, which can cost memory and never correctness, since
+  any choice of characters to escape parses to the same value.
+- The rewriting read holds the file's bytes and the rewritten bytes together,
+  about twice the file, before the text is decoded.
+- The 1 MiB floor and the 75% gain are judgment values. Neither was tuned.
+- `_read_stored_dimension`, the failure path of `_build_client`, still reads in
+  text mode. It runs only after a load has already been refused.
+- Memory held after the load is unchanged. Only the transient shrinks.
+- The rewriting read can be slower than the plain one. Each run of adjacent
+  rewritten characters costs a Python-level step, so a file just past the price
+  rule with many short runs (CJK text interleaved with ASCII words in every
+  row) pays for them: a 237 MiB vector snapshot of 1024-dimension rows, each
+  with about 600 CJK characters in mixed text, loaded in 2.1 s instead of
+  1.05 s, with its peak down from 1158 MiB to 694 MiB. Files with few runs
+  (a matrix-dominated snapshot, a stray emoji) load faster than before.
+  Load time is not what these storages are kept for (see [Scope](#scope)).
+
+### Rejected alternatives
+
+- **Escape every non-ASCII character.** One rule instead of a price, and wrong
+  for dense text: an accented Latin letter goes from one byte of `str` to six,
+  a CJK character from two to six.
+- **Write with `ensure_ascii=True`.** It does nothing for a file already on
+  disk until that file is next rewritten, it doubles CJK text on disk (three
+  bytes to six), and the vector snapshot is written by `nano_vectordb`, not by
+  this package.
+- **A parser that needs no `str`.** A streaming or bytes-native JSON library is
+  a new dependency for storages kept for small-scale use.
+- **Subclass `NanoVectorDB` instead of replacing `dbs.load_storage`.** The
+  library's `__post_init__` resolves `load_storage` from its module globals and
+  offers no hook, so a subclass would re-implement the constructor and have to
+  follow the library's changes to it.
+
 ## The file fingerprint channel
 
 `lightrag/kg/file_fingerprint.py` implements the file half of the fence for all
