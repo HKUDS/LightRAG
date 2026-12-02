@@ -44,8 +44,25 @@ def _chunks(count):
     ]
 
 
+class _AnswerCache:
+    def __init__(self):
+        self.global_config = {"enable_llm_cache": True}
+        self.store = {}
+
+    async def get_by_id(self, key):
+        return self.store.get(key)
+
+    async def upsert(self, entries):
+        self.store.update(entries)
+
+
 async def _naive_query(
-    tokenizer, chunks, max_total_tokens, system_prompt=None, **param_fields
+    tokenizer,
+    chunks,
+    max_total_tokens,
+    system_prompt=None,
+    hashing_kv=None,
+    **param_fields,
 ):
     answer_model = AsyncMock(return_value="answer")
     config = {"tokenizer": tokenizer, "role_llm_funcs": {"query": answer_model}}
@@ -61,7 +78,12 @@ async def _naive_query(
         **param_fields,
     )
     result = await operate.naive_query(
-        QUERY, chunks_vdb, param, config, system_prompt=system_prompt
+        QUERY,
+        chunks_vdb,
+        param,
+        config,
+        system_prompt=system_prompt,
+        hashing_kv=hashing_kv,
     )
     return result, answer_model
 
@@ -131,17 +153,31 @@ async def test_naive_returns_no_result_when_no_rendered_chunk_fits(
 
 
 @pytest.mark.parametrize("response_type", [None, ""], ids=["none", "empty"])
-async def test_naive_sent_prompt_defaults_blank_response_type(tokenizer, response_type):
-    """A blank ``response_type`` falls back to the default in the prompt sent.
+async def test_naive_blank_response_type_uses_the_default_prompt_and_cache_entry(
+    tokenizer, response_type
+):
+    """A blank ``response_type`` falls back to the default in the prompt sent,
+    and in the answer-cache key, so it shares the default's entry.
 
-    The KG modes and the naive overhead estimate already apply that fallback;
-    the rendered prompt must use the same value. The budget test above cannot
-    take this case: it runs the default ``response_type``, which hides the bug.
+    The KG modes and the naive overhead estimate already apply that fallback.
+    The budget test above cannot take this case: it runs the default
+    ``response_type``, which hides the bug.
     """
+    cache = _AnswerCache()
     result, answer_model = await _naive_query(
-        tokenizer, _chunks(1), 4000, response_type=response_type
+        tokenizer, _chunks(1), 4000, hashing_kv=cache, response_type=response_type
     )
 
     assert result.content == "answer"
     sent_system_prompt = answer_model.await_args.kwargs["system_prompt"]
     assert "presented in Multiple Paragraphs." in sent_system_prompt
+
+    _, default_model = await _naive_query(
+        tokenizer,
+        _chunks(1),
+        4000,
+        hashing_kv=cache,
+        response_type="Multiple Paragraphs",
+    )
+    default_model.assert_not_awaited()
+    assert len(cache.store) == 1
