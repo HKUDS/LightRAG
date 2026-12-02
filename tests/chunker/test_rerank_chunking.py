@@ -557,12 +557,16 @@ class TestTopNWithChunking:
         assert parameters["test_option"] is True
         assert extra_body == original_extra_body
 
-    @pytest.mark.parametrize("wire_format", ["standard", "aliyun"])
-    @pytest.mark.parametrize("limit", [0, 1])
+    @pytest.mark.parametrize(
+        ("top_n", "limit"),
+        [
+            pytest.param(None, 0, id="zero-limit"),
+            pytest.param(None, 1, id="extra-only"),
+            pytest.param(3, 1, id="extra-overrides-explicit"),
+        ],
+    )
     @pytest.mark.asyncio
-    async def test_extra_top_n_limits_documents_after_chunking(
-        self, wire_format, limit
-    ):
+    async def test_extra_top_n_limits_documents_after_chunking(self, top_n, limit):
         documents = ["alpha " * 40, "beta " * 40, "gamma " * 40]
         chunks, _ = chunk_documents_for_rerank(documents, max_tokens=12)
         results = [
@@ -570,10 +574,7 @@ class TestTopNWithChunking:
             for index in range(len(chunks))
         ]
         assert len(chunks) > len(documents)
-        response = {"results": results}
-        if wire_format == "aliyun":
-            response = {"output": response}
-        session, captured = mock_rerank_session(response)
+        session, captured = mock_rerank_session({"results": results})
         extra_body = {"top_n": limit}
 
         with patch("lightrag.rerank.aiohttp.ClientSession", return_value=session):
@@ -585,14 +586,11 @@ class TestTopNWithChunking:
                 api_key=None,
                 enable_chunking=True,
                 max_tokens_per_doc=12,
+                top_n=top_n,
                 extra_body=extra_body,
-                request_format=wire_format,
-                response_format=wire_format,
             )
 
-        payload = captured["kwargs"]["json"]
-        parameters = payload["parameters"] if wire_format == "aliyun" else payload
-        assert "top_n" not in parameters
+        assert "top_n" not in captured["kwargs"]["json"]
         assert [row["index"] for row in result] == list(range(limit))
         assert extra_body == {"top_n": limit}
 

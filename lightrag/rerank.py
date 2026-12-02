@@ -267,9 +267,10 @@ async def generic_rerank_api(
         api_key: API key for authentication
         top_n: Number of top results to return
         return_documents: Whether to return document text (Jina only)
-        extra_body: Additional body parameters. With chunking enabled, its
-            ``top_n`` limits documents after aggregation when the explicit
-            ``top_n`` is omitted. Neither limit is sent to the provider.
+        extra_body: Additional body parameters, merged into the request last.
+            Its ``top_n`` therefore takes precedence over the explicit
+            ``top_n``; with chunking enabled it limits documents after
+            aggregation instead, and neither limit is sent to the provider.
         response_format: Response format type ("standard" for Jina/Cohere, "aliyun" for Aliyun)
         request_format: Request format type
         enable_chunking: Whether to chunk documents exceeding token limit
@@ -289,8 +290,9 @@ async def generic_rerank_api(
             are retried up to three attempts first; the last attempt's
             exception is raised as-is, never wrapped in ``tenacity.RetryError``.
         TimeoutError: If an attempt exceeds ``timeout``; retried the same way.
-        ValueError: If ``top_n`` is negative, the chunking fallback limit is not
-            a non-negative integer, or ``response_format`` is unsupported.
+        ValueError: If ``top_n`` is negative, ``extra_body["top_n"]`` is not a
+            non-negative integer with chunking enabled, or ``response_format``
+            is unsupported.
     """
     if not base_url:
         raise ValueError("Base URL is required")
@@ -315,7 +317,9 @@ async def generic_rerank_api(
         if extra_body is not None and "top_n" in extra_body:
             extra_body = extra_body.copy()
             extra_top_n = extra_body.pop("top_n")
-            if original_top_n is None and extra_top_n is not None:
+            # Without chunking, extra_body overrides the explicit top_n in the
+            # request, so it takes precedence here too.
+            if extra_top_n is not None:
                 if type(extra_top_n) is not int or extra_top_n < 0:
                     raise ValueError(
                         "extra_body['top_n'] must be a non-negative integer"

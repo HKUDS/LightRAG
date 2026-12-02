@@ -31,6 +31,11 @@ pytestmark = pytest.mark.offline
     [
         pytest.param({"top_n": -1}, "top_n", id="negative-top-n"),
         pytest.param(
+            {"top_n": 2, "enable_chunking": True, "extra_body": {"top_n": -1}},
+            r"extra_body\['top_n'\]",
+            id="negative-extra-top-n-with-chunking",
+        ),
+        pytest.param(
             {"response_format": "bogus"},
             "Unsupported response format",
             id="unsupported-response-format",
