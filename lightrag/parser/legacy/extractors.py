@@ -444,10 +444,6 @@ def _decode_text(file_bytes: bytes) -> str:
         raise LegacyExtractionError(str(e)) from e
     if not content or len(content.strip()) == 0:
         raise LegacyExtractionError("File contains no content or only whitespace")
-    if content.startswith("b'") or content.startswith('b"'):
-        raise LegacyExtractionError(
-            "File appears to contain binary data representation instead of text"
-        )
     return content
 
 
