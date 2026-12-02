@@ -406,7 +406,9 @@ class NanoVectorDBStorage(BaseVectorStorage):
         treats as absent evidence rather than as a mismatch.
         """
         try:
-            with open(self._client_file_name, encoding="utf-8") as f:
+            # ``utf-8-sig``: the loader drops a leading BOM, so this probe must
+            # too, or a BOM file's mismatch is reported as a bare assert.
+            with open(self._client_file_name, encoding="utf-8-sig") as f:
                 stored = json.load(f)
         except (OSError, ValueError):
             return None
