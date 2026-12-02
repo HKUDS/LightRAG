@@ -257,13 +257,18 @@ def _nested_table_lines(
     expansion_budget: DocxTableExpansionBudget,
 ) -> list[str]:
     """Return a table nested in a cell as one line per non-empty grid row,
-    its cells joined by tabs, read with the same rules as the outer table."""
+    its cells joined by tabs, read with the same rules as the outer table.
+
+    Its end is a table boundary for numbering, as a top-level table's is:
+    a list inside it must not carry on into the paragraphs after it."""
     rows = TableExtractor.extract_with_metadata(
         Table(tbl, parent),
         numbering_resolver=numbering_resolver,
         drawing_context=drawing_context,
         expansion_budget=expansion_budget,
     )["rows"]
+    if numbering_resolver is not None:
+        numbering_resolver.reset_tracking_state()
     return ["\t".join(row) for row in rows if any(cell.strip() for cell in row)]
 
 

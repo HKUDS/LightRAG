@@ -715,6 +715,51 @@ def test_nested_table_text_is_part_of_its_cell(with_numbering: bool) -> None:
     ]
 
 
+@pytest.mark.offline
+def test_nested_table_list_does_not_continue_into_its_cell(tmp_path) -> None:
+    """Two numIds of one abstractNum: the cell's list goes 1. 2. 3. around a
+    nested table numbered with the other numId, which must not take it over."""
+    document = Document()
+    numbering = document.part.numbering_part.element
+    numbering.append(
+        etree.fromstring(
+            f'<w:abstractNum xmlns:w="{W_NS}" w:abstractNumId="44">'
+            '<w:lvl w:ilvl="0"><w:start w:val="1"/>'
+            '<w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/>'
+            "</w:lvl></w:abstractNum>"
+        )
+    )
+    for num_id in ("44", "45"):
+        numbering.append(
+            etree.fromstring(
+                f'<w:num xmlns:w="{W_NS}" w:numId="{num_id}">'
+                '<w:abstractNumId w:val="44"/></w:num>'
+            )
+        )
+
+    def numbered(para, num_id: str) -> None:
+        para._p.get_or_add_pPr().append(
+            etree.fromstring(
+                f'<w:numPr xmlns:w="{W_NS}"><w:ilvl w:val="0"/>'
+                f'<w:numId w:val="{num_id}"/></w:numPr>'
+            )
+        )
+
+    cell = document.add_table(rows=1, cols=1).cell(0, 0)
+    cell.paragraphs[0].text = "one"
+    numbered(cell.paragraphs[0], "44")
+    numbered(cell.add_paragraph("two"), "44")
+    inner = cell.add_table(rows=1, cols=1).cell(0, 0)
+    inner.paragraphs[0].text = "inner"
+    numbered(inner.paragraphs[0], "45")
+    numbered(cell.add_paragraph("three"), "44")
+    path = tmp_path / "nested-list.docx"
+    document.save(path)
+
+    content = "".join(block["content"] for block in extract_docx_blocks(str(path)))
+    assert "1. one\\n2. two\\n1. inner\\n3. three" in content
+
+
 # --- end-to-end: every heading becomes its own block ----------------------
 
 
