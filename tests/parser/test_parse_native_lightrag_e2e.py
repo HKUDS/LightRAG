@@ -375,25 +375,31 @@ def test_analyze_entrypoint_backfills_surrounding_for_all_sidecars(
 
 
 @pytest.mark.offline
+@pytest.mark.parametrize(
+    ("variant_image", "variant_skipped", "expected"),
+    [
+        pytest.param(b"PNG-BYTES", False, "same", id="renamed-copy"),
+        pytest.param(b"PNG-OTHER", False, "different", id="other-image"),
+        pytest.param(b"PNG-BYTES", True, "incomplete", id="image-skipped"),
+    ],
+)
 def test_native_lightrag_path_writes_image_assets_to_blocks_assets_dir(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, variant_image, variant_skipped, expected
 ):
     """Native parsing must drop image bytes into ``<base>.blocks.assets/``
     after the adapter creates the parsed dir (which it wipes at the start),
     and the drawings sidecar must reference the rewritten ids.
 
-    The image bytes also join ``content_hash``: equal text with another image
-    is not a content duplicate, a renamed copy still is, and a parse that
-    dropped an image gets the document-scoped ``incomplete:`` marker.
+    The image bytes also join ``content_hash``: the same text under another
+    filename is a content duplicate only with the same image, and a parse
+    that dropped an image gets the document-scoped ``incomplete:`` marker.
     """
     from pathlib import Path
 
     # source stem -> (image bytes, image skipped by the byte budget)
     sources = {
         "with_pics": (b"PNG-BYTES", False),
-        "renamed": (b"PNG-BYTES", False),
-        "other_pic": (b"PNG-OTHER", False),
-        "skipped": (b"PNG-BYTES", True),
+        "variant": (variant_image, variant_skipped),
     }
 
     async def _run():
@@ -458,10 +464,12 @@ def test_native_lightrag_path_writes_image_assets_to_blocks_assets_dir(
         assert (parsed_dir / "with_pics.drawings.json").is_file()
 
         stored = {stem: rag.full_docs.data[doc_ids[stem]] for stem in sources}
-        hashes = {stem: row["content_hash"] for stem, row in stored.items()}
-        assert hashes["renamed"] == hashes["with_pics"]
-        assert hashes["other_pic"] != hashes["with_pics"]
-        assert hashes["skipped"] == f"incomplete:{doc_ids['skipped']}"
+        baseline = stored["with_pics"]["content_hash"]
+        variant = stored["variant"]["content_hash"]
+        if expected == "incomplete":
+            assert variant == f"incomplete:{doc_ids['variant']}"
+        else:
+            assert (variant == baseline) is (expected == "same")
         # The fingerprint inputs are transient: local paths never persist.
         assert all(
             "drawing_paths" not in row and "incomplete_drawings" not in row
