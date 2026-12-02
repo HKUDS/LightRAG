@@ -818,6 +818,8 @@ AWS_REGION=us-west-2
 # 或在启动服务器前设置 AWS_BEARER_TOKEN_BEDROCK。
 ```
 
+Bedrock 嵌入支持 Amazon Titan 和 Cohere Embed v4。不支持 Cohere Embed v3（`cohere.embed-english-v3`、`cohere.embed-multilingual-v3`），配置后服务器会拒绝启动：Bedrock 对这两个模型拒绝任何超过 2,048 个字符的文本，这比 LightRAG 的分块短。使用 Cohere 模型时，`EMBEDDING_BATCH_NUM` 不要超过 96，这是 Bedrock 每次请求接受的文本条数上限。
+
 通过 Bedrock 的[应用推理配置](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-use.html)生成嵌入时，将 `EMBEDDING_MODEL` 设为该配置的 ARN。如果 ARN 末尾是无法识别模型的标识符，将 `BEDROCK_EMBEDDING_BASE_MODEL` 设为该配置实际使用的模型 ID。LightRAG 根据底层模型 ID 构建嵌入请求体，并把配置 ARN 作为 `modelId` 发送给 Bedrock。
 
 以下示例使用 Titan Text Embeddings V2 的应用推理配置。请替换示例 ARN，并将 `AWS_REGION` 设为发起调用的 AWS 区域。

@@ -1499,14 +1499,14 @@ class BaseGraphStorage(StorageNameSpace, ABC):
         its graph view at the same cutoff. Every other backend orders its ``*``
         ranking on the label; do not copy the deviation into a new one.
 
-        **Known approximation -- OpenSearchGraphStorage** applies the rule, but
-        only to the candidates its degree aggregations surfaced, and that set is
-        approximate: the two endpoint aggregations are each capped at
-        ``max_nodes``, so an entity whose in- and out-degree both fall outside
-        their respective top-N never reaches the ranking however high its
-        undirected degree is, and terms aggregations are count-approximate
-        across shards. Not addressed; it needs a storage-shape change,
-        not an ordering one.
+        **OpenSearchGraphStorage** ranks from one terms aggregation over an
+        ``endpoints`` field holding both ids of each edge document, so the
+        candidate set is the global top by undirected degree. An index whose
+        ``endpoints`` backfill has not completed keeps the older union of two
+        per-field aggregations, which omits an entity whose in- and out-degree
+        both fall outside their respective top-N; and on a multi-shard index
+        the bucket counts keep the usual terms-aggregation error. See
+        docs/design/OpenSearchDegreeRanking.md.
 
         This constrains WHICH nodes survive truncation, not the order of
         :class:`KnowledgeGraph.nodes` in the response — implementations

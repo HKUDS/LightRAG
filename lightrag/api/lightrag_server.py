@@ -746,8 +746,16 @@ def create_optimized_embedding_function(
 
             provider_func = azure_openai_embed
         elif binding == "bedrock":
-            from lightrag.llm.bedrock import bedrock_embed
+            from lightrag.llm.bedrock import (
+                bedrock_embed,
+                check_bedrock_embedding_model,
+            )
 
+            # Refuse an unsupported model at startup, not on the first document.
+            if model:
+                check_bedrock_embedding_model(
+                    model, getattr(args, "bedrock_embedding_base_model", None)
+                )
             provider_func = bedrock_embed
         elif binding == "lollms":
             from lightrag.llm.lollms import lollms_embed

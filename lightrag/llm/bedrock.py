@@ -2,6 +2,7 @@ import copy
 import inspect
 import json
 import logging
+import re
 import warnings
 
 import pipmaster as pm  # Pipmaster for dynamic library install
@@ -819,6 +820,31 @@ async def _titan_embed_one(
         _handle_bedrock_exception(e, "Bedrock embedding (amazon, text chunk)")
 
 
+_COHERE_EMBED_MAX_TEXTS = 96  # Bedrock's per-request limit for Cohere Embed.
+_COHERE_EMBED_V3 = re.compile(
+    r"(?:^|\.)cohere\.embed-(?:english|multilingual)-v3(?::|$)"
+)
+
+
+def check_bedrock_embedding_model(model: str, base_model: str | None = None) -> None:
+    """Raise ``BedrockError`` for an embedding model LightRAG does not support.
+
+    Bedrock rejects any Cohere Embed v3 text over 2,048 characters, whatever
+    its token count, so those models cannot embed LightRAG's chunks. Call this
+    before the first request; ``bedrock_embed`` calls it on every request.
+    """
+    model_id = (base_model or model).rsplit("/", 1)[-1]
+    if _COHERE_EMBED_V3.search(model_id):
+        raise BedrockError(
+            f"Bedrock embedding model '{base_model or model}' is not supported: "
+            "Bedrock rejects any Cohere Embed v3 text over 2,048 characters, "
+            "which is shorter than LightRAG's chunks. Use Cohere Embed v4 "
+            "(us.cohere.embed-v4:0 or global.cohere.embed-v4:0) or "
+            "amazon.titan-embed-text-v2:0 instead; changing the embedding "
+            "model requires re-embedding existing data."
+        )
+
+
 @wrap_embedding_func_with_attrs(
     embedding_dim=1024, max_token_size=8192, model_name="amazon.titan-embed-text-v2:0"
 )
@@ -848,8 +874,12 @@ async def bedrock_embed(
     ``embedding_dim`` requests an output dimension from Titan V2
     (``dimensions``) and Cohere Embed v4 (``output_dimension``: 256, 512,
     1024 or 1536); Bedrock rejects a value the model does not offer. Titan V1
-    and Cohere Embed v3 keep their model-defined dimensions. The API server
-    forwards this option when ``EMBEDDING_SEND_DIM=true``.
+    keeps its model-defined dimension. The API server forwards this option
+    when ``EMBEDDING_SEND_DIM=true``.
+
+    Cohere Embed v3 is not supported (see ``check_bedrock_embedding_model``).
+    Cohere takes the whole batch in one request, which Bedrock limits to 96
+    texts; a larger batch raises ``BedrockError`` before any request.
 
     The request body depends on the model behind ``model``, which must be one
     of: a model ID (``cohere.embed-v4:0``), a system inference profile ID
@@ -883,6 +913,8 @@ async def bedrock_embed(
             DeprecationWarning,
             stacklevel=2,
         )
+
+    check_bedrock_embedding_model(model, base_model)
 
     region = aws_region
     endpoint_url = _normalize_bedrock_endpoint_url(endpoint_url)
@@ -939,13 +971,20 @@ async def bedrock_embed(
                     embed_texts.append(embedding)
 
             elif model_provider == "cohere":
+                if len(texts) > _COHERE_EMBED_MAX_TEXTS:
+                    # Bedrock's own answer is "Invalid parameter combination".
+                    raise BedrockError(
+                        f"Bedrock accepts at most {_COHERE_EMBED_MAX_TEXTS} "
+                        f"texts per Cohere embedding request, got {len(texts)}. "
+                        "Set EMBEDDING_BATCH_NUM (embedding_batch_num) to "
+                        f"{_COHERE_EMBED_MAX_TEXTS} or less."
+                    )
                 try:
                     request_body = {
                         "texts": texts,
                         "input_type": "search_document",
                         "truncate": "NONE",
                     }
-                    # Embed v3 has one fixed dimension, so only v4 gets the field.
                     if embedding_dim is not None and "embed-v4" in model_id:
                         request_body["output_dimension"] = embedding_dim
                     body = json.dumps(request_body)
