@@ -313,22 +313,26 @@ async def test_structured_output_disables_cot(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("input_details", "expected_cached"),
+    ("input_details", "expected_cached", "reported_total"),
     [
-        pytest.param(None, None, id="details-absent"),
-        pytest.param(SimpleNamespace(cached_tokens=None), None, id="cached-null"),
-        pytest.param(SimpleNamespace(cached_tokens=0), 0, id="reported-zero"),
-        pytest.param(SimpleNamespace(cached_tokens=5), 5, id="reported"),
+        pytest.param(None, None, 20, id="details-absent"),
+        pytest.param(SimpleNamespace(cached_tokens=None), None, 18, id="cached-null"),
+        pytest.param(SimpleNamespace(cached_tokens=0), 0, 18, id="cached-zero"),
+        pytest.param(SimpleNamespace(cached_tokens=5), 5, 18, id="cached-reported"),
+        pytest.param(None, None, None, id="total-missing"),
+        pytest.param(None, None, 0, id="total-zero"),
     ],
 )
 async def test_token_tracker_maps_responses_usage_keys(
-    monkeypatch, input_details, expected_cached
+    monkeypatch, input_details, expected_cached, reported_total
 ):
+    usage = _usage(11, 7, input_details=input_details)
+    usage.total_tokens = reported_total
     _patch_client(
         monkeypatch,
         _response(
             output=[_message("ok")],
-            usage=_usage(11, 7, input_details=input_details),
+            usage=usage,
         ),
     )
     recorded: list[dict[str, int]] = []
@@ -336,7 +340,9 @@ async def test_token_tracker_maps_responses_usage_keys(
 
     await openai_responses_complete_if_cache("gpt-5.6", "hi", token_tracker=tracker)
 
-    expected = {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}
+    expected = {"prompt_tokens": 11, "completion_tokens": 7}
+    if reported_total is not None:
+        expected["total_tokens"] = reported_total
     if expected_cached is not None:
         expected["cached_prompt_tokens"] = expected_cached
     assert recorded == [expected]
