@@ -279,7 +279,13 @@ class Neo4JStorage(BaseGraphStorage):
                 keep_alive=KEEP_ALIVE,
             )
 
-            # Try to connect to the database and create it if it doesn't exist
+            # Connect to the configured database, creating it when it does not
+            # exist. The one fallback to the server's default database is a
+            # configured database that does not exist and that this server
+            # cannot create (Neo4j Community). Every other error is raised:
+            # falling back on it would put the graph in a database the user did
+            # not configure, and a later start that reaches the configured one
+            # would no longer see it.
             for database in (DATABASE, None):
                 self._DATABASE = database
                 connected = False
@@ -305,41 +311,44 @@ class Neo4JStorage(BaseGraphStorage):
                     )
                     raise e
                 except neo4jExceptions.ClientError as e:
-                    if e.code == "Neo.ClientError.Database.DatabaseNotFound":
-                        logger.info(
-                            f"[{self.workspace}] "
-                            + f"Database {database} at {URI} not found. Try to create specified database."
+                    if e.code != "Neo.ClientError.Database.DatabaseNotFound":
+                        logger.error(
+                            f"[{self.workspace}] Cannot use database {database} "
+                            f"at {URI}: {e.code}"
                         )
-                        try:
-                            async with self._driver.session() as session:
-                                result = await session.run(
-                                    f"CREATE DATABASE `{database}` IF NOT EXISTS"
-                                )
-                                await result.consume()  # Ensure result is consumed
-                                logger.info(
-                                    f"[{self.workspace}] "
-                                    + f"Database {database} at {URI} created"
-                                )
-                                connected = True
-                        except (
-                            neo4jExceptions.ClientError,
-                            neo4jExceptions.DatabaseError,
-                        ) as e:
-                            if (
-                                e.code
-                                == "Neo.ClientError.Statement.UnsupportedAdministrationCommand"
-                            ) or (
-                                e.code == "Neo.DatabaseError.Statement.ExecutionFailed"
-                            ):
-                                if database is not None:
-                                    logger.warning(
-                                        f"[{self.workspace}] This Neo4j instance does not support creating databases. Try to use Neo4j Desktop/Enterprise version or DozerDB instead. Fallback to use the default database."
-                                    )
-                            if database is None:
-                                logger.error(
-                                    f"[{self.workspace}] Failed to create {database} at {URI}"
-                                )
-                                raise e
+                        raise
+                    logger.info(
+                        f"[{self.workspace}] "
+                        + f"Database {database} at {URI} not found. Try to create specified database."
+                    )
+                    try:
+                        async with self._driver.session() as session:
+                            result = await session.run(
+                                f"CREATE DATABASE `{database}` IF NOT EXISTS"
+                            )
+                            await result.consume()  # Ensure result is consumed
+                            logger.info(
+                                f"[{self.workspace}] "
+                                + f"Database {database} at {URI} created"
+                            )
+                            connected = True
+                    except (
+                        neo4jExceptions.ClientError,
+                        neo4jExceptions.DatabaseError,
+                    ) as create_error:
+                        if database is None or create_error.code not in (
+                            "Neo.ClientError.Statement.UnsupportedAdministrationCommand",
+                            "Neo.DatabaseError.Statement.ExecutionFailed",
+                        ):
+                            logger.error(
+                                f"[{self.workspace}] Failed to create {database} "
+                                f"at {URI}: {create_error.code}"
+                            )
+                            raise
+                        logger.warning(
+                            f"[{self.workspace}] This Neo4j instance does not support creating databases. Try to use Neo4j Desktop/Enterprise version or DozerDB instead. Fallback to use the default database."
+                        )
+                        continue
 
                 if connected:
                     workspace_label = self._get_workspace_label()
