@@ -979,6 +979,36 @@ def compute_text_content_hash(content: str) -> str:
     return compute_mdhash_id(normalize_merged_text_for_hash(content), prefix="")
 
 
+# ``content_hash`` value of a parse that dropped an embedded image: unique per
+# document, so it never matches another row and content dedup is skipped.
+INCOMPLETE_CONTENT_HASH_PREFIX = "incomplete:"
+
+
+def compute_parsed_content_hash(content: str, drawing_paths: list[str]) -> str:
+    """Fingerprint a sidecar body together with its local drawing assets.
+
+    ``drawing_paths`` must come from the sidecar writer, in drawing-id order,
+    never from paths found in the text. Without drawings the result equals
+    :func:`compute_text_content_hash`, so text-only documents keep their
+    fingerprint. Blocking file I/O: call it off the event loop.
+    """
+    if not drawing_paths:
+        return compute_text_content_hash(content)
+    digest = hashlib.sha256(b"lightrag-drawings-v1\0")
+    # Fixed-width digests keep the fields unambiguous; position binds each
+    # image to its placeholder, so swapped images give another fingerprint.
+    digest.update(
+        hashlib.sha256(normalize_merged_text_for_hash(content).encode("utf-8")).digest()
+    )
+    asset_digests: dict[str, bytes] = {}
+    for path in drawing_paths:
+        if path not in asset_digests:
+            with open(path, "rb") as image:
+                asset_digests[path] = hashlib.file_digest(image, "sha256").digest()
+        digest.update(asset_digests[path])
+    return digest.hexdigest()
+
+
 def compute_file_content_hash(path_str: str) -> str | None:
     """Stream-compute MD5 of a file's bytes; returns None if unreadable.
 

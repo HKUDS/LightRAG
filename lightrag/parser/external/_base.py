@@ -166,6 +166,7 @@ class ExternalParserBase(BaseParser):
             ctx.doc_id,
             {
                 "content": make_lightrag_doc_content(parsed_data["content"]),
+                "drawing_paths": parsed_data["drawing_paths"],
                 "file_path": ctx.file_path,
                 "parse_format": FULL_DOCS_FORMAT_LIGHTRAG,
                 "sidecar_location": sidecar_uri_for(rs.parsed_dir),
