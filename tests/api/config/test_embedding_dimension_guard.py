@@ -93,13 +93,26 @@ async def test_openai_counter_counts_the_prefix_given_to_the_binding(
         ("openai", "text-embedding-3-large"),
         ("jina", "jina-embeddings-v3"),
         ("gemini", "text-embedding-004"),
-        ("bedrock", "cohere.embed-english-v3"),
+        ("bedrock", "us.cohere.embed-v4:0"),
         ("voyageai", "voyage-3-lite"),
     ],
 )
 def test_custom_model_requires_explicit_dim(binding, model):
     with pytest.raises(ValueError, match=rf"EMBEDDING_DIM.*{re.escape(model)}"):
         _create_embedding_function(binding=binding, model=model, embedding_dim=None)
+
+
+def test_bedrock_refuses_cohere_embed_v3_at_startup():
+    """Not a case of the test above: the model is refused whatever the
+    dimension, so the server fails at startup, not on the first document."""
+    from lightrag.llm.bedrock import BedrockError
+
+    with pytest.raises(
+        BedrockError, match="cohere.embed-multilingual-v3.*not supported"
+    ):
+        _create_embedding_function(
+            binding="bedrock", model="cohere.embed-multilingual-v3", embedding_dim=1024
+        )
 
 
 @pytest.mark.parametrize(

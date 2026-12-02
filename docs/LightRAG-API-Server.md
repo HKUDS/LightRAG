@@ -834,6 +834,8 @@ AWS_REGION=us-west-2
 # or set AWS_BEARER_TOKEN_BEDROCK before starting the server.
 ```
 
+Bedrock embedding supports Amazon Titan and Cohere Embed v4. Cohere Embed v3 (`cohere.embed-english-v3`, `cohere.embed-multilingual-v3`) is not supported and the server refuses to start with it: Bedrock rejects any text over 2,048 characters for these models, which is shorter than LightRAG's chunks. With a Cohere model, keep `EMBEDDING_BATCH_NUM` at 96 or less, the number of texts Bedrock accepts per request.
+
 Asymmetric embedding is explicit opt-in. Set `EMBEDDING_ASYMMETRIC=true` only when the selected embedding backend supports either provider task parameters or task prefixes. See [Asymmetric Embedding Configuration](./AsymmetricEmbedding.md) before changing these settings, because existing data must be cleared and files re-indexed after any change.
 
 For LLM and embedding configuration examples, please refer to the `env.example` file in the project's root directory. To view the complete list of configurable options for OpenAI and Ollama-compatible LLM interfaces, use the following commands:

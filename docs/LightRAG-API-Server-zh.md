@@ -818,6 +818,8 @@ AWS_REGION=us-west-2
 # 或在启动服务器前设置 AWS_BEARER_TOKEN_BEDROCK。
 ```
 
+Bedrock 嵌入支持 Amazon Titan 和 Cohere Embed v4。不支持 Cohere Embed v3（`cohere.embed-english-v3`、`cohere.embed-multilingual-v3`），配置后服务器会拒绝启动：Bedrock 对这两个模型拒绝任何超过 2,048 个字符的文本，这比 LightRAG 的分块短。使用 Cohere 模型时，`EMBEDDING_BATCH_NUM` 不要超过 96，这是 Bedrock 每次请求接受的文本条数上限。
+
 非对称嵌入需要显式开启。仅当所选嵌入后端支持 provider task 参数或任务前缀时，才设置 `EMBEDDING_ASYMMETRIC=true`。修改这些设置前请先阅读 [Asymmetric Embedding Configuration](./AsymmetricEmbedding.md)，因为任何变更后都必须清空已有数据并重新索引文件。
 
 LLM和Embedding配置例子请查看项目根目录的 env.example 文件。OpenAI和Ollama兼容LLM接口的支持的完整配置选型可以通过一下命令查看：
