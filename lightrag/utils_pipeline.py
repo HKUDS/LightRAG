@@ -271,15 +271,17 @@ def normalize_document_file_path(file_path: Any) -> str:
 def document_source_spellings(canonical_source_key: str) -> tuple[str, ...]:
     """Every stored ``file_path`` spelling one canonical source key may have.
 
-    New rows store the NFC form (:func:`normalize_document_file_path`), but rows
-    written before that rule keep whatever form the client sent, which for
-    macOS clients is usually NFD. Identity lookups must query both, or a legacy
-    NFD row stops colliding with its own name. Other non-normalized mixtures
-    are not matched (see docs/FileProcessingPipeline.md, section 7.1).
+    The key itself comes first, unchanged, then its NFC and NFD forms when they
+    differ. New rows store the NFC form (:func:`normalize_document_file_path`),
+    but rows written before that rule keep whatever form the client sent, which
+    for macOS clients is usually NFD. Identity lookups must query both, or a
+    legacy NFD row stops colliding with its own name. A row stored in some
+    other mixture is found only by that exact spelling (see
+    docs/FileProcessingPipeline.md, section 7.1).
     """
     nfc = unicodedata.normalize("NFC", canonical_source_key)
     nfd = unicodedata.normalize("NFD", nfc)
-    return (nfc,) if nfd == nfc else (nfc, nfd)
+    return tuple(dict.fromkeys((canonical_source_key, nfc, nfd)))
 
 
 def merge_source_resolutions(
@@ -1073,8 +1075,9 @@ async def resolve_existing_doc_source(
     variant (``abc.[native-iet].docx``); both resolve to the same logical
     document. A name with no usable identity (``unknown_source``) collides with
     nothing and is reported :class:`SourceAbsent` without querying. Every
-    stored spelling of the key is queried (:func:`document_source_spellings`),
-    so callers that need source identity must use this, not the backend's
+    stored spelling of the key is queried (:func:`document_source_spellings`);
+    a caller that already holds a canonical key uses
+    :func:`resolve_source_key_spellings`, never the backend's
     ``resolve_doc_source_strict`` directly.
 
     Replaces ``get_doc_by_file_basename`` for the enqueue duplicate check. That
@@ -1089,10 +1092,23 @@ async def resolve_existing_doc_source(
     basename = normalize_document_file_path(file_path)
     if basename == "unknown_source":
         return SourceAbsent()
+    return await resolve_source_key_spellings(doc_status, basename)
+
+
+async def resolve_source_key_spellings(
+    doc_status: DocStatusStorage, canonical_source_key: str
+) -> SourceResolution:
+    """Strictly resolve an already-canonical key in every stored spelling.
+
+    Pass a key exactly as stored or computed; it is NOT canonicalized again.
+    Canonicalization strips one parser hint per pass, so re-canonicalizing
+    ``scan.[native].docx`` would query ``scan.docx``. Callers holding a raw
+    file name use :func:`resolve_existing_doc_source` instead.
+    """
     return merge_source_resolutions(
         [
             await doc_status.resolve_doc_source_strict(spelling)
-            for spelling in document_source_spellings(basename)
+            for spelling in document_source_spellings(canonical_source_key)
         ]
     )
 

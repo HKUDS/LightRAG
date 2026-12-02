@@ -23,13 +23,21 @@ from lightrag import LightRAG
 from lightrag.base import DocStatus, SourceAbsent, SourceConflict, SourceUnique
 from lightrag.exceptions import StorageControlPlaneError
 from lightrag.utils import EmbeddingFunc, Tokenizer, compute_mdhash_id
-from lightrag.utils_pipeline import resolve_existing_doc_source
+from lightrag.utils_pipeline import (
+    resolve_existing_doc_source,
+    resolve_source_key_spellings,
+)
 
 pytestmark = pytest.mark.offline
 
 NFC_NAME = unicodedata.normalize("NFC", "école.txt")
 NFD_NAME = unicodedata.normalize("NFD", "école.txt")
 assert NFC_NAME != NFD_NAME
+# "café-é" with the first é precomposed and the second decomposed.
+MIXED_NAME = "caf\u00e9-e\u0301.txt"
+NFC_MIXED = unicodedata.normalize("NFC", MIXED_NAME)
+NFD_MIXED = unicodedata.normalize("NFD", MIXED_NAME)
+assert len({MIXED_NAME, NFC_MIXED, NFD_MIXED}) == 3
 
 
 class _SimpleTokenizerImpl:
@@ -118,6 +126,22 @@ def _unique(doc_id):
             _unique("doc-a"),
             id="ascii-queries-once",
         ),
+        # Already canonical: a second hint-stripping pass would query scan.docx.
+        pytest.param(
+            "scan.[native].docx",
+            {"scan.[native].docx": _unique("doc-a")},
+            ["scan.[native].docx"],
+            _unique("doc-a"),
+            id="canonical-key-is-not-recanonicalized",
+        ),
+        # A legacy row in neither form is still found by its exact spelling.
+        pytest.param(
+            MIXED_NAME,
+            {MIXED_NAME: _unique("doc-mixed")},
+            [MIXED_NAME, NFC_MIXED, NFD_MIXED],
+            _unique("doc-mixed"),
+            id="mixed-spelling-queried-as-is-first",
+        ),
         pytest.param(
             NFC_NAME,
             {NFC_NAME: _unique("doc-b"), NFD_NAME: _unique("doc-a")},
@@ -146,9 +170,9 @@ async def test_resolver_queries_every_stored_spelling(
     file_path, resolutions, expected_queries, expected
 ):
     """Rows written before NFC normalization keep the client's spelling, so the
-    resolver must find a legacy NFD row and count one row per spelling."""
+    resolver must find a legacy row and count one row per spelling."""
     doc_status = _SpellingDocStatus(resolutions)
-    assert await resolve_existing_doc_source(doc_status, file_path) == expected
+    assert await resolve_source_key_spellings(doc_status, file_path) == expected
     assert doc_status.queried == expected_queries
 
 

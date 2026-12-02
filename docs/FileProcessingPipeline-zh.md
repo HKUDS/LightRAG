@@ -875,7 +875,7 @@ __parsed__/<base>.docling_raw/
 
 ### 7.1 两条查重规则
 
-**规则一：文件名重复。** 只比对文件名本身（不含目录，也不含 workspace 路径），因此 `/data/a.pdf`、`inputs/a.pdf` 和 `a.pdf` 是同一个名字。比对前会先剥掉能识别的 `[引擎-选项]` hint，所以 `abc.docx`、`abc.[native].docx`、`abc.[native-iet].docx` 互相视为同名；无法识别的 hint 不剥离，`abc.[draft].docx` 仍是另一个名字。比对前还会做 Unicode NFC 规范化，所以 `école.txt` 的预组合与分解两种写法（macOS 客户端常发送分解的 NFD 形式）是同一个名字；新记录以及 `/documents/upload` 写入的文件都使用 NFC 写法。此规则之前写入的记录保留客户端当时发送的写法，比对仍能以 NFC 或 NFD 形式匹配到它们；以其他非规范混合形式存储的名字不会被匹配。只要 `doc_status` 里已有同名记录，**无论它处于 `PENDING`、`PARSING`、`ANALYZING`、`PROCESSING`、`FAILED` 还是 `PROCESSED`**，本次都算重复。
+**规则一：文件名重复。** 只比对文件名本身（不含目录，也不含 workspace 路径），因此 `/data/a.pdf`、`inputs/a.pdf` 和 `a.pdf` 是同一个名字。比对前会先剥掉能识别的 `[引擎-选项]` hint，所以 `abc.docx`、`abc.[native].docx`、`abc.[native-iet].docx` 互相视为同名；无法识别的 hint 不剥离，`abc.[draft].docx` 仍是另一个名字。比对前还会做 Unicode NFC 规范化，所以 `école.txt` 的预组合与分解两种写法（macOS 客户端常发送分解的 NFD 形式）是同一个名字；新记录以及 `/documents/upload` 写入的文件都使用 NFC 写法。此规则之前写入的记录保留客户端当时发送的写法，比对仍能以 NFC 或 NFD 形式匹配到它们；以两种形式之外的混合写法存储的名字，只能按完全相同的写法匹配。只要 `doc_status` 里已有同名记录，**无论它处于 `PENDING`、`PARSING`、`ANALYZING`、`PROCESSING`、`FAILED` 还是 `PROCESSED`**，本次都算重复。
 
 **规则二：内容重复。** 比对的是**抽取之后的正文**，不是原始文件的字节。所以换个文件名、甚至换成另一种格式，只要抽出来的内容一致就算重复。取值口径按内容格式区分：
 

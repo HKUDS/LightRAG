@@ -132,7 +132,7 @@ from lightrag.utils_pipeline import (
     count_active_documents,
     document_source_spellings,
     read_source_file_basename,
-    resolve_existing_doc_source,
+    resolve_source_key_spellings,
 )
 from lightrag.api.admission import adopt_admission_ticket
 from lightrag.api.utils_api import get_combined_auth_dependency
@@ -2313,7 +2313,9 @@ async def resolve_archived_variants_to_preserve(
     shared = find_archived_variants_shared_with_other_sources(input_dir, file_path)
     for other_source, names in shared.items():
         try:
-            resolution = await resolve_existing_doc_source(rag.doc_status, other_source)
+            resolution = await resolve_source_key_spellings(
+                rag.doc_status, other_source
+            )
         except Exception as e:
             # Raw error in the log only; the reason reaches pipeline_status.
             logger.warning(
@@ -3258,7 +3260,7 @@ async def classify_scan_file(
     settled before any code path formats the raw name (see
     ``describe_rejected_document_source``).
 
-    Identity is resolved with ``resolve_existing_doc_source`` (the strict
+    Identity is resolved with ``resolve_source_key_spellings`` (the strict
     backend resolver over every stored spelling of the key): the doc ID is the
     identity every later operation uses, and the canonical basename only LOCATES
     candidates — it is not assumed unique (custom-ID inserts, legacy ids and
@@ -3285,7 +3287,9 @@ async def classify_scan_file(
         # name turns out to be unusable.
         return _ScanFileDecision(_ScanFileClass.CLAIMED_NEW)
 
-    resolution = await resolve_existing_doc_source(rag.doc_status, canonical_source_key)
+    resolution = await resolve_source_key_spellings(
+        rag.doc_status, canonical_source_key
+    )
 
     if isinstance(resolution, SourceAbsent):
         return _ScanFileDecision(_ScanFileClass.CLAIMED_NEW)
@@ -4380,14 +4384,14 @@ async def background_delete_documents(
                             # content duplicate, which owns its unique archive,
                             # still removes that archive normally.
                             #
-                            # resolve_existing_doc_source (the strict resolver
+                            # resolve_source_key_spellings (the strict resolver
                             # over every stored spelling) is the fail-closed
                             # contract: a backend failure RAISES here. The
                             # legacy get_doc_by_file_basename lookup swallows
                             # query failures into a best-effort None on some
                             # backends, which would read as "unreferenced" and
                             # delete a file a live primary still uses.
-                            resolution = await resolve_existing_doc_source(
+                            resolution = await resolve_source_key_spellings(
                                 rag.doc_status, result.file_path
                             )
                             if isinstance(resolution, SourceUnique):

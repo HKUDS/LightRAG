@@ -215,6 +215,13 @@ def test_conflict_reports_bounded_candidate_sample():
     "stored_key, physical_name, canonical_key",
     [
         pytest.param("done.txt", "done.[native].txt", "done.txt", id="hinted-alias"),
+        # The canonical key keeps a literal hint; it must not be stripped again.
+        pytest.param(
+            "done.[native].txt",
+            "done.[native].[native].txt",
+            "done.[native].txt",
+            id="canonical-key-with-literal-hint",
+        ),
         # A row written before NFC normalization keeps the client's NFD spelling;
         # the scan's NFC canonical key must still find it.
         pytest.param(

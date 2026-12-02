@@ -3352,12 +3352,16 @@ def test_find_archived_variants_shared_with_other_sources(tmp_path):
     assert find(tmp_path / "missing", "scan.pdf") == {}
 
 
-def _seed_archive_family(tmp_path):
-    """``scan.pdf`` archived twice, then ``scan_001.pdf`` archived once."""
+_ARCHIVE_FAMILY = ("scan.pdf", "scan_001.pdf", "scan_001_001.pdf", "scan_002.pdf")
+_NFC_ETE = unicodedata.normalize("NFC", "été")
+
+
+def _seed_archive_family(tmp_path, family=_ARCHIVE_FAMILY):
+    """By default ``scan.pdf`` archived twice, then ``scan_001.pdf`` once."""
     parsed_dir = tmp_path / PARSED_DIR_NAME
     parsed_dir.mkdir()
     files = {}
-    for name in ("scan.pdf", "scan_001.pdf", "scan_001_001.pdf", "scan_002.pdf"):
+    for name in family:
         files[name] = parsed_dir / name
         files[name].write_bytes(name.encode())
     return files
@@ -3380,10 +3384,11 @@ async def _run_background_delete(tmp_path, rag, doc_id):
 
 
 @pytest.mark.parametrize(
-    ("deleted_source", "live_source", "kept", "removed"),
+    ("family", "deleted_source", "live_source", "kept", "removed"),
     [
         # Deleting scan.pdf must not take the first archive of live scan_001.pdf.
         (
+            _ARCHIVE_FAMILY,
             "scan.pdf",
             "scan_001.pdf",
             {"scan_001.pdf", "scan_001_001.pdf"},
@@ -3391,17 +3396,37 @@ async def _run_background_delete(tmp_path, rag, doc_id):
         ),
         # Deleting scan_001.pdf must not take a numbered copy of live scan.pdf.
         (
+            _ARCHIVE_FAMILY,
             "scan_001.pdf",
             "scan.pdf",
             {"scan.pdf", "scan_001.pdf", "scan_002.pdf"},
             {"scan_001_001.pdf"},
         ),
+        # The live source predates NFC normalization and is stored as NFD.
+        pytest.param(
+            tuple(name.replace("scan", _NFC_ETE) for name in _ARCHIVE_FAMILY),
+            f"{_NFC_ETE}.pdf",
+            unicodedata.normalize("NFD", f"{_NFC_ETE}_001.pdf"),
+            {f"{_NFC_ETE}_001.pdf", f"{_NFC_ETE}_001_001.pdf"},
+            {f"{_NFC_ETE}.pdf", f"{_NFC_ETE}_002.pdf"},
+            id="legacy-nfd-live-source",
+        ),
+        # The live source's canonical key keeps a literal hint, which a second
+        # canonicalization pass would strip.
+        pytest.param(
+            ("scan.[native].[native]_001.docx",),
+            "scan.[native].[native]_001.docx",
+            "scan.[native].docx",
+            {"scan.[native].[native]_001.docx"},
+            set(),
+            id="canonical-key-with-literal-hint",
+        ),
     ],
 )
 async def test_background_delete_keeps_archive_shared_with_live_source(
-    tmp_path, deleted_source, live_source, kept, removed
+    tmp_path, family, deleted_source, live_source, kept, removed
 ):
-    files = _seed_archive_family(tmp_path)
+    files = _seed_archive_family(tmp_path, family)
     rag = _DeleteRag(
         DeletionResult(
             status="success",
@@ -3419,8 +3444,9 @@ async def test_background_delete_keeps_archive_shared_with_live_source(
 
     assert {name for name, path in files.items() if path.exists()} == kept
     assert not any(files[name].exists() for name in removed)
+    live_key = unicodedata.normalize("NFC", live_source)
     assert any(
-        "Archived file kept" in msg and f"'{live_source}'" in msg for msg in history
+        "Archived file kept" in msg and f"'{live_key}'" in msg for msg in history
     )
     assert not any("missing or unsafe" in msg for msg in history)
 
@@ -3529,6 +3555,11 @@ async def test_background_delete_removes_parser_hint_file_variants(tmp_path):
             unicodedata.normalize("NFD", "café.pdf"),
             unicodedata.normalize("NFC", "café.pdf"),
             id="legacy-nfd-marker",
+        ),
+        # Both rows predate NFC normalization and share a spelling that is
+        # neither NFC nor NFD; only the exact stored spelling finds the primary.
+        pytest.param(
+            "caf\u00e9-e\u0301.pdf", "caf\u00e9-e\u0301.pdf", id="legacy-mixed"
         ),
     ],
 )
