@@ -21,14 +21,16 @@ def test_bom_only_or_whitespace_file_is_rejected(content):
         extract_text(codecs.BOM_UTF8 + content, "txt")
 
 
-@pytest.mark.parametrize("text", ["b'cos I love you", 'b"Hello" is a bytes literal'])
-def test_text_starting_with_a_bytes_literal_prefix_is_content(text):
-    """Lyrics or a source file may begin with ``b'``/``b"``; that is valid text."""
-    assert extract_text(text.encode(), "txt") == text
-
-
-def test_inner_bom_character_is_preserved():
-    text = "first\ufeffsecond"
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("first\ufeffsecond", id="inner-bom"),
+        # Text that merely looks like a Python bytes literal is still content.
+        pytest.param("b'cos I love you", id="bytes-prefix-single-quote"),
+        pytest.param('b"Hello" is a bytes literal', id="bytes-prefix-double-quote"),
+    ],
+)
+def test_text_content_round_trips(text):
     assert extract_text(text.encode(), "txt") == text
 
 
