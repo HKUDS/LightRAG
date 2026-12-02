@@ -340,6 +340,8 @@ class TableExtractor:
           order with its paragraphs: one line per non-empty row, cells
           joined by tabs. Its paraIds never bound the outer cell, and it is
           charged to the same ``expansion_budget``
+        - The paragraphs of a nested cell stay on separate lines, so one
+          nested row can span several lines (as in the legacy extractor)
 
         Args:
             table: python-docx Table object
