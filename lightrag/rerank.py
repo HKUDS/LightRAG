@@ -268,8 +268,8 @@ async def generic_rerank_api(
         top_n: Number of top results to return
         return_documents: Whether to return document text (Jina only)
         extra_body: Additional body parameters. With chunking enabled, its
-            ``top_n`` is ignored and the explicit ``top_n`` limits documents
-            after aggregation.
+            ``top_n`` limits documents after aggregation when the explicit
+            ``top_n`` is omitted. Neither limit is sent to the provider.
         response_format: Response format type ("standard" for Jina/Cohere, "aliyun" for Aliyun)
         request_format: Request format type
         enable_chunking: Whether to chunk documents exceeding token limit
@@ -289,8 +289,8 @@ async def generic_rerank_api(
             are retried up to three attempts first; the last attempt's
             exception is raised as-is, never wrapped in ``tenacity.RetryError``.
         TimeoutError: If an attempt exceeds ``timeout``; retried the same way.
-        ValueError: If ``top_n`` is negative or ``response_format`` is not
-            ``"standard"`` / ``"aliyun"``; raised before any request is sent.
+        ValueError: If ``top_n`` is negative, the chunking fallback limit is not
+            a non-negative integer, or ``response_format`` is unsupported.
     """
     if not base_url:
         raise ValueError("Base URL is required")
@@ -312,6 +312,16 @@ async def generic_rerank_api(
     original_top_n = top_n  # Save original top_n for post-aggregation limiting
 
     if enable_chunking:
+        if extra_body is not None and "top_n" in extra_body:
+            extra_body = extra_body.copy()
+            extra_top_n = extra_body.pop("top_n")
+            if original_top_n is None and extra_top_n is not None:
+                if type(extra_top_n) is not int or extra_top_n < 0:
+                    raise ValueError(
+                        "extra_body['top_n'] must be a non-negative integer"
+                    )
+                original_top_n = extra_top_n
+
         documents, doc_indices = await achunk_documents_for_rerank(
             documents, max_tokens=max_tokens_per_doc
         )
@@ -326,9 +336,6 @@ async def generic_rerank_api(
                 f"Chunking enabled: disabled API-level top_n={top_n} to ensure complete document coverage"
             )
             top_n = None
-        if extra_body is not None and "top_n" in extra_body:
-            extra_body = extra_body.copy()
-            del extra_body["top_n"]
 
     # Build request payload based on request format
     if request_format == "aliyun":
