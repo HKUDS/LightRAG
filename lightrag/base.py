@@ -1245,6 +1245,29 @@ class BaseGraphStorage(StorageNameSpace, ABC):
             result[node_id] = edges if edges is not None else []
         return result
 
+    async def get_ranked_edges_batch(
+        self, node_ids: list[str], limit: int | None
+    ) -> tuple[list[tuple[str, str, int]], int]:
+        """Top edges touching ``node_ids`` and the distinct edge count before the cut.
+
+        Each edge is ``(src, tgt, rank)`` with the pair sorted, ordered by rank
+        descending then by pair, at most ``limit`` of them (``None`` keeps all).
+        ``rank`` must equal ``edge_degrees_batch`` for the pair. Override this
+        to cut inside the storage.
+        """
+        edges_by_node = await self.get_nodes_edges_batch(node_ids)
+        pairs = {
+            tuple(sorted(edge))
+            for node_id in node_ids
+            for edge in edges_by_node.get(node_id) or []
+        }
+        ranks = await self.edge_degrees_batch(list(pairs)) if pairs else {}
+        ranked = sorted(
+            ((src, tgt, ranks.get((src, tgt), 0)) for src, tgt in pairs),
+            key=lambda e: (-e[2], e[0], e[1]),
+        )
+        return (ranked if limit is None else ranked[:limit]), len(ranked)
+
     @abstractmethod
     async def upsert_node(self, node_id: str, node_data: dict[str, str]) -> None:
         """Insert a new node or update an existing node in the graph.
