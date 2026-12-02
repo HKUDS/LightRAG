@@ -1302,7 +1302,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                                                     "reference_id": {"type": "string"},
                                                     "vector_score": {
                                                         "type": ["number", "null"],
-                                                        "description": "Backend-native vector-search score for this record; null when reached only through the graph or the backend returns none",
+                                                        "description": "Backend-native vector-search score for this record; null when reached only through the graph, when the backend returns none, or when doc_ids is set",
                                                     },
                                                 },
                                             },
@@ -1323,7 +1323,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                                                     "reference_id": {"type": "string"},
                                                     "vector_score": {
                                                         "type": ["number", "null"],
-                                                        "description": "Backend-native vector-search score for this record; null when reached only through the graph or the backend returns none",
+                                                        "description": "Backend-native vector-search score for this record; null when reached only through the graph, when the backend returns none, or when doc_ids is set",
                                                     },
                                                 },
                                             },
