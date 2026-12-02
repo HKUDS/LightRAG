@@ -14,6 +14,7 @@ from lightrag.rerank import (
     generic_rerank_api,
 )
 from lightrag.utils import TiktokenTokenizer, TokenBudgetError
+from tests._rerank_session import mock_rerank_session
 
 
 pytestmark = pytest.mark.offline
@@ -446,8 +447,17 @@ class TestMalformedProviderResults:
 class TestTopNWithChunking:
     """Tests for top_n behavior when chunking is enabled (Bug fix verification)"""
 
+    @pytest.mark.parametrize(
+        ("top_n", "extra_body", "expected"),
+        [
+            pytest.param(3, None, [0, 1, 2], id="explicit-top-n"),
+            pytest.param(None, {"top_n": 0}, [], id="extra-zero"),
+            pytest.param(None, {"top_n": 1}, [0], id="extra-only"),
+            pytest.param(3, {"top_n": 1}, [0], id="extra-overrides-explicit"),
+        ],
+    )
     @pytest.mark.asyncio
-    async def test_top_n_limits_documents_not_chunks(self):
+    async def test_top_n_limits_documents_not_chunks(self, top_n, extra_body, expected):
         """
         Test that top_n correctly limits documents (not chunks) when chunking is enabled.
 
@@ -456,164 +466,83 @@ class TestTopNWithChunking:
         fewer than 5 documents would be returned.
 
         Fixed behavior: top_n=5 should return exactly 5 documents after aggregation.
+        An ``extra_body["top_n"]`` takes precedence over the explicit one, as it
+        does without chunking, and is not sent to the provider either.
         """
         # Setup: 5 documents, each producing multiple chunks when chunked
         # Using small max_tokens to force chunking
         long_docs = [" ".join([f"doc{i}_word{j}" for j in range(50)]) for i in range(5)]
-        query = "test query"
 
         # First, determine how many chunks will be created by actual chunking
         _, doc_indices = chunk_documents_for_rerank(
             long_docs, max_tokens=50, overlap_tokens=10
         )
-        num_chunks = len(doc_indices)
+        assert len(doc_indices) > len(long_docs)
 
         # Mock API returns scores for ALL chunks (simulating disabled API-level top_n)
-        # Give different scores to ensure doc 0 gets highest, doc 1 second, etc.
-        # Assign scores based on original document index (lower doc index = higher score)
-        mock_chunk_scores = []
-        for i in range(num_chunks):
-            original_doc = doc_indices[i]
-            # Higher score for lower doc index, with small variation per chunk
-            base_score = 0.9 - (original_doc * 0.1)
-            mock_chunk_scores.append({"index": i, "relevance_score": base_score})
+        # Lower doc index = higher score, so the expected order is 0, 1, 2, ...
+        mock_chunk_scores = [
+            {"index": i, "relevance_score": 0.9 - (original_doc * 0.1)}
+            for i, original_doc in enumerate(doc_indices)
+        ]
+        session, captured = mock_rerank_session({"results": mock_chunk_scores})
+        original_extra_body = None if extra_body is None else extra_body.copy()
 
-        mock_response = Mock()
-        mock_response.status = 200
-        mock_response.json = AsyncMock(return_value={"results": mock_chunk_scores})
-        mock_response.request_info = None
-        mock_response.history = None
-        mock_response.headers = {}
-        mock_response.__aenter__ = AsyncMock(return_value=mock_response)
-        mock_response.__aexit__ = AsyncMock(return_value=None)
-
-        mock_session = Mock()
-        mock_session.post = Mock(return_value=mock_response)
-        mock_session.__aenter__ = AsyncMock(return_value=mock_session)
-        mock_session.__aexit__ = AsyncMock(return_value=None)
-
-        with patch("lightrag.rerank.aiohttp.ClientSession", return_value=mock_session):
+        with patch("lightrag.rerank.aiohttp.ClientSession", return_value=session):
             result = await cohere_rerank(
-                query=query,
+                query="test query",
                 documents=long_docs,
                 api_key="test-key",
                 base_url="http://test.com/rerank",
                 enable_chunking=True,
                 max_tokens_per_doc=50,  # Match chunking above
-                top_n=3,  # Request top 3 documents
+                top_n=top_n,
+                extra_body=extra_body,
             )
 
-            # Verify: should get exactly 3 documents (not unlimited chunks)
-            assert len(result) == 3
-            # All results should have valid document indices (0-4)
-            assert all(0 <= r["index"] < 5 for r in result)
-            # Results should be sorted by score (descending)
-            assert all(
-                result[i]["relevance_score"] >= result[i + 1]["relevance_score"]
-                for i in range(len(result) - 1)
-            )
-            # The top 3 docs should be 0, 1, 2 (highest scores)
-            result_indices = [r["index"] for r in result]
-            assert set(result_indices) == {0, 1, 2}
+        assert "top_n" not in captured["kwargs"]["json"]
+        assert [r["index"] for r in result] == expected
+        assert extra_body == original_extra_body
 
+    @pytest.mark.parametrize("wire_format", ["standard", "aliyun"])
+    @pytest.mark.parametrize("enable_chunking", [True, False])
+    @pytest.mark.parametrize("extra_top_n", [None, 1])
     @pytest.mark.asyncio
-    async def test_api_receives_no_top_n_when_chunking_enabled(self):
-        """
-        Test that the API request does NOT include top_n when chunking is enabled.
+    async def test_request_top_n_respects_chunking(
+        self, wire_format, enable_chunking, extra_top_n
+    ):
+        extra_body = {"test_option": True}
+        if extra_top_n is not None:
+            extra_body["top_n"] = extra_top_n
+        original_extra_body = extra_body.copy()
+        results = [{"index": 0, "relevance_score": 0.9}]
+        response = {"results": results}
+        if wire_format == "aliyun":
+            response = {"output": response}
+        session, captured = mock_rerank_session(response)
 
-        This ensures all chunk scores are retrieved for proper aggregation.
-        """
-        documents = [" ".join([f"word{i}" for i in range(100)]), "short doc"]
-        query = "test query"
-
-        captured_payload = {}
-
-        mock_response = Mock()
-        mock_response.status = 200
-        mock_response.json = AsyncMock(
-            return_value={
-                "results": [
-                    {"index": 0, "relevance_score": 0.9},
-                    {"index": 1, "relevance_score": 0.8},
-                    {"index": 2, "relevance_score": 0.7},
-                ]
-            }
-        )
-        mock_response.request_info = None
-        mock_response.history = None
-        mock_response.headers = {}
-        mock_response.__aenter__ = AsyncMock(return_value=mock_response)
-        mock_response.__aexit__ = AsyncMock(return_value=None)
-
-        def capture_post(*args, **kwargs):
-            captured_payload.update(kwargs.get("json", {}))
-            return mock_response
-
-        mock_session = Mock()
-        mock_session.post = Mock(side_effect=capture_post)
-        mock_session.__aenter__ = AsyncMock(return_value=mock_session)
-        mock_session.__aexit__ = AsyncMock(return_value=None)
-
-        with patch("lightrag.rerank.aiohttp.ClientSession", return_value=mock_session):
-            await cohere_rerank(
-                query=query,
-                documents=documents,
-                api_key="test-key",
+        with patch("lightrag.rerank.aiohttp.ClientSession", return_value=session):
+            await generic_rerank_api(
+                query="query",
+                documents=["first document", "second document"],
+                model="rerank-model",
                 base_url="http://test.com/rerank",
-                enable_chunking=True,
-                max_tokens_per_doc=30,
-                top_n=1,  # User wants top 1 document
+                api_key=None,
+                enable_chunking=enable_chunking,
+                top_n=2,
+                extra_body=extra_body,
+                request_format=wire_format,
+                response_format=wire_format,
             )
 
-            # Verify: API payload should NOT have top_n (disabled for chunking)
-            assert "top_n" not in captured_payload
-
-    @pytest.mark.asyncio
-    async def test_top_n_not_modified_when_chunking_disabled(self):
-        """
-        Test that top_n is passed through to API when chunking is disabled.
-        """
-        documents = ["doc1", "doc2"]
-        query = "test query"
-
-        captured_payload = {}
-
-        mock_response = Mock()
-        mock_response.status = 200
-        mock_response.json = AsyncMock(
-            return_value={
-                "results": [
-                    {"index": 0, "relevance_score": 0.9},
-                ]
-            }
-        )
-        mock_response.request_info = None
-        mock_response.history = None
-        mock_response.headers = {}
-        mock_response.__aenter__ = AsyncMock(return_value=mock_response)
-        mock_response.__aexit__ = AsyncMock(return_value=None)
-
-        def capture_post(*args, **kwargs):
-            captured_payload.update(kwargs.get("json", {}))
-            return mock_response
-
-        mock_session = Mock()
-        mock_session.post = Mock(side_effect=capture_post)
-        mock_session.__aenter__ = AsyncMock(return_value=mock_session)
-        mock_session.__aexit__ = AsyncMock(return_value=None)
-
-        with patch("lightrag.rerank.aiohttp.ClientSession", return_value=mock_session):
-            await cohere_rerank(
-                query=query,
-                documents=documents,
-                api_key="test-key",
-                base_url="http://test.com/rerank",
-                enable_chunking=False,  # Chunking disabled
-                top_n=1,
-            )
-
-            # Verify: API payload should have top_n when chunking is disabled
-            assert captured_payload.get("top_n") == 1
+        payload = captured["kwargs"]["json"]
+        parameters = payload["parameters"] if wire_format == "aliyun" else payload
+        if enable_chunking:
+            assert "top_n" not in parameters
+        else:
+            assert parameters["top_n"] == (2 if extra_top_n is None else extra_top_n)
+        assert parameters["test_option"] is True
+        assert extra_body == original_extra_body
 
 
 @pytest.mark.offline
