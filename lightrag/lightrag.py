@@ -6416,13 +6416,13 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             **vector_score:** the score the record's own vector search returned, so
             clients can threshold or rerank without re-embedding. Chunks are scored
             against the query, entities against the low-level keywords, relationships
-            against the high-level keywords. ``None`` when the record was reached only
+            against the high-level keywords. When keyword extraction leaves one list
+            empty, the other stands in on the same store: entities are then scored
+            against the high-level keywords (local/hybrid/mix), relationships against
+            the low-level keywords (global). ``None`` when the record was reached only
             through the graph (e.g. a chunk selected from an entity's sources) or the
-            backend returns no score (PostgreSQL). The scale is the backend's own:
-            cosine similarity for NanoVectorDB, Faiss and Qdrant; Milvus's configured
-            metric (COSINE/IP similarity, or L2 distance where lower is closer); the
-            engine's normalised search score for MongoDB and OpenSearch. Compare
-            scores only within one backend.
+            backend returns no score (PostgreSQL). Every other backend reports cosine
+            similarity, higher is closer.
 
             ** processing_info is optional and may not be present in all responses, especially when query result is empty**
 
