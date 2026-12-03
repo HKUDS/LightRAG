@@ -55,6 +55,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+hf-tokenizer = ["tokenizers>=0.20,<1"]
+
 # Test framework dependencies (for CI/CD and testing)
 pytest = [
     "pytest>=8.4.2",
@@ -182,7 +184,7 @@ offline = [
 ]
 
 test = [
-    "lightrag-hku[api]",
+    "lightrag-hku[api,hf-tokenizer]",
     "pytest>=8.4.2",
     "pytest-asyncio>=1.2.0",
     "pytest-xdist>=3.6.0",  # local `-n auto` full-suite runs; see AGENTS.md

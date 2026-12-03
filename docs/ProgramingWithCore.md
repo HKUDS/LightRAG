@@ -653,8 +653,17 @@ async def custom_embed(texts: list[str]) -> np.ndarray:
 
 Embedding input limits use `EmbeddingFunc.count_tokens(text, context=...)`.
 Set `EmbeddingFunc(tokenizer="tiktoken:cl100k_base", ...)` to select an encoding
-by name, or use `tiktoken-model:<model>` to select it by model name. An SDK caller
-can also pass a thread-safe, deep-copyable object with a `count(text)` method
+by name, or use `tiktoken-model:<model>` to select it by model name.
+For a Hugging Face tokenizer, install `pip install 'lightrag-hku[hf-tokenizer]'`
+and pass `tokenizer="hf:/models/bge-m3/tokenizer.json"`. Use the file from the
+revision your embedding endpoint serves. LightRAG loads it locally, counts the
+model's special tokens, and disables saved padding and truncation for counting.
+Splits refer to the original text even when the model normalizes its input.
+The server accepts the same specs via `EMBEDDING_TOKENIZER` or the overriding
+`--embedding-tokenizer` flag. Container deployments must mount the file at the
+configured path inside the LightRAG container.
+
+An SDK caller can also pass a thread-safe, deep-copyable object with a `count(text)` method
 that counts the full text, including any special tokens added by the model.
 
 Without an explicit spec, LightRAG resolves the counter from the embedding

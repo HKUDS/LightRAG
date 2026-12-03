@@ -87,6 +87,59 @@ def test_light_rag_resolves_the_document_budget_counter(
     ]
 
 
+def test_hf_counter_measures_uncapped_model_inputs(tmp_path):
+    from tokenizers import Tokenizer as HFTokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import WhitespaceSplit
+    from tokenizers.processors import TemplateProcessing
+
+    model = HFTokenizer(
+        WordLevel({"[UNK]": 0, "[CLS]": 1, "[SEP]": 2}, unk_token="[UNK]")
+    )
+    model.pre_tokenizer = WhitespaceSplit()
+    model.post_processor = TemplateProcessing(
+        single="[CLS] $A [SEP]", special_tokens=[("[CLS]", 1), ("[SEP]", 2)]
+    )
+    model.enable_truncation(max_length=4)
+    model.enable_padding(length=12)
+    path = tmp_path / "tokenizer.json"
+    model.save(str(path))
+
+    embedding = EmbeddingFunc(
+        embedding_dim=1,
+        func=lambda: None,
+        tokenizer=f"hf:{path}",
+        document_prefix="passage ",
+        query_prefix="search for ",
+    )
+    text = "One  TWO\nthree FOUR five"
+    assert embedding.count_tokens("One") == 4
+    assert embedding.count_tokens(text, "query") == 9
+
+    spans = embedding.split_by_token_limit(text, 5)
+    pieces = [text[span.start : span.end] for span in spans]
+    assert "".join(pieces) == text
+    assert [span.token_count for span in spans] == [
+        3 + len(piece.split()) for piece in pieces
+    ]
+    assert max(span.token_count for span in spans) <= 5
+
+
+@pytest.mark.parametrize(
+    "contents", [None, "invalid JSON"], ids=["missing", "malformed"]
+)
+def test_hf_counter_rejects_unreadable_tokenizer_files(tmp_path, contents):
+    path = tmp_path / "tokenizer.json"
+    if contents is not None:
+        path.write_text(contents, encoding="utf-8")
+    embedding = EmbeddingFunc(
+        embedding_dim=1, func=lambda: None, tokenizer=f"hf:{path}"
+    )
+    with pytest.raises(ValueError, match="Cannot load embedding tokenizer") as error:
+        embedding.resolve_tokenizer()
+    assert str(path) in str(error.value)
+
+
 def test_explicit_counter_without_limit_logs_warning(tmp_path, lightrag_caplog):
     LightRAG(
         working_dir=str(tmp_path),
