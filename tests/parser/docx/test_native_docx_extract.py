@@ -1160,3 +1160,70 @@ def test_empty_docx_file_reports_truncation(tmp_path) -> None:
     assert "Package not found" not in message
     assert "empty" in message
     assert str(docx_path) in message
+
+
+@pytest.mark.offline
+def test_smart_heading_view_swaps_shadow_labels_and_restore_puts_them_back() -> None:
+    """The smart pass reads shadow labels; its texts get Word's label back.
+
+    Only a text that still opens with the shadow label is rewritten: one that
+    lost it keeps the shadow rendering instead of a guessed label.
+    """
+    from types import SimpleNamespace
+
+    from lightrag.parser.docx.parse_document import (
+        ParagraphRecord,
+        _restore_display_labels,
+        _smart_heading_view,
+    )
+    from lightrag.parser.docx.smart_heading.heading_flow import HeadingDecision
+
+    def numbered(label: str, shadow: str | None, title: str) -> ParagraphRecord:
+        return ParagraphRecord(
+            kind="para",
+            text=f"{label} {title}",
+            full_text_raw=f"{label} {title}\nraw tail",
+            label=label,
+            shadow_label=shadow,
+        )
+
+    records = [
+        numbered("일.", "1.", "추진 배경"),
+        numbered("1.이", "1.2", "세부 현황"),
+        numbered("가.", None, "개요"),
+        numbered("삼.", "3.", "목차 항목"),
+        numbered("사.", "4.", "변형"),
+    ]
+    view = _smart_heading_view(records)
+
+    assert [rec.text for rec in view] == [
+        "1. 추진 배경",
+        "1.2 세부 현황",
+        "가. 개요",
+        "3. 목차 항목",
+        "4. 변형",
+    ]
+    assert view[0].full_text_raw == "1. 추진 배경\nraw tail"
+    assert view[2] is records[2]
+    assert records[0].text == "일. 추진 배경"  # the originals are untouched
+
+    result = SimpleNamespace(
+        decisions={
+            # A merge appended an unnumbered continuation line.
+            0: HeadingDecision(record_index=0, text=view[0].text + "\n계속"),
+            1: HeadingDecision(record_index=1, text=view[1].text),
+            2: HeadingDecision(record_index=2, text=view[2].text),
+            # No longer opens with the shadow label: left as it is.
+            4: HeadingDecision(record_index=4, text="변형된 제목"),
+        },
+        toc_kept_text={3: "3. 목차 항목"},
+    )
+    _restore_display_labels(records, result)
+
+    assert {i: d.text for i, d in result.decisions.items()} == {
+        0: "일. 추진 배경\n계속",
+        1: "1.이 세부 현황",
+        2: "가. 개요",
+        4: "변형된 제목",
+    }
+    assert result.toc_kept_text == {3: "삼. 목차 항목"}

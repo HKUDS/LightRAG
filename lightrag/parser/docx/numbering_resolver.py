@@ -96,23 +96,20 @@ class NumberingResolver:
         ),
         # The Korean number formats. [MS-DOCX] "numFmt Extensions" gives the
         # first three values of each: koreanCounting U+C77C, U+C774, U+C0BC
-        # (일, 이, 삼); koreanDigital 일 / 일영 / 일영영 (digit by digit);
-        # koreanLegal U+D558U+B098, U+B458, U+C14B (하나, 둘, 셋). The
-        # positional counting past those (10 십, 11 십일, 20 이십) and
-        # koreanLegal's native tens words (열, 스물, ... 아흔) follow
-        # LibreOffice's i18npool tests and tables for tdf#143526, which were
-        # checked against Word.
-        # koreanDigital2 (一 / 一零 / 一零零) is deliberately left unmapped and
-        # renders decimal: smart_heading's classify_numbering reads CJK digits
-        # positionally in every template (一一. as 1, 一.一. as a single
-        # number, 第一零章 not at all), so its labels would corrupt the heading
-        # hierarchy that the decimal fallback keeps. ideographDigital already
-        # has that defect; map koreanDigital2 once the classifier decodes
-        # digit-by-digit labels. The Hangul formats match no pattern, so they
-        # are only left unclassified, like ganada.
+        # (일, 이, 삼); koreanDigital 일 / 일영 / 일영영 and koreanDigital2
+        # 一 / 一零 / 一零零 (digit by digit); koreanLegal U+D558U+B098,
+        # U+B458, U+C14B (하나, 둘, 셋). The positional counting past those
+        # (10 십, 11 십일, 20 이십) and koreanLegal's native tens words (열,
+        # 스물, ... 아흔) follow LibreOffice's i18npool tests and tables for
+        # tdf#143526, which were checked against Word.
+        # All four are in SHADOW_DECIMAL_FORMATS: smart heading detection reads
+        # their labels in decimal, as before they were mapped.
         "koreanCounting": lambda n: NumberingResolver._to_korean_counting(n),
         "koreanDigital": lambda n: NumberingResolver._to_digit_by_digit(
             n, "영일이삼사오육칠팔구"
+        ),
+        "koreanDigital2": lambda n: NumberingResolver._to_digit_by_digit(
+            n, "零一二三四五六七八九"
         ),
         "koreanLegal": lambda n: NumberingResolver._to_korean_legal(n),
         "decimalEnclosedCircle": lambda n: NumberingResolver._to_enclosed_circle(n, 20),
@@ -151,8 +148,9 @@ class NumberingResolver:
     #: unimplemented for both. Per [MS-OI29500] 17.18.59 note bb Word renders
     #: koreanLegal >= 100 with the koreanCounting procedure (and per note n
     #: nothing past 9,999,999); that is left unimplemented and recorded here
-    #: rather than guessed. koreanDigital goes digit by digit with no upper
-    #: bound here, although Word renders nothing for any format above
+    #: rather than guessed. koreanDigital / koreanDigital2 go digit by digit
+    #: with no upper bound here, although Word renders nothing for
+    #: koreanDigital2 above 999,999 (note j) or for any format above
     #: 2,147,483,647 (note o) -- the same unmodelled gap ideographDigital has.
     #:
     #: This table carries the UPPER bound only; the lower one is shared by
@@ -171,6 +169,23 @@ class NumberingResolver:
         "koreanLegal": 99,
         "decimalEnclosedCircle": 20,
     }
+
+    #: numFmts smart heading detection reads in decimal. Hangul and
+    #: digit-by-digit CJK labels are not something smart_heading can read: its
+    #: patterns skip them or read them positionally (一一 as 1) in every
+    #: template (일., 1.일, 一.一., 第一零章), and its prose checks take the
+    #: unrecognized label for a sentence (일. 추진 배경 counts two). So
+    #: :meth:`get_label` also renders :attr:`last_shadow_label` with these
+    #: placeholders in decimal, and the smart pass runs on that rendering
+    #: while the document text keeps Word's label
+    #: (``parse_document._smart_heading_view``). Decimal is what these
+    #: formats rendered as before they had converters, so smart heading
+    #: results for them are unchanged. A label without such a placeholder
+    #: has no shadow. ganada / chosung are not here: a decimal shadow would
+    #: repeat the parent level's "1." and merge the two levels.
+    SHADOW_DECIMAL_FORMATS = frozenset(
+        {"koreanCounting", "koreanDigital", "koreanDigital2", "koreanLegal"}
+    )
 
     #: numFmts whose converter renders from 1 upward and degrades to the decimal
     #: string below that, exactly as an over-limit count degrades above the
@@ -213,6 +228,10 @@ class NumberingResolver:
         # that paragraph carried no automatic numbering. Reset on every
         # get_label call, so a reader never sees an earlier paragraph's value.
         self.last_label_format: str | None = None
+        # The same label with every SHADOW_DECIMAL_FORMATS placeholder in
+        # decimal; None unless such a placeholder rendered. Reset with
+        # last_label_format.
+        self.last_shadow_label: str | None = None
         # numFmt values this resolver cannot render, collected the first time
         # each is hit. An unknown numFmt is a legitimate OOXML value we simply
         # do not implement (not corruption), so the label still degrades to
@@ -551,6 +570,7 @@ class NumberingResolver:
             Rendered label string (e.g., "1.1", "a)", "第一章") or empty string
         """
         self.last_label_format = None
+        self.last_shadow_label = None
         try:
             pPr = para_element.find(f"{{{NSMAP['w']}}}pPr")
             if pPr is None:
@@ -719,6 +739,9 @@ class NumberingResolver:
         try:
             lvl_text = levels[ilvl]["lvlText"]
             result = lvl_text
+            # The SHADOW_DECIMAL_FORMATS rendering, built alongside.
+            shadow = lvl_text
+            shadowed = False
             current_is_lgl = levels[ilvl].get("isLgl", False)
             # numFmt of the leftmost placeholder that actually substituted a
             # NON-EMPTY token, by its position in the ORIGINAL template
@@ -730,6 +753,7 @@ class NumberingResolver:
                 if levels.get(i, {}).get("hidden"):
                     # A level Word hides renders empty in deeper templates.
                     result = result.replace(f"%{i + 1}", "")
+                    shadow = shadow.replace(f"%{i + 1}", "")
                 elif i in levels and i in self.counters.get(num_id, {}):
                     num_fmt = levels[i]["numFmt"]
                     if current_is_lgl and i < ilvl:
@@ -751,10 +775,17 @@ class NumberingResolver:
                     ):
                         leading_pos = pos
                         leading_fmt = num_fmt
+                    if num_fmt in self.SHADOW_DECIMAL_FORMATS and pos != -1:
+                        shadowed = True
+                        shadow = shadow.replace(placeholder, str(count))
+                    else:
+                        shadow = shadow.replace(placeholder, formatted)
                     result = result.replace(placeholder, formatted)
 
             # An empty render carries no token to attribute a format to.
             self.last_label_format = leading_fmt if result else None
+            if shadowed and result:
+                self.last_shadow_label = shadow
             return result
         except Exception:
             return ""
@@ -871,10 +902,12 @@ class NumberingResolver:
     def _to_digit_by_digit(n: int, digits: str) -> str:
         """Write each decimal digit of ``n`` with ``digits[0..9]`` (10 -> 一〇).
 
-        Shared by ideographDigital and koreanDigital, which differ only in
-        their digit glyphs. Non-positive counts fall back to decimal. There is
-        no upper bound here, but Word has one: per [MS-OI29500] 17.18.59 note o
-        it renders nothing for any format above 2,147,483,647.
+        Shared by ideographDigital and koreanDigital / koreanDigital2, which
+        differ only in their digit glyphs (koreanDigital2's zero is U+96F6 零,
+        ideographDigital's U+3007 〇). Non-positive counts fall back to decimal.
+        There is no upper bound here, but Word has one: per [MS-OI29500]
+        17.18.59 note j it renders nothing for koreanDigital2 above 999,999,
+        and per note o nothing for any format above 2,147,483,647.
         """
         if n <= 0:
             return str(n)

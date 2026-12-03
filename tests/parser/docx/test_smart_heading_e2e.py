@@ -1170,3 +1170,103 @@ def test_object_only_paragraph_stays_body_at_chain_sz(monkeypatch, tmp_path) -> 
         if r["summary"].lstrip().startswith(("<drawing", "<equation"))
     ]
     assert all(r["is_heading"] is False for r in placeholder_rows)
+
+
+def _numbered_outline_blocks(num_fmt: str, tmp_path, monkeypatch):
+    """Extract a two-level auto-numbered outline rendered in ``num_fmt``."""
+    from docx import Document
+    from docx.oxml import OxmlElement, parse_xml
+    from docx.oxml.ns import qn
+
+    from lightrag.parser.docx.parse_document import extract_docx_blocks
+
+    w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    doc = Document()
+    numbering = doc.part.numbering_part.element
+    numbering.append(
+        parse_xml(
+            f'<w:abstractNum xmlns:w="{w}" w:abstractNumId="90">'
+            f'<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="{num_fmt}"/>'
+            '<w:lvlText w:val="%1."/></w:lvl>'
+            f'<w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="{num_fmt}"/>'
+            '<w:lvlText w:val="%1.%2"/></w:lvl></w:abstractNum>'
+        )
+    )
+    numbering.append(
+        parse_xml(
+            f'<w:num xmlns:w="{w}" w:numId="90"><w:abstractNumId w:val="90"/></w:num>'
+        )
+    )
+
+    def numbered(text: str, ilvl: int, *, outline: int | None = None) -> None:
+        ppr = _p(doc, text)._p.get_or_add_pPr()
+        ppr.append(
+            parse_xml(
+                f'<w:numPr xmlns:w="{w}"><w:ilvl w:val="{ilvl}"/>'
+                '<w:numId w:val="90"/></w:numPr>'
+            )
+        )
+        if outline is not None:
+            lvl = OxmlElement("w:outlineLvl")
+            lvl.set(qn("w:val"), str(outline))
+            ppr.append(lvl)
+
+    for chapter in ("추진 배경", "추진 계획"):
+        numbered(chapter, 0, outline=0)
+        _body_filler(doc, 3)
+        for section in ("세부 현황", "세부 항목"):
+            numbered(section, 1)
+            _body_filler(doc, 3)
+    path = tmp_path / f"{num_fmt}.docx"
+    doc.save(str(path))
+
+    monkeypatch.setenv("DOCX_SMART_MIN_TOKENS", "10")
+    warnings: dict = {}
+    blocks = extract_docx_blocks(
+        str(path),
+        parse_warnings=warnings,
+        parse_metadata={},
+        smart_heading_runtime=_Runtime(_make_llm({})),
+    )
+    return blocks, warnings
+
+
+def test_shadow_format_outline_matches_decimal_except_for_labels(
+    monkeypatch, tmp_path
+) -> None:
+    """A NumberingResolver.SHADOW_FORMATS outline gets the decimal outline's
+    smart result, with Word's labels in the text.
+
+    Read with its Hangul labels, the smart pass takes "일." for a sentence and
+    demotes the first outline heading to body (strong_body_multi_sentence),
+    and "일.일" is no multi-level number; on the shadow rendering it sees what
+    the decimal outline shows, and the labels are restored afterwards.
+    """
+    decimal, decimal_warnings = _numbered_outline_blocks(
+        "decimal", tmp_path, monkeypatch
+    )
+    korean, korean_warnings = _numbered_outline_blocks(
+        "koreanCounting", tmp_path, monkeypatch
+    )
+
+    assert [b["heading"] for b in korean] == [
+        "일. 추진 배경",
+        "일.일 세부 현황",
+        "일.이 세부 항목",
+        "이. 추진 계획",
+        "이.일 세부 현황",
+        "이.이 세부 항목",
+    ]
+    expected = json.dumps(decimal, ensure_ascii=False)
+    for decimal_line, korean_line in (
+        ("1. 추진 배경", "일. 추진 배경"),
+        ("2. 추진 계획", "이. 추진 계획"),
+        ("1.1 세부 현황", "일.일 세부 현황"),
+        ("1.2 세부 항목", "일.이 세부 항목"),
+        ("2.1 세부 현황", "이.일 세부 현황"),
+        ("2.2 세부 항목", "이.이 세부 항목"),
+    ):
+        assert decimal_line in expected
+        expected = expected.replace(decimal_line, korean_line)
+    assert json.dumps(korean, ensure_ascii=False) == expected
+    assert korean_warnings == decimal_warnings
