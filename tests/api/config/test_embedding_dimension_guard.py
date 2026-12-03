@@ -104,6 +104,7 @@ async def test_openai_counter_counts_the_prefix_given_to_the_binding(
         ("gemini", "text-embedding-004"),
         ("bedrock", "us.cohere.embed-v4:0"),
         ("voyageai", "voyage-3-lite"),
+        ("nvidia", "nvidia/nemotron-3.5-embed-8b"),
     ],
 )
 def test_custom_model_requires_explicit_dim(binding, model):
@@ -137,6 +138,7 @@ def test_bedrock_refuses_cohere_embed_v3_at_startup():
         ("gemini", None, 1536),
         ("bedrock", None, 1024),
         ("voyageai", None, 1024),
+        ("nvidia", None, 2048),
     ],
 )
 def test_default_model_keeps_provider_dimension(binding, model, provider_dim):

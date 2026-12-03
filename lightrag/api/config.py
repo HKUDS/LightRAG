@@ -65,7 +65,7 @@ load_dotenv(dotenv_path=".env", override=False)
 ollama_server_infos = OllamaServerInfos()
 DEFAULT_TOKEN_SECRET = "lightrag-jwt-default-secret-key!"
 NO_PREFIX_SENTINEL = "NO_PREFIX"
-PROVIDER_ASYMMETRIC_EMBEDDING_BINDINGS = {"gemini", "jina", "voyageai"}
+PROVIDER_ASYMMETRIC_EMBEDDING_BINDINGS = {"gemini", "jina", "voyageai", "nvidia"}
 PREFIX_ASYMMETRIC_EMBEDDING_BINDINGS = {"azure_openai", "ollama", "openai"}
 
 
@@ -88,10 +88,13 @@ def get_default_host(binding_type: str, *, use_llm_host: bool = True) -> str:
         "bedrock": "DEFAULT_BEDROCK_ENDPOINT",
         "gemini": "DEFAULT_GEMINI_ENDPOINT",
         "voyageai": "DEFAULT_VOYAGEAI_ENDPOINT",
+        # NVIDIA API Catalog; EMBEDDING_BINDING_HOST overrides it for self-hosted NIM.
+        "nvidia": "https://integrate.api.nvidia.com/v1",
     }
     default_host = defaults.get(binding_type, "http://localhost:11434")
-    # voyageai is embedding-only, so LLM_BINDING_HOST never names its endpoint.
-    if use_llm_host and binding_type not in {"azure_openai", "voyageai"}:
+    # voyageai and nvidia are embedding-only, so LLM_BINDING_HOST never names
+    # their endpoint.
+    if use_llm_host and binding_type not in {"azure_openai", "voyageai", "nvidia"}:
         return os.getenv("LLM_BINDING_HOST", default_host)
     return default_host
 
@@ -569,6 +572,7 @@ def parse_args() -> argparse.Namespace:
             "jina",
             "gemini",
             "voyageai",
+            "nvidia",
         ],
         help="Embedding binding type (default: from env or ollama)",
     )
