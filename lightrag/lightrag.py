@@ -172,6 +172,7 @@ from lightrag.utils_pipeline import (
     KG_RECOVERY_WARNINGS_METADATA_KEY,
     build_custom_chunk_full_doc,
     compute_text_content_hash,
+    custom_chunk_token_size,
     doc_status_custom_chunk_patch,
     doc_status_field,
     doc_status_kg_purge_journal,
@@ -3803,6 +3804,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         build_custom_chunk_full_doc(
                             [content for _, content, _ in chunk_entries],
                             file_path,
+                            chunk_token_size=max([*chunk_token_counts.values(), 1]),
                         )
                     )
                 elif is_custom_chunk_full_doc(base_full_doc):
@@ -3812,15 +3814,20 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     present = {
                         compute_text_content_hash(segment) for segment in base_segments
                     }
+                    patched_segments = base_segments + [
+                        content
+                        for _, content, content_hash in chunk_entries
+                        if content_hash not in present
+                    ]
                     full_doc_record = build_custom_chunk_full_doc(
-                        base_segments
-                        + [
-                            content
-                            for _, content, content_hash in chunk_entries
-                            if content_hash not in present
-                        ],
+                        patched_segments,
                         file_path,
                         base=base_full_doc,
+                        chunk_token_size=await run_in_chunking_executor(
+                            custom_chunk_token_size,
+                            self.tokenizer,
+                            patched_segments,
+                        ),
                     )
                 else:
                     full_doc_record = None
@@ -4419,10 +4426,16 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         ]
         if len(kept) == len(segments):
             return
+        kept_token_size = await run_in_chunking_executor(
+            custom_chunk_token_size, self.tokenizer, kept
+        )
         await self.full_docs.upsert(
             {
                 doc_id: build_custom_chunk_full_doc(
-                    kept, full_doc.get("file_path") or "", base=full_doc
+                    kept,
+                    full_doc.get("file_path") or "",
+                    base=full_doc,
+                    chunk_token_size=kept_token_size,
                 )
             }
         )

@@ -28,7 +28,7 @@ import lightrag.operate as operate_module
 from lightrag import LightRAG
 from lightrag.base import DocStatus
 from lightrag.config_store import UPDATED_BY_CUSTOM_CHUNKS, corpus_version_key
-from lightrag.chunker.token_size import chunking_by_token_size
+from lightrag.chunker.token_size import chunking_by_fixed_token
 from lightrag.constants import CUSTOM_CHUNK_SEPARATOR, FULL_DOCS_FORMAT_CUSTOM_CHUNKS
 from lightrag.exceptions import ChunkTokenLimitExceededError
 from lightrag.utils import (
@@ -166,6 +166,19 @@ async def test_chunk_over_chunk_token_size_is_accepted(
         chunk = await rag.text_chunks.get_by_id(_chunk_id("doc-1", big))
         assert chunk["content"] == big
         assert chunk["tokens"] == 76
+
+        # The stored row replays without ChunkTokenLimitExceededError: its
+        # chunk_token_size is the longest chunk's, not the workspace's 64,
+        # and a patch with a longer chunk raises it.
+        full_doc = await rag.full_docs.get_by_id("doc-1")
+        assert full_doc["chunk_options"]["fixed_token"]["chunk_token_size"] == 76
+        assert _replay_full_doc(rag, full_doc) == [big]
+
+        bigger = "bob " + "2" * 74
+        await rag.ainsert_custom_chunks("base", [bigger], doc_id="doc-1")
+        full_doc = await rag.full_docs.get_by_id("doc-1")
+        assert full_doc["chunk_options"]["fixed_token"]["chunk_token_size"] == 78
+        assert _replay_full_doc(rag, full_doc) == [big, bigger]
     finally:
         await rag.finalize_storages()
 
@@ -309,6 +322,17 @@ def _joined(*chunks: str) -> str:
     return CUSTOM_CHUNK_SEPARATOR.join(chunks)
 
 
+def _replay_full_doc(rag: LightRAG, full_doc: dict) -> list[str]:
+    """Re-chunk a stored row the way the pipeline's "F" branch does: the
+    row's own ``chunk_token_size`` if set, else the workspace's."""
+    f_opts = dict(full_doc["chunk_options"]["fixed_token"])
+    size = int(f_opts.pop("chunk_token_size", rag.chunk_token_size))
+    replayed = chunking_by_fixed_token(
+        rag.tokenizer, full_doc["content"], size, **f_opts
+    )
+    return [c["content"] for c in replayed]
+
+
 @pytest.mark.offline
 def test_chunk_id_doc_and_text_are_unambiguous():
     """Codex review (PR #3416): plain concatenation hashed doc_id="a" +
@@ -346,6 +370,8 @@ async def test_create_mode_writes_doc_status_and_anchors(tmp_path, monkeypatch):
             "fixed_token": {
                 "split_by_character": CUSTOM_CHUNK_SEPARATOR,
                 "split_by_character_only": True,
+                # Longest chunk's token count, so replay never rejects it.
+                "chunk_token_size": len("alice is here"),
             }
         }
         assert row["content_length"] == len("alice is here")
@@ -410,17 +436,8 @@ async def test_patch_unions_chunks_and_anchors(tmp_path, monkeypatch):
         assert row["content_hash"] == compute_text_content_hash(expected)
 
         # The stored options give the caller's chunks back with the built-in
-        # chunker.
-        f_opts = full_doc["chunk_options"]["fixed_token"]
-        replayed = chunking_by_token_size(
-            rag.tokenizer,
-            full_doc["content"],
-            split_by_character=f_opts["split_by_character"],
-            split_by_character_only=f_opts["split_by_character_only"],
-            chunk_overlap_token_size=0,
-            chunk_token_size=1024,
-        )
-        assert [c["content"] for c in replayed] == ["alice is here", "bob is there"]
+        # chunker, replayed exactly as the pipeline would.
+        assert _replay_full_doc(rag, full_doc) == ["alice is here", "bob is there"]
     finally:
         await rag.finalize_storages()
 
@@ -1109,6 +1126,9 @@ async def test_rollback_strips_a_failed_patchs_chunks_from_full_docs(
         full_doc = await rag.full_docs.get_by_id("doc-1")
         assert full_doc["content"] == "alice is here"
         assert full_doc["parse_format"] == FULL_DOCS_FORMAT_CUSTOM_CHUNKS
+        assert full_doc["chunk_options"]["fixed_token"]["chunk_token_size"] == len(
+            "alice is here"
+        )
         row = await rag.doc_status.get_by_id("doc-1")
         assert _status_text(row) == DocStatus.PROCESSED.value
         assert _journal(row) is None

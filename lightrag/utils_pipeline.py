@@ -514,10 +514,24 @@ def split_custom_chunks(content: str | None) -> list[str]:
     return content.split(CUSTOM_CHUNK_SEPARATOR)
 
 
+def custom_chunk_token_size(tokenizer: Any, chunk_texts: list[str]) -> int:
+    """Token count of the longest chunk, as the fixed-token chunker counts it.
+
+    Stored as ``chunk_options['fixed_token']['chunk_token_size']`` so that
+    replaying a custom-chunk row with ``split_by_character_only=True`` never
+    raises ``ChunkTokenLimitExceededError``: caller chunks are bounded by the
+    embedding limit only and may exceed the workspace ``chunk_token_size``.
+    Encodes every chunk, so async callers run it in the chunking executor.
+    """
+    return max([len(tokenizer.encode(text)) for text in chunk_texts] + [1])
+
+
 def build_custom_chunk_full_doc(
     chunk_texts: list[str],
     file_path: str,
     base: dict[str, Any] | None = None,
+    *,
+    chunk_token_size: int,
 ) -> dict[str, Any]:
     """Build the self-describing ``full_docs`` row of a custom-chunk document.
 
@@ -525,7 +539,10 @@ def build_custom_chunk_full_doc(
     ``process_options`` / ``chunk_options`` name the built-in fixed-token
     chunker with ``split_by_character_only=True``, which splits on the
     separator and applies no token windowing, so the stored row carries what
-    is needed to reproduce the caller's segmentation.
+    is needed to reproduce the caller's segmentation. ``chunk_token_size``
+    must be at least the longest chunk's token count (see
+    :func:`custom_chunk_token_size`); without it the chunker would fall back
+    to the workspace size and reject longer caller chunks on replay.
 
     ``base`` is the existing row on a patch: ``full_docs`` upserts replace the
     whole row, so its other fields are carried over (storage-managed stamps
@@ -548,6 +565,7 @@ def build_custom_chunk_full_doc(
                 "fixed_token": {
                     "split_by_character": CUSTOM_CHUNK_SEPARATOR,
                     "split_by_character_only": True,
+                    "chunk_token_size": chunk_token_size,
                 }
             },
         }
