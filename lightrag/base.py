@@ -1251,9 +1251,10 @@ class BaseGraphStorage(StorageNameSpace, ABC):
         """Top edges touching ``node_ids`` and the distinct edge count before the cut.
 
         Each edge is ``(src, tgt, rank)`` with the pair sorted, ordered by rank
-        descending then by pair, at most ``limit`` of them (``None`` keeps all).
-        ``rank`` must equal ``edge_degrees_batch`` for the pair. Override this
-        to cut inside the storage.
+        descending, at most ``limit`` of them (``None`` keeps all). Within one
+        rank the order, and so which edges the cut keeps, is up to the backend;
+        this default sorts by pair. ``rank`` must equal ``edge_degrees_batch``
+        for the pair. Override this to cut inside the storage.
         """
         edges_by_node = await self.get_nodes_edges_batch(node_ids)
         pairs = {

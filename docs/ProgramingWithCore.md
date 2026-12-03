@@ -327,7 +327,10 @@ the context only when one rank group is larger than the limit, such as a hub
 with thousands of leaf neighbours; a "Relation candidate limit hit" log line
 shows when the limit applies, and turning it off restores the full set. The
 limit bounds what the storage returns, not what it reads, and once it applies
-`processing_info.total_relations_found` reports the bounded count.
+`processing_info.total_relations_found` reports the bounded count. A backend
+without its own `get_ranked_edges_batch` reads the ranks before the relation
+properties instead of alongside them, one more round trip per query; an
+override that ranks inside the storage, as Neo4j's does, removes it.
 
 `naive` mode applies the same final check to its text chunks: trailing chunks are
 dropped, and the reference list is rebuilt from the chunks that are kept, until
