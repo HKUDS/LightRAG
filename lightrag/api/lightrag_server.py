@@ -853,6 +853,24 @@ def create_optimized_embedding_function(
         document_prefix_configured=args.embedding_document_prefix_configured,
     )
 
+    if binding == "bedrock" and asymmetric_opt_in:
+        from lightrag.llm.bedrock import bedrock_embedding_model_provider
+
+        # Only Cohere Embed has query/document input types; accepting the
+        # flag for Titan would report an asymmetric mode that changes nothing.
+        bedrock_model = model or provider_func.model_name
+        if (
+            bedrock_embedding_model_provider(
+                bedrock_model, getattr(args, "bedrock_embedding_base_model", None)
+            )
+            != "cohere"
+        ):
+            raise ValueError(
+                "EMBEDDING_ASYMMETRIC=true is supported on Bedrock for Cohere "
+                f"Embed models only; '{bedrock_model}' has no query/document "
+                "input types. Unset EMBEDDING_ASYMMETRIC or use a Cohere Embed model."
+            )
+
     # Keep token accounting and the provider's actual input on the same configuration.
     prefix_kwargs = (
         {
@@ -965,6 +983,8 @@ def create_optimized_embedding_function(
                 base_model = getattr(args, "bedrock_embedding_base_model", None)
                 if base_model:
                     kwargs["base_model"] = base_model
+                if provider_supports_asymmetric and asymmetric_opt_in:
+                    kwargs["context"] = context
                 return await actual_func(**kwargs)
             elif binding == "jina":
                 from lightrag.llm.jina import jina_embed
