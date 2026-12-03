@@ -909,6 +909,23 @@ async def _plan_migration(
     # and sorting or grouping that alongside real ids raises TypeError before
     # any check can report anything useful.
     validate_source_nodes(source_nodes)
+    if not source_nodes:
+        # An empty source is almost always the wrong one: a NetworkXStorage
+        # whose GraphML file is not under WORKING_DIR loads an empty graph,
+        # and a Neo4j pointed at another database or workspace enumerates
+        # nothing. Migrating it has no legitimate use, and with
+        # force_empty_target it would drop the target and still verify.
+        workspace = getattr(source, "workspace", None)
+        where = (
+            "the default workspace ('')"
+            if workspace == ""
+            else f"workspace {workspace!r}"
+        )
+        raise MigrationPreconditionError(
+            f"source graph {type(source).__name__} in {where} has no nodes; refusing to "
+            "migrate an empty graph. Check WORKING_DIR (NetworkX), the "
+            "workspace and the connection settings of the source backend."
+        )
 
     source_edges = sort_directed_edges(await source.get_all_edges())
 

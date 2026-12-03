@@ -226,6 +226,13 @@ rather than migrating a graph it cannot faithfully reproduce:
   vertex created with no properties is legal in AGE and enumerates as
   `{"id": None}`, and NetworkX creates an edge's unknown endpoint as an
   attribute-less node;
+- the source graph has no nodes. An empty source is almost always the wrong
+  one: a `NetworkXStorage` whose GraphML file is not under `WORKING_DIR` (the
+  tool run from another directory, or a mistyped `WORKING_DIR` or
+  `--workspace`) loads an empty graph, and a Neo4j pointed at another database
+  or workspace enumerates nothing. Migrating it has no use, and under
+  `--force-empty-target` it would drop the target, write nothing and still
+  verify. Check `WORKING_DIR`, the workspace and the connection settings;
 - the same node id appears more than once, **whether or not the payloads
   match**. The target keeps one row per id, so two physical source vertices
   become one node and the graph's node count changes;

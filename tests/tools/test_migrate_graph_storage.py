@@ -769,19 +769,32 @@ class TestForceModeOrdering:
     """force_empty_target drops pre-existing data; that must be the LAST thing
     that can go wrong, not the first thing that happens."""
 
-    async def test_source_check_failure_does_not_destroy_the_target(self):
+    @pytest.mark.parametrize(
+        "source_nodes, error",
+        [
+            (
+                [
+                    {"id": "a", "entity_id": "a", "description": "one"},
+                    {"id": "a", "entity_id": "a", "description": "two"},
+                ],
+                MigrationDataError,
+            ),
+            # An empty source (a NetworkX file not under WORKING_DIR, a Neo4j
+            # on the wrong database) would otherwise drop the target, write
+            # nothing and still verify.
+            ([], MigrationPreconditionError),
+        ],
+        ids=["duplicate-ids", "empty-source"],
+    )
+    async def test_source_check_failure_does_not_destroy_the_target(
+        self, source_nodes, error
+    ):
         # Regression: drop() used to run before the source was validated, so a
         # source that fails a fail-closed check cost the operator their
         # existing target slice and produced nothing in return.
         target = PGTableGraphStorage(seed_nodes={"pre": {"entity_id": "pre"}})
-        source = PGGraphStorage(
-            [
-                {"id": "a", "entity_id": "a", "description": "one"},
-                {"id": "a", "entity_id": "a", "description": "two"},
-            ],
-            [],
-        )
-        with pytest.raises(MigrationDataError):
+        source = PGGraphStorage(source_nodes, [])
+        with pytest.raises(error):
             await migrate_graph(source, target, force_empty_target=True)
         assert "drop" not in target.calls, "the target was dropped before validation"
         assert target.nodes == {"pre": {"entity_id": "pre"}}

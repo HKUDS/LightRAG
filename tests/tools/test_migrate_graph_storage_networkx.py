@@ -43,6 +43,7 @@ from lightrag.tools.migrate_graph_storage import (
     MigrationDataError,
     MigrationPreconditionError,
     MigrationWriteError,
+    VerificationReport,
     canonicalize_edge,
     migrate_graph,
 )
@@ -119,13 +120,20 @@ def _canonical_edge_map(edges: list[dict]) -> dict[tuple[str, str], dict]:
 
 class TestRealRoundTrip:
     @pytest.mark.usefixtures("allow_networkx_pair")
-    async def test_round_trip_preserves_graph(self, tmp_path):
+    @pytest.mark.parametrize("force", [False, True], ids=["empty-target", "force"])
+    async def test_round_trip_preserves_graph(self, tmp_path, force):
         source = await _seeded_source(tmp_path)
         target = await _storage(tmp_path, "migration_tgt")
+        if force:
+            # NetworkX drop() deletes the GraphML file; the migrated graph
+            # must then be committed over it, and "pre" must be gone.
+            await target.upsert_nodes_batch([("pre", {"entity_id": "pre"})])
+            assert await target.index_done_callback() is True
 
-        report = await migrate_graph(source, target)
+        report = await migrate_graph(source, target, force_empty_target=force)
 
         assert report.verified
+        assert report.dropped_target_slice is force
         assert report.verification is not None and report.verification.ok
         assert report.node_count == len(_NODES)
         assert report.edge_count == len(_EDGES)
@@ -170,23 +178,6 @@ class TestRealRoundTrip:
         assert await target.get_all_edges() == []
 
     @pytest.mark.usefixtures("allow_networkx_pair")
-    async def test_force_empty_target_replaces_real_target_on_disk(self, tmp_path):
-        # NetworkX drop() deletes the GraphML file; the migrated graph must
-        # then be committed over it, not left in memory only. Considered
-        # test_non_empty_real_target_rejected (same setup, opposite outcome:
-        # it pins the refusal) and TestForceModeOrdering (fake target, no file).
-        source = await _seeded_source(tmp_path)
-        target = await _storage(tmp_path, "migration_tgt")
-        await target.upsert_nodes_batch([("pre", {"entity_id": "pre"})])
-        assert await target.index_done_callback() is True
-
-        report = await migrate_graph(source, target, force_empty_target=True)
-
-        assert report.verified and report.dropped_target_slice
-        reloaded = await _storage(tmp_path, "migration_tgt")
-        assert set(_node_map(await reloaded.get_all_nodes())) == set(_NODES)
-
-    @pytest.mark.usefixtures("allow_networkx_pair")
     async def test_non_empty_real_target_rejected(self, tmp_path):
         source = await _seeded_source(tmp_path)
         target = await _storage(tmp_path, "migration_tgt")
@@ -211,6 +202,31 @@ class TestRealRoundTrip:
 
 
 class TestRealCompensation:
+    @pytest.mark.usefixtures("allow_networkx_pair")
+    async def test_failed_verification_after_commit_compensates_on_disk(
+        self, tmp_path, monkeypatch
+    ):
+        # The run's own commit succeeded, so its writes are on disk when
+        # verification fails: the compensation's removal must be committed
+        # too, or a fresh instance still loads the migrated graph. Considered
+        # test_declined_commit_is_not_reported_as_verified: there the commit
+        # is declined, so nothing of the run reaches disk and the removal must
+        # NOT be committed -- the opposite branch.
+        source = await _seeded_source(tmp_path)
+        target = await _storage(tmp_path, "migration_tgt")
+        monkeypatch.setattr(
+            mgs,
+            "verify_source_side",
+            lambda *args: VerificationReport(missing_node_ids=["alice"]),
+        )
+
+        with pytest.raises(MigrationWriteError, match="verification failed"):
+            await migrate_graph(source, target)
+
+        reloaded = await _storage(tmp_path, "migration_tgt")
+        assert await reloaded.get_all_nodes() == []
+        assert await reloaded.get_all_edges() == []
+
     @pytest.mark.usefixtures("allow_networkx_pair")
     async def test_declined_commit_is_not_reported_as_verified(
         self, tmp_path, monkeypatch
