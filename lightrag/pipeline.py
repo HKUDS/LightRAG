@@ -20,6 +20,7 @@ import mimetypes
 import threading
 import time
 import traceback
+import unicodedata
 import uuid
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
@@ -1098,11 +1099,14 @@ class _PipelineMixin:
                     f"{file_path_canonical}-{track_id}-{index}", prefix="doc-"
                 )
 
-            if known_source and file_path_canonical in source_to_doc_id:
+            # NFC-keyed so two Unicode spellings of one name in a batch are
+            # duplicates too, as they are against doc_status.
+            source_key = unicodedata.normalize("NFC", file_path_canonical)
+            if known_source and source_key in source_to_doc_id:
                 duplicate_attempts.append(
                     {
                         "doc_id": doc_id,
-                        "original_doc_id": source_to_doc_id[file_path_canonical],
+                        "original_doc_id": source_to_doc_id[source_key],
                         "file_path": file_path_canonical,
                         "content_length": body_length,
                         "existing_status": "batch_duplicate",
@@ -1127,7 +1131,7 @@ class _PipelineMixin:
                 return
 
             if known_source:
-                source_to_doc_id[file_path_canonical] = doc_id
+                source_to_doc_id[source_key] = doc_id
             if content_hash:
                 content_hash_to_doc_id[content_hash] = doc_id
 

@@ -875,7 +875,7 @@ __parsed__/<base>.docling_raw/
 
 ### 7.1 两条查重规则
 
-**规则一：文件名重复。** 只比对文件名本身（不含目录，也不含 workspace 路径），因此 `/data/a.pdf`、`inputs/a.pdf` 和 `a.pdf` 是同一个名字。比对前会先剥掉能识别的 `[引擎-选项]` hint，所以 `abc.docx`、`abc.[native].docx`、`abc.[native-iet].docx` 互相视为同名；无法识别的 hint 不剥离，`abc.[draft].docx` 仍是另一个名字。只要 `doc_status` 里已有同名记录，**无论它处于 `PENDING`、`PARSING`、`ANALYZING`、`PROCESSING`、`FAILED` 还是 `PROCESSED`**，本次都算重复。
+**规则一：文件名重复。** 只比对文件名本身（不含目录，也不含 workspace 路径），因此 `/data/a.pdf`、`inputs/a.pdf` 和 `a.pdf` 是同一个名字。比对前会先剥掉能识别的 `[引擎-选项]` hint，所以 `abc.docx`、`abc.[native].docx`、`abc.[native-iet].docx` 互相视为同名；无法识别的 hint 不剥离，`abc.[draft].docx` 仍是另一个名字。名字的两种 Unicode 写法，即预组合（NFC）和分解（NFD，macOS 客户端常发送这种）也视为同名：任一写法的 `école.txt` 都与另一种写法存储的记录重复。记录保留到达时的写法，与传入写法完全相同的记录优先匹配；已经存在的、只在写法上不同的两条记录保持原样。只要 `doc_status` 里已有同名记录，**无论它处于 `PENDING`、`PARSING`、`ANALYZING`、`PROCESSING`、`FAILED` 还是 `PROCESSED`**，本次都算重复。
 
 **规则二：内容重复。** 比对的是**抽取之后的正文**，不是原始文件的字节；使用 sidecar 的文档还会比对正文引用的本地图片。所以换个文件名、甚至换成另一种格式，只要抽出来的内容一致就算重复。取值口径按内容格式区分：
 
@@ -921,7 +921,7 @@ __parsed__/<base>.docling_raw/
 - **想用新内容替换同名文档**：先删除（`POST /documents/delete_document`，或 WebUI 文档列表里的删除对话框），再上传。上传永远不会覆盖已有记录。
 - **想清掉重复记录**：`dup-*` 记录、以及解析后被就地改成 `FAILED` 的那条原记录，都是**惰性记录**——没有正文内容，`/documents/scan` 与 `/documents/reprocess_failed` 都会跳过它们，既不会重跑，也不会再失败一次。要清掉只能显式删除；留着不管也不影响检索。
 - **只是想换引擎或换处理选项重跑同一份文件**：查重不是障碍，被冻结的配置才是——见 [§8.3](#83-出错后如何重试) 与 [§9.3](#93-分支-b已抽取)，这种情况必须删除后重新上传。
-- **`filename_conflict`（一名多记录）**：用 `GET /documents/source_conflicts` 列出冲突，`POST /documents/source_conflicts/repair` 指定要保留的 `primary_doc_id`（默认 dry-run，拿到 `candidate_count` / `fingerprint` 后回填提交；候选集有变动则返回 409），或离线执行 `python -m lightrag.tools.source_conflict_repair`。修好之后再扫描。
+- **`filename_conflict`（一名多记录）**：用 `GET /documents/source_conflicts` 列出冲突，`POST /documents/source_conflicts/repair` 指定要保留的 `primary_doc_id`（默认 dry-run，拿到 `candidate_count` / `fingerprint` 后回填提交；候选集有变动则返回 409），或离线执行 `python -m lightrag.tools.source_conflict_repair`。修好之后再扫描。如果没有记录以传入写法存储这个名字，却有两条记录以它的另外两种写法存储，本次会被拒绝为 `filename_conflict`，但上述工具按存储写法精确匹配，不会列出它们：请直接按 doc id 删除不需要的那条记录。
 
 ### 7.4 目录扫描的特殊处理
 

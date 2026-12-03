@@ -15,6 +15,7 @@ import os
 import re
 import sys
 import time
+import unicodedata
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, cast
@@ -26,7 +27,9 @@ from lightrag.base import (
     DocStatus,
     DocStatusStorage,
     SourceAbsent,
+    SourceConflict,
     SourceResolution,
+    SourceUnique,
 )
 from lightrag.constants import (
     CUSTOM_CHUNK_PATCH_METADATA_KEY,
@@ -262,6 +265,18 @@ def normalize_document_file_path(file_path: Any) -> str:
     if canonical in PLACEHOLDER_DOCUMENT_SOURCES:
         return "unknown_source"
     return canonical or "unknown_source"
+
+
+def document_source_spellings(source_key: str) -> tuple[str, ...]:
+    """``source_key`` followed by its other Unicode spellings, without repeats.
+
+    The other spellings are the NFC and NFD forms. Names are stored in the
+    spelling the client sent, so ``école.txt`` from a macOS client (NFD) and
+    from most other clients (NFC) are two strings for one name. Lookups try the
+    key as received first (see docs/FileProcessingPipeline.md, section 7.1).
+    """
+    nfc = unicodedata.normalize("NFC", source_key)
+    return tuple(dict.fromkeys((source_key, nfc, unicodedata.normalize("NFD", nfc))))
 
 
 # Back-compat alias retained until call sites that import the old name are
@@ -1056,7 +1071,9 @@ async def resolve_existing_doc_source(
     may pass either the bare canonical name (``abc.docx``) or a hint-bearing
     variant (``abc.[native-iet].docx``); both resolve to the same logical
     document. A name with no usable identity (``unknown_source``) collides with
-    nothing and is reported :class:`SourceAbsent` without querying.
+    nothing and is reported :class:`SourceAbsent` without querying. Other
+    Unicode spellings of the name are matched too
+    (:func:`resolve_source_key_spellings`).
 
     Replaces ``get_doc_by_file_basename`` for the enqueue duplicate check. That
     method is best-effort by contract — several backends swallow transport
@@ -1070,7 +1087,49 @@ async def resolve_existing_doc_source(
     basename = normalize_document_file_path(file_path)
     if basename == "unknown_source":
         return SourceAbsent()
-    return await doc_status.resolve_doc_source_strict(basename)
+    return await resolve_source_key_spellings(doc_status, basename)
+
+
+async def resolve_source_key_spellings(
+    doc_status: DocStatusStorage, source_key: str
+) -> SourceResolution:
+    """Strictly resolve a canonical key, falling back to its other spellings.
+
+    The key is queried as given (it is NOT canonicalized again: that strips one
+    more parser hint), and its answer is returned whenever it finds a row. Only
+    when it finds none are the other spellings from
+    :func:`document_source_spellings` queried; rows found under them are
+    distinct candidates, so one is :class:`SourceUnique` and several are a
+    :class:`SourceConflict`.
+    """
+    resolution = await doc_status.resolve_doc_source_strict(source_key)
+    if not isinstance(resolution, SourceAbsent):
+        return resolution
+    uniques: list[SourceUnique] = []
+    conflicts: list[SourceConflict] = []
+    for spelling in document_source_spellings(source_key)[1:]:
+        other = await doc_status.resolve_doc_source_strict(spelling)
+        if isinstance(other, SourceUnique):
+            uniques.append(other)
+        elif isinstance(other, SourceConflict):
+            conflicts.append(other)
+    if not conflicts:
+        if not uniques:
+            return resolution
+        if len(uniques) == 1:
+            return uniques[0]
+    counts = [conflict.candidate_count for conflict in conflicts]
+    return SourceConflict(
+        candidate_count=(
+            None if None in counts else sum(cast(list[int], counts)) + len(uniques)
+        ),
+        sample_doc_ids=tuple(
+            sorted(
+                {doc_id for c in conflicts for doc_id in c.sample_doc_ids}
+                | {unique.doc_id for unique in uniques}
+            )
+        ),
+    )
 
 
 @asynccontextmanager

@@ -13,6 +13,7 @@ import shutil
 import sqlite3
 import tempfile
 import time
+import unicodedata
 from dataclasses import dataclass
 from enum import Enum
 from uuid import uuid4
@@ -127,7 +128,12 @@ from lightrag.utils import (
     validate_file_path_security,
 )
 from lightrag.kg.shared_storage import append_pipeline_history
-from lightrag.utils_pipeline import count_active_documents, read_source_file_basename
+from lightrag.utils_pipeline import (
+    count_active_documents,
+    document_source_spellings,
+    read_source_file_basename,
+    resolve_source_key_spellings,
+)
 from lightrag.api.admission import adopt_admission_ticket
 from lightrag.api.utils_api import get_combined_auth_dependency
 from ..config import global_args
@@ -1616,15 +1622,27 @@ def get_doc_track_id(doc_status: Any) -> str:
 async def get_existing_doc_by_file_path_candidates(
     doc_status: Any, file_path: Path | str
 ) -> dict[str, Any] | None:
-    """Find an existing document by canonical basename."""
+    """Find an existing document by canonical basename, in any Unicode spelling.
+
+    The spelling received is tried first (see
+    :func:`lightrag.utils_pipeline.document_source_spellings`).
+    """
     basename = normalize_file_path(str(file_path))
     if basename == UNKNOWN_FILE_SOURCE:
         return None
-    match = await doc_status.get_doc_by_file_basename(basename)
-    if not match:
-        return None
-    _, existing_doc_data = match
-    return existing_doc_data
+    for spelling in document_source_spellings(basename):
+        match = await doc_status.get_doc_by_file_basename(spelling)
+        if match:
+            _, existing_doc_data = match
+            return existing_doc_data
+    return None
+
+
+def has_repeated_file_source(file_sources: list[str]) -> bool:
+    """Whether two canonical sources name one file, in any Unicode spelling."""
+    return len({unicodedata.normalize("NFC", s) for s in file_sources}) != len(
+        file_sources
+    )
 
 
 def _admission_capacity(rag: LightRAG) -> int:
@@ -2931,7 +2949,7 @@ async def pipeline_index_texts(
     normalized_file_sources = [normalize_file_path(source) for source in file_sources]
     if any(source == UNKNOWN_FILE_SOURCE for source in normalized_file_sources):
         raise ValueError("A valid file source is required for each text")
-    if len(set(normalized_file_sources)) != len(normalized_file_sources):
+    if has_repeated_file_source(normalized_file_sources):
         raise ValueError("File sources must be unique by filename")
 
     if resolved_chunking is None:
@@ -3243,7 +3261,8 @@ async def classify_scan_file(
     settled before any code path formats the raw name (see
     ``describe_rejected_document_source``).
 
-    Identity is resolved with ``resolve_doc_source_strict``: the doc ID is the
+    Identity is resolved with ``resolve_source_key_spellings`` (the strict
+    resolver, falling back to other Unicode spellings): the doc ID is the
     identity every later operation uses, and the canonical basename only LOCATES
     candidates — it is not assumed unique (custom-ID inserts, legacy ids and
     historical collisions can share one), which is why two primary candidates
@@ -3269,7 +3288,9 @@ async def classify_scan_file(
         # name turns out to be unusable.
         return _ScanFileDecision(_ScanFileClass.CLAIMED_NEW)
 
-    resolution = await rag.doc_status.resolve_doc_source_strict(canonical_source_key)
+    resolution = await resolve_source_key_spellings(
+        rag.doc_status, canonical_source_key
+    )
 
     if isinstance(resolution, SourceAbsent):
         return _ScanFileDecision(_ScanFileClass.CLAIMED_NEW)
@@ -5938,7 +5959,7 @@ def create_document_routes(
                     status_code=400,
                     detail="A valid file_source is required for each text",
                 )
-            if len(set(normalized_file_sources)) != len(normalized_file_sources):
+            if has_repeated_file_source(normalized_file_sources):
                 raise HTTPException(
                     status_code=400,
                     detail="file_sources must be unique by filename",
