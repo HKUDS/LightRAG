@@ -87,7 +87,9 @@ NetworkX graph file.
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--apply` | off | Perform the migration. Without it no graph data is written (see the schema caveat below). |
-| `--workspace` | `WORKSPACE` env | Workspace to migrate. |
+| `--workspace` | `WORKSPACE` env | Workspace to migrate, on both sides. |
+| `--source-workspace` | `--workspace` | Workspace on the source side. Naming either side lets the two sides differ. |
+| `--target-workspace` | `--workspace` | Workspace on the target side. |
 | `--force-empty-target` | off | **Dangerous.** `drop()` the whole non-empty target graph slice before migrating, instead of refusing. |
 | `--source-backend` | `PGGraphStorage` | Source graph storage class name. |
 | `--target-backend` | `PGTableGraphStorage` | Target graph storage class name. |
@@ -144,6 +146,37 @@ left implicit. The default workspace has a different name on each backend
 (`""` on NetworkX, `"base"` on Neo4j), and the two count as the same
 workspace.
 
+**Different workspaces on each side.** With `--workspace` alone, the source and
+target must resolve to the same workspace. When the two deployments name it
+differently, name each side instead: `--source-workspace` and
+`--target-workspace` default to `--workspace`, and naming either one lets the
+sides differ. Each side gets the same protection as `--workspace`: an
+environment or `config.ini` override is refused before any connection, and each
+backend must resolve to the workspace named for it. A side you do not name means
+that backend's default workspace (`""` on NetworkX, `"base"` on Neo4j,
+`"default"` on PostgreSQL): with the sides allowed to differ, nothing else would
+stop an environment override from moving it, and `--force-empty-target` would
+then drop a target the run never named. The report shows both
+(`source_workspace` and `workspace`, the target's). For example, a NetworkX
+test graph on the default workspace into a Neo4j deployment that runs with
+`NEO4J_WORKSPACE=prod`:
+
+```bash
+python -m lightrag.tools.migrate_graph_storage \
+  --source-backend NetworkXStorage --target-backend Neo4JStorage \
+  --source-workspace "" --target-workspace prod
+```
+
+Use this only when the **graph's** workspace is named differently, as
+`NEO4J_WORKSPACE` and `POSTGRES_WORKSPACE` do: they move the graph storage to
+another workspace while the chunks, vectors and document status stay on
+`WORKSPACE`. The tool moves the graph alone, so the target server must still
+reach the chunks and vectors the graph was built from. Moving a graph into a
+different project's workspace leaves its entities pointing at chunks that
+workspace does not hold: queries find the entities but none of their source
+text, and the run still reports `verified`, because only the graph is
+compared.
+
 Exit code is 0 on success and non-zero on any failure.
 
 ## The report
@@ -157,6 +190,7 @@ tools:
     "source_backend": "PGGraphStorage",
     "target_backend": "PGTableGraphStorage",
     "workspace": "default",
+    "source_workspace": "default",
     "nodes": 8123,
     "edges": 41022,
     "verified": False,
@@ -168,6 +202,8 @@ tools:
 }
 ```
 
+`workspace` is the workspace the target resolved to and `source_workspace` the
+source's; they differ only in a run that named the sides separately.
 `mode` is `dry-run` or `apply`. `verified` is true only when the post-write
 comparison passed. The destructive-consequence field is mode-symmetric:
 `would_drop_target_slice` in a dry run, `dropped_target_slice` in an apply run
@@ -197,7 +233,11 @@ variables and `WORKING_DIR` in step 3, and skip the AGE clean-up:
    in `make env-storage` instead of editing by hand.
 3. Leave `WORKSPACE` / `POSTGRES_WORKSPACE` and the `POSTGRES_*` connection
    variables as they were for the migration, so the server opens the slice
-   that was written (the `workspace` field of the report).
+   that was written (the `workspace` field of the report). After a run with
+   `--target-workspace`, the server's graph storage must resolve to that
+   workspace, for example `NEO4J_WORKSPACE=prod`, while its other storages
+   keep the workspace the source used; otherwise the server opens another
+   slice, which is empty or holds a different graph.
 4. Start the server and spot-check the graph, for example in the WebUI graph
    view or with a `local` query.
 
