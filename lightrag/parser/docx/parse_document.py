@@ -1354,7 +1354,7 @@ def _shadow_text(rec: ParagraphRecord) -> str | None:
     """``rec.text`` with the shadow label swapped in; None when unshadowed.
 
     Only a text the shadow label turns into a numbered line is shadowed. A
-    label that reads as no numbering in decimal either (``제1장``) gains
+    label that reads as no numbering in decimal either (``제1차``) gains
     nothing from the swap, and unnumbered lines are what the smart pass copies
     into derived texts (title blocks, absorbed merge members) that have no
     prefix to restore; such a record keeps Word's label throughout.
