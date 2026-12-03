@@ -1,8 +1,14 @@
-# Graph Storage Migration (`PGGraphStorage` → `PGTableGraphStorage`)
+# Graph Storage Migration
 
-Offline tool for moving an already-extracted entity-relation graph from the
-Apache AGE backend (`PGGraphStorage`) to the plain-table backend
-(`PGTableGraphStorage`) without re-indexing the source documents.
+Offline tool for moving an already-extracted entity-relation graph from one
+graph storage backend to another without re-indexing the source documents.
+Supported pairs:
+
+| Source | Target | Typical reason |
+| --- | --- | --- |
+| `PGGraphStorage` (Apache AGE) | `PGTableGraphStorage` | `PGGraphStorage` is deprecated |
+| `NetworkXStorage` | `Neo4JStorage` | Moving a file-based setup to a graph database |
+| `Neo4JStorage` | `NetworkXStorage` | The reverse, for example to inspect or archive a graph locally |
 
 Changing `LIGHTRAG_GRAPH_STORAGE` normally means the previously extracted
 graph is simply not visible to the new backend, so the documents have to be
@@ -20,7 +26,7 @@ cache is a separate concern with its own tool (see
 [README_MIGRATE_LLM_CACHE.md](README_MIGRATE_LLM_CACHE.md)).
 
 Re-indexing remains the general guidance for changing storage backends. This
-tool is an advanced path for one specific pair.
+tool is an advanced path for the pairs above.
 
 ## Before you run it
 
@@ -68,7 +74,15 @@ python -m lightrag.tools.migrate_graph_storage
 
 # Perform the migration.
 python -m lightrag.tools.migrate_graph_storage --apply
+
+# NetworkX -> Neo4j (dry run first, then --apply).
+python -m lightrag.tools.migrate_graph_storage \
+  --source-backend NetworkXStorage --target-backend Neo4JStorage
 ```
+
+The backends take their settings the way the server does: `POSTGRES_*` and
+`NEO4J_*` connection variables, and `WORKING_DIR` for the folder that holds a
+NetworkX graph file.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
@@ -79,9 +93,8 @@ python -m lightrag.tools.migrate_graph_storage --apply
 | `--target-backend` | `PGTableGraphStorage` | Target graph storage class name. |
 
 `--source-backend` / `--target-backend` are an extension seam, not an open
-door: only allow-listed pairs run, and Phase 1 allow-lists exactly
-`PGGraphStorage` → `PGTableGraphStorage`. Any other pair is rejected before a
-backend is even constructed.
+door: only the allow-listed pairs above run. Any other pair is rejected before
+a backend is even constructed.
 
 The dry run performs the same enumeration and the same refusal checks as the
 real run, so it predicts what `--apply` will do. With `--force-empty-target`
@@ -110,18 +123,26 @@ different scopes are involved:
   and are skipped once the constraints exist, but the run that performs them
   touches rows belonging to workspaces `--workspace` never named.
 
-So a dry run against one workspace can still modify others, on a legacy
+On the other backends a dry run creates less: `Neo4JStorage` creates its
+`entity_id` indexes for the workspace, and `NetworkXStorage` creates the
+workspace folder under `WORKING_DIR` (but no graph file).
+
+So a dry run against one PostgreSQL workspace can still modify others, on a legacy
 schema. What it never does is migrate data or copy anything between backends —
 that is the guarantee, and it is narrower than "writes nothing". Take a backup
 of both tables before the first run against a pre-`namespace` schema.
 
-**`--workspace` is cross-checked, not trusted.** The backends resolve their
-workspace as `POSTGRES_WORKSPACE` env > `config.ini` `[postgres] workspace` >
-the value passed in > `"default"`, so either the environment or a checked-in
-config file can outrank the flag. The tool compares what was requested
+**`--workspace` is cross-checked, not trusted.** The PostgreSQL backends
+resolve their workspace as `POSTGRES_WORKSPACE` env > `config.ini`
+`[postgres] workspace` > the value passed in > `"default"`, and `Neo4JStorage`
+lets a non-blank `NEO4J_WORKSPACE` replace the value passed in, so the
+environment or a checked-in config file can outrank the flag. The tool refuses
+such an override before opening any connection, compares what was requested
 against what the backends actually resolved to, refuses when they differ, and
 reports the resolved workspace — the slice a destructive run acted on is never
-left implicit.
+left implicit. The default workspace has a different name on each backend
+(`""` on NetworkX, `"base"` on Neo4j), and the two count as the same
+workspace.
 
 Exit code is 0 on success and non-zero on any failure.
 
@@ -162,8 +183,11 @@ much memory the real run will need.
 
 The tool copies the graph; it does not reconfigure anything. It never edits
 `.env`, the shell environment or a compose file, so after a successful run the
-server still selects `PGGraphStorage` and would keep reading and writing the
-AGE graph. Switch it yourself, with every LightRAG writer still stopped:
+server still selects the source backend and would keep reading and writing the
+old graph. Switch it yourself, with every LightRAG writer still stopped. The
+steps below are written for the PostgreSQL pair; for NetworkX and Neo4j, set
+`LIGHTRAG_GRAPH_STORAGE` to the target backend in step 2, keep the `NEO4J_*`
+variables and `WORKING_DIR` in step 3, and skip the AGE clean-up:
 
 1. Run `--apply` and confirm the run succeeded: exit code 0, `verified: True`
    and no `error` key in the report. Do not switch after a failed run.
@@ -202,6 +226,13 @@ rather than migrating a graph it cannot faithfully reproduce:
   vertex created with no properties is legal in AGE and enumerates as
   `{"id": None}`, and NetworkX creates an edge's unknown endpoint as an
   attribute-less node;
+- the source graph has no nodes. An empty source is almost always the wrong
+  one: a `NetworkXStorage` whose GraphML file is not under `WORKING_DIR` (the
+  tool run from another directory, or a mistyped `WORKING_DIR` or
+  `--workspace`) loads an empty graph, and a Neo4j pointed at another database
+  or workspace enumerates nothing. Migrating it has no use, and under
+  `--force-empty-target` it would drop the target, write nothing and still
+  verify. Check `WORKING_DIR`, the workspace and the connection settings;
 - the same node id appears more than once, **whether or not the payloads
   match**. The target keeps one row per id, so two physical source vertices
   become one node and the graph's node count changes;
@@ -217,7 +248,10 @@ rather than migrating a graph it cannot faithfully reproduce:
   and this tool's comparison treats signed zeros as different — so the write
   would succeed and then fail its own verification). The general rule: if the
   target cannot round-trip a value, refuse before the destructive step rather
-  than discover it after the point of no return;
+  than discover it after the point of no return. This check runs for every
+  target, not only PostgreSQL: none of these values survives verification on
+  the other targets either (`NaN` never compares equal), so refusing early is
+  the same outcome without the write and the compensation;
 - more than one directed row *reaches the tool* for the same ordered pair — a
   violation of the invariant that makes the canonical merge lossless. Note the
   limit of this backstop: AGE enumerates edges with `SELECT DISTINCT source,
@@ -263,6 +297,13 @@ relationships directly in the AGE tables before migrating.
 
 ## If a write fails
 
+A target that keeps the graph in memory (`NetworkXStorage`) writes its file
+only on commit, so the tool commits before it verifies. A commit the backend
+declines (another process changed the file) fails the run like any write
+error. The compensation below is committed only when the run's own commit had
+succeeded: after a declined commit nothing of the run is on disk, and the
+reloaded file belongs to the other writer.
+
 The tool removes exactly what the run wrote — the migrated node ids plus every
 edge endpoint, since the target auto-creates missing endpoints without
 reporting them — using `remove_edges` first and then `remove_nodes` to respect
@@ -292,10 +333,11 @@ rows can be removed by hand.
 
 ## What this tool does not do
 
-- **It does not migrate any other pair.** `PRECONDITION_HOOKS` and
-  `COMPENSATION_HOOKS` are named placeholders — declared, but not yet consulted
-  anywhere; the Phase 1 behaviour is hardcoded. Adding a pair means wiring them
-  as well as allow-listing it.
+- **It does not migrate any other pair.** Adding one means allow-listing it,
+  registering the backend's workspace precheck in `PRECONDITION_HOOKS`, and
+  adding a `COMPENSATION_HOOKS` entry if undoing its writes differs from
+  `remove_edges`, `remove_nodes` and a commit (none of the current targets
+  does, so that table is still empty).
 - **It does not merge into a populated target.** Empty-target is a
   precondition, not a convenience.
 - **It does not run in a single transaction.** Two backends, no shared
