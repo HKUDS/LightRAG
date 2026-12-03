@@ -2259,7 +2259,9 @@ def canonicalize_archived_file_variant_basename(
     return normalize(f"{stem}{path.suffix}")
 
 
-def _file_path_for_parsed_artifact_dir(dir_name: str) -> str | None:
+def _file_path_for_parsed_artifact_dir(
+    dir_name: str, *, keep_spelling: bool = False
+) -> str | None:
     """Return the canonical source basename for a parser artifact dir.
 
     Recognized layouts (suffix list in
@@ -2279,6 +2281,8 @@ def _file_path_for_parsed_artifact_dir(dir_name: str) -> str | None:
         if stripped.endswith(suffix):
             basename = stripped[: -len(suffix)]
             if basename:
+                if keep_spelling:
+                    return file_source_spelling(basename)
                 return normalize_file_path(basename)
     return None
 
@@ -2379,33 +2383,33 @@ async def resolve_archived_variants_to_preserve(
     return preserve
 
 
-def delete_file_variants_by_file_path(
-    input_dir: Path,
-    file_path: str | None,
-    *,
-    preserve_files: Collection[str] = (),
-) -> tuple[list[str], list[str]]:
-    """Delete input/__parsed__ source files matching a canonical ``file_path``.
+def _file_variant_source_keys(
+    candidate: Path, in_parsed_dir: bool, *, keep_spelling: bool = False
+) -> set[str]:
+    """Canonical sources a file or parser artifact dir may belong to."""
+    name = candidate.name
+    if candidate.is_file():
+        if in_parsed_dir:
+            return _archived_file_readings(name, keep_spelling=keep_spelling)
+        return {
+            canonicalize_archived_file_variant_basename(
+                name, keep_spelling=keep_spelling
+            )
+        }
+    if in_parsed_dir and candidate.is_dir():
+        source = _file_path_for_parsed_artifact_dir(name, keep_spelling=keep_spelling)
+        return {source} if source is not None else set()
+    return set()
 
-    A ``__parsed__`` file is matched under both of its readings (see
-    :func:`_archived_file_readings`), so an archive whose name is shared with
-    another source is matched too. Callers that can reach doc_status must pass
-    the result of :func:`resolve_archived_variants_to_preserve` as
-    ``preserve_files``; those ``__parsed__`` file names are left in place.
-    """
-    if not file_path:
-        return [], []
-    canonical = normalize_file_path(file_path)
-    if canonical == UNKNOWN_FILE_SOURCE:
-        return [], []
-    canonical_names = {canonical}
 
-    deleted_files: list[str] = []
+def _matching_file_variants(
+    input_dir: Path, canonical: str
+) -> tuple[list[tuple[Path, Path, bool]], list[str]]:
+    """``(candidate_dir, candidate, in_parsed_dir)`` for every file and parser
+    artifact dir :func:`delete_file_variants_by_file_path` matches."""
+    matches: list[tuple[Path, Path, bool]] = []
     errors: list[str] = []
-    candidate_dirs = [input_dir, input_dir / PARSED_DIR_NAME]
-    input_dir_resolved = input_dir.resolve()
-
-    for candidate_dir in candidate_dirs:
+    for candidate_dir in (input_dir, input_dir / PARSED_DIR_NAME):
         try:
             candidates = list(candidate_dir.iterdir())
         except FileNotFoundError:
@@ -2413,61 +2417,136 @@ def delete_file_variants_by_file_path(
         except Exception as e:
             errors.append(f"Failed to scan {candidate_dir}: {e}")
             continue
-
         in_parsed_dir = candidate_dir.name == PARSED_DIR_NAME
         for candidate in candidates:
-            if candidate.is_file():
-                if in_parsed_dir:
-                    if candidate.name in preserve_files:
-                        continue
-                    variant_names = _archived_file_readings(candidate.name)
-                else:
-                    variant_names = {
-                        canonicalize_archived_file_variant_basename(candidate.name)
-                    }
-                if variant_names.isdisjoint(canonical_names):
-                    continue
+            if canonical in _file_variant_source_keys(candidate, in_parsed_dir):
+                matches.append((candidate_dir, candidate, in_parsed_dir))
+    return matches, errors
 
-                safe_candidate = validate_file_path_security(
-                    candidate.name, candidate_dir
-                )
-                if safe_candidate is None:
-                    errors.append(f"Unsafe file path skipped: {candidate.name}")
-                    continue
 
-                try:
-                    safe_candidate.unlink()
-                    deleted_files.append(
-                        str(safe_candidate.relative_to(input_dir_resolved))
-                    )
-                except Exception as e:
-                    errors.append(f"Failed to delete {candidate.name}: {e}")
+async def resolve_cross_spelling_variants_to_preserve(
+    rag: LightRAG,
+    input_dir: Path,
+    file_path: str | None,
+) -> dict[str, str]:
+    """Return ``{path relative to input_dir: reason}`` for differently spelled
+    matches another document may own.
+
+    File deletion matches names after NFC normalization, but a document stored
+    before that rule keeps its own spelling, so a match spelled differently
+    from ``file_path`` (neither it nor its NFC/NFD form) may belong to a live
+    document that the ownership lookup of ``file_path`` cannot see. Each such
+    match is resolved under its own spelling and preserved unless confirmed
+    unowned. Same fail-closed rule as
+    :func:`resolve_archived_variants_to_preserve`.
+    """
+    if not file_path:
+        return {}
+    canonical = normalize_file_path(file_path)
+    if canonical == UNKNOWN_FILE_SOURCE:
+        return {}
+    own_spellings = set(document_source_spellings(file_source_spelling(file_path)))
+    matches, _ = _matching_file_variants(input_dir, canonical)
+
+    by_spelling: dict[tuple[str, ...], list[str]] = {}
+    for _candidate_dir, candidate, in_parsed_dir in matches:
+        spellings = {
+            key
+            for key in _file_variant_source_keys(
+                candidate, in_parsed_dir, keep_spelling=True
+            )
+            if unicodedata.normalize("NFC", key) == canonical
+        }
+        if not spellings or spellings & own_spellings:
+            continue
+        relative = str(candidate.relative_to(input_dir))
+        by_spelling.setdefault(tuple(sorted(spellings)), []).append(relative)
+
+    preserve: dict[str, str] = {}
+    for spellings, paths in by_spelling.items():
+        try:
+            resolution = await resolve_source_key_spellings(rag.doc_status, *spellings)
+        except Exception as e:
+            logger.warning(
+                "Ownership check failed for differently spelled variants of %s: %s",
+                canonical,
+                e,
+            )
+            reason = (
+                f"ownership of a different spelling of '{canonical}' could not "
+                f"be checked: {type(e).__name__}"
+            )
+        else:
+            if isinstance(resolution, SourceAbsent):
+                continue
+            reason = (
+                f"may belong to a document stored under a different spelling "
+                f"of '{canonical}'"
+            )
+        for path in paths:
+            preserve[path] = reason
+    return preserve
+
+
+def delete_file_variants_by_file_path(
+    input_dir: Path,
+    file_path: str | None,
+    *,
+    preserve_files: Collection[str] = (),
+    preserve_paths: Collection[str] = (),
+) -> tuple[list[str], list[str]]:
+    """Delete input/__parsed__ source files matching a canonical ``file_path``.
+
+    A ``__parsed__`` file is matched under both of its readings (see
+    :func:`_archived_file_readings`), so an archive whose name is shared with
+    another source is matched too. Callers that can reach doc_status must pass
+    the result of :func:`resolve_archived_variants_to_preserve` as
+    ``preserve_files`` (``__parsed__`` file names) and of
+    :func:`resolve_cross_spelling_variants_to_preserve` as ``preserve_paths``
+    (paths relative to ``input_dir``); those are left in place.
+    """
+    if not file_path:
+        return [], []
+    canonical = normalize_file_path(file_path)
+    if canonical == UNKNOWN_FILE_SOURCE:
+        return [], []
+
+    deleted_files: list[str] = []
+    input_dir_resolved = input_dir.resolve()
+    matches, errors = _matching_file_variants(input_dir, canonical)
+
+    for candidate_dir, candidate, in_parsed_dir in matches:
+        if str(candidate.relative_to(input_dir)) in preserve_paths:
+            continue
+        if candidate.is_file():
+            if in_parsed_dir and candidate.name in preserve_files:
                 continue
 
-            if in_parsed_dir and candidate.is_dir():
-                canonical_for_dir = _file_path_for_parsed_artifact_dir(candidate.name)
-                if (
-                    canonical_for_dir is None
-                    or canonical_for_dir not in canonical_names
-                ):
-                    continue
+            safe_candidate = validate_file_path_security(candidate.name, candidate_dir)
+            if safe_candidate is None:
+                errors.append(f"Unsafe file path skipped: {candidate.name}")
+                continue
 
-                safe_candidate = validate_file_path_security(
-                    candidate.name, candidate_dir
+            try:
+                safe_candidate.unlink()
+                deleted_files.append(
+                    str(safe_candidate.relative_to(input_dir_resolved))
                 )
-                if safe_candidate is None:
-                    errors.append(f"Unsafe artifact dir skipped: {candidate.name}")
-                    continue
+            except Exception as e:
+                errors.append(f"Failed to delete {candidate.name}: {e}")
+            continue
 
-                try:
-                    shutil.rmtree(safe_candidate)
-                    deleted_files.append(
-                        str(safe_candidate.relative_to(input_dir_resolved))
-                    )
-                except Exception as e:
-                    errors.append(
-                        f"Failed to delete artifact dir {candidate.name}: {e}"
-                    )
+        # A parser artifact dir (only __parsed__ dirs are matched).
+        safe_candidate = validate_file_path_security(candidate.name, candidate_dir)
+        if safe_candidate is None:
+            errors.append(f"Unsafe artifact dir skipped: {candidate.name}")
+            continue
+
+        try:
+            shutil.rmtree(safe_candidate)
+            deleted_files.append(str(safe_candidate.relative_to(input_dir_resolved)))
+        except Exception as e:
+            errors.append(f"Failed to delete artifact dir {candidate.name}: {e}")
 
     return deleted_files, errors
 
@@ -4515,11 +4594,22 @@ async def background_delete_documents(
                                     rag, doc_manager.input_dir, result.file_path
                                 )
                             )
-                            for kept_name, kept_reason in preserve_files.items():
-                                kept_msg = (
-                                    f"Archived file kept: {PARSED_DIR_NAME}/"
-                                    f"{kept_name} ({kept_reason})"
+                            # A differently spelled match may belong to a
+                            # document stored before NFC normalization.
+                            preserve_paths = (
+                                await resolve_cross_spelling_variants_to_preserve(
+                                    rag, doc_manager.input_dir, result.file_path
                                 )
+                            )
+                            kept_messages = [
+                                f"Archived file kept: {PARSED_DIR_NAME}/"
+                                f"{kept_name} ({kept_reason})"
+                                for kept_name, kept_reason in preserve_files.items()
+                            ] + [
+                                f"File kept: {kept_path} ({kept_reason})"
+                                for kept_path, kept_reason in preserve_paths.items()
+                            ]
+                            for kept_msg in kept_messages:
                                 logger.info(kept_msg)
                                 async with pipeline_status_lock:
                                     pipeline_status["latest_message"] = kept_msg
@@ -4529,6 +4619,7 @@ async def background_delete_documents(
                                     doc_manager.input_dir,
                                     result.file_path,
                                     preserve_files=preserve_files,
+                                    preserve_paths=preserve_paths,
                                 )
                             )
                             for file_delete_error in file_delete_errors:
@@ -4552,7 +4643,7 @@ async def background_delete_documents(
                                     append_pipeline_history(
                                         pipeline_status, file_delete_msg
                                     )
-                            elif not preserve_files:
+                            elif not kept_messages:
                                 file_error_msg = (
                                     "File deletion skipped, missing or unsafe file: "
                                     f"{result.file_path}"

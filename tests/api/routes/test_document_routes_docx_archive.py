@@ -3530,28 +3530,52 @@ class _OtherSourceLookupFailsDocStatus(_DeleteDocStatus):
         return await super().resolve_doc_source_strict(canonical_source_key)
 
 
-async def test_background_delete_keeps_shared_archive_when_lookup_fails(tmp_path):
-    files = _seed_archive_family(tmp_path)
+@pytest.mark.parametrize(
+    ("family", "deleted_source", "failing_key", "kept", "removed", "kept_prefix"),
+    [
+        (
+            _ARCHIVE_FAMILY,
+            "scan_001.pdf",
+            "scan.pdf",
+            {"scan_001.pdf"},
+            {"scan_001_001.pdf"},
+            "Archived file kept",
+        ),
+        # The archive keeps a spelling that is neither NFC nor NFD; its own
+        # ownership lookup fails, so it is kept.
+        pytest.param(
+            ("caf\u00e9-e\u0301.pdf",),
+            unicodedata.normalize("NFC", "caf\u00e9-e\u0301.pdf"),
+            "caf\u00e9-e\u0301.pdf",
+            {"caf\u00e9-e\u0301.pdf"},
+            set(),
+            "File kept",
+            id="different-spelling",
+        ),
+    ],
+)
+async def test_background_delete_keeps_shared_archive_when_lookup_fails(
+    tmp_path, family, deleted_source, failing_key, kept, removed, kept_prefix
+):
+    files = _seed_archive_family(tmp_path, family)
     rag = _DeleteRag(
         DeletionResult(
             status="success",
             doc_id="doc-deleted",
             message="deleted",
-            file_path="scan_001.pdf",
+            file_path=deleted_source,
         ),
     )
     rag.doc_status = _OtherSourceLookupFailsDocStatus(
-        {"doc-deleted": {"file_path": "scan_001.pdf", "metadata": {}}},
-        failing_key="scan.pdf",
+        {"doc-deleted": {"file_path": deleted_source, "metadata": {}}},
+        failing_key=failing_key,
     )
 
     history = await _run_background_delete(tmp_path, rag, "doc-deleted")
 
-    assert files["scan_001.pdf"].exists()
-    assert not files["scan_001_001.pdf"].exists()
-    assert any(
-        "Archived file kept" in msg and "could not be checked" in msg for msg in history
-    )
+    assert all(files[name].exists() for name in kept)
+    assert not any(files[name].exists() for name in removed)
+    assert any(kept_prefix in msg and "could not be checked" in msg for msg in history)
 
 
 async def test_background_delete_removes_parser_hint_file_variants(tmp_path):
@@ -3605,6 +3629,14 @@ async def test_background_delete_removes_parser_hint_file_variants(tmp_path):
         # neither NFC nor NFD; only the exact stored spelling finds the primary.
         pytest.param(
             "caf\u00e9-e\u0301.pdf", "caf\u00e9-e\u0301.pdf", id="legacy-mixed"
+        ),
+        # Enqueue writes the marker in NFC while the legacy primary keeps a
+        # spelling that is neither NFC nor NFD; only a lookup under the file's
+        # own spelling finds the owner.
+        pytest.param(
+            unicodedata.normalize("NFC", "caf\u00e9-e\u0301.pdf"),
+            "caf\u00e9-e\u0301.pdf",
+            id="nfc-marker-of-mixed-primary",
         ),
     ],
 )
@@ -3713,10 +3745,25 @@ async def test_background_delete_post_parse_duplicate_removes_owned_archive(
     assert primary_source.read_bytes() == b"primary source"
 
 
-async def test_background_delete_primary_still_removes_source_file(tmp_path):
+@pytest.mark.parametrize(
+    "stored_path, disk_name",
+    [
+        pytest.param("paper.pdf", "paper.pdf", id="same-spelling"),
+        # The record is NFC but the file kept a spelling that is neither NFC nor
+        # NFD; with no other owner it is still this document's file.
+        pytest.param(
+            unicodedata.normalize("NFC", "caf\u00e9-e\u0301.pdf"),
+            "caf\u00e9-e\u0301.pdf",
+            id="unowned-different-spelling",
+        ),
+    ],
+)
+async def test_background_delete_primary_still_removes_source_file(
+    tmp_path, stored_path, disk_name
+):
     """The duplicate guard must not weaken ordinary ``delete_file=True``."""
     shared_storage = importlib.import_module("lightrag.kg.shared_storage")
-    source_file = tmp_path / "paper.pdf"
+    source_file = tmp_path / disk_name
     source_file.write_bytes(b"primary source")
     doc_manager = DocumentManager(str(tmp_path))
     primary_id = "doc-primary"
@@ -3725,11 +3772,11 @@ async def test_background_delete_primary_still_removes_source_file(tmp_path):
             status="success",
             doc_id=primary_id,
             message="deleted primary document",
-            file_path="paper.pdf",
+            file_path=stored_path,
         ),
         status_rows={
             primary_id: {
-                "file_path": "paper.pdf",
+                "file_path": stored_path,
                 "metadata": {},
             }
         },
