@@ -53,9 +53,13 @@ COPY lightrag/ ./lightrag/
 # Include pre-built frontend assets from the previous stage
 COPY --from=frontend-builder /app/lightrag/api/webui ./lightrag/api/webui
 
-# Sync project in non-editable mode and ensure pip is available for runtime installs
+# Sync project in non-editable mode and ensure pip is available for runtime installs.
+# --reinstall-package rebuilds the project itself: uv keys its cached wheel of a
+# local project on pyproject.toml / setup.py only, so with the cache mount a
+# source-only change would otherwise install the previous build's code.
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --extra api --extra offline --no-editable \
+        --reinstall-package lightrag-hku \
     && /app/.venv/bin/python -m ensurepip --upgrade
 
 # Prepare offline cache directory, pre-populate tiktoken data, and download the
