@@ -204,6 +204,36 @@ LightRAG 默认使用对称嵌入。只有显式设置 `EMBEDDING_ASYMMETRIC=tru
 
 完整校验规则和示例请参阅 [Asymmetric Embedding Configuration](./AsymmetricEmbedding.md)。
 
+#### Embedding 分词器
+
+`EMBEDDING_TOKEN_LIMIT` 在本地执行：LightRAG 在发送前统计每段文本的 token 数，超过上限的文本会被切分。未配置时，计数器是 OpenAI `EMBEDDING_MODEL` 对应的 tiktoken 编码，其它模型一律使用 `cl100k_base`。对很多非 OpenAI 模型来说这会少算。在拉丁文本上，`BAAI/bge-m3`、`multilingual-e5`、`jina-embeddings-v3` 的分词器统计出的 token 数约为 `cl100k_base` 的 1.3 倍（最多 1.5 倍），所以 LightRAG 认为没超限的文本，仍可能被服务端截断或拒绝。
+
+当 Embedding 模型不是 OpenAI 模型、且文本会接近上限时，或者服务器日志报告服务端/本地 token 比值大于 1、或提示有文本存在超限风险时（见 [Custom Embedding Functions](./ProgramingWithCore.md#custom-embedding-functions) 中的用量检查），请设置 `EMBEDDING_TOKENIZER`。命令行参数 `--embedding-tokenizer` 优先于它。
+
+| 取值 | 计数器 |
+| --- | --- |
+| `hf:<name>`，如 `hf:BAAI/bge-m3` | 模型的 `tokenizer.json`，位于 `$TOKENIZER_DIR/hf/<name>/tokenizer.json`。`<name>` 也可以直接指向该文件。 |
+| `hf:/绝对路径` | 一个 `tokenizer.json`，或包含它的目录，按原样使用。 |
+| `tiktoken:<encoding>` | tiktoken 编码，如 `tiktoken:cl100k_base`。 |
+| `tiktoken-model:<model>` | tiktoken 为某个 OpenAI 模型名分配的编码，例如 Azure 部署名或代理别名无法被 tiktoken 识别时。 |
+
+`hf:` 需要 `hf-tokenizer` extra（`pip install "lightrag-hku[hf-tokenizer]"`），`offline` extra、`make dev` 和两个 Docker 镜像都已包含。LightRAG 不会下载分词器，需要自行获取一次文件。只需要 `tokenizer.json`，不需要模型权重、`transformers` 或 `torch`。
+
+```bash
+mkdir -p tokenizers/hf/BAAI/bge-m3
+hf download BAAI/bge-m3 tokenizer.json --local-dir tokenizers/hf/BAAI/bge-m3
+# 或者不安装 huggingface_hub：
+curl -L -o tokenizers/hf/BAAI/bge-m3/tokenizer.json \
+  https://huggingface.co/BAAI/bge-m3/resolve/main/tokenizer.json
+```
+
+然后设置 `EMBEDDING_TOKENIZER=hf:BAAI/bge-m3`。如果你的服务端部署的是某个特定版本的模型，请使用同一版本的文件（`hf download --revision <rev>`）。
+
+- 相对名称在 `TOKENIZER_DIR`（默认 `./tokenizers`）下解析，不会相对当前工作目录解析。每种分词器各有一个子目录（目前只有 `hf/`）。
+- 文件在启动时加载一次。文件缺失或无法读取时服务器会停止启动，报错中给出 spec 和尝试读取的路径。启动日志会写明实际使用的计数器：`Tokenizers: content=...; embedding limit counter=... (selected by: ...)`。
+- 与 Embedding 模型不同，分词器随时可以设置、更换或移除。它只决定文本如何按上限计数和切分，已存储的向量依然有效，不需要重建。分块大小、存储的分块 `tokens` 和 LLM 上下文预算仍使用内容分词器。
+- Docker 部署见 [Embedding tokenizer files](./DockerDeployment.md#embedding-tokenizer-files)。
+
 ### 使用 Setup 工具创建 .env 文件
 
 除了手动编辑 `env.example` 之外，您还可以使用交互式向导生成配置好的 `.env`，并在需要时生成 `docker-compose.final.yml`：

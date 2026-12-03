@@ -279,6 +279,30 @@ at a path that is not mounted, and it refuses to start.
 See [UserDefinedUI.md](./UserDefinedUI.md) ([中文](./UserDefinedUI-zh.md)) for
 the bundle format and the full deployment guide.
 
+### Embedding tokenizer files
+
+`EMBEDDING_TOKENIZER=hf:<name>` reads a local `tokenizer.json`; see
+[Embedding Tokenizer](./LightRAG-API-Server.md#embedding-tokenizer)
+([中文](./LightRAG-API-Server-zh.md#embedding-分词器)) for when it is needed and
+how to download the file. Both images include the `tokenizers` library, and
+`docker-compose.yml` sets `TOKENIZER_DIR=/app/data/tokenizers`. Like
+`WORKING_DIR`, that entry overrides the host path in `.env`, so the same
+`hf:<name>` works in a source run and in the container. The images ship no
+tokenizer files, so mount them:
+
+1. Put the file on the host at `./tokenizers/hf/<name>/tokenizer.json`, e.g.
+   `./tokenizers/hf/BAAI/bge-m3/tokenizer.json`.
+2. In `.env`, set `EMBEDDING_TOKENIZER=hf:BAAI/bge-m3`. Leave `TOKENIZER_DIR`
+   unset (default `./tokenizers`), or set it to the host directory you use.
+3. In `docker-compose.yml`, uncomment `- ./tokenizers:/app/data/tokenizers:ro`,
+   with your host directory on the left. `make env-*` adds this mount itself
+   when `EMBEDDING_TOKENIZER` names a relative `hf:` tokenizer, and warns when it
+   names an absolute host path that the container cannot read.
+
+The mount takes the place of the container's tokenizer directory, so it must
+hold every tokenizer `.env` names. If the file is not there, the server refuses
+to start and the error names the path it tried.
+
 ### PostgreSQL image
 
 The interactive setup defaults PostgreSQL to the official pgvector image, `pgvector/pgvector:pg18-trixie`. pgvector is the only extension the PostgreSQL storages need: `PGVectorStorage` uses it, and `PGTableGraphStorage`, the PostgreSQL graph storage, keeps the entity-relation graph in ordinary indexed tables. The tag is a multi-architecture manifest covering `linux/amd64` and `linux/arm64`.

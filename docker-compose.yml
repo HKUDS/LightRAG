@@ -16,10 +16,10 @@ services:
       # and user agreement, query empty state, brand logo). Read-only: the
       # server only ever reads it. See docs/UserDefinedUI.md.
       - ./data/ui_templates:/app/data/ui_templates:ro
-      # Optional local tokenizer files, named relative to TOKENIZER_DIR (e.g.
-      # EMBEDDING_TOKENIZER=hf:BAAI/bge-m3 reads hf/BAAI/bge-m3/tokenizer.json).
-      # The mount replaces the image's /app/data/tokenizers, so the mounted
-      # directory must hold every tokenizer the configuration names.
+      # Optional embedding tokenizer files (the image ships none): uncomment when
+      # EMBEDDING_TOKENIZER=hf:<name>, e.g. hf:BAAI/bge-m3 reads
+      # ./tokenizers/hf/BAAI/bge-m3/tokenizer.json. The mounted directory must
+      # hold every tokenizer the configuration names. See docs/DockerDeployment.md.
       # - ./tokenizers:/app/data/tokenizers:ro
       - ./.env:/app/.env
     deploy:
