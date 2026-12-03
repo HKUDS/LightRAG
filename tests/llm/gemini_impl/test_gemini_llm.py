@@ -978,3 +978,111 @@ async def test_gemini_embed_sends_declared_dimension_only_through_the_wrapper(
     assert requested == [1536, None]
     assert wrapped.shape == (1, 1536)
     assert direct.shape == (1, 3072)
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_gemini_embed_skips_token_tracker_when_usage_metadata_is_none(
+    monkeypatch, request
+):
+    """EmbedContentResponse may carry usage_metadata=None; hasattr() is True
+    for that attribute, which used to record a bogus 0-token call."""
+    gemini_module = _load_gemini_module(monkeypatch, request)
+    for request_type in ("EmbedContentConfig", "Content", "Part"):
+        monkeypatch.setattr(
+            gemini_module.types,
+            request_type,
+            lambda **kwargs: SimpleNamespace(**kwargs),
+            raising=False,
+        )
+
+    async def _embed_content(**kwargs):
+        return SimpleNamespace(
+            embeddings=[
+                SimpleNamespace(values=[1.0] * 3072) for _ in kwargs["contents"]
+            ],
+            usage_metadata=None,
+        )
+
+    fake_client = SimpleNamespace(
+        aio=SimpleNamespace(models=SimpleNamespace(embed_content=_embed_content))
+    )
+    monkeypatch.setattr(gemini_module, "_get_gemini_client", lambda *args: fake_client)
+
+    recorded: list[dict[str, int]] = []
+    tracker = SimpleNamespace(add_usage=recorded.append)
+
+    await gemini_module.gemini_embed.func(
+        ["hello"], api_key="test-key", token_tracker=tracker
+    )
+
+    assert recorded == []
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("response_factory", "expected_reported", "expected_tracker"),
+    [
+        pytest.param(
+            lambda contents: SimpleNamespace(
+                embeddings=[SimpleNamespace(values=[1.0] * 1536) for _ in contents],
+                usage_metadata=SimpleNamespace(
+                    prompt_token_count=42,
+                    candidates_token_count=None,
+                    total_token_count=42,
+                ),
+            ),
+            [42],
+            [{"prompt_tokens": 42, "total_tokens": 42}],
+            id="usage-metadata",
+        ),
+        pytest.param(
+            lambda contents: SimpleNamespace(
+                embeddings=[
+                    SimpleNamespace(
+                        values=[1.0] * 1536,
+                        statistics=SimpleNamespace(token_count=7.0, truncated=False),
+                    )
+                    for _ in contents
+                ],
+                usage_metadata=None,
+            ),
+            [14],
+            [{"prompt_tokens": 14, "total_tokens": 14}],
+            id="vertexai-statistics-token-count",
+        ),
+    ],
+)
+async def test_gemini_embed_reports_usage_to_monitor_and_tracker(
+    monkeypatch, request, response_factory, expected_reported, expected_tracker
+):
+    gemini_module = _load_gemini_module(monkeypatch, request)
+    for request_type in ("EmbedContentConfig", "Content", "Part"):
+        monkeypatch.setattr(
+            gemini_module.types,
+            request_type,
+            lambda **kwargs: SimpleNamespace(**kwargs),
+            raising=False,
+        )
+
+    reported: list[int] = []
+    monkeypatch.setattr(gemini_module, "report_embedding_usage", reported.append)
+
+    async def _embed_content(**kwargs):
+        return response_factory(kwargs["contents"])
+
+    fake_client = SimpleNamespace(
+        aio=SimpleNamespace(models=SimpleNamespace(embed_content=_embed_content))
+    )
+    monkeypatch.setattr(gemini_module, "_get_gemini_client", lambda *args: fake_client)
+
+    tracker_calls: list[dict[str, int]] = []
+    tracker = SimpleNamespace(add_usage=tracker_calls.append)
+
+    await gemini_module.gemini_embed.func(
+        ["hello", "world"], api_key="test-key", token_tracker=tracker
+    )
+
+    assert reported == expected_reported
+    assert tracker_calls == expected_tracker

@@ -9,6 +9,7 @@ implementation mirrors the OpenAI helpers while relying on the official
 
 from __future__ import annotations
 
+import math
 import os
 import warnings
 from collections.abc import AsyncIterator
@@ -24,6 +25,7 @@ from tenacity import (
     retry_if_exception_type,
 )
 
+from lightrag.embedding_usage import report_embedding_usage
 from lightrag.exceptions import ContentPolicyViolationError, EmptyTruncatedResponseError
 from lightrag.llm_roles import apply_llm_timeout
 from lightrag.utils import (
@@ -1052,19 +1054,57 @@ async def gemini_embed(
             f"Applied L2 normalization to {len(embeddings)} embeddings of dimension {embedding_dim}"
         )
 
-    # Track token usage if tracker is provided
-    # Note: Gemini embedding API may not provide usage metadata
-    if token_tracker and hasattr(response, "usage_metadata"):
-        counts = _usage_counts(response.usage_metadata)
-        # Embedding responses carry no completion tokens.
-        counts.pop("completion_tokens")
-        token_tracker.add_usage(counts)
+    _embedding_usage_report(response, token_tracker)
 
     logger.debug(
         f"Generated {len(embeddings)} Gemini embeddings with dimension {embeddings.shape[1]}"
     )
 
     return embeddings
+
+
+def _embedding_statistics_tokens(response: Any) -> int | None:
+    """Sum per-embedding Vertex AI ``statistics.token_count`` when every row reports one."""
+    embeddings = getattr(response, "embeddings", None) or []
+    if not embeddings:
+        return None
+    counts: list[float] = []
+    for item in embeddings:
+        stats = getattr(item, "statistics", None)
+        tc = getattr(stats, "token_count", None)
+        if (
+            isinstance(tc, bool)
+            or not isinstance(tc, (int, float))
+            or not math.isfinite(tc)
+        ):
+            return None
+        counts.append(float(tc))
+    total = round(sum(counts))
+    return total if total > 0 else None
+
+
+def _embedding_usage_report(response: Any, token_tracker: Any | None) -> None:
+    """Record Gemini/Vertex embedding token usage on the tracker and monitor."""
+    usage_metadata = getattr(response, "usage_metadata", None)
+    prompt_tokens: int | None = None
+    if usage_metadata is not None:
+        counts = _usage_counts(usage_metadata)
+        # Embedding responses carry no completion tokens.
+        counts.pop("completion_tokens")
+        if token_tracker:
+            token_tracker.add_usage(counts)
+        prompt_tokens = counts.get("prompt_tokens") or counts.get("total_tokens")
+    else:
+        stats_tokens = _embedding_statistics_tokens(response)
+        if stats_tokens is not None:
+            prompt_tokens = stats_tokens
+            if token_tracker:
+                token_tracker.add_usage(
+                    {"prompt_tokens": stats_tokens, "total_tokens": stats_tokens}
+                )
+
+    # For the embedding token counter check; a no-op unless one is running.
+    report_embedding_usage(prompt_tokens)
 
 
 __all__ = [
