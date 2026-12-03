@@ -8,41 +8,34 @@ commit still publishes the whole cache namespace, extract rows the pipeline
 has buffered included, so it must be the ordered ``text_chunks`` ->
 ``llm_response_cache`` pair, and a pair that did not land is a failure.
 
-The scenarios that need a real commit build a ``LightRAG`` on ``JsonKVStorage``
-(the deferred backend where the ordering matters); the argument checks use a
-stub. See HKUDS/LightRAG#4082 and *LLM extraction cache reachability* in
-docs/design/PurgeRecoveryContract.md.
+The scenarios that need a real commit run ``aclear_query_cache`` on a stub
+that carries a real ``JsonKVStorage`` cache (the deferred backend where the
+ordering matters) and a chunk store whose commit the test controls; nothing
+else of a ``LightRAG`` is built. The stub has no pipeline access at all, so a
+reservation taken here would fail the test; the route test pins that the call
+is accepted while the pipeline is busy. See HKUDS/LightRAG#4082 and *LLM
+extraction cache reachability* in docs/design/PurgeRecoveryContract.md.
 """
 
 from __future__ import annotations
 
-from uuid import uuid4
-
-import numpy as np
 import pytest
 
 from lightrag import LightRAG
-from lightrag.kg.shared_storage import get_namespace_data
+from lightrag.kg.json_kv_impl import JsonKVStorage
+from lightrag.kg.shared_storage import finalize_share_data, initialize_share_data
 from lightrag.lightrag import QUERY_CACHE_TYPES, _REFERENCE_CARRYING_CACHE_TYPES
-from lightrag.utils import EmbeddingFunc, Tokenizer, load_json
+from lightrag.utils import load_json
 
 pytestmark = pytest.mark.offline
 
 
-class _SimpleTokenizerImpl:
-    def encode(self, content: str) -> list[int]:
-        return [ord(ch) for ch in content]
-
-    def decode(self, tokens: list[int]) -> str:
-        return "".join(chr(t) for t in tokens)
-
-
-async def _dummy_embedding(texts: list[str]) -> np.ndarray:
-    return np.ones((len(texts), 8), dtype=float)
-
-
-async def _dummy_llm(*args, **kwargs) -> str:
-    return "ok"
+@pytest.fixture
+def _shared_data():
+    finalize_share_data()
+    initialize_share_data()
+    yield
+    finalize_share_data()
 
 
 # Every cache type the codebase writes, in the key shapes it writes them.
@@ -60,46 +53,65 @@ _SURVIVING_ROWS = {
 _ALL_ROWS = {**_QUERY_ROWS, **_SURVIVING_ROWS}
 
 
-async def _seeded_rag(tmp_path) -> LightRAG:
-    rag = LightRAG(
-        working_dir=str(tmp_path / "wd"),
-        workspace=f"clearquery-{uuid4().hex[:8]}",
-        llm_model_func=_dummy_llm,
-        embedding_func=EmbeddingFunc(
-            embedding_dim=8, max_token_size=8192, func=_dummy_embedding
-        ),
-        tokenizer=Tokenizer("mock-tokenizer", _SimpleTokenizerImpl()),
+async def _chunk_commit_lands():
+    return None
+
+
+class _Chunks:
+    """The chunk half of the ordered pair, with the outcome the test picks."""
+
+    def __init__(self, order: list[str], commit):
+        self._order = order
+        self._commit = commit
+
+    async def index_done_callback(self):
+        self._order.append("text_chunks")
+        return await self._commit()
+
+
+class _CacheOnlyRag:
+    """What ``aclear_query_cache`` and its ordered commit touch, bound to the
+    real implementations."""
+
+    aclear_query_cache = LightRAG.aclear_query_cache
+    _query_done = LightRAG._query_done
+    _record_chunk_reference_commit_failure = (
+        LightRAG._record_chunk_reference_commit_failure
     )
-    await rag.initialize_storages()
-    await rag.llm_response_cache.upsert(
+    _chunk_reference_commit_failed = False
+
+    def __init__(self, cache, chunks):
+        self.llm_response_cache = cache
+        self.text_chunks = chunks
+
+
+async def _seeded_rag(tmp_path, order: list[str], chunks=_chunk_commit_lands):
+    cache = JsonKVStorage(
+        namespace="llm_response_cache",
+        workspace="clearquery",
+        global_config={"working_dir": str(tmp_path)},
+        embedding_func=None,
+    )
+    await cache.initialize()
+    await cache.upsert(
         {
             k: {"return": f"answer for {k}", "cache_type": t}
             for k, t in _ALL_ROWS.items()
         }
     )
-    await rag.llm_response_cache.index_done_callback()
-    return rag
+    await cache.index_done_callback()
+    cache_commit = cache.index_done_callback
 
-
-def _on_disk(rag: LightRAG) -> set[str]:
-    return set(load_json(rag.llm_response_cache._file_name) or {})
-
-
-def _record_commits(rag: LightRAG, order: list[str], *, chunks=None):
-    """Tag both commits; ``chunks`` replaces the chunk half's behaviour."""
-    chunks_original = rag.text_chunks.index_done_callback
-    cache_original = rag.llm_response_cache.index_done_callback
-
-    async def _chunks():
-        order.append("text_chunks")
-        return await (chunks or chunks_original)()
-
-    async def _cache():
+    async def _cache_commit():
         order.append("llm_response_cache")
-        return await cache_original()
+        return await cache_commit()
 
-    rag.text_chunks.index_done_callback = _chunks
-    rag.llm_response_cache.index_done_callback = _cache
+    cache.index_done_callback = _cache_commit
+    return _CacheOnlyRag(cache, _Chunks(order, chunks))
+
+
+def _on_disk(rag) -> set[str]:
+    return set(load_json(rag.llm_response_cache._file_name) or {})
 
 
 def test_query_cache_types_carry_no_reference():
@@ -117,32 +129,21 @@ def test_query_cache_types_carry_no_reference():
     ids=["default-both", "query-only"],
 )
 async def test_deletes_only_the_selected_rows_and_commits_the_ordered_pair(
-    tmp_path, cache_types, deleted_keys
+    tmp_path, _shared_data, cache_types, deleted_keys
 ):
     """One run pins every facet of a successful clear: only the selected
     query-cache types go, the extraction-side rows survive, the deletion is on
-    disk (a crash must not bring the rows back), the commit is the ordered
-    pair, and none of it waits for the pipeline -- the run happens while
-    ``busy`` is set, as it would during ingestion."""
-    rag = await _seeded_rag(tmp_path)
-    try:
-        order: list[str] = []
-        _record_commits(rag, order)
-        pipeline_status = await get_namespace_data(
-            "pipeline_status", workspace=rag.workspace
-        )
-        pipeline_status["busy"] = True
-        try:
-            args = () if cache_types is None else (cache_types,)
-            deleted = await rag.aclear_query_cache(*args)
-        finally:
-            pipeline_status["busy"] = False
+    disk (a crash must not bring the rows back), and the commit is the ordered
+    pair."""
+    order: list[str] = []
+    rag = await _seeded_rag(tmp_path, order)
 
-        assert deleted == len(deleted_keys)
-        assert _on_disk(rag) == set(_ALL_ROWS) - deleted_keys
-        assert order == ["text_chunks", "llm_response_cache"], order
-    finally:
-        await rag.finalize_storages()
+    args = () if cache_types is None else (cache_types,)
+    deleted = await rag.aclear_query_cache(*args)
+
+    assert deleted == len(deleted_keys)
+    assert _on_disk(rag) == set(_ALL_ROWS) - deleted_keys
+    assert order == ["text_chunks", "llm_response_cache"], order
 
 
 async def _chunk_commit_raises():
@@ -157,23 +158,21 @@ async def _chunk_commit_declines():
 @pytest.mark.parametrize(
     "chunks", [_chunk_commit_raises, _chunk_commit_declines], ids=["raised", "declined"]
 )
-async def test_a_failed_chunk_commit_is_reported_as_a_failure(tmp_path, chunks):
+async def test_a_failed_chunk_commit_is_reported_as_a_failure(
+    tmp_path, _shared_data, chunks
+):
     """The query path logs and moves on; this caller changed the cache, so a
     pair that did not land must not come back as success -- the rows are gone
     from memory only and would return after a restart. The two cases are the
     two ways ``_query_done`` withholds the cache half."""
-    rag = await _seeded_rag(tmp_path)
-    try:
-        order: list[str] = []
-        _record_commits(rag, order, chunks=chunks)
+    order: list[str] = []
+    rag = await _seeded_rag(tmp_path, order, chunks)
 
-        with pytest.raises(RuntimeError, match="commit did not land"):
-            await rag.aclear_query_cache()
+    with pytest.raises(RuntimeError, match="commit did not land"):
+        await rag.aclear_query_cache()
 
-        assert order == ["text_chunks"], order
-        assert _on_disk(rag) == set(_ALL_ROWS)
-    finally:
-        await rag.finalize_storages()
+    assert order == ["text_chunks"], order
+    assert _on_disk(rag) == set(_ALL_ROWS)
 
 
 class _NeverCalledCache:
