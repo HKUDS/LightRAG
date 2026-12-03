@@ -87,7 +87,13 @@ class NumberingResolver:
         "chosung": lambda n: NumberingResolver._to_hangul_cycle(
             n, "ㄱㄴㄷㄹㅁㅂㅅㅇㅈㅊㅋㅌㅍㅎ"
         ),
-        "decimalEnclosedCircle": lambda n: NumberingResolver._to_enclosed_circle(n),
+        "decimalEnclosedCircle": lambda n: NumberingResolver._to_enclosed_circle(n, 20),
+        # Per [MS-OI29500] 17.18.59 note s, Word draws only ①-⑩ for this one
+        # and renders decimal from 11 on, so the fallback past ⑩ IS Word's
+        # rendering and needs no LIMITED_DOMAIN_FORMATS entry.
+        "decimalEnclosedCircleChinese": lambda n: NumberingResolver._to_enclosed_circle(
+            n, 10
+        ),
         "bullet": lambda n: "•",
         "none": lambda n: "",
     }
@@ -110,6 +116,8 @@ class NumberingResolver:
     #: from 21, and [MS-OI29500] does not say what Word draws there.
     #: ganada / chosung need no entry: Word restarts them after 14 (see
     #: :meth:`_to_hangul_cycle`), so every positive count has a rendering.
+    #: Nor does decimalEnclosedCircleChinese, whose decimal past ⑩ is what
+    #: Word itself draws ([MS-OI29500] 17.18.59 note s).
     #:
     #: This table carries the UPPER bound only; the lower one is shared by
     #: every converter and lives in :data:`POSITIVE_DOMAIN_FORMATS`.
@@ -747,10 +755,12 @@ class NumberingResolver:
         return letters[(n - 1) % len(letters)]
 
     @staticmethod
-    def _to_enclosed_circle(n: int) -> str:
-        """Render ①…⑳ (U+2460-U+2473) and fall back to the decimal string outside
-        1-20, where :data:`LIMITED_DOMAIN_FORMATS` records it."""
-        if not 1 <= n <= 20:
+    def _to_enclosed_circle(n: int, limit: int) -> str:
+        """Render ①… (from U+2460) for 1..``limit`` (at most 20, ⑳ U+2473) and
+        fall back to the decimal string outside it. Whether that fallback is
+        recorded is the format's :data:`LIMITED_DOMAIN_FORMATS` entry, not this
+        function's concern."""
+        if not 1 <= n <= limit:
             return str(n)
         return chr(0x2460 + n - 1)
 

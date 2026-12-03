@@ -569,7 +569,13 @@ _COUNTING_FORMATS = (
     # at 가 instead of repeating (가가) per [MS-OI29500] 17.18.59 notes r / u;
     # chosung keeps 15. ① is pinned by its row in
     # test_count_past_a_limited_domain_is_recorded.
-    + [("ganada", 14, "하"), ("ganada", 15, "가"), ("chosung", 15, "ㄱ")],
+    + [("ganada", 14, "하"), ("ganada", 15, "가"), ("chosung", 15, "ㄱ")]
+    # decimalEnclosedCircleChinese: Word draws ①-⑩ and then decimal
+    # ([MS-OI29500] 17.18.59 note s), so 11 renders "11" WITHOUT a diagnostic.
+    + [
+        ("decimalEnclosedCircleChinese", 10, "⑩"),
+        ("decimalEnclosedCircleChinese", 11, "11"),
+    ],
 )
 def test_cjk_formats_render_in_domain_without_diagnostics(
     num_fmt, count, expected
