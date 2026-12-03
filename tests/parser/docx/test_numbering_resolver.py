@@ -578,39 +578,42 @@ _COUNTING_FORMATS = (
         ("decimalEnclosedCircleChinese", 11, "11"),
     ]
     # The Korean number formats. [MS-DOCX] "numFmt Extensions" gives the first
-    # three values of each; 10 / 11 / 20 and the koreanLegal tens words follow
+    # three values of each; 10 / 11 and the koreanLegal tens words follow
     # LibreOffice's i18npool tests and tables for tdf#143526.
-    # koreanCounting 일, 이, 삼 is positional like the CJK counting families
-    # (10 십, not 일영), so it keeps 10 and the compound branches.
+    # koreanCounting is positional like the CJK counting families (10 십, not
+    # 일십), so it keeps 10 and 11; 23 / 45 / 67 / 89 put every Hangul reading
+    # of the translation table in a label once (99 is in the limit test).
     + [
         ("koreanCounting", count, expected)
-        for count, expected in ((3, "삼"), (10, "십"), (11, "십일"), (20, "이십"))
+        for count, expected in (
+            (10, "십"),
+            (11, "십일"),
+            (23, "이십삼"),
+            (45, "사십오"),
+            (67, "육십칠"),
+            (89, "팔십구"),
+        )
     ]
-    # 68 sweeps digits 4-8 of each Korean digit table not covered above.
+    # koreanDigital / koreanDigital2 go digit by digit with no upper limit, so
+    # these counts put every glyph of each digit table in a label once.
+    # koreanDigital2 stays at or below 999,999, past which Word draws nothing
+    # ([MS-OI29500] 17.18.59 note j), and its zero is U+96F6 零, not
+    # ideographDigital's U+3007 〇.
     + [
-        ("koreanCounting", 68, "육십팔"),
-        ("koreanDigital", 68, "육팔"),
-        ("koreanDigital2", 68, "六八"),
+        ("koreanDigital", 1234567890, "일이삼사오육칠팔구영"),
+        ("koreanDigital2", 120345, "一二零三四五"),
+        ("koreanDigital2", 6789, "六七八九"),
     ]
-    # koreanDigital 일 / 일영 / 일영영 and koreanDigital2 一 / 一零 / 一零零 are
-    # digit by digit with no upper limit; koreanDigital2's zero is U+96F6 零,
-    # not ideographDigital's U+3007 〇.
-    + [
-        ("koreanDigital", 10, "일영"),
-        ("koreanDigital", 100, "일영영"),
-        ("koreanDigital2", 10, "一零"),
-        ("koreanDigital2", 100, "一零零"),
-    ]
-    # koreanLegal 하나, 둘, 셋 counts in native Korean words: 10 열, 20 스물.
-    + [
-        ("koreanLegal", count, expected)
-        for count, expected in ((1, "하나"), (10, "열"), (11, "열하나"), (20, "스물"))
-    ]
-    # Every tens word and every units word from 2 to 8 once, as LibreOffice's
-    # lcl_formatKoreanLegalWord composes them (tens word + units word).
+    # koreanLegal 하나, 둘, 셋 counts in native Korean words: 1 has no tens
+    # word and 10 no units word; the rows after them put every tens word and
+    # every units word from 1 to 8 in a label once, composed as LibreOffice's
+    # lcl_formatKoreanLegalWord does (tens word + units word). 아홉 / 아흔 are
+    # in the limit test (99).
     + [
         ("koreanLegal", count, expected)
         for count, expected in (
+            (1, "하나"),
+            (10, "열"),
             (21, "스물하나"),
             (32, "서른둘"),
             (43, "마흔셋"),
