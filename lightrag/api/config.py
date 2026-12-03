@@ -575,7 +575,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--embedding-tokenizer",
         default=get_env_value("EMBEDDING_TOKENIZER", None) or None,
-        help="Embedding budget counter: hf:<local tokenizer.json or its directory>, "
+        help="Embedding budget counter: hf:<name under $TOKENIZER_DIR/hf, or absolute path>, "
         "tiktoken:<encoding>, or tiktoken-model:<model> (default: automatic)",
     )
     parser.add_argument(

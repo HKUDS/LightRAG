@@ -72,6 +72,7 @@ COMPOSE_LIGHTRAG_WORKING_DIR="/app/data/rag_storage"
 COMPOSE_LIGHTRAG_INPUT_DIR="/app/data/inputs"
 COMPOSE_LIGHTRAG_PROMPT_DIR="/app/data/prompts"
 COMPOSE_LIGHTRAG_UI_TEMPLATES_DIR="/app/data/ui_templates"
+COMPOSE_LIGHTRAG_TOKENIZER_DIR="/app/data/tokenizers"
 # shellcheck disable=SC2034
 COLOR_RESET=""
 COLOR_BOLD=""
@@ -3057,8 +3058,17 @@ env_base_flow() {
         "${ENV_VALUES[EMBEDDING_MODEL]:-}" == "${ORIGINAL_ENV_VALUES[EMBEDDING_MODEL]:-}" ]]; then
     tokenizer_default="${ORIGINAL_ENV_VALUES[EMBEDDING_TOKENIZER]:-}"
   fi
-  embedding_tokenizer="$(prompt_clearable_with_default "Embedding tokenizer (optional, e.g. hf:/models/bge-m3; in Docker, a path mounted into the container)" "$tokenizer_default")"
+  embedding_tokenizer="$(prompt_clearable_with_default "Embedding tokenizer (optional, e.g. hf:BAAI/bge-m3)" "$tokenizer_default")"
   apply_clearable_env_value "EMBEDDING_TOKENIZER" "$embedding_tokenizer"
+  # A relative hf: name resolves under TOKENIZER_DIR. Pin the host directory in
+  # .env so a source run and the generated compose mount read the same files.
+  if [[ "${ENV_VALUES[EMBEDDING_TOKENIZER]:-}" == hf:* &&
+        "${ENV_VALUES[EMBEDDING_TOKENIZER]#hf:}" != /* ]]; then
+    if [[ -z "${ENV_VALUES[TOKENIZER_DIR]:-}" ]]; then
+      ENV_VALUES["TOKENIZER_DIR"]="./data/tokenizers"
+    fi
+    echo "  Place the tokenizer at ${ENV_VALUES[TOKENIZER_DIR]}/hf/${ENV_VALUES[EMBEDDING_TOKENIZER]#hf:}/tokenizer.json"
+  fi
   echo ""
 
   # ── Reranker ─────────────────────────────────────────────────────────────────

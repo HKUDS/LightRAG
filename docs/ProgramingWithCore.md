@@ -655,15 +655,25 @@ Embedding input limits use `EmbeddingFunc.count_tokens(text, context=...)`.
 Set `EmbeddingFunc(tokenizer="tiktoken:cl100k_base", ...)` to select an encoding
 by name, or use `tiktoken-model:<model>` to select it by model name.
 For a Hugging Face tokenizer, install `pip install 'lightrag-hku[hf-tokenizer]'`
-and pass `tokenizer="hf:/models/bge-m3/tokenizer.json"` (or the directory that
-holds `tokenizer.json`). Use the file from the
-revision your embedding endpoint serves. LightRAG loads it locally, counts the
-model's special tokens, and disables saved padding and truncation for counting.
-Splits refer to the original text even when the model normalizes its input.
+and pass `tokenizer="hf:BAAI/bge-m3"`. A relative name is looked up under
+`$TOKENIZER_DIR/hf/` (default `./tokenizers/hf/`, never the working directory):
+the name is a directory holding `tokenizer.json`, or the file itself. An
+absolute path (`hf:/models/bge-m3`) is used as is. Files are only read locally,
+never downloaded. Use the file from the revision your embedding endpoint serves.
+LightRAG loads it once when the `LightRAG` instance is built, counts the model's
+special tokens, and disables saved padding and truncation for counting. Splits
+refer to the original text even when the model normalizes its input.
+
+`TOKENIZER_DIR` has one subdirectory per tokenizer kind (`hf/` today), so other
+kinds can be added beside it later.
+
 The server accepts the same specs via `EMBEDDING_TOKENIZER` or the overriding
-`--embedding-tokenizer` flag. Both Docker images include the `tokenizers`
-library; container deployments must mount the file at the configured path
-inside the LightRAG container.
+`--embedding-tokenizer` flag. Keep host paths in `.env`: `docker-compose.yml`
+sets `TOKENIZER_DIR=/app/data/tokenizers` for the container, so the same
+`hf:<name>` works in both once the host directory is mounted there (the mount
+line is in `docker-compose.yml`, commented out). The mount replaces the image's
+directory, so it must hold every tokenizer the configuration names. Both Docker
+images include the `tokenizers` library.
 
 An SDK caller can also pass a thread-safe, deep-copyable object with a `count(text)` method
 that counts the full text, including any special tokens added by the model.

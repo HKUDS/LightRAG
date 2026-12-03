@@ -87,8 +87,8 @@ def test_light_rag_resolves_the_document_budget_counter(
     ]
 
 
-@pytest.mark.parametrize("spec_target", ["file", "directory"])
-def test_hf_counter_measures_uncapped_model_inputs(tmp_path, spec_target):
+@pytest.mark.parametrize("spec_target", ["file", "directory", "relative-name"])
+def test_hf_counter_measures_uncapped_model_inputs(tmp_path, monkeypatch, spec_target):
     from tokenizers import Tokenizer as HFTokenizer
     from tokenizers.models import WordLevel
     from tokenizers.pre_tokenizers import WhitespaceSplit
@@ -103,13 +103,23 @@ def test_hf_counter_measures_uncapped_model_inputs(tmp_path, spec_target):
     )
     model.enable_truncation(max_length=4)
     model.enable_padding(length=12)
-    path = tmp_path / "tokenizer.json"
+    path = tmp_path / "hf" / "org" / "model" / "tokenizer.json"
+    path.parent.mkdir(parents=True)
     model.save(str(path))
+    # A relative name resolves under $TOKENIZER_DIR/hf; an absolute path
+    # ignores TOKENIZER_DIR, so it points nowhere for those cases.
+    root = tmp_path if spec_target == "relative-name" else tmp_path / "elsewhere"
+    monkeypatch.setenv("TOKENIZER_DIR", str(root))
+    spec = {
+        "file": str(path),
+        "directory": str(path.parent),
+        "relative-name": "org/model",
+    }[spec_target]
 
     embedding = EmbeddingFunc(
         embedding_dim=1,
         func=lambda: None,
-        tokenizer=f"hf:{path if spec_target == 'file' else tmp_path}",
+        tokenizer=f"hf:{spec}",
         document_prefix="passage ",
         query_prefix="search for ",
     )
@@ -127,18 +137,29 @@ def test_hf_counter_measures_uncapped_model_inputs(tmp_path, spec_target):
 
 
 @pytest.mark.parametrize(
-    "contents", [None, "invalid JSON"], ids=["missing", "malformed"]
+    ("relative", "contents"),
+    [(False, None), (False, "invalid JSON"), (True, None)],
+    ids=["missing", "malformed", "relative-name-under-default-root"],
 )
-def test_hf_counter_rejects_unreadable_tokenizer_files(tmp_path, contents):
+def test_hf_counter_rejects_unreadable_tokenizer_files(
+    tmp_path, monkeypatch, relative, contents
+):
     path = tmp_path / "tokenizer.json"
     if contents is not None:
         path.write_text(contents, encoding="utf-8")
+    spec = str(path)
+    if relative:
+        # Unset TOKENIZER_DIR falls back to ./tokenizers, never the cwd itself.
+        monkeypatch.delenv("TOKENIZER_DIR", raising=False)
+        monkeypatch.chdir(tmp_path)
+        spec = "tokenizer.json"
+        path = tmp_path / "tokenizers" / "hf" / "tokenizer.json"
     embedding = EmbeddingFunc(
-        embedding_dim=1, func=lambda: None, tokenizer=f"hf:{path}"
+        embedding_dim=1, func=lambda: None, tokenizer=f"hf:{spec}"
     )
     with pytest.raises(ValueError, match="Cannot load embedding tokenizer") as error:
         embedding.resolve_tokenizer()
-    assert str(path) in str(error.value)
+    assert f"hf:{spec} at {path}:" in str(error.value)
 
 
 def test_explicit_counter_without_limit_logs_warning(tmp_path, lightrag_caplog):

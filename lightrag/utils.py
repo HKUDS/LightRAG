@@ -62,6 +62,7 @@ from lightrag.constants import (
     VALID_SOURCE_IDS_LIMIT_METHODS,
     SOURCE_IDS_LIMIT_METHOD_FIFO,
     PARSED_DIR_NAME,
+    DEFAULT_TOKENIZER_DIR,
     DEFAULT_GLOBAL_SLOT_POLL_MIN,
     DEFAULT_GLOBAL_SLOT_POLL_DEFERRED_MAX,
     DEFAULT_GLOBAL_SLOT_DRAIN_LIMIT,
@@ -696,7 +697,10 @@ class TokenCounter(Protocol):
 class _HuggingFaceTokenCounter:
     """Count one model input using a local tokenizer.json, including special tokens.
 
-    ``path`` is the file, or a directory holding ``tokenizer.json``.
+    ``path`` is the file, or a directory holding ``tokenizer.json``. A relative
+    path is a name under ``$TOKENIZER_DIR/hf/`` (default ``./tokenizers/hf/``),
+    never under the working directory, so one ``.env`` serves a host run and a
+    container whose compose file sets ``TOKENIZER_DIR`` to the mounted path.
     """
 
     def __init__(self, path: str):
@@ -707,6 +711,10 @@ class _HuggingFaceTokenCounter:
                 "Install lightrag-hku[hf-tokenizer] to use an hf: embedding tokenizer."
             ) from exc
 
+        spec = path
+        if not os.path.isabs(path):
+            root = os.getenv("TOKENIZER_DIR") or DEFAULT_TOKENIZER_DIR
+            path = os.path.abspath(os.path.join(root, "hf", path))
         if os.path.isdir(path):
             path = os.path.join(path, "tokenizer.json")
         self.path = path
@@ -715,7 +723,7 @@ class _HuggingFaceTokenCounter:
         except Exception as exc:
             # The Rust binding reports both I/O and JSON errors as Exception.
             raise ValueError(
-                f"Cannot load embedding tokenizer at {path}: {exc}"
+                f"Cannot load embedding tokenizer hf:{spec} at {path}: {exc}"
             ) from exc
         self._tokenizer.no_truncation()
         self._tokenizer.no_padding()

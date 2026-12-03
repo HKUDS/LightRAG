@@ -1337,6 +1337,31 @@ generate_docker_compose() {
     lightrag_env_entries+=("UI_TEMPLATES_DIR=${COMPOSE_LIGHTRAG_UI_TEMPLATES_DIR:-/app/data/ui_templates}")
   fi
 
+  # Seed TOKENIZER_DIR with the container path, exactly like UI_TEMPLATES_DIR
+  # above: it outranks a host path in the mounted .env and survives edits.
+  if ! _lightrag_environment_has_key "$tmp_file" "TOKENIZER_DIR"; then
+    lightrag_env_entries+=("TOKENIZER_DIR=${COMPOSE_LIGHTRAG_TOKENIZER_DIR:-/app/data/tokenizers}")
+  fi
+
+  # A relative hf: tokenizer name lives in the host TOKENIZER_DIR: mount it on
+  # the container root. The mount replaces the image's directory, so it is added
+  # only when the configuration names such a file (and never removed: a mount
+  # in the compose file is the operator's to keep). An absolute hf: path is a
+  # host path the container cannot see.
+  local embedding_tokenizer="${ENV_VALUES[EMBEDDING_TOKENIZER]:-}"
+  local tokenizer_host_dir="${ENV_VALUES[TOKENIZER_DIR]:-./data/tokenizers}"
+  if [[ "$embedding_tokenizer" == hf:/* ]]; then
+    log_warn "EMBEDDING_TOKENIZER=$embedding_tokenizer is a host path the container cannot read."
+    echo "  Suggestion: move the file under ${tokenizer_host_dir}/hf/ and name it relatively (hf:<name>)."
+  elif [[ "$embedding_tokenizer" == hf:?* ]] &&
+       ! _lightrag_volumes_have_container_target "$tmp_file" "${COMPOSE_LIGHTRAG_TOKENIZER_DIR:-/app/data/tokenizers}"; then
+    # Compose reads a bare relative source as a named volume.
+    if [[ "$tokenizer_host_dir" != /* && "$tokenizer_host_dir" != .* ]]; then
+      tokenizer_host_dir="./${tokenizer_host_dir}"
+    fi
+    lightrag_mounts+=("${tokenizer_host_dir}:${COMPOSE_LIGHTRAG_TOKENIZER_DIR:-/app/data/tokenizers}:ro")
+  fi
+
   append_lightrag_ssl_mount lightrag_mounts "${COMPOSE_ENV_OVERRIDES[SSL_CERTFILE]:-}" || return 1
   append_lightrag_ssl_mount lightrag_mounts "${COMPOSE_ENV_OVERRIDES[SSL_KEYFILE]:-}" || return 1
   if ((${#lightrag_mounts[@]} > 0)); then
