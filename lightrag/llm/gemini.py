@@ -899,6 +899,9 @@ async def gemini_model_complete(
     max_token_size=2048,
     model_name="gemini-embedding-001",
     supports_asymmetric=True,
+    # Gemini returns 3072-dimensional vectors unless output_dimensionality is
+    # sent, so the declared dimension must reach the call.
+    send_dimensions=True,
 )
 @retry(
     stop=stop_after_attempt(3),
@@ -923,7 +926,7 @@ async def gemini_embed(
     model: str = "gemini-embedding-001",
     base_url: str | None = None,
     api_key: str | None = None,
-    embedding_dim: int | None = 1536,
+    embedding_dim: int | None = None,
     max_token_size: int | None = None,
     task_type: str | None = None,
     timeout: int | None = None,
@@ -941,18 +944,12 @@ async def gemini_embed(
         model: The Gemini embedding model to use. Default is "gemini-embedding-001".
         base_url: Optional custom API endpoint.
         api_key: Optional Gemini API key. If None, uses environment variables.
-        embedding_dim: Embedding dimension for dynamic dimension reduction.
+        embedding_dim: Optional embedding dimension for dynamic dimension reduction.
             **IMPORTANT**: This parameter is automatically injected by the EmbeddingFunc wrapper.
             Do NOT manually pass this parameter when calling the function directly.
             The dimension is controlled by the @wrap_embedding_func_with_attrs decorator
             or the EMBEDDING_DIM environment variable.
             Supported range: 128-3072. Recommended values: 768, 1536, 3072.
-            Defaults to 1536 (matching this module's declared ``embedding_dim``)
-            rather than ``None``: the model's own default output is 3072-wide,
-            so a caller that reaches this function directly -- bypassing the
-            wrapper's dimension injection, e.g. via ``gemini_embed.func`` with no
-            override -- gets vectors matching the declared dimension instead of
-            an unrequested 3072 that fails ``EmbeddingFunc``'s dimension check.
         max_token_size: Maximum tokens per text. This parameter is automatically
             injected by the EmbeddingFunc wrapper when the underlying function
             signature supports it (via inspect.signature check). Gemini API will

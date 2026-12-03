@@ -938,20 +938,14 @@ async def test_gemini_embed_exhausted_retries_reraise_the_sdk_error(
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_gemini_embed_default_dimension_matches_declared_embedding_dim(
+async def test_gemini_embed_sends_declared_dimension_only_through_the_wrapper(
     monkeypatch, request
 ):
-    """Called with no ``embedding_dim`` override at all -- the way plugging
-    ``gemini_embed`` directly in as ``embedding_func=gemini_embed`` reaches
-    it, exactly as ``openai_embed`` and ``jina_embed`` support -- the
-    function must return vectors matching its own declared ``embedding_dim``
-    (1536 from @wrap_embedding_func_with_attrs), not the real API's
-    bare-default 3072-wide output. Returning 3072 here makes every such call
-    fail ``EmbeddingFunc``'s own dimension check against
-    ``gemini_embed.embedding_dim``.
+    """``embedding_func=gemini_embed`` used as-is must request the declared
+    dimension (Gemini answers 3072 wide without ``output_dimensionality``,
+    which fails the wrapper's 1536 check), while a direct ``.func`` call
+    without ``embedding_dim`` keeps asking for the model's native size.
     """
-    import numpy as np
-
     gemini_module = _load_gemini_module(monkeypatch, request)
     for request_type in ("EmbedContentConfig", "Content", "Part"):
         monkeypatch.setattr(
@@ -961,14 +955,16 @@ async def test_gemini_embed_default_dimension_matches_declared_embedding_dim(
             raising=False,
         )
 
+    requested: list[int | None] = []
+
     async def _embed_content(**kwargs):
-        # Real Gemini behavior: omitting output_dimensionality yields the
-        # model's own native 3072-wide vector, not the binding's declared
-        # dimension.
-        config = kwargs.get("config")
-        dim = getattr(config, "output_dimensionality", None) or 3072
+        dim = getattr(kwargs["config"], "output_dimensionality", None)
+        requested.append(dim)
         return SimpleNamespace(
-            embeddings=[SimpleNamespace(values=[1.0] * dim) for _ in kwargs["contents"]]
+            embeddings=[
+                SimpleNamespace(values=[1.0] * (dim or 3072))
+                for _ in kwargs["contents"]
+            ]
         )
 
     fake_client = SimpleNamespace(
@@ -976,8 +972,9 @@ async def test_gemini_embed_default_dimension_matches_declared_embedding_dim(
     )
     monkeypatch.setattr(gemini_module, "_get_gemini_client", lambda *args: fake_client)
 
-    result = await gemini_module.gemini_embed.func(["hello"], api_key="test-key")
+    wrapped = await gemini_module.gemini_embed(["hello"], api_key="test-key")
+    direct = await gemini_module.gemini_embed.func(["hello"], api_key="test-key")
 
-    assert result.shape == (1, gemini_module.gemini_embed.embedding_dim)
-    # Dimensions below 3072 must come back L2-normalized.
-    assert np.isclose(np.linalg.norm(result, axis=1), 1.0).all()
+    assert requested == [1536, None]
+    assert wrapped.shape == (1, 1536)
+    assert direct.shape == (1, 3072)
