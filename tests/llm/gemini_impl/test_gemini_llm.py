@@ -934,3 +934,47 @@ async def test_gemini_embed_exhausted_retries_reraise_the_sdk_error(
         await gemini_module.gemini_embed.func(["hello"], api_key="test-key")
 
     assert calls["n"] == 3
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_gemini_embed_sends_declared_dimension_only_through_the_wrapper(
+    monkeypatch, request
+):
+    """``embedding_func=gemini_embed`` used as-is must request the declared
+    dimension (Gemini answers 3072 wide without ``output_dimensionality``,
+    which fails the wrapper's 1536 check), while a direct ``.func`` call
+    without ``embedding_dim`` keeps asking for the model's native size.
+    """
+    gemini_module = _load_gemini_module(monkeypatch, request)
+    for request_type in ("EmbedContentConfig", "Content", "Part"):
+        monkeypatch.setattr(
+            gemini_module.types,
+            request_type,
+            lambda **kwargs: SimpleNamespace(**kwargs),
+            raising=False,
+        )
+
+    requested: list[int | None] = []
+
+    async def _embed_content(**kwargs):
+        dim = getattr(kwargs["config"], "output_dimensionality", None)
+        requested.append(dim)
+        return SimpleNamespace(
+            embeddings=[
+                SimpleNamespace(values=[1.0] * (dim or 3072))
+                for _ in kwargs["contents"]
+            ]
+        )
+
+    fake_client = SimpleNamespace(
+        aio=SimpleNamespace(models=SimpleNamespace(embed_content=_embed_content))
+    )
+    monkeypatch.setattr(gemini_module, "_get_gemini_client", lambda *args: fake_client)
+
+    wrapped = await gemini_module.gemini_embed(["hello"], api_key="test-key")
+    direct = await gemini_module.gemini_embed.func(["hello"], api_key="test-key")
+
+    assert requested == [1536, None]
+    assert wrapped.shape == (1, 1536)
+    assert direct.shape == (1, 3072)

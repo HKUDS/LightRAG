@@ -899,6 +899,9 @@ async def gemini_model_complete(
     max_token_size=2048,
     model_name="gemini-embedding-001",
     supports_asymmetric=True,
+    # Gemini returns 3072-dimensional vectors unless output_dimensionality is
+    # sent, so the declared dimension must reach the call.
+    send_dimensions=True,
 )
 @retry(
     stop=stop_after_attempt(3),
