@@ -107,7 +107,8 @@ class QueryParam:
     """If True, only returns the generated prompt without producing a response."""
 
     response_type: str = "Multiple Paragraphs"
-    """Defines the response format. Examples: 'Multiple Paragraphs', 'Single Paragraph', 'Bullet Points'."""
+    """Defines the response format. Examples: 'Multiple Paragraphs', 'Single Paragraph', 'Bullet Points'.
+    A blank value (None, empty or whitespace-only) falls back to 'Multiple Paragraphs'; the REST API rejects whitespace-only text instead."""
 
     stream: bool = False
     """If True, enables streaming output for real-time responses."""

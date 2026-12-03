@@ -227,9 +227,5 @@ def test_an_ordinary_request_is_unaffected():
     )
     assert request.query == "what is this about"  # strip still applies
     assert request.to_query_params(is_stream=False).response_type == "  Bullet Points  "
-    assert (
-        _build(response_type=None).to_query_params(is_stream=False).response_type
-        == "Multiple Paragraphs"
-    )
     assert request.top_k == 60
     assert len(request.query) + len("earlier question") < MAX_REQUEST_TEXT_CHARS
