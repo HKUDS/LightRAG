@@ -88,6 +88,8 @@ def test_hf_tokenizers_are_pinned_and_verified(
     assert (success, len(failed)) == ((1, 0) if expect_ok else (0, 1))
     # A rejected download never replaces the file or leaves a partial one.
     assert dest.read_bytes() == (PAYLOAD if expect_ok else existing)
+    if expect_url and expect_ok:
+        assert dest.stat().st_mode & 0o777 == 0o644
     assert list(dest.parent.glob("*.part")) == []
 
 

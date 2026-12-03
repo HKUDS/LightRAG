@@ -112,6 +112,9 @@ def download_hf_tokenizers(tokenizer_dir: str | None = None):
                     raise ValueError(
                         f"SHA-256 mismatch for {url}: expected {sha256}, got {actual}"
                     )
+                # mkstemp creates 0600; the file must stay readable for a
+                # container run under another UID.
+                os.chmod(tmp, 0o644)
                 os.replace(tmp, dest)
             finally:
                 tmp.unlink(missing_ok=True)
