@@ -65,11 +65,6 @@ create_document_routes = _document_routes.create_document_routes
 
 pytestmark = pytest.mark.offline
 
-_NFC_DOCX = unicodedata.normalize("NFC", "rapport-été.docx")
-_NFD_DOCX = unicodedata.normalize("NFD", _NFC_DOCX)
-# Neither NFC nor NFD: the first é precomposed, the second decomposed.
-_MIXED_DOCX = "caf\u00e9-e\u0301.docx"
-
 
 async def _await_managed(managed_tasks):
     """Await every managed background task to completion so each child's finally
@@ -1088,17 +1083,19 @@ async def test_scan_failed_with_full_docs_resumes_normally(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize(
-    "stored_path, upload_name",
+    "stored_name, uploaded_name",
     [
-        pytest.param("failed.docx", "failed.docx", id="same-spelling"),
-        pytest.param(_NFC_DOCX, _NFD_DOCX, id="nfd-upload-of-nfc-record"),
-        # A record written before NFC normalization keeps the NFD spelling.
-        pytest.param(_NFD_DOCX, _NFD_DOCX, id="legacy-nfd-record"),
-        pytest.param(_MIXED_DOCX, _MIXED_DOCX, id="legacy-mixed-record"),
+        ("failed.docx", "failed.docx"),
+        # The stored row holds the other Unicode spelling of the uploaded name.
+        pytest.param(
+            unicodedata.normalize("NFD", "été.docx"),
+            unicodedata.normalize("NFC", "été.docx"),
+            id="other-spelling",
+        ),
     ],
 )
 async def test_upload_rejects_same_name_failed_doc_status_without_full_docs(
-    tmp_path, monkeypatch, stored_path, upload_name
+    tmp_path, monkeypatch, stored_name, uploaded_name
 ):
     # Other tests (e.g. test_auth.py) may replace global_args with a SimpleNamespace
     # that lacks max_upload_size; pin a known state so the upload endpoint runs.
@@ -1108,9 +1105,9 @@ async def test_upload_rejects_same_name_failed_doc_status_without_full_docs(
     doc_manager = DocumentManager(str(tmp_path))
     rag = _DuplicateUploadRag(
         {
-            stored_path: {
+            stored_name: {
                 "status": DocStatus.FAILED.value,
-                "file_path": stored_path,
+                "file_path": stored_name,
                 "track_id": "track-failed",
                 "metadata": {"error_type": "file_extraction_error"},
             }
@@ -1123,7 +1120,7 @@ async def test_upload_rejects_same_name_failed_doc_status_without_full_docs(
         if getattr(route, "name", "") == "upload_to_input_dir"
     ][-1]
     upload_file = _document_routes.UploadFile(
-        filename=upload_name,
+        filename=uploaded_name,
         file=BytesIO(b"replacement docx bytes"),
     )
 
@@ -1133,55 +1130,16 @@ async def test_upload_rejects_same_name_failed_doc_status_without_full_docs(
     with pytest.raises(_document_routes.HTTPException) as excinfo:
         await upload_endpoint(set(), upload_file)
     assert excinfo.value.status_code == 409
-    assert unicodedata.normalize("NFC", upload_name) in excinfo.value.detail
+    assert uploaded_name in excinfo.value.detail
     assert "Status: failed" in excinfo.value.detail
-    assert [p.name for p in tmp_path.iterdir() if p.is_file()] == []
+    assert not (tmp_path / uploaded_name).exists()
 
 
-@pytest.mark.parametrize("endpoint_name", ["insert_text", "insert_texts"])
-async def test_text_insert_rejects_a_legacy_spelling_of_an_existing_record(
-    tmp_path, endpoint_name
-):
-    """The text endpoints look up the spelling received, not only its NFC form."""
-    rag = _DuplicateUploadRag(
-        {_MIXED_DOCX: {"status": DocStatus.PROCESSED.value, "file_path": _MIXED_DOCX}}
-    )
-    router = create_document_routes(rag, DocumentManager(str(tmp_path)))
-    endpoint = [
-        route.endpoint
-        for route in router.routes
-        if getattr(route, "name", "") == endpoint_name
-    ][-1]
-    if endpoint_name == "insert_text":
-        request = _document_routes.InsertTextRequest(
-            text="hello", file_source=_MIXED_DOCX
-        )
-    else:
-        request = _document_routes.InsertTextsRequest(
-            texts=["hello", "world"], file_sources=["other.md", _MIXED_DOCX]
-        )
-
-    with pytest.raises(_document_routes.HTTPException) as excinfo:
-        await endpoint(request, set())
-
-    assert excinfo.value.status_code == 409
-    assert unicodedata.normalize("NFC", _MIXED_DOCX) in excinfo.value.detail
-
-
-@pytest.mark.parametrize(
-    "existing_name, upload_name",
-    [
-        pytest.param("existing.docx", "existing.[native].docx", id="hinted"),
-        pytest.param(_NFD_DOCX, _NFC_DOCX, id="nfd-file-on-disk"),
-    ],
-)
-async def test_upload_rejects_parser_hinted_filesystem_duplicate(
-    tmp_path, monkeypatch, existing_name, upload_name
-):
+async def test_upload_rejects_parser_hinted_filesystem_duplicate(tmp_path, monkeypatch):
     monkeypatch.setattr(
         _document_routes, "global_args", SimpleNamespace(max_upload_size=None)
     )
-    (tmp_path / existing_name).write_bytes(b"existing docx bytes")
+    (tmp_path / "existing.docx").write_bytes(b"existing docx bytes")
     doc_manager = DocumentManager(str(tmp_path))
     rag = _DuplicateUploadRag({})
     router = create_document_routes(rag, doc_manager)
@@ -1191,7 +1149,7 @@ async def test_upload_rejects_parser_hinted_filesystem_duplicate(
         if getattr(route, "name", "") == "upload_to_input_dir"
     ][-1]
     upload_file = _document_routes.UploadFile(
-        filename=upload_name,
+        filename="existing.[native].docx",
         file=BytesIO(b"replacement docx bytes"),
     )
 
@@ -1200,8 +1158,8 @@ async def test_upload_rejects_parser_hinted_filesystem_duplicate(
     with pytest.raises(_document_routes.HTTPException) as excinfo:
         await upload_endpoint(set(), upload_file)
     assert excinfo.value.status_code == 409
-    assert existing_name in excinfo.value.detail
-    assert [p.name for p in tmp_path.iterdir() if p.is_file()] == [existing_name]
+    assert "existing.docx" in excinfo.value.detail
+    assert not (tmp_path / "existing.[native].docx").exists()
 
 
 async def test_upload_opener_construction_failure_returns_500_not_409(
@@ -1662,43 +1620,6 @@ async def test_upload_accepts_c_when_custom_callback_is_injected(tmp_path, monke
 
     assert response.status == "success"
     assert (tmp_path / "custom.[native-C].docx").exists()
-
-
-async def test_upload_writes_the_nfc_spelling_to_disk(tmp_path, monkeypatch):
-    """doc_status stores the NFC name, so the file written for it must use the
-    same code points on a normalization-sensitive filesystem; the hint stays."""
-    monkeypatch.setattr(
-        _document_routes, "global_args", SimpleNamespace(max_upload_size=None)
-    )
-    doc_manager = DocumentManager(str(tmp_path))
-    rag = _DuplicateUploadRag({})
-    shared_storage = importlib.import_module("lightrag.kg.shared_storage")
-    await shared_storage.initialize_pipeline_status(workspace=rag.workspace)
-    indexed = []
-
-    async def _record_index(rag_arg, file_path, track_id=None, admission_token=None):
-        indexed.append(file_path)
-
-    monkeypatch.setattr(_document_routes, "pipeline_index_file", _record_index)
-    router = create_document_routes(rag, doc_manager)
-    upload_endpoint = [
-        route.endpoint
-        for route in router.routes
-        if getattr(route, "name", "") == "upload_to_input_dir"
-    ][-1]
-    nfd_name = unicodedata.normalize("NFD", "école.[native].docx")
-    nfc_name = unicodedata.normalize("NFC", nfd_name)
-    upload_file = _document_routes.UploadFile(
-        filename=nfd_name, file=BytesIO(b"docx bytes")
-    )
-
-    managed: set = set()
-    response = await upload_endpoint(managed, upload_file)
-    await _await_managed(managed)
-
-    assert response.status == "success"
-    assert [p.name for p in tmp_path.iterdir() if p.is_file()] == [nfc_name]
-    assert indexed == [tmp_path / nfc_name]
 
 
 async def test_upload_returns_409_when_scanning_classification(tmp_path, monkeypatch):
@@ -3385,16 +3306,12 @@ def test_find_archived_variants_shared_with_other_sources(tmp_path):
     assert find(tmp_path / "missing", "scan.pdf") == {}
 
 
-_ARCHIVE_FAMILY = ("scan.pdf", "scan_001.pdf", "scan_001_001.pdf", "scan_002.pdf")
-_NFC_ETE = unicodedata.normalize("NFC", "été")
-
-
-def _seed_archive_family(tmp_path, family=_ARCHIVE_FAMILY):
-    """By default ``scan.pdf`` archived twice, then ``scan_001.pdf`` once."""
+def _seed_archive_family(tmp_path):
+    """``scan.pdf`` archived twice, then ``scan_001.pdf`` archived once."""
     parsed_dir = tmp_path / PARSED_DIR_NAME
     parsed_dir.mkdir()
     files = {}
-    for name in family:
+    for name in ("scan.pdf", "scan_001.pdf", "scan_001_001.pdf", "scan_002.pdf"):
         files[name] = parsed_dir / name
         files[name].write_bytes(name.encode())
     return files
@@ -3417,11 +3334,10 @@ async def _run_background_delete(tmp_path, rag, doc_id):
 
 
 @pytest.mark.parametrize(
-    ("family", "deleted_source", "live_source", "kept", "removed"),
+    ("deleted_source", "live_source", "kept", "removed"),
     [
         # Deleting scan.pdf must not take the first archive of live scan_001.pdf.
         (
-            _ARCHIVE_FAMILY,
             "scan.pdf",
             "scan_001.pdf",
             {"scan_001.pdf", "scan_001_001.pdf"},
@@ -3429,49 +3345,17 @@ async def _run_background_delete(tmp_path, rag, doc_id):
         ),
         # Deleting scan_001.pdf must not take a numbered copy of live scan.pdf.
         (
-            _ARCHIVE_FAMILY,
             "scan_001.pdf",
             "scan.pdf",
             {"scan.pdf", "scan_001.pdf", "scan_002.pdf"},
             {"scan_001_001.pdf"},
         ),
-        # The live source predates NFC normalization and is stored as NFD.
-        pytest.param(
-            tuple(name.replace("scan", _NFC_ETE) for name in _ARCHIVE_FAMILY),
-            f"{_NFC_ETE}.pdf",
-            unicodedata.normalize("NFD", f"{_NFC_ETE}_001.pdf"),
-            {f"{_NFC_ETE}_001.pdf", f"{_NFC_ETE}_001_001.pdf"},
-            {f"{_NFC_ETE}.pdf", f"{_NFC_ETE}_002.pdf"},
-            id="legacy-nfd-live-source",
-        ),
-        # The live source and its archives carry a legacy spelling that is
-        # neither NFC nor NFD.
-        pytest.param(
-            tuple(
-                name.replace("scan", "caf\u00e9-e\u0301") for name in _ARCHIVE_FAMILY
-            ),
-            unicodedata.normalize("NFC", "caf\u00e9-e\u0301.pdf"),
-            "caf\u00e9-e\u0301_001.pdf",
-            {"caf\u00e9-e\u0301_001.pdf", "caf\u00e9-e\u0301_001_001.pdf"},
-            {"caf\u00e9-e\u0301.pdf", "caf\u00e9-e\u0301_002.pdf"},
-            id="legacy-mixed-live-source",
-        ),
-        # The live source's canonical key keeps a literal hint, which a second
-        # canonicalization pass would strip.
-        pytest.param(
-            ("scan.[native].[native]_001.docx",),
-            "scan.[native].[native]_001.docx",
-            "scan.[native].docx",
-            {"scan.[native].[native]_001.docx"},
-            set(),
-            id="canonical-key-with-literal-hint",
-        ),
     ],
 )
 async def test_background_delete_keeps_archive_shared_with_live_source(
-    tmp_path, family, deleted_source, live_source, kept, removed
+    tmp_path, deleted_source, live_source, kept, removed
 ):
-    files = _seed_archive_family(tmp_path, family)
+    files = _seed_archive_family(tmp_path)
     rag = _DeleteRag(
         DeletionResult(
             status="success",
@@ -3489,9 +3373,8 @@ async def test_background_delete_keeps_archive_shared_with_live_source(
 
     assert {name for name, path in files.items() if path.exists()} == kept
     assert not any(files[name].exists() for name in removed)
-    live_key = unicodedata.normalize("NFC", live_source)
     assert any(
-        "Archived file kept" in msg and f"'{live_key}'" in msg for msg in history
+        "Archived file kept" in msg and f"'{live_source}'" in msg for msg in history
     )
     assert not any("missing or unsafe" in msg for msg in history)
 
@@ -3530,52 +3413,28 @@ class _OtherSourceLookupFailsDocStatus(_DeleteDocStatus):
         return await super().resolve_doc_source_strict(canonical_source_key)
 
 
-@pytest.mark.parametrize(
-    ("family", "deleted_source", "failing_key", "kept", "removed", "kept_prefix"),
-    [
-        (
-            _ARCHIVE_FAMILY,
-            "scan_001.pdf",
-            "scan.pdf",
-            {"scan_001.pdf"},
-            {"scan_001_001.pdf"},
-            "Archived file kept",
-        ),
-        # The archive keeps a spelling that is neither NFC nor NFD; its own
-        # ownership lookup fails, so it is kept.
-        pytest.param(
-            ("caf\u00e9-e\u0301.pdf",),
-            unicodedata.normalize("NFC", "caf\u00e9-e\u0301.pdf"),
-            "caf\u00e9-e\u0301.pdf",
-            {"caf\u00e9-e\u0301.pdf"},
-            set(),
-            "File kept",
-            id="different-spelling",
-        ),
-    ],
-)
-async def test_background_delete_keeps_shared_archive_when_lookup_fails(
-    tmp_path, family, deleted_source, failing_key, kept, removed, kept_prefix
-):
-    files = _seed_archive_family(tmp_path, family)
+async def test_background_delete_keeps_shared_archive_when_lookup_fails(tmp_path):
+    files = _seed_archive_family(tmp_path)
     rag = _DeleteRag(
         DeletionResult(
             status="success",
             doc_id="doc-deleted",
             message="deleted",
-            file_path=deleted_source,
+            file_path="scan_001.pdf",
         ),
     )
     rag.doc_status = _OtherSourceLookupFailsDocStatus(
-        {"doc-deleted": {"file_path": deleted_source, "metadata": {}}},
-        failing_key=failing_key,
+        {"doc-deleted": {"file_path": "scan_001.pdf", "metadata": {}}},
+        failing_key="scan.pdf",
     )
 
     history = await _run_background_delete(tmp_path, rag, "doc-deleted")
 
-    assert all(files[name].exists() for name in kept)
-    assert not any(files[name].exists() for name in removed)
-    assert any(kept_prefix in msg and "could not be checked" in msg for msg in history)
+    assert files["scan_001.pdf"].exists()
+    assert not files["scan_001_001.pdf"].exists()
+    assert any(
+        "Archived file kept" in msg and "could not be checked" in msg for msg in history
+    )
 
 
 async def test_background_delete_removes_parser_hint_file_variants(tmp_path):
@@ -3614,34 +3473,8 @@ async def test_background_delete_removes_parser_hint_file_variants(tmp_path):
     assert unrelated_file.exists()
 
 
-@pytest.mark.parametrize(
-    "marker_path, primary_path",
-    [
-        pytest.param("paper.pdf", "paper.pdf", id="same-spelling"),
-        # A marker written before NFC normalization keeps the NFD spelling the
-        # client sent; the primary and its file use NFC.
-        pytest.param(
-            unicodedata.normalize("NFD", "café.pdf"),
-            unicodedata.normalize("NFC", "café.pdf"),
-            id="legacy-nfd-marker",
-        ),
-        # Both rows predate NFC normalization and share a spelling that is
-        # neither NFC nor NFD; only the exact stored spelling finds the primary.
-        pytest.param(
-            "caf\u00e9-e\u0301.pdf", "caf\u00e9-e\u0301.pdf", id="legacy-mixed"
-        ),
-        # Enqueue writes the marker in NFC while the legacy primary keeps a
-        # spelling that is neither NFC nor NFD; only a lookup under the file's
-        # own spelling finds the owner.
-        pytest.param(
-            unicodedata.normalize("NFC", "caf\u00e9-e\u0301.pdf"),
-            "caf\u00e9-e\u0301.pdf",
-            id="nfc-marker-of-mixed-primary",
-        ),
-    ],
-)
 async def test_background_delete_duplicate_marker_preserves_shared_source_file(
-    tmp_path, marker_path, primary_path
+    tmp_path,
 ):
     """Deleting a ``dup-*`` status row must not delete the primary's file.
 
@@ -3650,7 +3483,7 @@ async def test_background_delete_duplicate_marker_preserves_shared_source_file(
     of the physical source file.
     """
     shared_storage = importlib.import_module("lightrag.kg.shared_storage")
-    source_file = tmp_path / primary_path
+    source_file = tmp_path / "paper.pdf"
     source_file.write_bytes(b"primary source")
     doc_manager = DocumentManager(str(tmp_path))
     duplicate_id = "dup-attempt"
@@ -3659,18 +3492,18 @@ async def test_background_delete_duplicate_marker_preserves_shared_source_file(
             status="success",
             doc_id=duplicate_id,
             message="deleted duplicate marker",
-            file_path=marker_path,
+            file_path="paper.pdf",
         ),
         status_rows={
             duplicate_id: {
-                "file_path": marker_path,
+                "file_path": "paper.pdf",
                 "metadata": {
                     "is_duplicate": True,
                     "original_doc_id": "doc-primary",
                 },
             },
             "doc-primary": {
-                "file_path": primary_path,
+                "file_path": "paper.pdf",
                 "metadata": {},
             },
         },
@@ -3745,25 +3578,10 @@ async def test_background_delete_post_parse_duplicate_removes_owned_archive(
     assert primary_source.read_bytes() == b"primary source"
 
 
-@pytest.mark.parametrize(
-    "stored_path, disk_name",
-    [
-        pytest.param("paper.pdf", "paper.pdf", id="same-spelling"),
-        # The record is NFC but the file kept a spelling that is neither NFC nor
-        # NFD; with no other owner it is still this document's file.
-        pytest.param(
-            unicodedata.normalize("NFC", "caf\u00e9-e\u0301.pdf"),
-            "caf\u00e9-e\u0301.pdf",
-            id="unowned-different-spelling",
-        ),
-    ],
-)
-async def test_background_delete_primary_still_removes_source_file(
-    tmp_path, stored_path, disk_name
-):
+async def test_background_delete_primary_still_removes_source_file(tmp_path):
     """The duplicate guard must not weaken ordinary ``delete_file=True``."""
     shared_storage = importlib.import_module("lightrag.kg.shared_storage")
-    source_file = tmp_path / disk_name
+    source_file = tmp_path / "paper.pdf"
     source_file.write_bytes(b"primary source")
     doc_manager = DocumentManager(str(tmp_path))
     primary_id = "doc-primary"
@@ -3772,11 +3590,11 @@ async def test_background_delete_primary_still_removes_source_file(
             status="success",
             doc_id=primary_id,
             message="deleted primary document",
-            file_path=stored_path,
+            file_path="paper.pdf",
         ),
         status_rows={
             primary_id: {
-                "file_path": stored_path,
+                "file_path": "paper.pdf",
                 "metadata": {},
             }
         },

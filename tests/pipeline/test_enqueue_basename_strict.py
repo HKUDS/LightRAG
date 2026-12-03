@@ -22,7 +22,7 @@ import pytest
 from lightrag import LightRAG
 from lightrag.base import DocStatus, SourceAbsent, SourceConflict, SourceUnique
 from lightrag.exceptions import StorageControlPlaneError
-from lightrag.utils import EmbeddingFunc, Tokenizer, compute_mdhash_id
+from lightrag.utils import EmbeddingFunc, Tokenizer
 from lightrag.utils_pipeline import (
     resolve_existing_doc_source,
     resolve_source_key_spellings,
@@ -117,7 +117,7 @@ def _unique(doc_id):
 
 
 @pytest.mark.parametrize(
-    "file_path, resolutions, expected_queries, expected",
+    "source_key, resolutions, expected_queries, expected",
     [
         pytest.param(
             "report.pdf",
@@ -134,45 +134,50 @@ def _unique(doc_id):
             _unique("doc-a"),
             id="canonical-key-is-not-recanonicalized",
         ),
-        # A legacy row in neither form is still found by its exact spelling.
+        # The spelling received wins, exactly as before other spellings counted.
+        pytest.param(
+            NFD_NAME,
+            {NFC_NAME: _unique("doc-nfc"), NFD_NAME: _unique("doc-nfd")},
+            [NFD_NAME],
+            _unique("doc-nfd"),
+            id="exact-spelling-short-circuits",
+        ),
+        pytest.param(
+            NFC_NAME,
+            {NFD_NAME: _unique("doc-nfd")},
+            [NFC_NAME, NFD_NAME],
+            _unique("doc-nfd"),
+            id="other-spelling-found",
+        ),
         pytest.param(
             MIXED_NAME,
-            {MIXED_NAME: _unique("doc-mixed")},
-            [MIXED_NAME, NFC_MIXED, NFD_MIXED],
-            _unique("doc-mixed"),
-            id="mixed-spelling-queried-as-is-first",
-        ),
-        pytest.param(
-            NFC_NAME,
-            {NFC_NAME: _unique("doc-b"), NFD_NAME: _unique("doc-a")},
-            [NFC_NAME, NFD_NAME],
-            SourceConflict(candidate_count=2, sample_doc_ids=("doc-a", "doc-b")),
-            id="one-row-per-spelling-is-a-conflict",
-        ),
-        pytest.param(
-            NFC_NAME,
             {
-                NFC_NAME: SourceConflict(
+                NFC_MIXED: SourceConflict(
                     candidate_count=None, sample_doc_ids=("doc-a", "doc-b")
                 ),
-                NFD_NAME: _unique("doc-c"),
+                NFD_MIXED: _unique("doc-c"),
             },
-            [NFC_NAME, NFD_NAME],
+            [MIXED_NAME, NFC_MIXED, NFD_MIXED],
             SourceConflict(
                 candidate_count=None, sample_doc_ids=("doc-a", "doc-b", "doc-c")
             ),
             id="unknown-count-stays-unknown",
         ),
+        pytest.param(
+            MIXED_NAME,
+            {NFC_MIXED: _unique("doc-b"), NFD_MIXED: _unique("doc-a")},
+            [MIXED_NAME, NFC_MIXED, NFD_MIXED],
+            SourceConflict(candidate_count=2, sample_doc_ids=("doc-a", "doc-b")),
+            id="one-row-per-other-spelling-is-a-conflict",
+        ),
     ],
 )
 @pytest.mark.asyncio
-async def test_resolver_queries_every_stored_spelling(
-    file_path, resolutions, expected_queries, expected
+async def test_resolver_queries_other_spellings_after_the_received_one(
+    source_key, resolutions, expected_queries, expected
 ):
-    """Rows written before NFC normalization keep the client's spelling, so the
-    resolver must find a legacy row and count one row per spelling."""
     doc_status = _SpellingDocStatus(resolutions)
-    assert await resolve_source_key_spellings(doc_status, file_path) == expected
+    assert await resolve_source_key_spellings(doc_status, source_key) == expected
     assert doc_status.queried == expected_queries
 
 
@@ -206,39 +211,38 @@ async def test_enqueue_refuses_when_the_identity_query_fails(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize(
-    "first_name, stored_spelling, second_name",
+    "first_name, second_name, one_batch",
     [
-        pytest.param("report.pdf", None, "report.pdf", id="same-name"),
-        pytest.param(NFD_NAME, None, NFC_NAME, id="nfd-then-nfc"),
-        # A row written before NFC normalization keeps the client's NFD spelling.
-        pytest.param(NFD_NAME, NFD_NAME, NFD_NAME, id="legacy-nfd-row"),
-        pytest.param(MIXED_NAME, MIXED_NAME, MIXED_NAME, id="legacy-mixed-row"),
+        pytest.param("report.pdf", "report.pdf", False, id="same-name"),
+        pytest.param(NFD_NAME, NFC_NAME, False, id="other-spelling"),
+        pytest.param(NFC_NAME, NFD_NAME, True, id="other-spelling-same-batch"),
     ],
 )
 @pytest.mark.asyncio
 async def test_enqueue_marks_a_unique_existing_basename_as_duplicate(
-    tmp_path, first_name, stored_spelling, second_name
+    tmp_path, first_name, second_name, one_batch
 ):
     rag = await _build_rag(tmp_path)
     try:
-        await rag.apipeline_enqueue_documents(
-            "hello world", file_paths=first_name, track_id="t-1"
-        )
-        original_id, original_row = next(iter((await _rows(rag)).items()))
-        assert original_row["file_path"] == unicodedata.normalize("NFC", first_name)
-        if stored_spelling is not None:
-            # Re-key the row as it was written before NFC normalization: the
-            # stored spelling also seeded its doc id.
-            await rag.doc_status.delete([original_id])
-            original_id = compute_mdhash_id(stored_spelling, prefix="doc-")
-            await rag.doc_status.upsert(
-                {original_id: {**original_row, "file_path": stored_spelling}}
+        if one_batch:
+            await rag.apipeline_enqueue_documents(
+                ["hello world", "different body"],
+                file_paths=[first_name, second_name],
+                track_id="t-1",
             )
-
-        await rag.apipeline_enqueue_documents(
-            "different body", file_paths=second_name, track_id="t-2"
-        )
+        else:
+            await rag.apipeline_enqueue_documents(
+                "hello world", file_paths=first_name, track_id="t-1"
+            )
+            await rag.apipeline_enqueue_documents(
+                "different body", file_paths=second_name, track_id="t-2"
+            )
         rows = await _rows(rag)
+        primaries = {k: v for k, v in rows.items() if not k.startswith("dup-")}
+        assert len(primaries) == 1
+        ((original_id, original),) = primaries.items()
+        # Stored in the spelling it arrived in, not normalized.
+        assert original["file_path"] == first_name
         dup_rows = {k: v for k, v in rows.items() if k.startswith("dup-")}
         assert len(dup_rows) == 1
         (dup,) = dup_rows.values()

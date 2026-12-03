@@ -251,12 +251,12 @@ def resolve_doc_file_path(
     return "unknown_source"
 
 
-def document_source_spelling(file_path: Any) -> str:
-    """Return the hint-stripped basename in the spelling the caller sent.
+def normalize_document_file_path(file_path: Any) -> str:
+    """Return the canonical basename stored as ``file_path``.
 
-    Same as :func:`normalize_document_file_path` without the NFC step. Identity
-    lookups need it: rows stored before NFC normalization keep this spelling,
-    which NFC would lose when it is neither NFC nor NFD.
+    Strips any supported ``[hint]`` segment so ``abc.docx`` and
+    ``abc.[native-iet].docx`` map to the same key. Collapses placeholders to
+    ``"unknown_source"``. Idempotent.
     """
     source = str(file_path or "").strip()
     if source in PLACEHOLDER_DOCUMENT_SOURCES:
@@ -267,65 +267,16 @@ def document_source_spelling(file_path: Any) -> str:
     return canonical or "unknown_source"
 
 
-def normalize_document_file_path(file_path: Any) -> str:
-    """Return the canonical basename stored as ``file_path``.
+def document_source_spellings(source_key: str) -> tuple[str, ...]:
+    """``source_key`` followed by its other Unicode spellings, without repeats.
 
-    Strips any supported ``[hint]`` segment so ``abc.docx`` and
-    ``abc.[native-iet].docx`` map to the same key, and normalizes Unicode to
-    NFC so precomposed and decomposed spellings map to the same identity.
-    Collapses placeholders to ``"unknown_source"``. To look a name up, use
-    :func:`resolve_existing_doc_source`, which also queries the spelling sent.
+    The other spellings are the NFC and NFD forms. Names are stored in the
+    spelling the client sent, so ``école.txt`` from a macOS client (NFD) and
+    from most other clients (NFC) are two strings for one name. Lookups try the
+    key as received first (see docs/FileProcessingPipeline.md, section 7.1).
     """
-    spelling = document_source_spelling(file_path)
-    if spelling == "unknown_source":
-        return spelling
-    return unicodedata.normalize("NFC", spelling)
-
-
-def document_source_spellings(*source_keys: str) -> tuple[str, ...]:
-    """Every stored ``file_path`` spelling the given source keys may have.
-
-    Each key comes unchanged, followed by its NFC and NFD forms, without
-    repeats. New rows store the NFC form (:func:`normalize_document_file_path`),
-    but rows written before that rule keep whatever form the client sent:
-    usually NFD from macOS clients, occasionally a mixture of the two. Passing
-    the spelling the caller actually received keeps every row the exact lookup
-    found before; a row stored in a mixture is found only by that exact
-    spelling (see docs/FileProcessingPipeline.md, section 7.1).
-    """
-    spellings: dict[str, None] = {}
-    for key in source_keys:
-        nfc = unicodedata.normalize("NFC", key)
-        spellings.update(dict.fromkeys((key, nfc, unicodedata.normalize("NFD", nfc))))
-    return tuple(spellings)
-
-
-def merge_source_resolutions(
-    resolutions: list[SourceResolution],
-) -> SourceResolution:
-    """Combine per-spelling resolutions of one key into one resolution.
-
-    Distinct spellings never share a row, so primaries found under each are
-    distinct candidates: one in total is Unique, two or more a Conflict.
-    """
-    uniques = [r for r in resolutions if isinstance(r, SourceUnique)]
-    conflicts = [r for r in resolutions if isinstance(r, SourceConflict)]
-    if not conflicts:
-        if not uniques:
-            return SourceAbsent()
-        if len(uniques) == 1:
-            return uniques[0]
-    counts = [c.candidate_count for c in conflicts]
-    candidate_count = (
-        None if None in counts else sum(cast(list[int], counts)) + len(uniques)
-    )
-    sample_doc_ids = sorted(
-        {doc_id for c in conflicts for doc_id in c.sample_doc_ids}
-        | {u.doc_id for u in uniques}
-    )
-    return SourceConflict(
-        candidate_count=candidate_count, sample_doc_ids=tuple(sample_doc_ids)
-    )
+    nfc = unicodedata.normalize("NFC", source_key)
+    return tuple(dict.fromkeys((source_key, nfc, unicodedata.normalize("NFD", nfc))))
 
 
 # Back-compat alias retained until call sites that import the old name are
@@ -1090,11 +1041,9 @@ async def resolve_existing_doc_source(
     may pass either the bare canonical name (``abc.docx``) or a hint-bearing
     variant (``abc.[native-iet].docx``); both resolve to the same logical
     document. A name with no usable identity (``unknown_source``) collides with
-    nothing and is reported :class:`SourceAbsent` without querying. Every
-    stored spelling of the key is queried (:func:`document_source_spellings`);
-    a caller that already holds a canonical key uses
-    :func:`resolve_source_key_spellings`, never the backend's
-    ``resolve_doc_source_strict`` directly.
+    nothing and is reported :class:`SourceAbsent` without querying. Other
+    Unicode spellings of the name are matched too
+    (:func:`resolve_source_key_spellings`).
 
     Replaces ``get_doc_by_file_basename`` for the enqueue duplicate check. That
     method is best-effort by contract — several backends swallow transport
@@ -1105,29 +1054,51 @@ async def resolve_existing_doc_source(
     resolver raises instead of guessing, and distinguishes Absent / Unique /
     Conflict so the caller can refuse the ambiguous case explicitly.
     """
-    spelling = document_source_spelling(file_path)
-    if spelling == "unknown_source":
+    basename = normalize_document_file_path(file_path)
+    if basename == "unknown_source":
         return SourceAbsent()
-    return await resolve_source_key_spellings(doc_status, spelling)
+    return await resolve_source_key_spellings(doc_status, basename)
 
 
 async def resolve_source_key_spellings(
-    doc_status: DocStatusStorage, *source_keys: str
+    doc_status: DocStatusStorage, source_key: str
 ) -> SourceResolution:
-    """Strictly resolve already-canonical keys in every stored spelling.
+    """Strictly resolve a canonical key, falling back to its other spellings.
 
-    Pass keys exactly as stored or as hint-stripped from the name received
-    (:func:`document_source_spelling`); they are NOT canonicalized again.
-    Canonicalization strips one parser hint per pass, so re-canonicalizing
-    ``scan.[native].docx`` would query ``scan.docx``, and NFC alone loses a
-    legacy spelling that is neither NFC nor NFD. Callers holding a raw file
-    name use :func:`resolve_existing_doc_source` instead.
+    The key is queried as given (it is NOT canonicalized again: that strips one
+    more parser hint), and its answer is returned whenever it finds a row. Only
+    when it finds none are the other spellings from
+    :func:`document_source_spellings` queried; rows found under them are
+    distinct candidates, so one is :class:`SourceUnique` and several are a
+    :class:`SourceConflict`.
     """
-    return merge_source_resolutions(
-        [
-            await doc_status.resolve_doc_source_strict(spelling)
-            for spelling in document_source_spellings(*source_keys)
-        ]
+    resolution = await doc_status.resolve_doc_source_strict(source_key)
+    if not isinstance(resolution, SourceAbsent):
+        return resolution
+    uniques: list[SourceUnique] = []
+    conflicts: list[SourceConflict] = []
+    for spelling in document_source_spellings(source_key)[1:]:
+        other = await doc_status.resolve_doc_source_strict(spelling)
+        if isinstance(other, SourceUnique):
+            uniques.append(other)
+        elif isinstance(other, SourceConflict):
+            conflicts.append(other)
+    if not conflicts:
+        if not uniques:
+            return resolution
+        if len(uniques) == 1:
+            return uniques[0]
+    counts = [conflict.candidate_count for conflict in conflicts]
+    return SourceConflict(
+        candidate_count=(
+            None if None in counts else sum(cast(list[int], counts)) + len(uniques)
+        ),
+        sample_doc_ids=tuple(
+            sorted(
+                {doc_id for c in conflicts for doc_id in c.sample_doc_ids}
+                | {unique.doc_id for unique in uniques}
+            )
+        ),
     )
 
 

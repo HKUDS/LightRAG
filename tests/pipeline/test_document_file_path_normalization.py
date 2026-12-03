@@ -103,15 +103,23 @@ def _patch_custom_chunk_saga(monkeypatch, rag):
     )
 
 
+@pytest.mark.parametrize(
+    "file_sources, message",
+    [
+        ([None], "valid file source"),
+        # One name in its two Unicode spellings (NFC, then NFD).
+        (["\u00e9t\u00e9.txt", "e\u0301te\u0301.txt"], "unique by filename"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_pipeline_index_texts_rejects_missing_file_sources():
+async def test_pipeline_index_texts_rejects_missing_file_sources(file_sources, message):
     rag = DummyRAG()
 
-    with pytest.raises(ValueError, match="valid file source"):
+    with pytest.raises(ValueError, match=message):
         await pipeline_index_texts(
             rag,
-            texts=["alpha"],
-            file_sources=[None],
+            texts=["alpha"] * len(file_sources),
+            file_sources=file_sources,
             track_id="track-1",
         )
 
@@ -119,36 +127,21 @@ async def test_pipeline_index_texts_rejects_missing_file_sources():
     assert rag.processed is False
 
 
-@pytest.mark.parametrize(
-    "file_source, expected",
-    [
-        ("/tmp/source/alpha.txt", "alpha.txt"),
-        # The spelling received is kept (not NFC'd): enqueue stores the NFC form
-        # itself and needs this one to find a row stored before that rule.
-        pytest.param(
-            "/tmp/source/caf\u00e9-e\u0301.txt",
-            "caf\u00e9-e\u0301.txt",
-            id="received-spelling",
-        ),
-    ],
-)
 @pytest.mark.asyncio
-async def test_pipeline_index_texts_normalizes_file_sources_to_basename(
-    file_source, expected
-):
+async def test_pipeline_index_texts_normalizes_file_sources_to_basename():
     rag = DummyRAG()
 
     await pipeline_index_texts(
         rag,
         texts=["alpha"],
-        file_sources=[file_source],
+        file_sources=["/tmp/source/alpha.txt"],
         track_id="track-1",
     )
 
     assert len(rag.enqueued_calls) == 1
     call = rag.enqueued_calls[0]
     assert call["input"] == ["alpha"]
-    assert call["file_paths"] == [expected]
+    assert call["file_paths"] == ["alpha.txt"]
     assert call["track_id"] == "track-1"
     assert call["process_options"] == PROCESS_OPTION_CHUNK_FIXED
     # No chunking config supplied -> default F snapshot from addon_params.

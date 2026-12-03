@@ -254,12 +254,8 @@ def describe_rejected_document_source(value: str) -> str:
     return ascii(value)
 
 
-def file_source_spelling(file_path: str | None) -> str:
-    """Hint-stripped basename in the spelling received, without NFC.
-
-    For identity lookups (rows stored before NFC normalization keep this
-    spelling) and for what is handed to enqueue, which stores the NFC form.
-    """
+def normalize_file_path(file_path: str | None) -> str:
+    """Normalize missing document sources to a single non-null sentinel."""
     if file_path is None:
         return UNKNOWN_FILE_SOURCE
 
@@ -268,20 +264,6 @@ def file_source_spelling(file_path: str | None) -> str:
         return UNKNOWN_FILE_SOURCE
 
     return canonicalize_parser_hinted_basename(normalized) or UNKNOWN_FILE_SOURCE
-
-
-def normalize_file_path(file_path: str | None) -> str:
-    """Normalize missing document sources to a single non-null sentinel.
-
-    The result is NFC, the form doc_status stores. Look a name up through
-    :func:`get_existing_doc_by_file_path_candidates` or
-    :func:`resolve_source_key_spellings` with :func:`file_source_spelling`, not
-    with this alone.
-    """
-    spelling = file_source_spelling(file_path)
-    if spelling == UNKNOWN_FILE_SOURCE:
-        return spelling
-    return unicodedata.normalize("NFC", spelling)
 
 
 def is_valid_file_source(file_source: str | None) -> bool:
@@ -336,11 +318,6 @@ def sanitize_filename(filename: str, input_dir: Path) -> str:
 
     if filename in {".", ".."}:
         raise HTTPException(status_code=400, detail="Unsafe filename detected")
-
-    # Canonicalize to NFC so the uploaded file written to disk matches the
-    # NFC-normalized file_path stored in doc_status on normalization-sensitive
-    # filesystems (e.g. ext4).
-    filename = unicodedata.normalize("NFC", filename)
 
     # Verify the final path stays within the input directory. This is a
     # defense-in-depth check for platform-specific path parsing edge cases.
@@ -880,9 +857,7 @@ class InsertTextRequest(BaseModel):
         # non-raising -- a document already holding a bad source has to remain
         # listable and deletable.
         reject_unsafe_document_source(file_source)
-        # Keep the spelling received: enqueue stores the NFC form, and the
-        # duplicate lookup needs the original to find a legacy row.
-        return file_source_spelling(file_source)
+        return normalize_file_path(file_source)
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -943,7 +918,7 @@ class InsertTextsRequest(BaseModel):
         # and not inside normalize_file_path.
         for file_source in file_sources:
             reject_unsafe_document_source(file_source)
-        return [file_source_spelling(file_source) for file_source in file_sources]
+        return [normalize_file_path(file_source) for file_source in file_sources]
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -1645,28 +1620,29 @@ def get_doc_track_id(doc_status: Any) -> str:
 
 
 async def get_existing_doc_by_file_path_candidates(
-    doc_status: Any, file_path: Path | str, *received_names: str
+    doc_status: Any, file_path: Path | str
 ) -> dict[str, Any] | None:
-    """Find an existing document by canonical basename, in any stored spelling.
+    """Find an existing document by canonical basename, in any Unicode spelling.
 
-    Pass the name as the client sent it in ``received_names`` when
-    ``file_path`` was rewritten (``sanitize_filename`` returns NFC).
+    The spelling received is tried first (see
+    :func:`lightrag.utils_pipeline.document_source_spellings`).
     """
-    keys = [
-        key
-        for key in (
-            file_source_spelling(str(name)) for name in (file_path, *received_names)
-        )
-        if key != UNKNOWN_FILE_SOURCE
-    ]
-    if not keys:
+    basename = normalize_file_path(str(file_path))
+    if basename == UNKNOWN_FILE_SOURCE:
         return None
-    for spelling in document_source_spellings(*keys):
+    for spelling in document_source_spellings(basename):
         match = await doc_status.get_doc_by_file_basename(spelling)
         if match:
             _, existing_doc_data = match
             return existing_doc_data
     return None
+
+
+def has_repeated_file_source(file_sources: list[str]) -> bool:
+    """Whether two canonical sources name one file, in any Unicode spelling."""
+    return len({unicodedata.normalize("NFC", s) for s in file_sources}) != len(
+        file_sources
+    )
 
 
 def _admission_capacity(rag: LightRAG) -> int:
@@ -2239,15 +2215,9 @@ def find_existing_file_by_file_path(input_dir: Path, file_path: str) -> Path | N
 
 
 def canonicalize_archived_file_variant_basename(
-    file_path: Path | str,
-    *,
-    strip_archive_suffix: bool = False,
-    keep_spelling: bool = False,
+    file_path: Path | str, *, strip_archive_suffix: bool = False
 ) -> str:
-    """Canonical basename for original files and numbered archive variants.
-
-    ``keep_spelling`` skips the NFC step (see :func:`file_source_spelling`).
-    """
+    """Canonical basename for original files and numbered archive variants."""
     name = Path(file_path).name
     path = Path(name)
     stem = (
@@ -2255,13 +2225,10 @@ def canonicalize_archived_file_variant_basename(
         if strip_archive_suffix
         else path.stem
     )
-    normalize = file_source_spelling if keep_spelling else normalize_file_path
-    return normalize(f"{stem}{path.suffix}")
+    return normalize_file_path(f"{stem}{path.suffix}")
 
 
-def _file_path_for_parsed_artifact_dir(
-    dir_name: str, *, keep_spelling: bool = False
-) -> str | None:
+def _file_path_for_parsed_artifact_dir(dir_name: str) -> str | None:
     """Return the canonical source basename for a parser artifact dir.
 
     Recognized layouts (suffix list in
@@ -2281,13 +2248,11 @@ def _file_path_for_parsed_artifact_dir(
         if stripped.endswith(suffix):
             basename = stripped[: -len(suffix)]
             if basename:
-                if keep_spelling:
-                    return file_source_spelling(basename)
                 return normalize_file_path(basename)
     return None
 
 
-def _archived_file_readings(name: str, *, keep_spelling: bool = False) -> set[str]:
+def _archived_file_readings(name: str) -> set[str]:
     """Every canonical source a file under ``__parsed__`` may have been archived from.
 
     An archived ``scan_001.pdf`` is either a numbered copy of ``scan.pdf`` or
@@ -2296,10 +2261,8 @@ def _archived_file_readings(name: str, *, keep_spelling: bool = False) -> set[st
     alone cannot tell which, so both readings are returned.
     """
     return {
-        canonicalize_archived_file_variant_basename(name, keep_spelling=keep_spelling),
-        canonicalize_archived_file_variant_basename(
-            name, strip_archive_suffix=True, keep_spelling=keep_spelling
-        ),
+        canonicalize_archived_file_variant_basename(name),
+        canonicalize_archived_file_variant_basename(name, strip_archive_suffix=True),
     }
 
 
@@ -2352,17 +2315,8 @@ async def resolve_archived_variants_to_preserve(
     preserve: dict[str, str] = {}
     shared = find_archived_variants_shared_with_other_sources(input_dir, file_path)
     for other_source, names in shared.items():
-        # The archive's own name may carry a legacy spelling NFC would lose.
-        received = {
-            reading
-            for name in names
-            for reading in _archived_file_readings(name, keep_spelling=True)
-            if unicodedata.normalize("NFC", reading) == other_source
-        }
         try:
-            resolution = await resolve_source_key_spellings(
-                rag.doc_status, *sorted(received), other_source
-            )
+            resolution = await rag.doc_status.resolve_doc_source_strict(other_source)
         except Exception as e:
             # Raw error in the log only; the reason reaches pipeline_status.
             logger.warning(
@@ -2383,117 +2337,11 @@ async def resolve_archived_variants_to_preserve(
     return preserve
 
 
-def _file_variant_source_keys(
-    candidate: Path, in_parsed_dir: bool, *, keep_spelling: bool = False
-) -> set[str]:
-    """Canonical sources a file or parser artifact dir may belong to."""
-    name = candidate.name
-    if candidate.is_file():
-        if in_parsed_dir:
-            return _archived_file_readings(name, keep_spelling=keep_spelling)
-        return {
-            canonicalize_archived_file_variant_basename(
-                name, keep_spelling=keep_spelling
-            )
-        }
-    if in_parsed_dir and candidate.is_dir():
-        source = _file_path_for_parsed_artifact_dir(name, keep_spelling=keep_spelling)
-        return {source} if source is not None else set()
-    return set()
-
-
-def _matching_file_variants(
-    input_dir: Path, canonical: str
-) -> tuple[list[tuple[Path, Path, bool]], list[str]]:
-    """``(candidate_dir, candidate, in_parsed_dir)`` for every file and parser
-    artifact dir :func:`delete_file_variants_by_file_path` matches."""
-    matches: list[tuple[Path, Path, bool]] = []
-    errors: list[str] = []
-    for candidate_dir in (input_dir, input_dir / PARSED_DIR_NAME):
-        try:
-            candidates = list(candidate_dir.iterdir())
-        except FileNotFoundError:
-            continue
-        except Exception as e:
-            errors.append(f"Failed to scan {candidate_dir}: {e}")
-            continue
-        in_parsed_dir = candidate_dir.name == PARSED_DIR_NAME
-        for candidate in candidates:
-            if canonical in _file_variant_source_keys(candidate, in_parsed_dir):
-                matches.append((candidate_dir, candidate, in_parsed_dir))
-    return matches, errors
-
-
-async def resolve_cross_spelling_variants_to_preserve(
-    rag: LightRAG,
-    input_dir: Path,
-    file_path: str | None,
-) -> dict[str, str]:
-    """Return ``{path relative to input_dir: reason}`` for differently spelled
-    matches another document may own.
-
-    File deletion matches names after NFC normalization, but a document stored
-    before that rule keeps its own spelling, so a match spelled differently
-    from ``file_path`` (neither it nor its NFC/NFD form) may belong to a live
-    document that the ownership lookup of ``file_path`` cannot see. Each such
-    match is resolved under its own spelling and preserved unless confirmed
-    unowned. Same fail-closed rule as
-    :func:`resolve_archived_variants_to_preserve`.
-    """
-    if not file_path:
-        return {}
-    canonical = normalize_file_path(file_path)
-    if canonical == UNKNOWN_FILE_SOURCE:
-        return {}
-    own_spellings = set(document_source_spellings(file_source_spelling(file_path)))
-    matches, _ = _matching_file_variants(input_dir, canonical)
-
-    by_spelling: dict[tuple[str, ...], list[str]] = {}
-    for _candidate_dir, candidate, in_parsed_dir in matches:
-        spellings = {
-            key
-            for key in _file_variant_source_keys(
-                candidate, in_parsed_dir, keep_spelling=True
-            )
-            if unicodedata.normalize("NFC", key) == canonical
-        }
-        if not spellings or spellings & own_spellings:
-            continue
-        relative = str(candidate.relative_to(input_dir))
-        by_spelling.setdefault(tuple(sorted(spellings)), []).append(relative)
-
-    preserve: dict[str, str] = {}
-    for spellings, paths in by_spelling.items():
-        try:
-            resolution = await resolve_source_key_spellings(rag.doc_status, *spellings)
-        except Exception as e:
-            logger.warning(
-                "Ownership check failed for differently spelled variants of %s: %s",
-                canonical,
-                e,
-            )
-            reason = (
-                f"ownership of a different spelling of '{canonical}' could not "
-                f"be checked: {type(e).__name__}"
-            )
-        else:
-            if isinstance(resolution, SourceAbsent):
-                continue
-            reason = (
-                f"may belong to a document stored under a different spelling "
-                f"of '{canonical}'"
-            )
-        for path in paths:
-            preserve[path] = reason
-    return preserve
-
-
 def delete_file_variants_by_file_path(
     input_dir: Path,
     file_path: str | None,
     *,
     preserve_files: Collection[str] = (),
-    preserve_paths: Collection[str] = (),
 ) -> tuple[list[str], list[str]]:
     """Delete input/__parsed__ source files matching a canonical ``file_path``.
 
@@ -2501,52 +2349,83 @@ def delete_file_variants_by_file_path(
     :func:`_archived_file_readings`), so an archive whose name is shared with
     another source is matched too. Callers that can reach doc_status must pass
     the result of :func:`resolve_archived_variants_to_preserve` as
-    ``preserve_files`` (``__parsed__`` file names) and of
-    :func:`resolve_cross_spelling_variants_to_preserve` as ``preserve_paths``
-    (paths relative to ``input_dir``); those are left in place.
+    ``preserve_files``; those ``__parsed__`` file names are left in place.
     """
     if not file_path:
         return [], []
     canonical = normalize_file_path(file_path)
     if canonical == UNKNOWN_FILE_SOURCE:
         return [], []
+    canonical_names = {canonical}
 
     deleted_files: list[str] = []
+    errors: list[str] = []
+    candidate_dirs = [input_dir, input_dir / PARSED_DIR_NAME]
     input_dir_resolved = input_dir.resolve()
-    matches, errors = _matching_file_variants(input_dir, canonical)
 
-    for candidate_dir, candidate, in_parsed_dir in matches:
-        if str(candidate.relative_to(input_dir)) in preserve_paths:
-            continue
-        if candidate.is_file():
-            if in_parsed_dir and candidate.name in preserve_files:
-                continue
-
-            safe_candidate = validate_file_path_security(candidate.name, candidate_dir)
-            if safe_candidate is None:
-                errors.append(f"Unsafe file path skipped: {candidate.name}")
-                continue
-
-            try:
-                safe_candidate.unlink()
-                deleted_files.append(
-                    str(safe_candidate.relative_to(input_dir_resolved))
-                )
-            except Exception as e:
-                errors.append(f"Failed to delete {candidate.name}: {e}")
-            continue
-
-        # A parser artifact dir (only __parsed__ dirs are matched).
-        safe_candidate = validate_file_path_security(candidate.name, candidate_dir)
-        if safe_candidate is None:
-            errors.append(f"Unsafe artifact dir skipped: {candidate.name}")
-            continue
-
+    for candidate_dir in candidate_dirs:
         try:
-            shutil.rmtree(safe_candidate)
-            deleted_files.append(str(safe_candidate.relative_to(input_dir_resolved)))
+            candidates = list(candidate_dir.iterdir())
+        except FileNotFoundError:
+            continue
         except Exception as e:
-            errors.append(f"Failed to delete artifact dir {candidate.name}: {e}")
+            errors.append(f"Failed to scan {candidate_dir}: {e}")
+            continue
+
+        in_parsed_dir = candidate_dir.name == PARSED_DIR_NAME
+        for candidate in candidates:
+            if candidate.is_file():
+                if in_parsed_dir:
+                    if candidate.name in preserve_files:
+                        continue
+                    variant_names = _archived_file_readings(candidate.name)
+                else:
+                    variant_names = {
+                        canonicalize_archived_file_variant_basename(candidate.name)
+                    }
+                if variant_names.isdisjoint(canonical_names):
+                    continue
+
+                safe_candidate = validate_file_path_security(
+                    candidate.name, candidate_dir
+                )
+                if safe_candidate is None:
+                    errors.append(f"Unsafe file path skipped: {candidate.name}")
+                    continue
+
+                try:
+                    safe_candidate.unlink()
+                    deleted_files.append(
+                        str(safe_candidate.relative_to(input_dir_resolved))
+                    )
+                except Exception as e:
+                    errors.append(f"Failed to delete {candidate.name}: {e}")
+                continue
+
+            if in_parsed_dir and candidate.is_dir():
+                canonical_for_dir = _file_path_for_parsed_artifact_dir(candidate.name)
+                if (
+                    canonical_for_dir is None
+                    or canonical_for_dir not in canonical_names
+                ):
+                    continue
+
+                safe_candidate = validate_file_path_security(
+                    candidate.name, candidate_dir
+                )
+                if safe_candidate is None:
+                    errors.append(f"Unsafe artifact dir skipped: {candidate.name}")
+                    continue
+
+                try:
+                    shutil.rmtree(safe_candidate)
+                    deleted_files.append(
+                        str(safe_candidate.relative_to(input_dir_resolved))
+                    )
+                except Exception as e:
+                    errors.append(
+                        f"Failed to delete artifact dir {candidate.name}: {e}"
+                    )
 
     return deleted_files, errors
 
@@ -3070,11 +2949,8 @@ async def pipeline_index_texts(
     normalized_file_sources = [normalize_file_path(source) for source in file_sources]
     if any(source == UNKNOWN_FILE_SOURCE for source in normalized_file_sources):
         raise ValueError("A valid file source is required for each text")
-    if len(set(normalized_file_sources)) != len(normalized_file_sources):
+    if has_repeated_file_source(normalized_file_sources):
         raise ValueError("File sources must be unique by filename")
-    # Enqueue stores the NFC form itself; its duplicate lookup needs the
-    # spelling received.
-    file_source_spellings = [file_source_spelling(source) for source in file_sources]
 
     if resolved_chunking is None:
         process_options, chunk_options = _resolve_text_chunking(chunking, rag)
@@ -3082,7 +2958,7 @@ async def pipeline_index_texts(
         process_options, chunk_options = resolved_chunking
     enqueue_kwargs: dict[str, Any] = {
         "input": texts,
-        "file_paths": file_source_spellings,
+        "file_paths": normalized_file_sources,
         "track_id": track_id,
         "process_options": process_options,
         "chunk_options": chunk_options,
@@ -3386,7 +3262,7 @@ async def classify_scan_file(
     ``describe_rejected_document_source``).
 
     Identity is resolved with ``resolve_source_key_spellings`` (the strict
-    backend resolver over every stored spelling of the key): the doc ID is the
+    resolver, falling back to other Unicode spellings): the doc ID is the
     identity every later operation uses, and the canonical basename only LOCATES
     candidates — it is not assumed unique (custom-ID inserts, legacy ids and
     historical collisions can share one), which is why two primary candidates
@@ -3413,7 +3289,7 @@ async def classify_scan_file(
         return _ScanFileDecision(_ScanFileClass.CLAIMED_NEW)
 
     resolution = await resolve_source_key_spellings(
-        rag.doc_status, file_source_spelling(file_path.name), canonical_source_key
+        rag.doc_status, canonical_source_key
     )
 
     if isinstance(resolution, SourceAbsent):
@@ -4509,15 +4385,14 @@ async def background_delete_documents(
                             # content duplicate, which owns its unique archive,
                             # still removes that archive normally.
                             #
-                            # resolve_source_key_spellings (the strict resolver
-                            # over every stored spelling) is the fail-closed
+                            # resolve_doc_source_strict is the fail-closed
                             # contract: a backend failure RAISES here. The
                             # legacy get_doc_by_file_basename lookup swallows
                             # query failures into a best-effort None on some
                             # backends, which would read as "unreferenced" and
                             # delete a file a live primary still uses.
-                            resolution = await resolve_source_key_spellings(
-                                rag.doc_status, result.file_path
+                            resolution = await rag.doc_status.resolve_doc_source_strict(
+                                result.file_path
                             )
                             if isinstance(resolution, SourceUnique):
                                 if resolution.doc_id == doc_id:
@@ -4594,22 +4469,11 @@ async def background_delete_documents(
                                     rag, doc_manager.input_dir, result.file_path
                                 )
                             )
-                            # A differently spelled match may belong to a
-                            # document stored before NFC normalization.
-                            preserve_paths = (
-                                await resolve_cross_spelling_variants_to_preserve(
-                                    rag, doc_manager.input_dir, result.file_path
+                            for kept_name, kept_reason in preserve_files.items():
+                                kept_msg = (
+                                    f"Archived file kept: {PARSED_DIR_NAME}/"
+                                    f"{kept_name} ({kept_reason})"
                                 )
-                            )
-                            kept_messages = [
-                                f"Archived file kept: {PARSED_DIR_NAME}/"
-                                f"{kept_name} ({kept_reason})"
-                                for kept_name, kept_reason in preserve_files.items()
-                            ] + [
-                                f"File kept: {kept_path} ({kept_reason})"
-                                for kept_path, kept_reason in preserve_paths.items()
-                            ]
-                            for kept_msg in kept_messages:
                                 logger.info(kept_msg)
                                 async with pipeline_status_lock:
                                     pipeline_status["latest_message"] = kept_msg
@@ -4619,7 +4483,6 @@ async def background_delete_documents(
                                     doc_manager.input_dir,
                                     result.file_path,
                                     preserve_files=preserve_files,
-                                    preserve_paths=preserve_paths,
                                 )
                             )
                             for file_delete_error in file_delete_errors:
@@ -4643,7 +4506,7 @@ async def background_delete_documents(
                                     append_pipeline_history(
                                         pipeline_status, file_delete_msg
                                     )
-                            elif not kept_messages:
+                            elif not preserve_files:
                                 file_error_msg = (
                                     "File deletion skipped, missing or unsafe file: "
                                     f"{result.file_path}"
@@ -5676,7 +5539,7 @@ def create_document_routes(
             # explicit DELETE first; we no longer write a "duplicated" 200
             # response that silently no-ops.
             existing_doc_data = await get_existing_doc_by_file_path_candidates(
-                rag.doc_status, file_path, file.filename
+                rag.doc_status, file_path
             )
             if existing_doc_data:
                 status = get_doc_status_value(existing_doc_data) or "unknown"
@@ -5947,7 +5810,7 @@ def create_document_routes(
 
             normalized_file_source = normalize_file_path(request.file_source)
             existing_doc_data = await get_existing_doc_by_file_path_candidates(
-                rag.doc_status, request.file_source
+                rag.doc_status, normalized_file_source
             )
             if existing_doc_data:
                 status = get_doc_status_value(existing_doc_data) or "unknown"
@@ -6096,17 +5959,15 @@ def create_document_routes(
                     status_code=400,
                     detail="A valid file_source is required for each text",
                 )
-            if len(set(normalized_file_sources)) != len(normalized_file_sources):
+            if has_repeated_file_source(normalized_file_sources):
                 raise HTTPException(
                     status_code=400,
                     detail="file_sources must be unique by filename",
                 )
 
-            for file_source, received in zip(
-                normalized_file_sources, request.file_sources
-            ):
+            for file_source in normalized_file_sources:
                 existing_doc_data = await get_existing_doc_by_file_path_candidates(
-                    rag.doc_status, received
+                    rag.doc_status, file_source
                 )
                 if existing_doc_data:
                     status = get_doc_status_value(existing_doc_data) or "unknown"

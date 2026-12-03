@@ -215,27 +215,12 @@ def test_conflict_reports_bounded_candidate_sample():
     "stored_key, physical_name, canonical_key",
     [
         pytest.param("done.txt", "done.[native].txt", "done.txt", id="hinted-alias"),
-        # The canonical key keeps a literal hint; it must not be stripped again.
+        # The row holds the other Unicode spelling of the scanned name.
         pytest.param(
-            "done.[native].txt",
-            "done.[native].[native].txt",
-            "done.[native].txt",
-            id="canonical-key-with-literal-hint",
-        ),
-        # A row written before NFC normalization keeps the client's NFD spelling;
-        # the scan's NFC canonical key must still find it.
-        pytest.param(
-            unicodedata.normalize("NFD", "été.txt"),
             unicodedata.normalize("NFD", "été.txt"),
             unicodedata.normalize("NFC", "été.txt"),
-            id="legacy-nfd-row",
-        ),
-        # Neither NFC nor NFD: only the physical name's own spelling finds it.
-        pytest.param(
-            "caf\u00e9-e\u0301.txt",
-            "caf\u00e9-e\u0301.txt",
-            unicodedata.normalize("NFC", "caf\u00e9-e\u0301.txt"),
-            id="legacy-mixed-row",
+            unicodedata.normalize("NFC", "été.txt"),
+            id="other-spelling",
         ),
     ],
 )
