@@ -868,6 +868,8 @@ async def bedrock_embed(
     embedding_dim: int | None = None,
     timeout: float | None = None,
     base_model: str | None = None,
+    input_type: str | None = None,
+    context: str | None = None,
 ) -> np.ndarray:
     """Generate embeddings with Amazon Bedrock Runtime.
 
@@ -880,6 +882,15 @@ async def bedrock_embed(
     Cohere Embed v3 is not supported (see ``check_bedrock_embedding_model``).
     Cohere takes the whole batch in one request, which Bedrock limits to 96
     texts; a larger batch raises ``BedrockError`` before any request.
+
+    Cohere Embed is asymmetric: a search query and an indexed document embed
+    into different regions of the vector space, distinguished by Cohere's
+    ``input_type``. Without an explicit ``input_type``, this maps LightRAG's
+    own ``context`` ("query" / "document") onto Cohere's "search_query" /
+    "search_document" values, so a query embedded via a LightRAG query path
+    actually uses Cohere's query mode instead of always defaulting to
+    "search_document" (mirrors ``nvidia_openai_embed``). Titan ignores both
+    ``input_type`` and ``context``; it has no asymmetric input modes.
 
     The request body depends on the model behind ``model``, which must be one
     of: a model ID (``cohere.embed-v4:0``), a system inference profile ID
@@ -915,6 +926,9 @@ async def bedrock_embed(
         )
 
     check_bedrock_embedding_model(model, base_model)
+
+    if input_type is None:
+        input_type = "search_query" if context == "query" else "search_document"
 
     region = aws_region
     endpoint_url = _normalize_bedrock_endpoint_url(endpoint_url)
@@ -982,7 +996,7 @@ async def bedrock_embed(
                 try:
                     request_body = {
                         "texts": texts,
-                        "input_type": "search_document",
+                        "input_type": input_type,
                         "truncate": "NONE",
                     }
                     if embedding_dim is not None and "embed-v4" in model_id:
