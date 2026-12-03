@@ -279,7 +279,7 @@ def _docx_table_grid_rows(tbl, budget) -> Iterator[list[str]]:
 
 
 def _extract_pptx(file_bytes: bytes) -> str:
-    """Extract PPTX text, including nested groups, in shape order (synchronous)."""
+    """Extract PPTX text and tables, including nested groups, in shape order (synchronous)."""
     from pptx import Presentation  # type: ignore
     from pptx.enum.shapes import MSO_SHAPE_TYPE
     from pptx.shapes.shapetree import GroupShapes, SlideShapes
@@ -287,11 +287,32 @@ def _extract_pptx(file_bytes: bytes) -> str:
     pptx_file = BytesIO(file_bytes)
     prs = Presentation(pptx_file)
 
+    def escape_cell(cell_value: str | None) -> str:
+        if cell_value is None:
+            return ""
+        text = str(cell_value)
+        return (
+            text.replace("\\", "\\\\")
+            .replace("\t", "&emsp;&emsp;")
+            .replace("\r\n", "<br>")
+            .replace("\r", "<br>")
+            .replace("\n", "<br>")
+            .replace("\v", "<br>")
+        )
+
     def iter_text(shapes: SlideShapes | GroupShapes) -> Iterator[str]:
         for shape in shapes:
             # Groups have no text of their own; their children can include groups.
             if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
                 yield from iter_text(shape.shapes)
+            elif getattr(shape, "has_table", False):
+                for row in shape.table.rows:
+                    row_text = [
+                        "" if cell.is_spanned else escape_cell(cell.text)
+                        for cell in row.cells
+                    ]
+                    if any(cell for cell in row_text):
+                        yield "\t".join(row_text) + "\n"
             elif hasattr(shape, "text"):
                 yield shape.text + "\n"
 
