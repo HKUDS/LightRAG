@@ -279,7 +279,13 @@ class Neo4JStorage(BaseGraphStorage):
                 keep_alive=KEEP_ALIVE,
             )
 
-            # Try to connect to the database and create it if it doesn't exist
+            # Connect to the configured database, creating it when it does not
+            # exist. The one fallback to the server's default database is a
+            # configured database that does not exist and that this server
+            # cannot create (Neo4j Community). Every other error is raised:
+            # falling back on it would put the graph in a database the user did
+            # not configure, and a later start that reaches the configured one
+            # would no longer see it.
             for database in (DATABASE, None):
                 self._DATABASE = database
                 connected = False
@@ -305,41 +311,44 @@ class Neo4JStorage(BaseGraphStorage):
                     )
                     raise e
                 except neo4jExceptions.ClientError as e:
-                    if e.code == "Neo.ClientError.Database.DatabaseNotFound":
-                        logger.info(
-                            f"[{self.workspace}] "
-                            + f"Database {database} at {URI} not found. Try to create specified database."
+                    if e.code != "Neo.ClientError.Database.DatabaseNotFound":
+                        logger.error(
+                            f"[{self.workspace}] Cannot use database {database} "
+                            f"at {URI}: {e.code}"
                         )
-                        try:
-                            async with self._driver.session() as session:
-                                result = await session.run(
-                                    f"CREATE DATABASE `{database}` IF NOT EXISTS"
-                                )
-                                await result.consume()  # Ensure result is consumed
-                                logger.info(
-                                    f"[{self.workspace}] "
-                                    + f"Database {database} at {URI} created"
-                                )
-                                connected = True
-                        except (
-                            neo4jExceptions.ClientError,
-                            neo4jExceptions.DatabaseError,
-                        ) as e:
-                            if (
-                                e.code
-                                == "Neo.ClientError.Statement.UnsupportedAdministrationCommand"
-                            ) or (
-                                e.code == "Neo.DatabaseError.Statement.ExecutionFailed"
-                            ):
-                                if database is not None:
-                                    logger.warning(
-                                        f"[{self.workspace}] This Neo4j instance does not support creating databases. Try to use Neo4j Desktop/Enterprise version or DozerDB instead. Fallback to use the default database."
-                                    )
-                            if database is None:
-                                logger.error(
-                                    f"[{self.workspace}] Failed to create {database} at {URI}"
-                                )
-                                raise e
+                        raise
+                    logger.info(
+                        f"[{self.workspace}] "
+                        + f"Database {database} at {URI} not found. Try to create specified database."
+                    )
+                    try:
+                        async with self._driver.session() as session:
+                            result = await session.run(
+                                f"CREATE DATABASE `{database}` IF NOT EXISTS"
+                            )
+                            await result.consume()  # Ensure result is consumed
+                            logger.info(
+                                f"[{self.workspace}] "
+                                + f"Database {database} at {URI} created"
+                            )
+                            connected = True
+                    except (
+                        neo4jExceptions.ClientError,
+                        neo4jExceptions.DatabaseError,
+                    ) as create_error:
+                        if database is None or create_error.code not in (
+                            "Neo.ClientError.Statement.UnsupportedAdministrationCommand",
+                            "Neo.DatabaseError.Statement.ExecutionFailed",
+                        ):
+                            logger.error(
+                                f"[{self.workspace}] Failed to create {database} "
+                                f"at {URI}: {create_error.code}"
+                            )
+                            raise
+                        logger.warning(
+                            f"[{self.workspace}] This Neo4j instance does not support creating databases. Try to use Neo4j Desktop/Enterprise version or DozerDB instead. Fallback to use the default database."
+                        )
+                        continue
 
                 if connected:
                     workspace_label = self._get_workspace_label()
@@ -2043,11 +2052,39 @@ class Neo4JStorage(BaseGraphStorage):
                     await result.consume()
                 raise
 
+    async def _find_exact_label(
+        self, session, workspace_label: str, name: str
+    ) -> list[str]:
+        """Return ``[name]`` if a node in this workspace has that entity_id, else ``[]``.
+
+        Runs through the entity_id range index (a seek, not a scan). The
+        full-text index cannot find every stored name as typed: its ``cjk``
+        analyzer drops English stopwords, so "IT" or "AT&T" index no term at
+        all, the prefix wildcard is not analyzed, so a name whose punctuation
+        the analyzer drops or splits on ("C#", ".NET") never matches, and a
+        name made only of Lucene reserved characters cannot be queried at all.
+        """
+        result = await session.run(
+            f"""
+            MATCH (n:`{workspace_label}`)
+            WHERE n.entity_id = $entity_id
+            RETURN n.entity_id AS label
+            LIMIT 1
+            """,
+            entity_id=name,
+        )
+        labels = [record["label"] async for record in result]
+        await result.consume()
+        return labels
+
     async def search_labels(self, query: str, limit: int = 50) -> list[str]:
         """
         Search labels(entity names) with fuzzy matching, using a full-text index for performance if available.
         Enhanced with Chinese, Japanese and Korean support using the CJK analyzer.
         Falls back to a slower CONTAINS search if the index is not available or fails.
+        A label equal to the stripped query is always ranked first, through an
+        exact entity_id lookup: the index misses some names (see
+        _find_exact_label). The lookup is case-sensitive.
         """
         workspace_label = self._get_workspace_label()
         query_strip = query.strip()
@@ -2064,8 +2101,14 @@ class Neo4JStorage(BaseGraphStorage):
         sanitized_query = self._sanitize_fulltext_query(query_strip)
         if not sanitized_query:
             # Query was composed entirely of reserved characters (e.g. "---").
-            # Return empty rather than falling back to a full-graph CONTAINS scan.
-            return []
+            # Only an exact name can match; never fall back to a full-graph
+            # CONTAINS scan.
+            async with self._driver.session(
+                database=self._DATABASE, default_access_mode="READ"
+            ) as session:
+                return await self._find_exact_label(
+                    session, workspace_label, query_strip
+                )
 
         # Attempt to use the full-text index first
         try:
@@ -2121,6 +2164,12 @@ class Neo4JStorage(BaseGraphStorage):
                 )
                 labels = [record["label"] async for record in result]
                 await result.consume()
+
+                exact_labels = await self._find_exact_label(
+                    session, workspace_label, query_strip
+                )
+                if exact_labels:
+                    labels = list(dict.fromkeys(exact_labels + labels))[:limit]
 
                 logger.debug(
                     f"[{self.workspace}] Full-text search ({'CJK' if is_cjk else 'Latin'}) for '{query}' returned {len(labels)} results (limit: {limit})"

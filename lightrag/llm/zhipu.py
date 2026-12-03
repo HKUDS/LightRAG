@@ -26,6 +26,7 @@ from lightrag.exceptions import (
     ContentPolicyViolationError,
     EmptyTruncatedResponseError,
 )
+from lightrag.embedding_usage import report_embedding_usage
 from lightrag.llm_roles import apply_llm_timeout
 from lightrag.utils import (
     embedding_timeout,
@@ -493,6 +494,7 @@ async def zhipu_embedding(
         # the outer await is cancelled. Stop before sending any remaining texts.
         with _build_client(ZhipuAiClient, api_key) as client:
             embeddings = []
+            prompt_tokens: list[int] = []
             for text in texts:
                 if cancelled.is_set():
                     break
@@ -506,6 +508,11 @@ async def zhipu_embedding(
                         **request_kwargs,
                     )
                     embeddings.append(response.data[0].embedding)
+                    reported = getattr(
+                        getattr(response, "usage", None), "prompt_tokens", None
+                    )
+                    if isinstance(reported, int):
+                        prompt_tokens.append(reported)
                 except Exception as e:
                     # Preserve SDK exception types for the retry decorator.
                     if _is_retryable_zhipu_error(e):
@@ -513,6 +520,14 @@ async def zhipu_embedding(
                     raise Exception(
                         f"Error calling ChatGLM Embedding API: {str(e)}"
                     ) from e
+            # For the embedding token counter check; a no-op unless one is
+            # running. Reported once, and only for a batch whose every text
+            # was embedded with usage: the retry decorator repeats the whole
+            # batch, so a per-text report would also count the texts of an
+            # abandoned attempt. This thread runs in a copy of the caller's
+            # context, so the report reaches its collector.
+            if len(prompt_tokens) == len(texts):
+                report_embedding_usage(sum(prompt_tokens))
             return np.array(embeddings)
 
     try:

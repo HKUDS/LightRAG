@@ -359,12 +359,16 @@ def _usage_counts(usage: Any) -> dict[str, int]:
     ``cached_prompt_tokens`` (``input_tokens_details.cached_tokens``, a subset
     of ``prompt_tokens``) is sent only when the provider reports it; a reported
     zero is kept, as on the Chat Completions binding.
+
+    An omitted total is left out so the tracker can sum the input and output.
     """
     counts = {
         "prompt_tokens": getattr(usage, "input_tokens", 0) or 0,
         "completion_tokens": getattr(usage, "output_tokens", 0) or 0,
-        "total_tokens": getattr(usage, "total_tokens", 0) or 0,
     }
+    total_tokens = getattr(usage, "total_tokens", None)
+    if total_tokens is not None:
+        counts["total_tokens"] = total_tokens
     details = getattr(usage, "input_tokens_details", None)
     cached_tokens = getattr(details, "cached_tokens", None)
     if cached_tokens is not None:

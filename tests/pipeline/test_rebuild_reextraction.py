@@ -12,11 +12,16 @@ from uuid import uuid4
 import numpy as np
 import pytest
 
-from lightrag import LightRAG
+from lightrag import LightRAG, QueryParam
 from lightrag.kg.shared_storage import get_namespace_data
 from lightrag.base import DocStatus
 from lightrag.constants import GRAPH_FIELD_SEP
-from lightrag.utils import EmbeddingFunc, Tokenizer, compute_mdhash_id
+from lightrag.utils import (
+    EmbeddingFunc,
+    Tokenizer,
+    compute_mdhash_id,
+    make_relation_chunk_key,
+)
 
 pytestmark = pytest.mark.offline
 
@@ -51,7 +56,7 @@ DOCS = {
     "doc-v2": "SHARED paragraph.\n\nV2OTHER paragraph.",
     "doc-v3": "V3ONLY paragraph.",
     "doc-qa": "QUXA paragraph.",
-    "doc-qb": "QUXB paragraph.",
+    "doc-qb": "QUXB paragraph one.\n\nQUXB paragraph two.",
 }
 
 
@@ -487,24 +492,96 @@ async def test_name_drift_is_reported_and_recovered_by_reprocessing(tmp_path):
         await rag.finalize_storages()
 
 
+@pytest.mark.parametrize(
+    ("relation_cap", "entity_cap", "legacy_tracking"),
+    [(1, 3, False), (2, 3, False), (1, 1, True)],
+    ids=["whole-batch-over-cap", "part-of-batch-over-cap", "legacy-endpoint-row"],
+)
 @pytest.mark.asyncio
 async def test_entity_named_only_as_endpoint_is_resummarized_from_its_edges(
-    tmp_path,
+    tmp_path, relation_cap, entity_cap, legacy_tracking
 ):
-    """Keeping unattested objects must not stop an endpoint-only entity from
-    being rebuilt: its surviving relation records still name it, so it is
-    re-summarized from its rebuilt edges and loses the deleted text."""
-    llm = _StubLLM()
-    rag = await _make_rag(tmp_path, llm)
+    """A capped edge still supports both endpoints: deleting the older
+    document keeps the relation searchable, and deleting the last one removes
+    the relation and its endpoint-only entity."""
+    rag = await _make_rag(
+        tmp_path,
+        _StubLLM(),
+        max_source_ids_per_relation=relation_cap,
+        max_source_ids_per_entity=entity_cap,
+        source_ids_limit_method="KEEP",
+    )
     try:
         await _insert(rag, "doc-qa", "doc-qb")
+        old_chunks = list(await _chunks(rag, "doc-qa"))
+        new_chunks = set(await _chunks(rag, "doc-qb"))
+        all_chunks = set(old_chunks) | new_chunks
+        assert len(all_chunks) == 3
+        key = make_relation_chunk_key("Foo", "Qux")
+        relation_tracking = await rag.relation_chunks.get_by_id(key)
+        assert set(relation_tracking["chunk_ids"]) == all_chunks
         before = await rag.chunk_entity_relation_graph.get_node("Qux")
         assert "QUXA" in before["description"]
+        if legacy_tracking:
+            # Persist the endpoint row written by versions that skipped it at the cap.
+            assert _ids(before["source_id"]) == set(old_chunks)
+            await rag.entity_chunks.upsert(
+                {"Qux": {"chunk_ids": old_chunks, "count": 1}}
+            )
+        else:
+            endpoint_tracking = await rag.entity_chunks.get_by_id("Qux")
+            assert set(endpoint_tracking["chunk_ids"]) == all_chunks
+            assert _ids(before["source_id"]) == all_chunks
+            qux_vector = await rag.entities_vdb.get_by_id(
+                compute_mdhash_id("Qux", prefix="ent-")
+            )
+            assert qux_vector["source_id"] == before["source_id"]
+        stored_edge = await rag.chunk_entity_relation_graph.get_edge("Foo", "Qux")
+        assert len(_ids(stored_edge["source_id"])) == relation_cap
 
         await _delete_ok(rag, "doc-qa")
+        relation_tracking = await rag.relation_chunks.get_by_id(key)
+        assert relation_tracking is not None
+        assert set(relation_tracking["chunk_ids"]) == new_chunks
+        endpoint_tracking = await rag.entity_chunks.get_by_id("Qux")
+        assert endpoint_tracking is not None
+        assert set(endpoint_tracking["chunk_ids"]) == new_chunks
         qux = await rag.chunk_entity_relation_graph.get_node("Qux")
         assert qux["description"] == "Foo meets Qux in QUXB"
         assert qux["file_path"] == "doc-qb.txt"
+        if legacy_tracking:
+            # Neither a dangling reference nor a placeholder can keep the endpoint
+            # when its last real document is deleted below.
+            stale = [*relation_tracking["chunk_ids"], "missing-chunk", "UNKNOWN"]
+            await rag.relation_chunks.upsert(
+                {key: {"chunk_ids": stale, "count": len(stale)}}
+            )
+            # A migrated entity anchor omits the endpoint that the old tracking
+            # row did not attribute to this document; the relation anchor names it.
+            assert (
+                "Qux" in (await rag.full_entities.get_by_id("doc-qb"))["entity_names"]
+            )
+            await rag.full_entities.upsert(
+                {"doc-qb": {"entity_names": ["Foo"], "count": 1}}
+            )
+
+        result = await rag.aquery_data(
+            "Who meets Qux?",
+            QueryParam(mode="global", hl_keywords=["meets"], enable_rerank=False),
+        )
+        assert result["status"] == "success"
+        (edge,) = result["data"]["relationships"]
+        assert (edge["src_id"], edge["tgt_id"], edge["file_path"]) == (
+            "Foo",
+            "Qux",
+            "doc-qb.txt",
+        )
+
+        await _delete_ok(rag, "doc-qb")
+        assert await rag.chunk_entity_relation_graph.get_node("Qux") is None
+        assert await rag.chunk_entity_relation_graph.get_edge("Foo", "Qux") is None
+        assert await rag.entity_chunks.get_by_id("Qux") is None
+        assert await rag.relation_chunks.get_by_id(key) is None
     finally:
         await rag.finalize_storages()
 

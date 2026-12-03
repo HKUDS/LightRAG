@@ -1,4 +1,5 @@
 import codecs
+import json
 import sys
 import warnings
 
@@ -29,6 +30,50 @@ from lightrag.utils import (
     provider_timeout,
     wrap_embedding_func_with_attrs,
 )
+
+
+class InvalidResponseError(RuntimeError):
+    """Raised when lollms answers ``/lollms_generate`` with HTTP 200 but no completion."""
+
+
+def _raise_if_error_envelope(text: str) -> None:
+    """Raise :class:`InvalidResponseError` if a JSON body is a lollms failure.
+
+    The server sends ``{"status": false, "error": ...}`` when generation
+    raised and ``null`` when no model binding is loaded, both as HTTP 200.
+    Any other JSON is left to the caller unchanged.
+    """
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        return
+    if payload is None:
+        raise InvalidResponseError(
+            "LoLLMs server returned no completion (null body: no model binding "
+            "is loaded)"
+        )
+    if isinstance(payload, dict) and payload.get("status") is False:
+        error = payload.get("error")
+        detail = str(error).strip() if error is not None else ""
+        message = (
+            f"LoLLMs server returned an error: {detail}"
+            if detail
+            else "LoLLMs server returned an error (status=false)"
+        )
+        raise InvalidResponseError(message)
+
+
+async def _read_completion(response) -> str:
+    """Read a whole ``/lollms_generate`` body, raising on the server's failures.
+
+    Completions are ``text/plain``; only an ``application/json`` body is
+    checked, so a completion whose text looks like the error envelope is
+    returned unchanged.
+    """
+    text = await response.text()
+    if getattr(response, "content_type", None) == "application/json":
+        _raise_if_error_envelope(text)
+    return text
 
 
 @retry(
@@ -77,6 +122,14 @@ async def lollms_model_if_cache(
       other error fails on the first attempt.
     - A streaming request is not retried: its connection is opened only when
       the caller starts iterating, after this function has returned.
+
+    Server error note:
+    - lollms reports its own generation failures with HTTP 200 and a JSON
+      body (``{"status": false, "error": ...}``, or ``null`` when no model
+      binding is loaded). Both paths raise :class:`InvalidResponseError` for
+      them, a stream before yielding anything, and the error is not retried.
+      Only ``application/json`` bodies are checked: completions are
+      ``text/plain`` and are returned unchanged whatever their text.
     """
     if image_inputs:
         raise NotImplementedError(
@@ -161,6 +214,13 @@ async def lollms_model_if_cache(
                 async with session.post(
                     f"{base_url}/lollms_generate", json=request_data
                 ) as response:
+                    # A failure arrives as one small JSON body before any
+                    # chunk; check it before yielding anything.
+                    if getattr(response, "content_type", None) == "application/json":
+                        text = await _read_completion(response)
+                        if text:
+                            yield text
+                        return
                     decoder = codecs.getincrementaldecoder("utf-8")()
                     async for chunk in response.content.iter_any():
                         text = decoder.decode(chunk)
@@ -176,7 +236,7 @@ async def lollms_model_if_cache(
         async with session.post(
             f"{base_url}/lollms_generate", json=request_data
         ) as response:
-            return await response.text()
+            return await _read_completion(response)
 
 
 async def lollms_model_complete(

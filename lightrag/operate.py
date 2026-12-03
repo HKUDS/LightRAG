@@ -22,6 +22,7 @@ from lightrag.utils import (
     compute_mdhash_id,
     parse_cache_key,
     Tokenizer,
+    EmbeddingFunc,
     TokenBudgetError,
     normalize_entity_name,
     remove_spaces_next_to_chinese,
@@ -342,7 +343,10 @@ def _truncate_vdb_content(content: str, global_config: dict, content_label: str)
 
     embedding_token_limit = global_config.get("embedding_token_limit")
     tokenizer: Tokenizer | None = global_config.get("tokenizer")
-    if embedding_token_limit is None or tokenizer is None:
+    embedding_func = global_config.get("embedding_func")
+    if not isinstance(embedding_func, EmbeddingFunc):
+        embedding_func = None
+    if embedding_token_limit is None or (tokenizer is None and embedding_func is None):
         return content
 
     threshold = int(embedding_token_limit)
@@ -350,7 +354,13 @@ def _truncate_vdb_content(content: str, global_config: dict, content_label: str)
         return content
 
     try:
-        span = tokenizer.truncate_by_token_limit(content, threshold)
+        span = (
+            embedding_func.truncate_by_token_limit(content, threshold)
+            if embedding_func is not None
+            else tokenizer.truncate_by_token_limit(content, threshold)
+        )
+        if embedding_func is not None:
+            embedding_func.check_limit_risk(span.token_count)
     except TokenBudgetError as e:
         # Only possible if even the first Unicode code point can't fit the
         # embedding model's own context limit — not a real-world budget.
@@ -707,9 +717,13 @@ async def _summarize_descriptions(
 
     # Check summary token length against embedding limit
     embedding_token_limit = global_config.get("embedding_token_limit")
-    if embedding_token_limit is not None and summary:
-        tokenizer = global_config["tokenizer"]
-        summary_token_count = len(tokenizer.encode(summary))
+    if embedding_token_limit is not None and int(embedding_token_limit) > 0 and summary:
+        embedding_func = global_config.get("embedding_func")
+        summary_token_count = (
+            embedding_func.count_tokens(summary)
+            if isinstance(embedding_func, EmbeddingFunc)
+            else len(global_config["tokenizer"].encode(summary))
+        )
         threshold = int(embedding_token_limit)
 
         if summary_token_count > threshold:
@@ -3425,6 +3439,129 @@ async def _merge_edges_then_upsert(
         else:  # In FIFO mode, keep all edges - truncation happens at source_ids level only
             edges_data = list(edges_data)
 
+        async def merge_endpoints(edge_description: str, edge_file_path: str) -> None:
+            """Record the incoming chunks for each endpoint before returning the edge."""
+            entity_limit = global_config.get("max_source_ids_per_entity")
+            for name in (src_id, tgt_id):
+                existing_node = await knowledge_graph_inst.get_node(name)
+                tracking_changed = False
+                if existing_node is None:
+                    endpoint_chunks = full_source_ids
+                    node_data = {
+                        "entity_id": name,
+                        "description": edge_description,
+                        "entity_type": "UNKNOWN",
+                        "file_path": edge_file_path,
+                        "created_at": int(time.time()),
+                        "truncate": "",
+                    }
+                else:
+                    node_data = existing_node
+                    row = None
+                    if entity_chunks_storage is not None:
+                        row = await entity_chunks_storage.get_by_id(name)
+                    # An empty tracking row is authoritative. Only this batch's
+                    # records attest the endpoint anew, even when the edge is capped.
+                    if has_chunk_tracking_row(row):
+                        baseline = row["chunk_ids"]
+                    else:
+                        previous = existing_node.get("source_id")
+                        baseline = previous.split(GRAPH_FIELD_SEP) if previous else []
+                    endpoint_chunks = merge_source_ids(baseline, new_source_ids)
+                    if (
+                        entity_chunks_storage is not None
+                        and endpoint_chunks != baseline
+                    ):
+                        await entity_chunks_storage.upsert(
+                            {
+                                name: {
+                                    "chunk_ids": endpoint_chunks,
+                                    "count": len(endpoint_chunks),
+                                }
+                            }
+                        )
+                        tracking_changed = True
+
+                endpoint_source_id = GRAPH_FIELD_SEP.join(
+                    apply_source_ids_limit(
+                        endpoint_chunks,
+                        entity_limit,
+                        limit_method,
+                        identifier=f"`{name}`",
+                    )
+                )
+                update_node = (
+                    existing_node is None
+                    or endpoint_source_id != existing_node.get("source_id", "")
+                )
+                if update_node:
+                    node_data = {**node_data, "source_id": endpoint_source_id}
+                    # Verify vector content before publishing the corresponding node.
+                    if entity_vdb is not None:
+                        content = _truncate_vdb_content(
+                            f"{name}\n{node_data.get('description', '')}",
+                            global_config,
+                            f"entity:{name}",
+                        )
+                        vdb_data = {
+                            compute_mdhash_id(name, prefix="ent-"): {
+                                "content": content,
+                                "entity_name": name,
+                                "source_id": endpoint_source_id,
+                                "entity_type": node_data.get("entity_type", "UNKNOWN"),
+                                "file_path": node_data.get(
+                                    "file_path", "unknown_source"
+                                ),
+                            }
+                        }
+                    await knowledge_graph_inst.upsert_node(name, node_data=node_data)
+                    if (
+                        existing_node is None
+                        and entity_chunks_storage is not None
+                        and endpoint_chunks
+                    ):
+                        await entity_chunks_storage.upsert(
+                            {
+                                name: {
+                                    "chunk_ids": endpoint_chunks,
+                                    "count": len(endpoint_chunks),
+                                }
+                            }
+                        )
+                    if entity_vdb is not None:
+                        await safe_vdb_operation_with_exception(
+                            operation=lambda payload=vdb_data: entity_vdb.upsert(
+                                payload
+                            ),
+                            operation_name="added_entity_upsert"
+                            if existing_node is None
+                            else "existing_entity_update",
+                            entity_name=f"{name} [relation:{relation_key}]",
+                            max_retries=3,
+                            retry_delay=0.1,
+                            timeout_seconds=_get_relationship_vdb_timeout_seconds(
+                                global_config
+                            ),
+                            log_start=False,
+                            success_log_threshold_seconds=5.0,
+                        )
+
+                if existing_node is None and added_entities is not None:
+                    added_entities.append(
+                        {
+                            "entity_name": name,
+                            "entity_type": "UNKNOWN",
+                            "description": edge_description,
+                            "source_id": endpoint_source_id,
+                            "file_path": edge_file_path,
+                            "created_at": node_data["created_at"],
+                        }
+                    )
+                elif existing_node is not None and (tracking_changed or update_node):
+                    message = f"Chunks appended from relation: `{name}`"
+                    logger.info(message)
+                    status_logger.log(message)
+
         # 5. Check if we need to skip summary due to source_ids limit
         if (
             limit_method == SOURCE_IDS_LIMIT_METHOD_KEEP
@@ -3436,8 +3573,11 @@ async def _merge_edges_then_upsert(
                     f"Skipped `{src_id}`~`{tgt_id}`: KEEP old chunks "
                     f"{len(existing_full_source_ids)}/{len(full_source_ids)} (limit {max_source_limit})"
                 )
-                existing_edge_data = dict(already_edge)
-                return existing_edge_data
+                await merge_endpoints(
+                    already_edge.get("description", ""),
+                    already_edge.get("file_path", ""),
+                )
+                return dict(already_edge)
             else:
                 logger.error(
                     f"Internal Error: already_node missing for `{src_id}`~`{tgt_id}`"
@@ -3658,219 +3798,7 @@ async def _merge_edges_then_upsert(
         else:
             logger.debug(status_message)
 
-        # 11. Update both graph and vector db.
-        for need_insert_id in [src_id, tgt_id]:
-            # Optimization: Use get_node instead of has_node + get_node
-            existing_node = await knowledge_graph_inst.get_node(need_insert_id)
-
-            if existing_node is None:
-                # Node doesn't exist - create new node
-                node_created_at = int(time.time())
-                node_data = {
-                    "entity_id": need_insert_id,
-                    "source_id": source_id,
-                    "description": description,
-                    "entity_type": "UNKNOWN",
-                    "file_path": file_path,
-                    "created_at": node_created_at,
-                    "truncate": "",
-                }
-
-                # Construct and verify the VDB payload BEFORE the first
-                # graph mutation: if truncation fails (a deterministic,
-                # non-retryable content-shape problem), nothing has been
-                # written yet. The actual VDB I/O call still happens after
-                # the graph write below.
-                vdb_data = None
-                if entity_vdb is not None:
-                    entity_vdb_id = compute_mdhash_id(need_insert_id, prefix="ent-")
-                    entity_content = _truncate_vdb_content(
-                        f"{need_insert_id}\n{description}",
-                        global_config,
-                        f"entity:{need_insert_id}",
-                    )
-                    vdb_data = {
-                        entity_vdb_id: {
-                            "content": entity_content,
-                            "entity_name": need_insert_id,
-                            "source_id": source_id,
-                            "entity_type": "UNKNOWN",
-                            "file_path": file_path,
-                        }
-                    }
-
-                await knowledge_graph_inst.upsert_node(
-                    need_insert_id, node_data=node_data
-                )
-
-                # Update entity_chunks_storage for the newly created entity
-                if entity_chunks_storage is not None:
-                    chunk_ids = [chunk_id for chunk_id in full_source_ids if chunk_id]
-                    if chunk_ids:
-                        await entity_chunks_storage.upsert(
-                            {
-                                need_insert_id: {
-                                    "chunk_ids": chunk_ids,
-                                    "count": len(chunk_ids),
-                                }
-                            }
-                        )
-
-                if entity_vdb is not None:
-                    await safe_vdb_operation_with_exception(
-                        operation=lambda payload=vdb_data: entity_vdb.upsert(payload),
-                        operation_name="added_entity_upsert",
-                        entity_name=f"{need_insert_id} [relation:{relation_key}]",
-                        max_retries=3,
-                        retry_delay=0.1,
-                        timeout_seconds=_get_relationship_vdb_timeout_seconds(
-                            global_config
-                        ),
-                        log_start=False,
-                        success_log_threshold_seconds=5.0,
-                    )
-
-                # Track entities added during edge processing
-                if added_entities is not None:
-                    added_entities.append(
-                        {
-                            "entity_name": need_insert_id,
-                            "entity_type": "UNKNOWN",
-                            "description": description,
-                            "source_id": source_id,
-                            "file_path": file_path,
-                            "created_at": node_created_at,
-                        }
-                    )
-            else:
-                # Node exists - update its source_ids by merging with new source_ids
-                updated = False  # Track if any update occurred
-
-                # 1. Get existing full source_ids from entity_chunks_storage
-                existing_full_source_ids = []
-                has_tracking_row = False
-                if entity_chunks_storage is not None:
-                    stored_chunks = await entity_chunks_storage.get_by_id(
-                        need_insert_id
-                    )
-                    # Row presence by schema, never list truthiness (see
-                    # has_chunk_tracking_row): a present-but-empty row is
-                    # authoritative and must NOT be reseeded from the graph
-                    # node's possibly-stale source_id.
-                    has_tracking_row = has_chunk_tracking_row(stored_chunks)
-                    if has_tracking_row:
-                        existing_full_source_ids = [
-                            chunk_id
-                            for chunk_id in stored_chunks.get("chunk_ids", [])
-                            if chunk_id
-                        ]
-
-                # If no tracking row exists at all, fall back to graph database
-                if not has_tracking_row:
-                    if existing_node.get("source_id"):
-                        existing_full_source_ids = existing_node["source_id"].split(
-                            GRAPH_FIELD_SEP
-                        )
-
-                # 2. Merge with new source_ids from this relationship
-                new_source_ids_from_relation = [
-                    chunk_id for chunk_id in source_ids if chunk_id
-                ]
-                merged_full_source_ids = merge_source_ids(
-                    existing_full_source_ids, new_source_ids_from_relation
-                )
-
-                # 3. Save merged full list to entity_chunks_storage (conditional)
-                if (
-                    entity_chunks_storage is not None
-                    and merged_full_source_ids != existing_full_source_ids
-                ):
-                    updated = True
-                    await entity_chunks_storage.upsert(
-                        {
-                            need_insert_id: {
-                                "chunk_ids": merged_full_source_ids,
-                                "count": len(merged_full_source_ids),
-                            }
-                        }
-                    )
-
-                # 4. Apply source_ids limit for graph and vector db
-                limit_method = global_config.get(
-                    "source_ids_limit_method", SOURCE_IDS_LIMIT_METHOD_KEEP
-                )
-                max_source_limit = global_config.get("max_source_ids_per_entity")
-                limited_source_ids = apply_source_ids_limit(
-                    merged_full_source_ids,
-                    max_source_limit,
-                    limit_method,
-                    identifier=f"`{need_insert_id}`",
-                )
-
-                # 5. Update graph database and vector database with limited source_ids (conditional)
-                limited_source_id_str = GRAPH_FIELD_SEP.join(limited_source_ids)
-
-                if limited_source_id_str != existing_node.get("source_id", ""):
-                    updated = True
-                    updated_node_data = {
-                        **existing_node,
-                        "source_id": limited_source_id_str,
-                    }
-
-                    # Construct and verify the VDB payload BEFORE the first
-                    # graph mutation: if truncation fails, nothing has been
-                    # written yet. The actual VDB I/O call still happens
-                    # after the graph write below.
-                    vdb_data = None
-                    if entity_vdb is not None:
-                        entity_vdb_id = compute_mdhash_id(need_insert_id, prefix="ent-")
-                        entity_content = _truncate_vdb_content(
-                            f"{need_insert_id}\n{existing_node.get('description', '')}",
-                            global_config,
-                            f"entity:{need_insert_id}",
-                        )
-                        vdb_data = {
-                            entity_vdb_id: {
-                                "content": entity_content,
-                                "entity_name": need_insert_id,
-                                "source_id": limited_source_id_str,
-                                "entity_type": existing_node.get(
-                                    "entity_type", "UNKNOWN"
-                                ),
-                                "file_path": existing_node.get(
-                                    "file_path", "unknown_source"
-                                ),
-                            }
-                        }
-
-                    await knowledge_graph_inst.upsert_node(
-                        need_insert_id, node_data=updated_node_data
-                    )
-
-                    # Update vector database
-                    if entity_vdb is not None:
-                        await safe_vdb_operation_with_exception(
-                            operation=lambda payload=vdb_data: entity_vdb.upsert(
-                                payload
-                            ),
-                            operation_name="existing_entity_update",
-                            entity_name=f"{need_insert_id} [relation:{relation_key}]",
-                            max_retries=3,
-                            retry_delay=0.1,
-                            timeout_seconds=_get_relationship_vdb_timeout_seconds(
-                                global_config
-                            ),
-                            log_start=False,
-                            success_log_threshold_seconds=5.0,
-                        )
-
-                # 6. Log once at the end if any update occurred
-                if updated:
-                    status_message = (
-                        f"Chunks appended from relation: `{need_insert_id}`"
-                    )
-                    logger.info(status_message)
-                    status_logger.log(status_message)
+        await merge_endpoints(description, file_path)
 
         edge_created_at = int(time.time())
 
@@ -5302,6 +5230,22 @@ def _drop_reasoning_only_cache_hit(
     return cached_result
 
 
+_DEFAULT_RESPONSE_TYPE = "Multiple Paragraphs"
+
+
+def _resolve_response_type(response_type: str | None) -> str:
+    """Default a blank ``response_type`` while leaving non-blank text untouched.
+
+    ``None``, ``""``, and whitespace-only strings fall back to
+    ``"Multiple Paragraphs"`` so prompt rendering, token budgeting, and
+    answer-cache keying always agree. Non-blank strings are returned verbatim
+    so existing cache entries keep hitting.
+    """
+    if isinstance(response_type, str) and response_type.strip():
+        return response_type
+    return _DEFAULT_RESPONSE_TYPE
+
+
 async def kg_query(
     query: str,
     knowledge_graph_inst: BaseGraphStorage,
@@ -5429,11 +5373,7 @@ async def kg_query(
         global_config.get("user_prompt_prefix", ""),
         query_param.disable_user_prompt_prefix,
     )
-    response_type = (
-        query_param.response_type
-        if query_param.response_type
-        else "Multiple Paragraphs"
-    )
+    response_type = _resolve_response_type(query_param.response_type)
 
     # Build system prompt
     sys_prompt_temp = system_prompt if system_prompt else PROMPTS["rag_response"]
@@ -5494,7 +5434,11 @@ async def kg_query(
         _ANSWER_CACHE_POLICY_VERSION,
         query_param.mode,
         query,
-        query_param.response_type,
+        # The defaulted value the prompt renders, so a blank response_type
+        # shares the default's entries and no longer serves answers cached
+        # while the sent prompt carried a whitespace-only value. A non-blank
+        # value is unchanged, so existing entries keep hitting.
+        response_type,
         query_param.top_k,
         query_param.chunk_top_k,
         query_param.max_entity_tokens,
@@ -6606,6 +6550,7 @@ def _fit_kg_context_to_total_budget(
     tokenizer = global_config["tokenizer"]
     limit = query_param.max_total_tokens
     template = system_prompt or PROMPTS["rag_response"]
+    response_type = _resolve_response_type(query_param.response_type)
     user_prompt = resolve_user_prompt(
         query_param.user_prompt,
         global_config.get("user_prompt_prefix", ""),
@@ -6650,7 +6595,7 @@ def _fit_kg_context_to_total_budget(
         )
         prompt = template.format(
             context_data=context,
-            response_type=query_param.response_type or "Multiple Paragraphs",
+            response_type=response_type,
             user_prompt=user_prompt,
         )
         fits = count_tokens(prompt) + query_tokens <= limit
@@ -6954,11 +6899,7 @@ async def _build_context_str(
         global_config.get("user_prompt_prefix", ""),
         query_param.disable_user_prompt_prefix,
     )
-    response_type = (
-        query_param.response_type
-        if query_param.response_type
-        else "Multiple Paragraphs"
-    )
+    response_type = _resolve_response_type(query_param.response_type)
 
     entities_str = "\n".join(
         json.dumps(entity, ensure_ascii=False) for entity in entities_context
@@ -8049,11 +7990,7 @@ async def naive_query(
         global_config.get("user_prompt_prefix", ""),
         query_param.disable_user_prompt_prefix,
     )
-    response_type = (
-        query_param.response_type
-        if query_param.response_type
-        else "Multiple Paragraphs"
-    )
+    response_type = _resolve_response_type(query_param.response_type)
 
     # Use the provided system prompt or default
     sys_prompt_template = (
@@ -8108,7 +8045,7 @@ async def naive_query(
     # max_total_tokens bounds naive queries the same way it bounds graph modes.
     def render_sys_prompt(context: str) -> str:
         return sys_prompt_template.format(
-            response_type=query_param.response_type,
+            response_type=response_type,
             user_prompt=effective_user_prompt.slot,
             content_data=context,
         )
@@ -8175,7 +8112,11 @@ async def naive_query(
         _ANSWER_CACHE_POLICY_VERSION,
         query_param.mode,
         query,
-        query_param.response_type,
+        # The defaulted value the prompt renders, so a blank response_type
+        # shares the default's entries and no longer serves answers cached
+        # while the sent prompt carried the raw blank value. A non-blank value
+        # is unchanged, so existing entries keep hitting.
+        response_type,
         query_param.top_k,
         query_param.chunk_top_k,
         query_param.max_entity_tokens,

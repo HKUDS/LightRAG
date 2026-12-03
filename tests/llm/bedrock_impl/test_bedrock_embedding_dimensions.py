@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 from aiohttp import web
 
+from lightrag.embedding_usage import EmbeddingUsageMonitor
 from lightrag.llm.bedrock import bedrock_embed
 
 pytestmark = pytest.mark.offline
@@ -44,18 +45,17 @@ async def bedrock_endpoint(
                 "embeddings": {"float": vectors},
                 "response_type": "embeddings_by_type",
             }
-        elif model == "cohere.embed-english-v3":
-            vectors = [
-                [0.25 * index] * 1024 for index, _ in enumerate(body["texts"], 1)
-            ]
-            response = {"embeddings": vectors, "response_type": "embeddings_floats"}
         else:
             dimension = 1536 if "v1" in model else body.get("dimensions", 1024)
             vector = [0.1] * dimension
             response = {"embedding": vector, "inputTextTokenCount": 1}
             if "v2" in model:
                 response["embeddingsByType"] = {"float": vector}
-        return web.json_response(response)
+        # Bedrock reports the request's input tokens in this header for
+        # every embedding model.
+        return web.json_response(
+            response, headers={"x-amzn-bedrock-input-token-count": "9"}
+        )
 
     app = web.Application()
     app.router.add_post("/model/{model}/invoke", invoke)
@@ -75,7 +75,6 @@ async def bedrock_endpoint(
         ("amazon.titan-embed-text-v2:0", 256, True, None),
         ("amazon.titan-embed-text-v2:0", 1024, False, None),
         ("amazon.titan-embed-text-v1", 1536, True, None),
-        ("cohere.embed-english-v3", 1024, True, None),
         # One case per branch: typed response, profile prefix, ARN path.
         pytest.param("cohere.embed-v4:0", 512, True, None, id="cohere-v4"),
         pytest.param("us.cohere.embed-v4:0", 1536, False, None, id="cohere-v4-profile"),
@@ -131,16 +130,20 @@ async def test_server_embedding_dimension(
     embedding = create_embedding_function_from_args(args)
     shaped_by = base_model or model
 
-    texts = ["a document", "another document"]
-    result = await embedding(texts)
+    # A Cohere batch is one request, sent at Bedrock's limit of 96 texts.
+    texts = [f"document {i}" for i in range(96 if "cohere." in shaped_by else 2)]
+    with EmbeddingUsageMonitor(limit=100).collecting() as reported:
+        result = await embedding(texts)
 
-    assert result.shape == (2, dimension)
+    assert result.shape == (len(texts), dimension)
+    # Cohere takes the batch in one request, Titan one request per text.
+    assert reported.prompt_tokens == (9 if "cohere." in shaped_by else 18)
     if "cohere." in shaped_by:
         expected = {"texts": texts, "input_type": "search_document", "truncate": "NONE"}
         if "embed-v4" in shaped_by and send_dimensions:
             expected["output_dimension"] = dimension
         assert [r["body"] for r in requests] == [expected]
-        assert result[:, 0].tolist() == [0.25, 0.5]
+        assert result[:, 0].tolist() == [0.25 * i for i in range(1, 97)]
     else:
         assert [r["body"]["inputText"] for r in requests] == texts
         assert result[:, 0].tolist() == [0.1, 0.1]

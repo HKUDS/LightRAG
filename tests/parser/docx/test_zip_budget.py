@@ -973,6 +973,11 @@ _OVER_BUDGET = 16 * 1024 * 1024 + 1
             id="legacy-gridSpan",
         ),
         pytest.param(_extract_native, _merged_table(200_000, 90), id="native-merge"),
+        pytest.param(
+            _extract_native,
+            _table(f"<w:tr><w:tc>{_merged_table(100_000, 99) * 2}<w:p/></w:tc></w:tr>"),
+            id="native-nested",
+        ),
     ],
 )
 def test_table_expansion_over_budget_is_refused(tmp_path, extract, body_xml):

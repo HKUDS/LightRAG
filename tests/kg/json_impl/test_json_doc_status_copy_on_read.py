@@ -29,8 +29,9 @@ def setup_shared_data():
     finalize_share_data()
 
 
+@pytest.mark.parametrize("read", ["get_by_id", "get_by_id_strict"])
 @pytest.mark.asyncio
-async def test_get_by_id_returns_copy(tmp_path):
+async def test_get_by_id_returns_copy(tmp_path, read):
     storage = JsonDocStatusStorage(
         namespace="doc_status",
         workspace="test",
@@ -49,7 +50,7 @@ async def test_get_by_id_returns_copy(tmp_path):
         }
     )
 
-    doc = await storage.get_by_id("doc1")
+    doc = await getattr(storage, read)("doc1")
     assert doc is not None
     assert doc["status"] == "pending"
 
@@ -59,7 +60,7 @@ async def test_get_by_id_returns_copy(tmp_path):
     doc["chunks_list"] = ["chunk_1"]
 
     # Verify internal storage was not mutated
-    doc_after = await storage.get_by_id_strict("doc1")
+    doc_after = await getattr(storage, read)("doc1")
     assert doc_after is not None
     assert doc_after["status"] == "pending"
     assert doc_after["metadata"]["key"] == "original"

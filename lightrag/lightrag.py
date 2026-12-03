@@ -217,6 +217,7 @@ from lightrag.utils import (
     mark_cancellation_deferred,
     TiktokenTokenizer,
     EmbeddingFunc,
+    describe_token_counter,
     always_get_an_event_loop,
     compute_mdhash_id,
     priority_limit_async_func_call,
@@ -249,6 +250,7 @@ from lightrag.types import KnowledgeGraph
 from dotenv import load_dotenv
 from lightrag.pipeline import _PipelineMixin
 from lightrag.kg.factory import get_storage_class
+from lightrag.embedding_usage import EmbeddingUsageMonitor
 from lightrag.addon_params import (
     ObservableAddonParams,
     normalize_addon_params,
@@ -771,7 +773,7 @@ _REFERENCE_CARRYING_CACHE_TYPES: frozenset[str] = frozenset({"extract"})
 QUERY_CACHE_TYPES: frozenset[str] = frozenset({"query", "keywords"})
 
 
-def _custom_kg_chunk_ids(source_id: Any) -> list[str]:
+def _real_graph_chunk_ids(source_id: Any) -> list[str]:
     """Split a stored ``source_id`` into real chunk ids, dropping the
     no-source placeholders (``UNKNOWN`` / ``manual_creation``)."""
     if not isinstance(source_id, str):
@@ -783,20 +785,15 @@ def _custom_kg_chunk_ids(source_id: Any) -> list[str]:
     ]
 
 
-def _custom_kg_tracking_baseline(stored_row: Any, existing_source_id: Any) -> list[str]:
-    """The chunk list an ``ainsert_custom_kg`` write merges its chunk into.
-
-    The tracking row is authoritative whenever it is present, even empty; the
-    graph object's ``source_id`` is the baseline only when no row exists, the
-    same order the pipeline merge and the purge read them in.
-    """
+def _tracked_chunk_ids(stored_row: Any, existing_source_id: Any) -> list[str]:
+    """Use the tracking row, including an empty one, before graph provenance."""
     if has_chunk_tracking_row(stored_row):
         return [
             chunk_id
             for chunk_id in stored_row["chunk_ids"]
             if chunk_id and chunk_id not in RELATION_NO_EVIDENCE_SOURCE_IDS
         ]
-    return _custom_kg_chunk_ids(existing_source_id)
+    return _real_graph_chunk_ids(existing_source_id)
 
 
 def _merge_custom_kg_file_paths(
@@ -1856,6 +1853,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # instance's, so every "independent" copy already shared one CoreBPE. Now
         # that the injection contract is thread safety, sharing is what it asks for.
         global_config["tokenizer"] = self.tokenizer
+        global_config["embedding_func"] = self.embedding_func
         # Same identity restoration for the extraction-quality hook, for a
         # different reason: a validator is allowed to be STATEFUL (an audit log
         # of reject reasons, say). asdict deep-copies a bound method's __self__,
@@ -2118,6 +2116,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         # Init Tokenizer
         # Post-initialization hook to handle backward compatabile tokenizer initialization based on provided parameters
+        injected_content_tokenizer = self.tokenizer
         if self.tokenizer is None:
             if self.tiktoken_model_name:
                 self.tokenizer = TiktokenTokenizer(self.tiktoken_model_name)
@@ -2155,7 +2154,6 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         # Init Embedding
         # Step 1: Capture embedding_func and max_token_size before applying rate_limit decorator
-        original_embedding_func = self.embedding_func
         embedding_max_token_size = None
         if self.embedding_func and hasattr(self.embedding_func, "max_token_size"):
             embedding_max_token_size = self.embedding_func.max_token_size
@@ -2163,11 +2161,50 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 f"Captured embedding max_token_size: {embedding_max_token_size}"
             )
         self.embedding_token_limit = embedding_max_token_size
+        if self.embedding_func is not None:
+            explicit_embedding_tokenizer = self.embedding_func.tokenizer is not None
+            if explicit_embedding_tokenizer and not (
+                embedding_max_token_size and embedding_max_token_size > 0
+            ):
+                logger.warning(
+                    "Embedding tokenizer is configured without a positive max_token_size; "
+                    "the embedding token limit is disabled."
+                )
+            embedding_counter_note = "not used (no embedding token limit)"
+            if explicit_embedding_tokenizer or (
+                embedding_max_token_size and embedding_max_token_size > 0
+            ):
+                (
+                    embedding_counter,
+                    counter_source,
+                ) = self.embedding_func._resolve_tokenizer_with_source(
+                    injected_content_tokenizer
+                )
+                has_limit = bool(
+                    embedding_max_token_size and embedding_max_token_size > 0
+                )
+                self.embedding_func = replace(
+                    self.embedding_func,
+                    tokenizer=embedding_counter,
+                    # Without a limit nothing is enforced, so nothing is checked.
+                    usage_monitor=EmbeddingUsageMonitor(
+                        embedding_max_token_size, self.embedding_func.model_name
+                    )
+                    if has_limit
+                    else None,
+                )
+                embedding_counter_note = (
+                    f"{describe_token_counter(embedding_counter)} "
+                    f"(selected by: {counter_source}), "
+                    f"limit={embedding_max_token_size if has_limit else 'none'}"
+                )
+            logger.info(
+                f"Tokenizers: content={describe_token_counter(self.tokenizer)}; "
+                f"embedding limit counter={embedding_counter_note}"
+            )
 
         # Fix global_config now
         global_config = self._build_global_config()
-        # Restore original EmbeddingFunc object (asdict converts it to dict)
-        global_config["embedding_func"] = original_embedding_func
 
         _print_config = ",\n  ".join([f"{k} = {v}" for k, v in global_config.items()])
         logger.debug(f"LightRAG init with param:\n  {_print_config}\n")
@@ -3404,21 +3441,36 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             embedding_token_limit = self.embedding_token_limit
             if embedding_token_limit is not None and embedding_token_limit <= 0:
                 embedding_token_limit = None
+            embedding = self.embedding_func
+            count_embedding_tokens = (
+                embedding.count_tokens
+                if embedding is not None
+                and (
+                    embedding.tokenizer is not self.tokenizer
+                    or embedding.document_prefix
+                )
+                else None
+            )
 
             def _count_chunk_tokens() -> dict[str, int]:
                 counts = {}
                 for chunk_id, content, _ in chunk_entries:
                     count = len(self.tokenizer.encode(content))
-                    if (
-                        embedding_token_limit is not None
-                        and count > embedding_token_limit
-                    ):
-                        raise ChunkTokenLimitExceededError(
-                            count,
-                            embedding_token_limit,
-                            chunk_preview=content,
-                            limit_name="the embedding token limit",
+                    if embedding_token_limit is not None:
+                        embedding_count = (
+                            count_embedding_tokens(content)
+                            if count_embedding_tokens is not None
+                            else count
                         )
+                        if embedding_count > embedding_token_limit:
+                            raise ChunkTokenLimitExceededError(
+                                embedding_count,
+                                embedding_token_limit,
+                                chunk_preview=content,
+                                limit_name="the embedding token limit",
+                            )
+                        if embedding is not None:
+                            embedding.check_limit_risk(embedding_count)
                     counts[chunk_id] = count
                 return counts
 
@@ -5691,9 +5743,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     def _merge_tracking(
                         stored_row: Any, stored_source_id: Any, new_ids: list[str]
                     ) -> tuple[list[str], bool]:
-                        baseline = _custom_kg_tracking_baseline(
-                            stored_row, stored_source_id
-                        )
+                        baseline = _tracked_chunk_ids(stored_row, stored_source_id)
                         full = merge_source_ids(baseline, new_ids)
                         changed = bool(full) and (
                             not has_chunk_tracking_row(stored_row) or full != baseline
@@ -5703,7 +5753,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     # Every chunk this call attributes to each entity: its own
                     # declaration first, then each relationship naming it.
                     entity_new_ids: dict[str, list[str]] = {
-                        name: _custom_kg_chunk_ids(node_data["source_id"])
+                        name: _real_graph_chunk_ids(node_data["source_id"])
                         for name, node_data in entity_nodes
                     }
                     first_relation_source: dict[str, str] = {}
@@ -5713,7 +5763,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                             relationship_data["tgt_id"],
                         ):
                             entity_new_ids.setdefault(name, []).extend(
-                                _custom_kg_chunk_ids(relationship_data["source_id"])
+                                _real_graph_chunk_ids(relationship_data["source_id"])
                             )
                             first_relation_source.setdefault(
                                 name, relationship_data["source_id"]
@@ -5813,7 +5863,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         full, changed = _merge_tracking(
                             relation_rows.get(row_key),
                             stored_edge.get("source_id") if stored_edge else None,
-                            _custom_kg_chunk_ids(relationship_data["source_id"]),
+                            _real_graph_chunk_ids(relationship_data["source_id"]),
                         )
                         if changed:
                             relation_tracking[row_key] = {
@@ -7745,6 +7795,66 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         return rebuild_report
 
+    async def _surviving_endpoint_chunks(
+        self, endpoints: set[str], deleted_chunks: set[str]
+    ) -> dict[str, list[str]]:
+        """Stored chunks that the incident edges of ``endpoints`` still cite.
+
+        A purge calls this for the entities it is about to delete: an edge
+        that keeps a live chunk needs both of its endpoints. The rule and its
+        residue are *Endpoints kept by their edges* in
+        docs/design/PurgeRecoveryContract.md.
+        """
+        incident = await self.chunk_entity_relation_graph.get_nodes_edges_batch(
+            list(endpoints)
+        )
+        pairs = sorted(
+            {tuple(sorted(pair)) for edges in incident.values() for pair in edges}
+        )
+        if not pairs:
+            return {}
+
+        tracking = await self.relation_chunks.get_by_ids(
+            [make_relation_chunk_key(src, tgt) for src, tgt in pairs]
+        )
+        # Legacy relations can have graph provenance but no tracking row.
+        # A present, empty row still wins over the graph's capped source_id.
+        untracked = [
+            {"src": src, "tgt": tgt}
+            for (src, tgt), row in zip(pairs, tracking, strict=True)
+            if not has_chunk_tracking_row(row)
+        ]
+        graph_edges = (
+            await self.chunk_entity_relation_graph.get_edges_batch(untracked)
+            if untracked
+            else {}
+        )
+        cited: dict[str, list[str]] = {}
+        for pair, row in zip(pairs, tracking, strict=True):
+            source_id = (graph_edges.get(pair) or {}).get("source_id")
+            remaining = [
+                chunk_id
+                for chunk_id in _tracked_chunk_ids(row, source_id)
+                if chunk_id not in deleted_chunks
+            ]
+            for name in endpoints.intersection(pair):
+                cited[name] = merge_source_ids(cited.get(name, []), remaining)
+
+        # A tracking row can name a chunk that is gone; only a stored chunk
+        # supports an endpoint.
+        chunk_ids = list(dict.fromkeys(c for ids in cited.values() for c in ids))
+        if not chunk_ids:
+            return {}
+        stored = await self.text_chunks.get_by_ids(chunk_ids)
+        live = {
+            chunk_id for chunk_id, chunk in zip(chunk_ids, stored, strict=True) if chunk
+        }
+        return {
+            name: kept
+            for name, ids in cited.items()
+            if (kept := [chunk_id for chunk_id in ids if chunk_id in live])
+        }
+
     async def _purge_derived_kg_contributions(
         self,
         doc_id: str,
@@ -7801,13 +7911,6 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         kept_without_source: list[str] = []
 
         try:
-            if candidate_entities is None:
-                doc_entities_data = await self.full_entities.get_by_id(doc_id)
-                candidate_entities = (
-                    doc_entities_data["entity_names"]
-                    if doc_entities_data and "entity_names" in doc_entities_data
-                    else []
-                )
             if candidate_relations is None:
                 doc_relations_data = await self.full_relations.get_by_id(doc_id)
                 candidate_relations = (
@@ -7815,6 +7918,21 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     if doc_relations_data and "relation_pairs" in doc_relations_data
                     else []
                 )
+
+            if candidate_entities is None:
+                doc_entities_data = await self.full_entities.get_by_id(doc_id)
+                entity_names = (
+                    doc_entities_data["entity_names"]
+                    if doc_entities_data and "entity_names" in doc_entities_data
+                    else []
+                )
+                # Migrated anchors can name an endpoint only in full_relations.
+                # Its own tracking still decides whether to remove or rebuild it.
+                names = dict.fromkeys(entity_names)
+                names.update(
+                    (name, None) for pair in candidate_relations for name in pair
+                )
+                candidate_entities = list(names)
 
             # Union the anchor-independent extras (order-preserving dedup).
             if extra_candidate_entities:
@@ -7934,6 +8052,18 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 ):
                     entities_to_rebuild[node_label] = remaining_sources
                     entity_chunk_updates[node_label] = remaining_sources
+
+            # Older KEEP merges recorded over-cap chunks on the edge alone.
+            # Removing its endpoint would also remove a surviving document's
+            # edge (*Endpoints kept by their edges* in
+            # docs/design/PurgeRecoveryContract.md).
+            if entities_to_delete and self.relation_chunks:
+                surviving = await self._surviving_endpoint_chunks(
+                    entities_to_delete, chunk_ids_set
+                )
+                entities_to_delete.difference_update(surviving)
+                entities_to_rebuild.update(surviving)
+                entity_chunk_updates.update(surviving)
 
             async with pipeline_status_lock:
                 log_message = (

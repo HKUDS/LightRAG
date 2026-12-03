@@ -103,15 +103,23 @@ def _patch_custom_chunk_saga(monkeypatch, rag):
     )
 
 
+@pytest.mark.parametrize(
+    "file_sources, message",
+    [
+        ([None], "valid file source"),
+        # One name in its two Unicode spellings (NFC, then NFD).
+        (["\u00e9t\u00e9.txt", "e\u0301te\u0301.txt"], "unique by filename"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_pipeline_index_texts_rejects_missing_file_sources():
+async def test_pipeline_index_texts_rejects_missing_file_sources(file_sources, message):
     rag = DummyRAG()
 
-    with pytest.raises(ValueError, match="valid file source"):
+    with pytest.raises(ValueError, match=message):
         await pipeline_index_texts(
             rag,
-            texts=["alpha"],
-            file_sources=[None],
+            texts=["alpha"] * len(file_sources),
+            file_sources=file_sources,
             track_id="track-1",
         )
 

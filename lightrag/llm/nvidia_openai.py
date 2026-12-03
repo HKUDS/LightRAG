@@ -26,6 +26,7 @@ from tenacity import (
     retry_if_exception_type,
 )
 
+from lightrag.embedding_usage import report_embedding_usage
 from lightrag.llm.openai import (
     _is_retryable_rate_limit_error,
     _is_transient_status_error,
@@ -111,6 +112,10 @@ async def nvidia_openai_embed(
             input=texts,
             encoding_format=encode,
             extra_body={"input_type": input_type, "truncate": trunc},
+        )
+        # For the embedding token counter check; a no-op unless one is running.
+        report_embedding_usage(
+            getattr(getattr(response, "usage", None), "prompt_tokens", None)
         )
         rows = response.data
         # NIM labels every row with its input position; vector stores consume

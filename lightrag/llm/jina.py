@@ -17,6 +17,7 @@ from tenacity import (
     retry_if_exception,
 )
 from lightrag.llm._aiohttp_retry import is_transient_aiohttp_error
+from lightrag.embedding_usage import report_embedding_usage
 from lightrag.utils import embedding_timeout, wrap_embedding_func_with_attrs, logger
 
 
@@ -60,6 +61,12 @@ async def fetch_data(url, headers, data, timeout=None):
                     message=f"Jina API error: {clean_error}",
                 )
             response_json = await response.json()
+            # For the embedding token counter check; a no-op unless one is running.
+            usage = response_json.get("usage")
+            if isinstance(usage, dict):
+                report_embedding_usage(
+                    usage.get("prompt_tokens") or usage.get("total_tokens")
+                )
             data_list = response_json.get("data", [])
             return data_list
 
@@ -125,6 +132,8 @@ async def jina_embed(
         A numpy array of embeddings in input order. Indexed responses are
         validated and reordered; responses without indices retain
         their response order for compatibility with custom endpoints.
+        Each row's embedding is read as base64 or a plain float list,
+        whichever a custom endpoint actually returns.
 
     Raises:
         aiohttp.ClientError: If there is a connection error with the Jina API.
@@ -198,9 +207,13 @@ async def jina_embed(
                 )
             data_list = sorted(data_list, key=lambda row: row["index"])
 
+        # A custom endpoint may ignore "embedding_type" and return plain float
+        # lists, so decode each row by its own shape.
         embeddings = np.array(
             [
-                np.frombuffer(base64.b64decode(dp["embedding"]), dtype=np.float32)
+                np.array(dp["embedding"], dtype=np.float32)
+                if isinstance(dp["embedding"], list)
+                else np.frombuffer(base64.b64decode(dp["embedding"]), dtype=np.float32)
                 for dp in data_list
             ]
         )

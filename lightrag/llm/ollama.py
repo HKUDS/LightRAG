@@ -28,6 +28,7 @@ from lightrag.api import __api_version__
 
 import numpy as np
 from typing import Any, Optional, Union
+from lightrag.embedding_usage import report_embedding_usage
 from lightrag.llm_roles import apply_llm_timeout
 from lightrag.utils import (
     embedding_timeout,
@@ -629,10 +630,12 @@ async def ollama_embed(
         if embedding_dim is not None:
             embed_kwargs["dimensions"] = embedding_dim
         data = await ollama_client.embed(**embed_kwargs)
-        if token_tracker:
-            usage_counts = _ollama_usage_counts(data)
-            if usage_counts is not None:
-                token_tracker.add_usage(usage_counts)
+        usage_counts = _ollama_usage_counts(data)
+        if token_tracker and usage_counts is not None:
+            token_tracker.add_usage(usage_counts)
+        # For the embedding token counter check; a no-op unless one is running.
+        if usage_counts is not None:
+            report_embedding_usage(usage_counts.get("prompt_tokens"))
         return np.array(data["embeddings"])
     except Exception as e:
         logger.error(f"Error in ollama_embed: {str(e)}")

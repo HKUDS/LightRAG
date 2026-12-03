@@ -28,7 +28,7 @@ import pytest
 
 from lightrag.exceptions import EmptySummaryResponseError
 from lightrag.operate import _handle_entity_relation_summary, _summarize_descriptions
-from lightrag.utils import Tokenizer, TokenizerInterface
+from lightrag.utils import EmbeddingFunc, Tokenizer, TokenizerInterface
 
 pytestmark = pytest.mark.offline
 
@@ -79,6 +79,23 @@ async def _summarize(global_config: dict, cache=None) -> str:
         ["first description", "second description"],
         global_config,
         llm_response_cache=cache,
+    )
+
+
+@pytest.mark.asyncio
+async def test_summary_warning_uses_embedding_input_count(lightrag_caplog):
+    cfg = _make_global_config("工单驳回")
+    cfg["embedding_token_limit"] = 4
+    cfg["embedding_func"] = EmbeddingFunc(
+        embedding_dim=1,
+        func=lambda: None,
+        tokenizer=cfg["tokenizer"],
+        document_prefix="D:",
+    )
+    assert await _summarize(cfg) == "工单驳回"
+    assert any(
+        "Summary tokens(6) exceeds embedding_token_limit(4)" in record.message
+        for record in lightrag_caplog.records
     )
 
 

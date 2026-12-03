@@ -70,8 +70,8 @@ Notes:
 | **working_dir** | `str` | Directory where the cache will be stored | `./rag_storage` |
 | **workspace** | str | Workspace name for data isolation between different LightRAG Instances; names starting with `$` are reserved and rejected | |
 | **kv_storage** | `str` | Storage type for documents and text chunks. Supported types: `JsonKVStorage`,`PGKVStorage`,`RedisKVStorage`,`MongoKVStorage`,`OpenSearchKVStorage` | `JsonKVStorage` |
-| **vector_storage** | `str` | Storage type for embedding vectors. Supported types: `NanoVectorDBStorage`,`PGVectorStorage`,`MilvusVectorDBStorage`,`ChromaVectorDBStorage`,`FaissVectorDBStorage`,`MongoVectorDBStorage`,`QdrantVectorDBStorage`,`OpenSearchVectorDBStorage` | `NanoVectorDBStorage` |
-| **graph_storage** | `str` | Storage type for graph edges and nodes. Supported types: `NetworkXStorage`,`Neo4JStorage`,`PGGraphStorage`,`PGTableGraphStorage`,`AGEStorage`,`OpenSearchGraphStorage` | `NetworkXStorage` |
+| **vector_storage** | `str` | Storage type for embedding vectors. Supported types: `NanoVectorDBStorage`,`PGVectorStorage`,`MilvusVectorDBStorage`,`FaissVectorDBStorage`,`MongoVectorDBStorage`,`QdrantVectorDBStorage`,`OpenSearchVectorDBStorage` | `NanoVectorDBStorage` |
+| **graph_storage** | `str` | Storage type for graph edges and nodes. Supported types: `NetworkXStorage`,`Neo4JStorage`,`PGGraphStorage`,`PGTableGraphStorage`,`MongoGraphStorage`,`MemgraphStorage`,`OpenSearchGraphStorage` | `NetworkXStorage` |
 | **doc_status_storage** | `str` | Storage type for documents process status. Supported types: `JsonDocStatusStorage`,`PGDocStatusStorage`,`MongoDocStatusStorage`,`OpenSearchDocStatusStorage` | `JsonDocStatusStorage` |
 | **config_storage** | `str` | Storage type for the server's own configuration — the per-workspace embedding baselines, in one container named in code rather than by a workspace. Supported types: `JsonKVStorage`,`PGKVStorage`,`MongoKVStorage`,`OpenSearchKVStorage`; anything else is refused at construction, by name. **Left unset it follows `kv_storage`**, which is where an existing deployment's records already are — except that a `RedisKVStorage` deployment defaults to `JsonKVStorage` with a warning, since Redis is not admitted here. Explicitly selecting Redis is still refused. The JSON backend keeps one snapshot per workspace at the fixed path `working_dir/<workspace>/kv_workspace_config.json` (`working_dir/kv_workspace_config.json` for the empty workspace); no parameter moves it, and a workspace registers itself in the group on its first start. Historical Redis configuration records are not migrated; missing baselines require a positive adoption probe or confirmed-empty data. The first `initialize_storages()` **binds** the deployment to the container it opened. The binding is recorded in `working_dir/config_storage_anchor.json` (backend type plus the container's UUID, and for JSON the registered workspaces; a fixed path). Every later start refuses another type or another UUID with a `ConfigurationIdentityError`, so changing `kv_storage` while this is unset is refused if it selects a different configuration container. Select the anchored backend explicitly, or move the container with `lightrag-migrate-config`. Deleting the anchor file is the sanctioned rebind, with every process using this `working_dir` (servers and SDK instances) stopped first: a running one never rereads the anchor, so a later start or worker respawn would bind the new selection while it keeps the old container. `working_dir` must persist whichever backends are selected. | follows `kv_storage`; JSON for Redis |
 | **chunk_token_size** | `int` | Maximum token size per chunk when splitting documents | `1200` |
@@ -79,18 +79,16 @@ Notes:
 | **embedding_chunk_overlap_token_size** | `int` | Overlap token size the embedding hard fallback borrows from the previous window when a chunk is still over the embedding model's context limit after chunking. Independent from `chunk_overlap_token_size` (some chunking strategies, e.g. V, deliberately zero that one out for unrelated reasons); `0` disables the fallback's overlap; negative values raise `ValueError` at construction. Configured by env var `EMBEDDING_CHUNK_OVERLAP_TOKEN_SIZE`. | `100` |
 | **tokenizer** | `Tokenizer` | The function used to convert text into tokens (numbers) and back using .encode() and .decode() functions following `TokenizerInterface` protocol. If you don't specify one, it will use the default Tiktoken tokenizer. An injected tokenizer must be safe to call concurrently from multiple threads and must survive `copy.deepcopy` — see [Injecting a custom tokenizer](#injecting-a-custom-tokenizer). | `TiktokenTokenizer` |
 | **tiktoken_model_name** | `str` | If you're using the default Tiktoken tokenizer, this is the name of the specific Tiktoken model to use. This setting is ignored if you provide your own tokenizer. | `gpt-4o-mini` |
-| **entity_extract_max_gleaning** | `int` | Number of loops in the entity extraction process, appending history messages | `1` |
+| **entity_extract_max_gleaning** | `int` | Number of loops in the entity extraction process, appending history messages | `1` (configured by env var MAX_GLEANING) |
 | **kg_extraction_validator** | `Callable \| None` | Optional per-chunk hook run after extraction and **before the merge**, so rejected entities/relations never enter the graph, the vector stores, or a `source_id` chain. Signature `(chunk_key, chunk_text, maybe_nodes, maybe_edges)` returning a filtered pair; sync or async. See [Extraction quality hook](#extraction-quality-hook-kg_extraction_validator). | `None` |
-| **node_embedding_algorithm** | `str` | Algorithm for node embedding (currently not used) | `node2vec` |
-| **node2vec_params** | `dict` | Parameters for node embedding | `{"dimensions": 1536,"num_walks": 10,"walk_length": 40,"window_size": 2,"iterations": 3,"random_seed": 3,}` |
-| **embedding_func** | `EmbeddingFunc` | Function to generate embedding vectors from text | `openai_embed` |
-| **embedding_batch_num** | `int` | Maximum batch size for embedding processes (multiple texts sent per batch) | `32` |
-| **embedding_func_max_async** | `int` | Maximum number of concurrent asynchronous embedding processes | `16` |
+| **embedding_func** | `EmbeddingFunc` | Function to generate embedding vectors from text. Required: there is no default | |
+| **embedding_batch_num** | `int` | Maximum batch size for embedding processes (multiple texts sent per batch) | `10` (configured by env var EMBEDDING_BATCH_NUM) |
+| **embedding_func_max_async** | `int` | Maximum number of concurrent asynchronous embedding processes | `8` (configured by env var EMBEDDING_FUNC_MAX_ASYNC) |
 | **default_embedding_timeout** | `int` | Embedding request timeout in seconds. It sizes the embedding queue (each call is capped at twice the timeout, which leaves room for a retry) and is also the client's request timeout: the bundled embedding bindings (`openai_embed`, `azure_openai_embed`, `ollama_embed`, `gemini_embed`, `bedrock_embed`, `jina_embed`, `voyageai_embed`, `zhipu_embedding`, `nvidia_openai_embed`, `lollms_embed`) read it during the call, including when they are reached through a `functools.partial` or a custom function. It is never passed to a custom `embedding_func` as an argument; one that builds its own client can read it with `lightrag.utils.embedding_timeout()`. A binding's own positive `timeout` argument takes precedence, and a `timeout` in `openai_embed`'s `client_configs` outranks the LightRAG value. `0` (or a negative value) means LightRAG sets no timeout: the queue applies no cap and the client keeps its SDK default (or the `client_configs` timeout, if one is set). | `30` (configured by env var EMBEDDING_TIMEOUT) |
-| **llm_model_func** | `callable` | Function for LLM generation | `gpt_4o_mini_complete` |
+| **llm_model_func** | `callable` | Function for LLM generation. Required: there is no default | |
 | **llm_model_name** | `str` | LLM model name for generation | `gpt-4o-mini` |
-| **summary_context_size** | `int` | Maximum tokens send to LLM to generate summaries for entity relation merging | `10000`（configured by env var SUMMARY_CONTEXT_SIZE) |
-| **summary_max_tokens** | `int` | Maximum token size for entity/relation description | `500`（configured by env var SUMMARY_MAX_TOKENS) |
+| **summary_context_size** | `int` | Maximum tokens send to LLM to generate summaries for entity relation merging | `12000`（configured by env var SUMMARY_CONTEXT_SIZE) |
+| **summary_max_tokens** | `int` | Maximum token size for entity/relation description | `1200`（configured by env var SUMMARY_MAX_TOKENS) |
 | **llm_model_max_async** | `int` | Base maximum LLM concurrency; also caps per-document chunk extraction tasks, while each entity/relation merge phase uses twice this task limit | `4`（default value changed by env var MAX_ASYNC_LLM; MAX_ASYNC is still accepted as a deprecated alias; `EXTRACT_MAX_ASYNC_LLM` can independently limit actual Extract-role requests) |
 | **llm_model_kwargs** | `dict` | Additional parameters for LLM generation. A role without its own `RoleLLMConfig(kwargs=...)` receives this dict, unless the role is cross-provider (`is_cross_provider` in its metadata, also set when a runtime update changes its binding away from `base_binding`): such a role receives no base kwargs at all. A role's own kwargs replace this dict as a whole (nothing is merged in). To count token usage, pass a `lightrag.utils.TokenTracker` here (`llm_model_kwargs={"token_tracker": tracker}`), and repeat it in every role's own kwargs (`kwargs` / `model_kwargs`), and in the kwargs of every cross-provider role; the OpenAI (incl. Azure OpenAI and OpenAI Responses), Ollama, Gemini, Anthropic, Bedrock and Zhipu provider functions add each call's usage to it. The OpenAI Chat Completions, OpenAI Responses, Gemini and Zhipu bindings also add the provider's `cached_prompt_tokens` (part of `prompt_tokens`) when the response reports it; `get_usage()` includes that key only once some call reported it. The Anthropic binding adds `cached_prompt_tokens` (cache reads) and `cache_creation_tokens` (cache writes) the same way, both part of `prompt_tokens`. It also takes `cache_system_prompt=True`, which marks the system prompt for Anthropic prompt caching; it is off by default because a cache write costs more than plain input. Set it only in the `extract` role's kwargs, where every chunk of an extraction run shares the system prompt: the query roles put the retrieved context into the system prompt, so caching it there pays for a write on every call and almost never reads it back. The Bedrock binding reports `cached_prompt_tokens` and `cache_creation_tokens` the same way: Converse reports cache reads and writes apart from `inputTokens`, and the binding adds them back into `prompt_tokens`. It takes the same `cache_system_prompt=True`, which puts a `cachePoint` after the system prompt; set it the same way, for the `extract` role only (on the API server, `EXTRACT_BEDROCK_LLM_CACHE_SYSTEM_PROMPT=true`), and only for a model that supports Bedrock prompt caching. `with tracker:` only resets the tracker and prints it on exit, it does not attach it to any call. | |
 | **default_llm_timeout** | `int` | Base LLM request timeout in seconds. A role uses it unless its `RoleLLMConfig(timeout=...)` is set. The role's effective timeout sizes its queue (each call is capped at twice the timeout, which leaves room for a retry) and is also the provider client's request timeout: the bundled `*_complete` provider wrappers read it during the role call, including when they are reached through a `functools.partial` or a custom function. It is never passed to a custom `llm_model_func` as an argument; one that calls a provider's `*_if_cache` function directly can apply it with `lightrag.llm_roles.apply_llm_timeout(kwargs)`. A `timeout` in `llm_model_kwargs`, in the role's kwargs or in `openai_client_configs` takes precedence. `0` (or a negative value) means LightRAG sets no timeout: the queue applies no cap and each provider client keeps its SDK default (for example 600 s for OpenAI, 60 s for Bedrock through botocore). | `240` (configured by env var LLM_TIMEOUT) |
@@ -259,7 +257,8 @@ class QueryParam:
     """If True, only returns the generated prompt without producing a response."""
 
     response_type: str = "Multiple Paragraphs"
-    """Defines the response format. Examples: 'Multiple Paragraphs', 'Single Paragraph', 'Bullet Points'."""
+    """Defines the response format. Examples: 'Multiple Paragraphs', 'Single Paragraph', 'Bullet Points'.
+    A blank value (None, empty or whitespace-only) falls back to 'Multiple Paragraphs'; the REST API rejects whitespace-only text instead."""
 
     stream: bool = False
     """If True, enables streaming output for real-time responses."""
@@ -652,6 +651,68 @@ async def custom_embed(texts: list[str]) -> np.ndarray:
 ```
 
 `max_token_size` declares the model's real input limit. It is what keeps an over-long text from reaching a service that would split it internally and return one vector per segment — which the return contract below rejects as a vector count mismatch.
+
+Embedding input limits use `EmbeddingFunc.count_tokens(text, context=...)`.
+Pass `EmbeddingFunc(tokenizer=...)` to choose the counter with the same specs the
+server's `EMBEDDING_TOKENIZER` takes: `tiktoken:<encoding>`,
+`tiktoken-model:<model>`, or `hf:<name>` for a model's local `tokenizer.json`
+(the `hf-tokenizer` extra). A relative `hf:` name resolves under
+`$TOKENIZER_DIR/hf/` (default `./tokenizers/hf/`), never under the working
+directory; an absolute path is used as is. The file is read locally, never
+downloaded at runtime (`lightrag-download-cache --hf-tokenizers` fetches the
+pinned `BAAI/bge-m3` file the Docker images ship), and loaded once when the
+`LightRAG` instance is built; a missing or
+unreadable file raises `ValueError` there. When a counter is needed, how to
+download the file, and the server and Docker setup are in
+[Embedding Tokenizer](./LightRAG-API-Server.md#embedding-tokenizer). The `hf:`
+counter includes the special tokens the model adds and is never capped by
+truncation settings saved in the file.
+
+An SDK caller can also pass a thread-safe, deep-copyable object with a `count(text)` method
+that counts the full text, including any special tokens added by the model.
+
+Without an explicit spec, LightRAG resolves the counter from the embedding
+model name, an explicitly supplied content tokenizer, or `cl100k_base`, in
+that order. For custom bindings, pass the same `document_prefix` and
+`query_prefix` to the wrapper that the underlying callable applies. The
+wrapper uses these values for counting. Chunk sizes, stored `tokens`, and
+LLM context budgeting continue to use the content tokenizer.
+
+The model-name and fallback steps load a `tiktoken` encoding (`cl100k_base` for
+OpenAI embedding models and for the fallback). An offline deployment needs it
+in the tiktoken cache: `lightrag-download-cache` fetches it.
+
+At startup LightRAG logs both tokenizers and how the embedding counter was
+selected (`Tokenizers: content=...; embedding limit counter=... (selected by: ...)`).
+
+When a limit is set, LightRAG also checks the counter against the token usage
+the provider reports:
+
+- After about 20,000 tokens it logs the ratio (provider tokens / local tokens)
+  once, at INFO. A ratio above 1 means the local counter under-counts.
+- It warns only when a text is actually at risk: one whose local count times
+  the worst ratio observed exceeds the limit, so the provider may reject or
+  truncate it. The warning is logged once per process, and again only if the
+  ratio gets at least 10% worse.
+- The fix for that warning is a tokenizer that matches the model. Until one is
+  configured, lower `max_token_size` (`EMBEDDING_TOKEN_LIMIT` on the API
+  server) to the model's real limit divided by the ratio in the warning: texts
+  then stay within the real limit. The warning still appears once after each
+  start, because LightRAG knows the configured limit, not the model's real
+  one, and cannot tell that it has been lowered on purpose.
+- The check only reports; it never changes the limit. It compares calls whose
+  texts are all at most half the limit, and after the first report it samples
+  one call in 16.
+
+The `openai`, `azure_openai`, `ollama`, `bedrock`, `jina`, `voyageai`, `zhipu`
+and `nvidia_openai` bindings report usage. `gemini` reports it in Vertex AI
+mode only: the Gemini Developer API returns no token count for embeddings.
+`hf`, `lollms` and `llama_index` do not report usage. A reported number that cannot be a tokenizer difference
+(a ratio outside 0.25 to 4) is logged once and not used. A custom embedding
+function takes part by calling
+`lightrag.embedding_usage.report_embedding_usage(n)` after each successful
+response, with the provider's input token count for the batch. The call is a
+no-op when nothing is collecting, so it is safe to leave in unconditionally.
 
 > **Pitfall — switching embedding models**: existing vectors do not match the new model's space, and nothing re-embeds them. Run `lightrag-rebuild-vdb` with the new embedding configuration; it drops each vector storage and rebuilds it from the knowledge graph and `text_chunks`, which are the authoritative sources. Do NOT clear the data directory — that destroys the graph the rebuild reads from. See [Switching embedding models](#switching-embedding-models).
 

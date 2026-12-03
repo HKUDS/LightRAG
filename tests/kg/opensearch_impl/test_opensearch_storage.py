@@ -286,6 +286,7 @@ def _make_client():
                 "status_counts": {"buckets": []},
                 "src": {"buckets": []},
                 "tgt": {"buckets": []},
+                "degrees": {"buckets": []},
                 "source_degrees": {"ids": {"buckets": []}},
                 "target_degrees": {"ids": {"buckets": []}},
             },
@@ -295,6 +296,20 @@ def _make_client():
     client.create_pit = AsyncMock(return_value={"pit_id": "mock_pit_id_123"})
     client.delete_pit = AsyncMock()
     return client
+
+
+def _degree_buckets(src_buckets, tgt_buckets):
+    """The `endpoints` aggregation's answer for the graph a stub describes as
+    separate source/target buckets: one bucket per entity holding undirected
+    degree, count descending. Lets a stub state the edges once and answer
+    either aggregation shape."""
+    merged: dict[str, int] = {}
+    for bucket in [*src_buckets, *tgt_buckets]:
+        merged[bucket["key"]] = merged.get(bucket["key"], 0) + bucket["doc_count"]
+    return [
+        {"key": key, "doc_count": count}
+        for key, count in sorted(merged.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
 
 
 def _mget_by_ids_side_effect(node_sources: dict[str, dict]):
@@ -2695,6 +2710,7 @@ class TestGraphStorage:
                     "status_counts": {"buckets": []},
                     "src": {"buckets": []},
                     "tgt": {"buckets": []},
+                    "degrees": {"buckets": []},
                 },
             }
         )
@@ -2747,6 +2763,13 @@ class TestGraphStorage:
             ]
             assert edge_ids[0] == edge_ids[1] == _canonical_edge_id("A", "B")
             mock_client.delete.assert_not_awaited()
+            # Every edge write carries both ids in `endpoints`, the field the
+            # degree ranking aggregates on.
+            assert [
+                c.kwargs["body"]["endpoints"]
+                for c in mock_client.index.await_args_list
+                if c.kwargs["index"] == s._edges_index
+            ] == [["A", "B"], ["B", "A"]]
 
     @pytest.mark.asyncio
     async def test_upsert_edges_batch_collapses_reciprocal_edges(
@@ -2787,6 +2810,7 @@ class TestGraphStorage:
             assert index_actions[0]["_id"] == _canonical_edge_id("A", "B")
             # last-write-wins within the batch
             assert index_actions[0]["_source"]["weight"] == "2.0"
+            assert index_actions[0]["_source"]["endpoints"] == ["B", "A"]
 
             # BOTH endpoints get a placeholder node, not just the sources: a
             # target-only endpoint would carry edges with no node document.
@@ -3534,6 +3558,15 @@ class TestGraphStorage:
                         ]
                     },
                     "tgt": {"buckets": [{"key": "A", "doc_count": 2}]},
+                    "degrees": {
+                        "buckets": _degree_buckets(
+                            [
+                                {"key": "B", "doc_count": 3},
+                                {"key": "A", "doc_count": 2},
+                            ],
+                            [{"key": "A", "doc_count": 2}],
+                        )
+                    },
                     "status_counts": {"buckets": []},
                 },
             }
@@ -3557,6 +3590,12 @@ class TestGraphStorage:
                     "aggregations": {
                         "src": {"buckets": [{"key": "A", "doc_count": 1}]},
                         "tgt": {"buckets": [{"key": "B", "doc_count": 1}]},
+                        "degrees": {
+                            "buckets": _degree_buckets(
+                                [{"key": "A", "doc_count": 1}],
+                                [{"key": "B", "doc_count": 1}],
+                            )
+                        },
                         "status_counts": {"buckets": []},
                     },
                 },
@@ -3757,14 +3796,17 @@ class TestGraphStorage:
             {
                 "source_node_id": "A",
                 "target_node_id": "B",
+                "endpoints": ["A", "B"],
                 "relationship": "knows",
                 "weight": 1.0,
+                "source_ids": ["c1"],
             },
         )
         assert edge.source == "A"
         assert edge.target == "B"
         assert edge.type == "knows"
-        assert "source_node_id" not in edge.properties
+        # Storage-internal fields stay out of the API and the WebUI edge panel.
+        assert edge.properties == {"weight": 1.0}
 
     @pytest.mark.asyncio
     async def test_bfs_subgraph_start_not_found(
@@ -3933,6 +3975,7 @@ class TestGraphPPLDetection:
                     "status_counts": {"buckets": []},
                     "src": {"buckets": []},
                     "tgt": {"buckets": []},
+                    "degrees": {"buckets": []},
                 },
             }
         )
@@ -4362,6 +4405,7 @@ class TestVectorStorage:
                     "status_counts": {"buckets": []},
                     "src": {"buckets": []},
                     "tgt": {"buckets": []},
+                    "degrees": {"buckets": []},
                 },
             }
         )
@@ -4399,6 +4443,7 @@ class TestVectorStorage:
                     "status_counts": {"buckets": []},
                     "src": {"buckets": []},
                     "tgt": {"buckets": []},
+                    "degrees": {"buckets": []},
                 },
             }
         )
@@ -4424,6 +4469,7 @@ class TestVectorStorage:
                     "status_counts": {"buckets": []},
                     "src": {"buckets": []},
                     "tgt": {"buckets": []},
+                    "degrees": {"buckets": []},
                 },
             }
         )
@@ -5819,6 +5865,7 @@ class TestGraphReadContract:
             "aggregations": {
                 "src": {"buckets": src_buckets},
                 "tgt": {"buckets": tgt_buckets},
+                "degrees": {"buckets": _degree_buckets(src_buckets, tgt_buckets)},
                 "status_counts": {"buckets": []},
             },
         }
