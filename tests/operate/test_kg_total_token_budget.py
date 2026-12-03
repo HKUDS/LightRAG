@@ -57,10 +57,10 @@ def _search(entities, relations, chunks=None):
     }
 
 
-def _prompt_tokens(context, param, config, template=TEMPLATE):
+def _prompt_tokens(context, param, config, template=TEMPLATE, response_type=None):
     prompt = template.format(
         context_data=context,
-        response_type=param.response_type,
+        response_type=param.response_type if response_type is None else response_type,
         user_prompt=resolve_user_prompt(
             param.user_prompt,
             config.get("user_prompt_prefix", ""),
@@ -239,17 +239,35 @@ async def test_only_retained_graph_records_supply_chunks(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "template", [TEMPLATE, "{context_data}{context_data}{user_prompt}"]
+    "template,response_type,expected_response_type",
+    [
+        pytest.param(
+            TEMPLATE, "Multiple Paragraphs", "Multiple Paragraphs", id="test-template"
+        ),
+        # Whitespace-only response_type must be budgeted at the defaulted text.
+        pytest.param(
+            "{context_data}{context_data}{response_type}{user_prompt}",
+            "   ",
+            "Multiple Paragraphs",
+            id="repeated-context-blank-response-type",
+        ),
+    ],
 )
-async def test_graph_only_exact_boundary_and_zero_capacity(template):
+async def test_graph_only_exact_boundary_and_zero_capacity(
+    template, response_type, expected_response_type
+):
     config = _config()
     entities = [{"entity": "Alice", "type": "person", "description": "e" * 300}]
-    param = QueryParam(max_total_tokens=10000, enable_rerank=False)
+    param = QueryParam(
+        max_total_tokens=10000, response_type=response_type, enable_rerank=False
+    )
     context, raw = await operate._build_context_str(
         entities, [], [], QUERY, param, config, system_prompt=template
     )
     assert raw["status"] == "success"
-    required = _prompt_tokens(context, param, config, template)
+    required = _prompt_tokens(
+        context, param, config, template, response_type=expected_response_type
+    )
     param.max_total_tokens = required
     same, raw = await operate._build_context_str(
         entities, [], [], QUERY, param, config, system_prompt=template

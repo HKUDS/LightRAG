@@ -5230,6 +5230,22 @@ def _drop_reasoning_only_cache_hit(
     return cached_result
 
 
+_DEFAULT_RESPONSE_TYPE = "Multiple Paragraphs"
+
+
+def _resolve_response_type(response_type: str | None) -> str:
+    """Default a blank ``response_type`` while leaving non-blank text untouched.
+
+    ``None``, ``""``, and whitespace-only strings fall back to
+    ``"Multiple Paragraphs"`` so prompt rendering, token budgeting, and
+    answer-cache keying always agree. Non-blank strings are returned verbatim
+    so existing cache entries keep hitting.
+    """
+    if isinstance(response_type, str) and response_type.strip():
+        return response_type
+    return _DEFAULT_RESPONSE_TYPE
+
+
 async def kg_query(
     query: str,
     knowledge_graph_inst: BaseGraphStorage,
@@ -5357,11 +5373,7 @@ async def kg_query(
         global_config.get("user_prompt_prefix", ""),
         query_param.disable_user_prompt_prefix,
     )
-    response_type = (
-        query_param.response_type
-        if query_param.response_type
-        else "Multiple Paragraphs"
-    )
+    response_type = _resolve_response_type(query_param.response_type)
 
     # Build system prompt
     sys_prompt_temp = system_prompt if system_prompt else PROMPTS["rag_response"]
@@ -5422,7 +5434,11 @@ async def kg_query(
         _ANSWER_CACHE_POLICY_VERSION,
         query_param.mode,
         query,
-        query_param.response_type,
+        # The defaulted value the prompt renders, so a blank response_type
+        # shares the default's entries and no longer serves answers cached
+        # while the sent prompt carried a whitespace-only value. A non-blank
+        # value is unchanged, so existing entries keep hitting.
+        response_type,
         query_param.top_k,
         query_param.chunk_top_k,
         query_param.max_entity_tokens,
@@ -6534,6 +6550,7 @@ def _fit_kg_context_to_total_budget(
     tokenizer = global_config["tokenizer"]
     limit = query_param.max_total_tokens
     template = system_prompt or PROMPTS["rag_response"]
+    response_type = _resolve_response_type(query_param.response_type)
     user_prompt = resolve_user_prompt(
         query_param.user_prompt,
         global_config.get("user_prompt_prefix", ""),
@@ -6578,7 +6595,7 @@ def _fit_kg_context_to_total_budget(
         )
         prompt = template.format(
             context_data=context,
-            response_type=query_param.response_type or "Multiple Paragraphs",
+            response_type=response_type,
             user_prompt=user_prompt,
         )
         fits = count_tokens(prompt) + query_tokens <= limit
@@ -6882,11 +6899,7 @@ async def _build_context_str(
         global_config.get("user_prompt_prefix", ""),
         query_param.disable_user_prompt_prefix,
     )
-    response_type = (
-        query_param.response_type
-        if query_param.response_type
-        else "Multiple Paragraphs"
-    )
+    response_type = _resolve_response_type(query_param.response_type)
 
     entities_str = "\n".join(
         json.dumps(entity, ensure_ascii=False) for entity in entities_context
@@ -7977,11 +7990,7 @@ async def naive_query(
         global_config.get("user_prompt_prefix", ""),
         query_param.disable_user_prompt_prefix,
     )
-    response_type = (
-        query_param.response_type
-        if query_param.response_type
-        else "Multiple Paragraphs"
-    )
+    response_type = _resolve_response_type(query_param.response_type)
 
     # Use the provided system prompt or default
     sys_prompt_template = (

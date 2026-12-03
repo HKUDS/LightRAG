@@ -75,25 +75,35 @@ async def _naive_query(
 
 
 @pytest.mark.parametrize(
-    "system_prompt,max_total_tokens",
+    "system_prompt,max_total_tokens,response_type",
     [
         # Default template: the reference list outgrows the fixed reserve.
-        (None, 4000),
+        (None, 4000, None),
         # The chunk limit counts the context once; this template sends it twice.
-        ("{content_data}\n{content_data}\n{response_type}{user_prompt}", 3000),
+        # 3,000 em spaces exhaust the 3,000-token preliminary budget if charged
+        # raw, pinning both the overhead estimate and Unicode whitespace fallback.
+        (
+            "{content_data}\n{content_data}\n{response_type}{user_prompt}",
+            3000,
+            "\u2003" * 3000,
+        ),
     ],
     ids=["long-reference-list", "context-rendered-twice"],
 )
 async def test_naive_prompt_stays_within_max_total_tokens(
-    tokenizer, system_prompt, max_total_tokens
+    tokenizer, system_prompt, max_total_tokens, response_type
 ):
     chunk_count = 20
     chunks = _chunks(chunk_count)
 
-    # A blank response_type renders the same default the overhead estimate
-    # charges, in the default template and in a caller's.
+    # A blank response_type (None or whitespace-only) renders the same default
+    # the overhead estimate charges, in the default template and in a caller's.
     result, answer_model = await _naive_query(
-        tokenizer, chunks, max_total_tokens, system_prompt, response_type=None
+        tokenizer,
+        chunks,
+        max_total_tokens,
+        system_prompt,
+        response_type=response_type,
     )
 
     assert result.content == "answer"
