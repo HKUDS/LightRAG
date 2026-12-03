@@ -26,6 +26,7 @@ from lightrag.constants import (
     PARSER_ENGINE_LEGACY,
     PARSER_ENGINE_MINERU,
     PARSER_ENGINE_NATIVE,
+    PARSER_ENGINE_PADDLEOCR_VL,
 )
 
 if TYPE_CHECKING:
@@ -262,6 +263,12 @@ _DOCLING_SUFFIXES = frozenset(
     }
 )
 
+# PaddleOCR-VL reads PDFs and page images only. The client maps these to the
+# service's fileType, so it derives its accepted set from this one.
+_PADDLEOCR_VL_SUFFIXES = frozenset(
+    {"pdf", "png", "jpg", "jpeg", "bmp", "tif", "tiff", "webp"}
+)
+
 
 _REGISTRY: dict[str, ParserSpec] = {
     PARSER_ENGINE_NATIVE: ParserSpec(
@@ -298,6 +305,15 @@ _REGISTRY: dict[str, ParserSpec] = {
         endpoint_configured=_env_endpoint_configured("DOCLING_ENDPOINT"),
         endpoint_requirement=lambda: "DOCLING_ENDPOINT",
         extra_suffixes_env="DOCLING_ADDITIONAL_SUFFIXES",
+    ),
+    PARSER_ENGINE_PADDLEOCR_VL: ParserSpec(
+        engine_name=PARSER_ENGINE_PADDLEOCR_VL,
+        impl="lightrag.parser.external.paddleocr_vl.parser:PaddleOCRVLParser",
+        suffixes=_PADDLEOCR_VL_SUFFIXES,
+        # sized by max_parallel_parse_paddleocr_vl
+        queue_group=PARSER_ENGINE_PADDLEOCR_VL,
+        endpoint_configured=_env_endpoint_configured("PADDLEOCR_VL_ENDPOINT"),
+        endpoint_requirement=lambda: "PADDLEOCR_VL_ENDPOINT",
     ),
     PARSER_ENGINE_REUSE: ParserSpec(
         engine_name=PARSER_ENGINE_REUSE,
