@@ -96,18 +96,23 @@ class NumberingResolver:
         ),
         # The Korean number formats. [MS-DOCX] "numFmt Extensions" gives the
         # first three values of each: koreanCounting U+C77C, U+C774, U+C0BC
-        # (일, 이, 삼); koreanDigital 일 / 일영 / 일영영 and koreanDigital2
-        # 一 / 一零 / 一零零 (digit by digit); koreanLegal U+D558U+B098,
-        # U+B458, U+C14B (하나, 둘, 셋). The positional counting past those
-        # (10 십, 11 십일, 20 이십) and koreanLegal's native tens words (열,
-        # 스물, ... 아흔) follow LibreOffice's i18npool tests and tables for
-        # tdf#143526, which were checked against Word.
+        # (일, 이, 삼); koreanDigital 일 / 일영 / 일영영 (digit by digit);
+        # koreanLegal U+D558U+B098, U+B458, U+C14B (하나, 둘, 셋). The
+        # positional counting past those (10 십, 11 십일, 20 이십) and
+        # koreanLegal's native tens words (열, 스물, ... 아흔) follow
+        # LibreOffice's i18npool tests and tables for tdf#143526, which were
+        # checked against Word.
+        # koreanDigital2 (一 / 一零 / 一零零) is deliberately left unmapped and
+        # renders decimal: smart_heading's classify_numbering reads CJK digits
+        # positionally in every template (一一. as 1, 一.一. as a single
+        # number, 第一零章 not at all), so its labels would corrupt the heading
+        # hierarchy that the decimal fallback keeps. ideographDigital already
+        # has that defect; map koreanDigital2 once the classifier decodes
+        # digit-by-digit labels. The Hangul formats match no pattern, so they
+        # are only left unclassified, like ganada.
         "koreanCounting": lambda n: NumberingResolver._to_korean_counting(n),
         "koreanDigital": lambda n: NumberingResolver._to_digit_by_digit(
             n, "영일이삼사오육칠팔구"
-        ),
-        "koreanDigital2": lambda n: NumberingResolver._to_digit_by_digit(
-            n, "零一二三四五六七八九"
         ),
         "koreanLegal": lambda n: NumberingResolver._to_korean_legal(n),
         "decimalEnclosedCircle": lambda n: NumberingResolver._to_enclosed_circle(n, 20),
@@ -146,9 +151,8 @@ class NumberingResolver:
     #: unimplemented for both. Per [MS-OI29500] 17.18.59 note bb Word renders
     #: koreanLegal >= 100 with the koreanCounting procedure (and per note n
     #: nothing past 9,999,999); that is left unimplemented and recorded here
-    #: rather than guessed. koreanDigital / koreanDigital2 go digit by digit
-    #: with no upper bound here, although Word renders nothing for
-    #: koreanDigital2 above 999,999 (note j) or for any format above
+    #: rather than guessed. koreanDigital goes digit by digit with no upper
+    #: bound here, although Word renders nothing for any format above
     #: 2,147,483,647 (note o) -- the same unmodelled gap ideographDigital has.
     #:
     #: This table carries the UPPER bound only; the lower one is shared by
@@ -867,12 +871,10 @@ class NumberingResolver:
     def _to_digit_by_digit(n: int, digits: str) -> str:
         """Write each decimal digit of ``n`` with ``digits[0..9]`` (10 -> 一〇).
 
-        Shared by ideographDigital and koreanDigital / koreanDigital2, which
-        differ only in their digit glyphs (koreanDigital2's zero is U+96F6 零,
-        ideographDigital's U+3007 〇). Non-positive counts fall back to decimal.
-        There is no upper bound here, but Word has one: per [MS-OI29500]
-        17.18.59 note j it renders nothing for koreanDigital2 above 999,999,
-        and per note o nothing for any format above 2,147,483,647.
+        Shared by ideographDigital and koreanDigital, which differ only in
+        their digit glyphs. Non-positive counts fall back to decimal. There is
+        no upper bound here, but Word has one: per [MS-OI29500] 17.18.59 note o
+        it renders nothing for any format above 2,147,483,647.
         """
         if n <= 0:
             return str(n)

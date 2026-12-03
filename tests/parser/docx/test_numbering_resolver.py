@@ -594,16 +594,9 @@ _COUNTING_FORMATS = (
             (89, "팔십구"),
         )
     ]
-    # koreanDigital / koreanDigital2 go digit by digit with no upper limit, so
-    # these counts put every glyph of each digit table in a label once.
-    # koreanDigital2 stays at or below 999,999, past which Word draws nothing
-    # ([MS-OI29500] 17.18.59 note j), and its zero is U+96F6 零, not
-    # ideographDigital's U+3007 〇.
-    + [
-        ("koreanDigital", 1234567890, "일이삼사오육칠팔구영"),
-        ("koreanDigital2", 120345, "一二零三四五"),
-        ("koreanDigital2", 6789, "六七八九"),
-    ]
+    # koreanDigital goes digit by digit with no upper limit, so this count
+    # puts every glyph of its digit table in a label once.
+    + [("koreanDigital", 1234567890, "일이삼사오육칠팔구영")]
     # koreanLegal 하나, 둘, 셋 counts in native Korean words: 1 has no tens
     # word and 10 no units word; the rows after them put every tens word and
     # every units word from 1 to 8 in a label once, composed as LibreOffice's
@@ -646,10 +639,12 @@ def test_unknown_format_degrades_to_decimal_but_is_reported(
 ) -> None:
     """An unknown numFmt is a legitimate OOXML value we do not implement, so the
     label still degrades to decimal — but it is recorded instead of silently
-    producing a plausible-looking wrong label."""
-    r = _fmt_resolver("vietnameseCounting")
+    producing a plausible-looking wrong label. koreanDigital2 is unmapped on
+    purpose (see FORMAT_CONVERTERS): its CJK digits would misread as
+    positional heading ordinals."""
+    r = _fmt_resolver("koreanDigital2")
     assert _label(r, 1) == "（1）"
-    assert r.unsupported_formats == {"vietnameseCounting"}
+    assert r.unsupported_formats == {"koreanDigital2"}
     assert r._warnings == {"numbering_unsupported_formats": 1}
     # Re-hitting the same format neither re-warns nor double-counts.
     assert _label(r, 2) == "（2）"
@@ -658,7 +653,7 @@ def test_unknown_format_degrades_to_decimal_but_is_reported(
     # A second unknown format bumps the count to the number of DISTINCT values.
     r.abstract_nums["10"][0]["numFmt"] = "thaiCounting"
     assert _label(r, 3) == "（3）"
-    assert r.unsupported_formats == {"vietnameseCounting", "thaiCounting"}
+    assert r.unsupported_formats == {"koreanDigital2", "thaiCounting"}
     assert r._warnings == {"numbering_unsupported_formats": 2}
     # An unmapped format is NOT also reported as out-of-range: the two branches
     # are mutually exclusive (no converter at all vs. a converter with a domain).
