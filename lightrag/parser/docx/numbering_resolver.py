@@ -77,6 +77,23 @@ class NumberingResolver:
         "taiwaneseCounting": lambda n: NumberingResolver._to_chinese(n),
         "ideographDigital": lambda n: NumberingResolver._to_ideograph_digital(n),
         "ideographTraditional": lambda n: NumberingResolver._to_heavenly_stem(n),
+        # Korean outline numbering (1. / 가. / 1) / 가) / (1) / (가) / ①) puts
+        # these between decimal levels; rendered as decimal, 가. reads 1. like
+        # its parent. Sequences per [MS-DOCX] "numFmt Extensions": ganada
+        # U+AC00, U+B098, U+B2E4, ...; chosung U+3131, U+3134, U+3137, ...
+        "ganada": lambda n: NumberingResolver._to_hangul_cycle(
+            n, "가나다라마바사아자차카타파하"
+        ),
+        "chosung": lambda n: NumberingResolver._to_hangul_cycle(
+            n, "ㄱㄴㄷㄹㅁㅂㅅㅇㅈㅊㅋㅌㅍㅎ"
+        ),
+        "decimalEnclosedCircle": lambda n: NumberingResolver._to_enclosed_circle(n, 20),
+        # Per [MS-OI29500] 17.18.59 note s, Word draws only ①-⑩ for this one
+        # and renders decimal from 11 on, so the fallback past ⑩ IS Word's
+        # rendering and needs no LIMITED_DOMAIN_FORMATS entry.
+        "decimalEnclosedCircleChinese": lambda n: NumberingResolver._to_enclosed_circle(
+            n, 10
+        ),
         "bullet": lambda n: "•",
         "none": lambda n: "",
     }
@@ -94,7 +111,13 @@ class NumberingResolver:
     #: is the evidence needed to implement the right one. The Roman cutoff is
     #: the converter's own (standard Roman numerals stop at 3999), not a
     #: rendering choice; ideographTraditional renders only the ten Heavenly
-    #: Stems, and what Word shows past 癸 is likewise unimplemented.
+    #: Stems, and what Word shows past 癸 is likewise unimplemented. So is
+    #: decimalEnclosedCircle past ⑳: ECMA-376 lets the sequence drop the circle
+    #: from 21, and [MS-OI29500] does not say what Word draws there.
+    #: ganada / chosung need no entry: Word restarts them after 14 (see
+    #: :meth:`_to_hangul_cycle`), so every positive count has a rendering.
+    #: Nor does decimalEnclosedCircleChinese, whose decimal past ⑩ is what
+    #: Word itself draws ([MS-OI29500] 17.18.59 note s).
     #:
     #: This table carries the UPPER bound only; the lower one is shared by
     #: every converter and lives in :data:`POSITIVE_DOMAIN_FORMATS`.
@@ -108,6 +131,7 @@ class NumberingResolver:
         "chineseCountingThousand": 99,
         "japaneseCounting": 99,
         "taiwaneseCounting": 99,
+        "decimalEnclosedCircle": 20,
     }
 
     #: numFmts whose converter renders from 1 upward and degrades to the decimal
@@ -715,6 +739,30 @@ class NumberingResolver:
         if not 1 <= n <= 10:
             return str(n)
         return "甲乙丙丁戊己庚辛壬癸"[n - 1]
+
+    @staticmethod
+    def _to_hangul_cycle(n: int, letters: str) -> str:
+        """Render ganada (가…하) / chosung (ㄱ…ㅎ), restarting after the 14th.
+
+        Unlike the Heavenly Stems this wraps, because Word does: the standard
+        says to repeat the character past 14 (가가), but per [MS-OI29500]
+        Part 1 Section 17.18.59 notes r and u "Word does not repeat any
+        characters for values above 14; instead it simply restarts at 1", so
+        item 15 shows 가 in Word and has to here too.
+        """
+        if n < 1:
+            return str(n)
+        return letters[(n - 1) % len(letters)]
+
+    @staticmethod
+    def _to_enclosed_circle(n: int, limit: int) -> str:
+        """Render ①… (from U+2460) for 1..``limit`` (at most 20, ⑳ U+2473) and
+        fall back to the decimal string outside it. Whether that fallback is
+        recorded is the format's :data:`LIMITED_DOMAIN_FORMATS` entry, not this
+        function's concern."""
+        if not 1 <= n <= limit:
+            return str(n)
+        return chr(0x2460 + n - 1)
 
     @staticmethod
     def _to_roman(n: int) -> str:

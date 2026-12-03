@@ -7,8 +7,9 @@ edge cases: (d) direct numId without ilvl still borrows the chain ilvl, and
 an explicit direct ilvl=0 is preserved (NOT treated as missing).
 
 Also covers numFmt rendering: the CJK counting families, the digit-by-digit
-``ideographDigital`` family (which must NOT reuse the counting converter), and
-the unknown-format and out-of-domain diagnostics. These stay at unit level
+``ideographDigital`` family (which must NOT reuse the counting converter), the
+Korean ganada / chosung / enclosed-circle formats, and the unknown-format and
+out-of-domain diagnostics. These stay at unit level
 deliberately — the resolver is the single chokepoint for every label the
 parser emits, and an end-to-end fixture would mean hand-crafting a
 numbering.xml into a .docx zip for no extra coverage of this logic.
@@ -560,6 +561,20 @@ _COUNTING_FORMATS = (
     + [
         ("ideographDigital", count, expected)
         for count, expected in ((10, "一〇"), (99, "九九"), (100, "一〇〇"))
+    ]
+    # Korean outlines (1. / 가. / 1) / 가) / (1) / (가) / ①) put a ganada
+    # level under each decimal one, so the decimal fallback rendered 가. as
+    # 1., the label of its parent level. ganada and chosung share
+    # ``_to_hangul_cycle``: ganada keeps 14 (하) and 15, where Word restarts
+    # at 가 instead of repeating (가가) per [MS-OI29500] 17.18.59 notes r / u;
+    # chosung keeps 15. ① is pinned by its row in
+    # test_count_past_a_limited_domain_is_recorded.
+    + [("ganada", 14, "하"), ("ganada", 15, "가"), ("chosung", 15, "ㄱ")]
+    # decimalEnclosedCircleChinese: Word draws ①-⑩ and then decimal
+    # ([MS-OI29500] 17.18.59 note s), so 11 renders "11" WITHOUT a diagnostic.
+    + [
+        ("decimalEnclosedCircleChinese", 10, "⑩"),
+        ("decimalEnclosedCircleChinese", 11, "11"),
     ],
 )
 def test_cjk_formats_render_in_domain_without_diagnostics(
@@ -616,6 +631,7 @@ def test_unknown_format_degrades_to_decimal_but_is_reported(
         # Regression for #3934: ``(n - 1) % 10`` made item 11 render 甲 like
         # item 1.
         ("ideographTraditional", 10, "癸"),
+        ("decimalEnclosedCircle", 20, "⑳"),
     ]
     + [(num_fmt, 99, "九十九") for num_fmt in _COUNTING_FORMATS],
 )
