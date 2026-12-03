@@ -99,7 +99,7 @@
     "@types/seedrandom": "^3.0.8",
     "@vitejs/plugin-react": "^6.3.0",
     "eslint": "^10.15.0",
-    "eslint-config-prettier": "^10.1.8",
+    "eslint-config-prettier": "^10.1.9",
     "eslint-plugin-react": "^7.37.5",
     "eslint-plugin-react-hooks": "^7.1.1",
     "eslint-plugin-react-refresh": "^0.5.8",
@@ -110,7 +110,7 @@
     "tailwindcss": "^4.3.5",
     "tailwindcss-animate": "^1.0.7",
     "typescript": "~6.0.3",
-    "typescript-eslint": "^8.73.0",
-    "vite": "^8.3.8"
+    "typescript-eslint": "^8.74.0",
+    "vite": "^8.4.0"
   }
 }
