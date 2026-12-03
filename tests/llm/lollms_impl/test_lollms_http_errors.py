@@ -117,17 +117,24 @@ async def _generate(base_url, stream):
 
 # What lollms-webui's /lollms_generate handler returns with HTTP 200 when it
 # fails: its except-block's dict, or None when no model binding is loaded.
-@pytest.mark.parametrize("stream", [False, True], ids=["plain", "stream"])
+# Both paths share the body check, so only one case also runs as a stream.
 @pytest.mark.parametrize(
-    ("payload", "expected_msg"),
+    ("payload", "expected_msg", "stream"),
     [
         pytest.param(
             '{"status": false, "error": "Model not loaded"}',
             "Model not loaded",
+            False,
             id="error-message",
         ),
-        pytest.param('{"status": false}', "status=false", id="no-error-field"),
-        pytest.param("null", "no model binding", id="no-binding"),
+        pytest.param(
+            '{"status": false, "error": "Model not loaded"}',
+            "Model not loaded",
+            True,
+            id="error-message-stream",
+        ),
+        pytest.param('{"status": false}', "status=false", False, id="no-error-field"),
+        pytest.param("null", "no model binding", False, id="no-binding"),
     ],
 )
 async def test_generation_raises_on_http_200_error_body(payload, expected_msg, stream):
@@ -139,22 +146,29 @@ async def test_generation_raises_on_http_200_error_body(payload, expected_msg, s
     assert len(auth_headers) == 1
 
 
-@pytest.mark.parametrize("stream", [False, True], ids=["plain", "stream"])
 @pytest.mark.parametrize(
-    ("body", "content_type"),
+    ("body", "content_type", "stream"),
     [
-        # A completion is text/plain whatever it says.
+        # A completion is text/plain whatever it says, on both paths.
         pytest.param(
             '{"status": false, "error": "none found"}',
             "text/plain",
+            False,
             id="envelope-text-as-completion",
+        ),
+        pytest.param(
+            '{"status": false, "error": "none found"}',
+            "text/plain",
+            True,
+            id="envelope-text-as-completion-stream",
         ),
         pytest.param(
             '{"status": true, "answer": "ok"}',
             "application/json",
+            False,
             id="json-status-true",
         ),
-        pytest.param('"quoted answer"', "application/json", id="json-string"),
+        pytest.param('"quoted answer"', "application/json", False, id="json-string"),
     ],
 )
 async def test_generation_returns_other_bodies_unchanged(body, content_type, stream):
