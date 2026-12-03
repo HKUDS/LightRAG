@@ -9,6 +9,7 @@ implementation mirrors the OpenAI helpers while relying on the official
 
 from __future__ import annotations
 
+import math
 import os
 import warnings
 from collections.abc import AsyncIterator
@@ -24,6 +25,7 @@ from tenacity import (
     retry_if_exception_type,
 )
 
+from lightrag.embedding_usage import report_embedding_usage
 from lightrag.exceptions import ContentPolicyViolationError, EmptyTruncatedResponseError
 from lightrag.llm_roles import apply_llm_timeout
 from lightrag.utils import (
@@ -964,6 +966,8 @@ async def gemini_embed(
             inside a LightRAG embedding call; 0 or a negative value, or None
             outside one, keeps the SDK default.
         token_tracker: Optional token usage tracker for monitoring API usage.
+            Only Vertex AI reports embedding input tokens; in Gemini Developer
+            API mode nothing is recorded.
         context: The embedding context - "query" for search queries, "document" for indexed content.
             **IMPORTANT**: This parameter is automatically injected by the EmbeddingFunc wrapper
             when supports_asymmetric=True. Default is "document".
@@ -1052,19 +1056,44 @@ async def gemini_embed(
             f"Applied L2 normalization to {len(embeddings)} embeddings of dimension {embedding_dim}"
         )
 
-    # Track token usage if tracker is provided
-    # Note: Gemini embedding API may not provide usage metadata
-    if token_tracker and hasattr(response, "usage_metadata"):
-        counts = _usage_counts(response.usage_metadata)
-        # Embedding responses carry no completion tokens.
-        counts.pop("completion_tokens")
-        token_tracker.add_usage(counts)
+    _report_embedding_tokens(response, token_tracker)
 
     logger.debug(
         f"Generated {len(embeddings)} Gemini embeddings with dimension {embeddings.shape[1]}"
     )
 
     return embeddings
+
+
+def _embedding_input_tokens(response: Any) -> int | None:
+    """Input tokens of an embedding batch, or None when Gemini did not count them.
+
+    Only Vertex AI reports them, per embedding in ``statistics.token_count``;
+    the Gemini Developer API response carries no token count at all, and
+    ``EmbedContentResponse`` has no ``usage_metadata``. A batch in which any
+    row lacks the count is not reported: a partial sum would under-count.
+    """
+    total = 0.0
+    for item in getattr(response, "embeddings", None) or []:
+        count = getattr(getattr(item, "statistics", None), "token_count", None)
+        if isinstance(count, bool) or not isinstance(count, (int, float)):
+            return None
+        if not math.isfinite(count):
+            return None
+        total += count
+    tokens = round(total)
+    return tokens if tokens > 0 else None
+
+
+def _report_embedding_tokens(response: Any, token_tracker: Any | None) -> None:
+    """Report a Gemini embedding batch's input tokens to the tracker and monitor."""
+    tokens = _embedding_input_tokens(response)
+    if tokens is None:
+        return
+    if token_tracker:
+        token_tracker.add_usage({"prompt_tokens": tokens, "total_tokens": tokens})
+    # For the embedding token counter check; a no-op unless one is running.
+    report_embedding_usage(tokens)
 
 
 __all__ = [

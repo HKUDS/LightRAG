@@ -705,8 +705,9 @@ the provider reports:
   one call in 16.
 
 The `openai`, `azure_openai`, `ollama`, `bedrock`, `jina`, `voyageai`, `zhipu`
-and `nvidia_openai` bindings report usage; `gemini`, `hf`, `lollms` and
-`llama_index` do not. A reported number that cannot be a tokenizer difference
+and `nvidia_openai` bindings report usage. `gemini` reports it in Vertex AI
+mode only: the Gemini Developer API returns no token count for embeddings.
+`hf`, `lollms` and `llama_index` do not report usage. A reported number that cannot be a tokenizer difference
 (a ratio outside 0.25 to 4) is logged once and not used. A custom embedding
 function takes part by calling
 `lightrag.embedding_usage.report_embedding_usage(n)` after each successful
