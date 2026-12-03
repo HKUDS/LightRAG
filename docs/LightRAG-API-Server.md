@@ -217,22 +217,31 @@ Set `EMBEDDING_TOKENIZER` when the embedding model is not an OpenAI model and te
 | `tiktoken:<encoding>` | A tiktoken encoding, e.g. `tiktoken:cl100k_base`. |
 | `tiktoken-model:<model>` | The encoding tiktoken assigns to an OpenAI model name, e.g. for an Azure deployment or a proxy alias whose name tiktoken does not recognize. |
 
-`hf:` needs the `hf-tokenizer` extra (`pip install "lightrag-hku[hf-tokenizer]"`), which the `offline` extra, `make dev` and both Docker images include. LightRAG never downloads a tokenizer, so fetch the file once. Only `tokenizer.json` is needed: no model weights, `transformers` or `torch`.
+`hf:` needs the `hf-tokenizer` extra (`pip install "lightrag-hku[hf-tokenizer]"`), which the `offline` extra, `make dev` and both Docker images include. Only `tokenizer.json` is needed: no model weights, `transformers` or `torch`. The server never downloads a tokenizer at runtime.
+
+**`BAAI/bge-m3` is bundled.** Both Docker images ship its `tokenizer.json` (pinned revision, SHA-256 verified at build time), so `EMBEDDING_TOKENIZER=hf:BAAI/bge-m3` works in a container with no further setup. The XLM-R family (`multilingual-e5`, `jina-embeddings-v3`, `snowflake-arctic-embed-l-v2.0`, ...) counts within one token of it. For a source run, fetch the pinned file into `TOKENIZER_DIR` once:
 
 ```bash
-mkdir -p tokenizers/hf/BAAI/bge-m3
-hf download BAAI/bge-m3 tokenizer.json --local-dir tokenizers/hf/BAAI/bge-m3
-# or, without huggingface_hub:
-curl -L -o tokenizers/hf/BAAI/bge-m3/tokenizer.json \
-  https://huggingface.co/BAAI/bge-m3/resolve/main/tokenizer.json
+lightrag-download-cache --hf-tokenizers      # -> ./tokenizers/hf/BAAI/bge-m3/tokenizer.json
 ```
 
-Then set `EMBEDDING_TOKENIZER=hf:BAAI/bge-m3`. If your endpoint serves a specific model revision, take the file from that revision (`hf download --revision <rev>`).
+It honors `TOKENIZER_DIR` (or `--tokenizer-dir`) and `HF_ENDPOINT` for a mirror. **Any other model:** download its `tokenizer.json` yourself, from the revision your endpoint serves:
+
+```bash
+mkdir -p tokenizers/hf/mixedbread-ai/mxbai-embed-large-v1
+hf download mixedbread-ai/mxbai-embed-large-v1 tokenizer.json \
+  --local-dir tokenizers/hf/mixedbread-ai/mxbai-embed-large-v1
+# or, without huggingface_hub:
+curl -L -o tokenizers/hf/mixedbread-ai/mxbai-embed-large-v1/tokenizer.json \
+  https://huggingface.co/mixedbread-ai/mxbai-embed-large-v1/resolve/main/tokenizer.json
+```
+
+Then set `EMBEDDING_TOKENIZER=hf:mixedbread-ai/mxbai-embed-large-v1`.
 
 - A relative name is resolved under `TOKENIZER_DIR` (default `./tokenizers`), never under the working directory. Each tokenizer kind has its own subdirectory (`hf/` today).
 - The file is loaded once at startup. A missing or unreadable file stops the server, and the error names the spec and the path it tried. The startup log names the counter in use: `Tokenizers: content=...; embedding limit counter=... (selected by: ...)`.
 - Unlike the embedding model, the tokenizer can be set, changed or removed at any time. It only decides how texts are measured and split against the limit, so stored vectors stay valid and nothing needs rebuilding. Chunk sizes, the stored chunk `tokens` and LLM context budgets keep using the content tokenizer.
-- Docker: see [Embedding tokenizer files](./DockerDeployment.md#embedding-tokenizer-files).
+- Docker, including mounting a tokenizer the images do not ship: see [Embedding tokenizer files](./DockerDeployment.md#embedding-tokenizer-files).
 
 ### Create .env File With Setup Tool
 

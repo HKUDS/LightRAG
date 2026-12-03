@@ -217,22 +217,31 @@ LightRAG 默认使用对称嵌入。只有显式设置 `EMBEDDING_ASYMMETRIC=tru
 | `tiktoken:<encoding>` | tiktoken 编码，如 `tiktoken:cl100k_base`。 |
 | `tiktoken-model:<model>` | tiktoken 为某个 OpenAI 模型名分配的编码，例如 Azure 部署名或代理别名无法被 tiktoken 识别时。 |
 
-`hf:` 需要 `hf-tokenizer` extra（`pip install "lightrag-hku[hf-tokenizer]"`），`offline` extra、`make dev` 和两个 Docker 镜像都已包含。LightRAG 不会下载分词器，需要自行获取一次文件。只需要 `tokenizer.json`，不需要模型权重、`transformers` 或 `torch`。
+`hf:` 需要 `hf-tokenizer` extra（`pip install "lightrag-hku[hf-tokenizer]"`），`offline` extra、`make dev` 和两个 Docker 镜像都已包含。只需要 `tokenizer.json`，不需要模型权重、`transformers` 或 `torch`。服务器运行时不会下载分词器。
+
+**`BAAI/bge-m3` 已内置。** 两个 Docker 镜像都自带它的 `tokenizer.json`（固定版本，构建时校验 SHA-256），所以在容器里设置 `EMBEDDING_TOKENIZER=hf:BAAI/bge-m3` 即可使用，无需其它准备。XLM-R 系列模型（`multilingual-e5`、`jina-embeddings-v3`、`snowflake-arctic-embed-l-v2.0` 等）用它计数，误差不超过 1 个 token。从源码运行时，先把固定版本的文件下载到 `TOKENIZER_DIR`：
 
 ```bash
-mkdir -p tokenizers/hf/BAAI/bge-m3
-hf download BAAI/bge-m3 tokenizer.json --local-dir tokenizers/hf/BAAI/bge-m3
-# 或者不安装 huggingface_hub：
-curl -L -o tokenizers/hf/BAAI/bge-m3/tokenizer.json \
-  https://huggingface.co/BAAI/bge-m3/resolve/main/tokenizer.json
+lightrag-download-cache --hf-tokenizers      # -> ./tokenizers/hf/BAAI/bge-m3/tokenizer.json
 ```
 
-然后设置 `EMBEDDING_TOKENIZER=hf:BAAI/bge-m3`。如果你的服务端部署的是某个特定版本的模型，请使用同一版本的文件（`hf download --revision <rev>`）。
+它遵循 `TOKENIZER_DIR`（或 `--tokenizer-dir`），并支持用 `HF_ENDPOINT` 指定镜像站。**其它模型**需要自行下载 `tokenizer.json`，版本要与服务端部署的模型一致：
+
+```bash
+mkdir -p tokenizers/hf/mixedbread-ai/mxbai-embed-large-v1
+hf download mixedbread-ai/mxbai-embed-large-v1 tokenizer.json \
+  --local-dir tokenizers/hf/mixedbread-ai/mxbai-embed-large-v1
+# 或者不安装 huggingface_hub：
+curl -L -o tokenizers/hf/mixedbread-ai/mxbai-embed-large-v1/tokenizer.json \
+  https://huggingface.co/mixedbread-ai/mxbai-embed-large-v1/resolve/main/tokenizer.json
+```
+
+然后设置 `EMBEDDING_TOKENIZER=hf:mixedbread-ai/mxbai-embed-large-v1`。
 
 - 相对名称在 `TOKENIZER_DIR`（默认 `./tokenizers`）下解析，不会相对当前工作目录解析。每种分词器各有一个子目录（目前只有 `hf/`）。
 - 文件在启动时加载一次。文件缺失或无法读取时服务器会停止启动，报错中给出 spec 和尝试读取的路径。启动日志会写明实际使用的计数器：`Tokenizers: content=...; embedding limit counter=... (selected by: ...)`。
 - 与 Embedding 模型不同，分词器随时可以设置、更换或移除。它只决定文本如何按上限计数和切分，已存储的向量依然有效，不需要重建。分块大小、存储的分块 `tokens` 和 LLM 上下文预算仍使用内容分词器。
-- Docker 部署见 [Embedding tokenizer files](./DockerDeployment.md#embedding-tokenizer-files)。
+- Docker 部署，包括挂载镜像未自带的分词器，见 [Embedding tokenizer files](./DockerDeployment.md#embedding-tokenizer-files)。
 
 ### 使用 Setup 工具创建 .env 文件
 

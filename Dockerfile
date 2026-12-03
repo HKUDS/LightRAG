@@ -66,6 +66,11 @@ RUN mkdir -p /app/data/tiktoken \
     && uv run --no-sync lightrag-download-cache --cache-dir /app/data/tiktoken --spacy-dir /app/spacy_models || status=$?; \
     if [ -n "${status:-}" ] && [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; then exit "$status"; fi
 
+# Bundle the pinned Hugging Face tokenizer files (BAAI/bge-m3) so that
+# EMBEDDING_TOKENIZER=hf:BAAI/bge-m3 works without a mount. Each file is
+# verified against its pinned SHA-256; any failure fails the build.
+RUN uv run --no-sync lightrag-download-cache --tokenizer-dir /app/data/tokenizers
+
 # Install the pinned spaCy model wheels (docx smart_heading) into the venv. They
 # MUST come after the last uv sync: sync is exact and would remove packages that
 # are not in the lock.
@@ -118,6 +123,7 @@ RUN mkdir -p /app/data/rag_storage /app/data/inputs /app/data/prompts /app/data/
 
 # Copy offline cache into the newly created directory
 COPY --from=builder --chown=lightrag:lightrag /app/data/tiktoken /app/data/tiktoken
+COPY --from=builder --chown=lightrag:lightrag /app/data/tokenizers /app/data/tokenizers
 
 # Point to the prepared cache
 ENV TIKTOKEN_CACHE_DIR=/app/data/tiktoken

@@ -3067,7 +3067,9 @@ env_base_flow() {
   # writing another root would orphan files placed under that default.
   if [[ "${ENV_VALUES[EMBEDDING_TOKENIZER]:-}" == hf:* &&
         "${ENV_VALUES[EMBEDDING_TOKENIZER]#hf:}" != /* ]]; then
-    echo "  Place the tokenizer at ${ENV_VALUES[TOKENIZER_DIR]:-$DEFAULT_HOST_TOKENIZER_DIR}/hf/${ENV_VALUES[EMBEDDING_TOKENIZER]#hf:}/tokenizer.json"
+    echo "  The Docker images include hf:BAAI/bge-m3. For a source run, place the file at"
+    echo "  ${ENV_VALUES[TOKENIZER_DIR]:-$DEFAULT_HOST_TOKENIZER_DIR}/hf/${ENV_VALUES[EMBEDDING_TOKENIZER]#hf:}/tokenizer.json"
+    echo "  (lightrag-download-cache --hf-tokenizers fetches the bundled ones)."
   fi
   echo ""
 

@@ -658,7 +658,9 @@ server's `EMBEDDING_TOKENIZER` takes: `tiktoken:<encoding>`,
 (the `hf-tokenizer` extra). A relative `hf:` name resolves under
 `$TOKENIZER_DIR/hf/` (default `./tokenizers/hf/`), never under the working
 directory; an absolute path is used as is. The file is read locally, never
-downloaded, and loaded once when the `LightRAG` instance is built; a missing or
+downloaded at runtime (`lightrag-download-cache --hf-tokenizers` fetches the
+pinned `BAAI/bge-m3` file the Docker images ship), and loaded once when the
+`LightRAG` instance is built; a missing or
 unreadable file raises `ValueError` there. When a counter is needed, how to
 download the file, and the server and Docker setup are in
 [Embedding Tokenizer](./LightRAG-API-Server.md#embedding-tokenizer). The `hf:`

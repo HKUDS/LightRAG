@@ -147,35 +147,21 @@ generate_docker_compose "$REPO_ROOT/docker-compose.generated.yml\"
 
 
 @pytest.mark.parametrize(
-    ("tokenizer", "tokenizer_dir", "container_dir", "mount", "warns"),
+    ("tokenizer", "container_dir", "warns"),
     [
-        ("hf:BAAI/bge-m3", "data/tokenizers", None, "./data/tokenizers", False),
-        ("hf:BAAI/bge-m3", "/srv/tokenizers", None, "/srv/tokenizers", False),
-        ("hf:BAAI/bge-m3", "", None, "./tokenizers", False),
-        ("hf:BAAI/bge-m3", "", "/opt/local-tokenizers", "./tokenizers", False),
-        ("hf:/models/bge-m3", "", None, None, True),
-        ("tiktoken:cl100k_base", "", None, None, False),
+        ("hf:BAAI/bge-m3", None, False),
+        ("hf:BAAI/bge-m3", "/opt/local-tokenizers", False),
+        ("hf:/models/bge-m3", None, True),
+        ("tiktoken:cl100k_base", None, False),
     ],
-    ids=[
-        "relative-name-bare-dir",
-        "relative-name-absolute-dir",
-        "relative-name-default-dir",
-        "relative-name-kept-container-dir",
-        "host-path",
-        "tiktoken",
-    ],
+    ids=["relative-name", "kept-container-dir", "host-path", "tiktoken"],
 )
-def test_generate_docker_compose_mounts_the_tokenizer_root_for_relative_hf_names(
-    tmp_path: Path,
-    tokenizer: str,
-    tokenizer_dir: str,
-    container_dir: str | None,
-    mount: str | None,
-    warns: bool,
+def test_generate_docker_compose_seeds_the_tokenizer_root_without_mounting_it(
+    tmp_path: Path, tokenizer: str, container_dir: str | None, warns: bool
 ) -> None:
-    """Only a relative hf: name mounts the host TOKENIZER_DIR (default
-    ./tokenizers, as in the code) on the container root the compose file sets;
-    the mount replaces the image's directory, so nothing else adds it."""
+    """The container TOKENIZER_DIR is seeded (an operator's value kept) and no
+    tokenizer directory is mounted: a mount would hide the files the image
+    ships. Only an absolute hf: host path warns."""
     compose = ["services:", "  lightrag:", "    image: example/lightrag:test"]
     if container_dir:
         compose += ["    environment:", f'      TOKENIZER_DIR: "{container_dir}"']
@@ -186,7 +172,7 @@ source "{REPO_ROOT}/scripts/setup/setup.sh"
 REPO_ROOT="{tmp_path}"
 reset_state
 ENV_VALUES[EMBEDDING_TOKENIZER]={shlex.quote(tokenizer)}
-ENV_VALUES[TOKENIZER_DIR]={shlex.quote(tokenizer_dir)}
+ENV_VALUES[TOKENIZER_DIR]=./tokenizers
 
 generate_docker_compose "$REPO_ROOT/docker-compose.final.yml"
 """)
@@ -194,9 +180,7 @@ generate_docker_compose "$REPO_ROOT/docker-compose.final.yml"
     target = container_dir or "/app/data/tokenizers"
     assert generated.count("TOKENIZER_DIR:") == 1
     assert f'      TOKENIZER_DIR: "{target}"' in generated
-    mounts = [line for line in generated.splitlines() if "tokenizers:ro" in line]
-    expected = [f"      - {mount}:{target}:ro"] if mount else []
-    assert mounts == expected
+    assert [line for line in generated.splitlines() if "tokenizers:" in line] == []
     assert ("container cannot read" in stdout) is warns
 
 
