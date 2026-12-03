@@ -1351,10 +1351,25 @@ def _swap_leading_label(text: str | None, old: str, new: str) -> str | None:
 
 
 def _shadow_text(rec: ParagraphRecord) -> str | None:
-    """``rec.text`` with the shadow label swapped in; None when unshadowed."""
+    """``rec.text`` with the shadow label swapped in; None when unshadowed.
+
+    Only a text the shadow label turns into a numbered line is shadowed. A
+    label that reads as no numbering in decimal either (``제1장``) gains
+    nothing from the swap, and unnumbered lines are what the smart pass copies
+    into derived texts (title blocks, absorbed merge members) that have no
+    prefix to restore; such a record keeps Word's label throughout.
+    """
     if not rec.shadow_label:
         return None
-    return _swap_leading_label(rec.text, rec.label, rec.shadow_label)
+    shadow_text = _swap_leading_label(rec.text, rec.label, rec.shadow_label)
+    if shadow_text is None:
+        return None
+    from .smart_heading.guardrails import numbering_homophone_reason
+    from .smart_heading.title_block import _has_real_numbering
+
+    if not _has_real_numbering(shadow_text, numbering_homophone_reason):
+        return None
+    return shadow_text
 
 
 def _smart_heading_view(records: list[ParagraphRecord]) -> list[ParagraphRecord]:
@@ -1366,7 +1381,8 @@ def _smart_heading_view(records: list[ParagraphRecord]) -> list[ParagraphRecord]
     smart pass never writes to a record, so the originals keep Word's label
     for assembly, and :func:`_restore_display_labels` puts it back into the
     decision texts. A record whose text does not open with its label (never
-    the case for text this module built) is left unshadowed.
+    the case for text this module built), or whose shadow label does not
+    read as numbering (:func:`_shadow_text`), is left unshadowed.
     """
     view: list[ParagraphRecord] = []
     for rec in records:
@@ -1390,45 +1406,25 @@ def _smart_heading_view(records: list[ParagraphRecord]) -> list[ParagraphRecord]
 def _restore_display_labels(records: list[ParagraphRecord], smart_result) -> None:
     """Put Word's label back into the texts the smart pass took from a view.
 
-    A merged heading (``member_indices``) is the join of its members' texts,
-    and an absorbed member may carry a shadow label of its own (one that reads
-    as no numbering even in decimal, ``제1장``): when the decision text is
-    exactly that join over the view, it is rebuilt from the records. Any other
-    decision text starts as its record's text and only grows at the tail, so
-    the shadow label is still its prefix; the same holds for a retained TOC
-    line. A text that no longer opens with the shadow label is left alone and
-    keeps the shadow rendering: for a heading the content-preservation
-    guardrail then rejects the smart output and the document falls back to the
-    baseline assembly.
+    Only a numbered line is shadowed (:func:`_shadow_text`), and the smart
+    pass copies a numbered line's text to two places: its own decision, whose
+    text only ever grows at the tail (a merge appends unnumbered lines, which
+    carry no shadow), and a retained TOC line. The shadow label is therefore
+    still the prefix of both. A text that no longer opens with it is left
+    alone and keeps the shadow rendering: for a heading the
+    content-preservation guardrail then rejects the smart output and the
+    document falls back to the baseline assembly.
     """
-    from .smart_heading.title_block import _join_heading_texts
-
-    def joined(texts: list[str]) -> str:
-        out = texts[0]
-        for text in texts[1:]:
-            out = _join_heading_texts(out, text)
-        return out
-
     for decision in smart_result.decisions.values():
-        members = decision.member_indices
-        if len(members) > 1:
-            shadow_texts = [_shadow_text(records[m]) for m in members]
-            view_texts = [
-                records[m].text if shadow is None else shadow
-                for m, shadow in zip(members, shadow_texts)
-            ]
-            if any(shadow_texts) and decision.text == joined(view_texts):
-                decision.text = joined([records[m].text for m in members])
-                continue
         rec = records[decision.record_index]
-        if rec.shadow_label:
+        if _shadow_text(rec) is not None:
             decision.text = (
                 _swap_leading_label(decision.text, rec.shadow_label, rec.label)
                 or decision.text
             )
     for index, kept in list(smart_result.toc_kept_text.items()):
         rec = records[index]
-        if rec.shadow_label:
+        if _shadow_text(rec) is not None:
             smart_result.toc_kept_text[index] = (
                 _swap_leading_label(kept, rec.shadow_label, rec.label) or kept
             )

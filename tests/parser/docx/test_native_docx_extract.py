@@ -1195,10 +1195,13 @@ def test_smart_heading_view_swaps_shadow_labels_and_restore_puts_them_back() -> 
         numbered("사.", "4.", "변형"),
         # lvlText=" %1.": the read pass strips the text, not the label.
         ParagraphRecord(kind="para", text="오. 공백", label=" 오.", shadow_label=" 5."),
-        # A merge owner and the member it absorbed, whose shadow label reads
-        # as no numbering in decimal either.
-        ParagraphRecord(kind="para", text="Introduction"),
-        numbered("제일장", "제1장", "Overview"),
+        # A shadow label that reads as no numbering in decimal either: the
+        # record keeps Word's label, so a title block or a merge that copies
+        # its text has nothing to restore.
+        numbered("제일차", "제1차", "Annual Report"),
+        # lvlText="%1年度": a number the smart pass vetoes as a date phrase
+        # is no numbered line either.
+        ParagraphRecord(kind="para", text="일年度 보고", label="일", shadow_label="1"),
     ]
     view = _smart_heading_view(records)
 
@@ -1209,11 +1212,13 @@ def test_smart_heading_view_swaps_shadow_labels_and_restore_puts_them_back() -> 
         "3. 목차 항목",
         "4. 변형",
         "5. 공백",
-        "Introduction",
-        "제1장 Overview",
+        "제일차 Annual Report",
+        "일年度 보고",
     ]
     assert view[0].full_text_raw == "1. 추진 배경\nraw tail"
     assert view[2] is records[2]
+    assert view[6] is records[6]
+    assert view[7] is records[7]
     assert records[0].text == "일. 추진 배경"  # the originals are untouched
 
     result = SimpleNamespace(
@@ -1225,11 +1230,9 @@ def test_smart_heading_view_swaps_shadow_labels_and_restore_puts_them_back() -> 
             # No longer opens with the shadow label: left as it is.
             4: HeadingDecision(record_index=4, text="변형된 제목"),
             5: HeadingDecision(record_index=5, text=view[5].text),
-            6: HeadingDecision(
-                record_index=6,
-                text="Introduction 제1장 Overview",
-                member_indices=(6, 7),
-            ),
+            # Not shadowed, so a text that happens to open with the shadow
+            # label is not rewritten.
+            6: HeadingDecision(record_index=6, text="제1차 Annual Report"),
         },
         toc_kept_text={3: "3. 목차 항목"},
     )
@@ -1241,6 +1244,6 @@ def test_smart_heading_view_swaps_shadow_labels_and_restore_puts_them_back() -> 
         2: "가. 개요",
         4: "변형된 제목",
         5: "오. 공백",
-        6: "Introduction 제일장 Overview",
+        6: "제1차 Annual Report",
     }
     assert result.toc_kept_text == {3: "삼. 목차 항목"}
