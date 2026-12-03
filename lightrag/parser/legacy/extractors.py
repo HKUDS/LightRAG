@@ -168,6 +168,22 @@ def _docx_cell_text(tc, budget) -> str:
     return "\n".join(lines)
 
 
+def _escape_table_cell(text: str) -> str:
+    """Escape a DOCX or PPTX table cell so that its row stays one line.
+
+    Doubles backslashes, writes a tab as ``&emsp;&emsp;`` and every line break
+    as ``<br>``, including the ``\\v`` python-pptx reads a soft break as.
+    """
+    return (
+        text.replace("\\", "\\\\")
+        .replace("\t", "&emsp;&emsp;")
+        .replace("\r\n", "<br>")
+        .replace("\r", "<br>")
+        .replace("\n", "<br>")
+        .replace("\v", "<br>")
+    )
+
+
 def _extract_docx(file_bytes: bytes) -> str:
     """Extract DOCX content including tables in document order (synchronous)."""
     from docx import Document  # type: ignore
@@ -177,18 +193,6 @@ def _extract_docx(file_bytes: bytes) -> str:
     docx_file = BytesIO(file_bytes)
     doc = Document(docx_file)
     budget = DocxTableExpansionBudget()
-
-    def escape_cell(cell_value: str | None) -> str:
-        if cell_value is None:
-            return ""
-        text = str(cell_value)
-        return (
-            text.replace("\\", "\\\\")
-            .replace("\t", "&emsp;&emsp;")
-            .replace("\r\n", "<br>")
-            .replace("\r", "<br>")
-            .replace("\n", "<br>")
-        )
 
     content_parts = []
     in_table = False
@@ -203,7 +207,7 @@ def _extract_docx(file_bytes: bytes) -> str:
                 content_parts.append("")
             in_table = True
             for row in _docx_table_grid_rows(element, budget):
-                row_text = [escape_cell(cell) for cell in row]
+                row_text = [_escape_table_cell(cell) for cell in row]
                 if any(cell for cell in row_text):
                     content_parts.append("\t".join(row_text))
     return "\n".join(content_parts)
@@ -279,7 +283,16 @@ def _docx_table_grid_rows(tbl, budget) -> Iterator[list[str]]:
 
 
 def _extract_pptx(file_bytes: bytes) -> str:
-    """Extract PPTX text, including nested groups, in shape order (synchronous)."""
+    """Extract PPTX text and tables, including nested groups, in shape order (synchronous).
+
+    A table yields one line per row that has text, its cells joined by tabs
+    and escaped by :func:`_escape_table_cell`. A merged cell keeps its text in
+    its first cell and every cell it spans is an empty slot, so the cells after
+    it stay under their columns; text a spanned cell still carries (PowerPoint
+    hides it) is left out. Unlike the DOCX extractor, a vertically merged cell
+    is not repeated on the rows it spans: the output would then grow with the
+    row count rather than with the XML, and no budget bounds it here.
+    """
     from pptx import Presentation  # type: ignore
     from pptx.enum.shapes import MSO_SHAPE_TYPE
     from pptx.shapes.shapetree import GroupShapes, SlideShapes
@@ -292,6 +305,14 @@ def _extract_pptx(file_bytes: bytes) -> str:
             # Groups have no text of their own; their children can include groups.
             if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
                 yield from iter_text(shape.shapes)
+            elif getattr(shape, "has_table", False):
+                for row in shape.table.rows:
+                    row_text = [
+                        "" if cell.is_spanned else _escape_table_cell(cell.text)
+                        for cell in row.cells
+                    ]
+                    if any(cell for cell in row_text):
+                        yield "\t".join(row_text) + "\n"
             elif hasattr(shape, "text"):
                 yield shape.text + "\n"
 

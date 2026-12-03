@@ -412,6 +412,42 @@ def test_extract_text_pptx_preserves_grouped_text_and_order(group_depth):
     )
 
 
+@pytest.mark.offline
+def test_extract_text_pptx_extracts_tables():
+    presentation = Presentation()
+    slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+    slide.shapes.add_textbox(0, 0, Inches(2), Inches(1)).text = "Heading"
+
+    table = slide.shapes.add_table(
+        3, 3, Inches(0), Inches(1), Inches(4), Inches(2)
+    ).table
+    table.cell(0, 0).merge(table.cell(0, 1))
+    table.cell(0, 0).text = "Metric"
+    # PowerPoint hides text left in a spanned cell; it must not be extracted.
+    table.cell(0, 1).text = "hidden"
+    table.cell(0, 2).text = "Notes"
+    table.cell(1, 0).text = "Latency"
+    table.cell(1, 1).text = "12\tms"
+    table.cell(1, 2).text = "p95\np99\vtail\\ref"
+    # All-empty trailing row must not emit blank tab lines.
+
+    empty_table = slide.shapes.add_table(
+        1, 2, Inches(0), Inches(3), Inches(2), Inches(1)
+    ).table
+    empty_table.cell(0, 0).text = ""
+
+    slide.shapes.add_textbox(0, Inches(4), Inches(2), Inches(1)).text = "Footer"
+    file_bytes = BytesIO()
+    presentation.save(file_bytes)
+
+    assert extract_text(file_bytes.getvalue(), "pptx") == (
+        "Heading\n"
+        "Metric\t\tNotes\n"
+        "Latency\t12&emsp;&emsp;ms\tp95<br>p99<br>tail\\\\ref\n"
+        "Footer\n"
+    )
+
+
 def _docx_bytes(document) -> bytes:
     file_bytes = BytesIO()
     document.save(file_bytes)
