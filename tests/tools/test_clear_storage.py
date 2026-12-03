@@ -1793,10 +1793,19 @@ async def register_json_workspace(working_dir, workspace: str) -> str:
 
 
 def json_metadata_keys() -> set[str]:
-    """The identity and owner rows a registered snapshot keeps for good."""
-    from lightrag.config_store import json_shard_owner_key, storage_identity_key
+    """The identity and owner rows a registered snapshot keeps for good, plus
+    the workspace's corpus version (rewritten by a clear, never deleted)."""
+    from lightrag.config_store import (
+        corpus_version_key,
+        json_shard_owner_key,
+        storage_identity_key,
+    )
 
-    return {storage_identity_key(), json_shard_owner_key()}
+    return {
+        storage_identity_key(),
+        json_shard_owner_key(),
+        corpus_version_key("e2e"),
+    }
 
 
 def use_json_backends(monkeypatch, working_dir, inputs):

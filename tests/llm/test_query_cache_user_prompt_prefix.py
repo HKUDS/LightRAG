@@ -134,6 +134,13 @@ def _preprefix_answer_cache_key(
     no longer has. The unconditional ``kg_total_budget`` component retires
     every KG answer entry written before it; pass ``kg_total_budget=False`` to
     get the key the code before that change wrote. Naive is untouched again.
+
+    Refreshed a third time, deliberately, for the per-workspace corpus version:
+    the answer key now folds in the token an entry was written under, so every
+    entry written before the corpus version existed is unreachable. An empty
+    token is what a workspace that has never moved uses, and the test config
+    has no configuration storage, so this snapshot carries the same empty
+    component the production code uses here.
     """
     args = [
         "query-answer-cache-v2",
@@ -167,6 +174,8 @@ def _preprefix_answer_cache_key(
             args.append("\n<kg_total_budget>\n")
     args.extend(
         [
+            "\n<corpus_version>\n",
+            "",
             "\n<llm_identity>\n",
             serialize_llm_cache_identity(get_llm_cache_identity(cfg, "query")),
         ]

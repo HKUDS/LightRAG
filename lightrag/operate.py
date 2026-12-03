@@ -5185,6 +5185,41 @@ def _answer_cache_kv(
     return hashing_kv
 
 
+_CORPUS_VERSION_UNREADABLE = object()
+
+
+async def _answer_cache_corpus_version(
+    answer_cache_kv: BaseKVStorage | None, global_config: dict[str, Any]
+) -> str | object:
+    """The workspace's corpus version for this answer-cache request.
+
+    Read once, before retrieval, so the same token keys both the lookup and
+    the write. A failed read returns ``_CORPUS_VERSION_UNREADABLE``: the
+    caller must bypass the answer cache for this query rather than take the
+    empty token, which would make answers cached before the first write
+    reachable again. Keyword rows are deliberately not versioned -- they
+    depend on the query text alone.
+    """
+    if answer_cache_kv is None:
+        return CORPUS_VERSION_EMPTY_PLACEHOLDER
+    config = global_config.get("configuration_storage")
+    if config is None:
+        return CORPUS_VERSION_EMPTY_PLACEHOLDER
+    from lightrag.config_store import read_corpus_version
+
+    try:
+        return await read_corpus_version(config, global_config.get("workspace", ""))
+    except Exception as e:
+        logger.warning(
+            " == LLM cache == Could not read the corpus version; bypassing the "
+            f"query-answer cache for this request: {type(e).__name__}: {e}"
+        )
+        return _CORPUS_VERSION_UNREADABLE
+
+
+CORPUS_VERSION_EMPTY_PLACEHOLDER = ""
+
+
 def _rerank_cache_key(rerank_applied: bool, config: dict[str, Any]) -> tuple:
     """Answer-cache key components for chunk reranking; empty when none was used.
 
@@ -5298,6 +5333,22 @@ async def kg_query(
     )
     llm_cache_identity = get_llm_cache_identity(global_config, "query")
 
+    # The corpus version is read ONCE, before retrieval, and the same value
+    # keys both the lookup and the write below. A failed read bypasses the
+    # answer cache for this request; keyword extraction is unaffected.
+    answer_cache_kv = _answer_cache_kv(query_param, hashing_kv)
+    corpus_version: str = ""
+    if answer_cache_kv is not None and not (
+        query_param.only_need_context or query_param.only_need_prompt
+    ):
+        corpus_version_or_failure = await _answer_cache_corpus_version(
+            answer_cache_kv, global_config
+        )
+        if corpus_version_or_failure is _CORPUS_VERSION_UNREADABLE:
+            answer_cache_kv = None
+        else:
+            corpus_version = corpus_version_or_failure
+
     if progress_callback:
         await progress_callback(QueryProgress.EXTRACTING_KEYWORDS)
     hl_keywords, ll_keywords = await get_keywords_from_query(
@@ -5408,7 +5459,6 @@ async def kg_query(
         )
 
     # Handle cache
-    answer_cache_kv = _answer_cache_kv(query_param, hashing_kv)
     # The chunk-selection settings must be read from the STORAGE snapshot, not
     # from the `global_config` parameter, even though the two usually agree.
     # A storage captures `asdict(self)` once at construction, while `aquery`
@@ -5484,6 +5534,11 @@ async def kg_query(
             .get("rerank_applied", False),
             retrieval_config,
         ),
+        # The corpus version, so an answer computed against an older corpus is
+        # never looked up again. Keywords stay unversioned: they depend on the
+        # query text alone.
+        "\n<corpus_version>\n",
+        corpus_version,
         "\n<llm_identity>\n",
         serialize_llm_cache_identity(llm_cache_identity),
     )
@@ -5521,6 +5576,7 @@ async def kg_query(
         ):
             queryparam_dict = {
                 "answer_cache_version": _ANSWER_CACHE_POLICY_VERSION,
+                "corpus_version": corpus_version,
                 "mode": query_param.mode,
                 "response_type": query_param.response_type,
                 "top_k": query_param.top_k,
@@ -7958,6 +8014,21 @@ async def naive_query(
     )
     llm_cache_identity = get_llm_cache_identity(global_config, "query")
 
+    # Read the corpus version once, before retrieval; the same token keys the
+    # lookup and the write below. A failed read bypasses the answer cache.
+    answer_cache_kv = _answer_cache_kv(query_param, hashing_kv)
+    corpus_version: str = ""
+    if answer_cache_kv is not None and not (
+        query_param.only_need_context or query_param.only_need_prompt
+    ):
+        corpus_version_or_failure = await _answer_cache_corpus_version(
+            answer_cache_kv, global_config
+        )
+        if corpus_version_or_failure is _CORPUS_VERSION_UNREADABLE:
+            answer_cache_kv = None
+        else:
+            corpus_version = corpus_version_or_failure
+
     tokenizer: Tokenizer = global_config["tokenizer"]
     if not tokenizer:
         logger.error("Tokenizer not found in global configuration.")
@@ -8107,7 +8178,6 @@ async def naive_query(
         )
 
     # Handle cache
-    answer_cache_kv = _answer_cache_kv(query_param, hashing_kv)
     args_hash = compute_args_hash(
         _ANSWER_CACHE_POLICY_VERSION,
         query_param.mode,
@@ -8142,6 +8212,9 @@ async def naive_query(
         *(("\n<naive_total_budget>\n",) if budget_dropped_chunks else ()),
         *(("\n<system_prompt>\n", system_prompt) if system_prompt else ()),
         *_rerank_cache_key(rerank_applied, global_config),
+        # The corpus version -- see kg_query. Only the answer cache carries it.
+        "\n<corpus_version>\n",
+        corpus_version,
         "\n<llm_identity>\n",
         serialize_llm_cache_identity(llm_cache_identity),
     )
@@ -8175,6 +8248,7 @@ async def naive_query(
         ):
             queryparam_dict = {
                 "answer_cache_version": _ANSWER_CACHE_POLICY_VERSION,
+                "corpus_version": corpus_version,
                 "mode": query_param.mode,
                 "response_type": query_param.response_type,
                 "top_k": query_param.top_k,

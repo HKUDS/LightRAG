@@ -659,6 +659,7 @@ touches a row, and `tests/config_store/test_config_store.py` pins the lists.
 | `storage_identity` | server | startup, rebuild tool, clear tool, migration | startup (bind), migration (into its target) |
 | `json_shard` | server, JSON snapshots only | startup, rebuild tool, clear tool, migration | startup (registration), migration (into a JSON target); never copied out of JSON |
 | `embedding/entities`, `embedding/relationships`, `embedding/chunks` | workspace | startup, rebuild tool, clear tool, migration | startup (claim), rebuild tool (record), `/documents/clear` and clear tool (delete), migration (copy) |
+| `corpus_version` | workspace | queries, migration | insert pipeline, document deletion, `/documents/clear` and clear tool (rewrite), migration (copy) |
 
 No key is `sensitive` yet. What that flag must *do* is an open item (*Not
 implemented yet*).
@@ -991,6 +992,27 @@ start the server once, stop it and rerun the tool.
   migration's residue, and that removing the row, or discarding the target
   container, is safe.
 
+## Corpus version: the answer cache's invalidation token
+
+`<workspace>/corpus_version` holds `{"token": "<uuid4 hex>"}`. The query-answer
+cache folds the token into its key, so an answer computed against an older
+corpus is unreachable rather than cleared. An absent row is the empty token
+(a workspace that never changed since this feature landed); the row is
+rewritten, never deleted.
+
+- **Readers:** `kg_query` / `naive_query` read it once, before retrieval, and
+  use the same token for the lookup and the write. A failed read bypasses the
+  answer cache for that request and logs a warning; it is never taken for the
+  empty token. Requests that already bypass the cache (`conversation_history`,
+  context/prompt previews) do not read it. `keywords` rows are not versioned.
+- **Writers:** the insert pipeline at the end of a run that handed at least one
+  document to processing, document deletion (once per batch, once per
+  standalone), both clear paths, and migration (copied verbatim). Every writer
+  moves the token after its data is committed.
+- **Failure:** a failed write is logged at ERROR and added to the pipeline
+  history when one exists, naming `DELETE /documents/query_cache` as the
+  remedy. It does not change the operation's own outcome.
+
 ## Embedding baselines: one per vector target
 
 ```
@@ -1293,7 +1315,10 @@ drop every data storage of the workspace
 - The two callers are `/documents/clear` and `lightrag-clear-storage`.
   `/documents/clear` counts its opt-in LLM-cache drop as a data drop.
   `lightrag-clear-storage` never drops the cache.
-- The identity row is never deleted by either caller.
+- The identity row is never deleted by either caller. The corpus version row
+  is also kept: both callers rewrite it to a fresh token instead, because
+  deleting it would make answers cached before the first write reachable
+  again.
 
 ## Enumeration, and what the inventory really costs
 

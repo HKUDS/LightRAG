@@ -196,6 +196,7 @@ from lightrag.config_store import (
     resolve_config_dir,
     resolve_configuration_storage,
     warn_about_unrecorded_baselines,
+    write_corpus_version,
 )
 from lightrag.config_shards import validate_deployment_workspace
 from lightrag.exceptions import (
@@ -1849,6 +1850,14 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # that the injection contract is thread safety, sharing is what it asks for.
         global_config["tokenizer"] = self.tokenizer
         global_config["embedding_func"] = self.embedding_func
+        # The answer-cache queries read the workspace's corpus version from
+        # this storage. ``asdict`` cannot carry it (it is not a dataclass
+        # field), and during the first __post_init__ call it does not exist
+        # yet, so a missing attribute reads as ``None`` and the query uses the
+        # empty token.
+        global_config["configuration_storage"] = getattr(
+            self, "configuration_storage", None
+        )
         # Same identity restoration for the extraction-quality hook, for a
         # different reason: a validator is allowed to be STATEFUL (an audit log
         # of reject reasons, say). asdict deep-copies a bound method's __self__,
@@ -1877,6 +1886,33 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             for spec in ROLES
         }
         return global_config
+
+    async def _advance_corpus_version(
+        self, *, source: str, pipeline_status: dict[str, Any] | None = None
+    ) -> bool:
+        """Move the workspace's corpus version after a corpus change.
+
+        Called AFTER the data is committed. A failure is logged at ERROR and
+        added to the pipeline history when one is supplied, naming
+        ``DELETE /documents/query_cache`` as the remedy; it never changes the
+        operation's own outcome, which is durable by then. The next operation
+        writes a new token anyway.
+        """
+        try:
+            await write_corpus_version(
+                self.configuration_storage, self.workspace, updated_by=source
+            )
+        except Exception as e:
+            message = (
+                f"Failed to update the corpus version after {source}: "
+                f"{type(e).__name__}: {e}. Cached query answers may be stale; "
+                f"run DELETE /documents/query_cache to clear them."
+            )
+            logger.error(message)
+            if pipeline_status is not None:
+                append_pipeline_history(pipeline_status, message)
+            return False
+        return True
 
     def _build_role_llm_cache_identity(
         self, role: str, state: _RoleLLMState | None
@@ -8629,6 +8665,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     append_pipeline_history(pipeline_status, log_message)
 
                 deletion_fully_completed = True
+                if we_acquired_pipeline:
+                    from lightrag.config_store import UPDATED_BY_DELETE
+                
+                    await self._advance_corpus_version(
+                        source=UPDATED_BY_DELETE, pipeline_status=pipeline_status
+                    )
                 return DeletionResult(
                     status="success",
                     doc_id=doc_id,
@@ -8818,6 +8860,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 raise Exception(f"Failed to delete document and status: {e}") from e
 
             deletion_fully_completed = True
+            if we_acquired_pipeline:
+                from lightrag.config_store import UPDATED_BY_DELETE
+            
+                await self._advance_corpus_version(
+                    source=UPDATED_BY_DELETE, pipeline_status=pipeline_status
+                )
             return DeletionResult(
                 status="success",
                 doc_id=doc_id,
