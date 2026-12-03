@@ -2,7 +2,7 @@
 
 Starting from version v1.5.0 (currently on the dev branch), LightRAG's file processing pipeline has received a major upgrade:
 
-* Supports multiple file content extraction engines: legacy, native, mineru, docling
+* Supports multiple file content extraction engines: legacy, native, mineru, docling, paddleocr_vl
 * Supports multiple text chunking methods: Fix, Recursive, Vector, Paragraph
 * Supports disabling entity-relation extraction for individual files
 
@@ -168,8 +168,9 @@ filename.[-OPTIONS].ext
   | `native` | built-in structured extractor, fully local, no external service | `docx` / `md` / `textpack`, and you want `P` chunking or modality analysis without deploying anything |
   | `mineru` | external MinerU service | PDFs, scanned documents, and office / image formats that need layout and OCR |
   | `docling` | external docling-serve | an alternative to MinerU; the only built-in path to LaTeX equations |
+  | `paddleocr_vl` | external PaddleOCR-VL service | PDFs and page images, scanned or not: layout, tables, LaTeX formulas and pictures from one vision-language model, strong on Chinese |
 
-  Only `native`, `mineru` and `docling` write sidecars, so only they can serve the `i` / `t` / `e` options and the `P` chunker. Per-engine capabilities, configuration and deployment are in [§3](#3-file-parsing-engines).
+  Only `native`, `mineru`, `docling` and `paddleocr_vl` write sidecars, so only they can serve the `i` / `t` / `e` options and the `P` chunker. Per-engine capabilities, configuration and deployment are in [§3](#3-file-parsing-engines).
 - `OPTIONS` is a string combination of processing options, e.g., `iet`, `R!`, `P`. The options are ultimately written into `process_options` and read by subsequent pipeline stages.
 - The hyphen in `ENGINE-OPTIONS` is only used to separate the engine from the options; it is not part of the options themselves.
 - When only processing options are specified, it must be written as `[-OPTIONS]`, e.g., `[-!]`. `[abc]` without a hyphen is strictly interpreted as an engine name and will raise an error; it will not fall back to being interpreted as options.
@@ -258,7 +259,7 @@ For Server deployments, `CUSTOM_CHUNKER=<registered-name>` (or `--custom-chunker
 ### 2.7 Validation, Priority, and Fallback
 
 - `LIGHTRAG_PARSER` is strictly validated at startup: unknown content extraction engines, malformed extension syntax, explicitly using an unsupported extension, external engines missing endpoint, and illegal characters in processing options all cause startup to fail.
-- **When a wildcard rule matches a certain extension**, the engine must pass two usability checks (see `parser_routing._engine_is_usable`): (a) the engine's capability table supports that extension; (b) if it is an external engine (`mineru` / `docling`), the corresponding endpoint/token environment variable is configured. If either check fails, the rule is skipped and the next rule is matched. For example, in `*:mineru;html:docling`: MinerU does not support the `html` extension (condition a fails), so `html` continues to match `docling`; if `MINERU_API_MODE=local` but `MINERU_LOCAL_ENDPOINT` is not set, all PDFs also skip `*:mineru` and fall to the next rule (condition b fails). This behavior applies to both `LIGHTRAG_PARSER` rule matching and filename hint engine selection.
+- **When a wildcard rule matches a certain extension**, the engine must pass two usability checks (see `parser_routing._engine_is_usable`): (a) the engine's capability table supports that extension; (b) if it is an external engine (`mineru` / `docling` / `paddleocr_vl`), the corresponding endpoint/token environment variable is configured. If either check fails, the rule is skipped and the next rule is matched. For example, in `*:mineru;html:docling`: MinerU does not support the `html` extension (condition a fails), so `html` continues to match `docling`; if `MINERU_API_MODE=local` but `MINERU_LOCAL_ENDPOINT` is not set, all PDFs also skip `*:mineru` and fall to the next rule (condition b fails). This behavior applies to both `LIGHTRAG_PARSER` rule matching and filename hint engine selection.
 - Filename hints have higher priority than `LIGHTRAG_PARSER`. If the engine specified in a hint does not support that extension, the system falls back to the default rules to continue selecting an available engine.
 - If the filename hint provides a non-empty options string, the hint takes precedence; otherwise the default options of the matching item in `LIGHTRAG_PARSER` are used; if neither is provided, all defaults are used.
 - If no rule is available, the file content extraction falls back to `legacy`; if `legacy` also does not support the file extension, an error entry is added to the system and the uploaded file remains in the `INPUT` directory.
@@ -278,12 +279,13 @@ For Server deployments, `CUSTOM_CHUNKER=<registered-name>` (or `--custom-chunker
 | `native` | Built-in intelligent structured content extractor | `docx` `md` `textpack` |
 | `mineru` | External MinerU content extraction engine | `pdf` `docx` `pptx` `xlsx` `png` `jpg` `jpeg` `jp2` `webp` `gif` `bmp` (extensible, see `MINERU_ADDITIONAL_SUFFIXES`) |
 | `docling` | External Docling content extraction engine | `pdf` `docx` `pptx` `xlsx` `md` `html` `xhtml` `png` `jpg` `jpeg` `tiff` `webp` `bmp` (extensible, see `DOCLING_ADDITIONAL_SUFFIXES`) |
+| `paddleocr_vl` | External PaddleOCR-VL content extraction engine | `pdf` `png` `jpg` `jpeg` `bmp` `tif` `tiff` `webp` |
 
-`mineru` and `docling` are external content extraction engines; before enabling related rules, the services must be running first, and the corresponding endpoint/token must be configured in LightRAG.
+`mineru`, `docling` and `paddleocr_vl` are external content extraction engines; before enabling related rules, the services must be running first, and the corresponding endpoint/token must be configured in LightRAG.
 
 For both external engines the row above is the **baseline** set — what the engine handles out of the box. Their remaining input formats (legacy Office `doc` / `xls` / `ppt`, and for docling also ODF, EPUB, AsciiDoc, LaTeX, CSV, …) depend on components installed on the *service* side rather than in LightRAG — legacy Office conversion requires LibreOffice there — and for MinerU also on the active `MINERU_API_MODE`. They are therefore not advertised globally: declare what your own deployment can actually handle with `MINERU_ADDITIONAL_SUFFIXES` / `DOCLING_ADDITIONAL_SUFFIXES` (see each engine's section below and the MinerU / Docling blocks in [env.example](https://github.com/HKUDS/LightRAG/blob/main/env.example)), then route those suffixes with a `LIGHTRAG_PARSER` rule or a per-file hint — declaring a suffix alone does not make a bare `x.doc` uploadable.
 
-LightRAG caches the parsing results of the `mineru` and `docling` engines locally. Re-uploading the same file usually does not trigger the engine to re-parse the document. To delete the parse cache, you must click the "also delete file" option in the delete-file dialog of the document management interface. Modifying the endpoint addresses and effective extraction parameters of the `mineru` / `docling` engines will also invalidate the cache, causing the engine to re-parse the file content on the next upload of the same file.
+LightRAG caches the parsing results of the `mineru`, `docling` and `paddleocr_vl` engines locally. Re-uploading the same file usually does not trigger the engine to re-parse the document. To delete the parse cache, you must click the "also delete file" option in the delete-file dialog of the document management interface. Modifying the endpoint addresses and effective extraction parameters of the `mineru` / `docling` / `paddleocr_vl` engines will also invalidate the cache, causing the engine to re-parse the file content on the next upload of the same file.
 
 ### 3.2 Using the legacy Content Extractor
 
@@ -292,7 +294,7 @@ LightRAG caches the parsing results of the `mineru` and `docling` engines locall
 - **It never writes sidecars.** Its output is `parse_format=raw`, so there is no `drawings.json` / `tables.json` / `equations.json` for the analyze stage to read. The `i` / `t` / `e` options therefore do nothing on a legacy-parsed document, and `P` degrades to `R` because there is no heading structure to split on (§2.7).
 - **It has no raw cache directory**, so `LIGHTRAG_FORCE_REPARSE_*` does not apply to it (§3.7).
 - **Its only configuration knob is `PDF_DECRYPT_PASSWORD`**, the password used to open protected PDFs.
-- **A scanned PDF with no text layer fails hard** rather than producing an empty document. Route such files to `mineru` or `docling`, which can OCR them.
+- **A scanned PDF with no text layer fails hard** rather than producing an empty document. Route such files to `mineru`, `docling` or `paddleocr_vl`, which can OCR them.
 
 ### 3.3 Using the Native File Parsing Engine
 
@@ -503,13 +505,14 @@ Currently supported engine parameters (canonical / alias):
 
 ### 3.7 Parse Cache and Forced Re-parse
 
-The `native`, `mineru` and `docling` engines each keep a raw-artifact cache next to the parsed output, so re-parsing an unchanged file does not repeat the expensive work — a network round trip to an external service, or an image download for markdown. Layout and invalidation rules are in §6.3; what matters when configuring is:
+The `native`, `mineru`, `docling` and `paddleocr_vl` engines each keep a raw-artifact cache next to the parsed output, so re-parsing an unchanged file does not repeat the expensive work — a network round trip to an external service, or an image download for markdown. Layout and invalidation rules are in §6.3; what matters when configuring is:
 
 | Engine | Cache directory | What it holds | Force re-parse |
 | --- | --- | --- | --- |
 | `native` | `<base>.native_raw/` | external images downloaded by the markdown / textpack path | `LIGHTRAG_FORCE_REPARSE_NATIVE=true` |
 | `mineru` | `<base>.mineru_raw/` | the artifact bundle returned by the MinerU service | `LIGHTRAG_FORCE_REPARSE_MINERU=true` |
 | `docling` | `<base>.docling_raw/` | the artifact bundle returned by docling-serve | `LIGHTRAG_FORCE_REPARSE_DOCLING=true` |
+| `paddleocr_vl` | `<base>.paddleocr_vl_raw/` | the layout-parsing result returned by the PaddleOCR-VL service | `LIGHTRAG_FORCE_REPARSE_PADDLEOCR_VL=true` |
 | `legacy` | — | no cache | not applicable |
 
 Each bundle records the engine version and the effective parameter signature in its manifest, so changing the endpoint, an extraction parameter, or `MINERU_ENGINE_VERSION` / `DOCLING_ENGINE_VERSION` invalidates the cache on its own. The force flags exist for the case the manifest cannot detect: the *service* changed while its version string did not. Deleting a document with "also delete file" removes the cache directory along with `.parsed/`.
@@ -777,12 +780,12 @@ File enqueue and extraction results are written into `full_docs`:
 | --- | --- |
 | `file_path` | Basename of the filename (without directory), **preserves the original name provided by the user (including the square-bracket hint)**, e.g., `abc.[native-iet].docx` is written as-is. When no valid source is provided, it is saved as `unknown_source`. The filename hint is not stripped, so the management UI can directly show the user's original naming intent. |
 | `canonical_basename` | The canonicalized basename with the processing hint stripped (e.g., `abc.docx`). Filename deduplication uses this field as the index key, ensuring `abc.docx` and `abc.[native-iet].docx` are treated as the same logical document. |
-| `source_path` | The original path provided at enqueue time (written only when it contains a directory separator or is an absolute path), used by the `native` / `mineru` / `docling` parsers to locate the actual file. |
+| `source_path` | The original path provided at enqueue time (written only when it contains a directory separator or is an absolute path), used by the `native` / `mineru` / `docling` / `paddleocr_vl` parsers to locate the actual file. |
 | `parse_format` | Content format: `pending_parse`, `raw`, `lightrag`. |
 | `content` | When `raw`, holds the extracted text; when `pending_parse`, it is an empty string; when `lightrag`, holds the **complete merged text** starting with `{{LRdoc}}` (concatenated body segments of all `type=="content"` lines in `.blocks.jsonl`). At the parse stage, the reuse handler (`ReuseParser`) strips the prefix and hands it to the chunking_func, going through exactly the same code path as `raw`. |
 | `content_hash` | Cross-filename deduplication fingerprint (see §7.1). |
 | `lightrag_document_path` | When `parse_format=lightrag`, saves the path to the structured LightRAG Document; new records prefer to save the path relative to `INPUT_DIR`, e.g., `__parsed__/report.docx.parsed/report.blocks.jsonl`. Note that the subdirectories and the blocks filename in the path both use the canonicalized basename (without hint). |
-| `parse_engine` | The engine that actually completed extraction: `legacy`, `native`, `mineru`, `docling`. For files awaiting extraction, can also temporarily store the target engine. |
+| `parse_engine` | The engine that actually completed extraction: `legacy`, `native`, `mineru`, `docling`, `paddleocr_vl`. For files awaiting extraction, can also temporarily store the target engine. |
 | `process_options` | The original processing options string recorded at enqueue time (without engine name and the separator `-`), e.g., `"iet"`, `"R!"`, `"C"`, `""`. Downstream stages take this field as the authoritative source for deciding whether to enable image / table / equation analysis (`i/t/e`), whether to disable knowledge graph construction (`!`), and the chunking method (`F/R/V/P/C`). An empty string is equivalent to all defaults. |
 | `chunk_options` | The **frozen** snapshot of chunker parameters at enqueue time (slim dictionary: only the strategy sub-dictionary selected by `process_options` is retained, others discarded). Passed in by the SDK-path caller or assembled by `resolve_chunk_options(self.addon_params, process_options=…)` from instance fields (containing env defaults) as a fallback (see §5.1). `process_options` chooses which chunking strategy (F/R/V/P/C); `chunk_options` decides which parameters that chunker uses. C reuses the `fixed_token` sub-dictionary. The downstream `process_single_document` reads the snapshot before chunking; persistence guarantees that old documents behave reproducibly across env changes, resumes, and restarts. Rewritten together with `process_options` when re-parsing. |
 
@@ -795,7 +798,7 @@ File enqueue and extraction results are written into `full_docs`:
 
 `__parsed__` is the archival and analysis-result directory next to the input directory. It both stores already-processed original documents and the `LightRAG Document` (lightrag format) files and image assets produced by structured parsing.
 
-- Original file archival: after `legacy` local extraction succeeds and enqueueing finishes, the original file is moved into the sibling `__parsed__` directory; `native` / `mineru` / `docling` keep the original file first for the pipeline to parse, and only move it to `__parsed__` after successful parsing and writing to `full_docs`. **When archived, the original filename (including `[hint]`) is preserved**, e.g., `report.[native-iet].docx` is archived as `__parsed__/report.[native-iet].docx`, making it easy to trace the user's original name and processing options.
+- Original file archival: after `legacy` local extraction succeeds and enqueueing finishes, the original file is moved into the sibling `__parsed__` directory; `native` / `mineru` / `docling` / `paddleocr_vl` keep the original file first for the pipeline to parse, and only move it to `__parsed__` after successful parsing and writing to `full_docs`. **When archived, the original filename (including `[hint]`) is preserved**, e.g., `report.[native-iet].docx` is archived as `__parsed__/report.[native-iet].docx`, making it easy to trace the user's original name and processing options.
 - Analysis result directory: structured parsing results are written into a subdirectory named with the **canonicalized filename** (with `[hint]` removed) plus the `.parsed` suffix, avoiding name conflicts with the archived original file and ensuring that the same logical document continues to point to the same directory when the filename hint or processing options change. For example, the analysis results of `report.docx`, `report.[native].docx`, and `report.[native-iet].docx` are all written into `__parsed__/report.docx.parsed/`.
 - Analysis result files: the LightRAG Document blocks file and sidecars are named with the canonicalized filename stem, e.g., `__parsed__/report.docx.parsed/report.blocks.jsonl`; the same directory may also contain `report.tables.json`, `report.drawings.json`, `report.equations.json`, and the `report.blocks.assets/` image asset directory. **Whether a sidecar is generated is determined by the document content**: the parser only writes the corresponding file when the document actually contains tables / images / equations. This is the only signal of modality availability — the engine does not need to declare capabilities in meta. The `i`/`t`/`e` options determine whether the next stage analyzes existing sidecars: image analysis uses VLM, while table and equation analysis use the `EXTRACT` role.
 - When parsing fails, the original file is not moved, making it easy to fix the configuration and re-process.
@@ -814,6 +817,7 @@ Three engines keep a raw-artifact bundle beside `<canonical filename>.parsed/`, 
 | `<base>.native_raw/` | `native` (markdown / textpack path) | downloading and rasterizing external `http(s)` images | one file per cached image, named `sha256(url)[:16]`, holding the post-rasterization bytes |
 | `<base>.mineru_raw/` | `mineru` | the upload / poll / download round trip to the MinerU service | `content_list.json`, plus optional `full.md` / `middle.json` / `layout.pdf` / `images/` |
 | `<base>.docling_raw/` | `docling` | the upload / poll / download round trip to docling-serve | `<base>.json` (DoclingDocument, with `pages[].image` base64), `<base>.md` for human inspection, and `artifacts/image_*.png` referenced by `pictures[*].image.uri` |
+| `<base>.paddleocr_vl_raw/` | `paddleocr_vl` | the `/layout-parsing` request to the PaddleOCR-VL service | `<base>.json` (the service `result`: per page `prunedResult` blocks and `markdown`, whose `images` map now points into the bundle) and `images/p<page>/*.jpg` decoded from the response |
 
 The bundle is a **sibling** of `.parsed/`, not a child, so it survives the directory wipe performed before every re-extraction.
 
@@ -866,12 +870,13 @@ Engine-specific conditions on top of that:
 | `native` | the download-options signature changed — the size / SVG-pixel / CIDR options of §3.3 |
 | `mineru` | `MINERU_ENGINE_VERSION` differs from the recorded `engine_version`; `MINERU_API_MODE` differs from the recorded `api_mode`; the endpoint for the current mode (`MINERU_OFFICIAL_ENDPOINT` / `MINERU_LOCAL_ENDPOINT`) differs from the recorded `endpoint_signature`; `content_list.json` size or sha256 mismatch; a recorded non-critical file (images, `middle.json`, …) has a different size |
 | `docling` | `DOCLING_ENDPOINT` differs from the recorded `endpoint_signature`; `DOCLING_ENGINE_VERSION` is set and differs from the recorded `engine_version`; `options_signature` differs — covering the tunable env (`DOCLING_DO_OCR` / `DOCLING_FORCE_OCR` / `DOCLING_OCR_ENGINE` / `DOCLING_OCR_PRESET` / `DOCLING_OCR_LANG` / `DOCLING_DO_FORMULA_ENRICHMENT`) **and** the hard-coded constants `pipeline` / `target_type` / `to_formats` / `image_export_mode`, which are written into the signature so that changing them later cannot silently reuse an old bundle; main JSON missing or size / sha256 mismatch; any `artifacts/` image missing or size mismatch |
+| `paddleocr_vl` | `PADDLEOCR_VL_ENDPOINT` differs from the recorded `endpoint_signature`; `PADDLEOCR_VL_ENGINE_VERSION` is set and differs from the recorded `engine_version`; `options_signature` differs — covering `PADDLEOCR_VL_USE_CHART_RECOGNITION` / `PADDLEOCR_VL_USE_DOC_ORIENTATION_CLASSIFY` / `PADDLEOCR_VL_USE_DOC_UNWARPING` **and** the fixed request constants `visualize` / `returnMarkdownImages` / `restructurePages`; main JSON size or sha256 mismatch; a stored image missing or size mismatch |
 
 > **"Either side empty means skip"** applies to `engine_version` and `endpoint_signature` on both external engines. If the field was empty when the manifest was written (for example `MINERU_ENGINE_VERSION` was unset at first parse), or if the current environment variable is unset, that particular check is skipped. Consequently, setting a version variable *after* a bundle already exists does not retroactively invalidate it — use the matching `LIGHTRAG_FORCE_REPARSE_*` flag for that.
 
 ## 7. Same-name and Duplicate Documents
 
-Uploads, directory scans and the text endpoints all deduplicate. Ingesting the same content twice wastes LLM quota and creates duplicate entities in the knowledge graph, so LightRAG checks two rules — filename and content: hitting either marks the attempt a duplicate, records it as `FAILED`, and **never overwrites the existing document**. Every check completes **before** chunking, entity extraction and any graph write — but that is not the same as "before anything is stored": `native` / `mineru` / `docling` must persist a pending-parse record and then the parse result before a content hash exists at all, so that path briefly holds a record that is subsequently rolled back (see §7.1, §7.2).
+Uploads, directory scans and the text endpoints all deduplicate. Ingesting the same content twice wastes LLM quota and creates duplicate entities in the knowledge graph, so LightRAG checks two rules — filename and content: hitting either marks the attempt a duplicate, records it as `FAILED`, and **never overwrites the existing document**. Every check completes **before** chunking, entity extraction and any graph write — but that is not the same as "before anything is stored": `native` / `mineru` / `docling` / `paddleocr_vl` must persist a pending-parse record and then the parse result before a content hash exists at all, so that path briefly holds a record that is subsequently rolled back (see §7.1, §7.2).
 
 ### 7.1 The Two Dedup Rules
 
@@ -891,7 +896,7 @@ Images inside native DOCX table cells are not sidecar drawings, so their bytes a
 
 Existing image-bearing documents retain their previous text-only fingerprint until reparsed. After an upgrade, an identical file under a new name can therefore be accepted once.
 
-That also decides *when* the content check happens: `legacy` extracts text locally and can check at enqueue time; `native` / `mineru` / `docling` can only check once parsing has really finished, and at that point the attempt **stops before anything is built** — no chunking, no entity extraction, no graph writes — and the `full_docs` row written for this attempt is deleted.
+That also decides *when* the content check happens: `legacy` extracts text locally and can check at enqueue time; `native` / `mineru` / `docling` / `paddleocr_vl` can only check once parsing has really finished, and at that point the attempt **stops before anything is built** — no chunking, no entity extraction, no graph writes — and the `full_docs` row written for this attempt is deleted.
 
 Two additional rules:
 
@@ -913,7 +918,7 @@ Neither documents within one enqueue batch nor two concurrently issued enqueues 
 The upload path is **fail-fast**: the first two cases return 409 outright, writing no file and leaving no trace in `doc_status`. The other three do leave a record in the document list, but **the records have different shapes** — do not go looking only for the `dup-` prefix:
 
 - **A duplicate caught at enqueue time** (same name, or a content hash that already exists on the `legacy` path): a new `FAILED` record with a doc id prefixed `dup-` is created, and the original document is untouched. Its `metadata` carries `duplicate_kind` (`filename` / `content_hash`), `original_doc_id` and `original_track_id`, naming the copy that was kept.
-- **A content duplicate found only after parsing** (`native` / `mineru` / `docling` have no content hash at enqueue time): **no** `dup-*` record is created. Instead this document's own `doc-*` record is flipped to `FAILED` in place with `metadata.is_duplicate=true` and `duplicate_kind=content_hash`, the `full_docs` row written for this attempt is deleted, and the source file is archived into `__parsed__`.
+- **A content duplicate found only after parsing** (`native` / `mineru` / `docling` / `paddleocr_vl` have no content hash at enqueue time): **no** `dup-*` record is created. Instead this document's own `doc-*` record is flipped to `FAILED` in place with `metadata.is_duplicate=true` and `duplicate_kind=content_hash`, the `full_docs` row written for this attempt is deleted, and the source file is archived into `__parsed__`.
 - **`filename_conflict`**: several primary records already share the filename and the system **deliberately does not pick a primary for you**, so `original_doc_id` on this record does not name "the copy that was kept" — repair the conflict first, per [§7.3](#73-what-to-do-about-it).
 
 ### 7.3 What To Do About It
@@ -1022,7 +1027,7 @@ Which failures a retry fixes, and which need a delete + re-upload:
 | External parser service down / wrong endpoint | ⚠️ retry after fixing the configuration; a raw-bundle cache hit avoids calling the external service again (§6.3) |
 | You want a different parser engine, chunking strategy, or `i/t/e/!` | ❌ delete and re-upload ([§9.3](#93-branch-b-already-extracted)) |
 | Bad filename hint or invalid chunk parameters (rows prefixed `[File Extraction]` that never produced content) | ❌ `reprocess_failed` skips them; fix the filename and use `/documents/scan`, or delete the record and re-upload |
-| A scanned PDF routed to `legacy`, which extracts no text | ❌ route the suffix to `mineru` / `docling` first, then delete and re-upload ([§3.2](#32-using-the-legacy-content-extractor)) |
+| A scanned PDF routed to `legacy`, which extracts no text | ❌ route the suffix to `mineru` / `docling` / `paddleocr_vl` first, then delete and re-upload ([§3.2](#32-using-the-legacy-content-extractor)) |
 | A `dup-*` duplicate record | ❌ inert record; a retry will not touch it, just delete it ([§7.3](#73-what-to-do-about-it)) |
 | Deleting the document returns 409 (missing recovery anchor) | ❌ retrying unchanged is refused again; run `audit_kg_integrity(..., apply=True)` first |
 
@@ -1212,7 +1217,7 @@ Go through the full pipeline (registry-dispatched parsing `get_parser(engine).pa
 | Document FAILED with "VLM analysis required but VLM role is not available" | `i` is enabled and an image passed the pre-filters while no VLM is configured (§4.3) | Set `VLM_PROCESS_ENABLE=true` with a vision-capable binding, **or** delete the document and re-upload it with `te` — retrying will not drop `i` |
 | Some images are analyzed, others silently are not | Non-raster format, below `VLM_MIN_IMAGE_PIXEL`, or above `VLM_MAX_IMAGE_BYTES` (§4.3) | Read the item's `llm_analyze_result` message; raise the byte cap if the image is legitimate |
 | Multimodal items fail on a token budget | The surrounding budgets leave too little for the item itself (§4.4) | Raise `MAX_EXTRACT_INPUT_TOKENS`, or lower `SURROUNDING_LEADING_MAX_TOKENS` / `SURROUNDING_TRAILING_MAX_TOKENS` |
-| `P` was requested but the chunks look like `R` output | No structured `LightRAG Document` was produced, so `P` degraded (§2.7, §3.2) | Route the file to a parser that produces structured sidecars (`native`, `mineru`, or `docling`) instead of `legacy` |
+| `P` was requested but the chunks look like `R` output | No structured `LightRAG Document` was produced, so `P` degraded (§2.7, §3.2) | Route the file to a parser that produces structured sidecars (`native`, `mineru`, `docling` or `paddleocr_vl`) instead of `legacy` |
 | Document FAILED with "blocks.jsonl at … is corrupt" | The `blocks.jsonl` sidecar exists but holds malformed JSON, invalid UTF-8, or a content row without a string `content` field, so `P` refuses to chunk it (§2.7) | Delete the document and upload it again so the parser regenerates the sidecar — retrying reuses the damaged sidecar and fails the same way. If it recurs, check the storage under `*.parsed/` |
 | Headings are wrong in a `.docx`, so `P` splits badly | The document's Word outline is unreliable | Try `native(smart_heading=true)` (§3.3): re-upload the file with a `report.[native(smart_heading)].docx` hint and read `<name>.smart_audit.json` in its `.parsed/` directory. The parser CLI cannot run smart_heading yet (it has no way to pass engine params and no LLM for the title-block judgement). A document below `DOCX_SMART_MIN_TOKENS` (1800) is skipped, logged as `[smart_heading] skipped` |
 | Log notes that paragraphs lack `paraId` | Produced by LibreOffice / WPS / older Word (§3.3) | Informational. Re-save in Word 2013+ only if you need paragraph-level provenance |
@@ -1226,7 +1231,7 @@ Go through the full pipeline (registry-dispatched parsing `get_parser(engine).pa
 | Documents stuck at `PROCESSING` / `PARSING` after a restart | Interrupted states recover automatically, but starting the server does not itself trigger a run (§8.2) | Call `POST /documents/scan` once, or upload any file to trigger one |
 | Changed the engine or the options, but the output is unchanged | Both the engine and `process_options` are frozen into the doc-status record at enqueue. Resume and `/documents/reprocess_failed` reuse the stored values; editing `LIGHTRAG_PARSER` or a hint affects new uploads only (§8.3, §9.3) | Delete the document (with "also delete file") and upload it again |
 | An external engine keeps returning stale output after fixing its service config | The raw-artifact bundle cache was hit (§6.3) | Set the matching `LIGHTRAG_FORCE_REPARSE_*` flag (§3.7), or delete the document with "also delete file" |
-| A scanned PDF fails with "extracted no usable text" | `legacy` cannot read a PDF with no text layer (§3.2) | Route it to `mineru` or `docling` with OCR enabled |
+| A scanned PDF fails with "extracted no usable text" | `legacy` cannot read a PDF with no text layer (§3.2) | Route it to `mineru`, `docling` or `paddleocr_vl` with OCR enabled |
 | MinerU rejects a multi-segment page range | Multi-segment ranges require `official` mode; `local` accepts a single page or one simple range (§3.6) | Use a single range under `local`, or switch modes |
 | Startup fails asking for spaCy models | `DOCX_SMART_HEADING=true`, or a rule carrying `native(smart_heading=true)`, triggers a fail-fast model check (§3.3) | Run `lightrag-download-cache --spacy-install`, or use the main Docker image, which bundles them |
 

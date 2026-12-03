@@ -84,6 +84,7 @@ from lightrag.constants import (
     DEFAULT_MAX_PARALLEL_PARSE_NATIVE,
     DEFAULT_MAX_PARALLEL_PARSE_MINERU,
     DEFAULT_MAX_PARALLEL_PARSE_DOCLING,
+    DEFAULT_MAX_PARALLEL_PARSE_PADDLEOCR_VL,
     DEFAULT_QUEUE_SIZE_PARSE,
     DEFAULT_QUEUE_SIZE_ANALYZE,
     DEFAULT_QUEUE_SIZE_INSERT,
@@ -1595,6 +1596,23 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
     Declared at the end, away from ``entity_extraction_use_json``: field order is
     public API. See ``tests/test_dataclass_positional_compatibility.py``."""
+
+    max_parallel_parse_paddleocr_vl: int = field(
+        default=get_env_value(
+            "MAX_PARALLEL_PARSE_PADDLEOCR_VL",
+            DEFAULT_MAX_PARALLEL_PARSE_PADDLEOCR_VL,
+            int,
+        )
+    )
+    """Parse workers for the ``paddleocr_vl`` engine (its own pool).
+
+    Default: 1, like the MinerU and Docling pools: each request carries a whole
+    document. Raise it only for a service that handles requests in parallel.
+    Set ``MAX_PARALLEL_PARSE_PADDLEOCR_VL`` in .env.
+
+    Declared at the end, away from the other ``max_parallel_parse_*`` fields:
+    field order is public API. See
+    ``tests/test_dataclass_positional_compatibility.py``."""
 
     def _mark_addon_params_dirty(self) -> None:
         self._addon_params_dirty = True

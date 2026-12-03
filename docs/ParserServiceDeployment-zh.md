@@ -1,6 +1,6 @@
 # 解析服务本地部署
 
-MinerU 与 Docling 都是**外部服务**：LightRAG 通过 HTTP 与它们通信，不会在进程内运行它们的模型。只有当你把文件路由到 `mineru` 或 `docling` 引擎、并且希望自行搭建该服务（而不是使用现成的服务端点）时，才需要本文档。
+MinerU、Docling 与 PaddleOCR-VL 都是**外部服务**：LightRAG 通过 HTTP 与它们通信，不会在进程内运行它们的模型。只有当你把文件路由到 `mineru`、`docling` 或 `paddleocr_vl` 引擎、并且希望自行搭建该服务（而不是使用现成的服务端点）时，才需要本文档。
 
 本文档内容全部是这两个上游项目的容器侧配置，其中没有任何 LightRAG 环境变量。LightRAG 侧的配置（哪个扩展名交给哪个引擎、服务端点、凭据、引擎参数）请见 [FileProcessingPipeline-zh.md](./FileProcessingPipeline-zh.md)。
 
@@ -178,3 +178,33 @@ DOCLING_DO_FORMULA_ENRICHMENT=true
 ```
 
 即可让 LightRAG 通过本地 docling-serve 识别文档中的公式并以 LaTeX 形式输出。
+
+## 3. 本地部署 PaddleOCR-VL
+
+`paddleocr_vl` 引擎把每个文档发送到 [PaddleOCR-VL](https://huggingface.co/PaddlePaddle/PaddleOCR-VL) 服务的 `/layout-parsing` 接口，该服务即 PaddleX 对 `PaddleOCR-VL` 产线的基础服务化部署。产线由一个版面模型和 0.9B 视觉语言模型组成，按阅读顺序逐页返回带类型的版面块（标题、正文、HTML 表格、LaTeX 公式、图片）。
+
+**GPU 还是 CPU。** NVIDIA GPU 要快得多，请使用 [PaddleOCR-VL 使用教程](https://www.paddleocr.ai/latest/version3.x/pipeline_usage/PaddleOCR-VL.html) 中介绍的官方 Docker 镜像及 vLLM / SGLang 加速。下面的步骤使用 PaddlePaddle CPU 版运行服务，无需 GPU，适合测试与少量文档：在笔记本 CPU（Intel i5-13420H）上每页 PDF 约需 3-4 分钟，服务内存峰值约 8 GB。
+
+**1. 创建环境并安装 PaddlePaddle（CPU）、PaddleOCR 与服务化依赖**
+
+```bash
+python3.12 -m venv paddleocr-vl && . paddleocr-vl/bin/activate
+pip install paddlepaddle==3.2.1 -i https://www.paddlepaddle.org.cn/packages/stable/cpu/
+pip install "paddleocr[doc-parser]"
+pip install "paddlex[serving]==$(python -c 'import paddlex; print(paddlex.__version__)')"
+```
+
+**2. 启动服务**
+
+产线配置随 PaddleX 一起安装，`PaddleOCR-VL-1.6.yaml` 选用 1.6 版模型；首次启动时模型（约 2 GB）会下载到 `PADDLE_PDX_CACHE_HOME`（默认 `~/.paddlex`）。
+
+```bash
+PIPELINE_DIR=$(python -c 'import os, paddlex; print(os.path.join(os.path.dirname(paddlex.__file__), "configs", "pipelines"))')
+paddlex --serve --pipeline "$PIPELINE_DIR/PaddleOCR-VL-1.6.yaml" --device cpu --host 0.0.0.0 --port 8080
+```
+
+看到 `Uvicorn running on http://0.0.0.0:8080` 即表示启动完成。
+
+**3. 让 LightRAG 使用该服务**
+
+服务地址为 `http://<host>:8080`。LightRAG 侧的配置（服务地址、在 CPU 上处理长文档时需要调大的整文档超时、哪些文件交给 `paddleocr_vl`）请按 [FileProcessingPipeline-zh.md](./FileProcessingPipeline-zh.md) 与 `env.example` 中的 PaddleOCR-VL 配置块进行。每个请求携带整个文档，因此该引擎默认只用一个解析 worker（与 MinerU、Docling 相同）；只有服务端能并行处理请求时才需要调大。
