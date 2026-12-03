@@ -188,7 +188,9 @@ async def audit_kg_integrity(
         name = node.get("entity_id") or node.get("id")
         if not name:
             continue
-        graph_node_sources[name] = _split_sources(node)
+        graph_node_sources[name] = _union_ids(
+            graph_node_sources.get(name), _split_sources(node)
+        )
 
     graph_edge_sources: dict[tuple[str, str], list[str]] = {}
     for edge in all_edges:
@@ -196,9 +198,12 @@ async def audit_kg_integrity(
         if not src or not tgt:
             continue
         pair = tuple(sorted((src, tgt)))
-        if pair in graph_edge_sources:
-            continue  # some backends report undirected edges twice
-        graph_edge_sources[pair] = _split_sources(edge)
+        # Some backends report undirected edges twice (A->B and B->A). Union
+        # their source_ids rather than skipping the second row so a sparse or
+        # stale copy never hides chunks carried only on its counterpart.
+        graph_edge_sources[pair] = _union_ids(
+            graph_edge_sources.get(pair), _split_sources(edge)
+        )
 
     tracked_entities = await _read_chunk_tracking(
         getattr(rag, "entity_chunks", None), sorted(graph_node_sources), batch_size
