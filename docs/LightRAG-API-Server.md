@@ -225,7 +225,7 @@ Set `EMBEDDING_TOKENIZER` when the embedding model is not an OpenAI model and te
 lightrag-download-cache --hf-tokenizers      # -> ./tokenizers/hf/BAAI/bge-m3/tokenizer.json
 ```
 
-It honors `TOKENIZER_DIR` (or `--tokenizer-dir`) and `HF_ENDPOINT` for a mirror. **Any other model:** download its `tokenizer.json` yourself, from the revision your endpoint serves:
+Run it from the server's directory: it reads `TOKENIZER_DIR` from the environment or `.env` like the server (`--tokenizer-dir` overrides), and `HF_ENDPOINT` selects a mirror. **Any other model:** download its `tokenizer.json` yourself, from the revision your endpoint serves:
 
 ```bash
 mkdir -p tokenizers/hf/mixedbread-ai/mxbai-embed-large-v1

@@ -225,7 +225,7 @@ LightRAG 默认使用对称嵌入。只有显式设置 `EMBEDDING_ASYMMETRIC=tru
 lightrag-download-cache --hf-tokenizers      # -> ./tokenizers/hf/BAAI/bge-m3/tokenizer.json
 ```
 
-它遵循 `TOKENIZER_DIR`（或 `--tokenizer-dir`），并支持用 `HF_ENDPOINT` 指定镜像站。**其它模型**需要自行下载 `tokenizer.json`，版本要与服务端部署的模型一致：
+请在服务器的运行目录下执行：它和服务器一样从环境变量或 `.env` 读取 `TOKENIZER_DIR`（`--tokenizer-dir` 优先），并支持用 `HF_ENDPOINT` 指定镜像站。**其它模型**需要自行下载 `tokenizer.json`，版本要与服务端部署的模型一致：
 
 ```bash
 mkdir -p tokenizers/hf/mixedbread-ai/mxbai-embed-large-v1

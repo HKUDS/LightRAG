@@ -713,7 +713,9 @@ class _HuggingFaceTokenCounter:
 
         spec = path
         if not os.path.isabs(path):
-            root = os.getenv("TOKENIZER_DIR") or DEFAULT_TOKENIZER_DIR
+            root = os.path.expanduser(
+                os.getenv("TOKENIZER_DIR") or DEFAULT_TOKENIZER_DIR
+            )
             path = os.path.abspath(os.path.join(root, "hf", path))
         if os.path.isdir(path):
             path = os.path.join(path, "tokenizer.json")

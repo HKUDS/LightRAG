@@ -467,6 +467,12 @@ For more information, visit: https://github.com/HKUDS/LightRAG
 
     args = parser.parse_args()
 
+    # Read the same .env the server reads (cwd, process environment first), so
+    # a TOKENIZER_DIR / TIKTOKEN_CACHE_DIR set only there picks the same root.
+    from dotenv import load_dotenv
+
+    load_dotenv(dotenv_path=".env", override=False)
+
     tiktoken_detail_given = args.cache_dir is not None or args.models is not None
     spacy_detail_given = args.spacy_dir is not None
     want_spacy = args.spacy or args.spacy_install or spacy_detail_given

@@ -3,6 +3,7 @@ images bundle for ``EMBEDDING_TOKENIZER=hf:<name>``)."""
 
 import hashlib
 import io
+import os
 
 import pytest
 
@@ -128,3 +129,33 @@ def test_cli_selects_the_tokenizer_download(monkeypatch, argv, expected):
 
     assert exit_info.value.code == 0
     assert calls == expected
+
+
+@pytest.mark.parametrize(
+    ("exported", "expected"),
+    [(None, "/from/dotenv"), ("/exported", "/exported")],
+    ids=["dotenv-only", "environment-wins"],
+)
+def test_cli_reads_the_tokenizer_root_from_dotenv(
+    monkeypatch, tmp_path, exported, expected
+):
+    """The CLI must pick the root the server will read, .env included."""
+    (tmp_path / ".env").write_text("TOKENIZER_DIR=/from/dotenv\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "false")
+    # setenv first so monkeypatch restores the variable after load_dotenv sets it.
+    monkeypatch.setenv("TOKENIZER_DIR", exported or "placeholder")
+    if exported is None:
+        monkeypatch.delenv("TOKENIZER_DIR")
+    seen = []
+    monkeypatch.setattr(
+        download_cache,
+        "download_hf_tokenizers",
+        lambda d: seen.append(os.environ.get("TOKENIZER_DIR")) or (1, []),
+    )
+    monkeypatch.setattr("sys.argv", ["lightrag-download-cache", "--hf-tokenizers"])
+
+    with pytest.raises(SystemExit):
+        download_cache.main()
+
+    assert seen == [expected]

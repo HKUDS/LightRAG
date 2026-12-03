@@ -87,7 +87,9 @@ def test_light_rag_resolves_the_document_budget_counter(
     ]
 
 
-@pytest.mark.parametrize("spec_target", ["file", "directory", "relative-name"])
+@pytest.mark.parametrize(
+    "spec_target", ["file", "directory", "relative-name", "home-relative-root"]
+)
 def test_hf_counter_measures_uncapped_model_inputs(tmp_path, monkeypatch, spec_target):
     from tokenizers import Tokenizer as HFTokenizer
     from tokenizers.models import WordLevel
@@ -108,12 +110,17 @@ def test_hf_counter_measures_uncapped_model_inputs(tmp_path, monkeypatch, spec_t
     model.save(str(path))
     # A relative name resolves under $TOKENIZER_DIR/hf; an absolute path
     # ignores TOKENIZER_DIR, so it points nowhere for those cases.
-    root = tmp_path if spec_target == "relative-name" else tmp_path / "elsewhere"
-    monkeypatch.setenv("TOKENIZER_DIR", str(root))
+    # A "~" root expands like the downloader's, never under the cwd.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    root = {"relative-name": str(tmp_path), "home-relative-root": "~"}.get(
+        spec_target, str(tmp_path / "elsewhere")
+    )
+    monkeypatch.setenv("TOKENIZER_DIR", root)
     spec = {
         "file": str(path),
         "directory": str(path.parent),
         "relative-name": "org/model",
+        "home-relative-root": "org/model",
     }[spec_target]
 
     embedding = EmbeddingFunc(
