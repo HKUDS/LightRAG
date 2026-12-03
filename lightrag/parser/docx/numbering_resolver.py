@@ -62,6 +62,7 @@ class NumberingResolver:
     #   japaneseCounting / chineseCounting / taiwaneseCounting /
     #   chineseCountingThousand  -> positional counting: 一 / 十 / …
     #   ideographDigital         -> DIGIT-BY-DIGIT:      一 / 一〇 / 一〇〇
+    #   koreanDigital2           -> DIGIT-BY-DIGIT:      一 / 一零 / 一零零
     # Chinese-locale Word/WPS writes 一二三 auto-numbering as japaneseCounting
     # (not chineseCounting), which is why both are mapped here.
     FORMAT_CONVERTERS = {
@@ -76,6 +77,7 @@ class NumberingResolver:
         "japaneseCounting": lambda n: NumberingResolver._to_chinese(n),
         "taiwaneseCounting": lambda n: NumberingResolver._to_chinese(n),
         "ideographDigital": lambda n: NumberingResolver._to_ideograph_digital(n),
+        "koreanDigital2": lambda n: NumberingResolver._to_korean_digital2(n),
         "ideographTraditional": lambda n: NumberingResolver._to_heavenly_stem(n),
         # Korean outline numbering (1. / 가. / 1) / 가) / (1) / (가) / ①) puts
         # these between decimal levels; rendered as decimal, 가. reads 1. like
@@ -830,4 +832,17 @@ class NumberingResolver:
         if n <= 0:
             return str(n)
         digits = "〇一二三四五六七八九"
+        return "".join(digits[int(ch)] for ch in str(n))
+
+    @staticmethod
+    def _to_korean_digital2(n: int) -> str:
+        """Convert integer to DIGIT-BY-DIGIT Korean Han numerals (10 -> 一零).
+
+        Like :meth:`_to_ideograph_digital`, but the zero is U+96F6 零, not
+        U+3007 〇: per [MS-DOCX] "numFmt Extensions" koreanDigital2 renders
+        一 / 一零 / 一零零 for 1 / 10 / 100.
+        """
+        if n <= 0:
+            return str(n)
+        digits = "零一二三四五六七八九"
         return "".join(digits[int(ch)] for ch in str(n))

@@ -29,7 +29,14 @@ import pytest
 from lxml import etree
 
 from lightrag.parser.docx.numbering_resolver import NumberingResolver
-from lightrag.parser.docx.smart_heading.style_key import classify_numbering
+from lightrag.parser.docx.smart_heading.style_key import (
+    CN_CHAPTER,
+    CN_CLAUSE,
+    CN_NUM,
+    CN_PARENT_NUM,
+    MULTI_LEVEL_NUM,
+    classify_numbering,
+)
 
 
 pytestmark = pytest.mark.offline
@@ -562,6 +569,12 @@ _COUNTING_FORMATS = (
         ("ideographDigital", count, expected)
         for count, expected in ((10, "一〇"), (99, "九九"), (100, "一〇〇"))
     ]
+    # koreanDigital2 is the same digit-by-digit scheme with 零 as its zero:
+    # per [MS-DOCX] 1 / 10 / 100 are 一 / 一零 / 一零零.
+    + [
+        ("koreanDigital2", count, expected)
+        for count, expected in ((10, "一零"), (99, "九九"), (100, "一零零"))
+    ]
     # Korean outlines (1. / 가. / 1) / 가) / (1) / (가) / ①) put a ganada
     # level under each decimal one, so the decimal fallback rendered 가. as
     # 1., the label of its parent level. ganada and chosung share
@@ -587,6 +600,68 @@ def test_cjk_formats_render_in_domain_without_diagnostics(
     assert r.unsupported_formats == set()
     assert r.out_of_range_formats == set()
     assert r._warnings == {}
+
+
+@pytest.mark.parametrize("num_fmt", ["ideographDigital", "koreanDigital2"])
+@pytest.mark.parametrize(
+    ("lvl_text", "style_key"),
+    [
+        ("%1.", CN_NUM),
+        ("（%1）", CN_PARENT_NUM),
+        ("%1)", CN_PARENT_NUM),
+        ("第%1章", CN_CHAPTER),
+        ("第%1条", CN_CLAUSE),
+    ],
+    ids=["single", "double-paren", "single-paren", "chapter", "clause"],
+)
+@pytest.mark.parametrize("count", [1, 10, 11, 100])
+def test_digit_by_digit_labels_classify_back_to_their_count(
+    num_fmt, lvl_text, style_key, count
+) -> None:
+    """The resolver's digit-by-digit render must classify to the same count.
+
+    `NumberingResolver` emits the label and `classify_numbering` consumes it;
+    together they must preserve the ordinal across every recognised template,
+    or item 10 restarts the heading series at 一.
+
+    Extends test_cjk_formats_render_in_domain_without_diagnostics, which stops
+    at the rendered string, by running that string through the classifier.
+    """
+    r = _fmt_resolver(num_fmt, lvl_text)
+    label = _label(r, count)
+    assert r.last_label_format == num_fmt
+    cls = classify_numbering(f"{label} 标题", numbering_format=r.last_label_format)
+    assert cls is not None, f"unclassified {label!r} under {num_fmt}"
+    assert cls.style_key == style_key
+    assert cls.ordinal == count
+
+
+@pytest.mark.parametrize("num_fmt", ["ideographDigital", "koreanDigital2"])
+def test_digit_by_digit_multilevel_label_keeps_its_level(num_fmt) -> None:
+    """Both leading levels are digit-by-digit: `%1.%2.` must stay multi-level.
+
+    Without decoding, the second component is not a digit and the label
+    collapses to a single CnNum, losing the nesting level.
+
+    Extends test_provenance_follows_the_leading_placeholder_not_the_current_level,
+    whose multi-level case uses a letter child and decimal parent.
+    """
+    r = _bare_resolver(
+        {
+            0: {"start": 10, "numFmt": num_fmt, "lvlText": "%1.", "isLgl": False},
+            1: {"start": 1, "numFmt": num_fmt, "lvlText": "%1.%2.", "isLgl": False},
+        }
+    )
+    label = r.get_label(_para(num_id="100", ilvl=1))
+    expected = "一〇.一." if num_fmt == "ideographDigital" else "一零.一."
+    assert label == expected
+    cls = classify_numbering(f"{label} 标题", numbering_format=r.last_label_format)
+    assert cls is not None
+    assert (cls.style_key, cls.raw_level, cls.top_ordinal) == (
+        MULTI_LEVEL_NUM,
+        2,
+        10,
+    )
 
 
 def _warning_count(records) -> int:

@@ -57,6 +57,36 @@ ALLOW_EMPTY_TITLE = frozenset({CN_CHAPTER, EN_CHAPTER, CN_CLAUSE, EN_CLAUSE})
 
 _CN_ORD = "一二三四五六七八九十百千万"
 
+#: numFmt -> its own zero. The digit-by-digit families render a count as a
+#: positional sequence of digits (10 -> 一〇 / 一零), so they must not be read
+#: as the counting numerals in _CN_ORD (10 -> 十). Only the carried
+#: ``numbering_format`` can tell them apart, and each family has its own zero:
+#: ideographDigital uses U+3007 〇, koreanDigital2 uses U+96F6 零.
+_CN_DIGITAL_ZEROS = {
+    "ideographDigital": "〇",
+    "koreanDigital2": "零",
+}
+_CN_DIGITAL_DIGITS = "一二三四五六七八九"
+
+#: One-to-one translation to ASCII digits, applied only when the resolver
+#: carried one of the formats above. Both zeros are decoded: reading the other
+#: family's zero as a digit is better than leaving it in place, where the
+#: leading digit would match alone and invent a one-item ordinal. Translating
+#: the whole paragraph is safe because each digit maps to one character, so
+#: match spans stay aligned with the original text and label/title are sliced
+#: from the original.
+_CN_DIGITAL_TRANSLATION = str.maketrans(
+    {
+        ord("〇"): "0",
+        ord("零"): "0",
+        **{
+            ord(digit): str(value)
+            for value, digit in enumerate(_CN_DIGITAL_DIGITS, 1)
+        },
+    }
+)
+_CN_DIGITAL_FORMATS = frozenset(_CN_DIGITAL_ZEROS)
+
 # --- the twelve patterns -----------------------------------------------------
 # Group 1 always captures the numbering prefix (label); the remainder of the
 # paragraph after the full match is the title text.
@@ -134,6 +164,27 @@ _ROMAN_PAREN_OVERRIDES: dict[str, re.Pattern] = {
 
 _MATCH_ORDER_ROMAN_PAREN: tuple[tuple[str, re.Pattern], ...] = tuple(
     (style_key, _ROMAN_PAREN_OVERRIDES.get(style_key, pattern))
+    for style_key, pattern in _MATCH_ORDER
+)
+
+#: Digit-by-digit provenance translates the label's CJK digits to ASCII, so a
+#: title that begins with a CJK numeral ("第一章二〇二四年") would otherwise
+#: look like a digit continuation and fail the chapter/clause boundary. Allow a
+#: digit there only for the translated forms; hand-typed labels keep the
+#: existing strictness.
+_DIGITAL_UNIT_OVERRIDES: dict[str, re.Pattern] = {
+    CN_CHAPTER: re.compile(
+        rf"^\s*(第\s*[{_CN_ORD}\d]+\s*[章节篇卷部编])"
+        r"(?:\s|、|：|:|$|(?=[一-龥\d]))"
+    ),
+    CN_CLAUSE: re.compile(
+        rf"^\s*(第\s*[{_CN_ORD}\d]+\s*[条款项])"
+        r"(?:\s|、|：|:|$|(?=[一-龥\d]))"
+    ),
+}
+
+_MATCH_ORDER_DIGITAL: tuple[tuple[str, re.Pattern], ...] = tuple(
+    (style_key, _DIGITAL_UNIT_OVERRIDES.get(style_key, pattern))
     for style_key, pattern in _MATCH_ORDER
 )
 
@@ -426,11 +477,23 @@ def classify_numbering(
     automatic_alpha = numbering_format in ("lowerLetter", "upperLetter")
     automatic_roman = numbering_format in ("lowerRoman", "upperRoman")
     match_order = _MATCH_ORDER_ROMAN_PAREN if automatic_roman else _MATCH_ORDER
+    # Digit-by-digit CJK formats (ideographDigital / koreanDigital2) are only
+    # decodable with the provenance the resolver carried alongside the label.
+    # Translate their digits to ASCII for matching and ordinal parsing, then
+    # map a bare/parenthesized hit back to its Chinese styleKey. Without
+    # provenance the text is left untouched, so hand-typed labels keep their
+    # existing reading.
+    translation = (
+        _CN_DIGITAL_TRANSLATION if numbering_format in _CN_DIGITAL_FORMATS else None
+    )
+    if translation is not None:
+        match_order = _MATCH_ORDER_DIGITAL
+    match_text = text if translation is None else text.translate(translation)
     # str.lstrip() strips exactly what the patterns' ``^\s*`` skips.
-    head = text.lstrip()[:1]
+    head = match_text.lstrip()[:1]
     if not _may_open_numbering(head):
         return None
-    if (head == "§" or head.isdecimal()) and _P_MULTI_LEVEL_SHAPE.match(text):
+    if (head == "§" or head.isdecimal()) and _P_MULTI_LEVEL_SHAPE.match(match_text):
         # A multi-level opener is claimed by MultiLevelNum exclusively; if
         # its full rule rejects the text, the paragraph is body.
         match_order = match_order[:1]
@@ -441,26 +504,40 @@ def classify_numbering(
     for style_key, pattern in match_order:
         if automatic_alpha and style_key == ROMAN_NUM:
             continue
-        m = pattern.match(text)
+        m = pattern.match(match_text)
         if m is None:
             continue
-        label = m.group(1)
+        matched_label = m.group(1)
+        # Translation is one-for-one, so spans from match_text select the same
+        # characters in the original text.
+        label = text[m.start(1) : m.end(1)]
         title = text[m.end() :].strip()
         if not title and style_key not in ALLOW_EMPTY_TITLE:
             return None
         unit, ordinal = _extract_unit_and_ordinal(
-            style_key, label, numbering_format=numbering_format
+            style_key, matched_label, numbering_format=numbering_format
         )
         raw_level = None
         top_ordinal = None
         if style_key == MULTI_LEVEL_NUM:
-            digits = re.sub(r"[§\s]", "", label)
+            digits = re.sub(r"[§\s]", "", matched_label)
             parts = digits.split(".")
             raw_level = len(parts)
             try:
                 top_ordinal = int(parts[0])
             except ValueError:
                 top_ordinal = None
+        if translation is not None:
+            # A decoded CJK number is a Chinese list label, even though the
+            # matched shape was the decimal one.
+            if style_key == EN_NUM:
+                style_key = CN_NUM
+            elif style_key in (EN_DOUBLE_PAREN, EN_SINGLE_PAREN):
+                if style_key == EN_SINGLE_PAREN:
+                    # EN_SINGLE_PAREN captures only the number; the Chinese
+                    # parenthesized label keeps the trailing ） it sits in.
+                    label = text[m.start(1) : m.end()]
+                style_key = CN_PARENT_NUM
         return NumberingClassification(
             style_key=style_key,
             label_text=label,

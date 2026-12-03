@@ -273,6 +273,116 @@ def test_marker_ordinals_without_provenance_keep_alphabetic_reading() -> None:
     assert classify_numbering("(ii) x", numbering_format="lowerLetter").ordinal == 35
 
 
+# ---------------------------------------------------------------------------
+# Digit-by-digit CJK provenance (ideographDigital / koreanDigital2)
+# ---------------------------------------------------------------------------
+
+DIGITAL_LABEL_CASES = [
+    # num_fmt, text, style_key, label, ordinal, raw_level, top_ordinal
+    ("ideographDigital", "一〇. x", CN_NUM, "一〇", 10, None, None),
+    ("ideographDigital", "一一. x", CN_NUM, "一一", 11, None, None),
+    ("ideographDigital", "一〇〇. x", CN_NUM, "一〇〇", 100, None, None),
+    ("ideographDigital", "一〇.一. x", MULTI_LEVEL_NUM, "一〇.一", None, 2, 10),
+    ("ideographDigital", "第一〇章 x", CN_CHAPTER, "第一〇章", 10, None, None),
+    ("ideographDigital", "第一一章 x", CN_CHAPTER, "第一一章", 11, None, None),
+    ("ideographDigital", "第一〇条 x", CN_CLAUSE, "第一〇条", 10, None, None),
+    ("ideographDigital", "（一〇）x", CN_PARENT_NUM, "（一〇）", 10, None, None),
+    ("ideographDigital", "一〇）x", CN_PARENT_NUM, "一〇）", 10, None, None),
+    ("koreanDigital2", "一零. x", CN_NUM, "一零", 10, None, None),
+    ("koreanDigital2", "一零.一. x", MULTI_LEVEL_NUM, "一零.一", None, 2, 10),
+    ("koreanDigital2", "第一零章 x", CN_CHAPTER, "第一零章", 10, None, None),
+    ("koreanDigital2", "第一零条 x", CN_CLAUSE, "第一零条", 10, None, None),
+    ("koreanDigital2", "（一零）x", CN_PARENT_NUM, "（一零）", 10, None, None),
+]
+
+
+@pytest.mark.parametrize(
+    "num_fmt,text,style_key,label,ordinal,raw_level,top_ordinal",
+    DIGITAL_LABEL_CASES,
+    ids=[f"{c[0]}-{c[1]}" for c in DIGITAL_LABEL_CASES],
+)
+def test_digit_by_digit_cjk_labels_use_carried_provenance(
+    num_fmt, text, style_key, label, ordinal, raw_level, top_ordinal
+) -> None:
+    """A digit-by-digit label reads 10/11 as its own count, not as 一/二.
+
+    The shape is a positional digit string, so the existing counting parser
+    sees 一一 as the numeral 1; only the resolver's numFmt proves it is the
+    eleven-item label. Multi-level and unit-bearing templates need the same
+    decoding, or later siblings nest under earlier headings.
+
+    Existing test_ordinals pins the no-provenance positional reading and
+    test_positive_classification runs without a numFmt, so neither can cover
+    a decode keyed on resolver provenance.
+    """
+    result = classify_numbering(text, numbering_format=num_fmt)
+    assert result is not None, f"unclassified {text!r} under {num_fmt}"
+    assert result.style_key == style_key
+    assert result.label_text == label
+    assert result.title_text == "x"
+    assert result.ordinal == ordinal
+    assert result.raw_level == raw_level
+    assert result.top_ordinal == top_ordinal
+
+
+def test_digit_by_digit_labels_without_provenance_keep_current_behavior() -> None:
+    """No resolver provenance means no reinterpretation (hand-typed labels)."""
+    assert classify_numbering("一〇. x") is None
+    assert classify_numbering("第一〇章 x") is None
+    # The old positional reading of 一一 is exactly what provenance replaces.
+    current = classify_numbering("一一. x")
+    assert (current.style_key, current.ordinal) == (CN_NUM, 1)
+
+
+def test_digit_by_digit_unit_label_keeps_a_numeric_title() -> None:
+    """Translating the label must not swallow a title that starts with 二〇.
+
+    "第一章二〇二四年工作总结" has no separator after the unit; the decoded
+    label is still 第一章/第一〇章 and the original title survives verbatim.
+    Extends test_unit_extraction_and_suborder, whose titles are prose and so
+    never reach the digit boundary after the unit.
+    """
+    for text, ordinal in (
+        ("第一章二〇二四年工作总结", 1),
+        ("第一〇章二〇二四年工作总结", 10),
+        ("第一条二〇二四年工作总结", 1),
+        ("第一〇条二〇二四年工作总结", 10),
+    ):
+        result = classify_numbering(text, numbering_format="ideographDigital")
+        assert result is not None, text
+        assert result.style_key in (CN_CHAPTER, CN_CLAUSE)
+        assert result.ordinal == ordinal
+        assert result.title_text == "二〇二四年工作总结"
+
+
+def test_digit_by_digit_sibling_zero_does_not_leave_a_partial_label() -> None:
+    """A mismatched zero still decodes as one token, not as a bare 一 == 1.
+
+    The resolver emits only its own zero (〇 vs 零), but a document edited
+    across the two families must not make the first digit match alone and
+    restart the series.
+    """
+    wrong_ideograph = classify_numbering("一零. x", numbering_format="ideographDigital")
+    wrong_korean = classify_numbering("一〇. x", numbering_format="koreanDigital2")
+    assert (wrong_ideograph.style_key, wrong_ideograph.ordinal) == (CN_NUM, 10)
+    assert (wrong_korean.style_key, wrong_korean.ordinal) == (CN_NUM, 10)
+
+
+def test_digit_by_digit_trailing_level_after_decimal_leading_is_not_guessed() -> None:
+    """Only the leading placeholder's format is carried (``last_label_format``).
+
+    A decimal leading level with a CJK trailing component cannot be decoded:
+    the CJK token could be counting or digit-by-digit. Keep the old leading
+    single-number reading rather than inventing an ordinal.
+
+    test_multilevel_raw_level_and_top only covers all-decimal labels, so it
+    cannot pin this mixed-template limitation.
+    """
+    result = classify_numbering("10.一. x", numbering_format="decimal")
+    assert result is not None
+    assert (result.style_key, result.ordinal) == (EN_NUM, 10)
+
+
 def test_non_word_letter_runs_return_no_ordinal() -> None:
     """Mixed or over-long alpha runs are not Word list labels."""
     assert parse_alpha_ordinal("ab") is None
