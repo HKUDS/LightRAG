@@ -1338,9 +1338,12 @@ generate_docker_compose() {
   fi
 
   # Seed TOKENIZER_DIR with the container path, exactly like UI_TEMPLATES_DIR
-  # above: it outranks a host path in the mounted .env and survives edits.
-  if ! _lightrag_environment_has_key "$tmp_file" "TOKENIZER_DIR"; then
-    lightrag_env_entries+=("TOKENIZER_DIR=${COMPOSE_LIGHTRAG_TOKENIZER_DIR:-/app/data/tokenizers}")
+  # above: it outranks a host path in the mounted .env and survives edits. A
+  # value the operator kept is the root the mount below must target.
+  local tokenizer_container_dir=""
+  if ! _lightrag_environment_has_key "$tmp_file" "TOKENIZER_DIR" tokenizer_container_dir; then
+    tokenizer_container_dir="${COMPOSE_LIGHTRAG_TOKENIZER_DIR:-/app/data/tokenizers}"
+    lightrag_env_entries+=("TOKENIZER_DIR=${tokenizer_container_dir}")
   fi
 
   # A relative hf: tokenizer name lives in the host TOKENIZER_DIR: mount it on
@@ -1349,17 +1352,19 @@ generate_docker_compose() {
   # in the compose file is the operator's to keep). An absolute hf: path is a
   # host path the container cannot see.
   local embedding_tokenizer="${ENV_VALUES[EMBEDDING_TOKENIZER]:-}"
-  local tokenizer_host_dir="${ENV_VALUES[TOKENIZER_DIR]:-./data/tokenizers}"
+  local tokenizer_host_dir="${ENV_VALUES[TOKENIZER_DIR]:-${DEFAULT_HOST_TOKENIZER_DIR:-./tokenizers}}"
   if [[ "$embedding_tokenizer" == hf:/* ]]; then
     log_warn "EMBEDDING_TOKENIZER=$embedding_tokenizer is a host path the container cannot read."
     echo "  Suggestion: move the file under ${tokenizer_host_dir}/hf/ and name it relatively (hf:<name>)."
+  elif [[ "$embedding_tokenizer" == hf:?* && "$tokenizer_container_dir" != /* ]]; then
+    log_warn "The compose file sets TOKENIZER_DIR to '${tokenizer_container_dir}', not an absolute container path; no tokenizer mount was added."
   elif [[ "$embedding_tokenizer" == hf:?* ]] &&
-       ! _lightrag_volumes_have_container_target "$tmp_file" "${COMPOSE_LIGHTRAG_TOKENIZER_DIR:-/app/data/tokenizers}"; then
+       ! _lightrag_volumes_have_container_target "$tmp_file" "$tokenizer_container_dir"; then
     # Compose reads a bare relative source as a named volume.
     if [[ "$tokenizer_host_dir" != /* && "$tokenizer_host_dir" != .* ]]; then
       tokenizer_host_dir="./${tokenizer_host_dir}"
     fi
-    lightrag_mounts+=("${tokenizer_host_dir}:${COMPOSE_LIGHTRAG_TOKENIZER_DIR:-/app/data/tokenizers}:ro")
+    lightrag_mounts+=("${tokenizer_host_dir}:${tokenizer_container_dir}:ro")
   fi
 
   append_lightrag_ssl_mount lightrag_mounts "${COMPOSE_ENV_OVERRIDES[SSL_CERTFILE]:-}" || return 1
@@ -1838,11 +1843,13 @@ inject_service_image_override() {
 # (`- KEY=value`, `- KEY`) style, quoted or not. PRESENCE is the question,
 # never the value: an explicitly empty entry is an operator saying "off", and
 # a second entry for a key that is already there makes the file unloadable
-# (see _COMPOSE_ENV_MAPPING_KEY_RE).
+# (see _COMPOSE_ENV_MAPPING_KEY_RE). An optional third argument names a
+# variable that receives the declared value (empty for a bare key).
 _lightrag_environment_has_key() {
   local compose_file="$1"
   local wanted_key="$2"
-  local line key list_entry
+  local value_var="${3:-}"
+  local line key list_entry value
   local in_lightrag="no"
   local in_environment="no"
 
@@ -1891,6 +1898,15 @@ _lightrag_environment_has_key() {
     if [[ "$line" =~ $_COMPOSE_ENV_MAPPING_KEY_RE ]]; then
       key="$(_strip_wrapping_quotes "${BASH_REMATCH[1]}")"
       if [[ "$key" == "$wanted_key" ]]; then
+        if [[ -n "$value_var" ]]; then
+          value="${line#*"${BASH_REMATCH[1]}"}"
+          value="${value#*:}"
+          value="${value#"${value%%[![:space:]]*}"}"
+          value="$(_strip_yaml_inline_comment "$value")"
+          value="${value%"${value##*[![:space:]]}"}"
+          value="$(_strip_wrapping_quotes "$value")"
+          printf -v "$value_var" '%s' "$value"
+        fi
         return 0
       fi
     elif [[ "$line" =~ ^[[:space:]]{6}-[[:space:]]*(.+)$ ]]; then
@@ -1898,6 +1914,11 @@ _lightrag_environment_has_key() {
         "$(_strip_yaml_inline_comment "${BASH_REMATCH[1]}")")"
       key="${list_entry%%=*}"
       if [[ "$key" == "$wanted_key" ]]; then
+        if [[ -n "$value_var" ]]; then
+          value=""
+          [[ "$list_entry" == *=* ]] && value="${list_entry#*=}"
+          printf -v "$value_var" '%s' "$value"
+        fi
         return 0
       fi
     elif [[ -n "$line" && ! "$line" =~ ^[[:space:]]{6} ]]; then

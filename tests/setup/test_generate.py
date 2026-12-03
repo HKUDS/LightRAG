@@ -147,29 +147,39 @@ generate_docker_compose "$REPO_ROOT/docker-compose.generated.yml\"
 
 
 @pytest.mark.parametrize(
-    ("tokenizer", "tokenizer_dir", "mount", "warns"),
+    ("tokenizer", "tokenizer_dir", "container_dir", "mount", "warns"),
     [
-        ("hf:BAAI/bge-m3", "data/tokenizers", "./data/tokenizers", False),
-        ("hf:BAAI/bge-m3", "/srv/tokenizers", "/srv/tokenizers", False),
-        ("hf:/models/bge-m3", "", None, True),
-        ("tiktoken:cl100k_base", "", None, False),
+        ("hf:BAAI/bge-m3", "data/tokenizers", None, "./data/tokenizers", False),
+        ("hf:BAAI/bge-m3", "/srv/tokenizers", None, "/srv/tokenizers", False),
+        ("hf:BAAI/bge-m3", "", None, "./tokenizers", False),
+        ("hf:BAAI/bge-m3", "", "/opt/local-tokenizers", "./tokenizers", False),
+        ("hf:/models/bge-m3", "", None, None, True),
+        ("tiktoken:cl100k_base", "", None, None, False),
     ],
     ids=[
         "relative-name-bare-dir",
         "relative-name-absolute-dir",
+        "relative-name-default-dir",
+        "relative-name-kept-container-dir",
         "host-path",
         "tiktoken",
     ],
 )
 def test_generate_docker_compose_mounts_the_tokenizer_root_for_relative_hf_names(
-    tmp_path: Path, tokenizer: str, tokenizer_dir: str, mount: str | None, warns: bool
+    tmp_path: Path,
+    tokenizer: str,
+    tokenizer_dir: str,
+    container_dir: str | None,
+    mount: str | None,
+    warns: bool,
 ) -> None:
-    """Only a relative hf: name mounts the host TOKENIZER_DIR on the container
-    root; the mount replaces the image's directory, so nothing else adds it."""
-    write_text_lines(
-        tmp_path / "docker-compose.yml",
-        ["services:", "  lightrag:", "    image: example/lightrag:test"],
-    )
+    """Only a relative hf: name mounts the host TOKENIZER_DIR (default
+    ./tokenizers, as in the code) on the container root the compose file sets;
+    the mount replaces the image's directory, so nothing else adds it."""
+    compose = ["services:", "  lightrag:", "    image: example/lightrag:test"]
+    if container_dir:
+        compose += ["    environment:", f'      TOKENIZER_DIR: "{container_dir}"']
+    write_text_lines(tmp_path / "docker-compose.yml", compose)
     stdout = run_bash(f"""
 set -euo pipefail
 source "{REPO_ROOT}/scripts/setup/setup.sh"
@@ -181,11 +191,11 @@ ENV_VALUES[TOKENIZER_DIR]={shlex.quote(tokenizer_dir)}
 generate_docker_compose "$REPO_ROOT/docker-compose.final.yml"
 """)
     generated = (tmp_path / "docker-compose.final.yml").read_text(encoding="utf-8")
-    assert '      TOKENIZER_DIR: "/app/data/tokenizers"' in generated
-    mounts = [
-        line for line in generated.splitlines() if "/app/data/tokenizers:" in line
-    ]
-    expected = [f"      - {mount}:/app/data/tokenizers:ro"] if mount else []
+    target = container_dir or "/app/data/tokenizers"
+    assert generated.count("TOKENIZER_DIR:") == 1
+    assert f'      TOKENIZER_DIR: "{target}"' in generated
+    mounts = [line for line in generated.splitlines() if "tokenizers:ro" in line]
+    expected = [f"      - {mount}:{target}:ro"] if mount else []
     assert mounts == expected
     assert ("container cannot read" in stdout) is warns
 

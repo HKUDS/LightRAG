@@ -387,8 +387,8 @@ finalize_base_setup() {{
 env_base_flow
 """)
     assert values["EMBEDDING_TOKENIZER"] == "hf:BAAI/bge-m3"
-    # A relative hf: name pins the host root the generated compose mounts.
-    assert values["TOKENIZER_DIR"] == "./data/tokenizers"
+    # The root stays unset: unset already means the default the files sit under.
+    assert values["TOKENIZER_DIR"] == ""
     assert values["EMBEDDING_MODEL"] == "BAAI/original-embed"
     assert values["RERANK_MODEL"] == "BAAI/original-rerank"
     assert values["VLLM_EMBED_MODEL"] == "BAAI/original-embed"

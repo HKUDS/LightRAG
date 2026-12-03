@@ -20,7 +20,7 @@ services:
       # EMBEDDING_TOKENIZER=hf:BAAI/bge-m3 reads hf/BAAI/bge-m3/tokenizer.json).
       # The mount replaces the image's /app/data/tokenizers, so the mounted
       # directory must hold every tokenizer the configuration names.
-      # - ./data/tokenizers:/app/data/tokenizers:ro
+      # - ./tokenizers:/app/data/tokenizers:ro
       - ./.env:/app/.env
     deploy:
       restart_policy:
