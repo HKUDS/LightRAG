@@ -137,36 +137,6 @@ _MATCH_ORDER_ROMAN_PAREN: tuple[tuple[str, re.Pattern], ...] = tuple(
     for style_key, pattern in _MATCH_ORDER
 )
 
-#: Digit-by-digit numFmts and their zero glyph. Their labels write each
-#: decimal digit with a CJK numeral (10 -> 一〇 / 一零, 11 -> 一一), which the
-#: positional CnNum / CnParentNum patterns either reject (no 〇 / 零 in
-#: ``_CN_ORD``) or misread (一一 parses as 1), so under this provenance those
-#: two slots take digit-only patterns and the ordinal is decoded digit by
-#: digit. A positive count never renders a leading zero, so the first
-#: character stays in ``_CN_ORD`` and the first-character gate is unchanged.
-_DIGIT_BY_DIGIT_ZERO: dict[str, str] = {
-    "ideographDigital": "〇",
-    "koreanDigital2": "零",
-}
-
-
-def _digit_by_digit_match_order(zero: str) -> tuple[tuple[str, re.Pattern], ...]:
-    run = f"[一二三四五六七八九][{zero}一二三四五六七八九]*"
-    overrides = {
-        CN_NUM: re.compile(rf"^\s*({run})[.、\s]"),
-        CN_PARENT_NUM: re.compile(rf"^\s*([（(]{run}[）)]|{run}[）)])"),
-    }
-    return tuple(
-        (style_key, overrides.get(style_key, pattern))
-        for style_key, pattern in _MATCH_ORDER
-    )
-
-
-_MATCH_ORDER_DIGIT_BY_DIGIT: dict[str, tuple[tuple[str, re.Pattern], ...]] = {
-    num_fmt: _digit_by_digit_match_order(zero)
-    for num_fmt, zero in _DIGIT_BY_DIGIT_ZERO.items()
-}
-
 #: Non-ASCII-letter, non-digit characters that can follow the ``^\s*`` every
 #: pattern above opens with. ``classify_numbering`` rejects any other first
 #: character without running a pattern, so a pattern or alternative that can
@@ -384,12 +354,10 @@ def _extract_unit_and_ordinal(
             return None, None
         unit = _EN_CLAUSE_CANONICAL.get(m.group(1).lower(), m.group(1).lower())
         return unit, _parse_latin_ordinal(m.group(2), numbering_format=numbering_format)
-    if style_key in (CN_NUM, CN_PARENT_NUM):
-        digits = re.sub(r"[（()）]", "", label).strip()
-        zero = _DIGIT_BY_DIGIT_ZERO.get(numbering_format or "")
-        if zero is not None:
-            return None, _parse_digit_by_digit(digits, zero)
-        return None, parse_cn_ordinal(digits)
+    if style_key == CN_NUM:
+        return None, parse_cn_ordinal(label)
+    if style_key == CN_PARENT_NUM:
+        return None, parse_cn_ordinal(re.sub(r"[（()）]", "", label))
     if style_key == ROMAN_NUM:
         return None, parse_roman(label)
     if style_key == EN_NUM:
@@ -402,14 +370,6 @@ def _extract_unit_and_ordinal(
             return None, int(inner)
         return None, _parse_marker_ordinal(inner, numbering_format=numbering_format)
     return None, None
-
-
-def _parse_digit_by_digit(text: str, zero: str) -> int | None:
-    """Decode a digit-by-digit label (一〇 -> 10) written with ``zero``."""
-    values = {zero: 0, **_CN_DIGIT_VALUES}
-    if not text or any(ch not in values for ch in text):
-        return None
-    return int("".join(str(values[ch]) for ch in text))
 
 
 def _parse_marker_ordinal(
@@ -465,12 +425,7 @@ def classify_numbering(
         return None
     automatic_alpha = numbering_format in ("lowerLetter", "upperLetter")
     automatic_roman = numbering_format in ("lowerRoman", "upperRoman")
-    if automatic_roman:
-        match_order = _MATCH_ORDER_ROMAN_PAREN
-    else:
-        match_order = _MATCH_ORDER_DIGIT_BY_DIGIT.get(
-            numbering_format or "", _MATCH_ORDER
-        )
+    match_order = _MATCH_ORDER_ROMAN_PAREN if automatic_roman else _MATCH_ORDER
     # str.lstrip() strips exactly what the patterns' ``^\s*`` skips.
     head = text.lstrip()[:1]
     if not _may_open_numbering(head):

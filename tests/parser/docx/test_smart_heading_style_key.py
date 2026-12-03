@@ -9,7 +9,6 @@ import pytest
 
 from lightrag.parser.docx.smart_heading.style_key import (
     _MATCH_ORDER,
-    _MATCH_ORDER_DIGIT_BY_DIGIT,
     _MATCH_ORDER_ROMAN_PAREN,
     _P_MULTI_LEVEL,
     _P_MULTI_LEVEL_SHAPE,
@@ -438,36 +437,6 @@ _GATE_PROBES: dict[str, tuple[str, ...]] = {
     EN_SINGLE_PAREN: (") x",),
 }
 
-
-@pytest.mark.parametrize(
-    ("num_fmt", "text", "style_key", "ordinal"),
-    [
-        ("ideographDigital", "一〇. x", CN_NUM, 10),
-        ("ideographDigital", "一一、x", CN_NUM, 11),
-        ("koreanDigital2", "一零. x", CN_NUM, 10),
-        ("koreanDigital2", "（二零）x", CN_PARENT_NUM, 20),
-        ("koreanDigital2", "九八) x", CN_PARENT_NUM, 98),
-        # Each format has its own zero; the other one is not a rendered label.
-        ("koreanDigital2", "一〇. x", None, None),
-        ("ideographDigital", "一零. x", None, None),
-    ],
-)
-def test_digit_by_digit_provenance_decodes_each_digit(
-    num_fmt: str, text: str, style_key: str | None, ordinal: int | None
-) -> None:
-    """ideographDigital / koreanDigital2 labels are digits, not positional.
-
-    Read positionally 一一 is 1 and 一〇 / 一零 do not classify, so a
-    resolver-rendered series 9, 10, 11 would restart; the carried numFmt
-    selects digit-only patterns and a digit-by-digit ordinal.
-    """
-    cls = classify_numbering(text, numbering_format=num_fmt)
-    if style_key is None:
-        assert cls is None
-        return
-    assert (cls.style_key, cls.ordinal) == (style_key, ordinal)
-
-
 #: First characters each styleKey is known to accept: proves the probes
 #: complete their patterns, so the scan below can fail.
 _GATE_KNOWN_HEADS: dict[str, str] = {
@@ -487,19 +456,7 @@ _GATE_KNOWN_HEADS: dict[str, str] = {
 
 
 def _gate_patterns() -> list[tuple[str, re.Pattern]]:
-    return list(
-        dict.fromkeys(
-            (
-                *_MATCH_ORDER,
-                *_MATCH_ORDER_ROMAN_PAREN,
-                *(
-                    entry
-                    for order in _MATCH_ORDER_DIGIT_BY_DIGIT.values()
-                    for entry in order
-                ),
-            )
-        )
-    )
+    return list(dict.fromkeys((*_MATCH_ORDER, *_MATCH_ORDER_ROMAN_PAREN)))
 
 
 def _matches_any_probe(style_key: str, pattern: re.Pattern, head: str) -> bool:
