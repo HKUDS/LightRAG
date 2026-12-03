@@ -863,6 +863,38 @@ def _register_json_workspace_for_fakes(working_dir: str, workspace: str) -> list
     return [{**row, "_id": key} for key, row in rows.items()]
 
 
+def test_build_embedding_func_resolves_the_limit_counter_once(monkeypatch):
+    """The tool builds no LightRAG, so it resolves the spec itself; an
+    unresolved hf: spec would reload its tokenizer file per payload."""
+    import sys
+
+    from lightrag.utils import EmbeddingFunc, describe_token_counter
+
+    monkeypatch.setattr(sys, "argv", ["lightrag-rebuild-vdb"])
+    import lightrag.api.config as api_config
+    import lightrag.api.lightrag_server as server
+
+    from_factory = EmbeddingFunc(
+        embedding_dim=2,
+        func=lambda texts: None,
+        model_name="text-embedding-3-large",
+        max_token_size=8192,
+        tokenizer="tiktoken:o200k_base",
+    )
+    monkeypatch.setattr(
+        api_config, "global_args", SimpleNamespace(embedding_binding="openai")
+    )
+    monkeypatch.setattr(
+        server, "create_embedding_function_from_args", lambda args: from_factory
+    )
+
+    built = rebuild_vdb.RebuildTool().build_embedding_func()
+
+    # Resolved to the explicit spec, not the model-name or fallback encoding.
+    assert describe_token_counter(built.tokenizer) == "tiktoken:o200k_base"
+    assert (built.model_name, built.max_token_size) == ("text-embedding-3-large", 8192)
+
+
 @pytest.mark.asyncio
 async def test_check_only_stub_carries_embedding_model_name(monkeypatch):
     # When the api extra is unavailable the tool runs check-only with a stub

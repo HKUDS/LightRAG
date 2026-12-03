@@ -71,6 +71,7 @@ import pickle
 import shutil
 import tempfile
 import time
+from dataclasses import replace
 from uuid import uuid4
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List
 
@@ -1016,6 +1017,12 @@ class RebuildTool:
             return None
 
         embedding_func = create_embedding_function_from_args(global_args)
+        # Resolve the limit counter once, as LightRAG does at construction:
+        # an unresolved spec is rebuilt on every count, and an hf: spec
+        # reloads its tokenizer file for each payload truncated.
+        embedding_func = replace(
+            embedding_func, tokenizer=embedding_func.resolve_tokenizer()
+        )
         print(
             f"- Embedding: binding={global_args.embedding_binding} "
             f"model={embedding_func.model_name} dim={embedding_func.embedding_dim}"

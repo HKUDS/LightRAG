@@ -3057,7 +3057,7 @@ env_base_flow() {
         "${ENV_VALUES[EMBEDDING_MODEL]:-}" == "${ORIGINAL_ENV_VALUES[EMBEDDING_MODEL]:-}" ]]; then
     tokenizer_default="${ORIGINAL_ENV_VALUES[EMBEDDING_TOKENIZER]:-}"
   fi
-  embedding_tokenizer="$(prompt_clearable_with_default "Embedding tokenizer (optional, e.g. hf:/models/tokenizer.json)" "$tokenizer_default")"
+  embedding_tokenizer="$(prompt_clearable_with_default "Embedding tokenizer (optional, e.g. hf:/models/bge-m3/tokenizer.json; in Docker, a path mounted into the container)" "$tokenizer_default")"
   apply_clearable_env_value "EMBEDDING_TOKENIZER" "$embedding_tokenizer"
   echo ""
 

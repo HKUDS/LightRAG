@@ -694,7 +694,10 @@ class TokenCounter(Protocol):
 
 
 class _HuggingFaceTokenCounter:
-    """Count one model input using a local tokenizer.json, including special tokens."""
+    """Count one model input using a local tokenizer.json, including special tokens.
+
+    ``path`` is the file, or a directory holding ``tokenizer.json``.
+    """
 
     def __init__(self, path: str):
         try:
@@ -704,6 +707,8 @@ class _HuggingFaceTokenCounter:
                 "Install lightrag-hku[hf-tokenizer] to use an hf: embedding tokenizer."
             ) from exc
 
+        if os.path.isdir(path):
+            path = os.path.join(path, "tokenizer.json")
         self.path = path
         try:
             self._tokenizer = HFTokenizer.from_file(path)
@@ -831,7 +836,7 @@ class EmbeddingFunc:
         """Return the counter for the embedding limit; first match wins.
 
         Order: the explicit ``tokenizer`` (a ``tiktoken:<encoding>``,
-        ``tiktoken-model:<model>``, or ``hf:<local tokenizer.json>`` spec, or a
+        ``tiktoken-model:<model>``, or ``hf:<tokenizer.json or its directory>`` spec, or a
         counter object), the tiktoken
         encoding of ``model_name``, ``content_tokenizer``, then ``cl100k_base``.
         An invalid spec raises ``ValueError``.

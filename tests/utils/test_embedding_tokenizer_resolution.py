@@ -87,7 +87,8 @@ def test_light_rag_resolves_the_document_budget_counter(
     ]
 
 
-def test_hf_counter_measures_uncapped_model_inputs(tmp_path):
+@pytest.mark.parametrize("spec_target", ["file", "directory"])
+def test_hf_counter_measures_uncapped_model_inputs(tmp_path, spec_target):
     from tokenizers import Tokenizer as HFTokenizer
     from tokenizers.models import WordLevel
     from tokenizers.pre_tokenizers import WhitespaceSplit
@@ -108,7 +109,7 @@ def test_hf_counter_measures_uncapped_model_inputs(tmp_path):
     embedding = EmbeddingFunc(
         embedding_dim=1,
         func=lambda: None,
-        tokenizer=f"hf:{path}",
+        tokenizer=f"hf:{path if spec_target == 'file' else tmp_path}",
         document_prefix="passage ",
         query_prefix="search for ",
     )
