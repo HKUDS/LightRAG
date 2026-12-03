@@ -966,6 +966,8 @@ async def gemini_embed(
             inside a LightRAG embedding call; 0 or a negative value, or None
             outside one, keeps the SDK default.
         token_tracker: Optional token usage tracker for monitoring API usage.
+            Only Vertex AI reports embedding input tokens; in Gemini Developer
+            API mode nothing is recorded.
         context: The embedding context - "query" for search queries, "document" for indexed content.
             **IMPORTANT**: This parameter is automatically injected by the EmbeddingFunc wrapper
             when supports_asymmetric=True. Default is "document".
@@ -1054,7 +1056,7 @@ async def gemini_embed(
             f"Applied L2 normalization to {len(embeddings)} embeddings of dimension {embedding_dim}"
         )
 
-    _embedding_usage_report(response, token_tracker)
+    _report_embedding_tokens(response, token_tracker)
 
     logger.debug(
         f"Generated {len(embeddings)} Gemini embeddings with dimension {embeddings.shape[1]}"
@@ -1063,48 +1065,35 @@ async def gemini_embed(
     return embeddings
 
 
-def _embedding_statistics_tokens(response: Any) -> int | None:
-    """Sum per-embedding Vertex AI ``statistics.token_count`` when every row reports one."""
-    embeddings = getattr(response, "embeddings", None) or []
-    if not embeddings:
-        return None
-    counts: list[float] = []
-    for item in embeddings:
-        stats = getattr(item, "statistics", None)
-        tc = getattr(stats, "token_count", None)
-        if (
-            isinstance(tc, bool)
-            or not isinstance(tc, (int, float))
-            or not math.isfinite(tc)
-        ):
+def _embedding_input_tokens(response: Any) -> int | None:
+    """Input tokens of an embedding batch, or None when Gemini did not count them.
+
+    Only Vertex AI reports them, per embedding in ``statistics.token_count``;
+    the Gemini Developer API response carries no token count at all, and
+    ``EmbedContentResponse`` has no ``usage_metadata``. A batch in which any
+    row lacks the count is not reported: a partial sum would under-count.
+    """
+    total = 0.0
+    for item in getattr(response, "embeddings", None) or []:
+        count = getattr(getattr(item, "statistics", None), "token_count", None)
+        if isinstance(count, bool) or not isinstance(count, (int, float)):
             return None
-        counts.append(float(tc))
-    total = round(sum(counts))
-    return total if total > 0 else None
+        if not math.isfinite(count):
+            return None
+        total += count
+    tokens = round(total)
+    return tokens if tokens > 0 else None
 
 
-def _embedding_usage_report(response: Any, token_tracker: Any | None) -> None:
-    """Record Gemini/Vertex embedding token usage on the tracker and monitor."""
-    usage_metadata = getattr(response, "usage_metadata", None)
-    prompt_tokens: int | None = None
-    if usage_metadata is not None:
-        counts = _usage_counts(usage_metadata)
-        # Embedding responses carry no completion tokens.
-        counts.pop("completion_tokens")
-        if token_tracker:
-            token_tracker.add_usage(counts)
-        prompt_tokens = counts.get("prompt_tokens") or counts.get("total_tokens")
-    else:
-        stats_tokens = _embedding_statistics_tokens(response)
-        if stats_tokens is not None:
-            prompt_tokens = stats_tokens
-            if token_tracker:
-                token_tracker.add_usage(
-                    {"prompt_tokens": stats_tokens, "total_tokens": stats_tokens}
-                )
-
+def _report_embedding_tokens(response: Any, token_tracker: Any | None) -> None:
+    """Report a Gemini embedding batch's input tokens to the tracker and monitor."""
+    tokens = _embedding_input_tokens(response)
+    if tokens is None:
+        return
+    if token_tracker:
+        token_tracker.add_usage({"prompt_tokens": tokens, "total_tokens": tokens})
     # For the embedding token counter check; a no-op unless one is running.
-    report_embedding_usage(prompt_tokens)
+    report_embedding_usage(tokens)
 
 
 __all__ = [
