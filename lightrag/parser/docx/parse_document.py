@@ -5,7 +5,7 @@ ABOUTME: Extracts automatic numbering, splits by headings, converts tables to JS
 """
 
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 try:
     from docx import Document
@@ -686,6 +686,10 @@ class ParagraphRecord:
     full_text_raw: str | None = None  # pre-policy label+text (keeps "\n")
     label: str = ""  # auto-numbering label, if any
     numbering_format: str | None = None  # OOXML provenance; disambiguates ii/xx
+    # ``label`` with its NumberingResolver.SHADOW_DECIMAL_FORMATS
+    # placeholders in decimal: what the smart pass reads in place of the
+    # label (_smart_heading_view). None for a label with no such placeholder.
+    shadow_label: str | None = None
     outline_level_raw: int | None = None  # pre-policy outline level
     style_id: str | None = None
     font_size_pt: float | None = None  # char-weighted dominant (0.5pt grid)
@@ -876,6 +880,7 @@ def _read_document_records(
                 rec.full_text_raw = full_text_raw
                 rec.label = label or ""
                 rec.numbering_format = resolver.last_label_format
+                rec.shadow_label = resolver.last_shadow_label
                 rec.outline_level_raw = outline_level_raw
                 rec.style_id = phys.style_id
                 rec.font_size_pt = phys.font_size_pt
@@ -1245,7 +1250,7 @@ def extract_docx_blocks(
     llm_judge = getattr(smart_heading_runtime, "llm_invoke", None)
 
     smart_result = run_smart_heading(
-        records, llm_judge=llm_judge, warnings=warnings_sink
+        _smart_heading_view(records), llm_judge=llm_judge, warnings=warnings_sink
     )
     if smart_result is None:
         # CB4 whole-document gate: too short for smart — baseline output,
@@ -1253,6 +1258,7 @@ def extract_docx_blocks(
         warnings_sink["smart_skipped_short_document"] = 1
         return _assemble_blocks_legacy(records, parse_warnings, parse_metadata)
 
+    _restore_display_labels(records, smart_result)
     smart_blocks = _assemble_blocks_smart(
         records, smart_result, parse_warnings, parse_metadata
     )
@@ -1328,6 +1334,100 @@ def extract_docx_blocks(
     if parse_metadata is not None:
         parse_metadata["smart_audit"] = audit
     return smart_blocks
+
+
+def _swap_leading_label(text: str | None, old: str, new: str) -> str | None:
+    """``text`` with its leading ``old`` label replaced by ``new``.
+
+    Both labels are compared stripped, as the read pass strips the text it
+    builds from them (``lvlText=" %1."``, a label with nothing after it).
+    None when ``text`` does not open with ``old``: the caller then leaves the
+    text as it is rather than guess where the label went.
+    """
+    old, new = old.strip(), new.strip()
+    if not text or not old or not text.startswith(old):
+        return None
+    return new + text[len(old) :]
+
+
+def _shadow_text(rec: ParagraphRecord) -> str | None:
+    """``rec.text`` with the shadow label swapped in; None when unshadowed.
+
+    Only a text the shadow label turns into a numbered line is shadowed. A
+    label that reads as no numbering in decimal either (``제1장``) gains
+    nothing from the swap, and unnumbered lines are what the smart pass copies
+    into derived texts (title blocks, absorbed merge members) that have no
+    prefix to restore; such a record keeps Word's label throughout.
+    """
+    if not rec.shadow_label:
+        return None
+    shadow_text = _swap_leading_label(rec.text, rec.label, rec.shadow_label)
+    if shadow_text is None:
+        return None
+    from .smart_heading.guardrails import numbering_homophone_reason
+    from .smart_heading.title_block import _has_real_numbering
+
+    if not _has_real_numbering(shadow_text, numbering_homophone_reason):
+        return None
+    return shadow_text
+
+
+def _smart_heading_view(records: list[ParagraphRecord]) -> list[ParagraphRecord]:
+    """The records as the smart pass reads them: shadow labels swapped in.
+
+    A record whose label has a shadow rendering (``shadow_label``) is copied
+    with that rendering in place of the label in ``text`` and
+    ``full_text_raw``; every other record is the same object. The
+    smart pass never writes to a record, so the originals keep Word's label
+    for assembly, and :func:`_restore_display_labels` puts it back into the
+    decision texts. A record whose text does not open with its label (never
+    the case for text this module built), or whose shadow label does not
+    read as numbering (:func:`_shadow_text`), is left unshadowed.
+    """
+    view: list[ParagraphRecord] = []
+    for rec in records:
+        shadow_text = _shadow_text(rec)
+        if shadow_text is None:
+            view.append(rec)
+            continue
+        view.append(
+            replace(
+                rec,
+                text=shadow_text,
+                full_text_raw=_swap_leading_label(
+                    rec.full_text_raw, rec.label, rec.shadow_label
+                )
+                or rec.full_text_raw,
+            )
+        )
+    return view
+
+
+def _restore_display_labels(records: list[ParagraphRecord], smart_result) -> None:
+    """Put Word's label back into the texts the smart pass took from a view.
+
+    Only a numbered line is shadowed (:func:`_shadow_text`), and the smart
+    pass copies a numbered line's text to two places: its own decision, whose
+    text only ever grows at the tail (a merge appends unnumbered lines, which
+    carry no shadow), and a retained TOC line. The shadow label is therefore
+    still the prefix of both. A text that no longer opens with it is left
+    alone and keeps the shadow rendering: for a heading the
+    content-preservation guardrail then rejects the smart output and the
+    document falls back to the baseline assembly.
+    """
+    for decision in smart_result.decisions.values():
+        rec = records[decision.record_index]
+        if _shadow_text(rec) is not None:
+            decision.text = (
+                _swap_leading_label(decision.text, rec.shadow_label, rec.label)
+                or decision.text
+            )
+    for index, kept in list(smart_result.toc_kept_text.items()):
+        rec = records[index]
+        if _shadow_text(rec) is not None:
+            smart_result.toc_kept_text[index] = (
+                _swap_leading_label(kept, rec.shadow_label, rec.label) or kept
+            )
 
 
 def _assemble_blocks_smart(
