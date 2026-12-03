@@ -1163,7 +1163,9 @@ def test_empty_docx_file_reports_truncation(tmp_path) -> None:
 
 
 @pytest.mark.offline
-def test_smart_heading_view_swaps_shadow_labels_and_restore_puts_them_back() -> None:
+def test_smart_heading_view_swaps_shadow_labels_and_restore_puts_them_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The smart pass reads shadow labels; its texts get Word's label back.
 
     Only a text that still opens with the shadow label is rewritten: one that
@@ -1176,7 +1178,12 @@ def test_smart_heading_view_swaps_shadow_labels_and_restore_puts_them_back() -> 
         _restore_display_labels,
         _smart_heading_view,
     )
+    from lightrag.parser.docx.smart_heading import nlp
     from lightrag.parser.docx.smart_heading.heading_flow import HeadingDecision
+
+    # The numbering veto consults spaCy twice; neither answer vetoes here.
+    monkeypatch.setattr(nlp, "leading_entity_label", lambda _text: None)
+    monkeypatch.setattr(nlp, "token_following_leading_number", lambda _text: None)
 
     def numbered(label: str, shadow: str | None, title: str) -> ParagraphRecord:
         return ParagraphRecord(
