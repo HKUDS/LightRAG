@@ -423,6 +423,8 @@ def test_extract_text_pptx_extracts_tables():
     ).table
     table.cell(0, 0).merge(table.cell(0, 1))
     table.cell(0, 0).text = "Metric"
+    # PowerPoint hides text left in a spanned cell; it must not be extracted.
+    table.cell(0, 1).text = "hidden"
     table.cell(0, 2).text = "Notes"
     table.cell(1, 0).text = "Latency"
     table.cell(1, 1).text = "12\tms"
