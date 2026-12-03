@@ -8036,7 +8036,7 @@ async def naive_query(
     # max_total_tokens bounds naive queries the same way it bounds graph modes.
     def render_sys_prompt(context: str) -> str:
         return sys_prompt_template.format(
-            response_type=query_param.response_type,
+            response_type=response_type,
             user_prompt=effective_user_prompt.slot,
             content_data=context,
         )
@@ -8103,7 +8103,11 @@ async def naive_query(
         _ANSWER_CACHE_POLICY_VERSION,
         query_param.mode,
         query,
-        query_param.response_type,
+        # The defaulted value the prompt renders, so a blank response_type
+        # shares the default's entries and no longer serves answers cached
+        # while the sent prompt carried the raw blank value. A non-blank value
+        # is unchanged, so existing entries keep hitting.
+        response_type,
         query_param.top_k,
         query_param.chunk_top_k,
         query_param.max_entity_tokens,
