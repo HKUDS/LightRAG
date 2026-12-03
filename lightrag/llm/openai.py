@@ -952,8 +952,9 @@ async def openai_complete_if_cache(
             # reasoning model that burned the whole output budget on its
             # trace is exactly the case that raises, and omitting it would
             # under-report by a full-budget generation.
-            if token_tracker and hasattr(response, "usage"):
-                token_counts = _chat_usage_counts(response.usage)
+            usage = getattr(response, "usage", None)
+            if token_tracker and usage is not None:
+                token_counts = _chat_usage_counts(usage)
                 token_tracker.add_usage(token_counts)
 
             # Compatible gateways can return non-JSON bodies that the SDK
@@ -1390,10 +1391,11 @@ async def openai_embed(
         # Make API call
         response = await openai_async_client.embeddings.create(**api_params)
 
-        if token_tracker and hasattr(response, "usage"):
+        usage = getattr(response, "usage", None)
+        if token_tracker and usage is not None:
             token_counts = {
-                "prompt_tokens": getattr(response.usage, "prompt_tokens", 0),
-                "total_tokens": getattr(response.usage, "total_tokens", 0),
+                "prompt_tokens": getattr(usage, "prompt_tokens", 0),
+                "total_tokens": getattr(usage, "total_tokens", 0),
             }
             token_tracker.add_usage(token_counts)
         # For the embedding token counter check; a no-op unless one is running.
