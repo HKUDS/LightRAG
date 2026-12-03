@@ -284,10 +284,13 @@ async def test_system_prompt_partitions_the_cache(
     model = _RecordingModel()
     cfg = _query_global_config(model)
 
-    first = await runner(param(), cfg, cache, system_prompt=prompt_a)
+    # A whitespace-only response_type renders the default in both query paths
+    # and shares the default's cache entry on the follow-up call.
+    first = await runner(param(response_type="   "), cfg, cache, system_prompt=prompt_a)
     again = await runner(param(), cfg, cache, system_prompt=prompt_a)
     changed = await runner(param(), cfg, cache, system_prompt=prompt_b)
 
+    assert "Multiple Paragraphs" in model.system_prompts[0]
     assert first.content == again.content == "answer-1"
     assert changed.content == "answer-2"
     assert model.calls == 2
@@ -306,12 +309,16 @@ async def test_prefix_partitions_the_cache(runner, param, stub_query_context):
     model = _RecordingModel()
     cfg_a = _query_global_config(model, PREFIX_A)
 
-    first = await runner(param(user_prompt=USER_PROMPT), cfg_a, cache)
+    # None response_type also keys as the default in both naive_query and kg_query.
+    first = await runner(
+        param(user_prompt=USER_PROMPT, response_type=None), cfg_a, cache
+    )
     again = await runner(param(user_prompt=USER_PROMPT), cfg_a, cache)
     changed = await runner(
         param(user_prompt=USER_PROMPT), _query_global_config(model, PREFIX_B), cache
     )
 
+    assert "Multiple Paragraphs" in model.system_prompts[0]
     assert first.content == again.content == "answer-1"
     assert changed.content == "answer-2"
     assert model.calls == 2
@@ -363,16 +370,23 @@ async def test_disabled_prefix_is_kept_out_and_shares_the_unprefixed_entry(
     model = _RecordingModel()
 
     disabled = await runner(
-        param(user_prompt=USER_PROMPT, disable_user_prompt_prefix=True),
+        param(
+            user_prompt=USER_PROMPT,
+            response_type="  Bullet Points  ",
+            disable_user_prompt_prefix=True,
+        ),
         _query_global_config(model, PREFIX_A),
         cache,
     )
     sys_prompt = model.system_prompts[0]
     assert PREFIX_A.strip() not in sys_prompt
     assert USER_PROMPT in sys_prompt
+    assert "  Bullet Points  " in sys_prompt
 
     unprefixed = await runner(
-        param(user_prompt=USER_PROMPT), _query_global_config(model), cache
+        param(user_prompt=USER_PROMPT, response_type="  Bullet Points  "),
+        _query_global_config(model),
+        cache,
     )
     assert disabled.content == unprefixed.content == "answer-1"
     assert model.calls == 1
@@ -396,7 +410,9 @@ async def test_entry_written_before_the_prefix_feature_still_hits(
     cache = _FakeKVStorage()
     model = _RecordingModel()
     cfg = _query_global_config(model)
-    p = param(user_prompt=USER_PROMPT)
+    # Non-blank response_type with outer spaces must stay verbatim so existing
+    # warm entries keep hitting.
+    p = param(user_prompt=USER_PROMPT, response_type="  Bullet Points  ")
 
     cache._store[_preprefix_answer_cache_key(p, cfg, keywords=keywords)] = {
         "return": "PRE-PREFIX-ANSWER",
@@ -487,6 +503,16 @@ async def test_configured_prefix_does_not_serve_a_pre_prefix_entry(
         "create_time": 1,
     }
 
+    # Without a prefix, an empty response_type still hits the historical default
+    # entry (pins both warm default-key survival and "" -> default resolution).
+    hit = await runner(
+        param(user_prompt=USER_PROMPT, response_type=""),
+        _query_global_config(model),
+        cache,
+    )
+    assert hit.content == "PRE-PREFIX-ANSWER"
+    assert model.calls == 0
+
     result = await runner(p, cfg, cache)
     assert result.content == "answer-1"
     assert model.calls == 1
@@ -510,11 +536,12 @@ async def test_cache_metadata_records_the_raw_request_user_prompt(
     model = _RecordingModel()
     cfg = _query_global_config(model, prefix=PREFIX_A)
 
-    await runner(param(user_prompt=USER_PROMPT), cfg, cache)
+    await runner(param(user_prompt=USER_PROMPT, response_type="   "), cfg, cache)
 
     entry = cache._store[_answer_cache_keys(cache)[0]]
     queryparam = entry["queryparam"]
     assert queryparam["user_prompt"] == USER_PROMPT
+    assert queryparam["response_type"] == "   "
     assert PREFIX_A not in str(queryparam)
 
 
@@ -561,7 +588,14 @@ async def test_chunk_budget_charges_exactly_the_prefix_the_template_renders(
     )
     prefix = "P" * 3000  # the fake tokenizer is 1 char == 1 token
 
-    async def _budget(prefix_value, *, disable=False, template=None, preview=False):
+    async def _budget(
+        prefix_value,
+        *,
+        disable=False,
+        template=None,
+        preview=False,
+        response_type="Multiple Paragraphs",
+    ):
         cfg = {
             "tokenizer": _FakeTokenizer(),
             "max_total_tokens": 30000,
@@ -571,15 +605,17 @@ async def test_chunk_budget_charges_exactly_the_prefix_the_template_renders(
             mode="hybrid",
             enable_rerank=False,
             user_prompt=USER_PROMPT,
+            response_type=response_type,
             disable_user_prompt_prefix=disable,
             only_need_context=preview,
         )
         await operate._build_context_str(
             entities, relations, chunks, QUERY, param, cfg, system_prompt=template
         )
-        return limits[-1]
+        return limits.pop()
 
     baseline = await _budget("")
+    assert await _budget("", response_type="   ") == baseline
     assert await _budget(prefix) == baseline - len(prefix)
     assert await _budget(prefix, disable=True) == baseline
     assert await _budget(prefix, preview=True) == baseline - len(prefix)
@@ -615,10 +651,17 @@ async def test_only_need_prompt_returns_the_composed_prefix(
     cfg = _query_global_config(model, prefix=PREFIX_A)
 
     result = await runner(
-        param(user_prompt=user_prompt, only_need_prompt=True), cfg, cache
+        param(
+            user_prompt=user_prompt,
+            response_type="   ",
+            only_need_prompt=True,
+        ),
+        cfg,
+        cache,
     )
 
     assert PREFIX_A.strip() in result.content
+    assert "Multiple Paragraphs" in result.content
     assert "n/a" not in result.content
     if user_prompt:
         assert user_prompt in result.content
