@@ -62,13 +62,22 @@ async def test_openai_counter_counts_the_prefix_given_to_the_binding(
         return np.ones((len(texts), 2))
 
     monkeypatch.setattr(openai_embed, "func", capture)
-    embedding = _create_embedding_function(
-        binding="openai",
-        model="text-embedding-3-large",
-        embedding_dim=2,
-        document_prefix="passage: ",
-        query_prefix="query: ",
-        asymmetric=asymmetric,
+    argv = ["lightrag-server", "--embedding-binding", "openai"]
+    monkeypatch.setenv("EMBEDDING_MODEL", "text-embedding-3-large")
+    monkeypatch.setenv("EMBEDDING_DIM", "2")
+    monkeypatch.setenv("EMBEDDING_ASYMMETRIC", str(asymmetric))
+    monkeypatch.setenv("EMBEDDING_DOCUMENT_PREFIX", "passage: ")
+    monkeypatch.setenv("EMBEDDING_QUERY_PREFIX", "query: ")
+    monkeypatch.setenv("EMBEDDING_TOKENIZER", "tiktoken:o200k_base")
+    if asymmetric:
+        argv.extend(["--embedding-tokenizer", "tiktoken:cl100k_base"])
+    monkeypatch.setattr(sys, "argv", argv)
+    from lightrag.api.config import parse_args
+    from lightrag.api.lightrag_server import create_embedding_function_from_args
+
+    embedding = create_embedding_function_from_args(parse_args())
+    assert embedding.tokenizer == (
+        "tiktoken:cl100k_base" if asymmetric else "tiktoken:o200k_base"
     )
     await embedding(["工单驳回"], context="document")
     await embedding(["工单驳回"], context="query")

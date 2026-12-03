@@ -204,6 +204,45 @@ LightRAG uses symmetric embeddings by default. Query/document asymmetric embeddi
 
 For the full validation rules and examples, see [Asymmetric Embedding Configuration](./AsymmetricEmbedding.md).
 
+#### Embedding Tokenizer
+
+`EMBEDDING_TOKEN_LIMIT` is enforced locally: LightRAG counts each text before sending it and splits a text that is over the limit. Unless configured, the counter is the tiktoken encoding of an OpenAI `EMBEDDING_MODEL`, and `cl100k_base` for every other model. For many non-OpenAI models that undercounts. On Latin text, the tokenizer of `BAAI/bge-m3`, `multilingual-e5` or `jina-embeddings-v3` produces about 1.3 times as many tokens as `cl100k_base` (up to 1.5 times), so a text that LightRAG considers within the limit can still be truncated or rejected by the provider.
+
+Set `EMBEDDING_TOKENIZER` when the embedding model is not an OpenAI model and texts come close to the limit, or when the server log reports a provider/local token ratio above 1 or warns that texts are at risk (see the usage check in [Custom Embedding Functions](./ProgramingWithCore.md#custom-embedding-functions)). The `--embedding-tokenizer` flag overrides it.
+
+| Value | Counter |
+| --- | --- |
+| `hf:<name>`, e.g. `hf:BAAI/bge-m3` | The model's `tokenizer.json` at `$TOKENIZER_DIR/hf/<name>/tokenizer.json`. `<name>` may also name the file itself. |
+| `hf:/absolute/path` | A `tokenizer.json`, or a directory holding one, used as is. |
+| `tiktoken:<encoding>` | A tiktoken encoding, e.g. `tiktoken:cl100k_base`. |
+| `tiktoken-model:<model>` | The encoding tiktoken assigns to an OpenAI model name, e.g. for an Azure deployment or a proxy alias whose name tiktoken does not recognize. |
+
+`hf:` needs the `hf-tokenizer` extra (`pip install "lightrag-hku[hf-tokenizer]"`), which the `offline` extra, `make dev` and both Docker images include. Only `tokenizer.json` is needed: no model weights, `transformers` or `torch`. The server never downloads a tokenizer at runtime.
+
+**`BAAI/bge-m3` is bundled.** Both Docker images ship its `tokenizer.json` (pinned revision, SHA-256 verified at build time), so `EMBEDDING_TOKENIZER=hf:BAAI/bge-m3` works in a container with no further setup. The XLM-R family (`multilingual-e5`, `jina-embeddings-v3`, `snowflake-arctic-embed-l-v2.0`, ...) counts within one token of it. For a source run, fetch the pinned file into `TOKENIZER_DIR` once:
+
+```bash
+lightrag-download-cache --hf-tokenizers      # -> ./tokenizers/hf/BAAI/bge-m3/tokenizer.json
+```
+
+Run it from the server's directory: it reads `TOKENIZER_DIR` from the environment or `.env` like the server (`--tokenizer-dir` overrides), and `HF_ENDPOINT` selects a mirror. **Any other model:** download its `tokenizer.json` yourself, from the revision your endpoint serves:
+
+```bash
+mkdir -p tokenizers/hf/mixedbread-ai/mxbai-embed-large-v1
+hf download mixedbread-ai/mxbai-embed-large-v1 tokenizer.json \
+  --local-dir tokenizers/hf/mixedbread-ai/mxbai-embed-large-v1
+# or, without huggingface_hub:
+curl -L -o tokenizers/hf/mixedbread-ai/mxbai-embed-large-v1/tokenizer.json \
+  https://huggingface.co/mixedbread-ai/mxbai-embed-large-v1/resolve/main/tokenizer.json
+```
+
+Then set `EMBEDDING_TOKENIZER=hf:mixedbread-ai/mxbai-embed-large-v1`.
+
+- A relative name is resolved under `TOKENIZER_DIR` (default `./tokenizers`), never under the working directory. Each tokenizer kind has its own subdirectory (`hf/` today).
+- The file is loaded once at startup. A missing or unreadable file stops the server, and the error names the spec and the path it tried. The startup log names the counter in use: `Tokenizers: content=...; embedding limit counter=... (selected by: ...)`.
+- Unlike the embedding model, the tokenizer can be set, changed or removed at any time. It only decides how texts are measured and split against the limit, so stored vectors stay valid and nothing needs rebuilding. Chunk sizes, the stored chunk `tokens` and LLM context budgets keep using the content tokenizer.
+- Docker, including mounting a tokenizer the images do not ship: see [Embedding tokenizer files](./DockerDeployment.md#embedding-tokenizer-files).
+
 ### Create .env File With Setup Tool
 
 Instead of editing `env.example` by hand, you can use the interactive setup wizard to generate a configured `.env` and, when needed, `docker-compose.final.yml`:

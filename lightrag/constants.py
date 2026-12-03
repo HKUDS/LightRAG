@@ -18,6 +18,9 @@ DEFAULT_WORKING_DIR = "./rag_storage"
 # Single source for the input directory default: the server's --input-dir
 # default and the cwd-relative fallback used when INPUT_DIR is unset.
 DEFAULT_INPUT_DIR = "./inputs"
+# Root of local tokenizer files, one subdirectory per kind (``hf/`` for Hugging
+# Face tokenizer.json); a relative ``hf:<name>`` spec resolves below it.
+DEFAULT_TOKENIZER_DIR = "./tokenizers"
 
 # Default values for extraction settings
 DEFAULT_SUMMARY_LANGUAGE = "English"  # Default language for document processing

@@ -2299,6 +2299,9 @@ evaluation = [
     { name = "uvicorn-worker" },
     { name = "xlsxwriter" },
 ]
+hf-tokenizer = [
+    { name = "tokenizers" },
+]
 observability = [
     { name = "langfuse" },
 ]
@@ -2360,6 +2363,7 @@ offline = [
     { name = "starlette" },
     { name = "tenacity" },
     { name = "tiktoken" },
+    { name = "tokenizers" },
     { name = "uvicorn" },
     { name = "uvicorn-worker" },
     { name = "voyageai" },
@@ -2448,6 +2452,7 @@ test = [
     { name = "starlette" },
     { name = "tenacity" },
     { name = "tiktoken" },
+    { name = "tokenizers" },
     { name = "uvicorn" },
     { name = "uvicorn-worker" },
     { name = "xlsxwriter" },
@@ -2490,8 +2495,8 @@ requires-dist = [
     { name = "langchain-text-splitters", marker = "extra == 'api'", specifier = ">=0.3,<2" },
     { name = "langfuse", marker = "extra == 'observability'", specifier = ">=3.8.1" },
     { name = "lightrag-hku", extras = ["api"], marker = "extra == 'evaluation'" },
-    { name = "lightrag-hku", extras = ["api"], marker = "extra == 'test'" },
-    { name = "lightrag-hku", extras = ["api", "offline-llm", "offline-storage"], marker = "extra == 'offline'" },
+    { name = "lightrag-hku", extras = ["api", "hf-tokenizer"], marker = "extra == 'test'" },
+    { name = "lightrag-hku", extras = ["api", "hf-tokenizer", "offline-llm", "offline-storage"], marker = "extra == 'offline'" },
     { name = "llama-index", marker = "extra == 'offline-llm'", specifier = ">=0.14.0,<1.0.0" },
     { name = "llama-index-llms-openai", marker = "extra == 'offline-llm'", specifier = ">=0.6.12" },
     { name = "nano-vectordb" },
@@ -2553,6 +2558,7 @@ requires-dist = [
     { name = "tenacity", marker = "extra == 'api'" },
     { name = "tiktoken", specifier = ">=0.7.0" },
     { name = "tiktoken", marker = "extra == 'api'", specifier = ">=0.7.0" },
+    { name = "tokenizers", marker = "extra == 'hf-tokenizer'", specifier = ">=0.20,<1" },
     { name = "uvicorn", marker = "extra == 'api'" },
     { name = "uvicorn-worker", marker = "extra == 'api'" },
     { name = "voyageai", marker = "extra == 'offline-llm'", specifier = ">=0.3.7,<1.0.0" },
@@ -2560,7 +2566,7 @@ requires-dist = [
     { name = "xlsxwriter", marker = "extra == 'api'", specifier = ">=3.2.0" },
     { name = "zai-sdk", marker = "extra == 'offline-llm'", specifier = ">=0.2.3,<1.0.0" },
 ]
-provides-extras = ["pytest", "api", "offline-storage", "offline-llm", "offline", "test", "evaluation", "observability"]
+provides-extras = ["hf-tokenizer", "pytest", "api", "offline-storage", "offline-llm", "offline", "test", "evaluation", "observability"]
 
 [[package]]
 name = "llama-index"

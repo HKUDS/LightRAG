@@ -652,9 +652,22 @@ async def custom_embed(texts: list[str]) -> np.ndarray:
 `max_token_size` declares the model's real input limit. It is what keeps an over-long text from reaching a service that would split it internally and return one vector per segment — which the return contract below rejects as a vector count mismatch.
 
 Embedding input limits use `EmbeddingFunc.count_tokens(text, context=...)`.
-Set `EmbeddingFunc(tokenizer="tiktoken:cl100k_base", ...)` to select an encoding
-by name, or use `tiktoken-model:<model>` to select it by model name. An SDK caller
-can also pass a thread-safe, deep-copyable object with a `count(text)` method
+Pass `EmbeddingFunc(tokenizer=...)` to choose the counter with the same specs the
+server's `EMBEDDING_TOKENIZER` takes: `tiktoken:<encoding>`,
+`tiktoken-model:<model>`, or `hf:<name>` for a model's local `tokenizer.json`
+(the `hf-tokenizer` extra). A relative `hf:` name resolves under
+`$TOKENIZER_DIR/hf/` (default `./tokenizers/hf/`), never under the working
+directory; an absolute path is used as is. The file is read locally, never
+downloaded at runtime (`lightrag-download-cache --hf-tokenizers` fetches the
+pinned `BAAI/bge-m3` file the Docker images ship), and loaded once when the
+`LightRAG` instance is built; a missing or
+unreadable file raises `ValueError` there. When a counter is needed, how to
+download the file, and the server and Docker setup are in
+[Embedding Tokenizer](./LightRAG-API-Server.md#embedding-tokenizer). The `hf:`
+counter includes the special tokens the model adds and is never capped by
+truncation settings saved in the file.
+
+An SDK caller can also pass a thread-safe, deep-copyable object with a `count(text)` method
 that counts the full text, including any special tokens added by the model.
 
 Without an explicit spec, LightRAG resolves the counter from the embedding

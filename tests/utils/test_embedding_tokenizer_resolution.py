@@ -87,6 +87,88 @@ def test_light_rag_resolves_the_document_budget_counter(
     ]
 
 
+@pytest.mark.parametrize(
+    "spec_target", ["file", "directory", "relative-name", "home-relative-root"]
+)
+def test_hf_counter_measures_uncapped_model_inputs(tmp_path, monkeypatch, spec_target):
+    from tokenizers import Tokenizer as HFTokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import WhitespaceSplit
+    from tokenizers.processors import TemplateProcessing
+
+    model = HFTokenizer(
+        WordLevel({"[UNK]": 0, "[CLS]": 1, "[SEP]": 2}, unk_token="[UNK]")
+    )
+    model.pre_tokenizer = WhitespaceSplit()
+    model.post_processor = TemplateProcessing(
+        single="[CLS] $A [SEP]", special_tokens=[("[CLS]", 1), ("[SEP]", 2)]
+    )
+    model.enable_truncation(max_length=4)
+    model.enable_padding(length=12)
+    path = tmp_path / "hf" / "org" / "model" / "tokenizer.json"
+    path.parent.mkdir(parents=True)
+    model.save(str(path))
+    # A relative name resolves under $TOKENIZER_DIR/hf; an absolute path
+    # ignores TOKENIZER_DIR, so it points nowhere for those cases.
+    # A "~" root expands like the downloader's, never under the cwd.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    root = {"relative-name": str(tmp_path), "home-relative-root": "~"}.get(
+        spec_target, str(tmp_path / "elsewhere")
+    )
+    monkeypatch.setenv("TOKENIZER_DIR", root)
+    spec = {
+        "file": str(path),
+        "directory": str(path.parent),
+        "relative-name": "org/model",
+        "home-relative-root": "org/model",
+    }[spec_target]
+
+    embedding = EmbeddingFunc(
+        embedding_dim=1,
+        func=lambda: None,
+        tokenizer=f"hf:{spec}",
+        document_prefix="passage ",
+        query_prefix="search for ",
+    )
+    text = "One  TWO\nthree FOUR five"
+    assert embedding.count_tokens("One") == 4
+    assert embedding.count_tokens(text, "query") == 9
+
+    spans = embedding.split_by_token_limit(text, 5)
+    pieces = [text[span.start : span.end] for span in spans]
+    assert "".join(pieces) == text
+    assert [span.token_count for span in spans] == [
+        3 + len(piece.split()) for piece in pieces
+    ]
+    assert max(span.token_count for span in spans) <= 5
+
+
+@pytest.mark.parametrize(
+    ("relative", "contents"),
+    [(False, None), (False, "invalid JSON"), (True, None)],
+    ids=["missing", "malformed", "relative-name-under-default-root"],
+)
+def test_hf_counter_rejects_unreadable_tokenizer_files(
+    tmp_path, monkeypatch, relative, contents
+):
+    path = tmp_path / "tokenizer.json"
+    if contents is not None:
+        path.write_text(contents, encoding="utf-8")
+    spec = str(path)
+    if relative:
+        # Unset TOKENIZER_DIR falls back to ./tokenizers, never the cwd itself.
+        monkeypatch.delenv("TOKENIZER_DIR", raising=False)
+        monkeypatch.chdir(tmp_path)
+        spec = "tokenizer.json"
+        path = tmp_path / "tokenizers" / "hf" / "tokenizer.json"
+    embedding = EmbeddingFunc(
+        embedding_dim=1, func=lambda: None, tokenizer=f"hf:{spec}"
+    )
+    with pytest.raises(ValueError, match="Cannot load embedding tokenizer") as error:
+        embedding.resolve_tokenizer()
+    assert f"hf:{spec} at {path}:" in str(error.value)
+
+
 def test_explicit_counter_without_limit_logs_warning(tmp_path, lightrag_caplog):
     LightRAG(
         working_dir=str(tmp_path),

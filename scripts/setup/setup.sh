@@ -72,6 +72,9 @@ COMPOSE_LIGHTRAG_WORKING_DIR="/app/data/rag_storage"
 COMPOSE_LIGHTRAG_INPUT_DIR="/app/data/inputs"
 COMPOSE_LIGHTRAG_PROMPT_DIR="/app/data/prompts"
 COMPOSE_LIGHTRAG_UI_TEMPLATES_DIR="/app/data/ui_templates"
+COMPOSE_LIGHTRAG_TOKENIZER_DIR="/app/data/tokenizers"
+# Host root when TOKENIZER_DIR is unset; equals lightrag.constants.DEFAULT_TOKENIZER_DIR.
+DEFAULT_HOST_TOKENIZER_DIR="./tokenizers"
 # shellcheck disable=SC2034
 COLOR_RESET=""
 COLOR_BOLD=""
@@ -3050,6 +3053,23 @@ env_base_flow() {
       "http://vllm-embed:${ENV_VALUES[VLLM_EMBED_PORT]:-8001}/v1"
   else
     collect_embedding_config
+  fi
+
+  local tokenizer_default="" embedding_tokenizer
+  if [[ "${ENV_VALUES[EMBEDDING_BINDING]:-}" == "${ORIGINAL_ENV_VALUES[EMBEDDING_BINDING]:-}" &&
+        "${ENV_VALUES[EMBEDDING_MODEL]:-}" == "${ORIGINAL_ENV_VALUES[EMBEDDING_MODEL]:-}" ]]; then
+    tokenizer_default="${ORIGINAL_ENV_VALUES[EMBEDDING_TOKENIZER]:-}"
+  fi
+  embedding_tokenizer="$(prompt_clearable_with_default "Embedding tokenizer (optional, e.g. hf:BAAI/bge-m3)" "$tokenizer_default")"
+  apply_clearable_env_value "EMBEDDING_TOKENIZER" "$embedding_tokenizer"
+  # A relative hf: name resolves under TOKENIZER_DIR, which stays as the
+  # operator left it: an unset value already means the code default, and
+  # writing another root would orphan files placed under that default.
+  if [[ "${ENV_VALUES[EMBEDDING_TOKENIZER]:-}" == hf:* &&
+        "${ENV_VALUES[EMBEDDING_TOKENIZER]#hf:}" != /* ]]; then
+    echo "  The Docker images include hf:BAAI/bge-m3. For a source run, place the file at"
+    echo "  ${ENV_VALUES[TOKENIZER_DIR]:-$DEFAULT_HOST_TOKENIZER_DIR}/hf/${ENV_VALUES[EMBEDDING_TOKENIZER]#hf:}/tokenizer.json"
+    echo "  (lightrag-download-cache --hf-tokenizers fetches the bundled ones)."
   fi
   echo ""
 

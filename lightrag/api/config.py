@@ -573,6 +573,12 @@ def parse_args() -> argparse.Namespace:
         help="Embedding binding type (default: from env or ollama)",
     )
     parser.add_argument(
+        "--embedding-tokenizer",
+        default=get_env_value("EMBEDDING_TOKENIZER", None) or None,
+        help="Embedding budget counter: hf:<name under $TOKENIZER_DIR/hf, or absolute path>, "
+        "tiktoken:<encoding>, or tiktoken-model:<model> (default: automatic)",
+    )
+    parser.add_argument(
         "--rerank-binding",
         type=str,
         default=get_env_value("RERANK_BINDING", DEFAULT_RERANK_BINDING),

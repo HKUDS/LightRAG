@@ -1068,6 +1068,7 @@ def create_optimized_embedding_function(
         max_token_size=final_max_token_size,
         send_dimensions=False,  # Will be set later based on binding requirements
         model_name=model,
+        tokenizer=getattr(args, "embedding_tokenizer", None),
         supports_asymmetric=provider_supports_asymmetric and asymmetric_opt_in,
         **prefix_kwargs,
     )

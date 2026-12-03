@@ -62,6 +62,7 @@ from lightrag.constants import (
     VALID_SOURCE_IDS_LIMIT_METHODS,
     SOURCE_IDS_LIMIT_METHOD_FIFO,
     PARSED_DIR_NAME,
+    DEFAULT_TOKENIZER_DIR,
     DEFAULT_GLOBAL_SLOT_POLL_MIN,
     DEFAULT_GLOBAL_SLOT_POLL_DEFERRED_MAX,
     DEFAULT_GLOBAL_SLOT_DRAIN_LIMIT,
@@ -693,8 +694,55 @@ class TokenCounter(Protocol):
     def count(self, text: str) -> int: ...
 
 
+class _HuggingFaceTokenCounter:
+    """Count one model input using a local tokenizer.json, including special tokens.
+
+    ``path`` is the file, or a directory holding ``tokenizer.json``. A relative
+    path is a name under ``$TOKENIZER_DIR/hf/`` (default ``./tokenizers/hf/``),
+    never under the working directory, so one ``.env`` serves a host run and a
+    container whose compose file sets ``TOKENIZER_DIR`` to the mounted path.
+    """
+
+    def __init__(self, path: str):
+        try:
+            from tokenizers import Tokenizer as HFTokenizer
+        except ImportError as exc:
+            raise ImportError(
+                "Install lightrag-hku[hf-tokenizer] to use an hf: embedding tokenizer."
+            ) from exc
+
+        spec = path
+        if not os.path.isabs(path):
+            root = os.path.expanduser(
+                os.getenv("TOKENIZER_DIR") or DEFAULT_TOKENIZER_DIR
+            )
+            path = os.path.abspath(os.path.join(root, "hf", path))
+        if os.path.isdir(path):
+            path = os.path.join(path, "tokenizer.json")
+        self.path = path
+        try:
+            self._tokenizer = HFTokenizer.from_file(path)
+        except Exception as exc:
+            # The Rust binding reports both I/O and JSON errors as Exception.
+            raise ValueError(
+                f"Cannot load embedding tokenizer hf:{spec} at {path}: {exc}"
+            ) from exc
+        self._tokenizer.no_truncation()
+        self._tokenizer.no_padding()
+
+    def count(self, text: str) -> int:
+        return len(self._tokenizer.encode(text, add_special_tokens=True))
+
+    def __deepcopy__(self, memo):
+        # Configuration is fixed before publication. Share the read-only vocabulary
+        # when LightRAG copies its configuration for storage backends.
+        return self
+
+
 def describe_token_counter(counter: Any) -> str:
     """A short name for a tokenizer or token counter, for log lines."""
+    if isinstance(counter, _HuggingFaceTokenCounter):
+        return f"hf:{counter.path}"
     if isinstance(counter, TiktokenTokenizer):
         encoding_name = getattr(counter.tokenizer, "name", None)
         if isinstance(encoding_name, str):
@@ -797,8 +845,9 @@ class EmbeddingFunc:
     ) -> TokenCounter:
         """Return the counter for the embedding limit; first match wins.
 
-        Order: the explicit ``tokenizer`` (a ``tiktoken:<encoding>`` or
-        ``tiktoken-model:<model>`` spec, or a counter object), the tiktoken
+        Order: the explicit ``tokenizer`` (a ``tiktoken:<encoding>``,
+        ``tiktoken-model:<model>``, or ``hf:<tokenizer.json or its directory>`` spec, or a
+        counter object), the tiktoken
         encoding of ``model_name``, ``content_tokenizer``, then ``cl100k_base``.
         An invalid spec raises ``ValueError``.
 
@@ -819,6 +868,8 @@ class EmbeddingFunc:
                 return TiktokenTokenizer(encoding_name=value), "explicit spec"
             if kind == "tiktoken-model" and value:
                 return TiktokenTokenizer(value), "explicit spec"
+            if kind == "hf" and value:
+                return _HuggingFaceTokenCounter(value), "explicit spec"
             raise ValueError(f"Invalid embedding tokenizer spec: {self.tokenizer!r}")
         if self.tokenizer is not None:
             return self.tokenizer, "explicit counter"
@@ -867,10 +918,11 @@ class EmbeddingFunc:
         prefix; each ``token_count`` includes it.
         """
         tokenizer = self.resolve_tokenizer()
-        if isinstance(tokenizer, Tokenizer) and not self.document_prefix:
+        prefix = self._token_prefix("document")
+        if isinstance(tokenizer, Tokenizer) and not prefix:
             return tokenizer.split_by_token_limit(text, limit, overlap_tokens)
         return Tokenizer._split_by_token_count(
-            text, limit, overlap_tokens, self.count_tokens
+            text, limit, overlap_tokens, lambda piece: tokenizer.count(prefix + piece)
         )
 
     def truncate_by_token_limit(
