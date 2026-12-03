@@ -3,8 +3,8 @@
 The route is the REST face of ``LightRAG.aclear_query_cache``, whose storage
 contract (types, ordered commit, failure on a commit that did not land) is
 pinned in ``tests/test_aclear_query_cache.py``. These tests pin only what is
-the route's own, against a stub: where it is mounted, the selector and its
-default, that it is accepted while the pipeline is busy -- it takes no
+the route's own, against a stub: where it is mounted, the selector, its
+default and its validation, that it is accepted while the pipeline is busy -- it takes no
 reservation, unlike ``DELETE /documents`` -- and that a failure reaches the
 client as an HTTP error rather than as a success.
 
@@ -16,7 +16,8 @@ import sys
 from uuid import uuid4
 
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
 
 _original_argv = sys.argv[:]
 sys.argv = [sys.argv[0]]
@@ -95,4 +96,30 @@ async def test_a_failure_is_an_http_error_not_a_success(tmp_path):
         await _route(rag, tmp_path).endpoint(cache_type=None)
 
     assert exc_info.value.status_code == 500
+    assert rag.calls == [["keywords", "query"]]
+
+
+def test_the_selector_is_parsed_and_validated_over_http(tmp_path):
+    """Calling the endpoint function skips FastAPI's own parsing, so the
+    repeated parameter and the refusal of any other type are pinned here: a
+    reference-carrying type must be a 422 that never reaches the core."""
+    rag = _StubRag("unused")
+    app = FastAPI()
+    app.include_router(
+        create_document_routes(rag, DocumentManager(str(tmp_path)), api_key="test-key")
+    )
+    client = TestClient(app)
+    headers = {"X-API-Key": "test-key"}
+
+    both = client.delete(
+        "/documents/query_cache?cache_type=query&cache_type=keywords",
+        headers=headers,
+    )
+    refused = client.delete(
+        "/documents/query_cache?cache_type=query&cache_type=extract",
+        headers=headers,
+    )
+
+    assert (both.status_code, both.json()["deleted"]) == (200, 7)
+    assert refused.status_code == 422
     assert rag.calls == [["keywords", "query"]]

@@ -7007,9 +7007,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             returns.
 
         Raises:
-            RuntimeError: the rows were deleted but the commit did not land
-                (on a deferred backend they are gone from memory only, and
-                return after a restart). Re-run to finish it.
+            RuntimeError: the rows were deleted but the commit did not land,
+                or landed only in part (on a deferred backend they are gone
+                from memory or sit in a buffer, and return after a restart).
+                Re-run to finish it.
             Exception: propagated from the storage; the cache may be partly
                 cleared. Re-run to finish it.
         """
@@ -7031,8 +7032,20 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         if not await self._query_done():
             raise RuntimeError(
                 f"Deleted {deleted} {sorted(types)} cache rows, but the commit "
-                "did not land: chunk references could not be committed first. "
-                "The rows may return after a restart; re-run to finish."
+                "did not land: the ordered text_chunks -> llm_response_cache "
+                "commit was withheld or declined. The rows may return after a "
+                "restart; re-run to finish."
+            )
+        # A per-item backend keeps a retryable bulk failure buffered and
+        # returns from the commit normally, so "it returned" is not "it
+        # landed". has_retained_writes ignores what concurrent queries
+        # buffered after that flush, so it does not fail a clean clear.
+        if await self.llm_response_cache.has_retained_writes():
+            raise RuntimeError(
+                f"Deleted {deleted} {sorted(types)} cache rows, but the commit "
+                "landed only in part: the cache storage kept operations it "
+                "could not write. They stay buffered in this process and are "
+                "lost with it; re-run to finish."
             )
         logger.info(f"Cleared {deleted} {sorted(types)} query cache rows")
         return deleted

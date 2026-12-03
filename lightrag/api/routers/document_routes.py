@@ -6699,7 +6699,8 @@ def create_document_routes(
         Extraction cache rows are never touched, so documents can still reuse
         the extraction results already paid for. No pipeline reservation is
         taken: the call is safe, and accepted, while documents are being
-        ingested. To drop the whole LLM cache, use
+        ingested. A query already in flight may still cache its answer after
+        the call returns. To drop the whole LLM cache, use
         ``DELETE /documents?clear_llm_cache=true``.
 
         Returns:
@@ -6707,8 +6708,9 @@ def create_document_routes(
             deletion is committed.
 
         Raises:
-            HTTPException: 500 if the deletion or its commit failed. The cache
-                may be partly cleared; re-run to finish it.
+            HTTPException: 500 if the deletion or its commit failed, or the
+                commit landed only in part. The cache may be partly cleared;
+                re-run to finish it.
         """
         types = sorted(set(cache_type or ("query", "keywords")))
         try:

@@ -1287,9 +1287,12 @@ class OpenSearchKVStorage(BaseKVStorage):
             )
 
     async def _iter_raw_docs(
-        self, batch_size: int = 1000
+        self, batch_size: int = 1000, *, with_source: bool = True
     ) -> AsyncIterator[list[dict[str, Any]]]:
         """Yield raw OpenSearch hits using PIT + search_after pagination.
+
+        ``with_source=False`` asks for the ids only: a caller that selects by
+        ``_id`` must not pull every stored document to do it.
 
         Refreshes before opening the PIT: the point-in-time freezes the view
         for the whole scan, so a row that is written but not yet in a
@@ -1331,6 +1334,8 @@ class OpenSearchKVStorage(BaseKVStorage):
                         "pit": {"id": pit_id, "keep_alive": "1m"},
                         "sort": _pit_sort_with_field("__mirrored_id"),
                     }
+                    if not with_source:
+                        body["_source"] = False
                     if search_after:
                         body["search_after"] = search_after
 
@@ -1896,7 +1901,7 @@ class OpenSearchKVStorage(BaseKVStorage):
         """Buffer deletes for the matching cache rows (base contract).
 
         Matches rows still in this process's upsert buffer and rows on the
-        server (a ``_iter_raw_docs`` scan, which refreshes first), then hands
+        server (an ids-only ``_iter_raw_docs`` scan, which refreshes first), then hands
         both to ``delete``: it drops the buffered upserts and records
         tombstones, and a tombstone for an id that never reached the server is
         a 404 the flush treats as success. Nothing is flushed here, so the
@@ -1918,7 +1923,7 @@ class OpenSearchKVStorage(BaseKVStorage):
                 for doc_id in self._pending_upserts
                 if cache_key_has_type(doc_id, cache_types)
             }
-        async for hits in self._iter_raw_docs():
+        async for hits in self._iter_raw_docs(with_source=False):
             doomed.update(
                 hit["_id"]
                 for hit in hits
