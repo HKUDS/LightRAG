@@ -8,7 +8,8 @@ an explicit direct ilvl=0 is preserved (NOT treated as missing).
 
 Also covers numFmt rendering: the CJK counting families, the digit-by-digit
 ``ideographDigital`` family (which must NOT reuse the counting converter), the
-Korean ganada / chosung / enclosed-circle formats, and the unknown-format and
+Korean ganada / chosung / enclosed-circle / counting / digital / legal
+formats, and the unknown-format and
 out-of-domain diagnostics. These stay at unit level
 deliberately — the resolver is the single chokepoint for every label the
 parser emits, and an end-to-end fixture would mean hand-crafting a
@@ -575,6 +576,50 @@ _COUNTING_FORMATS = (
     + [
         ("decimalEnclosedCircleChinese", 10, "⑩"),
         ("decimalEnclosedCircleChinese", 11, "11"),
+    ]
+    # The Korean number formats. [MS-DOCX] "numFmt Extensions" gives the first
+    # three values of each; 10 / 11 / 20 and the koreanLegal tens words follow
+    # LibreOffice's i18npool tests and tables for tdf#143526.
+    # koreanCounting 일, 이, 삼 is positional like the CJK counting families
+    # (10 십, not 일영), so it keeps 10 and the compound branches.
+    + [
+        ("koreanCounting", count, expected)
+        for count, expected in ((3, "삼"), (10, "십"), (11, "십일"), (20, "이십"))
+    ]
+    # 68 sweeps digits 4-8 of each Korean digit table not covered above.
+    + [
+        ("koreanCounting", 68, "육십팔"),
+        ("koreanDigital", 68, "육팔"),
+        ("koreanDigital2", 68, "六八"),
+    ]
+    # koreanDigital 일 / 일영 / 일영영 and koreanDigital2 一 / 一零 / 一零零 are
+    # digit by digit with no upper limit; koreanDigital2's zero is U+96F6 零,
+    # not ideographDigital's U+3007 〇.
+    + [
+        ("koreanDigital", 10, "일영"),
+        ("koreanDigital", 100, "일영영"),
+        ("koreanDigital2", 10, "一零"),
+        ("koreanDigital2", 100, "一零零"),
+    ]
+    # koreanLegal 하나, 둘, 셋 counts in native Korean words: 10 열, 20 스물.
+    + [
+        ("koreanLegal", count, expected)
+        for count, expected in ((1, "하나"), (10, "열"), (11, "열하나"), (20, "스물"))
+    ]
+    # Every tens word and every units word from 2 to 8 once, as LibreOffice's
+    # lcl_formatKoreanLegalWord composes them (tens word + units word).
+    + [
+        ("koreanLegal", count, expected)
+        for count, expected in (
+            (21, "스물하나"),
+            (32, "서른둘"),
+            (43, "마흔셋"),
+            (54, "쉰넷"),
+            (65, "예순다섯"),
+            (76, "일흔여섯"),
+            (87, "여든일곱"),
+            (98, "아흔여덟"),
+        )
     ],
 )
 def test_cjk_formats_render_in_domain_without_diagnostics(
@@ -599,9 +644,9 @@ def test_unknown_format_degrades_to_decimal_but_is_reported(
     """An unknown numFmt is a legitimate OOXML value we do not implement, so the
     label still degrades to decimal — but it is recorded instead of silently
     producing a plausible-looking wrong label."""
-    r = _fmt_resolver("koreanCounting")
+    r = _fmt_resolver("vietnameseCounting")
     assert _label(r, 1) == "（1）"
-    assert r.unsupported_formats == {"koreanCounting"}
+    assert r.unsupported_formats == {"vietnameseCounting"}
     assert r._warnings == {"numbering_unsupported_formats": 1}
     # Re-hitting the same format neither re-warns nor double-counts.
     assert _label(r, 2) == "（2）"
@@ -610,7 +655,7 @@ def test_unknown_format_degrades_to_decimal_but_is_reported(
     # A second unknown format bumps the count to the number of DISTINCT values.
     r.abstract_nums["10"][0]["numFmt"] = "thaiCounting"
     assert _label(r, 3) == "（3）"
-    assert r.unsupported_formats == {"koreanCounting", "thaiCounting"}
+    assert r.unsupported_formats == {"vietnameseCounting", "thaiCounting"}
     assert r._warnings == {"numbering_unsupported_formats": 2}
     # An unmapped format is NOT also reported as out-of-range: the two branches
     # are mutually exclusive (no converter at all vs. a converter with a domain).
@@ -633,7 +678,8 @@ def test_unknown_format_degrades_to_decimal_but_is_reported(
         ("ideographTraditional", 10, "癸"),
         ("decimalEnclosedCircle", 20, "⑳"),
     ]
-    + [(num_fmt, 99, "九十九") for num_fmt in _COUNTING_FORMATS],
+    + [(num_fmt, 99, "九十九") for num_fmt in _COUNTING_FORMATS]
+    + [("koreanCounting", 99, "구십구"), ("koreanLegal", 99, "아흔아홉")],
 )
 def test_count_past_a_limited_domain_is_recorded(num_fmt, limit, last) -> None:
     """Past its limit a converter degrades to the decimal string.

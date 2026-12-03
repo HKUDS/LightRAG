@@ -38,6 +38,13 @@ def _parse_lvl_restart(lvl, ilvl: int) -> tuple[int | None, bool]:
     return value, False
 
 
+# Hangul readings of the ideographs ``_to_chinese`` emits (koreanCounting).
+_SINO_KOREAN_READINGS = str.maketrans("一二三四五六七八九十", "일이삼사오육칠팔구십")
+# Native Korean number words (koreanLegal), indexed by digit; 0 is empty.
+_KOREAN_LEGAL_ONES = ("", *"하나 둘 셋 넷 다섯 여섯 일곱 여덟 아홉".split())
+_KOREAN_LEGAL_TENS = ("", *"열 스물 서른 마흔 쉰 예순 일흔 여든 아흔".split())
+
+
 # Stored for a style whose w:ilvl is not an integer. It lies outside the OOXML
 # 0-8 range, so get_label rejects it like any other out-of-range level, and as
 # an explicit value it stops the basedOn chain from lending a parent's level.
@@ -87,6 +94,22 @@ class NumberingResolver:
         "chosung": lambda n: NumberingResolver._to_hangul_cycle(
             n, "ㄱㄴㄷㄹㅁㅂㅅㅇㅈㅊㅋㅌㅍㅎ"
         ),
+        # The Korean number formats. [MS-DOCX] "numFmt Extensions" gives the
+        # first three values of each: koreanCounting U+C77C, U+C774, U+C0BC
+        # (일, 이, 삼); koreanDigital 일 / 일영 / 일영영 and koreanDigital2
+        # 一 / 一零 / 一零零 (digit by digit); koreanLegal U+D558U+B098,
+        # U+B458, U+C14B (하나, 둘, 셋). The positional counting past those
+        # (10 십, 11 십일, 20 이십) and koreanLegal's native tens words (열,
+        # 스물, ... 아흔) follow LibreOffice's i18npool tests and tables for
+        # tdf#143526, which were checked against Word.
+        "koreanCounting": lambda n: NumberingResolver._to_korean_counting(n),
+        "koreanDigital": lambda n: NumberingResolver._to_digit_by_digit(
+            n, "영일이삼사오육칠팔구"
+        ),
+        "koreanDigital2": lambda n: NumberingResolver._to_digit_by_digit(
+            n, "零一二三四五六七八九"
+        ),
+        "koreanLegal": lambda n: NumberingResolver._to_korean_legal(n),
         "decimalEnclosedCircle": lambda n: NumberingResolver._to_enclosed_circle(n, 20),
         # Per [MS-OI29500] 17.18.59 note s, Word draws only ①-⑩ for this one
         # and renders decimal from 11 on, so the fallback past ⑩ IS Word's
@@ -118,6 +141,15 @@ class NumberingResolver:
     #: :meth:`_to_hangul_cycle`), so every positive count has a rendering.
     #: Nor does decimalEnclosedCircleChinese, whose decimal past ⑩ is what
     #: Word itself draws ([MS-OI29500] 17.18.59 note s).
+    #: koreanCounting shares ``_to_chinese``'s 1-99 domain and koreanLegal's
+    #: native words stop at 아흔아홉 (99); what Word draws from 100 on is
+    #: unimplemented for both. Per [MS-OI29500] 17.18.59 note bb Word renders
+    #: koreanLegal >= 100 with the koreanCounting procedure (and per note n
+    #: nothing past 9,999,999); that is left unimplemented and recorded here
+    #: rather than guessed. koreanDigital / koreanDigital2 go digit by digit
+    #: with no upper bound here, although Word renders nothing for
+    #: koreanDigital2 above 999,999 (note j) or for any format above
+    #: 2,147,483,647 (note o) -- the same unmodelled gap ideographDigital has.
     #:
     #: This table carries the UPPER bound only; the lower one is shared by
     #: every converter and lives in :data:`POSITIVE_DOMAIN_FORMATS`.
@@ -131,6 +163,8 @@ class NumberingResolver:
         "chineseCountingThousand": 99,
         "japaneseCounting": 99,
         "taiwaneseCounting": 99,
+        "koreanCounting": 99,
+        "koreanLegal": 99,
         "decimalEnclosedCircle": 20,
     }
 
@@ -827,7 +861,41 @@ class NumberingResolver:
         differs from the U+25CB WHITE CIRCLE ○ that chineseCounting /
         taiwaneseCounting use at 100.
         """
+        return NumberingResolver._to_digit_by_digit(n, "〇一二三四五六七八九")
+
+    @staticmethod
+    def _to_digit_by_digit(n: int, digits: str) -> str:
+        """Write each decimal digit of ``n`` with ``digits[0..9]`` (10 -> 一〇).
+
+        Shared by ideographDigital and koreanDigital / koreanDigital2, which
+        differ only in their digit glyphs (koreanDigital2's zero is U+96F6 零,
+        ideographDigital's U+3007 〇). Non-positive counts fall back to decimal.
+        There is no upper bound here, but Word has one: per [MS-OI29500]
+        17.18.59 note j it renders nothing for koreanDigital2 above 999,999,
+        and per note o nothing for any format above 2,147,483,647.
+        """
         if n <= 0:
             return str(n)
-        digits = "〇一二三四五六七八九"
         return "".join(digits[int(ch)] for ch in str(n))
+
+    @staticmethod
+    def _to_korean_counting(n: int) -> str:
+        """Render koreanCounting: the Sino-Korean reading of :meth:`_to_chinese`.
+
+        Same positional 1-99 domain (10 십, 11 십일, 20 이십), each ideograph
+        replaced by its Hangul reading; outside it the decimal string passes
+        through unchanged.
+        """
+        return NumberingResolver._to_chinese(n).translate(_SINO_KOREAN_READINGS)
+
+    @staticmethod
+    def _to_korean_legal(n: int) -> str:
+        """Render koreanLegal in native Korean words (하나, 둘, ... 아흔아홉).
+
+        Tens word then units word (11 열하나, 20 스물). Covers 1-99 and falls
+        back to the decimal string beyond that.
+        """
+        if not 1 <= n <= 99:
+            return str(n)
+        tens, ones = divmod(n, 10)
+        return _KOREAN_LEGAL_TENS[tens] + _KOREAN_LEGAL_ONES[ones]
