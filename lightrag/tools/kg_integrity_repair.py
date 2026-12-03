@@ -183,6 +183,12 @@ async def audit_kg_integrity(
     # ``source_id`` alone produced, so it cannot attribute less than before,
     # and an id no longer resolvable through ``text_chunks`` costs nothing —
     # it is dropped by the chunk-to-doc mapping.
+    #
+    # Every backend returns each stored node and edge once, but one name or
+    # pair can still be stored as several rows (e.g. duplicate edges left by
+    # an old concurrent write, in either direction). Their source_ids are
+    # unioned too, so the row read first never hides chunks carried only on
+    # another.
     graph_node_sources: dict[str, list[str]] = {}
     for node in all_nodes:
         name = node.get("entity_id") or node.get("id")
@@ -198,9 +204,6 @@ async def audit_kg_integrity(
         if not src or not tgt:
             continue
         pair = tuple(sorted((src, tgt)))
-        # Some backends report undirected edges twice (A->B and B->A). Union
-        # their source_ids rather than skipping the second row so a sparse or
-        # stale copy never hides chunks carried only on its counterpart.
         graph_edge_sources[pair] = _union_ids(
             graph_edge_sources.get(pair), _split_sources(edge)
         )
