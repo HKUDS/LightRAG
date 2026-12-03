@@ -1339,12 +1339,22 @@ def extract_docx_blocks(
 def _swap_leading_label(text: str | None, old: str, new: str) -> str | None:
     """``text`` with its leading ``old`` label replaced by ``new``.
 
+    Both labels are compared stripped, as the read pass strips the text it
+    builds from them (``lvlText=" %1."``, a label with nothing after it).
     None when ``text`` does not open with ``old``: the caller then leaves the
     text as it is rather than guess where the label went.
     """
+    old, new = old.strip(), new.strip()
     if not text or not old or not text.startswith(old):
         return None
     return new + text[len(old) :]
+
+
+def _shadow_text(rec: ParagraphRecord) -> str | None:
+    """``rec.text`` with the shadow label swapped in; None when unshadowed."""
+    if not rec.shadow_label:
+        return None
+    return _swap_leading_label(rec.text, rec.label, rec.shadow_label)
 
 
 def _smart_heading_view(records: list[ParagraphRecord]) -> list[ParagraphRecord]:
@@ -1360,11 +1370,7 @@ def _smart_heading_view(records: list[ParagraphRecord]) -> list[ParagraphRecord]
     """
     view: list[ParagraphRecord] = []
     for rec in records:
-        shadow_text = (
-            _swap_leading_label(rec.text, rec.label, rec.shadow_label)
-            if rec.shadow_label
-            else None
-        )
+        shadow_text = _shadow_text(rec)
         if shadow_text is None:
             view.append(rec)
             continue
@@ -1384,14 +1390,36 @@ def _smart_heading_view(records: list[ParagraphRecord]) -> list[ParagraphRecord]
 def _restore_display_labels(records: list[ParagraphRecord], smart_result) -> None:
     """Put Word's label back into the texts the smart pass took from a view.
 
-    A decision's text starts as its record's text and only ever grows at the
-    tail (a merge appends unnumbered continuation lines), so the shadow label
-    is still its prefix; the same holds for a retained TOC line. A text that
-    no longer opens with the shadow label is left alone and keeps the shadow
-    rendering: for a heading the content-preservation guardrail then rejects
-    the smart output and the document falls back to the baseline assembly.
+    A merged heading (``member_indices``) is the join of its members' texts,
+    and an absorbed member may carry a shadow label of its own (one that reads
+    as no numbering even in decimal, ``제1장``): when the decision text is
+    exactly that join over the view, it is rebuilt from the records. Any other
+    decision text starts as its record's text and only grows at the tail, so
+    the shadow label is still its prefix; the same holds for a retained TOC
+    line. A text that no longer opens with the shadow label is left alone and
+    keeps the shadow rendering: for a heading the content-preservation
+    guardrail then rejects the smart output and the document falls back to the
+    baseline assembly.
     """
+    from .smart_heading.title_block import _join_heading_texts
+
+    def joined(texts: list[str]) -> str:
+        out = texts[0]
+        for text in texts[1:]:
+            out = _join_heading_texts(out, text)
+        return out
+
     for decision in smart_result.decisions.values():
+        members = decision.member_indices
+        if len(members) > 1:
+            shadow_texts = [_shadow_text(records[m]) for m in members]
+            view_texts = [
+                records[m].text if shadow is None else shadow
+                for m, shadow in zip(members, shadow_texts)
+            ]
+            if any(shadow_texts) and decision.text == joined(view_texts):
+                decision.text = joined([records[m].text for m in members])
+                continue
         rec = records[decision.record_index]
         if rec.shadow_label:
             decision.text = (

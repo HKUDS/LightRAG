@@ -1193,6 +1193,12 @@ def test_smart_heading_view_swaps_shadow_labels_and_restore_puts_them_back() -> 
         numbered("가.", None, "개요"),
         numbered("삼.", "3.", "목차 항목"),
         numbered("사.", "4.", "변형"),
+        # lvlText=" %1.": the read pass strips the text, not the label.
+        ParagraphRecord(kind="para", text="오. 공백", label=" 오.", shadow_label=" 5."),
+        # A merge owner and the member it absorbed, whose shadow label reads
+        # as no numbering in decimal either.
+        ParagraphRecord(kind="para", text="Introduction"),
+        numbered("제일장", "제1장", "Overview"),
     ]
     view = _smart_heading_view(records)
 
@@ -1202,6 +1208,9 @@ def test_smart_heading_view_swaps_shadow_labels_and_restore_puts_them_back() -> 
         "가. 개요",
         "3. 목차 항목",
         "4. 변형",
+        "5. 공백",
+        "Introduction",
+        "제1장 Overview",
     ]
     assert view[0].full_text_raw == "1. 추진 배경\nraw tail"
     assert view[2] is records[2]
@@ -1215,6 +1224,12 @@ def test_smart_heading_view_swaps_shadow_labels_and_restore_puts_them_back() -> 
             2: HeadingDecision(record_index=2, text=view[2].text),
             # No longer opens with the shadow label: left as it is.
             4: HeadingDecision(record_index=4, text="변형된 제목"),
+            5: HeadingDecision(record_index=5, text=view[5].text),
+            6: HeadingDecision(
+                record_index=6,
+                text="Introduction 제1장 Overview",
+                member_indices=(6, 7),
+            ),
         },
         toc_kept_text={3: "3. 목차 항목"},
     )
@@ -1225,5 +1240,7 @@ def test_smart_heading_view_swaps_shadow_labels_and_restore_puts_them_back() -> 
         1: "1.이 세부 현황",
         2: "가. 개요",
         4: "변형된 제목",
+        5: "오. 공백",
+        6: "Introduction 제일장 Overview",
     }
     assert result.toc_kept_text == {3: "삼. 목차 항목"}
