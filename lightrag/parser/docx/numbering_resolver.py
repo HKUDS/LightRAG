@@ -870,6 +870,10 @@ class NumberingResolver:
         Shared by ideographDigital and koreanDigital / koreanDigital2, which
         differ only in their digit glyphs (koreanDigital2's zero is U+96F6 零,
         ideographDigital's U+3007 〇). Non-positive counts fall back to decimal.
+        Heading classification decodes these labels digit by digit from the
+        carried numFmt (``smart_heading.style_key._DIGIT_BY_DIGIT_ZERO``); a
+        new digit-by-digit format must be registered there too, or its
+        labels read as positional numerals (一一 as 1).
         There is no upper bound here, but Word has one: per [MS-OI29500]
         17.18.59 note j it renders nothing for koreanDigital2 above 999,999,
         and per note o nothing for any format above 2,147,483,647.
