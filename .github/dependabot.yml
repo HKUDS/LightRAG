@@ -173,7 +173,8 @@ updates:
         update-types:
           - "minor"
           - "patch"
-      # Graph data structures and layouts (the sigma packages are ignored below)
+      # Graph data structures and layouts (the sigma packages, and the 0.x
+      # bumps of the graphology packages they pin, are ignored below)
       graph-viz:
         patterns:
           - "graphology*"
@@ -220,6 +221,19 @@ updates:
       - dependency-name: "sigma"
       - dependency-name: "@sigma/*"
       - dependency-name: "@react-sigma/*"
+      # These graphology packages are peer dependencies of @react-sigma/*,
+      # pinned to one 0.x line each (graphology ^0.26.0, graphology-layout
+      # ^0.6.1, ...). The next 0.x release leaves that range, and Dependabot
+      # counts it as a minor update, so only patch releases are automatic.
+      # graphology-generators and graphology-types are not pinned by anything.
+      - dependency-name: "graphology"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+      - dependency-name: "graphology-layout*"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
     labels:
       - "dependencies"
       - "frontend"
