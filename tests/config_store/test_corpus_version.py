@@ -154,8 +154,14 @@ class TestCorpusVersion:
         async def a_second_writer_arrives():
             if not second:
                 second.append(asyncio.ensure_future(cs.write_corpus_version(kv, "ws")))
+                queued = asyncio.ensure_future(cs.write_corpus_version(kv, "ws"))
                 for _ in range(5):
                     await asyncio.sleep(0)
+                # Cancelled while it waits its turn, it has buffered nothing:
+                # cleaning up here would erase the token being flushed.
+                queued.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await queued
 
         kv.during_flush = a_second_writer_arrives
         first = await cs.write_corpus_version(kv, "ws")
@@ -164,6 +170,7 @@ class TestCorpusVersion:
         writes = [call[0] for call in kv.calls if call[0] in ("upsert", "flushed")]
         assert writes == ["upsert", "flushed", "upsert", "flushed"]
         assert first != later
+        assert ("drop",) not in kv.calls
         # The lock is bound to this event loop, so it goes with its writers.
         assert cs._corpus_version_publication_locks == {}
         assert await cs.read_corpus_version(kv, "ws") == later

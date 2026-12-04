@@ -472,28 +472,34 @@ async def write_corpus_version(
     try:
         async with serial:
             try:
-                await config.upsert({key: row})
-            except Exception as e:
-                raise ConfigurationStorageError(
-                    f"could not write configuration record {key!r} "
-                    f"({type(e).__name__}: {e})"
-                ) from e
-            await flush_configuration_storage(config, f"the corpus version {key!r}")
-    except asyncio.CancelledError:
-        # A cancelled flush skips the cleanup a failed one does, and a
-        # buffering backend would keep the token: readable here once the
-        # guard is gone, and replayed at shutdown over a newer one. Discard
-        # it first (shielded: this exit is already being cancelled).
-        drop = getattr(config, "drop_pending_index_ops", None)
-        if drop is not None:
-            try:
-                await asyncio.shield(drop())
-            except Exception as e:
-                logger.warning(
-                    f"Could not discard the corpus version {key!r} a cancelled "
-                    f"write left buffered ({type(e).__name__}: {e})"
-                )
-        raise
+                try:
+                    await config.upsert({key: row})
+                except Exception as e:
+                    raise ConfigurationStorageError(
+                        f"could not write configuration record {key!r} "
+                        f"({type(e).__name__}: {e})"
+                    ) from e
+                await flush_configuration_storage(config, f"the corpus version {key!r}")
+            except asyncio.CancelledError:
+                # A cancelled flush skips the cleanup a failed one does, and
+                # a buffering backend would keep the token: readable here
+                # once the guard is gone, and replayed at shutdown over a
+                # newer one. Discard it (shielded: this exit is already being
+                # cancelled) while the turn is still ours -- a writer
+                # cancelled in the queue above has buffered nothing, and
+                # dropping there would erase the token of the writer whose
+                # turn it is.
+                drop = getattr(config, "drop_pending_index_ops", None)
+                if drop is not None:
+                    try:
+                        await asyncio.shield(drop())
+                    except Exception as e:
+                        logger.warning(
+                            f"Could not discard the corpus version {key!r} a "
+                            f"cancelled write left buffered "
+                            f"({type(e).__name__}: {e})"
+                        )
+                raise
     finally:
         # A failed flush dropped its buffer and a cancelled one just did, so
         # nothing unpublished is left for a local read to see.
