@@ -397,13 +397,29 @@ async def read_corpus_version(config: Any, workspace: str) -> str:
     A CONFIRMED absent row is the empty token (the version of a workspace that
     has not changed since this feature landed). A read that cannot complete,
     or a row that does not parse, RAISES -- it must never be mistaken for the
-    empty token, which would serve answers from before the first write.
+    empty token, which would serve answers from before the first write. That
+    includes a read made while this process is publishing a new token.
     """
     key = corpus_version_key(workspace)
+    if _corpus_versions_being_published.get((id(config), key)):
+        # A buffering backend answers a strict read from its own unflushed
+        # writes, so this process could read a token no other process sees
+        # yet -- and file an answer under it before a racing writer's corpus
+        # change, which that token would then outlive.
+        raise ConfigurationStorageError(
+            f"configuration record {key!r} is being written by this process; "
+            f"its new value is not published yet"
+        )
     row = await read_config_row_strict(config, key)
     if row is None:
         return CORPUS_VERSION_EMPTY
     return _corpus_version_from_row(row, key=key)
+
+
+_corpus_versions_being_published: dict[tuple[int, str], int] = {}
+"""In-flight ``write_corpus_version`` calls of THIS process, per storage
+instance and key. Readers refuse while one is between its upsert and the end
+of its flush; see ``read_corpus_version``."""
 
 
 async def write_corpus_version(
@@ -432,13 +448,27 @@ async def write_corpus_version(
         value={"token": token},
         updated_by=updated_by,
     )
+    publishing = (id(config), key)
+    _corpus_versions_being_published[publishing] = (
+        _corpus_versions_being_published.get(publishing, 0) + 1
+    )
     try:
-        await config.upsert({key: row})
-    except Exception as e:
-        raise ConfigurationStorageError(
-            f"could not write configuration record {key!r} ({type(e).__name__}: {e})"
-        ) from e
-    await flush_configuration_storage(config, f"the corpus version {key!r}")
+        try:
+            await config.upsert({key: row})
+        except Exception as e:
+            raise ConfigurationStorageError(
+                f"could not write configuration record {key!r} "
+                f"({type(e).__name__}: {e})"
+            ) from e
+        await flush_configuration_storage(config, f"the corpus version {key!r}")
+    finally:
+        # A failed flush dropped its buffer, so nothing unpublished is left
+        # for a local read to see either way.
+        remaining = _corpus_versions_being_published[publishing] - 1
+        if remaining:
+            _corpus_versions_being_published[publishing] = remaining
+        else:
+            del _corpus_versions_being_published[publishing]
     stored = await read_corpus_version(config, workspace)
     if stored == CORPUS_VERSION_EMPTY:
         raise ConfigurationStorageError(

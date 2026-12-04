@@ -25,6 +25,7 @@ class _ConfigKV:
         self.calls = []
         self.read_error = read_error
         self.write_error = write_error
+        self.during_flush = None
 
     async def get_by_id_strict(self, key):
         self.calls.append(("read", key))
@@ -40,6 +41,8 @@ class _ConfigKV:
 
     async def index_done_callback(self):
         self.calls.append(("flush",))
+        if self.during_flush is not None:
+            await self.during_flush()
         self.rows.update(self.pending)
         self.pending.clear()
 
@@ -77,6 +80,37 @@ class TestCorpusVersion:
         assert kv.rows[key]["updated_by"] == "writer-b"
         assert kv.pending == {} and kv.calls.count(("flush",)) == 2
         assert await cs.read_corpus_version(kv, "ws") == second
+
+    @pytest.mark.parametrize("flush_fails", [False, True])
+    async def test_a_token_being_published_is_unreadable_in_its_own_process(
+        self, flush_fails
+    ):
+        """A buffering backend answers a strict read from its unflushed
+        writes. A query reading the token then would file its answer under a
+        version no other process sees yet, and which may land AFTER a racing
+        writer's: so until the flush ends the read fails (the query bypasses
+        the answer cache), for this workspace only, and not afterwards."""
+        kv = _ConfigKV({cs.corpus_version_key("other"): _row("theirs")})
+        seen = []
+
+        async def read_mid_flush():
+            seen.append(await cs.read_corpus_version(kv, "other"))
+            with pytest.raises(ConfigurationStorageError, match="not published"):
+                await cs.read_corpus_version(kv, "ws")
+            seen.append("refused")
+            if flush_fails:
+                raise RuntimeError("bulk down")
+
+        kv.during_flush = read_mid_flush
+        if flush_fails:
+            with pytest.raises(ConfigurationStorageError):
+                await cs.write_corpus_version(kv, "ws")
+        else:
+            await cs.write_corpus_version(kv, "ws")
+
+        assert seen == ["theirs", "refused"]
+        kv.during_flush = None
+        assert isinstance(await cs.read_corpus_version(kv, "ws"), str)
 
     async def test_a_racing_writers_token_is_a_moved_version_too(self):
         """Two writers need no lock: whichever token is stored, no earlier

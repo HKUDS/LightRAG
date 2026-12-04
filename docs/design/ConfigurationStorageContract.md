@@ -1039,6 +1039,12 @@ this section states the record's own rules.
   admin write that **failed** after it could have changed data counts; the
   exits that delete nothing (not found, not allowed, the recovery-anchor
   refusal, a refused or cancelled admin write) do not.
+- **A token is unreadable in its own process while it is being published**
+  (between `write_corpus_version`'s upsert and the end of its flush):
+  `OpenSearchKVStorage` answers a strict read from its unflushed buffer, so a
+  query there could file an answer under a token no other process sees yet,
+  and that token may land after a racing writer's and outlive its corpus
+  change. Such a query bypasses the answer cache like any failed read.
 - **Failure:** a failed write is logged at ERROR and added to the pipeline
   history when one exists, naming `DELETE /documents/query_cache` as the
   remedy. It does not change the operation's own outcome.
