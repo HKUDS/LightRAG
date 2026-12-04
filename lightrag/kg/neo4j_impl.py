@@ -386,7 +386,7 @@ class Neo4JStorage(BaseGraphStorage):
             SHOW INDEXES
             YIELD name, type, entityType, labelsOrTypes, properties, owningConstraint
             WHERE entityType = 'NODE' AND labelsOrTypes = [$label]
-              AND properties = ['entity_id'] AND type <> 'FULLTEXT'
+              AND properties = ['entity_id'] AND type = 'RANGE'
             RETURN name, owningConstraint
         """
         find_duplicates = f"""
@@ -424,8 +424,11 @@ class Neo4JStorage(BaseGraphStorage):
 
                 try:
                     for row in indexes:
+                        # Only the range index competes with the constraint;
+                        # a text index on the property is left alone.
+                        index_name = row["name"].replace("`", "``")
                         result = await session.run(
-                            f"DROP INDEX `{row['name']}` IF EXISTS"
+                            f"DROP INDEX `{index_name}` IF EXISTS"
                         )
                         await result.consume()
                     result = await session.run(

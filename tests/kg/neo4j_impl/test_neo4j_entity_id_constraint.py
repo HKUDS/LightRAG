@@ -25,7 +25,8 @@ LABEL = "spa``ce"
 CREATE = (
     f"CREATE CONSTRAINT IF NOT EXISTS FOR (n:`{LABEL}`) REQUIRE n.entity_id IS UNIQUE"
 )
-LEGACY_INDEX = {"name": "index_d67f1fa5", "owningConstraint": None}
+# A user may have named the index; a backtick in the name is doubled too.
+LEGACY_INDEX = {"name": "entity`id", "owningConstraint": None}
 FORBIDDEN = "Neo.ClientError.Security.Forbidden"
 DEADLOCK = "Neo.TransientError.Transaction.DeadlockDetected"
 
@@ -67,6 +68,9 @@ class _Session:
             # The catalog holds the raw label, and relationship indexes too.
             assert params == {"label": WORKSPACE}
             assert "WHERE entityType = 'NODE' AND labelsOrTypes = [$label]" in statement
+            # Only the range index competes with the constraint: a text index
+            # on the property must not be selected, and so not dropped.
+            assert "AND type = 'RANGE'" in statement
             return _Result(driver.indexes)
         if statement.startswith("MATCH"):
             return _Result(driver.duplicates)
@@ -109,7 +113,7 @@ def _storage(driver: _Driver) -> Neo4JStorage:
         # Neo4j refuses the constraint while a plain index is on the property.
         pytest.param(
             [LEGACY_INDEX],
-            ["DROP INDEX `index_d67f1fa5` IF EXISTS", CREATE],
+            ["DROP INDEX `entity``id` IF EXISTS", CREATE],
             id="legacy-index",
         ),
         pytest.param(
