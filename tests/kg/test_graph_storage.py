@@ -1136,6 +1136,172 @@ async def test_graph_query_helpers(storage):
         _report_and_reraise(e)
 
 
+async def _add_memgraph_duplicates(storage, label: str) -> None:
+    """Shapes only raw Cypher can build: nothing in Memgraph makes ``entity_id``
+    unique or forbids a second edge between two nodes, and the scalar reads
+    already tolerate both."""
+    async with storage._driver.session(database=storage._DATABASE) as session:
+        result = await session.run(
+            f"""
+            MATCH (hub:`{label}` {{entity_id: 'Hub'}}), (leaf:`{label}` {{entity_id: 'Leaf00'}})
+            CREATE (twin:`{label}` {{entity_id: 'Hub'}})
+            CREATE (twin)-[:DIRECTED {{weight: 1.0}}]->(leaf)
+            CREATE (hub)-[:DIRECTED {{weight: 1.0}}]->(twin)
+            CREATE (leaf)-[:DIRECTED {{weight: 2.0}}]->(hub)
+            CREATE (twin)-[:DIRECTED]->(:Unlabelled {{entity_id: 'Foreign'}})
+            CREATE (twin)-[:DIRECTED]->(:`{label}` {{name: 'no entity_id'}})
+            """
+        )
+        await result.consume()
+
+
+@pytest.mark.integration
+@pytest.mark.requires_db
+async def test_graph_batch_reads_match_scalar_reads(storage):
+    """
+    Every batch read answers, per item, what the scalar read answers.
+
+    The batch reads are per-backend queries written apart from the scalar ones,
+    so they can drift: a self-loop counted twice, a missing id dropped, a hub's
+    degree cut, a repeated id counted twice. This compares each of them with
+    the scalar reads on one graph that holds those shapes:
+    1. node_degrees_batch     vs node_degree
+    2. edge_degrees_batch     vs edge_degree
+    3. get_nodes_edges_batch  vs get_node_edges (None read as [])
+    4. get_nodes_batch        vs get_node
+    5. get_edges_batch        vs get_edge
+    6. get_ranked_edges_batch vs a ranking built from 2 and 3
+    """
+    try:
+        from lightrag.base import BaseGraphStorage
+
+        special = ["中文实体", "\U0001d518nicode", 'it\'s "quoted"', "Zeta", "alpha"]
+        leaves = [f"Leaf{i:02d}" for i in range(40)]
+        nodes = ["Hub", "Loop", "Isolated", *special, *leaves]
+        edges = [("Hub", leaf) for leaf in leaves]
+        edges += [("Hub", name) for name in special]
+        edges += [(special[i], special[i + 1]) for i in range(len(special) - 1)]
+        # Stored against the sort order, a self-loop, and a triangle of leaves.
+        edges += [("Zeta", "Leaf00"), ("Loop", "Loop"), ("Loop", "Hub")]
+        edges += [("Leaf01", "Leaf02"), ("Leaf02", "Leaf03"), ("Leaf03", "Leaf01")]
+        for node_id in nodes:
+            await storage.upsert_node(
+                node_id,
+                {
+                    "entity_id": node_id,
+                    "description": f"desc of {node_id}",
+                    "entity_type": "T",
+                    "source_id": "chunk-1",
+                },
+            )
+        for index, (src, tgt) in enumerate(edges):
+            await storage.upsert_edge(
+                src,
+                tgt,
+                {
+                    "weight": float(index % 5 + 1),
+                    "description": f"{src} to {tgt}",
+                    "keywords": "k",
+                    "source_id": "chunk-1",
+                },
+            )
+        if type(storage).__name__ == "MemgraphStorage":
+            await _add_memgraph_duplicates(storage, storage._get_workspace_label())
+
+        # Missing ids and a repeated id ride along in every batch.
+        ids = ["Hub", "Loop", "Isolated", "NoSuchNode", *special, *leaves[:6], "Hub"]
+        distinct = list(dict.fromkeys(ids))
+
+        print("== node_degrees_batch vs node_degree")
+        degrees = await storage.node_degrees_batch(ids)
+        assert degrees == {nid: await storage.node_degree(nid) for nid in distinct}
+        assert degrees["Hub"] > len(leaves) and degrees["NoSuchNode"] == 0
+
+        print("== get_nodes_edges_batch vs get_node_edges")
+        batch_edges = await storage.get_nodes_edges_batch(ids)
+        scalar_edges = {
+            nid: await storage.get_node_edges(nid) or [] for nid in distinct
+        }
+
+        # Edges are undirected and each backend picks its own tuple order
+        # (stored direction, or the queried node first), so compare the pairs.
+        def undirected(found_by_id):
+            return {
+                nid: sorted(tuple(sorted(pair)) for pair in found)
+                for nid, found in found_by_id.items()
+            }
+
+        assert undirected(batch_edges) == undirected(scalar_edges)
+        assert scalar_edges["Isolated"] == [] and len(scalar_edges["Hub"]) > len(leaves)
+
+        print("== edge_degrees_batch vs edge_degree")
+        pairs = list(dict.fromkeys(p for found in scalar_edges.values() for p in found))
+        pairs += [(tgt, src) for src, tgt in pairs[:5]]
+        pairs += [("Hub", "NoSuchNode"), ("Loop", "Loop")]
+        assert await storage.edge_degrees_batch(pairs) == {
+            (src, tgt): await storage.edge_degree(src, tgt) for src, tgt in pairs
+        }
+
+        print("== get_nodes_batch vs get_node")
+        assert await storage.get_nodes_batch(distinct) == {
+            nid: node
+            for nid in distinct
+            if (node := await storage.get_node(nid)) is not None
+        }
+
+        print("== get_edges_batch vs get_edge")
+        asked = [{"src": src, "tgt": tgt} for src, tgt in pairs]
+        assert await storage.get_edges_batch(asked) == {
+            (src, tgt): edge
+            for src, tgt in pairs
+            if (edge := await storage.get_edge(src, tgt)) is not None
+        }
+
+        print("== get_ranked_edges_batch vs a ranking of the scalar reads")
+        seeds = ["Hub", "Loop", "Zeta", "NoSuchNode", "Hub"]
+        union = {
+            tuple(sorted(pair))
+            for seed in dict.fromkeys(seeds)
+            for pair in await storage.get_node_edges(seed) or []
+        }
+        rank = {pair: await storage.edge_degree(*pair) for pair in union}
+        expected_ranks = sorted(rank.values(), reverse=True)
+        assert len(set(expected_ranks)) > 1
+        mismatches = []
+        for limit in (None, 0, 1, 7, len(union), len(union) + 3):
+            kept, total = await storage.get_ranked_edges_batch(seeds, limit)
+            wanted = expected_ranks if limit is None else expected_ranks[:limit]
+            boundary = wanted[-1] if wanted else None
+            ok = (
+                total == len(union)
+                and [r for *_, r in kept] == wanted
+                and len(set(kept)) == len(kept)
+                and all(rank.get((src, tgt)) == r for src, tgt, r in kept)
+                # Which edges of the boundary rank survive is up to the backend;
+                # everything ranked above it is not.
+                and {(s, t) for s, t, r in kept if r > boundary}
+                == {pair for pair, r in rank.items() if r > boundary}
+                if wanted
+                else (kept == [] and total == len(union))
+            )
+            if not ok:
+                mismatches.append((limit, total, kept[:3]))
+        assert mismatches == []
+        # The generic default is itself held to the same ranking.
+        assert await BaseGraphStorage.get_ranked_edges_batch(storage, seeds, None) == (
+            sorted(
+                ((src, tgt, rank[(src, tgt)]) for src, tgt in union),
+                key=lambda edge: (-edge[2], edge[0], edge[1]),
+            ),
+            len(union),
+        )
+
+        print("\nBatch-vs-scalar read tests completed.")
+
+    except Exception as e:
+        _report_and_reraise(e)
+
+
 @pytest.mark.integration
 @pytest.mark.requires_db
 async def test_graph_special_characters(storage):
