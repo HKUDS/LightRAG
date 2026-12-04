@@ -16,6 +16,7 @@ Regression for two first-run problems with the default configuration
 
 from unittest.mock import AsyncMock
 
+import asyncpg
 import pytest
 
 import lightrag.kg.postgres_impl as pg
@@ -164,3 +165,52 @@ async def test_check_tables_probes_existence_without_failing_queries(monkeypatch
         str(call.args[0]).lstrip().upper().startswith("SELECT 1 FROM")
         for call in db.query.await_args_list
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "lost_race",
+    [
+        asyncpg.exceptions.UniqueViolationError(
+            'duplicate key value violates unique constraint "pg_type_typname_nsp_index"'
+        ),
+        asyncpg.exceptions.DuplicateTableError('relation "lightrag_raced" already exists'),
+    ],
+    ids=["pg_type_23505", "duplicate_table_42P07"],
+)
+async def test_check_tables_tolerates_a_table_created_concurrently(
+    monkeypatch, lost_race
+):
+    """Two instances first-starting on one database both probe the table as
+    missing; the one that loses the CREATE must still start."""
+    monkeypatch.setattr(
+        pg,
+        "TABLES",
+        {"LIGHTRAG_RACED": {"ddl": "CREATE TABLE LIGHTRAG_RACED (id int)"}},
+    )
+    db = _bare_db("HNSW_HALFVEC")
+    db.check_table_exists = AsyncMock(return_value=False)
+    db.query = AsyncMock(return_value=[])
+    for name in dir(PostgreSQLDB):
+        if name.startswith(("_migrate", "_check_llm_cache_needs_migration")):
+            monkeypatch.setattr(db, name, AsyncMock(return_value=False), raising=False)
+    # The real execute(), against a connection on which the other instance
+    # has just created the table.
+    db.execute = PostgreSQLDB.execute.__get__(db)
+    statements = []
+
+    class _OtherInstanceWon:
+        async def execute(self, sql, *args):
+            statements.append(sql)
+            if sql.startswith("CREATE TABLE"):
+                raise lost_race
+            return "OK"
+
+    async def _run_with_retry(operation, **_):
+        return await operation(_OtherInstanceWon())
+
+    db._run_with_retry = _run_with_retry
+
+    await db.check_tables()
+
+    assert "CREATE TABLE LIGHTRAG_RACED (id int)" in statements

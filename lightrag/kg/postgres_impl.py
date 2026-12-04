@@ -2775,7 +2775,10 @@ class PostgreSQLDB:
             if not await self.check_table_exists(k):
                 try:
                     logger.info(f"PostgreSQL, Try Creating table {k} in database")
-                    await self.execute(v["ddl"])
+                    # Another process may create it between the probe and here
+                    # (two instances first-starting on one database);
+                    # PostgreSQL then raises 23505 on pg_type, not 42P07.
+                    await self.execute(v["ddl"], ignore_if_exists=True)
                     logger.info(
                         f"PostgreSQL, Creation success table {k} in PostgreSQL database"
                     )
