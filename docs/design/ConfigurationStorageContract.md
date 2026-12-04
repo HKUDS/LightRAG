@@ -1041,17 +1041,17 @@ this section states the record's own rules.
   admin write that **failed** after it could have changed data counts; the
   exits that delete nothing (not found, not allowed, the recovery-anchor
   refusal, a refused or cancelled admin write) do not.
-- **A token is unreadable in its own process while it is being published**
-  (between `write_corpus_version`'s upsert and the end of its flush):
-  `OpenSearchKVStorage` answers a strict read from its unflushed buffer, so a
-  query there could file an answer under a token no other process sees yet,
-  and that token may land after a racing writer's and outlive its corpus
-  change. Such a query bypasses the answer cache like any failed read.
-  A write cancelled mid-flush discards its buffered token before the guard
-  lifts, so it is neither read locally nor replayed at shutdown.
-  Version writes of one process take turns per storage instance: a flush
-  judges itself by what is still buffered, and another writer's fresh
-  upsert would read as its retained failure.
+- **The token never passes through a per-process write buffer.**
+  `OpenSearchKVStorage` buffers `upsert` and answers a strict read from that
+  buffer, so a buffered token would be a version one worker sees and no
+  other does, and a delayed, retried or cancelled flush could publish it
+  over a newer one. `write_corpus_version` therefore uses the storage's
+  `upsert_unbuffered` where it exists (a direct, single-row write that
+  returns only once the row is stored and leaves nothing to replay) and
+  `upsert` plus `flush_configuration_storage` everywhere else. Guarding
+  reads, cleaning up cancelled writes and serializing writers around the
+  buffer were tried first and each opened the next gap; do not reintroduce
+  a buffered path for this record.
 - **Failure:** a failed write is logged at ERROR and added to the pipeline
   history when one exists, naming `DELETE /documents/query_cache` as the
   remedy. It does not change the operation's own outcome.

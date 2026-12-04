@@ -61,7 +61,6 @@ random token moved after every corpus change; an absent row is its empty value.
 
 from __future__ import annotations
 
-import asyncio
 import contextvars
 import os
 import uuid
@@ -399,39 +398,13 @@ async def read_corpus_version(config: Any, workspace: str) -> str:
     A CONFIRMED absent row is the empty token (the version of a workspace that
     has not changed since this feature landed). A read that cannot complete,
     or a row that does not parse, RAISES -- it must never be mistaken for the
-    empty token, which would serve answers from before the first write. That
-    includes a read made while this process is publishing a new token.
+    empty token, which would serve answers from before the first write.
     """
     key = corpus_version_key(workspace)
-    if _corpus_versions_being_published.get((id(config), key)):
-        # A buffering backend answers a strict read from its own unflushed
-        # writes, so this process could read a token no other process sees
-        # yet -- and file an answer under it before a racing writer's corpus
-        # change, which that token would then outlive.
-        raise ConfigurationStorageError(
-            f"configuration record {key!r} is being written by this process; "
-            f"its new value is not published yet"
-        )
-    return await _read_stored_corpus_version(config, key)
-
-
-async def _read_stored_corpus_version(config: Any, key: str) -> str:
-    """The stored token, without the publication guard: for a writer's own
-    read-back, which runs after its flush and may overlap another writer's."""
     row = await read_config_row_strict(config, key)
     if row is None:
         return CORPUS_VERSION_EMPTY
     return _corpus_version_from_row(row, key=key)
-
-
-_corpus_versions_being_published: dict[tuple[int, str], int] = {}
-"""In-flight ``write_corpus_version`` calls of THIS process, per storage
-instance and key. Readers refuse while one is between its upsert and the end
-of its flush; see ``read_corpus_version``."""
-
-_corpus_version_publication_locks: dict[int, asyncio.Lock] = {}
-"""Serializes those calls per storage instance; an entry lives only while a
-writer of that storage is in flight."""
 
 
 async def write_corpus_version(
@@ -460,61 +433,23 @@ async def write_corpus_version(
         value={"token": token},
         updated_by=updated_by,
     )
-    publishing = (id(config), key)
-    _corpus_versions_being_published[publishing] = (
-        _corpus_versions_being_published.get(publishing, 0) + 1
-    )
-    # One publication at a time per storage instance: the flush below asks
-    # the buffer whether anything is still pending, and a second writer's
-    # fresh upsert would read as this flush's retained failure -- dropped,
-    # and reported as a stale-cache error on a healthy backend.
-    serial = _corpus_version_publication_locks.setdefault(id(config), asyncio.Lock())
+    # A backend that buffers writes per process offers a direct write. The
+    # token must not pass through that buffer: a strict read answers from it,
+    # so this process would see a version no other process does, and a
+    # cancelled or delayed flush could publish it over a newer one.
+    unbuffered = getattr(config, "upsert_unbuffered", None)
     try:
-        async with serial:
-            try:
-                try:
-                    await config.upsert({key: row})
-                except Exception as e:
-                    raise ConfigurationStorageError(
-                        f"could not write configuration record {key!r} "
-                        f"({type(e).__name__}: {e})"
-                    ) from e
-                await flush_configuration_storage(config, f"the corpus version {key!r}")
-            except asyncio.CancelledError:
-                # A cancelled flush skips the cleanup a failed one does, and
-                # a buffering backend would keep the token: readable here
-                # once the guard is gone, and replayed at shutdown over a
-                # newer one. Discard it (shielded: this exit is already being
-                # cancelled) while the turn is still ours -- a writer
-                # cancelled in the queue above has buffered nothing, and
-                # dropping there would erase the token of the writer whose
-                # turn it is.
-                drop = getattr(config, "drop_pending_index_ops", None)
-                if drop is not None:
-                    try:
-                        await asyncio.shield(drop())
-                    except Exception as e:
-                        logger.warning(
-                            f"Could not discard the corpus version {key!r} a "
-                            f"cancelled write left buffered "
-                            f"({type(e).__name__}: {e})"
-                        )
-                raise
-    finally:
-        # A failed flush dropped its buffer and a cancelled one just did, so
-        # nothing unpublished is left for a local read to see.
-        remaining = _corpus_versions_being_published[publishing] - 1
-        if remaining:
-            _corpus_versions_being_published[publishing] = remaining
+        if unbuffered is not None:
+            await unbuffered({key: row})
         else:
-            del _corpus_versions_being_published[publishing]
-        if not any(
-            owner == id(config) for owner, _ in _corpus_versions_being_published
-        ):
-            # No writer of this storage is left: the lock goes with them, so
-            # it never outlives the event loop it was used on.
-            _corpus_version_publication_locks.pop(id(config), None)
-    stored = await _read_stored_corpus_version(config, key)
+            await config.upsert({key: row})
+    except Exception as e:
+        raise ConfigurationStorageError(
+            f"could not write configuration record {key!r} ({type(e).__name__}: {e})"
+        ) from e
+    if unbuffered is None:
+        await flush_configuration_storage(config, f"the corpus version {key!r}")
+    stored = await read_corpus_version(config, workspace)
     if stored == CORPUS_VERSION_EMPTY:
         raise ConfigurationStorageError(
             f"the configuration storage holds no corpus version for {key!r} "

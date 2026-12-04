@@ -8,8 +8,6 @@ token alone.
 
 from __future__ import annotations
 
-import asyncio
-
 import pytest
 
 from lightrag import config_store as cs
@@ -27,7 +25,6 @@ class _ConfigKV:
         self.calls = []
         self.read_error = read_error
         self.write_error = write_error
-        self.during_flush = None
 
     async def get_by_id_strict(self, key):
         self.calls.append(("read", key))
@@ -43,14 +40,7 @@ class _ConfigKV:
 
     async def index_done_callback(self):
         self.calls.append(("flush",))
-        if self.during_flush is not None:
-            await self.during_flush()
         self.rows.update(self.pending)
-        self.pending.clear()
-        self.calls.append(("flushed",))
-
-    async def drop_pending_index_ops(self):
-        self.calls.append(("drop",))
         self.pending.clear()
 
     async def delete(self, ids):
@@ -88,47 +78,6 @@ class TestCorpusVersion:
         assert kv.pending == {} and kv.calls.count(("flush",)) == 2
         assert await cs.read_corpus_version(kv, "ws") == second
 
-    @pytest.mark.parametrize("flush", ["lands", "fails", "cancelled"])
-    async def test_a_token_being_published_is_unreadable_in_its_own_process(
-        self, flush
-    ):
-        """A buffering backend answers a strict read from its unflushed
-        writes. A query reading the token then would file its answer under a
-        version no other process sees yet, and which may land AFTER a racing
-        writer's: so until the flush ends the read fails (the query bypasses
-        the answer cache), for this workspace only, and not afterwards."""
-        kv = _ConfigKV({cs.corpus_version_key("other"): _row("theirs")})
-        seen = []
-
-        async def read_mid_flush():
-            seen.append(await cs.read_corpus_version(kv, "other"))
-            with pytest.raises(ConfigurationStorageError, match="not published"):
-                await cs.read_corpus_version(kv, "ws")
-            seen.append("refused")
-            if flush == "fails":
-                raise RuntimeError("bulk down")
-            if flush == "cancelled":
-                raise asyncio.CancelledError
-
-        kv.during_flush = read_mid_flush
-        if flush == "lands":
-            await cs.write_corpus_version(kv, "ws")
-        else:
-            with pytest.raises(
-                ConfigurationStorageError
-                if flush == "fails"
-                else asyncio.CancelledError
-            ):
-                await cs.write_corpus_version(kv, "ws")
-
-        assert seen == ["theirs", "refused"]
-        # A cancelled flush leaves no token behind in the buffer: it would be
-        # readable here once the guard is gone, and replayed at shutdown.
-        assert (("drop",) in kv.calls) is (flush == "cancelled")
-        assert flush == "fails" or kv.pending == {}
-        kv.during_flush = None
-        assert isinstance(await cs.read_corpus_version(kv, "ws"), str)
-
     async def test_a_racing_writers_token_is_a_moved_version_too(self):
         """Two writers need no lock: whichever token is stored, no earlier
         answer was cached under it. The writer that lost the race must not
@@ -144,36 +93,6 @@ class TestCorpusVersion:
         await cs.write_corpus_version(kv, "ws")
 
         assert await cs.read_corpus_version(kv, "ws") == "the-other-writer"
-
-        # Two writers of THIS process take turns: a buffering backend's
-        # flush asks whether anything is still pending, and the other
-        # writer's fresh upsert would read as that flush's own failure.
-        kv = _ConfigKV()
-        second = []
-
-        async def a_second_writer_arrives():
-            if not second:
-                second.append(asyncio.ensure_future(cs.write_corpus_version(kv, "ws")))
-                queued = asyncio.ensure_future(cs.write_corpus_version(kv, "ws"))
-                for _ in range(5):
-                    await asyncio.sleep(0)
-                # Cancelled while it waits its turn, it has buffered nothing:
-                # cleaning up here would erase the token being flushed.
-                queued.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await queued
-
-        kv.during_flush = a_second_writer_arrives
-        first = await cs.write_corpus_version(kv, "ws")
-        later = await second[0]
-
-        writes = [call[0] for call in kv.calls if call[0] in ("upsert", "flushed")]
-        assert writes == ["upsert", "flushed", "upsert", "flushed"]
-        assert first != later
-        assert ("drop",) not in kv.calls
-        # The lock is bound to this event loop, so it goes with its writers.
-        assert cs._corpus_version_publication_locks == {}
-        assert await cs.read_corpus_version(kv, "ws") == later
 
     @pytest.mark.parametrize(
         "row",
