@@ -190,8 +190,10 @@ def _is_retryable_rate_limit_error(error: BaseException) -> bool:
 # minute, so a throttled call failed long before its window refilled. A 429 is
 # instead retried with backoff that doubles from 4 s up to 60 s, never sooner
 # than the server's ``Retry-After``, for as long as the call's time budget
-# (``_rate_limit_budget``) allows. Every other retryable error keeps its three
-# attempts and its decorator's own wait.
+# (``_rate_limit_budget``) allows. A budget too short for that schedule never
+# gives a 429 less than the transient schedule did: three attempts, 4 s apart.
+# Every other retryable error keeps its three attempts and its decorator's own
+# wait.
 _TRANSIENT_MAX_ATTEMPTS = 3
 _RATE_LIMIT_FIRST_WAIT = 4.0
 _RATE_LIMIT_MAX_WAIT = 60.0
@@ -283,31 +285,43 @@ class _RateLimitAwareRetry:
         error = outcome.exception() if outcome is not None else None
         return error if _is_retryable_rate_limit_error(error) else None
 
-    def wait(self, retry_state: RetryCallState) -> float:
-        error = self._rate_limit_error(retry_state)
-        if error is None:
-            return self._transient_wait(retry_state)
-        return _rate_limit_wait(retry_state.attempt_number, _retry_after_seconds(error))
+    def _rate_limit_plan(self, retry_state: RetryCallState) -> float | None:
+        """Seconds to wait before retrying this throughput 429, or None to stop.
 
-    def stop(self, retry_state: RetryCallState) -> bool:
-        error = self._rate_limit_error(retry_state)
-        if error is None:
-            return retry_state.attempt_number >= _TRANSIENT_MAX_ATTEMPTS
-        # Give up now when the server asks for more than the budget has left,
-        # instead of sleeping into the worker queue's cancellation. Time spent
-        # is the wall clock, or the waits scheduled so far when they were not
-        # slept; the backoff sum keeps the attempts bounded when a test
-        # replaces the wait.
-        needed = max(
-            _rate_limit_wait(retry_state.attempt_number, None),
-            _retry_after_seconds(error) or 0.0,
-        )
+        ``wait`` and ``stop`` both read it, so they cannot disagree.
+        """
+        attempt = retry_state.attempt_number
+        retry_after = _retry_after_seconds(self._rate_limit_error(retry_state))
+        # What the server asks for, uncapped: a hint beyond the budget fails
+        # the call now instead of sleeping into the worker queue's cancel.
+        needed = max(_rate_limit_backoff(attempt), retry_after or 0.0)
+        # Time spent is the wall clock, or the waits scheduled so far when
+        # they were not slept; the backoff sum keeps the attempts bounded when
+        # a test replaces the wait.
         spent = max(
             retry_state.seconds_since_start or 0.0,
             retry_state.idle_for,
-            sum(_rate_limit_backoff(n) for n in range(1, retry_state.attempt_number)),
+            sum(_rate_limit_backoff(n) for n in range(1, attempt)),
         )
-        return spent + needed > self._budget(retry_state)
+        if spent + needed <= self._budget(retry_state):
+            return _rate_limit_wait(attempt, retry_after)
+        # Out of budget. A 429 still gets what any transient error gets --
+        # three attempts, 4 s apart -- unless the server asked for longer.
+        if attempt < _TRANSIENT_MAX_ATTEMPTS and (
+            retry_after is None or retry_after <= _RATE_LIMIT_FIRST_WAIT
+        ):
+            return _RATE_LIMIT_FIRST_WAIT
+        return None
+
+    def wait(self, retry_state: RetryCallState) -> float:
+        if self._rate_limit_error(retry_state) is None:
+            return self._transient_wait(retry_state)
+        return self._rate_limit_plan(retry_state) or 0.0
+
+    def stop(self, retry_state: RetryCallState) -> bool:
+        if self._rate_limit_error(retry_state) is None:
+            return retry_state.attempt_number >= _TRANSIENT_MAX_ATTEMPTS
+        return self._rate_limit_plan(retry_state) is None
 
 
 def _validate_openai_response_format(response_format: Any | None) -> None:
@@ -525,12 +539,24 @@ async def _close_openai_stream_response(response: Any) -> None:
         )
 
 
+def _complete_rate_limit_budget(retry_state: RetryCallState) -> float:
+    """The 429 budget of a completion call: its LLM timeout.
+
+    That is the ``timeout`` argument when it is a positive number. A caller
+    that passes none (or an ``httpx.Timeout``) still runs under a queue sized
+    from LightRAG's LLM timeout, so the value ``apply_llm_timeout`` would have
+    filled in applies before the default does.
+    """
+    timeout = provider_timeout(retry_state.kwargs.get("timeout"))
+    if not isinstance(timeout, (int, float)) or isinstance(timeout, bool):
+        fallback = {"hashing_kv": retry_state.kwargs.get("hashing_kv")}
+        apply_llm_timeout(fallback)
+        timeout = fallback.get("timeout")
+    return _rate_limit_budget(timeout, DEFAULT_LLM_TIMEOUT)
+
+
 _COMPLETE_RETRY = _RateLimitAwareRetry(
-    wait_exponential(multiplier=1, min=4, max=10),
-    # ``timeout`` is the role's LLM timeout, filled in by ``apply_llm_timeout``.
-    lambda retry_state: _rate_limit_budget(
-        retry_state.kwargs.get("timeout"), DEFAULT_LLM_TIMEOUT
-    ),
+    wait_exponential(multiplier=1, min=4, max=10), _complete_rate_limit_budget
 )
 
 

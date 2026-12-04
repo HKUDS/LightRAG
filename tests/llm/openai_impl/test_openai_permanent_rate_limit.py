@@ -19,6 +19,7 @@ working, and the failure summary carries the provider's own message.
 
 import email.utils
 import time
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -28,10 +29,11 @@ from openai import (
     InternalServerError,
     RateLimitError,
 )
-from tenacity import wait_none
+from tenacity import RetryCallState, wait_none
 
 from lightrag.llm._error_utils import is_permanent_rate_limit_error
 from lightrag.llm.openai import (
+    _RateLimitAwareRetry,
     _retry_after_seconds,
     openai_complete_if_cache,
     openai_embed,
@@ -239,6 +241,37 @@ def recorded_sleeps(monkeypatch):
         pytest.param(
             _call_embed, 90, 429, None, [4, 8, 16, 32], id="embed-raised-timeout"
         ),
+        # A timeout too short for the doubling backoff still gets what main
+        # gave every 429: three attempts, 4 s apart.
+        pytest.param(_call_embed, 10, 429, None, [4, 4], id="embed-short-timeout"),
+        # The backoff stops doubling at 60 s.
+        pytest.param(
+            _call_complete,
+            240,
+            429,
+            None,
+            [4, 8, 16, 32, 60, 60, 60],
+            id="complete-backoff-ceiling",
+        ),
+        # A hint that fits the budget but exceeds 60 s is retried at 60 s, as
+        # the SDK's own loop capped it.
+        pytest.param(
+            _call_complete,
+            240,
+            429,
+            {"retry-after": "90"},
+            [60, 60, 60],
+            id="retry-after-capped",
+        ),
+        # A date already past asks for no extra wait; it is not a 60-year one.
+        pytest.param(
+            _call_embed,
+            None,
+            429,
+            {"retry-after": "Wed, 21 Oct 2015 07:28:00 GMT"},
+            [4, 8, 16],
+            id="retry-after-past-date",
+        ),
         # A Retry-After longer than the backoff is waited out in full.
         pytest.param(
             _call_embed, None, 429, {"retry-after": "20"}, [20], id="retry-after"
@@ -291,6 +324,56 @@ async def test_throughput_429_is_waited_out_within_the_timeout(
     assert recorded_sleeps == expected_sleeps
     assert calls[0] == len(expected_sleeps) + 1
     assert excinfo.value.status_code == status_code
+
+
+@pytest.mark.parametrize(
+    "request_seconds, stops",
+    [pytest.param(20, False, id="fits"), pytest.param(40, True, id="overruns")],
+)
+def test_time_spent_in_requests_counts_against_the_429_budget(request_seconds, stops):
+    """The budget is wall-clock time, not only the waits: slow 429s use it up,
+    so the next attempt could not finish before the queue cancels the call.
+    The transport test above cannot show it: its requests take no time.
+
+    Attempt 4 (past the three-attempt floor) of a 60 s budget wants a 32 s
+    wait. The earlier waits alone count 28 s, which fits; 40 s on the clock
+    does not."""
+    request = httpx.Request("POST", "https://proxy.example/v1/embeddings")
+    error = RateLimitError(
+        "Error code: 429",
+        response=httpx.Response(429, request=request),
+        body={"error": THROTTLE_BODY},
+    )
+    state = RetryCallState(retry_object=None, fn=None, args=(), kwargs={})
+    state.attempt_number = 4
+    state.set_exception((RateLimitError, error, None))
+    state.outcome_timestamp = state.start_time + request_seconds
+    policy = _RateLimitAwareRetry(wait_none(), lambda _state: 60.0)
+
+    assert policy.stop(state) is stops
+
+
+@pytest.mark.asyncio
+async def test_completion_429_budget_falls_back_to_the_role_timeout(
+    monkeypatch, recorded_sleeps
+):
+    """A caller that passes no ``timeout`` still runs under a queue sized from
+    LightRAG's LLM timeout, so that one bounds the 429 retries -- not the 240 s
+    default, which would outlive a shorter queue cap. The parametrized test
+    above always passes the argument."""
+    calls = [0]
+    monkeypatch.setattr(
+        "lightrag.llm.openai.create_openai_async_client",
+        _client_factory(_counting_transport(calls, THROTTLE_BODY)),
+    )
+    hashing_kv = SimpleNamespace(global_config={"default_llm_timeout": 30})
+
+    with pytest.raises(RateLimitError):
+        await openai_complete_if_cache(
+            model="gpt-4o-mini", prompt="hello", hashing_kv=hashing_kv
+        )
+
+    assert recorded_sleeps == [4, 8, 16]
 
 
 @pytest.mark.parametrize(
