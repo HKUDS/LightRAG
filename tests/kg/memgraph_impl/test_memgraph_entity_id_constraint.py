@@ -124,7 +124,10 @@ async def test_a_constraint_that_cannot_be_created_refuses_the_start(
     [
         # The MERGE runs again and finds the vertex the other writer created.
         pytest.param(VIOLATION, 2, id="lost-merge-race"),
-        pytest.param("Unbound variable: n.", 1, id="other-client-error"),
+        # Another constraint on the workspace: permanent, so raised at once.
+        pytest.param(
+            VIOLATION.replace("entity_id", "external_id"), 1, id="other-constraint"
+        ),
     ],
 )
 @pytest.mark.parametrize(
@@ -147,7 +150,7 @@ async def test_a_node_upsert_runs_again_only_after_a_lost_merge_race(
     call = getattr(_storage(driver), method)(*args)
 
     if writes == 1:
-        with pytest.raises(ClientError, match="Unbound variable"):
+        with pytest.raises(ClientError, match="external_id"):
             await call
     else:
         await call

@@ -35,16 +35,18 @@ config = configparser.ConfigParser()
 config.read("config.ini", "utf-8")
 
 
-def _lost_merge_race(error: BaseException) -> bool:
-    """True when a commit was refused by the ``entity_id`` uniqueness constraint.
+def _lost_merge_race(error: BaseException, raw_label: str) -> bool:
+    """True when a commit was refused by this workspace's ``entity_id`` constraint.
 
     Two transactions that ``MERGE`` one new entity at the same time both
     create it, and the later commit is refused. Running the ``MERGE`` again
     finds the vertex the other transaction created, so the write is retried
     like a transient conflict. Memgraph reports it as a ``ClientError`` with
-    its generic code; only the message tells it apart.
+    its generic code; only the message tells it apart, and it names the
+    constraint. A violation of any other constraint is permanent and must not
+    be retried.
     """
-    return "unique constraint violation" in str(error)
+    return f"unique constraint violation on :{raw_label}(entity_id)" in str(error)
 
 
 @final
@@ -662,7 +664,7 @@ class MemgraphStorage(BaseGraphStorage):
                     or isinstance(e, TransientError)
                     or "TransientError" in str(e)
                     or "Cannot resolve conflicting transactions" in str(e)
-                    or _lost_merge_race(e)
+                    or _lost_merge_race(e, self._get_raw_workspace_label())
                 )
 
                 if is_transient:
@@ -847,7 +849,7 @@ class MemgraphStorage(BaseGraphStorage):
                     or isinstance(e, TransientError)
                     or "TransientError" in str(e)
                     or "Cannot resolve conflicting transactions" in str(e)
-                    or _lost_merge_race(e)
+                    or _lost_merge_race(e, self._get_raw_workspace_label())
                 )
                 if is_transient:
                     if attempt < max_retries - 1:
