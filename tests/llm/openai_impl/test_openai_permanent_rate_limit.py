@@ -184,6 +184,15 @@ async def _call_complete(timeout=None):
     )
 
 
+async def _call_complete_queued(timeout=None):
+    # ``timeout`` plays LightRAG's LLM queue: ``default_llm_timeout`` is what
+    # the queue was sized from. The request timeout argument is longer.
+    hashing_kv = SimpleNamespace(global_config={"default_llm_timeout": timeout})
+    return await openai_complete_if_cache(
+        model="gpt-4o-mini", prompt="hello", hashing_kv=hashing_kv, timeout=240
+    )
+
+
 async def _call_embed(timeout=None):
     # ``timeout`` plays LightRAG's queue: it binds the embedding timeout the
     # queue was sized from, which is what the 429 budget reads.
@@ -285,6 +294,17 @@ def recorded_sleeps(monkeypatch):
             [12.5, 12.5],
             id="complete-retry-after-ms",
         ),
+        # Inside LightRAG the budget is the timeout the LLM queue was sized
+        # from, not a longer request timeout argument: the queue would cancel
+        # the call during the 32 s wait.
+        pytest.param(
+            _call_complete_queued,
+            30,
+            429,
+            None,
+            [4, 8, 16],
+            id="complete-queue-timeout",
+        ),
         # More than the budget has left: fail now with the 429 instead of
         # sleeping into the worker queue's cancellation.
         pytest.param(
@@ -351,29 +371,6 @@ def test_time_spent_in_requests_counts_against_the_429_budget(request_seconds, s
     policy = _RateLimitAwareRetry(wait_none(), lambda _state: 60.0)
 
     assert policy.stop(state) is stops
-
-
-@pytest.mark.asyncio
-async def test_completion_429_budget_falls_back_to_the_role_timeout(
-    monkeypatch, recorded_sleeps
-):
-    """A caller that passes no ``timeout`` still runs under a queue sized from
-    LightRAG's LLM timeout, so that one bounds the 429 retries -- not the 240 s
-    default, which would outlive a shorter queue cap. The parametrized test
-    above always passes the argument."""
-    calls = [0]
-    monkeypatch.setattr(
-        "lightrag.llm.openai.create_openai_async_client",
-        _client_factory(_counting_transport(calls, THROTTLE_BODY)),
-    )
-    hashing_kv = SimpleNamespace(global_config={"default_llm_timeout": 30})
-
-    with pytest.raises(RateLimitError):
-        await openai_complete_if_cache(
-            model="gpt-4o-mini", prompt="hello", hashing_kv=hashing_kv
-        )
-
-    assert recorded_sleeps == [4, 8, 16]
 
 
 @pytest.mark.parametrize(

@@ -540,18 +540,19 @@ async def _close_openai_stream_response(response: Any) -> None:
 
 
 def _complete_rate_limit_budget(retry_state: RetryCallState) -> float:
-    """The 429 budget of a completion call: its LLM timeout.
+    """The 429 budget of a completion call: the timeout its queue was sized from.
 
-    That is the ``timeout`` argument when it is a positive number. A caller
-    that passes none (or an ``httpx.Timeout``) still runs under a queue sized
-    from LightRAG's LLM timeout, so the value ``apply_llm_timeout`` would have
-    filled in applies before the default does.
+    Inside LightRAG that is the role's LLM timeout (or ``default_llm_timeout``),
+    the value ``apply_llm_timeout`` fills in, and it wins over a ``timeout``
+    argument: the argument is the request timeout, while the queue's cap is
+    what a retry must not outlive. Outside LightRAG, or when LightRAG sets no
+    timeout, a positive numeric ``timeout`` argument applies, then the default.
     """
-    timeout = provider_timeout(retry_state.kwargs.get("timeout"))
+    queue = {"hashing_kv": retry_state.kwargs.get("hashing_kv")}
+    apply_llm_timeout(queue)
+    timeout = provider_timeout(queue.get("timeout"))
     if not isinstance(timeout, (int, float)) or isinstance(timeout, bool):
-        fallback = {"hashing_kv": retry_state.kwargs.get("hashing_kv")}
-        apply_llm_timeout(fallback)
-        timeout = fallback.get("timeout")
+        timeout = retry_state.kwargs.get("timeout")
     return _rate_limit_budget(timeout, DEFAULT_LLM_TIMEOUT)
 
 
