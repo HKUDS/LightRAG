@@ -134,6 +134,9 @@ class TestRejectedPaths:
     def test_none_is_rejected(self, base_dir):
         assert validate_file_path_security(None, base_dir) is None
 
+    def test_an_embedded_nul_is_rejected(self, base_dir):
+        assert validate_file_path_security("assets/a\x00b.png", base_dir) is None
+
 
 class TestContainmentIsDecidedOnTheResolvedPath:
     def test_a_sibling_directory_sharing_a_name_prefix_is_rejected(self, tmp_path):
