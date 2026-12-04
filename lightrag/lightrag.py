@@ -1134,6 +1134,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     ``__post_init__`` (a non-positive limit would dispatch no workers).
     """
 
+    # TODO: Deprecated. The embedding-similarity lookup this config once
+    # drove (``get_best_cached_response`` / ``quantize_embedding``) was
+    # removed from ``handle_cache`` in utils.py; only exact-hash caching
+    # (``enable_llm_cache``) remains. Kept for constructor compatibility;
+    # setting ``enabled: True`` now does nothing but warns.
     embedding_cache_config: dict[str, Any] = field(
         default_factory=lambda: {
             "enabled": False,
@@ -1141,10 +1146,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             "use_llm_check": False,
         }
     )
-    """Configuration for embedding cache.
-    - enabled: If True, enables caching to avoid redundant computations.
-    - similarity_threshold: Minimum similarity score to use cached embeddings.
-    - use_llm_check: If True, validates cached embeddings using an LLM.
+    """Accepted for backward compatibility only; the semantic/similarity cache
+    it used to configure no longer exists, so no key in this dict changes
+    behavior. Setting ``enabled: True`` raises a ``UserWarning`` at
+    construction instead of silently buying nothing. Exact-hash LLM response
+    caching (unrelated to this field) is controlled by ``enable_llm_cache``.
     """
 
     default_embedding_timeout: int = field(
@@ -2062,6 +2068,16 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         if self.log_file_path is not None:
             warnings.warn(
                 "WARNING: log_file_path parameter is deprecated, use setup_logger in utils.py instead",
+                UserWarning,
+                stacklevel=2,
+            )
+        if self.embedding_cache_config.get("enabled"):
+            warnings.warn(
+                "WARNING: embedding_cache_config={'enabled': True, ...} has no "
+                "effect: the embedding-similarity cache it used to configure "
+                "was removed from handle_cache(). No semantic cache lookup "
+                "runs and no LLM calls are saved by this setting. Exact-hash "
+                "caching (unaffected) is controlled by enable_llm_cache.",
                 UserWarning,
                 stacklevel=2,
             )
