@@ -947,6 +947,109 @@ class MemgraphStorage(BaseGraphStorage):
             edges[key] = edge_result
         return edges
 
+    async def node_degrees_batch(self, node_ids: list[str]) -> dict[str, int]:
+        """Degrees of several nodes in one UNWIND query.
+
+        Same count per id as :meth:`node_degree`: every vertex carrying the
+        ``entity_id`` is summed, a self-loop counts once, and an id with no
+        node or no edge gets ``0``.
+        """
+        if not node_ids:
+            return {}
+        if self._driver is None:
+            raise RuntimeError(
+                "Memgraph driver is not initialized. Call 'await initialize()' first."
+            )
+        workspace_label = self._get_workspace_label()
+        # A repeated id would be unwound twice and counted twice.
+        unique_ids = list(dict.fromkeys(node_ids))
+        degrees = {node_id: 0 for node_id in unique_ids}
+        try:
+            async with self._driver.session(
+                database=self._DATABASE, default_access_mode="READ"
+            ) as session:
+                query = f"""
+                UNWIND $node_ids AS id
+                MATCH (n:`{workspace_label}` {{entity_id: id}})
+                OPTIONAL MATCH (n)-[r]-()
+                RETURN id AS entity_id, count(r) AS degree
+                """
+                result = await session.run(query, node_ids=unique_ids)
+                async for record in result:
+                    degrees[record["entity_id"]] = record["degree"]
+                await result.consume()
+        except Exception as e:
+            logger.error(
+                f"[{self.workspace}] Error batch-getting node degrees: {str(e)}"
+            )
+            raise
+        return degrees
+
+    async def edge_degrees_batch(
+        self, edge_pairs: list[tuple[str, str]]
+    ) -> dict[tuple[str, str], int]:
+        """Sum both endpoint degrees per pair from ONE :meth:`node_degrees_batch`.
+
+        The inherited default is two awaited ``node_degree`` round trips per pair.
+        """
+        if not edge_pairs:
+            return {}
+        degrees = await self.node_degrees_batch(
+            list({node_id for pair in edge_pairs for node_id in pair})
+        )
+        return {(src, tgt): degrees[src] + degrees[tgt] for src, tgt in edge_pairs}
+
+    async def get_nodes_edges_batch(
+        self, node_ids: list[str]
+    ) -> dict[str, list[tuple[str, str]]]:
+        """Edges of several nodes in one UNWIND query.
+
+        Same edges per id as :meth:`get_node_edges`, in their stored direction.
+        An id with no node gets ``[]``, as the inherited default answers.
+
+        Keep the seed in its own MATCH: written as one pattern, Memgraph starts
+        from the neighbour's ``entity_id`` index and scans every node per seed.
+        """
+        if not node_ids:
+            return {}
+        if self._driver is None:
+            raise RuntimeError(
+                "Memgraph driver is not initialized. Call 'await initialize()' first."
+            )
+        workspace_label = self._get_workspace_label()
+        # A repeated id would be unwound twice and list every edge twice.
+        unique_ids = list(dict.fromkeys(node_ids))
+        edges: dict[str, list[tuple[str, str]]] = {nid: [] for nid in unique_ids}
+        try:
+            async with self._driver.session(
+                database=self._DATABASE, default_access_mode="READ"
+            ) as session:
+                query = f"""
+                UNWIND $node_ids AS id
+                MATCH (n:`{workspace_label}` {{entity_id: id}})
+                OPTIONAL MATCH (n)-[r]-(connected:`{workspace_label}`)
+                WHERE connected.entity_id IS NOT NULL
+                RETURN id AS queried_id,
+                       connected.entity_id AS connected_entity_id,
+                       startNode(r).entity_id AS start_entity_id
+                """
+                result = await session.run(query, node_ids=unique_ids)
+                async for record in result:
+                    queried_id = record["queried_id"]
+                    connected_id = record["connected_entity_id"]
+                    if connected_id is None:
+                        continue
+                    # Keep the stored direction, as get_node_edges does.
+                    if record["start_entity_id"] == queried_id:
+                        edges[queried_id].append((queried_id, connected_id))
+                    else:
+                        edges[queried_id].append((connected_id, queried_id))
+                await result.consume()
+        except Exception as e:
+            logger.error(f"[{self.workspace}] Error batch-getting node edges: {str(e)}")
+            raise
+        return edges
+
     async def get_ranked_edges_batch(
         self, node_ids: list[str], limit: int | None
     ) -> tuple[list[tuple[str, str, int]], int]:
@@ -956,6 +1059,7 @@ class MemgraphStorage(BaseGraphStorage):
         round trip per seed and two per edge are gone. Edges and degrees count
         like :meth:`get_node_edges` and :meth:`node_degree`, by ``entity_id``:
         nothing makes it unique here, and vertices sharing one are one entity.
+        The seed keeps its own MATCH, as in :meth:`get_nodes_edges_batch`.
         """
         if not node_ids:
             return [], 0
@@ -970,8 +1074,10 @@ class MemgraphStorage(BaseGraphStorage):
             ) as session:
                 query = f"""
                 UNWIND $node_ids AS id
-                MATCH (n:`{workspace_label}` {{entity_id: id}})-[]-(m:`{workspace_label}`)
+                MATCH (n:`{workspace_label}` {{entity_id: id}})
+                OPTIONAL MATCH (n)-[]-(m:`{workspace_label}`)
                 WHERE m.entity_id IS NOT NULL
+                WITH n, m WHERE m IS NOT NULL
                 WITH DISTINCT
                     CASE WHEN n.entity_id <= m.entity_id
                          THEN n.entity_id ELSE m.entity_id END AS src,
