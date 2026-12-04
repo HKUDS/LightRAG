@@ -173,11 +173,10 @@ updates:
         update-types:
           - "minor"
           - "patch"
-      # Graph visualization
+      # Graph data structures and layouts (the sigma packages, and the 0.x
+      # bumps of the graphology packages they pin, are ignored below)
       graph-viz:
         patterns:
-          - "sigma"
-          - "@sigma/*"
           - "graphology*"
         update-types:
           - "minor"
@@ -212,6 +211,29 @@ updates:
         update-types:
           - "minor"
           - "patch"
+    ignore:
+      # The sigma stack is upgraded by hand, all packages in one PR. Every
+      # @react-sigma/* package must share one major version with
+      # @react-sigma/core, and that major is tied to the sigma major
+      # (react-sigma 6 needs sigma 4). A partial bump installs a second
+      # @react-sigma/core whose React context the app's SigmaContainer does
+      # not provide, so the bumped hook throws at render while CI stays green.
+      - dependency-name: "sigma"
+      - dependency-name: "@sigma/*"
+      - dependency-name: "@react-sigma/*"
+      # These graphology packages are peer dependencies of @react-sigma/*,
+      # pinned to one 0.x line each (graphology ^0.26.0, graphology-layout
+      # ^0.6.1, ...). The next 0.x release leaves that range, and Dependabot
+      # counts it as a minor update, so only patch releases are automatic.
+      # graphology-generators and graphology-types are not pinned by anything.
+      - dependency-name: "graphology"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+      - dependency-name: "graphology-layout*"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
     labels:
       - "dependencies"
       - "frontend"

@@ -107,7 +107,8 @@ class QueryParam:
     """If True, only returns the generated prompt without producing a response."""
 
     response_type: str = "Multiple Paragraphs"
-    """Defines the response format. Examples: 'Multiple Paragraphs', 'Single Paragraph', 'Bullet Points'."""
+    """Defines the response format. Examples: 'Multiple Paragraphs', 'Single Paragraph', 'Bullet Points'.
+    A blank value (None, empty or whitespace-only) falls back to 'Multiple Paragraphs'; the REST API rejects whitespace-only text instead."""
 
     stream: bool = False
     """If True, enables streaming output for real-time responses."""
@@ -910,6 +911,36 @@ class BaseKVStorage(StorageNameSpace, ABC):
             None
         """
 
+    async def delete_by_cache_types(self, cache_types: set[str]) -> int:
+        """Delete every LLM-cache row of the named types; return how many.
+
+        Only meaningful on the ``llm_response_cache`` namespace. A row matches
+        exactly when ``cache_key_has_type(key, cache_types)`` holds: its key
+        parses as ``{mode}:{cache_type}:{hash}`` with a named type, whatever
+        its mode; a key that does not parse is kept, and an empty set deletes
+        nothing. Rows still buffered in this process count as rows.
+
+        Rules for callers:
+
+        * Never pass a reference-carrying type (``extract``). Those rows are
+          reachable only through a chunk's ``llm_cache_list``, and only the
+          destructive clear may drop them. ``LightRAG.aclear_query_cache`` is
+          the supported entry point and enforces this.
+        * On a deferred backend (``JsonKVStorage``, ``OpenSearchKVStorage``)
+          the delete reaches memory or the buffer only. Commit it through the
+          ordered ``text_chunks`` -> ``llm_response_cache`` pair, never a bare
+          ``index_done_callback``: a cache commit publishes the whole
+          namespace, extract rows whose references are not on disk included.
+          Immediate-write backends (PG, Redis, Mongo) are durable on return.
+
+        The default raises ``StorageCapabilityError``. Why the commit must be
+        ordered: *LLM extraction cache reachability* in
+        ``docs/design/PurgeRecoveryContract.md``.
+        """
+        raise StorageCapabilityError(
+            f"{type(self).__name__} does not support deleting cache rows by type"
+        )
+
     @abstractmethod
     async def is_empty(self) -> bool:
         """Check if the storage is empty
@@ -1680,7 +1711,11 @@ class DocProcessingStatus:
     """Additional metadata"""
     multimodal_processed: bool | None = field(default=None, repr=False)
     content_hash: str | None = None
-    """MD5 hash of the underlying document content (raw text or source file).
+    """Content fingerprint: MD5 of the normalized text, or SHA-256 when the
+    document's sidecar drawings are hashed with it.
+
+    ``incomplete:<doc_id>`` marks a parse that dropped an embedded image; it
+    matches no other document, so content dedup is skipped.
 
     Used together with file_path basename for duplicate detection. Empty for
     pending_parse records whose content has not been extracted yet.

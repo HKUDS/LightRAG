@@ -13,6 +13,7 @@ import shutil
 import sqlite3
 import tempfile
 import time
+import unicodedata
 from dataclasses import dataclass
 from enum import Enum
 from uuid import uuid4
@@ -127,7 +128,12 @@ from lightrag.utils import (
     validate_file_path_security,
 )
 from lightrag.kg.shared_storage import append_pipeline_history
-from lightrag.utils_pipeline import count_active_documents, read_source_file_basename
+from lightrag.utils_pipeline import (
+    count_active_documents,
+    document_source_spellings,
+    read_source_file_basename,
+    resolve_source_key_spellings,
+)
 from lightrag.api.admission import adopt_admission_ticket
 from lightrag.api.utils_api import get_combined_auth_dependency
 from ..config import global_args
@@ -590,6 +596,35 @@ class ReprocessResponse(BaseModel):
                 "status": "reprocessing_started",
                 "message": "Reprocessing of failed documents has been initiated in background",
                 "track_id": "",
+            }
+        }
+    )
+
+
+class ClearQueryCacheResponse(BaseModel):
+    """Response model for clearing the query-answer cache
+
+    Attributes:
+        status: Always "success"; a failure is an HTTP error instead
+        deleted: Number of cache rows deleted
+        cache_types: The cache types that were cleared
+        message: Message describing the operation result
+    """
+
+    status: Literal["success"] = Field(description="Status of the clear operation")
+    deleted: int = Field(description="Number of cache rows deleted")
+    cache_types: list[Literal["query", "keywords"]] = Field(
+        description="The cache types that were cleared"
+    )
+    message: str = Field(description="Message describing the operation result")
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "status": "success",
+                "deleted": 42,
+                "cache_types": ["keywords", "query"],
+                "message": "Deleted 42 query cache rows (keywords, query).",
             }
         }
     )
@@ -1616,15 +1651,27 @@ def get_doc_track_id(doc_status: Any) -> str:
 async def get_existing_doc_by_file_path_candidates(
     doc_status: Any, file_path: Path | str
 ) -> dict[str, Any] | None:
-    """Find an existing document by canonical basename."""
+    """Find an existing document by canonical basename, in any Unicode spelling.
+
+    The spelling received is tried first (see
+    :func:`lightrag.utils_pipeline.document_source_spellings`).
+    """
     basename = normalize_file_path(str(file_path))
     if basename == UNKNOWN_FILE_SOURCE:
         return None
-    match = await doc_status.get_doc_by_file_basename(basename)
-    if not match:
-        return None
-    _, existing_doc_data = match
-    return existing_doc_data
+    for spelling in document_source_spellings(basename):
+        match = await doc_status.get_doc_by_file_basename(spelling)
+        if match:
+            _, existing_doc_data = match
+            return existing_doc_data
+    return None
+
+
+def has_repeated_file_source(file_sources: list[str]) -> bool:
+    """Whether two canonical sources name one file, in any Unicode spelling."""
+    return len({unicodedata.normalize("NFC", s) for s in file_sources}) != len(
+        file_sources
+    )
 
 
 def _admission_capacity(rag: LightRAG) -> int:
@@ -2931,7 +2978,7 @@ async def pipeline_index_texts(
     normalized_file_sources = [normalize_file_path(source) for source in file_sources]
     if any(source == UNKNOWN_FILE_SOURCE for source in normalized_file_sources):
         raise ValueError("A valid file source is required for each text")
-    if len(set(normalized_file_sources)) != len(normalized_file_sources):
+    if has_repeated_file_source(normalized_file_sources):
         raise ValueError("File sources must be unique by filename")
 
     if resolved_chunking is None:
@@ -3243,7 +3290,8 @@ async def classify_scan_file(
     settled before any code path formats the raw name (see
     ``describe_rejected_document_source``).
 
-    Identity is resolved with ``resolve_doc_source_strict``: the doc ID is the
+    Identity is resolved with ``resolve_source_key_spellings`` (the strict
+    resolver, falling back to other Unicode spellings): the doc ID is the
     identity every later operation uses, and the canonical basename only LOCATES
     candidates — it is not assumed unique (custom-ID inserts, legacy ids and
     historical collisions can share one), which is why two primary candidates
@@ -3269,7 +3317,9 @@ async def classify_scan_file(
         # name turns out to be unusable.
         return _ScanFileDecision(_ScanFileClass.CLAIMED_NEW)
 
-    resolution = await rag.doc_status.resolve_doc_source_strict(canonical_source_key)
+    resolution = await resolve_source_key_spellings(
+        rag.doc_status, canonical_source_key
+    )
 
     if isinstance(resolution, SourceAbsent):
         return _ScanFileDecision(_ScanFileClass.CLAIMED_NEW)
@@ -5938,7 +5988,7 @@ def create_document_routes(
                     status_code=400,
                     detail="A valid file_source is required for each text",
                 )
-            if len(set(normalized_file_sources)) != len(normalized_file_sources):
+            if has_repeated_file_source(normalized_file_sources):
                 raise HTTPException(
                     status_code=400,
                     detail="file_sources must be unique by filename",
@@ -6066,8 +6116,8 @@ def create_document_routes(
         unless clear_llm_cache=True is passed AND every storage drop succeeded
         (a partial drop preserves it either way -- see below).
 
-        **Clearing the LLM cache is only available here**, folded into this
-        endpoint rather than exposed as its own route, because
+        **Clearing the whole LLM cache is only available here**, folded into
+        this endpoint rather than exposed as its own route, because
         ``llm_response_cache.drop()`` states a caller contract it cannot enforce
         itself: the caller must hold the pipeline ``busy`` reservation. A
         standalone endpoint held nothing, so clearing mid-ingestion wiped the
@@ -6076,6 +6126,8 @@ def create_document_routes(
         ``llm_cache_list`` naming rows that no longer exist. Running it here
         puts it inside the destructive reservation that already refuses while
         the pipeline is busy, and leaves one destructive path to reason about.
+        The query-answer cache alone, which no chunk references, is cleared
+        without a reservation by ``DELETE /documents/query_cache``.
 
         For the same reason the cache drop is skipped whenever ANY storage
         drop failed, not only when they all did: a surviving ``text_chunks``
@@ -6617,6 +6669,62 @@ def create_document_routes(
                 token=destructive_token,
                 action=_clear_release,
             )
+
+    @router.delete(
+        "/query_cache",
+        response_model=ClearQueryCacheResponse,
+        dependencies=[Depends(combined_auth)],
+    )
+    async def clear_query_cache(
+        cache_type: Annotated[
+            list[Literal["query", "keywords"]] | None,
+            Query(
+                description=(
+                    "Cache types to clear; repeat the parameter for both. "
+                    "Omitted means both. 'query' holds generated answers and "
+                    "is what goes stale after ingestion; 'keywords' holds the "
+                    "keywords extracted from each query."
+                )
+            ),
+        ] = None,
+    ):
+        """
+        Clear the query-answer cache without touching documents.
+
+        Deletes the cached query answers (``query``) and query keyword
+        extractions (``keywords``) in every query mode. Use it after ingesting
+        documents when the query cache is enabled: a cached answer is keyed on
+        the query, not the corpus, so it is not refreshed by new documents.
+
+        Extraction cache rows are never touched, so documents can still reuse
+        the extraction results already paid for. No pipeline reservation is
+        taken: the call is safe, and accepted, while documents are being
+        ingested. A query already in flight may still cache its answer after
+        the call returns. To drop the whole LLM cache, use
+        ``DELETE /documents?clear_llm_cache=true``.
+
+        Returns:
+            ClearQueryCacheResponse: The number of rows deleted, once the
+            deletion is committed.
+
+        Raises:
+            HTTPException: 500 if the deletion or its commit failed, or the
+                commit landed only in part. The cache may be partly cleared;
+                re-run to finish it.
+        """
+        types = sorted(set(cache_type or ("query", "keywords")))
+        try:
+            deleted = await rag.aclear_query_cache(types)
+        except Exception as e:
+            logger.error(f"Error clearing the query cache: {e}")
+            logger.error(traceback.format_exc())
+            raise internal_server_error(e)
+        return ClearQueryCacheResponse(
+            status="success",
+            deleted=deleted,
+            cache_types=types,
+            message=f"Deleted {deleted} query cache rows ({', '.join(types)}).",
+        )
 
     @router.get(
         "/pipeline_status",

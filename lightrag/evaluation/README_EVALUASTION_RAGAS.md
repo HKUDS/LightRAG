@@ -72,6 +72,12 @@ To check your own corpus instead, pass `--dataset`, `--oracle` and `--docs-dir`
 CJK text are both tokenized; CJK runs are indexed as overlapping character
 bigrams, after NFKC normalization (so full-width `ＲＡＧ` matches `RAG`).
 
+Each question in the oracle must be unique after trimming leading and trailing
+whitespace. To mark multiple documents as relevant to one question, list them
+together in that entry's `expected_documents` array. Duplicate questions are
+reported as input errors with the duplicate entry's one-based position, and the
+check exits with code `2` without printing evaluation results.
+
 **Basic usage (uses defaults):**
 ```bash
 cd /path/to/LightRAG

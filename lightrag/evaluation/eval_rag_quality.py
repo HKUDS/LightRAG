@@ -314,7 +314,16 @@ class RAGEvaluator:
         with open(self.test_dataset_path, encoding="utf-8") as f:
             data = json.load(f)
 
-        return data.get("test_cases", [])
+        test_cases = data.get("test_cases")
+        if not test_cases:
+            # An empty or missing (e.g. misspelled) "test_cases" list is a
+            # misconfigured dataset: fail here rather than report a run with
+            # zero tests as a completed evaluation.
+            raise ValueError(
+                f"Test dataset {self.test_dataset_path} has no test cases: "
+                'expected a non-empty "test_cases" list'
+            )
+        return test_cases
 
     async def generate_rag_response(
         self,

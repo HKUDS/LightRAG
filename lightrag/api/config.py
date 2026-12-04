@@ -65,7 +65,7 @@ load_dotenv(dotenv_path=".env", override=False)
 ollama_server_infos = OllamaServerInfos()
 DEFAULT_TOKEN_SECRET = "lightrag-jwt-default-secret-key!"
 NO_PREFIX_SENTINEL = "NO_PREFIX"
-PROVIDER_ASYMMETRIC_EMBEDDING_BINDINGS = {"gemini", "jina", "voyageai"}
+PROVIDER_ASYMMETRIC_EMBEDDING_BINDINGS = {"bedrock", "gemini", "jina", "voyageai"}
 PREFIX_ASYMMETRIC_EMBEDDING_BINDINGS = {"azure_openai", "ollama", "openai"}
 
 
@@ -571,6 +571,12 @@ def parse_args() -> argparse.Namespace:
             "voyageai",
         ],
         help="Embedding binding type (default: from env or ollama)",
+    )
+    parser.add_argument(
+        "--embedding-tokenizer",
+        default=get_env_value("EMBEDDING_TOKENIZER", None) or None,
+        help="Embedding budget counter: hf:<name under $TOKENIZER_DIR/hf, or absolute path>, "
+        "tiktoken:<encoding>, or tiktoken-model:<model> (default: automatic)",
     )
     parser.add_argument(
         "--rerank-binding",

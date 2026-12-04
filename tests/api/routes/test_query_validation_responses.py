@@ -51,24 +51,30 @@ def client():
     return TestClient(app, raise_server_exceptions=False)
 
 
-# One case per validator that raises: the model validator (the weighted RAG
-# minimum) and the field validator (empty after stripping). The real
-# /query/stream takes the same model and handler, so /query stands for both.
+# Representative ValueError-raising validators: the model validator (weighted
+# RAG minimum) and the blank-after-strip field validators (query and
+# response_type). The real /query/stream takes the same model and handler, so
+# /query stands for both.
 @pytest.mark.parametrize(
-    "body",
+    "body,expected_loc",
     [
-        {"query": "中"},  # below the weighted RAG minimum
-        {"query": "   "},  # empty after stripping
+        pytest.param({"query": "中"}, ["body"], id="too-short-query"),
+        pytest.param({"query": "   "}, ["body", "query"], id="blank-query"),
+        pytest.param(
+            {"query": "what is this", "response_type": " \t\n "},
+            ["body", "response_type"],
+            id="blank-response-type",
+        ),
     ],
 )
-def test_query_refusals_are_422_with_a_serializable_body(client, body):
+def test_query_refusals_are_422_with_a_serializable_body(client, body, expected_loc):
     response = client.post("/query", json=body)
 
     assert response.status_code == 422
     detail = response.json()["detail"]
     assert isinstance(detail, list) and detail
     assert detail[0]["type"] == "value_error"
-    assert detail[0]["loc"][0] == "body"
+    assert detail[0]["loc"] == expected_loc
     assert detail[0]["msg"].startswith("Value error, ")
 
 

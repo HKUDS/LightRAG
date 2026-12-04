@@ -934,3 +934,110 @@ async def test_gemini_embed_exhausted_retries_reraise_the_sdk_error(
         await gemini_module.gemini_embed.func(["hello"], api_key="test-key")
 
     assert calls["n"] == 3
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_gemini_embed_sends_declared_dimension_only_through_the_wrapper(
+    monkeypatch, request
+):
+    """``embedding_func=gemini_embed`` used as-is must request the declared
+    dimension (Gemini answers 3072 wide without ``output_dimensionality``,
+    which fails the wrapper's 1536 check), while a direct ``.func`` call
+    without ``embedding_dim`` keeps asking for the model's native size.
+    """
+    gemini_module = _load_gemini_module(monkeypatch, request)
+    for request_type in ("EmbedContentConfig", "Content", "Part"):
+        monkeypatch.setattr(
+            gemini_module.types,
+            request_type,
+            lambda **kwargs: SimpleNamespace(**kwargs),
+            raising=False,
+        )
+
+    requested: list[int | None] = []
+
+    async def _embed_content(**kwargs):
+        dim = getattr(kwargs["config"], "output_dimensionality", None)
+        requested.append(dim)
+        return SimpleNamespace(
+            embeddings=[
+                SimpleNamespace(values=[1.0] * (dim or 3072))
+                for _ in kwargs["contents"]
+            ]
+        )
+
+    fake_client = SimpleNamespace(
+        aio=SimpleNamespace(models=SimpleNamespace(embed_content=_embed_content))
+    )
+    monkeypatch.setattr(gemini_module, "_get_gemini_client", lambda *args: fake_client)
+
+    wrapped = await gemini_module.gemini_embed(["hello"], api_key="test-key")
+    direct = await gemini_module.gemini_embed.func(["hello"], api_key="test-key")
+
+    assert requested == [1536, None]
+    assert wrapped.shape == (1, 1536)
+    assert direct.shape == (1, 3072)
+
+
+def _vertex_embedding(token_count):
+    statistics = (
+        None
+        if token_count is None
+        else SimpleNamespace(token_count=token_count, truncated=False)
+    )
+    return SimpleNamespace(values=[1.0] * 1536, statistics=statistics)
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("token_counts", "expected_tokens"),
+    [
+        # Vertex AI reports a float per embedding; the batch total is reported.
+        pytest.param([7.0, 5.0], 12, id="vertex-statistics"),
+        # A partial sum would under-count, so the batch is not reported. This
+        # also covers the Gemini Developer API, which reports no count at all.
+        pytest.param([7.0, None], None, id="row-without-statistics"),
+    ],
+)
+async def test_gemini_embed_reports_vertex_token_count_to_monitor_and_tracker(
+    monkeypatch, request, token_counts, expected_tokens
+):
+    gemini_module = _load_gemini_module(monkeypatch, request)
+    for request_type in ("EmbedContentConfig", "Content", "Part"):
+        monkeypatch.setattr(
+            gemini_module.types,
+            request_type,
+            lambda **kwargs: SimpleNamespace(**kwargs),
+            raising=False,
+        )
+
+    reported: list[int] = []
+    monkeypatch.setattr(gemini_module, "report_embedding_usage", reported.append)
+
+    async def _embed_content(**kwargs):
+        return SimpleNamespace(
+            embeddings=[_vertex_embedding(count) for count in token_counts]
+        )
+
+    fake_client = SimpleNamespace(
+        aio=SimpleNamespace(models=SimpleNamespace(embed_content=_embed_content))
+    )
+    monkeypatch.setattr(gemini_module, "_get_gemini_client", lambda *args: fake_client)
+
+    tracker_calls: list[dict[str, int]] = []
+    tracker = SimpleNamespace(add_usage=tracker_calls.append)
+
+    embeddings = await gemini_module.gemini_embed.func(
+        ["hello", "world"], api_key="test-key", token_tracker=tracker
+    )
+
+    assert embeddings.shape == (2, 1536)
+    if expected_tokens is None:
+        assert (reported, tracker_calls) == ([], [])
+    else:
+        assert reported == [expected_tokens]
+        assert tracker_calls == [
+            {"prompt_tokens": expected_tokens, "total_tokens": expected_tokens}
+        ]

@@ -22,18 +22,16 @@ class FakeOpenSearchStorage:
     def __init__(self, batches, workspace="test-workspace"):
         self._batches = batches
         self.workspace = workspace
-        self.deleted_batches = []
 
     async def _iter_raw_docs(self, batch_size=1000):
         for batch in self._batches:
             yield batch
 
-    async def delete(self, ids):
-        self.deleted_batches.append(list(ids))
-
-
-def _flatten(batches):
-    return [item for batch in batches for item in batch]
+    async def delete_by_cache_types(self, cache_types):
+        """Stand-in for the storage method the tool delegates to; the real one
+        is pinned in test_opensearch_storage.py."""
+        self.deleted_cache_types = set(cache_types)
+        return 7
 
 
 class TestCleanupToolOpenSearch:
@@ -64,47 +62,25 @@ class TestCleanupToolOpenSearch:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("cleanup_type", "expected_ids"),
-        [
-            (
-                "all",
-                [
-                    "mix:query:1",
-                    "mix:keywords:1",
-                    "global:query:1",
-                    "local:keywords:1",
-                ],
-            ),
-            ("query", ["mix:query:1", "global:query:1"]),
-            ("keywords", ["mix:keywords:1", "local:keywords:1"]),
-        ],
+        ("cleanup_type", "expected_types"),
+        [("all", {"query", "keywords"}), ("keywords", {"keywords"})],
     )
-    async def test_delete_query_caches_opensearch(self, cleanup_type, expected_ids):
+    async def test_delete_query_caches_opensearch(self, cleanup_type, expected_types):
+        """The tool delegates to ``delete_by_cache_types`` -- the one
+        implementation the server route shares -- never names an extract
+        type, and reports the count the storage returned."""
         tool = CleanupTool()
-        tool.batch_size = 2
-        storage = FakeOpenSearchStorage(
-            [
-                [
-                    {"_id": "mix:query:1", "_source": {}},
-                    {"_id": "mix:keywords:1", "_source": {}},
-                ],
-                [
-                    {"_id": "global:query:1", "_source": {}},
-                    {"_id": "local:keywords:1", "_source": {}},
-                    {"_id": "default:extract:1", "_source": {}},
-                ],
-            ]
-        )
+        storage = FakeOpenSearchStorage([])
         stats = CleanupStats()
 
         await tool.delete_query_caches(
             storage, "OpenSearchKVStorage", cleanup_type, stats
         )
 
-        assert _flatten(storage.deleted_batches) == expected_ids
-        assert all(len(batch) <= 2 for batch in storage.deleted_batches)
-        assert stats.successfully_deleted == len(expected_ids)
-        assert stats.successful_batches == len(storage.deleted_batches)
+        assert storage.deleted_cache_types == expected_types
+        assert stats.successfully_deleted == 7
+        assert stats.successful_batches == 1
+        assert not stats.errors
 
     def test_check_config_ini_for_storage_opensearch(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)

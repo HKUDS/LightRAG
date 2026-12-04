@@ -851,6 +851,118 @@ class TestKVStorageBatching:
             assert s._pending_kv_deletes == {"gone-1"}
 
     @pytest.mark.asyncio
+    async def test_delete_by_cache_types_buffers_and_never_flushes(
+        self, global_config, embed_func, mock_client
+    ):
+        """The delete must land with the caller's ORDERED commit, not its own.
+
+        A flush here would publish this process's whole buffer -- extract rows
+        whose chunk references are not committed yet included -- outside the
+        ``text_chunks`` -> ``llm_response_cache`` pair. So matching rows on the
+        server and in the upsert buffer become tombstones, the buffered
+        extract row stays exactly as it was, and nothing reaches the client.
+
+        The fake scan also lands a concurrent flush of the buffered query row:
+        that row is then on neither side of a scan-then-buffer read, so it is
+        still deleted only because the buffer is read first.
+        """
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            s = self._make(global_config, embed_func)
+            await s.initialize()
+            await s.upsert(
+                {
+                    "default:extract:buffered": {"return": "e"},
+                    "mix:query:buffered": {"return": "stale answer"},
+                }
+            )
+            await s.delete(["earlier-tombstone"])
+
+            async def _scan_that_races_a_flush(batch_size=1000, *, with_source=True):
+                assert with_source is False, "the scan must ask for ids only"
+                # The concurrent flush lands now: the row leaves the buffer,
+                # and the scan's frozen view predates it on the server.
+                s._pending_upserts.pop("mix:query:buffered", None)
+                yield [
+                    {"_id": "local:query:a"},
+                    {"_id": "hybrid:keywords:b"},
+                    {"_id": "default:extract:c"},
+                    {"_id": "not-a-cache-key"},
+                ]
+
+            s._iter_raw_docs = _scan_that_races_a_flush
+            mock_client.bulk.reset_mock()
+
+            deleted = await s.delete_by_cache_types({"query", "keywords"})
+
+            assert deleted == 3
+            assert set(s._pending_upserts) == {"default:extract:buffered"}
+            assert s._pending_kv_deletes == {
+                "earlier-tombstone",
+                "local:query:a",
+                "hybrid:keywords:b",
+                "mix:query:buffered",
+            }
+            mock_client.bulk.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_aclear_query_cache_fails_while_a_tombstone_is_retained(
+        self, global_config, embed_func, mock_client
+    ):
+        """A retryable bulk failure keeps the tombstone buffered behind a
+        commit that returns normally. The row is then still on the server, and
+        the buffer dies with the process, so the clear must not report success
+        -- and a re-run, once the server accepts the delete, finishes the job.
+        """
+        from lightrag import LightRAG
+
+        class _CommittedChunks:
+            async def index_done_callback(self):
+                return None
+
+        class _Rag:
+            aclear_query_cache = LightRAG.aclear_query_cache
+            _query_done = LightRAG._query_done
+            _chunk_reference_commit_failed = False
+            text_chunks = _CommittedChunks()
+
+        server = {"mix:query:stale", "default:extract:kept"}
+        rate_limited = True
+
+        async def _bulk(client, actions, **_):
+            actions = list(actions)
+            if rate_limited:
+                return 0, [
+                    {a["_op_type"]: {"_id": a["_id"], "status": 429}} for a in actions
+                ]
+            server.difference_update(
+                a["_id"] for a in actions if a["_op_type"] == "delete"
+            )
+            return len(actions), []
+
+        async def _scan(batch_size=1000, *, with_source=True):
+            yield [{"_id": doc_id} for doc_id in sorted(server)]
+
+        with (
+            patch.object(ClientManager, "get_client", return_value=mock_client),
+            patch("lightrag.kg.opensearch_impl.helpers.async_bulk", side_effect=_bulk),
+        ):
+            s = self._make(global_config, embed_func)
+            await s.initialize()
+            s._iter_raw_docs = _scan
+            rag = _Rag()
+            rag.llm_response_cache = s
+
+            with pytest.raises(RuntimeError, match="landed only in part"):
+                await rag.aclear_query_cache()
+            assert server == {"mix:query:stale", "default:extract:kept"}
+            assert s._pending_kv_deletes == {"mix:query:stale"}
+
+            rate_limited = False
+            assert await rag.aclear_query_cache() == 1
+            assert server == {"default:extract:kept"}
+            assert not s._pending_kv_deletes
+
+    @pytest.mark.asyncio
     async def test_has_pending_index_ops_reports_retained_upserts_only(
         self, global_config, embed_func, mock_client
     ):
