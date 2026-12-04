@@ -173,11 +173,9 @@ updates:
         update-types:
           - "minor"
           - "patch"
-      # Graph visualization
+      # Graph data structures and layouts (the sigma packages are ignored below)
       graph-viz:
         patterns:
-          - "sigma"
-          - "@sigma/*"
           - "graphology*"
         update-types:
           - "minor"
@@ -212,6 +210,16 @@ updates:
         update-types:
           - "minor"
           - "patch"
+    ignore:
+      # The sigma stack is upgraded by hand, all packages in one PR. Every
+      # @react-sigma/* package must share one major version with
+      # @react-sigma/core, and that major is tied to the sigma major
+      # (react-sigma 6 needs sigma 4). A partial bump installs a second
+      # @react-sigma/core whose React context the app's SigmaContainer does
+      # not provide, so the bumped hook throws at render while CI stays green.
+      - dependency-name: "sigma"
+      - dependency-name: "@sigma/*"
+      - dependency-name: "@react-sigma/*"
     labels:
       - "dependencies"
       - "frontend"
