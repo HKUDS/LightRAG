@@ -102,9 +102,9 @@ def test_synthetic_revision_drifts_fully_under_f_and_locally_under_r() -> None:
     # R@200: one chunk per paragraph; the seven unchanged paragraphs keep
     # byte-identical chunks, only the edited paragraph recomputes.
     assert r_report["old_chunk_tokens"] == [_PARAGRAPH_TOKENS] * _PARAGRAPH_COUNT
-    assert r_report["new_chunk_tokens"] == [
-        _PARAGRAPH_TOKENS + _INSERTED_TOKENS
-    ] + [_PARAGRAPH_TOKENS] * (_PARAGRAPH_COUNT - 1)
+    assert r_report["new_chunk_tokens"] == [_PARAGRAPH_TOKENS + _INSERTED_TOKENS] + [
+        _PARAGRAPH_TOKENS
+    ] * (_PARAGRAPH_COUNT - 1)
     assert r_report["reused_chunk_count"] == 7
     assert r_report["reused_tokens"] == 1050
     assert r_report["new_total_tokens"] == 1230
@@ -144,9 +144,7 @@ def test_empty_new_version_reports_zero_fraction() -> None:
 
 
 @pytest.mark.parametrize("chunker", ["P", "V"])
-def test_unmeasurable_chunkers_are_rejected(
-    chunker: str, tmp_path, capsys
-) -> None:
+def test_unmeasurable_chunkers_are_rejected(chunker: str, tmp_path, capsys) -> None:
     old, new = _revision_pair()
     old_path = tmp_path / "old.txt"
     new_path = tmp_path / "new.txt"
@@ -173,7 +171,12 @@ def test_unmeasurable_chunkers_are_rejected(
     # Core: the same refusal for direct SDK callers.
     with pytest.raises(ValueError, match="paper-derived"):
         measure_revision_recompute(
-            _tokenizer(), old, new, _R_TARGET, chunker=chunker, chunk_overlap_token_size=0
+            _tokenizer(),
+            old,
+            new,
+            _R_TARGET,
+            chunker=chunker,
+            chunk_overlap_token_size=0,
         )
 
 

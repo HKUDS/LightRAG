@@ -65,14 +65,14 @@ class _StubLLM:
         self.unexpected: list[str] = []
         self.gleaning_calls = 0
 
-    async def __call__(self, prompt, system_prompt=None, history_messages=None, **kwargs):
+    async def __call__(
+        self, prompt, system_prompt=None, history_messages=None, **kwargs
+    ):
         # The gleaning continue prompt embeds no chunk text; its marker rides
         # in the replayed initial-extraction history instead.
         haystack = prompt
         if history_messages:
-            haystack += "\n" + "\n".join(
-                m.get("content", "") for m in history_messages
-            )
+            haystack += "\n" + "\n".join(m.get("content", "") for m in history_messages)
         marker = next((m for m in self.markers if m in haystack), None)
         if marker is None:
             self.unexpected.append(prompt[:120])
@@ -94,9 +94,7 @@ def _new_rag(tmp_path, llm_func, **kwargs) -> LightRAG:
         working_dir=str(tmp_path),
         workspace=f"cache-counters-{uuid4().hex[:8]}",
         llm_model_func=llm_func,
-        embedding_func=EmbeddingFunc(
-            embedding_dim=8, max_token_size=8192, func=_embed
-        ),
+        embedding_func=EmbeddingFunc(embedding_dim=8, max_token_size=8192, func=_embed),
         tokenizer=Tokenizer("characters", _Characters()),
         **kwargs,
     )
@@ -271,9 +269,7 @@ async def test_workspace_aggregate_sums_document_counts(tmp_path):
     try:
         await _ingest(rag, "agg-x", "AG1 paragraph.")
         await _ingest(rag, "agg-y", "AG1 paragraph.\n\nAG2 paragraph.")
-        status = await get_namespace_data(
-            "pipeline_status", workspace=rag.workspace
-        )
+        status = await get_namespace_data("pipeline_status", workspace=rag.workspace)
     finally:
         await rag.finalize_storages()
 
