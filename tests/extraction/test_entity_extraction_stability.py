@@ -451,6 +451,44 @@ def test_text_continue_prompt_requires_relation_prefix_for_corrections():
 
 
 @pytest.mark.offline
+def test_system_prompt_relationship_rule_matches_continuation_exception():
+    """The system prompt is reused verbatim as ``system_prompt`` on BOTH the
+    initial extraction call and the gleaning/continuation call (see
+    ``extract_entities`` in ``lightrag/operate.py``, which passes the same
+    ``entity_extraction_system_prompt``/``entity_extraction_json_system_prompt``
+    string to both ``use_llm_func_with_cache`` calls).
+
+    The continuation prompts (``entity_continue_extraction_user_prompt`` /
+    ``entity_continue_extraction_json_user_prompt``) explicitly allow a
+    relationship row to reference an entity that was already extracted
+    correctly in the previous response without being re-output. The system
+    prompt's relationship-scope rule must carry the same exception: a blanket
+    "both entities must be in *this* response" rule would tell the model the
+    opposite thing on the very same gleaning call, since both prompts are
+    sent together.
+    """
+    from lightrag.prompt import PROMPTS
+
+    text_system = PROMPTS["entity_extraction_system_prompt"]
+    json_system = PROMPTS["entity_extraction_json_system_prompt"]
+
+    assert (
+        "both included in the selected entity rows for this response, or "
+        "were already extracted correctly in an earlier response"
+    ) in text_system
+    assert (
+        "both included in the selected `entities` list for this response, "
+        "or were already extracted correctly in an earlier response"
+    ) in json_system
+
+    # The old blanket wording (nothing but a period after "for this
+    # response") is exactly what contradicts the continuation prompts' cross-
+    # pass allowance quoted above; it must not reappear.
+    assert "for this response.\n" not in text_system
+    assert "for this response.\n" not in json_system
+
+
+@pytest.mark.offline
 def test_text_user_prompt_includes_quantity_limits():
     from lightrag.prompt import PROMPTS
 
