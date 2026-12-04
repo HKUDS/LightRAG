@@ -240,6 +240,38 @@ async def test_unresolvable_keyword_batch_skips_the_count_check():
     assert result.shape == (5, 4)
 
 
+@pytest.mark.parametrize(
+    "dtype, value, rejected",
+    [
+        (np.float32, np.nan, True),
+        (np.float32, np.inf, True),
+        (np.float32, -np.inf, True),
+        (object, None, True),
+        (object, 0.25, False),
+    ],
+    ids=["nan", "inf", "-inf", "object-none", "object-finite"],
+)
+@pytest.mark.asyncio
+async def test_non_finite_component_is_rejected(dtype, value, rejected):
+    """One NaN or infinite component anywhere in the batch fails the call.
+    NanoVectorDBStorage would otherwise store the row and return it first
+    for every query, since a NaN score sorts to the top and no cosine
+    threshold filters it out. An object array is checked through the backends'
+    float conversion, which turns None into NaN; a finite one is returned
+    as is, although ``np.isfinite`` cannot take it directly."""
+    returned = np.ones((3, 4), dtype=dtype)
+    returned[1, 2] = value
+
+    async def embed(texts):
+        return returned
+
+    if rejected:
+        with pytest.raises(ValueError, match="non-finite values in 1 of 3"):
+            await _make(embed)(["a", "b", "c"])
+    else:
+        assert await _make(embed)(["a", "b", "c"]) is returned
+
+
 @pytest.mark.asyncio
 async def test_1d_result_is_rejected():
     async def embed(texts):

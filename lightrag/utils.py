@@ -807,6 +807,8 @@ class EmbeddingFunc:
           normalizes the output to one vector per input.
         - An empty input list may return any empty array, including a bare
           ``np.array([])``.
+        - Every component must be finite: a NaN or infinite value fails the
+          call, and with it the indexing batch or the query that made it.
 
     Args:
         embedding_dim: Expected dimension of the embeddings(For dimension checking and workspace data isolation in vector DB)
@@ -1189,6 +1191,32 @@ class EmbeddingFunc:
             raise ValueError(
                 f"Embedding dimension mismatch: expected dimension "
                 f"{expected_dim} but got {result.shape[1]} (shape={result.shape})."
+            )
+
+        # A NaN or infinite component is rejected like a shape mismatch.
+        # NanoVectorDBStorage would store it and rank the row FIRST for every
+        # query (NaN sorts last in argsort and no threshold filters it), and
+        # a query vector carrying one scores every row NaN. PGVectorStorage
+        # refuses it at write time and Faiss drops it at search time; the
+        # check makes every backend fail the same way. A non-numeric
+        # dtype (e.g. object) is checked through the float conversion the
+        # backends apply, which turns a None component into NaN.
+        values = np.asarray(result)
+        if values.dtype.kind not in "biufc":
+            values = values.astype(np.float64)
+        finite = np.isfinite(values)
+        if not finite.all():
+            bad_rows = int((~finite).any(axis=1).sum())
+            logger.error(
+                f"Embedding result contains NaN or infinite values in "
+                f"{bad_rows} of {result.shape[0]} vector(s). The model or "
+                f"endpoint produced an invalid embedding (a half-precision "
+                f"overflow is a common cause); the call fails rather than "
+                f"store or search with it."
+            )
+            raise ValueError(
+                f"Embedding result contains non-finite values in {bad_rows} "
+                f"of {result.shape[0]} vector(s)."
             )
 
         return result
