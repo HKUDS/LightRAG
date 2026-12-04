@@ -135,6 +135,21 @@ async def test_returns_output_text_and_closes_client(monkeypatch):
     assert client.closed, "client must be closed on the non-streaming path"
 
 
+async def test_caller_supplied_http_client_is_not_closed(monkeypatch):
+    """A shared httpx client survives the call, matching the openai driver."""
+    client = _patch_client(monkeypatch, _response(output=[_message("hello")]))
+    shared_http_client = object()
+
+    result = await openai_responses_complete_if_cache(
+        "gpt-5.6",
+        "hi",
+        openai_client_configs={"http_client": shared_http_client},
+    )
+
+    assert result == "hello"
+    assert not client.closed, "a caller-supplied http_client must stay open"
+
+
 async def test_system_prompt_is_sent_as_instructions(monkeypatch):
     client = _patch_client(monkeypatch, _response(output=[_message("ok")]))
 
