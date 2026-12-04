@@ -2202,6 +2202,35 @@ def demote_strong_body_headings(
                 # propagation) = hard boundary, kept — never split a series
             if child.numbering is None:
                 break  # unnumbered: heuristic depth, leave it to gap-close
+            # A bold child from a different series carries evidence of its own;
+            # the demoted parent was only its temporary ancestor. Re-anchor it
+            # to the previous surviving member of its series instead of folding
+            # a real heading into the body with the parent.
+            if (
+                child.all_bold
+                and not parent.all_bold
+                and parent.numbering is not None
+                and child.numbering.series_key() != parent.numbering.series_key()
+            ):
+                target = None
+                for prev_pos in range(pos - 1, -1, -1):
+                    prev = decisions[prev_pos]
+                    if (
+                        prev.is_heading
+                        and prev.numbering is not None
+                        and prev.numbering.series_key() == child.numbering.series_key()
+                        and prev.level is not None
+                    ):
+                        target = prev.level
+                        break
+                if target is not None and child.level > target:
+                    _shift_subtree(
+                        decisions,
+                        cpos,
+                        child.level,
+                        target - child.level,
+                    )
+                continue
             if cpos not in demote:
                 demote.add(cpos)
                 child.note("subtree_demoted")

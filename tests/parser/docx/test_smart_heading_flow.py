@@ -4260,3 +4260,51 @@ def test_title_block_never_takes_a_bibliography_record(monkeypatch):
     assert "某某研究院" in title["content"]
     refs = [b for b in blocks if b.get("session_type") == "references"]
     assert [b["content"] for b in refs] == ["[1] 张三：某论文"]
+
+
+def test_demoted_clause_series_does_not_take_independent_series_with_it():
+    """A demoted clause parent must not fold a bold sibling series into body.
+
+    Existing ``test_postmerge_demotion_cascades_to_subtree`` covers a child
+    that belongs to the same series as the demoted parent; it cannot express
+    the cross-series case because it has no independent bold sibling series
+    to re-anchor. This regression is a document whose body opens with two
+    ``第N条`` clauses:
+    they form a CnClause series, outrank the real ``1./2.`` EnNum headings,
+    and are then demoted as body. The EnNum child belongs to a different
+    series and is bold on its own; it must re-anchor to the previous surviving
+    EnNum heading instead of being demoted with its temporary parent.
+    """
+
+    def _heading(idx: int, text: str, level: int, *, bold: bool) -> HeadingDecision:
+        return HeadingDecision(
+            record_index=idx,
+            text=text,
+            is_heading=True,
+            level=level,
+            font_size_pt=12.0,
+            numbering=classify_numbering(text),
+            all_bold=bold,
+        )
+
+    decisions = [
+        _heading(0, "1. 概述", 1, bold=True),
+        _heading(1, "第三条第一款规定应当申报。申报程序如下。", 2, bold=False),
+        _heading(3, "2. 程序", 3, bold=True),
+        _heading(5, "第一条和第二条的规定不适用于此情形。", 2, bold=False),
+    ]
+
+    def strong_body(text: str) -> str | None:
+        return "strong_body_stub" if text.endswith("。") else None
+
+    demote_strong_body_headings(
+        decisions,
+        strong_body=strong_body,
+    )
+
+    assert decisions[0].is_heading
+    assert decisions[0].level == 1
+    assert decisions[2].is_heading
+    assert decisions[2].level == 1
+    assert not decisions[1].is_heading
+    assert not decisions[3].is_heading
