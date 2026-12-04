@@ -1215,10 +1215,13 @@ class EmbeddingFunc:
             if bad_rows > len(shown):
                 located += f" and {bad_rows - len(shown)} more"
             if expected_vectors is not None:
-                previews = "; ".join(
-                    f"[{i}] {str(input_batch[i])[:80]!r}" for i in shown
+                # One short preview only: enough to recognize the document,
+                # without copying more of its text into the log.
+                first = bad_indices[0]
+                located += (
+                    f". Input text at position {first} starts with "
+                    f"{str(input_batch[first])[:40]!r}"
                 )
-                located += f". Input text(s): {previews}"
             logger.error(
                 f"Embedding result contains NaN or infinite values in "
                 f"{bad_rows} of {result.shape[0]} vector(s), {located}. The "

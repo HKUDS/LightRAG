@@ -261,24 +261,26 @@ async def test_non_finite_component_is_rejected(
     float conversion, which turns None into NaN; a finite one is returned
     as is, although ``np.isfinite`` cannot take it directly.
 
-    The bad row carries two bad components, so the message counts vectors,
-    not components; the log names that row's input, because a storage embeds
-    several documents' texts in one batch."""
-    returned = np.ones((3, 4), dtype=dtype)
-    returned[1, 0] = returned[1, 2] = value
+    One bad row carries two bad components, so the message counts vectors,
+    not components. A storage embeds several documents' texts in one batch,
+    so the log names every bad position but quotes only the start of the
+    first bad input, to keep document text out of the log."""
+    returned = np.ones((4, 4), dtype=dtype)
+    returned[1, 0] = returned[1, 2] = returned[3, 1] = value
 
     async def embed(texts):
         return returned
 
     if rejected:
-        with pytest.raises(ValueError, match="non-finite values in 1 of 3"):
-            await _make(embed)(["first", "x" * 81 + "tail", "third"])
+        with pytest.raises(ValueError, match="non-finite values in 2 of 4"):
+            await _make(embed)(["first", "x" * 41 + "tail", "third", "fourth"])
         (record,) = lightrag_log_records
         message = record.getMessage()
-        assert f"position(s) [1]. Input text(s): [1] '{'x' * 80}'" in message
-        assert "first" not in message and "third" not in message
+        assert "position(s) [1, 3]. Input text at position 1 starts with " in message
+        assert f"'{'x' * 40}'" in message
+        assert not any(t in message for t in ("first", "third", "fourth"))
     else:
-        assert await _make(embed)(["a", "b", "c"]) is returned
+        assert await _make(embed)(["a", "b", "c", "d"]) is returned
         assert lightrag_log_records == []
 
 
