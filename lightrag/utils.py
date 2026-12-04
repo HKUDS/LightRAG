@@ -807,6 +807,8 @@ class EmbeddingFunc:
           normalizes the output to one vector per input.
         - An empty input list may return any empty array, including a bare
           ``np.array([])``.
+        - Every component must be finite: a NaN or infinite value fails the
+          call, and with it the indexing batch or the query that made it.
 
     Args:
         embedding_dim: Expected dimension of the embeddings(For dimension checking and workspace data isolation in vector DB)
@@ -1189,6 +1191,47 @@ class EmbeddingFunc:
             raise ValueError(
                 f"Embedding dimension mismatch: expected dimension "
                 f"{expected_dim} but got {result.shape[1]} (shape={result.shape})."
+            )
+
+        # A NaN or infinite component is rejected like a shape mismatch.
+        # NanoVectorDBStorage would store it and rank the row FIRST for every
+        # query (NaN sorts last in argsort and no threshold filters it), and
+        # a query vector carrying one scores every row NaN. PGVectorStorage
+        # refuses it at write time and Faiss drops it at search time; the
+        # check makes every backend fail the same way. A non-numeric
+        # dtype (e.g. object) is checked through the float conversion the
+        # backends apply, which turns a None component into NaN.
+        values = np.asarray(result)
+        if values.dtype.kind not in "biufc":
+            values = values.astype(np.float64)
+        finite = np.isfinite(values)
+        if not finite.all():
+            bad_indices = np.flatnonzero((~finite).any(axis=1)).tolist()
+            bad_rows = len(bad_indices)
+            # Name the inputs: storages embed several documents' texts in one
+            # batch, so the count alone does not say which document to fix.
+            shown = bad_indices[:3]
+            located = f"at batch position(s) {shown}"
+            if bad_rows > len(shown):
+                located += f" and {bad_rows - len(shown)} more"
+            if expected_vectors is not None:
+                # One short preview only: enough to recognize the document,
+                # without copying more of its text into the log.
+                first = bad_indices[0]
+                located += (
+                    f". Input text at position {first} starts with "
+                    f"{str(input_batch[first])[:40]!r}"
+                )
+            logger.error(
+                f"Embedding result contains NaN or infinite values in "
+                f"{bad_rows} of {result.shape[0]} vector(s), {located}. The "
+                f"model or endpoint produced an invalid embedding (a "
+                f"half-precision overflow is a common cause); the call fails "
+                f"rather than store or search with it."
+            )
+            raise ValueError(
+                f"Embedding result contains non-finite values in {bad_rows} "
+                f"of {result.shape[0]} vector(s)."
             )
 
         return result
