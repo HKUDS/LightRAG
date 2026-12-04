@@ -3498,9 +3498,13 @@ async def test_background_delete_moves_the_corpus_version_once_per_batch(
     rag.configuration_storage = config = _VersionConfigKV()
     outcomes = iter(results)
 
+    told_the_batch_owns_the_write = []
+
     async def _adelete(doc_id, delete_llm_cache=False):
+        told_the_batch_owns_the_write.append(owned_by_batch.get())
         return next(outcomes)
 
+    owned_by_batch = _document_routes.CORPUS_VERSION_WRITE_OWNED_BY_BATCH
     rag.adelete_by_doc_id = _adelete
     shared_storage.initialize_share_data()
     await shared_storage.initialize_pipeline_status(workspace=rag.workspace)
@@ -3510,6 +3514,10 @@ async def test_background_delete_moves_the_corpus_version_once_per_batch(
     )
 
     assert next(outcomes, None) is None  # every document was attempted
+    # Each deletion is told the batch writes the version, so it skips its
+    # own -- and only for the length of that call.
+    assert told_the_batch_owns_the_write == [True] * len(results)
+    assert owned_by_batch.get() is False
     assert config.writers == ["lightrag.delete_document"] * version_writes
 
 

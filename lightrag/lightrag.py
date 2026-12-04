@@ -186,6 +186,7 @@ from lightrag.vector_space_gate import StartupEvidence, check_vector_space_at_st
 from lightrag.config_store import (
     BaselineOrigin,
     UPDATED_BY_ADMIN_WRITE,
+    CORPUS_VERSION_WRITE_OWNED_BY_BATCH,
     UPDATED_BY_CUSTOM_CHUNKS,
     UPDATED_BY_DELETE,
     advance_corpus_version,
@@ -9152,9 +9153,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         f"No deletion operations were started for document {doc_id}, skipping persistence"
                     )
 
-                # After the flush, still inside the slot. A deletion that
-                # joined a batch leaves the one write to the batch's exit.
-                if corpus_version_due and we_acquired_pipeline:
+                # After the flush, still inside the slot. A deletion the
+                # batch itself issued leaves the one write to the batch's
+                # exit; any other one, joined or not, writes its own.
+                if corpus_version_due and not CORPUS_VERSION_WRITE_OWNED_BY_BATCH.get():
                     await advance_corpus_version(
                         self.configuration_storage,
                         self.workspace,
@@ -9595,7 +9597,22 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         would replace the operation's own. The storage is read with
         ``getattr`` for that reason: an instance whose storages were never
         built reports a failed write like any other, instead of raising.
+        A caller that holds no pipeline status gets the workspace's own, so
+        a failed write reaches the history on every path that has one.
         """
+        if history.get("pipeline_status") is None:
+            try:
+                history = {
+                    "pipeline_status": await get_namespace_data(
+                        "pipeline_status", workspace=self.workspace
+                    ),
+                    "pipeline_status_lock": get_namespace_lock(
+                        "pipeline_status", workspace=self.workspace
+                    ),
+                }
+            except Exception:
+                # Not initialized (or unreachable): the log still reports.
+                history = {}
         return await advance_corpus_version(
             getattr(self, "configuration_storage", None),
             self.workspace,

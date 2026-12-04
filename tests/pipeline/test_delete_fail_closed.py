@@ -27,7 +27,10 @@ import pytest
 import lightrag.pipeline as pipeline_module
 from lightrag import LightRAG
 from lightrag.base import DocStatus
-from lightrag.config_store import read_corpus_version
+from lightrag.config_store import (
+    CORPUS_VERSION_WRITE_OWNED_BY_BATCH,
+    read_corpus_version,
+)
 from lightrag.kg import shared_storage
 from lightrag.constants import (
     GRAPH_FIELD_SEP,
@@ -446,12 +449,14 @@ async def test_delete_repairs_graph_before_removing_chunks(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("issued_by_the_batch", [True, False])
 async def test_a_deletion_inside_a_batch_leaves_the_version_write_to_the_batch(
-    tmp_path,
+    tmp_path, issued_by_the_batch
 ):
     """``background_delete_documents`` moves the corpus version once per batch,
-    so a deletion that JOINED a batch (it did not acquire the slot itself)
-    must not write one per document."""
+    so a deletion it issued must not write one per document. A direct call
+    that merely joined the active batch is not counted by it (the batch may
+    delete nothing at all), so that one moves the version itself."""
     rag = await _build_rag(tmp_path, f"dfc-{uuid4().hex[:8]}")
     try:
         doc_id = await _ingest(rag)
@@ -462,14 +467,17 @@ async def test_a_deletion_inside_a_batch_leaves_the_version_write_to_the_batch(
         status.update(
             {"busy": True, "busy_owner": "batch", "job_name": "Deleting 1 Documents"}
         )
+        owned = CORPUS_VERSION_WRITE_OWNED_BY_BATCH.set(issued_by_the_batch)
         try:
             result = await rag.adelete_by_doc_id(doc_id)
         finally:
+            CORPUS_VERSION_WRITE_OWNED_BY_BATCH.reset(owned)
             status.update({"busy": False, "busy_owner": None})
 
         assert result.status == "success", result.message
         assert await rag.doc_status.get_by_id(doc_id) is None
-        assert await _corpus_version(rag) == version_before_delete
+        moved = await _corpus_version(rag) != version_before_delete
+        assert moved is not issued_by_the_batch
     finally:
         await rag.finalize_storages()
 

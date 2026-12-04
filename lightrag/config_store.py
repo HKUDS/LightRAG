@@ -61,6 +61,7 @@ random token moved after every corpus change; an absent row is its empty value.
 
 from __future__ import annotations
 
+import contextvars
 import os
 import uuid
 from dataclasses import dataclass
@@ -484,6 +485,14 @@ async def write_corpus_version(
         )
     return token
 
+
+CORPUS_VERSION_WRITE_OWNED_BY_BATCH: contextvars.ContextVar[bool] = (
+    contextvars.ContextVar("lightrag_corpus_version_owned_by_batch", default=False)
+)
+"""Set by a batch deletion around its own ``adelete_by_doc_id`` calls: the
+batch moves the corpus version once at its exit, so those calls skip theirs.
+A deletion that merely runs while a batch is active (a direct SDK call joining
+the slot) is not counted by the batch and writes its own."""
 
 CORPUS_VERSION_REMEDY = (
     "Cached query answers may be stale; run DELETE /documents/query_cache "

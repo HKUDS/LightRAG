@@ -75,6 +75,7 @@ from lightrag.base import (
     SourceUnique,
 )
 from lightrag.config_store import (
+    CORPUS_VERSION_WRITE_OWNED_BY_BATCH,
     DELETED_BY_CLEAR_ENDPOINT,
     UPDATED_BY_DELETE,
     advance_corpus_version,
@@ -4408,9 +4409,14 @@ async def background_delete_documents(
                 delete_physical_file = delete_file
                 file_preservation_reason = None
 
-                result = await rag.adelete_by_doc_id(
-                    doc_id, delete_llm_cache=delete_llm_cache
-                )
+                # This batch moves the corpus version once, at its exit.
+                batch_owns_version = CORPUS_VERSION_WRITE_OWNED_BY_BATCH.set(True)
+                try:
+                    result = await rag.adelete_by_doc_id(
+                        doc_id, delete_llm_cache=delete_llm_cache
+                    )
+                finally:
+                    CORPUS_VERSION_WRITE_OWNED_BY_BATCH.reset(batch_owns_version)
                 file_path = (
                     getattr(result, "file_path", "-") if "result" in locals() else "-"
                 )

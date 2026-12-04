@@ -1554,8 +1554,9 @@ async def test_an_admin_write_outside_the_full_gate_moves_the_corpus_version(
     assert await _corpus_version_writer(rag) == UPDATED_BY_ADMIN_WRITE
 
 
+@pytest.mark.parametrize("full_gate", [True, False])
 async def test_a_failed_corpus_version_write_reaches_the_pipeline_history(
-    rag, monkeypatch
+    rag, monkeypatch, full_gate
 ):
     """The edit is committed, so it still succeeds; but old answers stay
     reachable, and the operator learns that where the edit's own outcome is
@@ -1566,6 +1567,9 @@ async def test_a_failed_corpus_version_write_reaches_the_pipeline_history(
         raise RuntimeError("config store down")
 
     monkeypatch.setattr(rag.configuration_storage, "upsert", _down)
+    if not full_gate:
+        # Backends that need no reservation: the gate holds no status itself.
+        monkeypatch.setattr(rag, "_admin_write_gate_required", lambda: False)
 
     async with rag._admin_write_gate("test"):
         pass

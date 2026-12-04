@@ -1026,7 +1026,9 @@ this section states the record's own rules.
   point it decides its result) and once per operation: the insert pipeline at the end of a run
   that handed at least one document to processing, whatever the documents'
   final status; a standalone `adelete_by_doc_id`; `background_delete_documents`
-  once per batch (the per-document calls that joined it skip theirs); every
+  once per batch (the per-document calls it issues skip theirs, marked by
+  `CORPUS_VERSION_WRITE_OWNED_BY_BATCH`; a direct call that only joined the
+  active batch is not counted by it and writes its own); every
   admin graph write at the exit of `_admin_write_gate`, on each of its three
   paths and before a deferred pipeline run is driven; `ainsert_custom_chunks`
   once it has started writing, after its flush, and the scan's rollback of a
