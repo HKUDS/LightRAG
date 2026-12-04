@@ -1366,11 +1366,11 @@ async def test_batch_read_helpers_round_trip_and_stay_undirected(store):
     full, total = await BaseGraphStorage.get_ranked_edges_batch(store, seeds, None)
     assert total == len(full) == 11
     assert len({rank for *_, rank in full}) > 1
-    for limit in (None, 1, 4, total, total + 5):
-        assert await store.get_ranked_edges_batch(seeds, limit) == (
-            full if limit is None else full[:limit],
-            total,
-        ), f"limit={limit}"
+    limits = (None, 1, 4, total, total + 5)
+    kept = {limit: await store.get_ranked_edges_batch(seeds, limit) for limit in limits}
+    assert kept == {
+        limit: (full if limit is None else full[:limit], total) for limit in limits
+    }
     assert await store.get_ranked_edges_batch(["ghost"], 3) == ([], 0)
 
 

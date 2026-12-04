@@ -954,7 +954,8 @@ class MemgraphStorage(BaseGraphStorage):
 
         Client memory is bounded by ``limit``, and the inherited default's one
         round trip per seed and two per edge are gone. Edges and degrees count
-        like :meth:`get_node_edges` and :meth:`node_degree`.
+        like :meth:`get_node_edges` and :meth:`node_degree`, by ``entity_id``:
+        nothing makes it unique here, and vertices sharing one are one entity.
         """
         if not node_ids:
             return [], 0
@@ -972,10 +973,13 @@ class MemgraphStorage(BaseGraphStorage):
                 MATCH (n:`{workspace_label}` {{entity_id: id}})-[]-(m:`{workspace_label}`)
                 WHERE m.entity_id IS NOT NULL
                 WITH DISTINCT
-                    CASE WHEN n.entity_id <= m.entity_id THEN n ELSE m END AS a,
-                    CASE WHEN n.entity_id <= m.entity_id THEN m ELSE n END AS b
-                WITH a.entity_id AS src, b.entity_id AS tgt,
-                     count {{ (a)--() }} + count {{ (b)--() }} AS rank
+                    CASE WHEN n.entity_id <= m.entity_id
+                         THEN n.entity_id ELSE m.entity_id END AS src,
+                    CASE WHEN n.entity_id <= m.entity_id
+                         THEN m.entity_id ELSE n.entity_id END AS tgt
+                WITH src, tgt,
+                     count {{ (:`{workspace_label}` {{entity_id: src}})--() }}
+                     + count {{ (:`{workspace_label}` {{entity_id: tgt}})--() }} AS rank
                 ORDER BY rank DESC, src ASC, tgt ASC
                 WITH collect([src, tgt, rank]) AS edges
                 RETURN size(edges) AS total,

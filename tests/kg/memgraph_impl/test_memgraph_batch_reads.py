@@ -201,6 +201,10 @@ async def test_get_ranked_edges_batch_cuts_in_the_query():
     assert params == {"node_ids": ["Hub"], "limit": 2}
     # Edges and degrees as get_node_edges and node_degree count them.
     assert "(n:`test` {entity_id: id})-[]-(m:`test`)" in query
-    assert "count { (a)--() } + count { (b)--() } AS rank" in query
+    # By entity_id, not by vertex: duplicate vertices are one entity, as in
+    # node_degree, so they must not become duplicate rows.
+    assert "THEN n.entity_id ELSE m.entity_id END AS src" in query
+    assert "count { (:`test` {entity_id: src})--() }" in query
+    assert "count { (:`test` {entity_id: tgt})--() }" in query
     assert "ORDER BY rank DESC, src ASC, tgt ASC" in query
     assert "edges[..$limit]" in query
