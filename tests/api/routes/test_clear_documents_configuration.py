@@ -148,13 +148,14 @@ class _ClearRag:
         workspace: str,
         *,
         failing_chunks: bool = False,
+        failing_everything: bool = False,
         cancelled_chunks: bool = False,
         failing_cache: bool = False,
     ):
         self.workspace = workspace
         self.failing_cache = failing_cache
         self.cache_cleared = 0
-        storage = _NoopStorage()
+        storage = _FailingStorage() if failing_everything else _NoopStorage()
         storage.workspace = workspace
         if failing_chunks or cancelled_chunks:
             chunks = _FailingStorage() if failing_chunks else _CancelledStorage()
@@ -216,22 +217,25 @@ async def test_every_drop_succeeding_deletes_the_three_records_last(tmp_path):
     assert config.flushes == 2  # the record delete, then the version write
 
 
-async def test_a_partial_drop_keeps_all_three_records(tmp_path):
+@pytest.mark.parametrize("every_drop_fails", [False, True])
+async def test_a_partial_drop_keeps_all_three_records(tmp_path, every_drop_fails):
     """Scenario 13. text_chunks refused to drop; the records for the ten
     storages that DID drop are kept too -- deleting them would let a later
-    start bootstrap over the surviving chunk rows."""
+    start bootstrap over the surviving chunk rows. The same holds when every
+    drop reports an error."""
     workspace = f"clear-config-partial-{uuid4().hex[:8]}"
     await _init_workspace(workspace)
-    rag = _ClearRag(workspace, failing_chunks=True)
+    rag = _ClearRag(workspace, failing_chunks=True, failing_everything=every_drop_fails)
 
     response = await _clear_endpoint(rag, tmp_path)()
 
-    assert response.status == "partial_success"
+    assert response.status == ("fail" if every_drop_fails else "partial_success")
     config = rag.configuration_storage
     assert config.deleted == []
     assert config.baseline_rows() == 3
     # The storages that did drop changed the corpus, so the version moves
-    # even though the baselines stay.
+    # even though the baselines stay -- and a drop that reported an error
+    # may have removed part of its data all the same.
     assert config.version_moved()
 
 

@@ -6444,6 +6444,18 @@ def create_document_routes(
                 error_message = "All storage drop operations failed. Aborting document clearing process."
                 logger.error(error_message)
                 append_pipeline_history(pipeline_status, error_message)
+                # A drop that reported an error may still have removed part
+                # of its data (a graph backend drops nodes and edges
+                # separately), and what survives can still reach the answer
+                # cache. The baselines stay; the version moves.
+                failed_clear_config = getattr(rag, "configuration_storage", None)
+                if failed_clear_config is not None:
+                    await advance_corpus_version(
+                        failed_clear_config,
+                        rag.workspace,
+                        source=DELETED_BY_CLEAR_ENDPOINT,
+                        pipeline_status=pipeline_status,
+                    )
                 return ClearDocumentsResponse(status="fail", message=error_message)
 
             # Opt-in LLM cache drop, run here rather than from its own
