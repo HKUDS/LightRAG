@@ -122,6 +122,64 @@ async def test_get_node_edges_returns_connected_pairs():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "ids", "records", "sent_ids", "expected"),
+    [
+        pytest.param(
+            "node_degrees_batch",
+            ["A", "B", "A"],
+            # One row per entity_id: the query sums the vertices sharing it.
+            [{"entity_id": "A", "degree": 5}],
+            ["A", "B"],
+            {"A": 5, "B": 0},
+            id="degrees",
+        ),
+        pytest.param(
+            "get_nodes_edges_batch",
+            ["A", "ghost", "A"],
+            [
+                {
+                    "queried_id": "A",
+                    "node_entity_id": "A",
+                    "connected_entity_id": "B",
+                    "start_entity_id": "B",
+                }
+            ],
+            ["A", "ghost"],
+            {"A": [("B", "A")], "ghost": []},
+            id="edges",
+        ),
+        pytest.param(
+            "get_nodes_batch",
+            ["A"],
+            [
+                {"entity_id": "A", "n": {"entity_id": "A", "description": "first"}},
+                {"entity_id": "A", "n": {"entity_id": "A", "description": "twin"}},
+            ],
+            ["A"],
+            {"A": {"entity_id": "A", "description": "first"}},
+            id="nodes",
+        ),
+    ],
+)
+async def test_batch_reads_go_by_entity_id(method, ids, records, sent_ids, expected):
+    """Nothing makes entity_id unique in a workspace, and a caller may repeat an
+    id: the batch reads answer per entity_id, as the scalar reads do.
+
+    No existing test drives these three methods on Neo4j.
+    """
+    storage, calls = _make_storage(records)
+
+    assert await getattr(storage, method)(ids) == expected
+
+    query, params = calls[0]
+    # A repeated id would be unwound twice: summed twice, or every edge twice.
+    assert params == {"node_ids": sent_ids}
+    if method == "node_degrees_batch":
+        assert "RETURN id AS entity_id, sum(vertex_degree) AS degree" in query
+
+
+@pytest.mark.asyncio
 async def test_get_ranked_edges_batch_cuts_in_the_query():
     storage, calls = _make_storage(
         [{"total": 3, "kept": [["Hub", "Beta", 7], ["Alpha", "Hub", 7]]}]
@@ -132,7 +190,15 @@ async def test_get_ranked_edges_batch_cuts_in_the_query():
     assert (edges, total) == ([("Beta", "Hub", 7), ("Alpha", "Hub", 7)], 3)
     query, params = calls[0]
     assert params == {"node_ids": ["Hub"], "limit": 2}
-    assert "count { (a)--() } + count { (b)--() } AS rank" in query
+    # By entity_id, not by vertex: vertices sharing one are a single entity, so
+    # they must not become duplicate rows, and their degrees are summed.
+    assert "THEN n.entity_id ELSE m.entity_id END AS src" in query
+    # The null filter is on the projected pair: on m in the MATCH, Neo4j starts
+    # from an index scan of every neighbour instead of from the seeds.
+    assert "WITH src, tgt WHERE src IS NOT NULL" in query
+    assert "m.entity_id IS NOT NULL" not in query
+    assert "RETURN sum(vertex_degree) AS src_degree" in query
+    assert "src_degree + tgt_degree AS rank" in query
     assert "ORDER BY rank DESC, src ASC, tgt ASC" in query
     assert "edges[..$limit]" in query
 
