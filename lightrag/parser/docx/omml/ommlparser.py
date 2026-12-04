@@ -229,13 +229,15 @@ class OMMLParser:
         return text
 
     def parse_bar(self, root: Element) -> str:
-        text = "\\overline{"
+        # m:pos defaults to "bot" when it, or its m:val, is absent, and Word
+        # writes an underbar that way; only an explicit "top" is an overbar.
+        text = "\\underline{"
         for child in root:
             if child.tag == qn("m:barPr"):
                 for child2 in child:
                     if child2.tag == qn("m:pos"):
-                        if child2.attrib.get(qn("m:val")) == "bot":
-                            text = "\\underline{"
+                        if child2.attrib.get(qn("m:val")) == "top":
+                            text = "\\overline{"
 
         for child in root:
             if child.tag == qn("m:e"):
