@@ -74,7 +74,12 @@ from lightrag.base import (
     SourceConflict,
     SourceUnique,
 )
-from lightrag.config_store import delete_workspace_configuration
+from lightrag.config_store import (
+    DELETED_BY_CLEAR_ENDPOINT,
+    UPDATED_BY_DELETE,
+    advance_corpus_version,
+    delete_workspace_configuration,
+)
 from lightrag.exceptions import (
     PipelineBackpressureError,
     SourceConflictPrimaryUnusableError,
@@ -4298,6 +4303,9 @@ async def background_delete_documents(
     total_docs = len(doc_ids)
     successful_deletions = []
     failed_deletions = []
+    # Whether any deletion may have changed the workspace's data: a success,
+    # or a failure that got past the checks that delete nothing.
+    corpus_may_have_changed = False
     pipeline_status = None
     pipeline_status_lock = None
 
@@ -4373,6 +4381,7 @@ async def background_delete_documents(
                     getattr(result, "file_path", "-") if "result" in locals() else "-"
                 )
                 if result.status == "success":
+                    corpus_may_have_changed = True
                     if (
                         delete_file
                         and result.file_path
@@ -4542,6 +4551,10 @@ async def background_delete_documents(
                             pipeline_status["latest_message"] = no_file_msg
                             append_pipeline_history(pipeline_status, no_file_msg)
                 else:
+                    # 404 / 403 / the 409 recovery-anchor refusal delete
+                    # nothing; only the generic failure can follow a mutation.
+                    if getattr(result, "status_code", None) == 500:
+                        corpus_may_have_changed = True
                     failed_deletions.append(doc_id)
                     error_msg = f"Failed to delete {i}/{total_docs}: {doc_id}[{file_path}] - {result.message}"
                     logger.error(error_msg)
@@ -4550,6 +4563,7 @@ async def background_delete_documents(
                         append_pipeline_history(pipeline_status, error_msg)
 
             except Exception as e:
+                corpus_may_have_changed = True
                 failed_deletions.append(doc_id)
                 error_msg = f"Error deleting document {i}/{total_docs}: {doc_id}[{file_path}] - {str(e)}"
                 logger.error(error_msg)
@@ -4558,32 +4572,20 @@ async def background_delete_documents(
                     pipeline_status["latest_message"] = error_msg
                     append_pipeline_history(pipeline_status, error_msg)
 
-        # One corpus-version write per batch, after every deletion it handed
-        # to processing (including a cancelled batch that still deleted some
-        # documents). The per-document calls skip their own write when they
-        # joined this batch; a standalone deletion writes its own.
+        # One corpus-version write per batch, after the last deletion it
+        # handed to processing (a cancelled batch that still deleted some
+        # documents included). The per-document calls skip their own write
+        # when they joined this batch. A FAILED deletion counts: it may have
+        # removed chunks or rewritten the graph before it failed.
         configuration_storage = getattr(rag, "configuration_storage", None)
-        if successful_deletions and configuration_storage is not None:
-            from lightrag.config_store import UPDATED_BY_DELETE, write_corpus_version
-
-            try:
-                await write_corpus_version(
-                    configuration_storage,
-                    rag.workspace,
-                    updated_by=UPDATED_BY_DELETE,
-                )
-            except Exception as version_error:
-                error_msg = (
-                    "Error updating the corpus version after batch deletion: "
-                    f"{version_error}"
-                )
-                logger.error(error_msg)
-                async with pipeline_status_lock:
-                    append_pipeline_history(
-                        pipeline_status,
-                        "Error: the corpus version could not be updated; "
-                        "run DELETE /documents/query_cache to clear stale answers",
-                    )
+        if corpus_may_have_changed and configuration_storage is not None:
+            await advance_corpus_version(
+                configuration_storage,
+                rag.workspace,
+                source=UPDATED_BY_DELETE,
+                pipeline_status=pipeline_status,
+                pipeline_status_lock=pipeline_status_lock,
+            )
 
     except Exception as e:
         error_msg = f"Critical error during batch deletion: {str(e)}"
@@ -6508,33 +6510,18 @@ def create_document_routes(
                     append_pipeline_history(pipeline_status, f"Error: {summary}")
 
             # The corpus itself moved, whether or not the cache was dropped
-            # with it: answers computed before this clear must not be served
-            # afterwards. This is a separate write, so a failure here does not
-            # change the clear's own outcome -- the route and the history name
-            # the manual cache-clear remedy.
+            # with it (and whether or not every drop landed): answers computed
+            # before this clear must not be served afterwards. The record is
+            # REWRITTEN, never deleted with the others above. A failure here
+            # is reported in the log and the history and does not change the
+            # clear's own outcome.
             if configuration_storage is not None:
-                from lightrag.config_store import (
-                    DELETED_BY_CLEAR_ENDPOINT,
-                    write_corpus_version,
+                await advance_corpus_version(
+                    configuration_storage,
+                    rag.workspace,
+                    source=DELETED_BY_CLEAR_ENDPOINT,
+                    pipeline_status=pipeline_status,
                 )
-
-                try:
-                    await write_corpus_version(
-                        configuration_storage,
-                        rag.workspace,
-                        updated_by=DELETED_BY_CLEAR_ENDPOINT,
-                    )
-                except Exception as version_error:
-                    error_msg = (
-                        f"Error updating the corpus version after the clear: "
-                        f"{version_error}"
-                    )
-                    logger.error(error_msg)
-                    append_pipeline_history(
-                        pipeline_status,
-                        "Error: the corpus version could not be updated; "
-                        "run DELETE /documents/query_cache to clear stale answers",
-                    )
 
             # Log file deletion start
             append_pipeline_history(

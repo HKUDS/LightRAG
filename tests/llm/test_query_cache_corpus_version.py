@@ -140,9 +140,7 @@ def stub_query_context(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["local", "naive"])
-async def test_a_changed_corpus_version_misses_the_old_answer(
-    mode, stub_query_context
-):
+async def test_a_changed_corpus_version_misses_the_old_answer(mode, stub_query_context):
     model = _Model()
     corpus = _CorpusConfig(token="before")
     cache = _Cache()

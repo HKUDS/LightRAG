@@ -62,9 +62,11 @@ sys.path.insert(
 
 from lightrag.base import DocStatus
 from lightrag.config_store import (
+    CORPUS_VERSION_REMEDY,
     DELETED_BY_CLEAR_TOOL,
     EMBEDDING_TARGETS,
     EmbeddingBaseline,
+    advance_corpus_version,
     create_configuration_storage,
     delete_workspace_configuration,
     describe_configuration_container,
@@ -74,7 +76,6 @@ from lightrag.config_store import (
     resolve_config_dir,
     resolve_configuration_storage,
     verify_configuration_identity,
-    write_corpus_version,
 )
 from lightrag.constants import (
     DEFAULT_COSINE_THRESHOLD,
@@ -1294,25 +1295,18 @@ class ClearTool:
         if not await self.delete_configuration(outcome):
             success = False
 
-        # Move the corpus version after the drops, whether or not this tool
-        # dropped any query-answer cache (it never does). A failure leaves the
-        # clear's own outcome unchanged; the next operation writes a new token
-        # anyway, and the server's DELETE /documents/query_cache remains the
-        # manual remedy for the stale answers.
-        if self.configuration_storage is not None:
-            try:
-                await write_corpus_version(
-                    self.configuration_storage,
-                    self.workspace,
-                    updated_by=DELETED_BY_CLEAR_TOOL,
-                )
-            except Exception as e:
-                logger.error(
-                    "Could not update the corpus version after the clear "
-                    f"({type(e).__name__}: {e}); cached query answers may be "
-                    "stale. Run DELETE /documents/query_cache once the server "
-                    "is up."
-                )
+        # Move the corpus version after the drops, whatever they dropped
+        # (this tool never drops the query-answer cache). A failure leaves the
+        # clear's own outcome unchanged: the next corpus change writes a new
+        # token anyway, and the server's DELETE /documents/query_cache is the
+        # remedy for the stale answers until then.
+        if self.configuration_storage is not None and not await advance_corpus_version(
+            self.configuration_storage, self.workspace, source=DELETED_BY_CLEAR_TOOL
+        ):
+            print(
+                f"\n⚠️  The corpus version could not be updated (see the log). "
+                f"{CORPUS_VERSION_REMEDY}"
+            )
 
         if not outcome.succeeded:
             print(

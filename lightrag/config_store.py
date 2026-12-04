@@ -410,8 +410,11 @@ async def write_corpus_version(
     A random token, not a counter: KV storages have no atomic increment, and a
     version only has to differ from every earlier one. Two writers racing both
     leave a value no earlier answer was cached under, so there is no
-    read-modify-write and no lock. Raises ``ConfigurationStorageError`` when
-    the write, flush or read-back fails; the caller reports it without
+    read-modify-write and no lock -- and the read-back therefore accepts ANY
+    stored token, not only this call's: a concurrent writer's token moved the
+    version just as well. Raises ``ConfigurationStorageError`` when the write,
+    flush or read-back fails, or when no token is stored afterwards. Callers
+    go through ``advance_corpus_version``, which reports the failure without
     changing the operation's own outcome.
     """
     key = corpus_version_key(workspace)
@@ -430,13 +433,63 @@ async def write_corpus_version(
         ) from e
     await flush_configuration_storage(config, f"the corpus version {key!r}")
     stored = await read_corpus_version(config, workspace)
-    if stored != token:
+    if stored == CORPUS_VERSION_EMPTY:
         raise ConfigurationStorageError(
-            f"the configuration storage read back corpus version {stored!r} for "
-            f"{key!r} right after writing {token!r}; the write is not visible "
-            f"or not durable"
+            f"the configuration storage holds no corpus version for {key!r} "
+            f"right after writing {token!r}; the write is not visible or not "
+            f"durable"
         )
     return token
+
+
+CORPUS_VERSION_REMEDY = (
+    "Cached query answers may be stale; run DELETE /documents/query_cache "
+    "to clear them."
+)
+
+
+async def advance_corpus_version(
+    config: Any,
+    workspace: str,
+    *,
+    source: str,
+    pipeline_status: Any = None,
+    pipeline_status_lock: Any = None,
+) -> bool:
+    """Move the workspace's corpus version after a corpus change; never raises
+    an ``Exception``.
+
+    Call it AFTER the data is committed, once per operation, with the
+    operation's registered writer name as ``source``. A failed write is logged
+    at ERROR and, when ``pipeline_status`` is given, added to its history
+    (under ``pipeline_status_lock`` when one is given), naming the manual
+    query-cache clear as the remedy. It returns ``False`` and does NOT change
+    the caller's outcome, which is durable by then; the next corpus change
+    writes a new token anyway.
+    """
+    try:
+        await write_corpus_version(config, workspace, updated_by=source)
+    except Exception as e:
+        logger.error(
+            f"Failed to update the corpus version after {source}: "
+            f"{type(e).__name__}: {e}. {CORPUS_VERSION_REMEDY}"
+        )
+        if pipeline_status is not None:
+            # The history is served to clients, so it carries the category
+            # and the remedy; the raw error stays in the log above.
+            from lightrag.kg.shared_storage import append_pipeline_history
+
+            message = (
+                f"Error: the corpus version could not be updated. "
+                f"{CORPUS_VERSION_REMEDY}"
+            )
+            if pipeline_status_lock is None:
+                append_pipeline_history(pipeline_status, message)
+            else:
+                async with pipeline_status_lock:
+                    append_pipeline_history(pipeline_status, message)
+        return False
+    return True
 
 
 def make_config_row(

@@ -2306,14 +2306,22 @@ class _PipelineMixin:
             # commit of the batches it handed to processing. Doing it after the
             # release above is deliberate: it is not part of the documents'
             # durable state and must never keep the pipeline busy. A failure is
-            # reported (log + history) but cannot change their outcome.
+            # reported (log + history) but cannot change their outcome. The
+            # slot may have a new owner by now, so the history line is appended
+            # under the lock and touches no other status field.
             if processed_any_batch:
-                from lightrag.config_store import UPDATED_BY_INSERT
+                from lightrag.config_store import (
+                    UPDATED_BY_INSERT,
+                    advance_corpus_version,
+                )
 
                 await run_to_completion(
-                    lambda: self._advance_corpus_version(
+                    lambda: advance_corpus_version(
+                        self.configuration_storage,
+                        self.workspace,
                         source=UPDATED_BY_INSERT,
                         pipeline_status=pipeline_status,
+                        pipeline_status_lock=pipeline_status_lock,
                     )
                 )
 

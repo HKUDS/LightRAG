@@ -183,6 +183,8 @@ from lightrag.constants import GRAPH_FIELD_SEP, RELATION_NO_EVIDENCE_SOURCE_IDS
 from lightrag.vector_space_gate import StartupEvidence, check_vector_space_at_startup
 from lightrag.config_store import (
     BaselineOrigin,
+    UPDATED_BY_DELETE,
+    advance_corpus_version,
     bind_configuration_identity,
     claim_embedding_baseline,
     configured_baseline,
@@ -196,7 +198,6 @@ from lightrag.config_store import (
     resolve_config_dir,
     resolve_configuration_storage,
     warn_about_unrecorded_baselines,
-    write_corpus_version,
 )
 from lightrag.config_shards import validate_deployment_workspace
 from lightrag.exceptions import (
@@ -1886,33 +1887,6 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             for spec in ROLES
         }
         return global_config
-
-    async def _advance_corpus_version(
-        self, *, source: str, pipeline_status: dict[str, Any] | None = None
-    ) -> bool:
-        """Move the workspace's corpus version after a corpus change.
-
-        Called AFTER the data is committed. A failure is logged at ERROR and
-        added to the pipeline history when one is supplied, naming
-        ``DELETE /documents/query_cache`` as the remedy; it never changes the
-        operation's own outcome, which is durable by then. The next operation
-        writes a new token anyway.
-        """
-        try:
-            await write_corpus_version(
-                self.configuration_storage, self.workspace, updated_by=source
-            )
-        except Exception as e:
-            message = (
-                f"Failed to update the corpus version after {source}: "
-                f"{type(e).__name__}: {e}. Cached query answers may be stale; "
-                f"run DELETE /documents/query_cache to clear them."
-            )
-            logger.error(message)
-            if pipeline_status is not None:
-                append_pipeline_history(pipeline_status, message)
-            return False
-        return True
 
     def _build_role_llm_cache_identity(
         self, role: str, state: _RoleLLMState | None
@@ -8403,6 +8377,21 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         doc_status_data: dict[str, Any] | None = None
         file_path: str | None = None
 
+        async def _move_corpus_version() -> None:
+            # Once per standalone deletion, after its last commit -- and after
+            # a FAILED one too, which may have removed chunks or rewritten the
+            # graph before it failed (the insert run moves the version on the
+            # same grounds). A deletion that joined a batch leaves the one
+            # write to the batch's own exit.
+            if we_acquired_pipeline:
+                await advance_corpus_version(
+                    self.configuration_storage,
+                    self.workspace,
+                    source=UPDATED_BY_DELETE,
+                    pipeline_status=pipeline_status,
+                    pipeline_status_lock=pipeline_status_lock,
+                )
+
         # Acquire (or join a batch delete) INSIDE the same handoff-aware
         # try/finally as the deletion itself: any escape after the slot is
         # stamped — a cancellation or RPC failure at the acquire/logging lock
@@ -8665,12 +8654,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     append_pipeline_history(pipeline_status, log_message)
 
                 deletion_fully_completed = True
-                if we_acquired_pipeline:
-                    from lightrag.config_store import UPDATED_BY_DELETE
-                
-                    await self._advance_corpus_version(
-                        source=UPDATED_BY_DELETE, pipeline_status=pipeline_status
-                    )
+                await _move_corpus_version()
                 return DeletionResult(
                     status="success",
                     doc_id=doc_id,
@@ -8860,12 +8844,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 raise Exception(f"Failed to delete document and status: {e}") from e
 
             deletion_fully_completed = True
-            if we_acquired_pipeline:
-                from lightrag.config_store import UPDATED_BY_DELETE
-            
-                await self._advance_corpus_version(
-                    source=UPDATED_BY_DELETE, pipeline_status=pipeline_status
-                )
+            await _move_corpus_version()
             return DeletionResult(
                 status="success",
                 doc_id=doc_id,
@@ -8936,6 +8915,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     f"{error_message}. Additionally, failed to persist retry state: "
                     f"{status_update_error}. Manual cleanup may be required."
                 )
+            await _move_corpus_version()
             return DeletionResult(
                 status="fail",
                 doc_id=doc_id,
