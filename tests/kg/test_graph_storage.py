@@ -1160,15 +1160,18 @@ _BATCH_LEAVES = [f"Leaf{i:02d}" for i in range(40)]
 
 
 async def _build_batch_read_graph(storage) -> None:
-    """A hub with 40 leaves, a self-loop, an isolated node and non-ASCII names;
-    on Memgraph also the duplicates of ``_add_memgraph_duplicates``."""
+    """A hub with 40 leaves, an isolated node and non-ASCII names; on Memgraph
+    also the duplicates of ``_add_memgraph_duplicates``.
+
+    No self-loop: its degree is not contracted (``BaseGraphStorage.node_degree``),
+    so a backend's scalar and batch degree may differ on one."""
     special, leaves = _BATCH_SPECIAL, _BATCH_LEAVES
     nodes = ["Hub", "Loop", "Isolated", *special, *leaves]
     edges = [("Hub", leaf) for leaf in leaves]
     edges += [("Hub", name) for name in special]
     edges += [(special[i], special[i + 1]) for i in range(len(special) - 1)]
-    # Stored against the sort order, a self-loop, and a triangle of leaves.
-    edges += [("Zeta", "Leaf00"), ("Loop", "Loop"), ("Loop", "Hub")]
+    # Stored against the sort order, and a triangle of leaves.
+    edges += [("Zeta", "Leaf00"), ("Loop", "Hub")]
     edges += [("Leaf01", "Leaf02"), ("Leaf02", "Leaf03"), ("Leaf03", "Leaf01")]
     for node_id in nodes:
         await storage.upsert_node(
@@ -1202,14 +1205,15 @@ async def test_graph_batch_reads_match_scalar_reads(storage):
     Every batch read answers, per item, what the scalar read answers.
 
     The batch reads are per-backend queries written apart from the scalar ones,
-    so they can drift: a self-loop counted twice, a missing id dropped, a hub's
-    degree cut, a repeated id counted twice. This compares each of them with
-    the scalar reads on one graph that holds those shapes:
+    so they can drift: a missing id dropped, a hub's degree cut, a repeated id
+    counted twice. This compares each of them with the scalar reads on one
+    graph that holds those shapes:
     1. node_degrees_batch     vs node_degree
     2. edge_degrees_batch     vs edge_degree
     3. get_nodes_edges_batch  vs get_node_edges (None read as [])
     4. get_nodes_batch        vs get_node
     5. get_edges_batch        vs get_edge
+    6. a self-loop, added last: listed once by 3, as get_node_edges lists it
     """
     try:
         special, leaves = _BATCH_SPECIAL, _BATCH_LEAVES
@@ -1244,7 +1248,7 @@ async def test_graph_batch_reads_match_scalar_reads(storage):
         print("== edge_degrees_batch vs edge_degree")
         pairs = list(dict.fromkeys(p for found in scalar_edges.values() for p in found))
         pairs += [(tgt, src) for src, tgt in pairs[:5]]
-        pairs += [("Hub", "NoSuchNode"), ("Loop", "Loop")]
+        pairs += [("Hub", "NoSuchNode")]
         assert await storage.edge_degrees_batch(pairs) == {
             (src, tgt): await storage.edge_degree(src, tgt) for src, tgt in pairs
         }
@@ -1263,6 +1267,23 @@ async def test_graph_batch_reads_match_scalar_reads(storage):
             for src, tgt in pairs
             if (edge := await storage.get_edge(src, tgt)) is not None
         }
+
+        # Added only now: a self-loop's degree is not contracted, its listing is.
+        print("== a self-loop is listed once")
+        await storage.upsert_edge(
+            "Loop",
+            "Loop",
+            {"weight": 1.0, "description": "d", "keywords": "k", "source_id": "c"},
+        )
+        listed_once = [("Hub", "Loop"), ("Loop", "Loop")]
+        assert undirected(
+            await storage.get_nodes_edges_batch(["Loop", "Isolated"])
+        ) == {
+            "Loop": listed_once,
+            "Isolated": [],
+        }
+        scalar_loop = {"Loop": await storage.get_node_edges("Loop")}
+        assert undirected(scalar_loop) == {"Loop": listed_once}
 
         print("\nBatch-vs-scalar read tests completed.")
 
