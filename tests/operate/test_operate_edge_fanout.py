@@ -37,8 +37,10 @@ def _ba_graph() -> nx.Graph:
     return graph
 
 
-async def _storage(tmp_path, graph, limit_enabled=True) -> NetworkXStorage:
-    storage = NetworkXStorage(
+async def _storage(
+    tmp_path, graph, limit_enabled=True, storage_cls=NetworkXStorage
+) -> NetworkXStorage:
+    storage = storage_cls(
         namespace="chunk_entity_relation",
         workspace="ws",
         global_config={
@@ -148,12 +150,19 @@ class _ShufflingStorage(NetworkXStorage):
 async def test_order_does_not_depend_on_storage_order(tmp_path):
     graph = _ba_graph()
     seeds = _seeds(graph)
-    storage = await _storage(tmp_path, graph)
-    storage.__class__ = _ShufflingStorage
+    storage = await _storage(tmp_path, graph, storage_cls=_ShufflingStorage)
 
     results = []
     for seed in range(3):
         storage.shuffle_seed = seed
         results.append(await _pairs(storage, seeds))
 
-    assert results[0] == results[1] == results[2]
+    # Independent of the code under test: rank, then weight, then pair.
+    def oracle_key(pair):
+        rank = graph.degree[pair[0]] + graph.degree[pair[1]]
+        return (-rank, -graph.edges[pair]["weight"], pair)
+
+    expected = sorted(
+        {tuple(sorted(e)) for s in seeds for e in graph.edges(s)}, key=oracle_key
+    )
+    assert results == [expected] * 3
