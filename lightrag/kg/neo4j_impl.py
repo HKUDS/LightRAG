@@ -383,9 +383,10 @@ class Neo4JStorage(BaseGraphStorage):
           is not a degraded start, it is an unguarded one.
         """
         find_indexes = """
-            SHOW INDEXES YIELD name, type, labelsOrTypes, properties, owningConstraint
-            WHERE labelsOrTypes = [$label] AND properties = ['entity_id']
-              AND type <> 'FULLTEXT'
+            SHOW INDEXES
+            YIELD name, type, entityType, labelsOrTypes, properties, owningConstraint
+            WHERE entityType = 'NODE' AND labelsOrTypes = [$label]
+              AND properties = ['entity_id'] AND type <> 'FULLTEXT'
             RETURN name, owningConstraint
         """
         find_duplicates = f"""
@@ -400,7 +401,11 @@ class Neo4JStorage(BaseGraphStorage):
         last_error: Exception | None = None
         for _ in range(5):
             async with self._driver.session(database=database) as session:
-                result = await session.run(find_indexes, label=workspace_label)
+                # The stored label is the raw one; workspace_label is escaped
+                # for interpolation and differs when the name has a backtick.
+                result = await session.run(
+                    find_indexes, label=self._get_raw_workspace_label()
+                )
                 indexes = await result.data()
                 await result.consume()
                 if any(row["owningConstraint"] for row in indexes):

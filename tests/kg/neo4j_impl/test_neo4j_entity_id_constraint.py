@@ -19,7 +19,9 @@ from lightrag.kg.neo4j_impl import Neo4JStorage
 
 pytestmark = pytest.mark.offline
 
-LABEL = "space1"
+# A backtick is doubled where the label is interpolated and bound as it is.
+WORKSPACE = "spa`ce"
+LABEL = "spa``ce"
 CREATE = (
     f"CREATE CONSTRAINT IF NOT EXISTS FOR (n:`{LABEL}`) REQUIRE n.entity_id IS UNIQUE"
 )
@@ -62,7 +64,9 @@ class _Session:
         driver = self._driver
         statement = " ".join(query.split())
         if statement.startswith("SHOW INDEXES"):
-            assert params == {"label": LABEL}
+            # The catalog holds the raw label, and relationship indexes too.
+            assert params == {"label": WORKSPACE}
+            assert "WHERE entityType = 'NODE' AND labelsOrTypes = [$label]" in statement
             return _Result(driver.indexes)
         if statement.startswith("MATCH"):
             return _Result(driver.duplicates)
@@ -91,7 +95,7 @@ def _storage(driver: _Driver) -> Neo4JStorage:
         namespace="chunk_entity_relation",
         global_config={},
         embedding_func=None,
-        workspace=LABEL,
+        workspace=WORKSPACE,
     )
     storage._driver = driver
     return storage
