@@ -128,6 +128,22 @@ class TestCorpusVersion:
 
         assert await cs.read_corpus_version(kv, "ws") == "the-other-writer"
 
+        # The same holds for a writer of THIS process that finishes while
+        # another one is still publishing: its confirmation is not a query
+        # read, and its token is durable.
+        kv = _ConfigKV()
+        inner = []
+
+        async def overlapping_writer():
+            if not inner:
+                inner.append("started")
+                inner.append(await cs.write_corpus_version(kv, "ws"))
+
+        kv.during_flush = overlapping_writer
+        outer = await cs.write_corpus_version(kv, "ws")
+
+        assert await cs.read_corpus_version(kv, "ws") in {outer, inner[1]}
+
     @pytest.mark.parametrize(
         "row",
         [

@@ -410,6 +410,12 @@ async def read_corpus_version(config: Any, workspace: str) -> str:
             f"configuration record {key!r} is being written by this process; "
             f"its new value is not published yet"
         )
+    return await _read_stored_corpus_version(config, key)
+
+
+async def _read_stored_corpus_version(config: Any, key: str) -> str:
+    """The stored token, without the publication guard: for a writer's own
+    read-back, which runs after its flush and may overlap another writer's."""
     row = await read_config_row_strict(config, key)
     if row is None:
         return CORPUS_VERSION_EMPTY
@@ -469,7 +475,7 @@ async def write_corpus_version(
             _corpus_versions_being_published[publishing] = remaining
         else:
             del _corpus_versions_being_published[publishing]
-    stored = await read_corpus_version(config, workspace)
+    stored = await _read_stored_corpus_version(config, key)
     if stored == CORPUS_VERSION_EMPTY:
         raise ConfigurationStorageError(
             f"the configuration storage holds no corpus version for {key!r} "
