@@ -47,6 +47,7 @@ import lightrag.kg.shared_storage as shared_storage
 from lightrag import LightRAG
 from lightrag import lightrag as lightrag_module
 from lightrag.base import DocStatus
+from lightrag.config_store import UPDATED_BY_ADMIN_WRITE, corpus_version_key
 from lightrag.exceptions import (
     ADMIN_WRITE_PIPELINE_BUSY_PREFIX,
     AdminWriteGateRefusedError,
@@ -1453,6 +1454,15 @@ def _tracking_namespaces(rag) -> list[str]:
     return [rag.entity_chunks.namespace, rag.relation_chunks.namespace]
 
 
+async def _corpus_version_writer(rag) -> str | None:
+    """Who last moved the workspace's corpus version, the record the
+    query-answer cache keys on; ``None`` while nothing has moved it."""
+    row = await rag.configuration_storage.get_by_id_strict(
+        corpus_version_key(rag.workspace)
+    )
+    return None if row is None else row["updated_by"]
+
+
 async def test_a_failed_admin_write_discards_buffered_tracking(rag, _buffered_tracking):
     """A failed write's tracking rows must not stay in a per-process buffer:
     released from the gate, a later flush would publish them over a newer
@@ -1462,6 +1472,9 @@ async def test_a_failed_admin_write_discards_buffered_tracking(rag, _buffered_tr
             raise RuntimeError("boom")
 
     assert _buffered_tracking == _tracking_namespaces(rag)
+    # It may have mutated the graph before it failed, so answers cached
+    # before it are no longer served.
+    assert await _corpus_version_writer(rag) == UPDATED_BY_ADMIN_WRITE
 
 
 async def test_a_cancelled_admin_write_discards_buffered_tracking(
@@ -1484,13 +1497,57 @@ async def test_a_cancelled_admin_write_discards_buffered_tracking(
         await task
 
     assert _buffered_tracking == _tracking_namespaces(rag)
+    # Its mutations were given up at the gate: nothing changed for a query.
+    assert await _corpus_version_writer(rag) is None
 
 
-async def test_a_successful_admin_write_discards_no_tracking(rag, _buffered_tracking):
+async def test_a_successful_admin_write_discards_no_tracking(
+    rag, _buffered_tracking, monkeypatch
+):
+    version_at_drive: list[str | None] = []
+
+    async def _drive(self, workspace):
+        version_at_drive.append(await _corpus_version_writer(self))
+
+    monkeypatch.setattr(LightRAG, "_drive_pipeline_if_deferred", _drive)
+
     async with rag._admin_write_gate("test"):
-        pass
+        # Not while the write is still in flight: a query reading the new
+        # token now would cache an answer built before the write's commit.
+        assert await _corpus_version_writer(rag) is None
 
     assert _buffered_tracking == []
+    # The corpus version moved once the write was out, and BEFORE a deferred
+    # pipeline run could start, so that run does not add its length to how
+    # long the answers cached before the edit stay reachable.
+    assert version_at_drive == [UPDATED_BY_ADMIN_WRITE]
+
+
+@pytest.mark.parametrize("rewrites_neighbour_edges", [False, True])
+@pytest.mark.parametrize("fails", [False, True])
+async def test_an_admin_write_outside_the_full_gate_moves_the_corpus_version(
+    rag, monkeypatch, rewrites_neighbour_edges, fails
+):
+    """Where the storages need no reservation the gate takes the admin lock
+    alone (a rename, a merge, an entity deletion) or nothing at all. The edit
+    changes answers on those backends just the same."""
+    monkeypatch.setattr(rag, "_admin_write_gate_required", lambda: False)
+
+    async def _write():
+        async with rag._admin_write_gate(
+            "test", rewrites_neighbour_edges=rewrites_neighbour_edges
+        ):
+            assert await _corpus_version_writer(rag) is None
+            if fails:
+                raise RuntimeError("boom")
+
+    if fails:
+        with pytest.raises(RuntimeError, match="boom"):
+            await _write()
+    else:
+        await _write()
+
+    assert await _corpus_version_writer(rag) == UPDATED_BY_ADMIN_WRITE
 
 
 async def test_a_refused_admin_write_discards_no_tracking(rag, _buffered_tracking):
@@ -1507,6 +1564,7 @@ async def test_a_refused_admin_write_discards_no_tracking(rag, _buffered_trackin
             status.update({"busy": False, "busy_owner": None})
 
     assert _buffered_tracking == []
+    assert await _corpus_version_writer(rag) is None
 
 
 async def test_an_immediate_tracking_kv_is_never_asked_to_discard(rag, monkeypatch):

@@ -214,6 +214,8 @@ CORPUS_VERSION_EMPTY = ""
 UPDATED_BY_QUERY = "lightrag.query"
 UPDATED_BY_INSERT = "lightrag.pipeline"
 UPDATED_BY_DELETE = "lightrag.delete_document"
+UPDATED_BY_ADMIN_WRITE = "lightrag.admin_graph_write"
+UPDATED_BY_CUSTOM_CHUNKS = "lightrag.insert_custom_chunks"
 _CORPUS_VERSION_SCHEMA = "{token: str (random uuid4 hex; empty is the absent row)}"
 
 CONFIG_KEY_REGISTRY: dict[str, ConfigKeySpec] = {
@@ -258,14 +260,19 @@ CONFIG_KEY_REGISTRY: dict[str, ConfigKeySpec] = {
         schema_version=1,
         schema=_CORPUS_VERSION_SCHEMA,
         # Read by every answer-cache query (before retrieval) and copied by
-        # the migration. Written by the insert pipeline, document deletion,
-        # both clear paths and the migration. Neither clear path deletes it:
+        # the migration. Written by everything that changes what a query
+        # retrieves: the insert pipeline, document deletion, the admin graph
+        # writes, ``ainsert_custom_chunks``, the vector rebuild tool, both
+        # clear paths, and the migration. Neither clear path deletes it:
         # deleting the row would return the workspace to the empty token and
         # make every answer cached before the first write reachable again.
         readers=(UPDATED_BY_QUERY, UPDATED_BY_MIGRATE),
         writers=(
             UPDATED_BY_INSERT,
             UPDATED_BY_DELETE,
+            UPDATED_BY_ADMIN_WRITE,
+            UPDATED_BY_CUSTOM_CHUNKS,
+            UPDATED_BY_REBUILD,
             DELETED_BY_CLEAR_ENDPOINT,
             DELETED_BY_CLEAR_TOOL,
             UPDATED_BY_MIGRATE,

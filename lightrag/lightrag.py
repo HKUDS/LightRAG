@@ -185,6 +185,8 @@ from lightrag.constants import GRAPH_FIELD_SEP, RELATION_NO_EVIDENCE_SOURCE_IDS
 from lightrag.vector_space_gate import StartupEvidence, check_vector_space_at_startup
 from lightrag.config_store import (
     BaselineOrigin,
+    UPDATED_BY_ADMIN_WRITE,
+    UPDATED_BY_CUSTOM_CHUNKS,
     UPDATED_BY_DELETE,
     advance_corpus_version,
     bind_configuration_identity,
@@ -3411,6 +3413,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # discards partial buffers instead of flushing them
         # (failure finalization must not persist partial work).
         op_failed = False
+        # Set once the operation starts writing; read at the exit, after the
+        # flush. A dedup no-op returns before it and changes nothing.
+        corpus_version_due = False
         try:
             # Clean input text without decoding literal HTML escapes (same
             # cleanup as apipeline_enqueue_documents). Ids hash the cleaned
@@ -3797,6 +3802,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                             },
                         )
 
+                corpus_version_due = True
                 try:
                     # Stage 1 (barrier): persist chunks BEFORE extraction.
                     # Extraction records per-chunk LLM cache references
@@ -4131,6 +4137,16 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                             token=token,
                             action=_exit_action,
                         )
+                        # After the flush and before any handed-off run: the
+                        # chunks (and, on a failure, whatever an immediate-
+                        # write backend already committed) change what a
+                        # query retrieves.
+                        if corpus_version_due:
+                            await self._advance_corpus_version(
+                                UPDATED_BY_CUSTOM_CHUNKS,
+                                pipeline_status=pipeline_status,
+                                pipeline_status_lock=pipeline_status_lock,
+                            )
                         if decision == "handoff":
                             # busy is still True (ours); the handoff run takes
                             # over the slot and releases it at its own exit. Pass
@@ -9356,6 +9372,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         * A pipeline start deferred during the hold is driven once on release;
           a cancellation exit gives up the operation's unpublished graph
           mutations. Both are handled below, in the ``except`` and ``finally``.
+        * Every exit after the body ran, a failed one included, moves the
+          workspace's corpus version so answers cached before the edit are
+          not served; a refused or cancelled write does not.
 
         **Accepted residue.** The hold ceiling stops a write by cancelling it,
         and a commit already in flight is allowed to finish, so an operation
@@ -9375,7 +9394,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         """
         gate_required = self._admin_write_gate_required()
         if not gate_required and not rewrites_neighbour_edges:
-            yield
+            async with self._corpus_version_after_admin_write():
+                yield
             return
 
         workspace = self.workspace or ""
@@ -9391,7 +9411,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             # entities each delete the edge the other has just written.
             await self._acquire_admin_lock(admin_lock, operation)
             try:
-                yield
+                async with self._corpus_version_after_admin_write():
+                    yield
             finally:
                 await admin_lock.__aexit__(None, None, None)
             return
@@ -9515,8 +9536,51 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     )
             finally:
                 await admin_lock.__aexit__(None, None, None)
-            if reserved and not cancelled:
-                await self._drive_pipeline_if_deferred(workspace)
+            try:
+                # The write's commit is behind us and the slot is released;
+                # the version moves before a deferred pipeline run starts, so
+                # that run's length is not added to how long the answers
+                # cached before this edit stay reachable. A cancelled write
+                # gave its mutations up above and moves nothing.
+                if entered_body and not cancelled:
+                    await self._advance_corpus_version(UPDATED_BY_ADMIN_WRITE)
+            finally:
+                if reserved and not cancelled:
+                    await self._drive_pipeline_if_deferred(workspace)
+
+    @asynccontextmanager
+    async def _corpus_version_after_admin_write(self):
+        """Move the corpus version once the wrapped admin write has exited.
+
+        For the gate's two exits that hold no reservation. A write that
+        FAILED may have mutated before it failed, so it moves the version
+        too; a cancelled one does not (nothing reports what it left behind,
+        and the next corpus change moves the version anyway).
+        """
+        try:
+            yield
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            await self._advance_corpus_version(UPDATED_BY_ADMIN_WRITE)
+            raise
+        else:
+            await self._advance_corpus_version(UPDATED_BY_ADMIN_WRITE)
+
+    async def _advance_corpus_version(self, source: str, **history: Any) -> bool:
+        """Move this workspace's corpus version; never raises ``Exception``.
+
+        Called from ``finally`` and ``except`` blocks, where a second error
+        would replace the operation's own. The storage is read with
+        ``getattr`` for that reason: an instance whose storages were never
+        built reports a failed write like any other, instead of raising.
+        """
+        return await advance_corpus_version(
+            getattr(self, "configuration_storage", None),
+            self.workspace,
+            source=source,
+            **history,
+        )
 
     def _discard_uncommitted_graph_mutations(self, operation: str) -> None:
         """Give up graph mutations an interrupted admin write left unpublished.

@@ -659,7 +659,7 @@ touches a row, and `tests/config_store/test_config_store.py` pins the lists.
 | `storage_identity` | server | startup, rebuild tool, clear tool, migration | startup (bind), migration (into its target) |
 | `json_shard` | server, JSON snapshots only | startup, rebuild tool, clear tool, migration | startup (registration), migration (into a JSON target); never copied out of JSON |
 | `embedding/entities`, `embedding/relationships`, `embedding/chunks` | workspace | startup, rebuild tool, clear tool, migration | startup (claim), rebuild tool (record), `/documents/clear` and clear tool (delete), migration (copy) |
-| `corpus_version` | workspace | queries, migration | insert pipeline, document deletion, `/documents/clear` and clear tool (rewrite), migration (copy) |
+| `corpus_version` | workspace | queries, migration | insert pipeline, document deletion, admin graph writes, `ainsert_custom_chunks`, rebuild tool, `/documents/clear` and clear tool (rewrite), migration (copy) |
 
 No key is `sensitive` yet. What that flag must *do* is an open item (*Not
 implemented yet*).
@@ -1026,10 +1026,16 @@ this section states the record's own rules.
   point it decides its result) and once per operation: the insert pipeline at the end of a run
   that handed at least one document to processing, whatever the documents'
   final status; a standalone `adelete_by_doc_id`; `background_delete_documents`
-  once per batch (the per-document calls that joined it skip theirs); and both
-  clear paths, whether or not every drop landed. A deletion that **failed**
-  after it could have changed data counts; the exits that delete nothing
-  (not found, not allowed, the recovery-anchor refusal) do not.
+  once per batch (the per-document calls that joined it skip theirs); every
+  admin graph write at the exit of `_admin_write_gate`, on each of its three
+  paths and before a deferred pipeline run is driven; `ainsert_custom_chunks`
+  once it has started writing, after its flush; `lightrag-rebuild-vdb` once
+  per rebuild it started, a failed or interrupted one included (its target is
+  dropped before it is re-embedded) and never for a consistency check; and
+  both clear paths, whether or not every drop landed. A deletion or an
+  admin write that **failed** after it could have changed data counts; the
+  exits that delete nothing (not found, not allowed, the recovery-anchor
+  refusal, a refused or cancelled admin write) do not.
 - **Failure:** a failed write is logged at ERROR and added to the pipeline
   history when one exists, naming `DELETE /documents/query_cache` as the
   remedy. It does not change the operation's own outcome.

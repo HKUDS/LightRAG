@@ -231,17 +231,18 @@ are not versioned.
 | While a run is in progress, queries see partly written state and may cache answers built from it | those answers become unreachable at the run's version write | end of the run |
 | Documents enqueued while a run is busy join it, so under steady ingestion the version moves only when the run ends | answers stale for the length of the run | end of the run |
 | A version write that fails leaves the answers cached before the operation reachable | stale answers, reported loudly | the next corpus change, or `DELETE /documents/query_cache` |
-| A deletion or an insert run that is **cancelled** or whose process dies after it changed data writes no version; so does a deletion whose final flush failed and whose buffered writes land with a later flush | stale answers, not reported by this mechanism (the flush failure is logged) | the retry of that operation, the next corpus change, or the manual route |
-| A version write for an operation that changed nothing (a deletion that failed before its first mutation, a run whose documents all failed before any write) | one generation of answers recomputed needlessly | nothing to heal |
+| A deletion, an insert run, a custom-chunk insert or a rebuild that is **cancelled** or whose process dies after it changed data writes no version (a cancelled admin graph write gives its mutations up at the gate, so it has nothing to report); so does a deletion whose final flush failed and whose buffered writes land with a later flush | stale answers, not reported by this mechanism (the flush failure is logged) | the retry of that operation, the next corpus change, or the manual route |
+| A version write for an operation that changed nothing (a deletion that failed before its first mutation, a run whose documents all failed before any write, an admin graph write refused by its own validation: the gate cannot tell a failure before the first mutation from one after it) | one generation of answers recomputed needlessly | nothing to heal |
 | Unreachable rows accumulate, one generation per corpus change | space, and cached text at rest | `DELETE /documents/query_cache` |
 | A JSON configuration storage is one host's file, and a Redis KV deployment defaults to it. Two hosts sharing such a workspace's data do not share the version | stale answers on the host that did not run the operation | a database configuration storage, which [ServerInstanceContract.md](ServerInstanceContract.md) already requires of servers that share data |
 
-**Operations that change answers and do not move the version yet:** the
-admin graph writes (`acreate_*` / `aedit_*` / `adelete_by_entity` /
-`adelete_by_relation` / `amerge_entities` / `ainsert_custom_kg`),
-`ainsert_custom_chunks`, and `lightrag-rebuild-vdb`. After one of them the
-answers cached before it stay reachable until the next insert run, document
-deletion or clear, or until the manual route is called.
+**Every operation that changes what a query retrieves moves the version:**
+the insert pipeline, document deletion, the admin graph writes (`acreate_*` /
+`aedit_*` / `adelete_by_entity` / `adelete_by_relation` / `amerge_entities` /
+`ainsert_custom_kg`, at the exit of `_admin_write_gate`),
+`ainsert_custom_chunks`, `lightrag-rebuild-vdb` and both clear paths. A new
+writer of the graph, the chunks or the vectors must be added to that list:
+nothing else tells the answer cache that the corpus moved.
 
 ## Deletion rebuild evidence
 
