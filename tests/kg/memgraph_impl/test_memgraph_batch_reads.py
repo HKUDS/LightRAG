@@ -28,6 +28,9 @@ class _FakeResult:
         except StopIteration:
             raise StopAsyncIteration
 
+    async def single(self):
+        return self._records[0] if self._records else None
+
     async def consume(self):
         self.consumed = True
 
@@ -155,18 +158,53 @@ async def test_get_edges_batch_is_one_query_keyed_as_requested():
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("method", "arg"),
-    [("get_nodes_batch", ["A"]), ("get_edges_batch", [{"src": "A", "tgt": "B"}])],
+    [
+        ("get_nodes_batch", (["A"],)),
+        ("get_edges_batch", ([{"src": "A", "tgt": "B"}],)),
+        ("get_ranked_edges_batch", (["A"], 5)),
+    ],
 )
 async def test_batch_read_failure_propagates(method, arg):
     driver = _FakeDriver(run_error=RuntimeError("memgraph down"))
     with pytest.raises(RuntimeError, match="memgraph down"):
-        await getattr(_storage(driver), method)(arg)
+        await getattr(_storage(driver), method)(*arg)
     assert len(driver.runs) == 1
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", ["get_nodes_batch", "get_edges_batch"])
-async def test_empty_batch_issues_no_query(method):
+@pytest.mark.parametrize(
+    ("method", "extra", "expected"),
+    [
+        ("get_nodes_batch", (), {}),
+        ("get_edges_batch", (), {}),
+        ("get_ranked_edges_batch", (5,), ([], 0)),
+    ],
+)
+async def test_empty_batch_issues_no_query(method, extra, expected):
     driver = _FakeDriver()
-    assert await getattr(_storage(driver), method)([]) == {}
+    assert await getattr(_storage(driver), method)([], *extra) == expected
     assert driver.runs == []
+
+
+@pytest.mark.asyncio
+async def test_get_ranked_edges_batch_cuts_in_the_query():
+    driver = _FakeDriver(
+        [{"total": 3, "kept": [["Hub", "Beta", 7], ["Alpha", "Hub", 6]]}]
+    )
+
+    edges, total = await _storage(driver).get_ranked_edges_batch(["Hub"], 2)
+
+    # Only the kept rows come back, each pair re-sorted in Python.
+    assert (edges, total) == ([("Beta", "Hub", 7), ("Alpha", "Hub", 6)], 3)
+    assert len(driver.runs) == 1
+    query, params = driver.runs[0]
+    assert params == {"node_ids": ["Hub"], "limit": 2}
+    # Edges and degrees as get_node_edges and node_degree count them.
+    assert "(n:`test` {entity_id: id})-[]-(m:`test`)" in query
+    # By entity_id, not by vertex: duplicate vertices are one entity, as in
+    # node_degree, so they must not become duplicate rows.
+    assert "THEN n.entity_id ELSE m.entity_id END AS src" in query
+    assert "count { (:`test` {entity_id: src})--() }" in query
+    assert "count { (:`test` {entity_id: tgt})--() }" in query
+    assert "ORDER BY rank DESC, src ASC, tgt ASC" in query
+    assert "edges[..$limit]" in query

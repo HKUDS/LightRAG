@@ -947,6 +947,56 @@ class MemgraphStorage(BaseGraphStorage):
             edges[key] = edge_result
         return edges
 
+    async def get_ranked_edges_batch(
+        self, node_ids: list[str], limit: int | None
+    ) -> tuple[list[tuple[str, str, int]], int]:
+        """Rank and cut in one query; only the kept rows come back.
+
+        Client memory is bounded by ``limit``, and the inherited default's one
+        round trip per seed and two per edge are gone. Edges and degrees count
+        like :meth:`get_node_edges` and :meth:`node_degree`, by ``entity_id``:
+        nothing makes it unique here, and vertices sharing one are one entity.
+        """
+        if not node_ids:
+            return [], 0
+        if self._driver is None:
+            raise RuntimeError(
+                "Memgraph driver is not initialized. Call 'await initialize()' first."
+            )
+        workspace_label = self._get_workspace_label()
+        try:
+            async with self._driver.session(
+                database=self._DATABASE, default_access_mode="READ"
+            ) as session:
+                query = f"""
+                UNWIND $node_ids AS id
+                MATCH (n:`{workspace_label}` {{entity_id: id}})-[]-(m:`{workspace_label}`)
+                WHERE m.entity_id IS NOT NULL
+                WITH DISTINCT
+                    CASE WHEN n.entity_id <= m.entity_id
+                         THEN n.entity_id ELSE m.entity_id END AS src,
+                    CASE WHEN n.entity_id <= m.entity_id
+                         THEN m.entity_id ELSE n.entity_id END AS tgt
+                WITH src, tgt,
+                     count {{ (:`{workspace_label}` {{entity_id: src}})--() }}
+                     + count {{ (:`{workspace_label}` {{entity_id: tgt}})--() }} AS rank
+                ORDER BY rank DESC, src ASC, tgt ASC
+                WITH collect([src, tgt, rank]) AS edges
+                RETURN size(edges) AS total,
+                       CASE WHEN $limit IS NULL THEN edges ELSE edges[..$limit] END AS kept
+                """
+                result = await session.run(query, node_ids=node_ids, limit=limit)
+                record = await result.single()
+                await result.consume()
+        except Exception as e:
+            logger.error(f"[{self.workspace}] Error batch-ranking edges: {str(e)}")
+            raise
+        if record is None:
+            return [], 0
+        # Re-sort each pair in Python: the query compares strings its own way.
+        kept = [(*sorted((src, tgt)), rank) for src, tgt, rank in record["kept"]]
+        return kept, record["total"]
+
     async def upsert_edges_batch(
         self, edges: list[tuple[str, str, dict[str, str]]]
     ) -> None:
