@@ -4630,9 +4630,8 @@ async def extract_entities(
     # The system prompt (and, in JSON mode, the continue prompt) is built
     # solely from context_base, which is fixed for the whole extraction run.
     # Format them once here instead of re-formatting per chunk, and reuse a
-    # precomputed token count for the same strings in the gleaning guard —
-    # the system prompt embeds the multi-thousand-token examples block. The
-    # encodes stay lazy behind the same condition that gates the gleaning
+    # precomputed token count for the same strings in the gleaning guard.
+    # The encodes stay behind the same condition that gates the gleaning
     # guard, so runs with gleaning off never pay them.
     gleaning_precheck = (
         entity_extract_max_gleaning > 0
