@@ -412,14 +412,32 @@ async def test_delete_repairs_graph_before_removing_chunks(tmp_path):
             order.append("text_chunks.delete")
             return await original_chunk_delete(ids)
 
+        original_insert_done = rag._insert_done
+        original_config_upsert = rag.configuration_storage.upsert
+
+        async def spy_insert_done(*args, **kwargs):
+            result = await original_insert_done(*args, **kwargs)
+            order.append("flush")
+            return result
+
+        async def spy_config_upsert(data):
+            order.append("corpus_version")
+            return await original_config_upsert(data)
+
         rag.chunk_entity_relation_graph.remove_nodes = spy_remove_nodes
         rag.text_chunks.delete = spy_chunk_delete
+        rag._insert_done = spy_insert_done
+        rag.configuration_storage.upsert = spy_config_upsert
         version_before_delete = await _corpus_version(rag)
 
         assert (await rag.adelete_by_doc_id(doc_id)).status == "success"
 
         assert await _corpus_version(rag) not in ("", version_before_delete)
         assert order.index("graph.remove_nodes") < order.index("text_chunks.delete")
+        # The version moves AFTER the deletion's last flush: a query reading
+        # the new token earlier would cache an answer built from the snapshot
+        # the flush is about to replace, under the token later queries use.
+        assert order[-2:] == ["flush", "corpus_version"]
         assert all(
             chunk is None for chunk in await rag.text_chunks.get_by_ids(chunk_ids)
         )

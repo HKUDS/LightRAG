@@ -1022,7 +1022,8 @@ this section states the record's own rules.
   `enable_llm_cache` off) does not read it. Migration copies the row
   verbatim.
 - **Writers** all go through `advance_corpus_version`, after their data is
-  committed and once per operation: the insert pipeline at the end of a run
+  committed (for a deletion that means after its final flush, not at the
+  point it decides its result) and once per operation: the insert pipeline at the end of a run
   that handed at least one document to processing, whatever the documents'
   final status; a standalone `adelete_by_doc_id`; `background_delete_documents`
   once per batch (the per-document calls that joined it skip theirs); and both

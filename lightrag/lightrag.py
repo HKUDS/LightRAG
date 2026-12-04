@@ -8476,20 +8476,14 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         doc_status_data: dict[str, Any] | None = None
         file_path: str | None = None
 
-        async def _move_corpus_version() -> None:
-            # Once per standalone deletion, after its last commit -- and after
-            # a FAILED one too, which may have removed chunks or rewritten the
-            # graph before it failed (the insert run moves the version on the
-            # same grounds). A deletion that joined a batch leaves the one
-            # write to the batch's own exit.
-            if we_acquired_pipeline:
-                await advance_corpus_version(
-                    self.configuration_storage,
-                    self.workspace,
-                    source=UPDATED_BY_DELETE,
-                    pipeline_status=pipeline_status,
-                    pipeline_status_lock=pipeline_status_lock,
-                )
+        # Set by the exits after which cached answers must not be served: a
+        # completed deletion, and a FAILED one, which may have removed chunks
+        # or rewritten the graph before it failed (the insert run moves the
+        # version on the same grounds). The write itself waits for the final
+        # flush in the ``finally`` below: a query that read the new token
+        # before that flush would cache an answer built from the old snapshot
+        # under it.
+        corpus_version_due = False
 
         # Acquire (or join a batch delete) INSIDE the same handoff-aware
         # try/finally as the deletion itself: any escape after the slot is
@@ -8753,7 +8747,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     append_pipeline_history(pipeline_status, log_message)
 
                 deletion_fully_completed = True
-                await _move_corpus_version()
+                corpus_version_due = True
                 return DeletionResult(
                     status="success",
                     doc_id=doc_id,
@@ -8943,7 +8937,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 raise Exception(f"Failed to delete document and status: {e}") from e
 
             deletion_fully_completed = True
-            await _move_corpus_version()
+            corpus_version_due = True
             return DeletionResult(
                 status="success",
                 doc_id=doc_id,
@@ -9014,7 +9008,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     f"{error_message}. Additionally, failed to persist retry state: "
                     f"{status_update_error}. Manual cleanup may be required."
                 )
-            await _move_corpus_version()
+            corpus_version_due = True
             return DeletionResult(
                 status="fail",
                 doc_id=doc_id,
@@ -9125,6 +9119,17 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 else:
                     logger.debug(
                         f"No deletion operations were started for document {doc_id}, skipping persistence"
+                    )
+
+                # After the flush, still inside the slot. A deletion that
+                # joined a batch leaves the one write to the batch's exit.
+                if corpus_version_due and we_acquired_pipeline:
+                    await advance_corpus_version(
+                        self.configuration_storage,
+                        self.workspace,
+                        source=UPDATED_BY_DELETE,
+                        pipeline_status=pipeline_status,
+                        pipeline_status_lock=pipeline_status_lock,
                     )
             finally:
                 # Exit the slot even if the flush above was cancelled or
