@@ -1137,21 +1137,21 @@ async def test_graph_query_helpers(storage):
 
 
 # A vertex outside the workspace label, which ``drop()`` therefore leaves behind.
-_FOREIGN_LABEL = "lightrag_test_foreign"
-# Neither makes entity_id unique: both index it without a constraint.
-_CYPHER_BACKENDS = ("MemgraphStorage", "Neo4JStorage")
+_MEMGRAPH_FOREIGN_LABEL = "lightrag_test_foreign"
 
 
-async def _remove_foreign_vertex(storage) -> None:
-    if type(storage).__name__ not in _CYPHER_BACKENDS:
+async def _remove_memgraph_foreign(storage) -> None:
+    if type(storage).__name__ != "MemgraphStorage":
         return
     async with storage._driver.session(database=storage._DATABASE) as session:
-        result = await session.run(f"MATCH (n:`{_FOREIGN_LABEL}`) DETACH DELETE n")
+        result = await session.run(
+            f"MATCH (n:`{_MEMGRAPH_FOREIGN_LABEL}`) DETACH DELETE n"
+        )
         await result.consume()
 
 
-async def _add_duplicate_vertices(storage, label: str) -> None:
-    """Shapes only raw Cypher can build: nothing in Memgraph or Neo4j makes ``entity_id``
+async def _add_memgraph_duplicates(storage, label: str) -> None:
+    """Shapes only raw Cypher can build: nothing in Memgraph makes ``entity_id``
     unique or forbids a second edge between two nodes, and the scalar reads
     already tolerate both."""
     async with storage._driver.session(database=storage._DATABASE) as session:
@@ -1162,7 +1162,7 @@ async def _add_duplicate_vertices(storage, label: str) -> None:
             CREATE (twin)-[:DIRECTED {{weight: 1.0}}]->(leaf)
             CREATE (hub)-[:DIRECTED {{weight: 1.0}}]->(twin)
             CREATE (leaf)-[:DIRECTED {{weight: 2.0}}]->(hub)
-            CREATE (twin)-[:DIRECTED]->(:`{_FOREIGN_LABEL}` {{entity_id: 'Foreign'}})
+            CREATE (twin)-[:DIRECTED]->(:`{_MEMGRAPH_FOREIGN_LABEL}` {{entity_id: 'Foreign'}})
             CREATE (twin)-[:DIRECTED]->(:`{label}` {{name: 'no entity_id'}})
             """
         )
@@ -1174,9 +1174,9 @@ _BATCH_LEAVES = [f"Leaf{i:02d}" for i in range(40)]
 
 
 async def _build_batch_read_graph(storage) -> None:
-    """A hub with 40 leaves, an isolated node and non-ASCII names; on Memgraph and Neo4j
-    also the duplicates of ``_add_duplicate_vertices``, so the caller must run
-    ``_remove_foreign_vertex`` when it is done.
+    """A hub with 40 leaves, an isolated node and non-ASCII names; on Memgraph
+    also the duplicates of ``_add_memgraph_duplicates``, so the caller must run
+    ``_remove_memgraph_foreign`` when it is done.
 
     No self-loop: its degree is not contracted (``BaseGraphStorage.node_degree``),
     so a backend's scalar and batch degree may differ on one."""
@@ -1209,8 +1209,8 @@ async def _build_batch_read_graph(storage) -> None:
                 "source_id": "chunk-1",
             },
         )
-    if type(storage).__name__ in _CYPHER_BACKENDS:
-        await _add_duplicate_vertices(storage, storage._get_workspace_label())
+    if type(storage).__name__ == "MemgraphStorage":
+        await _add_memgraph_duplicates(storage, storage._get_workspace_label())
 
 
 @pytest.mark.integration
@@ -1305,7 +1305,7 @@ async def test_graph_batch_reads_match_scalar_reads(storage):
     except Exception as e:
         _report_and_reraise(e)
     finally:
-        await _remove_foreign_vertex(storage)
+        await _remove_memgraph_foreign(storage)
 
 
 @pytest.mark.integration
@@ -1377,7 +1377,7 @@ async def test_graph_ranked_edges_batch_matches_scalar_ranking(storage, bounded)
     except Exception as e:
         _report_and_reraise(e)
     finally:
-        await _remove_foreign_vertex(storage)
+        await _remove_memgraph_foreign(storage)
 
 
 @pytest.mark.integration

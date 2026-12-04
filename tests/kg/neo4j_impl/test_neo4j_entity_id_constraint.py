@@ -1,0 +1,171 @@
+"""``Neo4JStorage`` holds a uniqueness constraint on ``entity_id`` or refuses to start.
+
+The graph reads assume one vertex per ``entity_id``. Nothing enforced that
+before: the property had a plain index only. ``_ensure_entity_id_unique`` runs
+at startup, replaces that index with the constraint, and raises
+``GraphEntityIdNotUniqueError`` when the workspace already holds duplicates.
+Runs without a live Neo4j, on a scripted driver.
+
+Considered ``test_neo4j_initialize_connection.py``: its fake answers every
+query with no rows and fails by database, while these cases need rows per
+statement and a failure on a chosen attempt.
+"""
+
+import pytest
+from neo4j.exceptions import ClientError, TransientError
+
+from lightrag.exceptions import GraphEntityIdNotUniqueError
+from lightrag.kg.neo4j_impl import Neo4JStorage
+
+pytestmark = pytest.mark.offline
+
+LABEL = "space1"
+CREATE = (
+    f"CREATE CONSTRAINT IF NOT EXISTS FOR (n:`{LABEL}`) REQUIRE n.entity_id IS UNIQUE"
+)
+LEGACY_INDEX = {"name": "index_d67f1fa5", "owningConstraint": None}
+FORBIDDEN = "Neo.ClientError.Security.Forbidden"
+DEADLOCK = "Neo.TransientError.Transaction.DeadlockDetected"
+
+
+def _coded(base, code):
+    class _Coded(base):
+        @property
+        def code(self):
+            return code
+
+    return _Coded(code)
+
+
+class _Result:
+    def __init__(self, rows):
+        self._rows = rows
+
+    async def data(self):
+        return self._rows
+
+    async def consume(self):
+        return None
+
+
+class _Session:
+    def __init__(self, driver):
+        self._driver = driver
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+    async def run(self, query, **params):
+        driver = self._driver
+        statement = " ".join(query.split())
+        if statement.startswith("SHOW INDEXES"):
+            assert params == {"label": LABEL}
+            return _Result(driver.indexes)
+        if statement.startswith("MATCH"):
+            return _Result(driver.duplicates)
+        driver.writes.append(statement)
+        if statement.startswith("CREATE CONSTRAINT") and driver.create_errors:
+            error = driver.create_errors.pop(0)
+            if error is not None:
+                raise error
+        return _Result([])
+
+
+class _Driver:
+    def __init__(self, indexes=(), duplicates=(), create_errors=()):
+        self.indexes = list(indexes)
+        self.duplicates = list(duplicates)
+        self.create_errors = list(create_errors)
+        self.writes: list[str] = []
+
+    def session(self, **kwargs):
+        assert kwargs == {"database": "neo4j"}
+        return _Session(self)
+
+
+def _storage(driver: _Driver) -> Neo4JStorage:
+    storage = Neo4JStorage(
+        namespace="chunk_entity_relation",
+        global_config={},
+        embedding_func=None,
+        workspace=LABEL,
+    )
+    storage._driver = driver
+    return storage
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("indexes", "expected_writes"),
+    [
+        pytest.param([], [CREATE], id="new-workspace"),
+        # Neo4j refuses the constraint while a plain index is on the property.
+        pytest.param(
+            [LEGACY_INDEX],
+            ["DROP INDEX `index_d67f1fa5` IF EXISTS", CREATE],
+            id="legacy-index",
+        ),
+        pytest.param(
+            [
+                {
+                    "name": "constraint_f341cdef",
+                    "owningConstraint": "constraint_f341cdef",
+                }
+            ],
+            [],
+            id="already-constrained",
+        ),
+    ],
+)
+async def test_the_constraint_replaces_the_plain_index(indexes, expected_writes):
+    driver = _Driver(indexes=indexes, duplicates=[{"total": 0, "sample": []}])
+
+    await _storage(driver)._ensure_entity_id_unique("neo4j", LABEL)
+
+    assert driver.writes == expected_writes
+
+
+@pytest.mark.asyncio
+async def test_duplicates_refuse_the_start_before_anything_changes():
+    driver = _Driver(
+        indexes=[LEGACY_INDEX], duplicates=[{"total": 12, "sample": ["Hub", "Leaf"]}]
+    )
+
+    with pytest.raises(GraphEntityIdNotUniqueError) as exc_info:
+        await _storage(driver)._ensure_entity_id_unique("neo4j", LABEL)
+
+    error = exc_info.value
+    assert (error.total, error.sample, error.workspace_label) == (
+        12,
+        ["Hub", "Leaf"],
+        LABEL,
+    )
+    assert "'Hub', 'Leaf'" in str(error) and "(first 2)" in str(error)
+    # The plain index is still there: the refused workspace stays as it was.
+    assert driver.writes == []
+
+
+@pytest.mark.asyncio
+async def test_a_lost_race_checks_again():
+    """Several instances starting at once collide on the schema change. Seen on
+    a live server: a deadlock on the schema lock, the plain index already
+    dropped, the plain index recreated. Any of them takes the same path."""
+    driver = _Driver(create_errors=[_coded(TransientError, DEADLOCK), None])
+
+    await _storage(driver)._ensure_entity_id_unique("neo4j", LABEL)
+
+    assert driver.writes == [CREATE, CREATE]
+
+
+@pytest.mark.asyncio
+async def test_a_failure_that_persists_is_raised():
+    driver = _Driver(create_errors=[_coded(ClientError, FORBIDDEN)] * 9)
+
+    with pytest.raises(ClientError) as exc_info:
+        await _storage(driver)._ensure_entity_id_unique("neo4j", LABEL)
+
+    assert exc_info.value.code == FORBIDDEN
+    assert driver.writes == [CREATE] * 5

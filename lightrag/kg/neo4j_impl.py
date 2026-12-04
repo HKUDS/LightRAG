@@ -17,6 +17,7 @@ from tenacity import (
 import logging
 from ..utils import logger, parse_bool_setting, validate_workspace
 from ..base import BaseGraphStorage
+from ..exceptions import GraphEntityIdNotUniqueError
 from ..types import KnowledgeGraph, KnowledgeGraphNode, KnowledgeGraphEdge
 from ..kg.shared_storage import get_data_init_lock
 import pipmaster as pm
@@ -352,25 +353,95 @@ class Neo4JStorage(BaseGraphStorage):
 
                 if connected:
                     workspace_label = self._get_workspace_label()
-                    # Create B-Tree index for entity_id for faster lookups
-                    try:
-                        async with self._driver.session(database=database) as session:
-                            await session.run(
-                                f"CREATE INDEX IF NOT EXISTS FOR (n:`{workspace_label}`) ON (n.entity_id)"
-                            )
-                            logger.info(
-                                f"[{self.workspace}] Ensured B-Tree index on entity_id for {workspace_label} in {database}"
-                            )
-                    except Exception as e:
-                        logger.warning(
-                            f"[{self.workspace}] Failed to create B-Tree index: {str(e)}"
-                        )
+                    await self._ensure_entity_id_unique(database, workspace_label)
 
                     # Create full-text index for entity_id for faster text searches
                     await self._create_fulltext_index(
                         self._driver, self._DATABASE, workspace_label
                     )
                     break
+
+    async def _ensure_entity_id_unique(
+        self, database: str | None, workspace_label: str
+    ) -> None:
+        """Hold a uniqueness constraint on ``entity_id`` for this workspace.
+
+        The reads assume one vertex per ``entity_id``; the constraint is what
+        makes that true, also against a concurrent ``MERGE`` and writes from
+        outside LightRAG. Its backing index serves the lookups the plain index
+        served before.
+
+        - Raises ``GraphEntityIdNotUniqueError`` when the workspace already
+          holds duplicates, before anything is changed. Never catch it to
+          continue: the reads would answer wrongly.
+        - A workspace from an older version has a plain index on the same
+          property, which Neo4j requires to be dropped first. Another instance
+          starting at the same moment can recreate it, drop it first or
+          deadlock with this one on the schema lock, so a failed attempt
+          checks again and ends as soon as the constraint is there.
+        - A failure that persists is raised. A start without the constraint
+          is not a degraded start, it is an unguarded one.
+        """
+        find_indexes = """
+            SHOW INDEXES YIELD name, type, labelsOrTypes, properties, owningConstraint
+            WHERE labelsOrTypes = [$label] AND properties = ['entity_id']
+              AND type <> 'FULLTEXT'
+            RETURN name, owningConstraint
+        """
+        find_duplicates = f"""
+            MATCH (n:`{workspace_label}`)
+            WHERE n.entity_id IS NOT NULL
+            WITH n.entity_id AS entity_id, count(*) AS vertices
+            WHERE vertices > 1
+            WITH entity_id ORDER BY entity_id
+            WITH collect(entity_id) AS ids
+            RETURN size(ids) AS total, ids[..10] AS sample
+        """
+        last_error: Exception | None = None
+        for _ in range(5):
+            async with self._driver.session(database=database) as session:
+                result = await session.run(find_indexes, label=workspace_label)
+                indexes = await result.data()
+                await result.consume()
+                if any(row["owningConstraint"] for row in indexes):
+                    return
+
+                result = await session.run(find_duplicates)
+                rows = await result.data()
+                await result.consume()
+                if rows and rows[0]["total"]:
+                    raise GraphEntityIdNotUniqueError(
+                        storage="Neo4JStorage",
+                        workspace_label=workspace_label,
+                        total=rows[0]["total"],
+                        sample=rows[0]["sample"],
+                    )
+
+                try:
+                    for row in indexes:
+                        result = await session.run(
+                            f"DROP INDEX `{row['name']}` IF EXISTS"
+                        )
+                        await result.consume()
+                    result = await session.run(
+                        f"CREATE CONSTRAINT IF NOT EXISTS FOR (n:`{workspace_label}`) "
+                        "REQUIRE n.entity_id IS UNIQUE"
+                    )
+                    await result.consume()
+                except neo4jExceptions.Neo4jError as e:
+                    # Usually a race with another instance doing the same: the
+                    # plain index came back or was already dropped, a duplicate
+                    # was written, or the two deadlocked on the schema lock.
+                    # Look again; a constraint that is there now ends it.
+                    last_error = e
+                    continue
+            logger.info(
+                f"[{self.workspace}] Ensured uniqueness constraint on entity_id "
+                f"for {workspace_label} in {database}"
+            )
+            return
+        assert last_error is not None
+        raise last_error
 
     async def _create_fulltext_index(
         self, driver: AsyncDriver, database: str, workspace_label: str
@@ -709,9 +780,6 @@ class Neo4JStorage(BaseGraphStorage):
             nodes = {}
             async for record in result:
                 entity_id = record["entity_id"]
-                if entity_id in nodes:
-                    # Vertices sharing an entity_id: keep the first, as get_node does.
-                    continue
                 node = record["n"]
                 node_dict = dict(node)
                 # Remove the workspace label if present in a 'labels' property
@@ -728,7 +796,7 @@ class Neo4JStorage(BaseGraphStorage):
     @READ_RETRY
     async def node_degree(self, node_id: str) -> int:
         """Get the degree (number of relationships) of a node with the given label.
-        If multiple nodes have the same label, their degrees are summed.
+        If multiple nodes have the same label, returns the degree of the first node.
         If no node is found, returns 0.
 
         Args:
@@ -785,12 +853,7 @@ class Neo4JStorage(BaseGraphStorage):
         Returns:
             A dictionary mapping each node_id to its degree (number of relationships).
             If a node is not found, its degree will be set to 0.
-
-        Nothing makes ``entity_id`` unique in a workspace. Vertices sharing one
-        are summed, as ``node_degree`` sums them.
         """
-        # A repeated id would be unwound, and so summed, twice.
-        node_ids = list(dict.fromkeys(node_ids))
         workspace_label = self._get_workspace_label()
         async with self._driver.session(
             database=self._DATABASE, default_access_mode="READ"
@@ -798,8 +861,7 @@ class Neo4JStorage(BaseGraphStorage):
             query = f"""
                 UNWIND $node_ids AS id
                 MATCH (n:`{workspace_label}` {{entity_id: id}})
-                WITH id, count {{ (n)--() }} AS vertex_degree
-                RETURN id AS entity_id, sum(vertex_degree) AS degree;
+                RETURN n.entity_id AS entity_id, count {{ (n)--() }} AS degree;
             """
             result = await session.run(query, node_ids=node_ids)
             degrees = {}
@@ -1147,9 +1209,8 @@ class Neo4JStorage(BaseGraphStorage):
     ) -> tuple[list[tuple[str, str, int]], int]:
         """Rank and cut in one query; only the kept rows come back.
 
-        Pairs and degrees go by ``entity_id``, not by vertex: nothing makes it
-        unique in a workspace, and ``rank`` must be what ``edge_degrees_batch``
-        answers for the pair.
+        Deduplicates by vertex and reads each vertex's own degree, which is by
+        entity_id only because ``_ensure_entity_id_unique`` holds at startup.
         """
         workspace_label = self._get_workspace_label()
         async with self._driver.session(
@@ -1159,29 +1220,10 @@ class Neo4JStorage(BaseGraphStorage):
                 UNWIND $node_ids AS id
                 MATCH (n:`{workspace_label}` {{entity_id: id}})--(m:`{workspace_label}`)
                 WITH DISTINCT
-                    CASE WHEN n.entity_id <= m.entity_id
-                         THEN n.entity_id ELSE m.entity_id END AS src,
-                    CASE WHEN n.entity_id <= m.entity_id
-                         THEN m.entity_id ELSE n.entity_id END AS tgt
-                // A neighbour without an entity_id lands in src. Filtered here
-                // and not on m in the MATCH: there the planner starts from an
-                // index scan of every neighbour instead of from the seeds.
-                WITH src, tgt WHERE src IS NOT NULL
-                // A degree is summed over the vertices sharing the entity_id;
-                // count {{ (v)--() }} on a bound vertex reads its stored degree.
-                CALL {{
-                    WITH src
-                    MATCH (v:`{workspace_label}` {{entity_id: src}})
-                    WITH count {{ (v)--() }} AS vertex_degree
-                    RETURN sum(vertex_degree) AS src_degree
-                }}
-                CALL {{
-                    WITH tgt
-                    MATCH (v:`{workspace_label}` {{entity_id: tgt}})
-                    WITH count {{ (v)--() }} AS vertex_degree
-                    RETURN sum(vertex_degree) AS tgt_degree
-                }}
-                WITH src, tgt, src_degree + tgt_degree AS rank
+                    CASE WHEN n.entity_id <= m.entity_id THEN n ELSE m END AS a,
+                    CASE WHEN n.entity_id <= m.entity_id THEN m ELSE n END AS b
+                WITH a.entity_id AS src, b.entity_id AS tgt,
+                     count {{ (a)--() }} + count {{ (b)--() }} AS rank
                 ORDER BY rank DESC, src ASC, tgt ASC
                 WITH collect([src, tgt, rank]) AS edges
                 RETURN size(edges) AS total,

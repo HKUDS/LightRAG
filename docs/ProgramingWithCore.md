@@ -1205,6 +1205,20 @@ export NEO4J_DATABASE="neo4j"  # Required for community edition
 
 LightRAG retries transient `ServiceUnavailable` errors a few times with backoff, but it cannot recover from a database that stays unreachable; the storage call fails after the retries are exhausted.
 
+**One vertex per `entity_id`.** At startup LightRAG creates a uniqueness constraint on `entity_id` for the workspace label (`CREATE CONSTRAINT ... REQUIRE n.entity_id IS UNIQUE`), and the graph reads rely on it. Three consequences:
+
+- The account needs the privilege to create constraints and drop indexes on the database. A workspace created by an older version has a plain index on `entity_id`; the first start with this version drops it and creates the constraint, whose own index serves the same lookups.
+- A workspace that already holds several vertices with one `entity_id` cannot get the constraint, so the instance **refuses to start** (`GraphEntityIdNotUniqueError`) and leaves the workspace as it was. LightRAG's own writes do not produce this state; it comes from writes made outside LightRAG. The message names some of the ids. List them all with the query below, keep one vertex per `entity_id` (move or delete the relationships of the others), then restart.
+
+  ```cypher
+  MATCH (n:`<workspace label>`)
+  WITH n.entity_id AS entity_id, count(*) AS vertices
+  WHERE vertices > 1
+  RETURN entity_id, vertices
+  ```
+
+- Afterwards a write from outside LightRAG that would duplicate an `entity_id` is rejected by Neo4j.
+
 ```python
 from lightrag.utils import setup_logger
 
