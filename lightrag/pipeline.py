@@ -126,6 +126,7 @@ from lightrag.utils import (
     save_to_cache,
     serialize_llm_cache_identity,
     strip_control_characters,
+    EXTRACTION_CACHE_METADATA_KEY,
     LLM_TRUNCATION_METADATA_KEY,
     merge_truncation_metadata,
     TokenLimitTruncationTally,
@@ -5047,6 +5048,10 @@ class _PipelineMixin:
         # terminal transition, where it survives the bounded pipeline-status
         # ring and reaches /documents and the WebUI.
         truncation_tally = TokenLimitTruncationTally()
+        # Document-scoped extraction cache counts (initial + gleaning calls
+        # only; description summaries in merge_nodes_and_edges are not
+        # extraction). Pure observation: nothing gates on these counts.
+        cache_stats: dict[str, int] = {"hits": 0, "misses": 0}
         # Analyze-stage (multimodal VLM/EXTRACT) truncations arrive on the
         # hand-off dict: an accepted-but-truncated analysis feeds a partial
         # description into extraction below, so it belongs in the same
@@ -5062,6 +5067,26 @@ class _PipelineMixin:
                 analyze_truncation, truncation_tally.as_metadata()
             )
             return {LLM_TRUNCATION_METADATA_KEY: merged} if merged else {}
+
+        def extraction_cache_metadata_extra() -> dict[str, Any]:
+            # Absent when no extraction call was attempted (e.g. skip_kg),
+            # following the truncation empty->absent precedent. The key is
+            # per-attempt, so absence also CLEARS a previous attempt's counts.
+            if not (cache_stats["hits"] or cache_stats["misses"]):
+                return {}
+            return {EXTRACTION_CACHE_METADATA_KEY: dict(cache_stats)}
+
+        async def record_extraction_cache_stats() -> None:
+            # Workspace-cumulative aggregate, folded in at every terminal
+            # transition under the pipeline_status namespace lock. Reassign
+            # the whole nested dict: pipeline_status may be a Manager proxy,
+            # so an in-place mutation of a retrieved nested dict would be lost.
+            async with ctx.pipeline_status_lock:
+                totals = ctx.pipeline_status.get("extraction_cache_stats") or {}
+                ctx.pipeline_status["extraction_cache_stats"] = {
+                    "hits": totals.get("hits", 0) + cache_stats["hits"],
+                    "misses": totals.get("misses", 0) + cache_stats["misses"],
+                }
 
         def get_failed_chunk_snapshot() -> tuple[list[str], int]:
             if chunks:
@@ -5789,6 +5814,7 @@ class _PipelineMixin:
                             ctx.pipeline_status,
                             ctx.pipeline_status_lock,
                             truncation_tally=truncation_tally,
+                            cache_stats=cache_stats,
                         )
                     )
                     chunk_results = await entity_relation_task
@@ -5798,6 +5824,7 @@ class _PipelineMixin:
                 pending_tasks = first_stage_tasks + (
                     [entity_relation_task] if entity_relation_task else []
                 )
+                await record_extraction_cache_stats()
                 await self._finalize_doc_failure(
                     ctx=ctx,
                     doc_id=doc_id,
@@ -5825,6 +5852,8 @@ class _PipelineMixin:
                         # A run that truncated and then failed keeps the
                         # evidence: truncation is often why it failed.
                         **truncation_metadata_extra(),
+                        # A failed attempt keeps its own cache counts.
+                        **extraction_cache_metadata_extra(),
                     },
                     pipeline_status=ctx.pipeline_status,
                     pipeline_status_lock=ctx.pipeline_status_lock,
@@ -5898,6 +5927,7 @@ class _PipelineMixin:
                     )
 
                     process_end_time = int(time.time())
+                    await record_extraction_cache_stats()
                     await self._upsert_doc_status_transition(
                         ctx=ctx,
                         doc_id=doc_id,
@@ -5917,6 +5947,7 @@ class _PipelineMixin:
                             # carry-over whitelist, so absence means "this
                             # attempt did not truncate", never "unchanged".
                             **truncation_metadata_extra(),
+                            **extraction_cache_metadata_extra(),
                         },
                         # A PROCESSED document has no purge in flight by
                         # definition, so retire any journal that a resume purge
@@ -5964,6 +5995,7 @@ class _PipelineMixin:
                         logger.error(
                             f"Aborting pipeline batch due to storage flush error: {e}"
                         )
+                    await record_extraction_cache_stats()
                     await self._finalize_doc_failure(
                         ctx=ctx,
                         doc_id=doc_id,
@@ -5980,6 +6012,7 @@ class _PipelineMixin:
                             "process_end_time": int(time.time()),
                             **extraction_meta,
                             **truncation_metadata_extra(),
+                            **extraction_cache_metadata_extra(),
                         },
                         pipeline_status=ctx.pipeline_status,
                         pipeline_status_lock=ctx.pipeline_status_lock,

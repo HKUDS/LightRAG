@@ -27,23 +27,29 @@ class _FakeKVStorage:
 async def test_use_llm_func_with_cache_partitions_cache_by_response_format():
     cache = _FakeKVStorage()
     llm_func = AsyncMock(side_effect=["plain-text", '{"answer":"json"}'])
+    # Two misses, zero hits: the response format partitions the cache, so
+    # neither call is served from it. Unequal counts catch a hits/misses swap.
+    cache_stats = {"hits": 0, "misses": 0}
 
     plain_result, _ = await use_llm_func_with_cache(
         "same prompt",
         llm_func,
         llm_response_cache=cache,
+        cache_stats=cache_stats,
     )
     json_result, _ = await use_llm_func_with_cache(
         "same prompt",
         llm_func,
         llm_response_cache=cache,
         response_format={"type": "json_object"},
+        cache_stats=cache_stats,
     )
 
     assert plain_result == "plain-text"
     assert json_result == '{"answer":"json"}'
     assert llm_func.await_count == 2
     assert len(cache._store) == 2
+    assert cache_stats == {"hits": 0, "misses": 2}
 
 
 @pytest.mark.offline
@@ -435,6 +441,7 @@ async def test_a_cache_hit_reattaches_a_wiped_reference():
     chunks = _FakeChunkKV({"chunk-1": {"content": "c", "llm_cache_list": []}}, writes)
     cache = _RecordingCache(writes)
     llm_func = AsyncMock(return_value="extracted")
+    cache_stats = {"hits": 0, "misses": 0}
 
     # First pass populates both stores.
     await use_llm_func_with_cache(
@@ -443,6 +450,7 @@ async def test_a_cache_hit_reattaches_a_wiped_reference():
         llm_response_cache=cache,
         chunk_id="chunk-1",
         text_chunks_storage=chunks,
+        cache_stats=cache_stats,
     )
     cache_keys = list(cache._store)
     # Stage 1 of a re-ingest replaces the row's business value wholesale.
@@ -454,10 +462,12 @@ async def test_a_cache_hit_reattaches_a_wiped_reference():
         llm_response_cache=cache,
         chunk_id="chunk-1",
         text_chunks_storage=chunks,
+        cache_stats=cache_stats,
     )
 
     assert llm_func.await_count == 1, "second call must be served from cache"
     assert _attached(chunks) == cache_keys
+    assert cache_stats == {"hits": 1, "misses": 1}
 
 
 @pytest.mark.offline

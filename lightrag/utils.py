@@ -6147,6 +6147,11 @@ def empty_length_truncated_hint(
 # doc_status.metadata key holding the per-document truncation summary.
 LLM_TRUNCATION_METADATA_KEY = "llm_truncation"
 
+# doc_status.metadata key holding the per-attempt extraction cache counts,
+# {"hits": int, "misses": int}. Per-attempt like llm_truncation: a retry reset
+# drops it and the new attempt rewrites it, never a sum across attempts.
+EXTRACTION_CACHE_METADATA_KEY = "extraction_cache"
+
 # Cap on the number of affected subjects (chunk ids / entity names) echoed into
 # that metadata entry. The doc_status row is serialized into every documents
 # listing response, so the summary must stay O(1) in document size; the exact
@@ -6473,6 +6478,7 @@ async def use_llm_func_with_cache(
     cache_type: str = "extract",
     chunk_id: str | None = None,
     cache_keys_collector: list = None,
+    cache_stats: dict | None = None,
     response_format: Any | None = None,
     entity_extraction: bool = False,
     llm_cache_identity: Any | None = None,
@@ -6496,6 +6502,10 @@ async def use_llm_func_with_cache(
         chunk_id: Chunk identifier to store in cache
         system_prompt: Optional system prompt sent alongside the user prompt
         cache_keys_collector: Optional list to collect cache keys for batch processing
+        cache_stats: Optional additive accumulator, ``{"hits": int, "misses": int}``
+            (missing keys start at 0). Only the cache-enabled path counts; a miss
+            is counted at branch entry, so a call that raises still counts as an
+            attempted miss. ``None`` leaves behavior unchanged.
         response_format: Structured output control forwarded to the LLM provider.
             Providers translate this to their native structured-output surface
             (OpenAI response_format, Ollama format, Gemini response_mime_type/schema).
@@ -6607,6 +6617,8 @@ async def use_llm_func_with_cache(
             content, timestamp = cached_result
             logger.debug(f"Found cache for {arg_hash}")
             statistic_data["llm_cache"] += 1
+            if cache_stats is not None:
+                cache_stats["hits"] = cache_stats.get("hits", 0) + 1
 
             # Re-attach on a hit. The row predates this call, so ordering is
             # moot here; this is the reprocess self-heal that re-points a
@@ -6621,6 +6633,11 @@ async def use_llm_func_with_cache(
 
             return content, timestamp
         statistic_data["llm_call"] += 1
+        # Count the attempted call HERE, before the await: a call that raises
+        # (e.g. a failed gleaning) still spent a cache miss. Moving this after
+        # a successful return would undercount failed attempts.
+        if cache_stats is not None:
+            cache_stats["misses"] = cache_stats.get("misses", 0) + 1
 
         # Call LLM with sanitized input
         kwargs = {}

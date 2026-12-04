@@ -4769,6 +4769,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         pipeline_status=None,
         pipeline_status_lock=None,
         truncation_tally: TokenLimitTruncationTally | None = None,
+        cache_stats: dict | None = None,
     ) -> list:
         try:
             chunk_results = await extract_entities(
@@ -4779,6 +4780,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 llm_response_cache=self.llm_response_cache,
                 text_chunks_storage=self.text_chunks,
                 truncation_tally=truncation_tally,
+                cache_stats=cache_stats,
             )
             return chunk_results
         except Exception as e:

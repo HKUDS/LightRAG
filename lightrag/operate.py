@@ -4517,6 +4517,7 @@ async def extract_entities(
     llm_response_cache: BaseKVStorage | None = None,
     text_chunks_storage: BaseKVStorage | None = None,
     truncation_tally: TokenLimitTruncationTally | None = None,
+    cache_stats: dict | None = None,
 ) -> list:
     """Extract entities and relations from ``chunks``.
 
@@ -4525,6 +4526,11 @@ async def extract_entities(
     immediately and one aggregate at the end); passing this one additionally
     hands the counts to the pipeline, which stamps them into
     ``doc_status.metadata`` so the condition outlives the bounded status ring.
+
+    ``cache_stats``: optional document-scoped extraction cache accumulator
+    (``{"hits": int, "misses": int}``), threaded into both the initial and the
+    gleaning LLM call. No stage-scoped copy: the increments are await-free on
+    a single event loop, the same argument as ``truncation_tally``.
     """
     # Check for cancellation at the start of entity extraction
     if pipeline_status is not None and pipeline_status_lock is not None:
@@ -4793,6 +4799,7 @@ async def extract_entities(
             on_cache_skipped=_report_cache_skip,
             response_format=({"type": "json_object"} if use_json_extraction else None),
             llm_cache_identity=get_llm_cache_identity(global_config, "extract"),
+            cache_stats=cache_stats,
         )
 
         _report_truncation(final_result, "initial")
@@ -4872,6 +4879,7 @@ async def extract_entities(
                     {"type": "json_object"} if use_json_extraction else None
                 ),
                 llm_cache_identity=get_llm_cache_identity(global_config, "extract"),
+                cache_stats=cache_stats,
             )
 
             _report_truncation(glean_result, "gleaning")

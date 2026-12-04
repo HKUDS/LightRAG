@@ -54,6 +54,7 @@ from lightrag.parser.routing import (
 from lightrag.utils import (
     compute_mdhash_id,
     get_content_summary,
+    EXTRACTION_CACHE_METADATA_KEY,
     LLM_TRUNCATION_METADATA_KEY,
     logger,
     move_file_to_parsed_dir,
@@ -671,6 +672,10 @@ _DOC_STATUS_METADATA_ATTEMPT_KEYS: frozenset[str] = frozenset(
         # output budget must start from a clean slate, and the terminal
         # transition rewrites the key only when the new attempt truncated too.
         LLM_TRUNCATION_METADATA_KEY,
+        # Extraction cache hit/miss counts for THIS attempt, same per-attempt
+        # semantics: a retry reset drops them and the new attempt rewrites
+        # them, never a sum across attempts.
+        EXTRACTION_CACHE_METADATA_KEY,
     }
 )
 
