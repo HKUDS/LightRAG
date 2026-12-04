@@ -1029,7 +1029,10 @@ this section states the record's own rules.
   once per batch (the per-document calls that joined it skip theirs); every
   admin graph write at the exit of `_admin_write_gate`, on each of its three
   paths and before a deferred pipeline run is driven; `ainsert_custom_chunks`
-  once it has started writing, after its flush; `lightrag-rebuild-vdb` once
+  once it has started writing, after its flush, and the scan's rollback of a
+  failed one (`arollback_failed_custom_chunk_patches`) once per sweep that
+  attempted a rollback, since the staged chunks were retrievable until then;
+  `lightrag-rebuild-vdb` once
   per rebuild it started, a failed or interrupted one included (its target is
   dropped before it is re-embedded) and never for a consistency check; and
   both clear paths, whether or not every drop landed. A deletion or an
@@ -1043,6 +1046,9 @@ this section states the record's own rules.
   (`shard_invalid`, an unregistered key) by a version that does not register
   the key. Remove the row from the workspace's snapshot before starting an
   older version on it. Database backends ignore a row they do not read.
+  Removing the row returns the workspace to the empty token, under which
+  answers cached before its first corpus change are keyed; clear the query
+  cache (`DELETE /documents/query_cache`) when upgrading again.
 
 ## Embedding baselines: one per vector target
 

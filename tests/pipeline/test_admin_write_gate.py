@@ -47,7 +47,11 @@ import lightrag.kg.shared_storage as shared_storage
 from lightrag import LightRAG
 from lightrag import lightrag as lightrag_module
 from lightrag.base import DocStatus
-from lightrag.config_store import UPDATED_BY_ADMIN_WRITE, corpus_version_key
+from lightrag.config_store import (
+    CORPUS_VERSION_REMEDY,
+    UPDATED_BY_ADMIN_WRITE,
+    corpus_version_key,
+)
 from lightrag.exceptions import (
     ADMIN_WRITE_PIPELINE_BUSY_PREFIX,
     AdminWriteGateRefusedError,
@@ -1548,6 +1552,26 @@ async def test_an_admin_write_outside_the_full_gate_moves_the_corpus_version(
         await _write()
 
     assert await _corpus_version_writer(rag) == UPDATED_BY_ADMIN_WRITE
+
+
+async def test_a_failed_corpus_version_write_reaches_the_pipeline_history(
+    rag, monkeypatch
+):
+    """The edit is committed, so it still succeeds; but old answers stay
+    reachable, and the operator learns that where the edit's own outcome is
+    shown, with the remedy -- not only in the log."""
+    status, _lock = await _status_handles(rag)
+
+    async def _down(_data):
+        raise RuntimeError("config store down")
+
+    monkeypatch.setattr(rag.configuration_storage, "upsert", _down)
+
+    async with rag._admin_write_gate("test"):
+        pass
+
+    assert await _corpus_version_writer(rag) is None
+    assert [m for m in status["history_messages"] if CORPUS_VERSION_REMEDY in m]
 
 
 async def test_a_refused_admin_write_discards_no_tracking(rag, _buffered_tracking):

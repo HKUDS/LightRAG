@@ -4361,6 +4361,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         rolled_back_count = 0
         failed_count = 0
+        attempted_rollback = False
         rolled_back_sample: list[str] = []
         failed_sample: list[str] = []
         doc_lock_namespace = (
@@ -4369,7 +4370,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         async def _roll_back_batch(doc_ids: list[str]) -> None:
             """Roll back one page's journaled docs, accumulating only counts."""
-            nonlocal rolled_back_count, failed_count
+            nonlocal rolled_back_count, failed_count, attempted_rollback
             for doc_id in doc_ids:
                 async with get_storage_keyed_lock(
                     [doc_id], namespace=doc_lock_namespace, enable_logging=False
@@ -4380,6 +4381,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     journal = doc_status_custom_chunk_patch(row)
                     if journal is None:
                         continue
+                    # A rollback removes staged chunks a query could already
+                    # retrieve, and a failed one may have removed some of them.
+                    attempted_rollback = True
                     try:
                         await self._rollback_one_custom_chunk_patch(
                             doc_id,
@@ -4436,38 +4440,49 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # independent, idempotent unit committed under its own lock, and its
         # journal is gone, so the next scan simply skips it and picks up the
         # rest.
-        page_size = getattr(self, "pipeline_scheduling_page_size", 0)
-        if page_size > 0:
-            position: CursorPosition = CURSOR_START
-            while True:
-                page = await self.doc_status.get_docs_by_statuses_page(
-                    [DocStatus.FAILED, DocStatus.PROCESSING],
-                    limit=page_size,
-                    position=position,
-                    strict=True,
+        try:
+            page_size = getattr(self, "pipeline_scheduling_page_size", 0)
+            if page_size > 0:
+                position: CursorPosition = CURSOR_START
+                while True:
+                    page = await self.doc_status.get_docs_by_statuses_page(
+                        [DocStatus.FAILED, DocStatus.PROCESSING],
+                        limit=page_size,
+                        position=position,
+                        strict=True,
+                    )
+                    await _roll_back_batch(
+                        [
+                            doc_id
+                            for doc_id, record in page.docs.items()
+                            if record.has_custom_chunk_journal
+                        ]
+                    )
+                    if page.next_position is CURSOR_END:
+                        break
+                    position = page.next_position
+            else:
+                # Paging disabled (PIPELINE_SCHEDULING_PAGE_SIZE=0): legacy scan.
+                candidates = await self.doc_status.get_docs_by_statuses(
+                    [DocStatus.FAILED, DocStatus.PROCESSING], strict=True
                 )
                 await _roll_back_batch(
                     [
                         doc_id
-                        for doc_id, record in page.docs.items()
-                        if record.has_custom_chunk_journal
+                        for doc_id, status_doc in candidates.items()
+                        if doc_status_custom_chunk_patch(status_doc) is not None
                     ]
                 )
-                if page.next_position is CURSOR_END:
-                    break
-                position = page.next_position
-        else:
-            # Paging disabled (PIPELINE_SCHEDULING_PAGE_SIZE=0): legacy scan.
-            candidates = await self.doc_status.get_docs_by_statuses(
-                [DocStatus.FAILED, DocStatus.PROCESSING], strict=True
-            )
-            await _roll_back_batch(
-                [
-                    doc_id
-                    for doc_id, status_doc in candidates.items()
-                    if doc_status_custom_chunk_patch(status_doc) is not None
-                ]
-            )
+        finally:
+            # After the last rollback persisted, and also when the sweep
+            # raised part-way: answers cached while the staged chunks were
+            # retrievable must not be served once they are gone.
+            if attempted_rollback:
+                await self._advance_corpus_version(
+                    UPDATED_BY_CUSTOM_CHUNKS,
+                    pipeline_status=pipeline_status,
+                    pipeline_status_lock=pipeline_status_lock,
+                )
 
         return {
             "rolled_back_count": rolled_back_count,
@@ -9543,7 +9558,13 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 # cached before this edit stay reachable. A cancelled write
                 # gave its mutations up above and moves nothing.
                 if entered_body and not cancelled:
-                    await self._advance_corpus_version(UPDATED_BY_ADMIN_WRITE)
+                    await self._advance_corpus_version(
+                        UPDATED_BY_ADMIN_WRITE,
+                        pipeline_status=pipeline_status,
+                        pipeline_status_lock=(
+                            None if pipeline_status is None else pipeline_status_lock
+                        ),
+                    )
             finally:
                 if reserved and not cancelled:
                     await self._drive_pipeline_if_deferred(workspace)
