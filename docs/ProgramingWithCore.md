@@ -1296,6 +1296,8 @@ async def initialize_rag():
     return rag
 ```
 
+**One vertex per `entity_id`.** As with Neo4j above, LightRAG creates a uniqueness constraint on `entity_id` for the workspace label at startup (`CREATE CONSTRAINT ON (n:<label>) ASSERT n.entity_id IS UNIQUE`), next to the index it already created. A workspace that already holds several vertices with one `entity_id` **refuses to start** (`GraphEntityIdNotUniqueError`) and is left as it was; the query shown for Neo4j lists them, and the way out is the same. Without the constraint, two writers adding one new entity at the same moment could each create it.
+
 #### Using Milvus for Vector Storage
 
 Milvus is a high-performance, scalable vector database for production-level vector storage. For full configuration options including index types (HNSW, HNSW_SQ, IVF, DISKANN, etc.) and metric types, see [docs/MilvusConfigurationGuide.md](./MilvusConfigurationGuide.md).
