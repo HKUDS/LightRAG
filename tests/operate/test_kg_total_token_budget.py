@@ -10,6 +10,11 @@ from lightrag import operate
 from lightrag.base import QueryParam
 from lightrag.prompt import PROMPTS
 from lightrag.utils import Tokenizer, TiktokenTokenizer, resolve_user_prompt
+from tests.llm.test_process_chunks_unified_two_stage_truncation import (
+    _RecordingChunksDB,
+    _doc_rows,
+    _seed_of,
+)
 
 pytestmark = pytest.mark.offline
 
@@ -71,7 +76,9 @@ def _prompt_tokens(context, param, config, template=TEMPLATE, response_type=None
     return len(tokenizer.encode(prompt)) + len(tokenizer.encode(QUERY))
 
 
-async def _build(monkeypatch, search, param, config, template=TEMPLATE):
+async def _build(
+    monkeypatch, search, param, config, template=TEMPLATE, text_chunks_db=None
+):
     monkeypatch.setattr(operate, "_perform_kg_search", AsyncMock(return_value=search))
     merge = AsyncMock(return_value=search["vector_chunks"])
     monkeypatch.setattr(operate, "_merge_all_chunks", merge)
@@ -82,7 +89,9 @@ async def _build(monkeypatch, search, param, config, template=TEMPLATE):
         None,
         None,
         None,
-        SimpleNamespace(global_config=config),
+        SimpleNamespace(global_config=config)
+        if text_chunks_db is None
+        else text_chunks_db,
         param,
         system_prompt=template,
     )
@@ -529,3 +538,130 @@ async def test_chunks_that_fit_log_no_budget_warning(lightrag_log_records):
     )
     assert len(raw["data"]["chunks"]) == 1
     assert _no_chunk_room_warnings(lightrag_log_records) == []
+
+
+async def test_kg_expansion_neighbors_drop_first_under_rendered_budget():
+    config = _config()
+    rows = _doc_rows("docA", 5, content=lambda order: "s" if order == 2 else "n")
+    # Tiny content passes the first (content-approx) truncation; the long
+    # unique reference paths are what the rendered fit charges, so trailing
+    # neighbors are the first casualties of the rendered budget.
+    for order in (0, 1, 3, 4):
+        rows[f"docA-chunk-{order:03d}"]["file_path"] = "z" * 300 + f"-{order}.md"
+    db = _RecordingChunksDB(rows)
+    seed = _seed_of(rows, "docA-chunk-002")
+    param = QueryParam(
+        mode="mix",
+        max_total_tokens=10000,
+        enable_rerank=False,
+        chunk_expand_neighbors=2,
+    )
+
+    full_ctx, full_raw = await operate._build_context_str(
+        [], [], [seed], QUERY, param, config, system_prompt=TEMPLATE, text_chunks_db=db
+    )
+    full_ids = [c["chunk_id"] for c in full_raw["data"]["chunks"]]
+    assert full_ids == [
+        "docA-chunk-002",
+        "docA-chunk-000",
+        "docA-chunk-001",
+        "docA-chunk-003",
+        "docA-chunk-004",
+    ]
+    assert any("z" * 300 in r["file_path"] for r in full_raw["data"]["references"])
+
+    tight_param = QueryParam(
+        mode="mix", max_total_tokens=1000, enable_rerank=False, chunk_expand_neighbors=2
+    )
+    tight_ctx, tight_raw = await operate._build_context_str(
+        [],
+        [],
+        [seed],
+        QUERY,
+        tight_param,
+        config,
+        system_prompt=TEMPLATE,
+        text_chunks_db=db,
+    )
+    tight_ids = [c["chunk_id"] for c in tight_raw["data"]["chunks"]]
+    # Neighbors dropped, seeds keep the prefix, rendered budget holds.
+    assert 0 < len(tight_ids) < len(full_ids)
+    assert tight_ids == full_ids[: len(tight_ids)]
+    assert tight_ids[0] == "docA-chunk-002"
+    assert _prompt_tokens(tight_ctx, tight_param, config) <= 1000
+
+
+async def test_expansion_recovers_answer_spanning_adjacent_chunks():
+    config = _config()
+    halves = {
+        0: "The coolant pump failed because",
+        1: "the impeller shaft seized after 4000 hours.",
+        2: "Maintenance logs confirm the bearing wear.",
+    }
+    rows = _doc_rows(
+        "docA", 3, file_path="incident-report.md", content=lambda order: halves[order]
+    )
+    db = _RecordingChunksDB(rows)
+    seed = _seed_of(rows, "docA-chunk-000")
+    param = QueryParam(
+        mode="mix",
+        max_total_tokens=10000,
+        enable_rerank=False,
+        chunk_expand_neighbors=1,
+    )
+
+    ctx, raw = await operate._build_context_str(
+        [], [], [seed], QUERY, param, config, system_prompt=TEMPLATE, text_chunks_db=db
+    )
+
+    # The answer-bearing half lives in the NEXT chunk: expansion brings it in.
+    assert "the impeller shaft seized after 4000 hours." in ctx
+    assert [c["chunk_id"] for c in raw["data"]["chunks"]] == [
+        "docA-chunk-000",
+        "docA-chunk-001",
+    ]
+    assert raw["data"]["references"] == [
+        {"reference_id": "1", "file_path": "incident-report.md"}
+    ]
+
+    off_param = QueryParam(mode="mix", max_total_tokens=10000, enable_rerank=False)
+    off_ctx, off_raw = await operate._build_context_str(
+        [],
+        [],
+        [seed],
+        QUERY,
+        off_param,
+        config,
+        system_prompt=TEMPLATE,
+        text_chunks_db=db,
+    )
+    assert "impeller shaft seized" not in off_ctx
+    assert [c["chunk_id"] for c in off_raw["data"]["chunks"]] == ["docA-chunk-000"]
+
+
+async def test_build_query_context_threads_chunk_storage_into_expansion(monkeypatch):
+    config = _config()
+    rows = _doc_rows("docA", 5)
+    db = _RecordingChunksDB(rows, global_config=config)
+    seed = _seed_of(rows, "docA-chunk-002")
+    search = {
+        **_search([], [], [seed]),
+        "chunk_tracking": {
+            "docA-chunk-002": {"source": "C", "frequency": 1, "order": 1}
+        },
+    }
+    param = QueryParam(
+        mode="mix",
+        max_total_tokens=10000,
+        enable_rerank=False,
+        chunk_expand_neighbors=1,
+    )
+
+    result, _ = await _build(monkeypatch, search, param, config, text_chunks_db=db)
+
+    assert result is not None
+    assert [c["chunk_id"] for c in result.raw_data["data"]["chunks"]] == [
+        "docA-chunk-002",
+        "docA-chunk-001",
+        "docA-chunk-003",
+    ]

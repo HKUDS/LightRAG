@@ -36,6 +36,7 @@ from lightrag.utils import (
     split_string_by_multi_markers,
     acount_tokens,
     atruncate_list_by_token_size,
+    _truncate_section_context,
     run_in_tokenizer_executor,
     compute_args_hash,
     resolve_user_prompt,
@@ -54,6 +55,7 @@ from lightrag.utils import (
     pick_by_weighted_polling,
     pick_by_vector_similarity,
     process_chunks_unified,
+    resolve_chunk_expand_neighbors,
     safe_vdb_operation_with_exception,
     create_prefixed_exception,
     fix_tuple_delimiter_corruption,
@@ -79,7 +81,6 @@ from lightrag.base import (
     QueryContextResult,
 )
 from lightrag.chunk_schema import (
-    HEADING_BREADCRUMB_SEP,
     format_heading_context,
     format_parent_headings,
     strip_internal_multimodal_markup_for_extraction,
@@ -282,54 +283,6 @@ def _finalize_extracted_identifier(
         identifier, DEFAULT_ENTITY_NAME_MAX_LENGTH, chunk_key, identifier_role
     )
     return remove_spaces_next_to_chinese(capped)
-
-
-def _truncate_section_context(
-    heading_path: str,
-    tokenizer: "Tokenizer | None",
-    max_tokens: int,
-) -> str:
-    """Token-budget the `---Section Context---` breadcrumb before injection.
-
-    The breadcrumb is metadata layered on top of the (already chunk-sized)
-    input text, so an unbounded heading chain could push an otherwise-valid
-    chunk past the provider context window. When the path exceeds ``max_tokens``
-    we first collapse it to the **first** level (top-level document location)
-    and the **last/leaf** level (the chunk's own, most-specific section),
-    eliding the middle with ``first → … → leaf``. A token-dense path (emoji /
-    byte-level tokenizers) can still exceed the budget even with one or two
-    levels, so a hard token cap is always applied as a backstop — the returned
-    string is guaranteed to fit ``max_tokens``. ``max_tokens <= 0`` or a missing
-    tokenizer disables the cap.
-    """
-    if not heading_path or tokenizer is None or max_tokens <= 0:
-        return heading_path
-    if len(tokenizer.encode(heading_path)) <= max_tokens:
-        return heading_path
-    levels = heading_path.split(HEADING_BREADCRUMB_SEP)
-    if len(levels) >= 3:
-        heading_path = (
-            f"{levels[0]}{HEADING_BREADCRUMB_SEP}…{HEADING_BREADCRUMB_SEP}{levels[-1]}"
-        )
-    # Backstop: enforce the cap for token-dense short paths (and any collapsed
-    # form that is still over budget). Prefer a trailing ellipsis when it fits,
-    # but re-encode each candidate because custom/BPE tokenizers may tokenize
-    # the suffix differently when it is appended to decoded prefix text.
-    tokens = tokenizer.encode(heading_path)
-    if len(tokens) > max_tokens:
-        ellipsis = "…"
-        ellipsis_token_count = len(tokenizer.encode(ellipsis))
-        if ellipsis_token_count <= max_tokens:
-            for keep in range(max_tokens - ellipsis_token_count, -1, -1):
-                candidate = tokenizer.decode(tokens[:keep]).rstrip() + ellipsis
-                if len(tokenizer.encode(candidate)) <= max_tokens:
-                    return candidate
-        for keep in range(max_tokens, -1, -1):
-            candidate = tokenizer.decode(tokens[:keep]).rstrip()
-            if len(tokenizer.encode(candidate)) <= max_tokens:
-                return candidate
-        return ""
-    return heading_path
 
 
 def _truncate_vdb_content(content: str, global_config: dict, content_label: str) -> str:
@@ -5433,6 +5386,7 @@ async def kg_query(
     keyword_fallback = _kg_keyword_fallback(
         query_param.mode, ll_keywords_str, hl_keywords_str
     )
+    expand_n = resolve_chunk_expand_neighbors(query_param, retrieval_config)
     args_hash = compute_args_hash(
         _ANSWER_CACHE_POLICY_VERSION,
         query_param.mode,
@@ -5480,6 +5434,11 @@ async def kg_query(
         # store's context, so it must miss; every other entry keeps hitting,
         # which is why _ANSWER_CACHE_POLICY_VERSION does not need a bump.
         *(("\n<kg_keyword_fallback>\n", keyword_fallback) if keyword_fallback else ()),
+        # Present only when adjacent-chunk expansion is enabled. A default-off
+        # request builds the identical key tuple, so existing entries keep hitting;
+        # no _ANSWER_CACHE_POLICY_VERSION bump. Read from retrieval_config -- the
+        # same snapshot the expansion consumer reads in this path.
+        *(("\n<kg_adjacent_expansion>\n", expand_n) if expand_n > 0 else ()),
         # Read from `retrieval_config`, the dict the chunk processing reads.
         *_rerank_cache_key(
             context_result.raw_data.get("metadata", {})
@@ -5540,6 +5499,7 @@ async def kg_query(
                 ),
                 "related_chunk_number": related_chunk_number,
                 "kg_chunk_pick_method": kg_chunk_pick_method,
+                "chunk_expand_neighbors": expand_n,
             }
             await save_to_cache(
                 answer_cache_kv,
@@ -6821,6 +6781,7 @@ async def _build_context_str(
     progress_callback: ProgressCallback | None = None,
     system_prompt: str | None = None,
     token_memo: dict[str, int] | None = None,
+    text_chunks_db: BaseKVStorage | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """
     Build the final LLM context string with token processing.
@@ -6828,6 +6789,10 @@ async def _build_context_str(
 
     ``token_memo`` is forwarded to both total-budget fitter calls; see the
     fitter's docstring for the per-request lifetime rule.
+
+    ``text_chunks_db`` is forwarded to ``process_chunks_unified`` for opt-in
+    adjacent-chunk expansion; when None, expansion is skipped. See
+    docs/design/AdjacentChunkExpansionContract.md.
     """
     tokenizer = global_config.get("tokenizer")
     if not tokenizer:
@@ -6969,6 +6934,7 @@ async def _build_context_str(
         chunk_token_limit=available_chunk_tokens,  # Pass dynamic limit
         progress_callback=progress_callback,
         rerank_outcome=rerank_outcome,
+        text_chunks_db=text_chunks_db,
     )
 
     # The reference paths and repeated template slots are part of the total
@@ -7177,6 +7143,7 @@ async def _build_query_context(
         progress_callback=progress_callback,
         system_prompt=system_prompt,
         token_memo=token_memo,
+        text_chunks_db=text_chunks_db,
     )
 
     # A budget failure also returns an empty context, so this covers both.
@@ -8038,6 +8005,7 @@ async def naive_query(
         chunk_token_limit=available_chunk_tokens,  # Pass dynamic limit
         progress_callback=progress_callback,
         rerank_outcome=rerank_outcome,
+        text_chunks_db=text_chunks_db,
     )
     rerank_applied = rerank_outcome.get("applied", False)
 
@@ -8116,6 +8084,7 @@ async def naive_query(
 
     # Handle cache
     answer_cache_kv = _answer_cache_kv(query_param, hashing_kv)
+    expand_n = resolve_chunk_expand_neighbors(query_param, global_config)
     args_hash = compute_args_hash(
         _ANSWER_CACHE_POLICY_VERSION,
         query_param.mode,
@@ -8148,6 +8117,11 @@ async def naive_query(
         # hitting, which is why _ANSWER_CACHE_POLICY_VERSION does not need a
         # bump.
         *(("\n<naive_total_budget>\n",) if budget_dropped_chunks else ()),
+        # Present only when adjacent-chunk expansion is enabled; a default-off
+        # request builds the identical key tuple, so existing entries keep
+        # hitting. Read from the per-call global_config -- the same dict the
+        # expansion consumer reads in this path.
+        *(("\n<naive_adjacent_expansion>\n", expand_n) if expand_n > 0 else ()),
         *(("\n<system_prompt>\n", system_prompt) if system_prompt else ()),
         *_rerank_cache_key(rerank_applied, global_config),
         "\n<llm_identity>\n",
@@ -8195,6 +8169,7 @@ async def naive_query(
                 "enable_content_headings": global_config.get(
                     "enable_content_headings", False
                 ),
+                "chunk_expand_neighbors": expand_n,
             }
             await save_to_cache(
                 answer_cache_kv,

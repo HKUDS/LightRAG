@@ -190,6 +190,15 @@ class QueryParam:
     instructions. Set this to True to take full control of the final text.
     """
 
+    chunk_expand_neighbors: int = 0
+    """Fetch up to N chunks before and after each retrieved chunk, same document.
+
+    0 (default) inherits the server configuration
+    (``LightRAG.chunk_expand_neighbors``); a positive value overrides it for
+    this request. A request cannot force expansion off when the operator
+    configured it on. See docs/design/AdjacentChunkExpansionContract.md.
+    """
+
 
 @dataclass
 class StorageNameSpace(ABC):

@@ -4,6 +4,10 @@ import pytest
 
 from lightrag.base import QueryParam
 from lightrag.utils import apply_rerank_if_enabled, process_chunks_unified
+from tests.llm.test_process_chunks_unified_two_stage_truncation import (
+    _RecordingChunksDB,
+    _doc_rows,
+)
 
 pytestmark = pytest.mark.offline
 
@@ -147,3 +151,61 @@ async def test_negative_top_n_keeps_original_documents_without_calling_rerank():
 
     assert result == documents
     assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_neighbors_survive_rerank_score_filter_and_hard_cap():
+    """Expansion enters AFTER rerank + min_score + chunk_top_k (step 3.5).
+
+    The stubbed reranker must see only the seeds; the chunk the 0.5 cutoff
+    dropped re-enters as its surviving neighbor's adjacent context (unscored,
+    unfiltered), and the appended window is not subject to chunk_top_k=1.
+    """
+    rows = _doc_rows("docA", 4)
+    db = _RecordingChunksDB(rows)
+    calls = []
+
+    async def rerank_func(**kwargs):
+        calls.append(kwargs)
+        return [
+            {"index": 0, "relevance_score": 0.9},
+            {"index": 1, "relevance_score": 0.2},
+            {"index": 2, "relevance_score": 0.8},
+        ]
+
+    seeds = [
+        {
+            "content": f"docA segment {order}",
+            "file_path": "reports/alpha.md",
+            "chunk_id": f"docA-chunk-{order:03d}",
+        }
+        for order in range(3)
+    ]
+    rerank_outcome: dict = {}
+
+    result = await process_chunks_unified(
+        query="query",
+        unique_chunks=seeds,
+        query_param=QueryParam(
+            enable_rerank=True, chunk_top_k=1, chunk_expand_neighbors=1
+        ),
+        global_config={"rerank_model_func": rerank_func, "min_rerank_score": 0.5},
+        rerank_outcome=rerank_outcome,
+        text_chunks_db=db,
+    )
+
+    # The stub actually ran, once, on the three seed contents -- never on a
+    # neighbor. (Record-and-assert, not raise: _rerank_documents swallows
+    # exceptions from the provider call.)
+    assert len(calls) == 1
+    assert calls[0]["documents"] == [f"docA segment {order}" for order in range(3)]
+    assert calls[0]["top_n"] == 1
+    assert rerank_outcome["applied"] is True
+    # Seed 0 (0.9) survived the filter and the cap; seed 1 (0.2) was filtered
+    # and seed 2 (0.8) cap-cut -- yet order 1 is fetched as seed 0's neighbor.
+    assert [c["chunk_id"] for c in result] == ["docA-chunk-000", "docA-chunk-001"]
+    assert result[0]["rerank_score"] == 0.9
+    assert "rerank_score" not in result[1]
+    assert result[1]["content"] == "docA segment 1"
+    # Recovery saw the POST-cap seed list only: expansion ran after the cap.
+    assert db.batches == [["docA-chunk-000"], ["docA-chunk-001"]]

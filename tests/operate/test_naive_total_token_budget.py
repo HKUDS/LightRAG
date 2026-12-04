@@ -18,6 +18,10 @@ import pytest
 from lightrag import operate
 from lightrag.base import QueryParam
 from lightrag.utils import TiktokenTokenizer
+from tests.llm.test_process_chunks_unified_two_stage_truncation import (
+    _RecordingChunksDB,
+    _doc_rows,
+)
 
 pytestmark = pytest.mark.offline
 
@@ -49,6 +53,7 @@ async def _naive_query(
     chunks,
     max_total_tokens,
     system_prompt=None,
+    text_chunks_db=None,
     **param_fields,
 ):
     answer_model = AsyncMock(return_value="answer")
@@ -70,6 +75,7 @@ async def _naive_query(
         param,
         config,
         system_prompt=system_prompt,
+        text_chunks_db=text_chunks_db,
     )
     return result, answer_model
 
@@ -149,3 +155,48 @@ async def test_naive_returns_no_result_when_no_rendered_chunk_fits(
     ]
     assert len(warnings) == 1
     assert "rendered into the prompt" in warnings[0]
+
+
+async def test_naive_expansion_neighbors_drop_first_under_rendered_budget(tokenizer):
+    rows = _doc_rows(
+        "docA", 5, content=lambda order: f"Quarterly evidence number {order}. " * 30
+    )
+    # Long unique reference paths on the neighbors: the rendered fit charges
+    # them beyond the fixed reserve, so trailing neighbors drop first while
+    # the seed (short path) keeps its place.
+    long_path = "/".join(f"archive-{level:03d}" for level in range(150))
+    for order in (0, 1, 3, 4):
+        rows[f"docA-chunk-{order:03d}"]["file_path"] = f"{long_path}-{order}.md"
+    db = _RecordingChunksDB(rows)
+    seed_row = rows["docA-chunk-002"]
+    seed_vdb = [
+        {
+            "id": "docA-chunk-002",
+            "content": seed_row["content"],
+            "file_path": seed_row["file_path"],
+        }
+    ]
+
+    result, model = await _naive_query(
+        tokenizer, seed_vdb, 20000, text_chunks_db=db, chunk_expand_neighbors=2
+    )
+    full_ids = [c["chunk_id"] for c in result.raw_data["data"]["chunks"]]
+    assert full_ids == [
+        "docA-chunk-002",
+        "docA-chunk-000",
+        "docA-chunk-001",
+        "docA-chunk-003",
+        "docA-chunk-004",
+    ]
+    full_prompt = model.await_args.kwargs["system_prompt"]
+    assert rows["docA-chunk-000"]["content"] in full_prompt
+
+    tight_result, tight_model = await _naive_query(
+        tokenizer, seed_vdb, 2000, text_chunks_db=db, chunk_expand_neighbors=2
+    )
+    tight_ids = [c["chunk_id"] for c in tight_result.raw_data["data"]["chunks"]]
+    assert 0 < len(tight_ids) < len(full_ids)
+    assert tight_ids == full_ids[: len(tight_ids)]
+    assert tight_ids[0] == "docA-chunk-002"
+    tight_prompt = tight_model.await_args.kwargs["system_prompt"]
+    assert len(tokenizer.encode(tight_prompt)) + len(tokenizer.encode(QUERY)) <= 2000

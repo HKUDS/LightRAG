@@ -81,6 +81,17 @@ class QueryRequest(BaseModel):
         description="Number of text chunks to retrieve initially from vector search and keep after reranking.",
     )
 
+    chunk_expand_neighbors: Optional[int] = Field(
+        ge=0,
+        default=None,
+        description=(
+            "Fetch up to N chunks before and after each retrieved chunk, "
+            "within the same document. Omit or pass null to inherit the "
+            "server configuration; 0 also inherits it. A positive value "
+            "overrides the server setting for this request."
+        ),
+    )
+
     max_entity_tokens: Optional[int] = Field(
         default=None,
         description="Maximum number of tokens allocated for entity context in unified token control system.",

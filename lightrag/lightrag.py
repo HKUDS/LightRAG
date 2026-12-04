@@ -1614,6 +1614,17 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     See "Relation candidate limit" in docs/ProgramingWithCore.md. Declared at
     the end because field order is public API."""
 
+    chunk_expand_neighbors: int = field(
+        default=get_env_value("CHUNK_EXPAND_NEIGHBORS", 0, int)
+    )
+    """Fetch up to N chunks before and after each retrieved chunk, same document.
+
+    0 (default) disables expansion. A positive
+    ``QueryParam.chunk_expand_neighbors`` overrides this per request; a request
+    value of 0 inherits this setting. See
+    docs/design/AdjacentChunkExpansionContract.md. Declared at the end because
+    field order is public API."""
+
     def _mark_addon_params_dirty(self) -> None:
         self._addon_params_dirty = True
 

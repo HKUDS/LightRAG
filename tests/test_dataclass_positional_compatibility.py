@@ -63,6 +63,10 @@ def test_new_fields_are_appended_after_the_legacy_ones():
     names = [f.name for f in dataclasses.fields(QueryParam)]
     assert "disable_user_prompt_prefix" in names
     assert names.index("disable_user_prompt_prefix") >= len(_LEGACY_POSITIONAL_ORDER)
+    assert "chunk_expand_neighbors" in names
+    assert names.index("chunk_expand_neighbors") > names.index(
+        "disable_user_prompt_prefix"
+    )
 
 
 def test_positional_construction_still_binds_enable_rerank():
@@ -228,6 +232,11 @@ def test_keyword_extraction_json_mode_is_appended_after_every_legacy_field():
     assert params.index("keyword_extraction_json_mode") > params.index(
         "_storages_status"
     )
+
+
+def test_chunk_expand_neighbors_is_appended_after_every_legacy_field():
+    params = _lightrag_init_params()
+    assert params.index("chunk_expand_neighbors") > params.index("_storages_status")
 
 
 def test_lightrag_positional_anchors_did_not_shift():

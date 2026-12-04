@@ -57,6 +57,7 @@ from lightrag.constants import (
     DEFAULT_LOG_FILENAME,
     GRAPH_FIELD_SEP,
     DEFAULT_MAX_TOTAL_TOKENS,
+    DEFAULT_MAX_SECTION_CONTEXT_TOKENS,
     DEFAULT_PROCESSING_PRIORITY,
     DEFAULT_SOURCE_IDS_LIMIT_METHOD,
     VALID_SOURCE_IDS_LIMIT_METHODS,
@@ -70,6 +71,7 @@ from lightrag.constants import (
     DEFAULT_COMPACT_BATCH_LIMIT,
     DEFAULT_QUEUE_STATS_MIN_PUBLISH_INTERVAL,
 )
+from lightrag.chunk_schema import HEADING_BREADCRUMB_SEP, format_parent_headings
 
 # Precompile regex pattern for JSON sanitization (module-level, compiled once)
 _SURROGATE_PATTERN = re.compile(r"[\uD800-\uDFFF\uFFFE\uFFFF]")
@@ -8226,6 +8228,118 @@ def normalize_rerank_result(
     return {"index": index, "relevance_score": score}, None
 
 
+def resolve_chunk_expand_neighbors(query_param: "QueryParam", config: dict) -> int:
+    """Resolve the effective adjacent-chunk expansion count.
+
+    Priority: request > config > 0. The first positive value wins; non-positive
+    values mean off. A request of 0 inherits the config, so a request cannot
+    force expansion off when the operator configured it on. The config dict
+    must be the one the expansion consumer reads in that path. See
+    docs/design/AdjacentChunkExpansionContract.md.
+    """
+    n = getattr(query_param, "chunk_expand_neighbors", 0)
+    if n <= 0:
+        n = config.get("chunk_expand_neighbors", 0)
+    return max(n, 0)
+
+
+async def _expand_adjacent_chunks(
+    unique_chunks: list[dict],
+    expand_n: int,
+    text_chunks_db: "BaseKVStorage",
+    global_config: dict,
+) -> list[dict]:
+    """Append up to ``expand_n`` same-document neighbors after each seed.
+
+    Rules (mechanism and accepted residues:
+    docs/design/AdjacentChunkExpansionContract.md):
+
+    - Seeds keep their list positions; neighbors are appended in seed-rank
+      then offset-ascending order, deduplicated by ``chunk_id`` (first wins).
+    - Only positional keys (``{full_doc_id}-chunk-{order:03d}`` verified
+      against the recovered row) are derivable. Explicit ids, mdhash
+      fallbacks and collision-downgraded keys contribute no neighbors; never
+      pseudo-derive a key for them. A missing row is skipped, not fabricated.
+    - ``global_config`` must be the dict this path's consumer reads: heading
+      parity (``enable_content_headings``) and the tokenizer come from it.
+    - Callers must run this AFTER rerank/score-filter/chunk_top_k and BEFORE
+      token truncation, so neighbors are counted against the chunk budget.
+    """
+    seed_ids = [chunk.get("chunk_id") for chunk in unique_chunks]
+    seed_id_set = {cid for cid in seed_ids if cid}
+    lookup_ids = [cid for cid in seed_ids if cid]
+    recovered = await text_chunks_db.get_by_ids(lookup_ids) if lookup_ids else []
+    rows_by_id = dict(zip(lookup_ids, recovered))
+
+    derived_keys: list[str] = []
+    derived_seen: set[str] = set()
+    expanded_seeds = 0
+    skipped_seeds = 0
+    for chunk in unique_chunks:
+        chunk_id = chunk.get("chunk_id")
+        row = rows_by_id.get(chunk_id) if chunk_id else None
+        order = row.get("chunk_order_index") if isinstance(row, dict) else None
+        full_doc_id = row.get("full_doc_id") if isinstance(row, dict) else None
+        if not isinstance(order, int) or chunk_id != f"{full_doc_id}-chunk-{order:03d}":
+            skipped_seeds += 1
+            continue
+        expanded_seeds += 1
+        for offset in range(-expand_n, expand_n + 1):
+            if offset == 0:
+                continue
+            target = order + offset
+            if target < 0:
+                continue
+            key = f"{full_doc_id}-chunk-{target:03d}"
+            if key in seed_id_set or key in derived_seen:
+                continue
+            derived_seen.add(key)
+            derived_keys.append(key)
+
+    neighbor_rows = (
+        await text_chunks_db.get_by_ids(derived_keys) if derived_keys else []
+    )
+    neighbors: list[dict] = []
+    found_rows: list[tuple[dict, dict]] = []
+    missing_keys = 0
+    for key, row in zip(derived_keys, neighbor_rows):
+        if not isinstance(row, dict):
+            missing_keys += 1
+            continue
+        neighbor = {
+            "content": row["content"],
+            "file_path": row.get("file_path", "unknown_source"),
+            "chunk_id": key,
+        }
+        neighbors.append(neighbor)
+        found_rows.append((row, neighbor))
+
+    # Heading parity with seeds, attached BEFORE token truncation so heading
+    # tokens count against the chunk budget. One executor submission: the
+    # tokenizer is the long-lived shared one (see _attach_content_headings).
+    if found_rows and global_config.get("enable_content_headings", False):
+        tokenizer = global_config.get("tokenizer")
+
+        def _attach_neighbor_headings() -> None:
+            for row, neighbor in found_rows:
+                headings = _truncate_section_context(
+                    format_parent_headings(row),
+                    tokenizer,
+                    DEFAULT_MAX_SECTION_CONTEXT_TOKENS,
+                )
+                if headings:
+                    neighbor["content_headings"] = headings
+
+        await run_in_tokenizer_executor(_attach_neighbor_headings)
+
+    logger.debug(
+        f"Adjacent-chunk expansion: {expanded_seeds} seeds expanded, "
+        f"{skipped_seeds} seeds skipped (non-positional or unrecovered), "
+        f"{len(neighbors)} neighbors fetched, {missing_keys} neighbor keys missing"
+    )
+    return unique_chunks + neighbors
+
+
 async def process_chunks_unified(
     query: str,
     unique_chunks: list[dict],
@@ -8235,6 +8349,7 @@ async def process_chunks_unified(
     chunk_token_limit: int = None,  # Add parameter for dynamic token limit
     progress_callback=None,
     rerank_outcome: dict | None = None,
+    text_chunks_db: "BaseKVStorage | None" = None,
 ) -> list[dict]:
     """
     Unified processing for text chunks: deduplication, chunk_top_k limiting, reranking, and token truncation.
@@ -8252,6 +8367,9 @@ async def process_chunks_unified(
             whether the reranker's order was used. It is False when no chunk
             reached the reranker or the reranker fell back to the input order,
             and the answer cache must key on it (see ``_rerank_cache_key``).
+        text_chunks_db: text_chunks KV handle for opt-in adjacent-chunk
+            expansion. When None, expansion is skipped (documented, not an
+            error). See docs/design/AdjacentChunkExpansionContract.md.
 
     Returns:
         Processed and filtered list of text chunks
@@ -8310,6 +8428,16 @@ async def process_chunks_unified(
             unique_chunks = unique_chunks[: query_param.chunk_top_k]
         logger.debug(
             f"Kept chunk_top-k: {len(unique_chunks)} chunks (deduplicated original: {origin_count})"
+        )
+
+    # 3.5 Opt-in adjacent-chunk expansion: after the seed cap, before token
+    # truncation, so neighbors are never reranked, score-filtered or cap-cut,
+    # and ARE counted against the chunk token budget. Insertion point and
+    # rejected alternatives: docs/design/AdjacentChunkExpansionContract.md.
+    expand_n = resolve_chunk_expand_neighbors(query_param, global_config)
+    if expand_n > 0 and text_chunks_db is not None:
+        unique_chunks = await _expand_adjacent_chunks(
+            unique_chunks, expand_n, text_chunks_db, global_config
         )
 
     # 4. Token-based final truncation
@@ -9020,6 +9148,54 @@ def render_chunks_context_text(chunks_with_reference_ids: list[dict]) -> str:
     return "\n".join(
         json.dumps(text_unit, ensure_ascii=False) for text_unit in chunks_context
     )
+
+
+def _truncate_section_context(
+    heading_path: str,
+    tokenizer: "Tokenizer | None",
+    max_tokens: int,
+) -> str:
+    """Token-budget the `---Section Context---` breadcrumb before injection.
+
+    The breadcrumb is metadata layered on top of the (already chunk-sized)
+    input text, so an unbounded heading chain could push an otherwise-valid
+    chunk past the provider context window. When the path exceeds ``max_tokens``
+    we first collapse it to the **first** level (top-level document location)
+    and the **last/leaf** level (the chunk's own, most-specific section),
+    eliding the middle with ``first → … → leaf``. A token-dense path (emoji /
+    byte-level tokenizers) can still exceed the budget even with one or two
+    levels, so a hard token cap is always applied as a backstop — the returned
+    string is guaranteed to fit ``max_tokens``. ``max_tokens <= 0`` or a missing
+    tokenizer disables the cap.
+    """
+    if not heading_path or tokenizer is None or max_tokens <= 0:
+        return heading_path
+    if len(tokenizer.encode(heading_path)) <= max_tokens:
+        return heading_path
+    levels = heading_path.split(HEADING_BREADCRUMB_SEP)
+    if len(levels) >= 3:
+        heading_path = (
+            f"{levels[0]}{HEADING_BREADCRUMB_SEP}…{HEADING_BREADCRUMB_SEP}{levels[-1]}"
+        )
+    # Backstop: enforce the cap for token-dense short paths (and any collapsed
+    # form that is still over budget). Prefer a trailing ellipsis when it fits,
+    # but re-encode each candidate because custom/BPE tokenizers may tokenize
+    # the suffix differently when it is appended to decoded prefix text.
+    tokens = tokenizer.encode(heading_path)
+    if len(tokens) > max_tokens:
+        ellipsis = "…"
+        ellipsis_token_count = len(tokenizer.encode(ellipsis))
+        if ellipsis_token_count <= max_tokens:
+            for keep in range(max_tokens - ellipsis_token_count, -1, -1):
+                candidate = tokenizer.decode(tokens[:keep]).rstrip() + ellipsis
+                if len(tokenizer.encode(candidate)) <= max_tokens:
+                    return candidate
+        for keep in range(max_tokens, -1, -1):
+            candidate = tokenizer.decode(tokens[:keep]).rstrip()
+            if len(tokenizer.encode(candidate)) <= max_tokens:
+                return candidate
+        return ""
+    return heading_path
 
 
 def _truncate_chunks_for_unified_context(

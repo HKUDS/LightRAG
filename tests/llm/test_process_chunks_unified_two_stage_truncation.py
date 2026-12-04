@@ -47,15 +47,27 @@ def _tok() -> Tokenizer:
     return Tokenizer("char", _CharTokenizer())
 
 
-async def _run(chunks, chunk_token_limit, tokenizer):
-    global_config = {"tokenizer": tokenizer}
-    query_param = QueryParam(enable_rerank=False, chunk_top_k=None)
+async def _run(
+    chunks,
+    chunk_token_limit,
+    tokenizer,
+    *,
+    text_chunks_db=None,
+    config_extra=None,
+    **param_fields,
+):
+    global_config = {"tokenizer": tokenizer, **(config_extra or {})}
+    query_param = QueryParam(enable_rerank=False, chunk_top_k=None, **param_fields)
+    # Forward the storage handle only when given, so callers that predate the
+    # expansion parameter keep exercising the original signature.
+    storage_kwarg = {} if text_chunks_db is None else {"text_chunks_db": text_chunks_db}
     return await process_chunks_unified(
         query="",
         unique_chunks=chunks,
         query_param=query_param,
         global_config=global_config,
         chunk_token_limit=chunk_token_limit,
+        **storage_kwarg,
     )
 
 
@@ -221,3 +233,354 @@ async def test_rerank_filter_emptying_the_list_is_not_a_budget_warning(
     )
     assert result == []
     assert _budget_warnings(lightrag_log_records) == []
+
+
+class _RecordingChunksDB:
+    """text_chunks KV stand-in: stored rows plus recorded get_by_ids batches.
+
+    get_by_ids is positionally aligned with None on miss, like the real
+    backends; the recorded batches prove which lookups actually ran.
+    """
+
+    def __init__(self, rows, global_config=None):
+        self.rows = rows
+        self.global_config = {} if global_config is None else global_config
+        self.batches = []
+
+    async def get_by_ids(self, ids):
+        self.batches.append(list(ids))
+        return [self.rows.get(key) for key in ids]
+
+
+def _doc_rows(doc_id, count, *, file_path="reports/alpha.md", content=None):
+    """Positional rows exactly as ingestion writes them (full_doc_id + order)."""
+    return {
+        f"{doc_id}-chunk-{order:03d}": {
+            "content": content(order) if content else f"{doc_id} segment {order}",
+            "file_path": file_path,
+            "full_doc_id": doc_id,
+            "chunk_order_index": order,
+        }
+        for order in range(count)
+    }
+
+
+def _seed_of(rows, key):
+    row = rows[key]
+    return {"content": row["content"], "file_path": row["file_path"], "chunk_id": key}
+
+
+@pytest.mark.parametrize(
+    "seed_order,expand_n,expected_orders,doc_size",
+    [
+        pytest.param(2, 1, [1, 3], 5, id="plus-minus-one"),
+        pytest.param(2, 2, [0, 1, 3, 4], 5, id="offsets-ascending"),
+        pytest.param(0, 2, [1, 2], 5, id="negative-order-guard"),
+        pytest.param(1, 2, [0, 2, 3], 5, id="partial-negative-guard"),
+        pytest.param(3, 2, [1, 2, 4], 5, id="document-end-miss"),
+        pytest.param(999, 2, [997, 998, 1000, 1001], 1002, id="order-beyond-999"),
+    ],
+)
+async def test_expansion_fetches_positional_neighbors_in_derivation_order(
+    seed_order, expand_n, expected_orders, doc_size
+):
+    rows = _doc_rows("docA", doc_size)
+    # Same orders in another document: derivation must never cross documents.
+    rows.update(_doc_rows("docB", doc_size))
+    db = _RecordingChunksDB(rows)
+    seed_key = f"docA-chunk-{seed_order:03d}"
+
+    result = await _run(
+        [_seed_of(rows, seed_key)],
+        100000,
+        _tok(),
+        text_chunks_db=db,
+        chunk_expand_neighbors=expand_n,
+    )
+
+    expected_keys = [seed_key] + [f"docA-chunk-{o:03d}" for o in expected_orders]
+    assert [c["chunk_id"] for c in result] == expected_keys
+    assert [c["id"] for c in result] == [
+        f"DC{i + 1}" for i in range(len(expected_keys))
+    ]
+    # One recovery batch (the seeds), then ONE neighbor batch in derivation
+    # order -- including keys that miss (document end), proving the miss was
+    # fetched and skipped rather than never attempted.
+    derived_keys = [
+        f"docA-chunk-{seed_order + offset:03d}"
+        for offset in range(-expand_n, expand_n + 1)
+        if offset != 0 and seed_order + offset >= 0
+    ]
+    assert db.batches == [[seed_key], derived_keys]
+    for chunk in result[1:]:
+        assert set(chunk) == {"content", "file_path", "chunk_id", "id"}
+        assert chunk["content"] == rows[chunk["chunk_id"]]["content"]
+        assert chunk["file_path"] == "reports/alpha.md"
+
+
+async def test_expansion_dedups_by_chunk_id_first_wins():
+    rows = _doc_rows("docA", 6)
+    db = _RecordingChunksDB(rows)
+    seeds = [_seed_of(rows, "docA-chunk-001"), _seed_of(rows, "docA-chunk-003")]
+
+    result = await _run(
+        seeds, 100000, _tok(), text_chunks_db=db, chunk_expand_neighbors=2
+    )
+
+    # Seeds keep their rank order; 003 is a seed so never re-added as 001's
+    # neighbor; 002 is derived from 001 (+1) before 003 (-1) and appears once.
+    assert [c["chunk_id"] for c in result] == [
+        "docA-chunk-001",
+        "docA-chunk-003",
+        "docA-chunk-000",
+        "docA-chunk-002",
+        "docA-chunk-004",
+        "docA-chunk-005",
+    ]
+    assert db.batches[1] == [
+        "docA-chunk-000",
+        "docA-chunk-002",
+        "docA-chunk-004",
+        "docA-chunk-005",
+    ]
+
+
+@pytest.mark.parametrize(
+    "chunk_id,order",
+    [
+        pytest.param("docA-custom-section", 0, id="explicit-id"),
+        pytest.param(
+            "chunk-0123456789abcdef0123456789abcdef", None, id="mdhash-fallback"
+        ),
+        pytest.param(
+            "chunk-fedcba9876543210fedcba9876543210", 1, id="collision-downgrade"
+        ),
+    ],
+)
+async def test_non_derivable_seeds_render_without_neighbors(chunk_id, order):
+    rows = _doc_rows("docA", 3)
+    content = f"non-derivable {chunk_id}"
+    rows[chunk_id] = {
+        "content": content,
+        "file_path": "custom.md",
+        "full_doc_id": "docA",
+        "chunk_order_index": order,
+    }
+    if isinstance(order, int):
+        # The positional key a pseudo-derivation would hit exists, with
+        # DIFFERENT content: fetching it would inject an unrelated chunk.
+        assert rows[f"docA-chunk-{order:03d}"]["content"] != content
+    db = _RecordingChunksDB(rows)
+    seed = {"content": content, "file_path": "custom.md", "chunk_id": chunk_id}
+
+    result = await _run(
+        [seed], 100000, _tok(), text_chunks_db=db, chunk_expand_neighbors=2
+    )
+
+    assert [c["chunk_id"] for c in result] == [chunk_id]
+    assert result[0]["content"] == content
+    # Recovery ran (the seed was looked up) and derived NOTHING: no second
+    # batch, so no positional key was ever pseudo-derived for these classes.
+    assert db.batches == [[chunk_id]]
+
+
+@pytest.mark.parametrize("guard", ["missing-row", "falsy-id"])
+async def test_unrecoverable_seeds_render_without_neighbors(guard):
+    rows = _doc_rows("docA", 3)
+    db = _RecordingChunksDB(rows)
+    if guard == "missing-row":
+        # Positional id whose row vanished between retrieval and expansion.
+        seed = {
+            "content": "docA segment 7",
+            "file_path": "reports/alpha.md",
+            "chunk_id": "docA-chunk-007",
+        }
+    else:
+        seed = {"content": "no id", "file_path": "x.md"}
+
+    result = await _run(
+        [seed], 100000, _tok(), text_chunks_db=db, chunk_expand_neighbors=2
+    )
+
+    assert len(result) == 1
+    assert result[0]["content"] == seed["content"]
+    if guard == "missing-row":
+        assert db.batches == [["docA-chunk-007"]]
+
+
+@pytest.mark.parametrize(
+    "param_fields,config_extra,with_db",
+    [
+        pytest.param({}, {}, True, id="default-off"),
+        pytest.param(
+            {"chunk_expand_neighbors": 0},
+            {"chunk_expand_neighbors": 0},
+            True,
+            id="explicit-zero",
+        ),
+        pytest.param({"chunk_expand_neighbors": 2}, {}, False, id="no-storage-handle"),
+    ],
+)
+async def test_expansion_inert_when_off_or_storage_missing(
+    param_fields, config_extra, with_db
+):
+    rows = _doc_rows("docA", 5)
+    db = _RecordingChunksDB(rows)
+
+    result = await _run(
+        [_seed_of(rows, "docA-chunk-002")],
+        100000,
+        _tok(),
+        text_chunks_db=db if with_db else None,
+        config_extra=config_extra,
+        **param_fields,
+    )
+
+    assert [c["chunk_id"] for c in result] == ["docA-chunk-002"]
+    # Default-off pays nothing: not even the recovery lookup runs.
+    assert db.batches == []
+
+
+async def test_config_knob_expands_when_request_is_zero():
+    rows = _doc_rows("docA", 5)
+    db = _RecordingChunksDB(rows)
+
+    result = await _run(
+        [_seed_of(rows, "docA-chunk-002")],
+        100000,
+        _tok(),
+        text_chunks_db=db,
+        config_extra={"chunk_expand_neighbors": 1},
+    )
+
+    assert [c["chunk_id"] for c in result] == [
+        "docA-chunk-002",
+        "docA-chunk-001",
+        "docA-chunk-003",
+    ]
+
+
+@pytest.mark.parametrize(
+    "keep,headings_on",
+    [
+        pytest.param(1, False, id="seed-only"),
+        pytest.param(2, False, id="first-neighbor-fits"),
+        pytest.param(2, True, id="headings-counted"),
+    ],
+)
+async def test_neighbors_count_against_chunk_budget_and_drop_first(keep, headings_on):
+    rows = _doc_rows("docA", 5, content=lambda order: ("S" if order == 2 else "N") * 40)
+    if headings_on:
+        for key, row in rows.items():
+            row["heading"] = {
+                "level": 1,
+                "heading": f"H{key}",
+                "parent_headings": [f"Parent {key}"],
+            }
+    db = _RecordingChunksDB(rows)
+    seed = _seed_of(rows, "docA-chunk-002")
+    config_extra = {"enable_content_headings": True} if headings_on else {}
+
+    full = await _run(
+        [seed],
+        100000,
+        _tok(),
+        text_chunks_db=db,
+        config_extra=config_extra,
+        chunk_expand_neighbors=2,
+    )
+    assert len(full) == 5
+    if headings_on:
+        assert full[1]["content_headings"] == "Parent docA-chunk-000"
+
+    # Independent oracle: the REAL renderer on the exact kept prefix gives the
+    # budget at which exactly that prefix fits -- neighbors included.
+    full_keys = [{k: v for k, v in c.items() if k != "id"} for c in full]
+    _, rendered = generate_reference_list_from_chunks(full_keys[:keep])
+    budget = len(_tok().encode(render_chunks_context_text(rendered)))
+
+    tight = await _run(
+        [seed],
+        budget,
+        _tok(),
+        text_chunks_db=db,
+        config_extra=config_extra,
+        chunk_expand_neighbors=2,
+    )
+    assert [c["chunk_id"] for c in tight] == [c["chunk_id"] for c in full[:keep]]
+
+
+@pytest.mark.parametrize("headings_on", [True, False], ids=["on", "off"])
+async def test_neighbor_headings_match_seed_treatment(headings_on):
+    rows = _doc_rows("docA", 5)
+    rows["docA-chunk-001"]["heading"] = {
+        "level": 2,
+        "heading": "Leaf",
+        "parent_headings": ["Top", "Mid"],
+    }
+    # 40 levels x 8 chars + separators > the 256-token section budget: the
+    # breadcrumb must collapse to first -> ... -> last, exactly as seeds do.
+    deep = [f"Level {i:02d}" for i in range(40)]
+    rows["docA-chunk-003"]["heading"] = {
+        "level": 40,
+        "heading": "Deep leaf",
+        "parent_headings": deep,
+    }
+    db = _RecordingChunksDB(rows)
+    config_extra = {"enable_content_headings": True} if headings_on else {}
+
+    result = await _run(
+        [_seed_of(rows, "docA-chunk-002")],
+        100000,
+        _tok(),
+        text_chunks_db=db,
+        config_extra=config_extra,
+        chunk_expand_neighbors=2,
+    )
+
+    by_id = {c["chunk_id"]: c for c in result}
+    if headings_on:
+        assert by_id["docA-chunk-001"]["content_headings"] == "Top → Mid"
+        assert by_id["docA-chunk-003"]["content_headings"] == "Level 00 → … → Level 39"
+    else:
+        assert all("content_headings" not in c for c in result)
+    # Rows without headings get no field; the helper never touches seeds.
+    assert "content_headings" not in by_id["docA-chunk-000"]
+    assert "content_headings" not in by_id["docA-chunk-002"]
+
+
+async def test_expansion_logs_one_debug_summary(lightrag_caplog):
+    rows = _doc_rows("docA", 4)
+    del rows["docA-chunk-002"]  # a derived key that will miss
+    rows["docA-custom"] = {
+        "content": "explicit",
+        "file_path": "c.md",
+        "full_doc_id": "docA",
+        "chunk_order_index": 0,
+    }
+    db = _RecordingChunksDB(rows)
+    seeds = [
+        _seed_of(rows, "docA-chunk-001"),
+        {"content": "explicit", "file_path": "c.md", "chunk_id": "docA-custom"},
+    ]
+
+    with lightrag_caplog.at_level(logging.DEBUG, logger="lightrag"):
+        result = await _run(
+            seeds, 100000, _tok(), text_chunks_db=db, chunk_expand_neighbors=1
+        )
+
+    assert [c["chunk_id"] for c in result] == [
+        "docA-chunk-001",
+        "docA-custom",
+        "docA-chunk-000",
+    ]
+    summaries = [
+        record.getMessage()
+        for record in lightrag_caplog.records
+        if "Adjacent-chunk expansion" in record.getMessage()
+    ]
+    assert len(summaries) == 1
+    assert "1 seeds expanded" in summaries[0]
+    assert "1 seeds skipped" in summaries[0]
+    assert "1 neighbors fetched" in summaries[0]
+    assert "1 neighbor keys missing" in summaries[0]
