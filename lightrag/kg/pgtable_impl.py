@@ -1542,6 +1542,8 @@ class PGTableGraphStorage(BaseGraphStorage):
         """
         if not node_ids:
             return [], 0
+        # The total rides on the rows, so a zero limit still fetches one.
+        sql_limit = None if limit is None else max(limit, 1)
         rows = await self._fetch(
             """
             WITH pairs AS (
@@ -1586,12 +1588,12 @@ class PGTableGraphStorage(BaseGraphStorage):
             self.workspace,
             self.namespace,
             node_ids,
-            limit,
+            sql_limit,
         )
         if not rows:
             return [], 0
         edges = [(r["src"], r["tgt"], int(r["edge_rank"])) for r in rows]
-        return edges, int(rows[0]["total"])
+        return (edges if limit is None else edges[:limit]), int(rows[0]["total"])
 
     # ------------------------------------------------------------------
     # Write batch overrides — single-roundtrip bulk upserts via unnest
