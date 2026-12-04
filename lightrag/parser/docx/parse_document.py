@@ -686,9 +686,8 @@ class ParagraphRecord:
     full_text_raw: str | None = None  # pre-policy label+text (keeps "\n")
     label: str = ""  # auto-numbering label, if any
     numbering_format: str | None = None  # OOXML provenance; disambiguates ii/xx
-    # ``label`` with its NumberingResolver.SHADOW_DECIMAL_FORMATS
-    # placeholders in decimal: what the smart pass reads in place of the
-    # label (_smart_heading_view). None for a label with no such placeholder.
+    # Alternate rendering for smart heading detection (_smart_heading_view).
+    # None when the resolver uses Word's label for both views.
     shadow_label: str | None = None
     outline_level_raw: int | None = None  # pre-policy outline level
     style_id: str | None = None
@@ -1394,6 +1393,11 @@ def _smart_heading_view(records: list[ParagraphRecord]) -> list[ParagraphRecord]
             replace(
                 rec,
                 text=shadow_text,
+                numbering_format=(
+                    "lowerLetter"
+                    if rec.numbering_format in NumberingResolver.SHADOW_LETTER_FORMATS
+                    else rec.numbering_format
+                ),
                 full_text_raw=_swap_leading_label(
                     rec.full_text_raw, rec.label, rec.shadow_label
                 )

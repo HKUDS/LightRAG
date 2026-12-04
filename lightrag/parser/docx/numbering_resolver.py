@@ -186,6 +186,7 @@ class NumberingResolver:
     SHADOW_DECIMAL_FORMATS = frozenset(
         {"koreanCounting", "koreanDigital", "koreanDigital2", "koreanLegal"}
     )
+    SHADOW_LETTER_FORMATS = frozenset({"ganada", "chosung"})
 
     #: numFmts whose converter renders from 1 upward and degrades to the decimal
     #: string below that, exactly as an over-limit count degrades above the
@@ -739,7 +740,7 @@ class NumberingResolver:
         try:
             lvl_text = levels[ilvl]["lvlText"]
             result = lvl_text
-            # The SHADOW_DECIMAL_FORMATS rendering, built alongside.
+            # The smart-heading rendering, built alongside Word's label.
             shadow = lvl_text
             shadowed = False
             current_is_lgl = levels[ilvl].get("isLgl", False)
@@ -778,6 +779,14 @@ class NumberingResolver:
                     if num_fmt in self.SHADOW_DECIMAL_FORMATS and pos != -1:
                         shadowed = True
                         shadow = shadow.replace(placeholder, str(count))
+                    elif (
+                        num_fmt in self.SHADOW_LETTER_FORMATS
+                        and lvl_text.strip() == f"{placeholder}."
+                        and 1 <= count <= self.LIMITED_DOMAIN_FORMATS["lowerLetter"]
+                    ):
+                        # Preserve the counter across Word's Hangul label cycle.
+                        shadowed = True
+                        shadow = shadow.replace(placeholder, self._to_alpha(count))
                     else:
                         shadow = shadow.replace(placeholder, formatted)
                     result = result.replace(placeholder, formatted)
