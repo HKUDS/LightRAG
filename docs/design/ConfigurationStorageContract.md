@@ -1047,6 +1047,8 @@ this section states the record's own rules.
   query there could file an answer under a token no other process sees yet,
   and that token may land after a racing writer's and outlive its corpus
   change. Such a query bypasses the answer cache like any failed read.
+  A write cancelled mid-flush discards its buffered token before the guard
+  lifts, so it is neither read locally nor replayed at shutdown.
 - **Failure:** a failed write is logged at ERROR and added to the pipeline
   history when one exists, naming `DELETE /documents/query_cache` as the
   remedy. It does not change the operation's own outcome.

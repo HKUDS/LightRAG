@@ -61,6 +61,7 @@ random token moved after every corpus change; an absent row is its empty value.
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import os
 import uuid
@@ -468,9 +469,24 @@ async def write_corpus_version(
                 f"({type(e).__name__}: {e})"
             ) from e
         await flush_configuration_storage(config, f"the corpus version {key!r}")
+    except asyncio.CancelledError:
+        # A cancelled flush skips the cleanup a failed one does, and a
+        # buffering backend would keep the token: readable here once the
+        # guard is gone, and replayed at shutdown over a newer one. Discard
+        # it first (shielded: this exit is already being cancelled).
+        drop = getattr(config, "drop_pending_index_ops", None)
+        if drop is not None:
+            try:
+                await asyncio.shield(drop())
+            except Exception as e:
+                logger.warning(
+                    f"Could not discard the corpus version {key!r} a cancelled "
+                    f"write left buffered ({type(e).__name__}: {e})"
+                )
+        raise
     finally:
-        # A failed flush dropped its buffer, so nothing unpublished is left
-        # for a local read to see either way.
+        # A failed flush dropped its buffer and a cancelled one just did, so
+        # nothing unpublished is left for a local read to see.
         remaining = _corpus_versions_being_published[publishing] - 1
         if remaining:
             _corpus_versions_being_published[publishing] = remaining

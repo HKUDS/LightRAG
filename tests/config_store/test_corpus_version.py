@@ -8,6 +8,8 @@ token alone.
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from lightrag import config_store as cs
@@ -46,6 +48,10 @@ class _ConfigKV:
         self.rows.update(self.pending)
         self.pending.clear()
 
+    async def drop_pending_index_ops(self):
+        self.calls.append(("drop",))
+        self.pending.clear()
+
     async def delete(self, ids):
         for key in ids:
             self.rows.pop(key, None)
@@ -81,9 +87,9 @@ class TestCorpusVersion:
         assert kv.pending == {} and kv.calls.count(("flush",)) == 2
         assert await cs.read_corpus_version(kv, "ws") == second
 
-    @pytest.mark.parametrize("flush_fails", [False, True])
+    @pytest.mark.parametrize("flush", ["lands", "fails", "cancelled"])
     async def test_a_token_being_published_is_unreadable_in_its_own_process(
-        self, flush_fails
+        self, flush
     ):
         """A buffering backend answers a strict read from its unflushed
         writes. A query reading the token then would file its answer under a
@@ -98,17 +104,27 @@ class TestCorpusVersion:
             with pytest.raises(ConfigurationStorageError, match="not published"):
                 await cs.read_corpus_version(kv, "ws")
             seen.append("refused")
-            if flush_fails:
+            if flush == "fails":
                 raise RuntimeError("bulk down")
+            if flush == "cancelled":
+                raise asyncio.CancelledError
 
         kv.during_flush = read_mid_flush
-        if flush_fails:
-            with pytest.raises(ConfigurationStorageError):
-                await cs.write_corpus_version(kv, "ws")
-        else:
+        if flush == "lands":
             await cs.write_corpus_version(kv, "ws")
+        else:
+            with pytest.raises(
+                ConfigurationStorageError
+                if flush == "fails"
+                else asyncio.CancelledError
+            ):
+                await cs.write_corpus_version(kv, "ws")
 
         assert seen == ["theirs", "refused"]
+        # A cancelled flush leaves no token behind in the buffer: it would be
+        # readable here once the guard is gone, and replayed at shutdown.
+        assert (("drop",) in kv.calls) is (flush == "cancelled")
+        assert flush == "fails" or kv.pending == {}
         kv.during_flush = None
         assert isinstance(await cs.read_corpus_version(kv, "ws"), str)
 
