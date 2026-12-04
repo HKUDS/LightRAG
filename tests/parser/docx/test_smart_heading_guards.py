@@ -133,6 +133,12 @@ def test_ennum_dot_ordinal_overrides_any_ner_homophone_label(monkeypatch) -> Non
     assert guardrails.numbering_homophone_reason(multi, "1.2.3 项目说明") == (
         "homophone_ner_entity"
     )
+    # A Korean dot date (the orthography writes "2026. 12. 4.") is the one
+    # dot-ordinal shape that IS a date: the carve-out must not lift its veto.
+    dated = "2026. 12. 4. 정책협의회를 개최하였다."
+    cls_dated = classify_numbering(dated)
+    assert cls_dated is not None and cls_dated.style_key == "EnNum"
+    assert guardrails.numbering_homophone_reason(cls_dated, dated) is not None
 
 
 @requires_models
@@ -221,6 +227,14 @@ def test_mln_ner_veto_quantity_escape(monkeypatch) -> None:
     # rejects it at the structural layer (MLN shape claims it, "%" is not a
     # legal separator, no title after → body).
     assert classify_numbering("7.2.1% 增长率") is None
+
+    # No entity at all (what the en pipeline that Korean routes to returns
+    # for a no-space dot date): the date shape itself keeps the veto.
+    monkeypatch.setattr(nlp, "leading_entity_label", lambda _t: None)
+    dated = "2026.3.15. 기본계획 수립"
+    cls = classify_numbering(dated)
+    assert cls is not None and cls.style_key == "MultiLevelNum"
+    assert guardrails.numbering_homophone_reason(cls, dated) is not None
 
 
 @requires_models
