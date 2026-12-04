@@ -8226,6 +8226,21 @@ def normalize_rerank_result(
     return {"index": index, "relevance_score": score}, None
 
 
+def resolve_chunk_expand_neighbors(query_param: "QueryParam", config: dict) -> int:
+    """Resolve the effective adjacent-chunk expansion count.
+
+    Priority: request > config > 0. The first positive value wins; non-positive
+    values mean off. A request of 0 inherits the config, so a request cannot
+    force expansion off when the operator configured it on. The config dict
+    must be the one the expansion consumer reads in that path. See
+    docs/design/AdjacentChunkExpansionContract.md.
+    """
+    n = getattr(query_param, "chunk_expand_neighbors", 0)
+    if n <= 0:
+        n = config.get("chunk_expand_neighbors", 0)
+    return max(n, 0)
+
+
 async def process_chunks_unified(
     query: str,
     unique_chunks: list[dict],

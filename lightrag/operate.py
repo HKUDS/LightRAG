@@ -54,6 +54,7 @@ from lightrag.utils import (
     pick_by_weighted_polling,
     pick_by_vector_similarity,
     process_chunks_unified,
+    resolve_chunk_expand_neighbors,
     safe_vdb_operation_with_exception,
     create_prefixed_exception,
     fix_tuple_delimiter_corruption,
@@ -5433,6 +5434,7 @@ async def kg_query(
     keyword_fallback = _kg_keyword_fallback(
         query_param.mode, ll_keywords_str, hl_keywords_str
     )
+    expand_n = resolve_chunk_expand_neighbors(query_param, retrieval_config)
     args_hash = compute_args_hash(
         _ANSWER_CACHE_POLICY_VERSION,
         query_param.mode,
@@ -5480,6 +5482,11 @@ async def kg_query(
         # store's context, so it must miss; every other entry keeps hitting,
         # which is why _ANSWER_CACHE_POLICY_VERSION does not need a bump.
         *(("\n<kg_keyword_fallback>\n", keyword_fallback) if keyword_fallback else ()),
+        # Present only when adjacent-chunk expansion is enabled. A default-off
+        # request builds the identical key tuple, so existing entries keep hitting;
+        # no _ANSWER_CACHE_POLICY_VERSION bump. Read from retrieval_config -- the
+        # same snapshot the expansion consumer reads in this path.
+        *(("\n<kg_adjacent_expansion>\n", expand_n) if expand_n > 0 else ()),
         # Read from `retrieval_config`, the dict the chunk processing reads.
         *_rerank_cache_key(
             context_result.raw_data.get("metadata", {})
@@ -5540,6 +5547,7 @@ async def kg_query(
                 ),
                 "related_chunk_number": related_chunk_number,
                 "kg_chunk_pick_method": kg_chunk_pick_method,
+                "chunk_expand_neighbors": expand_n,
             }
             await save_to_cache(
                 answer_cache_kv,
@@ -8116,6 +8124,7 @@ async def naive_query(
 
     # Handle cache
     answer_cache_kv = _answer_cache_kv(query_param, hashing_kv)
+    expand_n = resolve_chunk_expand_neighbors(query_param, global_config)
     args_hash = compute_args_hash(
         _ANSWER_CACHE_POLICY_VERSION,
         query_param.mode,
@@ -8148,6 +8157,11 @@ async def naive_query(
         # hitting, which is why _ANSWER_CACHE_POLICY_VERSION does not need a
         # bump.
         *(("\n<naive_total_budget>\n",) if budget_dropped_chunks else ()),
+        # Present only when adjacent-chunk expansion is enabled; a default-off
+        # request builds the identical key tuple, so existing entries keep
+        # hitting. Read from the per-call global_config -- the same dict the
+        # expansion consumer reads in this path.
+        *(("\n<naive_adjacent_expansion>\n", expand_n) if expand_n > 0 else ()),
         *(("\n<system_prompt>\n", system_prompt) if system_prompt else ()),
         *_rerank_cache_key(rerank_applied, global_config),
         "\n<llm_identity>\n",
@@ -8195,6 +8209,7 @@ async def naive_query(
                 "enable_content_headings": global_config.get(
                     "enable_content_headings", False
                 ),
+                "chunk_expand_neighbors": expand_n,
             }
             await save_to_cache(
                 answer_cache_kv,

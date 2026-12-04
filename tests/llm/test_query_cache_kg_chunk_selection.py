@@ -123,6 +123,14 @@ def stub_query_context(monkeypatch):
         pytest.param(
             "local", {}, "kg_chunk_pick_method", "WEIGHT", "VECTOR", id="pick-method"
         ),
+        # Adjacent-chunk expansion widens the context around every hit, so an
+        # answer cached without it must not be served once it is configured on.
+        pytest.param(
+            "local", {}, "chunk_expand_neighbors", 0, 2, id="kg-adjacent-expansion"
+        ),
+        pytest.param(
+            "naive", {}, "chunk_expand_neighbors", 0, 2, id="naive-adjacent-expansion"
+        ),
         # A reranker reorders and filters the chunks the reference list is
         # numbered from, so turning one on or moving its threshold must miss.
         pytest.param("local", {}, "rerank_model_func", None, _rerank, id="kg-reranker"),
