@@ -198,7 +198,7 @@ EMBEDDING_BINDING_API_KEY=your_voyage_api_key
 
 LightRAG uses symmetric embeddings by default. Query/document asymmetric embeddings are enabled only when `EMBEDDING_ASYMMETRIC=true` is explicitly set.
 
-- Provider task bindings such as `jina`, `gemini`, and `voyageai` use provider parameters (`task` / `task_type` / `input_type`) and should not use query/document prefixes.
+- Provider task bindings such as `jina`, `gemini`, `voyageai`, and `bedrock` (Cohere Embed models only) use provider parameters (`task` / `task_type` / `input_type`) and should not use query/document prefixes.
 - Prefix-based bindings such as `openai`, `azure_openai`, and `ollama` require both `EMBEDDING_QUERY_PREFIX` and `EMBEDDING_DOCUMENT_PREFIX`. Use `NO_PREFIX` for a side that should intentionally have no prefix.
 - Any valid change to asymmetric embedding settings requires clearing existing data and re-indexing files.
 
