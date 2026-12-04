@@ -24,7 +24,7 @@
  * because the busy window was missed entirely) is pinned in
  * documentDeletionProbe.test.ts.
  */
-import { afterAll, afterEach, beforeEach, describe, expect, jest, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, jest, test } from 'bun:test'
 import { act, cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 
@@ -35,6 +35,11 @@ import {
   type PaginatedDocsResponse
 } from '@/api/lightrag'
 import DocumentManager from '@/features/DocumentManager'
+import {
+  captureProcessState,
+  restoreProcessState,
+  type ProcessStateSnapshot
+} from '@/test/processState'
 import { renderWithProviders } from '@/test/render'
 import { useSettingsStore } from '@/stores/settings'
 import { useBackendState } from '@/stores/state'
@@ -198,6 +203,12 @@ const rowFor = (docId: string) => {
   return cell?.closest('tr') ?? null
 }
 
+let backendStateSnapshot: ProcessStateSnapshot
+
+beforeAll(() => {
+  backendStateSnapshot = captureProcessState([useBackendState])
+})
+
 beforeEach(() => {
   resetBackend()
   // The panel now mirrors filter/sort/page into the URL, and the DOM is
@@ -227,6 +238,10 @@ afterEach(() => {
 
 afterAll(() => {
   __setAxiosAdapterForTests(undefined)
+  // The mounted panel runs real health checks against the adapter above, and
+  // their writes (`status`, `apiDocsCapability`, ...) would otherwise reach
+  // whichever file bun happens to evaluate next.
+  restoreProcessState([useBackendState], backendStateSnapshot)
 })
 
 describe('DocumentManager initial list state', () => {

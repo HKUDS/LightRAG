@@ -828,9 +828,9 @@ def _avg_inter_heading_body_chars(
         if cand[0] < i < cand[-1] and i not in admitted:
             rec = records[i]
             if rec.kind == "para":
-                # CJK-weighted (1 Chinese = 3 English), same yardstick as
-                # every other length threshold.
-                body_chars += guardrails.weighted_char_length(rec.text)
+                # CJK-weighted (1 Chinese = 3 English, 1 Hangul syllable = 2);
+                # see guardrails.body_weighted_length.
+                body_chars += guardrails.body_weighted_length(rec.text)
     return body_chars / (len(cand) - 1)
 
 

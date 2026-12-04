@@ -33,6 +33,9 @@ class _FakeResult:
         except StopIteration:
             raise StopAsyncIteration
 
+    async def single(self):
+        return self._records[0] if self._records else None
+
     async def consume(self):
         self.consumed = True
         return None
@@ -116,6 +119,22 @@ async def test_get_node_edges_returns_connected_pairs():
         ("Alpha", "Beta"),
         ("Alpha", "Gamma"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_get_ranked_edges_batch_cuts_in_the_query():
+    storage, calls = _make_storage(
+        [{"total": 3, "kept": [["Hub", "Beta", 7], ["Alpha", "Hub", 7]]}]
+    )
+
+    edges, total = await storage.get_ranked_edges_batch(["Hub"], 2)
+
+    assert (edges, total) == ([("Beta", "Hub", 7), ("Alpha", "Hub", 7)], 3)
+    query, params = calls[0]
+    assert params == {"node_ids": ["Hub"], "limit": 2}
+    assert "count { (a)--() } + count { (b)--() } AS rank" in query
+    assert "ORDER BY rank DESC, src ASC, tgt ASC" in query
+    assert "edges[..$limit]" in query
 
 
 @pytest.mark.asyncio

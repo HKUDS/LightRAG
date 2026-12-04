@@ -7,7 +7,7 @@
  * DocumentManager.test.tsx): the fake backend honours page/filter/sort so a
  * request log and the rendered row order both observe the panel's query.
  */
-import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { act, cleanup, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 
@@ -18,6 +18,11 @@ import {
   type DocumentsRequest
 } from '@/api/lightrag'
 import DocumentManager from '@/features/DocumentManager'
+import {
+  captureProcessState,
+  restoreProcessState,
+  type ProcessStateSnapshot
+} from '@/test/processState'
 import { renderWithProviders } from '@/test/render'
 import { useSettingsStore } from '@/stores/settings'
 import { useBackendState } from '@/stores/state'
@@ -111,6 +116,12 @@ const waitForRows = async () => {
   })
 }
 
+let backendStateSnapshot: ProcessStateSnapshot
+
+beforeAll(() => {
+  backendStateSnapshot = captureProcessState([useBackendState])
+})
+
 beforeEach(() => {
   backend.requests = []
   // The DOM (and its URL) is process-wide: a hash left by another test would
@@ -134,6 +145,9 @@ afterEach(() => {
 
 afterAll(() => {
   __setAxiosAdapterForTests(undefined)
+  // As in `DocumentManager.test.tsx`: the panel's health checks write the
+  // process-wide backend store, which the next test file would inherit.
+  restoreProcessState([useBackendState], backendStateSnapshot)
 })
 
 describe('DocumentManager sortable headers', () => {

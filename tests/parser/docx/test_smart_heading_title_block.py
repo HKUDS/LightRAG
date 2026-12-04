@@ -63,13 +63,35 @@ def _find(records, **kw):
 # ---------------------------------------------------------------------------
 
 
-def test_multi_window_candidate_found() -> None:
+@pytest.mark.parametrize(
+    ("title", "meta", "issuer", "body"),
+    [
+        (
+            "公司数字化转型白皮书",
+            "（2026年版）",
+            "某某咨询公司发布",
+            "正文从这里开始，介绍研究的背景与目标。",
+        ),
+        # A long Korean cover title (59 characters, 42 syllables) is within
+        # the title-line cap of 90 only while a Hangul syllable counts 1
+        # there: at 2 it weighs 101. The spacing measure counting Hangul body
+        # must not change that.
+        (
+            "2024년도 공공기관 기록물 관리 체계 개선과 전자기록 장기보존 전략 수립을 위한 연구용역 최종 결과보고서",
+            "（2024년판）",
+            "한국기록관리연구원 발행",
+            "본문은 여기에서 시작하며 연구의 배경과 목표, 연구 범위와 방법, 추진 일정과 기대 효과를 차례로 자세히 소개합니다.",
+        ),
+    ],
+    ids=["zh", "ko"],
+)
+def test_multi_window_candidate_found(title, meta, issuer, body) -> None:
     records = [
-        _para("公司数字化转型白皮书", size=22.0),  # big main title
-        _para("（2026年版）", size=12.0),  # metadata line, body-sized
+        _para(title, size=22.0),  # big main title
+        _para(meta, size=12.0),  # metadata line, body-sized
         _empty(),
-        _para("某某咨询公司发布", size=12.0),
-        _para("正文从这里开始，介绍研究的背景与目标。", size=12.0),  # strong body
+        _para(issuer, size=12.0),
+        _para(body, size=12.0),  # strong body
     ]
     cands = _find(records)
     assert len(cands) == 1

@@ -1910,34 +1910,48 @@ def test_cb1_body_in_disguise_still_demoted_after_ceiling_raise() -> None:
     )
 
 
-def test_min_inter_heading_chars_env_override(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("heading", "sentence"),
+    [
+        ("正常标题{i}", "这是第{i}段正常长度的正文内容，用来撑起基准字号的统计权重。"),
+        # The same body in Korean must read the same way: not sparse at three
+        # sentences per gap, sparse at two.
+        (
+            "일반 제목{i}",
+            "{i}번째 문단은 기준 글자 크기의 통계 가중치를 채우기 위한 일반 길이의 본문입니다.",
+        ),
+    ],
+    ids=["zh", "ko"],
+)
+def test_min_inter_heading_chars_env_override(monkeypatch, heading, sentence) -> None:
     """DOCX_SMART_MIN_INTER_HEADING_CHARS tunes the sparse-body trigger: a
     document whose inter-heading spacing clears the default 200 trips
     re-estimation once the floor is raised above that spacing."""
-    records: list = []
-    for i in range(4):
-        records.append(_para(f"正常标题{i}", size=16.0))
-        records += _body(3, size=12.0)  # ~250 weighted chars between headings
-    records += _body(40, size=12.0)  # tail body keeps density low
-    indices = list(range(len(records)))
-    fs = document_fs_base(records, indices)
 
-    def _run():
+    def _run(per_gap: int):
+        records: list = []
+        for i in range(4):
+            records.append(_para(heading.format(i=i), size=16.0))
+            records += [_para(sentence.format(i=i), size=12.0) for _ in range(per_gap)]
+        # tail body keeps density low
+        records += [_para(sentence.format(i=i), size=12.0) for i in range(40)]
+        indices = list(range(len(records)))
         return gate_with_cb1(
             records,
             indices,
-            fs_base=fs,
+            fs_base=document_fs_base(records, indices),
             warnings={},
             strong_body=_stub_strong_body,
             numbering_veto=_stub_no_veto,
             caption_veto=_stub_no_caption,
         )
 
-    # Default 200: the gaps are wide enough → not sparse, no re-estimation.
-    assert not _run().cb1_reestimated
+    # Default 200: three sentences per gap are wide enough, two are not.
+    assert not _run(3).cb1_reestimated
+    assert _run(2).cb1_reestimated
     # Raise the floor above the gap width → the same doc now reads as sparse.
     monkeypatch.setenv("DOCX_SMART_MIN_INTER_HEADING_CHARS", "400")
-    assert _run().cb1_reestimated
+    assert _run(3).cb1_reestimated
 
 
 def test_caption_veto_spares_outline_paragraphs() -> None:

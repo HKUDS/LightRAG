@@ -911,6 +911,36 @@ class BaseKVStorage(StorageNameSpace, ABC):
             None
         """
 
+    async def delete_by_cache_types(self, cache_types: set[str]) -> int:
+        """Delete every LLM-cache row of the named types; return how many.
+
+        Only meaningful on the ``llm_response_cache`` namespace. A row matches
+        exactly when ``cache_key_has_type(key, cache_types)`` holds: its key
+        parses as ``{mode}:{cache_type}:{hash}`` with a named type, whatever
+        its mode; a key that does not parse is kept, and an empty set deletes
+        nothing. Rows still buffered in this process count as rows.
+
+        Rules for callers:
+
+        * Never pass a reference-carrying type (``extract``). Those rows are
+          reachable only through a chunk's ``llm_cache_list``, and only the
+          destructive clear may drop them. ``LightRAG.aclear_query_cache`` is
+          the supported entry point and enforces this.
+        * On a deferred backend (``JsonKVStorage``, ``OpenSearchKVStorage``)
+          the delete reaches memory or the buffer only. Commit it through the
+          ordered ``text_chunks`` -> ``llm_response_cache`` pair, never a bare
+          ``index_done_callback``: a cache commit publishes the whole
+          namespace, extract rows whose references are not on disk included.
+          Immediate-write backends (PG, Redis, Mongo) are durable on return.
+
+        The default raises ``StorageCapabilityError``. Why the commit must be
+        ordered: *LLM extraction cache reachability* in
+        ``docs/design/PurgeRecoveryContract.md``.
+        """
+        raise StorageCapabilityError(
+            f"{type(self).__name__} does not support deleting cache rows by type"
+        )
+
     @abstractmethod
     async def is_empty(self) -> bool:
         """Check if the storage is empty
@@ -1245,6 +1275,30 @@ class BaseGraphStorage(StorageNameSpace, ABC):
             edges = await self.get_node_edges(node_id)
             result[node_id] = edges if edges is not None else []
         return result
+
+    async def get_ranked_edges_batch(
+        self, node_ids: list[str], limit: int | None
+    ) -> tuple[list[tuple[str, str, int]], int]:
+        """Top edges touching ``node_ids`` and the distinct edge count before the cut.
+
+        Each edge is ``(src, tgt, rank)`` with the pair sorted, ordered by rank
+        descending, at most ``limit`` of them (``None`` keeps all). Within one
+        rank the order, and so which edges the cut keeps, is up to the backend;
+        this default sorts by pair. ``rank`` must equal ``edge_degrees_batch``
+        for the pair. Override this to cut inside the storage.
+        """
+        edges_by_node = await self.get_nodes_edges_batch(node_ids)
+        pairs = {
+            tuple(sorted(edge))
+            for node_id in node_ids
+            for edge in edges_by_node.get(node_id) or []
+        }
+        ranks = await self.edge_degrees_batch(list(pairs)) if pairs else {}
+        ranked = sorted(
+            ((src, tgt, ranks.get((src, tgt), 0)) for src, tgt in pairs),
+            key=lambda e: (-e[2], e[0], e[1]),
+        )
+        return (ranked if limit is None else ranked[:limit]), len(ranked)
 
     @abstractmethod
     async def upsert_node(self, node_id: str, node_data: dict[str, str]) -> None:
