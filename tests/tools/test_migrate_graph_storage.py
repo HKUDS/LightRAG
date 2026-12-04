@@ -959,6 +959,21 @@ class TestResolvedWorkspace:
                 ],
                 "target",
             ),
+            # Per-side run with the target unnamed: it must land on Neo4j's
+            # default, so the env override is refused before Neo4j's
+            # initialize() creates indexes in the overriding workspace.
+            (
+                "NEO4J_WORKSPACE",
+                [
+                    "--source-backend",
+                    "NetworkXStorage",
+                    "--target-backend",
+                    "Neo4JStorage",
+                    "--source-workspace",
+                    "test",
+                ],
+                "target",
+            ),
         ],
         ids=[
             "postgres",
@@ -966,6 +981,7 @@ class TestResolvedWorkspace:
             "neo4j-source",
             "neo4j-target-per-side",
             "postgres-target-per-side",
+            "neo4j-unnamed-target-per-side",
         ],
     )
     def test_cli_refuses_env_override_before_touching_the_factory(

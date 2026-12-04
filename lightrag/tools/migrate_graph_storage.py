@@ -1142,7 +1142,9 @@ PRECONDITION_HOOKS.update(
 )
 
 
-def _run_side_prechecks(sides: list[tuple[str, str, str]]) -> None:
+def _run_side_prechecks(
+    sides: list[tuple[str, str, str]], *, per_side: bool = False
+) -> None:
     """Run each ``(side, backend name, requested workspace)`` precheck once.
 
     Runs before anything is constructed. Each side is checked against the
@@ -1150,16 +1152,30 @@ def _run_side_prechecks(sides: list[tuple[str, str, str]]) -> None:
     (``--source-workspace`` / ``--target-workspace``) refuses an env override
     on either side before any connection is opened. A refusal names the side:
     the PostgreSQL pair shares one check for both.
+
+    In a per-side run an unnamed side must land on its backend's default
+    (``_check_resolved_side_workspaces``), so it is prechecked against that
+    default rather than ``""``: an env override moving it is then refused
+    before ``initialize()`` runs in the overriding workspace.
     """
     seen: set[tuple[Any, str]] = set()
     for side, name, requested in sides:
         hook = PRECONDITION_HOOKS.get(name)
-        if hook is None or (hook, requested) in seen:
+        default = _DEFAULT_WORKSPACE.get(name)
+        unnamed = per_side and not requested and default is not None
+        checked = default if unnamed else requested
+        if hook is None or (hook, checked) in seen:
             continue
-        seen.add((hook, requested))
+        seen.add((hook, checked))
         try:
-            hook(requested)
+            hook(checked)
         except MigrationPreconditionError as exc:
+            if unnamed:
+                raise MigrationPreconditionError(
+                    f"{side} side: no {side} workspace was named, so its "
+                    f"default {default!r} was expected; {exc}. Name it with "
+                    f"--{side}-workspace"
+                ) from exc
             raise MigrationPreconditionError(f"{side} side: {exc}") from exc
 
 
@@ -1391,7 +1407,8 @@ async def _async_main(args: argparse.Namespace) -> int:
                 [
                     ("source", args.source_backend, source_workspace),
                     ("target", args.target_backend, target_workspace),
-                ]
+                ],
+                per_side=per_side,
             )
 
             source = await _build_graph_storage(args.source_backend, source_workspace)
