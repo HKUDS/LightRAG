@@ -52,13 +52,14 @@ _BUDGET_EXCEEDED_BODY = {
 
 @pytest.mark.parametrize(
     "body, attempts",
-    [(None, 3), (_BUDGET_EXCEEDED_BODY, 1)],
+    [(None, 4), (_BUDGET_EXCEEDED_BODY, 1)],
     ids=["throttle", "spend-stop"],
 )
 async def test_rate_limit_reraises_the_sdk_error(monkeypatch, body, attempts):
     """The caller gets the SDK's own RateLimitError, not tenacity.RetryError,
-    and every attempt has closed its client. An ordinary 429 uses all three
-    attempts; a permanent spend stop (LiteLLM ``budget_exceeded``) fails on
+    and every attempt has closed its client. An ordinary 429 is retried on
+    openai_embed's 429 schedule (4 + 8 + 16 s fit the default 30 s embedding
+    timeout); a permanent spend stop (LiteLLM ``budget_exceeded``) fails on
     the first, as ``_is_retryable_rate_limit_error`` does for openai.py."""
     monkeypatch.setattr(nvidia_openai_embed.func.retry, "wait", wait_none())
     request = httpx.Request("POST", "https://integrate.api.nvidia.com/v1/embeddings")
@@ -77,15 +78,17 @@ async def test_rate_limit_reraises_the_sdk_error(monkeypatch, body, attempts):
 
 
 @pytest.mark.parametrize(
-    "status, error_type",
+    "status, error_type, attempts",
     [
-        (429, RateLimitError),
-        (503, InternalServerError),
-        (408, APIStatusError),
-        (409, ConflictError),
+        (429, RateLimitError, 4),
+        (503, InternalServerError, 3),
+        (408, APIStatusError, 3),
+        (409, ConflictError, 3),
     ],
 )
-async def test_each_retry_attempt_sends_one_request(monkeypatch, status, error_type):
+async def test_each_retry_attempt_sends_one_request(
+    monkeypatch, status, error_type, attempts
+):
     """@retry owns retries: the SDK must not retry inside an attempt, and the
     predicate must still retry every status the SDK's own loop retried."""
     monkeypatch.setattr(nvidia_openai_embed.func.retry, "wait", wait_none())
@@ -105,7 +108,7 @@ async def test_each_retry_attempt_sends_one_request(monkeypatch, status, error_t
     with pytest.raises(error_type):
         await nvidia_openai_embed(texts=["hello"], api_key="k")
 
-    assert len(requests) == 3
+    assert len(requests) == attempts
 
 
 async def test_explicit_api_key_is_request_local(monkeypatch):

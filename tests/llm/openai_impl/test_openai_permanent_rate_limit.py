@@ -17,6 +17,9 @@ unchanged -- callers doing ``except RateLimitError`` / ``isinstance`` keep
 working, and the failure summary carries the provider's own message.
 """
 
+import email.utils
+import time
+
 import httpx
 import pytest
 from openai import (
@@ -28,7 +31,12 @@ from openai import (
 from tenacity import wait_none
 
 from lightrag.llm._error_utils import is_permanent_rate_limit_error
-from lightrag.llm.openai import openai_complete_if_cache, openai_embed
+from lightrag.llm.openai import (
+    _retry_after_seconds,
+    openai_complete_if_cache,
+    openai_embed,
+)
+from lightrag.utils import bind_embedding_timeout
 
 pytestmark = pytest.mark.offline
 
@@ -134,11 +142,16 @@ def test_ordinary_rate_limit_is_not_a_spend_stop(body):
 
 
 def _counting_transport(
-    counter: list[int], body: dict | None, status_code: int = 429
+    counter: list[int],
+    body: dict | None,
+    status_code: int = 429,
+    headers: dict[str, str] | None = None,
 ) -> httpx.MockTransport:
     def handler(request: httpx.Request) -> httpx.Response:
         counter[0] += 1
-        return httpx.Response(status_code, json={"error": body} if body else {})
+        return httpx.Response(
+            status_code, json={"error": body} if body else {}, headers=headers
+        )
 
     return httpx.MockTransport(handler)
 
@@ -163,12 +176,16 @@ def _client_factory(transport: httpx.MockTransport):
     return factory
 
 
-async def _call_complete():
-    return await openai_complete_if_cache(model="gpt-4o-mini", prompt="hello")
+async def _call_complete(timeout=None):
+    return await openai_complete_if_cache(
+        model="gpt-4o-mini", prompt="hello", timeout=timeout
+    )
 
 
-async def _call_embed():
-    return await openai_embed(["hello"])
+async def _call_embed(timeout=None):
+    # ``timeout`` plays LightRAG's queue: it binds the embedding timeout the
+    # queue was sized from, which is what the 429 budget reads.
+    return await bind_embedding_timeout(openai_embed, timeout)(["hello"])
 
 
 # Which permanent type each entry point gets does not matter: the detection
@@ -199,34 +216,112 @@ async def test_spend_stop_costs_exactly_one_http_request(
     assert body["message"] in str(excinfo.value)
 
 
+@pytest.fixture
+def recorded_sleeps(monkeypatch):
+    """Record the waits tenacity schedules instead of sleeping through them."""
+    sleeps: list[float] = []
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(openai_complete_if_cache.retry, "sleep", sleep)
+    monkeypatch.setattr(openai_embed.func.retry, "sleep", sleep)
+    return sleeps
+
+
 @pytest.mark.parametrize(
-    "call", [_call_complete, _call_embed], ids=["complete", "embed"]
+    "call, timeout, status_code, headers, expected_sleeps",
+    [
+        # No hint: the backoff doubles until the next wait would overrun the
+        # budget, the 30 s default embedding timeout. It used to stop at 4, 4.
+        pytest.param(_call_embed, None, 429, None, [4, 8, 16], id="embed-backoff"),
+        # A raised EMBEDDING_TIMEOUT widens the window.
+        pytest.param(
+            _call_embed, 90, 429, None, [4, 8, 16, 32], id="embed-raised-timeout"
+        ),
+        # A Retry-After longer than the backoff is waited out in full.
+        pytest.param(
+            _call_embed, None, 429, {"retry-after": "20"}, [20], id="retry-after"
+        ),
+        # The completion budget is its own (role) timeout argument.
+        pytest.param(
+            _call_complete,
+            30,
+            429,
+            {"retry-after-ms": "12500"},
+            [12.5, 12.5],
+            id="complete-retry-after-ms",
+        ),
+        # More than the budget has left: fail now with the 429 instead of
+        # sleeping into the worker queue's cancellation.
+        pytest.param(
+            _call_embed, None, 429, {"retry-after": "3600"}, [], id="over-budget"
+        ),
+        # Every other retryable error keeps three attempts on its own wait,
+        # whatever the headers say.
+        pytest.param(
+            _call_embed, None, 503, {"retry-after": "20"}, [4, 4], id="5xx-unchanged"
+        ),
+    ],
 )
 @pytest.mark.asyncio
-async def test_ordinary_429_costs_exactly_the_tenacity_attempts(
-    monkeypatch, no_retry_wait, call
+async def test_throughput_429_is_waited_out_within_the_timeout(
+    monkeypatch,
+    recorded_sleeps,
+    call,
+    timeout,
+    status_code,
+    headers,
+    expected_sleeps,
 ):
-    """A throughput 429 keeps its three attempts, then the original
-    RateLimitError -- not a tenacity.RetryError -- reaches the caller.
-
-    With the SDK loop off, the request count is the tenacity attempt count;
-    it used to be 3 x 3, the outer loop multiplied with the SDK's own.
-    """
+    """A throughput 429 backs off 4, 8, 16, 32, 60 s, never sooner than the
+    server's Retry-After, while the waits fit inside the call's timeout. Then
+    the original error -- not a tenacity.RetryError -- reaches the caller."""
     calls = [0]
     monkeypatch.setattr(
         "lightrag.llm.openai.create_openai_async_client",
-        _client_factory(_counting_transport(calls, THROTTLE_BODY)),
+        _client_factory(
+            _counting_transport(calls, THROTTLE_BODY, status_code, headers)
+        ),
     )
 
-    with pytest.raises(RateLimitError) as excinfo:
-        await call()
+    with pytest.raises(APIStatusError) as excinfo:
+        await call(timeout)
 
-    assert calls[0] == 3
-    assert "Rate limit reached" in str(excinfo.value)
+    assert recorded_sleeps == expected_sleeps
+    assert calls[0] == len(expected_sleeps) + 1
+    assert excinfo.value.status_code == status_code
+
+
+@pytest.mark.parametrize(
+    "headers, expected",
+    [
+        pytest.param({"retry-after-ms": "250", "retry-after": "7"}, 0.25, id="ms-wins"),
+        pytest.param(
+            {"retry-after-ms": "soon", "retry-after": "7"}, 7, id="bad-ms-falls-back"
+        ),
+        pytest.param({"retry-after": "nan"}, None, id="non-finite"),
+        pytest.param({"retry-after": "soon"}, None, id="unparsable"),
+        pytest.param({}, None, id="absent"),
+    ],
+)
+def test_retry_after_header_forms(headers, expected):
+    request = httpx.Request("POST", "https://proxy.example/v1/embeddings")
+    response = httpx.Response(429, request=request, headers=headers)
+    error = RateLimitError("Error code: 429", response=response, body=None)
+    assert _retry_after_seconds(error) == expected
+
+
+def test_retry_after_http_date_is_relative_to_now():
+    when = email.utils.formatdate(time.time() + 30, usegmt=True)
+    request = httpx.Request("POST", "https://proxy.example/v1/embeddings")
+    response = httpx.Response(429, request=request, headers={"retry-after": when})
+    error = RateLimitError("Error code: 429", response=response, body=None)
+    assert 28 <= _retry_after_seconds(error) <= 30
 
 
 def test_client_configs_can_restore_sdk_retries():
-    """Escape hatch: the SDK's Retry-After handling stays available on request."""
+    """Escape hatch: the SDK's own retry loop stays available on request."""
     from lightrag.llm.openai import create_openai_async_client
 
     client = create_openai_async_client(api_key="k", client_configs={"max_retries": 2})

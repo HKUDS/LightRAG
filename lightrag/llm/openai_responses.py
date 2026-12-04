@@ -64,8 +64,6 @@ from tenacity import (
     retry,
     retry_if_exception,
     retry_if_exception_type,
-    stop_after_attempt,
-    wait_exponential,
 )
 
 from lightrag.exceptions import ContentPolicyViolationError, EmptyTruncatedResponseError
@@ -87,6 +85,7 @@ from lightrag.utils import (
 # disables the SDK's own retry loop, so the tenacity predicates are the only
 # retry policy either binding has and must not drift apart.
 from .openai import (
+    _COMPLETE_RETRY,
     InvalidResponseError,
     TransientBadRequestError,
     _is_retryable_rate_limit_error,
@@ -410,8 +409,10 @@ async def _close_quietly(client: Any) -> None:
 
 
 @retry(
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=4, max=10),
+    # Same schedule as openai_complete_if_cache: a throughput 429 is waited out
+    # within the call's LLM timeout, every other error gets three attempts.
+    stop=_COMPLETE_RETRY.stop,
+    wait=_COMPLETE_RETRY.wait,
     retry=(
         # A permanent spend stop (insufficient_quota / budget_exceeded) fails
         # fast; an ordinary throttle is retried.
