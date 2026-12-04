@@ -390,6 +390,9 @@ def caption_prefix_reason(text: str) -> str | None:
     so a heading that merely starts with the word (图书管理系统) survives.
     """
     stripped = text.lstrip()
+    # Korean reports commonly wrap the label: ``<표 1>`` / ``[그림 1]``.
+    while stripped and stripped[0] in "<[＜［":
+        stripped = stripped[1:].lstrip()
     lowered = stripped.lower()
     for prefix in _env_items(
         "DOCX_SMART_CAPTION_PREFIXES", DEFAULT_DOCX_SMART_CAPTION_PREFIXES
