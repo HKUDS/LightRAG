@@ -361,8 +361,9 @@ def _default_admin_write_hold_seconds(embedding_timeout: float) -> float:
                                                                           -----
                                                                            115s
 
-    ``openai_embed`` retries three times (``stop_after_attempt(3)``) with a flat
-    4s ``wait_exponential(min=4)`` between attempts, and ``write_nx_graph``
+    ``openai_embed`` retries a transient error three times with a flat 4s
+    between attempts (a throughput 429 longer, but the embedding queue cancels
+    any call at 2 x EMBEDDING_TIMEOUT, inside this term), and ``write_nx_graph``
     serializes the WHOLE graph on every commit however small the edit was -- so
     both terms are floors the edit's own size cannot reduce. ``6x`` keeps
     ``6T >= 3T + 25`` for any ``T >= 9``, leaving the remainder as headroom for
