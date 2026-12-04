@@ -18,7 +18,6 @@ working, and the failure summary carries the provider's own message.
 """
 
 import email.utils
-import time
 from types import SimpleNamespace
 
 import httpx
@@ -373,6 +372,9 @@ def test_time_spent_in_requests_counts_against_the_429_budget(request_seconds, s
     assert policy.stop(state) is stops
 
 
+_NOW = 1_800_000_000.5
+
+
 @pytest.mark.parametrize(
     "headers, expected",
     [
@@ -380,24 +382,25 @@ def test_time_spent_in_requests_counts_against_the_429_budget(request_seconds, s
         pytest.param(
             {"retry-after-ms": "soon", "retry-after": "7"}, 7, id="bad-ms-falls-back"
         ),
+        # An HTTP date is relative to now, frozen below at _NOW. The date has
+        # whole seconds and _NOW half of one, hence 29.5.
+        pytest.param(
+            {"retry-after": email.utils.formatdate(_NOW + 30, usegmt=True)},
+            29.5,
+            id="http-date",
+        ),
         pytest.param({"retry-after": "nan"}, None, id="non-finite"),
         pytest.param({"retry-after": "soon"}, None, id="unparsable"),
         pytest.param({}, None, id="absent"),
     ],
 )
-def test_retry_after_header_forms(headers, expected):
+def test_retry_after_header_forms(monkeypatch, headers, expected):
+    # Only the module's view of the clock: asyncio and httpx keep the real one.
+    monkeypatch.setattr("lightrag.llm.openai.time", SimpleNamespace(time=lambda: _NOW))
     request = httpx.Request("POST", "https://proxy.example/v1/embeddings")
     response = httpx.Response(429, request=request, headers=headers)
     error = RateLimitError("Error code: 429", response=response, body=None)
     assert _retry_after_seconds(error) == expected
-
-
-def test_retry_after_http_date_is_relative_to_now():
-    when = email.utils.formatdate(time.time() + 30, usegmt=True)
-    request = httpx.Request("POST", "https://proxy.example/v1/embeddings")
-    response = httpx.Response(429, request=request, headers={"retry-after": when})
-    error = RateLimitError("Error code: 429", response=response, body=None)
-    assert 28 <= _retry_after_seconds(error) <= 30
 
 
 def test_client_configs_can_restore_sdk_retries():
