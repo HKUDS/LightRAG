@@ -289,6 +289,8 @@ def validate_file_path_security(file_path_str: str, base_dir: Path) -> Optional[
     """
     if not file_path_str or not file_path_str.strip():
         return None
+    if "\x00" in file_path_str:
+        return None
 
     try:
         # Clean the file path string
