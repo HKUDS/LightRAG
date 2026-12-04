@@ -74,6 +74,22 @@ def weighted_char_length(text: str) -> int:
     return total
 
 
+def body_weighted_length(text: str) -> int:
+    """Amount of body text on the :func:`weighted_char_length` scale, for
+    spacing measures: the same, plus 1 for each Hangul syllable (2 in all).
+
+    Counted as 1, a Hangul syllable left a Korean body at about two thirds of
+    the same body in Chinese, and the CB1 sparse-body check took a normally
+    spaced Korean outline for over-detection. At 2, parallel Korean and Chinese
+    sentences weigh about the same (Korean also spends spaces, which count 1);
+    at 3, Korean would weigh more and escape the check where Chinese trips it.
+
+    The heading and title length caps keep :func:`weighted_char_length`, so
+    what is short enough to be a heading or a title line does not change.
+    """
+    return weighted_char_length(text) + sum("가" <= ch <= "힣" for ch in text)
+
+
 def heading_max_chars() -> int:
     """Strong-body / heading weighted length cap (en-equivalent), env-overridable
     via ``DOCX_SMART_HEADING_MAX_CHARS``. Single source for
