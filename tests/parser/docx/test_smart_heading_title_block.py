@@ -72,11 +72,12 @@ def _find(records, **kw):
             "某某咨询公司发布",
             "正文从这里开始，介绍研究的背景与目标。",
         ),
-        # A long Korean cover title (42 characters, 29 syllables) is within
-        # the title-line cap; the spacing measure counting Hangul body must
-        # not change that.
+        # A long Korean cover title (59 characters, 42 syllables) is within
+        # the title-line cap of 90 only while a Hangul syllable counts 1
+        # there: at 2 it weighs 101. The spacing measure counting Hangul body
+        # must not change that.
         (
-            "2024년도 공공기관 기록물 관리 체계 개선을 위한 연구용역 최종 결과보고서",
+            "2024년도 공공기관 기록물 관리 체계 개선과 전자기록 장기보존 전략 수립을 위한 연구용역 최종 결과보고서",
             "（2024년판）",
             "한국기록관리연구원 발행",
             "본문은 여기에서 시작하며 연구의 배경과 목표, 연구 범위와 방법, 추진 일정과 기대 효과를 차례로 자세히 소개합니다.",
