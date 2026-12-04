@@ -1206,13 +1206,25 @@ class EmbeddingFunc:
             values = values.astype(np.float64)
         finite = np.isfinite(values)
         if not finite.all():
-            bad_rows = int((~finite).any(axis=1).sum())
+            bad_indices = np.flatnonzero((~finite).any(axis=1)).tolist()
+            bad_rows = len(bad_indices)
+            # Name the inputs: storages embed several documents' texts in one
+            # batch, so the count alone does not say which document to fix.
+            shown = bad_indices[:3]
+            located = f"at batch position(s) {shown}"
+            if bad_rows > len(shown):
+                located += f" and {bad_rows - len(shown)} more"
+            if expected_vectors is not None:
+                previews = "; ".join(
+                    f"[{i}] {str(input_batch[i])[:80]!r}" for i in shown
+                )
+                located += f". Input text(s): {previews}"
             logger.error(
                 f"Embedding result contains NaN or infinite values in "
-                f"{bad_rows} of {result.shape[0]} vector(s). The model or "
-                f"endpoint produced an invalid embedding (a half-precision "
-                f"overflow is a common cause); the call fails rather than "
-                f"store or search with it."
+                f"{bad_rows} of {result.shape[0]} vector(s), {located}. The "
+                f"model or endpoint produced an invalid embedding (a "
+                f"half-precision overflow is a common cause); the call fails "
+                f"rather than store or search with it."
             )
             raise ValueError(
                 f"Embedding result contains non-finite values in {bad_rows} "

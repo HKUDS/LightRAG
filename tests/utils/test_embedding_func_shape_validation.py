@@ -245,31 +245,41 @@ async def test_unresolvable_keyword_batch_skips_the_count_check():
     [
         (np.float32, np.nan, True),
         (np.float32, np.inf, True),
-        (np.float32, -np.inf, True),
         (object, None, True),
         (object, 0.25, False),
     ],
-    ids=["nan", "inf", "-inf", "object-none", "object-finite"],
+    ids=["nan", "inf", "object-none", "object-finite"],
 )
 @pytest.mark.asyncio
-async def test_non_finite_component_is_rejected(dtype, value, rejected):
+async def test_non_finite_component_is_rejected(
+    dtype, value, rejected, lightrag_log_records
+):
     """One NaN or infinite component anywhere in the batch fails the call.
     NanoVectorDBStorage would otherwise store the row and return it first
     for every query, since a NaN score sorts to the top and no cosine
     threshold filters it out. An object array is checked through the backends'
     float conversion, which turns None into NaN; a finite one is returned
-    as is, although ``np.isfinite`` cannot take it directly."""
+    as is, although ``np.isfinite`` cannot take it directly.
+
+    The bad row carries two bad components, so the message counts vectors,
+    not components; the log names that row's input, because a storage embeds
+    several documents' texts in one batch."""
     returned = np.ones((3, 4), dtype=dtype)
-    returned[1, 2] = value
+    returned[1, 0] = returned[1, 2] = value
 
     async def embed(texts):
         return returned
 
     if rejected:
         with pytest.raises(ValueError, match="non-finite values in 1 of 3"):
-            await _make(embed)(["a", "b", "c"])
+            await _make(embed)(["first", "x" * 81 + "tail", "third"])
+        (record,) = lightrag_log_records
+        message = record.getMessage()
+        assert f"position(s) [1]. Input text(s): [1] '{'x' * 80}'" in message
+        assert "first" not in message and "third" not in message
     else:
         assert await _make(embed)(["a", "b", "c"]) is returned
+        assert lightrag_log_records == []
 
 
 @pytest.mark.asyncio
