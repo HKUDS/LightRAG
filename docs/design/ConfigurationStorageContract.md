@@ -1049,6 +1049,9 @@ this section states the record's own rules.
   change. Such a query bypasses the answer cache like any failed read.
   A write cancelled mid-flush discards its buffered token before the guard
   lifts, so it is neither read locally nor replayed at shutdown.
+  Version writes of one process take turns per storage instance: a flush
+  judges itself by what is still buffered, and another writer's fresh
+  upsert would read as its retained failure.
 - **Failure:** a failed write is logged at ERROR and added to the pipeline
   history when one exists, naming `DELETE /documents/query_cache` as the
   remedy. It does not change the operation's own outcome.

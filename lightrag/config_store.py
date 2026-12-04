@@ -429,6 +429,10 @@ _corpus_versions_being_published: dict[tuple[int, str], int] = {}
 instance and key. Readers refuse while one is between its upsert and the end
 of its flush; see ``read_corpus_version``."""
 
+_corpus_version_publication_locks: dict[int, asyncio.Lock] = {}
+"""Serializes those calls per storage instance; an entry lives only while a
+writer of that storage is in flight."""
+
 
 async def write_corpus_version(
     config: Any,
@@ -460,15 +464,21 @@ async def write_corpus_version(
     _corpus_versions_being_published[publishing] = (
         _corpus_versions_being_published.get(publishing, 0) + 1
     )
+    # One publication at a time per storage instance: the flush below asks
+    # the buffer whether anything is still pending, and a second writer's
+    # fresh upsert would read as this flush's retained failure -- dropped,
+    # and reported as a stale-cache error on a healthy backend.
+    serial = _corpus_version_publication_locks.setdefault(id(config), asyncio.Lock())
     try:
-        try:
-            await config.upsert({key: row})
-        except Exception as e:
-            raise ConfigurationStorageError(
-                f"could not write configuration record {key!r} "
-                f"({type(e).__name__}: {e})"
-            ) from e
-        await flush_configuration_storage(config, f"the corpus version {key!r}")
+        async with serial:
+            try:
+                await config.upsert({key: row})
+            except Exception as e:
+                raise ConfigurationStorageError(
+                    f"could not write configuration record {key!r} "
+                    f"({type(e).__name__}: {e})"
+                ) from e
+            await flush_configuration_storage(config, f"the corpus version {key!r}")
     except asyncio.CancelledError:
         # A cancelled flush skips the cleanup a failed one does, and a
         # buffering backend would keep the token: readable here once the
@@ -492,6 +502,12 @@ async def write_corpus_version(
             _corpus_versions_being_published[publishing] = remaining
         else:
             del _corpus_versions_being_published[publishing]
+        if not any(
+            owner == id(config) for owner, _ in _corpus_versions_being_published
+        ):
+            # No writer of this storage is left: the lock goes with them, so
+            # it never outlives the event loop it was used on.
+            _corpus_version_publication_locks.pop(id(config), None)
     stored = await _read_stored_corpus_version(config, key)
     if stored == CORPUS_VERSION_EMPTY:
         raise ConfigurationStorageError(

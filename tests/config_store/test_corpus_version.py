@@ -47,6 +47,7 @@ class _ConfigKV:
             await self.during_flush()
         self.rows.update(self.pending)
         self.pending.clear()
+        self.calls.append(("flushed",))
 
     async def drop_pending_index_ops(self):
         self.calls.append(("drop",))
@@ -144,21 +145,28 @@ class TestCorpusVersion:
 
         assert await cs.read_corpus_version(kv, "ws") == "the-other-writer"
 
-        # The same holds for a writer of THIS process that finishes while
-        # another one is still publishing: its confirmation is not a query
-        # read, and its token is durable.
+        # Two writers of THIS process take turns: a buffering backend's
+        # flush asks whether anything is still pending, and the other
+        # writer's fresh upsert would read as that flush's own failure.
         kv = _ConfigKV()
-        inner = []
+        second = []
 
-        async def overlapping_writer():
-            if not inner:
-                inner.append("started")
-                inner.append(await cs.write_corpus_version(kv, "ws"))
+        async def a_second_writer_arrives():
+            if not second:
+                second.append(asyncio.ensure_future(cs.write_corpus_version(kv, "ws")))
+                for _ in range(5):
+                    await asyncio.sleep(0)
 
-        kv.during_flush = overlapping_writer
-        outer = await cs.write_corpus_version(kv, "ws")
+        kv.during_flush = a_second_writer_arrives
+        first = await cs.write_corpus_version(kv, "ws")
+        later = await second[0]
 
-        assert await cs.read_corpus_version(kv, "ws") in {outer, inner[1]}
+        writes = [call[0] for call in kv.calls if call[0] in ("upsert", "flushed")]
+        assert writes == ["upsert", "flushed", "upsert", "flushed"]
+        assert first != later
+        # The lock is bound to this event loop, so it goes with its writers.
+        assert cs._corpus_version_publication_locks == {}
+        assert await cs.read_corpus_version(kv, "ws") == later
 
     @pytest.mark.parametrize(
         "row",
