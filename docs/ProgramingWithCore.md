@@ -1212,6 +1212,7 @@ LightRAG retries transient `ServiceUnavailable` errors a few times with backoff,
 
   ```cypher
   MATCH (n:`<workspace label>`)
+  WHERE n.entity_id IS NOT NULL
   WITH n.entity_id AS entity_id, count(*) AS vertices
   WHERE vertices > 1
   RETURN entity_id, vertices

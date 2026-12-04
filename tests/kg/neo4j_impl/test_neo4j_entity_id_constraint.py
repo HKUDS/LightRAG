@@ -152,6 +152,9 @@ async def test_duplicates_refuse_the_start_before_anything_changes():
         LABEL,
     )
     assert "'Hub', 'Leaf'" in str(error) and "(first 2)" in str(error)
+    # The listing query it prints skips vertices without an entity_id, which
+    # the constraint allows and which did not cause the refusal.
+    assert f"MATCH (n:`{LABEL}`) WHERE n.entity_id IS NOT NULL WITH" in str(error)
     # The plain index is still there: the refused workspace stays as it was.
     assert driver.writes == []
 
