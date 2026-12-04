@@ -965,6 +965,8 @@ def create_optimized_embedding_function(
                 base_model = getattr(args, "bedrock_embedding_base_model", None)
                 if base_model:
                     kwargs["base_model"] = base_model
+                if provider_supports_asymmetric and asymmetric_opt_in:
+                    kwargs["context"] = context
                 return await actual_func(**kwargs)
             elif binding == "jina":
                 from lightrag.llm.jina import jina_embed

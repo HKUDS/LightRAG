@@ -868,6 +868,8 @@ async def bedrock_embed(
     embedding_dim: int | None = None,
     timeout: float | None = None,
     base_model: str | None = None,
+    input_type: str | None = None,
+    context: str | None = None,
 ) -> np.ndarray:
     """Generate embeddings with Amazon Bedrock Runtime.
 
@@ -880,6 +882,13 @@ async def bedrock_embed(
     Cohere Embed v3 is not supported (see ``check_bedrock_embedding_model``).
     Cohere takes the whole batch in one request, which Bedrock limits to 96
     texts; a larger batch raises ``BedrockError`` before any request.
+
+    Cohere Embed is asymmetric: queries and documents embed into different
+    regions of the vector space, selected by ``input_type``. Without an
+    explicit ``input_type``, LightRAG's own ``context`` ("query" /
+    "document") maps onto ``search_query`` / ``search_document`` so the
+    query path does not embed as a document; the default stays
+    ``search_document``. Titan ignores both parameters.
 
     The request body depends on the model behind ``model``, which must be one
     of: a model ID (``cohere.embed-v4:0``), a system inference profile ID
@@ -979,10 +988,15 @@ async def bedrock_embed(
                         "Set EMBEDDING_BATCH_NUM (embedding_batch_num) to "
                         f"{_COHERE_EMBED_MAX_TEXTS} or less."
                     )
+                # LightRAG's own context picks Cohere's asymmetric mode unless
+                # the caller names one explicitly.
+                cohere_input_type = input_type or (
+                    "search_query" if context == "query" else "search_document"
+                )
                 try:
                     request_body = {
                         "texts": texts,
-                        "input_type": "search_document",
+                        "input_type": cohere_input_type,
                         "truncate": "NONE",
                     }
                     if embedding_dim is not None and "embed-v4" in model_id:

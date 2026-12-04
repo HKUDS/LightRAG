@@ -172,3 +172,78 @@ async def test_bedrock_embed_preserves_positional_auth_arguments(bedrock_endpoin
     assert result.shape == (1, 1024)
     assert requests[0]["session_token"] == "test-session"
     assert "dimensions" not in requests[0]["body"]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        # No context keeps the pre-existing document behavior.
+        ({}, "search_document"),
+        ({"context": "document"}, "search_document"),
+        ({"context": "query"}, "search_query"),
+        # An explicit input_type wins over the LightRAG context.
+        ({"context": "query", "input_type": "classification"}, "classification"),
+    ],
+)
+async def test_cohere_input_type_follows_context(
+    bedrock_endpoint, kwargs: dict, expected: str
+):
+    endpoint, requests = bedrock_endpoint
+
+    result = await bedrock_embed.func(
+        ["a query"],
+        "us.cohere.embed-v4:0",
+        "test-key",
+        "test-secret",
+        "test-session",
+        "us-east-1",
+        None,
+        endpoint,
+        **kwargs,
+    )
+
+    assert result.shape == (1, 1536)
+    assert requests[0]["body"]["input_type"] == expected
+
+
+def test_bedrock_embed_declares_asymmetric_support():
+    # Query-path context only reaches the binding when the EmbeddingFunc
+    # wrapper knows the provider accepts it.
+    assert bedrock_embed.supports_asymmetric is True
+
+
+async def test_server_cohere_query_context_reaches_bedrock(bedrock_endpoint):
+    with patch.object(sys, "argv", ["lightrag-server"]):
+        from lightrag.api.lightrag_server import create_embedding_function_from_args
+
+    endpoint, requests = bedrock_endpoint
+    args = SimpleNamespace(
+        llm_binding="bedrock",
+        embedding_binding="bedrock",
+        embedding_model="us.cohere.embed-v4:0",
+        embedding_binding_host=endpoint,
+        embedding_binding_api_key=None,
+        embedding_document_prefix=None,
+        embedding_query_prefix=None,
+        embedding_send_dim=False,
+        embedding_dim=1536,
+        embedding_token_limit=None,
+        embedding_asymmetric=True,
+        embedding_asymmetric_configured=True,
+        embedding_query_prefix_configured=False,
+        embedding_document_prefix_configured=False,
+        aws_region="us-east-1",
+        aws_access_key_id="test-key",
+        aws_secret_access_key="test-secret",
+        aws_session_token="test-session",
+        bedrock_embedding_base_model=None,
+    )
+    embedding = create_embedding_function_from_args(args)
+
+    await embedding(["a question"], context="query")
+    await embedding(["a chunk"], context="document")
+
+    assert [r["body"]["input_type"] for r in requests] == [
+        "search_query",
+        "search_document",
+    ]

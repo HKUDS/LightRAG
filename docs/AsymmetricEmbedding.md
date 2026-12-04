@@ -112,6 +112,18 @@ EMBEDDING_ASYMMETRIC=true
 EMBEDDING_MODEL=voyage-3
 ```
 
+Amazon Bedrock (Cohere Embed v4) example:
+
+```env
+EMBEDDING_BINDING=bedrock
+EMBEDDING_ASYMMETRIC=true
+EMBEDDING_MODEL=us.cohere.embed-v4:0
+```
+
+Cohere Embed is asymmetric and selects its mode with the request's `input_type`
+(`search_query` for queries, `search_document` for indexed chunks). Titan
+embedding models on the same binding ignore the flag and stay symmetric.
+
 If `EMBEDDING_QUERY_PREFIX` or `EMBEDDING_DOCUMENT_PREFIX` is also configured
 for these bindings, LightRAG logs a warning and ignores the prefixes.
 
