@@ -8439,7 +8439,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         Args:
             doc_id (str): The unique identifier of the document to be deleted.
             delete_llm_cache (bool): Whether to delete cached LLM extraction results
-                associated with the document. Defaults to False.
+                associated with the document. Defaults to False. It does not
+                cover cached query ANSWERS: those become unreachable when the
+                deletion moves the workspace's corpus version, but the rows,
+                which may quote the document, stay until
+                ``aclear_query_cache`` removes them.
 
         Returns:
             DeletionResult: An object containing the outcome of the deletion process.

@@ -1115,7 +1115,12 @@ class DeleteDocRequest(BaseModel):
     )
     delete_llm_cache: bool = Field(
         default=False,
-        description="Whether to delete cached LLM extraction results for the documents.",
+        description=(
+            "Whether to delete cached LLM extraction results for the documents. "
+            "Cached query answers are not covered: they are no longer served "
+            "after the deletion, but the rows, which may quote a deleted "
+            "document, stay until DELETE /documents/query_cache removes them."
+        ),
     )
 
     @field_validator("doc_ids", mode="after")
@@ -6916,7 +6921,9 @@ def create_document_routes(
         deletion can call the LLM and fails, retryably, without it; the pipeline
         history lists the surviving documents re-extracted this way.
         ``delete_llm_cache=true`` can remove a cache row another document's
-        chunk shares, which costs that re-extraction later.
+        chunk shares, which costs that re-extraction later. It covers
+        extraction rows only: query answers cached before the deletion are no
+        longer served, and ``DELETE /documents/query_cache`` erases them.
 
         **Concurrency Constraint:**
         - Atomically reserves the destructive slot (sets ``busy=True``

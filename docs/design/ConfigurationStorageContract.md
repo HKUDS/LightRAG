@@ -996,22 +996,46 @@ start the server once, stop it and rerun the tool.
 
 `<workspace>/corpus_version` holds `{"token": "<uuid4 hex>"}`. The query-answer
 cache folds the token into its key, so an answer computed against an older
-corpus is unreachable rather than cleared. An absent row is the empty token
-(a workspace that never changed since this feature landed); the row is
-rewritten, never deleted.
+corpus is unreachable rather than cleared. What that buys, the residues it
+leaves and the operations that do not move it yet are in
+[PurgeRecoveryContract.md](PurgeRecoveryContract.md#query-answer-cache-and-the-corpus-version);
+this section states the record's own rules.
 
-- **Readers:** `kg_query` / `naive_query` read it once, before retrieval, and
-  use the same token for the lookup and the write. A failed read bypasses the
-  answer cache for that request and logs a warning; it is never taken for the
-  empty token. Requests that already bypass the cache (`conversation_history`,
-  context/prompt previews) do not read it. `keywords` rows are not versioned.
-- **Writers:** the insert pipeline at the end of a run that handed at least one
-  document to processing, document deletion (once per batch, once per
-  standalone), both clear paths, and migration (copied verbatim). Every writer
-  moves the token after its data is committed.
+- **The token is random, not a counter.** A KV storage has no atomic
+  increment, and a version only has to differ from every earlier one of the
+  same workspace. Two writers racing both leave a token no earlier answer was
+  cached under, so there is no read-modify-write and no lock. For the same
+  reason `write_corpus_version` reads back *a* token, not *its* token: a
+  concurrent writer's token moved the version just as well, and the writer
+  that lost the race must not report a failure.
+- **An absent row is the empty token**, the version of a workspace that has
+  not changed since the record was introduced. **The row is rewritten, never
+  deleted**: deleting it would return the workspace to the empty token and
+  make every answer cached before the first write reachable again.
+  `delete_workspace_configuration` leaves it alone and both clear callers
+  write a new token instead.
+- **Readers:** `kg_query` / `naive_query`, once per request and before
+  retrieval (`_answer_cache_with_corpus_version`). A read that fails or a row
+  that does not parse bypasses the answer cache for that request and logs a
+  warning; it is never taken for the empty token. A request that does not use
+  the answer cache (`conversation_history`, a context or prompt preview,
+  `enable_llm_cache` off) does not read it. Migration copies the row
+  verbatim.
+- **Writers** all go through `advance_corpus_version`, after their data is
+  committed and once per operation: the insert pipeline at the end of a run
+  that handed at least one document to processing, whatever the documents'
+  final status; a standalone `adelete_by_doc_id`; `background_delete_documents`
+  once per batch (the per-document calls that joined it skip theirs); and both
+  clear paths, whether or not every drop landed. A deletion that **failed**
+  after it could have changed data counts; the exits that delete nothing
+  (not found, not allowed, the recovery-anchor refusal) do not.
 - **Failure:** a failed write is logged at ERROR and added to the pipeline
   history when one exists, naming `DELETE /documents/query_cache` as the
   remedy. It does not change the operation's own outcome.
+- **Downgrade:** a JSON snapshot that holds this row is refused
+  (`shard_invalid`, an unregistered key) by a version that does not register
+  the key. Remove the row from the workspace's snapshot before starting an
+  older version on it. Database backends ignore a row they do not read.
 
 ## Embedding baselines: one per vector target
 

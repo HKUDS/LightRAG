@@ -58,31 +58,41 @@ def _row(token):
 
 
 class TestCorpusVersion:
-    def test_the_key_is_workspace_scoped(self):
-        assert cs.corpus_version_key("ws") == "ws/corpus_version"
-        assert cs.corpus_version_key("") == "$default/corpus_version"
-
     async def test_an_absent_row_is_the_empty_token(self):
-        assert await cs.read_corpus_version(_ConfigKV(), "ws") == (
-            cs.CORPUS_VERSION_EMPTY
-        )
+        kv = _ConfigKV()
+        assert await cs.read_corpus_version(kv, "") == cs.CORPUS_VERSION_EMPTY
+        assert kv.calls == [("read", "$default/corpus_version")]
 
     async def test_write_moves_the_token_and_flushes_it(self):
-        kv = _ConfigKV({cs.corpus_version_key("ws"): _row("old")})
+        key = cs.corpus_version_key("ws")
+        kv = _ConfigKV({key: _row("old")})
 
-        token = await cs.write_corpus_version(kv, "ws")
+        first = await cs.write_corpus_version(kv, "ws", updated_by="writer-a")
+        second = await cs.write_corpus_version(kv, "ws", updated_by="writer-b")
 
-        assert token != "old"
-        stored = kv.rows[cs.corpus_version_key("ws")]
-        assert stored["value"] == {"token": token}
-        assert ("flush",) in kv.calls
-        assert await cs.read_corpus_version(kv, "ws") == token
+        # Random, so two writes never share a token (a constant would pass
+        # the first comparison alone).
+        assert len({"old", "", first, second}) == 4
+        assert kv.rows[key]["value"] == {"token": second}
+        assert kv.rows[key]["updated_by"] == "writer-b"
+        assert kv.pending == {} and kv.calls.count(("flush",)) == 2
+        assert await cs.read_corpus_version(kv, "ws") == second
 
-    async def test_two_writes_produce_different_tokens(self):
-        kv = _ConfigKV()
-        first = await cs.write_corpus_version(kv, "ws")
-        second = await cs.write_corpus_version(kv, "ws")
-        assert first != second
+    async def test_a_racing_writers_token_is_a_moved_version_too(self):
+        """Two writers need no lock: whichever token is stored, no earlier
+        answer was cached under it. The writer that lost the race must not
+        report a failure for a version that did move."""
+
+        class _Overwritten(_ConfigKV):
+            async def index_done_callback(self):
+                await super().index_done_callback()
+                self.rows[cs.corpus_version_key("ws")] = _row("the-other-writer")
+
+        kv = _Overwritten({cs.corpus_version_key("ws"): _row("old")})
+
+        await cs.write_corpus_version(kv, "ws")
+
+        assert await cs.read_corpus_version(kv, "ws") == "the-other-writer"
 
     @pytest.mark.parametrize(
         "row",
@@ -102,12 +112,6 @@ class TestCorpusVersion:
         kv = _ConfigKV(read_error=ConnectionError("down"))
         with pytest.raises(ConfigurationStorageError):
             await cs.read_corpus_version(kv, "ws")
-
-    async def test_a_failed_write_raises(self):
-        with pytest.raises(ConfigurationStorageError):
-            await cs.write_corpus_version(
-                _ConfigKV(write_error=OSError("read-only")), "ws"
-            )
 
     async def test_the_workspace_drop_leaves_the_token_alone(self):
         key = cs.corpus_version_key("ws")
@@ -130,3 +134,93 @@ class TestCorpusVersion:
 
         assert await cs.read_corpus_version(kv, "ws") == "keep-me"
         assert set(kv.rows) == {key}
+
+
+class _Lock:
+    """Records that the history line was appended while the lock was held."""
+
+    def __init__(self):
+        self.held = False
+        self.entered = 0
+
+    async def __aenter__(self):
+        self.held = True
+        self.entered += 1
+
+    async def __aexit__(self, *exc):
+        self.held = False
+
+
+class _History(list):
+    def __init__(self, lock):
+        super().__init__()
+        self.lock = lock
+        self.appended_under_lock = []
+
+    def extend(self, messages):
+        self.appended_under_lock.append(self.lock.held)
+        super().extend(messages)
+
+
+class _LostWrite(_ConfigKV):
+    """Accepts the write and the flush, and stores nothing."""
+
+    async def index_done_callback(self):
+        self.calls.append(("flush",))
+        self.pending.clear()
+
+
+class TestAdvanceCorpusVersion:
+    async def test_success_writes_under_the_callers_name_and_stays_quiet(
+        self, lightrag_log_records
+    ):
+        kv = _ConfigKV()
+        status = {"history_messages": []}
+
+        moved = await cs.advance_corpus_version(
+            kv, "ws", source=cs.UPDATED_BY_DELETE, pipeline_status=status
+        )
+
+        assert moved is True
+        row = kv.rows[cs.corpus_version_key("ws")]
+        assert row["updated_by"] == cs.UPDATED_BY_DELETE and row["value"]["token"]
+        assert status["history_messages"] == []
+        assert [r for r in lightrag_log_records if r.levelname == "ERROR"] == []
+
+    @pytest.mark.parametrize(
+        "kv, detail",
+        [
+            pytest.param(
+                _ConfigKV(write_error=OSError("read-only")), "read-only", id="write"
+            ),
+            pytest.param(_LostWrite(), "not visible", id="lost-after-flush"),
+        ],
+    )
+    async def test_a_failure_is_reported_with_the_remedy_and_never_raised(
+        self, kv, detail, lightrag_log_records
+    ):
+        """The caller's operation is durable by now, so its outcome must not
+        change: the failure goes to the log and to the history clients read."""
+        lock = _Lock()
+        status = {"history_messages": _History(lock)}
+
+        moved = await cs.advance_corpus_version(
+            kv,
+            "ws",
+            source=cs.UPDATED_BY_INSERT,
+            pipeline_status=status,
+            pipeline_status_lock=lock,
+        )
+
+        assert moved is False
+        errors = [
+            r.getMessage() for r in lightrag_log_records if r.levelname == "ERROR"
+        ]
+        assert len(errors) == 1
+        assert detail in errors[0] and cs.UPDATED_BY_INSERT in errors[0]
+        history = status["history_messages"]
+        # The client-visible line names the remedy and not the raw error.
+        assert len(history) == 1
+        assert "DELETE /documents/query_cache" in history[0]
+        assert detail not in history[0]
+        assert history.appended_under_lock == [True] and lock.entered == 1
