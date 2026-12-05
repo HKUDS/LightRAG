@@ -384,8 +384,9 @@ def numbering_homophone_reason(
 
 
 #: Brackets a caption label may open with, as Korean captions write it
-#: (<표 1> / [그림 1]); one is skipped before the prefix is matched.
-_CAPTION_OPEN_BRACKETS = ("<", "[")
+#: (<표 1> / [그림 1] / 〈표 1〉 / 【그림 1】, ASCII or full-width); one is
+#: skipped before the prefix is matched.
+_CAPTION_OPEN_BRACKETS = ("<", "[", "＜", "［", "〈", "【")
 
 
 def caption_prefix_reason(text: str) -> str | None:
