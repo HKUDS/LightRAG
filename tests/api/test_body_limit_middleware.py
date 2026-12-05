@@ -5,9 +5,8 @@ the three ingestion routes admission cares about — so an operator could set it
 watch ``/documents/text`` reject an oversized body in milliseconds, and still
 have ``/api/chat`` accept the same body and stall the process on it.
 
-These tests drive the raw ASGI callable rather than a TestClient because the
-property that matters is *whether ``receive()`` was called at all*, which a
-client-level test cannot observe.
+Most tests drive the raw ASGI callable to observe whether ``receive()`` was
+called at all. A TestClient also checks FastAPI's JSON body parsing path.
 """
 
 from __future__ import annotations
@@ -18,6 +17,8 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 _original_argv = sys.argv[:]
 sys.argv = [sys.argv[0]]
@@ -128,7 +129,7 @@ async def test_oversized_declared_length_is_refused_before_the_body():
     assert app.completed is False
 
 
-async def test_understated_length_is_still_cut_off_mid_stream():
+async def test_understated_length_is_still_cut_off_mid_stream(lightrag_log_records):
     """Content-Length is a hint, not the protection.
 
     A body that keeps coming is stopped by the counting wrapper, and nothing was
@@ -148,6 +149,46 @@ async def test_understated_length_is_still_cut_off_mid_stream():
     # body and the stream was not drained past the ceiling.
     assert app.completed is False
     assert recorder.delivered == 2
+    assert [
+        r.getMessage() for r in lightrag_log_records if r.levelname == "WARNING"
+    ] == [
+        "Rejected /api/chat: request body exceeded the "
+        "150-byte ceiling for this route after 200 bytes"
+    ]
+
+
+def test_streamed_json_body_over_limit_returns_413(lightrag_log_records):
+    """FastAPI must preserve the body-limit refusal during JSON parsing.
+
+    test_understated_length_is_still_cut_off_mid_stream drives a raw ASGI app,
+    so it cannot see FastAPI turning the exception into a 400 while it parses
+    the body; that needs a real FastAPI route.
+    """
+    app = FastAPI()
+
+    @app.post("/query")
+    async def query(data: dict):
+        return data
+
+    with TestClient(_mw(app, default_limit=8)) as client:
+        response = client.post(
+            "/query",
+            content=iter([b"{", b" " * 20, b"}"]),
+            headers={"content-type": "application/json"},
+        )
+
+    assert "content-length" not in response.request.headers
+    assert response.status_code == 413
+    assert response.json() == {
+        "detail": "Request body too large. This endpoint accepts at most 8 bytes."
+    }
+    warnings = [
+        r.getMessage() for r in lightrag_log_records if r.levelname == "WARNING"
+    ]
+    assert warnings == [
+        "Rejected /query: request body exceeded the "
+        "8-byte ceiling for this route after 22 bytes"
+    ]
 
 
 async def test_body_within_the_limit_streams_through_untouched():

@@ -27,8 +27,6 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from lightrag.utils import logger
-
 from .asgi_helpers import BodyLimitExceeded, header_value, limited_receive, send_json
 from .utils_api import get_route_path
 
@@ -103,19 +101,17 @@ class BodyLimitMiddleware:
             await send(message)
 
         try:
-            await self.app(scope, limited_receive(receive, limit), _tracking_send)
-        except BodyLimitExceeded as exceeded:
-            logger.warning(
-                f"Rejected {scope.get('path')}: request body exceeded the "
-                f"{limit}-byte ceiling for this route after "
-                f"{exceeded.args[0] if exceeded.args else '?'} bytes"
+            await self.app(
+                scope,
+                limited_receive(receive, limit, path=scope.get("path")),
+                _tracking_send,
             )
+        except BodyLimitExceeded as exceeded:
             if not response_started:
-                await send_json(send, 413, self._detail(limit))
+                await send_json(send, exceeded.status_code, exceeded.detail)
             # Otherwise the app already committed a status line; the connection
             # ends with a short body, which is all the protocol allows at that
-            # point. Nothing is swallowed silently — the warning above is the
-            # record.
+            # point. The receive wrapper has already logged the rejection.
 
     @staticmethod
     def _detail(limit: int) -> str:

@@ -12,6 +12,10 @@ from __future__ import annotations
 import json
 from typing import Any, Awaitable, Callable, Optional
 
+from starlette.exceptions import HTTPException
+
+from lightrag.utils import logger
+
 
 def header_value(scope: dict[str, Any], name: bytes) -> Optional[str]:
     """First value of a raw ASGI header, decoded, or None."""
@@ -62,20 +66,28 @@ async def send_json(
     await send({"type": "http.response.body", "body": body})
 
 
-class BodyLimitExceeded(Exception):
+class BodyLimitExceeded(HTTPException):
     """Raised inside the wrapped ``receive`` once the body ceiling is passed.
 
-    Caught by the middleware that installed the wrapper: it must reach neither
-    the route (whose ``except Exception`` would turn it into a 500) nor
-    Starlette's ServerErrorMiddleware. The ASGI app is blocked on ``receive()``
-    when the limit trips, and raising is the only way to unblock it without
-    pretending the body ended — which would hand the route a truncated document.
+    HTTPException lets FastAPI preserve the 413 during body parsing instead of
+    converting it to a generic 400. Raw ASGI apps let it propagate to the
+    middleware that installed the wrapper. Raising avoids handing the route a
+    truncated document as though the body had ended normally.
     """
+
+    def __init__(self, total: int, limit: int) -> None:
+        self.total = total
+        super().__init__(
+            status_code=413,
+            detail=f"Request body too large. This endpoint accepts at most {limit} bytes.",
+        )
 
 
 def limited_receive(
     receive: Callable[[], Awaitable[dict[str, Any]]],
     limit: int,
+    *,
+    path: Optional[str] = None,
 ) -> Callable[[], Awaitable[dict[str, Any]]]:
     """Wrap ``receive`` so the body is cut off after ``limit`` bytes.
 
@@ -92,7 +104,13 @@ def limited_receive(
         if message.get("type") == "http.request":
             total += len(message.get("body", b"") or b"")
             if total > limit:
-                raise BodyLimitExceeded(total)
+                # FastAPI may handle the exception before the outer middleware
+                # sees it, so record the rejection here exactly once.
+                logger.warning(
+                    f"Rejected {path}: request body exceeded the "
+                    f"{limit}-byte ceiling for this route after {total} bytes"
+                )
+                raise BodyLimitExceeded(total, limit)
         return message
 
     return _receive
