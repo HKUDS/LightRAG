@@ -282,7 +282,12 @@ def test_ennum_blacklist_matches_multichar_unit(monkeypatch) -> None:
         ("table 2-1 results", True),
         ("Fig. 4 detailed view", True),
         ("公式3 能量守恒", True),
+        ("<표 1> 연도별 예산 현황", True),
+        ("[그림 1] 추진 체계도", True),
+        ("표 1. 연도별 예산 현황", True),
+        ("그림 1. 추진 체계도", True),
         ("图书管理系统设计", False),  # word prefix without a numbering shape
+        ("표현 계획", False),  # Korean word prefix without a numbering shape
         ("第一章 绪论", False),
     ],
 )
