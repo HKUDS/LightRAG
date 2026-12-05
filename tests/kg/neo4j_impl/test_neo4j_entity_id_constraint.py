@@ -73,7 +73,13 @@ class _Session:
             assert "AND type = 'RANGE'" in statement
             return _Result(driver.indexes)
         if statement.startswith("MATCH"):
-            return _Result(driver.duplicates)
+            # Two bounded queries: ten ids at most, then a count. Neither
+            # collects the duplicated ids on the server.
+            assert "collect(" not in statement
+            driver.duplicate_queries.append(statement.split("RETURN ")[1])
+            if statement.endswith("LIMIT 10"):
+                return _Result([{"entity_id": i} for i in driver.duplicates[:10]])
+            return _Result([{"total": len(driver.duplicates)}])
         driver.writes.append(statement)
         if statement.startswith("CREATE CONSTRAINT") and driver.create_errors:
             error = driver.create_errors.pop(0)
@@ -86,6 +92,7 @@ class _Driver:
     def __init__(self, indexes=(), duplicates=(), create_errors=()):
         self.indexes = list(indexes)
         self.duplicates = list(duplicates)
+        self.duplicate_queries: list[str] = []
         self.create_errors = list(create_errors)
         self.writes: list[str] = []
 
@@ -129,7 +136,7 @@ def _storage(driver: _Driver) -> Neo4JStorage:
     ],
 )
 async def test_the_constraint_replaces_the_plain_index(indexes, expected_writes):
-    driver = _Driver(indexes=indexes, duplicates=[{"total": 0, "sample": []}])
+    driver = _Driver(indexes=indexes)
 
     await _storage(driver)._ensure_entity_id_unique("neo4j", LABEL)
 
@@ -138,20 +145,17 @@ async def test_the_constraint_replaces_the_plain_index(indexes, expected_writes)
 
 @pytest.mark.asyncio
 async def test_duplicates_refuse_the_start_before_anything_changes():
-    driver = _Driver(
-        indexes=[LEGACY_INDEX], duplicates=[{"total": 12, "sample": ["Hub", "Leaf"]}]
-    )
+    ids = [f"Entity{i:02d}" for i in range(12)]
+    driver = _Driver(indexes=[LEGACY_INDEX], duplicates=ids)
 
     with pytest.raises(GraphEntityIdNotUniqueError) as exc_info:
         await _storage(driver)._ensure_entity_id_unique("neo4j", LABEL)
 
     error = exc_info.value
-    assert (error.total, error.sample, error.workspace_label) == (
-        12,
-        ["Hub", "Leaf"],
-        LABEL,
-    )
-    assert "'Hub', 'Leaf'" in str(error) and "(first 2)" in str(error)
+    # Twelve duplicated ids: ten are named, all are counted.
+    assert (error.total, error.sample, error.workspace_label) == (12, ids[:10], LABEL)
+    assert "'Entity00', 'Entity01'" in str(error) and "(first 10)" in str(error)
+    assert driver.duplicate_queries == ["entity_id LIMIT 10", "count(*) AS total"]
     # The listing query it prints skips vertices without an entity_id, which
     # the constraint allows and which did not cause the refusal.
     assert f"MATCH (n:`{LABEL}`) WHERE n.entity_id IS NOT NULL WITH" in str(error)

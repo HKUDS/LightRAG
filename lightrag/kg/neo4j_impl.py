@@ -389,15 +389,18 @@ class Neo4JStorage(BaseGraphStorage):
               AND properties = ['entity_id'] AND type = 'RANGE'
             RETURN name, owningConstraint
         """
-        find_duplicates = f"""
+        # Ordered before grouping, so the plain index feeds an ordered
+        # aggregation that holds one group at a time, and the first query
+        # stops at ten. Collecting the duplicated ids instead grew with them.
+        duplicated = f"""
             MATCH (n:`{workspace_label}`)
             WHERE n.entity_id IS NOT NULL
-            WITH n.entity_id AS entity_id, count(*) AS vertices
+            WITH n.entity_id AS entity_id ORDER BY entity_id
+            WITH entity_id, count(*) AS vertices
             WHERE vertices > 1
-            WITH entity_id ORDER BY entity_id
-            WITH collect(entity_id) AS ids
-            RETURN size(ids) AS total, ids[..10] AS sample
         """
+        sample_duplicates = duplicated + "RETURN entity_id LIMIT 10"
+        count_duplicates = duplicated + "RETURN count(*) AS total"
         last_error: Exception | None = None
         for _ in range(5):
             async with self._driver.session(database=database) as session:
@@ -411,15 +414,18 @@ class Neo4JStorage(BaseGraphStorage):
                 if any(row["owningConstraint"] for row in indexes):
                     return
 
-                result = await session.run(find_duplicates)
-                rows = await result.data()
+                result = await session.run(sample_duplicates)
+                sample = [row["entity_id"] for row in await result.data()]
                 await result.consume()
-                if rows and rows[0]["total"]:
+                if sample:
+                    result = await session.run(count_duplicates)
+                    total = (await result.data())[0]["total"]
+                    await result.consume()
                     raise GraphEntityIdNotUniqueError(
                         storage="Neo4JStorage",
                         workspace_label=workspace_label,
-                        total=rows[0]["total"],
-                        sample=rows[0]["sample"],
+                        total=total,
+                        sample=sample,
                     )
 
                 try:
