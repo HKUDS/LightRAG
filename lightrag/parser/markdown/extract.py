@@ -56,7 +56,9 @@ EQUATION_MARKER_RE = re.compile(r'<mdequation ref="([^"]+)"/>')
 DRAWING_MARKER_RE = re.compile(r'<mddrawing ref="([^"]+)"/>')
 
 # --- markdown token patterns ----------------------------------------------
-_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*$")
+# An ATX heading. As in CommonMark, up to three spaces may precede the opening
+# ``#`` run; four (or a tab) make an indented code line, which stays text.
+_HEADING_RE = re.compile(r"^ {0,3}(#{1,6})\s+(.*?)\s*$")
 # Trailing closing-hash run of an ATX heading (``## Foo ##`` → ``Foo``).
 _HEADING_TRAILING_HASHES_RE = re.compile(r"\s+#+\s*$")
 # A fence opener or closer, with its leading whitespace in group 1. As in

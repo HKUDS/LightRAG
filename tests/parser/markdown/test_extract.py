@@ -191,8 +191,22 @@ def _extract(md: str):
     return extract_markdown(md, image_resolver=_StubResolver())
 
 
-def test_headings_split_blocks_and_track_parents():
-    md = "# A\nintro\n## B\nbody\n### C\ndeep\n# D\nlast"
+@pytest.mark.parametrize(
+    "indent",
+    [
+        pytest.param("", id="column-0"),
+        # CommonMark allows up to three spaces before the opening ``#``.
+        pytest.param(" ", id="one-space"),
+        pytest.param("   ", id="three-spaces"),
+    ],
+)
+def test_headings_split_blocks_and_track_parents(indent):
+    md = (
+        f"{indent}# A\nintro\n{indent}## B\nbody\n"
+        # Four spaces make an indented code line, never a heading.
+        "    # not a heading\n"
+        f"{indent}### C\ndeep\n{indent}# D\nlast"
+    )
     ex = _extract(md)
     summary = [(b["heading"], b["level"], b["parent_headings"]) for b in ex.blocks]
     assert summary == [
@@ -203,6 +217,7 @@ def test_headings_split_blocks_and_track_parents():
     ]
     # Heading line is rendered into the block body (markdown-style).
     assert ex.blocks[0]["content"].startswith("# A")
+    assert "    # not a heading" in ex.blocks[1]["content"]
 
 
 def test_skipped_heading_levels_keep_same_level_headings_as_siblings():
