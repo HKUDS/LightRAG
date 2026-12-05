@@ -454,7 +454,8 @@ class BaseVectorStorage(StorageNameSpace, ABC):
                 raise failure
         raise PendingEmbeddingError(
             f"[{self.workspace}] {self.namespace}: {len(failures)} of "
-            f"{len(batches)} embedding batch(es) failed: {failures[0]}"
+            f"{len(batches)} embedding batch(es) failed: {failures[0]}",
+            tuple(failures),
         ) from failures[0]
 
     @staticmethod

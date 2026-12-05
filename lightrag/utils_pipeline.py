@@ -1671,8 +1671,8 @@ def is_replayable_flush_failure(error: BaseException) -> bool:
 
     True only when every failure of the barrier (``error`` and its
     ``additional_failures``, which ``LightRAG._flush_storages`` attaches) has
-    a ``PendingEmbeddingError`` on its cause chain, whose own cause
-    ``is_transient_flush_failure`` accepts. That type is the storage's promise
+    a ``PendingEmbeddingError`` on its cause chain, every one of whose batch
+    failures ``is_transient_flush_failure`` accepts. That type is the storage's promise
     that its buffer is intact; a transient-looking error without it (a graph
     save timeout after which the store reloaded and dropped its mutations) is
     not replayable, and neither is a barrier where any one storage failed for
@@ -1685,6 +1685,11 @@ def is_replayable_flush_failure(error: BaseException) -> bool:
             if seen >= _MAX_CAUSE_DEPTH:
                 return False
             pending, seen = pending.__cause__, seen + 1
-        if pending is None or not is_transient_flush_failure(pending.__cause__):
+        if pending is None:
+            return False
+        # Every failed batch, not only the first: one batch rejected for good
+        # makes three re-runs of the flush pointless.
+        causes = pending.batch_failures or (pending.__cause__,)
+        if not all(is_transient_flush_failure(cause) for cause in causes):
             return False
     return True

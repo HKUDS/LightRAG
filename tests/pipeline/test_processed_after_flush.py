@@ -123,10 +123,10 @@ async def test_processed_upsert_happens_after_data_flush(tmp_path, monkeypatch):
         await rag.finalize_storages()
 
 
-def _pending(cause: BaseException) -> PendingEmbeddingError:
+def _pending(cause: BaseException, *more: BaseException) -> PendingEmbeddingError:
     """What a vector storage raises when embedding failed and its buffer is
     intact (``BaseVectorStorage._embed_pending_batches``)."""
-    error = PendingEmbeddingError(f"embedding failed: {cause}")
+    error = PendingEmbeddingError(f"embedding failed: {cause}", (cause, *more))
     error.__cause__ = cause
     return error
 
@@ -152,6 +152,18 @@ def _pending(cause: BaseException) -> PendingEmbeddingError:
             1,
             "bad api key",
             id="embedding-permanent",
+        ),
+        # One batch of the same storage rejected for good: re-running the
+        # flush cannot help, whichever batch failed first.
+        pytest.param(
+            {
+                "entities_vdb": lambda: _pending(
+                    TimeoutError("embed timed out"), RuntimeError("bad input")
+                )
+            },
+            1,
+            "embed timed out",
+            id="embedding-mixed",
         ),
         # A timeout outside embedding (a graph save that reloaded) may have
         # dropped buffered writes: a re-run would succeed over the loss.

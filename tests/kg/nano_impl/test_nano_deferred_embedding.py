@@ -350,8 +350,9 @@ async def test_flush_embedding_failure_raises_and_keeps_pending(tmp_path):
 
     await storage.upsert({"id1": {"content": "alpha"}, "id2": {"content": "bravo"}})
 
-    with pytest.raises(PendingEmbeddingError, match="embed boom"):
+    with pytest.raises(PendingEmbeddingError, match="embed boom") as exc_info:
         await storage.index_done_callback()
+    assert [str(e) for e in exc_info.value.batch_failures] == ["embed boom"]
 
     assert set(storage._pending_upserts) == {"id1", "id2"}, "pending preserved"
     assert storage._pending_upserts["id1"].vector is not None, "good batch kept"

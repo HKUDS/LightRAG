@@ -680,8 +680,15 @@ class PendingEmbeddingError(RuntimeError):
     buffer is intact (batches that succeeded keep their vectors), so running
     the same flush again loses nothing. Raise it only where that holds: a
     failure after the store write began, or one that dropped a buffered
-    operation, must not be this type.
+    operation, must not be this type. ``batch_failures`` holds every failed
+    batch's error (the cause first); a retry must accept all of them.
     """
+
+    def __init__(
+        self, message: str, batch_failures: tuple[BaseException, ...] = ()
+    ) -> None:
+        super().__init__(message)
+        self.batch_failures = batch_failures
 
 
 class ReferencesIntactFlushError(Exception):
