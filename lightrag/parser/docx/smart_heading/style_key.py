@@ -319,12 +319,24 @@ class NumberingClassification:
         """Grouping key for the "same-series numbering" judgment.
 
         Unit-bearing styleKeys require the same normalized unit;
-        MultiLevelNum groups by raw level.
+        MultiLevelNum groups by raw level. EnSingleParen and EnDoubleParen
+        also require the same marker kind, digit or letter: ``1)`` and
+        ``a)`` (or ``(1)`` and ``(a)``) are separate lists that share a
+        styleKey, and one series would align a list's items with the
+        other list's. The kind is read from the label text alone, so
+        letter case and Roman numerals are not told apart (``(A)``,
+        ``(a)`` and ``(i)`` stay one series), and an item that Word renders
+        as a number because its counter is outside the letter or Roman
+        range (a letter list started at 0, or past item 78) reads as a
+        digit and leaves its list's series.
         """
         if self.style_key == MULTI_LEVEL_NUM:
             return (self.style_key, self.raw_level)
         if self.style_key in (CN_CHAPTER, EN_CHAPTER, CN_CLAUSE, EN_CLAUSE):
             return (self.style_key, self.unit)
+        if self.style_key in (EN_SINGLE_PAREN, EN_DOUBLE_PAREN):
+            marker = self.label_text.strip("（()）")
+            return (self.style_key, "digit" if marker.isdigit() else "letter")
         return (self.style_key,)
 
 

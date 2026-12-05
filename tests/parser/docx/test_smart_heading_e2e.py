@@ -1172,6 +1172,101 @@ def test_object_only_paragraph_stays_body_at_chain_sz(monkeypatch, tmp_path) -> 
     assert all(r["is_heading"] is False for r in placeholder_rows)
 
 
+def test_paren_digit_and_letter_lists_keep_their_siblings_level(
+    tmp_path, monkeypatch
+) -> None:
+    """In a 1. a. 1) a) (1) (a) outline, (2) is (1)'s sibling and 2) is 1)'s.
+
+    1) and a) share EnSingleParen, (1) and (a) EnDoubleParen. Grouped as one
+    series, (2) took the level of the (a) before it and 2) dropped below
+    everything (RFC #4863 proposal 1b). Depths are counted over the levels in
+    use: the size band leaves one level unused under a., which is out of
+    scope here.
+    """
+    from docx import Document
+    from docx.oxml import parse_xml
+
+    from lightrag.parser.docx.parse_document import extract_docx_blocks
+
+    w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    doc = Document()
+    levels = "".join(
+        f'<w:lvl w:ilvl="{ilvl}"><w:start w:val="1"/><w:numFmt w:val="{fmt}"/>'
+        f'<w:lvlText w:val="{text}"/></w:lvl>'
+        for ilvl, (fmt, text) in enumerate(
+            [
+                ("decimal", "%1."),
+                ("lowerLetter", "%2."),
+                ("decimal", "%3)"),
+                ("lowerLetter", "%4)"),
+                ("decimal", "(%5)"),
+                ("lowerLetter", "(%6)"),
+            ]
+        )
+    )
+    numbering = doc.part.numbering_part.element
+    numbering.append(
+        parse_xml(
+            f'<w:abstractNum xmlns:w="{w}" w:abstractNumId="91">{levels}</w:abstractNum>'
+        )
+    )
+    numbering.append(
+        parse_xml(
+            f'<w:num xmlns:w="{w}" w:numId="91"><w:abstractNumId w:val="91"/></w:num>'
+        )
+    )
+    outline = [
+        (0, "Overview"),
+        (1, "Background"),
+        (2, "Current state"),
+        (3, "Data collection"),
+        (4, "Survey design"),
+        (5, "Sampling"),
+        (4, "Pilot run"),
+        (3, "Analysis plan"),
+        (2, "Reporting"),
+        (1, "Budget"),
+    ]
+    for ilvl, title in outline:
+        _p(doc, title, bold=True)._p.get_or_add_pPr().append(
+            parse_xml(
+                f'<w:numPr xmlns:w="{w}"><w:ilvl w:val="{ilvl}"/>'
+                '<w:numId w:val="91"/></w:numPr>'
+            )
+        )
+        for _ in range(2):
+            _p(
+                doc,
+                "This paragraph describes the planned work in enough detail to "
+                "read as body text. It names the schedule, the owner and the "
+                "budget line for the item.",
+            )
+    path = tmp_path / "paren_outline.docx"
+    doc.save(str(path))
+
+    monkeypatch.setenv("DOCX_SMART_MIN_TOKENS", "10")
+    blocks = extract_docx_blocks(
+        str(path),
+        parse_warnings={},
+        parse_metadata={},
+        smart_heading_runtime=_Runtime(_make_llm({})),
+    )
+    level = {b["heading"]: b["level"] for b in blocks}
+    in_use = sorted(set(level.values()))
+    assert {heading: in_use.index(lv) + 1 for heading, lv in level.items()} == {
+        "1. Overview": 1,
+        "a. Background": 2,
+        "1) Current state": 3,
+        "a) Data collection": 4,
+        "(1) Survey design": 5,
+        "(a) Sampling": 6,
+        "(2) Pilot run": 5,
+        "b) Analysis plan": 4,
+        "2) Reporting": 3,
+        "b. Budget": 2,
+    }
+
+
 def _numbered_outline_blocks(
     num_fmt: str, tmp_path, monkeypatch, *, letter_start: int | None = None
 ):

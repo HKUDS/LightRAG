@@ -213,6 +213,25 @@ def test_series_key_same_unit_required() -> None:
     assert zh_cn.series_key() != zh_sec.series_key()  # 章 ≠ 节
 
 
+@pytest.mark.parametrize(
+    ("first", "second", "same_series"),
+    [
+        # 1) and a), (1) and (a) share a style key but are separate lists
+        # (RFC #4863 proposal 1b).
+        ("1) Scope", "a) Terms", False),
+        ("(1) Scope", "(a) Terms", False),
+        # One marker kind is still one series, whatever the parenthesis width.
+        ("（1）范围", "(2) Terms", True),
+    ],
+)
+def test_series_key_parens_split_digit_and_letter_markers(
+    first: str, second: str, same_series: bool
+) -> None:
+    a, b = classify_numbering(first), classify_numbering(second)
+    assert a.style_key == b.style_key
+    assert (a.series_key() == b.series_key()) is same_series
+
+
 def test_ordinals() -> None:
     assert classify_numbering("第十二条").ordinal == 12
     assert classify_numbering("第 12 条").ordinal == 12
