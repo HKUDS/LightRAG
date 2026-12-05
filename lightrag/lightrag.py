@@ -1141,10 +1141,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             "use_llm_check": False,
         }
     )
-    """Configuration for embedding cache.
-    - enabled: If True, enables caching to avoid redundant computations.
-    - similarity_threshold: Minimum similarity score to use cached embeddings.
-    - use_llm_check: If True, validates cached embeddings using an LLM.
+    """Deprecated embedding-similarity question cache configuration.
+
+    The similarity cache was removed in 2025; this field is kept only so
+    existing constructor calls keep working. ``enabled: True`` logs a warning
+    and has no effect. Use ``enable_llm_cache`` (exact prompt cache) instead.
     """
 
     default_embedding_timeout: int = field(
@@ -1915,6 +1916,15 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         from lightrag.kg.shared_storage import (
             initialize_share_data,
         )
+
+        if isinstance(
+            self.embedding_cache_config, dict
+        ) and self.embedding_cache_config.get("enabled"):
+            logger.warning(
+                "embedding_cache_config is deprecated and ignored: the "
+                "embedding-similarity question cache was removed. Use "
+                "enable_llm_cache for the exact-prompt cache."
+            )
 
         # Fail fast if deprecated ENTITY_TYPES env var is set
         if os.getenv("ENTITY_TYPES") is not None:
