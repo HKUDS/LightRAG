@@ -1,0 +1,69 @@
+"""Contract drift guards and runtime-isolation checks for ``lightrag.client``."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from typing import get_args
+
+import pytest
+
+from lightrag.base import DocStatus
+from lightrag.client.client import (
+    DOC_STATUSES,
+    QUERY_MODES,
+    RETRIEVE_MODES,
+    SORT_DIRECTIONS,
+    SORT_FIELDS,
+)
+
+pytestmark = pytest.mark.offline
+
+_DELIBERATELY_EXCLUDED_DOC_STATUSES = frozenset({"preprocessed"})
+
+
+def test_client_enums_match_server_models(monkeypatch):
+    # lightrag.api.auth parses sys.argv on first import via lightrag.api.config.
+    monkeypatch.setattr(sys, "argv", ["lightrag-server"])
+    from lightrag.api.routers.document_routes import DocumentsRequest
+    from lightrag.api.routers.query_routes import QueryRequest
+
+    server_query_modes = set(get_args(QueryRequest.model_fields["mode"].annotation))
+    assert set(QUERY_MODES) == server_query_modes
+    assert set(RETRIEVE_MODES) == server_query_modes - {"bypass"}
+
+    server_doc_statuses = {status.value for status in DocStatus}
+    # Ensure the deliberate exclusion stays accurate rather than going stale.
+    assert _DELIBERATELY_EXCLUDED_DOC_STATUSES <= server_doc_statuses
+    assert (
+        set(DOC_STATUSES) == server_doc_statuses - _DELIBERATELY_EXCLUDED_DOC_STATUSES
+    )
+
+    server_sort_fields = set(
+        get_args(DocumentsRequest.model_fields["sort_field"].annotation)
+    )
+    assert set(SORT_FIELDS) == server_sort_fields
+
+    server_sort_directions = set(
+        get_args(DocumentsRequest.model_fields["sort_direction"].annotation)
+    )
+    assert set(SORT_DIRECTIONS) == server_sort_directions
+
+
+def test_client_runtime_does_not_import_api_or_fastapi():
+    """Importing ``lightrag.client`` must stay decoupled from ``lightrag.api``."""
+    probe = (
+        "import sys; "
+        "import lightrag.client; "
+        "import lightrag.client.cli; "
+        "forbidden = [m for m in sys.modules if m == 'fastapi' or m.startswith('fastapi.') "
+        "or m == 'lightrag.api' or m.startswith('lightrag.api.')]; "
+        "assert not forbidden, f'Unexpected server imports: {forbidden}'"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout

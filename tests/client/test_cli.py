@@ -1,0 +1,328 @@
+"""Offline tests for ``lightrag.client.cli`` argument parsing, dispatch, and output."""
+
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+from typing import Any
+
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+import pytest
+
+from lightrag.client.cli import (
+    build_parser,
+    dispatch_command,
+    main,
+    resolve_client_config,
+)
+from lightrag.client.client import LightRAGConfigError
+
+pytestmark = pytest.mark.offline
+
+
+class _RecordingClient:
+    """Stub client recording exact method name and kwargs for CLI dispatch tests."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+
+    async def status(self) -> dict[str, Any]:
+        self.calls.append(("status", (), {}))
+        return {"health": {"status": "healthy"}}
+
+    async def query(self, query: str, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(("query", (query,), kwargs))
+        return {"response": "ok"}
+
+    async def retrieve(self, query: str, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(("retrieve", (query,), kwargs))
+        return {"status": "success"}
+
+    async def search_graph_labels(self, query: str, **kwargs: Any) -> list[str]:
+        self.calls.append(("search_graph_labels", (query,), kwargs))
+        return ["LightRAG"]
+
+    async def get_knowledge_graph(self, label: str, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(("get_knowledge_graph", (label,), kwargs))
+        return {"nodes": [], "edges": []}
+
+    async def list_documents(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(("list_documents", (), kwargs))
+        return {"documents": []}
+
+    async def get_track_status(self, track_id: str) -> dict[str, Any]:
+        self.calls.append(("get_track_status", (track_id,), {}))
+        return {"track_id": track_id}
+
+    async def insert_text(self, text: str, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(("insert_text", (text,), kwargs))
+        return {"status": "success", "track_id": "t-1"}
+
+    async def upload_file(self, path: Path) -> dict[str, Any]:
+        self.calls.append(("upload_file", (path,), {}))
+        return {"status": "success", "track_id": f"up-{path.name}"}
+
+
+@pytest.mark.parametrize(
+    "argv,expected_method,expected_args,expected_kwargs",
+    [
+        (["status"], "status", (), {}),
+        (
+            ["query", "What is LightRAG?"],
+            "query",
+            ("What is LightRAG?",),
+            {
+                "mode": "mix",
+                "top_k": None,
+                "chunk_top_k": None,
+                "response_type": None,
+                "hl_keywords": None,
+                "ll_keywords": None,
+                "user_prompt": None,
+                "enable_rerank": None,
+                "include_references": None,
+                "include_chunk_content": None,
+                "max_total_tokens": None,
+            },
+        ),
+        (
+            [
+                "query",
+                "Deep dive",
+                "--mode",
+                "global",
+                "--top-k",
+                "12",
+                "--chunk-top-k",
+                "6",
+                "--response-type",
+                "Single Paragraph",
+                "--hl-keyword",
+                "theme1",
+                "--ll-keyword",
+                "entity1",
+                "--user-prompt",
+                "Be brief",
+                "--no-enable-rerank",
+                "--no-include-references",
+                "--include-chunk-content",
+                "--max-total-tokens",
+                "3000",
+            ],
+            "query",
+            ("Deep dive",),
+            {
+                "mode": "global",
+                "top_k": 12,
+                "chunk_top_k": 6,
+                "response_type": "Single Paragraph",
+                "hl_keywords": ["theme1"],
+                "ll_keywords": ["entity1"],
+                "user_prompt": "Be brief",
+                "enable_rerank": False,
+                "include_references": False,
+                "include_chunk_content": True,
+                "max_total_tokens": 3000,
+            },
+        ),
+        (
+            [
+                "retrieve",
+                "graph",
+                "--mode",
+                "hybrid",
+                "--top-k",
+                "8",
+                "--max-entity-tokens",
+                "900",
+                "--max-relation-tokens",
+                "1100",
+                "--max-total-tokens",
+                "3500",
+            ],
+            "retrieve",
+            ("graph",),
+            {
+                "mode": "hybrid",
+                "top_k": 8,
+                "chunk_top_k": None,
+                "hl_keywords": None,
+                "ll_keywords": None,
+                "enable_rerank": None,
+                "max_entity_tokens": 900,
+                "max_relation_tokens": 1100,
+                "max_total_tokens": 3500,
+            },
+        ),
+        (
+            ["graph", "search", "Light", "--limit", "15"],
+            "search_graph_labels",
+            ("Light",),
+            {"limit": 15},
+        ),
+        (
+            ["graph", "subgraph", "LightRAG", "--max-depth", "3", "--max-nodes", "50"],
+            "get_knowledge_graph",
+            ("LightRAG",),
+            {"max_depth": 3, "max_nodes": 50},
+        ),
+        (
+            [
+                "documents",
+                "list",
+                "--page",
+                "2",
+                "--page-size",
+                "25",
+                "--status",
+                "parsing",
+                "--status",
+                "failed",
+                "--sort-field",
+                "created_at",
+                "--sort-direction",
+                "asc",
+            ],
+            "list_documents",
+            (),
+            {
+                "page": 2,
+                "page_size": 25,
+                "status_filters": ["parsing", "failed"],
+                "sort_field": "created_at",
+                "sort_direction": "asc",
+            },
+        ),
+        (
+            ["documents", "status", "trk-42"],
+            "get_track_status",
+            ("trk-42",),
+            {},
+        ),
+        (
+            ["documents", "insert-text", "hello", "--file-source", "doc.txt"],
+            "insert_text",
+            ("hello",),
+            {"file_source": "doc.txt"},
+        ),
+    ],
+)
+async def test_cli_dispatch_forwards_exact_arguments(
+    argv: list[str],
+    expected_method: str,
+    expected_args: tuple[Any, ...],
+    expected_kwargs: dict[str, Any],
+):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    fake = _RecordingClient()
+    await dispatch_command(fake, args)  # type: ignore[arg-type]
+    assert fake.calls == [(expected_method, expected_args, expected_kwargs)]
+
+
+async def test_cli_insert_text_stdin_and_multi_file_upload():
+    parser = build_parser()
+    fake = _RecordingClient()
+
+    stdin_args = parser.parse_args(["documents", "insert-text", "-"])
+    await dispatch_command(fake, stdin_args, stdin=io.StringIO("piped content"))  # type: ignore[arg-type]
+    assert fake.calls[-1] == ("insert_text", ("piped content",), {"file_source": None})
+
+    single_args = parser.parse_args(["documents", "upload", "a.pdf"])
+    single_res = await dispatch_command(fake, single_args)  # type: ignore[arg-type]
+    assert single_res == {"status": "success", "track_id": "up-a.pdf"}
+
+    multi_args = parser.parse_args(["documents", "upload", "a.pdf", "b.md"])
+    multi_res = await dispatch_command(fake, multi_args)  # type: ignore[arg-type]
+    assert multi_res == {
+        "results": [
+            {
+                "file": "a.pdf",
+                "response": {"status": "success", "track_id": "up-a.pdf"},
+            },
+            {"file": "b.md", "response": {"status": "success", "track_id": "up-b.md"}},
+        ]
+    }
+
+
+def test_resolve_client_config_precedence_and_errors():
+    parser = build_parser()
+    env = {
+        "LIGHTRAG_URL": "http://env-host:9621",
+        "LIGHTRAG_API_KEY": "env-key",
+        "LIGHTRAG_TIMEOUT": "35",
+    }
+    cfg = resolve_client_config(parser.parse_args(["status"]), env=env)
+    assert cfg.base_url == "http://env-host:9621"
+    assert cfg.api_key == "env-key"
+    assert cfg.timeout_seconds == 35.0
+
+    overridden = resolve_client_config(
+        parser.parse_args(
+            [
+                "--url",
+                "https://cli:8443/rag/",
+                "--api-key",
+                "cli-key",
+                "--timeout",
+                "10",
+                "status",
+            ]
+        ),
+        env=env,
+    )
+    assert overridden.base_url == "https://cli:8443/rag"
+    assert overridden.api_key == "cli-key"
+    assert overridden.timeout_seconds == 10.0
+
+    with pytest.raises(LightRAGConfigError, match="LIGHTRAG_TIMEOUT"):
+        resolve_client_config(
+            parser.parse_args(["status"]), env={"LIGHTRAG_TIMEOUT": "not-a-number"}
+        )
+
+
+def test_main_exit_codes_and_json_stdout(capsys):
+    # Validation / config error -> exit 2, stderr message, empty stdout
+    code = main(["--url", "ftp://bad", "status"], env={})
+    captured = capsys.readouterr()
+    assert code == 2
+    assert captured.out == ""
+    assert "lightrag error:" in captured.err
+
+
+async def test_main_end_to_end_compact_json_and_api_error(capsys):
+    async def handle_labels(_request: web.Request) -> web.Response:
+        return web.json_response(["Alpha", "Beta"])
+
+    async def handle_fail(_request: web.Request) -> web.Response:
+        return web.json_response({"detail": "Unauthorized"}, status=401)
+
+    app = web.Application()
+    app.router.add_get("/graph/label/search", handle_labels)
+    app.router.add_get("/health", handle_fail)
+
+    async with TestServer(app) as server:
+        url = f"http://{server.host}:{server.port}"
+        # Run main() in a worker thread because this test runs inside an event loop
+        import asyncio
+
+        ok_code = await asyncio.to_thread(
+            main, ["--url", url, "--compact", "graph", "search", "Al"], env={}
+        )
+        ok_out = capsys.readouterr()
+        assert ok_code == 0
+        assert ok_out.err == ""
+        assert "\n" not in ok_out.out.strip()
+        assert json.loads(ok_out.out) == {
+            "query": "Al",
+            "count": 2,
+            "labels": ["Alpha", "Beta"],
+        }
+
+        err_code = await asyncio.to_thread(main, ["--url", url, "status"], env={})
+        err_out = capsys.readouterr()
+        assert err_code == 1
+        assert err_out.out == ""
+        assert "Unauthorized" in err_out.err
