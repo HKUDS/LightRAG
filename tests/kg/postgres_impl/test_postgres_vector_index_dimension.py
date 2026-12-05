@@ -174,7 +174,9 @@ async def test_check_tables_probes_existence_without_failing_queries(monkeypatch
         asyncpg.exceptions.UniqueViolationError(
             'duplicate key value violates unique constraint "pg_type_typname_nsp_index"'
         ),
-        asyncpg.exceptions.DuplicateTableError('relation "lightrag_raced" already exists'),
+        asyncpg.exceptions.DuplicateTableError(
+            'relation "lightrag_raced" already exists'
+        ),
     ],
     ids=["pg_type_23505", "duplicate_table_42P07"],
 )
