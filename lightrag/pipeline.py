@@ -5911,8 +5911,12 @@ class _PipelineMixin:
                     # upsert, so writing PROCESSED first opens a crash window
                     # where the status is durable but the graph/vector/chunk
                     # data is not — a false PROCESSED that recovery can never
-                    # detect (status is the commit record).
-                    await self._insert_done()
+                    # detect (status is the commit record). A transient
+                    # failure (timeout, throttling 429, 5xx) is re-flushed in
+                    # place first, so a quota window does not abort the batch.
+                    await self._insert_done_retrying_transient(
+                        ctx.pipeline_status, ctx.pipeline_status_lock
+                    )
                     # A tracking write the flush kept after a transient failure
                     # would land after busy is released, over a newer commit.
                     # Re-flushed here, else the batch aborts like a raised flush.

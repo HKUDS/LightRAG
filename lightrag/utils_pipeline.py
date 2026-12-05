@@ -46,7 +46,12 @@ from lightrag.constants import (
     PARSER_ENGINE_NATIVE,
 )
 from lightrag import pipeline_metrics
-from lightrag.exceptions import StorageCapabilityError, StorageRecordNotFoundError
+from lightrag.exceptions import (
+    PendingEmbeddingError,
+    StorageCapabilityError,
+    StorageRecordNotFoundError,
+)
+from lightrag.llm._error_utils import is_permanent_rate_limit_error
 from lightrag.parser.routing import (
     canonicalize_parser_hinted_basename,
     default_chunker_config,
@@ -1599,3 +1604,95 @@ def normalize_parser_result_to_content_list(
 # multimodal chunk injects its own entity/relation records while still under
 # its concurrency slot.  The chunk's ``sidecar.type`` (drawing/table/equation)
 # is the dispatch key; see operate.py for the new logic.
+
+
+# Exception class names, matched anywhere in an error's MRO, of requests that
+# got no answer or timed out: OpenAI / Anthropic SDKs, httpx, aiohttp, and
+# LightRAG's own worker queue. Matched by name so this module imports none of
+# those packages.
+_TRANSIENT_ERROR_CLASS_NAMES = frozenset(
+    {
+        "APIConnectionError",
+        "APITimeoutError",
+        "TransportError",
+        "TimeoutException",
+        "ClientConnectionError",
+        "ServerTimeoutError",
+        "WorkerTimeoutError",
+        "HealthCheckTimeoutError",
+    }
+)
+# Statuses a later attempt can succeed at; 429 only when it is a throttle.
+# Together with 5xx this is the OpenAI SDK's own retry set (409 there is a
+# server-side lock timeout). Only embedding-call errors are checked against it:
+# a storage write's 409 (a version conflict) never reaches this classifier.
+_TRANSIENT_STATUS_CODES = frozenset({408, 409, 429})
+_MAX_CAUSE_DEPTH = 8
+
+
+def _error_status_code(error: BaseException) -> int | None:
+    for status in (
+        getattr(error, "status_code", None),
+        getattr(error, "status", None),
+        getattr(getattr(error, "response", None), "status_code", None),
+    ):
+        if isinstance(status, int) and not isinstance(status, bool):
+            return status
+    return None
+
+
+def is_transient_flush_failure(error: BaseException | None) -> bool:
+    """Would re-running this failed index flush plausibly succeed?
+
+    True for a timeout, a connection failure, a throttling 429 (not a spent
+    budget or quota) and a 408 / 409 / 5xx answer, found on ``error`` or on
+    its explicit ``raise ... from`` chain, which is how ``IndexFlushError``
+    carries the backend's error. Anything unrecognized is False, so the caller
+    fails as it would without the retry: never widen this to a provider error
+    an operator has to fix (a bad key, a rejected input, a full disk).
+    """
+    seen = 0
+    while error is not None and seen < _MAX_CAUSE_DEPTH:
+        if isinstance(error, (TimeoutError, ConnectionError)):
+            return True
+        if any(
+            cls.__name__ in _TRANSIENT_ERROR_CLASS_NAMES for cls in type(error).__mro__
+        ):
+            return True
+        status = _error_status_code(error)
+        if status is not None:
+            if status == 429:
+                return not is_permanent_rate_limit_error(error)
+            return status in _TRANSIENT_STATUS_CODES or 500 <= status <= 599
+        error = error.__cause__
+        seen += 1
+    return False
+
+
+def is_replayable_flush_failure(error: BaseException) -> bool:
+    """May a failed flush barrier be re-run without losing a write?
+
+    True only when every failure of the barrier (``error`` and its
+    ``additional_failures``, which ``LightRAG._flush_storages`` attaches) has
+    a ``PendingEmbeddingError`` on its cause chain, every one of whose batch
+    failures ``is_transient_flush_failure`` accepts. That type is the storage's promise
+    that its buffer is intact; a transient-looking error without it (a graph
+    save timeout after which the store reloaded and dropped its mutations) is
+    not replayable, and neither is a barrier where any one storage failed for
+    good, since that storage may already have dropped what it rejected.
+    """
+    failures = (error, *getattr(error, "additional_failures", ()))
+    for failure in failures:
+        pending, seen = failure, 0
+        while pending is not None and not isinstance(pending, PendingEmbeddingError):
+            if seen >= _MAX_CAUSE_DEPTH:
+                return False
+            pending, seen = pending.__cause__, seen + 1
+        if pending is None:
+            return False
+        # Every failed batch, not only the first: one batch rejected for good
+        # makes three re-runs of the flush pointless.
+        causes = pending.batch_failures or (pending.__cause__,)
+        if not all(is_transient_flush_failure(cause) for cause in causes):
+            return False
+    return True

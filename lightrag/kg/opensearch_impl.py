@@ -7500,46 +7500,16 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
                 if pending_doc.vector is None
             ]
             if docs_to_embed:
-                contents = [pending_doc.content for _, pending_doc in docs_to_embed]
-                batches = [
-                    contents[i : i + self._max_batch_size]
-                    for i in range(0, len(contents), self._max_batch_size)
-                ]
-                # TEMP diagnostic (remove later): confirm deferred batching is
-                # actually coalescing per-id upserts. defer working -> docs >>
-                # batches; eager/per-id -> docs == batches == 1 every flush.
-                logger.info(
-                    f"[{self.workspace}] {self.namespace} flush: embedding "
-                    f"{len(docs_to_embed)} vectors in {len(batches)} batch(es) "
-                    f"(batch_num={self._max_batch_size})"
+
+                def _store(batch, vectors) -> None:
+                    for (_, pending_doc), embedding in zip(batch, vectors):
+                        pending_doc.vector = embedding.tolist()
+
+                await self._embed_pending_batches(
+                    docs_to_embed,
+                    [pending_doc.content for _, pending_doc in docs_to_embed],
+                    _store,
                 )
-                try:
-                    embeddings_list = await asyncio.gather(
-                        *[
-                            self.embedding_func(batch, context="document")
-                            for batch in batches
-                        ]
-                    )
-                except Exception as e:
-                    logger.error(
-                        f"[{self.workspace}] Error embedding pending vector ops "
-                        f"(upserts={len(docs_to_embed)}): {e}"
-                    )
-                    raise
-                embeddings = np.concatenate(embeddings_list)
-                # Explicit check (not assert): a count mismatch would silently
-                # truncate via zip() under `python -O`, mis-pairing vectors with
-                # docs. Raise instead so buffers stay intact for the next flush.
-                if len(embeddings) != len(docs_to_embed):
-                    raise RuntimeError(
-                        f"[{self.workspace}] Embedding count mismatch: expected "
-                        f"{len(docs_to_embed)}, got {len(embeddings)}"
-                    )
-                for i, ((_, pending_doc), embedding) in enumerate(
-                    zip(docs_to_embed, embeddings), start=1
-                ):
-                    pending_doc.vector = embedding.tolist()
-                    await _cooperative_yield(i)
 
             # Deletes and upserts go as separate async_bulk requests so the
             # delete record-count cap can differ from the upsert cap (mirrors

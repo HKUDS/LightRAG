@@ -175,6 +175,7 @@ from lightrag.utils_pipeline import (
     doc_status_kg_purge_journal,
     doc_status_kg_write_state,
     enforce_strict_storage_capabilities,
+    is_replayable_flush_failure,
     make_custom_chunk_id,
     make_custom_chunk_operation_id,
     make_kg_purge_operation_id,
@@ -314,6 +315,10 @@ ADMIN_WRITE_LOCK_KEY = "admin"
 # caller still holds ``busy``; see ``LightRAG._require_tracking_commit_landed``.
 _TRACKING_RETAINED_FLUSH_RETRIES = 3
 _TRACKING_RETAINED_FLUSH_BACKOFF_SECONDS = 0.5
+# Waits before each re-run of a pipeline flush that failed transiently. Spans
+# a provider's per-minute quota window, on top of the binding's own 429 retry
+# inside one embedding call.
+_TRANSIENT_FLUSH_RETRY_DELAYS_SECONDS = (15.0, 30.0, 60.0)
 
 # How long an admin write waits for a peer admin write to finish before it is
 # refused (HTTP 409 with ``ADMIN_WRITE_LOCK_BUSY_PREFIX``). Admin writes are
@@ -5341,6 +5346,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             )
             for extra in errors[1:]:
                 logger.error(f"Additional index flush failure: {extra}")
+            if isinstance(errors[0], IndexFlushError):
+                errors[0].additional_failures = tuple(errors[1:])
             raise errors[0]
 
     async def _insert_done(
@@ -5418,6 +5425,55 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             f"{_TRACKING_RETAINED_FLUSH_RETRIES} re-flushes"
         )
         raise IndexFlushError(type(storage_inst).__name__, namespace, cause) from cause
+
+    async def _insert_done_retrying_transient(
+        self, pipeline_status: dict, pipeline_status_lock
+    ) -> None:
+        """``_insert_done`` for the document pipeline, re-run on a transient failure.
+
+        Call it only while holding the pipeline ``busy`` reservation, where a
+        failed flush otherwise aborts the whole batch. A flush is re-run in
+        place, after each delay of ``_TRANSIENT_FLUSH_RETRY_DELAYS_SECONDS``,
+        only when ``is_replayable_flush_failure`` holds: EVERY storage that
+        failed failed while embedding (``PendingEmbeddingError``, buffer
+        intact) and transiently (timeout, connection error, throttling 429,
+        5xx). A storage that failed in any other way may have dropped part of
+        its buffer (a graph save that reloaded, a bulk item rejected for
+        good), and a re-run would then succeed over the loss and write
+        PROCESSED. Any other failure, and the last replayable one, is raised
+        unchanged: it is never swallowed. A cancellation (the user's, or a
+        sibling document's abort), checked before and during each wait, stops
+        the retry by raising the flush failure itself, never
+        ``PipelineCancelledException``: the flush did fail, and only the
+        failure path marks the batch an internal abort, which is what makes
+        the pipeline discard the shared buffers once its workers stop. See
+        *Transient flush failures* in
+        ``docs/design/PipelineConcurrencyContract.md``.
+        """
+        delays = _TRANSIENT_FLUSH_RETRY_DELAYS_SECONDS
+        for attempt in range(len(delays) + 1):
+            try:
+                await self._insert_done()
+                return
+            except IndexFlushError as exc:
+                if attempt == len(delays) or not is_replayable_flush_failure(exc):
+                    raise
+                if await self._cancellation_requested(
+                    pipeline_status, pipeline_status_lock
+                ):
+                    raise
+                delay = delays[attempt]
+                logger.warning(
+                    f"Index flush failed transiently ({exc}); re-flushing in "
+                    f"{delay:.0f}s (attempt {attempt + 1}/{len(delays)})"
+                )
+                deadline = time.monotonic() + delay
+                while (remaining := deadline - time.monotonic()) > 0:
+                    await asyncio.sleep(min(remaining, 1.0))
+                    if await self._cancellation_requested(
+                        pipeline_status, pipeline_status_lock
+                    ):
+                        raise
 
     async def _insert_done_with_cleanup(self) -> None:
         """``_insert_done`` for UPSERT-oriented direct (non-pipeline) callers,
