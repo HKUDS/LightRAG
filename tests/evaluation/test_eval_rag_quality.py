@@ -181,16 +181,6 @@ async def test_all_nan_metrics_is_a_failed_case_not_a_zero_score(monkeypatch):
     assert "NaN" in result["error"]
 
 
-async def test_partially_nan_metrics_are_averaged_over_the_scored_ones(monkeypatch):
-    scores = dict.fromkeys(_METRIC_COLUMNS, 0.5)
-    scores["faithfulness"] = NAN
-
-    result = await _evaluate_one_case(monkeypatch, scores)
-
-    assert "error" not in result
-    assert result["ragas_score"] == 0.5
-
-
 def test_benchmark_stats_do_not_average_failed_cases_into_the_ragas_score():
     evaluator = object.__new__(RAGEvaluator)
     scored = {
@@ -274,9 +264,11 @@ async def test_run_completes_and_writes_valid_json_when_metrics_are_nan(
     made _calculate_benchmark_stats omit average_metrics / min_ragas_score
     / max_ragas_score, and run() reads those keys unconditionally.
 
-    partially_nan: the case succeeds and keeps its NaN metric, which
-    json.dump wrote as the bare token NaN. JSON.parse and other strict
-    parsers reject a file holding it, so the file carries null instead.
+    partially_nan: the case succeeds, its RAGAS score averages only the
+    scored metrics (0.7, not 0.525 with the NaN counted as 0), and it keeps
+    its NaN metric, which json.dump wrote as the bare token NaN. JSON.parse
+    and other strict parsers reject a file holding it, so the file carries
+    null instead.
     """
 
     class _Results:
