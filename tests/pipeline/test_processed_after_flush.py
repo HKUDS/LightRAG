@@ -23,7 +23,7 @@ import pytest
 
 from lightrag import LightRAG
 from lightrag.base import DocStatus
-from lightrag.exceptions import IndexFlushError
+from lightrag.exceptions import IndexFlushError, PendingEmbeddingError
 from lightrag.utils_pipeline import is_transient_flush_failure
 from lightrag.utils import EmbeddingFunc, Tokenizer, compute_mdhash_id
 
@@ -123,22 +123,64 @@ async def test_processed_upsert_happens_after_data_flush(tmp_path, monkeypatch):
         await rag.finalize_storages()
 
 
+def _pending(cause: BaseException) -> PendingEmbeddingError:
+    """What a vector storage raises when embedding failed and its buffer is
+    intact (``BaseVectorStorage._embed_pending_batches``)."""
+    error = PendingEmbeddingError(f"embedding failed: {cause}")
+    error.__cause__ = cause
+    return error
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "error, flushes_expected",
+    "failures, flushes_expected, message",
     [
-        pytest.param(RuntimeError("vdb flush boom"), 1, id="permanent-no-retry"),
-        pytest.param(TimeoutError("embed timed out"), 4, id="transient-exhausted"),
+        pytest.param(
+            {"entities_vdb": lambda: RuntimeError("vdb flush boom")},
+            1,
+            "vdb flush boom",
+            id="permanent-no-retry",
+        ),
+        pytest.param(
+            {"entities_vdb": lambda: _pending(TimeoutError("embed timed out"))},
+            4,
+            "embed timed out",
+            id="transient-exhausted",
+        ),
+        pytest.param(
+            {"entities_vdb": lambda: _pending(RuntimeError("bad api key"))},
+            1,
+            "bad api key",
+            id="embedding-permanent",
+        ),
+        # A timeout outside embedding (a graph save that reloaded) may have
+        # dropped buffered writes: a re-run would succeed over the loss.
+        pytest.param(
+            {"entities_vdb": lambda: TimeoutError("save timed out")},
+            1,
+            "save timed out",
+            id="transient-not-embedding",
+        ),
+        pytest.param(
+            {
+                "entities_vdb": lambda: _pending(TimeoutError("embed timed out")),
+                "chunks_vdb": lambda: RuntimeError("bulk item rejected"),
+            },
+            1,
+            None,
+            id="sibling-permanent",
+        ),
     ],
 )
 async def test_flush_failure_never_writes_processed(
-    tmp_path, monkeypatch, error, flushes_expected
+    tmp_path, monkeypatch, failures, flushes_expected, message
 ):
     """With the merge-stage flush failing, doc_status must never see a
     PROCESSED write for the document — not even transiently (the old order
     durably wrote PROCESSED first and only later corrected it to FAILED). A
-    transient failure is re-flushed in place first, and still fails loud once
-    the retries run out; any other failure is not retried."""
+    barrier whose every failure is a transient embedding failure is re-flushed
+    in place first, and still fails loud once the retries run out; any other
+    barrier is not retried."""
     monkeypatch.setattr(
         "lightrag.lightrag._TRANSIENT_FLUSH_RETRY_DELAYS_SECONDS", (0, 0, 0)
     )
@@ -158,13 +200,19 @@ async def test_flush_failure_never_writes_processed(
 
         monkeypatch.setattr(rag.doc_status, "upsert", spy_upsert)
 
-        flushes = [0]
+        flushes = {name: 0 for name in failures}
 
-        async def flush_boom():
-            flushes[0] += 1
-            raise error
+        def _failing(name, make_error):
+            async def flush_boom():
+                flushes[name] += 1
+                raise make_error()
 
-        monkeypatch.setattr(rag.entities_vdb, "index_done_callback", flush_boom)
+            return flush_boom
+
+        for name, make_error in failures.items():
+            monkeypatch.setattr(
+                getattr(rag, name), "index_done_callback", _failing(name, make_error)
+            )
 
         await rag.apipeline_process_enqueue_documents()
 
@@ -174,8 +222,9 @@ async def test_flush_failure_never_writes_processed(
             f"a PROCESSED write reached doc_status despite the flush "
             f"failure: {statuses_written}"
         )
-        assert str(error) in doc_status["error_msg"]
-        assert flushes[0] == flushes_expected
+        if message is not None:
+            assert message in doc_status["error_msg"]
+        assert flushes == {name: flushes_expected for name in failures}
     finally:
         await rag.finalize_storages()
 
@@ -292,7 +341,7 @@ async def test_transient_flush_failure_is_reflushed_in_place(
                         "pipeline_status", workspace=rag.workspace
                     )
                     status["cancellation_requested"] = True
-                raise TimeoutError("embed timed out")
+                raise _pending(TimeoutError("embed timed out"))
             return await orig_flush()
 
         monkeypatch.setattr(rag.entities_vdb, "index_done_callback", flaky_flush)

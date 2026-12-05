@@ -17,6 +17,7 @@ import pytest
 
 nano_vectordb = pytest.importorskip("nano_vectordb")  # noqa: F841
 
+from lightrag.exceptions import PendingEmbeddingError  # noqa: E402
 from lightrag.kg.nano_vector_db_impl import NanoVectorDBStorage  # noqa: E402
 from lightrag.kg import write_seq  # noqa: E402
 from lightrag.kg.write_seq import WRITE_SEQ_FIELD  # noqa: E402
@@ -349,7 +350,7 @@ async def test_flush_embedding_failure_raises_and_keeps_pending(tmp_path):
 
     await storage.upsert({"id1": {"content": "alpha"}, "id2": {"content": "bravo"}})
 
-    with pytest.raises(RuntimeError, match="embed boom"):
+    with pytest.raises(PendingEmbeddingError, match="embed boom"):
         await storage.index_done_callback()
 
     assert set(storage._pending_upserts) == {"id1", "id2"}, "pending preserved"

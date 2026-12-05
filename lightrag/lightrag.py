@@ -175,7 +175,7 @@ from lightrag.utils_pipeline import (
     doc_status_kg_purge_journal,
     doc_status_kg_write_state,
     enforce_strict_storage_capabilities,
-    is_transient_flush_failure,
+    is_replayable_flush_failure,
     make_custom_chunk_id,
     make_custom_chunk_operation_id,
     make_kg_purge_operation_id,
@@ -5346,6 +5346,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             )
             for extra in errors[1:]:
                 logger.error(f"Additional index flush failure: {extra}")
+            if isinstance(errors[0], IndexFlushError):
+                errors[0].additional_failures = tuple(errors[1:])
             raise errors[0]
 
     async def _insert_done(
@@ -5430,14 +5432,16 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         """``_insert_done`` for the document pipeline, re-run on a transient failure.
 
         Call it only while holding the pipeline ``busy`` reservation, where a
-        failed flush otherwise aborts the whole batch. A flush failure that
-        ``is_transient_flush_failure`` recognizes (timeout, connection error,
-        throttling 429, 5xx) is re-run in place after each delay of
-        ``_TRANSIENT_FLUSH_RETRY_DELAYS_SECONDS``; the pending buffers are kept
-        between attempts, and a vector storage keeps the batches it already
-        embedded, so each attempt only redoes what failed. Any other failure,
-        and the last transient one, is raised unchanged: it is never
-        swallowed. A cancellation (user, or a sibling document's abort) seen
+        failed flush otherwise aborts the whole batch. A flush is re-run in
+        place, after each delay of ``_TRANSIENT_FLUSH_RETRY_DELAYS_SECONDS``,
+        only when ``is_replayable_flush_failure`` holds: EVERY storage that
+        failed failed while embedding (``PendingEmbeddingError``, buffer
+        intact) and transiently (timeout, connection error, throttling 429,
+        5xx). A storage that failed in any other way may have dropped part of
+        its buffer (a graph save that reloaded, a bulk item rejected for
+        good), and a re-run would then succeed over the loss and write
+        PROCESSED. Any other failure, and the last replayable one, is raised
+        unchanged: it is never swallowed. A cancellation (user, or a sibling document's abort) seen
         before or after a wait stops the retry with
         ``PipelineCancelledException``. See *Transient flush failures* in
         ``docs/design/PipelineConcurrencyContract.md``.
@@ -5448,7 +5452,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 await self._insert_done()
                 return
             except IndexFlushError as exc:
-                if attempt == len(delays) or not is_transient_flush_failure(exc):
+                if attempt == len(delays) or not is_replayable_flush_failure(exc):
                     raise
                 await self._raise_if_cancelled(pipeline_status, pipeline_status_lock)
                 delay = delays[attempt]

@@ -402,7 +402,7 @@ backends): a batch that succeeds caches its vectors on its pending docs even
 when another batch fails, and then the first failure is raised. Nothing is
 materialized by a failed flush, and the next one embeds only the docs still
 without a vector — so a flush larger than a provider's per-minute quota makes
-progress across retries instead of re-embedding everything each time. A batch
+progress across retries instead of re-embedding everything each time. The raised error is `PendingEmbeddingError` (from the first failed batch's error), which tells the pipeline that this flush may be re-run. A batch
 whose vector count differs from its texts is a failure of that batch only. The
 cached vectors live only as long as the buffer: the pipeline's batch abort
 discards them with it (*Transient flush failures* in

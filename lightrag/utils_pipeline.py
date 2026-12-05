@@ -46,7 +46,11 @@ from lightrag.constants import (
     PARSER_ENGINE_NATIVE,
 )
 from lightrag import pipeline_metrics
-from lightrag.exceptions import StorageCapabilityError, StorageRecordNotFoundError
+from lightrag.exceptions import (
+    PendingEmbeddingError,
+    StorageCapabilityError,
+    StorageRecordNotFoundError,
+)
 from lightrag.llm._error_utils import is_permanent_rate_limit_error
 from lightrag.parser.routing import (
     canonicalize_parser_hinted_basename,
@@ -1660,3 +1664,27 @@ def is_transient_flush_failure(error: BaseException | None) -> bool:
         error = error.__cause__
         seen += 1
     return False
+
+
+def is_replayable_flush_failure(error: BaseException) -> bool:
+    """May a failed flush barrier be re-run without losing a write?
+
+    True only when every failure of the barrier (``error`` and its
+    ``additional_failures``, which ``LightRAG._flush_storages`` attaches) has
+    a ``PendingEmbeddingError`` on its cause chain, whose own cause
+    ``is_transient_flush_failure`` accepts. That type is the storage's promise
+    that its buffer is intact; a transient-looking error without it (a graph
+    save timeout after which the store reloaded and dropped its mutations) is
+    not replayable, and neither is a barrier where any one storage failed for
+    good, since that storage may already have dropped what it rejected.
+    """
+    failures = (error, *getattr(error, "additional_failures", ()))
+    for failure in failures:
+        pending, seen = failure, 0
+        while pending is not None and not isinstance(pending, PendingEmbeddingError):
+            if seen >= _MAX_CAUSE_DEPTH:
+                return False
+            pending, seen = pending.__cause__, seen + 1
+        if pending is None or not is_transient_flush_failure(pending.__cause__):
+            return False
+    return True

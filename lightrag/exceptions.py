@@ -666,7 +666,22 @@ class IndexFlushError(Exception):
     def __init__(self, storage_name: str, namespace: str, cause: BaseException):
         self.storage_name = storage_name
         self.namespace = namespace
+        # The other failures of the same flush barrier, set by
+        # ``LightRAG._flush_storages`` when several storages failed together.
+        self.additional_failures: tuple[BaseException, ...] = ()
         super().__init__(f"{storage_name}[{namespace}] index flush failed: {cause}")
+
+
+class PendingEmbeddingError(RuntimeError):
+    """A vector flush failed while embedding, before it wrote anything.
+
+    Raised by ``BaseVectorStorage._embed_pending_batches``; the first failed
+    batch's error is the ``__cause__``. It promises that the storage's pending
+    buffer is intact (batches that succeeded keep their vectors), so running
+    the same flush again loses nothing. Raise it only where that holds: a
+    failure after the store write began, or one that dropped a buffered
+    operation, must not be this type.
+    """
 
 
 class ReferencesIntactFlushError(Exception):

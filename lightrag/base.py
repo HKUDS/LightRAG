@@ -23,6 +23,7 @@ from typing import (
 from .utils import EmbeddingFunc, get_env_value, logger
 from .types import KnowledgeGraph
 from .exceptions import (
+    PendingEmbeddingError,
     StorageCapabilityError,
     StorageRecordNotFoundError,
 )
@@ -385,8 +386,10 @@ class BaseVectorStorage(StorageNameSpace, ABC):
 
         * A batch that succeeds is stored even when another one fails, so the
           next flush of the same buffer embeds only what is still missing.
-          Then the first failure is raised: the flush still fails, and nothing
-          is written to the store. A cached vector is valid for its pending
+          Then ``PendingEmbeddingError`` is raised from the first failure (a
+          ``BaseException`` such as cancellation is raised as is): the flush
+          still fails, nothing is written to the store, and the buffer stays
+          intact, so the flush may be re-run. A cached vector is valid for its pending
           doc's content only; ``upsert`` replacing the doc drops it.
         * A batch whose vector count does not match its texts is a failure
           (``RuntimeError``) and is not stored.
@@ -432,6 +435,8 @@ class BaseVectorStorage(StorageNameSpace, ABC):
                 continue
             await store_batch(batch_items, result)
             stored += len(batch_items)
+            # One yield per stored batch keeps a large flush cooperative.
+            await asyncio.sleep(0)
         if not failures:
             return
         logger.error(
@@ -443,7 +448,10 @@ class BaseVectorStorage(StorageNameSpace, ABC):
         for failure in failures:
             if not isinstance(failure, Exception):
                 raise failure
-        raise failures[0]
+        raise PendingEmbeddingError(
+            f"[{self.workspace}] {self.namespace}: {len(failures)} of "
+            f"{len(batches)} embedding batch(es) failed: {failures[0]}"
+        ) from failures[0]
 
     @staticmethod
     def _collection_suffix_for(model_name: Any, embedding_dim: Any) -> str | None:
