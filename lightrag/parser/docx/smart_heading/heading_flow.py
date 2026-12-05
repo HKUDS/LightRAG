@@ -2237,6 +2237,25 @@ def demote_strong_body_headings(
                         child.level,
                         target_level - child.level,
                     )
+                    # The demoted parent also pushed the earlier surviving
+                    # members of this series down; bring them back to the same
+                    # level so the document keeps a uniform numbered series.
+                    for prev_pos in range(pos - 1, -1, -1):
+                        prev = decisions[prev_pos]
+                        if (
+                            prev.is_heading
+                            and prev.numbering is not None
+                            and prev.numbering.series_key()
+                            == child.numbering.series_key()
+                            and prev.level is not None
+                            and prev.level > target_level
+                        ):
+                            _shift_subtree(
+                                decisions,
+                                prev_pos,
+                                prev.level,
+                                target_level - prev.level,
+                            )
                 continue
             if cpos not in demote:
                 demote.add(cpos)

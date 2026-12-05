@@ -4343,5 +4343,7 @@ def test_reanchored_child_moves_up_when_series_level_matches_parent():
         strong_body=strong_body,
     )
 
+    assert decisions[0].is_heading
+    assert decisions[0].level == 1
     assert decisions[2].is_heading
     assert decisions[2].level == 1
