@@ -1172,7 +1172,9 @@ def test_object_only_paragraph_stays_body_at_chain_sz(monkeypatch, tmp_path) -> 
     assert all(r["is_heading"] is False for r in placeholder_rows)
 
 
-def _numbered_outline_blocks(num_fmt: str, tmp_path, monkeypatch):
+def _numbered_outline_blocks(
+    num_fmt: str, tmp_path, monkeypatch, *, letter_start: int | None = None
+):
     """Extract a two-level auto-numbered outline rendered in ``num_fmt``."""
     from docx import Document
     from docx.oxml import OxmlElement, parse_xml
@@ -1183,13 +1185,17 @@ def _numbered_outline_blocks(num_fmt: str, tmp_path, monkeypatch):
     w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
     doc = Document()
     numbering = doc.part.numbering_part.element
+    parent_fmt = "decimal" if letter_start is not None else num_fmt
+    child_label = "%2." if letter_start is not None else "%1.%2"
+    child_start = 1 if letter_start is None else letter_start
     numbering.append(
         parse_xml(
             f'<w:abstractNum xmlns:w="{w}" w:abstractNumId="90">'
-            f'<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="{num_fmt}"/>'
+            f'<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="{parent_fmt}"/>'
             '<w:lvlText w:val="%1."/></w:lvl>'
-            f'<w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="{num_fmt}"/>'
-            '<w:lvlText w:val="%1.%2"/></w:lvl></w:abstractNum>'
+            f'<w:lvl w:ilvl="1"><w:start w:val="{child_start}"/>'
+            f'<w:numFmt w:val="{num_fmt}"/>'
+            f'<w:lvlText w:val="{child_label}"/></w:lvl></w:abstractNum>'
         )
     )
     numbering.append(
@@ -1270,3 +1276,31 @@ def test_shadow_format_outline_matches_decimal_except_for_labels(
         expected = expected.replace(decimal_line, korean_line)
     assert json.dumps(korean, ensure_ascii=False) == expected
     assert korean_warnings == decimal_warnings
+
+
+def test_korean_letter_children_keep_word_labels_and_outline_levels(
+    tmp_path, monkeypatch
+) -> None:
+    """Dotted chosung children get the lowerLetter outline's smart result,
+    with Word's labels in the text. Starting at 14 crosses Word's restart:
+    item 15 shows ㄱ. again but reads as o., not as a second item 1.
+    """
+    latin, latin_warnings = _numbered_outline_blocks(
+        "lowerLetter", tmp_path, monkeypatch, letter_start=14
+    )
+    korean, korean_warnings = _numbered_outline_blocks(
+        "chosung", tmp_path, monkeypatch, letter_start=14
+    )
+    assert [(block["heading"], block["level"]) for block in korean] == [
+        ("1. 추진 배경", 1),
+        ("ㅎ. 세부 현황", 2),
+        ("ㄱ. 세부 항목", 2),
+        ("2. 추진 계획", 1),
+        ("ㅎ. 세부 현황", 2),
+        ("ㄱ. 세부 항목", 2),
+    ]
+    expected = json.dumps(latin, ensure_ascii=False)
+    expected = expected.replace("n. 세부 현황", "ㅎ. 세부 현황")
+    expected = expected.replace("o. 세부 항목", "ㄱ. 세부 항목")
+    assert json.dumps(korean, ensure_ascii=False) == expected
+    assert korean_warnings == latin_warnings
