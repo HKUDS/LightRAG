@@ -4308,3 +4308,40 @@ def test_demoted_clause_series_does_not_take_independent_series_with_it():
     assert decisions[2].level == 1
     assert not decisions[1].is_heading
     assert not decisions[3].is_heading
+
+
+def test_reanchored_child_moves_up_when_series_level_matches_parent():
+    """A real document can put the previous series member at the parent's level.
+
+    In that shape the child is not deeper than the target, but the demoted
+    parent still has to release it: the child must move up at least one level
+    so the document keeps a level-1 heading.
+    """
+
+    def _heading(idx: int, text: str, level: int, *, bold: bool) -> HeadingDecision:
+        return HeadingDecision(
+            record_index=idx,
+            text=text,
+            is_heading=True,
+            level=level,
+            font_size_pt=12.0,
+            numbering=classify_numbering(text),
+            all_bold=bold,
+        )
+
+    decisions = [
+        _heading(0, "1. 概述", 2, bold=True),
+        _heading(1, "第三条第一款规定应当申报。申报程序如下。", 1, bold=False),
+        _heading(3, "2. 程序", 2, bold=True),
+    ]
+
+    def strong_body(text: str) -> str | None:
+        return "strong_body_stub" if text.endswith("。") else None
+
+    demote_strong_body_headings(
+        decisions,
+        strong_body=strong_body,
+    )
+
+    assert decisions[2].is_heading
+    assert decisions[2].level == 1

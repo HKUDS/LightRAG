@@ -2223,12 +2223,19 @@ def demote_strong_body_headings(
                     ):
                         target = prev.level
                         break
-                if target is not None and child.level > target:
+                # The previous same-series heading can already sit at the
+                # demoted parent's level in a real document; in that case the
+                # child still has to move up at least one level, because the
+                # parent that forced it down is going away.
+                target_level = target if target is not None else parent.level
+                if target_level >= parent.level:
+                    target_level = max(1, parent.level - 1)
+                if child.level > target_level:
                     _shift_subtree(
                         decisions,
                         cpos,
                         child.level,
-                        target - child.level,
+                        target_level - child.level,
                     )
                 continue
             if cpos not in demote:
