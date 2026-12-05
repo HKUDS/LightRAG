@@ -400,6 +400,25 @@ def test_demoted_parent_keeps_independent_bold_series(decs, expected) -> None:
     assert warnings.get("smart_subtree_spared", 0) == len(kept)
 
 
+def test_newly_cascaded_bold_parent_blocks_sparing() -> None:
+    """A parent cascaded earlier in the same pass is not in the sorted(demote)
+    snapshot, so it never runs its own iteration. The exemption must look at
+    the nearest demoted ancestor: a bold L2 clause still cascades its L3 child
+    even when the original non-bold L1 ancestor would have spared it.
+    """
+    decs = [
+        _hd(0, "第一条和第二条的规定不适用于此情形。", 1, all_bold=False),
+        _hd(1, "第三条 适用范围", 2, all_bold=True),
+        _hd(2, "1. 目的", 3, all_bold=True),
+    ]
+    demote_strong_body_headings(decs, strong_body=_stub_strong_body)
+
+    assert not decs[0].is_heading
+    assert not decs[1].is_heading
+    assert not decs[2].is_heading
+    assert "subtree_spared_independent_series" not in decs[2].rule_trail
+
+
 def test_subtree_demotion_stops_at_outline_member() -> None:
     """An outline-bearing subtree member is a hard boundary: ancestor
     propagation does not demote it, and it shields the deeper headings
