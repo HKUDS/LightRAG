@@ -396,7 +396,9 @@ _NOW = 1_800_000_000.5
 )
 def test_retry_after_header_forms(monkeypatch, headers, expected):
     # Only the module's view of the clock: asyncio and httpx keep the real one.
-    monkeypatch.setattr("lightrag.llm.openai.time", SimpleNamespace(time=lambda: _NOW))
+    monkeypatch.setattr(
+        "lightrag.llm._rate_limit_retry.time", SimpleNamespace(time=lambda: _NOW)
+    )
     request = httpx.Request("POST", "https://proxy.example/v1/embeddings")
     response = httpx.Response(429, request=request, headers=headers)
     error = RateLimitError("Error code: 429", response=response, body=None)
