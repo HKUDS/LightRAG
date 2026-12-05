@@ -267,6 +267,7 @@ from lightrag.llm_roles import (
     ROLES,
     RoleLLMConfig,
     RoleSpec,  # noqa: F401  # re-exported via lightrag/__init__.py
+    _role_cache_system_prompt_seed,
     _role_max_async_seed,
     _RoleLLMMixin,
     _RoleLLMState,
@@ -2418,6 +2419,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 )
 
             max_async, _ = _role_max_async_seed(spec, user_role_configs)
+            cache_system_prompt_seed, _ = _role_cache_system_prompt_seed(
+                spec, user_role_configs
+            )
 
             metadata = {}
             if cfg.metadata is not None:
@@ -2434,6 +2438,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 max_async=max_async,
                 timeout=cfg.timeout,
                 metadata=metadata,
+                cache_system_prompt_seed=cache_system_prompt_seed,
             )
 
         self._rebuild_role_llm_funcs()
