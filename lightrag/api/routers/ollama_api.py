@@ -138,7 +138,7 @@ class OllamaGenerateRequest(BaseModel):
     model: str = Field(max_length=MAX_MODEL_NAME_CHARS)
     prompt: str = Field(max_length=MAX_QUERY_CHARS)
     system: Optional[str] = Field(default=None, max_length=MAX_MESSAGE_CHARS)
-    stream: bool = False
+    stream: bool = True
     options: Optional[Dict[str, Any]] = None
 
     @model_validator(mode="after")
