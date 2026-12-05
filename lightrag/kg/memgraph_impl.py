@@ -174,27 +174,30 @@ class MemgraphStorage(BaseGraphStorage):
         except ClientError:
             # Memgraph reports a violated constraint with its generic code, so
             # ask the data whether that is what happened.
-            result = await session.run(
-                f"""
+            # A sample and a count, so the duplicated ids are never collected
+            # into one list; the grouping itself still holds every distinct id.
+            duplicated = f"""
                 MATCH (n:`{workspace_label}`)
                 WHERE n.entity_id IS NOT NULL
                 WITH n.entity_id AS entity_id, count(*) AS vertices
                 WHERE vertices > 1
-                WITH entity_id ORDER BY entity_id
-                WITH collect(entity_id) AS ids
-                RETURN size(ids) AS total, ids[..10] AS sample
-                """
+            """
+            result = await session.run(
+                duplicated + "RETURN entity_id ORDER BY entity_id LIMIT 10"
             )
-            rows = await result.data()
+            sample = [row["entity_id"] for row in await result.data()]
             await result.consume()
-            if rows and rows[0]["total"]:
-                raise GraphEntityIdNotUniqueError(
-                    storage="MemgraphStorage",
-                    workspace_label=workspace_label,
-                    total=rows[0]["total"],
-                    sample=rows[0]["sample"],
-                ) from None
-            raise
+            if not sample:
+                raise
+            result = await session.run(duplicated + "RETURN count(*) AS total")
+            total = (await result.data())[0]["total"]
+            await result.consume()
+            raise GraphEntityIdNotUniqueError(
+                storage="MemgraphStorage",
+                workspace_label=workspace_label,
+                total=total,
+                sample=sample,
+            ) from None
         logger.info(
             f"[{self.workspace}] Ensured uniqueness constraint on "
             f":{workspace_label}(entity_id) in Memgraph."

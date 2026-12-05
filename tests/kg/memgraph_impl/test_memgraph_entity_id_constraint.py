@@ -50,7 +50,9 @@ class _Session:
         driver.statements.append(" ".join(query.split()).split(" (")[0])
         if query.startswith("CREATE CONSTRAINT") and driver.constraint_error:
             raise driver.constraint_error
-        return _Result(driver.duplicates)
+        if "LIMIT 10" in query:
+            return _Result([{"entity_id": i} for i in driver.duplicates[:10]])
+        return _Result([{"total": len(driver.duplicates)}])
 
     async def execute_write(self, work):
         driver = self._driver
@@ -90,13 +92,13 @@ def _storage(driver: _Driver) -> MemgraphStorage:
     ("duplicates", "expected"),
     [
         pytest.param(
-            [{"total": 12, "sample": ["Hub", "Leaf"]}],
+            [f"Entity{i:02d}" for i in range(12)],
             GraphEntityIdNotUniqueError,
             id="duplicates",
         ),
         # Memgraph reports every failure with one generic code, so only the
         # data tells a violated constraint from, say, a missing privilege.
-        pytest.param([{"total": 0, "sample": []}], ClientError, id="other-failure"),
+        pytest.param([], ClientError, id="other-failure"),
     ],
 )
 async def test_a_constraint_that_cannot_be_created_refuses_the_start(
@@ -108,14 +110,17 @@ async def test_a_constraint_that_cannot_be_created_refuses_the_start(
     with pytest.raises(expected) as exc_info:
         await storage._ensure_entity_id_unique(_Session(driver), "test")
 
-    assert driver.statements == ["CREATE CONSTRAINT ON", "MATCH"]
     if expected is GraphEntityIdNotUniqueError:
+        # Twelve duplicated ids: ten are named, all are counted.
         error = exc_info.value
         assert (error.storage, error.total, error.sample) == (
             "MemgraphStorage",
             12,
-            ["Hub", "Leaf"],
+            duplicates[:10],
         )
+        assert driver.statements == ["CREATE CONSTRAINT ON", "MATCH", "MATCH"]
+    else:
+        assert driver.statements == ["CREATE CONSTRAINT ON", "MATCH"]
 
 
 @pytest.mark.asyncio
