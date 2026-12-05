@@ -180,12 +180,36 @@ class NumberingResolver:
     #: while the document text keeps Word's label
     #: (``parse_document._smart_heading_view``). Decimal is what these
     #: formats rendered as before they had converters, so smart heading
-    #: results for them are unchanged. A label without such a placeholder
-    #: has no shadow. ganada / chosung are not here: a decimal shadow would
-    #: repeat the parent level's "1." and merge the two levels.
+    #: results for them are unchanged. ganada / chosung are not here: a
+    #: decimal shadow would repeat the parent level's "1." and merge the two
+    #: levels; they have :attr:`SHADOW_LETTER_FORMATS` instead.
     SHADOW_DECIMAL_FORMATS = frozenset(
         {"koreanCounting", "koreanDigital", "koreanDigital2", "koreanLegal"}
     )
+
+    #: numFmts smart heading detection reads as lowerLetter, and only in a
+    #: dotted single-placeholder label (lvlText "%N.": 가. reads as a.,
+    #: ㄱ. as a.). The rules a change must keep:
+    #:
+    #: - Dotted only. 가) / (가) would share EnSingleParen / EnDoubleParen with
+    #:   1) / (1), and a mixed Korean outline (1. 가. 1) 가) (1) (가)) then
+    #:   splits sibling digit labels across levels; those forms stay unread
+    #:   until the level order can tell the two series apart.
+    #: - The shadow follows the counter, not Word's 14-letter cycle: item 15
+    #:   shows 가. in Word and reads as o., so it is not taken for item 1.
+    #: - The shadow stops at lowerLetter's 78: past it :meth:`_to_alpha`
+    #:   degrades to decimal, which would read as the parent's "1." level.
+    #:   Such a label keeps Word's rendering and has no shadow.
+    #: - The smart pass must also read the record's format as lowerLetter
+    #:   (``parse_document._smart_heading_view``); otherwise i. / v. / x. are
+    #:   promoted to Roman numerals beside a Roman heading such as Ⅰ.
+    #:
+    #: Accepted residue: 가) / (가) stay mis-levelled as before, and a 가.
+    #: that now holds its own level moves every deeper level down by one, so
+    #: in a six-level mixed outline such a label can pass level 9 and fall to
+    #: body (``heading_flow.clamp_deep_levels``, counted in
+    #: ``smart_clamp_demotions``). It heals when the parenthesized forms are
+    #: read.
     SHADOW_LETTER_FORMATS = frozenset({"ganada", "chosung"})
 
     #: numFmts whose converter renders from 1 upward and degrades to the decimal
@@ -229,8 +253,9 @@ class NumberingResolver:
         # that paragraph carried no automatic numbering. Reset on every
         # get_label call, so a reader never sees an earlier paragraph's value.
         self.last_label_format: str | None = None
-        # The same label with every SHADOW_DECIMAL_FORMATS placeholder in
-        # decimal; None unless such a placeholder rendered. Reset with
+        # The label as smart heading reads it: SHADOW_DECIMAL_FORMATS
+        # placeholders in decimal, a dotted SHADOW_LETTER_FORMATS label in
+        # lowerLetter. None when no placeholder was shadowed. Reset with
         # last_label_format.
         self.last_shadow_label: str | None = None
         # numFmt values this resolver cannot render, collected the first time
@@ -784,7 +809,7 @@ class NumberingResolver:
                         and lvl_text.strip() == f"{placeholder}."
                         and 1 <= count <= self.LIMITED_DOMAIN_FORMATS["lowerLetter"]
                     ):
-                        # Preserve the counter across Word's Hangul label cycle.
+                        # Rules and bounds: SHADOW_LETTER_FORMATS.
                         shadowed = True
                         shadow = shadow.replace(placeholder, self._to_alpha(count))
                     else:

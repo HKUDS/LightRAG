@@ -1278,34 +1278,29 @@ def test_shadow_format_outline_matches_decimal_except_for_labels(
     assert korean_warnings == decimal_warnings
 
 
-@pytest.mark.parametrize(
-    ("num_fmt", "start", "latin_labels", "word_labels"),
-    [
-        pytest.param("ganada", 1, ("a.", "b."), ("가.", "나."), id="ganada"),
-        pytest.param("chosung", 14, ("n.", "o."), ("ㅎ.", "ㄱ."), id="chosung-wrap"),
-    ],
-)
 def test_korean_letter_children_keep_word_labels_and_outline_levels(
-    num_fmt, start, latin_labels, word_labels, tmp_path, monkeypatch
+    tmp_path, monkeypatch
 ) -> None:
+    """Dotted chosung children get the lowerLetter outline's smart result,
+    with Word's labels in the text. Starting at 14 crosses Word's restart:
+    item 15 shows ㄱ. again but reads as o., not as a second item 1.
+    """
     latin, latin_warnings = _numbered_outline_blocks(
-        "lowerLetter", tmp_path, monkeypatch, letter_start=start
+        "lowerLetter", tmp_path, monkeypatch, letter_start=14
     )
     korean, korean_warnings = _numbered_outline_blocks(
-        num_fmt, tmp_path, monkeypatch, letter_start=start
+        "chosung", tmp_path, monkeypatch, letter_start=14
     )
-    first, second = word_labels
-    latin_first, latin_second = latin_labels
     assert [(block["heading"], block["level"]) for block in korean] == [
         ("1. 추진 배경", 1),
-        (f"{first} 세부 현황", 2),
-        (f"{second} 세부 항목", 2),
+        ("ㅎ. 세부 현황", 2),
+        ("ㄱ. 세부 항목", 2),
         ("2. 추진 계획", 1),
-        (f"{first} 세부 현황", 2),
-        (f"{second} 세부 항목", 2),
+        ("ㅎ. 세부 현황", 2),
+        ("ㄱ. 세부 항목", 2),
     ]
     expected = json.dumps(latin, ensure_ascii=False)
-    expected = expected.replace(f"{latin_first} 세부 현황", f"{first} 세부 현황")
-    expected = expected.replace(f"{latin_second} 세부 항목", f"{second} 세부 항목")
+    expected = expected.replace("n. 세부 현황", "ㅎ. 세부 현황")
+    expected = expected.replace("o. 세부 항목", "ㄱ. 세부 항목")
     assert json.dumps(korean, ensure_ascii=False) == expected
     assert korean_warnings == latin_warnings

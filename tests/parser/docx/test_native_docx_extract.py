@@ -1209,6 +1209,14 @@ def test_smart_heading_view_swaps_shadow_labels_and_restore_puts_them_back(
         # lvlText="%1年度": a number the smart pass vetoes as a date phrase
         # is no numbered line either.
         ParagraphRecord(kind="para", text="일年度 보고", label="일", shadow_label="1"),
+        # A Hangul letter shadow reads as a letter, never as Roman "i".
+        ParagraphRecord(
+            kind="para",
+            text="자. 세부 현황",
+            label="자.",
+            shadow_label="i.",
+            numbering_format="ganada",
+        ),
     ]
     view = _smart_heading_view(records)
 
@@ -1221,7 +1229,10 @@ def test_smart_heading_view_swaps_shadow_labels_and_restore_puts_them_back(
         "5. 공백",
         "제일차 Annual Report",
         "일年度 보고",
+        "i. 세부 현황",
     ]
+    assert [rec.numbering_format for rec in view] == [None] * 8 + ["lowerLetter"]
+    assert records[8].numbering_format == "ganada"
     assert view[0].full_text_raw == "1. 추진 배경\nraw tail"
     assert view[2] is records[2]
     assert view[6] is records[6]

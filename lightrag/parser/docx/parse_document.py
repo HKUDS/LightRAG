@@ -1376,8 +1376,10 @@ def _smart_heading_view(records: list[ParagraphRecord]) -> list[ParagraphRecord]
 
     A record whose label has a shadow rendering (``shadow_label``) is copied
     with that rendering in place of the label in ``text`` and
-    ``full_text_raw``; every other record is the same object. The
-    smart pass never writes to a record, so the originals keep Word's label
+    ``full_text_raw``; every other record is the same object. A copy of a
+    :attr:`NumberingResolver.SHADOW_LETTER_FORMATS` record also carries
+    ``numbering_format`` lowerLetter, so its shadow reads as letters, never
+    as Roman numerals. The smart pass never writes to a record, so the originals keep Word's label
     for assembly, and :func:`_restore_display_labels` puts it back into the
     decision texts. A record whose text does not open with its label (never
     the case for text this module built), or whose shadow label does not
