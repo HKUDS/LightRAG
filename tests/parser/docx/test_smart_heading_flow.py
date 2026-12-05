@@ -308,7 +308,7 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
 
 
 @pytest.mark.parametrize(
-    ("decs", "expected"),
+    ("decs", "expected", "seq_break"),
     [
         pytest.param(
             # The shape the pipeline builds for #4891: the CnClause series
@@ -322,6 +322,7 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
             ],
             # kept, its own non-bold sub-item kept with it, level 1 closed
             [1, None, 1, 2, None],
+            None,
             id="vacated-level-closed",
         ),
         pytest.param(
@@ -335,6 +336,7 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
                 _hd(5, _CLAUSE_B, 1),
             ],
             [1, 2, 1, None, 2, None],
+            None,
             id="level-still-occupied",
         ),
         pytest.param(
@@ -346,6 +348,7 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
                 _hd(3, _CLAUSE_B, 1),
             ],
             [2, None, 2, None],
+            None,
             id="outline-below-keeps-level-open",
         ),
         pytest.param(
@@ -357,6 +360,7 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
                 _hd(3, _CLAUSE_B, 1),
             ],
             [2, None, None, None],
+            None,
             id="non-bold-child-cascades",
         ),
         pytest.param(
@@ -371,6 +375,7 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
                 _hd(4, _CLAUSE_B, 1),
             ],
             [None, 2, 3, 2, None],
+            None,
             id="outline-inside-kept-subtree-stops-scan",
         ),
         pytest.param(
@@ -383,40 +388,40 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
                 _hd(3, _CLAUSE_B, 1),
             ],
             [None, None, None, None],
+            None,
             id="bold-ancestor-demotion-wins",
+        ),
+        pytest.param(
+            # Body runs split the clauses into two series groups, so the bold
+            # L2 clause is demoted only by the cascade and never runs as a
+            # parent itself; its child is judged against it, not against the
+            # non-bold L1 clause, and is cascaded.
+            [
+                _hd(0, _CLAUSE_B, 1),
+                _hd(3, "第三条 适用范围", 2, all_bold=True),
+                _hd(4, "1. 目的", 3, all_bold=True),
+            ],
+            [None, None, None],
+            "1",
+            id="cascaded-bold-ancestor-blocks-sparing",
         ),
     ],
 )
-def test_demoted_parent_keeps_independent_bold_series(decs, expected) -> None:
+def test_demoted_parent_keeps_independent_bold_series(
+    decs, expected, seq_break, monkeypatch
+) -> None:
     """A bold heading of another series under a non-bold demoted parent was
     nested there only because the parent's series ranked higher (#4891): it
     survives with its own subtree, and the level the parent leaves empty is
     closed unless an outline heading would have to move."""
+    if seq_break is not None:
+        monkeypatch.setenv("DOCX_SMART_SEQ_BREAK_PARAS", seq_break)
     warnings: dict = {}
     demote_strong_body_headings(decs, strong_body=_stub_strong_body, warnings=warnings)
     assert [d.level if d.is_heading else None for d in decs] == expected
     kept = [d for d in decs if "subtree_spared_independent_series" in d.rule_trail]
     assert all(d.is_heading for d in kept)
     assert warnings.get("smart_subtree_spared", 0) == len(kept)
-
-
-def test_newly_cascaded_bold_parent_blocks_sparing() -> None:
-    """A parent cascaded earlier in the same pass is not in the sorted(demote)
-    snapshot, so it never runs its own iteration. The exemption must look at
-    the nearest demoted ancestor: a bold L2 clause still cascades its L3 child
-    even when the original non-bold L1 ancestor would have spared it.
-    """
-    decs = [
-        _hd(0, "第一条和第二条的规定不适用于此情形。", 1, all_bold=False),
-        _hd(1, "第三条 适用范围", 2, all_bold=True),
-        _hd(2, "1. 目的", 3, all_bold=True),
-    ]
-    demote_strong_body_headings(decs, strong_body=_stub_strong_body)
-
-    assert not decs[0].is_heading
-    assert not decs[1].is_heading
-    assert not decs[2].is_heading
-    assert "subtree_spared_independent_series" not in decs[2].rule_trail
 
 
 def test_subtree_demotion_stops_at_outline_member() -> None:
