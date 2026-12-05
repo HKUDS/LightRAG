@@ -10,7 +10,12 @@ import pytest
 from lightrag import LightRAG, ROLES, RoleLLMConfig
 from lightrag.base import StoragesStatus
 from lightrag.llm.binding_options import OpenAILLMOptions
-from lightrag.llm_roles import apply_llm_timeout
+from lightrag.llm_roles import (
+    ROLES_BY_NAME,
+    _role_cache_system_prompt_seed,
+    _supports_cache_system_prompt,
+    apply_llm_timeout,
+)
 from lightrag.utils import EmbeddingFunc, TokenTracker, Tokenizer
 
 
@@ -135,6 +140,148 @@ def test_role_max_async_env_override_keeps_other_roles_inherited(tmp_path, monke
     assert rag._get_effective_role_llm_max_async("keyword") == 10
     assert rag._get_effective_role_llm_max_async("query") == 10
     assert rag._get_effective_role_llm_max_async("vlm") == 10
+
+
+ROLE_CACHE_SYSTEM_PROMPT_ENV_KEYS = (
+    "EXTRACT_LLM_CACHE_SYSTEM_PROMPT",
+    "KEYWORD_LLM_CACHE_SYSTEM_PROMPT",
+    "QUERY_LLM_CACHE_SYSTEM_PROMPT",
+    "VLM_LLM_CACHE_SYSTEM_PROMPT",
+)
+
+
+async def _supporting_role_func(
+    prompt,
+    system_prompt=None,
+    history_messages=None,
+    cache_system_prompt=False,
+    **kwargs,
+):
+    """Stands in for anthropic_complete_if_cache / bedrock_complete_if_cache:
+    declares cache_system_prompt by name."""
+    return {"cache_system_prompt": cache_system_prompt, **kwargs}
+
+
+async def _nonsupporting_role_func(
+    prompt, system_prompt=None, history_messages=None, **kwargs
+):
+    """Stands in for openai_complete_if_cache: a bare **kwargs catch-all with
+    no cache_system_prompt parameter, which forwards kwargs wholesale to the
+    real SDK call (see openai_complete_if_cache's client.chat.completions.create).
+    cache_system_prompt must never reach this function's kwargs."""
+    return {**kwargs}
+
+
+@pytest.mark.parametrize(
+    "env_value, expected",
+    [
+        ("true", True),
+        ("1", True),
+        ("yes", True),
+        ("t", True),
+        ("on", True),
+        ("TRUE", True),
+        ("false", False),
+        ("0", False),
+        ("no", False),
+        ("f", False),
+        ("off", False),
+        ("", False),
+        ("not-a-bool", None),
+    ],
+)
+def test_role_cache_system_prompt_seed_boolean_parsing(
+    monkeypatch, env_value, expected
+):
+    """_role_cache_system_prompt_seed delegates to the repo's shared boolean
+    env parsing (get_env_value(..., bool)): common truthy/falsy spellings
+    convert, case-insensitively, and an unrecognized spelling falls back to
+    None (no seed) rather than raising."""
+    for env_key in ROLE_CACHE_SYSTEM_PROMPT_ENV_KEYS:
+        monkeypatch.delenv(env_key, raising=False)
+    monkeypatch.setenv("EXTRACT_LLM_CACHE_SYSTEM_PROMPT", env_value)
+
+    value, source = _role_cache_system_prompt_seed(ROLES_BY_NAME["extract"], None)
+
+    assert value is expected
+    assert source == "EXTRACT_LLM_CACHE_SYSTEM_PROMPT"
+
+
+def test_role_cache_system_prompt_seed_unset_is_none(monkeypatch):
+    for env_key in ROLE_CACHE_SYSTEM_PROMPT_ENV_KEYS:
+        monkeypatch.delenv(env_key, raising=False)
+
+    value, source = _role_cache_system_prompt_seed(ROLES_BY_NAME["extract"], None)
+
+    assert value is None
+    assert source == "EXTRACT_LLM_CACHE_SYSTEM_PROMPT"
+
+
+def test_role_cache_system_prompt_seed_explicit_kwargs_beats_env(monkeypatch):
+    """An explicit role_llm_configs[role].kwargs['cache_system_prompt'] is
+    read straight off role_llm_configs and never touches the env var."""
+    monkeypatch.setenv("EXTRACT_LLM_CACHE_SYSTEM_PROMPT", "true")
+
+    value, source = _role_cache_system_prompt_seed(
+        ROLES_BY_NAME["extract"],
+        {"extract": RoleLLMConfig(kwargs={"cache_system_prompt": False})},
+    )
+
+    assert value is False
+    assert source == "role_llm_configs['extract'].kwargs['cache_system_prompt']"
+
+
+def test_supports_cache_system_prompt_detects_named_parameter():
+    assert _supports_cache_system_prompt(_supporting_role_func) is True
+    assert _supports_cache_system_prompt(_nonsupporting_role_func) is False
+
+
+@pytest.mark.asyncio
+async def test_role_cache_system_prompt_env_seed_applies_only_to_supporting_role(
+    tmp_path, monkeypatch
+):
+    """The env var seeds cache_system_prompt into the effective kwargs of a
+    role whose resolved LLM func declares the parameter, and has zero effect
+    on a role bound to a func that does not -- the core safety guarantee:
+    no unrecognized kwarg ever reaches a provider that doesn't declare it."""
+    for env_key in ROLE_CACHE_SYSTEM_PROMPT_ENV_KEYS:
+        monkeypatch.delenv(env_key, raising=False)
+    monkeypatch.setenv("EXTRACT_LLM_CACHE_SYSTEM_PROMPT", "true")
+
+    rag = _make_rag(
+        tmp_path,
+        extract_llm_model_func=_supporting_role_func,
+        keyword_llm_model_func=_nonsupporting_role_func,
+    )
+
+    extract_kwargs = rag._get_effective_role_llm_kwargs("extract")
+    keyword_kwargs = rag._get_effective_role_llm_kwargs("keyword")
+    query_kwargs = rag._get_effective_role_llm_kwargs("query")
+
+    assert extract_kwargs["cache_system_prompt"] is True
+    assert "cache_system_prompt" not in keyword_kwargs
+    # query/vlm still fall back to base _base_llm, which also has no named
+    # cache_system_prompt parameter -- zero behavior change for roles whose
+    # env var was never set either.
+    assert "cache_system_prompt" not in query_kwargs
+
+    # End-to-end: the kwarg is only ever observed by the supporting role.
+    extract_result = await rag.role_llm_funcs["extract"]("extract prompt")
+    keyword_result = await rag.role_llm_funcs["keyword"]("keyword prompt")
+    assert extract_result["cache_system_prompt"] is True
+    assert "cache_system_prompt" not in keyword_result
+
+
+def test_role_cache_system_prompt_unset_is_zero_behavior_change(tmp_path, monkeypatch):
+    """With the env var unset for every role, a role bound to the
+    cache_system_prompt-supporting stub never receives the kwarg -- the
+    feature is fully opt-in."""
+    for env_key in ROLE_CACHE_SYSTEM_PROMPT_ENV_KEYS:
+        monkeypatch.delenv(env_key, raising=False)
+
+    rag = _make_rag(tmp_path, extract_llm_model_func=_supporting_role_func)
+
+    assert "cache_system_prompt" not in rag._get_effective_role_llm_kwargs("extract")
 
 
 @pytest.mark.asyncio

@@ -74,6 +74,19 @@ Variable format:
 | `{ROLE}_LLM_BINDING_API_KEY` | Overrides the role API key. Bedrock does not support it. |
 | `{ROLE}_MAX_ASYNC_LLM` | Overrides the role maximum concurrency. Inherits `MAX_ASYNC_LLM` when unset. |
 | `{ROLE}_LLM_TIMEOUT` | Overrides the role timeout. Inherits `LLM_TIMEOUT` when unset; `0` gives the role the provider SDK's default timeout. |
+| `{ROLE}_LLM_CACHE_SYSTEM_PROMPT` | Seeds `cache_system_prompt=True` for the role's LLM call (see below). |
+
+### `{ROLE}_LLM_CACHE_SYSTEM_PROMPT`
+
+Some provider functions accept a `cache_system_prompt` argument that puts a prompt-caching breakpoint on the system prompt, so repeated calls that share it (every chunk of one document's extraction run) read it from the provider's cache instead of paying full price again — `anthropic_complete_if_cache` and `bedrock_complete_if_cache` both support it when called directly as `llm_model_func` or a role's `func`. It is off by default (a cache write costs more than plain input, so a short run may not earn it back) and is normally turned on only for the `extract` role:
+
+```env
+EXTRACT_LLM_CACHE_SYSTEM_PROMPT=true
+```
+
+**Do not set this for the `query`/`keyword` roles**: they put the retrieved context into the system prompt, so every call would pay for a cache write that is almost never read back.
+
+This env var only ever *seeds* the role's kwargs — it never overrides an explicit `kwargs["cache_system_prompt"]` set elsewhere, and it is silently ignored for a role whose currently resolved LLM function does not declare `cache_system_prompt` by name (checked via its signature), so it can never leak an unrecognized keyword argument into a provider call that does not understand it. This also means it has **no effect** on the API server's own Bedrock wrapper function, which absorbs it through a bare `**kwargs` instead of naming it; use the Bedrock-specific `{ROLE}_BEDROCK_LLM_CACHE_SYSTEM_PROMPT` (see [Provider Option Overrides](#provider-option-overrides)) for that path.
 
 ## Provider Option Overrides
 
