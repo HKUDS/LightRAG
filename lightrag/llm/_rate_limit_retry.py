@@ -28,9 +28,13 @@ from typing import Any
 
 from tenacity import RetryCallState
 
-from lightrag.constants import DEFAULT_EMBEDDING_TIMEOUT, DEFAULT_LLM_TIMEOUT
+from lightrag.constants import (
+    DEFAULT_EMBEDDING_TIMEOUT,
+    DEFAULT_LLM_TIMEOUT,
+    DEFAULT_RERANK_TIMEOUT,
+)
 from lightrag.llm_roles import apply_llm_timeout
-from lightrag.utils import embedding_timeout, provider_timeout
+from lightrag.utils import embedding_timeout, provider_timeout, rerank_timeout
 
 TRANSIENT_MAX_ATTEMPTS = 3
 RATE_LIMIT_FIRST_WAIT = 4.0
@@ -91,9 +95,9 @@ def rate_limit_budget(timeout: Any, default: float) -> float:
     sized from. A retry that starts within one timeout of the first attempt
     still has its full request timeout before that cap, so the caller gets the
     provider's 429 rather than a worker timeout. Raising ``EMBEDDING_TIMEOUT``
-    / ``LLM_TIMEOUT`` therefore lengthens the 429 window too. Without a
-    positive numeric timeout (outside LightRAG, or an ``httpx.Timeout``),
-    ``default`` applies.
+    / ``LLM_TIMEOUT`` / ``RERANK_TIMEOUT`` therefore lengthens the 429 window
+    too. Without a positive numeric timeout (outside LightRAG, or an
+    ``httpx.Timeout``), ``default`` applies.
     """
     timeout = provider_timeout(timeout)
     if isinstance(timeout, (int, float)) and not isinstance(timeout, bool):
@@ -125,6 +129,11 @@ def embedding_rate_limit_budget(_retry_state: RetryCallState) -> float:
     must not outlive.
     """
     return rate_limit_budget(embedding_timeout(), DEFAULT_EMBEDDING_TIMEOUT)
+
+
+def rerank_rate_limit_budget(_retry_state: RetryCallState) -> float:
+    """The 429 budget of a rerank call: its queue's ``default_rerank_timeout``."""
+    return rate_limit_budget(rerank_timeout(), DEFAULT_RERANK_TIMEOUT)
 
 
 class RateLimitAwareRetry:
