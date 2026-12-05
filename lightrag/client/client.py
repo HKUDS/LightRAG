@@ -1,0 +1,494 @@
+"""Thin async REST client for ``lightrag-server``.
+
+Targets one server instance (and therefore one workspace, per
+``docs/design/ServerInstanceContract.md``) via ``base_url`` and authenticates
+with ``X-API-Key``. Keeps runtime imports restricted to the standard library
+and ``aiohttp`` so client-only installs do not pull in ``lightrag.api``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import mimetypes
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Sequence
+from urllib.parse import quote, urlparse
+
+import aiohttp
+
+DEFAULT_SERVER_URL = "http://127.0.0.1:9621"
+DEFAULT_TIMEOUT_SECONDS = 120.0
+_ERROR_BODY_PREVIEW_CHARS = 500
+
+QUERY_MODES: tuple[str, ...] = (
+    "local",
+    "global",
+    "hybrid",
+    "naive",
+    "mix",
+    "bypass",
+)
+RETRIEVE_MODES: tuple[str, ...] = ("local", "global", "hybrid", "naive", "mix")
+# Mirrors DocStatus in lightrag/base.py, excluding deprecated "preprocessed".
+DOC_STATUSES: tuple[str, ...] = (
+    "pending",
+    "parsing",
+    "analyzing",
+    "processing",
+    "processed",
+    "failed",
+    "deleting",
+)
+SORT_FIELDS: tuple[str, ...] = ("created_at", "updated_at", "id", "file_path")
+SORT_DIRECTIONS: tuple[str, ...] = ("asc", "desc")
+
+
+class LightRAGConfigError(ValueError):
+    """Raised when client configuration is invalid."""
+
+
+class LightRAGValidationError(ValueError):
+    """Raised when an API call receives invalid arguments."""
+
+
+class LightRAGConnectionError(RuntimeError):
+    """Raised when ``lightrag-server`` cannot be reached or times out."""
+
+
+class LightRAGAPIError(RuntimeError):
+    """Raised when ``lightrag-server`` returns an error status or invalid JSON."""
+
+    def __init__(self, status: int, detail: str, path: str) -> None:
+        self.status = status
+        self.detail = detail
+        self.path = path
+        super().__init__(f"LightRAG API {path} returned HTTP {status}: {detail}")
+
+
+def _validate_base_url(url: str) -> str:
+    if not isinstance(url, str) or not url.strip():
+        raise LightRAGConfigError("base_url must be a non-empty http(s) URL")
+    cleaned = url.strip()
+    if any(ch.isspace() for ch in cleaned):
+        raise LightRAGConfigError("base_url must not contain whitespace")
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("http", "https"):
+        raise LightRAGConfigError(
+            f"base_url must use http or https scheme, got {parsed.scheme!r}"
+        )
+    if not parsed.hostname:
+        raise LightRAGConfigError("base_url must include a host")
+    if parsed.username is not None or parsed.password is not None:
+        raise LightRAGConfigError(
+            "base_url must not embed credentials; pass api_key instead"
+        )
+    if parsed.query or parsed.fragment:
+        raise LightRAGConfigError(
+            "base_url must not include a query string or fragment"
+        )
+    return cleaned.rstrip("/")
+
+
+@dataclass(frozen=True)
+class LightRAGClientConfig:
+    """Validated connection settings for a single ``lightrag-server`` instance."""
+
+    base_url: str = DEFAULT_SERVER_URL
+    api_key: str | None = field(default=None, repr=False)
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "base_url", _validate_base_url(self.base_url))
+
+        if self.api_key is not None:
+            if not isinstance(self.api_key, str):
+                raise LightRAGConfigError("api_key must be a string")
+            object.__setattr__(self, "api_key", self.api_key.strip() or None)
+
+        if (
+            isinstance(self.timeout_seconds, bool)
+            or not isinstance(self.timeout_seconds, (int, float))
+            or not math.isfinite(self.timeout_seconds)
+            or self.timeout_seconds <= 0
+        ):
+            raise LightRAGConfigError(
+                "timeout_seconds must be a finite positive number"
+            )
+        object.__setattr__(self, "timeout_seconds", float(self.timeout_seconds))
+
+
+def _require_non_empty_str(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise LightRAGValidationError(f"'{name}' must be a non-empty string")
+    return value.strip()
+
+
+def _optional_non_empty_str(value: Any, name: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise LightRAGValidationError(
+            f"'{name}' must be a non-empty string when provided"
+        )
+    return value.strip()
+
+
+def _validate_int(
+    value: Any, name: str, *, minimum: int, maximum: int | None = None
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise LightRAGValidationError(f"'{name}' must be an integer")
+    if value < minimum:
+        raise LightRAGValidationError(f"'{name}' must be >= {minimum}")
+    if maximum is not None and value > maximum:
+        raise LightRAGValidationError(f"'{name}' must be <= {maximum}")
+    return value
+
+
+def _optional_int(
+    value: Any, name: str, *, minimum: int, maximum: int | None = None
+) -> int | None:
+    if value is None:
+        return None
+    return _validate_int(value, name, minimum=minimum, maximum=maximum)
+
+
+def _optional_bool(value: Any, name: str) -> bool | None:
+    if value is None:
+        return None
+    if not isinstance(value, bool):
+        raise LightRAGValidationError(f"'{name}' must be a boolean")
+    return value
+
+
+def _validate_enum(value: Any, name: str, choices: tuple[str, ...]) -> str:
+    if not isinstance(value, str) or value not in choices:
+        raise LightRAGValidationError(f"'{name}' must be one of: {', '.join(choices)}")
+    return value
+
+
+def _optional_str_list(
+    value: Sequence[str] | None,
+    name: str,
+    *,
+    choices: tuple[str, ...] | None = None,
+) -> list[str] | None:
+    if value is None:
+        return None
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+        raise LightRAGValidationError(f"'{name}' must be a list of strings")
+    items: list[str] = []
+    for entry in value:
+        if not isinstance(entry, str) or not entry.strip():
+            raise LightRAGValidationError(f"'{name}' entries must be non-empty strings")
+        cleaned = entry.strip()
+        if choices is not None and cleaned not in choices:
+            raise LightRAGValidationError(
+                f"'{name}' entries must be in: {', '.join(choices)}"
+            )
+        items.append(cleaned)
+    return items
+
+
+def _extract_error_detail(payload: Any, fallback_text: str) -> str:
+    if isinstance(payload, dict) and "detail" in payload:
+        detail = payload["detail"]
+        if isinstance(detail, str) and detail.strip():
+            return detail.strip()
+        if isinstance(detail, list):
+            parts: list[str] = []
+            for item in detail:
+                if isinstance(item, dict):
+                    loc = ".".join(str(x) for x in item.get("loc", ()))
+                    msg = str(item.get("msg", "")).strip()
+                    parts.append(f"{loc}: {msg}" if loc and msg else (msg or str(item)))
+                else:
+                    parts.append(str(item))
+            joined = "; ".join(p for p in parts if p)
+            if joined:
+                return joined[:_ERROR_BODY_PREVIEW_CHARS]
+        if detail is not None:
+            return str(detail)[:_ERROR_BODY_PREVIEW_CHARS]
+    text = fallback_text.strip()
+    return text[:_ERROR_BODY_PREVIEW_CHARS] if text else "no error detail provided"
+
+
+class LightRAGClient:
+    """Async REST client wrapping ``lightrag-server`` public endpoints."""
+
+    def __init__(
+        self,
+        config: LightRAGClientConfig,
+        *,
+        session: aiohttp.ClientSession | None = None,
+    ) -> None:
+        self.config = config
+        self._session = session
+        self._owns_session = session is None
+
+    async def __aenter__(self) -> LightRAGClient:
+        self._ensure_session()
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.close()
+
+    def _ensure_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            timeout = aiohttp.ClientTimeout(total=self.config.timeout_seconds)
+            self._session = aiohttp.ClientSession(timeout=timeout)
+            self._owns_session = True
+        return self._session
+
+    async def close(self) -> None:
+        """Close the HTTP session if this client created it."""
+        if (
+            self._owns_session
+            and self._session is not None
+            and not self._session.closed
+        ):
+            await self._session.close()
+
+    def _headers(self) -> dict[str, str]:
+        headers: dict[str, str] = {"Accept": "application/json"}
+        if self.config.api_key:
+            headers["X-API-Key"] = self.config.api_key
+        return headers
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+        data: Any | None = None,
+    ) -> Any:
+        url = f"{self.config.base_url}{path}"
+        session = self._ensure_session()
+        try:
+            async with session.request(
+                method,
+                url,
+                headers=self._headers(),
+                params=params,
+                json=json_body,
+                data=data,
+            ) as resp:
+                raw_text = await resp.text()
+                try:
+                    parsed_json = await resp.json(content_type=None)
+                except Exception:
+                    parsed_json = None
+
+                if resp.status >= 400:
+                    raise LightRAGAPIError(
+                        resp.status, _extract_error_detail(parsed_json, raw_text), path
+                    )
+                if parsed_json is None and raw_text.strip():
+                    raise LightRAGAPIError(
+                        resp.status,
+                        f"expected JSON response body, got: {raw_text.strip()[:200]}",
+                        path,
+                    )
+                return parsed_json
+        except LightRAGAPIError:
+            raise
+        except asyncio.TimeoutError as exc:
+            raise LightRAGConnectionError(
+                f"LightRAG request {method} {path} timed out after "
+                f"{self.config.timeout_seconds:g}s"
+            ) from exc
+        except aiohttp.ClientError as exc:
+            raise LightRAGConnectionError(
+                f"Failed to reach LightRAG server at {self.config.base_url} "
+                f"({method} {path}): {exc}"
+            ) from exc
+
+    async def health(self) -> dict[str, Any]:
+        return await self._request("GET", "/health")
+
+    async def get_status_counts(self) -> dict[str, Any]:
+        return await self._request("GET", "/documents/status_counts")
+
+    async def get_pipeline_status(self) -> dict[str, Any]:
+        return await self._request("GET", "/documents/pipeline_status")
+
+    async def status(self) -> dict[str, Any]:
+        """Fetch server health, document counts, and pipeline state together."""
+        health, counts, pipeline = await asyncio.gather(
+            self.health(),
+            self.get_status_counts(),
+            self.get_pipeline_status(),
+        )
+        return {
+            "health": health,
+            "document_status_counts": counts.get("status_counts", counts),
+            "pipeline": {
+                "busy": pipeline.get("busy"),
+                "job_name": pipeline.get("job_name"),
+                "docs": pipeline.get("docs"),
+                "cur_batch": pipeline.get("cur_batch"),
+                "batchs": pipeline.get("batchs"),
+                "latest_message": pipeline.get("latest_message"),
+            },
+        }
+
+    async def query(
+        self,
+        query: str,
+        *,
+        mode: str = "mix",
+        top_k: int | None = None,
+        chunk_top_k: int | None = None,
+        response_type: str | None = None,
+        hl_keywords: Sequence[str] | None = None,
+        ll_keywords: Sequence[str] | None = None,
+        user_prompt: str | None = None,
+        enable_rerank: bool | None = None,
+        include_references: bool | None = None,
+        include_chunk_content: bool | None = None,
+        max_total_tokens: int | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "query": _require_non_empty_str(query, "query"),
+            "mode": _validate_enum(mode, "mode", QUERY_MODES),
+        }
+        for key, raw in (
+            ("top_k", top_k),
+            ("chunk_top_k", chunk_top_k),
+            ("max_total_tokens", max_total_tokens),
+        ):
+            if (val := _optional_int(raw, key, minimum=1)) is not None:
+                payload[key] = val
+        for key, raw in (
+            ("response_type", response_type),
+            ("user_prompt", user_prompt),
+        ):
+            if (val := _optional_non_empty_str(raw, key)) is not None:
+                payload[key] = val
+        for key, raw in (("hl_keywords", hl_keywords), ("ll_keywords", ll_keywords)):
+            if (val := _optional_str_list(raw, key)) is not None:
+                payload[key] = val
+        for key, raw in (
+            ("enable_rerank", enable_rerank),
+            ("include_references", include_references),
+            ("include_chunk_content", include_chunk_content),
+        ):
+            if (val := _optional_bool(raw, key)) is not None:
+                payload[key] = val
+        return await self._request("POST", "/query", json_body=payload)
+
+    async def retrieve(
+        self,
+        query: str,
+        *,
+        mode: str = "mix",
+        top_k: int | None = None,
+        chunk_top_k: int | None = None,
+        hl_keywords: Sequence[str] | None = None,
+        ll_keywords: Sequence[str] | None = None,
+        enable_rerank: bool | None = None,
+        max_entity_tokens: int | None = None,
+        max_relation_tokens: int | None = None,
+        max_total_tokens: int | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "query": _require_non_empty_str(query, "query"),
+            "mode": _validate_enum(mode, "mode", RETRIEVE_MODES),
+        }
+        for key, raw in (
+            ("top_k", top_k),
+            ("chunk_top_k", chunk_top_k),
+            ("max_entity_tokens", max_entity_tokens),
+            ("max_relation_tokens", max_relation_tokens),
+            ("max_total_tokens", max_total_tokens),
+        ):
+            if (val := _optional_int(raw, key, minimum=1)) is not None:
+                payload[key] = val
+        for key, raw in (("hl_keywords", hl_keywords), ("ll_keywords", ll_keywords)):
+            if (val := _optional_str_list(raw, key)) is not None:
+                payload[key] = val
+        if (rerank := _optional_bool(enable_rerank, "enable_rerank")) is not None:
+            payload["enable_rerank"] = rerank
+        return await self._request("POST", "/query/data", json_body=payload)
+
+    async def search_graph_labels(self, query: str, *, limit: int = 20) -> list[str]:
+        cleaned = _require_non_empty_str(query, "query")
+        validated_limit = _validate_int(limit, "limit", minimum=1, maximum=100)
+        return await self._request(
+            "GET",
+            "/graph/label/search",
+            params={"q": cleaned, "limit": validated_limit},
+        )
+
+    async def get_knowledge_graph(
+        self, label: str, *, max_depth: int = 2, max_nodes: int = 100
+    ) -> dict[str, Any]:
+        cleaned = _require_non_empty_str(label, "label")
+        depth = _validate_int(max_depth, "max_depth", minimum=1, maximum=10)
+        nodes = _validate_int(max_nodes, "max_nodes", minimum=1, maximum=1000)
+        return await self._request(
+            "GET",
+            "/graphs",
+            params={"label": cleaned, "max_depth": depth, "max_nodes": nodes},
+        )
+
+    async def list_documents(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 20,
+        status_filters: Sequence[str] | None = None,
+        sort_field: str = "updated_at",
+        sort_direction: str = "desc",
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "page": _validate_int(page, "page", minimum=1),
+            "page_size": _validate_int(page_size, "page_size", minimum=10, maximum=200),
+            "sort_field": _validate_enum(sort_field, "sort_field", SORT_FIELDS),
+            "sort_direction": _validate_enum(
+                sort_direction, "sort_direction", SORT_DIRECTIONS
+            ),
+        }
+        statuses = _optional_str_list(
+            status_filters, "status_filters", choices=DOC_STATUSES
+        )
+        if statuses is not None:
+            payload["status_filters"] = statuses
+        return await self._request("POST", "/documents/paginated", json_body=payload)
+
+    async def get_track_status(self, track_id: str) -> dict[str, Any]:
+        cleaned = _require_non_empty_str(track_id, "track_id")
+        encoded = quote(cleaned, safe="")
+        return await self._request("GET", f"/documents/track_status/{encoded}")
+
+    async def insert_text(
+        self, text: str, *, file_source: str | None = None
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"text": _require_non_empty_str(text, "text")}
+        source = _optional_non_empty_str(file_source, "file_source")
+        if source is not None:
+            body["file_source"] = source
+        return await self._request("POST", "/documents/text", json_body=body)
+
+    async def upload_file(self, file_path: str | Path) -> dict[str, Any]:
+        """Upload a local file via multipart ``POST /documents/upload``."""
+        path = Path(file_path)
+        if not path.exists():
+            raise LightRAGValidationError(f"File not found: {path}")
+        if not path.is_file():
+            raise LightRAGValidationError(f"Path is not a regular file: {path}")
+
+        content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        with path.open("rb") as fh:
+            form = aiohttp.FormData()
+            form.add_field(
+                "file",
+                fh,
+                filename=path.name,
+                content_type=content_type,
+            )
+            return await self._request("POST", "/documents/upload", data=form)
