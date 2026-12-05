@@ -33,10 +33,12 @@ from lightrag.base import (
 )
 from lightrag.constants import (
     CUSTOM_CHUNK_PATCH_METADATA_KEY,
+    CUSTOM_CHUNK_SEPARATOR,
     DEFAULT_INPUT_DIR,
     DOC_STATUS_CONTENT_SUMMARY_MAX_LENGTH,
     DUPLICATE_DEMOTION_METADATA_KEYS,
     FILE_EXTRACTION_SUMMARY_PREFIX,
+    FULL_DOCS_FORMAT_CUSTOM_CHUNKS,
     FULL_DOCS_FORMAT_LIGHTRAG,
     KG_PURGE_METADATA_KEY,
     KG_WRITE_STATE_METADATA_KEY,
@@ -44,6 +46,7 @@ from lightrag.constants import (
     PARSED_DIR_NAME,
     PARSER_ENGINE_LEGACY,
     PARSER_ENGINE_NATIVE,
+    PROCESS_OPTION_CHUNK_FIXED,
 )
 from lightrag import pipeline_metrics
 from lightrag.exceptions import StorageCapabilityError, StorageRecordNotFoundError
@@ -457,6 +460,97 @@ def make_custom_chunk_operation_id(doc_key: str, chunk_ids: list[str]) -> str:
     """
     joined = "|".join(chunk_ids)
     return compute_mdhash_id(f"{len(doc_key)}:{doc_key}:{joined}", prefix="op-")
+
+
+def is_custom_chunk_full_doc(full_doc: Any) -> bool:
+    """Whether a ``full_docs`` row was created by ``ainsert_custom_chunks``.
+
+    Only an explicit ``parse_format == "custom_chunks"`` counts. Rows without
+    the marker (legacy custom-chunk rows, or rows whose backend filled in the
+    column default) are treated as NOT custom-chunk documents: refusing one
+    patch is the safe direction, and provenance is never backfilled.
+    """
+    return (
+        isinstance(full_doc, dict)
+        and full_doc.get("parse_format") == FULL_DOCS_FORMAT_CUSTOM_CHUNKS
+    )
+
+
+def join_custom_chunks(chunk_texts: list[str]) -> str:
+    """Join caller chunks into a custom-chunk document's ``full_docs`` content."""
+    return CUSTOM_CHUNK_SEPARATOR.join(chunk_texts)
+
+
+def split_custom_chunks(content: str | None) -> list[str]:
+    """Split custom-chunk ``full_docs`` content back into the caller's chunks.
+
+    The inverse of :func:`join_custom_chunks`; this is also what the
+    fixed-token chunker does with the ``chunk_options`` stored on the row
+    (``split_by_character=CUSTOM_CHUNK_SEPARATOR``,
+    ``split_by_character_only=True``), minus its whitespace stripping.
+    """
+    if not content:
+        return []
+    return content.split(CUSTOM_CHUNK_SEPARATOR)
+
+
+def custom_chunk_token_size(tokenizer: Any, chunk_texts: list[str]) -> int:
+    """Token count of the longest chunk, as the fixed-token chunker counts it.
+
+    Stored as ``chunk_options['fixed_token']['chunk_token_size']`` so that
+    replaying a custom-chunk row with ``split_by_character_only=True`` never
+    raises ``ChunkTokenLimitExceededError``: caller chunks are bounded by the
+    embedding limit only and may exceed the workspace ``chunk_token_size``.
+    Encodes every chunk, so async callers run it in the chunking executor.
+    """
+    return max([len(tokenizer.encode(text)) for text in chunk_texts] + [1])
+
+
+def build_custom_chunk_full_doc(
+    chunk_texts: list[str],
+    file_path: str,
+    base: dict[str, Any] | None = None,
+    *,
+    chunk_token_size: int,
+) -> dict[str, Any]:
+    """Build the self-describing ``full_docs`` row of a custom-chunk document.
+
+    ``content`` is the caller's chunks joined by the reserved separator, and
+    ``process_options`` / ``chunk_options`` name the built-in fixed-token
+    chunker with ``split_by_character_only=True``, which splits on the
+    separator and applies no token windowing, so the stored row carries what
+    is needed to reproduce the caller's segmentation. ``chunk_token_size``
+    must be at least the longest chunk's token count (see
+    :func:`custom_chunk_token_size`); without it the chunker would fall back
+    to the workspace size and reject longer caller chunks on replay.
+
+    ``base`` is the existing row on a patch: ``full_docs`` upserts replace the
+    whole row, so its other fields are carried over (storage-managed stamps
+    excepted) and only the custom-chunk fields are rewritten.
+    """
+    content = join_custom_chunks(chunk_texts)
+    record: dict[str, Any] = {
+        key: value
+        for key, value in (base or {}).items()
+        if key not in ("_id", "create_time", "update_time")
+    }
+    record.update(
+        {
+            "content": content,
+            "file_path": record.get("file_path") or file_path,
+            "parse_format": FULL_DOCS_FORMAT_CUSTOM_CHUNKS,
+            "content_hash": compute_text_content_hash(content),
+            "process_options": PROCESS_OPTION_CHUNK_FIXED,
+            "chunk_options": {
+                "fixed_token": {
+                    "split_by_character": CUSTOM_CHUNK_SEPARATOR,
+                    "split_by_character_only": True,
+                    "chunk_token_size": chunk_token_size,
+                }
+            },
+        }
+    )
+    return record
 
 
 def doc_status_custom_chunk_patch(status_doc: Any) -> dict[str, Any] | None:
