@@ -462,7 +462,17 @@ async def _collect(agen) -> str:
     return "".join([chunk async for chunk in agen])
 
 
-async def test_streaming_yields_output_text_deltas(monkeypatch):
+@pytest.mark.parametrize(
+    ("client_configs", "client_closed"),
+    [
+        pytest.param({}, True, id="sdk-owned"),
+        # A caller-shared httpx client outlives the call (Chat Completions parity).
+        pytest.param({"http_client": object()}, False, id="caller-http-client"),
+    ],
+)
+async def test_streaming_yields_output_text_deltas(
+    monkeypatch, client_configs, client_closed
+):
     stream = _FakeStream(
         [
             _delta("response.output_text.delta", "hel"),
@@ -472,11 +482,13 @@ async def test_streaming_yields_output_text_deltas(monkeypatch):
     )
     client = _patch_client(monkeypatch, stream)
 
-    result = await openai_responses_complete_if_cache("gpt-5.6", "hi", stream=True)
+    result = await openai_responses_complete_if_cache(
+        "gpt-5.6", "hi", stream=True, openai_client_configs=client_configs
+    )
 
     assert await _collect(result) == "hello"
     assert stream.aclosed
-    assert client.closed
+    assert client.closed is client_closed
 
 
 async def test_streaming_wraps_reasoning_in_think_tags(monkeypatch):
@@ -1153,22 +1165,31 @@ async def test_streaming_completed_with_reasoning_only_does_not_raise(monkeypatc
         ),
     ],
 )
+@pytest.mark.parametrize(
+    ("client_configs", "client_closed"),
+    [
+        pytest.param({}, True, id="sdk-owned"),
+        pytest.param({"http_client": object()}, False, id="caller-http-client"),
+    ],
+)
 async def test_policy_status_error_fails_after_one_attempt(
-    monkeypatch, status, error_cls, body
+    monkeypatch, status, error_cls, body, client_configs, client_closed
 ):
     """Each except branch classifies a moderation verdict once, keeping the
-    provider's reason."""
+    provider's reason, and closes only a client the driver owns."""
     request = httpx.Request("POST", "https://proxy.example/v1/responses")
     response = httpx.Response(status_code=status, request=request)
     error = error_cls(f"Error code: {status} - {body}", response=response, body=body)
     client = _patch_client(monkeypatch, error)
 
     with pytest.raises(ContentPolicyViolationError) as excinfo:
-        await openai_responses_complete_if_cache("gpt-5.6", "hi")
+        await openai_responses_complete_if_cache(
+            "gpt-5.6", "hi", openai_client_configs=client_configs
+        )
 
     assert len(client.responses.calls) == 1
     assert "inappropriate content" in str(excinfo.value)
-    assert client.closed
+    assert client.closed is client_closed
 
 
 async def test_streaming_mid_stream_policy_apierror_raises(monkeypatch):

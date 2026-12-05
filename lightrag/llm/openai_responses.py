@@ -398,7 +398,7 @@ def _account_stream_usage(token_tracker: Any, usage: Any) -> None:
     logger.debug(f"Streaming token usage (from API): {counts}")
 
 
-async def _close_quietly(client: Any, owned: bool = True) -> None:
+async def _close_quietly(client: Any, *, owned: bool) -> None:
     """Close the client, downgrading any close failure to a warning.
 
     A failure to close must never mask the exception that is already
@@ -518,7 +518,7 @@ async def openai_responses_complete_if_cache(
     client_configs = kwargs.pop("openai_client_configs", {})
     # A live caller-supplied http_client must outlive this call so concurrent
     # or later calls can keep reusing it; see ``_close_quietly``.
-    caller_supplied_http_client = _caller_supplied_http_client(client_configs)
+    client_owned = not _caller_supplied_http_client(client_configs)
     kwargs.pop("hashing_kv", None)
     # <= 0 means the SDK default: None is not passed on below.
     timeout = provider_timeout(timeout)
@@ -593,14 +593,14 @@ async def openai_responses_complete_if_cache(
     except asyncio.CancelledError:
         # CancelledError is a BaseException, so the generic handler below never
         # sees it; without this the client would be abandoned unclosed.
-        await _close_quietly(client, owned=not caller_supplied_http_client)
+        await _close_quietly(client, owned=client_owned)
         raise
     except (APITimeoutError, APIConnectionError, RateLimitError) as e:
         logger.error(f"OpenAI Responses API error: {e}")
-        await _close_quietly(client, owned=not caller_supplied_http_client)
+        await _close_quietly(client, owned=client_owned)
         raise
     except BadRequestError as e:
-        await _close_quietly(client, owned=not caller_supplied_http_client)
+        await _close_quietly(client, owned=client_owned)
         # Provider moderation verdicts (DashScope data_inspection_failed,
         # Azure content_filter) are deterministic: fail fast with the typed
         # non-retryable error, keeping the provider's reason in the message.
@@ -634,7 +634,7 @@ async def openai_responses_complete_if_cache(
             f"OpenAI Responses API Call Failed,\nModel: {model},\n"
             f"Params: {_loggable_kwargs(api_kwargs)}, Got: {e}{extra}"
         )
-        await _close_quietly(client, owned=not caller_supplied_http_client)
+        await _close_quietly(client, owned=client_owned)
         # Verdicts some providers send as HTTP 403 (Baidu Qianfan
         # ``system_unsafe``, OpenRouter moderation flags) reach this branch.
         if is_content_policy_error(e):
@@ -644,7 +644,6 @@ async def openai_responses_complete_if_cache(
             ) from e
         raise
 
-    client_owned = not caller_supplied_http_client
     if hasattr(response, "__aiter__"):
         return _stream_response(
             response, client, enable_cot, token_tracker, client_owned
@@ -660,7 +659,7 @@ async def _stream_response(
     client: Any,
     enable_cot: bool,
     token_tracker: Any | None,
-    client_owned: bool = True,
+    client_owned: bool,
 ) -> AsyncIterator[str]:
     """Yield text chunks from a Responses event stream.
 
@@ -977,7 +976,7 @@ async def _handle_non_streaming(
     client: Any,
     enable_cot: bool,
     token_tracker: Any | None,
-    client_owned: bool = True,
+    client_owned: bool,
 ) -> str:
     """Turn a non-streaming Responses payload into the driver's ``str`` result."""
     try:
