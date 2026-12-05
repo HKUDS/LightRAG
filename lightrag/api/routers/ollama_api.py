@@ -243,6 +243,9 @@ async def parse_request_body(
 
         # Create an instance of the model
         return model_class(**body)
+    except HTTPException:
+        # The body-limit 413 raised from inside the read; must not become a 400.
+        raise
     except json.JSONDecodeError:
         raise HTTPException(status_code=400, detail="Invalid JSON in request body")
     except ValidationError as e:

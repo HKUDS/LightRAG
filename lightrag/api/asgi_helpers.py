@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 from typing import Any, Awaitable, Callable, Optional
 
-from starlette.exceptions import HTTPException
+from fastapi import HTTPException
 
 from lightrag.utils import logger
 
@@ -66,28 +66,38 @@ async def send_json(
     await send({"type": "http.response.body", "body": body})
 
 
+def body_limit_detail(limit: int) -> str:
+    """The 413 detail shared by the Content-Length and mid-stream refusals."""
+    return f"Request body too large. This endpoint accepts at most {limit} bytes."
+
+
 class BodyLimitExceeded(HTTPException):
     """Raised inside the wrapped ``receive`` once the body ceiling is passed.
 
-    HTTPException lets FastAPI preserve the 413 during body parsing instead of
-    converting it to a generic 400. Raw ASGI apps let it propagate to the
-    middleware that installed the wrapper. Raising avoids handing the route a
-    truncated document as though the body had ended normally.
+    The ASGI app is blocked on ``receive()`` when the limit trips, and raising
+    is the only way to unblock it without pretending the body ended, which would
+    hand the route a truncated document.
+
+    It is an ``HTTPException`` (FastAPI's, so both FastAPI's and Starlette's
+    ``except HTTPException`` match it) because FastAPI turns any other exception
+    raised while it parses the body into a 400. A raw ASGI app lets it propagate
+    to the middleware that installed the wrapper, which answers the same 413.
+
+    Rule for route code: an ``except Exception`` around a body read
+    (``request.json()``, ``request.body()``, ``request.form()``) must be preceded
+    by ``except HTTPException: raise``, or it relabels the 413.
     """
 
     def __init__(self, total: int, limit: int) -> None:
         self.total = total
-        super().__init__(
-            status_code=413,
-            detail=f"Request body too large. This endpoint accepts at most {limit} bytes.",
-        )
+        super().__init__(status_code=413, detail=body_limit_detail(limit))
 
 
 def limited_receive(
     receive: Callable[[], Awaitable[dict[str, Any]]],
     limit: int,
     *,
-    path: Optional[str] = None,
+    path: str,
 ) -> Callable[[], Awaitable[dict[str, Any]]]:
     """Wrap ``receive`` so the body is cut off after ``limit`` bytes.
 
@@ -95,6 +105,9 @@ def limited_receive(
     limit costs O(1) memory and the streaming upload path keeps streaming.
     Content-Length is only an early-rejection hint (a client may omit or
     understate it); this counter is the actual protection.
+
+    The refusal is logged here, once, because FastAPI may answer the 413 itself
+    before the installing middleware sees the exception.
     """
     total = 0
 
@@ -104,8 +117,6 @@ def limited_receive(
         if message.get("type") == "http.request":
             total += len(message.get("body", b"") or b"")
             if total > limit:
-                # FastAPI may handle the exception before the outer middleware
-                # sees it, so record the rejection here exactly once.
                 logger.warning(
                     f"Rejected {path}: request body exceeded the "
                     f"{limit}-byte ceiling for this route after {total} bytes"
