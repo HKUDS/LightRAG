@@ -15,7 +15,11 @@ This tool enumerates the whole graph (deliberately offline-only; the hot
 paths never do a graph-wide scan), maps every node/edge back to its owning
 documents via its chunk provenance (the `entity_chunks` / `relation_chunks`
 tracking row unioned with the graph `source_id`, which `apply_source_ids_limit`
-caps) → `text_chunks` → `full_doc_id`, and:
+caps) and the corresponding `text_chunks` rows. For a shared legacy pipeline chunk, the referencing manifests supply its owners.
+If a direct KG import already overwrote that chunk, its recorded writer takes
+precedence when the stored alias or an independent live document identifies
+it. The audit cannot separate individual facts already stored under the same
+chunk ID. Other stored chunks use their recorded `full_doc_id`. The tool:
 
 - reports per-document anchor gaps;
 - reports irrecoverable orphans (contributions whose source chunks no longer
@@ -43,6 +47,9 @@ python -m lightrag.tools.kg_integrity_repair             # report
 python -m lightrag.tools.kg_integrity_repair --apply     # repair
 python -m lightrag.tools.kg_integrity_repair --verbose   # per-doc details
 ```
+
+A document whose purge journal has already retired its anchors stays retired
+on repair, even if its status row still exists pending deletion.
 
 Run it while the server is stopped (or the workspace is otherwise idle):
 the audit reads a moving target if ingestion runs concurrently.

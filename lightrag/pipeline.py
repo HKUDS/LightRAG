@@ -6040,7 +6040,8 @@ class _PipelineMixin:
                 and content_data.get("sidecar_location")
             )
             or (
-                content_data.get("parse_format") == FULL_DOCS_FORMAT_RAW
+                (content_data.get("parse_format") or FULL_DOCS_FORMAT_RAW)
+                == FULL_DOCS_FORMAT_RAW
                 and (content_data.get("content") or "").strip()
             )
         )

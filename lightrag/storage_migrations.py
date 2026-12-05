@@ -19,6 +19,12 @@ from lightrag.constants import GRAPH_FIELD_SEP
 from lightrag.exceptions import StorageCapabilityError
 from lightrag.kg.shared_storage import get_data_init_lock
 from lightrag.utils import has_chunk_tracking_row, logger, make_relation_chunk_key
+from lightrag.utils_pipeline import (
+    LEGACY_CHUNK_ID,
+    chunk_owners_from_manifests,
+    read_chunk_ownership_rows,
+    stored_custom_kg_owner,
+)
 
 
 async def _migration_chunk_ids(
@@ -149,16 +155,21 @@ class _StorageMigrationMixin:
         """
         logger.info(f"Starting data migration for {len(processed_docs)} documents")
 
-        # Create mapping from chunk_id to doc_id
-        chunk_to_doc = {}
-        for doc_id, doc_status in processed_docs.items():
-            chunk_ids = (
-                doc_status.chunks_list
-                if hasattr(doc_status, "chunks_list") and doc_status.chunks_list
-                else []
+        # Legacy content hashes can appear in several document manifests.
+        chunk_owners = chunk_owners_from_manifests(processed_docs)
+        legacy = [cid for cid in chunk_owners if LEGACY_CHUNK_ID.fullmatch(cid)]
+        if legacy:
+            documents = await self.doc_status.get_docs_by_statuses(
+                list(DocStatus), strict=True
             )
-            for chunk_id in chunk_ids:
-                chunk_to_doc[chunk_id] = doc_id
+            claims = chunk_owners_from_manifests(documents, set(legacy))
+        for start in range(0, len(legacy), 500):
+            batch = legacy[start : start + 500]
+            rows = await read_chunk_ownership_rows(self.text_chunks, batch, set(batch))
+            for cid, row in zip(batch, rows, strict=True):
+                owner = stored_custom_kg_owner(row, claims.get(cid, set()), documents)
+                if owner is not None:
+                    chunk_owners[cid] = {owner} if owner in processed_docs else set()
 
         # Initialize document entity and relation mappings
         doc_entities = {}  # doc_id -> set of entity_names
@@ -177,11 +188,8 @@ class _StorageMigrationMixin:
                 self.entity_chunks, entity_id, node.get("source_id")
             )
             for chunk_id in source_ids:
-                doc_id = chunk_to_doc.get(chunk_id)
-                if doc_id:
-                    if doc_id not in doc_entities:
-                        doc_entities[doc_id] = set()
-                    doc_entities[doc_id].add(entity_id)
+                for doc_id in chunk_owners.get(chunk_id, ()):
+                    doc_entities.setdefault(doc_id, set()).add(entity_id)
 
         # Process all edges once
         for edge in all_edges:
@@ -195,12 +203,10 @@ class _StorageMigrationMixin:
                 edge.get("source_id"),
             )
             for chunk_id in source_ids:
-                doc_id = chunk_to_doc.get(chunk_id)
-                if doc_id:
-                    if doc_id not in doc_relations:
-                        doc_relations[doc_id] = set()
-                    # Use tuple for set operations, convert to list later
-                    doc_relations[doc_id].add(tuple(sorted((src, tgt))))
+                for doc_id in chunk_owners.get(chunk_id, ()):
+                    doc_relations.setdefault(doc_id, set()).add(
+                        tuple(sorted((src, tgt)))
+                    )
 
         # Store the results in full_entities and full_relations
         migration_count = 0
