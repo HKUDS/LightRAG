@@ -1173,9 +1173,17 @@ def test_object_only_paragraph_stays_body_at_chain_sz(monkeypatch, tmp_path) -> 
 
 
 def _numbered_outline_blocks(
-    num_fmt: str, tmp_path, monkeypatch, *, letter_start: int | None = None
+    num_fmt: str,
+    tmp_path,
+    monkeypatch,
+    *,
+    letter_start: int | None = None,
+    parent_fmt: str | None = None,
+    chapter_outline: int | None = 0,
 ):
-    """Extract a two-level auto-numbered outline rendered in ``num_fmt``."""
+    """Extract a two-level auto-numbered outline rendered in ``num_fmt``
+    (the parent level in ``parent_fmt`` when given), the parents with
+    ``chapter_outline`` as their outline level."""
     from docx import Document
     from docx.oxml import OxmlElement, parse_xml
     from docx.oxml.ns import qn
@@ -1185,7 +1193,8 @@ def _numbered_outline_blocks(
     w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
     doc = Document()
     numbering = doc.part.numbering_part.element
-    parent_fmt = "decimal" if letter_start is not None else num_fmt
+    if parent_fmt is None:
+        parent_fmt = "decimal" if letter_start is not None else num_fmt
     child_label = "%2." if letter_start is not None else "%1.%2"
     child_start = 1 if letter_start is None else letter_start
     numbering.append(
@@ -1218,12 +1227,12 @@ def _numbered_outline_blocks(
             ppr.append(lvl)
 
     for chapter in ("추진 배경", "추진 계획"):
-        numbered(chapter, 0, outline=0)
+        numbered(chapter, 0, outline=chapter_outline)
         _body_filler(doc, 3)
         for section in ("세부 현황", "세부 항목"):
             numbered(section, 1)
             _body_filler(doc, 3)
-    path = tmp_path / f"{num_fmt}.docx"
+    path = tmp_path / f"{parent_fmt}-{num_fmt}.docx"
     doc.save(str(path))
 
     monkeypatch.setenv("DOCX_SMART_MIN_TOKENS", "10")
@@ -1237,45 +1246,79 @@ def _numbered_outline_blocks(
     return blocks, warnings
 
 
+@pytest.mark.parametrize(
+    ("parent_fmt", "child_fmt", "labels", "chapter_outline"),
+    [
+        pytest.param(
+            "koreanCounting",
+            "koreanCounting",
+            ("일.", "일.일", "일.이", "이.", "이.일", "이.이"),
+            0,
+            id="korean-counting",
+        ),
+        # Mixed compound labels: a Hangul or Latin letter child under a
+        # decimal parent. Read as Word renders them, 1.가 and 1.a take the
+        # leading "1." for the parent's own label. Without outline levels the
+        # decimal outline nests 1.1 under 1., so the case shows the nesting.
+        pytest.param(
+            "decimal",
+            "ganada",
+            ("1.", "1.가", "1.나", "2.", "2.가", "2.나"),
+            None,
+            id="ganada-child",
+        ),
+        pytest.param(
+            "decimal",
+            "lowerLetter",
+            ("1.", "1.a", "1.b", "2.", "2.a", "2.b"),
+            None,
+            id="latin-letter-child",
+        ),
+    ],
+)
 def test_shadow_format_outline_matches_decimal_except_for_labels(
-    monkeypatch, tmp_path
+    parent_fmt, child_fmt, labels, chapter_outline, monkeypatch, tmp_path
 ) -> None:
-    """A NumberingResolver.SHADOW_FORMATS outline gets the decimal outline's
-    smart result, with Word's labels in the text.
+    """An outline whose labels have a decimal shadow gets the decimal
+    outline's smart result, with Word's labels in the text.
 
     Read with its Hangul labels, the smart pass takes "일." for a sentence and
     demotes the first outline heading to body (strong_body_multi_sentence),
-    and "일.일" is no multi-level number; on the shadow rendering it sees what
-    the decimal outline shows, and the labels are restored afterwards.
+    and "일.일" is no multi-level number. A mixed compound child (1.가, 1.a)
+    reads as its leading "1.", the parent's own label. On the shadow
+    rendering the pass sees what the decimal outline shows, and the labels
+    are restored afterwards.
     """
     decimal, decimal_warnings = _numbered_outline_blocks(
-        "decimal", tmp_path, monkeypatch
+        "decimal", tmp_path, monkeypatch, chapter_outline=chapter_outline
     )
-    korean, korean_warnings = _numbered_outline_blocks(
-        "koreanCounting", tmp_path, monkeypatch
+    shadowed, shadowed_warnings = _numbered_outline_blocks(
+        child_fmt,
+        tmp_path,
+        monkeypatch,
+        parent_fmt=parent_fmt,
+        chapter_outline=chapter_outline,
     )
 
-    assert [b["heading"] for b in korean] == [
-        "일. 추진 배경",
-        "일.일 세부 현황",
-        "일.이 세부 항목",
-        "이. 추진 계획",
-        "이.일 세부 현황",
-        "이.이 세부 항목",
+    titles = (
+        "추진 배경",
+        "세부 현황",
+        "세부 항목",
+        "추진 계획",
+        "세부 현황",
+        "세부 항목",
+    )
+    assert [b["heading"] for b in shadowed] == [
+        f"{label} {title}" for label, title in zip(labels, titles)
     ]
     expected = json.dumps(decimal, ensure_ascii=False)
-    for decimal_line, korean_line in (
-        ("1. 추진 배경", "일. 추진 배경"),
-        ("2. 추진 계획", "이. 추진 계획"),
-        ("1.1 세부 현황", "일.일 세부 현황"),
-        ("1.2 세부 항목", "일.이 세부 항목"),
-        ("2.1 세부 현황", "이.일 세부 현황"),
-        ("2.2 세부 항목", "이.이 세부 항목"),
-    ):
+    decimal_labels = ("1.", "1.1", "1.2", "2.", "2.1", "2.2")
+    for decimal_label, label, title in zip(decimal_labels, labels, titles):
+        decimal_line = f"{decimal_label} {title}"
         assert decimal_line in expected
-        expected = expected.replace(decimal_line, korean_line)
-    assert json.dumps(korean, ensure_ascii=False) == expected
-    assert korean_warnings == decimal_warnings
+        expected = expected.replace(decimal_line, f"{label} {title}")
+    assert json.dumps(shadowed, ensure_ascii=False) == expected
+    assert shadowed_warnings == decimal_warnings
 
 
 def test_korean_letter_children_keep_word_labels_and_outline_levels(
