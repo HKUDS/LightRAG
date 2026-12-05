@@ -2791,10 +2791,22 @@ class PostgreSQLDB:
             if not await self.check_table_exists(k):
                 try:
                     logger.info(f"PostgreSQL, Try Creating table {k} in database")
-                    await self.execute(v["ddl"])
-                    logger.info(
-                        f"PostgreSQL, Creation success table {k} in PostgreSQL database"
-                    )
+                    # Another process may create it between the probe and here
+                    # (two instances first-starting on one database);
+                    # PostgreSQL then raises 23505 on pg_type, not 42P07.
+                    # ignore_if_exists also swallows 3F000, which a search_path
+                    # naming no existing schema raises, so the outcome is
+                    # decided by probing again, not by the absence of an error.
+                    # The index creation below is not fenced: a lost race there
+                    # logs an error and goes on, the index being present.
+                    await self.execute(v["ddl"], ignore_if_exists=True)
+                    if not await self.check_table_exists(k):
+                        raise PostgresSchemaProvisioningError(
+                            f"PostgreSQL, table {k} does not exist after "
+                            "CREATE TABLE; check that the connection's "
+                            "search_path names an existing schema"
+                        )
+                    logger.info(f"PostgreSQL, table {k} is present in database")
                 except Exception as e:
                     logger.error(
                         f"PostgreSQL, Failed to create table {k} in database, Please verify the connection with PostgreSQL database, Got: {e}"
