@@ -1130,7 +1130,7 @@ class FaissVectorDBStorage(BaseVectorStorage):
 
         if to_embed:
 
-            async def _store(batch, vectors) -> None:
+            def _store(batch, vectors) -> None:
                 # Normalize once per batch (faiss.normalize_L2 requires 2D), so
                 # a cached vector is already L2-normalized float32.
                 arr = np.array(vectors, dtype=np.float32)

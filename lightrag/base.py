@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from enum import Enum
 import os
 from dotenv import load_dotenv
@@ -372,7 +372,7 @@ class BaseVectorStorage(StorageNameSpace, ABC):
         self,
         items: Sequence[_PendingT],
         contents: Sequence[str],
-        store_batch: Callable[[Sequence[_PendingT], Any], Awaitable[None]],
+        store_batch: Callable[[Sequence[_PendingT], Any], None],
     ) -> None:
         """Embed a flush's pending ``contents`` and hand each batch to ``store_batch``.
 
@@ -395,6 +395,9 @@ class BaseVectorStorage(StorageNameSpace, ABC):
           (``RuntimeError``) and is not stored.
         * Store nothing but the vectors: the store write comes after this
           returns, and only if it returns.
+        * ``store_batch`` is synchronous: it only converts and caches. This
+          helper yields to the event loop after every stored batch, so a
+          large flush stays cooperative without a counter in each backend.
 
         See *Deferred-embedding protocol* in
         ``docs/design/FileBackedSnapshotContract.md``.
@@ -433,9 +436,10 @@ class BaseVectorStorage(StorageNameSpace, ABC):
                     )
                 )
                 continue
-            await store_batch(batch_items, result)
+            store_batch(batch_items, result)
             stored += len(batch_items)
-            # One yield per stored batch keeps a large flush cooperative.
+            # The only yield of the conversion: one per batch, so a large
+            # flush never holds the event loop for more than one batch.
             await asyncio.sleep(0)
         if not failures:
             return

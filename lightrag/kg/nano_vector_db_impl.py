@@ -784,7 +784,7 @@ class NanoVectorDBStorage(BaseVectorStorage):
 
         if to_embed:
 
-            async def _store(batch, vectors) -> None:
+            def _store(batch, vectors) -> None:
                 for (_, pdoc), embedding in zip(batch, vectors):
                     pdoc.vector = embedding
 

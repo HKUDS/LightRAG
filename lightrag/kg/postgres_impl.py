@@ -5435,12 +5435,9 @@ class PGVectorStorage(BaseVectorStorage):
             ]
             if docs_to_embed:
 
-                async def _store(batch, vectors) -> None:
-                    for i, ((_, pending_doc), embedding) in enumerate(
-                        zip(batch, vectors), start=1
-                    ):
+                def _store(batch, vectors) -> None:
+                    for (_, pending_doc), embedding in zip(batch, vectors):
                         pending_doc.vector = embedding
-                        await _cooperative_yield(i)
 
                 embedding_start = time.perf_counter()
                 await self._embed_pending_batches(

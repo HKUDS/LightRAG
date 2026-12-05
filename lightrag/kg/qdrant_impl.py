@@ -992,14 +992,11 @@ class QdrantVectorDBStorage(BaseVectorStorage):
 
             if docs_to_embed:
 
-                async def _store(batch, vectors) -> None:
-                    for i, ((_, pdoc), embedding) in enumerate(
-                        zip(batch, vectors), start=1
-                    ):
+                def _store(batch, vectors) -> None:
+                    for (_, pdoc), embedding in zip(batch, vectors):
                         # Cache the raw numpy row so a second flush after a
                         # server-side error doesn't re-embed.
                         pdoc.vector = np.array(embedding, dtype=np.float32).tolist()
-                        await _cooperative_yield(i)
 
                 await self._embed_pending_batches(
                     docs_to_embed,
