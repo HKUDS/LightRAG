@@ -120,6 +120,10 @@ results/
 - 📋 Individual test case results
 - 📈 Performance breakdown by question
 
+A metric that RAGAS could not score for a test case shows as `N/A` in the
+summary table, `null` in the JSON file and `nan` in the CSV file. It is left
+out of that metric's average.
+
 
 
 ## 📋 Command-Line Arguments
