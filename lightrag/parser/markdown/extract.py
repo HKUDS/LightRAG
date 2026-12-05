@@ -1034,8 +1034,8 @@ def _consume_pipe_table(
     """Parse a GFM pipe table whose header is ``lines[start]`` and delimiter is
     ``lines[start+1]``. Returns ``(consumed, body_rows, header_grid)``.
 
-    A body row is any following non-blank line containing a ``|`` unless it
-    starts an ATX heading recognized by ``extract_markdown``. An escaped pipe
+    A body row is a following line containing a ``|`` unless it starts an ATX
+    heading or code fence recognized by ``extract_markdown``. An escaped pipe
     counts as cell content once the table is established. This subset still
     requires a pipe in each body row and does not detect all GFM block types.
     Rows keep the cell count they were written with, shorter or longer than
@@ -1045,9 +1045,9 @@ def _consume_pipe_table(
     body: list[list[str]] = []
     j = start + 2  # skip header + delimiter
     while j < len(lines):
-        s = lines[j].strip()
-        if not s or "|" not in s or _HEADING_RE.match(lines[j]):
+        line = lines[j]
+        if "|" not in line or _HEADING_RE.match(line) or _FENCE_RE.match(line.rstrip()):
             break
-        body.append(_split_pipe_row(lines[j]))
+        body.append(_split_pipe_row(line))
         j += 1
     return (j - start), body, [header] if header else None
