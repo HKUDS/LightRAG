@@ -134,6 +134,16 @@ class TestRejectedPaths:
     def test_none_is_rejected(self, base_dir):
         assert validate_file_path_security(None, base_dir) is None
 
+    def test_an_embedded_nul_is_rejected(self, base_dir, monkeypatch):
+        # Windows' non-strict ``realpath`` returns a path with an embedded NUL
+        # instead of raising, while POSIX raises ``ValueError``, which the
+        # helper's blanket except already turns into ``None``. Give
+        # ``resolve()`` the Windows behavior so the explicit rejection is what
+        # decides the outcome on every platform.
+        monkeypatch.setattr(Path, "resolve", lambda self, strict=False: self.absolute())
+
+        assert validate_file_path_security("assets/a\x00b.png", base_dir) is None
+
 
 class TestContainmentIsDecidedOnTheResolvedPath:
     def test_a_sibling_directory_sharing_a_name_prefix_is_rejected(self, tmp_path):

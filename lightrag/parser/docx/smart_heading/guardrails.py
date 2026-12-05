@@ -383,13 +383,22 @@ def numbering_homophone_reason(
 # ---------------------------------------------------------------------------
 
 
+#: Brackets a caption label may open with, as Korean captions write it
+#: (<표 1> / [그림 1] / 〈표 1〉 / 【그림 1】, ASCII or full-width); one is
+#: skipped before the prefix is matched.
+_CAPTION_OPEN_BRACKETS = ("<", "[", "＜", "［", "〈", "【")
+
+
 def caption_prefix_reason(text: str) -> str | None:
     """Figure/table/equation captions are never headings (P3).
 
     Requires prefix + a numbering shape (图1 / 表 2-1 / Figure 3 / Fig. 4(a))
-    so a heading that merely starts with the word (图书管理系统) survives.
+    so a heading that merely starts with the word (图书管理系统) survives. The
+    label may sit in a bracket (<표 1> / [그림 1]).
     """
     stripped = text.lstrip()
+    if stripped.startswith(_CAPTION_OPEN_BRACKETS):
+        stripped = stripped[1:].lstrip()
     lowered = stripped.lower()
     for prefix in _env_items(
         "DOCX_SMART_CAPTION_PREFIXES", DEFAULT_DOCX_SMART_CAPTION_PREFIXES

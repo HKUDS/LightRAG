@@ -27,6 +27,11 @@ import pytest
 import lightrag.pipeline as pipeline_module
 from lightrag import LightRAG
 from lightrag.base import DocStatus
+from lightrag.config_store import (
+    CORPUS_VERSION_WRITE_OWNED_BY_BATCH,
+    read_corpus_version,
+)
+from lightrag.kg import shared_storage
 from lightrag.constants import (
     GRAPH_FIELD_SEP,
     KG_PURGE_METADATA_KEY,
@@ -131,6 +136,11 @@ async def _build_rag(tmp_path, workspace: str) -> LightRAG:
     return rag
 
 
+async def _corpus_version(rag: LightRAG) -> str:
+    """The token the query-answer cache keys on, read as a query reads it."""
+    return await read_corpus_version(rag.configuration_storage, rag.workspace)
+
+
 async def _ingest(
     rag: LightRAG,
     file_path: str = "d.txt",
@@ -206,7 +216,14 @@ async def test_delete_refuses_and_preserves_everything_when_anchors_lost(tmp_pat
     """The core scenario: refuse with 409 and leave the document untouched."""
     rag = await _build_rag(tmp_path, f"dfc-{uuid4().hex[:8]}")
     try:
+        # A run that found nothing to process changed nothing: no version.
+        await rag.apipeline_process_enqueue_documents()
+        assert await _corpus_version(rag) == ""
         doc_id = await _ingest(rag)
+        # The insert run moved the corpus version, so answers cached before
+        # it are no longer looked up.
+        version_after_ingest = await _corpus_version(rag)
+        assert version_after_ingest != ""
         chunk_ids = await _chunk_ids(rag, doc_id)
         assert chunk_ids
         await _drop_anchors(rag, doc_id)
@@ -220,7 +237,8 @@ async def test_delete_refuses_and_preserves_everything_when_anchors_lost(tmp_pat
         assert "recovery anchor row(s) missing" in result.message
         assert "audit_kg_integrity" in result.message
 
-        # Nothing at all was deleted.
+        # Nothing at all was deleted, so cached answers stay valid.
+        assert await _corpus_version(rag) == version_after_ingest
         assert await _kg_snapshot(rag, chunk_ids) == before
         assert await rag.full_docs.get_by_id(doc_id) is not None
         row = await rag.doc_status.get_by_id(doc_id)
@@ -397,15 +415,69 @@ async def test_delete_repairs_graph_before_removing_chunks(tmp_path):
             order.append("text_chunks.delete")
             return await original_chunk_delete(ids)
 
+        original_insert_done = rag._insert_done
+        original_config_upsert = rag.configuration_storage.upsert
+
+        async def spy_insert_done(*args, **kwargs):
+            result = await original_insert_done(*args, **kwargs)
+            order.append("flush")
+            return result
+
+        async def spy_config_upsert(data):
+            order.append("corpus_version")
+            return await original_config_upsert(data)
+
         rag.chunk_entity_relation_graph.remove_nodes = spy_remove_nodes
         rag.text_chunks.delete = spy_chunk_delete
+        rag._insert_done = spy_insert_done
+        rag.configuration_storage.upsert = spy_config_upsert
+        version_before_delete = await _corpus_version(rag)
 
         assert (await rag.adelete_by_doc_id(doc_id)).status == "success"
 
+        assert await _corpus_version(rag) not in ("", version_before_delete)
         assert order.index("graph.remove_nodes") < order.index("text_chunks.delete")
+        # The version moves AFTER the deletion's last flush: a query reading
+        # the new token earlier would cache an answer built from the snapshot
+        # the flush is about to replace, under the token later queries use.
+        assert order[-2:] == ["flush", "corpus_version"]
         assert all(
             chunk is None for chunk in await rag.text_chunks.get_by_ids(chunk_ids)
         )
+    finally:
+        await rag.finalize_storages()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("issued_by_the_batch", [True, False])
+async def test_a_deletion_inside_a_batch_leaves_the_version_write_to_the_batch(
+    tmp_path, issued_by_the_batch
+):
+    """``background_delete_documents`` moves the corpus version once per batch,
+    so a deletion it issued must not write one per document. A direct call
+    that merely joined the active batch is not counted by it (the batch may
+    delete nothing at all), so that one moves the version itself."""
+    rag = await _build_rag(tmp_path, f"dfc-{uuid4().hex[:8]}")
+    try:
+        doc_id = await _ingest(rag)
+        version_before_delete = await _corpus_version(rag)
+        status = await shared_storage.get_namespace_data(
+            "pipeline_status", workspace=rag.workspace
+        )
+        status.update(
+            {"busy": True, "busy_owner": "batch", "job_name": "Deleting 1 Documents"}
+        )
+        owned = CORPUS_VERSION_WRITE_OWNED_BY_BATCH.set(issued_by_the_batch)
+        try:
+            result = await rag.adelete_by_doc_id(doc_id)
+        finally:
+            CORPUS_VERSION_WRITE_OWNED_BY_BATCH.reset(owned)
+            status.update({"busy": False, "busy_owner": None})
+
+        assert result.status == "success", result.message
+        assert await rag.doc_status.get_by_id(doc_id) is None
+        moved = await _corpus_version(rag) != version_before_delete
+        assert moved is not issued_by_the_batch
     finally:
         await rag.finalize_storages()
 
@@ -448,10 +520,14 @@ async def test_finalization_failure_retries_without_tripping_fail_closed(tmp_pat
             return await original_delete(ids)
 
         rag.llm_response_cache.delete = fail_first
+        version_before_delete = await _corpus_version(rag)
 
         first = await rag.adelete_by_doc_id(doc_id, delete_llm_cache=True)
         assert first.status == "fail"
         assert "llm cache delete boom" in first.message
+        # The deletion failed AFTER it removed the chunks and rewrote the
+        # graph, so answers cached before it must not be served either.
+        assert await _corpus_version(rag) not in ("", version_before_delete)
         # The purge itself completed: anchors gone, chunks gone, and the journal
         # records that this is why — not that they were never there.
         assert await rag.full_entities.get_by_id(doc_id) is None

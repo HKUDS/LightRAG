@@ -1651,6 +1651,49 @@ class OpenSearchKVStorage(BaseKVStorage):
                 self._pending_kv_deletes.discard(doc_id)
                 self._pending_upserts[doc_id] = source
 
+    async def upsert_unbuffered(self, data: dict[str, dict[str, Any]]) -> None:
+        """Write rows straight to the index, past the per-process buffer.
+
+        For a record other processes must see the moment it is written and
+        this process must never see earlier: ``upsert`` buffers, and the
+        strict point read answers from that buffer. Returns only once every
+        row is stored; any failure raises and nothing is left to replay.
+
+        - A buffered upsert or delete of the same id is discarded, so a later
+          flush cannot overwrite what this call stored.
+        - One request per row: meant for single control records, not bulk
+          data. ``create_time`` is preserved as in ``upsert``.
+        """
+        if not data:
+            return
+        await self._ensure_index_ready()
+        current_time = int(time.time())
+        for doc_id, doc_data in data.items():
+            source = {k: v for k, v in doc_data.items() if k != "_id"}
+            source["update_time"] = current_time
+            source["create_time"] = current_time
+            source["__mirrored_id"] = doc_id
+            async with self._flush_lock:
+                self._pending_kv_deletes.discard(doc_id)
+                self._pending_upserts.pop(doc_id, None)
+                self._retained_ids.discard(doc_id)
+                # Search-based readers refresh on a generation change.
+                self._write_generation += 1
+                await self.client.update(
+                    index=self._index_name,
+                    id=doc_id,
+                    body={
+                        "scripted_upsert": True,
+                        "upsert": dict(_KV_UPSERT_ACTION_UPSERT),
+                        "script": {
+                            "lang": "painless",
+                            "source": _KV_UPSERT_SCRIPT_SOURCE,
+                            "params": {"doc": source},
+                        },
+                    },
+                    retry_on_conflict=_KV_UPSERT_RETRY_ON_CONFLICT,
+                )
+
     async def delete(self, ids: list[str]) -> None:
         """Buffer document deletes for batched flush.
 
@@ -7457,46 +7500,16 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
                 if pending_doc.vector is None
             ]
             if docs_to_embed:
-                contents = [pending_doc.content for _, pending_doc in docs_to_embed]
-                batches = [
-                    contents[i : i + self._max_batch_size]
-                    for i in range(0, len(contents), self._max_batch_size)
-                ]
-                # TEMP diagnostic (remove later): confirm deferred batching is
-                # actually coalescing per-id upserts. defer working -> docs >>
-                # batches; eager/per-id -> docs == batches == 1 every flush.
-                logger.info(
-                    f"[{self.workspace}] {self.namespace} flush: embedding "
-                    f"{len(docs_to_embed)} vectors in {len(batches)} batch(es) "
-                    f"(batch_num={self._max_batch_size})"
+
+                def _store(batch, vectors) -> None:
+                    for (_, pending_doc), embedding in zip(batch, vectors):
+                        pending_doc.vector = embedding.tolist()
+
+                await self._embed_pending_batches(
+                    docs_to_embed,
+                    [pending_doc.content for _, pending_doc in docs_to_embed],
+                    _store,
                 )
-                try:
-                    embeddings_list = await asyncio.gather(
-                        *[
-                            self.embedding_func(batch, context="document")
-                            for batch in batches
-                        ]
-                    )
-                except Exception as e:
-                    logger.error(
-                        f"[{self.workspace}] Error embedding pending vector ops "
-                        f"(upserts={len(docs_to_embed)}): {e}"
-                    )
-                    raise
-                embeddings = np.concatenate(embeddings_list)
-                # Explicit check (not assert): a count mismatch would silently
-                # truncate via zip() under `python -O`, mis-pairing vectors with
-                # docs. Raise instead so buffers stay intact for the next flush.
-                if len(embeddings) != len(docs_to_embed):
-                    raise RuntimeError(
-                        f"[{self.workspace}] Embedding count mismatch: expected "
-                        f"{len(docs_to_embed)}, got {len(embeddings)}"
-                    )
-                for i, ((_, pending_doc), embedding) in enumerate(
-                    zip(docs_to_embed, embeddings), start=1
-                ):
-                    pending_doc.vector = embedding.tolist()
-                    await _cooperative_yield(i)
 
             # Deletes and upserts go as separate async_bulk requests so the
             # delete record-count cap can differ from the upsert cap (mirrors

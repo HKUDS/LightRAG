@@ -991,43 +991,18 @@ class QdrantVectorDBStorage(BaseVectorStorage):
             ]
 
             if docs_to_embed:
-                contents = [pdoc.content for _, pdoc in docs_to_embed]
-                batches = [
-                    contents[i : i + self._max_batch_size]
-                    for i in range(0, len(contents), self._max_batch_size)
-                ]
-                logger.info(
-                    f"[{self.workspace}] {self.namespace} flush: embedding "
-                    f"{len(docs_to_embed)} vectors in {len(batches)} batch(es) "
-                    f"(batch_num={self._max_batch_size})"
-                )
-                try:
-                    embeddings_list = await asyncio.gather(
-                        *[
-                            self.embedding_func(batch, context="document")
-                            for batch in batches
-                        ]
-                    )
-                except Exception as e:
-                    logger.error(
-                        f"[{self.workspace}] Error embedding pending vector ops "
-                        f"(upserts={len(docs_to_embed)}): {e}"
-                    )
-                    raise
 
-                embeddings = np.concatenate(embeddings_list)
-                if len(embeddings) != len(docs_to_embed):
-                    raise RuntimeError(
-                        f"[{self.workspace}] Embedding count mismatch: expected "
-                        f"{len(docs_to_embed)}, got {len(embeddings)}"
-                    )
-                for i, ((_, pdoc), embedding) in enumerate(
-                    zip(docs_to_embed, embeddings), start=1
-                ):
-                    # Cache the raw numpy row so a second flush after a
-                    # server-side error doesn't re-embed.
-                    pdoc.vector = np.array(embedding, dtype=np.float32).tolist()
-                    await _cooperative_yield(i)
+                def _store(batch, vectors) -> None:
+                    for (_, pdoc), embedding in zip(batch, vectors):
+                        # Cache the raw numpy row so a second flush after a
+                        # server-side error doesn't re-embed.
+                        pdoc.vector = np.array(embedding, dtype=np.float32).tolist()
+
+                await self._embed_pending_batches(
+                    docs_to_embed,
+                    [pdoc.content for _, pdoc in docs_to_embed],
+                    _store,
+                )
 
             # Build PointStruct list, converting caller-supplied ids to
             # Qdrant UUIDs only now (the buffer keeps caller ids so

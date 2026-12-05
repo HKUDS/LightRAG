@@ -987,7 +987,32 @@ def _runnable_tool(monkeypatch, inputs):
     tool = rebuild_vdb.RebuildTool()
     monkeypatch.setattr(tool, "print_header", lambda: None)
     monkeypatch.setattr(tool, "confirm_server_stopped", lambda: True)
+    tool.configuration_storage = _CorpusVersionWrites()
     return tool
+
+
+class _CorpusVersionWrites:
+    """Configuration storage double recording who moved the corpus version,
+    the record the query-answer cache keys on."""
+
+    supports_strict_point_reads = True
+
+    def __init__(self):
+        self.rows = {}
+        self.writers = []
+
+    async def get_by_id_strict(self, key):
+        return self.rows.get(key)
+
+    async def upsert(self, data):
+        self.rows.update(data)
+        self.writers.extend(row["updated_by"] for row in data.values())
+
+    async def index_done_callback(self):
+        return None
+
+    async def finalize(self):
+        return None
 
 
 @pytest.mark.asyncio
@@ -1017,7 +1042,8 @@ async def test_run_returns_false_on_unhandled_exception(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_run_returns_false_when_rebuild_has_errors(monkeypatch):
+@pytest.mark.parametrize("raises", [False, True])
+async def test_run_returns_false_when_rebuild_has_errors(monkeypatch, raises):
     tool = _runnable_tool(monkeypatch, iter(["2", "0"]))
     tool.setup_storages = AsyncMock(return_value=True)
     tool.embedding_available = True
@@ -1034,14 +1060,22 @@ async def test_run_returns_false_when_rebuild_has_errors(monkeypatch):
             "error_msg": "embedder down",
         }
     ]
-    tool.run_rebuild_entities_relations = AsyncMock(return_value=[failed])
+    tool.run_rebuild_entities_relations = (
+        AsyncMock(side_effect=RuntimeError("the vector backend went away"))
+        if raises
+        else AsyncMock(return_value=[failed])
+    )
 
     assert await tool.run() is False
+    # A rebuild drops its target before it re-embeds, so retrieval changed
+    # even though the rebuild failed (reported, or raised part-way): answers
+    # cached before it must not be served. Once, not once per exit path.
+    assert tool.configuration_storage.writers == ["lightrag-rebuild-vdb"]
 
 
 @pytest.mark.asyncio
 async def test_run_returns_true_on_clean_rebuild(monkeypatch):
-    tool = _runnable_tool(monkeypatch, iter(["2", "0"]))
+    tool = _runnable_tool(monkeypatch, iter(["2", "2", "0"]))
     tool.setup_storages = AsyncMock(return_value=True)
     tool.embedding_available = True
     tool.print_source_counts = AsyncMock()
@@ -1052,6 +1086,9 @@ async def test_run_returns_true_on_clean_rebuild(monkeypatch):
     tool.run_rebuild_entities_relations = AsyncMock(return_value=[ok])
 
     assert await tool.run() is True
+    # Each rebuild moves the corpus version when it ends, not when the
+    # session exits: the menu may stay open while the server answers queries.
+    assert tool.configuration_storage.writers == ["lightrag-rebuild-vdb"] * 2
 
 
 @pytest.mark.asyncio
@@ -1063,6 +1100,8 @@ async def test_run_check_only_exits_true(monkeypatch):
 
     assert await tool.run() is True
     tool.run_check.assert_awaited()
+    # A check reads only, so cached answers stay valid.
+    assert tool.configuration_storage.writers == []
 
 
 def test_main_exits_nonzero_on_failure(monkeypatch):

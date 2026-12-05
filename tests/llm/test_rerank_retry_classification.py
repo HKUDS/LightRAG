@@ -10,9 +10,10 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import aiohttp
 import pytest
-from tenacity import wait_none
+from multidict import CIMultiDict, CIMultiDictProxy
 
 from lightrag.rerank import generic_rerank_api
+from lightrag.utils import bind_rerank_timeout
 
 pytestmark = pytest.mark.offline
 
@@ -20,20 +21,31 @@ _URL = "http://rerank.test/v1/rerank"
 
 
 @pytest.fixture(autouse=True)
-def _no_backoff(monkeypatch):
-    """Skip the real backoff; monkeypatch restores it after each test."""
-    monkeypatch.setattr(generic_rerank_api.retry, "wait", wait_none())
+def recorded_sleeps(monkeypatch):
+    """Record the waits tenacity schedules instead of sleeping through them;
+    monkeypatch restores the real sleep after each test."""
+    sleeps: list[float] = []
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(generic_rerank_api.retry, "sleep", sleep)
+    return sleeps
 
 
-def _response(status: int, json_body=None) -> Mock:
+def _response(
+    status: int, json_body=None, headers: dict | None = None, detail: str = ""
+) -> Mock:
     response = Mock()
     response.status = status
-    response.headers = {"content-type": "application/json"}
+    response.headers = CIMultiDictProxy(
+        CIMultiDict({"content-type": "application/json", **(headers or {})})
+    )
     response.request_info = aiohttp.RequestInfo(
         url=_URL, method="POST", headers={}, real_url=_URL
     )
     response.history = ()
-    response.text = AsyncMock(return_value=f'{{"detail": "HTTP {status}"}}')
+    response.text = AsyncMock(return_value=f'{{"detail": "HTTP {status}{detail}"}}')
     response.json = AsyncMock(return_value=json_body)
     response.__aenter__ = AsyncMock(return_value=response)
     response.__aexit__ = AsyncMock(return_value=None)
@@ -63,9 +75,11 @@ def _session(*outcomes) -> Mock:
     return session
 
 
-async def _rerank(session: Mock):
+async def _rerank(session: Mock, timeout=None):
+    # ``timeout`` plays LightRAG's rerank queue: it binds the rerank timeout
+    # the queue was sized from, which is what the 429 budget reads.
     with patch("lightrag.rerank.aiohttp.ClientSession", return_value=session):
-        return await generic_rerank_api(
+        return await bind_rerank_timeout(generic_rerank_api, timeout)(
             query="q",
             documents=["a", "b"],
             model="m",
@@ -75,17 +89,41 @@ async def _rerank(session: Mock):
 
 
 @pytest.mark.parametrize(
-    ("status", "attempts"),
-    [pytest.param(401, 1, id="permanent"), pytest.param(503, 3, id="transient")],
+    ("status", "headers", "detail", "timeout", "expected_sleeps"),
+    [
+        pytest.param(401, None, "", None, [], id="permanent"),
+        pytest.param(503, None, "", None, [4, 4], id="transient"),
+        # A throughput 429 backs off 4, 8, 16 s within the 30 s default
+        # rerank timeout. It used to stop at 4, 4.
+        pytest.param(429, None, "", None, [4, 8, 16], id="429-backoff"),
+        # A raised RERANK_TIMEOUT widens the window.
+        pytest.param(429, None, "", 90, [4, 8, 16, 32], id="429-raised-timeout"),
+        # Retry-After is read from the response headers, case-insensitively.
+        pytest.param(429, {"Retry-After": "20"}, "", None, [20], id="429-retry-after"),
+        # A LiteLLM spend stop in front of the provider keeps the transient
+        # schedule instead of waiting out the window.
+        pytest.param(
+            429, None, " budget_exceeded", None, [4, 4], id="429-budget-exceeded"
+        ),
+    ],
 )
-async def test_status_retry_follows_the_shared_classification(status, attempts):
-    """One status per branch; the full table is in tests/llm/test_aiohttp_retry.py."""
-    session = _session(*[_response(status) for _ in range(3)])
+async def test_status_retry_follows_the_shared_classification(
+    recorded_sleeps, status, headers, detail, timeout, expected_sleeps
+):
+    """One status per branch; the full table is in tests/llm/test_aiohttp_retry.py.
+
+    A throughput 429 is waited out on the shared schedule (pinned in
+    tests/llm/openai_impl/test_openai_permanent_rate_limit.py)."""
+    attempts = len(expected_sleeps) + 1
+    session = _session(
+        *[_response(status, headers=headers, detail=detail) for _ in range(attempts)]
+    )
 
     # reraise=True: the provider's own exception, never tenacity.RetryError.
     with pytest.raises(aiohttp.ClientResponseError) as excinfo:
-        await _rerank(session)
+        await _rerank(session, timeout)
 
+    assert recorded_sleeps == expected_sleeps
     assert session.post.call_count == attempts
     assert excinfo.value.status == status
 
