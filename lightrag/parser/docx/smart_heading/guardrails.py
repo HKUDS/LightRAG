@@ -307,7 +307,10 @@ _EN_NUM_DOT_ORDINAL_RE = re.compile(r"^\s*\d+[.、]")
 #: all-digit date ("2026. 12. 4." / "2026. 12."), also seen unspaced
 #: ("2026.3.15."). The en NER that Korean routes to tags the spaced form DATE,
 #: which the EnNum dot-ordinal carve-out would lift, and the unspaced one not
-#: at all, so the shape itself vetoes.
+#: at all, so the shape itself vetoes. Only the year and the month need their
+#: dots, so a Chinese "2026.12.04 召开会议" (MultiLevelNum, tagged CARDINAL) is
+#: vetoed too. A two-digit year ("26. 12. 4.") is left alone: it cannot be told
+#: from a two-digit list ordinal.
 _DOT_DATE_RE = re.compile(r"^\s*\d{4}\.\s*\d{1,2}\.")
 
 

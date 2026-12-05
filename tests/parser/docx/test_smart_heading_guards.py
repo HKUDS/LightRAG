@@ -138,7 +138,9 @@ def test_ennum_dot_ordinal_overrides_any_ner_homophone_label(monkeypatch) -> Non
     dated = "2026. 12. 4. 정책협의회를 개최하였다."
     cls_dated = classify_numbering(dated)
     assert cls_dated is not None and cls_dated.style_key == "EnNum"
-    assert guardrails.numbering_homophone_reason(cls_dated, dated) is not None
+    assert guardrails.numbering_homophone_reason(cls_dated, dated) == (
+        "homophone_dot_date"
+    )
 
 
 @requires_models
@@ -228,13 +230,16 @@ def test_mln_ner_veto_quantity_escape(monkeypatch) -> None:
     # legal separator, no title after → body).
     assert classify_numbering("7.2.1% 增长率") is None
 
-    # No entity at all (what the en pipeline that Korean routes to returns
-    # for a no-space dot date): the date shape itself keeps the veto.
+    # No homophone entity (the en pipeline that Korean routes to returns none
+    # for a no-space dot date, and CARDINAL for a Chinese one with no day
+    # dot): the date shape itself keeps the veto.
     monkeypatch.setattr(nlp, "leading_entity_label", lambda _t: None)
-    dated = "2026.3.15. 기본계획 수립"
-    cls = classify_numbering(dated)
-    assert cls is not None and cls.style_key == "MultiLevelNum"
-    assert guardrails.numbering_homophone_reason(cls, dated) is not None
+    for dated in ["2026.3.15. 기본계획 수립", "2026.12.04 召开会议"]:
+        cls = classify_numbering(dated)
+        assert cls is not None and cls.style_key == "MultiLevelNum"
+        assert guardrails.numbering_homophone_reason(cls, dated) == (
+            "homophone_dot_date"
+        ), dated
 
 
 @requires_models
