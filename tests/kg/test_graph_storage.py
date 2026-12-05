@@ -1151,19 +1151,17 @@ async def _remove_memgraph_foreign(storage) -> None:
 
 
 async def _add_memgraph_duplicates(storage, label: str) -> None:
-    """Shapes only raw Cypher can build: nothing in Memgraph makes ``entity_id``
-    unique or forbids a second edge between two nodes, and the scalar reads
-    already tolerate both."""
+    """Shapes only raw Cypher can build: a second edge between two nodes, a
+    neighbour outside the workspace label and one without an ``entity_id``.
+    A second vertex with one ``entity_id`` is not among them: the uniqueness
+    constraint refuses it."""
     async with storage._driver.session(database=storage._DATABASE) as session:
         result = await session.run(
             f"""
             MATCH (hub:`{label}` {{entity_id: 'Hub'}}), (leaf:`{label}` {{entity_id: 'Leaf00'}})
-            CREATE (twin:`{label}` {{entity_id: 'Hub'}})
-            CREATE (twin)-[:DIRECTED {{weight: 1.0}}]->(leaf)
-            CREATE (hub)-[:DIRECTED {{weight: 1.0}}]->(twin)
             CREATE (leaf)-[:DIRECTED {{weight: 2.0}}]->(hub)
-            CREATE (twin)-[:DIRECTED]->(:`{_MEMGRAPH_FOREIGN_LABEL}` {{entity_id: 'Foreign'}})
-            CREATE (twin)-[:DIRECTED]->(:`{label}` {{name: 'no entity_id'}})
+            CREATE (hub)-[:DIRECTED]->(:`{_MEMGRAPH_FOREIGN_LABEL}` {{entity_id: 'Foreign'}})
+            CREATE (hub)-[:DIRECTED]->(:`{label}` {{name: 'no entity_id'}})
             """
         )
         await result.consume()
@@ -1175,7 +1173,7 @@ _BATCH_LEAVES = [f"Leaf{i:02d}" for i in range(40)]
 
 async def _build_batch_read_graph(storage) -> None:
     """A hub with 40 leaves, an isolated node and non-ASCII names; on Memgraph
-    also the duplicates of ``_add_memgraph_duplicates``, so the caller must run
+    also the shapes of ``_add_memgraph_duplicates``, so the caller must run
     ``_remove_memgraph_foreign`` when it is done.
 
     No self-loop: its degree is not contracted (``BaseGraphStorage.node_degree``),

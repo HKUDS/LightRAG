@@ -8,6 +8,7 @@ import configparser
 from ..utils import logger, get_env_value, validate_workspace
 from ..base import BaseGraphStorage
 from ..constants import DEFAULT_MAX_GRAPH_NODES
+from ..exceptions import GraphEntityIdNotUniqueError
 from ..types import KnowledgeGraph, KnowledgeGraphNode, KnowledgeGraphEdge
 from ..kg.shared_storage import get_data_init_lock
 import pipmaster as pm
@@ -18,7 +19,7 @@ from neo4j import (
     AsyncGraphDatabase,
     AsyncManagedTransaction,
 )
-from neo4j.exceptions import TransientError, ResultFailedError
+from neo4j.exceptions import ClientError, TransientError, ResultFailedError
 
 from dotenv import load_dotenv
 
@@ -32,6 +33,20 @@ MAX_GRAPH_NODES = get_env_value("MAX_GRAPH_NODES", DEFAULT_MAX_GRAPH_NODES, int)
 
 config = configparser.ConfigParser()
 config.read("config.ini", "utf-8")
+
+
+def _lost_merge_race(error: BaseException, raw_label: str) -> bool:
+    """True when a commit was refused by this workspace's ``entity_id`` constraint.
+
+    Two transactions that ``MERGE`` one new entity at the same time both
+    create it, and the later commit is refused. Running the ``MERGE`` again
+    finds the vertex the other transaction created, so the write is retried
+    like a transient conflict. Memgraph reports it as a ``ClientError`` with
+    its generic code; only the message tells it apart, and it names the
+    constraint. A violation of any other constraint is permanent and must not
+    be retried.
+    """
+    return f"unique constraint violation on :{raw_label}(entity_id)" in str(error)
 
 
 @final
@@ -126,6 +141,7 @@ class MemgraphStorage(BaseGraphStorage):
                         logger.warning(
                             f"[{self.workspace}] Index creation on :{workspace_label}(entity_id) may have failed or already exists: {e}"
                         )
+                    await self._ensure_entity_id_unique(session, workspace_label)
                     await session.run("RETURN 1")
                     logger.info(f"[{self.workspace}] Connected to Memgraph at {URI}")
             except Exception as e:
@@ -133,6 +149,59 @@ class MemgraphStorage(BaseGraphStorage):
                     f"[{self.workspace}] Failed to connect to Memgraph at {URI}: {e}"
                 )
                 raise
+
+    async def _ensure_entity_id_unique(self, session, workspace_label: str) -> None:
+        """Hold a uniqueness constraint on ``entity_id`` for this workspace.
+
+        The reads assume one vertex per ``entity_id``, and without the
+        constraint two transactions that ``MERGE`` one new entity at the same
+        time each create it. The constraint does not replace the index; both
+        are kept.
+
+        - Creating it again is a no-op, so this runs on every start.
+        - Raises ``GraphEntityIdNotUniqueError`` when the workspace already
+          holds duplicates; Memgraph then leaves it as it was. Never catch it
+          to continue: the reads would answer wrongly.
+        - Any other failure is raised too. A start without the constraint is
+          not a degraded start, it is an unguarded one.
+        """
+        try:
+            result = await session.run(
+                f"CREATE CONSTRAINT ON (n:`{workspace_label}`) "
+                "ASSERT n.entity_id IS UNIQUE"
+            )
+            await result.consume()
+        except ClientError:
+            # Memgraph reports a violated constraint with its generic code, so
+            # ask the data whether that is what happened.
+            # A sample and a count, so the duplicated ids are never collected
+            # into one list; the grouping itself still holds every distinct id.
+            duplicated = f"""
+                MATCH (n:`{workspace_label}`)
+                WHERE n.entity_id IS NOT NULL
+                WITH n.entity_id AS entity_id, count(*) AS vertices
+                WHERE vertices > 1
+            """
+            result = await session.run(
+                duplicated + "RETURN entity_id ORDER BY entity_id LIMIT 10"
+            )
+            sample = [row["entity_id"] for row in await result.data()]
+            await result.consume()
+            if not sample:
+                raise
+            result = await session.run(duplicated + "RETURN count(*) AS total")
+            total = (await result.data())[0]["total"]
+            await result.consume()
+            raise GraphEntityIdNotUniqueError(
+                storage="MemgraphStorage",
+                workspace_label=workspace_label,
+                total=total,
+                sample=sample,
+            ) from None
+        logger.info(
+            f"[{self.workspace}] Ensured uniqueness constraint on "
+            f":{workspace_label}(entity_id) in Memgraph."
+        )
 
     async def finalize(self):
         if self._driver is not None:
@@ -586,7 +655,7 @@ class MemgraphStorage(BaseGraphStorage):
                     await session.execute_write(execute_upsert)
                     break  # Success - exit retry loop
 
-            except (TransientError, ResultFailedError) as e:
+            except (TransientError, ResultFailedError, ClientError) as e:
                 # Check if the root cause is a TransientError
                 root_cause = e
                 while hasattr(root_cause, "__cause__") and root_cause.__cause__:
@@ -598,6 +667,7 @@ class MemgraphStorage(BaseGraphStorage):
                     or isinstance(e, TransientError)
                     or "TransientError" in str(e)
                     or "Cannot resolve conflicting transactions" in str(e)
+                    or _lost_merge_race(e, self._get_raw_workspace_label())
                 )
 
                 if is_transient:
@@ -773,7 +843,7 @@ class MemgraphStorage(BaseGraphStorage):
 
                     await session.execute_write(execute_batch)
                     break
-            except (TransientError, ResultFailedError) as e:
+            except (TransientError, ResultFailedError, ClientError) as e:
                 root_cause = e
                 while hasattr(root_cause, "__cause__") and root_cause.__cause__:
                     root_cause = root_cause.__cause__
@@ -782,6 +852,7 @@ class MemgraphStorage(BaseGraphStorage):
                     or isinstance(e, TransientError)
                     or "TransientError" in str(e)
                     or "Cannot resolve conflicting transactions" in str(e)
+                    or _lost_merge_race(e, self._get_raw_workspace_label())
                 )
                 if is_transient:
                     if attempt < max_retries - 1:
