@@ -1824,6 +1824,11 @@ class _PipelineMixin:
         # one run.
         drain_progress = _ManualDrainProgress()
 
+        # Whether this run handed at least one document to processing. A failed
+        # document may still have written to the graph before it failed, so the
+        # corpus version moves for the run whatever the documents' final status.
+        processed_any_batch = False
+
         try:
             # Resolve the ingress handle BEFORE the reservation: the acquire's
             # busy-refusal arms the auto-rescan flag inside its own critical
@@ -2120,6 +2125,7 @@ class _PipelineMixin:
                 )
                 append_pipeline_history(pipeline_status, log_message)
 
+                processed_any_batch = True
                 await self._run_pipeline_batch(
                     to_process_docs,
                     pipeline_status=pipeline_status,
@@ -2295,6 +2301,29 @@ class _PipelineMixin:
                         append_pipeline_history(status_snapshot, internal_halt)
 
             await run_to_completion(_finalize)
+
+            # Move the corpus version once, at the end of the run, after every
+            # commit of the batches it handed to processing. Doing it after the
+            # release above is deliberate: it is not part of the documents'
+            # durable state and must never keep the pipeline busy. A failure is
+            # reported (log + history) but cannot change their outcome. The
+            # slot may have a new owner by now, so the history line is appended
+            # under the lock and touches no other status field.
+            if processed_any_batch:
+                from lightrag.config_store import (
+                    UPDATED_BY_INSERT,
+                    advance_corpus_version,
+                )
+
+                await run_to_completion(
+                    lambda: advance_corpus_version(
+                        self.configuration_storage,
+                        self.workspace,
+                        source=UPDATED_BY_INSERT,
+                        pipeline_status=pipeline_status,
+                        pipeline_status_lock=pipeline_status_lock,
+                    )
+                )
 
     # ============================================================
     # Pipeline orchestration
