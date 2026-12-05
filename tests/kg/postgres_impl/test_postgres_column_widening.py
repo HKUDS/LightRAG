@@ -1,10 +1,11 @@
-"""LIGHTRAG_DOC_FULL.parse_engine must be TEXT (Phase 2), and
-LIGHTRAG_RELATION_CHUNKS.id must hold a relation key of two capped names.
+"""Column widenings of the PostgreSQL schema: the CREATE DDL and the migration
+of an existing narrower column.
 
-The parse_engine field may carry an encoded engine-parameter directive
+LIGHTRAG_DOC_FULL.parse_engine must be TEXT (Phase 2): the field may carry an encoded engine-parameter directive
 (``mineru(page_range=1-3,language=en)``) longer than the original VARCHAR(32),
 so the CREATE DDL uses TEXT and the migration widens an existing VARCHAR(32)
-column.  (A real overflow round-trip against live Postgres is the separate
+column.  LIGHTRAG_RELATION_CHUNKS.id must hold a relation key of two names at
+the entity-name cap.  (A real overflow round-trip against live Postgres is the separate
 @pytest.mark.integration test; these mocked assertions cannot run real SQL.)
 """
 

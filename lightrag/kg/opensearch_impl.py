@@ -418,7 +418,11 @@ _KV_CREATE_TIME_SENTINEL = "__lightrag_kv_new"
 # ``__mirrored_id``, which every row carries anyway. Shorter keys keep their
 # own value as ``_id``, so rows written before this mapping read back
 # unchanged; a longer key could never be written before, so nothing needs
-# migrating.
+# migrating. Accepted residues: a key that itself spells the prefix plus the
+# SHA-256 of a longer key would share that key's row (no key LightRAG writes
+# has that shape); and after a downgrade an older release lists a hashed row
+# under its ``_id`` instead of its key -- only rows that release could never
+# have written itself.
 _KV_MAX_ID_BYTES = 512
 _KV_HASHED_ID_PREFIX = "__lightrag_sha256_key:"
 

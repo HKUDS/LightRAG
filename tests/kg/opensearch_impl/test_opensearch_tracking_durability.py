@@ -191,6 +191,7 @@ async def test_a_tracking_key_longer_than_an_opensearch_id_round_trips():
 
         reader = await _tracking_storage(server)  # nothing buffered
         assert (await reader.get_by_id(LONG_KEY))["chunk_ids"] == ["c1"]
+        assert (await reader.get_by_id_strict(LONG_KEY))["_id"] == LONG_KEY
         rows = await reader.get_by_ids([LONG_KEY, "missing", "Foo"])
         assert [r and r["_id"] for r in rows] == [LONG_KEY, None, "Foo"]
         assert await reader.filter_keys({LONG_KEY, "missing"}) == {"missing"}
