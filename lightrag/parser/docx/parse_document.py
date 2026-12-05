@@ -1371,6 +1371,31 @@ def _shadow_text(rec: ParagraphRecord) -> str | None:
     return shadow_text
 
 
+def _has_letter_shadow(rec: ParagraphRecord) -> bool:
+    """True for a record whose shadow is a Hangul letter read as lowerLetter."""
+    return bool(rec.shadow_label) and (
+        rec.numbering_format in NumberingResolver.SHADOW_LETTER_FORMATS
+    )
+
+
+def _has_latin_letter_series(records: list[ParagraphRecord]) -> bool:
+    """True when a record without a letter shadow already reads as EnAlpha.
+
+    A letter shadow would join that series: the smart pass groups numbering
+    by style key alone, so a.-parents with 가.-children collapse into one
+    level. Such a document keeps Word's Hangul labels for the smart pass.
+    """
+    from .smart_heading.style_key import EN_ALPHA, classify_numbering
+
+    for rec in records:
+        if not rec.text or _has_letter_shadow(rec):
+            continue
+        cls = classify_numbering(rec.text, numbering_format=rec.numbering_format)
+        if cls is not None and cls.style_key == EN_ALPHA:
+            return True
+    return False
+
+
 def _smart_heading_view(records: list[ParagraphRecord]) -> list[ParagraphRecord]:
     """The records as the smart pass reads them: shadow labels swapped in.
 
@@ -1379,14 +1404,22 @@ def _smart_heading_view(records: list[ParagraphRecord]) -> list[ParagraphRecord]
     ``full_text_raw``; every other record is the same object. A copy of a
     :attr:`NumberingResolver.SHADOW_LETTER_FORMATS` record also carries
     ``numbering_format`` lowerLetter, so its shadow reads as letters, never
-    as Roman numerals. The smart pass never writes to a record, so the originals keep Word's label
+    as Roman numerals; in a document that already has a Latin letter series
+    (:func:`_has_latin_letter_series`) no record takes a letter shadow. The
+    smart pass never writes to a record, so the originals keep Word's label
     for assembly, and :func:`_restore_display_labels` puts it back into the
     decision texts. A record whose text does not open with its label (never
     the case for text this module built), or whose shadow label does not
     read as numbering (:func:`_shadow_text`), is left unshadowed.
     """
+    letter_shadows = any(_has_letter_shadow(rec) for rec in records) and (
+        not _has_latin_letter_series(records)
+    )
     view: list[ParagraphRecord] = []
     for rec in records:
+        if _has_letter_shadow(rec) and not letter_shadows:
+            view.append(rec)
+            continue
         shadow_text = _shadow_text(rec)
         if shadow_text is None:
             view.append(rec)
@@ -1396,9 +1429,7 @@ def _smart_heading_view(records: list[ParagraphRecord]) -> list[ParagraphRecord]
                 rec,
                 text=shadow_text,
                 numbering_format=(
-                    "lowerLetter"
-                    if rec.numbering_format in NumberingResolver.SHADOW_LETTER_FORMATS
-                    else rec.numbering_format
+                    "lowerLetter" if _has_letter_shadow(rec) else rec.numbering_format
                 ),
                 full_text_raw=_swap_leading_label(
                     rec.full_text_raw, rec.label, rec.shadow_label

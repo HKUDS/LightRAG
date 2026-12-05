@@ -203,6 +203,10 @@ class NumberingResolver:
     #: - The smart pass must also read the record's format as lowerLetter
     #:   (``parse_document._smart_heading_view``); otherwise i. / v. / x. are
     #:   promoted to Roman numerals beside a Roman heading such as Ⅰ.
+    #: - Never in a document that already has a Latin letter series
+    #:   (``parse_document._has_latin_letter_series``): the smart pass groups
+    #:   numbering by style key alone, so a.-parents and 가.-children would
+    #:   collapse into one level. There the Hangul labels stay unread.
     #:
     #: Accepted residue: 가) / (가) stay mis-levelled as before, and a 가.
     #: that now holds its own level moves every deeper level down by one, so

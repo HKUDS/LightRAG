@@ -1233,6 +1233,17 @@ def test_smart_heading_view_swaps_shadow_labels_and_restore_puts_them_back(
     ]
     assert [rec.numbering_format for rec in view] == [None] * 8 + ["lowerLetter"]
     assert records[8].numbering_format == "ganada"
+    # Beside a Latin letter series the letter shadow would join it; a
+    # decimal shadow in the same document is still taken.
+    latin = ParagraphRecord(
+        kind="para", text="a. 상위 항목", numbering_format="lowerLetter"
+    )
+    beside_latin = _smart_heading_view([latin, records[0], records[8]])
+    assert [rec.text for rec in beside_latin] == [
+        "a. 상위 항목",
+        "1. 추진 배경",
+        "자. 세부 현황",
+    ]
     assert view[0].full_text_raw == "1. 추진 배경\nraw tail"
     assert view[2] is records[2]
     assert view[6] is records[6]
