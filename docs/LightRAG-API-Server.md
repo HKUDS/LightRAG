@@ -273,10 +273,10 @@ Minimum inputs per minute for one document:
 | 30 chunks (~1,300 vectors) | 660 | 230 | 61 | 32 |
 | 100 chunks (~4,400 vectors) | 2,200 | 766 | 203 | 106 |
 
-- **Every single request must also fit the quota**, whatever the window: `EMBEDDING_BATCH_NUM` must not exceed the inputs-per-minute quota, and `EMBEDDING_BATCH_NUM × CHUNK_SIZE` (a batch of chunks, the largest request) must not exceed the tokens-per-minute quota. Otherwise lower `EMBEDDING_BATCH_NUM`, or the request is throttled on every attempt.
+- **Every single request must also fit the quota**, whatever the window: `EMBEDDING_BATCH_NUM` must not exceed the inputs-per-minute quota, and `EMBEDDING_BATCH_NUM` times the largest input must not exceed the tokens-per-minute quota. A chunk is about `CHUNK_SIZE` tokens, but a merged entity or relation description can grow longer, up to `EMBEDDING_TOKEN_LIMIT`, so `EMBEDDING_BATCH_NUM × EMBEDDING_TOKEN_LIMIT` is the bound that always holds. Otherwise lower `EMBEDDING_BATCH_NUM`, or the request is throttled on every attempt.
 - If the quota is below the table, **raise `EMBEDDING_TIMEOUT`** until `4 × EMBEDDING_TIMEOUT + 105` covers `60 × vectors / quota` seconds. It also lets a throttled query embedding wait that long before failing.
 - Apart from that per-request bound, lowering `EMBEDDING_FUNC_MAX_ASYNC` or `EMBEDDING_BATCH_NUM` does **not** add capacity: it only spreads the same requests out, so fewer of them are throttled at once.
-- A provider that limits requests rather than inputs needs `vectors / EMBEDDING_BATCH_NUM` requests per commit instead.
+- A provider that limits requests rather than inputs needs `vectors / EMBEDDING_BATCH_NUM` requests per commit instead, on bindings that send a batch in one request. Bedrock Titan models take one text per request, so they need `vectors` requests per commit.
 
 ### Create .env File With Setup Tool
 

@@ -273,10 +273,10 @@ curl -L -o tokenizers/hf/mixedbread-ai/mxbai-embed-large-v1/tokenizer.json \
 | 30 个 chunk（约 1,300 个向量） | 660 | 230 | 61 | 32 |
 | 100 个 chunk（约 4,400 个向量） | 2,200 | 766 | 203 | 106 |
 
-- **无论窗口多长，每个请求本身也必须放得进额度**：`EMBEDDING_BATCH_NUM` 不能超过每分钟条数额度，`EMBEDDING_BATCH_NUM × CHUNK_SIZE`（一批 chunk，最大的请求）不能超过每分钟 token 额度。否则请调低 `EMBEDDING_BATCH_NUM`，不然该请求每次都会被限流。
+- **无论窗口多长，每个请求本身也必须放得进额度**：`EMBEDDING_BATCH_NUM` 不能超过每分钟条数额度，`EMBEDDING_BATCH_NUM` 乘以最大单条输入的 token 数不能超过每分钟 token 额度。一个 chunk 约为 `CHUNK_SIZE` 个 token，但合并后的实体或关系描述可能更长，最多到 `EMBEDDING_TOKEN_LIMIT`，因此 `EMBEDDING_BATCH_NUM × EMBEDDING_TOKEN_LIMIT` 是始终成立的上限。否则请调低 `EMBEDDING_BATCH_NUM`，不然该请求每次都会被限流。
 - 额度低于上表时，**调大 `EMBEDDING_TIMEOUT`**，直到 `4 × EMBEDDING_TIMEOUT + 105` 不小于 `60 × 向量数 / 额度` 秒。这也会让被限流的查询嵌入在失败前等待同样长的时间。
 - 除了上述单个请求的限制，调低 `EMBEDDING_FUNC_MAX_ASYNC` 或 `EMBEDDING_BATCH_NUM` **不会**增加容量：它只是把同样的请求分散开，减少同时被限流的请求数。
-- 若服务商按请求数而不是条数限流，每次提交需要的请求数为 `向量数 / EMBEDDING_BATCH_NUM`。
+- 若服务商按请求数而不是条数限流，对一个请求发送一整批的 binding，每次提交需要的请求数为 `向量数 / EMBEDDING_BATCH_NUM`。Bedrock Titan 模型每个请求只接受一条文本，因此每次提交需要 `向量数` 个请求。
 
 ### 使用 Setup 工具创建 .env 文件
 
