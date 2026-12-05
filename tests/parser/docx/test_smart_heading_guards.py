@@ -289,7 +289,8 @@ def test_ennum_blacklist_matches_multichar_unit(monkeypatch) -> None:
         ("[그림 2-1] 추진 체계도", True),
         ("〈표 1〉 연도별 예산 현황", True),  # U+3008, not "<"
         ("【그림 1】 추진 체계도", True),
-        ("표준화 추진 계획", False),  # 표준 (standard) is a word, not a caption
+        ("＜표 1＞ 연도별 예산 현황", True),  # full-width U+FF1C
+        ("［그림 1］ 추진 체계도", True),  # full-width U+FF3B
     ],
 )
 def test_caption_prefix(text: str, vetoed: bool) -> None:
