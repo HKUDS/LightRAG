@@ -266,6 +266,7 @@ def _hd(
     *,
     outline_level: int | None = None,
     is_title_block: bool = False,
+    all_bold: bool = False,
 ) -> HeadingDecision:
     return HeadingDecision(
         record_index=idx,
@@ -275,6 +276,7 @@ def _hd(
         outline_level=outline_level,
         is_title_block=is_title_block,
         numbering=classify_numbering(text),
+        all_bold=all_bold,
     )
 
 
@@ -299,6 +301,89 @@ def test_postmerge_demotion_cascades_to_subtree() -> None:
     assert "subtree_demoted" not in decs[0].rule_trail
     assert "subtree_demoted" not in decs[3].rule_trail
     assert warnings["smart_subtree_demotions"] == 2
+
+
+_CLAUSE_A = "第三条第一款规定应当申报。申报程序如下。"
+_CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
+
+
+@pytest.mark.parametrize(
+    ("decs", "expected"),
+    [
+        pytest.param(
+            # The shape the pipeline builds for #4891: the CnClause series
+            # outranks the bold EnNum headings and holds level 1 alone.
+            [
+                _hd(0, "1. 概述", 2, all_bold=True),
+                _hd(1, _CLAUSE_A, 1),
+                _hd(2, "2. 程序", 2, all_bold=True),
+                _hd(3, "（一）申报材料", 3),
+                _hd(4, _CLAUSE_B, 1),
+            ],
+            # kept, its own non-bold sub-item kept with it, level 1 closed
+            [1, None, 1, 2, None],
+            id="vacated-level-closed",
+        ),
+        pytest.param(
+            # Chapters share level 1 with the clauses: nothing is vacated.
+            [
+                _hd(0, "一、总则", 1, all_bold=True),
+                _hd(1, "1. 目的", 2, all_bold=True),
+                _hd(2, "二、管理", 1, all_bold=True),
+                _hd(3, _CLAUSE_A, 1),
+                _hd(4, "2. 程序", 2, all_bold=True),
+                _hd(5, _CLAUSE_B, 1),
+            ],
+            [1, 2, 1, None, 2, None],
+            id="level-still-occupied",
+        ),
+        pytest.param(
+            # Level 1 is vacated, but closing it would move an outline heading.
+            [
+                _hd(0, "1. 概述", 2, outline_level=1, all_bold=True),
+                _hd(1, _CLAUSE_A, 1),
+                _hd(2, "2. 程序", 2, all_bold=True),
+                _hd(3, _CLAUSE_B, 1),
+            ],
+            [2, None, 2, None],
+            id="outline-below-keeps-level-open",
+        ),
+        pytest.param(
+            # A non-bold child of another series is still cascaded.
+            [
+                _hd(0, "1. 概述", 2, all_bold=True),
+                _hd(1, _CLAUSE_A, 1),
+                _hd(2, "2. 程序", 2),
+                _hd(3, _CLAUSE_B, 1),
+            ],
+            [2, None, None, None],
+            id="non-bold-child-cascades",
+        ),
+        pytest.param(
+            # Kept under the clause, but a bold demoted ancestor between them
+            # still cascades it: that demotion wins.
+            [
+                _hd(0, _CLAUSE_A, 1),
+                _hd(1, "（一）申报程序如下。", 2, all_bold=True),
+                _hd(2, "2. 程序", 3, all_bold=True),
+                _hd(3, _CLAUSE_B, 1),
+            ],
+            [None, None, None, None],
+            id="bold-ancestor-demotion-wins",
+        ),
+    ],
+)
+def test_demoted_parent_keeps_independent_bold_series(decs, expected) -> None:
+    """A bold heading of another series under a non-bold demoted parent was
+    nested there only because the parent's series ranked higher (#4891): it
+    survives with its own subtree, and the level the parent leaves empty is
+    closed unless an outline heading would have to move."""
+    warnings: dict = {}
+    demote_strong_body_headings(decs, strong_body=_stub_strong_body, warnings=warnings)
+    assert [d.level if d.is_heading else None for d in decs] == expected
+    kept = [d for d in decs if "subtree_spared_independent_series" in d.rule_trail]
+    assert all(d.is_heading for d in kept)
+    assert warnings.get("smart_subtree_spared", 0) == len(kept)
 
 
 def test_subtree_demotion_stops_at_outline_member() -> None:
@@ -4262,88 +4347,36 @@ def test_title_block_never_takes_a_bibliography_record(monkeypatch):
     assert [b["content"] for b in refs] == ["[1] 张三：某论文"]
 
 
-def test_demoted_clause_series_does_not_take_independent_series_with_it():
-    """A demoted clause parent must not fold a bold sibling series into body.
+def test_clause_reference_body_keeps_bold_numbered_sections(monkeypatch):
+    """#4891 end to end: two body paragraphs opening with 第N条 form a clause
+    series that outranks the bold 1./2. headings; once the series is demoted
+    as body, both numbered sections survive at level 1."""
+    from lightrag.parser.docx.smart_heading.heading_flow import run_smart_heading
 
-    Existing ``test_postmerge_demotion_cascades_to_subtree`` covers a child
-    that belongs to the same series as the demoted parent; it cannot express
-    the cross-series case because it has no independent bold sibling series
-    to re-anchor. This regression is a document whose body opens with two
-    ``第N条`` clauses:
-    they form a CnClause series, outrank the real ``1./2.`` EnNum headings,
-    and are then demoted as body. The EnNum child belongs to a different
-    series and is bold on its own; it must re-anchor to the previous surviving
-    EnNum heading instead of being demoted with its temporary parent.
-    """
-
-    def _heading(idx: int, text: str, level: int, *, bold: bool) -> HeadingDecision:
-        return HeadingDecision(
-            record_index=idx,
-            text=text,
-            is_heading=True,
-            level=level,
-            font_size_pt=12.0,
-            numbering=classify_numbering(text),
-            all_bold=bold,
-        )
-
-    decisions = [
-        _heading(0, "1. 概述", 1, bold=True),
-        _heading(1, "第三条第一款规定应当申报。申报程序如下。", 2, bold=False),
-        _heading(3, "2. 程序", 3, bold=True),
-        _heading(5, "第一条和第二条的规定不适用于此情形。", 2, bold=False),
+    monkeypatch.setenv("DOCX_SMART_MIN_TOKENS", "10")
+    monkeypatch.setenv("DOCX_SMART_SUBDOC_MIN_TOKENS", "10")
+    fill = "正文内容说明句子。具体事项由实施条例规定。" * 8
+    records = [
+        _para("1. 概述", all_bold=True),
+        _para(_CLAUSE_A),
+        _para(fill),
+        _para("2. 程序", all_bold=True),
+        _para(fill),
+        _para(_CLAUSE_B),
+        _para(fill),
     ]
-
-    def strong_body(text: str) -> str | None:
-        return "strong_body_stub" if text.endswith("。") else None
-
-    demote_strong_body_headings(
-        decisions,
-        strong_body=strong_body,
+    result = run_smart_heading(
+        records,
+        llm_judge=_no_title_llm,
+        warnings={},
+        strong_body=_stub_strong_body,
+        numbering_veto=_stub_no_veto,
+        caption_veto=_stub_no_caption,
     )
-
-    assert decisions[0].is_heading
-    assert decisions[0].level == 1
-    assert decisions[2].is_heading
-    assert decisions[2].level == 1
-    assert not decisions[1].is_heading
-    assert not decisions[3].is_heading
-
-
-def test_reanchored_child_moves_up_when_series_level_matches_parent():
-    """A real document can put the previous series member at the parent's level.
-
-    In that shape the child is not deeper than the target, but the demoted
-    parent still has to release it: the child must move up at least one level
-    so the document keeps a level-1 heading.
-    """
-
-    def _heading(idx: int, text: str, level: int, *, bold: bool) -> HeadingDecision:
-        return HeadingDecision(
-            record_index=idx,
-            text=text,
-            is_heading=True,
-            level=level,
-            font_size_pt=12.0,
-            numbering=classify_numbering(text),
-            all_bold=bold,
-        )
-
-    decisions = [
-        _heading(0, "1. 概述", 2, bold=True),
-        _heading(1, "第三条第一款规定应当申报。申报程序如下。", 1, bold=False),
-        _heading(3, "2. 程序", 2, bold=True),
+    assert result is not None
+    headings = [
+        (records[i].text, d.level)
+        for i, d in sorted(result.decisions.items())
+        if d.is_heading
     ]
-
-    def strong_body(text: str) -> str | None:
-        return "strong_body_stub" if text.endswith("。") else None
-
-    demote_strong_body_headings(
-        decisions,
-        strong_body=strong_body,
-    )
-
-    assert decisions[0].is_heading
-    assert decisions[0].level == 1
-    assert decisions[2].is_heading
-    assert decisions[2].level == 1
+    assert headings == [("1. 概述", 1), ("2. 程序", 1)]

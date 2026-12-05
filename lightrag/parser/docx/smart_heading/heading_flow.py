@@ -2110,7 +2110,12 @@ def demote_strong_body_headings(
     is a hard
     boundary that is never demoted by ancestor propagation nor split off from
     its series (it keeps only whatever its own strong-body / CB2 evidence
-    already gave it). The scan stops at either kind of boundary."""
+    already gave it). The scan stops at either kind of boundary.
+
+    One numbered child is kept instead: a bold child of another series under a
+    non-bold parent (:func:`_is_independent_series_child`), with the headings
+    it parents. When the parent's level is left empty it is closed
+    (:func:`_close_vacated_levels`), so the kept child moves up into it."""
     strong_body = strong_body or guardrails.strong_body_reason
     body_ratio = _env_float(
         "DOCX_SMART_CB2_BODY_RATIO", DEFAULT_DOCX_SMART_CB2_BODY_RATIO
@@ -2185,10 +2190,15 @@ def demote_strong_body_headings(
     #     numbered), NOT a reliable subtree link: when EnNum claims are
     #     demoted, independent "技术领域"/"背景技术" sections must survive and rise to L2 via
     #     close_unnumbered_level_gaps, not cascade with the claims).
+    #   - an independent child (see _is_independent_series_child): kept,
+    #     together with the deeper headings it parents; the level its demoted
+    #     parent leaves empty is closed afterwards (_close_vacated_levels).
+    spared: dict[int, int] = {}  # kept child position -> demoted parent level
     for pos in sorted(demote):
         parent = decisions[pos]
         if parent.level is None:
             continue
+        shield: int | None = None  # level of the kept child being skipped over
         for cpos in range(pos + 1, len(decisions)):
             child = decisions[cpos]
             if child.is_title_block or child.level == 0:
@@ -2197,65 +2207,17 @@ def demote_strong_body_headings(
                 continue  # body between headings never breaks a subtree
             if child.level is None or child.level <= parent.level:
                 break  # subtree ends (sibling or shallower)
+            if shield is not None and child.level > shield:
+                continue  # inside a kept child's own subtree
+            shield = None
             if child.outline_level is not None or child.outline_anchored:
                 break  # outline evidence (own, or same-series anchor_outline_levels round-1
                 # propagation) = hard boundary, kept — never split a series
             if child.numbering is None:
                 break  # unnumbered: heuristic depth, leave it to gap-close
-            # A bold child from a different series carries evidence of its own;
-            # the demoted parent was only its temporary ancestor. Re-anchor it
-            # to the previous surviving member of its series instead of folding
-            # a real heading into the body with the parent.
-            if (
-                child.all_bold
-                and not parent.all_bold
-                and parent.numbering is not None
-                and child.numbering.series_key() != parent.numbering.series_key()
-            ):
-                target = None
-                for prev_pos in range(pos - 1, -1, -1):
-                    prev = decisions[prev_pos]
-                    if (
-                        prev.is_heading
-                        and prev.numbering is not None
-                        and prev.numbering.series_key() == child.numbering.series_key()
-                        and prev.level is not None
-                    ):
-                        target = prev.level
-                        break
-                # The previous same-series heading can already sit at the
-                # demoted parent's level in a real document; in that case the
-                # child still has to move up at least one level, because the
-                # parent that forced it down is going away.
-                target_level = target if target is not None else parent.level
-                if target_level >= parent.level:
-                    target_level = max(1, parent.level - 1)
-                if child.level > target_level:
-                    _shift_subtree(
-                        decisions,
-                        cpos,
-                        child.level,
-                        target_level - child.level,
-                    )
-                    # The demoted parent also pushed the earlier surviving
-                    # members of this series down; bring them back to the same
-                    # level so the document keeps a uniform numbered series.
-                    for prev_pos in range(pos - 1, -1, -1):
-                        prev = decisions[prev_pos]
-                        if (
-                            prev.is_heading
-                            and prev.numbering is not None
-                            and prev.numbering.series_key()
-                            == child.numbering.series_key()
-                            and prev.level is not None
-                            and prev.level > target_level
-                        ):
-                            _shift_subtree(
-                                decisions,
-                                prev_pos,
-                                prev.level,
-                                target_level - prev.level,
-                            )
+            if cpos not in demote and _is_independent_series_child(child, parent):
+                spared.setdefault(cpos, parent.level)
+                shield = child.level
                 continue
             if cpos not in demote:
                 demote.add(cpos)
@@ -2264,6 +2226,19 @@ def demote_strong_body_headings(
                     warnings["smart_subtree_demotions"] = (
                         warnings.get("smart_subtree_demotions", 0) + 1
                     )
+
+    # A child kept under one parent can still be cascaded by another (a bold
+    # demoted ancestor); the demotion wins.
+    vacated: set[int] = set()
+    for cpos, parent_level in spared.items():
+        if cpos in demote:
+            continue
+        decisions[cpos].note("subtree_spared_independent_series")
+        vacated.add(parent_level)
+        if warnings is not None:
+            warnings["smart_subtree_spared"] = (
+                warnings.get("smart_subtree_spared", 0) + 1
+            )
 
     for pos in demote:
         d = decisions[pos]
@@ -2274,6 +2249,69 @@ def demote_strong_body_headings(
             warnings["smart_strong_body_demotions"] = (
                 warnings.get("smart_strong_body_demotions", 0) + 1
             )
+
+    _close_vacated_levels(decisions, vacated, warnings=warnings)
+
+
+def _is_independent_series_child(
+    child: HeadingDecision, parent: HeadingDecision
+) -> bool:
+    """A numbered child the subtree cascade must not take down with ``parent``.
+
+    Bold where the demoted parent is not, and of another numbering series:
+    the bold run is the child's own heading evidence, so it was nested under
+    the parent only because the parent's series ranked higher (a run of body
+    paragraphs opening with ``第N条`` above real ``1.``/``2.`` headings).
+    A same-series child, or one whose parent is just as bold, still cascades.
+    """
+    return (
+        child.all_bold
+        and not parent.all_bold
+        and child.numbering is not None
+        and parent.numbering is not None
+        and child.numbering.series_key() != parent.numbering.series_key()
+    )
+
+
+def _close_vacated_levels(
+    decisions: list[HeadingDecision],
+    levels: set[int],
+    *,
+    warnings: dict | None = None,
+) -> None:
+    """Close each level in ``levels`` that the demotion sweep left empty.
+
+    ``levels`` are the levels of demoted parents that kept an independent
+    child. When no surviving heading sits at such a level any more, every
+    surviving heading deeper than it moves up by one, so the kept children
+    take the vacated slot. A uniform shift of all deeper levels keeps
+    same-series equality and the relative depth of everything it moves.
+
+    Never moves a physical-outline heading (I3: level == outlineLvl + 1) or a
+    member anchored to one: a level with such a heading below it stays open, and the kept children
+    keep their depth. A level still occupied by a survivor is not vacated
+    (the parent shared it with headings that remain) and nothing moves.
+    """
+    for level in sorted(levels, reverse=True):
+        survivors = [
+            d
+            for d in decisions
+            if d.is_heading and not d.is_title_block and d.level is not None
+        ]
+        if any(d.level == level for d in survivors):
+            continue
+        deeper = [d for d in survivors if d.level > level]
+        if not deeper or any(
+            d.outline_level is not None or d.outline_anchored for d in deeper
+        ):
+            continue
+        for d in deeper:
+            d.level -= 1
+            d.note("vacated_level_closed")
+        if warnings is not None:
+            warnings["smart_vacated_level_closed"] = warnings.get(
+                "smart_vacated_level_closed", 0
+            ) + len(deeper)
 
 
 def _collect_series_group_containing(
