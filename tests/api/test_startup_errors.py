@@ -18,6 +18,7 @@ from lightrag.exceptions import (
     ConfigurationIdentityError,
     CorruptStorageSnapshotError,
     EmbeddingBaselineMismatchError,
+    GraphEntityIdNotUniqueError,
     PostgresSchemaProvisioningError,
     VectorSpaceMismatchError,
     VectorStorageEmptyError,
@@ -438,6 +439,15 @@ async def test_a_baseline_refusal_reports_every_target_with_its_own_values(
                 "chunk_options (expected jsonb). See docs/PostgreSQLNoDDL.md."
             ),
             id="postgres-no-ddl",
+        ),
+        pytest.param(
+            GraphEntityIdNotUniqueError(
+                storage="Neo4JStorage",
+                workspace_label="space1",
+                total=12,
+                sample=["Hub", "Leaf"],
+            ),
+            id="graph-duplicate-entity-id",
         ),
     ],
 )

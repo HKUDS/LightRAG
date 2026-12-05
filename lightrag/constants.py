@@ -318,7 +318,8 @@ DEFAULT_DOCX_SMART_ENNUM_BLACKLIST = (
 )
 # P3 caption prefixes: a paragraph starting with one of these + a numbering
 # shape is a figure/table caption, never a heading. Comma/pipe-separated.
-DEFAULT_DOCX_SMART_CAPTION_PREFIXES = "图,表,公式,Figure,Table,Fig.,Eq.,Chart"
+# Korean writes 표 / 그림, which are not the code points of 表 / 图.
+DEFAULT_DOCX_SMART_CAPTION_PREFIXES = "图,表,公式,Figure,Table,Fig.,Eq.,Chart,표,그림"
 # 公文版记 (imprint) ANCHORS: a paragraph opening with one of these + [：:]
 # (抄送：各区人民政府 / 主题词：经济 管理) starts a 版记 region. It is imprint
 # metadata — body, never a heading — and it vetoes title-block membership for

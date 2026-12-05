@@ -12,11 +12,18 @@ import base64
 import aiohttp
 from tenacity import (
     retry,
-    stop_after_attempt,
     wait_exponential,
     retry_if_exception,
 )
-from lightrag.llm._aiohttp_retry import is_transient_aiohttp_error
+from lightrag.llm._aiohttp_retry import (
+    aiohttp_retry_after,
+    is_aiohttp_rate_limit_error,
+    is_transient_aiohttp_error,
+)
+from lightrag.llm._rate_limit_retry import (
+    RateLimitAwareRetry,
+    embedding_rate_limit_budget,
+)
 from lightrag.embedding_usage import report_embedding_usage
 from lightrag.utils import embedding_timeout, wrap_embedding_func_with_attrs, logger
 
@@ -59,6 +66,8 @@ async def fetch_data(url, headers, data, timeout=None):
                     history=response.history,
                     status=response.status,
                     message=f"Jina API error: {clean_error}",
+                    # Retry-After, read by the 429 schedule below.
+                    headers=response.headers,
                 )
             response_json = await response.json()
             # For the embedding token counter check; a no-op unless one is running.
@@ -71,6 +80,17 @@ async def fetch_data(url, headers, data, timeout=None):
             return data_list
 
 
+# A throughput 429 is waited out within the call's embedding timeout (the
+# shared schedule in lightrag.llm._rate_limit_retry); every other transient
+# error gets three attempts.
+_EMBED_RETRY = RateLimitAwareRetry(
+    wait_exponential(multiplier=1, min=4, max=60),
+    embedding_rate_limit_budget,
+    is_rate_limit=is_aiohttp_rate_limit_error,
+    retry_after=aiohttp_retry_after,
+)
+
+
 @wrap_embedding_func_with_attrs(
     embedding_dim=2048,
     max_token_size=8192,
@@ -78,8 +98,8 @@ async def fetch_data(url, headers, data, timeout=None):
     supports_asymmetric=True,
 )
 @retry(
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=4, max=60),
+    stop=_EMBED_RETRY.stop,
+    wait=_EMBED_RETRY.wait,
     retry=retry_if_exception(is_transient_aiohttp_error),
     # Surface the last attempt's own exception rather than tenacity.RetryError,
     # so the document's error_msg carries Jina's message and callers can still
@@ -138,9 +158,10 @@ async def jina_embed(
     Raises:
         aiohttp.ClientError: If there is a connection error with the Jina API.
         aiohttp.ClientResponseError: If the Jina API returns an error response.
-            Connection failures and 408 / 409 / 429 / 5xx responses are retried
-            up to three attempts first; the last attempt's exception is raised
-            as-is, never wrapped in ``tenacity.RetryError``.
+            Connection failures and 408 / 409 / 5xx responses are retried up
+            to three attempts first; a 429 is retried with backoff (honoring
+            ``Retry-After``) within the embedding timeout. The last attempt's
+            exception is raised as-is, never wrapped in ``tenacity.RetryError``.
         TimeoutError: If an attempt exceeds ``timeout``; retried the same way.
     """
     effective_api_key = api_key or os.getenv("JINA_API_KEY")

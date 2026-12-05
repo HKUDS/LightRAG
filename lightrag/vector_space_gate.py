@@ -170,9 +170,10 @@ DEFAULT_PROBE_TIMEOUT = 30.0
 def _probe_timeout() -> float:
     """Seconds to wait for the probe's single embedding call.
 
-    Bounded because the providers retry: ``@retry(stop_after_attempt(3),
-    wait_exponential(min=4, max=10))`` means an unreachable endpoint can burn
-    30-60s, and a safety feature that delays every startup by a minute is an
+    Bounded because the providers retry: three attempts with 4s between them
+    for a transient error, and a rate-limited one for up to the embedding
+    timeout, so an unreachable or throttled endpoint can burn 30-60s, and a
+    safety feature that delays every startup by a minute is an
     availability cost of its own. A timeout is just another way the probe could
     not run, so it lands inconclusive like the rest.
     """

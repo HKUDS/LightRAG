@@ -195,6 +195,7 @@ class TestKeysAndRows:
         assert set(cs.CONFIG_KEY_REGISTRY) == {
             "storage_identity",
             "json_shard",
+            "corpus_version",
             "embedding/entities",
             "embedding/relationships",
             "embedding/chunks",

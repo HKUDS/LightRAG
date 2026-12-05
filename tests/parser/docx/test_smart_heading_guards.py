@@ -284,6 +284,13 @@ def test_ennum_blacklist_matches_multichar_unit(monkeypatch) -> None:
         ("公式3 能量守恒", True),
         ("图书管理系统设计", False),  # word prefix without a numbering shape
         ("第一章 绪论", False),
+        # Korean writes 표 / 그림 (not 表 / 图), often with the label in brackets.
+        ("<표 1> 연도별 예산 현황", True),
+        ("[그림 2-1] 추진 체계도", True),
+        ("〈표 1〉 연도별 예산 현황", True),  # U+3008, not "<"
+        ("【그림 1】 추진 체계도", True),
+        ("＜표 1＞ 연도별 예산 현황", True),  # full-width U+FF1C
+        ("［그림 1］ 추진 체계도", True),  # full-width U+FF3B
     ],
 )
 def test_caption_prefix(text: str, vetoed: bool) -> None:

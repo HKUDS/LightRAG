@@ -150,13 +150,15 @@ async def test_exhausted_retries_raise_the_provider_error_not_retry_error(
     monkeypatch,
 ):
     """``reraise=True``: the caller and the doc-status ``error_msg`` get the
-    provider's own exception, not a ``tenacity.RetryError`` hiding it."""
+    provider's own exception, not a ``tenacity.RetryError`` hiding it. Four
+    attempts: the 429 schedule shared with ``openai_complete_if_cache`` fits
+    4 + 8 + 16 s of backoff into a 30 s timeout."""
     responses, _ = _install(monkeypatch, [_rate_limit(THROTTLE_BODY)])
 
     with pytest.raises(RateLimitError) as excinfo:
-        await openai_responses_complete_if_cache("gpt-5.6", "hi")
+        await openai_responses_complete_if_cache("gpt-5.6", "hi", timeout=30)
 
-    assert len(responses.calls) == 3
+    assert len(responses.calls) == 4
     assert "rate_limit_exceeded" in str(excinfo.value)
 
 

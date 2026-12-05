@@ -19,6 +19,7 @@ import lightrag.lightrag as lightrag_module
 import lightrag.operate as operate_module
 from lightrag import LightRAG
 from lightrag.base import DocStatus
+from lightrag.config_store import corpus_version_key
 from lightrag.operate import KGRebuildReport
 from lightrag.utils import (
     LLM_TRUNCATION_METADATA_KEY,
@@ -150,6 +151,8 @@ async def test_rollback_restores_exact_pre_patch_state(tmp_path, monkeypatch):
     try:
         await _seed_base_then_fail_patch(rag, monkeypatch)
         staged_id = _chunk_id("doc-1", "bob is there")
+        version_key = corpus_version_key(rag.workspace)
+        staged_version = await rag.configuration_storage.get_by_id_strict(version_key)
 
         result = await rag.arollback_failed_custom_chunk_patches()
         assert result == {
@@ -158,6 +161,21 @@ async def test_rollback_restores_exact_pre_patch_state(tmp_path, monkeypatch):
             "rolled_back_sample": ["doc-1"],
             "failed_sample": [],
         }
+        # The staged chunk was retrievable until now, so an answer cached
+        # since the failed patch may hold it: the corpus version moves again.
+        rolled_back_version = await rag.configuration_storage.get_by_id_strict(
+            version_key
+        )
+        assert rolled_back_version["value"]["token"] != staged_version["value"]["token"]
+
+        # A sweep that finds no journal changes nothing a query retrieves.
+        assert (await rag.arollback_failed_custom_chunk_patches())[
+            "rolled_back_count"
+        ] == 0
+        assert (
+            await rag.configuration_storage.get_by_id_strict(version_key)
+            == rolled_back_version
+        )
 
         row = await rag.doc_status.get_by_id("doc-1")
         assert _status_text(row) == DocStatus.PROCESSED.value

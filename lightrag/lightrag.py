@@ -175,6 +175,7 @@ from lightrag.utils_pipeline import (
     doc_status_kg_purge_journal,
     doc_status_kg_write_state,
     enforce_strict_storage_capabilities,
+    is_replayable_flush_failure,
     make_custom_chunk_id,
     make_custom_chunk_operation_id,
     make_kg_purge_operation_id,
@@ -185,6 +186,11 @@ from lightrag.constants import GRAPH_FIELD_SEP, RELATION_NO_EVIDENCE_SOURCE_IDS
 from lightrag.vector_space_gate import StartupEvidence, check_vector_space_at_startup
 from lightrag.config_store import (
     BaselineOrigin,
+    UPDATED_BY_ADMIN_WRITE,
+    CORPUS_VERSION_WRITE_OWNED_BY_BATCH,
+    UPDATED_BY_CUSTOM_CHUNKS,
+    UPDATED_BY_DELETE,
+    advance_corpus_version,
     bind_configuration_identity,
     claim_embedding_baseline,
     configured_baseline,
@@ -309,6 +315,10 @@ ADMIN_WRITE_LOCK_KEY = "admin"
 # caller still holds ``busy``; see ``LightRAG._require_tracking_commit_landed``.
 _TRACKING_RETAINED_FLUSH_RETRIES = 3
 _TRACKING_RETAINED_FLUSH_BACKOFF_SECONDS = 0.5
+# Waits before each re-run of a pipeline flush that failed transiently. Spans
+# a provider's per-minute quota window, on top of the binding's own 429 retry
+# inside one embedding call.
+_TRANSIENT_FLUSH_RETRY_DELAYS_SECONDS = (15.0, 30.0, 60.0)
 
 # How long an admin write waits for a peer admin write to finish before it is
 # refused (HTTP 409 with ``ADMIN_WRITE_LOCK_BUSY_PREFIX``). Admin writes are
@@ -361,8 +371,9 @@ def _default_admin_write_hold_seconds(embedding_timeout: float) -> float:
                                                                           -----
                                                                            115s
 
-    ``openai_embed`` retries three times (``stop_after_attempt(3)``) with a flat
-    4s ``wait_exponential(min=4)`` between attempts, and ``write_nx_graph``
+    ``openai_embed`` retries a transient error three times with a flat 4s
+    between attempts (a throughput 429 longer, but the embedding queue cancels
+    any call at 2 x EMBEDDING_TIMEOUT, inside this term), and ``write_nx_graph``
     serializes the WHOLE graph on every commit however small the edit was -- so
     both terms are floors the edit's own size cannot reduce. ``6x`` keeps
     ``6T >= 3T + 25`` for any ``T >= 9``, leaving the remainder as headroom for
@@ -1878,6 +1889,14 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # that the injection contract is thread safety, sharing is what it asks for.
         global_config["tokenizer"] = self.tokenizer
         global_config["embedding_func"] = self.embedding_func
+        # The answer-cache queries read the workspace's corpus version from
+        # this storage. ``asdict`` cannot carry it (it is not a dataclass
+        # field), and during the first __post_init__ call it does not exist
+        # yet, so a missing attribute reads as ``None`` and the query uses the
+        # empty token.
+        global_config["configuration_storage"] = getattr(
+            self, "configuration_storage", None
+        )
         # Same identity restoration for the extraction-quality hook, for a
         # different reason: a validator is allowed to be STATEFUL (an audit log
         # of reject reasons, say). asdict deep-copies a bound method's __self__,
@@ -3412,6 +3431,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # discards partial buffers instead of flushing them
         # (failure finalization must not persist partial work).
         op_failed = False
+        # Set once the operation starts writing; read at the exit, after the
+        # flush. A dedup no-op returns before it and changes nothing.
+        corpus_version_due = False
         try:
             # Clean input text without decoding literal HTML escapes (same
             # cleanup as apipeline_enqueue_documents). Ids hash the cleaned
@@ -3798,6 +3820,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                             },
                         )
 
+                corpus_version_due = True
                 try:
                     # Stage 1 (barrier): persist chunks BEFORE extraction.
                     # Extraction records per-chunk LLM cache references
@@ -4132,6 +4155,16 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                             token=token,
                             action=_exit_action,
                         )
+                        # After the flush and before any handed-off run: the
+                        # chunks (and, on a failure, whatever an immediate-
+                        # write backend already committed) change what a
+                        # query retrieves.
+                        if corpus_version_due:
+                            await self._advance_corpus_version(
+                                UPDATED_BY_CUSTOM_CHUNKS,
+                                pipeline_status=pipeline_status,
+                                pipeline_status_lock=pipeline_status_lock,
+                            )
                         if decision == "handoff":
                             # busy is still True (ours); the handoff run takes
                             # over the slot and releases it at its own exit. Pass
@@ -4346,6 +4379,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         rolled_back_count = 0
         failed_count = 0
+        attempted_rollback = False
         rolled_back_sample: list[str] = []
         failed_sample: list[str] = []
         doc_lock_namespace = (
@@ -4354,7 +4388,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         async def _roll_back_batch(doc_ids: list[str]) -> None:
             """Roll back one page's journaled docs, accumulating only counts."""
-            nonlocal rolled_back_count, failed_count
+            nonlocal rolled_back_count, failed_count, attempted_rollback
             for doc_id in doc_ids:
                 async with get_storage_keyed_lock(
                     [doc_id], namespace=doc_lock_namespace, enable_logging=False
@@ -4365,6 +4399,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     journal = doc_status_custom_chunk_patch(row)
                     if journal is None:
                         continue
+                    # A rollback removes staged chunks a query could already
+                    # retrieve, and a failed one may have removed some of them.
+                    attempted_rollback = True
                     try:
                         await self._rollback_one_custom_chunk_patch(
                             doc_id,
@@ -4421,38 +4458,49 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # independent, idempotent unit committed under its own lock, and its
         # journal is gone, so the next scan simply skips it and picks up the
         # rest.
-        page_size = getattr(self, "pipeline_scheduling_page_size", 0)
-        if page_size > 0:
-            position: CursorPosition = CURSOR_START
-            while True:
-                page = await self.doc_status.get_docs_by_statuses_page(
-                    [DocStatus.FAILED, DocStatus.PROCESSING],
-                    limit=page_size,
-                    position=position,
-                    strict=True,
+        try:
+            page_size = getattr(self, "pipeline_scheduling_page_size", 0)
+            if page_size > 0:
+                position: CursorPosition = CURSOR_START
+                while True:
+                    page = await self.doc_status.get_docs_by_statuses_page(
+                        [DocStatus.FAILED, DocStatus.PROCESSING],
+                        limit=page_size,
+                        position=position,
+                        strict=True,
+                    )
+                    await _roll_back_batch(
+                        [
+                            doc_id
+                            for doc_id, record in page.docs.items()
+                            if record.has_custom_chunk_journal
+                        ]
+                    )
+                    if page.next_position is CURSOR_END:
+                        break
+                    position = page.next_position
+            else:
+                # Paging disabled (PIPELINE_SCHEDULING_PAGE_SIZE=0): legacy scan.
+                candidates = await self.doc_status.get_docs_by_statuses(
+                    [DocStatus.FAILED, DocStatus.PROCESSING], strict=True
                 )
                 await _roll_back_batch(
                     [
                         doc_id
-                        for doc_id, record in page.docs.items()
-                        if record.has_custom_chunk_journal
+                        for doc_id, status_doc in candidates.items()
+                        if doc_status_custom_chunk_patch(status_doc) is not None
                     ]
                 )
-                if page.next_position is CURSOR_END:
-                    break
-                position = page.next_position
-        else:
-            # Paging disabled (PIPELINE_SCHEDULING_PAGE_SIZE=0): legacy scan.
-            candidates = await self.doc_status.get_docs_by_statuses(
-                [DocStatus.FAILED, DocStatus.PROCESSING], strict=True
-            )
-            await _roll_back_batch(
-                [
-                    doc_id
-                    for doc_id, status_doc in candidates.items()
-                    if doc_status_custom_chunk_patch(status_doc) is not None
-                ]
-            )
+        finally:
+            # After the last rollback persisted, and also when the sweep
+            # raised part-way: answers cached while the staged chunks were
+            # retrievable must not be served once they are gone.
+            if attempted_rollback:
+                await self._advance_corpus_version(
+                    UPDATED_BY_CUSTOM_CHUNKS,
+                    pipeline_status=pipeline_status,
+                    pipeline_status_lock=pipeline_status_lock,
+                )
 
         return {
             "rolled_back_count": rolled_back_count,
@@ -5309,6 +5357,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             )
             for extra in errors[1:]:
                 logger.error(f"Additional index flush failure: {extra}")
+            if isinstance(errors[0], IndexFlushError):
+                errors[0].additional_failures = tuple(errors[1:])
             raise errors[0]
 
     async def _insert_done(
@@ -5386,6 +5436,55 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             f"{_TRACKING_RETAINED_FLUSH_RETRIES} re-flushes"
         )
         raise IndexFlushError(type(storage_inst).__name__, namespace, cause) from cause
+
+    async def _insert_done_retrying_transient(
+        self, pipeline_status: dict, pipeline_status_lock
+    ) -> None:
+        """``_insert_done`` for the document pipeline, re-run on a transient failure.
+
+        Call it only while holding the pipeline ``busy`` reservation, where a
+        failed flush otherwise aborts the whole batch. A flush is re-run in
+        place, after each delay of ``_TRANSIENT_FLUSH_RETRY_DELAYS_SECONDS``,
+        only when ``is_replayable_flush_failure`` holds: EVERY storage that
+        failed failed while embedding (``PendingEmbeddingError``, buffer
+        intact) and transiently (timeout, connection error, throttling 429,
+        5xx). A storage that failed in any other way may have dropped part of
+        its buffer (a graph save that reloaded, a bulk item rejected for
+        good), and a re-run would then succeed over the loss and write
+        PROCESSED. Any other failure, and the last replayable one, is raised
+        unchanged: it is never swallowed. A cancellation (the user's, or a
+        sibling document's abort), checked before and during each wait, stops
+        the retry by raising the flush failure itself, never
+        ``PipelineCancelledException``: the flush did fail, and only the
+        failure path marks the batch an internal abort, which is what makes
+        the pipeline discard the shared buffers once its workers stop. See
+        *Transient flush failures* in
+        ``docs/design/PipelineConcurrencyContract.md``.
+        """
+        delays = _TRANSIENT_FLUSH_RETRY_DELAYS_SECONDS
+        for attempt in range(len(delays) + 1):
+            try:
+                await self._insert_done()
+                return
+            except IndexFlushError as exc:
+                if attempt == len(delays) or not is_replayable_flush_failure(exc):
+                    raise
+                if await self._cancellation_requested(
+                    pipeline_status, pipeline_status_lock
+                ):
+                    raise
+                delay = delays[attempt]
+                logger.warning(
+                    f"Index flush failed transiently ({exc}); re-flushing in "
+                    f"{delay:.0f}s (attempt {attempt + 1}/{len(delays)})"
+                )
+                deadline = time.monotonic() + delay
+                while (remaining := deadline - time.monotonic()) > 0:
+                    await asyncio.sleep(min(remaining, 1.0))
+                    if await self._cancellation_requested(
+                        pipeline_status, pipeline_status_lock
+                    ):
+                        raise
 
     async def _insert_done_with_cleanup(self) -> None:
         """``_insert_done`` for UPSERT-oriented direct (non-pipeline) callers,
@@ -8440,7 +8539,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         Args:
             doc_id (str): The unique identifier of the document to be deleted.
             delete_llm_cache (bool): Whether to delete cached LLM extraction results
-                associated with the document. Defaults to False.
+                associated with the document. Defaults to False. It does not
+                cover cached query ANSWERS: those become unreachable when the
+                deletion moves the workspace's corpus version, but the rows,
+                which may quote the document, stay until
+                ``aclear_query_cache`` removes them.
 
         Returns:
             DeletionResult: An object containing the outcome of the deletion process.
@@ -8472,6 +8575,15 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         deletion_stage = "initializing"
         doc_status_data: dict[str, Any] | None = None
         file_path: str | None = None
+
+        # Set by the exits after which cached answers must not be served: a
+        # completed deletion, and a FAILED one, which may have removed chunks
+        # or rewritten the graph before it failed (the insert run moves the
+        # version on the same grounds). The write itself waits for the final
+        # flush in the ``finally`` below: a query that read the new token
+        # before that flush would cache an answer built from the old snapshot
+        # under it.
+        corpus_version_due = False
 
         # Acquire (or join a batch delete) INSIDE the same handoff-aware
         # try/finally as the deletion itself: any escape after the slot is
@@ -8735,6 +8847,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     append_pipeline_history(pipeline_status, log_message)
 
                 deletion_fully_completed = True
+                corpus_version_due = True
                 return DeletionResult(
                     status="success",
                     doc_id=doc_id,
@@ -8924,6 +9037,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 raise Exception(f"Failed to delete document and status: {e}") from e
 
             deletion_fully_completed = True
+            corpus_version_due = True
             return DeletionResult(
                 status="success",
                 doc_id=doc_id,
@@ -8994,6 +9108,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     f"{error_message}. Additionally, failed to persist retry state: "
                     f"{status_update_error}. Manual cleanup may be required."
                 )
+            corpus_version_due = True
             return DeletionResult(
                 status="fail",
                 doc_id=doc_id,
@@ -9104,6 +9219,18 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 else:
                     logger.debug(
                         f"No deletion operations were started for document {doc_id}, skipping persistence"
+                    )
+
+                # After the flush, still inside the slot. A deletion the
+                # batch itself issued leaves the one write to the batch's
+                # exit; any other one, joined or not, writes its own.
+                if corpus_version_due and not CORPUS_VERSION_WRITE_OWNED_BY_BATCH.get():
+                    await advance_corpus_version(
+                        self.configuration_storage,
+                        self.workspace,
+                        source=UPDATED_BY_DELETE,
+                        pipeline_status=pipeline_status,
+                        pipeline_status_lock=pipeline_status_lock,
                     )
             finally:
                 # Exit the slot even if the flush above was cancelled or
@@ -9330,6 +9457,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         * A pipeline start deferred during the hold is driven once on release;
           a cancellation exit gives up the operation's unpublished graph
           mutations. Both are handled below, in the ``except`` and ``finally``.
+        * Every exit after the body ran, a failed one included, moves the
+          workspace's corpus version so answers cached before the edit are
+          not served; a refused or cancelled write does not.
 
         **Accepted residue.** The hold ceiling stops a write by cancelling it,
         and a commit already in flight is allowed to finish, so an operation
@@ -9349,7 +9479,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         """
         gate_required = self._admin_write_gate_required()
         if not gate_required and not rewrites_neighbour_edges:
-            yield
+            async with self._corpus_version_after_admin_write():
+                yield
             return
 
         workspace = self.workspace or ""
@@ -9365,7 +9496,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             # entities each delete the edge the other has just written.
             await self._acquire_admin_lock(admin_lock, operation)
             try:
-                yield
+                async with self._corpus_version_after_admin_write():
+                    yield
             finally:
                 await admin_lock.__aexit__(None, None, None)
             return
@@ -9489,8 +9621,72 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     )
             finally:
                 await admin_lock.__aexit__(None, None, None)
-            if reserved and not cancelled:
-                await self._drive_pipeline_if_deferred(workspace)
+            try:
+                # The write's commit is behind us and the slot is released;
+                # the version moves before a deferred pipeline run starts, so
+                # that run's length is not added to how long the answers
+                # cached before this edit stay reachable. A cancelled write
+                # gave its mutations up above and moves nothing.
+                if entered_body and not cancelled:
+                    await self._advance_corpus_version(
+                        UPDATED_BY_ADMIN_WRITE,
+                        pipeline_status=pipeline_status,
+                        pipeline_status_lock=(
+                            None if pipeline_status is None else pipeline_status_lock
+                        ),
+                    )
+            finally:
+                if reserved and not cancelled:
+                    await self._drive_pipeline_if_deferred(workspace)
+
+    @asynccontextmanager
+    async def _corpus_version_after_admin_write(self):
+        """Move the corpus version once the wrapped admin write has exited.
+
+        For the gate's two exits that hold no reservation. A write that
+        FAILED may have mutated before it failed, so it moves the version
+        too; a cancelled one does not (nothing reports what it left behind,
+        and the next corpus change moves the version anyway).
+        """
+        try:
+            yield
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            await self._advance_corpus_version(UPDATED_BY_ADMIN_WRITE)
+            raise
+        else:
+            await self._advance_corpus_version(UPDATED_BY_ADMIN_WRITE)
+
+    async def _advance_corpus_version(self, source: str, **history: Any) -> bool:
+        """Move this workspace's corpus version; never raises ``Exception``.
+
+        Called from ``finally`` and ``except`` blocks, where a second error
+        would replace the operation's own. The storage is read with
+        ``getattr`` for that reason: an instance whose storages were never
+        built reports a failed write like any other, instead of raising.
+        A caller that holds no pipeline status gets the workspace's own, so
+        a failed write reaches the history on every path that has one.
+        """
+        if history.get("pipeline_status") is None:
+            try:
+                history = {
+                    "pipeline_status": await get_namespace_data(
+                        "pipeline_status", workspace=self.workspace
+                    ),
+                    "pipeline_status_lock": get_namespace_lock(
+                        "pipeline_status", workspace=self.workspace
+                    ),
+                }
+            except Exception:
+                # Not initialized (or unreachable): the log still reports.
+                history = {}
+        return await advance_corpus_version(
+            getattr(self, "configuration_storage", None),
+            self.workspace,
+            source=source,
+            **history,
+        )
 
     def _discard_uncommitted_graph_mutations(self, operation: str) -> None:
         """Give up graph mutations an interrupted admin write left unpublished.
