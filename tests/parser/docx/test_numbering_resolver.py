@@ -666,6 +666,27 @@ def test_shadow_label_classifies_like_the_decimal_fallback(
     assert (cls.style_key, cls.ordinal) == classified
 
 
+def test_letter_shadow_source_names_the_shadowed_list_level() -> None:
+    """The letter series a label joins is the list level of the placeholder
+    it renders, not the paragraph's own level: an ilvl-1 "%1." label is
+    level 0's series. Other labels carry no source."""
+    levels = {
+        0: {"start": 1, "numFmt": "ganada", "lvlText": "%1.", "isLgl": False},
+        1: {"start": 1, "numFmt": "ganada", "lvlText": "%2.", "isLgl": False},
+        2: {"start": 1, "numFmt": "ganada", "lvlText": "%1.", "isLgl": False},
+        3: {"start": 1, "numFmt": "decimal", "lvlText": "%4.", "isLgl": False},
+    }
+    r = _bare_resolver(levels)
+    sources = []
+    for ilvl in (0, 1, 2, 3):
+        r.get_label(_para(num_id="100", ilvl=ilvl))
+        sources.append(r.last_letter_shadow_source)
+    r.get_label(_para())
+
+    assert sources == [("10", 0), ("10", 1), ("10", 0), None]
+    assert r.last_letter_shadow_source is None
+
+
 # The counting families all render 一/二/十/十一/… — [MS-DOCX] gives
 # japaneseCounting as 一,二,三 and chineseCounting / taiwaneseCounting as
 # 一 (1) / 十 (10). Chinese-locale Word writes 一二三 auto-numbering as

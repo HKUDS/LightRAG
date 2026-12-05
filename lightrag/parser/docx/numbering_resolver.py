@@ -194,7 +194,7 @@ class NumberingResolver:
     #: - Dotted only. 가) / (가) would share EnSingleParen / EnDoubleParen with
     #:   1) / (1), and a mixed Korean outline (1. 가. 1) 가) (1) (가)) then
     #:   splits sibling digit labels across levels; those forms stay unread
-    #:   until the level order can tell the two series apart.
+    #:   until series grouping tells digit markers from letter markers.
     #: - The shadow follows the counter, not Word's 14-letter cycle: item 15
     #:   shows 가. in Word and reads as o., so it is not taken for item 1.
     #: - The shadow stops at lowerLetter's 78: past it :meth:`_to_alpha`
@@ -203,10 +203,14 @@ class NumberingResolver:
     #: - The smart pass must also read the record's format as lowerLetter
     #:   (``parse_document._smart_heading_view``); otherwise i. / v. / x. are
     #:   promoted to Roman numerals beside a Roman heading such as Ⅰ.
-    #: - Never in a document that already has a Latin letter series
-    #:   (``parse_document._has_latin_letter_series``): the smart pass groups
-    #:   numbering by style key alone, so a.-parents and 가.-children would
-    #:   collapse into one level. There the Hangul labels stay unread.
+    #: - One source per document. The smart pass groups numbering by style
+    #:   key alone, so every EnAlpha label is one series: a.-parents over
+    #:   가.-children, 가. over ㄱ., or 가. at two list levels would collapse
+    #:   into one level. A letter shadow is therefore taken only when every
+    #:   letter-shadowed label comes from one list level
+    #:   (:attr:`last_letter_shadow_source`) and no other label reads as
+    #:   EnAlpha (``parse_document._letter_shadows_allowed``); otherwise the
+    #:   Hangul labels stay unread, as before they had a shadow.
     #:
     #: Accepted residue: 가) / (가) stay mis-levelled as before, and a 가.
     #: that now holds its own level moves every deeper level down by one, so
@@ -262,6 +266,10 @@ class NumberingResolver:
         # lowerLetter. None when no placeholder was shadowed. Reset with
         # last_label_format.
         self.last_shadow_label: str | None = None
+        # (abstractNumId, level) of the placeholder a SHADOW_LETTER_FORMATS
+        # shadow rendered, None for any other label: which list level the
+        # letter series comes from. Reset with last_label_format.
+        self.last_letter_shadow_source: tuple[str, int] | None = None
         # numFmt values this resolver cannot render, collected the first time
         # each is hit. An unknown numFmt is a legitimate OOXML value we simply
         # do not implement (not corruption), so the label still degrades to
@@ -601,6 +609,7 @@ class NumberingResolver:
         """
         self.last_label_format = None
         self.last_shadow_label = None
+        self.last_letter_shadow_source = None
         try:
             pPr = para_element.find(f"{{{NSMAP['w']}}}pPr")
             if pPr is None:
@@ -772,6 +781,7 @@ class NumberingResolver:
             # The smart-heading rendering, built alongside Word's label.
             shadow = lvl_text
             shadowed = False
+            letter_source: tuple[str, int] | None = None
             current_is_lgl = levels[ilvl].get("isLgl", False)
             # numFmt of the leftmost placeholder that actually substituted a
             # NON-EMPTY token, by its position in the ORIGINAL template
@@ -815,6 +825,7 @@ class NumberingResolver:
                     ):
                         # Rules and bounds: SHADOW_LETTER_FORMATS.
                         shadowed = True
+                        letter_source = (self.num_to_abstract.get(num_id, num_id), i)
                         shadow = shadow.replace(placeholder, self._to_alpha(count))
                     else:
                         shadow = shadow.replace(placeholder, formatted)
@@ -824,6 +835,7 @@ class NumberingResolver:
             self.last_label_format = leading_fmt if result else None
             if shadowed and result:
                 self.last_shadow_label = shadow
+                self.last_letter_shadow_source = letter_source
             return result
         except Exception:
             return ""
