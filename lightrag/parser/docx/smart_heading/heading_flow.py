@@ -2218,28 +2218,36 @@ def demote_strong_body_headings(
             if shield is not None and child.level > shield:
                 continue  # inside a kept child's own subtree
             shield = None
-            # A parent cascaded earlier in this same pass is not in the
-            # sorted(demote) snapshot and will never run its own iteration.
-            # Judge independence against the nearest demoted ancestor so a
-            # bold intermediate clause still withholds the exemption.
-            nearest_demoted = parent
-            for ancestor_pos in range(cpos - 1, pos, -1):
-                ancestor = decisions[ancestor_pos]
-                if (
-                    ancestor_pos in demote
-                    and ancestor.is_heading
-                    and ancestor.level is not None
-                    and ancestor.level < child.level
-                ):
-                    nearest_demoted = ancestor
-                    break
-            if cpos not in demote and _is_independent_series_child(
-                child, nearest_demoted
-            ):
-                spared.setdefault(cpos, parent.level)
-                shield = child.level
-                continue
             if cpos not in demote:
+                # Only a bold numbered child under a non-bold numbered parent
+                # can qualify; skip the ancestor scan for every other child so
+                # a long run of non-bold siblings stays linear.
+                if (
+                    child.all_bold
+                    and not parent.all_bold
+                    and child.numbering is not None
+                    and parent.numbering is not None
+                ):
+                    # A parent cascaded earlier in this same pass is not in
+                    # the sorted(demote) snapshot and will never run its own
+                    # iteration. Judge independence against the nearest
+                    # demoted ancestor so a bold intermediate clause still
+                    # withholds the exemption.
+                    nearest_demoted = parent
+                    for ancestor_pos in range(cpos - 1, pos, -1):
+                        ancestor = decisions[ancestor_pos]
+                        if (
+                            ancestor_pos in demote
+                            and ancestor.is_heading
+                            and ancestor.level is not None
+                            and ancestor.level < child.level
+                        ):
+                            nearest_demoted = ancestor
+                            break
+                    if _is_independent_series_child(child, nearest_demoted):
+                        spared.setdefault(cpos, parent.level)
+                        shield = child.level
+                        continue
                 demote.add(cpos)
                 child.note("subtree_demoted")
                 if warnings is not None:
