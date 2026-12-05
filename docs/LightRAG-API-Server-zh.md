@@ -247,13 +247,13 @@ curl -L -o tokenizers/hf/mixedbread-ai/mxbai-embed-large-v1/tokenizer.json \
 
 向量在文档提交时才嵌入，而不是在抽取过程中：一次提交会一起嵌入该文档的 chunk、实体和关系，以及此时其他并行处理中的文档（`MAX_PARALLEL_INSERT`）已合并的内容。提交遇到服务商限流时，LightRAG 会保留已成功的批次并等待：
 
-- `openai`、`azure_openai` 和 `jina` binding 对每个被限流（429）的请求最多等待 `EMBEDDING_TIMEOUT` 秒，并遵循 `Retry-After`。若 `Retry-After` 要求的等待超过该请求剩余的时间，请求会立即失败；
+- `openai`、`azure_openai`、`jina` 和 `zhipu` binding 对每个被限流（429）的请求最多等待 `EMBEDDING_TIMEOUT` 秒，并遵循 `Retry-After`。若 `Retry-After` 要求的等待超过该请求剩余的时间，请求会立即失败；
 - 若提交仍被限流，流水线会在 15 秒、30 秒、60 秒后各重新提交一次，每次只嵌入尚缺的部分。
 
 因此一次提交有一个时间窗口 **W** 来完成嵌入：
 
-- 在上述三个 binding 上，**W ≈ 4 × `EMBEDDING_TIMEOUT` + 105 秒**，前提是 `EMBEDDING_TIMEOUT` 不小于服务商发出的最长 `Retry-After`。按分钟计的额度可能要求等待 60 秒，这时请把 `EMBEDDING_TIMEOUT` 设为 60 或更大。
-- 其他情况下 **W ≈ 2 分钟**：其他 binding 对 429 只做短暂重试；上述三个 binding 在 `Retry-After` 超过 `EMBEDDING_TIMEOUT`（包括默认值 30）时也是如此。这时只剩流水线的重新提交。
+- 在上述 binding 上，**W ≈ 4 × `EMBEDDING_TIMEOUT` + 105 秒**，前提是 `EMBEDDING_TIMEOUT` 不小于服务商发出的最长 `Retry-After`。按分钟计的额度可能要求等待 60 秒，这时请把 `EMBEDDING_TIMEOUT` 设为 60 或更大。
+- 其他情况下 **W ≈ 2 分钟**：其他 binding 对 429 只做短暂重试；上述 binding 在 `Retry-After` 超过 `EMBEDDING_TIMEOUT`（包括默认值 30）时也是如此。这时只剩流水线的重新提交。
 
 若一次提交所需额度超过服务商在 W 内给出的额度，整批文档都会失败，重试这些文档时这次提交又从头开始。请按**最大的文档**估算额度：
 
