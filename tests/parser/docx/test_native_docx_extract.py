@@ -1171,7 +1171,6 @@ def test_smart_heading_view_swaps_shadow_labels_and_restore_puts_them_back(
     Only a text that still opens with the shadow label is rewritten: one that
     lost it keeps the shadow rendering instead of a guessed label.
     """
-    from dataclasses import replace
     from types import SimpleNamespace
 
     from lightrag.parser.docx.parse_document import (
@@ -1237,31 +1236,6 @@ def test_smart_heading_view_swaps_shadow_labels_and_restore_puts_them_back(
     assert view[-1].numbering_format == "lowerLetter"
     assert all(rec.numbering_format is None for rec in view[:-1])
     assert letter.numbering_format == "ganada"
-    # A second EnAlpha source would share the letter shadow's series, so the
-    # document takes no letter shadow; a decimal shadow is still taken.
-    latin = ParagraphRecord(
-        kind="para", text="a. 상위 항목", numbering_format="lowerLetter"
-    )
-    other_level = replace(
-        letter,
-        text="가. 상위",
-        label="가.",
-        shadow_label="a.",
-        letter_shadow_source=("10", 0),
-    )
-    same_level = replace(letter, text="차. 세부", label="차.", shadow_label="j.")
-    assert [
-        [rec.text for rec in _smart_heading_view(group)]
-        for group in (
-            [latin, records[0], letter],
-            [other_level, letter],
-            [letter, same_level],
-        )
-    ] == [
-        ["a. 상위 항목", "1. 추진 배경", "자. 세부 현황"],
-        ["가. 상위", "자. 세부 현황"],
-        ["i. 세부 현황", "j. 세부"],
-    ]
     assert view[0].full_text_raw == "1. 추진 배경\nraw tail"
     assert view[2] is records[2]
     assert view[6] is records[6]
@@ -1294,3 +1268,61 @@ def test_smart_heading_view_swaps_shadow_labels_and_restore_puts_them_back(
         6: "제1차 Annual Report",
     }
     assert result.toc_kept_text == {3: "삼. 목차 항목"}
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("beside", "expected"),
+    [
+        # A Latin letter label is a second EnAlpha source; a decimal shadow
+        # in the same document is still taken.
+        pytest.param(
+            [
+                ("a. 상위 항목", "", None, "lowerLetter", None),
+                ("일. 추진 배경", "일.", "1.", None, None),
+            ],
+            ["a. 상위 항목", "1. 추진 배경", "자. 세부 현황"],
+            id="latin-series",
+        ),
+        pytest.param(
+            [("가. 상위", "가.", "a.", "ganada", ("10", 0))],
+            ["가. 상위", "자. 세부 현황"],
+            id="two-list-levels",
+        ),
+        pytest.param(
+            [("차. 세부", "차.", "j.", "ganada", ("10", 1))],
+            ["j. 세부", "i. 세부 현황"],
+            id="one-list-level",
+        ),
+    ],
+)
+def test_smart_heading_view_takes_letter_shadows_from_one_source(
+    beside, expected, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every letter shadow reads as EnAlpha, one series: the view takes them
+    only when they all come from one list level and no other label reads as
+    EnAlpha; otherwise the Hangul labels stay as they are."""
+    from lightrag.parser.docx.parse_document import (
+        ParagraphRecord,
+        _smart_heading_view,
+    )
+    from lightrag.parser.docx.smart_heading import nlp
+
+    monkeypatch.setattr(nlp, "leading_entity_label", lambda _text: None)
+    monkeypatch.setattr(nlp, "token_following_leading_number", lambda _text: None)
+
+    records = [
+        ParagraphRecord(
+            kind="para",
+            text=text,
+            label=label,
+            shadow_label=shadow,
+            numbering_format=fmt,
+            letter_shadow_source=source,
+        )
+        for text, label, shadow, fmt, source in [
+            *beside,
+            ("자. 세부 현황", "자.", "i.", "ganada", ("10", 1)),
+        ]
+    ]
+    assert [rec.text for rec in _smart_heading_view(records)] == expected
