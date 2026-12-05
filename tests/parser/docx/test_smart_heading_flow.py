@@ -360,6 +360,20 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
             id="non-bold-child-cascades",
         ),
         pytest.param(
+            # An outline heading inside the kept subtree is still a hard
+            # boundary: the scan stops there, so the later non-bold sibling
+            # is not cascaded with the clause.
+            [
+                _hd(0, _CLAUSE_A, 1),
+                _hd(1, "1. 目的", 2, all_bold=True),
+                _hd(2, "1.1 子项", 3, outline_level=2),
+                _hd(3, "2. 程序", 2),
+                _hd(4, _CLAUSE_B, 1),
+            ],
+            [None, 2, 3, 2, None],
+            id="outline-inside-kept-subtree-stops-scan",
+        ),
+        pytest.param(
             # Kept under the clause, but a bold demoted ancestor between them
             # still cascades it: that demotion wins.
             [
@@ -384,27 +398,6 @@ def test_demoted_parent_keeps_independent_bold_series(decs, expected) -> None:
     kept = [d for d in decs if "subtree_spared_independent_series" in d.rule_trail]
     assert all(d.is_heading for d in kept)
     assert warnings.get("smart_subtree_spared", 0) == len(kept)
-
-
-def test_outline_inside_spared_subtree_still_stops_cascade() -> None:
-    """An outlined heading inside a spared child's subtree is a hard boundary.
-
-    The shield shortcut must not skip past it and demote the continuation that
-    follows, otherwise a valid section is folded into the previous one.
-    """
-    decs = [
-        _hd(0, "第三条第一款规定应当申报。", 1, all_bold=False),
-        _hd(1, "1. 目的", 2, all_bold=True),
-        _hd(2, "1.1 子项", 3, outline_level=2),
-        _hd(3, "2. 程序", 2, all_bold=False),
-    ]
-    warnings: dict = {}
-    demote_strong_body_headings(decs, strong_body=_stub_strong_body, warnings=warnings)
-
-    assert decs[1].is_heading  # spared independent series
-    assert decs[2].is_heading  # outline hard boundary
-    assert decs[3].is_heading  # continuation after the boundary
-    assert "subtree_demoted" not in decs[3].rule_trail
 
 
 def test_subtree_demotion_stops_at_outline_member() -> None:
