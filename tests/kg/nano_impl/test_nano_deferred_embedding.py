@@ -371,6 +371,43 @@ async def test_flush_embedding_failure_raises_and_keeps_pending(tmp_path):
 
 @pytest.mark.offline
 @pytest.mark.asyncio
+async def test_embed_pending_batches_yields_between_stored_batches():
+    """The shared helper is the only yield of the vector conversion: another
+    task must run between two stored batches."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from lightrag.base import BaseVectorStorage
+
+    events: list[str] = []
+    stop = asyncio.Event()
+
+    async def observer():
+        while not stop.is_set():
+            events.append("tick")
+            await asyncio.sleep(0)
+
+    async def embed(texts, **kwargs):
+        return np.zeros((len(texts), DIM), dtype=np.float32)
+
+    def store(batch, vectors):
+        events.append(f"store:{batch[0]}")
+
+    stub = SimpleNamespace(
+        _max_batch_size=1, workspace="ws", namespace="ns", embedding_func=embed
+    )
+    task = asyncio.create_task(observer())
+    await asyncio.sleep(0)
+    await BaseVectorStorage._embed_pending_batches(stub, ["a", "b"], ["x", "y"], store)
+    stop.set()
+    await task
+
+    first, second = events.index("store:a"), events.index("store:b")
+    assert "tick" in events[first + 1 : second], events
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
 async def test_drop_discards_pending_without_embedding(tmp_path):
     embed = _CountingEmbed()
     storage = _make_storage(tmp_path, embed)

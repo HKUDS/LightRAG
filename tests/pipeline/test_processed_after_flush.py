@@ -313,22 +313,38 @@ async def test_retained_tracking_write_that_lands_on_reflush_is_processed(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cancel", [False, True], ids=["heals", "cancelled"])
+@pytest.mark.parametrize("cancel", [None, "before-wait", "during-wait"])
 async def test_transient_flush_failure_is_reflushed_in_place(
     tmp_path, monkeypatch, cancel
 ):
     """A transient flush failure (a throttled embedding batch) is re-flushed
-    while ``busy`` is held, so the batch is not aborted; a cancellation seen
-    during the retry stops it and the document fails as cancelled."""
+    while ``busy`` is held, so the batch is not aborted. A cancellation seen
+    before or during the wait stops the retry by raising the flush failure, so
+    the batch aborts as a failed flush and its shared buffers are discarded
+    (a ``PipelineCancelledException`` would skip that cleanup)."""
     from lightrag.kg.shared_storage import get_namespace_data
 
-    monkeypatch.setattr(
-        "lightrag.lightrag._TRANSIENT_FLUSH_RETRY_DELAYS_SECONDS", (0, 0, 0)
-    )
     rag = await _build_rag(tmp_path)
     try:
         await rag.apipeline_enqueue_documents(input="heal doc", file_paths="heal.txt")
         doc_id = compute_mdhash_id("heal.txt", prefix="doc-")
+        status = await get_namespace_data("pipeline_status", workspace=rag.workspace)
+
+        def request_cancel():
+            status["cancellation_requested"] = True
+
+        class _CancelOnRead(tuple):
+            """Delays whose read, between the pre-wait check and the wait,
+            requests the cancellation."""
+
+            def __getitem__(self, index):
+                request_cancel()
+                return super().__getitem__(index)
+
+        monkeypatch.setattr(
+            "lightrag.lightrag._TRANSIENT_FLUSH_RETRY_DELAYS_SECONDS",
+            _CancelOnRead((0.01,) * 3) if cancel == "during-wait" else (0, 0, 0),
+        )
 
         flushes = [0]
         orig_flush = rag.entities_vdb.index_done_callback
@@ -336,26 +352,34 @@ async def test_transient_flush_failure_is_reflushed_in_place(
         async def flaky_flush():
             flushes[0] += 1
             if flushes[0] == 1:
-                if cancel:
-                    status = await get_namespace_data(
-                        "pipeline_status", workspace=rag.workspace
-                    )
-                    status["cancellation_requested"] = True
+                if cancel == "before-wait":
+                    request_cancel()
                 raise _pending(TimeoutError("embed timed out"))
             return await orig_flush()
 
         monkeypatch.setattr(rag.entities_vdb, "index_done_callback", flaky_flush)
+
+        discards = [0]
+        orig_discard = rag._discard_pending_index_ops
+
+        async def spy_discard(*args, **kwargs):
+            discards[0] += 1
+            return await orig_discard(*args, **kwargs)
+
+        monkeypatch.setattr(rag, "_discard_pending_index_ops", spy_discard)
 
         await rag.apipeline_process_enqueue_documents()
 
         doc_status = await rag.doc_status.get_by_id(doc_id)
         if cancel:
             assert _status_value(doc_status["status"]) == "failed"
-            assert "cancel" in doc_status["error_msg"].lower()
+            assert "embed timed out" in doc_status["error_msg"]
             assert flushes[0] == 1
+            assert discards[0] >= 1, "a cancelled retry must still discard buffers"
         else:
             assert _status_value(doc_status["status"]) == "processed"
             assert flushes[0] == 2
+            assert discards[0] == 0
     finally:
         await rag.finalize_storages()
 

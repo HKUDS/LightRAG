@@ -5441,9 +5441,13 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         its buffer (a graph save that reloaded, a bulk item rejected for
         good), and a re-run would then succeed over the loss and write
         PROCESSED. Any other failure, and the last replayable one, is raised
-        unchanged: it is never swallowed. A cancellation (user, or a sibling document's abort) seen
-        before or after a wait stops the retry with
-        ``PipelineCancelledException``. See *Transient flush failures* in
+        unchanged: it is never swallowed. A cancellation (the user's, or a
+        sibling document's abort), checked before and during each wait, stops
+        the retry by raising the flush failure itself, never
+        ``PipelineCancelledException``: the flush did fail, and only the
+        failure path marks the batch an internal abort, which is what makes
+        the pipeline discard the shared buffers once its workers stop. See
+        *Transient flush failures* in
         ``docs/design/PipelineConcurrencyContract.md``.
         """
         delays = _TRANSIENT_FLUSH_RETRY_DELAYS_SECONDS
@@ -5454,14 +5458,22 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             except IndexFlushError as exc:
                 if attempt == len(delays) or not is_replayable_flush_failure(exc):
                     raise
-                await self._raise_if_cancelled(pipeline_status, pipeline_status_lock)
+                if await self._cancellation_requested(
+                    pipeline_status, pipeline_status_lock
+                ):
+                    raise
                 delay = delays[attempt]
                 logger.warning(
                     f"Index flush failed transiently ({exc}); re-flushing in "
                     f"{delay:.0f}s (attempt {attempt + 1}/{len(delays)})"
                 )
-                await asyncio.sleep(delay)
-                await self._raise_if_cancelled(pipeline_status, pipeline_status_lock)
+                deadline = time.monotonic() + delay
+                while (remaining := deadline - time.monotonic()) > 0:
+                    await asyncio.sleep(min(remaining, 1.0))
+                    if await self._cancellation_requested(
+                        pipeline_status, pipeline_status_lock
+                    ):
+                        raise
 
     async def _insert_done_with_cleanup(self) -> None:
         """``_insert_done`` for UPSERT-oriented direct (non-pipeline) callers,
