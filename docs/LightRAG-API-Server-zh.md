@@ -247,7 +247,7 @@ curl -L -o tokenizers/hf/mixedbread-ai/mxbai-embed-large-v1/tokenizer.json \
 
 向量在文档提交时才嵌入，而不是在抽取过程中：一次提交会一起嵌入该文档的 chunk、实体和关系，以及此时其他并行处理中的文档（`MAX_PARALLEL_INSERT`）已合并的内容。提交遇到服务商限流时，LightRAG 会保留已成功的批次并等待：
 
-- `openai`、`azure_openai`、`jina`、`zhipu` 和 `gemini` binding 对每个被限流（429）的请求最多等待 `EMBEDDING_TIMEOUT` 秒，并遵循 `Retry-After`（`gemini` 为 `RetryInfo` 的延迟）。若 `Retry-After` 要求的等待超过该请求剩余的时间，请求会立即失败；
+- `openai`、`azure_openai`、`jina`、`zhipu`、`gemini` 和 `voyageai` binding 对每个被限流（429）的请求最多等待 `EMBEDDING_TIMEOUT` 秒，并遵循 `Retry-After`（`gemini` 为 `RetryInfo` 的延迟）。若 `Retry-After` 要求的等待超过该请求剩余的时间，请求会立即失败；
 - 若提交仍被限流，流水线会在 15 秒、30 秒、60 秒后各重新提交一次，每次只嵌入尚缺的部分。
 
 因此一次提交有一个时间窗口 **W** 来完成嵌入：
