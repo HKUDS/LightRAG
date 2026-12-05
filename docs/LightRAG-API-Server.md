@@ -243,6 +243,35 @@ Then set `EMBEDDING_TOKENIZER=hf:mixedbread-ai/mxbai-embed-large-v1`.
 - Unlike the embedding model, the tokenizer can be set, changed or removed at any time. It only decides how texts are measured and split against the limit, so stored vectors stay valid and nothing needs rebuilding. Chunk sizes, the stored chunk `tokens` and LLM context budgets keep using the content tokenizer.
 - Docker, including mounting a tokenizer the images do not ship: see [Embedding tokenizer files](./DockerDeployment.md#embedding-tokenizer-files).
 
+#### Embedding Rate Limits
+
+Vectors are embedded when a document is committed, not while it is extracted: one commit embeds the document's chunks, entities and relations together, plus whatever other in-flight documents (`MAX_PARALLEL_INSERT`) have merged by then. If that commit hits the provider's rate limit, LightRAG keeps the batches that succeeded and waits:
+
+- the `openai`, `azure_openai` and `jina` bindings wait out each throttled (429) request for up to `EMBEDDING_TIMEOUT` seconds, honoring `Retry-After`;
+- the pipeline then re-runs a commit that is still throttled after 15 s, 30 s and 60 s, embedding only what is missing.
+
+So one commit has about **W = 4 × `EMBEDDING_TIMEOUT` + 105 seconds** (about 3.75 minutes at the default of 30; other bindings retry a 429 only briefly, so count about 2 minutes). A commit that needs more quota than the provider grants in W fails every document in the batch, and retrying the documents starts that commit over. Size the quota for your **largest document**:
+
+```
+vectors ≈ 44 × chunks of the largest document
+minimum inputs per minute ≈ vectors / (W / 60)
+minimum tokens per minute ≈ 3,000 × chunks / (W / 60)
+```
+
+The two ratios were measured on a mixed English/Chinese corpus with the default `CHUNK_SIZE` (1200): about 17 entities and 26 relations per chunk, and about 2,600 tokens per chunk (`cl100k_base`) including the entity and relation texts, rounded up to 3,000 above. They depend on the content and the extraction LLM, so check them against your own data (the document list shows each document's chunk count). Multiply by `MAX_PARALLEL_INSERT` when several large documents may finish together.
+
+Minimum inputs per minute for one document:
+
+| Largest document | `EMBEDDING_TIMEOUT=30` (default) | `EMBEDDING_TIMEOUT=300` | `EMBEDDING_TIMEOUT=600` |
+|---|---|---|---|
+| 10 chunks (~440 vectors) | 120 | 21 | 11 |
+| 30 chunks (~1,300 vectors) | 360 | 61 | 32 |
+| 100 chunks (~4,400 vectors) | 1,200 | 210 | 106 |
+
+- If the quota is below the table, **raise `EMBEDDING_TIMEOUT`** until `4 × EMBEDDING_TIMEOUT + 105` covers `60 × vectors / quota` seconds. It also lets a throttled query embedding wait that long before failing.
+- Lowering `EMBEDDING_FUNC_MAX_ASYNC` or `EMBEDDING_BATCH_NUM` does **not** add capacity: it only spreads the same requests out, so fewer of them are throttled at once.
+- A provider that limits requests rather than inputs needs `vectors / EMBEDDING_BATCH_NUM` requests per commit instead.
+
 ### Create .env File With Setup Tool
 
 Instead of editing `env.example` by hand, you can use the interactive setup wizard to generate a configured `.env` and, when needed, `docker-compose.final.yml`:

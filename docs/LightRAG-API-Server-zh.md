@@ -243,6 +243,35 @@ curl -L -o tokenizers/hf/mixedbread-ai/mxbai-embed-large-v1/tokenizer.json \
 - 与 Embedding 模型不同，分词器随时可以设置、更换或移除。它只决定文本如何按上限计数和切分，已存储的向量依然有效，不需要重建。分块大小、存储的分块 `tokens` 和 LLM 上下文预算仍使用内容分词器。
 - Docker 部署，包括挂载镜像未自带的分词器，见 [Embedding tokenizer files](./DockerDeployment.md#embedding-tokenizer-files)。
 
+#### Embedding 限流与额度
+
+向量在文档提交时才嵌入，而不是在抽取过程中：一次提交会一起嵌入该文档的 chunk、实体和关系，以及此时其他并行处理中的文档（`MAX_PARALLEL_INSERT`）已合并的内容。提交遇到服务商限流时，LightRAG 会保留已成功的批次并等待：
+
+- `openai`、`azure_openai` 和 `jina` binding 对每个被限流（429）的请求最多等待 `EMBEDDING_TIMEOUT` 秒，并遵循 `Retry-After`；
+- 若提交仍被限流，流水线会在 15 秒、30 秒、60 秒后各重新提交一次，每次只嵌入尚缺的部分。
+
+因此一次提交大约有 **W = 4 × `EMBEDDING_TIMEOUT` + 105 秒**（默认值 30 时约 3.75 分钟；其他 binding 对 429 只做短暂重试，按约 2 分钟估算）。若一次提交所需额度超过服务商在 W 内给出的额度，整批文档都会失败，重试这些文档时这次提交又从头开始。请按**最大的文档**估算额度：
+
+```
+向量数 ≈ 44 × 最大文档的 chunk 数
+每分钟最低条数 ≈ 向量数 / (W / 60)
+每分钟最低 token 数 ≈ 3,000 × chunk 数 / (W / 60)
+```
+
+这两个比例在一个中英文混合语料上测得，使用默认 `CHUNK_SIZE`（1200）：每个 chunk 约 17 个实体、26 条关系，连同实体和关系文本约 2,600 个 token（`cl100k_base`），上面取整为 3,000。它们取决于内容和抽取所用的 LLM，请用自己的数据核对（文档列表会显示每个文档的 chunk 数）。多个大文档可能同时完成时，再乘以 `MAX_PARALLEL_INSERT`。
+
+单个文档所需的每分钟最低条数：
+
+| 最大文档 | `EMBEDDING_TIMEOUT=30`（默认） | `EMBEDDING_TIMEOUT=300` | `EMBEDDING_TIMEOUT=600` |
+|---|---|---|---|
+| 10 个 chunk（约 440 个向量） | 120 | 21 | 11 |
+| 30 个 chunk（约 1,300 个向量） | 360 | 61 | 32 |
+| 100 个 chunk（约 4,400 个向量） | 1,200 | 210 | 106 |
+
+- 额度低于上表时，**调大 `EMBEDDING_TIMEOUT`**，直到 `4 × EMBEDDING_TIMEOUT + 105` 不小于 `60 × 向量数 / 额度` 秒。这也会让被限流的查询嵌入在失败前等待同样长的时间。
+- 调低 `EMBEDDING_FUNC_MAX_ASYNC` 或 `EMBEDDING_BATCH_NUM` **不会**增加容量：它只是把同样的请求分散开，减少同时被限流的请求数。
+- 若服务商按请求数而不是条数限流，每次提交需要的请求数为 `向量数 / EMBEDDING_BATCH_NUM`。
+
 ### 使用 Setup 工具创建 .env 文件
 
 除了手动编辑 `env.example` 之外，您还可以使用交互式向导生成配置好的 `.env`，并在需要时生成 `docker-compose.final.yml`：
