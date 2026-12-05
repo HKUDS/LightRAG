@@ -1246,3 +1246,60 @@ def test_select_content_list_candidate_skips_unreadable_candidate(
     readable.write_text(json.dumps([{"type": "text", "text": "readable"}]))
 
     assert _select_content_list_candidate(raw, tmp_path / "demo.pdf") == readable
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize("same_name_is_dir", [True, False], ids=["child_dir", "child_file"])
+def test_maybe_hoist_single_subdir_handles_same_name_child(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    same_name_is_dir: bool,
+) -> None:
+    monkeypatch.setenv("MINERU_API_MODE", "local")
+    monkeypatch.setenv("MINERU_LOCAL_ENDPOINT", "http://127.0.0.1:8000")
+
+    raw = tmp_path / "demo.mineru_raw"
+    outer = raw / "report"
+    inner = outer / "report"
+    if same_name_is_dir:
+        inner.mkdir(parents=True)
+        (inner / "doc.md").write_text("hello", encoding="utf-8")
+    else:
+        outer.mkdir(parents=True)
+        inner.write_text("hello", encoding="utf-8")
+    manifest = raw / "_manifest.json"
+    manifest.write_text('{"engine": "mineru"}', encoding="utf-8")
+
+    MinerURawClient()._maybe_hoist_single_subdir(raw)
+
+    assert manifest.read_text(encoding="utf-8") == '{"engine": "mineru"}'
+    assert not list(raw.glob(".hoist_*"))
+    if same_name_is_dir:
+        assert (raw / "report" / "doc.md").read_text(encoding="utf-8") == "hello"
+    else:
+        assert (raw / "report").read_text(encoding="utf-8") == "hello"
+
+
+@pytest.mark.offline
+def test_maybe_hoist_single_subdir_skips_when_manifest_would_clobber(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MINERU_API_MODE", "local")
+    monkeypatch.setenv("MINERU_LOCAL_ENDPOINT", "http://127.0.0.1:8000")
+
+    raw = tmp_path / "demo.mineru_raw"
+    sub = raw / "report"
+    sub.mkdir(parents=True)
+    host_manifest = raw / "_manifest.json"
+    host_manifest.write_text('{"engine": "mineru", "host": true}', encoding="utf-8")
+    nested_manifest = sub / "_manifest.json"
+    nested_manifest.write_text('{"nested": true}', encoding="utf-8")
+    (sub / "doc.md").write_text("hello", encoding="utf-8")
+
+    MinerURawClient()._maybe_hoist_single_subdir(raw)
+
+    assert host_manifest.read_text(encoding="utf-8") == '{"engine": "mineru", "host": true}'
+    assert nested_manifest.read_text(encoding="utf-8") == '{"nested": true}'
+    assert (sub / "doc.md").read_text(encoding="utf-8") == "hello"
+    assert not (raw / "doc.md").exists()
