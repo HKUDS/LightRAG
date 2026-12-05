@@ -39,6 +39,7 @@ _DEFAULT_GEN_CONFIG = {"skip_special_tokens": True, "max_new_tokens": 512}
         pytest.param(
             {
                 "hashing_kv": object(),
+                "stream": False,  # the query path always passes it
                 "response_format": {"type": "json_object"},
                 "keyword_extraction": True,
                 "entity_extraction": True,
