@@ -133,14 +133,6 @@ def test_ennum_dot_ordinal_overrides_any_ner_homophone_label(monkeypatch) -> Non
     assert guardrails.numbering_homophone_reason(multi, "1.2.3 项目说明") == (
         "homophone_ner_entity"
     )
-    # A Korean dot date (the orthography writes "2026. 12. 4.") is the one
-    # dot-ordinal shape that IS a date: the carve-out must not lift its veto.
-    dated = "2026. 12. 4. 정책협의회를 개최하였다."
-    cls_dated = classify_numbering(dated)
-    assert cls_dated is not None and cls_dated.style_key == "EnNum"
-    assert guardrails.numbering_homophone_reason(cls_dated, dated) == (
-        "homophone_dot_date"
-    )
 
 
 @requires_models
@@ -230,16 +222,33 @@ def test_mln_ner_veto_quantity_escape(monkeypatch) -> None:
     # legal separator, no title after → body).
     assert classify_numbering("7.2.1% 增长率") is None
 
-    # No homophone entity (the en pipeline that Korean routes to returns none
-    # for a no-space dot date, and CARDINAL for a Chinese one with no day
-    # dot): the date shape itself keeps the veto.
-    monkeypatch.setattr(nlp, "leading_entity_label", lambda _t: None)
-    for dated in ["2026.3.15. 기본계획 수립", "2026.12.04 召开会议"]:
-        cls = classify_numbering(dated)
-        assert cls is not None and cls.style_key == "MultiLevelNum"
-        assert guardrails.numbering_homophone_reason(cls, dated) == (
-            "homophone_dot_date"
-        ), dated
+
+@pytest.mark.parametrize(
+    ("text", "style_key", "label"),
+    [
+        # Spaced Korean dot date: EnNum, and the DATE spaCy gives it is
+        # exactly what the EnNum dot-ordinal carve-out would lift.
+        pytest.param(
+            "2026. 12. 4. 정책협의회를 개최하였다.", "EnNum", "DATE", id="ko-spaced"
+        ),
+        # Unspaced Korean dot date: MultiLevelNum with no entity at all.
+        pytest.param(
+            "2026.3.15. 기본계획 수립", "MultiLevelNum", None, id="ko-unspaced"
+        ),
+        # Chinese date with no day dot: MultiLevelNum tagged CARDINAL.
+        pytest.param("2026.12.04 召开会议", "MultiLevelNum", "CARDINAL", id="zh"),
+    ],
+)
+def test_dot_date_vetoes_numbering(monkeypatch, text, style_key, label) -> None:
+    """A dot date (year, dot, month, dot) is never a list ordinal, whatever
+    the NER says of it. The label is the one the real pipeline returns,
+    forced so this runs without models."""
+    from lightrag.parser.docx.smart_heading import guardrails, nlp
+
+    monkeypatch.setattr(nlp, "leading_entity_label", lambda _t: label)
+    cls = classify_numbering(text)
+    assert cls is not None and cls.style_key == style_key
+    assert guardrails.numbering_homophone_reason(cls, text) == "homophone_dot_date"
 
 
 @requires_models
