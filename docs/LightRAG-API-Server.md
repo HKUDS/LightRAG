@@ -247,10 +247,15 @@ Then set `EMBEDDING_TOKENIZER=hf:mixedbread-ai/mxbai-embed-large-v1`.
 
 Vectors are embedded when a document is committed, not while it is extracted: one commit embeds the document's chunks, entities and relations together, plus whatever other in-flight documents (`MAX_PARALLEL_INSERT`) have merged by then. If that commit hits the provider's rate limit, LightRAG keeps the batches that succeeded and waits:
 
-- the `openai`, `azure_openai` and `jina` bindings wait out each throttled (429) request for up to `EMBEDDING_TIMEOUT` seconds, honoring `Retry-After`;
+- the `openai`, `azure_openai` and `jina` bindings wait out each throttled (429) request for up to `EMBEDDING_TIMEOUT` seconds, honoring `Retry-After`. A request whose `Retry-After` asks for more than the time it has left fails at once instead;
 - the pipeline then re-runs a commit that is still throttled after 15 s, 30 s and 60 s, embedding only what is missing.
 
-So one commit has about **W = 4 × `EMBEDDING_TIMEOUT` + 105 seconds** (about 3.75 minutes at the default of 30; other bindings retry a 429 only briefly, so count about 2 minutes). A commit that needs more quota than the provider grants in W fails every document in the batch, and retrying the documents starts that commit over. Size the quota for your **largest document**:
+So one commit has a window **W** to get its embeddings through:
+
+- **W ≈ 4 × `EMBEDDING_TIMEOUT` + 105 seconds** on those three bindings, provided `EMBEDDING_TIMEOUT` is at least the longest `Retry-After` the provider sends. A per-minute quota can ask for up to 60 s, so set `EMBEDDING_TIMEOUT` to 60 or more there.
+- **W ≈ 2 minutes** otherwise: on other bindings, which retry a 429 only briefly, and on those three when `Retry-After` exceeds `EMBEDDING_TIMEOUT` (the default of 30 included). Only the pipeline's re-runs are left.
+
+A commit that needs more quota than the provider grants in W fails every document in the batch, and retrying the documents starts that commit over. Size the quota for your **largest document**:
 
 ```
 vectors ≈ 44 × chunks of the largest document
@@ -262,14 +267,15 @@ The two ratios were measured on a mixed English/Chinese corpus with the default 
 
 Minimum inputs per minute for one document:
 
-| Largest document | `EMBEDDING_TIMEOUT=30` (default) | `EMBEDDING_TIMEOUT=300` | `EMBEDDING_TIMEOUT=600` |
-|---|---|---|---|
-| 10 chunks (~440 vectors) | 120 | 21 | 11 |
-| 30 chunks (~1,300 vectors) | 360 | 61 | 32 |
-| 100 chunks (~4,400 vectors) | 1,200 | 210 | 106 |
+| Largest document | W ≈ 2 min | `EMBEDDING_TIMEOUT=60` | `EMBEDDING_TIMEOUT=300` | `EMBEDDING_TIMEOUT=600` |
+|---|---|---|---|---|
+| 10 chunks (~440 vectors) | 220 | 77 | 21 | 11 |
+| 30 chunks (~1,300 vectors) | 660 | 230 | 61 | 32 |
+| 100 chunks (~4,400 vectors) | 2,200 | 766 | 203 | 106 |
 
+- **Every single request must also fit the quota**, whatever the window: `EMBEDDING_BATCH_NUM` must not exceed the inputs-per-minute quota, and `EMBEDDING_BATCH_NUM × CHUNK_SIZE` (a batch of chunks, the largest request) must not exceed the tokens-per-minute quota. Otherwise lower `EMBEDDING_BATCH_NUM`, or the request is throttled on every attempt.
 - If the quota is below the table, **raise `EMBEDDING_TIMEOUT`** until `4 × EMBEDDING_TIMEOUT + 105` covers `60 × vectors / quota` seconds. It also lets a throttled query embedding wait that long before failing.
-- Lowering `EMBEDDING_FUNC_MAX_ASYNC` or `EMBEDDING_BATCH_NUM` does **not** add capacity: it only spreads the same requests out, so fewer of them are throttled at once.
+- Apart from that per-request bound, lowering `EMBEDDING_FUNC_MAX_ASYNC` or `EMBEDDING_BATCH_NUM` does **not** add capacity: it only spreads the same requests out, so fewer of them are throttled at once.
 - A provider that limits requests rather than inputs needs `vectors / EMBEDDING_BATCH_NUM` requests per commit instead.
 
 ### Create .env File With Setup Tool
