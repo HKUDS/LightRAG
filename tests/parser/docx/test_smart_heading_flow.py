@@ -326,6 +326,19 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
             id="vacated-level-closed",
         ),
         pytest.param(
+            # Two non-bold demoted ancestors above the kept child, the L2 one
+            # only through the cascade: both levels are closed.
+            [
+                _hd(0, _CLAUSE_A, 1),
+                _hd(1, "（一）申报程序", 2),
+                _hd(2, "1. 目的", 3, all_bold=True),
+                _hd(3, _CLAUSE_B, 1),
+            ],
+            [None, None, 1, None],
+            None,
+            id="every-vacated-ancestor-level-closed",
+        ),
+        pytest.param(
             # Chapters share level 1 with the clauses: nothing is vacated.
             [
                 _hd(0, "一、总则", 1, all_bold=True),

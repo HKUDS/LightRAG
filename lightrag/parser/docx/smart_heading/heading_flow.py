@@ -2114,7 +2114,7 @@ def demote_strong_body_headings(
 
     One numbered child is kept instead: a bold child of another series under a
     non-bold parent (:func:`_is_independent_series_child`), with the headings
-    it parents. When the parent's level is left empty it is closed
+    it parents. Each level its demoted ancestors leave empty is closed
     (:func:`_close_vacated_levels`), so the kept child moves up into it."""
     strong_body = strong_body or guardrails.strong_body_reason
     body_ratio = _env_float(
@@ -2191,9 +2191,10 @@ def demote_strong_body_headings(
     #     demoted, independent "技术领域"/"背景技术" sections must survive and rise to L2 via
     #     close_unnumbered_level_gaps, not cascade with the claims).
     #   - an independent child (see _is_independent_series_child): kept,
-    #     together with the deeper headings it parents; the level its demoted
-    #     parent leaves empty is closed afterwards (_close_vacated_levels).
-    spared: dict[int, int] = {}  # kept child position -> demoted parent level
+    #     together with the deeper headings it parents; the levels its demoted
+    #     ancestors leave empty are closed afterwards (_close_vacated_levels).
+    # kept child position -> levels of the demoted headings above it
+    spared: dict[int, set[int]] = {}
     for pos in sorted(demote):
         parent = decisions[pos]
         if parent.level is None:
@@ -2228,7 +2229,7 @@ def demote_strong_body_headings(
                 ancestors.pop()
             if cpos not in demote:
                 if _is_independent_series_child(child, ancestors[-1]):
-                    spared.setdefault(cpos, parent.level)
+                    spared.setdefault(cpos, set()).update(a.level for a in ancestors)
                     shield = child.level
                     continue
                 demote.add(cpos)
@@ -2242,11 +2243,11 @@ def demote_strong_body_headings(
     # A child kept under one parent can still be cascaded by another (a bold
     # demoted ancestor); the demotion wins.
     vacated: set[int] = set()
-    for cpos, parent_level in spared.items():
+    for cpos, ancestor_levels in spared.items():
         if cpos in demote:
             continue
         decisions[cpos].note("subtree_spared_independent_series")
-        vacated.add(parent_level)
+        vacated.update(ancestor_levels)
         if warnings is not None:
             warnings["smart_subtree_spared"] = (
                 warnings.get("smart_subtree_spared", 0) + 1
@@ -2293,10 +2294,10 @@ def _close_vacated_levels(
 ) -> None:
     """Close each level in ``levels`` that the demotion sweep left empty.
 
-    ``levels`` are the levels of demoted parents that kept an independent
-    child. When no surviving heading sits at such a level any more, every
-    surviving heading deeper than it moves up by one, so the kept children
-    take the vacated slot. A uniform shift of all deeper levels keeps
+    ``levels`` are the levels of the demoted headings above a kept
+    independent child. When no surviving heading sits at such a level any
+    more, every surviving heading deeper than it moves up by one, so the kept
+    children take the vacated slot. A uniform shift of all deeper levels keeps
     same-series equality and the relative depth of everything it moves.
 
     Never moves a physical-outline heading (I3: level == outlineLvl + 1) or a
