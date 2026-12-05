@@ -319,13 +319,19 @@ async def test_delete_entity_relation_cancels_pending(tmp_path):
 @pytest.mark.offline
 @pytest.mark.asyncio
 async def test_flush_embedding_failure_raises_and_keeps_pending(tmp_path):
-    class _FailingEmbed:
+    """One failed batch fails the flush, but the other batch's vectors are kept,
+    so the retry embeds only what failed."""
+
+    class _FailingEmbed(_CountingEmbed):
         def __init__(self):
-            self.call_count = 0
+            super().__init__()
+            self.fail = True
 
         async def __call__(self, texts, **kwargs):
-            self.call_count += 1
-            raise RuntimeError("embed boom")
+            if self.fail and "bravo" in texts:
+                self.call_count += 1
+                raise RuntimeError("embed boom")
+            return await super().__call__(texts, **kwargs)
 
     embed = _FailingEmbed()
     storage = NanoVectorDBStorage(
@@ -333,7 +339,7 @@ async def test_flush_embedding_failure_raises_and_keeps_pending(tmp_path):
         workspace="ws",
         global_config={
             "working_dir": str(tmp_path),
-            "embedding_batch_num": 32,
+            "embedding_batch_num": 1,
             "vector_db_storage_cls_kwargs": {"cosine_better_than_threshold": 0.2},
         },
         embedding_func=EmbeddingFunc(embedding_dim=DIM, max_token_size=512, func=embed),
@@ -341,17 +347,25 @@ async def test_flush_embedding_failure_raises_and_keeps_pending(tmp_path):
     )
     await storage.initialize()
 
-    await storage.upsert({"id1": {"content": "alpha"}})
+    await storage.upsert({"id1": {"content": "alpha"}, "id2": {"content": "bravo"}})
 
     with pytest.raises(RuntimeError, match="embed boom"):
         await storage.index_done_callback()
 
-    assert "id1" in storage._pending_upserts, "pending preserved for retry"
+    assert set(storage._pending_upserts) == {"id1", "id2"}, "pending preserved"
+    assert storage._pending_upserts["id1"].vector is not None, "good batch kept"
+    assert storage._pending_upserts["id2"].vector is None
     assert len(storage._client) == 0, "nothing materialized on embed failure"
     # Embed failure happens before self._client.upsert in _flush_pending_locked,
     # so _client_dirty must NOT be set. (A save-stage failure would leave it True
     # — see test_finalize_retries_save_after_flush_failure.)
     assert storage._client_dirty is False
+
+    embed.fail = False
+    embed.embedded_texts.clear()
+    assert await storage.index_done_callback() is not False
+    assert embed.embedded_texts == ["bravo"], "retry re-embeds only the failed batch"
+    assert {d["__id__"] for d in storage._client.get(["id1", "id2"])} == {"id1", "id2"}
 
 
 @pytest.mark.offline

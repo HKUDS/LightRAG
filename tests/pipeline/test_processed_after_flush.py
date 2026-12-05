@@ -23,6 +23,8 @@ import pytest
 
 from lightrag import LightRAG
 from lightrag.base import DocStatus
+from lightrag.exceptions import IndexFlushError
+from lightrag.utils_pipeline import is_transient_flush_failure
 from lightrag.utils import EmbeddingFunc, Tokenizer, compute_mdhash_id
 
 pytestmark = pytest.mark.offline
@@ -122,10 +124,24 @@ async def test_processed_upsert_happens_after_data_flush(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_flush_failure_never_writes_processed(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "error, flushes_expected",
+    [
+        pytest.param(RuntimeError("vdb flush boom"), 1, id="permanent-no-retry"),
+        pytest.param(TimeoutError("embed timed out"), 4, id="transient-exhausted"),
+    ],
+)
+async def test_flush_failure_never_writes_processed(
+    tmp_path, monkeypatch, error, flushes_expected
+):
     """With the merge-stage flush failing, doc_status must never see a
     PROCESSED write for the document — not even transiently (the old order
-    durably wrote PROCESSED first and only later corrected it to FAILED)."""
+    durably wrote PROCESSED first and only later corrected it to FAILED). A
+    transient failure is re-flushed in place first, and still fails loud once
+    the retries run out; any other failure is not retried."""
+    monkeypatch.setattr(
+        "lightrag.lightrag._TRANSIENT_FLUSH_RETRY_DELAYS_SECONDS", (0, 0, 0)
+    )
     rag = await _build_rag(tmp_path)
     try:
         await rag.apipeline_enqueue_documents(input="fail doc", file_paths="fail.txt")
@@ -142,8 +158,11 @@ async def test_flush_failure_never_writes_processed(tmp_path, monkeypatch):
 
         monkeypatch.setattr(rag.doc_status, "upsert", spy_upsert)
 
+        flushes = [0]
+
         async def flush_boom():
-            raise RuntimeError("vdb flush boom")
+            flushes[0] += 1
+            raise error
 
         monkeypatch.setattr(rag.entities_vdb, "index_done_callback", flush_boom)
 
@@ -155,6 +174,8 @@ async def test_flush_failure_never_writes_processed(tmp_path, monkeypatch):
             f"a PROCESSED write reached doc_status despite the flush "
             f"failure: {statuses_written}"
         )
+        assert str(error) in doc_status["error_msg"]
+        assert flushes[0] == flushes_expected
     finally:
         await rag.finalize_storages()
 
@@ -240,3 +261,107 @@ async def test_retained_tracking_write_that_lands_on_reflush_is_processed(
         assert flushes[0] >= 2  # the document's commit plus the re-flush
     finally:
         await rag.finalize_storages()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True], ids=["heals", "cancelled"])
+async def test_transient_flush_failure_is_reflushed_in_place(
+    tmp_path, monkeypatch, cancel
+):
+    """A transient flush failure (a throttled embedding batch) is re-flushed
+    while ``busy`` is held, so the batch is not aborted; a cancellation seen
+    during the retry stops it and the document fails as cancelled."""
+    from lightrag.kg.shared_storage import get_namespace_data
+
+    monkeypatch.setattr(
+        "lightrag.lightrag._TRANSIENT_FLUSH_RETRY_DELAYS_SECONDS", (0, 0, 0)
+    )
+    rag = await _build_rag(tmp_path)
+    try:
+        await rag.apipeline_enqueue_documents(input="heal doc", file_paths="heal.txt")
+        doc_id = compute_mdhash_id("heal.txt", prefix="doc-")
+
+        flushes = [0]
+        orig_flush = rag.entities_vdb.index_done_callback
+
+        async def flaky_flush():
+            flushes[0] += 1
+            if flushes[0] == 1:
+                if cancel:
+                    status = await get_namespace_data(
+                        "pipeline_status", workspace=rag.workspace
+                    )
+                    status["cancellation_requested"] = True
+                raise TimeoutError("embed timed out")
+            return await orig_flush()
+
+        monkeypatch.setattr(rag.entities_vdb, "index_done_callback", flaky_flush)
+
+        await rag.apipeline_process_enqueue_documents()
+
+        doc_status = await rag.doc_status.get_by_id(doc_id)
+        if cancel:
+            assert _status_value(doc_status["status"]) == "failed"
+            assert "cancel" in doc_status["error_msg"].lower()
+            assert flushes[0] == 1
+        else:
+            assert _status_value(doc_status["status"]) == "processed"
+            assert flushes[0] == 2
+    finally:
+        await rag.finalize_storages()
+
+
+class _StatusError(Exception):
+    def __init__(self, status_code=None, *, body=None, response_status=None):
+        super().__init__(f"status {status_code or response_status}")
+        self.status_code = status_code
+        self.body = body
+        if response_status is not None:
+            self.response = type("R", (), {"status_code": response_status})()
+
+
+class APITimeoutError(Exception):
+    """Named like the OpenAI SDK's class; matched by name, not import."""
+
+
+class _SdkTimeout(APITimeoutError):
+    pass
+
+
+def _chained(outer: BaseException, cause: BaseException) -> BaseException:
+    outer.__cause__ = cause
+    return outer
+
+
+@pytest.mark.parametrize(
+    "error, transient",
+    [
+        pytest.param(TimeoutError(), True, id="timeout"),
+        pytest.param(ConnectionResetError(), True, id="connection"),
+        pytest.param(_SdkTimeout(), True, id="class-name-in-mro"),
+        pytest.param(_StatusError(503), True, id="5xx"),
+        pytest.param(_StatusError(408), True, id="408"),
+        pytest.param(_StatusError(response_status=502), True, id="response-5xx"),
+        pytest.param(_StatusError(429), True, id="429-throttle"),
+        pytest.param(
+            _StatusError(429, body={"type": "insufficient_quota"}),
+            False,
+            id="429-quota",
+        ),
+        pytest.param(_StatusError(400), False, id="400"),
+        pytest.param(
+            _chained(_StatusError(401), TimeoutError()), False, id="status-decides"
+        ),
+        pytest.param(RuntimeError("count mismatch"), False, id="unknown"),
+        pytest.param(
+            _chained(
+                IndexFlushError("Store", "ns", RuntimeError("x")),
+                _chained(RuntimeError("wrapped"), TimeoutError()),
+            ),
+            True,
+            id="cause-chain",
+        ),
+    ],
+)
+def test_is_transient_flush_failure(error, transient):
+    assert is_transient_flush_failure(error) is transient
