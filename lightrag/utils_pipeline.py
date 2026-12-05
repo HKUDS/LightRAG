@@ -1623,6 +1623,9 @@ _TRANSIENT_ERROR_CLASS_NAMES = frozenset(
     }
 )
 # Statuses a later attempt can succeed at; 429 only when it is a throttle.
+# Together with 5xx this is the OpenAI SDK's own retry set (409 there is a
+# server-side lock timeout). Only embedding-call errors are checked against it:
+# a storage write's 409 (a version conflict) never reaches this classifier.
 _TRANSIENT_STATUS_CODES = frozenset({408, 409, 429})
 _MAX_CAUSE_DEPTH = 8
 
