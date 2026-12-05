@@ -446,6 +446,15 @@ class _FakeStream:
         self.aclosed = True
 
 
+class _CloseOnlyStream(_FakeStream):
+    """openai 2.x ``AsyncStream`` shape: async ``close()`` and no ``aclose``."""
+
+    aclose = None
+
+    async def close(self) -> None:
+        self.aclosed = True
+
+
 def _delta(event_type: str, delta: str) -> SimpleNamespace:
     return SimpleNamespace(type=event_type, delta=delta)
 
@@ -463,17 +472,23 @@ async def _collect(agen) -> str:
 
 
 @pytest.mark.parametrize(
-    ("client_configs", "client_closed"),
+    ("client_configs", "stream_cls", "client_closed"),
     [
-        pytest.param({}, True, id="sdk-owned"),
-        # A caller-shared httpx client outlives the call (Chat Completions parity).
-        pytest.param({"http_client": object()}, False, id="caller-http-client"),
+        pytest.param({}, _FakeStream, True, id="sdk-owned"),
+        # A caller-shared httpx client outlives the call, so the stream itself
+        # must be released even when it has close() only (openai 2.x).
+        pytest.param(
+            {"http_client": object()},
+            _CloseOnlyStream,
+            False,
+            id="caller-http-client-close-only-stream",
+        ),
     ],
 )
 async def test_streaming_yields_output_text_deltas(
-    monkeypatch, client_configs, client_closed
+    monkeypatch, client_configs, stream_cls, client_closed
 ):
-    stream = _FakeStream(
+    stream = stream_cls(
         [
             _delta("response.output_text.delta", "hel"),
             _delta("response.output_text.delta", "lo"),
