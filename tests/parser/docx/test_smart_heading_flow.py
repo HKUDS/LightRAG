@@ -386,6 +386,27 @@ def test_demoted_parent_keeps_independent_bold_series(decs, expected) -> None:
     assert warnings.get("smart_subtree_spared", 0) == len(kept)
 
 
+def test_outline_inside_spared_subtree_still_stops_cascade() -> None:
+    """An outlined heading inside a spared child's subtree is a hard boundary.
+
+    The shield shortcut must not skip past it and demote the continuation that
+    follows, otherwise a valid section is folded into the previous one.
+    """
+    decs = [
+        _hd(0, "第三条第一款规定应当申报。", 1, all_bold=False),
+        _hd(1, "1. 目的", 2, all_bold=True),
+        _hd(2, "1.1 子项", 3, outline_level=2),
+        _hd(3, "2. 程序", 2, all_bold=False),
+    ]
+    warnings: dict = {}
+    demote_strong_body_headings(decs, strong_body=_stub_strong_body, warnings=warnings)
+
+    assert decs[1].is_heading  # spared independent series
+    assert decs[2].is_heading  # outline hard boundary
+    assert decs[3].is_heading  # continuation after the boundary
+    assert "subtree_demoted" not in decs[3].rule_trail
+
+
 def test_subtree_demotion_stops_at_outline_member() -> None:
     """An outline-bearing subtree member is a hard boundary: ancestor
     propagation does not demote it, and it shields the deeper headings

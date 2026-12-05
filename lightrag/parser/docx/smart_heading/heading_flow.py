@@ -2207,14 +2207,17 @@ def demote_strong_body_headings(
                 continue  # body between headings never breaks a subtree
             if child.level is None or child.level <= parent.level:
                 break  # subtree ends (sibling or shallower)
-            if shield is not None and child.level > shield:
-                continue  # inside a kept child's own subtree
-            shield = None
+            # Hard boundaries are checked before the shield shortcut: an
+            # outlined or unnumbered heading inside a kept child's subtree
+            # still ends the cascade, so a later continuation is not demoted.
             if child.outline_level is not None or child.outline_anchored:
                 break  # outline evidence (own, or same-series anchor_outline_levels round-1
                 # propagation) = hard boundary, kept — never split a series
             if child.numbering is None:
                 break  # unnumbered: heuristic depth, leave it to gap-close
+            if shield is not None and child.level > shield:
+                continue  # inside a kept child's own subtree
+            shield = None
             if cpos not in demote and _is_independent_series_child(child, parent):
                 spared.setdefault(cpos, parent.level)
                 shield = child.level
