@@ -160,6 +160,12 @@ async def test_initialize_keeps_default_database_fallback(
 
     assert storage._DATABASE is None
     assert (None, PROBE) in driver.queries
+    # The uniqueness constraint goes to the database that is used.
+    assert [
+        database
+        for database, query in driver.queries
+        if query.startswith("CREATE CONSTRAINT IF NOT EXISTS FOR (n:`test`)")
+    ] == [None]
     assert any(
         "does not support creating databases" in record.getMessage()
         for record in lightrag_log_records

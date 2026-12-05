@@ -17,6 +17,7 @@ from tenacity import (
 import logging
 from ..utils import logger, parse_bool_setting, validate_workspace
 from ..base import BaseGraphStorage
+from ..exceptions import GraphEntityIdNotUniqueError
 from ..types import KnowledgeGraph, KnowledgeGraphNode, KnowledgeGraphEdge
 from ..kg.shared_storage import get_data_init_lock
 import pipmaster as pm
@@ -352,25 +353,109 @@ class Neo4JStorage(BaseGraphStorage):
 
                 if connected:
                     workspace_label = self._get_workspace_label()
-                    # Create B-Tree index for entity_id for faster lookups
-                    try:
-                        async with self._driver.session(database=database) as session:
-                            await session.run(
-                                f"CREATE INDEX IF NOT EXISTS FOR (n:`{workspace_label}`) ON (n.entity_id)"
-                            )
-                            logger.info(
-                                f"[{self.workspace}] Ensured B-Tree index on entity_id for {workspace_label} in {database}"
-                            )
-                    except Exception as e:
-                        logger.warning(
-                            f"[{self.workspace}] Failed to create B-Tree index: {str(e)}"
-                        )
+                    await self._ensure_entity_id_unique(database, workspace_label)
 
                     # Create full-text index for entity_id for faster text searches
                     await self._create_fulltext_index(
                         self._driver, self._DATABASE, workspace_label
                     )
                     break
+
+    async def _ensure_entity_id_unique(
+        self, database: str | None, workspace_label: str
+    ) -> None:
+        """Hold a uniqueness constraint on ``entity_id`` for this workspace.
+
+        The reads assume one vertex per ``entity_id``; the constraint is what
+        makes that true, also against a concurrent ``MERGE`` and writes from
+        outside LightRAG. Its backing index serves the lookups the plain index
+        served before.
+
+        - Raises ``GraphEntityIdNotUniqueError`` when the workspace already
+          holds duplicates, before anything is changed. Never catch it to
+          continue: the reads would answer wrongly.
+        - A workspace from an older version has a plain index on the same
+          property, which Neo4j requires to be dropped first. Another instance
+          starting at the same moment can recreate it, drop it first or
+          deadlock with this one on the schema lock, so a failed attempt
+          checks again and ends as soon as the constraint is there.
+        - A failure that persists is raised. A start without the constraint
+          is not a degraded start, it is an unguarded one.
+        """
+        find_indexes = """
+            SHOW INDEXES
+            YIELD name, type, entityType, labelsOrTypes, properties, owningConstraint
+            WHERE entityType = 'NODE' AND labelsOrTypes = [$label]
+              AND properties = ['entity_id'] AND type = 'RANGE'
+            RETURN name, owningConstraint
+        """
+        # Ordered before grouping, so the plain index feeds an ordered
+        # aggregation that holds one group at a time, and the first query
+        # stops at ten. Collecting the duplicated ids instead grew with them.
+        duplicated = f"""
+            MATCH (n:`{workspace_label}`)
+            WHERE n.entity_id IS NOT NULL
+            WITH n.entity_id AS entity_id ORDER BY entity_id
+            WITH entity_id, count(*) AS vertices
+            WHERE vertices > 1
+        """
+        sample_duplicates = duplicated + "RETURN entity_id LIMIT 10"
+        count_duplicates = duplicated + "RETURN count(*) AS total"
+        last_error: Exception | None = None
+        for _ in range(5):
+            async with self._driver.session(database=database) as session:
+                # The stored label is the raw one; workspace_label is escaped
+                # for interpolation and differs when the name has a backtick.
+                result = await session.run(
+                    find_indexes, label=self._get_raw_workspace_label()
+                )
+                indexes = await result.data()
+                await result.consume()
+                if any(row["owningConstraint"] for row in indexes):
+                    return
+
+                result = await session.run(sample_duplicates)
+                sample = [row["entity_id"] for row in await result.data()]
+                await result.consume()
+                if sample:
+                    result = await session.run(count_duplicates)
+                    total = (await result.data())[0]["total"]
+                    await result.consume()
+                    raise GraphEntityIdNotUniqueError(
+                        storage="Neo4JStorage",
+                        workspace_label=workspace_label,
+                        total=total,
+                        sample=sample,
+                    )
+
+                try:
+                    for row in indexes:
+                        # Only the range index competes with the constraint;
+                        # a text index on the property is left alone.
+                        index_name = row["name"].replace("`", "``")
+                        result = await session.run(
+                            f"DROP INDEX `{index_name}` IF EXISTS"
+                        )
+                        await result.consume()
+                    result = await session.run(
+                        f"CREATE CONSTRAINT IF NOT EXISTS FOR (n:`{workspace_label}`) "
+                        "REQUIRE n.entity_id IS UNIQUE"
+                    )
+                    await result.consume()
+                except neo4jExceptions.Neo4jError as e:
+                    # Usually a race with another instance doing the same: the
+                    # plain index came back or was already dropped, a duplicate
+                    # was written, or the two deadlocked on the schema lock.
+                    # Look again; a constraint that is there now ends it.
+                    last_error = e
+                    continue
+            logger.info(
+                f"[{self.workspace}] Ensured uniqueness constraint on entity_id "
+                f"for {workspace_label} in {database}"
+            )
+            return
+        assert last_error is not None
+        raise last_error
 
     async def _create_fulltext_index(
         self, driver: AsyncDriver, database: str, workspace_label: str
@@ -1088,6 +1173,8 @@ class Neo4JStorage(BaseGraphStorage):
             - Outgoing edges: (queried_node, connected_node)
             - Incoming edges: (connected_node, queried_node)
         """
+        # A repeated id would be unwound twice and list every edge twice.
+        node_ids = list(dict.fromkeys(node_ids))
         async with self._driver.session(
             database=self._DATABASE, default_access_mode="READ"
         ) as session:
@@ -1134,7 +1221,11 @@ class Neo4JStorage(BaseGraphStorage):
     async def get_ranked_edges_batch(
         self, node_ids: list[str], limit: int | None
     ) -> tuple[list[tuple[str, str, int]], int]:
-        """Rank and cut in one query; only the kept rows come back."""
+        """Rank and cut in one query; only the kept rows come back.
+
+        Deduplicates by vertex and reads each vertex's own degree, which is by
+        entity_id only because ``_ensure_entity_id_unique`` holds at startup.
+        """
         workspace_label = self._get_workspace_label()
         async with self._driver.session(
             database=self._DATABASE, default_access_mode="READ"

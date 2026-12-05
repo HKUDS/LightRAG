@@ -122,6 +122,29 @@ async def test_get_node_edges_returns_connected_pairs():
 
 
 @pytest.mark.asyncio
+async def test_get_nodes_edges_batch_lists_a_repeated_id_once():
+    """A repeated id would be unwound twice and list every edge twice.
+
+    No existing test drives ``get_nodes_edges_batch`` on Neo4j.
+    """
+    storage, calls = _make_storage(
+        [
+            {
+                "queried_id": "A",
+                "node_entity_id": "A",
+                "connected_entity_id": "B",
+                "start_entity_id": "B",
+            }
+        ]
+    )
+
+    edges = await storage.get_nodes_edges_batch(["A", "ghost", "A"])
+
+    assert edges == {"A": [("B", "A")], "ghost": []}
+    assert calls[0][1] == {"node_ids": ["A", "ghost"]}
+
+
+@pytest.mark.asyncio
 async def test_get_ranked_edges_batch_cuts_in_the_query():
     storage, calls = _make_storage(
         [{"total": 3, "kept": [["Hub", "Beta", 7], ["Alpha", "Hub", 7]]}]
