@@ -21,9 +21,9 @@ import httpx
 import numpy as np
 import ollama
 import pytest
-from tenacity import wait_none
 
 from lightrag.llm.ollama import _ollama_model_if_cache, ollama_embed
+from lightrag.utils import bind_embedding_timeout
 
 pytestmark = pytest.mark.offline
 
@@ -35,10 +35,31 @@ _CONNECTION_ERROR_MESSAGE = (
 _EOF_ERROR_TEXT = "do embedding request: Post http://127.0.0.1:50830/embedding: EOF"
 
 
+def _cloud_429(message="too many requests"):
+    """The error the real ollama client raises for an Ollama Cloud 429, so a
+    change to its error type or to where it keeps the status and message is
+    caught."""
+    client = ollama.Client(
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(429, json={"error": message})
+        )
+    )
+    with pytest.raises(ollama.ResponseError) as excinfo:
+        client.chat(model="test-model", messages=[])
+    return excinfo.value
+
+
 @pytest.fixture(autouse=True)
-def _no_retry_wait(monkeypatch):
-    monkeypatch.setattr(_ollama_model_if_cache.retry, "wait", wait_none())
-    monkeypatch.setattr(ollama_embed.func.retry, "wait", wait_none())
+def recorded_sleeps(monkeypatch):
+    """Record the waits tenacity schedules instead of sleeping through them."""
+    sleeps: list[float] = []
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(_ollama_model_if_cache.retry, "sleep", sleep)
+    monkeypatch.setattr(ollama_embed.func.retry, "sleep", sleep)
+    return sleeps
 
 
 def _make_flaky_client(error: BaseException, *, failures: int):
@@ -64,11 +85,18 @@ def _make_flaky_client(error: BaseException, *, failures: int):
     return client, calls
 
 
-async def _run(entry, fake_client):
+async def _run(entry, fake_client, timeout=None):
+    # ``timeout`` plays LightRAG's queue: the LLM or embedding timeout the
+    # queue was sized from, which is what the 429 budget reads.
     with patch("lightrag.llm.ollama.ollama.AsyncClient", return_value=fake_client):
         if entry == "chat":
-            return await _ollama_model_if_cache(model="test-model", prompt="hello")
-        return await ollama_embed.func(["hello"], embed_model="bge-m3:latest")
+            hashing_kv = SimpleNamespace(global_config={"default_llm_timeout": timeout})
+            return await _ollama_model_if_cache(
+                model="test-model", prompt="hello", hashing_kv=hashing_kv
+            )
+        return await bind_embedding_timeout(ollama_embed.func, timeout)(
+            ["hello"], embed_model="bge-m3:latest"
+        )
 
 
 def _assert_recovered(entry, result):
@@ -119,35 +147,75 @@ async def test_transient_error_is_retried(entry, error):
 
 
 @pytest.mark.parametrize(
-    ("entry", "error", "message"),
+    ("entry", "error", "message", "timeout", "expected_sleeps"),
     [
         pytest.param(
             "chat",
             ConnectionError(_CONNECTION_ERROR_MESSAGE),
             "Failed to connect to Ollama",
+            None,
+            [4, 4],
             id="chat-connect",
         ),
         pytest.param(
             "embed",
             ollama.ResponseError(_EOF_ERROR_TEXT, 500),
             "EOF (status code: 500)",
+            None,
+            [4, 4],
             id="embed-5xx",
+        ),
+        # An Ollama Cloud 429 backs off until the next wait would overrun the
+        # timeout the queue was sized from. It used to stop at 4, 4.
+        pytest.param(
+            "chat",
+            _cloud_429(),
+            "too many requests",
+            30,
+            [4, 8, 16],
+            id="chat-429",
+        ),
+        # The 30 s default embedding timeout.
+        pytest.param(
+            "embed",
+            _cloud_429(),
+            "too many requests",
+            None,
+            [4, 8, 16],
+            id="embed-429",
+        ),
+        # A spent usage allowance does not refill within the timeout: it keeps
+        # the transient schedule, as before. Message as Ollama Cloud sends it.
+        pytest.param(
+            "chat",
+            _cloud_429(
+                "you (user) have reached your session usage limit, upgrade for "
+                "higher limits: https://ollama.com/upgrade"
+            ),
+            "session usage limit",
+            30,
+            [4, 4],
+            id="chat-429-usage-limit",
         ),
     ],
 )
-async def test_persistent_error_reraises_original_after_three_attempts(
-    entry, error, message
+async def test_persistent_error_reraises_original_after_the_last_attempt(
+    recorded_sleeps, entry, error, message, timeout, expected_sleeps
 ):
     """The original error, not a tenacity.RetryError, which would hide the
-    provider's message from the document's error_msg."""
+    provider's message from the document's error_msg. A throughput 429 is
+    waited out on the shared schedule (pinned in
+    tests/llm/openai_impl/test_openai_permanent_rate_limit.py); every other
+    error, a usage-limit 429 included, gets three attempts."""
     fake_client, calls = _make_flaky_client(error, failures=10)
 
     with pytest.raises(type(error)) as excinfo:
-        await _run(entry, fake_client)
+        await _run(entry, fake_client, timeout)
 
     assert type(excinfo.value) is type(error)
     assert message in str(excinfo.value)
-    assert calls["count"] == 3
+    assert recorded_sleeps == expected_sleeps
+    assert calls["count"] == len(expected_sleeps) + 1
 
 
 @pytest.mark.parametrize(

@@ -14,7 +14,6 @@ import ollama
 
 from tenacity import (
     retry,
-    stop_after_attempt,
     wait_exponential,
     retry_if_exception,
     retry_if_exception_type,
@@ -25,6 +24,11 @@ from lightrag.exceptions import (
     APITimeoutError,
 )
 from lightrag.api import __api_version__
+from lightrag.llm._rate_limit_retry import (
+    RateLimitAwareRetry,
+    complete_rate_limit_budget,
+    embedding_rate_limit_budget,
+)
 
 import numpy as np
 from typing import Any, Optional, Union
@@ -237,9 +241,7 @@ def _is_retryable_ollama_response_error(exc: BaseException) -> bool:
     exception type alone. Any other 4xx (bad model name, bad request) is a
     caller error, not a transient one, and must not be retried.
 
-    A 429 is retried without distinguishing a short throttle from an exhausted
-    Ollama Cloud usage allowance: the docs give no field to tell them apart,
-    and the cost of a wrong retry is bounded at the two backoff waits.
+    A 429 is waited out on the shared 429 schedule (``_is_ollama_rate_limit_error``).
     """
     if not isinstance(exc, ollama.ResponseError):
         return False
@@ -247,9 +249,45 @@ def _is_retryable_ollama_response_error(exc: BaseException) -> bool:
     return status >= 500 or status in _RETRYABLE_OLLAMA_4XX_STATUS_CODES
 
 
+def _is_ollama_rate_limit_error(exc: BaseException) -> bool:
+    """A throughput 429 from Ollama Cloud: retried on the shared 429 schedule.
+
+    A 429 whose message names a usage limit ("you've reached your weekly
+    usage limit", "... session usage limit ...") keeps the transient
+    schedule: an hourly, session or weekly allowance does not refill within
+    the call's timeout. The docs define no field for this, so any other 429
+    counts as a throttle, and a spent allowance reported in other words costs
+    the call's timeout rather than two backoff waits; the error still reaches
+    the caller. ``ollama.ResponseError`` keeps no response headers, so there
+    is no ``Retry-After`` to honor.
+    """
+    return (
+        isinstance(exc, ollama.ResponseError)
+        and exc.status_code == 429
+        and "usage limit" not in str(exc.error).lower()
+    )
+
+
+# A 429 is waited out within the timeout the call's queue was sized from (the
+# shared schedule in lightrag.llm._rate_limit_retry); every other retryable
+# error gets three attempts.
+_COMPLETE_RETRY = RateLimitAwareRetry(
+    wait_exponential(multiplier=1, min=4, max=10),
+    complete_rate_limit_budget,
+    is_rate_limit=_is_ollama_rate_limit_error,
+    retry_after=lambda _error: None,
+)
+_EMBED_RETRY = RateLimitAwareRetry(
+    wait_exponential(multiplier=1, min=4, max=10),
+    embedding_rate_limit_budget,
+    is_rate_limit=_is_ollama_rate_limit_error,
+    retry_after=lambda _error: None,
+)
+
+
 @retry(
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=4, max=10),
+    stop=_COMPLETE_RETRY.stop,
+    wait=_COMPLETE_RETRY.wait,
     # Same transient set as ollama_embed: see _RETRYABLE_OLLAMA_TRANSPORT_ERRORS
     # and _is_retryable_ollama_response_error.
     retry=(
@@ -534,8 +572,8 @@ async def ollama_model_complete(
     supports_asymmetric=True,
 )
 @retry(
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=4, max=10),
+    stop=_EMBED_RETRY.stop,
+    wait=_EMBED_RETRY.wait,
     # Transport errors: see _RETRYABLE_OLLAMA_TRANSPORT_ERRORS. Its
     # httpx.TimeoutException member fires on the client ``timeout``, which
     # defaults to LightRAG's embedding timeout inside a LightRAG call. With
