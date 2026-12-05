@@ -157,7 +157,7 @@ class AdmissionMiddleware:
             # even if the route released the same token first.
             #
             # Reached on the body-limit path too: BodyLimitExceeded is raised
-            # from a receive() wrapper installed further out and travels up
-            # through here, so a 413 mid-body still returns the reservation.
+            # from a receive() wrapper installed further out. Whether FastAPI
+            # handles it or it propagates, this returns the reservation.
             if ticket is not None and not ticket.adopted:
                 await _release_enqueue_slot(rag, ticket.token)

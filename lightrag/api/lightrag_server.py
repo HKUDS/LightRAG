@@ -1912,9 +1912,9 @@ def create_app(args):
     # Raw request-body ceilings (GHSA-r8jh-295g-vv42). Added AFTER the admission
     # middleware so it ends up outside it: an oversized body is then refused
     # before it can take a capacity slot, and the reservation a mid-body 413
-    # would otherwise strand is released by admission's own finally block as the
-    # exception travels back out. Still added before CORS, for the same reason
-    # admission is — a browser has to be able to read the 413.
+    # would otherwise strand is released by admission's own finally block even
+    # when FastAPI handles the exception. Still added before CORS, for the same
+    # reason admission is — a browser has to be able to read the 413.
     body_limits = resolve_body_limits(args)
     if body_limits is not None:
         app.add_middleware(BodyLimitMiddleware, api_prefix=api_prefix, **body_limits)
