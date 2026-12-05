@@ -9,8 +9,8 @@ objects behind.
 
 This tool enumerates the whole graph (expensive — deliberately OFFLINE-only;
 the ingestion/retry/delete/scan hot paths never do this), maps every node and
-edge back to its owning documents via its chunk provenance → ``text_chunks`` →
-``full_doc_id``, and:
+edge to stored source chunks and their owning documents. For a legacy chunk,
+all manifests claiming it take precedence over its stored ``full_doc_id``. It:
 
 - reports per-document anchor gaps (graph contributions missing from
   ``full_entities`` / ``full_relations``);
@@ -43,8 +43,23 @@ import os
 from typing import Any
 
 from lightrag.base import DocStatus
-from lightrag.constants import DEFAULT_WORKING_DIR, GRAPH_FIELD_SEP
+from lightrag.constants import (
+    DEFAULT_WORKING_DIR,
+    GRAPH_FIELD_SEP,
+    KG_PURGE_PHASE_ANCHORS_PENDING,
+    KG_PURGE_PHASE_COMPLETED,
+)
 from lightrag.utils import has_chunk_tracking_row, logger, make_relation_chunk_key
+from lightrag.utils_pipeline import (
+    LEGACY_CHUNK_ID,
+    read_chunk_ownership_rows,
+    stored_custom_kg_owner,
+    chunk_owners_from_manifests,
+    doc_status_chunk_references,
+    doc_status_field,
+    doc_status_kg_purge_journal,
+    make_kg_purge_operation_id,
+)
 
 
 def _split_sources(record: dict[str, Any] | None) -> list[str]:
@@ -112,17 +127,31 @@ async def _read_chunk_tracking(
 
 
 async def _map_chunks_to_docs(
-    rag, chunk_ids: set[str], batch_size: int
-) -> dict[str, str]:
-    """chunk_id -> full_doc_id for every resolvable chunk."""
-    mapping: dict[str, str] = {}
+    rag,
+    chunk_ids: set[str],
+    manifest_owners: dict[str, set[str]],
+    documents,
+    batch_size: int,
+) -> dict[str, set[str]]:
+    """Resolve legacy manifest claims and independently recorded direct KG writes."""
+    mapping: dict[str, set[str]] = {}
     ordered = sorted(chunk_ids)
     for start in range(0, len(ordered), batch_size):
         batch = ordered[start : start + batch_size]
-        rows = await rag.text_chunks.get_by_ids(batch)
-        for chunk_id, row in zip(batch, rows):
-            if isinstance(row, dict) and row.get("full_doc_id"):
-                mapping[chunk_id] = row["full_doc_id"]
+        rows = await read_chunk_ownership_rows(
+            rag.text_chunks, batch, manifest_owners.keys()
+        )
+        for chunk_id, row in zip(batch, rows, strict=True):
+            if not isinstance(row, dict):
+                continue
+            if chunk_id in manifest_owners:
+                owners = manifest_owners[chunk_id]
+                custom_owner = stored_custom_kg_owner(row, owners, documents)
+                mapping[chunk_id] = (
+                    {custom_owner} if custom_owner is not None else owners
+                )
+            elif row.get("full_doc_id"):
+                mapping[chunk_id] = {row["full_doc_id"]}
     return mapping
 
 
@@ -257,12 +286,19 @@ async def audit_kg_integrity(
     # below what resolving from ``source_id`` alone used.
     del tracked_entities, tracked_relations, graph_node_sources, graph_edge_sources
 
-    chunk_to_doc = await _map_chunks_to_docs(rag, referenced_chunks, batch_size)
+    # One strict snapshot supplies both live chunk claims and the documents
+    # eligible for empty anchors. A partial result cannot certify absence.
+    statuses = await rag.doc_status.get_docs_by_statuses(list(DocStatus), strict=True)
+    legacy = {cid for cid in referenced_chunks if LEGACY_CHUNK_ID.fullmatch(cid)}
+    manifest_owners = chunk_owners_from_manifests(statuses, legacy) if legacy else {}
+    chunk_owners = await _map_chunks_to_docs(
+        rag, referenced_chunks, manifest_owners, statuses, batch_size
+    )
 
     doc_entities: dict[str, set[str]] = {}
     orphan_entities: list[str] = []
     for name, sources in node_sources.items():
-        docs = {chunk_to_doc[c] for c in sources if c in chunk_to_doc}
+        docs = {owner for cid in sources for owner in chunk_owners.get(cid, ())}
         if not docs:
             orphan_entities.append(name)
             continue
@@ -272,12 +308,33 @@ async def audit_kg_integrity(
     doc_relations: dict[str, set[tuple[str, str]]] = {}
     orphan_relations: list[list[str]] = []
     for pair, sources in edge_sources.items():
-        docs = {chunk_to_doc[c] for c in sources if c in chunk_to_doc}
+        docs = {owner for cid in sources for owner in chunk_owners.get(cid, ())}
         if not docs:
             orphan_relations.append(list(pair))
             continue
         for doc_id in docs:
             doc_relations.setdefault(doc_id, set()).add(pair)
+
+    # A stopped purge can still have a manifest after retiring its anchors.
+    # Its retry skips that step, so recreating either row here would strand it.
+    terminal_docs = set()
+    for doc_id, status in statuses.items():
+        journal = doc_status_kg_purge_journal(status)
+        if (
+            journal
+            and journal.get("phase")
+            in (KG_PURGE_PHASE_ANCHORS_PENDING, KG_PURGE_PHASE_COMPLETED)
+            and journal.get("operation_id")
+            == make_kg_purge_operation_id(doc_id, doc_status_chunk_references(status))
+        ):
+            doc_entities.pop(doc_id, None)
+            doc_relations.pop(doc_id, None)
+            continue
+        if doc_status_field(status, "status") in (
+            DocStatus.PROCESSED,
+            DocStatus.FAILED,
+        ):
+            terminal_docs.add(doc_id)
 
     # Compare with the stored anchor rows.
     missing_entity_anchors: dict[str, list[str]] = {}
@@ -296,12 +353,28 @@ async def audit_kg_integrity(
         if missing:
             missing_relation_anchors[doc_id] = [list(p) for p in missing]
 
+    # A one-sided migration can already have anchored every known name but
+    # left its empty companion row absent. Purge needs the pair. A pending
+    # union for either side already writes both, including the empty row.
+    for doc_id in (
+        doc_entities.keys() - doc_relations.keys() - missing_entity_anchors.keys()
+    ):
+        row = await rag.full_relations.get_by_id(doc_id)
+        if not isinstance((row or {}).get("relation_pairs"), list):
+            missing_relation_anchors[doc_id] = []
+    for doc_id in (
+        doc_relations.keys() - doc_entities.keys() - missing_relation_anchors.keys()
+    ):
+        row = await rag.full_entities.get_by_id(doc_id)
+        if not isinstance((row or {}).get("entity_names"), list):
+            missing_entity_anchors[doc_id] = []
+
     # Documents that own nothing in the graph AND carry no anchor rows. The
     # completed scan above is what makes this a positive statement rather than
     # an absence of evidence: every graph object was visited and none was
     # attributed to these documents.
     anchorless_docs = await _find_anchorless_docs(
-        rag, doc_entities, doc_relations, batch_size
+        rag, terminal_docs - doc_entities.keys() - doc_relations.keys(), batch_size
     )
 
     repaired_docs: list[str] = []
@@ -345,36 +418,11 @@ async def audit_kg_integrity(
 
 async def _find_anchorless_docs(
     rag,
-    doc_entities: dict[str, set[str]],
-    doc_relations: dict[str, set[tuple[str, str]]],
+    candidate_docs: set[str],
     batch_size: int,
 ) -> list[str]:
-    """Documents proven to own nothing in the graph and holding no anchor rows.
-
-    Only documents in a TERMINAL state are considered. A document still moving
-    through the pipeline may be about to write its anchors, and while writing
-    empty rows for it would be harmless in itself (merge Phase 0 overwrites
-    them unconditionally), reporting it as anchorless would be misleading — it
-    is unfinished, not empty.
-
-    The doc_status enumeration is strict (complete-or-raise) and failures
-    propagate. This function's answer is a PROOF of absence, and a
-    best-effort read that silently dropped rows would narrow it: every
-    dropped row is a document the audit was asked to certify and quietly
-    did not. An empty result must mean "no such documents", never "the scan
-    did not run" — so the audit fails loudly rather than reporting a
-    certainty it does not have.
-    """
-    rows = await rag.doc_status.get_docs_by_statuses(
-        [DocStatus.PROCESSED, DocStatus.FAILED], strict=True
-    )
-
-    candidates = [
-        doc_id
-        for doc_id in sorted(rows)
-        if doc_id not in doc_entities and doc_id not in doc_relations
-    ]
-
+    """Terminal documents with no graph attribution and an absent anchor row."""
+    candidates = sorted(candidate_docs)
     anchorless: list[str] = []
     for start in range(0, len(candidates), batch_size):
         batch = candidates[start : start + batch_size]

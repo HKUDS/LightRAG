@@ -70,7 +70,15 @@ from lightrag.utils import (
     wait_tasks_with_drain,
     performance_timing_log,
 )
+from lightrag.utils_pipeline import (
+    LEGACY_CHUNK_ID,
+    CUSTOM_KG_CHUNK_ID,
+    chunk_owners_from_manifests,
+    stored_custom_kg_owner,
+)
 from lightrag.base import (
+    DocStatusStorage,
+    DocStatus,
     BaseGraphStorage,
     BaseKVStorage,
     BaseVectorStorage,
@@ -1263,7 +1271,7 @@ async def rebuild_knowledge_from_chunks(
     entity_chunks_storage: BaseKVStorage | None = None,
     relation_chunks_storage: BaseKVStorage | None = None,
     rebuild_policy: KGRebuildPolicy = "best_effort",
-    doc_status_storage: BaseKVStorage | None = None,
+    doc_status_storage: DocStatusStorage | None = None,
 ) -> KGRebuildReport:
     """Rebuild entities and relations from their surviving chunks' extractions.
 
@@ -1682,17 +1690,15 @@ def _is_gleaning_extract_row(row: dict[str, Any]) -> bool:
 async def _find_custom_kg_chunks(
     chunk_data_by_id: dict[str, dict[str, Any]],
     extract_rows: dict[str, list[tuple[str, dict[str, Any] | None]]],
-    doc_status_storage: BaseKVStorage | None,
+    doc_status_storage: DocStatusStorage | None,
 ) -> set[str]:
     """Chunks written by ``ainsert_custom_kg``, which are never re-extracted.
 
-    Only chunks without any extract key qualify. Such a chunk is custom KG
-    when its row carries the caller's ``source_id`` alias, or when its
-    ``full_doc_id`` names no ``doc_status`` row: pipeline chunks always belong
-    to a document with a status record, while ``ainsert_custom_kg`` creates
-    none. The second test is what works on backends that store only the
-    pipeline's chunk columns (PostgreSQL drops ``source_id``). A read failure
-    raises rather than sending user-supplied text to the LLM.
+    A dedicated custom key or a stored source alias identifies a direct
+    write. On column-only backends, compare the recorded writer against live
+    document manifests: a legacy pipeline chunk can outlive its writer, and
+    a direct write can name a live document outside the claiming manifests.
+    A read failure raises before sending user-supplied text to the LLM.
     """
     custom: set[str] = set()
     undecided: dict[str, str] = {}
@@ -1700,15 +1706,40 @@ async def _find_custom_kg_chunks(
         if extract_rows.get(chunk_id):
             continue
         doc_id = row.get("full_doc_id")
-        if "source_id" in row or not isinstance(doc_id, str) or not doc_id:
+        if (
+            CUSTOM_KG_CHUNK_ID.fullmatch(chunk_id)
+            or "source_id" in row
+            or not isinstance(doc_id, str)
+            or not doc_id
+        ):
             custom.add(chunk_id)
         elif doc_status_storage is not None:
             undecided[chunk_id] = doc_id
+    legacy = {cid for cid in undecided if LEGACY_CHUNK_ID.fullmatch(cid)}
+    if legacy:
+        documents = await doc_status_storage.get_docs_by_statuses(
+            list(DocStatus), strict=True
+        )
+        claims = chunk_owners_from_manifests(documents, legacy)
+        for cid in legacy:
+            owner = undecided.pop(cid)
+            if cid in claims:
+                if (
+                    stored_custom_kg_owner(
+                        chunk_data_by_id[cid], claims[cid], documents
+                    )
+                    is not None
+                ):
+                    custom.add(cid)
+            elif owner not in documents:
+                custom.add(cid)
     if undecided:
         doc_ids = sorted(set(undecided.values()))
         statuses = await doc_status_storage.get_by_ids(doc_ids)
-        known = {doc_id for doc_id, status in zip(doc_ids, statuses) if status}
-        custom.update(c for c, d in undecided.items() if d not in known)
+        known = {
+            doc_id for doc_id, status in zip(doc_ids, statuses, strict=True) if status
+        }
+        custom.update(cid for cid, owner in undecided.items() if owner not in known)
     return custom
 
 
