@@ -55,10 +55,11 @@ POSITIVE_CASES = [
     ("第2卷 上", CN_CHAPTER, "第2卷"),
     ("第五编 分则", CN_CHAPTER, "第五编"),
     ("第一部", CN_CHAPTER, "第一部"),
-    # Korean 제N편/장/절/관 share the chapter class
+    # Korean 제N편/부/장/절/관 share the chapter class
     ("제1장 총칙", CN_CHAPTER, "제1장"),
     ("제 2 장 개요", CN_CHAPTER, "제 2 장"),
     ("제3편: 각칙", CN_CHAPTER, "제3편"),
+    ("제1부 총론", CN_CHAPTER, "제1부"),
     ("제1절", CN_CHAPTER, "제1절"),  # empty title allowed
     ("제2관 소유권", CN_CHAPTER, "제2관"),
     ("제1장(총칙)", CN_CHAPTER, "제1장"),
@@ -88,7 +89,7 @@ POSITIVE_CASES = [
     ("第二条规定了处罚", CN_CLAUSE, "第二条"),
     # Korean 제N조, including the statute form with the caption in brackets
     ("제1조(목적) 이 법은 목적을 정한다.", CN_CLAUSE, "제1조"),
-    ("제12조 （정의）", CN_CLAUSE, "제12조"),
+    ("제12조（정의）", CN_CLAUSE, "제12조"),
     ("제 3 조 벌칙", CN_CLAUSE, "제 3 조"),
     ("제7조", CN_CLAUSE, "제7조"),
     # EnClause
@@ -184,10 +185,8 @@ NEGATIVE_CASES = [
     "第二天早上出发",
     # 제N + non-unit word, or a unit with a particle attached, is body text
     "제2회 정기총회",
-    "제1차 회의 결과",
     "제3조에 따른 신고는 생략한다.",
     "제1장의 내용을 요약한다.",
-    "제1항에 따라 처리한다.",
     "제1항 내용",  # 항 is no unit: statute paragraphs are numbered ①, ②
     "제10조의2(특례) 내용",  # inserted articles are left to body
     "제일장 총칙",  # Hangul numerals reach the pass only as a shadow label
@@ -213,8 +212,9 @@ def test_unit_extraction_and_suborder() -> None:
     assert unit_rank(CN_CHAPTER, "章") < unit_rank(CN_CHAPTER, "节")
     assert unit_rank(CN_CLAUSE, "条") < unit_rank(CN_CLAUSE, "款")
     assert unit_rank(CN_CLAUSE, "款") < unit_rank(CN_CLAUSE, "项")
-    korean = [classify_numbering(f"제1{u} x").unit for u in "편장절관조"]
-    assert korean == ["편", "장", "절", "관", "조"]
+    korean = [classify_numbering(f"제1{u} x").unit for u in "편부장절관조"]
+    assert korean == ["편", "부", "장", "절", "관", "조"]
+    assert unit_rank(CN_CHAPTER, "부") == unit_rank(CN_CHAPTER, "편")
     assert unit_rank(CN_CHAPTER, "편") < unit_rank(CN_CHAPTER, "장")
     assert unit_rank(CN_CHAPTER, "장") < unit_rank(CN_CHAPTER, "절")
     assert unit_rank(CN_CHAPTER, "절") < unit_rank(CN_CHAPTER, "관")

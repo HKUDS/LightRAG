@@ -3,8 +3,8 @@
 Twelve numbering shapes, each with a unique ``styleKey``, a priority order
 (smaller = shallower level when font sizes tie), optional unit-word sub-order
 (篇/部/编/卷 > 章 > 节; 条 > 款 > 项; volume/part > chapter > section;
-Korean 편 > 장 > 절 > 관), and an "allow empty title" flag. Korean
-``제N편/장/절/관`` and ``제N조`` labels share the CnChapter / CnClause keys.
+Korean 편/부 > 장 > 절 > 관), and an "allow empty title" flag. Korean
+``제N편/부/장/절/관`` and ``제N조`` labels share the CnChapter / CnClause keys.
 Classification is pure text analysis — candidacy (font size / outline / bold
 gates) and homophone defenses (NER, blacklists) live in the algorithm layer.
 
@@ -76,7 +76,7 @@ _P_MULTI_LEVEL_SHAPE = re.compile(r"^\s*(?:§+\s*)?\d+(?:\.\d+)+")
 _P_CN_CHAPTER = re.compile(
     rf"^\s*(第\s*[{_CN_ORD}\d]+\s*[章节篇卷部编])(?:\s|、|：|:|$|(?=[一-龥]))"
 )
-# Korean 제N편/장/절/관 (chapter class) and 제N조 (clause class). N is a
+# Korean 제N편/부/장/절/관 (chapter class) and 제N조 (clause class). N is a
 # digit run (\d, as in the 第 patterns), never a Hangul numeral: a rendering
 # such as 제일장 reaches the smart pass as its decimal shadow label. A Hangul
 # letter right after the unit is a particle (제3조에 따른, 제1장의), so it does
@@ -86,7 +86,7 @@ _P_CN_CHAPTER = re.compile(
 # statutes number paragraphs ①, ②, and a line opening with 제N항 is a
 # cross-reference.
 _KO_LABEL_END = r"(?:\s|、|：|:|$|(?=[(（]))"
-_P_KO_CHAPTER = re.compile(rf"^\s*(제\s*\d+\s*[편장절관]){_KO_LABEL_END}")
+_P_KO_CHAPTER = re.compile(rf"^\s*(제\s*\d+\s*[편부장절관]){_KO_LABEL_END}")
 _P_EN_CHAPTER = re.compile(
     r"^\s*((?:Chapter|Section|Part|Volume)(?![A-Za-z])\s*(?:\d+|[A-Za-z]+))"
     r"(?:\s|:|[.、]|$)",
@@ -285,7 +285,7 @@ def parse_alpha_ordinal(text: str) -> int | None:
 
 
 #: Normalized unit ranks (smaller = shallower). Spec: 篇/部/编/卷 > 章 > 节;
-#: 条 > 款 > 项; volume/part > chapter > section; Korean 편 > 장 > 절 > 관 and
+#: 条 > 款 > 项; volume/part > chapter > section; Korean 편/부 > 장 > 절 > 관 and
 #: 조 at the 条 rank. EnClause units carry no defined sub-order.
 _UNIT_RANKS: dict[str, dict[str, int]] = {
     CN_CHAPTER: {
@@ -296,6 +296,7 @@ _UNIT_RANKS: dict[str, dict[str, int]] = {
         "章": 1,
         "节": 2,
         "편": 0,
+        "부": 0,
         "장": 1,
         "절": 2,
         "관": 3,

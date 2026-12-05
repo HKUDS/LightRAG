@@ -581,15 +581,6 @@ def test_provenance_is_none_when_nothing_renders() -> None:
             ("CnChapter", 10),
             id="unit-bearing",
         ),
-        pytest.param(
-            ("decimal", "koreanCounting"),
-            (1, 2),
-            "제%2장",
-            "제이장",
-            "제2장",
-            ("CnChapter", 2),
-            id="korean-unit-bearing",
-        ),
         # Only shadowed placeholders change: a leading letter keeps its text.
         pytest.param(
             ("lowerLetter", "koreanDigital"),

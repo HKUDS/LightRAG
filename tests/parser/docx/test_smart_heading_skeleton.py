@@ -535,9 +535,14 @@ def test_skeleton_nests_cnnum_under_cnparent_scope() -> None:
             "条",
         ),
         (
-            ("제1장 총칙", "제1조(목적)", "제2조(정의)", "제2장 관리", "제3조(책무)"),
+            ("제1편 총칙", "제1장 통칙", "제2장 정의", "제2편 각칙", "제3장 관리"),
+            "편",
             "장",
-            "조",
+        ),
+        (
+            ("제1부 총론", "제1장 배경", "제2장 범위", "제2부 각론", "제3장 계획"),
+            "부",
+            "장",
         ),
         (
             ("제1장 총칙", "제1절 목적", "제2절 정의", "제2장 관리", "제3절 책무"),
@@ -549,18 +554,26 @@ def test_skeleton_nests_cnnum_under_cnparent_scope() -> None:
             "절",
             "관",
         ),
+        (
+            ("제1관 총칙", "제1조(목적)", "제2조(정의)", "제2관 효력", "제3조(책무)"),
+            "관",
+            "조",
+        ),
     ],
     ids=[
         "zh-chapter-clause",
-        "ko-chapter-clause",
+        "ko-part-chapter",
+        "ko-bu-chapter",
         "ko-chapter-section",
         "ko-section-subsection",
+        "ko-subsection-clause",
     ],
 )
 def test_skeleton_unit_semantics_chapter_over_clause(texts, outer, inner) -> None:
     """G8-8: 法规 — 条 runs through 章 without resetting; the unit hierarchy
-    (章 > 条) provides the (ii-c) evidence, pushing 条 below 章. Korean
-    statutes number 조 (and often 절) through 장 the same way."""
+    (章 > 条) provides the (ii-c) evidence, pushing 条 below 章. The Korean
+    cases pin each adjacent pair of 편/부 > 장 > 절 > 관 > 조, the inner
+    numbering running through the outer one."""
     levels = (4, 3, 3, 4, 3)  # outer sized deep, inner sized shallow
     ds = [
         _d(text, level, idx=i, numbered=True)

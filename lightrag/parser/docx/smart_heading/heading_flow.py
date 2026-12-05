@@ -2238,7 +2238,8 @@ def _collect_series_group_containing(
 #: Cross-class unit hierarchy for nesting-evidence edges (legal documents:
 #: 章 holds 条 even though 条 numbering runs through chapters). Only the order
 #: matters. Korean statutes run 편 > 장 > 절 > 관 > 조, so 관 sits between
-#: 节/절 and 条/조. Keep in step with ``style_key._UNIT_RANKS``.
+#: 节/절 and 条/조; 부 (the part of a report or book) shares the rank of 편.
+#: Keep in step with ``style_key._UNIT_RANKS``.
 _GLOBAL_UNIT_ORDER = {
     "篇": 0,
     "部": 0,
@@ -2250,6 +2251,7 @@ _GLOBAL_UNIT_ORDER = {
     "款": 5,
     "项": 6,
     "편": 0,
+    "부": 0,
     "장": 1,
     "절": 2,
     "관": 3,
