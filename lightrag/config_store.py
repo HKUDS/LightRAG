@@ -493,7 +493,7 @@ async def advance_corpus_version(
     writes a new token anyway.
     """
     try:
-        await write_corpus_version(config, workspace, updated_by=source)
+        token = await write_corpus_version(config, workspace, updated_by=source)
     except Exception as e:
         logger.error(
             f"Failed to update the corpus version after {source}: "
@@ -514,6 +514,10 @@ async def advance_corpus_version(
                 async with pipeline_status_lock:
                     append_pipeline_history(pipeline_status, message)
         return False
+    # One line per move: the log is then the timeline of which token was
+    # written when and by whom, which is what tells a replayed write (a
+    # storage driver retrying after a lost acknowledgement) from a fresh one.
+    logger.info(f"[{workspace}] Corpus version moved to {token[:8]} by {source}")
     return True
 
 

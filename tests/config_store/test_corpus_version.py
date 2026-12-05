@@ -186,6 +186,14 @@ class TestAdvanceCorpusVersion:
         assert row["updated_by"] == cs.UPDATED_BY_DELETE and row["value"]["token"]
         assert status["history_messages"] == []
         assert [r for r in lightrag_log_records if r.levelname == "ERROR"] == []
+        # One line names the new token and its writer: the timeline an
+        # operator needs to tell a replayed write from a fresh one.
+        assert [
+            r.getMessage() for r in lightrag_log_records if r.levelname == "INFO"
+        ] == [
+            f"[ws] Corpus version moved to {row['value']['token'][:8]} "
+            f"by {cs.UPDATED_BY_DELETE}"
+        ]
 
     @pytest.mark.parametrize(
         "kv, detail",
