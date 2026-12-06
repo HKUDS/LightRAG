@@ -190,10 +190,12 @@ def test_split_long_block_character_fallback_keeps_configured_overlap(monkeypatc
         ),
         (
             [
-                {"text": "a " * 60},
-                {"text": "   "},  # eligible (len>0), 0 alnum tokens -> tied position
+                {"text": "a " * 50},
+                {"text": "   "},  # eligible (len>0), 0 alnum tokens -> tied at 50
                 {"text": "..."},  # same cumulative position; earlier anchor must win
-                {"text": "b " * 60},
+                {"text": "d " * 20},  # also at 50, before ideal (60)
+                {"text": "e"},  # at 70, equidistant on the right (tests <= tie-break)
+                {"text": "bb " * 49},  # not an anchor (>100 chars)
             ],
             "   ",
             True,

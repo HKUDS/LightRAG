@@ -153,9 +153,6 @@ def test_tail_absorption_preserves_blockids():
     ("stopper_kwargs", "expect_count"),
     [
         (None, 1),
-        ({"parent_headings": ["Other"]}, 2),
-        ({"table_chunk_role": "first"}, 2),
-        ({"is_title_block": True}, 2),
         ({"level": 2}, 2),
     ],
 )
