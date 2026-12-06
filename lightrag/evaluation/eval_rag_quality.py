@@ -54,7 +54,7 @@ from typing import Any, Dict, List
 
 import httpx
 from dotenv import load_dotenv
-from lightrag.utils import logger
+from lightrag.utils import get_env_value, logger
 
 # Suppress LangchainLLMWrapper deprecation warning
 # We use LangchainLLMWrapper for stability and compatibility with all RAGAS versions
@@ -222,8 +222,8 @@ class RAGEvaluator:
         llm_kwargs = {
             "model": eval_model,
             "api_key": eval_llm_api_key,
-            "max_retries": int(os.getenv("EVAL_LLM_MAX_RETRIES", "5")),
-            "request_timeout": int(os.getenv("EVAL_LLM_TIMEOUT", "180")),
+            "max_retries": get_env_value("EVAL_LLM_MAX_RETRIES", 5, int),
+            "request_timeout": get_env_value("EVAL_LLM_TIMEOUT", 180, int),
         }
         embedding_kwargs = {
             "model": eval_embedding_model,
@@ -312,7 +312,7 @@ class RAGEvaluator:
             logger.info("  • Embedding Endpoint:   OpenAI Official API")
 
         logger.info("Concurrency & Rate Limiting:")
-        query_top_k = int(os.getenv("EVAL_QUERY_TOP_K", "10"))
+        query_top_k = get_env_value("EVAL_QUERY_TOP_K", 10, int)
         logger.info("  • Query Top-K:          %s Entities/Relations", query_top_k)
         logger.info("  • LLM Max Retries:      %s", self.eval_max_retries)
         logger.info("  • LLM Timeout:          %s seconds", self.eval_timeout)
@@ -368,7 +368,7 @@ class RAGEvaluator:
                 "include_references": True,
                 "include_chunk_content": True,  # NEW: Request chunk content in references
                 "response_type": "Multiple Paragraphs",
-                "top_k": int(os.getenv("EVAL_QUERY_TOP_K", "10")),
+                "top_k": get_env_value("EVAL_QUERY_TOP_K", 10, int),
             }
 
             # Get API key from environment for authentication
@@ -622,7 +622,16 @@ class RAGEvaluator:
             List of evaluation results with metrics
         """
         # Get evaluation concurrency from environment (default to 2 for parallel evaluation)
-        max_async = int(os.getenv("EVAL_MAX_CONCURRENT", "2"))
+        max_async = get_env_value("EVAL_MAX_CONCURRENT", 2, int)
+        if max_async < 1:
+            # The semaphores below are sized from this value: 0 never admits a
+            # test case, so the run would hang without an error, and a negative
+            # value raises one that does not name the setting. Fail fast.
+            raise ValueError(
+                "EVAL_MAX_CONCURRENT must be >= 1 (a non-positive limit lets "
+                "no test case start, so the evaluation would never finish); "
+                f"got {max_async}"
+            )
 
         logger.info("%s", "=" * 70)
         logger.info("🚀 Starting RAGAS Evaluation of LightRAG System")

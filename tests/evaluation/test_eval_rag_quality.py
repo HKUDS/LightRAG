@@ -1,9 +1,11 @@
 import asyncio
 import builtins
+import functools
 import importlib.util
 import json
 from datetime import datetime
 
+import httpx
 import pandas as pd
 import pytest
 
@@ -326,3 +328,88 @@ async def test_run_completes_and_writes_valid_json_when_metrics_are_nan(
     assert names == sorted(
         f"{stem}{ext}" for stem in stems for ext in (".csv", ".json")
     )
+
+
+async def test_blank_numeric_settings_fall_back_to_their_defaults(
+    tmp_path, monkeypatch
+):
+    """A setting left present but empty (``KEY=`` in .env/Compose) is unset.
+
+    The four numeric settings were read with ``int(os.getenv(...))``, so a
+    blank one raised ValueError: three of them while the evaluator was built,
+    EVAL_MAX_CONCURRENT when the run started. The tests above bypass
+    ``__init__`` and stub ``generate_rag_response``, so only this one reads
+    all four.
+    """
+    for key in (
+        "EVAL_LLM_MAX_RETRIES",
+        "EVAL_LLM_TIMEOUT",
+        "EVAL_QUERY_TOP_K",
+        "EVAL_MAX_CONCURRENT",
+    ):
+        monkeypatch.setenv(key, "")
+    monkeypatch.setenv("EVAL_LLM_BINDING_API_KEY", "test-key")
+
+    llm_kwargs = {}
+    query_payloads = []
+
+    def fake_chat_openai(**kwargs):
+        llm_kwargs.update(kwargs)
+
+    def lightrag_api(request):
+        query_payloads.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={"response": "an answer", "references": [{"content": ["a context"]}]},
+        )
+
+    class _Results:
+        def to_pandas(self):
+            return pd.DataFrame([dict.fromkeys(_METRIC_COLUMNS, 0.5)])
+
+    _patch_ragas_stack(monkeypatch, lambda **kwargs: _Results())
+    monkeypatch.setattr(module, "RAGAS_AVAILABLE", True)
+    monkeypatch.setattr(module, "ChatOpenAI", fake_chat_openai, raising=False)
+    monkeypatch.setattr(
+        module, "OpenAIEmbeddings", lambda **kwargs: None, raising=False
+    )
+    monkeypatch.setattr(module, "LangchainLLMWrapper", lambda **kwargs: None)
+    # run() builds its own HTTP client: answer its requests in process.
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        functools.partial(
+            httpx.AsyncClient, transport=httpx.MockTransport(lightrag_api)
+        ),
+    )
+    # __init__ creates results/ next to the module: keep it out of the source tree.
+    monkeypatch.setattr(module, "__file__", str(tmp_path / "eval_rag_quality.py"))
+    dataset_path = tmp_path / "dataset.json"
+    dataset_path.write_text(
+        json.dumps({"test_cases": [{"question": "q", "ground_truth": "gt"}]}),
+        encoding="utf-8",
+    )
+
+    evaluator = RAGEvaluator(
+        test_dataset_path=dataset_path, rag_api_url="http://lightrag.test"
+    )
+    summary = await evaluator.run()
+
+    assert (llm_kwargs["max_retries"], llm_kwargs["request_timeout"]) == (5, 180)
+    assert [payload["top_k"] for payload in query_payloads] == [10]
+    assert summary["benchmark_stats"]["successful_tests"] == 1
+
+
+async def test_run_rejects_a_non_positive_eval_max_concurrent(monkeypatch):
+    """EVAL_MAX_CONCURRENT=0 must fail fast, not hang.
+
+    The value sizes the semaphores every test case waits on, so with 0 none
+    of them could start and run() never returned. The short ``wait_for`` is
+    what distinguishes "raised" from "hung".
+    """
+    monkeypatch.setenv("EVAL_MAX_CONCURRENT", "0")
+    evaluator = object.__new__(RAGEvaluator)
+    evaluator.test_cases = [{"question": "q", "ground_truth": "gt"}]
+
+    with pytest.raises(ValueError, match="EVAL_MAX_CONCURRENT must be >= 1"):
+        await asyncio.wait_for(evaluator.run(), timeout=5)
