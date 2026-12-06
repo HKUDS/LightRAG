@@ -318,7 +318,8 @@ DEFAULT_DOCX_SMART_ENNUM_BLACKLIST = (
 )
 # P3 caption prefixes: a paragraph starting with one of these + a numbering
 # shape is a figure/table caption, never a heading. Comma/pipe-separated.
-DEFAULT_DOCX_SMART_CAPTION_PREFIXES = "图,表,公式,Figure,Table,Fig.,Eq.,Chart"
+# Korean writes 표 / 그림, which are not the code points of 表 / 图.
+DEFAULT_DOCX_SMART_CAPTION_PREFIXES = "图,表,公式,Figure,Table,Fig.,Eq.,Chart,표,그림"
 # 公文版记 (imprint) ANCHORS: a paragraph opening with one of these + [：:]
 # (抄送：各区人民政府 / 主题词：经济 管理) starts a 版记 region. It is imprint
 # metadata — body, never a heading — and it vetoes title-block membership for
@@ -413,6 +414,14 @@ FULL_DOCS_FORMAT_LIGHTRAG = "lightrag"  # content in LightRAG Document files
 FULL_DOCS_FORMAT_PENDING_PARSE = (
     "pending_parse"  # file saved but not yet parsed; parse_native will read from disk
 )
+# full_docs rows created by ``ainsert_custom_chunks``. The caller owns the
+# segmentation, so the row stores the caller's chunks joined by
+# CUSTOM_CHUNK_SEPARATOR plus the fixed-token options that split them back
+# exactly. Only documents in this format accept a custom-chunk patch.
+FULL_DOCS_FORMAT_CUSTOM_CHUNKS = "custom_chunks"
+# Reserved separator between caller chunks in a custom-chunk document's
+# full_docs content. Chunk text containing it is rejected at ingress.
+CUSTOM_CHUNK_SEPARATOR = "<|CHUNK_SEP|>"
 # Marker prefix for full_docs.content when format=lightrag.
 # Per docs/FileProcessingPipeline.md, the content is "{{LRdoc}}" + a
 # leading summary of the parsed document so paginated APIs can show a real
@@ -605,6 +614,18 @@ DEFAULT_MAX_PENDING_DOCUMENTS = 0
 # reads — those are one storage round-trip each, so an oversized batch would
 # otherwise do all of them before being refused.
 DEFAULT_MAX_TEXTS_PER_REQUEST = 0
+
+# Ceiling on the text of ONE document, in UTF-8 bytes, checked on the parsed
+# body before chunking (``MAX_DOCUMENT_TEXT_BYTES``; ``0`` disables it). A
+# document is processed as one unit, so its tokenization, chunks and extracted
+# entities and relations are all in memory at once and grow with its text: a
+# single 40 MB text drove the chunker past 2 GB. Counted in bytes rather than
+# characters because a byte-level BPE token covers at least one byte, so the
+# byte count bounds the token count whatever the script; characters do not (a
+# CJK character is about two tokens). 5 MB is roughly 1.1M tokens of English
+# or 1.7M CJK characters, above any thousand-page document. This bounds TEXT,
+# not files: a large PDF of images parses into little text and is unaffected.
+DEFAULT_MAX_DOCUMENT_TEXT_BYTES = 5 * 1024 * 1024
 
 # Hard ceiling on the raw request body ANY route may receive, counted as it
 # streams through the ASGI ``receive`` channel. ``0`` disables every body limit,

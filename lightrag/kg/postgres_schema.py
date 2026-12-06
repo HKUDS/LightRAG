@@ -79,7 +79,7 @@ COMMON_TABLES = {
     },
     "LIGHTRAG_RELATION_CHUNKS": {
         **_ROW,
-        "id": "varchar:512",
+        "id": "varchar:1024",
         "chunk_ids": "jsonb",
         "count": "int4",
     },

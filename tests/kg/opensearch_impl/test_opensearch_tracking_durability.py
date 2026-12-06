@@ -22,6 +22,7 @@ from lightrag.kg.opensearch_impl import (
     OpenSearchReferencesIntactError,
 )
 from lightrag.kg.shared_storage import finalize_share_data, initialize_share_data
+from lightrag.utils import make_relation_chunk_key
 from lightrag.utils_graph import _persist_graph_updates
 
 pytestmark = pytest.mark.offline
@@ -52,9 +53,15 @@ def _locks_and_shared_storage():
     finalize_share_data()
 
 
+# A relation tracking key of two names at the 256-character cap: 517 bytes,
+# over OpenSearch's 512-byte document ``_id`` limit.
+LONG_KEY = make_relation_chunk_key("A" * 256, "B" * 256)
+
+
 class _FakeServer:
-    """A document map, and a bulk that applies every action or answers each
-    one with a retryable 429."""
+    """A document map, a bulk that applies every action or answers each one
+    with a retryable 429, and an mget. Like OpenSearch, it refuses an ``_id``
+    longer than 512 bytes with a 400."""
 
     def __init__(self):
         self.docs: dict[str, dict] = {}
@@ -64,6 +71,7 @@ class _FakeServer:
         self.client.indices = AsyncMock()
         self.client.indices.exists = AsyncMock(return_value=True)
         self.client.indices.get_mapping = AsyncMock(return_value={})
+        self.client.mget = AsyncMock(side_effect=self.mget)
 
     async def bulk(self, client, actions, **_):
         self.bulk_calls += 1
@@ -73,12 +81,40 @@ class _FakeServer:
                 {action["_op_type"]: {"_id": action["_id"], "status": 429}}
                 for action in actions
             ]
+        applied, failed = 0, []
         for action in actions:
-            if action["_op_type"] == "delete":
+            if len(action["_id"].encode()) > 512:
+                failed.append(
+                    {
+                        action["_op_type"]: {
+                            "_id": action["_id"],
+                            "status": 400,
+                            "error": {"type": "action_request_validation_exception"},
+                        }
+                    }
+                )
+            elif action["_op_type"] == "delete":
                 self.docs.pop(action["_id"], None)
+                applied += 1
             else:
                 self.docs[action["_id"]] = dict(action["script"]["params"]["doc"])
-        return len(actions), []
+                applied += 1
+        return applied, failed
+
+    async def mget(self, index=None, body=None, **kwargs):
+        with_source = kwargs.get("_source", True) is not False
+        docs = []
+        for doc_id in body["ids"]:
+            doc = self.docs.get(doc_id)
+            item = {"_id": doc_id, "found": doc is not None}
+            if doc is not None and with_source:
+                item["_source"] = dict(doc)
+            docs.append(item)
+        return {"docs": docs}
+
+    def stored(self, key: str) -> dict:
+        """The row stored for ``key``, whatever ``_id`` it was stored under."""
+        return next(d for d in self.docs.values() if d.get("__mirrored_id") == key)
 
 
 class _RecordingGraph:
@@ -105,7 +141,8 @@ async def _tracking_storage(server: _FakeServer) -> OpenSearchKVStorage:
     return storage
 
 
-async def test_a_retained_tracking_write_fails_the_commit_and_is_discarded():
+@pytest.mark.parametrize("key", ["Foo", LONG_KEY], ids=["short", "over_512_bytes"])
+async def test_a_retained_tracking_write_fails_the_commit_and_is_discarded(key):
     server = _FakeServer()
     storage = await _tracking_storage(server)
     graph = _RecordingGraph()
@@ -113,7 +150,7 @@ async def test_a_retained_tracking_write_fails_the_commit_and_is_discarded():
         "lightrag.kg.opensearch_impl.helpers.async_bulk", side_effect=server.bulk
     ):
         server.rate_limited = True
-        await storage.upsert({"Foo": {"chunk_ids": ["old", "custom"], "count": 2}})
+        await storage.upsert({key: {"chunk_ids": ["old", "custom"], "count": 2}})
         with pytest.raises(RuntimeError, match="not made durable"):
             await _persist_graph_updates(
                 entity_chunks_storage=storage,
@@ -128,10 +165,43 @@ async def test_a_retained_tracking_write_fails_the_commit_and_is_discarded():
 
         # The discarded row can no longer land over a later commit.
         server.rate_limited = False
-        server.docs["Foo"] = {"chunk_ids": ["old", "document"], "count": 2}
+        peer = await _tracking_storage(server)
+        await peer.upsert({key: {"chunk_ids": ["old", "document"], "count": 2}})
+        await peer.index_done_callback()
         await storage.index_done_callback()
 
-    assert server.docs["Foo"]["chunk_ids"] == ["old", "document"]
+    assert server.stored(key)["chunk_ids"] == ["old", "document"]
+
+
+async def test_a_tracking_key_longer_than_an_opensearch_id_round_trips():
+    """The key is stored under a hash of itself and read back by key; a key
+    within the limit keeps its own ``_id``, as rows written earlier do."""
+    server = _FakeServer()
+    storage = await _tracking_storage(server)
+    with patch(
+        "lightrag.kg.opensearch_impl.helpers.async_bulk", side_effect=server.bulk
+    ):
+        await storage.upsert(
+            {
+                LONG_KEY: {"chunk_ids": ["c1"], "count": 1},
+                "Foo": {"chunk_ids": ["c2"], "count": 1},
+            }
+        )
+        await storage.index_done_callback()
+
+        reader = await _tracking_storage(server)  # nothing buffered
+        assert (await reader.get_by_id(LONG_KEY))["chunk_ids"] == ["c1"]
+        assert (await reader.get_by_id_strict(LONG_KEY))["_id"] == LONG_KEY
+        rows = await reader.get_by_ids([LONG_KEY, "missing", "Foo"])
+        assert [r and r["_id"] for r in rows] == [LONG_KEY, None, "Foo"]
+        assert await reader.filter_keys({LONG_KEY, "missing"}) == {"missing"}
+        assert "Foo" in server.docs
+        assert all(len(doc_id.encode()) <= 512 for doc_id in server.docs)
+
+        await reader.delete([LONG_KEY])
+        await reader.index_done_callback()
+        assert await reader.get_by_id(LONG_KEY) is None
+    assert set(server.docs) == {"Foo"}
 
 
 async def test_a_tracking_write_that_lands_commits_the_graph():

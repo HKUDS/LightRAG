@@ -54,6 +54,7 @@ from lightrag.constants import (
 )
 from lightrag.exceptions import (
     ChunkBlockMatchError,
+    DocumentTextTooLargeError,
     MultimodalAnalysisError,
     PipelineCancelledException,
     PipelineRecoveryRequiredError,
@@ -164,6 +165,7 @@ from lightrag.utils_pipeline import (
     resolve_doc_status_parse_engine,
     SIDECAR_LOCATION_UNKNOWN,
     source_candidate_set_lock,
+    document_text_bytes_over_limit,
     strip_lightrag_doc_prefix,
 )
 
@@ -5154,6 +5156,19 @@ class _PipelineMixin:
                     (content_data or {}).get("parse_format"),
                 )
 
+                # Bound one document's memory before anything tokenizes it:
+                # chunking, chunks and extracted entities/relations all grow
+                # with the text and are held at once. Before the stale-
+                # extraction purge, so a refused resume keeps what it had.
+                text_bytes = document_text_bytes_over_limit(
+                    content if isinstance(content, str) else "",
+                    self.max_document_text_bytes,
+                )
+                if text_bytes is not None:
+                    raise DocumentTextTooLargeError(
+                        text_bytes, self.max_document_text_bytes
+                    )
+
                 # Decode per-document processing options once; later stages
                 # (multimodal hook / KG extraction) re-read them from
                 # full_docs as well.
@@ -5911,8 +5926,12 @@ class _PipelineMixin:
                     # upsert, so writing PROCESSED first opens a crash window
                     # where the status is durable but the graph/vector/chunk
                     # data is not — a false PROCESSED that recovery can never
-                    # detect (status is the commit record).
-                    await self._insert_done()
+                    # detect (status is the commit record). A transient
+                    # failure (timeout, throttling 429, 5xx) is re-flushed in
+                    # place first, so a quota window does not abort the batch.
+                    await self._insert_done_retrying_transient(
+                        ctx.pipeline_status, ctx.pipeline_status_lock
+                    )
                     # A tracking write the flush kept after a transient failure
                     # would land after busy is released, over a newer commit.
                     # Re-flushed here, else the batch aborts like a raised flush.

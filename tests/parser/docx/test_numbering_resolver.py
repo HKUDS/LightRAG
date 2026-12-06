@@ -605,14 +605,40 @@ def test_provenance_is_none_when_nothing_renders() -> None:
         pytest.param(
             ("decimal", "ganada"), (1, 2), "%1.%2", "1.나", None, None, id="no-shadow"
         ),
+        # A dotted Hangul letter label reads as lowerLetter.
+        pytest.param(
+            ("decimal", "ganada"),
+            (1, 3),
+            "%2.",
+            "다.",
+            "c.",
+            ("EnAlpha", 3),
+            id="letter-dotted",
+        ),
+        # Parenthesized Hangul letters would share 1)'s style key: unshadowed.
+        pytest.param(
+            ("decimal", "ganada"), (1, 1), "%2)", "가)", None, None, id="letter-paren"
+        ),
+        # Past lowerLetter's 78 the shadow would degrade to decimal "79.".
+        pytest.param(
+            ("decimal", "chosung"),
+            (1, 79),
+            "%2.",
+            "ㅈ.",
+            None,
+            None,
+            id="letter-past-domain",
+        ),
     ],
 )
 def test_shadow_label_classifies_like_the_decimal_fallback(
     fmts, starts, lvl_text, label, shadow, classified
 ) -> None:
-    """SHADOW_DECIMAL_FORMATS placeholders render Word's label for the text
-    and decimal for the smart pass, across every template shape. The carried
-    numFmt stays the label's own, as it was when these rendered decimal."""
+    """Shadowed placeholders render Word's label for the text and the
+    smart pass's rendering beside it: decimal for SHADOW_DECIMAL_FORMATS
+    across every template shape, lowerLetter for a dotted
+    SHADOW_LETTER_FORMATS label only. The carried numFmt stays the label's
+    own, as it was when these rendered decimal."""
     hidden = fmts[0] == "hidden"
     r = _bare_resolver(
         {
@@ -638,6 +664,27 @@ def test_shadow_label_classifies_like_the_decimal_fallback(
         return
     cls = classify_numbering(f"{shadow} Heading", numbering_format=r.last_label_format)
     assert (cls.style_key, cls.ordinal) == classified
+
+
+def test_letter_shadow_source_names_the_shadowed_list_level() -> None:
+    """The letter series a label joins is the list level of the placeholder
+    it renders, not the paragraph's own level: an ilvl-1 "%1." label is
+    level 0's series. Other labels carry no source."""
+    levels = {
+        0: {"start": 1, "numFmt": "ganada", "lvlText": "%1.", "isLgl": False},
+        1: {"start": 1, "numFmt": "ganada", "lvlText": "%2.", "isLgl": False},
+        2: {"start": 1, "numFmt": "ganada", "lvlText": "%1.", "isLgl": False},
+        3: {"start": 1, "numFmt": "decimal", "lvlText": "%4.", "isLgl": False},
+    }
+    r = _bare_resolver(levels)
+    sources = []
+    for ilvl in (0, 1, 2, 3):
+        r.get_label(_para(num_id="100", ilvl=ilvl))
+        sources.append(r.last_letter_shadow_source)
+    r.get_label(_para())
+
+    assert sources == [("10", 0), ("10", 1), ("10", 0), None]
+    assert r.last_letter_shadow_source is None
 
 
 # The counting families all render 一/二/十/十一/… — [MS-DOCX] gives

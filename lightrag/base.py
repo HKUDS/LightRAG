@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from enum import Enum
 import os
 from dotenv import load_dotenv
@@ -21,6 +23,7 @@ from typing import (
 from .utils import EmbeddingFunc, get_env_value, logger
 from .types import KnowledgeGraph
 from .exceptions import (
+    PendingEmbeddingError,
     StorageCapabilityError,
     StorageRecordNotFoundError,
 )
@@ -85,6 +88,7 @@ class TextChunkSchema(TypedDict):
 
 
 T = TypeVar("T")
+_PendingT = TypeVar("_PendingT")
 
 
 @dataclass
@@ -363,6 +367,96 @@ class BaseVectorStorage(StorageNameSpace, ABC):
                 "embedding_func is required for vector storage. "
                 "Please provide a valid EmbeddingFunc instance."
             )
+
+    async def _embed_pending_batches(
+        self,
+        items: Sequence[_PendingT],
+        contents: Sequence[str],
+        store_batch: Callable[[Sequence[_PendingT], Any], None],
+    ) -> None:
+        """Embed a flush's pending ``contents`` and hand each batch to ``store_batch``.
+
+        For the deferred-embedding flush of a vector backend. ``contents[i]``
+        is ``items[i]``'s text; the batches are ``embedding_batch_num`` long
+        (``self._max_batch_size``) and run concurrently. ``store_batch``
+        receives a batch's items with their vectors, one row each, and caches
+        them on the pending docs.
+
+        Rules for the caller:
+
+        * A batch that succeeds is stored even when another one fails, so the
+          next flush of the same buffer embeds only what is still missing.
+          Then ``PendingEmbeddingError`` is raised from the first failure (a
+          ``BaseException`` such as cancellation is raised as is): the flush
+          still fails, nothing is written to the store, and the buffer stays
+          intact, so the flush may be re-run. A cached vector is valid for its pending
+          doc's content only; ``upsert`` replacing the doc drops it.
+        * A batch whose vector count does not match its texts is a failure
+          (``RuntimeError``) and is not stored.
+        * Store nothing but the vectors: the store write comes after this
+          returns, and only if it returns.
+        * ``store_batch`` is synchronous: it only converts and caches. This
+          helper yields to the event loop after every stored batch, so a
+          large flush stays cooperative without a counter in each backend.
+
+        See *Deferred-embedding protocol* in
+        ``docs/design/FileBackedSnapshotContract.md``.
+        """
+        batch_size = self._max_batch_size
+        batches = [
+            (items[i : i + batch_size], contents[i : i + batch_size])
+            for i in range(0, len(contents), batch_size)
+        ]
+        logger.info(
+            f"[{self.workspace}] {self.namespace} flush: embedding "
+            f"{len(contents)} vectors in {len(batches)} batch(es) "
+            f"(batch_num={batch_size})"
+        )
+        # return_exceptions: wait for every batch, so a failed one neither
+        # discards the vectors the others bought nor leaves them running
+        # detached after the flush has failed.
+        results = await asyncio.gather(
+            *[
+                self.embedding_func(batch_contents, context="document")
+                for _, batch_contents in batches
+            ],
+            return_exceptions=True,
+        )
+        failures: list[BaseException] = []
+        stored = 0
+        for (batch_items, batch_contents), result in zip(batches, results):
+            if isinstance(result, BaseException):
+                failures.append(result)
+                continue
+            if len(result) != len(batch_contents):
+                failures.append(
+                    RuntimeError(
+                        f"[{self.workspace}] Embedding count mismatch: expected "
+                        f"{len(batch_contents)}, got {len(result)}"
+                    )
+                )
+                continue
+            store_batch(batch_items, result)
+            stored += len(batch_items)
+            # The only yield of the conversion: one per batch, so a large
+            # flush never holds the event loop for more than one batch.
+            await asyncio.sleep(0)
+        if not failures:
+            return
+        logger.error(
+            f"[{self.workspace}] Error embedding pending vector ops "
+            f"(upserts={len(contents)}, {stored} embedded and kept for the "
+            f"next flush): {failures[0]}"
+        )
+        # A cancellation or interpreter exit outranks a provider error.
+        for failure in failures:
+            if not isinstance(failure, Exception):
+                raise failure
+        raise PendingEmbeddingError(
+            f"[{self.workspace}] {self.namespace}: {len(failures)} of "
+            f"{len(batches)} embedding batch(es) failed: {failures[0]}",
+            tuple(failures),
+        ) from failures[0]
 
     @staticmethod
     def _collection_suffix_for(model_name: Any, embedding_dim: Any) -> str | None:

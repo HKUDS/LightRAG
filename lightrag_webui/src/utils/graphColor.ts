@@ -39,7 +39,7 @@ const TYPE_SYNONYMS: Record<string, string> = Object.assign(Object.create(null),
   法律: 'concept',
   法律条款: 'concept',
   条文: 'concept',
-  政策: 'policy',
+  政策: 'concept',
   疾病: 'concept',
 
   method: 'method',
@@ -64,8 +64,8 @@ const TYPE_SYNONYMS: Record<string, string> = Object.assign(Object.create(null),
   arms: 'artifact',
   人工制品: 'artifact',
   人造物品: 'artifact',
-  技术: 'technology',
-  科技: 'technology',
+  技术: 'artifact',
+  科技: 'artifact',
   产品: 'artifact',
   设备: 'artifact',
   装备: 'artifact',
@@ -199,7 +199,10 @@ export const resolveNodeColor = (
   // 'unknown' for empty/non-string values.
   const normalizedType =
     typeof nodeType === 'string' && nodeType ? nodeType.toLowerCase() : 'unknown'
-  const standardType = TYPE_SYNONYMS[normalizedType]
+  // Look synonyms up without whitespace, as the Legend does with the label key
+  // and LLM extraction does with the stored type: a type kept verbatim (custom
+  // KG, manual edit) such as ' Equipment ' must resolve like 'equipment'.
+  const standardType = TYPE_SYNONYMS[normalizedType.replace(/\s+/g, '')]
   const cacheKey = standardType || normalizedType
 
   if (typeColorMap.has(cacheKey)) {

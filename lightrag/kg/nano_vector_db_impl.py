@@ -783,39 +783,16 @@ class NanoVectorDBStorage(BaseVectorStorage):
         ]
 
         if to_embed:
-            contents = [pdoc.record["content"] for _, pdoc in to_embed]
-            batches = [
-                contents[i : i + self._max_batch_size]
-                for i in range(0, len(contents), self._max_batch_size)
-            ]
-            logger.info(
-                f"[{self.workspace}] {self.namespace} flush: embedding "
-                f"{len(to_embed)} vectors in {len(batches)} batch(es) "
-                f"(batch_num={self._max_batch_size})"
+
+            def _store(batch, vectors) -> None:
+                for (_, pdoc), embedding in zip(batch, vectors):
+                    pdoc.vector = embedding
+
+            await self._embed_pending_batches(
+                to_embed,
+                [pdoc.record["content"] for _, pdoc in to_embed],
+                _store,
             )
-            try:
-                embeddings_list = await asyncio.gather(
-                    *[
-                        self.embedding_func(batch, context="document")
-                        for batch in batches
-                    ]
-                )
-            except Exception as e:
-                logger.error(
-                    f"[{self.workspace}] Error embedding pending vector ops "
-                    f"(upserts={len(to_embed)}): {e}"
-                )
-                raise
-            embeddings = np.concatenate(embeddings_list)
-            if len(embeddings) != len(to_embed):
-                # Explicit raise (not a log): a mismatch would mis-pair vectors
-                # with records. Keep pending intact so the next flush retries.
-                raise RuntimeError(
-                    f"[{self.workspace}] embedding is not 1-1 with pending data, "
-                    f"{len(embeddings)} != {len(to_embed)}"
-                )
-            for (_, pdoc), embedding in zip(to_embed, embeddings):
-                pdoc.vector = embedding
 
         list_data = []
         for _, pdoc in pending_items:

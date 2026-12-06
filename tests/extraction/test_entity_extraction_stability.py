@@ -448,6 +448,13 @@ def test_text_continue_prompt_requires_relation_prefix_for_corrections():
         "whose source and target entities are both included in this response"
         not in prompt
     )
+    # The system prompt goes out with this prompt on the gleaning call, so its
+    # relationship-scope rule must carry the same cross-pass exception.
+    assert (
+        "both included in the selected entity rows for this response, or were "
+        "already extracted correctly in the previous response"
+        in PROMPTS["entity_extraction_system_prompt"]
+    )
 
 
 @pytest.mark.offline
@@ -574,6 +581,12 @@ def test_json_continue_prompt_includes_quantity_limits():
     assert (
         "may reference entities already extracted correctly in the previous response"
         in prompt
+    )
+    # Same cross-pass exception in the system prompt sent alongside it.
+    assert (
+        "both included in the selected `entities` list for this response, or "
+        "were already extracted correctly in the previous response"
+        in PROMPTS["entity_extraction_json_system_prompt"]
     )
 
 

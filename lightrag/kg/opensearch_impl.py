@@ -411,6 +411,37 @@ async def _run_chunked_async_bulk(
 # ``tests/kg/opensearch_impl/test_opensearch_kv_create_time_integration.py``
 # pins the two normalizations to the same answers.
 _KV_CREATE_TIME_SENTINEL = "__lightrag_kv_new"
+
+# OpenSearch refuses a document ``_id`` longer than 512 bytes. A KV key that
+# long -- a relation tracking key ``<src><SEP><tgt>`` of two names near the
+# entity-name cap -- is stored under a hash of itself, and the key stays in
+# ``__mirrored_id``, which every row carries anyway. Shorter keys keep their
+# own value as ``_id``, so rows written before this mapping read back
+# unchanged; a longer key could never be written before, so nothing needs
+# migrating. Accepted residues: a key that itself spells the prefix plus the
+# SHA-256 of a longer key would share that key's row (no key LightRAG writes
+# has that shape); and after a downgrade an older release lists a hashed row
+# under its ``_id`` instead of its key -- only rows that release could never
+# have written itself.
+_KV_MAX_ID_BYTES = 512
+_KV_HASHED_ID_PREFIX = "__lightrag_sha256_key:"
+
+
+def _kv_doc_id(key: str) -> str:
+    """The OpenSearch ``_id`` a KV key is stored under."""
+    encoded = key.encode("utf-8")
+    if len(encoded) <= _KV_MAX_ID_BYTES:
+        return key
+    return _KV_HASHED_ID_PREFIX + hashlib.sha256(encoded).hexdigest()
+
+
+def _kv_key_of_hit(hit: dict[str, Any]) -> Any:
+    """The KV key of a search hit: ``__mirrored_id`` when the hit carries it."""
+    source = hit.get("_source") or {}
+    key = source.get("__mirrored_id")
+    return key if isinstance(key, str) else hit.get("_id")
+
+
 _KV_UPSERT_SCRIPT_SOURCE = (
     "def prev = ctx._source.create_time;"
     f" boolean isNew = ctx._source.{_KV_CREATE_TIME_SENTINEL} == true;"
@@ -1398,12 +1429,14 @@ class OpenSearchKVStorage(BaseKVStorage):
             if not self._index_ready:
                 return None
         try:
-            response = await _mget_optional_doc(self.client, self._index_name, id)
+            response = await _mget_optional_doc(
+                self.client, self._index_name, _kv_doc_id(id)
+            )
             if response is None:
                 return None
             doc = response["_source"]
             doc.pop("__mirrored_id", None)
-            doc["_id"] = response["_id"]
+            doc["_id"] = id
             doc.setdefault("create_time", 0)
             doc.setdefault("update_time", 0)
             return doc
@@ -1451,7 +1484,9 @@ class OpenSearchKVStorage(BaseKVStorage):
                     f"absence of '{id}' (strict point read)"
                 )
         try:
-            response = await _mget_optional_doc(self.client, self._index_name, id)
+            response = await _mget_optional_doc(
+                self.client, self._index_name, _kv_doc_id(id)
+            )
         except OpenSearchException as e:
             if _is_missing_index_error(e):
                 self._mark_index_missing()
@@ -1468,7 +1503,7 @@ class OpenSearchKVStorage(BaseKVStorage):
             return None
         doc = response["_source"]
         doc.pop("__mirrored_id", None)
-        doc["_id"] = response["_id"]
+        doc["_id"] = id
         doc.setdefault("create_time", 0)
         doc.setdefault("update_time", 0)
         return doc
@@ -1500,7 +1535,8 @@ class OpenSearchKVStorage(BaseKVStorage):
         if remaining and index_ready:
             try:
                 response = await self.client.mget(
-                    index=self._index_name, body={"ids": remaining}
+                    index=self._index_name,
+                    body={"ids": [_kv_doc_id(doc_id) for doc_id in remaining]},
                 )
                 docs = response.get("docs")
                 if not isinstance(docs, list) or len(docs) != len(remaining):
@@ -1515,12 +1551,12 @@ class OpenSearchKVStorage(BaseKVStorage):
                 # verifies each _id so a reordered/duplicated response raises
                 # rather than silently mislabelling an id as absent.
                 for requested_id, item in zip(remaining, docs):
-                    interpreted = _interpret_mget_item(item, requested_id)
+                    interpreted = _interpret_mget_item(item, _kv_doc_id(requested_id))
                     if interpreted is None:
                         continue
                     data = interpreted["_source"]
                     data.pop("__mirrored_id", None)
-                    data["_id"] = interpreted["_id"]
+                    data["_id"] = requested_id
                     data.setdefault("create_time", 0)
                     data.setdefault("update_time", 0)
                     doc_map[requested_id] = data
@@ -1563,7 +1599,7 @@ class OpenSearchKVStorage(BaseKVStorage):
         try:
             response = await self.client.mget(
                 index=self._index_name,
-                body={"ids": to_check},
+                body={"ids": [_kv_doc_id(key) for key in to_check]},
                 _source=False,
             )
             docs = response.get("docs")
@@ -1580,7 +1616,9 @@ class OpenSearchKVStorage(BaseKVStorage):
             existing_on_server = {
                 requested_id
                 for requested_id, item in zip(to_check, docs)
-                if _interpret_mget_item(item, requested_id, require_source=False)
+                if _interpret_mget_item(
+                    item, _kv_doc_id(requested_id), require_source=False
+                )
                 is not None
             }
             return (keys - pending_upserts) - existing_on_server
@@ -1762,7 +1800,7 @@ class OpenSearchKVStorage(BaseKVStorage):
                 {
                     "_op_type": "delete",
                     "_index": self._index_name,
-                    "_id": doc_id,
+                    "_id": _kv_doc_id(doc_id),
                 }
                 for doc_id in pending_deletes
             ]
@@ -1773,7 +1811,7 @@ class OpenSearchKVStorage(BaseKVStorage):
                 {
                     "_op_type": "update",
                     "_index": self._index_name,
-                    "_id": doc_id,
+                    "_id": _kv_doc_id(doc_id),
                     "retry_on_conflict": _KV_UPSERT_RETRY_ON_CONFLICT,
                     "scripted_upsert": True,
                     "upsert": dict(_KV_UPSERT_ACTION_UPSERT),
@@ -1831,6 +1869,14 @@ class OpenSearchKVStorage(BaseKVStorage):
 
             retryable_ids, non_retryable_ops = _extract_bulk_failed_ids(failed)
             non_retryable_ids = {op.doc_id for op in non_retryable_ops}
+            # The bulk reports OpenSearch ``_id``s; the buffers are keyed by
+            # KV key, which differs for a key stored under its hash.
+            key_of_doc_id = {
+                _kv_doc_id(key): key for key in (*pending_upserts, *pending_deletes)
+            }
+            retryable_ids = {
+                key_of_doc_id.get(doc_id, doc_id) for doc_id in retryable_ids
+            }
 
             # Keep ONLY retryable ops buffered for the next flush. Successful
             # ops are popped; non-retryable (permanent 4xx) ops are dropped
@@ -2140,7 +2186,7 @@ class OpenSearchKVStorage(BaseKVStorage):
         seen_pending: set[str] = set()
         async for hits in self._iter_raw_docs(batch_size=max(1, int(page_size))):
             for hit in hits:
-                doc_id = hit.get("_id")
+                doc_id = _kv_key_of_hit(hit)
                 if doc_id is None or doc_id in deleted:
                     continue
                 if doc_id in pending:
@@ -7500,46 +7546,16 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
                 if pending_doc.vector is None
             ]
             if docs_to_embed:
-                contents = [pending_doc.content for _, pending_doc in docs_to_embed]
-                batches = [
-                    contents[i : i + self._max_batch_size]
-                    for i in range(0, len(contents), self._max_batch_size)
-                ]
-                # TEMP diagnostic (remove later): confirm deferred batching is
-                # actually coalescing per-id upserts. defer working -> docs >>
-                # batches; eager/per-id -> docs == batches == 1 every flush.
-                logger.info(
-                    f"[{self.workspace}] {self.namespace} flush: embedding "
-                    f"{len(docs_to_embed)} vectors in {len(batches)} batch(es) "
-                    f"(batch_num={self._max_batch_size})"
+
+                def _store(batch, vectors) -> None:
+                    for (_, pending_doc), embedding in zip(batch, vectors):
+                        pending_doc.vector = embedding.tolist()
+
+                await self._embed_pending_batches(
+                    docs_to_embed,
+                    [pending_doc.content for _, pending_doc in docs_to_embed],
+                    _store,
                 )
-                try:
-                    embeddings_list = await asyncio.gather(
-                        *[
-                            self.embedding_func(batch, context="document")
-                            for batch in batches
-                        ]
-                    )
-                except Exception as e:
-                    logger.error(
-                        f"[{self.workspace}] Error embedding pending vector ops "
-                        f"(upserts={len(docs_to_embed)}): {e}"
-                    )
-                    raise
-                embeddings = np.concatenate(embeddings_list)
-                # Explicit check (not assert): a count mismatch would silently
-                # truncate via zip() under `python -O`, mis-pairing vectors with
-                # docs. Raise instead so buffers stay intact for the next flush.
-                if len(embeddings) != len(docs_to_embed):
-                    raise RuntimeError(
-                        f"[{self.workspace}] Embedding count mismatch: expected "
-                        f"{len(docs_to_embed)}, got {len(embeddings)}"
-                    )
-                for i, ((_, pending_doc), embedding) in enumerate(
-                    zip(docs_to_embed, embeddings), start=1
-                ):
-                    pending_doc.vector = embedding.tolist()
-                    await _cooperative_yield(i)
 
             # Deletes and upserts go as separate async_bulk requests so the
             # delete record-count cap can differ from the upsert cap (mirrors
