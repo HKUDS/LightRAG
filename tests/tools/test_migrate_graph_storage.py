@@ -1034,7 +1034,6 @@ class TestResolvedWorkspace:
     @pytest.mark.parametrize(
         "requested, resolved, error",
         [
-            (("test", "prod"), ("test", "prod"), None),  # sides differ on purpose
             (("", "prod"), ("", "prod"), None),  # unnamed source on its default
             (("test", "prod"), ("test", "production"), "requested target"),
             (("test", "prod"), ("other", "prod"), "requested source"),
@@ -1043,7 +1042,6 @@ class TestResolvedWorkspace:
             (("teamA", ""), ("teamA", "prod"), "no target workspace"),
         ],
         ids=[
-            "named-differ",
             "unnamed-source",
             "target-overridden",
             "source-overridden",
@@ -1057,6 +1055,8 @@ class TestResolvedWorkspace:
         # an env or config.ini override that moved a side is still refused.
         # Considered test_backend_default_workspace_names_match: it pins the
         # same-workspace rule, which this mode deliberately does not apply.
+        # Accepting two named sides that differ is pinned end to end by
+        # test_apply_performs_migration_and_exits_zero[per-side].
         source = NetworkXStorage([], [], workspace=resolved[0])
         target = Neo4JStorage([], [], workspace=resolved[1])
         if error is None:

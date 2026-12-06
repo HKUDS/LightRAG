@@ -152,11 +152,12 @@ differently, name each side instead: `--source-workspace` and
 `--target-workspace` default to `--workspace`, and naming either one lets the
 sides differ. Each side gets the same protection as `--workspace`: an
 environment or `config.ini` override is refused before any connection, and each
-backend must resolve to the workspace named for it. A side you do not name means
-that backend's default workspace (`""` on NetworkX, `"base"` on Neo4j,
-`"default"` on PostgreSQL): with the sides allowed to differ, nothing else would
-stop an environment override from moving it, and `--force-empty-target` would
-then drop a target the run never named. The report shows both
+backend must resolve to the workspace named for it. A side left empty (neither
+its own flag nor `--workspace`, whose default is the `WORKSPACE` environment
+variable, names a workspace) means that backend's default workspace (`""` on
+NetworkX, `"base"` on Neo4j, `"default"` on PostgreSQL): with the sides allowed
+to differ, nothing else would stop an environment override from moving it, and
+`--force-empty-target` would then drop a target the run never named. The report shows both
 (`source_workspace` and `workspace`, the target's). For example, a NetworkX
 test graph on the default workspace into a Neo4j deployment that runs with
 `NEO4J_WORKSPACE=prod`:

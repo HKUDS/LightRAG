@@ -1153,9 +1153,10 @@ def _run_side_prechecks(
     on either side before any connection is opened. A refusal names the side:
     the PostgreSQL pair shares one check for both.
 
-    In a per-side run an unnamed side must land on its backend's default
-    (``_check_resolved_side_workspaces``), so it is prechecked against that
-    default rather than ``""``: an env override moving it is then refused
+    In a per-side run a side whose workspace is empty (neither its own flag
+    nor ``--workspace`` / ``WORKSPACE`` names one) must land on its backend's
+    default (``_check_resolved_side_workspaces``), so it is prechecked against
+    that default rather than ``""``: an env override moving it is then refused
     before ``initialize()`` runs in the overriding workspace.
     """
     seen: set[tuple[Any, str]] = set()
@@ -1172,9 +1173,10 @@ def _run_side_prechecks(
         except MigrationPreconditionError as exc:
             if unnamed:
                 raise MigrationPreconditionError(
-                    f"{side} side: no {side} workspace was named, so its "
-                    f"default {default!r} was expected; {exc}. Name it with "
-                    f"--{side}-workspace"
+                    f"{side} side: no {side} workspace was named (neither "
+                    f"--{side}-workspace nor --workspace / WORKSPACE), so the "
+                    f"backend default {default!r} was checked: {exc}. Name the "
+                    f"{side} workspace with --{side}-workspace"
                 ) from exc
             raise MigrationPreconditionError(f"{side} side: {exc}") from exc
 
@@ -1231,10 +1233,11 @@ def _check_resolved_side_workspaces(
     override that moved a side away from its named workspace is still
     refused.
 
-    A side left unnamed means its backend's DEFAULT workspace here, not "any":
-    with the same-workspace rule off, nothing else would stop an env override
-    from moving it, and ``--force-empty-target`` would then drop a target
-    slice the operator never named.
+    A side whose requested workspace is empty (neither its own flag nor
+    ``--workspace`` / ``WORKSPACE`` named one) means its backend's DEFAULT
+    workspace here, not "any": with the same-workspace rule off, nothing else
+    would stop an env override from moving it, and ``--force-empty-target``
+    would then drop a target slice the operator never named.
     """
     for side, requested, storage in (
         ("source", source_requested, source),
@@ -1251,7 +1254,8 @@ def _check_resolved_side_workspaces(
         default = _DEFAULT_WORKSPACE.get(type(storage).__name__)
         if not requested and default is not None and resolved != default:
             raise MigrationPreconditionError(
-                f"no {side} workspace was named, so its default {default!r} was "
+                f"no {side} workspace was named (neither --{side}-workspace nor "
+                f"--workspace / WORKSPACE), so its default {default!r} was "
                 f"expected, but the {side} backend resolved to {resolved!r} (an "
                 "environment or config.ini workspace); name it with "
                 f"--{side}-workspace to migrate {'from' if side == 'source' else 'into'} it"
