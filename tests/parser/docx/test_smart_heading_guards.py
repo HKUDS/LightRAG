@@ -223,6 +223,34 @@ def test_mln_ner_veto_quantity_escape(monkeypatch) -> None:
     assert classify_numbering("7.2.1% 增长率") is None
 
 
+@pytest.mark.parametrize(
+    ("text", "style_key", "label"),
+    [
+        # Spaced Korean dot date: EnNum, and the DATE spaCy gives it is
+        # exactly what the EnNum dot-ordinal carve-out would lift.
+        pytest.param(
+            "2026. 12. 4. 정책협의회를 개최하였다.", "EnNum", "DATE", id="ko-spaced"
+        ),
+        # Unspaced Korean dot date: MultiLevelNum with no entity at all.
+        pytest.param(
+            "2026.3.15. 기본계획 수립", "MultiLevelNum", None, id="ko-unspaced"
+        ),
+        # Chinese date with no day dot: MultiLevelNum tagged CARDINAL.
+        pytest.param("2026.12.04 召开会议", "MultiLevelNum", "CARDINAL", id="zh"),
+    ],
+)
+def test_dot_date_vetoes_numbering(monkeypatch, text, style_key, label) -> None:
+    """A dot date (year, dot, month, dot) is never a list ordinal, whatever
+    the NER says of it. The label is the one the real pipeline returns,
+    forced so this runs without models."""
+    from lightrag.parser.docx.smart_heading import guardrails, nlp
+
+    monkeypatch.setattr(nlp, "leading_entity_label", lambda _t: label)
+    cls = classify_numbering(text)
+    assert cls is not None and cls.style_key == style_key
+    assert guardrails.numbering_homophone_reason(cls, text) == "homophone_dot_date"
+
+
 @requires_models
 def test_mln_section_number_quantity_not_vetoed_real_spacy() -> None:
     """Real-world: the 公文 headings whose double-space form spaCy tags

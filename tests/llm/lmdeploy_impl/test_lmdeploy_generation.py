@@ -4,6 +4,7 @@
 it used to be overwritten to True on lmdeploy >= 0.6.0.
 """
 
+import logging
 import warnings
 from types import SimpleNamespace
 
@@ -18,42 +19,63 @@ _DEFAULT_GEN_CONFIG = {"skip_special_tokens": True, "max_new_tokens": 512}
 
 
 @pytest.mark.parametrize(
-    ("call_kwargs", "expected_gen_config", "expected_warnings"),
+    ("call_kwargs", "expected_gen_config", "expected_warnings", "expected_log"),
     [
-        pytest.param({}, {"do_sample": False}, [], id="defaults"),
+        pytest.param({}, {"do_sample": False}, [], None, id="defaults"),
         pytest.param(
-            {"do_sample": True}, {"do_sample": True}, [], id="do-sample-forwarded"
+            {"do_sample": True},
+            {"do_sample": True},
+            [],
+            None,
+            id="do-sample-forwarded",
         ),
         pytest.param(
             {"max_tokens": 37},
             {"do_sample": False, "max_new_tokens": 37},
             [],
+            None,
             id="generic-max-tokens",
         ),
         pytest.param(
             {"max_tokens": 37, "max_new_tokens": 41},
             {"do_sample": False, "max_new_tokens": 41},
             [],
+            None,
             id="native-max-new-tokens-wins",
         ),
         pytest.param(
             {
                 "hashing_kv": object(),
+                "stream": False,  # the query path always passes it
                 "response_format": {"type": "json_object"},
                 "keyword_extraction": True,
                 "entity_extraction": True,
             },
             {"do_sample": False},
             ["entity_extraction=True", "keyword_extraction=True"],
+            None,
             id="lightrag-only-kwargs-dropped",
+        ),
+        pytest.param(
+            {"stream": True},
+            {"do_sample": False},
+            [],
+            "streaming is not supported",
+            id="stream-requested-completes-unstreamed",
         ),
     ],
 )
 async def test_generation_config_kwargs(
-    fake_lmdeploy, call_kwargs, expected_gen_config, expected_warnings
+    fake_lmdeploy,
+    lightrag_log_records,
+    call_kwargs,
+    expected_gen_config,
+    expected_warnings,
+    expected_log,
 ):
     """GenerationConfig receives exactly the generation settings; LightRAG's
-    own kwargs never reach it, and the deprecated extraction flags warn."""
+    own kwargs never reach it, the deprecated extraction flags warn, and a
+    streaming request is completed unstreamed with a logged warning."""
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         result = await lmdeploy_model_if_cache(
@@ -68,6 +90,13 @@ async def test_generation_config_kwargs(
     assert len(messages) == len(expected_warnings), messages
     for fragment in expected_warnings:
         assert any(fragment in message for message in messages), messages
+    logged = [
+        r.getMessage() for r in lightrag_log_records if r.levelno >= logging.WARNING
+    ]
+    if expected_log is None:
+        assert logged == []
+    else:
+        assert len(logged) == 1 and expected_log in logged[0], logged
 
 
 async def test_pre_0_6_0_version_guard_raises(fake_lmdeploy):

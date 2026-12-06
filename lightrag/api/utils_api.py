@@ -735,7 +735,7 @@ def display_splash_screen(args: argparse.Namespace) -> None:
     ASCIIColors.white("    ├─ Timeout: ", end="")
     ASCIIColors.yellow(f"{args.timeout}")
     ASCIIColors.white("    ├─ CORS Origins: ", end="")
-    ASCIIColors.yellow(f"{args.cors_origins}")
+    ASCIIColors.yellow(f"{args.cors_origins or '(same-origin only)'}")
     ASCIIColors.white("    ├─ SSL Enabled: ", end="")
     ASCIIColors.yellow(f"{args.ssl}")
     if args.ssl:
@@ -890,9 +890,11 @@ def display_splash_screen(args: argparse.Namespace) -> None:
         if args.host in loopback_hosts:
             ASCIIColors.yellow("\n⚠️  Security Warning:")
             ASCIIColors.white(f"""    No authentication is configured (no API Key, no login accounts).
-    The server is bound to a loopback address ('{args.host}'), so it is only
-    reachable from this machine. Set LIGHTRAG_API_KEY, or AUTH_ACCOUNTS together
-    with TOKEN_SECRET, before binding to a non-loopback address (e.g. HOST=0.0.0.0).
+    The server is bound to a loopback address ('{args.host}'), so other hosts
+    cannot connect, but a web page opened in a browser on this machine still can
+    (DNS rebinding, form posts). Set LIGHTRAG_API_KEY, or AUTH_ACCOUNTS together
+    with TOKEN_SECRET, if this machine browses untrusted sites, and always before
+    binding to a non-loopback address (e.g. HOST=0.0.0.0).
     """)
         else:
             ASCIIColors.red("\n🔴 SECURITY ALERT:")

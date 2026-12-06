@@ -42,6 +42,7 @@ Usage (dry run is the default; no graph data is written without
 
     python -m lightrag.tools.migrate_graph_storage
     python -m lightrag.tools.migrate_graph_storage --apply [--workspace WS]
+        [--source-workspace WS] [--target-workspace WS]
 
 Payload comparison is deliberately TYPE-STRICT (see ``payloads_equal``).
 Residual risk accepted with that choice: if the agtype-to-JSONB round trip
@@ -629,12 +630,16 @@ PRECONDITION_HOOKS: dict[str, Any] = {}
 # so no backend needs its own compensation yet.
 COMPENSATION_HOOKS: dict[str, Any] = {}
 
-# The workspace each backend resolves an empty request to. The two names
-# differ, so a NetworkX "" and a Neo4j "base" are the same default workspace;
-# any other difference between the two sides is a real mismatch.
+# The workspace each backend resolves an empty request to. The names differ,
+# so a NetworkX "" and a Neo4j "base" are the same default workspace; any
+# other difference between the two sides is a real mismatch. In a per-side run
+# an unnamed side must land on its backend's default (see
+# _check_resolved_side_workspaces).
 _DEFAULT_WORKSPACE: dict[str, str] = {
     "NetworkXStorage": "",
     "Neo4JStorage": "base",
+    "PGGraphStorage": "default",
+    "PGTableGraphStorage": "default",
 }
 
 
@@ -687,6 +692,9 @@ class MigrationRunReport:
     # constructor argument). Reported so the slice a destructive run acted on
     # is never left implicit.
     resolved_workspace: str | None = None
+    # The source side's resolved workspace: equal to the target's unless the
+    # run named the sides separately (--source-workspace / --target-workspace).
+    resolved_source_workspace: str | None = None
     node_count: int = 0
     edge_count: int = 0
     # Everything this run wrote (or would have written when a write failed
@@ -817,6 +825,7 @@ async def migrate_graph(
         source, target
     )
     report.resolved_workspace = getattr(target, "workspace", None)
+    report.resolved_source_workspace = getattr(source, "workspace", None)
     report.target_was_non_empty = target_non_empty
 
     if target_non_empty:
@@ -1049,6 +1058,7 @@ async def dry_run_migration(
     # clean-looking force-mode preview of a destructive apply is exactly the
     # operator trap this field exists to prevent.
     report.resolved_workspace = getattr(target, "workspace", None)
+    report.resolved_source_workspace = getattr(source, "workspace", None)
     report.target_was_non_empty = target_non_empty
     return report
 
@@ -1132,14 +1142,43 @@ PRECONDITION_HOOKS.update(
 )
 
 
-def _run_precondition_hooks(requested: str, *backend_names: str) -> None:
-    """Run each named backend's precheck once, before anything is constructed."""
-    seen = []
-    for name in backend_names:
+def _run_side_prechecks(
+    sides: list[tuple[str, str, str]], *, per_side: bool = False
+) -> None:
+    """Run each ``(side, backend name, requested workspace)`` precheck once.
+
+    Runs before anything is constructed. Each side is checked against the
+    workspace requested for THAT side, so a per-side run
+    (``--source-workspace`` / ``--target-workspace``) refuses an env override
+    on either side before any connection is opened. A refusal names the side:
+    the PostgreSQL pair shares one check for both.
+
+    In a per-side run a side whose workspace is empty (neither its own flag
+    nor ``--workspace`` / ``WORKSPACE`` names one) must land on its backend's
+    default (``_check_resolved_side_workspaces``), so it is prechecked against
+    that default rather than ``""``: an env override moving it is then refused
+    before ``initialize()`` runs in the overriding workspace.
+    """
+    seen: set[tuple[Any, str]] = set()
+    for side, name, requested in sides:
         hook = PRECONDITION_HOOKS.get(name)
-        if hook is not None and hook not in seen:
-            seen.append(hook)
-            hook(requested)
+        default = _DEFAULT_WORKSPACE.get(name)
+        unnamed = per_side and not requested and default is not None
+        checked = default if unnamed else requested
+        if hook is None or (hook, checked) in seen:
+            continue
+        seen.add((hook, checked))
+        try:
+            hook(checked)
+        except MigrationPreconditionError as exc:
+            if unnamed:
+                raise MigrationPreconditionError(
+                    f"{side} side: no {side} workspace was named (neither "
+                    f"--{side}-workspace nor --workspace / WORKSPACE), so the "
+                    f"backend default {default!r} was checked: {exc}. Name the "
+                    f"{side} workspace with --{side}-workspace"
+                ) from exc
+            raise MigrationPreconditionError(f"{side} side: {exc}") from exc
 
 
 def _is_default_workspace(storage: Any) -> bool:
@@ -1179,6 +1218,48 @@ def _check_resolved_workspace(requested: str, source: Any, target: Any) -> None:
             f"{resolved_target!r} (POSTGRES_WORKSPACE overrides --workspace); "
             "refusing to operate on a workspace that was not named"
         )
+
+
+def _check_resolved_side_workspaces(
+    source_requested: str, target_requested: str, source: Any, target: Any
+) -> None:
+    """Per-side backstop: each side must land on the workspace named for it.
+
+    Used when the operator named a side with ``--source-workspace`` or
+    ``--target-workspace``: the two sides may then differ on purpose (a
+    NetworkX test graph on the default workspace into a Neo4j deployment that
+    runs with ``NEO4J_WORKSPACE=prod``), so the same-workspace rule of
+    ``_check_resolved_workspace`` does not apply. An env or ``config.ini``
+    override that moved a side away from its named workspace is still
+    refused.
+
+    A side whose requested workspace is empty (neither its own flag nor
+    ``--workspace`` / ``WORKSPACE`` named one) means its backend's DEFAULT
+    workspace here, not "any": with the same-workspace rule off, nothing else
+    would stop an env override from moving it, and ``--force-empty-target``
+    would then drop a target slice the operator never named.
+    """
+    for side, requested, storage in (
+        ("source", source_requested, source),
+        ("target", target_requested, target),
+    ):
+        resolved = getattr(storage, "workspace", None)
+        if requested and resolved != requested:
+            raise MigrationPreconditionError(
+                f"requested {side} workspace {requested!r} but the {side} "
+                f"backend resolved to {resolved!r} (an environment or config.ini "
+                "workspace outranks it); refusing to operate on a workspace "
+                "that was not named"
+            )
+        default = _DEFAULT_WORKSPACE.get(type(storage).__name__)
+        if not requested and default is not None and resolved != default:
+            raise MigrationPreconditionError(
+                f"no {side} workspace was named (neither --{side}-workspace nor "
+                f"--workspace / WORKSPACE), so its default {default!r} was "
+                f"expected, but the {side} backend resolved to {resolved!r} (an "
+                "environment or config.ini workspace); name it with "
+                f"--{side}-workspace to migrate {'from' if side == 'source' else 'into'} it"
+            )
 
 
 async def _build_graph_storage(backend_name: str, workspace: str) -> Any:
@@ -1244,6 +1325,7 @@ def _report_dict(
         "source_backend": report.source_backend,
         "target_backend": report.target_backend,
         "workspace": report.resolved_workspace,
+        "source_workspace": report.resolved_source_workspace,
         "nodes": report.node_count,
         "edges": report.edge_count,
         "verified": report.verified,
@@ -1310,13 +1392,37 @@ async def _async_main(args: argparse.Namespace) -> int:
             # _normalize_legacy_edges, which deletes and re-inserts edge rows;
             # Neo4j: index creation), so an env-overridden workspace has to be
             # refused here rather than after the fact.
-            _run_precondition_hooks(
-                args.workspace, args.source_backend, args.target_backend
+            # Each side defaults to --workspace; naming either side with
+            # --source-workspace / --target-workspace lets the two differ.
+            per_side = (
+                args.source_workspace is not None or args.target_workspace is not None
+            )
+            source_workspace = (
+                args.workspace
+                if args.source_workspace is None
+                else args.source_workspace
+            )
+            target_workspace = (
+                args.workspace
+                if args.target_workspace is None
+                else args.target_workspace
+            )
+            _run_side_prechecks(
+                [
+                    ("source", args.source_backend, source_workspace),
+                    ("target", args.target_backend, target_workspace),
+                ],
+                per_side=per_side,
             )
 
-            source = await _build_graph_storage(args.source_backend, args.workspace)
-            target = await _build_graph_storage(args.target_backend, args.workspace)
-            _check_resolved_workspace(args.workspace, source, target)
+            source = await _build_graph_storage(args.source_backend, source_workspace)
+            target = await _build_graph_storage(args.target_backend, target_workspace)
+            if per_side:
+                _check_resolved_side_workspaces(
+                    source_workspace, target_workspace, source, target
+                )
+            else:
+                _check_resolved_workspace(args.workspace, source, target)
         except MigrationPreconditionError as exc:
             print({"mode": mode, "error": str(exc)})
             return exc.exit_code
@@ -1373,7 +1479,23 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--workspace",
         default=os.getenv("WORKSPACE", ""),
-        help="Workspace to migrate (default: WORKSPACE env / the default one)",
+        help=(
+            "Workspace to migrate, on both sides (default: WORKSPACE env / the "
+            "default one)"
+        ),
+    )
+    parser.add_argument(
+        "--source-workspace",
+        default=None,
+        help=(
+            "Workspace on the source side (default: --workspace). Naming either "
+            "side lets the source and target workspaces differ."
+        ),
+    )
+    parser.add_argument(
+        "--target-workspace",
+        default=None,
+        help="Workspace on the target side (default: --workspace)",
     )
     parser.add_argument(
         "--force-empty-target",

@@ -886,7 +886,10 @@ def parse_args() -> argparse.Namespace:
             )
 
     # Add environment variables that were previously read directly
-    args.cors_origins = get_env_value("CORS_ORIGINS", "*")
+    # Unset means same-origin only: the bundled WebUI is served same-origin,
+    # and a wildcard would let any web page read an unauthenticated instance
+    # (even one bound to loopback). "*" must be opted into explicitly.
+    args.cors_origins = get_env_value("CORS_ORIGINS", "")
     args.summary_language = get_env_value("SUMMARY_LANGUAGE", DEFAULT_SUMMARY_LANGUAGE)
     args.whitelist_paths = get_env_value(
         "WHITELIST_PATHS", default_whitelist_paths(args.key)
