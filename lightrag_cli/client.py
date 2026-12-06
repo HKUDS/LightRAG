@@ -74,7 +74,11 @@ def _validate_base_url(url: str) -> str:
     cleaned = url.strip()
     if any(ch.isspace() for ch in cleaned):
         raise LightRAGConfigError("base_url must not contain whitespace")
-    parsed = urlparse(cleaned)
+    try:
+        parsed = urlparse(cleaned)
+        parsed.port  # noqa: B018 -- raises ValueError on a malformed port
+    except ValueError as exc:
+        raise LightRAGConfigError(f"base_url is not a valid URL: {exc}") from exc
     if parsed.scheme not in ("http", "https"):
         raise LightRAGConfigError(
             f"base_url must use http or https scheme, got {parsed.scheme!r}"
@@ -151,9 +155,16 @@ def _optional_int(value: Any, name: str) -> int | None:
 def validate_upload_path(file_path: str | Path) -> Path:
     """Validate that ``file_path`` points to an existing regular file."""
     path = Path(file_path)
-    if not path.exists():
+    try:
+        # Before Python 3.13 these raise PermissionError (e.g. under an
+        # unreadable directory) instead of returning False.
+        exists = path.exists()
+        is_file = exists and path.is_file()
+    except OSError as exc:
+        raise LightRAGValidationError(f"Cannot access {path}: {exc}") from exc
+    if not exists:
         raise LightRAGValidationError(f"File not found: {path}")
-    if not path.is_file():
+    if not is_file:
         raise LightRAGValidationError(f"Path is not a regular file: {path}")
     return path
 

@@ -32,6 +32,8 @@ pytestmark = pytest.mark.offline
         ({"base_url": "http://user:pass@localhost:9621"}, "credentials"),
         ({"base_url": "http://localhost:9621?a=1"}, "query string"),
         ({"base_url": "http://localhost:9621/has space"}, "whitespace"),
+        ({"base_url": "http://[::1"}, "not a valid URL"),
+        ({"base_url": "http://localhost:99999"}, "not a valid URL"),
         ({"timeout_seconds": 0}, "finite positive"),
         ({"timeout_seconds": -3}, "finite positive"),
         ({"timeout_seconds": float("nan")}, "finite positive"),
@@ -431,6 +433,12 @@ async def test_upload_file_rejects_missing_directory_or_unreadable_path(
     with pytest.raises(LightRAGValidationError, match="Cannot open file"):
         await client.upload_file(locked)
 
+    # Before Python 3.13, Path.exists() raises PermissionError under an
+    # unreadable directory instead of returning False.
+    monkeypatch.setattr(Path, "exists", _deny)
+    with pytest.raises(LightRAGValidationError, match="Cannot access"):
+        await client.upload_file(locked)
+
 
 async def test_client_maps_http_and_timeout_errors_and_respects_external_session():
     async def handle_401(_request: web.Request) -> web.Response:
@@ -445,21 +453,15 @@ async def test_client_maps_http_and_timeout_errors_and_respects_external_session
     async def handle_bad_json(_request: web.Request) -> web.Response:
         return web.Response(text="not-json", status=200, content_type="text/plain")
 
-    async def handle_slow(_request: web.Request) -> web.Response:
-        await asyncio.sleep(0.3)
-        return web.json_response({"status": "late"})
-
     app = web.Application()
     app.router.add_get("/health", handle_401)
     app.router.add_post("/query", handle_422)
     app.router.add_get("/documents/status_counts", handle_bad_json)
-    app.router.add_get("/documents/pipeline_status", handle_slow)
 
     async with TestServer(app) as server:
         cfg = LightRAGClientConfig(
             base_url=f"http://{server.host}:{server.port}",
             api_key="super-secret-key",
-            timeout_seconds=0.05,
         )
         async with LightRAGClient(cfg) as client:
             with pytest.raises(LightRAGAPIError) as exc_401:
@@ -474,8 +476,18 @@ async def test_client_maps_http_and_timeout_errors_and_respects_external_session
             with pytest.raises(LightRAGAPIError, match="expected JSON"):
                 await client.get_status_counts()
 
-            with pytest.raises(LightRAGConnectionError, match="timed out"):
-                await client.get_pipeline_status()
+    class _TimeoutSession:
+        closed = False
+
+        def request(self, *args: Any, **kwargs: Any) -> Any:
+            raise asyncio.TimeoutError
+
+    timeout_client = LightRAGClient(
+        LightRAGClientConfig(timeout_seconds=7),
+        session=_TimeoutSession(),  # type: ignore[arg-type]
+    )
+    with pytest.raises(LightRAGConnectionError, match="timed out after 7s"):
+        await timeout_client.get_pipeline_status()
 
     async with aiohttp.ClientSession() as external_session:
         client = LightRAGClient(LightRAGClientConfig(), session=external_session)
