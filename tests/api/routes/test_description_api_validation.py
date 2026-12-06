@@ -292,6 +292,15 @@ async def test_merge_entities_preserves_file_path_in_vector_updates(monkeypatch)
         "alias.md",
         "canonical.md",
     }
+    # The target is listed among the sources too. Its data used to be merged
+    # once as a source and again as the existing target, so its description
+    # was concatenated twice, in the graph node and in the vector record.
+    merged_description = GRAPH_FIELD_SEP.join(["alias desc", "canonical desc"])
+    assert graph.nodes["Canonical"]["description"] == merged_description
+    assert (
+        next(iter(entity_payload.values()))["content"]
+        == "Canonical\n" + merged_description
+    )
 
 
 @pytest.mark.asyncio

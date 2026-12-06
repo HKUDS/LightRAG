@@ -35,6 +35,27 @@ def test_load_test_dataset_reads_utf8_with_ascii_default(tmp_path, monkeypatch):
     assert evaluator._load_test_dataset() == expected
 
 
+@pytest.mark.parametrize(
+    "dataset",
+    [{"test_cases": []}, {"testcases": [{"question": "q"}]}],
+    ids=["empty_list", "misspelled_key"],
+)
+def test_load_test_dataset_rejects_a_dataset_without_test_cases(tmp_path, dataset):
+    """A dataset with no test cases fails at load time, before any run.
+
+    Before, an empty list reached run(), which wrote empty result files and
+    then raised ZeroDivisionError on the "Avg Time/Test" line.
+    """
+    dataset_path = tmp_path / "dataset.json"
+    dataset_path.write_text(json.dumps(dataset), encoding="utf-8")
+
+    evaluator = object.__new__(RAGEvaluator)
+    evaluator.test_dataset_path = dataset_path
+
+    with pytest.raises(ValueError, match="has no test cases"):
+        evaluator._load_test_dataset()
+
+
 def test_ragas_stack_imports_when_installed():
     """An installed RAGAS stack must actually import.
 
@@ -160,16 +181,6 @@ async def test_all_nan_metrics_is_a_failed_case_not_a_zero_score(monkeypatch):
     assert "NaN" in result["error"]
 
 
-async def test_partially_nan_metrics_are_averaged_over_the_scored_ones(monkeypatch):
-    scores = dict.fromkeys(_METRIC_COLUMNS, 0.5)
-    scores["faithfulness"] = NAN
-
-    result = await _evaluate_one_case(monkeypatch, scores)
-
-    assert "error" not in result
-    assert result["ragas_score"] == 0.5
-
-
 def test_benchmark_stats_do_not_average_failed_cases_into_the_ragas_score():
     evaluator = object.__new__(RAGEvaluator)
     scored = {
@@ -195,7 +206,8 @@ def test_benchmark_stats_do_not_average_failed_cases_into_the_ragas_score():
 def test_benchmark_stats_all_failed_still_has_the_success_path_keys():
     """Regression test: previously this branch omitted average_metrics,
     min_ragas_score and max_ragas_score, and run() reads them
-    unconditionally — see test_run_completes_when_every_case_is_all_nan."""
+    unconditionally — see the all_nan case of
+    test_run_completes_and_writes_valid_json_when_metrics_are_nan."""
     evaluator = object.__new__(RAGEvaluator)
     failed = {"error": "boom", "metrics": {}, "ragas_score": 0}
 
@@ -214,19 +226,56 @@ def test_benchmark_stats_all_failed_still_has_the_success_path_keys():
     assert stats["max_ragas_score"] == 0
 
 
-async def test_run_completes_when_every_case_is_all_nan(tmp_path, monkeypatch):
-    """Regression test for the run() KeyError when every case fails.
+@pytest.mark.parametrize(
+    ("scores", "successful_tests", "average_ragas_score", "written_metrics"),
+    [
+        pytest.param(dict.fromkeys(_METRIC_COLUMNS, NAN), 0, 0.0, {}, id="all_nan"),
+        pytest.param(
+            {
+                "faithfulness": NAN,
+                "answer_relevancy": 0.6,
+                "context_recall": 0.7,
+                "context_precision": 0.8,
+            },
+            1,
+            0.7,
+            {
+                "faithfulness": None,
+                "answer_relevance": 0.6,
+                "context_recall": 0.7,
+                "context_precision": 0.8,
+            },
+            id="partially_nan",
+        ),
+    ],
+)
+async def test_run_completes_and_writes_valid_json_when_metrics_are_nan(
+    tmp_path,
+    monkeypatch,
+    scores,
+    successful_tests,
+    average_ragas_score,
+    written_metrics,
+):
+    """run() finishes and saves strict JSON however many metrics are NaN.
 
+    all_nan: regression test for the run() KeyError when every case fails.
     Before the fix, an all-NaN RAGAS result made every case fail, which
     made _calculate_benchmark_stats omit average_metrics / min_ragas_score
     / max_ragas_score, and run() reads those keys unconditionally.
+
+    partially_nan: the case succeeds, its RAGAS score averages only the
+    scored metrics (0.7, not 0.525 with the NaN counted as 0), and it keeps
+    its NaN metric, which json.dump wrote as the bare token NaN. JSON.parse
+    and other strict parsers reject a file holding it, so the file carries
+    null instead.
     """
 
-    class _AllNanResults:
+    class _Results:
         def to_pandas(self):
-            return pd.DataFrame([dict.fromkeys(_METRIC_COLUMNS, NAN)])
+            return pd.DataFrame([scores])
 
-    _patch_ragas_stack(monkeypatch, lambda **kwargs: _AllNanResults())
+    _patch_ragas_stack(monkeypatch, lambda **kwargs: _Results())
     monkeypatch.setenv("EVAL_MAX_CONCURRENT", "1")
 
     evaluator = object.__new__(RAGEvaluator)
@@ -239,6 +288,20 @@ async def test_run_completes_when_every_case_is_all_nan(tmp_path, monkeypatch):
     summary = await evaluator.run()
 
     stats = summary["benchmark_stats"]
-    assert stats["successful_tests"] == 0
-    assert stats["failed_tests"] == 1
-    assert stats["average_metrics"]["ragas_score"] == 0.0
+    assert stats["successful_tests"] == successful_tests
+    assert stats["failed_tests"] == 1 - successful_tests
+    assert stats["average_metrics"]["ragas_score"] == average_ragas_score
+
+    def reject_constant(token):
+        pytest.fail(f"results JSON holds the non-standard constant {token}")
+
+    (json_path,) = tmp_path.glob("results_*.json")
+    written = json.loads(json_path.read_text(), parse_constant=reject_constant)
+    assert written["results"][0]["metrics"] == written_metrics
+
+    # Only the file is rewritten: the returned summary still reports an
+    # unscored metric as NaN, which the table, CSV and statistics read.
+    returned_metrics = summary["results"][0]["metrics"]
+    assert [
+        name for name, value in returned_metrics.items() if module._is_nan(value)
+    ] == [name for name, value in written_metrics.items() if value is None]

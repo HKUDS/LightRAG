@@ -6,6 +6,7 @@ import httpx
 import numpy as np
 import pytest
 
+from lightrag.embedding_usage import EmbeddingUsageMonitor
 from lightrag.llm.openai import openai_embed
 
 pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
@@ -41,7 +42,7 @@ async def test_openai_embedding_input_order(rows, expected):
                 "object": "list",
                 "model": "test-embedding",
                 "data": rows,
-                "usage": {"prompt_tokens": 2, "total_tokens": 2},
+                "usage": {"prompt_tokens": 7, "total_tokens": 9},
             },
         )
 
@@ -52,8 +53,11 @@ async def test_openai_embedding_input_order(rows, expected):
             base_url="https://example.invalid/v1",
             client_configs={"http_client": client},
         )
-        if expected is None:
-            with pytest.raises(ValueError, match="invalid embedding indices"):
-                await call
-        else:
-            np.testing.assert_array_equal(await call, expected)
+        with EmbeddingUsageMonitor(limit=100).collecting() as usage:
+            if expected is None:
+                with pytest.raises(ValueError, match="invalid embedding indices"):
+                    await call
+            else:
+                np.testing.assert_array_equal(await call, expected)
+                # The provider's input-token count reaches the counter check.
+                assert usage.prompt_tokens == 7

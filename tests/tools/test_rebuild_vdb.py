@@ -863,6 +863,38 @@ def _register_json_workspace_for_fakes(working_dir: str, workspace: str) -> list
     return [{**row, "_id": key} for key, row in rows.items()]
 
 
+def test_build_embedding_func_resolves_the_limit_counter_once(monkeypatch):
+    """The tool builds no LightRAG, so it resolves the spec itself; an
+    unresolved hf: spec would reload its tokenizer file per payload."""
+    import sys
+
+    from lightrag.utils import EmbeddingFunc, describe_token_counter
+
+    monkeypatch.setattr(sys, "argv", ["lightrag-rebuild-vdb"])
+    import lightrag.api.config as api_config
+    import lightrag.api.lightrag_server as server
+
+    from_factory = EmbeddingFunc(
+        embedding_dim=2,
+        func=lambda texts: None,
+        model_name="text-embedding-3-large",
+        max_token_size=8192,
+        tokenizer="tiktoken:o200k_base",
+    )
+    monkeypatch.setattr(
+        api_config, "global_args", SimpleNamespace(embedding_binding="openai")
+    )
+    monkeypatch.setattr(
+        server, "create_embedding_function_from_args", lambda args: from_factory
+    )
+
+    built = rebuild_vdb.RebuildTool().build_embedding_func()
+
+    # Resolved to the explicit spec, not the model-name or fallback encoding.
+    assert describe_token_counter(built.tokenizer) == "tiktoken:o200k_base"
+    assert (built.model_name, built.max_token_size) == ("text-embedding-3-large", 8192)
+
+
 @pytest.mark.asyncio
 async def test_check_only_stub_carries_embedding_model_name(monkeypatch):
     # When the api extra is unavailable the tool runs check-only with a stub
@@ -955,7 +987,32 @@ def _runnable_tool(monkeypatch, inputs):
     tool = rebuild_vdb.RebuildTool()
     monkeypatch.setattr(tool, "print_header", lambda: None)
     monkeypatch.setattr(tool, "confirm_server_stopped", lambda: True)
+    tool.configuration_storage = _CorpusVersionWrites()
     return tool
+
+
+class _CorpusVersionWrites:
+    """Configuration storage double recording who moved the corpus version,
+    the record the query-answer cache keys on."""
+
+    supports_strict_point_reads = True
+
+    def __init__(self):
+        self.rows = {}
+        self.writers = []
+
+    async def get_by_id_strict(self, key):
+        return self.rows.get(key)
+
+    async def upsert(self, data):
+        self.rows.update(data)
+        self.writers.extend(row["updated_by"] for row in data.values())
+
+    async def index_done_callback(self):
+        return None
+
+    async def finalize(self):
+        return None
 
 
 @pytest.mark.asyncio
@@ -985,7 +1042,8 @@ async def test_run_returns_false_on_unhandled_exception(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_run_returns_false_when_rebuild_has_errors(monkeypatch):
+@pytest.mark.parametrize("raises", [False, True])
+async def test_run_returns_false_when_rebuild_has_errors(monkeypatch, raises):
     tool = _runnable_tool(monkeypatch, iter(["2", "0"]))
     tool.setup_storages = AsyncMock(return_value=True)
     tool.embedding_available = True
@@ -1002,14 +1060,22 @@ async def test_run_returns_false_when_rebuild_has_errors(monkeypatch):
             "error_msg": "embedder down",
         }
     ]
-    tool.run_rebuild_entities_relations = AsyncMock(return_value=[failed])
+    tool.run_rebuild_entities_relations = (
+        AsyncMock(side_effect=RuntimeError("the vector backend went away"))
+        if raises
+        else AsyncMock(return_value=[failed])
+    )
 
     assert await tool.run() is False
+    # A rebuild drops its target before it re-embeds, so retrieval changed
+    # even though the rebuild failed (reported, or raised part-way): answers
+    # cached before it must not be served. Once, not once per exit path.
+    assert tool.configuration_storage.writers == ["lightrag-rebuild-vdb"]
 
 
 @pytest.mark.asyncio
 async def test_run_returns_true_on_clean_rebuild(monkeypatch):
-    tool = _runnable_tool(monkeypatch, iter(["2", "0"]))
+    tool = _runnable_tool(monkeypatch, iter(["2", "2", "0"]))
     tool.setup_storages = AsyncMock(return_value=True)
     tool.embedding_available = True
     tool.print_source_counts = AsyncMock()
@@ -1020,6 +1086,9 @@ async def test_run_returns_true_on_clean_rebuild(monkeypatch):
     tool.run_rebuild_entities_relations = AsyncMock(return_value=[ok])
 
     assert await tool.run() is True
+    # Each rebuild moves the corpus version when it ends, not when the
+    # session exits: the menu may stay open while the server answers queries.
+    assert tool.configuration_storage.writers == ["lightrag-rebuild-vdb"] * 2
 
 
 @pytest.mark.asyncio
@@ -1031,6 +1100,8 @@ async def test_run_check_only_exits_true(monkeypatch):
 
     assert await tool.run() is True
     tool.run_check.assert_awaited()
+    # A check reads only, so cached answers stay valid.
+    assert tool.configuration_storage.writers == []
 
 
 def test_main_exits_nonzero_on_failure(monkeypatch):

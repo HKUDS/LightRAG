@@ -9,6 +9,7 @@ implementation mirrors the OpenAI helpers while relying on the official
 
 from __future__ import annotations
 
+import math
 import os
 import warnings
 from collections.abc import AsyncIterator
@@ -24,7 +25,8 @@ from tenacity import (
     retry_if_exception_type,
 )
 
-from lightrag.exceptions import EmptyTruncatedResponseError
+from lightrag.embedding_usage import report_embedding_usage
+from lightrag.exceptions import ContentPolicyViolationError, EmptyTruncatedResponseError
 from lightrag.llm_roles import apply_llm_timeout
 from lightrag.utils import (
     embedding_timeout,
@@ -371,6 +373,74 @@ def _extract_response_text(
     return ("\n".join(regular_parts), "\n".join(thought_parts))
 
 
+# Safety-family finish reasons are provider moderation / policy verdicts, not
+# caller-budget truncation: they raise the non-retryable
+# ContentPolicyViolationError whether or not partial text exists. Resolved from
+# the SDK enum members; the name fallback keeps the set usable on an SDK that
+# predates a member (the enum is a str enum, so the raw name compares equal).
+# OTHER, LANGUAGE and the MALFORMED_* family are deliberately absent: they are
+# not moderation. Sources: docs/design/LLMContentModeration.md.
+_SAFETY_FINISH_REASONS = frozenset(
+    getattr(types.FinishReason, name, name)
+    for name in (
+        "SAFETY",
+        "RECITATION",
+        "BLOCKLIST",
+        "PROHIBITED_CONTENT",
+        "SPII",
+        "IMAGE_SAFETY",
+        "IMAGE_PROHIBITED_CONTENT",
+        "IMAGE_RECITATION",
+        "MODEL_ARMOR",
+        "ESCALATION",
+        "PUP_LIMITED_DISABLED",
+    )
+)
+
+_UNSPECIFIED_BLOCK_REASONS = frozenset(
+    {"BLOCKED_REASON_UNSPECIFIED", "BLOCK_REASON_UNSPECIFIED"}
+)
+
+
+def _content_policy_reason(payload: Any) -> str | None:
+    """Return the provider moderation verdict on a response or stream chunk.
+
+    Two surfaces carry a verdict: ``prompt_feedback.block_reason`` (the prompt
+    was rejected before generation, so candidates may be absent) and a
+    safety-family ``finish_reason`` on any candidate (generation was stopped by
+    policy). Both are deterministic for a given prompt, so callers raise the
+    non-retryable ``ContentPolicyViolationError`` rather than retrying or
+    returning flagged text. Returns a reason descriptor naming the verdict, or
+    ``None`` when the payload carries no policy verdict.
+    """
+    prompt_feedback = getattr(payload, "prompt_feedback", None)
+    block_reason = getattr(prompt_feedback, "block_reason", None)
+    # Every set block reason is a prompt block, OTHER ("unknown reasons")
+    # included; only the proto default (the SDK spells it
+    # BLOCKED_REASON_UNSPECIFIED, the REST docs BLOCK_REASON_UNSPECIFIED) is not.
+    if (
+        block_reason is not None
+        and str(getattr(block_reason, "name", block_reason))
+        not in _UNSPECIFIED_BLOCK_REASONS
+    ):
+        name = getattr(block_reason, "name", block_reason)
+        return f"prompt_feedback.block_reason={name}"
+
+    # Every candidate, not just the first: _extract_response_text joins the
+    # text of all of them, so one flagged candidate taints the result.
+    for candidate in getattr(payload, "candidates", None) or []:
+        finish_reason = getattr(candidate, "finish_reason", None)
+        if finish_reason in _SAFETY_FINISH_REASONS:
+            name = getattr(finish_reason, "name", finish_reason)
+            return f"finish_reason={name}"
+    return None
+
+
+# ContentPolicyViolationError (provider moderation verdicts: a safety-family
+# finish_reason or prompt_feedback.block_reason) is deliberately absent from the
+# retry predicate below, like EmptyTruncatedResponseError: the verdict is
+# deterministic for a given prompt, so retrying re-buys the same rejection at
+# full price. A caller that wants another attempt must change the input.
 @retry(
     stop=stop_after_attempt(3),
     wait=wait_exponential(multiplier=1, min=4, max=60),
@@ -468,6 +538,10 @@ async def gemini_complete_if_cache(
     Raises:
         RuntimeError: If the response from Gemini is empty.
         ValueError: If API key is not provided or configured.
+        ContentPolicyViolationError: If provider moderation rejected the prompt
+            (``prompt_feedback.block_reason``) or stopped generation with a
+            safety-family ``finish_reason``, with or without partial text,
+            streaming or not. Not retried; flagged text is never returned.
         google.genai.errors.APIError: When the SDK call fails. 5xx and 429
             responses are retried up to three attempts first; the last
             attempt's exception is raised as-is, never wrapped in
@@ -578,6 +652,20 @@ async def gemini_complete_if_cache(
                     if usage is not None:
                         usage_metadata = usage
 
+                    # A moderation verdict can arrive on a terminal chunk with no
+                    # text, so check before extracting content. Raising here lands
+                    # in the except branch below (closes COT, re-raises); a blocked
+                    # stream must fail loud rather than end empty and successful.
+                    # The finally block below records the usage seen so far.
+                    policy_reason = _content_policy_reason(chunk)
+                    if policy_reason is not None:
+                        message = (
+                            "Gemini stream stopped by provider content policy "
+                            f"({policy_reason})"
+                        )
+                        logger.error(message)
+                        raise ContentPolicyViolationError(message)
+
                     # Extract both regular and thought content
                     regular_text, thought_text = _extract_response_text(
                         chunk, extract_thoughts=True
@@ -639,6 +727,16 @@ async def gemini_complete_if_cache(
                 # Track token usage after streaming completes
                 if token_tracker and usage_metadata:
                     token_tracker.add_usage(_usage_counts(usage_metadata))
+                # A moderation verdict (or a consumer that stops early) leaves
+                # the SDK stream suspended mid-response; close it rather than
+                # leaving the response open until garbage collection. A no-op
+                # on a stream that already ended.
+                aclose = getattr(stream_iter, "aclose", None)
+                if aclose is not None:
+                    try:
+                        await aclose()
+                    except Exception as close_error:  # noqa: BLE001 - cleanup only
+                        logger.warning(f"Failed to close Gemini stream: {close_error}")
 
         return _async_stream()
 
@@ -679,6 +777,22 @@ async def gemini_complete_if_cache(
     usage = getattr(response, "usage_metadata", None)
     if token_tracker and usage:
         token_tracker.add_usage(_usage_counts(usage))
+
+    # A provider moderation verdict (input-side prompt_feedback.block_reason, or
+    # a safety-family finish_reason) is deterministic: fail fast with the typed
+    # non-retryable error, naming the reason. Checked before the empty-response
+    # validation so a blocked prompt with absent candidates is not misreported as
+    # "model produced no output", and before the truncation return so flagged
+    # partial text is never returned or cached as a complete answer. Only the
+    # length is logged, never the flagged content.
+    policy_reason = _content_policy_reason(response)
+    if policy_reason is not None:
+        message = (
+            "Gemini content policy violation "
+            f"({policy_reason}, content_len={len(final_text)})"
+        )
+        logger.error(message)
+        raise ContentPolicyViolationError(message)
 
     def _empty_response_error(thought_len: int) -> Exception:
         """Diagnose an empty Gemini response the way the OpenAI binding does.
@@ -787,6 +901,9 @@ async def gemini_model_complete(
     max_token_size=2048,
     model_name="gemini-embedding-001",
     supports_asymmetric=True,
+    # Gemini returns 3072-dimensional vectors unless output_dimensionality is
+    # sent, so the declared dimension must reach the call.
+    send_dimensions=True,
 )
 @retry(
     stop=stop_after_attempt(3),
@@ -849,6 +966,8 @@ async def gemini_embed(
             inside a LightRAG embedding call; 0 or a negative value, or None
             outside one, keeps the SDK default.
         token_tracker: Optional token usage tracker for monitoring API usage.
+            Only Vertex AI reports embedding input tokens; in Gemini Developer
+            API mode nothing is recorded.
         context: The embedding context - "query" for search queries, "document" for indexed content.
             **IMPORTANT**: This parameter is automatically injected by the EmbeddingFunc wrapper
             when supports_asymmetric=True. Default is "document".
@@ -902,9 +1021,13 @@ async def gemini_embed(
     # Create config object if we have parameters
     config_obj = types.EmbedContentConfig(**config_kwargs) if config_kwargs else None
 
+    # One ``Content`` per text. A plain list of strings is one request for one
+    # vector per string only on the older models: ``gemini-embedding-2`` reads
+    # it as the parts of a single content and returns one aggregated vector.
+    # Separate ``Content`` objects mean one vector each on every model.
     request_kwargs: dict[str, Any] = {
         "model": model,
-        "contents": texts,
+        "contents": [types.Content(parts=[types.Part(text=text)]) for text in texts],
     }
     if config_obj is not None:
         request_kwargs["config"] = config_obj
@@ -933,19 +1056,44 @@ async def gemini_embed(
             f"Applied L2 normalization to {len(embeddings)} embeddings of dimension {embedding_dim}"
         )
 
-    # Track token usage if tracker is provided
-    # Note: Gemini embedding API may not provide usage metadata
-    if token_tracker and hasattr(response, "usage_metadata"):
-        counts = _usage_counts(response.usage_metadata)
-        # Embedding responses carry no completion tokens.
-        counts.pop("completion_tokens")
-        token_tracker.add_usage(counts)
+    _report_embedding_tokens(response, token_tracker)
 
     logger.debug(
         f"Generated {len(embeddings)} Gemini embeddings with dimension {embeddings.shape[1]}"
     )
 
     return embeddings
+
+
+def _embedding_input_tokens(response: Any) -> int | None:
+    """Input tokens of an embedding batch, or None when Gemini did not count them.
+
+    Only Vertex AI reports them, per embedding in ``statistics.token_count``;
+    the Gemini Developer API response carries no token count at all, and
+    ``EmbedContentResponse`` has no ``usage_metadata``. A batch in which any
+    row lacks the count is not reported: a partial sum would under-count.
+    """
+    total = 0.0
+    for item in getattr(response, "embeddings", None) or []:
+        count = getattr(getattr(item, "statistics", None), "token_count", None)
+        if isinstance(count, bool) or not isinstance(count, (int, float)):
+            return None
+        if not math.isfinite(count):
+            return None
+        total += count
+    tokens = round(total)
+    return tokens if tokens > 0 else None
+
+
+def _report_embedding_tokens(response: Any, token_tracker: Any | None) -> None:
+    """Report a Gemini embedding batch's input tokens to the tracker and monitor."""
+    tokens = _embedding_input_tokens(response)
+    if tokens is None:
+        return
+    if token_tracker:
+        token_tracker.add_usage({"prompt_tokens": tokens, "total_tokens": tokens})
+    # For the embedding token counter check; a no-op unless one is running.
+    report_embedding_usage(tokens)
 
 
 __all__ = [

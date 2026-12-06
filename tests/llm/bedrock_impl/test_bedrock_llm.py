@@ -272,23 +272,64 @@ async def test_bedrock_embed_default_endpoint_sentinel_uses_sdk_default(monkeypa
     assert _without_retry_config(client_kwargs_calls[-1]) == {"region_name": None}
 
 
+_OPAQUE_EMBEDDING_ARN = (
+    "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/ab12cd34"
+)
+
+
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_bedrock_embed_rejects_opaque_model_arn_before_any_request():
+@pytest.mark.parametrize(
+    ("text_count", "model", "base_model", "match"),
+    [
+        pytest.param(
+            1,
+            _OPAQUE_EMBEDDING_ARN,
+            None,
+            "application-inference-profile/ab12cd34.*BEDROCK_EMBEDDING_BASE_MODEL",
+            id="opaque-arn",
+        ),
+        # Bedrock caps a Cohere Embed v3 text at 2,048 characters, so the
+        # models are refused however they are named (#4822).
+        pytest.param(
+            1,
+            "cohere.embed-english-v3",
+            None,
+            "cohere.embed-english-v3.*not supported.*2,048 characters",
+            id="cohere-v3-model-id",
+        ),
+        pytest.param(
+            1,
+            _OPAQUE_EMBEDDING_ARN,
+            "cohere.embed-multilingual-v3",
+            "cohere.embed-multilingual-v3.*not supported",
+            id="cohere-v3-base-model",
+        ),
+        pytest.param(
+            97,
+            "us.cohere.embed-v4:0",
+            None,
+            "at most 96 texts.*got 97.*EMBEDDING_BATCH_NUM",
+            id="cohere-batch-over-96",
+        ),
+    ],
+)
+async def test_bedrock_embed_rejects_unusable_input_before_any_request(
+    text_count: int, model: str, base_model: str | None, match: str
+):
     captured_calls: list[dict] = []
-    model = (
-        "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/ab12cd34"
-    )
 
     with patch(
         "lightrag.llm.bedrock.aioboto3.Session",
         return_value=_FakeEmbeddingSession(captured_calls, []),
     ):
-        with pytest.raises(
-            BedrockError,
-            match="application-inference-profile/ab12cd34.*BEDROCK_EMBEDDING_BASE_MODEL",
-        ):
-            await bedrock_embed.func(["hello"], model, aws_region="us-east-1")
+        with pytest.raises(BedrockError, match=match):
+            await bedrock_embed.func(
+                ["hello"] * text_count,
+                model,
+                aws_region="us-east-1",
+                base_model=base_model,
+            )
 
     assert captured_calls == []
 

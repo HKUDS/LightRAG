@@ -8,10 +8,15 @@ from lightrag.utils import apply_rerank_if_enabled, process_chunks_unified
 pytestmark = pytest.mark.offline
 
 
+@pytest.mark.parametrize(
+    "rerank_results",
+    [[{"index": True, "relevance_score": 0.9}], [{}, {"relevance_score": 0.99}]],
+    ids=["boolean-index", "no-usable-records"],
+)
 @pytest.mark.asyncio
-async def test_boolean_index_is_not_treated_as_document_one():
+async def test_malformed_results_fall_back_to_the_original_documents(rerank_results):
     async def rerank_func(**_kwargs):
-        return [{"index": True, "relevance_score": 0.9}]
+        return rerank_results
 
     documents = [{"content": "first"}, {"content": "second"}]
 
@@ -24,11 +29,16 @@ async def test_boolean_index_is_not_treated_as_document_one():
     assert result == documents
 
 
+@pytest.mark.parametrize(
+    "malformed",
+    [None, {"content": None, "relevance_score": 0.99}],
+    ids=["null", "no-index-no-text"],
+)
 @pytest.mark.asyncio
-async def test_valid_results_survive_malformed_items():
+async def test_valid_results_survive_malformed_items(malformed):
     async def rerank_func(**_kwargs):
         return [
-            None,
+            malformed,
             {"index": 1, "relevance_score": "0.8"},
             {"index": 0},
         ]
@@ -104,7 +114,7 @@ async def test_legacy_documents_are_not_inferred_from_later_index_metadata():
     ]
 
     async def rerank_func(**_kwargs):
-        return legacy_results
+        return [{}, *legacy_results, {"relevance_score": 0.99}]
 
     result = await apply_rerank_if_enabled(
         query="query",

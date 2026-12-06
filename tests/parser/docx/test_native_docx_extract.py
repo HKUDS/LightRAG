@@ -683,6 +683,83 @@ def test_placeholder_cell_content_is_not_extracted(
     assert any("r0c0" in entry for entry in touched)
 
 
+@pytest.mark.offline
+@pytest.mark.parametrize("with_numbering", [False, True])
+def test_nested_table_text_is_part_of_its_cell(with_numbering: bool) -> None:
+    class NoLabelResolver:
+        def reset_tracking_state(self) -> None:
+            pass
+
+        def get_label(self, para_elem) -> str:
+            return ""
+
+    document = Document()
+    table = _filled_table(document, 1, 2)
+    cell = table.cell(0, 1)
+    cell.paragraphs[0].text = "Contacts"
+    nested = _filled_table(cell, 3, 2)
+    # A vertical merge in the nested table, and an empty row left out.
+    nested.cell(0, 0).merge(nested.cell(1, 0)).text = "Office"
+    _populate_cell(nested.cell(0, 1), "Phone")
+    _populate_cell(nested.cell(1, 1), "Email")
+    for column in range(2):
+        _populate_cell(nested.cell(2, column), "")
+    cell.add_paragraph("Updated 2024")
+
+    result = _saved_table_metadata(
+        document, numbering_resolver=NoLabelResolver() if with_numbering else None
+    )
+
+    assert result["rows"] == [
+        ["r0c0", "Contacts\nOffice\tPhone\nOffice\tEmail\nUpdated 2024"]
+    ]
+
+
+@pytest.mark.offline
+def test_nested_table_list_does_not_continue_into_its_cell(tmp_path) -> None:
+    """Two numIds of one abstractNum: the cell's list goes 1. 2. 3. around a
+    nested table numbered with the other numId, which must not take it over."""
+    document = Document()
+    numbering = document.part.numbering_part.element
+    numbering.append(
+        etree.fromstring(
+            f'<w:abstractNum xmlns:w="{W_NS}" w:abstractNumId="44">'
+            '<w:lvl w:ilvl="0"><w:start w:val="1"/>'
+            '<w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/>'
+            "</w:lvl></w:abstractNum>"
+        )
+    )
+    for num_id in ("44", "45"):
+        numbering.append(
+            etree.fromstring(
+                f'<w:num xmlns:w="{W_NS}" w:numId="{num_id}">'
+                '<w:abstractNumId w:val="44"/></w:num>'
+            )
+        )
+
+    def numbered(para, num_id: str) -> None:
+        para._p.get_or_add_pPr().append(
+            etree.fromstring(
+                f'<w:numPr xmlns:w="{W_NS}"><w:ilvl w:val="0"/>'
+                f'<w:numId w:val="{num_id}"/></w:numPr>'
+            )
+        )
+
+    cell = document.add_table(rows=1, cols=1).cell(0, 0)
+    cell.paragraphs[0].text = "one"
+    numbered(cell.paragraphs[0], "44")
+    numbered(cell.add_paragraph("two"), "44")
+    inner = cell.add_table(rows=1, cols=1).cell(0, 0)
+    inner.paragraphs[0].text = "inner"
+    numbered(inner.paragraphs[0], "45")
+    numbered(cell.add_paragraph("three"), "44")
+    path = tmp_path / "nested-list.docx"
+    document.save(path)
+
+    content = "".join(block["content"] for block in extract_docx_blocks(str(path)))
+    assert "1. one\\n2. two\\n1. inner\\n3. three" in content
+
+
 # --- end-to-end: every heading becomes its own block ----------------------
 
 
@@ -1083,3 +1160,169 @@ def test_empty_docx_file_reports_truncation(tmp_path) -> None:
     assert "Package not found" not in message
     assert "empty" in message
     assert str(docx_path) in message
+
+
+@pytest.mark.offline
+def test_smart_heading_view_swaps_shadow_labels_and_restore_puts_them_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The smart pass reads shadow labels; its texts get Word's label back.
+
+    Only a text that still opens with the shadow label is rewritten: one that
+    lost it keeps the shadow rendering instead of a guessed label.
+    """
+    from types import SimpleNamespace
+
+    from lightrag.parser.docx.parse_document import (
+        ParagraphRecord,
+        _restore_display_labels,
+        _smart_heading_view,
+    )
+    from lightrag.parser.docx.smart_heading import nlp
+    from lightrag.parser.docx.smart_heading.heading_flow import HeadingDecision
+
+    # The numbering veto consults spaCy twice; neither answer vetoes here.
+    monkeypatch.setattr(nlp, "leading_entity_label", lambda _text: None)
+    monkeypatch.setattr(nlp, "token_following_leading_number", lambda _text: None)
+
+    def numbered(label: str, shadow: str | None, title: str) -> ParagraphRecord:
+        return ParagraphRecord(
+            kind="para",
+            text=f"{label} {title}",
+            full_text_raw=f"{label} {title}\nraw tail",
+            label=label,
+            shadow_label=shadow,
+        )
+
+    records = [
+        numbered("일.", "1.", "추진 배경"),
+        numbered("1.이", "1.2", "세부 현황"),
+        numbered("가.", None, "개요"),
+        numbered("삼.", "3.", "목차 항목"),
+        numbered("사.", "4.", "변형"),
+        # lvlText=" %1.": the read pass strips the text, not the label.
+        ParagraphRecord(kind="para", text="오. 공백", label=" 오.", shadow_label=" 5."),
+        # A shadow label that reads as no numbering in decimal either: the
+        # record keeps Word's label, so a title block or a merge that copies
+        # its text has nothing to restore.
+        numbered("제일차", "제1차", "Annual Report"),
+        # lvlText="%1年度": a number the smart pass vetoes as a date phrase
+        # is no numbered line either.
+        ParagraphRecord(kind="para", text="일年度 보고", label="일", shadow_label="1"),
+    ]
+    # A Hangul letter shadow reads as a letter, never as Roman "i".
+    letter = ParagraphRecord(
+        kind="para",
+        text="자. 세부 현황",
+        label="자.",
+        shadow_label="i.",
+        numbering_format="ganada",
+        letter_shadow_source=("10", 1),
+    )
+    records.append(letter)
+    view = _smart_heading_view(records)
+
+    assert [rec.text for rec in view] == [
+        "1. 추진 배경",
+        "1.2 세부 현황",
+        "가. 개요",
+        "3. 목차 항목",
+        "4. 변형",
+        "5. 공백",
+        "제일차 Annual Report",
+        "일年度 보고",
+        "i. 세부 현황",
+    ]
+    assert view[-1].numbering_format == "lowerLetter"
+    assert all(rec.numbering_format is None for rec in view[:-1])
+    assert letter.numbering_format == "ganada"
+    assert view[0].full_text_raw == "1. 추진 배경\nraw tail"
+    assert view[2] is records[2]
+    assert view[6] is records[6]
+    assert view[7] is records[7]
+    assert records[0].text == "일. 추진 배경"  # the originals are untouched
+
+    result = SimpleNamespace(
+        decisions={
+            # A merge appended an unnumbered continuation line.
+            0: HeadingDecision(record_index=0, text=view[0].text + "\n계속"),
+            1: HeadingDecision(record_index=1, text=view[1].text),
+            2: HeadingDecision(record_index=2, text=view[2].text),
+            # No longer opens with the shadow label: left as it is.
+            4: HeadingDecision(record_index=4, text="변형된 제목"),
+            5: HeadingDecision(record_index=5, text=view[5].text),
+            # Not shadowed, so a text that happens to open with the shadow
+            # label is not rewritten.
+            6: HeadingDecision(record_index=6, text="제1차 Annual Report"),
+        },
+        toc_kept_text={3: "3. 목차 항목"},
+    )
+    _restore_display_labels(records, result)
+
+    assert {i: d.text for i, d in result.decisions.items()} == {
+        0: "일. 추진 배경\n계속",
+        1: "1.이 세부 현황",
+        2: "가. 개요",
+        4: "변형된 제목",
+        5: "오. 공백",
+        6: "제1차 Annual Report",
+    }
+    assert result.toc_kept_text == {3: "삼. 목차 항목"}
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("beside", "expected"),
+    [
+        # A Latin letter label is a second EnAlpha source; a decimal shadow
+        # in the same document is still taken.
+        pytest.param(
+            [
+                ("a. 상위 항목", "", None, "lowerLetter", None),
+                ("일. 추진 배경", "일.", "1.", None, None),
+            ],
+            ["a. 상위 항목", "1. 추진 배경", "자. 세부 현황"],
+            id="latin-series",
+        ),
+        pytest.param(
+            [("가. 상위", "가.", "a.", "ganada", ("10", 0))],
+            ["가. 상위", "자. 세부 현황"],
+            id="two-list-levels",
+        ),
+        pytest.param(
+            [("차. 세부", "차.", "j.", "ganada", ("10", 1))],
+            ["j. 세부", "i. 세부 현황"],
+            id="one-list-level",
+        ),
+    ],
+)
+def test_smart_heading_view_takes_letter_shadows_from_one_source(
+    beside, expected, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every letter shadow reads as EnAlpha, one series: the view takes them
+    only when they all come from one list level and no other label reads as
+    EnAlpha; otherwise the Hangul labels stay as they are."""
+    from lightrag.parser.docx.parse_document import (
+        ParagraphRecord,
+        _smart_heading_view,
+    )
+    from lightrag.parser.docx.smart_heading import nlp
+
+    monkeypatch.setattr(nlp, "leading_entity_label", lambda _text: None)
+    monkeypatch.setattr(nlp, "token_following_leading_number", lambda _text: None)
+
+    records = [
+        ParagraphRecord(
+            kind="para",
+            text=text,
+            label=label,
+            shadow_label=shadow,
+            numbering_format=fmt,
+            letter_shadow_source=source,
+        )
+        for text, label, shadow, fmt, source in [
+            *beside,
+            ("자. 세부 현황", "자.", "i.", "ganada", ("10", 1)),
+        ]
+    ]
+    assert [rec.text for rec in _smart_heading_view(records)] == expected

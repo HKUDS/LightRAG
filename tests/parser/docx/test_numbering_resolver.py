@@ -7,8 +7,10 @@ edge cases: (d) direct numId without ilvl still borrows the chain ilvl, and
 an explicit direct ilvl=0 is preserved (NOT treated as missing).
 
 Also covers numFmt rendering: the CJK counting families, the digit-by-digit
-``ideographDigital`` family (which must NOT reuse the counting converter), and
-the unknown-format and out-of-domain diagnostics. These stay at unit level
+``ideographDigital`` family (which must NOT reuse the counting converter), the
+Korean ganada / chosung / enclosed-circle / counting / digital / legal
+formats, and the unknown-format and
+out-of-domain diagnostics. These stay at unit level
 deliberately — the resolver is the single chokepoint for every label the
 parser emits, and an end-to-end fixture would mean hand-crafting a
 numbering.xml into a .docx zip for no extra coverage of this logic.
@@ -397,7 +399,18 @@ def test_letter_start_falls_back_before_allocating(count, override):
     assert resolver._warnings == {"numbering_out_of_range_formats": 1}
 
 
-def test_read_pass_retains_letter_provenance_and_clears_it_on_plain_text():
+@pytest.mark.parametrize(
+    ("num_fmt", "start", "text", "shadow_label"),
+    [
+        pytest.param("lowerLetter", 35, "ii. Heading", None, id="letter"),
+        # A SHADOW_DECIMAL_FORMATS label keeps Word's text and also carries
+        # the decimal rendering the smart pass reads.
+        pytest.param("koreanCounting", 11, "십일. Heading", "11.", id="shadow"),
+    ],
+)
+def test_read_pass_retains_letter_provenance_and_clears_it_on_plain_text(
+    num_fmt, start, text, shadow_label
+):
     from docx import Document
 
     from lightrag.parser.docx.parse_document import _read_document_records
@@ -409,14 +422,16 @@ def test_read_pass_retains_letter_provenance_and_clears_it_on_plain_text():
         _para(num_id="100", ilvl=0).find(f"{{{W}}}pPr/{{{W}}}numPr")
     )
     doc.add_paragraph("II. Typed Roman heading")
-    resolver = _fmt_resolver("lowerLetter", "%1.")
-    resolver.abstract_nums["10"][0]["start"] = 35
+    resolver = _fmt_resolver(num_fmt, "%1.")
+    resolver.abstract_nums["10"][0]["start"] = start
     records = _read_document_records(
         doc, resolver, {}, None, {}, style_attributes=StyleAttributes()
     )
-    assert records[0].text == "ii. Heading"
-    assert records[0].numbering_format == "lowerLetter"
+    assert records[0].text == text
+    assert records[0].numbering_format == num_fmt
+    assert records[0].shadow_label == shadow_label
     assert records[1].numbering_format is None
+    assert records[1].shadow_label is None
 
 
 def _cross_level_resolver(
@@ -523,6 +538,155 @@ def test_provenance_is_none_when_nothing_renders() -> None:
     assert r.last_label_format is None
 
 
+@pytest.mark.parametrize(
+    ("fmts", "starts", "lvl_text", "label", "shadow", "classified"),
+    [
+        # Each row is a template the heading classifier misread or skipped
+        # when it read Word's Korean label (positional 一一, compound 1.일,
+        # unit-bearing 第一零章); the shadow classifies as the decimal
+        # fallback did before these formats were mapped.
+        pytest.param(
+            ("koreanDigital2", "decimal"),
+            (11, 1),
+            "%1.",
+            "一一.",
+            "11.",
+            ("EnNum", 11),
+            id="single-digit-by-digit",
+        ),
+        pytest.param(
+            ("decimal", "koreanCounting"),
+            (1, 2),
+            "%1.%2",
+            "1.이",
+            "1.2",
+            ("MultiLevelNum", None),
+            id="compound-decimal-parent",
+        ),
+        pytest.param(
+            ("koreanLegal", "decimal"),
+            (1, 2),
+            "%1.%2.",
+            "하나.2.",
+            "1.2.",
+            ("MultiLevelNum", None),
+            id="compound-shadowed-parent",
+        ),
+        pytest.param(
+            ("koreanDigital2", "koreanLegal"),
+            (10, 1),
+            "第%1章",
+            "第一零章",
+            "第10章",
+            ("CnChapter", 10),
+            id="unit-bearing",
+        ),
+        # Only shadowed placeholders change: a leading letter keeps its text.
+        pytest.param(
+            ("lowerLetter", "koreanDigital"),
+            (2, 10),
+            "%1.%2",
+            "b.일영",
+            "b.10",
+            ("EnAlpha", 2),
+            id="leading-token-not-shadowed",
+        ),
+        # A hidden level renders empty in the shadow as in Word's label.
+        pytest.param(
+            ("hidden", "koreanCounting"),
+            (1, 2),
+            "%1%2.",
+            "이.",
+            "2.",
+            ("EnNum", 2),
+            id="hidden-parent",
+        ),
+        # No shadowed placeholder: no shadow at all.
+        pytest.param(
+            ("decimal", "ganada"), (1, 2), "%1.%2", "1.나", None, None, id="no-shadow"
+        ),
+        # A dotted Hangul letter label reads as lowerLetter.
+        pytest.param(
+            ("decimal", "ganada"),
+            (1, 3),
+            "%2.",
+            "다.",
+            "c.",
+            ("EnAlpha", 3),
+            id="letter-dotted",
+        ),
+        # Parenthesized Hangul letters would share 1)'s style key: unshadowed.
+        pytest.param(
+            ("decimal", "ganada"), (1, 1), "%2)", "가)", None, None, id="letter-paren"
+        ),
+        # Past lowerLetter's 78 the shadow would degrade to decimal "79.".
+        pytest.param(
+            ("decimal", "chosung"),
+            (1, 79),
+            "%2.",
+            "ㅈ.",
+            None,
+            None,
+            id="letter-past-domain",
+        ),
+    ],
+)
+def test_shadow_label_classifies_like_the_decimal_fallback(
+    fmts, starts, lvl_text, label, shadow, classified
+) -> None:
+    """Shadowed placeholders render Word's label for the text and the
+    smart pass's rendering beside it: decimal for SHADOW_DECIMAL_FORMATS
+    across every template shape, lowerLetter for a dotted
+    SHADOW_LETTER_FORMATS label only. The carried numFmt stays the label's
+    own, as it was when these rendered decimal."""
+    hidden = fmts[0] == "hidden"
+    r = _bare_resolver(
+        {
+            0: {
+                "start": starts[0],
+                "numFmt": "decimal" if hidden else fmts[0],
+                "hidden": hidden,
+                "lvlText": "%1.",
+                "isLgl": False,
+            },
+            1: {
+                "start": starts[1],
+                "numFmt": fmts[1],
+                "lvlText": lvl_text,
+                "isLgl": False,
+            },
+        }
+    )
+    r.get_label(_para(num_id="100", ilvl=0))
+    assert r.get_label(_para(num_id="100", ilvl=1)) == label
+    assert r.last_shadow_label == shadow
+    if shadow is None:
+        return
+    cls = classify_numbering(f"{shadow} Heading", numbering_format=r.last_label_format)
+    assert (cls.style_key, cls.ordinal) == classified
+
+
+def test_letter_shadow_source_names_the_shadowed_list_level() -> None:
+    """The letter series a label joins is the list level of the placeholder
+    it renders, not the paragraph's own level: an ilvl-1 "%1." label is
+    level 0's series. Other labels carry no source."""
+    levels = {
+        0: {"start": 1, "numFmt": "ganada", "lvlText": "%1.", "isLgl": False},
+        1: {"start": 1, "numFmt": "ganada", "lvlText": "%2.", "isLgl": False},
+        2: {"start": 1, "numFmt": "ganada", "lvlText": "%1.", "isLgl": False},
+        3: {"start": 1, "numFmt": "decimal", "lvlText": "%4.", "isLgl": False},
+    }
+    r = _bare_resolver(levels)
+    sources = []
+    for ilvl in (0, 1, 2, 3):
+        r.get_label(_para(num_id="100", ilvl=ilvl))
+        sources.append(r.last_letter_shadow_source)
+    r.get_label(_para())
+
+    assert sources == [("10", 0), ("10", 1), ("10", 0), None]
+    assert r.last_letter_shadow_source is None
+
+
 # The counting families all render 一/二/十/十一/… — [MS-DOCX] gives
 # japaneseCounting as 一,二,三 and chineseCounting / taiwaneseCounting as
 # 一 (1) / 十 (10). Chinese-locale Word writes 一二三 auto-numbering as
@@ -560,6 +724,67 @@ _COUNTING_FORMATS = (
     + [
         ("ideographDigital", count, expected)
         for count, expected in ((10, "一〇"), (99, "九九"), (100, "一〇〇"))
+    ]
+    # Korean outlines (1. / 가. / 1) / 가) / (1) / (가) / ①) put a ganada
+    # level under each decimal one, so the decimal fallback rendered 가. as
+    # 1., the label of its parent level. ganada and chosung share
+    # ``_to_hangul_cycle``: ganada keeps 14 (하) and 15, where Word restarts
+    # at 가 instead of repeating (가가) per [MS-OI29500] 17.18.59 notes r / u;
+    # chosung keeps 15. ① is pinned by its row in
+    # test_count_past_a_limited_domain_is_recorded.
+    + [("ganada", 14, "하"), ("ganada", 15, "가"), ("chosung", 15, "ㄱ")]
+    # decimalEnclosedCircleChinese: Word draws ①-⑩ and then decimal
+    # ([MS-OI29500] 17.18.59 note s), so 11 renders "11" WITHOUT a diagnostic.
+    + [
+        ("decimalEnclosedCircleChinese", 10, "⑩"),
+        ("decimalEnclosedCircleChinese", 11, "11"),
+    ]
+    # The Korean number formats. [MS-DOCX] "numFmt Extensions" gives the first
+    # three values of each; 10 / 11 and the koreanLegal tens words follow
+    # LibreOffice's i18npool tests and tables for tdf#143526.
+    # koreanCounting is positional like the CJK counting families (10 십, not
+    # 일십), so it keeps 10 and 11; 23 / 45 / 67 / 89 put every Hangul reading
+    # of the translation table in a label once (99 is in the limit test).
+    + [
+        ("koreanCounting", count, expected)
+        for count, expected in (
+            (10, "십"),
+            (11, "십일"),
+            (23, "이십삼"),
+            (45, "사십오"),
+            (67, "육십칠"),
+            (89, "팔십구"),
+        )
+    ]
+    # koreanDigital / koreanDigital2 go digit by digit with no upper limit, so
+    # these counts put every glyph of each digit table in a label once.
+    # koreanDigital2 stays at or below 999,999, past which Word draws nothing
+    # ([MS-OI29500] 17.18.59 note j), and its zero is U+96F6 零, not
+    # ideographDigital's U+3007 〇.
+    + [
+        ("koreanDigital", 1234567890, "일이삼사오육칠팔구영"),
+        ("koreanDigital2", 120345, "一二零三四五"),
+        ("koreanDigital2", 6789, "六七八九"),
+    ]
+    # koreanLegal 하나, 둘, 셋 counts in native Korean words: 1 has no tens
+    # word and 10 no units word; the rows after them put every tens word and
+    # every units word from 1 to 8 in a label once, composed as LibreOffice's
+    # lcl_formatKoreanLegalWord does (tens word + units word). 아홉 / 아흔 are
+    # in the limit test (99).
+    + [
+        ("koreanLegal", count, expected)
+        for count, expected in (
+            (1, "하나"),
+            (10, "열"),
+            (21, "스물하나"),
+            (32, "서른둘"),
+            (43, "마흔셋"),
+            (54, "쉰넷"),
+            (65, "예순다섯"),
+            (76, "일흔여섯"),
+            (87, "여든일곱"),
+            (98, "아흔여덟"),
+        )
     ],
 )
 def test_cjk_formats_render_in_domain_without_diagnostics(
@@ -584,9 +809,9 @@ def test_unknown_format_degrades_to_decimal_but_is_reported(
     """An unknown numFmt is a legitimate OOXML value we do not implement, so the
     label still degrades to decimal — but it is recorded instead of silently
     producing a plausible-looking wrong label."""
-    r = _fmt_resolver("koreanCounting")
+    r = _fmt_resolver("vietnameseCounting")
     assert _label(r, 1) == "（1）"
-    assert r.unsupported_formats == {"koreanCounting"}
+    assert r.unsupported_formats == {"vietnameseCounting"}
     assert r._warnings == {"numbering_unsupported_formats": 1}
     # Re-hitting the same format neither re-warns nor double-counts.
     assert _label(r, 2) == "（2）"
@@ -595,7 +820,7 @@ def test_unknown_format_degrades_to_decimal_but_is_reported(
     # A second unknown format bumps the count to the number of DISTINCT values.
     r.abstract_nums["10"][0]["numFmt"] = "thaiCounting"
     assert _label(r, 3) == "（3）"
-    assert r.unsupported_formats == {"koreanCounting", "thaiCounting"}
+    assert r.unsupported_formats == {"vietnameseCounting", "thaiCounting"}
     assert r._warnings == {"numbering_unsupported_formats": 2}
     # An unmapped format is NOT also reported as out-of-range: the two branches
     # are mutually exclusive (no converter at all vs. a converter with a domain).
@@ -616,8 +841,10 @@ def test_unknown_format_degrades_to_decimal_but_is_reported(
         # Regression for #3934: ``(n - 1) % 10`` made item 11 render 甲 like
         # item 1.
         ("ideographTraditional", 10, "癸"),
+        ("decimalEnclosedCircle", 20, "⑳"),
     ]
-    + [(num_fmt, 99, "九十九") for num_fmt in _COUNTING_FORMATS],
+    + [(num_fmt, 99, "九十九") for num_fmt in _COUNTING_FORMATS]
+    + [("koreanCounting", 99, "구십구"), ("koreanLegal", 99, "아흔아홉")],
 )
 def test_count_past_a_limited_domain_is_recorded(num_fmt, limit, last) -> None:
     """Past its limit a converter degrades to the decimal string.

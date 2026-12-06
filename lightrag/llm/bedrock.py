@@ -2,6 +2,7 @@ import copy
 import inspect
 import json
 import logging
+import re
 import warnings
 
 import pipmaster as pm  # Pipmaster for dynamic library install
@@ -24,6 +25,8 @@ from tenacity import (
 from collections.abc import AsyncIterator
 from typing import Any, Union
 
+from lightrag.exceptions import ContentPolicyViolationError
+from lightrag.embedding_usage import report_embedding_usage
 from lightrag.llm_roles import apply_llm_timeout
 from lightrag.utils import (
     embedding_timeout,
@@ -120,6 +123,57 @@ def _bedrock_client_kwargs(
     return client_kwargs
 
 
+def _collect_guardrail_actions(node: Any) -> list[str]:
+    """Collect every ``action`` value from a Bedrock guardrail trace.
+
+    The assessment shapes differ per policy (topic, content, word,
+    sensitive-information), so the walk is structural rather than a list of
+    known paths; the caller decides which action values are usable.
+    """
+    actions: list[str] = []
+    if isinstance(node, dict):
+        action = node.get("action")
+        if isinstance(action, str):
+            actions.append(action)
+        for value in node.values():
+            actions.extend(_collect_guardrail_actions(value))
+    elif isinstance(node, list):
+        for item in node:
+            actions.extend(_collect_guardrail_actions(item))
+    return actions
+
+
+def _guardrail_blocked(actions: list[str]) -> bool:
+    """Report whether a ``guardrail_intervened`` trace is a block.
+
+    Assessment actions are ``BLOCKED``, ``ANONYMIZED`` or ``NONE`` (a policy
+    that detected nothing to act on, or runs in detect-only mode). Any
+    ``BLOCKED`` is a block. Otherwise the intervention is usable masked output
+    only when at least one assessment ``ANONYMIZED``; a trace that is absent,
+    empty or all ``NONE`` proves nothing and fails closed.
+    """
+    if "BLOCKED" in actions:
+        return True
+    return "ANONYMIZED" not in actions
+
+
+def _content_policy_violation(
+    stop_reason: str, actions: list[str] | None = None
+) -> ContentPolicyViolationError:
+    """Build the non-retryable error for a Bedrock moderation verdict."""
+    detail = f"stopReason={stop_reason}"
+    if actions is not None:
+        detail = f"{detail}, actions={sorted(set(actions))}"
+    message = f"Bedrock content moderation rejected the response ({detail})"
+    if actions is not None and not actions:
+        message += (
+            "; no guardrail trace was returned, so a masking (ANONYMIZE) "
+            "intervention cannot be told from a block: set "
+            'guardrailConfig.trace="enabled" to accept masked responses'
+        )
+    return ContentPolicyViolationError(message)
+
+
 def _handle_bedrock_exception(e: Exception, operation: str = "Bedrock API") -> None:
     """Convert AWS Bedrock exceptions to appropriate custom exceptions.
 
@@ -131,6 +185,8 @@ def _handle_bedrock_exception(e: Exception, operation: str = "Bedrock API") -> N
         BedrockRateLimitError: For rate limiting and throttling issues (retryable)
         BedrockConnectionError: For network and server issues (retryable)
         BedrockTimeoutError: For timeout issues (retryable)
+        ContentPolicyViolationError: For provider moderation verdicts
+            (non-retryable), re-raised unchanged
         BedrockError: For validation and other non-retryable errors
     """
     error_message = str(e)
@@ -192,6 +248,7 @@ def _handle_bedrock_exception(e: Exception, operation: str = "Bedrock API") -> N
             BedrockConnectionError,
             BedrockTimeoutError,
             BedrockError,
+            ContentPolicyViolationError,
         ),
     ):
         raise
@@ -250,6 +307,10 @@ def _embed_retry_unspent(exc: BaseException) -> bool:
     )
 
 
+# ContentPolicyViolationError is deliberately absent from the retry predicate:
+# a moderation verdict is deterministic for a given prompt, so retrying re-buys
+# the same rejection at full price. It is raised after a successful (billed)
+# response and must surface after one attempt.
 @retry(
     stop=stop_after_attempt(5),
     wait=wait_exponential(multiplier=1, min=4, max=60),
@@ -457,6 +518,8 @@ async def bedrock_complete_if_cache(
             # task cancellation, avoiding aiohttp "Unclosed connection" warnings.
             async with session.client("bedrock-runtime", **client_kwargs) as client:
                 event_stream = None
+                stop_reason = None
+                guardrail_verified = False
                 try:
                     # Make the API call
                     response = await client.converse_stream(**args, **kwargs)
@@ -473,10 +536,37 @@ async def bedrock_complete_if_cache(
                             text = delta.get("text")
                             if text:
                                 yield text
-                        elif "metadata" in event and token_tracker is not None:
-                            usage = event["metadata"].get("usage") or {}
-                            if usage:
+                        elif "messageStop" in event:
+                            # Usage arrives on the metadata event AFTER
+                            # messageStop, so a verdict is raised once the
+                            # stream ends, not here.
+                            stop_reason = (event["messageStop"] or {}).get("stopReason")
+                        elif "metadata" in event:
+                            metadata = event["metadata"] or {}
+                            usage = metadata.get("usage") or {}
+                            if token_tracker is not None and usage:
                                 token_tracker.add_usage(_converse_usage_counts(usage))
+                            if stop_reason == "guardrail_intervened":
+                                trace = metadata.get("trace") or {}
+                                guardrail = (
+                                    trace.get("guardrail", {})
+                                    if isinstance(trace, dict)
+                                    else {}
+                                )
+                                actions = _collect_guardrail_actions(guardrail)
+                                if _guardrail_blocked(actions):
+                                    raise _content_policy_violation(
+                                        stop_reason, actions
+                                    )
+                                guardrail_verified = True
+
+                    if stop_reason == "content_filtered":
+                        raise _content_policy_violation(stop_reason)
+                    if stop_reason == "guardrail_intervened" and not guardrail_verified:
+                        # Fail closed when no metadata event carried the
+                        # assessments: text already yielded must not be
+                        # presented as a usable answer without that proof.
+                        raise _content_policy_violation(stop_reason, [])
 
                 except Exception as e:
                     # Convert to appropriate exception type
@@ -522,6 +612,39 @@ async def bedrock_complete_if_cache(
             # Use converse for non-streaming responses
             response = await bedrock_async_client.converse(**args, **kwargs)
 
+            # A moderation verdict can arrive with no message content at all,
+            # so the stop reason and billed usage are read before the
+            # structure/content checks below, which would otherwise mask the
+            # verdict as a generic BedrockError("Invalid response structure")
+            # / empty-content error.
+            stop_reason = (
+                response.get("stopReason") if isinstance(response, dict) else None
+            )
+            usage = (response.get("usage") or {}) if isinstance(response, dict) else {}
+            if token_tracker is not None and usage:
+                token_tracker.add_usage(_converse_usage_counts(usage))
+
+            if stop_reason == "content_filtered":
+                # The model's Responsible-AI filter rejected the output.
+                # Raised whether or not text survived: flagged output must
+                # never be returned or cached as a complete answer.
+                raise _content_policy_violation(stop_reason)
+
+            if stop_reason == "guardrail_intervened":
+                trace = response.get("trace") or {}
+                guardrail = (
+                    trace.get("guardrail", {}) if isinstance(trace, dict) else {}
+                )
+                actions = _collect_guardrail_actions(guardrail)
+                if _guardrail_blocked(actions):
+                    # Fail closed: an intervention without proof of masking is
+                    # treated as a block. A trace that is absent, empty or
+                    # carries BLOCKED must not let the guardrail's canned
+                    # blocked message or unverified output look like an answer.
+                    raise _content_policy_violation(stop_reason, actions)
+                # Masked, nothing blocked: the content is a usable response
+                # (AWS documents ANONYMIZE as usable, not a block).
+
             # Validate response structure
             if (
                 not response
@@ -543,13 +666,8 @@ async def bedrock_complete_if_cache(
             ]
             content = "".join(text_blocks) if text_blocks else None
 
-            stop_reason = response.get("stopReason")
             hit_context_limit = stop_reason == "model_context_window_exceeded"
             truncated = stop_reason == "max_tokens" or hit_context_limit
-
-            usage = response.get("usage") or {}
-            if token_tracker is not None and usage:
-                token_tracker.add_usage(_converse_usage_counts(usage))
 
             if not content or content.strip() == "":
                 # Already a failure before this change; what was missing is the
@@ -567,7 +685,6 @@ async def bedrock_complete_if_cache(
                     if isinstance(block, dict)
                     and isinstance(block.get("reasoningContent"), dict)
                 )
-                usage = response.get("usage") or {}
                 diagnostics = format_response_diagnostics(
                     stopReason=stop_reason,
                     outputTokens=usage.get("outputTokens"),
@@ -640,6 +757,20 @@ async def bedrock_complete(
     return result
 
 
+def _report_embedding_input_tokens(response: Any) -> None:
+    """Report Bedrock's input token count for one ``invoke_model`` response.
+
+    Bedrock returns it for every embedding model in the
+    ``x-amzn-bedrock-input-token-count`` header, as the total for the request.
+    A no-op unless an embedding token counter check is running.
+    """
+    try:
+        headers = response["ResponseMetadata"]["HTTPHeaders"]
+    except (KeyError, TypeError):
+        return
+    report_embedding_usage(headers.get("x-amzn-bedrock-input-token-count"))
+
+
 async def _titan_embed_one(
     client: Any,
     model: str,
@@ -670,6 +801,7 @@ async def _titan_embed_one(
         )
 
         response_body = await response.get("body").json()
+        _report_embedding_input_tokens(response)
 
         # Validate response structure
         if not response_body or "embedding" not in response_body:
@@ -686,6 +818,51 @@ async def _titan_embed_one(
     except Exception as e:
         # Convert to appropriate exception type
         _handle_bedrock_exception(e, "Bedrock embedding (amazon, text chunk)")
+
+
+_COHERE_EMBED_MAX_TEXTS = 96  # Bedrock's per-request limit for Cohere Embed.
+_COHERE_EMBED_V3 = re.compile(
+    r"(?:^|\.)cohere\.embed-(?:english|multilingual)-v3(?::|$)"
+)
+
+
+def check_bedrock_embedding_model(model: str, base_model: str | None = None) -> None:
+    """Raise ``BedrockError`` for an embedding model LightRAG does not support.
+
+    Bedrock rejects any Cohere Embed v3 text over 2,048 characters, whatever
+    its token count, so those models cannot embed LightRAG's chunks. Call this
+    before the first request; ``bedrock_embed`` calls it on every request.
+    """
+    model_id = (base_model or model).rsplit("/", 1)[-1]
+    if _COHERE_EMBED_V3.search(model_id):
+        raise BedrockError(
+            f"Bedrock embedding model '{base_model or model}' is not supported: "
+            "Bedrock rejects any Cohere Embed v3 text over 2,048 characters, "
+            "which is shorter than LightRAG's chunks. Use Cohere Embed v4 "
+            "(us.cohere.embed-v4:0 or global.cohere.embed-v4:0) or "
+            "amazon.titan-embed-text-v2:0 instead; changing the embedding "
+            "model requires re-embedding existing data."
+        )
+
+
+def bedrock_embedding_model_provider(model: str, base_model: str | None = None) -> str:
+    """Return the provider segment of a Bedrock embedding model ID.
+
+    ``bedrock_embed`` shapes its request by this value ("amazon" or "cohere";
+    anything else is unsupported). ``base_model`` names the model behind an
+    opaque ARN and wins over ``model``.
+    """
+    # ARNs can end in a model ID, and cross-region IDs prefix the provider.
+    model_parts = (base_model or model).rsplit("/", 1)[-1].split(".", 2)
+    model_provider = model_parts[0]
+    supported_providers = ("amazon", "cohere")
+    if (
+        len(model_parts) == 3
+        and model_provider not in supported_providers
+        and model_parts[1] in supported_providers
+    ):
+        model_provider = model_parts[1]
+    return model_provider
 
 
 @wrap_embedding_func_with_attrs(
@@ -711,14 +888,32 @@ async def bedrock_embed(
     embedding_dim: int | None = None,
     timeout: float | None = None,
     base_model: str | None = None,
+    input_type: str | None = None,
+    context: str | None = None,
 ) -> np.ndarray:
     """Generate embeddings with Amazon Bedrock Runtime.
 
     ``embedding_dim`` requests an output dimension from Titan V2
     (``dimensions``) and Cohere Embed v4 (``output_dimension``: 256, 512,
     1024 or 1536); Bedrock rejects a value the model does not offer. Titan V1
-    and Cohere Embed v3 keep their model-defined dimensions. The API server
-    forwards this option when ``EMBEDDING_SEND_DIM=true``.
+    keeps its model-defined dimension. The API server forwards this option
+    when ``EMBEDDING_SEND_DIM=true``.
+
+    Cohere Embed v3 is not supported (see ``check_bedrock_embedding_model``).
+    Cohere takes the whole batch in one request, which Bedrock limits to 96
+    texts; a larger batch raises ``BedrockError`` before any request.
+
+    Cohere Embed is asymmetric: its ``input_type`` tells a search query from
+    an indexed document. An explicit ``input_type`` is sent as given;
+    otherwise LightRAG's ``context`` selects it: "query" sends
+    "search_query", anything else (including no context) "search_document".
+    Titan has no such modes and ignores both arguments. ``context`` reaches
+    this function only through an ``EmbeddingFunc`` that has
+    ``supports_asymmetric=True``: ``bedrock_embed`` itself has it, but an
+    ``EmbeddingFunc`` built around ``bedrock_embed.func`` (needed for any
+    model other than the default Titan V2) must set it, or every query is
+    still embedded as a document. The API server passes ``context`` only
+    when ``EMBEDDING_ASYMMETRIC=true``.
 
     The request body depends on the model behind ``model``, which must be one
     of: a model ID (``cohere.embed-v4:0``), a system inference profile ID
@@ -753,6 +948,11 @@ async def bedrock_embed(
             stacklevel=2,
         )
 
+    check_bedrock_embedding_model(model, base_model)
+
+    if input_type is None:
+        input_type = "search_query" if context == "query" else "search_document"
+
     region = aws_region
     endpoint_url = _normalize_bedrock_endpoint_url(endpoint_url)
 
@@ -774,15 +974,7 @@ async def bedrock_embed(
             # ``base_model`` names the model behind an opaque ARN; ``model`` is
             # still the ID Bedrock is called with.
             model_id = (base_model or model).rsplit("/", 1)[-1]
-            model_parts = model_id.split(".", 2)
-            model_provider = model_parts[0]
-            supported_providers = ("amazon", "cohere")
-            if (
-                len(model_parts) == 3
-                and model_provider not in supported_providers
-                and model_parts[1] in supported_providers
-            ):
-                model_provider = model_parts[1]
+            model_provider = bedrock_embedding_model_provider(model, base_model)
 
             if model_provider == "amazon":
                 # Titan takes one text per request, and botocore's retries are
@@ -808,13 +1000,20 @@ async def bedrock_embed(
                     embed_texts.append(embedding)
 
             elif model_provider == "cohere":
+                if len(texts) > _COHERE_EMBED_MAX_TEXTS:
+                    # Bedrock's own answer is "Invalid parameter combination".
+                    raise BedrockError(
+                        f"Bedrock accepts at most {_COHERE_EMBED_MAX_TEXTS} "
+                        f"texts per Cohere embedding request, got {len(texts)}. "
+                        "Set EMBEDDING_BATCH_NUM (embedding_batch_num) to "
+                        f"{_COHERE_EMBED_MAX_TEXTS} or less."
+                    )
                 try:
                     request_body = {
                         "texts": texts,
-                        "input_type": "search_document",
+                        "input_type": input_type,
                         "truncate": "NONE",
                     }
-                    # Embed v3 has one fixed dimension, so only v4 gets the field.
                     if embedding_dim is not None and "embed-v4" in model_id:
                         request_body["output_dimension"] = embedding_dim
                     body = json.dumps(request_body)
@@ -827,6 +1026,7 @@ async def bedrock_embed(
                     )
 
                     response_body = await response.get("body").json()
+                    _report_embedding_input_tokens(response)
 
                     # Validate response structure
                     if not response_body or "embeddings" not in response_body:

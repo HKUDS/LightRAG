@@ -127,6 +127,21 @@ def _is_nan(value: Any) -> bool:
     return isinstance(value, float) and math.isnan(value)
 
 
+def _nan_to_null(value: Any) -> Any:
+    """Return a copy of value with every float NaN replaced by None.
+
+    json.dump writes a NaN as the bare token ``NaN``, which is not JSON:
+    strict parsers such as JavaScript's ``JSON.parse`` reject the whole file.
+    """
+    if _is_nan(value):
+        return None
+    if isinstance(value, dict):
+        return {key: _nan_to_null(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_nan_to_null(item) for item in value]
+    return value
+
+
 #: Metric names averaged in benchmark stats, shared so the all-failed and
 #: has-successes branches of _calculate_benchmark_stats agree on the keys.
 _METRIC_NAMES = (
@@ -314,7 +329,16 @@ class RAGEvaluator:
         with open(self.test_dataset_path, encoding="utf-8") as f:
             data = json.load(f)
 
-        return data.get("test_cases", [])
+        test_cases = data.get("test_cases")
+        if not test_cases:
+            # An empty or missing (e.g. misspelled) "test_cases" list is a
+            # misconfigured dataset: fail here rather than report a run with
+            # zero tests as a completed evaluation.
+            raise ValueError(
+                f"Test dataset {self.test_dataset_path} has no test cases: "
+                'expected a non-empty "test_cases" list'
+            )
+        return test_cases
 
     async def generate_rag_response(
         self,
@@ -934,8 +958,10 @@ class RAGEvaluator:
             self.results_dir
             / f"results_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
         )
+        # A metric RAGAS could not score is a NaN. It is written as null so
+        # the file stays valid JSON; the returned summary keeps the NaN.
         with open(json_path, "w") as f:
-            json.dump(summary, f, indent=2)
+            json.dump(_nan_to_null(summary), f, indent=2)
 
         # Export to CSV
         csv_path = self._export_to_csv(results)

@@ -16,6 +16,7 @@ monkeypatched to a deterministic fake (one entity per staged chunk), covering:
 
 from __future__ import annotations
 
+from dataclasses import replace
 from threading import get_ident
 from uuid import uuid4
 
@@ -26,6 +27,7 @@ import lightrag.lightrag as lightrag_module
 import lightrag.operate as operate_module
 from lightrag import LightRAG
 from lightrag.base import DocStatus
+from lightrag.config_store import UPDATED_BY_CUSTOM_CHUNKS, corpus_version_key
 from lightrag.exceptions import ChunkTokenLimitExceededError
 from lightrag.utils import (
     LLM_TRUNCATION_METADATA_KEY,
@@ -83,17 +85,27 @@ def _embedding_func(max_token_size: int | None) -> EmbeddingFunc:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["create", "patch"])
-@pytest.mark.parametrize("chunk_token_size", [64, 128])
+@pytest.mark.parametrize(
+    ("chunk_token_size", "document_prefix", "over_limit_chunk"),
+    [
+        pytest.param(64, None, _OVER_LIMIT_CHUNK, id="64"),
+        pytest.param(128, None, _OVER_LIMIT_CHUNK, id="128"),
+        # 79 tokens of text fit the limit; the binding's 2-token document
+        # prefix is what takes the embedding input to 81.
+        pytest.param(128, "D:", "1" * 79, id="prefix"),
+    ],
+)
 async def test_oversized_custom_chunk_rejected_before_journal(
-    tmp_path, monkeypatch, mode, chunk_token_size
+    tmp_path, monkeypatch, mode, chunk_token_size, document_prefix, over_limit_chunk
 ):
     """A chunk over the embedding limit is refused before anything is written,
-    whatever ``chunk_token_size`` is (below or above the chunk's size)."""
+    whatever ``chunk_token_size`` is (below or above the chunk's size). The
+    limit applies to the embedding input, document prefix included."""
     rag = await _build_rag(
         tmp_path,
         chunk_token_size=chunk_token_size,
         chunk_overlap_token_size=0,
-        embedding_func=_embedding_func(80),
+        embedding_func=replace(_embedding_func(80), document_prefix=document_prefix),
     )
     try:
         _fake_extraction(rag, monkeypatch)
@@ -108,7 +120,7 @@ async def test_oversized_custom_chunk_rejected_before_journal(
         monkeypatch.setattr(rag, "_process_extract_entities", unexpected_extraction)
         with pytest.raises(ChunkTokenLimitExceededError) as exc:
             await rag.ainsert_custom_chunks(
-                "changed", ["bob", _OVER_LIMIT_CHUNK], doc_id="doc-1"
+                "changed", ["bob", over_limit_chunk], doc_id="doc-1"
             )
 
         assert exc.value.chunk_tokens == 81
@@ -116,7 +128,7 @@ async def test_oversized_custom_chunk_rejected_before_journal(
         assert "embedding token limit" in str(exc.value)
         assert await rag.doc_status.get_by_id("doc-1") == before
         assert await rag.full_docs.get_by_id("doc-1") == full_doc_before
-        for text in ("bob", _OVER_LIMIT_CHUNK):
+        for text in ("bob", over_limit_chunk):
             assert await rag.text_chunks.get_by_id(_chunk_id("doc-1", text)) is None
     finally:
         await rag.finalize_storages()
@@ -177,9 +189,16 @@ async def test_exact_limit_custom_chunk_keeps_caller_boundaries(tmp_path, monkey
             return original_encode(content)
 
         monkeypatch.setattr(rag.tokenizer, "encode", recording_encode)
+        risk_checked = []
+        monkeypatch.setattr(
+            rag.embedding_func.usage_monitor, "check_limit_risk", risk_checked.append
+        )
         await rag.ainsert_custom_chunks(
             full_text, [exact, "", exact, "bob"], doc_id="doc-1"
         )
+        # Each accepted chunk's embedding count goes to the at-risk check
+        # first; the entity and relation payloads of the same run follow.
+        assert risk_checked[:2] == [72, 3]
 
         row = await rag.doc_status.get_by_id("doc-1")
         assert _status_text(row) == DocStatus.PROCESSED.value
@@ -257,6 +276,15 @@ def _fake_extraction(rag, monkeypatch):
     monkeypatch.setattr(rag, "_process_extract_entities", fake_extract)
 
 
+async def _corpus_version(rag) -> tuple[str, str] | None:
+    """``(token, writer)`` of the workspace's corpus version, the record the
+    query-answer cache keys on; ``None`` while nothing has changed the corpus."""
+    row = await rag.configuration_storage.get_by_id_strict(
+        corpus_version_key(rag.workspace)
+    )
+    return None if row is None else (row["value"]["token"], row["updated_by"])
+
+
 def _status_text(row: dict) -> str:
     raw = row.get("status")
     return raw.value if isinstance(raw, DocStatus) else str(raw)
@@ -307,12 +335,20 @@ async def test_repeating_committed_input_is_noop(tmp_path, monkeypatch):
     rag = await _build_rag(tmp_path)
     try:
         _fake_extraction(rag, monkeypatch)
+        assert await _corpus_version(rag) is None
         await rag.ainsert_custom_chunks("base", ["alice is here"], doc_id="doc-1")
         row_before = await rag.doc_status.get_by_id("doc-1")
+        # The insert changed what a query retrieves, so answers cached before
+        # it must not be served: the corpus version moved.
+        version_before = await _corpus_version(rag)
+        assert version_before is not None
+        assert version_before[1] == UPDATED_BY_CUSTOM_CHUNKS
 
         # Same logical input again: committed no-op (content dedup).
         await rag.ainsert_custom_chunks("base", ["alice is here"], doc_id="doc-1")
         row_after = await rag.doc_status.get_by_id("doc-1")
+        # ... which changed nothing, so cached answers stay valid.
+        assert await _corpus_version(rag) == version_before
         assert row_after["chunks_list"] == row_before["chunks_list"]
         assert _status_text(row_after) == DocStatus.PROCESSED.value
         assert _journal(row_after) is None
@@ -471,6 +507,9 @@ async def test_failed_create_records_failed_doc_status(tmp_path, monkeypatch):
         row = await rag.doc_status.get_by_id("doc-9")
         assert row is not None, "failed create must be discoverable in doc_status"
         assert _status_text(row) == DocStatus.FAILED.value
+        # The failed create had already staged chunks, so it counts as a
+        # corpus change as well.
+        assert await _corpus_version(rag) is not None
         journal = _journal(row)
         assert journal is not None and journal["mode"] == "create"
 

@@ -42,17 +42,17 @@ class _FakeOpenAIStream:
         return self._chunks.pop(0)
 
 
-def _make_chunk(content=None, reasoning_content=""):
-    return SimpleNamespace(
-        choices=[
-            SimpleNamespace(
-                delta=SimpleNamespace(
-                    content=content, reasoning_content=reasoning_content
-                )
-            )
-        ],
-        usage=None,
-    )
+def _make_chunk(
+    content=None, reasoning_content="", finish_reason=None, with_delta=True
+):
+    """A streaming chunk; ``with_delta=False`` models a terminal chunk that
+    carries only ``finish_reason``."""
+    choice = SimpleNamespace(finish_reason=finish_reason)
+    if with_delta:
+        choice.delta = SimpleNamespace(
+            content=content, reasoning_content=reasoning_content
+        )
+    return SimpleNamespace(choices=[choice], usage=None)
 
 
 def _make_stream_client(stream: _FakeOpenAIStream) -> SimpleNamespace:

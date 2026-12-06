@@ -407,9 +407,9 @@ unmarked, which is the detection capability LightRAG has today — no worse than
 before the upgrade, with the benefit deferred to a later start.
 
 The probe must carry an **explicit timeout** (`asyncio.wait_for`). The embedding
-providers wrap their calls in `@retry(stop_after_attempt(3),
-wait_exponential(min=4, max=10))` (e.g. `lightrag/llm/openai.py`), so an
-unreachable provider can burn 30–60s per call. Without a bound, a safety feature
+providers retry their calls (e.g. `lightrag/llm/openai.py`: three attempts 4s
+apart for a transient error, a rate-limit 429 for up to the embedding timeout),
+so an unreachable or throttled provider can burn 30–60s per call. Without a bound, a safety feature
 becomes an availability cost; a timeout is treated as "inconclusive" like every
 other non-answer.
 

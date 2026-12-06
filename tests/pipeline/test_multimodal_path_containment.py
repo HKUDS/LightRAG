@@ -204,8 +204,9 @@ def test_symlink_escaping_the_sidecar_is_refused(sidecar_dir, tmp_path):
 
 
 def test_embedded_nul_is_skipped_not_raised(sidecar_dir):
-    # Path.resolve() raises ValueError("embedded null character") here;
-    # the shared helper catches it and returns None → REFUSED.
+    # The shared helper rejects an embedded NUL before resolving and returns
+    # None → REFUSED. It does not rely on Path.resolve() raising: POSIX raises
+    # ValueError("embedded null character"), Windows returns the path.
     path, outcome = _resolve_sidecar_image_path(
         "report.blocks.assets/a\x00b.png", sidecar_dir
     )

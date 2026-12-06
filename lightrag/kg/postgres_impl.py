@@ -2592,7 +2592,7 @@ class PostgreSQLDB:
                 )
 
     async def _migrate_field_lengths(self):
-        """Migrate database field lengths: entity_name, source_id, target_id, and file_path"""
+        """Migrate database field lengths: entity_name, source_id, target_id, file_path and the relation tracking id"""
         # Define the field changes needed
         field_migrations = [
             {
@@ -2629,6 +2629,16 @@ class PostgreSQLDB:
                 "old_type": "character varying(256)",
                 "new_type": "TEXT",
                 "description": "file_path to TEXT NULL",
+            },
+            {
+                # A relation tracking key is "<src><SEP><tgt>": two entity names
+                # of up to DEFAULT_ENTITY_NAME_MAX_LENGTH characters each, so
+                # up to 517 characters -- more than the original VARCHAR(512).
+                "table": "LIGHTRAG_RELATION_CHUNKS",
+                "column": "id",
+                "old_type": "character varying(512)",
+                "new_type": "VARCHAR(1024)",
+                "description": "id from 512 to 1024",
             },
         ]
 
@@ -2705,6 +2715,12 @@ class PostgreSQLDB:
                         and current_type == "character varying"
                     ):
                         needs_migration = True
+                    elif (
+                        migration["column"] == "id"
+                        and current_length is not None
+                        and current_length < 1024
+                    ):
+                        needs_migration = True
 
                     if needs_migration:
                         logger.info(
@@ -2775,10 +2791,22 @@ class PostgreSQLDB:
             if not await self.check_table_exists(k):
                 try:
                     logger.info(f"PostgreSQL, Try Creating table {k} in database")
-                    await self.execute(v["ddl"])
-                    logger.info(
-                        f"PostgreSQL, Creation success table {k} in PostgreSQL database"
-                    )
+                    # Another process may create it between the probe and here
+                    # (two instances first-starting on one database);
+                    # PostgreSQL then raises 23505 on pg_type, not 42P07.
+                    # ignore_if_exists also swallows 3F000, which a search_path
+                    # naming no existing schema raises, so the outcome is
+                    # decided by probing again, not by the absence of an error.
+                    # The index creation below is not fenced: a lost race there
+                    # logs an error and goes on, the index being present.
+                    await self.execute(v["ddl"], ignore_if_exists=True)
+                    if not await self.check_table_exists(k):
+                        raise PostgresSchemaProvisioningError(
+                            f"PostgreSQL, table {k} does not exist after "
+                            "CREATE TABLE; check that the connection's "
+                            "search_path names an existing schema"
+                        )
+                    logger.info(f"PostgreSQL, table {k} is present in database")
                 except Exception as e:
                     logger.error(
                         f"PostgreSQL, Failed to create table {k} in database, Please verify the connection with PostgreSQL database, Got: {e}"
@@ -4410,6 +4438,43 @@ class PGKVStorage(BaseKVStorage):
             )
             raise
 
+    async def delete_by_cache_types(self, cache_types: set[str]) -> int:
+        """Delete the matching cache rows (base contract), durable on return.
+
+        One parameterized statement. ``LIKE '%:%:%'`` plus ``split_part``
+        reproduce ``parse_cache_key`` (at least two colons, the type between
+        the first two), so no caller value is ever interpolated into the SQL.
+        """
+        if not cache_types:
+            return 0
+        table_name = namespace_to_table_name(self.namespace)
+        if not table_name:
+            raise ValueError(f"Unknown namespace: {self.namespace}")
+        delete_sql = (
+            f"DELETE FROM {table_name} WHERE workspace=$1 "
+            "AND id LIKE '%:%:%' AND split_part(id, ':', 2) = ANY($2::text[])"
+        )
+        types = sorted(cache_types)
+
+        async def _delete(connection: asyncpg.Connection) -> str:
+            return await connection.execute(delete_sql, self.workspace, types)
+
+        try:
+            # asyncpg returns the command tag, e.g. "DELETE 12".
+            status = await self.db._run_with_retry(_delete)
+        except Exception as e:
+            logger.error(
+                f"[{self.workspace}] Error deleting {types} cache rows from "
+                f"{self.namespace}: {e}"
+            )
+            raise
+        deleted = int(str(status).rsplit(" ", 1)[-1])
+        logger.info(
+            f"[{self.workspace}] Deleted {deleted} {types} cache rows from "
+            f"{self.namespace}"
+        )
+        return deleted
+
     async def drop(self) -> dict[str, str]:
         """Drop the storage"""
         try:
@@ -5397,52 +5462,23 @@ class PGVectorStorage(BaseVectorStorage):
                 if pending_doc.vector is None
             ]
             if docs_to_embed:
-                contents = [
-                    pending_doc.item["content"] for _, pending_doc in docs_to_embed
-                ]
-                batches = [
-                    contents[i : i + self._max_batch_size]
-                    for i in range(0, len(contents), self._max_batch_size)
-                ]
-                logger.info(
-                    f"[{self.workspace}] {self.namespace} flush: embedding "
-                    f"{len(docs_to_embed)} vectors in {len(batches)} batch(es) "
-                    f"(batch_num={self._max_batch_size})"
-                )
+
+                def _store(batch, vectors) -> None:
+                    for (_, pending_doc), embedding in zip(batch, vectors):
+                        pending_doc.vector = embedding
+
                 embedding_start = time.perf_counter()
-                try:
-                    embeddings_list = await asyncio.gather(
-                        *[
-                            self.embedding_func(batch, context="document")
-                            for batch in batches
-                        ]
-                    )
-                except Exception as e:
-                    logger.error(
-                        f"[{self.workspace}] Error embedding pending vector ops "
-                        f"(upserts={len(docs_to_embed)}): {e}"
-                    )
-                    raise
+                await self._embed_pending_batches(
+                    docs_to_embed,
+                    [pending_doc.item["content"] for _, pending_doc in docs_to_embed],
+                    _store,
+                )
                 performance_timing_log(
-                    "[%s] embedding completed in %.4fs docs=%s batches=%s",
+                    "[%s] embedding completed in %.4fs docs=%s",
                     timing_label,
                     time.perf_counter() - embedding_start,
                     len(docs_to_embed),
-                    len(batches),
                 )
-                embeddings = np.concatenate(embeddings_list)
-                # Explicit check: a count mismatch under `python -O` would
-                # silently truncate via zip(), mispairing vectors with docs.
-                if len(embeddings) != len(docs_to_embed):
-                    raise RuntimeError(
-                        f"[{self.workspace}] Embedding count mismatch: "
-                        f"expected {len(docs_to_embed)}, got {len(embeddings)}"
-                    )
-                for i, ((_, pending_doc), embedding) in enumerate(
-                    zip(docs_to_embed, embeddings), start=1
-                ):
-                    pending_doc.vector = embedding
-                    await _cooperative_yield(i)
 
             # --- Build batch tuples ------------------------------------------
             if is_namespace(self.namespace, NameSpace.VECTOR_STORE_CHUNKS):
@@ -10763,7 +10799,7 @@ TABLES = {
     },
     "LIGHTRAG_RELATION_CHUNKS": {
         "ddl": """CREATE TABLE LIGHTRAG_RELATION_CHUNKS (
-                    id VARCHAR(512),
+                    id VARCHAR(1024),
                     workspace VARCHAR(255),
                     chunk_ids JSONB,
                     count INTEGER,

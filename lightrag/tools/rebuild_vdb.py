@@ -71,6 +71,7 @@ import pickle
 import shutil
 import tempfile
 import time
+from dataclasses import replace
 from uuid import uuid4
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List
 
@@ -87,7 +88,10 @@ from lightrag.constants import (
     DEFAULT_WORKING_DIR,
 )
 from lightrag.config_store import (
+    CORPUS_VERSION_REMEDY,
     EMBEDDING_TARGETS,
+    UPDATED_BY_REBUILD,
+    advance_corpus_version,
     create_configuration_storage,
     describe_configuration_container,
     preflight_configuration_anchor,
@@ -938,6 +942,7 @@ class RebuildTool:
         # recorded AFTER that target's rebuild is durable and verified, and
         # never before. See docs/design/ConfigurationStorageContract.md.
         self.configuration_storage = None
+        self._corpus_version_due = False
         # Whether this run holds the configuration-directory claim; see
         # ``setup_storages``.
         self._holds_working_dir = False
@@ -1016,6 +1021,12 @@ class RebuildTool:
             return None
 
         embedding_func = create_embedding_function_from_args(global_args)
+        # Resolve the limit counter once, as LightRAG does at construction:
+        # an unresolved spec is rebuilt on every count, and an hf: spec
+        # reloads its tokenizer file for each payload truncated.
+        embedding_func = replace(
+            embedding_func, tokenizer=embedding_func.resolve_tokenizer()
+        )
         print(
             f"- Embedding: binding={global_args.embedding_binding} "
             f"model={embedding_func.model_name} dim={embedding_func.embedding_dim}"
@@ -1413,6 +1424,28 @@ class RebuildTool:
             f"dim={baseline.dim})"
         )
         await self._drop_sibling_models(label, previous)
+
+    async def move_corpus_version(self) -> None:
+        """Move the workspace's corpus version once per rebuild that ran.
+
+        Re-embedding changes what retrieval returns, so answers cached before
+        the rebuild must not be served after it -- a rebuild that failed
+        part-way included, since its target was dropped first. A no-op when no
+        rebuild started since the last call (the consistency check never
+        sets the flag). A failed write is reported and changes nothing else.
+        """
+        if not self._corpus_version_due:
+            return
+        self._corpus_version_due = False
+        if self.configuration_storage is None:
+            return
+        if not await advance_corpus_version(
+            self.configuration_storage, self.workspace, source=UPDATED_BY_REBUILD
+        ):
+            print(
+                f"  ⚠️  The corpus version could not be updated (see the log). "
+                f"{CORPUS_VERSION_REMEDY}"
+            )
 
     async def _previous_baseline(self, label: str) -> Any:
         """``label``'s baseline as recorded BEFORE this rebuild replaces it.
@@ -1907,10 +1940,14 @@ class RebuildTool:
 
                 start = time.time()
                 all_stats: List[Dict[str, Any]] = []
+                # From here a vector target may be dropped and rewritten, so
+                # retrieval changes whatever the rebuild's outcome.
+                self._corpus_version_due = True
                 if include_graph:
                     all_stats.extend(await self.run_rebuild_entities_relations())
                 if include_chunks:
                     all_stats.extend(await self.run_rebuild_chunks())
+                await self.move_corpus_version()
                 # Sticky: once any rebuild reports errors the session is a
                 # failure, even if a later retry succeeds (a partial rebuild
                 # after a drop must surface a non-zero exit to automation).
@@ -1928,6 +1965,9 @@ class RebuildTool:
             traceback.print_exc()
             return False
         finally:
+            # A rebuild that raised or was interrupted after its first drop
+            # changed retrieval as well.
+            await self.move_corpus_version()
             for storage in self.all_storages():
                 if storage is not None:
                     try:

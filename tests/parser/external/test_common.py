@@ -7,6 +7,7 @@ These cover the pure functions reused across engine integrations:
 - ``raw_dir_for_parsed_dir`` — suffix-bound raw dir naming
 - ``safe_extract_zip`` — refuses path traversal and absolute paths
 - ``env_bool`` / ``env_int`` / ``env_json`` — env parsing
+- ``download_deadline_seconds`` — non-finite and non-positive deadlines
 - ``Manifest`` round-trip via ``write_manifest`` / ``load_manifest``
 """
 
@@ -14,12 +15,14 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import zipfile
 from pathlib import Path
 
 import httpx
 import pytest
 
+from lightrag.constants import DEFAULT_PARSER_RESULT_BUNDLE_DOWNLOAD_TIMEOUT
 from lightrag.parser.external import (
     Manifest,
     ManifestFile,
@@ -33,6 +36,7 @@ from lightrag.parser.external import (
     safe_extract_zip,
     write_manifest,
 )
+from lightrag.parser.external._common import download_deadline_seconds
 
 
 pytestmark = pytest.mark.offline
@@ -198,6 +202,36 @@ def test_env_json_returns_default_on_garbage(monkeypatch: pytest.MonkeyPatch) ->
 def test_env_json_parses_object(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("X", '{"a": 1, "b": [2, 3]}')
     assert env_json("X", None) == {"a": 1, "b": [2, 3]}
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected", "warned"),
+    [
+        # Non-finite values used to switch the deadline off silently: ``nan``
+        # fails ``> 0`` (no deadline) and ``inf`` is a deadline that never fires.
+        ("nan", float(DEFAULT_PARSER_RESULT_BUNDLE_DOWNLOAD_TIMEOUT), True),
+        ("inf", float(DEFAULT_PARSER_RESULT_BUNDLE_DOWNLOAD_TIMEOUT), True),
+        # A finite non-positive value is the documented way to disable it.
+        ("-1", None, False),
+    ],
+)
+def test_download_deadline_rejects_nonfinite_but_keeps_explicit_disable(
+    monkeypatch: pytest.MonkeyPatch,
+    lightrag_log_records: list[logging.LogRecord],
+    raw: str,
+    expected: float | None,
+    warned: bool,
+) -> None:
+    name = "PARSER_RESULT_BUNDLE_DOWNLOAD_TIMEOUT"
+    monkeypatch.setenv(name, raw)
+
+    assert download_deadline_seconds() == expected
+    warnings = [
+        record
+        for record in lightrag_log_records
+        if record.levelno == logging.WARNING and name in record.getMessage()
+    ]
+    assert bool(warnings) is warned
 
 
 # ---------------------------------------------------------------------------

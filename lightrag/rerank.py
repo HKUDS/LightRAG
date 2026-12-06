@@ -9,11 +9,15 @@ from dotenv import load_dotenv
 from tenacity import (
     retry,
     retry_if_exception,
-    stop_after_attempt,
     wait_exponential,
 )
 
-from .llm._aiohttp_retry import is_transient_aiohttp_error
+from .llm._aiohttp_retry import (
+    aiohttp_retry_after,
+    is_aiohttp_rate_limit_error,
+    is_transient_aiohttp_error,
+)
+from .llm._rate_limit_retry import RateLimitAwareRetry, rerank_rate_limit_budget
 from .utils import (
     logger,
     normalize_rerank_result,
@@ -233,9 +237,20 @@ def aggregate_chunk_scores(
     return aggregated_results
 
 
+# A throughput 429 is waited out within the call's rerank timeout (the shared
+# schedule in lightrag.llm._rate_limit_retry); every other transient error
+# gets three attempts.
+_RERANK_RETRY = RateLimitAwareRetry(
+    wait_exponential(multiplier=1, min=4, max=60),
+    rerank_rate_limit_budget,
+    is_rate_limit=is_aiohttp_rate_limit_error,
+    retry_after=aiohttp_retry_after,
+)
+
+
 @retry(
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=4, max=60),
+    stop=_RERANK_RETRY.stop,
+    wait=_RERANK_RETRY.wait,
     retry=retry_if_exception(is_transient_aiohttp_error),
     # Surface the last attempt's own exception rather than tenacity.RetryError,
     # so the "Error during reranking" log names the provider's message.
@@ -267,7 +282,10 @@ async def generic_rerank_api(
         api_key: API key for authentication
         top_n: Number of top results to return
         return_documents: Whether to return document text (Jina only)
-        extra_body: Additional body parameters
+        extra_body: Additional body parameters, merged into the request last.
+            Its ``top_n`` therefore takes precedence over the explicit
+            ``top_n``; with chunking enabled it limits documents after
+            aggregation instead, and neither limit is sent to the provider.
         response_format: Response format type ("standard" for Jina/Cohere, "aliyun" for Aliyun)
         request_format: Request format type
         enable_chunking: Whether to chunk documents exceeding token limit
@@ -283,12 +301,15 @@ async def generic_rerank_api(
 
     Raises:
         aiohttp.ClientResponseError: If the rerank API returns a non-200
-            response. Connection failures and 408 / 409 / 429 / 5xx responses
-            are retried up to three attempts first; the last attempt's
-            exception is raised as-is, never wrapped in ``tenacity.RetryError``.
+            response. Connection failures and 408 / 409 / 5xx responses are
+            retried up to three attempts first; a 429 is retried with backoff
+            (honoring ``Retry-After``) within the rerank timeout. The last
+            attempt's exception is raised as-is, never wrapped in
+            ``tenacity.RetryError``.
         TimeoutError: If an attempt exceeds ``timeout``; retried the same way.
-        ValueError: If ``top_n`` is negative or ``response_format`` is not
-            ``"standard"`` / ``"aliyun"``; raised before any request is sent.
+        ValueError: If ``top_n`` is negative, ``extra_body["top_n"]`` is not a
+            non-negative integer with chunking enabled, or ``response_format``
+            is unsupported.
     """
     if not base_url:
         raise ValueError("Base URL is required")
@@ -310,6 +331,18 @@ async def generic_rerank_api(
     original_top_n = top_n  # Save original top_n for post-aggregation limiting
 
     if enable_chunking:
+        if extra_body is not None and "top_n" in extra_body:
+            extra_body = extra_body.copy()
+            extra_top_n = extra_body.pop("top_n")
+            # Without chunking, extra_body overrides the explicit top_n in the
+            # request, so it takes precedence here too.
+            if extra_top_n is not None:
+                if type(extra_top_n) is not int or extra_top_n < 0:
+                    raise ValueError(
+                        "extra_body['top_n'] must be a non-negative integer"
+                    )
+                original_top_n = extra_top_n
+
         documents, doc_indices = await achunk_documents_for_rerank(
             documents, max_tokens=max_tokens_per_doc
         )
@@ -404,6 +437,8 @@ async def generic_rerank_api(
                     history=response.history,
                     status=response.status,
                     message=f"Rerank API error: {clean_error}",
+                    # Retry-After, read by the 429 schedule above.
+                    headers=response.headers,
                 )
 
             response_json = await response.json()

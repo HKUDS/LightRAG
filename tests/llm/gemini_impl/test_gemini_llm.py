@@ -40,7 +40,12 @@ class _FakeRetryState:
         self.outcome = _FakeOutcome(exc)
 
 
-def _load_gemini_module(monkeypatch, request):
+def _load_gemini_module(monkeypatch, request, finish_reasons=()):
+    """Fresh-import ``lightrag.llm.gemini`` against stubbed google SDKs.
+
+    ``finish_reasons`` adds members to the fake ``FinishReason`` namespace
+    (string sentinels standing in for the SDK enum members).
+    """
     fake_pm = SimpleNamespace(
         is_installed=lambda name: True,
         install=lambda name: None,
@@ -60,7 +65,9 @@ def _load_gemini_module(monkeypatch, request):
         # gemini.py compares candidates[0].finish_reason against this enum on
         # the non-streaming path (truncation marker); string sentinels stand in
         # for the real google.genai enum members.
-        FinishReason=SimpleNamespace(MAX_TOKENS="MAX_TOKENS", STOP="STOP"),
+        FinishReason=SimpleNamespace(
+            MAX_TOKENS="MAX_TOKENS", STOP="STOP", **{m: m for m in finish_reasons}
+        ),
     )
     fake_genai_errors = SimpleNamespace(
         APIError=_FakeGeminiAPIError,
@@ -127,24 +134,37 @@ def _load_gemini_module(monkeypatch, request):
     return importlib.import_module("lightrag.llm.gemini")
 
 
-def _make_fake_gemini_response(regular_text="", thought_text="", finish_reason=None):
+def _make_fake_gemini_response(
+    regular_text="", thought_text="", finish_reason=None, block_reason=None, total=3
+):
+    """A fake GenerateContentResponse.
+
+    ``block_reason`` models an input-side block: candidates are then absent
+    (None), as the SDK returns them, and prompt_feedback carries the reason.
+    ``total`` sets the usage total (prompt 1, candidates ``total - 1``).
+    """
     parts = []
     if thought_text:
         parts.append(SimpleNamespace(text=thought_text, thought=True))
     if regular_text:
         parts.append(SimpleNamespace(text=regular_text, thought=False))
 
-    return SimpleNamespace(
-        candidates=[
+    if block_reason is not None:
+        candidates = None
+    else:
+        candidates = [
             SimpleNamespace(
                 content=SimpleNamespace(parts=parts),
                 finish_reason=finish_reason,
             ),
-        ],
+        ]
+    return SimpleNamespace(
+        candidates=candidates,
+        prompt_feedback=SimpleNamespace(block_reason=block_reason),
         usage_metadata=SimpleNamespace(
             prompt_token_count=1,
-            candidates_token_count=2,
-            total_token_count=3,
+            candidates_token_count=total - 1,
+            total_token_count=total,
         ),
     )
 
@@ -519,13 +539,19 @@ async def test_gemini_stream_retries_only_before_first_chunk(
 
 
 def _make_nonstreaming_client(fake_response):
+    """Fake client whose generate_content returns ``fake_response``; every
+    request is logged in ``client.calls`` so a test can count attempts."""
+    calls = []
+
     async def _fake_generate_content(**kwargs):
+        calls.append(kwargs)
         return fake_response
 
     return SimpleNamespace(
         aio=SimpleNamespace(
             models=SimpleNamespace(generate_content=_fake_generate_content)
-        )
+        ),
+        calls=calls,
     )
 
 
@@ -883,12 +909,13 @@ async def test_gemini_embed_exhausted_retries_reraise_the_sdk_error(
 
     gemini_module = _load_gemini_module(monkeypatch, request)
     monkeypatch.setattr(gemini_module.gemini_embed.func.retry, "wait", wait_none())
-    monkeypatch.setattr(
-        gemini_module.types,
-        "EmbedContentConfig",
-        lambda **kwargs: SimpleNamespace(**kwargs),
-        raising=False,
-    )
+    for request_type in ("EmbedContentConfig", "Content", "Part"):
+        monkeypatch.setattr(
+            gemini_module.types,
+            request_type,
+            lambda **kwargs: SimpleNamespace(**kwargs),
+            raising=False,
+        )
 
     calls = {"n": 0}
 
@@ -907,3 +934,110 @@ async def test_gemini_embed_exhausted_retries_reraise_the_sdk_error(
         await gemini_module.gemini_embed.func(["hello"], api_key="test-key")
 
     assert calls["n"] == 3
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_gemini_embed_sends_declared_dimension_only_through_the_wrapper(
+    monkeypatch, request
+):
+    """``embedding_func=gemini_embed`` used as-is must request the declared
+    dimension (Gemini answers 3072 wide without ``output_dimensionality``,
+    which fails the wrapper's 1536 check), while a direct ``.func`` call
+    without ``embedding_dim`` keeps asking for the model's native size.
+    """
+    gemini_module = _load_gemini_module(monkeypatch, request)
+    for request_type in ("EmbedContentConfig", "Content", "Part"):
+        monkeypatch.setattr(
+            gemini_module.types,
+            request_type,
+            lambda **kwargs: SimpleNamespace(**kwargs),
+            raising=False,
+        )
+
+    requested: list[int | None] = []
+
+    async def _embed_content(**kwargs):
+        dim = getattr(kwargs["config"], "output_dimensionality", None)
+        requested.append(dim)
+        return SimpleNamespace(
+            embeddings=[
+                SimpleNamespace(values=[1.0] * (dim or 3072))
+                for _ in kwargs["contents"]
+            ]
+        )
+
+    fake_client = SimpleNamespace(
+        aio=SimpleNamespace(models=SimpleNamespace(embed_content=_embed_content))
+    )
+    monkeypatch.setattr(gemini_module, "_get_gemini_client", lambda *args: fake_client)
+
+    wrapped = await gemini_module.gemini_embed(["hello"], api_key="test-key")
+    direct = await gemini_module.gemini_embed.func(["hello"], api_key="test-key")
+
+    assert requested == [1536, None]
+    assert wrapped.shape == (1, 1536)
+    assert direct.shape == (1, 3072)
+
+
+def _vertex_embedding(token_count):
+    statistics = (
+        None
+        if token_count is None
+        else SimpleNamespace(token_count=token_count, truncated=False)
+    )
+    return SimpleNamespace(values=[1.0] * 1536, statistics=statistics)
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("token_counts", "expected_tokens"),
+    [
+        # Vertex AI reports a float per embedding; the batch total is reported.
+        pytest.param([7.0, 5.0], 12, id="vertex-statistics"),
+        # A partial sum would under-count, so the batch is not reported. This
+        # also covers the Gemini Developer API, which reports no count at all.
+        pytest.param([7.0, None], None, id="row-without-statistics"),
+    ],
+)
+async def test_gemini_embed_reports_vertex_token_count_to_monitor_and_tracker(
+    monkeypatch, request, token_counts, expected_tokens
+):
+    gemini_module = _load_gemini_module(monkeypatch, request)
+    for request_type in ("EmbedContentConfig", "Content", "Part"):
+        monkeypatch.setattr(
+            gemini_module.types,
+            request_type,
+            lambda **kwargs: SimpleNamespace(**kwargs),
+            raising=False,
+        )
+
+    reported: list[int] = []
+    monkeypatch.setattr(gemini_module, "report_embedding_usage", reported.append)
+
+    async def _embed_content(**kwargs):
+        return SimpleNamespace(
+            embeddings=[_vertex_embedding(count) for count in token_counts]
+        )
+
+    fake_client = SimpleNamespace(
+        aio=SimpleNamespace(models=SimpleNamespace(embed_content=_embed_content))
+    )
+    monkeypatch.setattr(gemini_module, "_get_gemini_client", lambda *args: fake_client)
+
+    tracker_calls: list[dict[str, int]] = []
+    tracker = SimpleNamespace(add_usage=tracker_calls.append)
+
+    embeddings = await gemini_module.gemini_embed.func(
+        ["hello", "world"], api_key="test-key", token_tracker=tracker
+    )
+
+    assert embeddings.shape == (2, 1536)
+    if expected_tokens is None:
+        assert (reported, tracker_calls) == ([], [])
+    else:
+        assert reported == [expected_tokens]
+        assert tracker_calls == [
+            {"prompt_tokens": expected_tokens, "total_tokens": expected_tokens}
+        ]

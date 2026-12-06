@@ -1,5 +1,6 @@
-"""LoLLMs HTTP error statuses must raise, never become model output; embedding
-requests send the key as a Bearer token.
+"""LoLLMs errors must raise, never become model output: HTTP error statuses,
+and the HTTP 200 JSON bodies the server sends for its own generation failures.
+Embedding requests send the key as a Bearer token.
 
 Driven through a real local server so the status check is the session's own.
 Success paths are covered elsewhere: non-streaming generation by
@@ -14,7 +15,11 @@ from aiohttp import ClientResponseError, web
 from aiohttp.test_utils import TestServer
 from tenacity import wait_none
 
-from lightrag.llm.lollms import lollms_embed, lollms_model_if_cache
+from lightrag.llm.lollms import (
+    InvalidResponseError,
+    lollms_embed,
+    lollms_model_if_cache,
+)
 
 pytestmark = pytest.mark.offline
 
@@ -26,7 +31,7 @@ def _no_backoff(monkeypatch):
 
 
 @asynccontextmanager
-async def _error_server(status, body):
+async def _error_server(status, body, content_type="application/json"):
     """Answer every request with ``status`` and a body that would otherwise
     pass for a valid result (plain text for generation, a vector for embed).
 
@@ -37,7 +42,7 @@ async def _error_server(status, body):
     async def respond(request):
         auth_headers.append(request.headers.get("Authorization"))
         await request.read()
-        return web.Response(status=status, text=body, content_type="application/json")
+        return web.Response(status=status, text=body, content_type=content_type)
 
     app = web.Application()
     app.router.add_post("/lollms_generate", respond)
@@ -98,3 +103,74 @@ async def test_embedding_raises_before_parsing_the_body(
 
     assert exc_info.value.status == 503
     assert auth_headers == [expected_authorization]
+
+
+async def _generate(base_url, stream):
+    """Run one generation and return its text, consuming a stream if asked."""
+    result = await lollms_model_if_cache(
+        "test-model", "hello", base_url=base_url, stream=stream
+    )
+    if not stream:
+        return result
+    return "".join([chunk async for chunk in result])
+
+
+# What lollms-webui's /lollms_generate handler returns with HTTP 200 when it
+# fails: its except-block's dict, or None when no model binding is loaded.
+# Both paths share the body check, so only one case also runs as a stream.
+@pytest.mark.parametrize(
+    ("payload", "expected_msg", "stream"),
+    [
+        pytest.param(
+            '{"status": false, "error": "Model not loaded"}',
+            "Model not loaded",
+            False,
+            id="error-message",
+        ),
+        pytest.param(
+            '{"status": false, "error": "Model not loaded"}',
+            "Model not loaded",
+            True,
+            id="error-message-stream",
+        ),
+        pytest.param('{"status": false}', "status=false", False, id="no-error-field"),
+        pytest.param("null", "no model binding", False, id="no-binding"),
+    ],
+)
+async def test_generation_raises_on_http_200_error_body(payload, expected_msg, stream):
+    async with _error_server(200, payload) as (base_url, auth_headers):
+        with pytest.raises(InvalidResponseError, match=expected_msg):
+            await _generate(base_url, stream)
+
+    # Not retried: the server answered, and would answer the same again.
+    assert len(auth_headers) == 1
+
+
+@pytest.mark.parametrize(
+    ("body", "content_type", "stream"),
+    [
+        # A completion is text/plain whatever it says, on both paths.
+        pytest.param(
+            '{"status": false, "error": "none found"}',
+            "text/plain",
+            False,
+            id="envelope-text-as-completion",
+        ),
+        pytest.param(
+            '{"status": false, "error": "none found"}',
+            "text/plain",
+            True,
+            id="envelope-text-as-completion-stream",
+        ),
+        pytest.param(
+            '{"status": true, "answer": "ok"}',
+            "application/json",
+            False,
+            id="json-status-true",
+        ),
+        pytest.param('"quoted answer"', "application/json", False, id="json-string"),
+    ],
+)
+async def test_generation_returns_other_bodies_unchanged(body, content_type, stream):
+    async with _error_server(200, body, content_type) as (base_url, _):
+        assert await _generate(base_url, stream) == body

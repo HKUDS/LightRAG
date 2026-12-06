@@ -134,6 +134,13 @@ def _preprefix_answer_cache_key(
     no longer has. The unconditional ``kg_total_budget`` component retires
     every KG answer entry written before it; pass ``kg_total_budget=False`` to
     get the key the code before that change wrote. Naive is untouched again.
+
+    Refreshed a third time, deliberately, for the per-workspace corpus version:
+    the answer key now folds in the token an entry was written under, so every
+    entry written before the corpus version existed is unreachable. An empty
+    token is what a workspace that has never moved uses, and the test config
+    has no configuration storage, so this snapshot carries the same empty
+    component the production code uses here.
     """
     args = [
         "query-answer-cache-v2",
@@ -167,6 +174,8 @@ def _preprefix_answer_cache_key(
             args.append("\n<kg_total_budget>\n")
     args.extend(
         [
+            "\n<corpus_version>\n",
+            "",
             "\n<llm_identity>\n",
             serialize_llm_cache_identity(get_llm_cache_identity(cfg, "query")),
         ]
@@ -284,10 +293,13 @@ async def test_system_prompt_partitions_the_cache(
     model = _RecordingModel()
     cfg = _query_global_config(model)
 
-    first = await runner(param(), cfg, cache, system_prompt=prompt_a)
+    # A whitespace-only response_type renders the default in both query paths
+    # and shares the default's cache entry on the follow-up call.
+    first = await runner(param(response_type="   "), cfg, cache, system_prompt=prompt_a)
     again = await runner(param(), cfg, cache, system_prompt=prompt_a)
     changed = await runner(param(), cfg, cache, system_prompt=prompt_b)
 
+    assert "Multiple Paragraphs" in model.system_prompts[0]
     assert first.content == again.content == "answer-1"
     assert changed.content == "answer-2"
     assert model.calls == 2
@@ -306,12 +318,16 @@ async def test_prefix_partitions_the_cache(runner, param, stub_query_context):
     model = _RecordingModel()
     cfg_a = _query_global_config(model, PREFIX_A)
 
-    first = await runner(param(user_prompt=USER_PROMPT), cfg_a, cache)
+    # None response_type also keys as the default in both naive_query and kg_query.
+    first = await runner(
+        param(user_prompt=USER_PROMPT, response_type=None), cfg_a, cache
+    )
     again = await runner(param(user_prompt=USER_PROMPT), cfg_a, cache)
     changed = await runner(
         param(user_prompt=USER_PROMPT), _query_global_config(model, PREFIX_B), cache
     )
 
+    assert "Multiple Paragraphs" in model.system_prompts[0]
     assert first.content == again.content == "answer-1"
     assert changed.content == "answer-2"
     assert model.calls == 2
@@ -363,16 +379,23 @@ async def test_disabled_prefix_is_kept_out_and_shares_the_unprefixed_entry(
     model = _RecordingModel()
 
     disabled = await runner(
-        param(user_prompt=USER_PROMPT, disable_user_prompt_prefix=True),
+        param(
+            user_prompt=USER_PROMPT,
+            response_type="  Bullet Points  ",
+            disable_user_prompt_prefix=True,
+        ),
         _query_global_config(model, PREFIX_A),
         cache,
     )
     sys_prompt = model.system_prompts[0]
     assert PREFIX_A.strip() not in sys_prompt
     assert USER_PROMPT in sys_prompt
+    assert "  Bullet Points  " in sys_prompt
 
     unprefixed = await runner(
-        param(user_prompt=USER_PROMPT), _query_global_config(model), cache
+        param(user_prompt=USER_PROMPT, response_type="  Bullet Points  "),
+        _query_global_config(model),
+        cache,
     )
     assert disabled.content == unprefixed.content == "answer-1"
     assert model.calls == 1
@@ -396,7 +419,9 @@ async def test_entry_written_before_the_prefix_feature_still_hits(
     cache = _FakeKVStorage()
     model = _RecordingModel()
     cfg = _query_global_config(model)
-    p = param(user_prompt=USER_PROMPT)
+    # Non-blank response_type with outer spaces must stay verbatim so existing
+    # warm entries keep hitting.
+    p = param(user_prompt=USER_PROMPT, response_type="  Bullet Points  ")
 
     cache._store[_preprefix_answer_cache_key(p, cfg, keywords=keywords)] = {
         "return": "PRE-PREFIX-ANSWER",
@@ -487,6 +512,16 @@ async def test_configured_prefix_does_not_serve_a_pre_prefix_entry(
         "create_time": 1,
     }
 
+    # Without a prefix, an empty response_type still hits the historical default
+    # entry (pins both warm default-key survival and "" -> default resolution).
+    hit = await runner(
+        param(user_prompt=USER_PROMPT, response_type=""),
+        _query_global_config(model),
+        cache,
+    )
+    assert hit.content == "PRE-PREFIX-ANSWER"
+    assert model.calls == 0
+
     result = await runner(p, cfg, cache)
     assert result.content == "answer-1"
     assert model.calls == 1
@@ -510,11 +545,12 @@ async def test_cache_metadata_records_the_raw_request_user_prompt(
     model = _RecordingModel()
     cfg = _query_global_config(model, prefix=PREFIX_A)
 
-    await runner(param(user_prompt=USER_PROMPT), cfg, cache)
+    await runner(param(user_prompt=USER_PROMPT, response_type="   "), cfg, cache)
 
     entry = cache._store[_answer_cache_keys(cache)[0]]
     queryparam = entry["queryparam"]
     assert queryparam["user_prompt"] == USER_PROMPT
+    assert queryparam["response_type"] == "   "
     assert PREFIX_A not in str(queryparam)
 
 
@@ -561,7 +597,14 @@ async def test_chunk_budget_charges_exactly_the_prefix_the_template_renders(
     )
     prefix = "P" * 3000  # the fake tokenizer is 1 char == 1 token
 
-    async def _budget(prefix_value, *, disable=False, template=None, preview=False):
+    async def _budget(
+        prefix_value,
+        *,
+        disable=False,
+        template=None,
+        preview=False,
+        response_type="Multiple Paragraphs",
+    ):
         cfg = {
             "tokenizer": _FakeTokenizer(),
             "max_total_tokens": 30000,
@@ -571,15 +614,17 @@ async def test_chunk_budget_charges_exactly_the_prefix_the_template_renders(
             mode="hybrid",
             enable_rerank=False,
             user_prompt=USER_PROMPT,
+            response_type=response_type,
             disable_user_prompt_prefix=disable,
             only_need_context=preview,
         )
         await operate._build_context_str(
             entities, relations, chunks, QUERY, param, cfg, system_prompt=template
         )
-        return limits[-1]
+        return limits.pop()
 
     baseline = await _budget("")
+    assert await _budget("", response_type="   ") == baseline
     assert await _budget(prefix) == baseline - len(prefix)
     assert await _budget(prefix, disable=True) == baseline
     assert await _budget(prefix, preview=True) == baseline - len(prefix)
@@ -615,12 +660,143 @@ async def test_only_need_prompt_returns_the_composed_prefix(
     cfg = _query_global_config(model, prefix=PREFIX_A)
 
     result = await runner(
-        param(user_prompt=user_prompt, only_need_prompt=True), cfg, cache
+        param(
+            user_prompt=user_prompt,
+            response_type="   ",
+            only_need_prompt=True,
+        ),
+        cfg,
+        cache,
     )
 
     assert PREFIX_A.strip() in result.content
+    assert "Multiple Paragraphs" in result.content
     assert "n/a" not in result.content
     if user_prompt:
         assert user_prompt in result.content
     # A debug preview must not have consulted the model.
     assert model.calls == 0
+
+
+# ---------------------------------------------------------------------------
+# The workspace's corpus version partitions the answer cache.
+# ---------------------------------------------------------------------------
+
+
+class _CorpusVersionConfig:
+    """Configuration storage double holding one workspace's corpus version."""
+
+    supports_strict_point_reads = True
+
+    def __init__(self, token, *, read_error=None):
+        self.token = token
+        self.read_error = read_error
+        self.reads = []
+
+    async def get_by_id_strict(self, key):
+        self.reads.append(key)
+        if self.read_error is not None:
+            raise self.read_error
+        return {
+            "schema_version": 1,
+            "workspace": "ws",
+            "updated_at": "2026-12-03T00:00:00+00:00",
+            "updated_by": "test",
+            "value": {"token": self.token},
+        }
+
+
+def _versioned_config(model, corpus) -> dict:
+    cfg = _query_global_config(model)
+    cfg["workspace"] = "ws"
+    cfg["configuration_storage"] = corpus
+    return cfg
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "runner,param", [(_run_naive, _naive_param), (_run_kg, _kg_param)]
+)
+async def test_corpus_version_partitions_the_answer_cache(
+    runner, param, stub_query_context
+):
+    """An answer cached before the corpus changed is never served after it
+    (#4082): the workspace's corpus version is part of the answer key."""
+    cache = _FakeKVStorage()
+    model = _RecordingModel()
+    corpus = _CorpusVersionConfig("version-1")
+    cfg = _versioned_config(model, corpus)
+
+    first = await runner(param(), cfg, cache)
+    again = await runner(param(), cfg, cache)
+    corpus.token = "version-2"  # an insert run or a deletion finished
+    changed = await runner(param(), cfg, cache)
+
+    assert first.content == again.content == "answer-1"
+    assert changed.content == "answer-2"
+    # Each row records the version it was computed against, and each request
+    # read the version exactly once, by the workspace's own key.
+    assert sorted(
+        cache._store[key]["queryparam"]["corpus_version"]
+        for key in _answer_cache_keys(cache)
+    ) == ["version-1", "version-2"]
+    assert corpus.reads == ["ws/corpus_version"] * 3
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "runner,param", [(_run_naive, _naive_param), (_run_kg, _kg_param)]
+)
+async def test_an_unreadable_corpus_version_bypasses_the_answer_cache(
+    runner, param, stub_query_context, lightrag_log_records
+):
+    """A read that fails is not the empty token of a workspace with no record:
+    taking it for one would serve answers cached before the first write. The
+    query still answers; it just neither reads nor writes the answer cache."""
+    cache = _FakeKVStorage()
+    model = _RecordingModel()
+    corpus = _CorpusVersionConfig("version-1")
+    cfg = _versioned_config(model, corpus)
+    await runner(param(), cfg, cache)  # an answer cached while readable
+    cached_keys = _answer_cache_keys(cache)
+
+    corpus.read_error = ConnectionError("configuration storage is down")
+    during_outage = await runner(param(), cfg, cache)
+
+    assert during_outage.content == "answer-2"  # no lookup
+    assert _answer_cache_keys(cache) == cached_keys  # no write
+    warnings = [
+        r.getMessage() for r in lightrag_log_records if r.levelname == "WARNING"
+    ]
+    assert len(warnings) == 1 and "corpus version" in warnings[0]
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "param_overrides, llm_cache_enabled",
+    [
+        pytest.param(
+            {"conversation_history": [{"role": "user", "content": "hi"}]},
+            True,
+            id="conversation-history",
+        ),
+        pytest.param({"only_need_context": True}, True, id="context-preview"),
+        pytest.param({"only_need_prompt": True}, True, id="prompt-preview"),
+        pytest.param({}, False, id="llm-cache-disabled"),
+    ],
+)
+async def test_a_request_outside_the_answer_cache_does_not_read_the_corpus_version(
+    param_overrides, llm_cache_enabled
+):
+    cache = _FakeKVStorage()
+    cache.global_config["enable_llm_cache"] = llm_cache_enabled
+    corpus = _CorpusVersionConfig("version-1")
+    cfg = _versioned_config(_RecordingModel(), corpus)
+
+    await _run_naive(_naive_param(**param_overrides), cfg, cache)
+
+    assert corpus.reads == []
+    assert _answer_cache_keys(cache) == []

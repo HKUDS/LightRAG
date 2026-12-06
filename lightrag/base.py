@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from enum import Enum
 import os
 from dotenv import load_dotenv
@@ -21,6 +23,7 @@ from typing import (
 from .utils import EmbeddingFunc, get_env_value, logger
 from .types import KnowledgeGraph
 from .exceptions import (
+    PendingEmbeddingError,
     StorageCapabilityError,
     StorageRecordNotFoundError,
 )
@@ -85,6 +88,7 @@ class TextChunkSchema(TypedDict):
 
 
 T = TypeVar("T")
+_PendingT = TypeVar("_PendingT")
 
 
 @dataclass
@@ -107,7 +111,8 @@ class QueryParam:
     """If True, only returns the generated prompt without producing a response."""
 
     response_type: str = "Multiple Paragraphs"
-    """Defines the response format. Examples: 'Multiple Paragraphs', 'Single Paragraph', 'Bullet Points'."""
+    """Defines the response format. Examples: 'Multiple Paragraphs', 'Single Paragraph', 'Bullet Points'.
+    A blank value (None, empty or whitespace-only) falls back to 'Multiple Paragraphs'; the REST API rejects whitespace-only text instead."""
 
     stream: bool = False
     """If True, enables streaming output for real-time responses."""
@@ -362,6 +367,96 @@ class BaseVectorStorage(StorageNameSpace, ABC):
                 "embedding_func is required for vector storage. "
                 "Please provide a valid EmbeddingFunc instance."
             )
+
+    async def _embed_pending_batches(
+        self,
+        items: Sequence[_PendingT],
+        contents: Sequence[str],
+        store_batch: Callable[[Sequence[_PendingT], Any], None],
+    ) -> None:
+        """Embed a flush's pending ``contents`` and hand each batch to ``store_batch``.
+
+        For the deferred-embedding flush of a vector backend. ``contents[i]``
+        is ``items[i]``'s text; the batches are ``embedding_batch_num`` long
+        (``self._max_batch_size``) and run concurrently. ``store_batch``
+        receives a batch's items with their vectors, one row each, and caches
+        them on the pending docs.
+
+        Rules for the caller:
+
+        * A batch that succeeds is stored even when another one fails, so the
+          next flush of the same buffer embeds only what is still missing.
+          Then ``PendingEmbeddingError`` is raised from the first failure (a
+          ``BaseException`` such as cancellation is raised as is): the flush
+          still fails, nothing is written to the store, and the buffer stays
+          intact, so the flush may be re-run. A cached vector is valid for its pending
+          doc's content only; ``upsert`` replacing the doc drops it.
+        * A batch whose vector count does not match its texts is a failure
+          (``RuntimeError``) and is not stored.
+        * Store nothing but the vectors: the store write comes after this
+          returns, and only if it returns.
+        * ``store_batch`` is synchronous: it only converts and caches. This
+          helper yields to the event loop after every stored batch, so a
+          large flush stays cooperative without a counter in each backend.
+
+        See *Deferred-embedding protocol* in
+        ``docs/design/FileBackedSnapshotContract.md``.
+        """
+        batch_size = self._max_batch_size
+        batches = [
+            (items[i : i + batch_size], contents[i : i + batch_size])
+            for i in range(0, len(contents), batch_size)
+        ]
+        logger.info(
+            f"[{self.workspace}] {self.namespace} flush: embedding "
+            f"{len(contents)} vectors in {len(batches)} batch(es) "
+            f"(batch_num={batch_size})"
+        )
+        # return_exceptions: wait for every batch, so a failed one neither
+        # discards the vectors the others bought nor leaves them running
+        # detached after the flush has failed.
+        results = await asyncio.gather(
+            *[
+                self.embedding_func(batch_contents, context="document")
+                for _, batch_contents in batches
+            ],
+            return_exceptions=True,
+        )
+        failures: list[BaseException] = []
+        stored = 0
+        for (batch_items, batch_contents), result in zip(batches, results):
+            if isinstance(result, BaseException):
+                failures.append(result)
+                continue
+            if len(result) != len(batch_contents):
+                failures.append(
+                    RuntimeError(
+                        f"[{self.workspace}] Embedding count mismatch: expected "
+                        f"{len(batch_contents)}, got {len(result)}"
+                    )
+                )
+                continue
+            store_batch(batch_items, result)
+            stored += len(batch_items)
+            # The only yield of the conversion: one per batch, so a large
+            # flush never holds the event loop for more than one batch.
+            await asyncio.sleep(0)
+        if not failures:
+            return
+        logger.error(
+            f"[{self.workspace}] Error embedding pending vector ops "
+            f"(upserts={len(contents)}, {stored} embedded and kept for the "
+            f"next flush): {failures[0]}"
+        )
+        # A cancellation or interpreter exit outranks a provider error.
+        for failure in failures:
+            if not isinstance(failure, Exception):
+                raise failure
+        raise PendingEmbeddingError(
+            f"[{self.workspace}] {self.namespace}: {len(failures)} of "
+            f"{len(batches)} embedding batch(es) failed: {failures[0]}",
+            tuple(failures),
+        ) from failures[0]
 
     @staticmethod
     def _collection_suffix_for(model_name: Any, embedding_dim: Any) -> str | None:
@@ -910,6 +1005,36 @@ class BaseKVStorage(StorageNameSpace, ABC):
             None
         """
 
+    async def delete_by_cache_types(self, cache_types: set[str]) -> int:
+        """Delete every LLM-cache row of the named types; return how many.
+
+        Only meaningful on the ``llm_response_cache`` namespace. A row matches
+        exactly when ``cache_key_has_type(key, cache_types)`` holds: its key
+        parses as ``{mode}:{cache_type}:{hash}`` with a named type, whatever
+        its mode; a key that does not parse is kept, and an empty set deletes
+        nothing. Rows still buffered in this process count as rows.
+
+        Rules for callers:
+
+        * Never pass a reference-carrying type (``extract``). Those rows are
+          reachable only through a chunk's ``llm_cache_list``, and only the
+          destructive clear may drop them. ``LightRAG.aclear_query_cache`` is
+          the supported entry point and enforces this.
+        * On a deferred backend (``JsonKVStorage``, ``OpenSearchKVStorage``)
+          the delete reaches memory or the buffer only. Commit it through the
+          ordered ``text_chunks`` -> ``llm_response_cache`` pair, never a bare
+          ``index_done_callback``: a cache commit publishes the whole
+          namespace, extract rows whose references are not on disk included.
+          Immediate-write backends (PG, Redis, Mongo) are durable on return.
+
+        The default raises ``StorageCapabilityError``. Why the commit must be
+        ordered: *LLM extraction cache reachability* in
+        ``docs/design/PurgeRecoveryContract.md``.
+        """
+        raise StorageCapabilityError(
+            f"{type(self).__name__} does not support deleting cache rows by type"
+        )
+
     @abstractmethod
     async def is_empty(self) -> bool:
         """Check if the storage is empty
@@ -1245,6 +1370,30 @@ class BaseGraphStorage(StorageNameSpace, ABC):
             result[node_id] = edges if edges is not None else []
         return result
 
+    async def get_ranked_edges_batch(
+        self, node_ids: list[str], limit: int | None
+    ) -> tuple[list[tuple[str, str, int]], int]:
+        """Top edges touching ``node_ids`` and the distinct edge count before the cut.
+
+        Each edge is ``(src, tgt, rank)`` with the pair sorted, ordered by rank
+        descending, at most ``limit`` of them (``None`` keeps all). Within one
+        rank the order, and so which edges the cut keeps, is up to the backend;
+        this default sorts by pair. ``rank`` must equal ``edge_degrees_batch``
+        for the pair. Override this to cut inside the storage.
+        """
+        edges_by_node = await self.get_nodes_edges_batch(node_ids)
+        pairs = {
+            tuple(sorted(edge))
+            for node_id in node_ids
+            for edge in edges_by_node.get(node_id) or []
+        }
+        ranks = await self.edge_degrees_batch(list(pairs)) if pairs else {}
+        ranked = sorted(
+            ((src, tgt, ranks.get((src, tgt), 0)) for src, tgt in pairs),
+            key=lambda e: (-e[2], e[0], e[1]),
+        )
+        return (ranked if limit is None else ranked[:limit]), len(ranked)
+
     @abstractmethod
     async def upsert_node(self, node_id: str, node_data: dict[str, str]) -> None:
         """Insert a new node or update an existing node in the graph.
@@ -1499,14 +1648,14 @@ class BaseGraphStorage(StorageNameSpace, ABC):
         its graph view at the same cutoff. Every other backend orders its ``*``
         ranking on the label; do not copy the deviation into a new one.
 
-        **Known approximation -- OpenSearchGraphStorage** applies the rule, but
-        only to the candidates its degree aggregations surfaced, and that set is
-        approximate: the two endpoint aggregations are each capped at
-        ``max_nodes``, so an entity whose in- and out-degree both fall outside
-        their respective top-N never reaches the ranking however high its
-        undirected degree is, and terms aggregations are count-approximate
-        across shards. Not addressed; it needs a storage-shape change,
-        not an ordering one.
+        **OpenSearchGraphStorage** ranks from one terms aggregation over an
+        ``endpoints`` field holding both ids of each edge document, so the
+        candidate set is the global top by undirected degree. An index whose
+        ``endpoints`` backfill has not completed keeps the older union of two
+        per-field aggregations, which omits an entity whose in- and out-degree
+        both fall outside their respective top-N; and on a multi-shard index
+        the bucket counts keep the usual terms-aggregation error. See
+        docs/design/OpenSearchDegreeRanking.md.
 
         This constrains WHICH nodes survive truncation, not the order of
         :class:`KnowledgeGraph.nodes` in the response — implementations
@@ -1656,7 +1805,11 @@ class DocProcessingStatus:
     """Additional metadata"""
     multimodal_processed: bool | None = field(default=None, repr=False)
     content_hash: str | None = None
-    """MD5 hash of the underlying document content (raw text or source file).
+    """Content fingerprint: MD5 of the normalized text, or SHA-256 when the
+    document's sidecar drawings are hashed with it.
+
+    ``incomplete:<doc_id>`` marks a parse that dropped an embedded image; it
+    matches no other document, so content dedup is skipped.
 
     Used together with file_path basename for duplicate detection. Empty for
     pending_parse records whose content has not been extracted yet.

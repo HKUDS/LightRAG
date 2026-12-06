@@ -1,6 +1,7 @@
 """No-DDL mode separates runtime access from administrative provisioning."""
 
 import asyncio
+import re
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -130,6 +131,22 @@ async def test_no_ddl_common_validation_skips_all_migrations(monkeypatch):
     catalogued = {**postgres_schema.COMMON_TABLES, **postgres_schema.VECTOR_TABLES}
     assert set(catalogued) == set(TABLES)
     assert set(postgres_schema.COMMON_TABLES).isdisjoint(postgres_schema.VECTOR_TABLES)
+    # A catalogued varchar width is the one the CREATE DDL provisions: a
+    # narrower one would let an outdated column pass the attach check.
+    assert {
+        (table, column): kind
+        for table, columns in catalogued.items()
+        for column, kind in columns.items()
+        if kind.startswith("varchar")
+    } == {
+        (table, match["column"]): f"varchar{match['array'] or ''}:{match['width']}"
+        for table, spec in TABLES.items()
+        for match in re.finditer(
+            r"^\s*(?P<column>\w+)\s+VARCHAR\((?P<width>\d+)\)(?P<array>\[\])?",
+            spec["ddl"],
+            re.IGNORECASE | re.MULTILINE,
+        )
+    }
     for rules in (
         postgres_schema._NULLABLE_WRITES,
         postgres_schema._INSERT_OMITTED_COLUMNS,

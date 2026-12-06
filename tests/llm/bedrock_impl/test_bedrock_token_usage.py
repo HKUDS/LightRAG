@@ -32,6 +32,8 @@ class _Client:
     def __init__(self, response):
         self.response = response
         self.request = None
+        # Every request, in order: attempt counts for the moderation tests.
+        self.requests: list[dict] = []
 
     async def __aenter__(self):
         return self
@@ -41,10 +43,12 @@ class _Client:
 
     async def converse(self, **kwargs):
         self.request = kwargs
+        self.requests.append(kwargs)
         return self.response
 
     async def converse_stream(self, **kwargs):
         self.request = kwargs
+        self.requests.append(kwargs)
         return self.response
 
 

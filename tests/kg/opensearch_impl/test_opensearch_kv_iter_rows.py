@@ -68,16 +68,24 @@ def _storage(pages, *, pending=None, deleted=()):
 
 
 async def test_rows_stream_across_pit_pages_in_the_point_read_shape():
+    # A key over OpenSearch's 512-byte _id limit is stored under a hash of
+    # itself; the row is listed under the key it was written with.
+    long_key = "k" * 600
+    hashed = {
+        "_id": "__lightrag_sha256_key:00",
+        "_source": {"value": {"n": 4}, "__mirrored_id": long_key},
+        "sort": [long_key],
+    }
     storage, client = _storage(
         [
             _hits([("a", {"value": {"n": 1}}), ("b", {"value": {"n": 2}})]),
-            _hits([("c", {"value": {"n": 3}})]),
+            _hits([("c", {"value": {"n": 3}})]) + [hashed],
         ]
     )
 
     rows = [row async for row in storage.iter_rows(page_size=2)]
 
-    assert [r["_id"] for r in rows] == ["a", "b", "c"]
+    assert [r["_id"] for r in rows] == ["a", "b", "c", long_key]
     assert all("__mirrored_id" not in r for r in rows)
     assert all(r["create_time"] == 0 and r["update_time"] == 0 for r in rows)
     client.create_pit.assert_awaited_once()

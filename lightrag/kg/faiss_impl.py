@@ -1129,41 +1129,20 @@ class FaissVectorDBStorage(BaseVectorStorage):
         ]
 
         if to_embed:
-            contents = [pdoc.record["content"] for _, pdoc in to_embed]
-            batches = [
-                contents[i : i + self._max_batch_size]
-                for i in range(0, len(contents), self._max_batch_size)
-            ]
-            logger.info(
-                f"[{self.workspace}] {self.namespace} flush: embedding "
-                f"{len(to_embed)} vectors in {len(batches)} batch(es) "
-                f"(batch_num={self._max_batch_size})"
+
+            def _store(batch, vectors) -> None:
+                # Normalize once per batch (faiss.normalize_L2 requires 2D), so
+                # a cached vector is already L2-normalized float32.
+                arr = np.array(vectors, dtype=np.float32)
+                faiss.normalize_L2(arr)
+                for i, (_, pdoc) in enumerate(batch):
+                    pdoc.vector = arr[i].copy()
+
+            await self._embed_pending_batches(
+                to_embed,
+                [pdoc.record["content"] for _, pdoc in to_embed],
+                _store,
             )
-            try:
-                embeddings_list = await asyncio.gather(
-                    *[
-                        self.embedding_func(batch, context="document")
-                        for batch in batches
-                    ]
-                )
-            except Exception as e:
-                logger.error(
-                    f"[{self.workspace}] Error embedding pending vector ops "
-                    f"(upserts={len(to_embed)}): {e}"
-                )
-                raise
-            arr = np.concatenate(embeddings_list, axis=0).astype(np.float32)
-            if len(arr) != len(to_embed):
-                # Explicit raise (not a log): a mismatch would mis-pair vectors
-                # with records. Keep pending intact so the next flush retries.
-                raise RuntimeError(
-                    f"[{self.workspace}] embedding is not 1-1 with pending data, "
-                    f"{len(arr)} != {len(to_embed)}"
-                )
-            # Batch in-place normalize once (faiss.normalize_L2 requires 2D).
-            faiss.normalize_L2(arr)
-            for i, (_, pdoc) in enumerate(to_embed):
-                pdoc.vector = arr[i].copy()
 
         # All pending vectors are now non-None and already-normalized float32.
         # Note which existing fids the re-upserted ids occupy (find-all so

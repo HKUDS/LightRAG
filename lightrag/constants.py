@@ -18,6 +18,9 @@ DEFAULT_WORKING_DIR = "./rag_storage"
 # Single source for the input directory default: the server's --input-dir
 # default and the cwd-relative fallback used when INPUT_DIR is unset.
 DEFAULT_INPUT_DIR = "./inputs"
+# Root of local tokenizer files, one subdirectory per kind (``hf/`` for Hugging
+# Face tokenizer.json); a relative ``hf:<name>`` spec resolves below it.
+DEFAULT_TOKENIZER_DIR = "./tokenizers"
 
 # Default values for extraction settings
 DEFAULT_SUMMARY_LANGUAGE = "English"  # Default language for document processing
@@ -69,6 +72,13 @@ DEFAULT_MAX_TOTAL_TOKENS = 30000
 DEFAULT_COSINE_THRESHOLD = 0.2
 DEFAULT_RELATED_CHUNK_NUMBER = 5
 DEFAULT_KG_CHUNK_PICK_METHOD = "VECTOR"
+
+# Local retrieval reads at most max(FLOOR, MULTIPLIER * max_relation_tokens //
+# MIN_RECORD_TOKENS) relations; no relation record is shorter than 16 tokens.
+DEFAULT_ENABLE_RELATION_CANDIDATE_LIMIT = True
+RELATION_CANDIDATE_LIMIT_FLOOR = 2000
+RELATION_CANDIDATE_LIMIT_MULTIPLIER = 4
+RELATION_CANDIDATE_MIN_RECORD_TOKENS = 16
 
 # Rerank configuration defaults
 DEFAULT_MIN_RERANK_SCORE = 0.0
@@ -213,6 +223,13 @@ DEFAULT_DOCX_RATIO_FLOOR_BYTES = 16 * 1024 * 1024
 # Member-count ceiling. Its "checked after the central-directory walk" scope
 # note lives once, on the lightrag/parser/docx/zip_budget.py module docstring.
 DEFAULT_DOCX_MAX_ENTRIES = 10_000
+# Table output that no document byte pays for, per document: the text a
+# vertically merged cell repeats in each row it spans, and the empty slots of
+# w:gridBefore / w:gridAfter / w:gridSpan and of the native grid. The archive
+# budget above cannot bound it, because a few bytes of XML ask for it. Not an
+# env knob: real documents stay orders of magnitude below it.
+# See lightrag/parser/docx/zip_budget.py::DocxTableExpansionBudget.
+DOCX_MAX_TABLE_EXPANSION_CHARS = 16 * 1024 * 1024
 
 # Limits for the legacy PDF extractor (pypdf). pypdf caps every object it reads
 # but not the document, and repeats work for each page and each form XObject
@@ -301,7 +318,8 @@ DEFAULT_DOCX_SMART_ENNUM_BLACKLIST = (
 )
 # P3 caption prefixes: a paragraph starting with one of these + a numbering
 # shape is a figure/table caption, never a heading. Comma/pipe-separated.
-DEFAULT_DOCX_SMART_CAPTION_PREFIXES = "图,表,公式,Figure,Table,Fig.,Eq.,Chart"
+# Korean writes 표 / 그림, which are not the code points of 表 / 图.
+DEFAULT_DOCX_SMART_CAPTION_PREFIXES = "图,表,公式,Figure,Table,Fig.,Eq.,Chart,표,그림"
 # 公文版记 (imprint) ANCHORS: a paragraph opening with one of these + [：:]
 # (抄送：各区人民政府 / 主题词：经济 管理) starts a 版记 region. It is imprint
 # metadata — body, never a heading — and it vetoes title-block membership for

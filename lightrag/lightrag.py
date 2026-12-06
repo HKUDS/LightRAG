@@ -26,6 +26,7 @@ from typing import (
     Awaitable,
     Callable,
     Coroutine,
+    Iterable,
     NoReturn,
     TypeVar,
     cast,
@@ -60,6 +61,7 @@ from lightrag.constants import (
     DEFAULT_QUERY_PRIORITY,
     DEFAULT_COSINE_THRESHOLD,
     DEFAULT_RELATED_CHUNK_NUMBER,
+    DEFAULT_ENABLE_RELATION_CANDIDATE_LIMIT,
     DEFAULT_KG_CHUNK_PICK_METHOD,
     DEFAULT_MIN_RERANK_SCORE,
     DEFAULT_SUMMARY_MAX_TOKENS,
@@ -173,6 +175,7 @@ from lightrag.utils_pipeline import (
     doc_status_kg_purge_journal,
     doc_status_kg_write_state,
     enforce_strict_storage_capabilities,
+    is_replayable_flush_failure,
     make_custom_chunk_id,
     make_custom_chunk_operation_id,
     make_kg_purge_operation_id,
@@ -183,6 +186,11 @@ from lightrag.constants import GRAPH_FIELD_SEP, RELATION_NO_EVIDENCE_SOURCE_IDS
 from lightrag.vector_space_gate import StartupEvidence, check_vector_space_at_startup
 from lightrag.config_store import (
     BaselineOrigin,
+    UPDATED_BY_ADMIN_WRITE,
+    CORPUS_VERSION_WRITE_OWNED_BY_BATCH,
+    UPDATED_BY_CUSTOM_CHUNKS,
+    UPDATED_BY_DELETE,
+    advance_corpus_version,
     bind_configuration_identity,
     claim_embedding_baseline,
     configured_baseline,
@@ -216,6 +224,7 @@ from lightrag.utils import (
     mark_cancellation_deferred,
     TiktokenTokenizer,
     EmbeddingFunc,
+    describe_token_counter,
     always_get_an_event_loop,
     compute_mdhash_id,
     priority_limit_async_func_call,
@@ -248,6 +257,7 @@ from lightrag.types import KnowledgeGraph
 from dotenv import load_dotenv
 from lightrag.pipeline import _PipelineMixin
 from lightrag.kg.factory import get_storage_class
+from lightrag.embedding_usage import EmbeddingUsageMonitor
 from lightrag.addon_params import (
     ObservableAddonParams,
     normalize_addon_params,
@@ -305,6 +315,10 @@ ADMIN_WRITE_LOCK_KEY = "admin"
 # caller still holds ``busy``; see ``LightRAG._require_tracking_commit_landed``.
 _TRACKING_RETAINED_FLUSH_RETRIES = 3
 _TRACKING_RETAINED_FLUSH_BACKOFF_SECONDS = 0.5
+# Waits before each re-run of a pipeline flush that failed transiently. Spans
+# a provider's per-minute quota window, on top of the binding's own 429 retry
+# inside one embedding call.
+_TRANSIENT_FLUSH_RETRY_DELAYS_SECONDS = (15.0, 30.0, 60.0)
 
 # How long an admin write waits for a peer admin write to finish before it is
 # refused (HTTP 409 with ``ADMIN_WRITE_LOCK_BUSY_PREFIX``). Admin writes are
@@ -357,8 +371,9 @@ def _default_admin_write_hold_seconds(embedding_timeout: float) -> float:
                                                                           -----
                                                                            115s
 
-    ``openai_embed`` retries three times (``stop_after_attempt(3)``) with a flat
-    4s ``wait_exponential(min=4)`` between attempts, and ``write_nx_graph``
+    ``openai_embed`` retries a transient error three times with a flat 4s
+    between attempts (a throughput 429 longer, but the embedding queue cancels
+    any call at 2 x EMBEDDING_TIMEOUT, inside this term), and ``write_nx_graph``
     serializes the WHOLE graph on every commit however small the edit was -- so
     both terms are floors the edit's own size cannot reduce. ``6x`` keeps
     ``6T >= 3T + 25`` for any ``T >= 9``, leaving the remainder as headroom for
@@ -765,8 +780,12 @@ def _run_sync(
 # extraction cache reachability* in ``docs/design/PurgeRecoveryContract.md``.
 _REFERENCE_CARRYING_CACHE_TYPES: frozenset[str] = frozenset({"extract"})
 
+# The query-answer cache: the only types ``aclear_query_cache`` may delete
+# outside the destructive reservation. Must stay disjoint from the set above.
+QUERY_CACHE_TYPES: frozenset[str] = frozenset({"query", "keywords"})
 
-def _custom_kg_chunk_ids(source_id: Any) -> list[str]:
+
+def _real_graph_chunk_ids(source_id: Any) -> list[str]:
     """Split a stored ``source_id`` into real chunk ids, dropping the
     no-source placeholders (``UNKNOWN`` / ``manual_creation``)."""
     if not isinstance(source_id, str):
@@ -778,20 +797,15 @@ def _custom_kg_chunk_ids(source_id: Any) -> list[str]:
     ]
 
 
-def _custom_kg_tracking_baseline(stored_row: Any, existing_source_id: Any) -> list[str]:
-    """The chunk list an ``ainsert_custom_kg`` write merges its chunk into.
-
-    The tracking row is authoritative whenever it is present, even empty; the
-    graph object's ``source_id`` is the baseline only when no row exists, the
-    same order the pipeline merge and the purge read them in.
-    """
+def _tracked_chunk_ids(stored_row: Any, existing_source_id: Any) -> list[str]:
+    """Use the tracking row, including an empty one, before graph provenance."""
     if has_chunk_tracking_row(stored_row):
         return [
             chunk_id
             for chunk_id in stored_row["chunk_ids"]
             if chunk_id and chunk_id not in RELATION_NO_EVIDENCE_SOURCE_IDS
         ]
-    return _custom_kg_chunk_ids(existing_source_id)
+    return _real_graph_chunk_ids(existing_source_id)
 
 
 def _merge_custom_kg_file_paths(
@@ -1599,6 +1613,18 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     Declared at the end, away from ``entity_extraction_use_json``: field order is
     public API. See ``tests/test_dataclass_positional_compatibility.py``."""
 
+    enable_relation_candidate_limit: bool = field(
+        default=get_env_value(
+            "ENABLE_RELATION_CANDIDATE_LIMIT",
+            DEFAULT_ENABLE_RELATION_CANDIDATE_LIMIT,
+            bool,
+        )
+    )
+    """Bound the relations local retrieval reads from the graph storage.
+
+    See "Relation candidate limit" in docs/ProgramingWithCore.md. Declared at
+    the end because field order is public API."""
+
     def _mark_addon_params_dirty(self) -> None:
         self._addon_params_dirty = True
 
@@ -1851,6 +1877,15 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # instance's, so every "independent" copy already shared one CoreBPE. Now
         # that the injection contract is thread safety, sharing is what it asks for.
         global_config["tokenizer"] = self.tokenizer
+        global_config["embedding_func"] = self.embedding_func
+        # The answer-cache queries read the workspace's corpus version from
+        # this storage. ``asdict`` cannot carry it (it is not a dataclass
+        # field), and during the first __post_init__ call it does not exist
+        # yet, so a missing attribute reads as ``None`` and the query uses the
+        # empty token.
+        global_config["configuration_storage"] = getattr(
+            self, "configuration_storage", None
+        )
         # Same identity restoration for the extraction-quality hook, for a
         # different reason: a validator is allowed to be STATEFUL (an audit log
         # of reject reasons, say). asdict deep-copies a bound method's __self__,
@@ -2113,6 +2148,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         # Init Tokenizer
         # Post-initialization hook to handle backward compatabile tokenizer initialization based on provided parameters
+        injected_content_tokenizer = self.tokenizer
         if self.tokenizer is None:
             if self.tiktoken_model_name:
                 self.tokenizer = TiktokenTokenizer(self.tiktoken_model_name)
@@ -2150,7 +2186,6 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         # Init Embedding
         # Step 1: Capture embedding_func and max_token_size before applying rate_limit decorator
-        original_embedding_func = self.embedding_func
         embedding_max_token_size = None
         if self.embedding_func and hasattr(self.embedding_func, "max_token_size"):
             embedding_max_token_size = self.embedding_func.max_token_size
@@ -2158,11 +2193,50 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 f"Captured embedding max_token_size: {embedding_max_token_size}"
             )
         self.embedding_token_limit = embedding_max_token_size
+        if self.embedding_func is not None:
+            explicit_embedding_tokenizer = self.embedding_func.tokenizer is not None
+            if explicit_embedding_tokenizer and not (
+                embedding_max_token_size and embedding_max_token_size > 0
+            ):
+                logger.warning(
+                    "Embedding tokenizer is configured without a positive max_token_size; "
+                    "the embedding token limit is disabled."
+                )
+            embedding_counter_note = "not used (no embedding token limit)"
+            if explicit_embedding_tokenizer or (
+                embedding_max_token_size and embedding_max_token_size > 0
+            ):
+                (
+                    embedding_counter,
+                    counter_source,
+                ) = self.embedding_func._resolve_tokenizer_with_source(
+                    injected_content_tokenizer
+                )
+                has_limit = bool(
+                    embedding_max_token_size and embedding_max_token_size > 0
+                )
+                self.embedding_func = replace(
+                    self.embedding_func,
+                    tokenizer=embedding_counter,
+                    # Without a limit nothing is enforced, so nothing is checked.
+                    usage_monitor=EmbeddingUsageMonitor(
+                        embedding_max_token_size, self.embedding_func.model_name
+                    )
+                    if has_limit
+                    else None,
+                )
+                embedding_counter_note = (
+                    f"{describe_token_counter(embedding_counter)} "
+                    f"(selected by: {counter_source}), "
+                    f"limit={embedding_max_token_size if has_limit else 'none'}"
+                )
+            logger.info(
+                f"Tokenizers: content={describe_token_counter(self.tokenizer)}; "
+                f"embedding limit counter={embedding_counter_note}"
+            )
 
         # Fix global_config now
         global_config = self._build_global_config()
-        # Restore original EmbeddingFunc object (asdict converts it to dict)
-        global_config["embedding_func"] = original_embedding_func
 
         _print_config = ",\n  ".join([f"{k} = {v}" for k, v in global_config.items()])
         logger.debug(f"LightRAG init with param:\n  {_print_config}\n")
@@ -3346,6 +3420,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # discards partial buffers instead of flushing them
         # (failure finalization must not persist partial work).
         op_failed = False
+        # Set once the operation starts writing; read at the exit, after the
+        # flush. A dedup no-op returns before it and changes nothing.
+        corpus_version_due = False
         try:
             # Clean input text without decoding literal HTML escapes (same
             # cleanup as apipeline_enqueue_documents). Ids hash the cleaned
@@ -3399,21 +3476,36 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             embedding_token_limit = self.embedding_token_limit
             if embedding_token_limit is not None and embedding_token_limit <= 0:
                 embedding_token_limit = None
+            embedding = self.embedding_func
+            count_embedding_tokens = (
+                embedding.count_tokens
+                if embedding is not None
+                and (
+                    embedding.tokenizer is not self.tokenizer
+                    or embedding.document_prefix
+                )
+                else None
+            )
 
             def _count_chunk_tokens() -> dict[str, int]:
                 counts = {}
                 for chunk_id, content, _ in chunk_entries:
                     count = len(self.tokenizer.encode(content))
-                    if (
-                        embedding_token_limit is not None
-                        and count > embedding_token_limit
-                    ):
-                        raise ChunkTokenLimitExceededError(
-                            count,
-                            embedding_token_limit,
-                            chunk_preview=content,
-                            limit_name="the embedding token limit",
+                    if embedding_token_limit is not None:
+                        embedding_count = (
+                            count_embedding_tokens(content)
+                            if count_embedding_tokens is not None
+                            else count
                         )
+                        if embedding_count > embedding_token_limit:
+                            raise ChunkTokenLimitExceededError(
+                                embedding_count,
+                                embedding_token_limit,
+                                chunk_preview=content,
+                                limit_name="the embedding token limit",
+                            )
+                        if embedding is not None:
+                            embedding.check_limit_risk(embedding_count)
                     counts[chunk_id] = count
                 return counts
 
@@ -3717,6 +3809,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                             },
                         )
 
+                corpus_version_due = True
                 try:
                     # Stage 1 (barrier): persist chunks BEFORE extraction.
                     # Extraction records per-chunk LLM cache references
@@ -4051,6 +4144,16 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                             token=token,
                             action=_exit_action,
                         )
+                        # After the flush and before any handed-off run: the
+                        # chunks (and, on a failure, whatever an immediate-
+                        # write backend already committed) change what a
+                        # query retrieves.
+                        if corpus_version_due:
+                            await self._advance_corpus_version(
+                                UPDATED_BY_CUSTOM_CHUNKS,
+                                pipeline_status=pipeline_status,
+                                pipeline_status_lock=pipeline_status_lock,
+                            )
                         if decision == "handoff":
                             # busy is still True (ours); the handoff run takes
                             # over the slot and releases it at its own exit. Pass
@@ -4265,6 +4368,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         rolled_back_count = 0
         failed_count = 0
+        attempted_rollback = False
         rolled_back_sample: list[str] = []
         failed_sample: list[str] = []
         doc_lock_namespace = (
@@ -4273,7 +4377,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         async def _roll_back_batch(doc_ids: list[str]) -> None:
             """Roll back one page's journaled docs, accumulating only counts."""
-            nonlocal rolled_back_count, failed_count
+            nonlocal rolled_back_count, failed_count, attempted_rollback
             for doc_id in doc_ids:
                 async with get_storage_keyed_lock(
                     [doc_id], namespace=doc_lock_namespace, enable_logging=False
@@ -4284,6 +4388,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     journal = doc_status_custom_chunk_patch(row)
                     if journal is None:
                         continue
+                    # A rollback removes staged chunks a query could already
+                    # retrieve, and a failed one may have removed some of them.
+                    attempted_rollback = True
                     try:
                         await self._rollback_one_custom_chunk_patch(
                             doc_id,
@@ -4340,38 +4447,49 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # independent, idempotent unit committed under its own lock, and its
         # journal is gone, so the next scan simply skips it and picks up the
         # rest.
-        page_size = getattr(self, "pipeline_scheduling_page_size", 0)
-        if page_size > 0:
-            position: CursorPosition = CURSOR_START
-            while True:
-                page = await self.doc_status.get_docs_by_statuses_page(
-                    [DocStatus.FAILED, DocStatus.PROCESSING],
-                    limit=page_size,
-                    position=position,
-                    strict=True,
+        try:
+            page_size = getattr(self, "pipeline_scheduling_page_size", 0)
+            if page_size > 0:
+                position: CursorPosition = CURSOR_START
+                while True:
+                    page = await self.doc_status.get_docs_by_statuses_page(
+                        [DocStatus.FAILED, DocStatus.PROCESSING],
+                        limit=page_size,
+                        position=position,
+                        strict=True,
+                    )
+                    await _roll_back_batch(
+                        [
+                            doc_id
+                            for doc_id, record in page.docs.items()
+                            if record.has_custom_chunk_journal
+                        ]
+                    )
+                    if page.next_position is CURSOR_END:
+                        break
+                    position = page.next_position
+            else:
+                # Paging disabled (PIPELINE_SCHEDULING_PAGE_SIZE=0): legacy scan.
+                candidates = await self.doc_status.get_docs_by_statuses(
+                    [DocStatus.FAILED, DocStatus.PROCESSING], strict=True
                 )
                 await _roll_back_batch(
                     [
                         doc_id
-                        for doc_id, record in page.docs.items()
-                        if record.has_custom_chunk_journal
+                        for doc_id, status_doc in candidates.items()
+                        if doc_status_custom_chunk_patch(status_doc) is not None
                     ]
                 )
-                if page.next_position is CURSOR_END:
-                    break
-                position = page.next_position
-        else:
-            # Paging disabled (PIPELINE_SCHEDULING_PAGE_SIZE=0): legacy scan.
-            candidates = await self.doc_status.get_docs_by_statuses(
-                [DocStatus.FAILED, DocStatus.PROCESSING], strict=True
-            )
-            await _roll_back_batch(
-                [
-                    doc_id
-                    for doc_id, status_doc in candidates.items()
-                    if doc_status_custom_chunk_patch(status_doc) is not None
-                ]
-            )
+        finally:
+            # After the last rollback persisted, and also when the sweep
+            # raised part-way: answers cached while the staged chunks were
+            # retrievable must not be served once they are gone.
+            if attempted_rollback:
+                await self._advance_corpus_version(
+                    UPDATED_BY_CUSTOM_CHUNKS,
+                    pipeline_status=pipeline_status,
+                    pipeline_status_lock=pipeline_status_lock,
+                )
 
         return {
             "rolled_back_count": rolled_back_count,
@@ -5228,6 +5346,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             )
             for extra in errors[1:]:
                 logger.error(f"Additional index flush failure: {extra}")
+            if isinstance(errors[0], IndexFlushError):
+                errors[0].additional_failures = tuple(errors[1:])
             raise errors[0]
 
     async def _insert_done(
@@ -5305,6 +5425,55 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             f"{_TRACKING_RETAINED_FLUSH_RETRIES} re-flushes"
         )
         raise IndexFlushError(type(storage_inst).__name__, namespace, cause) from cause
+
+    async def _insert_done_retrying_transient(
+        self, pipeline_status: dict, pipeline_status_lock
+    ) -> None:
+        """``_insert_done`` for the document pipeline, re-run on a transient failure.
+
+        Call it only while holding the pipeline ``busy`` reservation, where a
+        failed flush otherwise aborts the whole batch. A flush is re-run in
+        place, after each delay of ``_TRANSIENT_FLUSH_RETRY_DELAYS_SECONDS``,
+        only when ``is_replayable_flush_failure`` holds: EVERY storage that
+        failed failed while embedding (``PendingEmbeddingError``, buffer
+        intact) and transiently (timeout, connection error, throttling 429,
+        5xx). A storage that failed in any other way may have dropped part of
+        its buffer (a graph save that reloaded, a bulk item rejected for
+        good), and a re-run would then succeed over the loss and write
+        PROCESSED. Any other failure, and the last replayable one, is raised
+        unchanged: it is never swallowed. A cancellation (the user's, or a
+        sibling document's abort), checked before and during each wait, stops
+        the retry by raising the flush failure itself, never
+        ``PipelineCancelledException``: the flush did fail, and only the
+        failure path marks the batch an internal abort, which is what makes
+        the pipeline discard the shared buffers once its workers stop. See
+        *Transient flush failures* in
+        ``docs/design/PipelineConcurrencyContract.md``.
+        """
+        delays = _TRANSIENT_FLUSH_RETRY_DELAYS_SECONDS
+        for attempt in range(len(delays) + 1):
+            try:
+                await self._insert_done()
+                return
+            except IndexFlushError as exc:
+                if attempt == len(delays) or not is_replayable_flush_failure(exc):
+                    raise
+                if await self._cancellation_requested(
+                    pipeline_status, pipeline_status_lock
+                ):
+                    raise
+                delay = delays[attempt]
+                logger.warning(
+                    f"Index flush failed transiently ({exc}); re-flushing in "
+                    f"{delay:.0f}s (attempt {attempt + 1}/{len(delays)})"
+                )
+                deadline = time.monotonic() + delay
+                while (remaining := deadline - time.monotonic()) > 0:
+                    await asyncio.sleep(min(remaining, 1.0))
+                    if await self._cancellation_requested(
+                        pipeline_status, pipeline_status_lock
+                    ):
+                        raise
 
     async def _insert_done_with_cleanup(self) -> None:
         """``_insert_done`` for UPSERT-oriented direct (non-pipeline) callers,
@@ -5686,9 +5855,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     def _merge_tracking(
                         stored_row: Any, stored_source_id: Any, new_ids: list[str]
                     ) -> tuple[list[str], bool]:
-                        baseline = _custom_kg_tracking_baseline(
-                            stored_row, stored_source_id
-                        )
+                        baseline = _tracked_chunk_ids(stored_row, stored_source_id)
                         full = merge_source_ids(baseline, new_ids)
                         changed = bool(full) and (
                             not has_chunk_tracking_row(stored_row) or full != baseline
@@ -5698,7 +5865,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     # Every chunk this call attributes to each entity: its own
                     # declaration first, then each relationship naming it.
                     entity_new_ids: dict[str, list[str]] = {
-                        name: _custom_kg_chunk_ids(node_data["source_id"])
+                        name: _real_graph_chunk_ids(node_data["source_id"])
                         for name, node_data in entity_nodes
                     }
                     first_relation_source: dict[str, str] = {}
@@ -5708,7 +5875,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                             relationship_data["tgt_id"],
                         ):
                             entity_new_ids.setdefault(name, []).extend(
-                                _custom_kg_chunk_ids(relationship_data["source_id"])
+                                _real_graph_chunk_ids(relationship_data["source_id"])
                             )
                             first_relation_source.setdefault(
                                 name, relationship_data["source_id"]
@@ -5808,7 +5975,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         full, changed = _merge_tracking(
                             relation_rows.get(row_key),
                             stored_edge.get("source_id") if stored_edge else None,
-                            _custom_kg_chunk_ids(relationship_data["source_id"]),
+                            _real_graph_chunk_ids(relationship_data["source_id"]),
                         )
                         if changed:
                             relation_tracking[row_key] = {
@@ -6673,7 +6840,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             owning_loop=self._owning_loop,
         )
 
-    async def _query_done(self):
+    async def _query_done(self) -> bool:
         """Commit the query cache — ordered and fenced like every other one.
 
         A cache commit publishes the WHOLE namespace, so this one carries
@@ -6692,10 +6859,13 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         site returns before its own clear, so reading the record would let one
         transient failure suppress every later query cache commit for the life
         of a query-only worker. Retire the record when both halves land.
+
+        Returns whether the cache half committed. A query ignores it; a caller
+        that changed the cache itself (``aclear_query_cache``) must not report
+        success on ``False``. A cache-half raise propagates either way.
         """
         if self.text_chunks is None:
-            await self.llm_response_cache.index_done_callback()
-            return
+            return await self.llm_response_cache.index_done_callback() is not False
         async with get_extract_cache_fence(self.text_chunks):
             try:
                 committed = await self.text_chunks.index_done_callback()
@@ -6711,7 +6881,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 # quarantine and no other site to warn: this commit simply did
                 # not happen. Return either way -- the cache half must not run
                 # without a chunk commit that returned.
-                return
+                return False
             if committed is False:
                 # A DECLINED commit discarded the mutation, so the references
                 # are not on disk either -- recorded like every other failed
@@ -6724,7 +6894,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     "Skipping the query cache commit: chunk references are not on "
                     "disk, so it would publish extract rows nothing can reach"
                 )
-                return
+                return False
             # Gated on THIS call's chunk commit, not on the sticky flag. The
             # flag is the deferral mechanism for OTHER sites, which commit the
             # cache without committing the references first; here the
@@ -6734,11 +6904,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             # returns before the clear below, so a query-only worker would
             # suppress every later query cache commit for the rest of its life
             # over one transient failure.
-            await self.llm_response_cache.index_done_callback()
+            cache_committed = await self.llm_response_cache.index_done_callback()
             # The pair landed in order, so the namespaces are consistent again
             # and a flag set by an earlier failure is retired here too. Only a
             # full pair may clear it -- see the docstring.
             self._chunk_reference_commit_failed = False
+            return cache_committed is not False
 
     async def _update_delete_retry_state(
         self,
@@ -6862,7 +7033,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             The REST surface reaches this through
             ``DELETE /documents?clear_llm_cache=true``, which runs inside the
             destructive reservation. There is deliberately no endpoint that
-            calls it without one.
+            calls it without one. To clear only the query-answer cache, which
+            needs no reservation, use ``aclear_query_cache``.
 
         Gotcha: clearing the cache beside documents that stay makes every
         later deletion re-extract, with the LLM, the surviving chunks it
@@ -6924,6 +7096,78 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             lambda: self.aclear_cache(),
             sync_name="clear_cache",
             async_name="aclear_cache",
+            owning_loop=self._owning_loop,
+        )
+
+    async def aclear_query_cache(
+        self, cache_types: Iterable[str] = QUERY_CACHE_TYPES
+    ) -> int:
+        """Delete the query-answer cache rows of the given types, in every mode.
+
+        Unlike ``aclear_cache`` this needs no pipeline reservation and is safe
+        while documents are being ingested: ``query`` / ``keywords`` rows name
+        no chunk, so nothing references them, and the pipeline never writes or
+        reads them. Extraction rows are never touched.
+
+        Caller contract:
+            ``cache_types`` must be a non-empty subset of
+            ``QUERY_CACHE_TYPES``; anything else raises ``ValueError`` before
+            any row is deleted.
+
+        Returns:
+            The number of rows deleted. The deletion is committed when this
+            returns.
+
+        Raises:
+            RuntimeError: the rows were deleted but the commit did not land,
+                or landed only in part (on a deferred backend they are gone
+                from memory or sit in a buffer, and return after a restart).
+                Re-run to finish it.
+            Exception: propagated from the storage; the cache may be partly
+                cleared. Re-run to finish it.
+        """
+        types = set(cache_types)
+        if not types or not types <= QUERY_CACHE_TYPES:
+            raise ValueError(
+                f"cache_types must be a non-empty subset of "
+                f"{sorted(QUERY_CACHE_TYPES)}, got {sorted(types)}"
+            )
+        if not self.llm_response_cache:
+            logger.warning("No cache storage configured")
+            return 0
+
+        deleted = await self.llm_response_cache.delete_by_cache_types(types)
+        # A cache commit publishes the whole namespace, extract rows the
+        # pipeline has buffered included, so it must be the ordered, fenced
+        # pair a query commits -- never a bare index_done_callback. Unlike a
+        # query, this caller needs the outcome.
+        if not await self._query_done():
+            raise RuntimeError(
+                f"Deleted {deleted} {sorted(types)} cache rows, but the commit "
+                "did not land: the ordered text_chunks -> llm_response_cache "
+                "commit was withheld or declined. The rows may return after a "
+                "restart; re-run to finish."
+            )
+        # A per-item backend keeps a retryable bulk failure buffered and
+        # returns from the commit normally, so "it returned" is not "it
+        # landed". has_retained_writes ignores what concurrent queries
+        # buffered after that flush, so it does not fail a clean clear.
+        if await self.llm_response_cache.has_retained_writes():
+            raise RuntimeError(
+                f"Deleted {deleted} {sorted(types)} cache rows, but the commit "
+                "landed only in part: the cache storage kept operations it "
+                "could not write. They stay buffered in this process and are "
+                "lost with it; re-run to finish."
+            )
+        logger.info(f"Cleared {deleted} {sorted(types)} query cache rows")
+        return deleted
+
+    def clear_query_cache(self, cache_types: Iterable[str] = QUERY_CACHE_TYPES) -> int:
+        """Synchronous version of aclear_query_cache."""
+        return _run_sync(
+            lambda: self.aclear_query_cache(cache_types),
+            sync_name="clear_query_cache",
+            async_name="aclear_query_cache",
             owning_loop=self._owning_loop,
         )
 
@@ -7676,6 +7920,66 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         return rebuild_report
 
+    async def _surviving_endpoint_chunks(
+        self, endpoints: set[str], deleted_chunks: set[str]
+    ) -> dict[str, list[str]]:
+        """Stored chunks that the incident edges of ``endpoints`` still cite.
+
+        A purge calls this for the entities it is about to delete: an edge
+        that keeps a live chunk needs both of its endpoints. The rule and its
+        residue are *Endpoints kept by their edges* in
+        docs/design/PurgeRecoveryContract.md.
+        """
+        incident = await self.chunk_entity_relation_graph.get_nodes_edges_batch(
+            list(endpoints)
+        )
+        pairs = sorted(
+            {tuple(sorted(pair)) for edges in incident.values() for pair in edges}
+        )
+        if not pairs:
+            return {}
+
+        tracking = await self.relation_chunks.get_by_ids(
+            [make_relation_chunk_key(src, tgt) for src, tgt in pairs]
+        )
+        # Legacy relations can have graph provenance but no tracking row.
+        # A present, empty row still wins over the graph's capped source_id.
+        untracked = [
+            {"src": src, "tgt": tgt}
+            for (src, tgt), row in zip(pairs, tracking, strict=True)
+            if not has_chunk_tracking_row(row)
+        ]
+        graph_edges = (
+            await self.chunk_entity_relation_graph.get_edges_batch(untracked)
+            if untracked
+            else {}
+        )
+        cited: dict[str, list[str]] = {}
+        for pair, row in zip(pairs, tracking, strict=True):
+            source_id = (graph_edges.get(pair) or {}).get("source_id")
+            remaining = [
+                chunk_id
+                for chunk_id in _tracked_chunk_ids(row, source_id)
+                if chunk_id not in deleted_chunks
+            ]
+            for name in endpoints.intersection(pair):
+                cited[name] = merge_source_ids(cited.get(name, []), remaining)
+
+        # A tracking row can name a chunk that is gone; only a stored chunk
+        # supports an endpoint.
+        chunk_ids = list(dict.fromkeys(c for ids in cited.values() for c in ids))
+        if not chunk_ids:
+            return {}
+        stored = await self.text_chunks.get_by_ids(chunk_ids)
+        live = {
+            chunk_id for chunk_id, chunk in zip(chunk_ids, stored, strict=True) if chunk
+        }
+        return {
+            name: kept
+            for name, ids in cited.items()
+            if (kept := [chunk_id for chunk_id in ids if chunk_id in live])
+        }
+
     async def _purge_derived_kg_contributions(
         self,
         doc_id: str,
@@ -7732,13 +8036,6 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         kept_without_source: list[str] = []
 
         try:
-            if candidate_entities is None:
-                doc_entities_data = await self.full_entities.get_by_id(doc_id)
-                candidate_entities = (
-                    doc_entities_data["entity_names"]
-                    if doc_entities_data and "entity_names" in doc_entities_data
-                    else []
-                )
             if candidate_relations is None:
                 doc_relations_data = await self.full_relations.get_by_id(doc_id)
                 candidate_relations = (
@@ -7746,6 +8043,21 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     if doc_relations_data and "relation_pairs" in doc_relations_data
                     else []
                 )
+
+            if candidate_entities is None:
+                doc_entities_data = await self.full_entities.get_by_id(doc_id)
+                entity_names = (
+                    doc_entities_data["entity_names"]
+                    if doc_entities_data and "entity_names" in doc_entities_data
+                    else []
+                )
+                # Migrated anchors can name an endpoint only in full_relations.
+                # Its own tracking still decides whether to remove or rebuild it.
+                names = dict.fromkeys(entity_names)
+                names.update(
+                    (name, None) for pair in candidate_relations for name in pair
+                )
+                candidate_entities = list(names)
 
             # Union the anchor-independent extras (order-preserving dedup).
             if extra_candidate_entities:
@@ -7865,6 +8177,18 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 ):
                     entities_to_rebuild[node_label] = remaining_sources
                     entity_chunk_updates[node_label] = remaining_sources
+
+            # Older KEEP merges recorded over-cap chunks on the edge alone.
+            # Removing its endpoint would also remove a surviving document's
+            # edge (*Endpoints kept by their edges* in
+            # docs/design/PurgeRecoveryContract.md).
+            if entities_to_delete and self.relation_chunks:
+                surviving = await self._surviving_endpoint_chunks(
+                    entities_to_delete, chunk_ids_set
+                )
+                entities_to_delete.difference_update(surviving)
+                entities_to_rebuild.update(surviving)
+                entity_chunk_updates.update(surviving)
 
             async with pipeline_status_lock:
                 log_message = (
@@ -8204,7 +8528,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         Args:
             doc_id (str): The unique identifier of the document to be deleted.
             delete_llm_cache (bool): Whether to delete cached LLM extraction results
-                associated with the document. Defaults to False.
+                associated with the document. Defaults to False. It does not
+                cover cached query ANSWERS: those become unreachable when the
+                deletion moves the workspace's corpus version, but the rows,
+                which may quote the document, stay until
+                ``aclear_query_cache`` removes them.
 
         Returns:
             DeletionResult: An object containing the outcome of the deletion process.
@@ -8236,6 +8564,15 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         deletion_stage = "initializing"
         doc_status_data: dict[str, Any] | None = None
         file_path: str | None = None
+
+        # Set by the exits after which cached answers must not be served: a
+        # completed deletion, and a FAILED one, which may have removed chunks
+        # or rewritten the graph before it failed (the insert run moves the
+        # version on the same grounds). The write itself waits for the final
+        # flush in the ``finally`` below: a query that read the new token
+        # before that flush would cache an answer built from the old snapshot
+        # under it.
+        corpus_version_due = False
 
         # Acquire (or join a batch delete) INSIDE the same handoff-aware
         # try/finally as the deletion itself: any escape after the slot is
@@ -8499,6 +8836,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     append_pipeline_history(pipeline_status, log_message)
 
                 deletion_fully_completed = True
+                corpus_version_due = True
                 return DeletionResult(
                     status="success",
                     doc_id=doc_id,
@@ -8688,6 +9026,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 raise Exception(f"Failed to delete document and status: {e}") from e
 
             deletion_fully_completed = True
+            corpus_version_due = True
             return DeletionResult(
                 status="success",
                 doc_id=doc_id,
@@ -8758,6 +9097,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     f"{error_message}. Additionally, failed to persist retry state: "
                     f"{status_update_error}. Manual cleanup may be required."
                 )
+            corpus_version_due = True
             return DeletionResult(
                 status="fail",
                 doc_id=doc_id,
@@ -8868,6 +9208,18 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 else:
                     logger.debug(
                         f"No deletion operations were started for document {doc_id}, skipping persistence"
+                    )
+
+                # After the flush, still inside the slot. A deletion the
+                # batch itself issued leaves the one write to the batch's
+                # exit; any other one, joined or not, writes its own.
+                if corpus_version_due and not CORPUS_VERSION_WRITE_OWNED_BY_BATCH.get():
+                    await advance_corpus_version(
+                        self.configuration_storage,
+                        self.workspace,
+                        source=UPDATED_BY_DELETE,
+                        pipeline_status=pipeline_status,
+                        pipeline_status_lock=pipeline_status_lock,
                     )
             finally:
                 # Exit the slot even if the flush above was cancelled or
@@ -9094,6 +9446,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         * A pipeline start deferred during the hold is driven once on release;
           a cancellation exit gives up the operation's unpublished graph
           mutations. Both are handled below, in the ``except`` and ``finally``.
+        * Every exit after the body ran, a failed one included, moves the
+          workspace's corpus version so answers cached before the edit are
+          not served; a refused or cancelled write does not.
 
         **Accepted residue.** The hold ceiling stops a write by cancelling it,
         and a commit already in flight is allowed to finish, so an operation
@@ -9113,7 +9468,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         """
         gate_required = self._admin_write_gate_required()
         if not gate_required and not rewrites_neighbour_edges:
-            yield
+            async with self._corpus_version_after_admin_write():
+                yield
             return
 
         workspace = self.workspace or ""
@@ -9129,7 +9485,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             # entities each delete the edge the other has just written.
             await self._acquire_admin_lock(admin_lock, operation)
             try:
-                yield
+                async with self._corpus_version_after_admin_write():
+                    yield
             finally:
                 await admin_lock.__aexit__(None, None, None)
             return
@@ -9253,8 +9610,72 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     )
             finally:
                 await admin_lock.__aexit__(None, None, None)
-            if reserved and not cancelled:
-                await self._drive_pipeline_if_deferred(workspace)
+            try:
+                # The write's commit is behind us and the slot is released;
+                # the version moves before a deferred pipeline run starts, so
+                # that run's length is not added to how long the answers
+                # cached before this edit stay reachable. A cancelled write
+                # gave its mutations up above and moves nothing.
+                if entered_body and not cancelled:
+                    await self._advance_corpus_version(
+                        UPDATED_BY_ADMIN_WRITE,
+                        pipeline_status=pipeline_status,
+                        pipeline_status_lock=(
+                            None if pipeline_status is None else pipeline_status_lock
+                        ),
+                    )
+            finally:
+                if reserved and not cancelled:
+                    await self._drive_pipeline_if_deferred(workspace)
+
+    @asynccontextmanager
+    async def _corpus_version_after_admin_write(self):
+        """Move the corpus version once the wrapped admin write has exited.
+
+        For the gate's two exits that hold no reservation. A write that
+        FAILED may have mutated before it failed, so it moves the version
+        too; a cancelled one does not (nothing reports what it left behind,
+        and the next corpus change moves the version anyway).
+        """
+        try:
+            yield
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            await self._advance_corpus_version(UPDATED_BY_ADMIN_WRITE)
+            raise
+        else:
+            await self._advance_corpus_version(UPDATED_BY_ADMIN_WRITE)
+
+    async def _advance_corpus_version(self, source: str, **history: Any) -> bool:
+        """Move this workspace's corpus version; never raises ``Exception``.
+
+        Called from ``finally`` and ``except`` blocks, where a second error
+        would replace the operation's own. The storage is read with
+        ``getattr`` for that reason: an instance whose storages were never
+        built reports a failed write like any other, instead of raising.
+        A caller that holds no pipeline status gets the workspace's own, so
+        a failed write reaches the history on every path that has one.
+        """
+        if history.get("pipeline_status") is None:
+            try:
+                history = {
+                    "pipeline_status": await get_namespace_data(
+                        "pipeline_status", workspace=self.workspace
+                    ),
+                    "pipeline_status_lock": get_namespace_lock(
+                        "pipeline_status", workspace=self.workspace
+                    ),
+                }
+            except Exception:
+                # Not initialized (or unreachable): the log still reports.
+                history = {}
+        return await advance_corpus_version(
+            getattr(self, "configuration_storage", None),
+            self.workspace,
+            source=source,
+            **history,
+        )
 
     def _discard_uncommitted_graph_mutations(self, operation: str) -> None:
         """Give up graph mutations an interrupted admin write left unpublished.
