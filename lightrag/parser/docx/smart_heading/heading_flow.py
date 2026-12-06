@@ -2271,18 +2271,26 @@ def _is_independent_series_child(
 ) -> bool:
     """A numbered child the subtree cascade must not take down with ``parent``.
 
-    Bold where the demoted parent is not, and of another numbering series:
-    the bold run is the child's own heading evidence, so it was nested under
-    the parent only because the parent's series ranked higher (a run of body
-    paragraphs opening with ``第N条`` above real ``1.``/``2.`` headings).
-    A same-series child, or one whose parent is just as bold, still cascades.
+    Bold where the demoted parent is not, and of another numbering class
+    (style key): the bold run is the child's own heading evidence, so it was
+    nested under the parent only because the parent's class ranked higher (a
+    run of body paragraphs opening with ``第N条`` above real ``1.``/``2.``
+    headings). A child of the same class still cascades even where its series
+    key differs, because the class's own levels link them: ``1.2.1`` belongs to
+    ``1.2``, ``第一款`` to ``第三条``, ``第一节`` to ``第一章``. So does a
+    MultiLevelNum child of the EnNum heading its leading component names
+    (``2.1`` under ``2.``), and a child whose parent is just as bold.
     """
-    return (
-        child.all_bold
-        and not parent.all_bold
-        and child.numbering is not None
-        and parent.numbering is not None
-        and child.numbering.series_key() != parent.numbering.series_key()
+    if not (child.all_bold and not parent.all_bold):
+        return False
+    c, p = child.numbering, parent.numbering
+    if c is None or p is None or c.style_key == p.style_key:
+        return False
+    return not (
+        p.style_key == EN_NUM
+        and c.style_key == MULTI_LEVEL_NUM
+        and p.ordinal is not None
+        and c.top_ordinal == p.ordinal
     )
 
 

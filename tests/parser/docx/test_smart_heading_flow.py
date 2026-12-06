@@ -391,6 +391,51 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
             id="non-bold-child-cascades",
         ),
         pytest.param(
+            # 1.2.1 is a deeper raw level of the 1.2 family, not another
+            # class: it is cascaded even though it is bold. One hit among
+            # six keeps CB2 from demoting the 1.x peers.
+            [
+                _hd(0, "1.1 总则", 1),
+                _hd(1, "1.2 申报程序如下。", 1),
+                _hd(2, "1.2.1 材料", 2, all_bold=True),
+                _hd(3, "1.3 审核", 1),
+                _hd(4, "1.4 复议", 1),
+                _hd(5, "1.5 附则", 1),
+                _hd(6, "1.6 施行", 1),
+            ],
+            [1, None, None, 1, 1, 1, 1],
+            None,
+            id="mln-child-of-mln-parent-cascades",
+        ),
+        pytest.param(
+            # 第一款 is a unit below 第三条 in the same CnClause class: the
+            # unit makes the series keys differ, the class still links them.
+            [
+                _hd(0, _CLAUSE_A, 1),
+                _hd(1, "第一款 申报材料", 2, all_bold=True),
+                _hd(2, _CLAUSE_B, 1),
+            ],
+            [None, None, None],
+            None,
+            id="same-class-other-unit-cascades",
+        ),
+        pytest.param(
+            # 2.1 continues the 2. it is numbered under, although EnNum and
+            # MultiLevelNum are different classes.
+            [
+                _hd(0, "1. 总则", 1),
+                _hd(1, "2. 申报程序如下。", 1),
+                _hd(2, "2.1 材料", 2, all_bold=True),
+                _hd(3, "3. 审核", 1),
+                _hd(4, "4. 复议", 1),
+                _hd(5, "5. 附则", 1),
+                _hd(6, "6. 施行", 1),
+            ],
+            [1, None, None, 1, 1, 1, 1],
+            None,
+            id="mln-child-of-its-ennum-root-cascades",
+        ),
+        pytest.param(
             # An outline heading inside the kept subtree is still a hard
             # boundary: the scan stops there, so the later non-bold sibling
             # is not cascaded with the clause.
