@@ -114,7 +114,10 @@ async def _replacements(rag, owners, *, fresh):
 
 
 async def _write_copies(rag, docs, owners, updates):
-    # The updated manifests also describe positions after a partial switch.
+    # The legacy row's index is exact for the owner that wrote it last. The
+    # others take their manifest position, which v1.4.16 compacted when a
+    # document repeated a paragraph. The updated manifests also describe
+    # positions after a partial switch.
     positions = {
         doc: {chunk: index for index, chunk in enumerate(fields["chunks_list"])}
         for doc, fields in updates.items()
@@ -124,9 +127,14 @@ async def _write_copies(rag, docs, owners, updates):
         rows = {}
         for doc in doc_ids:
             destination = _new_id(doc, old)
+            order = positions[doc][destination]
+            if source.get("full_doc_id") == doc and isinstance(
+                source.get("chunk_order_index"), int
+            ):
+                order = source["chunk_order_index"]
             row = dict(
                 source,
-                chunk_order_index=positions[doc][destination],
+                chunk_order_index=order,
                 full_doc_id=doc,
                 file_path=doc_status_field(docs[doc], "file_path"),
             )
@@ -248,6 +256,8 @@ async def _rewrite_graph(rag, replacements, updates, owners):
         nodes = await graph.get_nodes_batch(labels)
         tracking = await rag.entity_chunks.get_by_ids(labels)
         for name, tracked in zip(labels, tracking, strict=True):
+            if name not in nodes:
+                raise RuntimeError(f"Graph scan lost node {name}")
             await stage_object((name,), nodes[name], rag.entity_chunks, name, tracked)
     edge_batches = [
         [tuple(sorted((e["source"], e["target"]))) for e in batch]
@@ -258,6 +268,8 @@ async def _rewrite_graph(rag, replacements, updates, owners):
         keys = [make_relation_chunk_key(*pair) for pair in pairs]
         tracking = await rag.relation_chunks.get_by_ids(keys)
         for pair, key, tracked in zip(pairs, keys, tracking, strict=True):
+            if pair not in edges:
+                raise RuntimeError(f"Graph scan lost edge {pair[0]}, {pair[1]}")
             await stage_object(pair, edges[pair], rag.relation_chunks, key, tracked)
 
     await rag._flush_storages([rag.entity_chunks, rag.relation_chunks])

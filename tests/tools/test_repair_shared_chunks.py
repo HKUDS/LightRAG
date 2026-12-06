@@ -40,7 +40,8 @@ async def _seed_shared_legacy_chunks(rag, *, custom_owner=False, source_marker=T
         "full_doc_id": "A",
         "file_path": "A.txt",
         "tokens": 2,
-        "chunk_order_index": 1,
+        # A repeated paragraph earlier in A left a gap below the manifest position.
+        "chunk_order_index": 2,
         "llm_cache_list": [cache_id],
     }
     await rag.llm_response_cache.upsert(
@@ -186,7 +187,7 @@ async def test_repair_shared_legacy_chunk_and_delete_each_owner(
     assert await repair_shared_chunks(rag, apply=True) == {}
     (b,) = (await rag.doc_status.get_by_id("B"))["chunks_list"]
     y, a = (await rag.doc_status.get_by_id("A"))["chunks_list"]
-    assert (await rag.text_chunks.get_by_id(a))["chunk_order_index"] == 1
+    assert (await rag.text_chunks.get_by_id(a))["chunk_order_index"] == 2
     assert (await rag.text_chunks.get_by_id(b))["chunk_order_index"] == 0
     assert (await rag.chunk_entity_relation_graph.get_edge("Atlas", "Borealis"))[
         "weight"
