@@ -216,7 +216,11 @@ def build_parser() -> argparse.ArgumentParser:
         "text",
         help="Text content to index, or '-' to read UTF-8 text from stdin",
     )
-    p_dtext.add_argument("--file-source", default=None, help="Optional source label")
+    p_dtext.add_argument(
+        "--file-source",
+        required=True,
+        help="Source label recorded as the document's file path (server requires it)",
+    )
 
     p_dupload = docs_sub.add_parser(
         "upload", help="Upload one or more local files for asynchronous indexing"
@@ -325,9 +329,12 @@ async def dispatch_command(
         if sub == "status":
             return DispatchOutcome(await client.get_track_status(args.track_id))
         if sub == "insert-text":
-            text = (stdin or sys.stdin).read() if args.text == "-" else args.text
-            kwargs = _omit_none(file_source=args.file_source)
-            return DispatchOutcome(await client.insert_text(text, **kwargs))
+            text = (
+                _read_stdin_text(stdin or sys.stdin) if args.text == "-" else args.text
+            )
+            return DispatchOutcome(
+                await client.insert_text(text, file_source=args.file_source)
+            )
         if sub == "upload":
             # Validate every local file before sending the first request.
             paths = [validate_upload_path(p) for p in args.files]
@@ -355,6 +362,21 @@ async def dispatch_command(
             )
 
     raise LightRAGValidationError(f"Unsupported command: {cmd}")
+
+
+def _read_stdin_text(stream: TextIO) -> str:
+    """Read piped text as UTF-8, whatever the locale's stdin encoding.
+
+    A leading BOM is dropped. Invalid UTF-8 is rejected before anything is
+    sent rather than indexed as mojibake.
+    """
+    raw = getattr(stream, "buffer", None)
+    if raw is None:  # an in-memory text stream: already decoded
+        return stream.read()
+    try:
+        return raw.read().decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise LightRAGValidationError(f"stdin is not valid UTF-8: {exc}") from exc
 
 
 def _emit_json(payload: Any, *, compact: bool) -> None:

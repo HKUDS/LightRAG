@@ -484,13 +484,16 @@ class LightRAGClient:
         encoded = quote(cleaned, safe="")
         return await self._request("GET", f"/documents/track_status/{encoded}")
 
-    async def insert_text(
-        self, text: str, *, file_source: str | None = None
-    ) -> dict[str, Any]:
-        body: dict[str, Any] = {"text": _require_non_empty_str(text, "text")}
-        source = _optional_non_empty_str(file_source, "file_source")
-        if source is not None:
-            body["file_source"] = source
+    async def insert_text(self, text: str, *, file_source: str) -> dict[str, Any]:
+        """Queue ``text`` via ``POST /documents/text``.
+
+        ``file_source`` is required: the server rejects text without one (its
+        request model marks the field optional, but the handler does not).
+        """
+        body: dict[str, Any] = {
+            "text": _require_non_empty_str(text, "text"),
+            "file_source": _require_non_empty_str(file_source, "file_source"),
+        }
         return await self._request("POST", "/documents/text", json_body=body)
 
     async def upload_file(self, file_path: str | Path) -> dict[str, Any]:

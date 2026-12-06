@@ -218,15 +218,6 @@ def test_client_config_normalizes_and_hides_api_key():
         (
             "insert_text",
             ("Hello knowledge base",),
-            {},
-            "POST",
-            "/api/documents/text",
-            {},
-            {"text": "Hello knowledge base"},
-        ),
-        (
-            "insert_text",
-            ("Hello knowledge base",),
             {"file_source": "notes.md"},
             "POST",
             "/api/documents/text",
@@ -395,7 +386,8 @@ async def test_client_upload_file_track_status_and_status_aggregation(tmp_path: 
         ("list_documents", (), {"page_size": True}, "'page_size'"),
         ("list_documents", (), {"status_filters": ["preprocessed"]}, "status_filters"),
         ("list_documents", (), {"sort_field": "bad"}, "'sort_field'"),
-        ("insert_text", ("",), {}, "'text'"),
+        ("insert_text", ("",), {"file_source": "a.md"}, "'text'"),
+        ("insert_text", ("hi",), {"file_source": " "}, "'file_source'"),
     ],
 )
 async def test_client_validation_fails_before_http_request(

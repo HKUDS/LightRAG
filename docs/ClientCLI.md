@@ -39,6 +39,8 @@ lightrag documents upload ./docs/paper.pdf
 lightrag documents status "<track_id>"
 ```
 
+`documents insert-text` requires `--file-source`: the server rejects text without a source label, which becomes the document's file path. Text piped through `-` is read as UTF-8 regardless of the locale.
+
 You can also invoke the CLI via `python -m lightrag_cli`. `lightrag --version` prints the client version (`lightrag-cli X.Y.Z`); it is released in lockstep with `lightrag-hku`, so it matches the server's `core_version` (shown by `lightrag status`) when both come from the same release. Every request carries `User-Agent: lightrag-cli/X.Y.Z`.
 
 ## Python Client Usage

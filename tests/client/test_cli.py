@@ -217,14 +217,25 @@ async def test_cli_insert_text_stdin_and_multi_file_upload(tmp_path: Path):
     parser = build_parser()
     fake = _RecordingClient()
 
-    stdin_args = parser.parse_args(["documents", "insert-text", "-"])
-    stdin_outcome = await dispatch_command(
-        fake,
-        stdin_args,
-        stdin=io.StringIO("piped content"),  # type: ignore[arg-type]
+    stdin_args = parser.parse_args(
+        ["documents", "insert-text", "-", "--file-source", "piped.md"]
     )
+    # Piped bytes are UTF-8 (BOM dropped) even when the locale says cp1252.
+    piped = io.TextIOWrapper(
+        io.BytesIO("\ufeffpiped 内容".encode("utf-8")), encoding="cp1252"
+    )
+    stdin_outcome = await dispatch_command(fake, stdin_args, stdin=piped)  # type: ignore[arg-type]
     assert stdin_outcome.exit_code == 0
-    assert fake.calls[-1] == ("insert_text", ("piped content",), {})
+    assert fake.calls[-1] == (
+        "insert_text",
+        ("piped 内容",),
+        {"file_source": "piped.md"},
+    )
+    fake.calls.clear()
+    bad_stdin = io.TextIOWrapper(io.BytesIO(b"\xff\xfe"), encoding="cp1252")
+    with pytest.raises(LightRAGValidationError, match="not valid UTF-8"):
+        await dispatch_command(fake, stdin_args, stdin=bad_stdin)  # type: ignore[arg-type]
+    assert fake.calls == []
 
     file_a = tmp_path / "a.pdf"
     file_b = tmp_path / "b.md"
@@ -383,6 +394,12 @@ async def test_main_end_to_end_compact_json_and_api_error(capsys):
         main(["--version"], env={})
     assert version_exit.value.code == 0
     assert capsys.readouterr().out == f"lightrag-cli {lightrag_cli.__version__}\n"
+
+    # The server rejects text without a source: the flag is required.
+    with pytest.raises(SystemExit) as missing_source:
+        main(["documents", "insert-text", "hello"], env={})
+    assert missing_source.value.code == 2
+    assert "--file-source" in capsys.readouterr().err
 
     # Config / input validation error -> exit 2, stderr message, empty stdout.
     bad_code = main(["--url", "ftp://bad", "status"], env={})
