@@ -1386,15 +1386,22 @@ _BACKFILL_KEYS = (EN_NUM, CN_CHAPTER, EN_CHAPTER)
 #: its own physical outline: the author's outline then places the children,
 #: and lifting the clauses to level 1 would pull them out of whatever
 #: outlined heading encloses them.
+#: So is a class with a linked member that reads as body text ("Article 1
+#: applies to ...;"): clause strong-body checks run after backfill, and the
+#: demotion of a promoted reference would take the dotted headings in its
+#: scope down with it.
 #: Accepted residues: clauses whose children do not repeat their number (3.1
-#: under 第1条), or whose children are outlined, are never admitted and keep
-#: the level the earlier passes gave them.
+#: under 第1条), whose children are outlined, or one of which reads as body
+#: text, are never admitted and keep the level the earlier passes gave them.
 _LINKAGE_ONLY_BACKFILL_KEYS = (CN_CLAUSE, EN_CLAUSE)
 _BACKFILL_CANDIDATE_KEYS = _BACKFILL_KEYS + _LINKAGE_ONLY_BACKFILL_KEYS
 
 
 def backfill_top_level(
-    decisions: list[HeadingDecision], *, warnings: dict | None = None
+    decisions: list[HeadingDecision],
+    *,
+    warnings: dict | None = None,
+    strong_body: Callable[[str], str | None] | None = None,
 ) -> None:
     """Absorb a parent numbering class as MultiLevelNum raw level 1 (step 3),
     in place. Runs per main-title scope (callers pass decisions of
@@ -1482,12 +1489,19 @@ def backfill_top_level(
     # too weak, surfaced as a warning.
     eligible: list[tuple[tuple, list[HeadingDecision], set[int]]] = []
     mln_outlined = any(d.outline_level is not None for d in mln)
+    strong_body = strong_body or guardrails.strong_body_reason
     for key, members in groups.items():
         if mln_outlined and key[0] in _LINKAGE_ONLY_BACKFILL_KEYS:
             continue
         sizes = [d.font_size_pt for d in members if d.font_size_pt is not None]
         size_ok = key[0] in _BACKFILL_KEYS and bool(sizes) and max(sizes) >= threshold
         linked = _ordinal_linkage(members)
+        if key[0] in _LINKAGE_ONLY_BACKFILL_KEYS and any(
+            _strong_body_with_outline_context(d.text, d.outline_level, strong_body)[0]
+            for d in members
+            if d.record_index in linked
+        ):
+            continue
         if size_ok or len(linked) >= 2:
             eligible.append((key, members, linked))
         elif len(linked) == 1:
@@ -3637,7 +3651,7 @@ def run_smart_heading(
 
         ds = gate.decisions
         assign_levels_by_size(ds)
-        backfill_top_level(ds, warnings=warnings)
+        backfill_top_level(ds, warnings=warnings, strong_body=strong_body)
         align_numbering_series(ds)
         anchor_outline_levels(ds, warnings=warnings)
         ds = merge_split_headings(

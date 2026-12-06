@@ -1921,19 +1921,35 @@ def test_backfill_single_linkage_pair_skipped_with_warning() -> None:
             "CnClause",
             id="clause-children-outlined",
         ),
+        # A linked clause that reads as body text is a reference, not a
+        # parent: promoted, its later demotion would take 1.1 / 2.1 with it.
+        pytest.param(
+            [
+                ("第1条 适用于全体员工；", 12.0, 2),
+                ("1.1 小节", 12.0, 3),
+                ("第2条 要求", 12.0, 2),
+                ("2.1 又一节", 12.0, 3),
+            ],
+            "CnClause",
+            id="clause-body-reference",
+        ),
     ],
 )
 def test_backfill_counter_example_blocks_linkage(texts, parent_key) -> None:
     """A foreign top value inside a parent scope refutes the linkage, and an
-    outlined child keeps a clause class out; with no size channel left to
-    admit the class, nothing is absorbed."""
+    outlined child or a body-like linked member keeps a clause class out;
+    with no size channel left to admit the class, nothing is absorbed."""
     ds = []
     for i, (text, size, level, *outline) in enumerate(texts):
         d = _decision(text, size=size, idx=i)
         d.level = level
         d.outline_level = outline[0] if outline else None
         ds.append(d)
-    backfill_top_level(ds, warnings={})
+    backfill_top_level(
+        ds,
+        warnings={},
+        strong_body=lambda t: "strong_body_stub" if t.endswith("；") else None,
+    )
     assert [d.level for d in ds] == [spec[2] for spec in texts]
     assert ds[0].numbering.style_key == parent_key
     assert ds[2].numbering.style_key == parent_key
