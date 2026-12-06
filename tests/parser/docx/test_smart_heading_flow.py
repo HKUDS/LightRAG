@@ -2021,6 +2021,61 @@ def test_backfill_noop_without_mln() -> None:
     assert all("backfill_top_level" not in d.rule_trail for d in ds)
 
 
+@pytest.mark.parametrize("template", ["%d.", "Article %d", "第%d条", "Chapter %d"])
+@pytest.mark.parametrize("parents_outlined", [False, True])
+def test_clause_and_outlined_parents_nest_dotted_children(
+    monkeypatch, template: str, parents_outlined: bool
+) -> None:
+    """Dotted-decimal children (``1.1``/``1.2``, MultiLevelNum) must sit one
+    level below BOTH a clause parent (``Article 1`` / ``第1条``) and an
+    outlined single-number parent. The clause classes backfill only on ordinal
+    linkage; the outline lock belongs to the physically outlined parents, not
+    to round-2 bookkeeping anchors on their children.
+
+    ``Chapter %1`` is the already-valid sibling control: it nests correctly
+    with or without an outline and must stay unchanged."""
+    from lightrag.parser.docx.smart_heading.heading_flow import run_smart_heading
+
+    monkeypatch.setenv("DOCX_SMART_MIN_TOKENS", "10")
+    monkeypatch.setenv("DOCX_SMART_SUBDOC_MIN_TOKENS", "10")
+
+    body = (
+        "This ordinary body paragraph is deliberately long enough to keep the "
+        "average inter-heading spacing above the sparse-body threshold."
+    )
+    records = []
+    expected_texts = []
+    for parent in (1, 2):
+        parent_text = (template % parent) + " Parent title"
+        records.append(
+            _para(
+                parent_text,
+                size=12.0,
+                outline_level=0 if parents_outlined else None,
+            )
+        )
+        expected_texts.append(parent_text)
+        for child in (1, 2):
+            child_text = f"{parent}.{child} Child title"
+            records.append(_para(child_text, size=12.0))
+            expected_texts.append(child_text)
+            for _ in range(3):
+                records.append(_para(body, size=12.0))
+
+    result = run_smart_heading(
+        records,
+        llm_judge=None,
+        warnings={},
+        strong_body=_stub_strong_body,
+        numbering_veto=_stub_no_veto,
+        caption_veto=_stub_no_caption,
+    )
+    assert result is not None
+    headings = [d for _, d in sorted(result.decisions.items()) if d.is_heading]
+    assert [d.text for d in headings] == expected_texts
+    assert [d.level for d in headings] == [1, 2, 2, 1, 2, 2]
+
+
 def test_fs_base_excludes_toc_lines() -> None:
     records = _body(10, size=12.0)
     records += [

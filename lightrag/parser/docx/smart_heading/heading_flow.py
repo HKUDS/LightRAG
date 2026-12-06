@@ -1376,6 +1376,12 @@ def assign_levels_by_size(decisions: list[HeadingDecision]) -> None:
 # ---------------------------------------------------------------------------
 
 _BACKFILL_KEYS = (EN_NUM, CN_CHAPTER, EN_CHAPTER)
+#: Clause classes may also parent a MultiLevelNum family, but ONLY on ordinal
+#: linkage: in regulations 第N条 / Article N normally sits below a chapter and
+#: above enumerations, so size alone (a clause typed at/above the child size)
+#: is too weak an admission signal for the clause's own top-level status.
+_LINKAGE_ONLY_BACKFILL_KEYS = (CN_CLAUSE, EN_CLAUSE)
+_BACKFILL_CANDIDATE_KEYS = _BACKFILL_KEYS + _LINKAGE_ONLY_BACKFILL_KEYS
 
 
 def backfill_top_level(
@@ -1415,11 +1421,12 @@ def backfill_top_level(
 
     # Group ALL parent-class headings; the size threshold is one of two
     # admission channels below (ordinal linkage can waive it — parents typed
-    # smaller than their children are a real-world anomaly).
+    # smaller than their children are a real-world anomaly). Clause classes
+    # are linkage-only (see ``_LINKAGE_ONLY_BACKFILL_KEYS``).
     groups: dict[tuple, list[HeadingDecision]] = {}
     for d in decisions:
         cls = d.numbering
-        if cls is not None and cls.style_key in _BACKFILL_KEYS:
+        if cls is not None and cls.style_key in _BACKFILL_CANDIDATE_KEYS:
             groups.setdefault(cls.series_key(), []).append(d)
     if not groups:
         return
@@ -1467,7 +1474,9 @@ def backfill_top_level(
     eligible: list[tuple[tuple, list[HeadingDecision], set[int]]] = []
     for key, members in groups.items():
         sizes = [d.font_size_pt for d in members if d.font_size_pt is not None]
-        size_ok = bool(sizes) and max(sizes) >= threshold
+        size_ok = (
+            key[0] in _BACKFILL_KEYS and bool(sizes) and max(sizes) >= threshold
+        )
         linked = _ordinal_linkage(members)
         if size_ok or len(linked) >= 2:
             eligible.append((key, members, linked))
@@ -1516,11 +1525,16 @@ def backfill_top_level(
         shallowest physical outline (``== 0``, not any level — a deep
         outline-2/3 heading is not a top-level parent); or, as the heuristic
         fallback that mirrors the class-level size gate, a size at/above the
-        threshold. A member failing all three (a smaller-font, non-outlined,
-        unlinked body list item) keeps its original class/level."""
+        threshold. Clause classes are linkage-only, so their unlinked members
+        are never absorbed. A member failing every applicable channel (a
+        smaller-font, non-outlined, unlinked body list item) keeps its
+        original class/level."""
+        if d.record_index in linked_records:
+            return True
+        if _key[0] in _LINKAGE_ONLY_BACKFILL_KEYS:
+            return False
         return (
-            d.record_index in linked_records
-            or d.outline_level == 0
+            d.outline_level == 0
             or (d.font_size_pt is not None and d.font_size_pt >= threshold)
         )
 
@@ -2658,9 +2672,17 @@ def correct_numbering_skeleton(
         # window shifts may have pushed part of a series deeper; the
         # shallowest member represents the series' un-displaced position.
         # Fixed nodes were already unified to the anchored mode by
-        # anchor_outline_levels, where min == mode.
+        # anchor_outline_levels, where min == mode. Fixed requires PHYSICAL
+        # outline evidence: round 2 also flags every processed heading
+        # ``anchored`` purely as bookkeeping, and those no-outline members
+        # must stay correctable here (otherwise an outlined parent that
+        # anchoring unified with its outline-free children would pin the
+        # whole family flat).
         node.snapshot = min(levels)
-        node.fixed = any(decisions[p].anchored for p in node.positions)
+        node.fixed = any(
+            decisions[p].anchored and decisions[p].outline_level is not None
+            for p in node.positions
+        )
 
     # --- edges -------------------------------------------------------------
     index_of = {id(n): i for i, n in enumerate(nodes)}
