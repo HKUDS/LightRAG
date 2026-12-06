@@ -69,6 +69,13 @@ describe('resolveNodeColor — reserved string entity types (1a)', () => {
     expect(resolveNodeColor('技术', undefined).color).toBe('#4421af')
     expect(resolveNodeColor('科技', undefined).color).toBe('#4421af')
     expect(resolveNodeColor('政策', undefined).color).toBe('#e3493b')
+    // A type stored verbatim (custom KG, manual edit) resolves without its
+    // whitespace, so it is listed under its standard type, never under the
+    // label of the synonym the Legend would strip it to.
+    const padded = resolveNodeColor(' Equipment ', undefined)
+    expect(padded.color).toBe('#4421af')
+    expect(Array.from(padded.map.keys())).toEqual(['artifact'])
+    expect(resolveNodeColor('Natural Object', undefined).color).toBe('#b2e061')
   })
 
   test('an unknown but ordinary type gets an extended color, not a crash', () => {
@@ -98,8 +105,9 @@ describe('resolveNodeColor — non-string entity types (1b)', () => {
 
 describe('legend labels — graphPanel.nodeTypes', () => {
   // The Legend translates the keys of the type-color map, and resolveNodeColor
-  // stores a type under the standard type TYPE_SYNONYMS gives it. A label
-  // whose key is a synonym of another type can never be shown.
+  // stores a type under the standard type TYPE_SYNONYMS gives it (whitespace
+  // ignored, as in the Legend). A label whose key is a synonym of another type
+  // can never be shown.
   const locales = { ar, de, en, fr, id, ja, ko, ru, uk, vi, zh, zh_TW }
 
   for (const [name, locale] of Object.entries(locales)) {

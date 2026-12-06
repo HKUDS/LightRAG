@@ -199,7 +199,10 @@ export const resolveNodeColor = (
   // 'unknown' for empty/non-string values.
   const normalizedType =
     typeof nodeType === 'string' && nodeType ? nodeType.toLowerCase() : 'unknown'
-  const standardType = TYPE_SYNONYMS[normalizedType]
+  // Look synonyms up without whitespace, as the Legend does with the label key
+  // and LLM extraction does with the stored type: a type kept verbatim (custom
+  // KG, manual edit) such as ' Equipment ' must resolve like 'equipment'.
+  const standardType = TYPE_SYNONYMS[normalizedType.replace(/\s+/g, '')]
   const cacheKey = standardType || normalizedType
 
   if (typeColorMap.has(cacheKey)) {
