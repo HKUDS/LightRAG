@@ -644,6 +644,36 @@ def test_provenance_is_none_when_nothing_renders() -> None:
             None,
             id="single-letter",
         ),
+        # Only placeholders that render count toward a compound: a hidden or
+        # "none" middle level leaves 1..b, and a level the abstractNum does
+        # not define leaves its placeholder as literal text.
+        pytest.param(
+            ("decimal", "hidden", "lowerLetter"),
+            (1, 1, 2),
+            "%1.%2.%3",
+            "1..b",
+            None,
+            None,
+            id="compound-hidden-middle",
+        ),
+        pytest.param(
+            ("decimal", "none", "lowerLetter"),
+            (1, 1, 2),
+            "%1.%2.%3",
+            "1..b",
+            None,
+            None,
+            id="compound-empty-middle",
+        ),
+        pytest.param(
+            ("missing", "lowerLetter"),
+            (1, 2),
+            "%1.%2",
+            "%1.b",
+            None,
+            None,
+            id="compound-undefined-level",
+        ),
         # Only a dotted compound: 一、二 in decimal would read as EnNum 1.
         pytest.param(
             ("chineseCounting", "chineseCounting"),
@@ -689,26 +719,23 @@ def test_shadow_label_classifies_like_the_decimal_fallback(
     SHADOW_LETTER_FORMATS label only, and decimal for every placeholder of a
     compound label with any non-decimal one. The carried numFmt stays the
     label's own, as it was when these rendered decimal."""
-    hidden = fmts[0] == "hidden"
-    r = _bare_resolver(
-        {
-            0: {
-                "start": starts[0],
-                "numFmt": "decimal" if hidden else fmts[0],
-                "hidden": hidden,
-                "lvlText": "%1.",
-                "isLgl": False,
-            },
-            1: {
-                "start": starts[1],
-                "numFmt": fmts[1],
-                "lvlText": lvl_text,
-                "isLgl": False,
-            },
+    last = len(fmts) - 1
+    levels = {
+        i: {
+            "start": start,
+            "numFmt": "decimal" if fmt == "hidden" else fmt,
+            "hidden": fmt == "hidden",
+            "lvlText": lvl_text if i == last else f"%{i + 1}.",
+            "isLgl": False,
         }
-    )
-    r.get_label(_para(num_id="100", ilvl=0))
-    assert r.get_label(_para(num_id="100", ilvl=1)) == label
+        for i, (fmt, start) in enumerate(zip(fmts, starts))
+        if fmt != "missing"
+    }
+    r = _bare_resolver(levels)
+    for i in range(last):
+        if i in levels:
+            r.get_label(_para(num_id="100", ilvl=i))
+    assert r.get_label(_para(num_id="100", ilvl=last)) == label
     assert r.last_shadow_label == shadow
     if shadow is None:
         return

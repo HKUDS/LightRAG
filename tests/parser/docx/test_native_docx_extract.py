@@ -1284,6 +1284,13 @@ def test_smart_heading_view_swaps_shadow_labels_and_restore_puts_them_back(
             ["a. 상위 항목", "1. 추진 배경", "자. 세부 현황"],
             id="latin-series",
         ),
+        # A Latin-letter compound label reads by its decimal shadow, which is
+        # no EnAlpha label.
+        pytest.param(
+            [("A.1 부록", "A.1", "1.1", "upperLetter", None)],
+            ["1.1 부록", "i. 세부 현황"],
+            id="compound-shadow",
+        ),
         pytest.param(
             [("가. 상위", "가.", "a.", "ganada", ("10", 0))],
             ["가. 상위", "자. 세부 현황"],

@@ -1381,7 +1381,9 @@ def _letter_shadows_allowed(records: list[ParagraphRecord]) -> bool:
     The smart pass groups numbering by style key alone, so a letter shadow
     is taken only when every letter-shadowed record comes from one list
     level and no other record reads as EnAlpha (a Latin a., or a typed one);
-    see :attr:`NumberingResolver.SHADOW_LETTER_FORMATS`.
+    see :attr:`NumberingResolver.SHADOW_LETTER_FORMATS`. A record with a
+    decimal shadow is judged as the smart pass reads it: A.1 shadowed as
+    1.1 is no EnAlpha label.
     """
     sources = {
         rec.letter_shadow_source
@@ -1395,7 +1397,8 @@ def _letter_shadows_allowed(records: list[ParagraphRecord]) -> bool:
     for rec in records:
         if not rec.text or rec.letter_shadow_source is not None:
             continue
-        cls = classify_numbering(rec.text, numbering_format=rec.numbering_format)
+        text = _shadow_text(rec) or rec.text
+        cls = classify_numbering(text, numbering_format=rec.numbering_format)
         if cls is not None and cls.style_key == EN_ALPHA:
             return False
     return True

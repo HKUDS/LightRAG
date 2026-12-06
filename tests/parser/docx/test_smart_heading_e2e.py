@@ -1256,23 +1256,17 @@ def _numbered_outline_blocks(
             0,
             id="korean-counting",
         ),
-        # Mixed compound labels: a Hangul or Latin letter child under a
-        # decimal parent. Read as Word renders them, 1.가 and 1.a take the
-        # leading "1." for the parent's own label. Without outline levels the
-        # decimal outline nests 1.1 under 1., so the case shows the nesting.
+        # A mixed compound label: a Hangul letter child under a decimal
+        # parent. Read as Word renders it, 1.가 takes the leading "1." for
+        # the parent's own label (1.a alike; the resolver test pins that
+        # shadow). Without outline levels the decimal outline nests 1.1
+        # under 1., so the case shows the nesting.
         pytest.param(
             "decimal",
             "ganada",
             ("1.", "1.가", "1.나", "2.", "2.가", "2.나"),
             None,
             id="ganada-child",
-        ),
-        pytest.param(
-            "decimal",
-            "lowerLetter",
-            ("1.", "1.a", "1.b", "2.", "2.a", "2.b"),
-            None,
-            id="latin-letter-child",
         ),
     ],
 )
