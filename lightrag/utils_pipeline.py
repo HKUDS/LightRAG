@@ -514,16 +514,24 @@ def split_custom_chunks(content: str | None) -> list[str]:
     return content.split(CUSTOM_CHUNK_SEPARATOR)
 
 
-def custom_chunk_token_size(tokenizer: Any, chunk_texts: list[str]) -> int:
-    """Token count of the longest chunk, as the fixed-token chunker counts it.
+def custom_chunk_token_size(
+    tokenizer: Any, chunk_texts: list[str], workspace_chunk_token_size: int
+) -> int:
+    """``chunk_token_size`` to store on a custom-chunk ``full_docs`` row.
 
-    Stored as ``chunk_options['fixed_token']['chunk_token_size']`` so that
-    replaying a custom-chunk row with ``split_by_character_only=True`` never
-    raises ``ChunkTokenLimitExceededError``: caller chunks are bounded by the
-    embedding limit only and may exceed the workspace ``chunk_token_size``.
-    Encodes every chunk, so async callers run it in the chunking executor.
+    The larger of the workspace ``chunk_token_size`` and the longest chunk's
+    token count, as the fixed-token chunker counts it. Replaying the row with
+    ``split_by_character_only=True`` then never raises
+    ``ChunkTokenLimitExceededError`` (caller chunks are bounded by the
+    embedding limit only and may exceed the workspace size), and the stored
+    value never falls below the floor configuration enforces
+    (``MIN_CHUNK_TOKEN_SIZE``). Encodes every chunk, so async callers run it
+    in the chunking executor.
     """
-    return max([len(tokenizer.encode(text)) for text in chunk_texts] + [1])
+    return max(
+        [len(tokenizer.encode(text)) for text in chunk_texts]
+        + [workspace_chunk_token_size]
+    )
 
 
 def build_custom_chunk_full_doc(

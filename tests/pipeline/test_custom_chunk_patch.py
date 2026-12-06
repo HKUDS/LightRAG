@@ -370,8 +370,9 @@ async def test_create_mode_writes_doc_status_and_anchors(tmp_path, monkeypatch):
             "fixed_token": {
                 "split_by_character": CUSTOM_CHUNK_SEPARATOR,
                 "split_by_character_only": True,
-                # Longest chunk's token count, so replay never rejects it.
-                "chunk_token_size": len("alice is here"),
+                # The workspace size: the chunk fits it, and a stored size
+                # never falls below the configured floor.
+                "chunk_token_size": rag.chunk_token_size,
             }
         }
         assert row["content_length"] == len("alice is here")
@@ -482,9 +483,13 @@ async def _fail_one_merge_then_restore(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("base_marked", [True, False], ids=["marked", "legacy"])
 async def test_failed_patch_keeps_journal_pipeline_skips_and_resume_commits(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, base_marked
 ):
+    """``legacy``: a patch journaled before full_docs rows carried the
+    custom_chunks marker still resumes (it is not re-gated) and commits
+    without rewriting the unmarked full_docs row."""
     rag = await _build_rag(tmp_path)
     try:
         _fake_extraction(rag, monkeypatch)
@@ -511,6 +516,12 @@ async def test_failed_patch_keeps_journal_pipeline_skips_and_resume_commits(
         assert _status_text(row) == DocStatus.FAILED.value
         assert _journal(row) is not None
 
+        if not base_marked:
+            # The base row as an older build wrote it: no marker, full_text.
+            await rag.full_docs.upsert(
+                {"doc-1": {"content": "base", "file_path": row["file_path"]}}
+            )
+
         # The same SDK call resumes and commits.
         await rag.ainsert_custom_chunks("base", ["bob is there"], doc_id="doc-1")
         row = await rag.doc_status.get_by_id("doc-1")
@@ -522,9 +533,13 @@ async def test_failed_patch_keeps_journal_pipeline_skips_and_resume_commits(
         ]
         anchors = await rag.full_entities.get_by_id("doc-1")
         assert anchors["entity_names"] == ["ALICE", "BOB"]
-        assert (await rag.full_docs.get_by_id("doc-1"))["content"] == _joined(
-            "alice is here", "bob is there"
-        )
+        full_doc = await rag.full_docs.get_by_id("doc-1")
+        if base_marked:
+            assert full_doc["content"] == _joined("alice is here", "bob is there")
+        else:
+            assert full_doc["content"] == "base"
+            assert "parse_format" not in full_doc
+            assert row["content_hash"] == compute_text_content_hash("alice is here")
 
         # Busy slot was released through all of it.
         from lightrag.kg.shared_storage import get_namespace_data
@@ -1126,8 +1141,9 @@ async def test_rollback_strips_a_failed_patchs_chunks_from_full_docs(
         full_doc = await rag.full_docs.get_by_id("doc-1")
         assert full_doc["content"] == "alice is here"
         assert full_doc["parse_format"] == FULL_DOCS_FORMAT_CUSTOM_CHUNKS
-        assert full_doc["chunk_options"]["fixed_token"]["chunk_token_size"] == len(
-            "alice is here"
+        assert (
+            full_doc["chunk_options"]["fixed_token"]["chunk_token_size"]
+            == rag.chunk_token_size
         )
         row = await rag.doc_status.get_by_id("doc-1")
         assert _status_text(row) == DocStatus.PROCESSED.value
