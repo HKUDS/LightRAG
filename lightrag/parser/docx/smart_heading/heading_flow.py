@@ -2230,6 +2230,7 @@ def demote_strong_body_headings(
             for tail in last_surviving.values():
                 if tail.level > d.level:
                     tail.opener = d
+                    tail.broken = False  # a new scope starts a new run
             if d.numbering is not None:
                 last_surviving[d.numbering.series_key()] = _SeriesTail(
                     _ordinal_key(d), d.level
@@ -2326,7 +2327,8 @@ class _SeriesTail:
     opener: HeadingDecision | None = None
     # A member of the series was demoted under a scan root after it: what
     # follows is that demoted list's remainder (（三） after a demoted,
-    # restarted （一）/（二）), not a continuation of this heading.
+    # restarted （一）/（二）), not a continuation of this heading, even in a
+    # reopened scope; only a later opener clears it.
     broken: bool = False
 
 
@@ -2369,10 +2371,10 @@ def _continues_surviving_series(
     tail = last_surviving.get(child.numbering.series_key())
     if tail is None:
         return False
-    if tail.opener is not None:
-        return True
     if tail.broken:
         return False
+    if tail.opener is not None:
+        return True
     own = _ordinal_key(child)
     return tail.ordinal is not None and own is not None and own > tail.ordinal
 
@@ -2398,7 +2400,7 @@ def _is_independent_series_child(
 
     Holds only when the child is bold and every demoted ancestor is a
     non-bold clause-class heading (``第N条`` / ``Article N``) with no
-    physical-outline evidence; the caller has
+    physical-outline evidence and no larger font than the child; the caller has
     already cascaded a child of an ancestor's own class. Body paragraphs that
     open with a clause reference rank above every other class, so a real bold
     heading was nested under them by that ranking alone. Under a demoted
@@ -2414,6 +2416,12 @@ def _is_independent_series_child(
             return False
         if a.outline_level is not None or a.outline_anchored:
             return False  # its level is the document's own, not the ranking's
+        if (
+            a.font_size_pt is not None
+            and child.font_size_pt is not None
+            and a.font_size_pt > child.font_size_pt
+        ):
+            return False  # nested by font size as well: a real parent
         if a.numbering.style_key not in (CN_CLAUSE, EN_CLAUSE):
             return False
     return True

@@ -267,6 +267,7 @@ def _hd(
     outline_level: int | None = None,
     is_title_block: bool = False,
     all_bold: bool = False,
+    font_size_pt: float | None = None,
 ) -> HeadingDecision:
     return HeadingDecision(
         record_index=idx,
@@ -277,6 +278,7 @@ def _hd(
         is_title_block=is_title_block,
         numbering=classify_numbering(text),
         all_bold=all_bold,
+        font_size_pt=font_size_pt,
     )
 
 
@@ -419,6 +421,18 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
             id="outlined-clause-ancestor-cascades",
         ),
         pytest.param(
+            # A clause set larger than its bold child parents it by font size
+            # as well as by class ranking: the child cascades with it.
+            [
+                _hd(0, "1. 概述", 2, all_bold=True, font_size_pt=14.0),
+                _hd(1, _CLAUSE_A, 1, font_size_pt=16.0),
+                _hd(2, "2. 程序", 2, all_bold=True, font_size_pt=14.0),
+            ],
+            [2, None, None],
+            None,
+            id="larger-clause-ancestor-cascades",
+        ),
+        pytest.param(
             # （一）/（二） open their series under the clause: they are its own
             # sub-items, not a structure that survives elsewhere, so they go
             # down with it even though they are bold.
@@ -486,6 +500,26 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
             [1, 2, 2, 1, None, 2, 1],
             None,
             id="restart-in-reopened-scope-kept",
+        ),
+        pytest.param(
+            # In 二、's reopened scope the non-bold 1. 职责 cascades and ends
+            # the run, so the bold 2. 程序 after it cascades too. 三、 then
+            # opens a new scope, and its 1. 解释 under the next clause is kept.
+            [
+                _hd(0, "一、总则", 2, all_bold=True),
+                _hd(1, "1. 目的", 3, all_bold=True),
+                _hd(2, "2. 范围", 3, all_bold=True),
+                _hd(3, "二、管理", 2, all_bold=True),
+                _hd(4, _CLAUSE_A, 1),
+                _hd(5, "1. 职责", 3),
+                _hd(6, "2. 程序", 3, all_bold=True),
+                _hd(7, "三、附则", 2, all_bold=True),
+                _hd(8, _CLAUSE_B, 1),
+                _hd(9, "1. 解释", 3, all_bold=True),
+            ],
+            [1, 2, 2, 1, None, None, None, 1, None, 2],
+            None,
+            id="break-in-reopened-scope-until-next-opener",
         ),
         pytest.param(
             # 第二条 reopens the scope, but the demoted 第三条 at its depth and
