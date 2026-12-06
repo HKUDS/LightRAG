@@ -122,23 +122,111 @@ def extract_thead_html(html: str) -> str | None:
 
     The raw markup is kept so merged-cell semantics (``rowspan`` / ``colspan``)
     survive into ``tables.json`` and, later, into every repeated header chunk
-    of a split table. Returns ``None`` when the table has no ``<thead>`` or the
-    ``<thead>`` carries no visible text (a blank spacer row, which would
-    otherwise emit empty ``<th>`` headers).
+    of a split table. Returns ``None`` when the table has no top-level
+    ``<thead>`` or the ``<thead>`` carries no visible text (a blank spacer row,
+    which would otherwise emit empty ``<th>`` headers).
     """
     stripped = (html or "").strip()
     lower = stripped.translate(_ASCII_LOWER)
-    start = find_html_tag(lower, "thead")
-    if start < 0:
+    span = _find_top_level_thead_span(stripped, lower)
+    if span is None:
         return None
-    close = lower.find("</thead>", start)
-    if close < 0:
-        return None
-    thead = stripped[start : close + len("</thead>")]
+    thead = stripped[span[0] : span[1]]
     # Blank check: drop a header whose cells hold no non-whitespace text.
     if not unescape(re.sub(r"<[^>]+>", "", thead)).strip():
         return None
     return thead
+
+
+def _find_top_level_thead_span(stripped: str, lower: str) -> tuple[int, int] | None:
+    """Locate the byte/char span of the first top-level ``<thead>...</thead>``.
+
+    Tracks nested ``<table>`` depth so a ``<thead>`` or ``</thead>`` inside a
+    nested table does not leak into or truncate the outer table's header.
+    """
+    n = len(lower)
+    pos = 0
+    table_depth = 0
+    top_depth: int | None = None
+    thead_start: int | None = None
+
+    while pos < n:
+        pos = lower.find("<", pos)
+        if pos < 0:
+            return None
+        if lower.startswith("<!--", pos):
+            comment_end = lower.find("-->", pos + 4)
+            if comment_end < 0:
+                return None
+            pos = comment_end + 3
+            continue
+
+        cursor = pos + 1
+        if cursor >= n:
+            return None
+        is_closing = lower[cursor] == "/"
+        if is_closing:
+            cursor += 1
+        if cursor >= n or not ("a" <= lower[cursor] <= "z"):
+            # A bare '<' (e.g. '1 < 2' inside cell text) is not an HTML tag.
+            pos += 1
+            continue
+
+        tag_end = _open_tag_end(stripped, pos)
+        if tag_end < 0:
+            return None
+
+        name_start = cursor
+        while cursor < tag_end and (
+            "a" <= lower[cursor] <= "z" or "0" <= lower[cursor] <= "9"
+        ):
+            cursor += 1
+        tag = lower[name_start:cursor]
+
+        is_self_closing = (
+            not is_closing and tag_end > pos + 1 and stripped[tag_end - 1] == "/"
+        )
+        # After a tag name, closing tags only accept ASCII whitespace before '>'.
+        valid_delim = (
+            (
+                lower[cursor] in {" ", "\t", "\r", "\n", ">"}
+                if is_closing
+                else lower[cursor] in {" ", "\t", "\r", "\n", ">", "/"}
+            )
+            if cursor < tag_end
+            else True
+        )
+        if valid_delim:
+            if tag == "table":
+                if is_closing:
+                    table_depth = max(0, table_depth - 1)
+                    if (
+                        thead_start is not None
+                        and top_depth is not None
+                        and table_depth < top_depth
+                    ):
+                        return None
+                elif not is_self_closing:
+                    if top_depth is None:
+                        top_depth = 1
+                    table_depth += 1
+            elif tag in {"thead", "tbody", "tfoot", "tr"}:
+                if top_depth is None and not is_closing:
+                    top_depth = table_depth
+                if (
+                    tag == "thead"
+                    and top_depth is not None
+                    and table_depth == top_depth
+                ):
+                    if not is_closing and not is_self_closing:
+                        if thead_start is None:
+                            thead_start = pos
+                    elif is_closing and thead_start is not None:
+                        return (thead_start, tag_end + 1)
+
+        pos = tag_end + 1
+
+    return None
 
 
 def looks_like_html_table_payload(body: str) -> bool:
@@ -210,12 +298,13 @@ def html_table_inner_body(html: str) -> str:
     return stripped[open_end + 1 : close_start].strip()
 
 
-def _open_tag_end(html: str) -> int:
-    """Index of the ``>`` closing the leading tag, skipping quoted attribute
-    values so a ``>`` inside an attribute (e.g. ``<table data-x="a>b">``) does
-    not terminate the tag early. Returns -1 when no closing ``>`` is found."""
+def _open_tag_end(html: str, start: int = 0) -> int:
+    """Index of the ``>`` closing the tag at ``start``, skipping quoted
+    attribute values so a ``>`` inside an attribute (e.g. ``<table data-x="a>b">``)
+    does not terminate the tag early. Returns -1 when no closing ``>`` is found."""
     quote: str | None = None
-    for idx, ch in enumerate(html):
+    for idx in range(start, len(html)):
+        ch = html[idx]
         if quote is not None:
             if ch == quote:
                 quote = None
