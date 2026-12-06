@@ -342,11 +342,13 @@ def _p(text: str, size: float = 10.5) -> ParagraphRecord:
     return ParagraphRecord(kind="para", text=text, font_size_pt=size)
 
 
-def test_toc_third_channel_detects_plain_numbered_run() -> None:
+@pytest.mark.parametrize("title", ["目  次", "목  차", "차  례"])
+def test_toc_third_channel_detects_plain_numbered_run(title: str) -> None:
     """Fix-proof (GB/T shape): a leaderless numbered run under 目次, every entry
-    duplicated later in the body, is removed; the 目次 title itself stays."""
+    duplicated later in the body, is removed; the 目次 title itself stays.
+    The Korean titles 목차 and 차례 anchor the run the same way."""
     records = [
-        _p("目  次", 16.0),
+        _p(title, 16.0),
         _p("1 范围"),
         _p("2 规范性引用文件"),
         _p("3 术语和定义"),

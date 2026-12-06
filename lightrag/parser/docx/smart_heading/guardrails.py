@@ -617,9 +617,11 @@ _TOC_DOT_CHARS = frozenset(".·")
 _TOC_LEADER_LINE_MAX_CHARS = 512
 
 # --- TOC third channel: a plain (leaderless) numbered run under a 目次 title ---
-# A standalone 目次 / 目录 / (Table of) Contents line anchors the channel.
+# A standalone 目次 / 目录 / 목차 / 차례 / (Table of) Contents line anchors the
+# channel.
 _TOC_TITLE_RE = re.compile(
-    r"^\s*(?:目\s*次|目\s*录|(?:table\s+of\s+)?contents)\s*$", re.IGNORECASE
+    r"^\s*(?:目\s*次|目\s*录|목\s*차|차\s*례|(?:table\s+of\s+)?contents)\s*$",
+    re.IGNORECASE,
 )
 # Trailing page number after ≥1 space/tab/ideographic-space, stripped before the
 # duplicate-line comparison (a TOC entry "1 范围　3" matches body "1 范围").
@@ -701,12 +703,12 @@ def _detect_plain_numbered_toc(
     records: Sequence[Any], min_lines: int
 ) -> tuple[set[int], list[dict]]:
     """Third TOC channel: a leaderless run of short numbered lines under a
-    standalone 目次 / 目录 / (Table of) Contents title, confirmed by every line
-    having a duplicate later in the body (a GB/T-style TOC typed as plain text
-    with no dot leaders). See the four safety constraints below — this channel
-    deletes real content (``toc_indices`` is the I1 whitelist), so it errs
-    toward false negatives (a short/unusual TOC is left as candidates, which
-    CB1 handles) rather than deleting body.
+    standalone 目次 / 目录 / 목차 / 차례 / (Table of) Contents title, confirmed
+    by every line having a duplicate later in the body (a GB/T-style TOC typed
+    as plain text with no dot leaders). See the four safety constraints below —
+    this channel deletes real content (``toc_indices`` is the I1 whitelist), so
+    it errs toward false negatives (a short/unusual TOC is left as candidates,
+    which CB1 handles) rather than deleting body.
     """
     # Line-level inverted index: canon(line).casefold() -> record indices where
     # it appears. Line-level (not paragraph-level) so soft-broken TOCs match,
@@ -824,8 +826,8 @@ def detect_toc_records(records: Sequence[Any]) -> tuple[set[int], list[dict]]:
        paragraph, so a TOC typed as a single multi-line paragraph is caught
        too. An isolated single line is never evidence.
     3. Plain numbered run: a leaderless run of short numbered lines under a
-       目次 / 目录 / (Table of) Contents title, every line duplicated later in
-       the body (see :func:`_detect_plain_numbered_toc`).
+       目次 / 目录 / 목차 / 차례 / (Table of) Contents title, every line
+       duplicated later in the body (see :func:`_detect_plain_numbered_toc`).
 
     Detection only — the ``smart_toc_removed_paragraphs`` warning is a
     content claim, so the caller records it once the smart output (which
