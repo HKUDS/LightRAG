@@ -311,6 +311,25 @@ LightRAG サーバーは、LightRAG の機能を探索するための Web ベー
 
 ![iShot_2025-03-23_12.40.08](./README.assets/iShot_2025-03-23_12.40.08.png)
 
+### LightRAG クライアント CLI
+
+`lightrag` コマンドは、稼働中の LightRAG サーバー向けの REST クライアントです。クエリ、ドキュメントのアップロードと追跡、ナレッジグラフの探索ができ、コマンドごとに 1 つの JSON ドキュメントを出力するため、`jq`、スクリプト、CI ジョブ、コーディングエージェントと組み合わせられます。`lightrag-hku` と一緒にインストールされるほか、`lightrag-cli` として単独でも公開されており、こちらは `aiohttp` のみに依存し、サーバーの依存関係なしでインストールできます。
+
+```bash
+# CLI のみ（サーバーを動かさないマシン向け）
+pip install lightrag-cli
+
+# サーバーを指定します。サーバー側で LIGHTRAG_API_KEY の設定が必要です
+export LIGHTRAG_URL="http://127.0.0.1:9621"
+export LIGHTRAG_API_KEY="your-api-key"
+
+lightrag status
+lightrag query "How does LightRAG build the knowledge graph?" --mode mix
+lightrag documents upload ./docs/paper.pdf
+```
+
+すべてのコマンド、終了コード、Python クライアント（`lightrag_cli`）については [ClientCLI.md](./docs/ClientCLI.md) を参照してください。
+
 ## 主要な設定ガイド
 
 ### LLM モデルの選択
@@ -550,6 +569,7 @@ LightRAG は、農業、コンピュータサイエンス、法律、混合ド�
 |---|---|
 | [LightRAG-API-Server.md](./docs/LightRAG-API-Server.md) [🇨🇳](./docs/LightRAG-API-Server-zh.md) | サーバー完全ガイド：起動、設定、認証、REST エンドポイント、WebUI の使い方 |
 | [UserDefinedUI.md](./docs/UserDefinedUI.md) [🇨🇳](./docs/UserDefinedUI-zh.md) | ウェルカムページ、ログイン画面のテキスト、利用規約、クエリの空状態、著作権表示、ブランドロゴを言語ごとに置き換える（`UI_TEMPLATES_DIR`） |
+| [ClientCLI.md](./docs/ClientCLI.md) | 稼働中のサーバー向けの `lightrag` コマンドと `lightrag_cli` REST クライアント：インストール、コマンド、JSON 出力、終了コード |
 
 **ドキュメント処理**
 
