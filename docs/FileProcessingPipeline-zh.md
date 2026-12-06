@@ -346,17 +346,18 @@ native docx 会采集 Word 2013+ 写入的 `w14:paraId` 作为段落级溯源锚
     - 正文所在目录即资源解析的"包根"（`bundle_root`）。
   - 包内以相对路径（文件引用）内嵌的图片按相对包根目录解析，**允许放在包内任意子目录**（不限于 `assets/`），但禁止目录穿越（`..`、绝对路径、越出包根的引用会被记 warning 跳过）；解析出的字节须通过图片 magic bytes 校验，否则跳过。独立 `.md`（非 textpack）中的相对路径图片不解析（记 warning 跳过）。
 - SVG 图片（base64 / textpack 包内文件 / 在线下载）会先经 cairosvg 栅格化为 PNG 再写入 sidecar；cairosvg 不可用或渲染失败时跳过该图（记 warning）。**系统依赖**：`cairosvg` 是对 cairo 的 cffi 绑定——`pip install cairosvg`（随 `api` extra 安装）总能成功，但只有宿主机同时装了原生的 `libcairo` 共享库，栅格化才真正能跑（Debian/Ubuntu 用 `sudo apt-get install libcairo2`，RHEL/Fedora 用 `sudo dnf install cairo`，macOS 用 `brew install cairo`，Windows 需安装内含 `libcairo-2.dll` 的 GTK3 运行时）——`pip`/`uv` 装不了系统库，所以除官方 Docker 镜像外这一步永远不会自动完成。服务器会在启动时探测栅格化能力，缺失时记一条 warning，避免这个缺口一直藏到某篇文档处理时才被发现。
+  - 渲染在带硬性上限的子进程中进行，因为声明的画布尺寸无法反映其背后的渲染工作量（嵌套 `<use>` 引用会成倍放大）：单张 SVG 的 CPU 时间（`NATIVE_MD_IMAGE_SVG_MAX_CPU_SECONDS`，默认 5 秒）、单文档全部 SVG 的 CPU 总时间（`NATIVE_MD_IMAGE_SVG_TOTAL_CPU_SECONDS`，默认 60 秒）以及内存（`NATIVE_MD_IMAGE_SVG_MAX_MEMORY_MB`，默认 1024）。超出上限的 SVG 会被跳过并记录解析告警（`images_svg_budget_exceeded`），文档本身仍然成功。机制与已接受的局限见 [SvgRasterizationBudget.md](design/SvgRasterizationBudget.md)。
 - 外部 URL 图片（`![](http://...)`）**默认下载并内嵌**（`NATIVE_MD_IMAGE_DOWNLOAD_ENABLED` 默认 `true`）；无论下载成功与否都会生成 drawing（成功内嵌资源，失败回退为外链）。下载默认仅允许可全球路由的公网 IP（DNS 解析结果与每一跳重定向目标都校验，且 socket 直连已校验 IP 以防 DNS rebinding，忽略环境 `HTTP(S)_PROXY`），私网 / 环回 / 链路本地 / 保留 / CGNAT（`100.64.0.0/10`）等一律拒绝；如需放行特定内网段，用 `NATIVE_MD_IMAGE_ALLOWED_NON_PUBLIC_CIDRS` 配置 CIDR 白名单。若设为 `false`，外链图片整个丢弃（不生成对应 drawing，故仅含外链图片的文档不会生成 `drawings.json`）。
   - 下载还受**每文档**（而不只是每图片）预算约束：单文档保留的图片总字节数（`NATIVE_MD_IMAGE_MAX_TOTAL_BYTES`）、含重定向跳转在内的远程获取尝试数（`NATIVE_MD_IMAGE_MAX_REQUESTS`）、以及覆盖全部下载的墙钟总预算（`NATIVE_MD_IMAGE_DOWNLOAD_TOTAL_TIMEOUT`）。超预算的远程图片降级为外链并记录解析告警，不会让文档失败；每个请求都有真实的墙钟截止时间（`NATIVE_MD_IMAGE_DOWNLOAD_TIMEOUT`），慢速滴流的对端无法将其无限重置。进行中的下载可被 `POST /documents/cancel_pipeline` 中断。
 
 #### 环境变量
 
-native 的所有 `NATIVE_*` 环境变量与 `.native_raw/` 缓存目录**仅作用于 markdown / textpack 引擎的外链图片下载**；**docx 路径不读取任何 `NATIVE_*` 变量**。最常用的两个：
+native 的所有 `NATIVE_*` 环境变量与 `.native_raw/` 缓存目录**仅作用于 markdown / textpack 引擎的图片处理（下载与 SVG 渲染）**；**docx 路径不读取任何 `NATIVE_*` 变量**。最常用的两个：
 
 - `LIGHTRAG_FORCE_REPARSE_NATIVE`（默认 `false`）：强制丢弃 `.native_raw/` 缓存、重新联网下载外链图片。
 - `NATIVE_MD_IMAGE_DOWNLOAD_ENABLED`（默认 `true`）：外链图片下载总开关，设为 `false` 时丢弃所有外链图片。
 
-其余下载/大小/预算/SSRF 相关变量（`NATIVE_MD_IMAGE_DOWNLOAD_TIMEOUT` / `NATIVE_MD_IMAGE_DOWNLOAD_REQUIRED` / `NATIVE_MD_IMAGE_MAX_BYTES` / `NATIVE_MD_IMAGE_MAX_SVG_PIXELS` / `NATIVE_MD_IMAGE_MAX_TOTAL_BYTES` / `NATIVE_MD_IMAGE_MAX_REQUESTS` / `NATIVE_MD_IMAGE_DOWNLOAD_TOTAL_TIMEOUT` / `NATIVE_MD_IMAGE_ALLOWED_NON_PUBLIC_CIDRS`）含义与默认值见仓库根目录 [env.example](https://github.com/HKUDS/LightRAG/blob/main/env.example)。
+其余下载/大小/预算/SSRF 相关变量（`NATIVE_MD_IMAGE_DOWNLOAD_TIMEOUT` / `NATIVE_MD_IMAGE_DOWNLOAD_REQUIRED` / `NATIVE_MD_IMAGE_MAX_BYTES` / `NATIVE_MD_IMAGE_MAX_SVG_PIXELS` / `NATIVE_MD_IMAGE_SVG_MAX_CPU_SECONDS` / `NATIVE_MD_IMAGE_SVG_TOTAL_CPU_SECONDS` / `NATIVE_MD_IMAGE_SVG_MAX_MEMORY_MB` / `NATIVE_MD_IMAGE_MAX_TOTAL_BYTES` / `NATIVE_MD_IMAGE_MAX_REQUESTS` / `NATIVE_MD_IMAGE_DOWNLOAD_TOTAL_TIMEOUT` / `NATIVE_MD_IMAGE_ALLOWED_NON_PUBLIC_CIDRS`）含义与默认值见仓库根目录 [env.example](https://github.com/HKUDS/LightRAG/blob/main/env.example)。
 
 下载的外链图片缓存到 `<文件>.native_raw/`（与 `.parsed/` 同级，类比 `.mineru_raw`/`.docling_raw`），重新解析同一未改动文件时直接复用、不再联网；源文件内容或上述大小 / SVG 像素 / CIDR 配置变化时缓存自动失效。删除文档（删除弹窗勾选「同时删除文件」）时该缓存目录会与 `.parsed/` 一并清理。
 
@@ -1154,6 +1155,7 @@ PENDING ─►├─ parse_queues["mineru"]  ─► [mineru 池  × N2] ─┼�
 | `MAX_UPLOAD_SIZE` | `104857600`（100 MB） | `413` —— 单个上传文件过大 |
 | `MAX_REQUEST_BODY_BYTES` | `1048576`（1 MiB） | `413` —— 原始请求体过大。作用于**所有**路由且分档：普通路由取该值，`/documents/text` 与 `/documents/texts` 在**未设置该变量时**取内置 50 MiB，`/documents/upload` 由 `MAX_UPLOAD_SIZE` + 1 MiB 派生。显式配置任意正值（含 1 MiB 默认值）会让它统一作用于所有非上传路由。设为 `0` 则全部关闭 |
 | `MAX_TEXTS_PER_REQUEST` | `0`（关闭） | `413` —— 单次 `/documents/texts` 携带的文本条数过多 |
+| `MAX_DOCUMENT_TEXT_BYTES` | `5242880`（5 MiB） | `/documents/text(s)` 返回 `413`；其他路径（上传、扫描、`ainsert`）在分块前把文档标记为 `FAILED` —— 解析后的文本过大。按文本的 UTF-8 字节数计，而非文件大小。`0` 关闭 |
 | `MAX_PENDING_DOCUMENTS` | `0`（关闭） | `429` —— 处于 PENDING / PARSING / ANALYZING / PROCESSING 的文档已过多 |
 
 它们的完整语义（含 `MAX_UPLOAD_SIZE` 与反向代理自身请求体上限的关系）见 [LightRAG Server](./LightRAG-API-Server-zh.md)。
@@ -1341,6 +1343,6 @@ per-file 个性化的典型场景：管理 UI 单独配置某个文件的 separa
 | 解析缓存 | `LIGHTRAG_FORCE_REPARSE_{NATIVE,MINERU,DOCLING}`、`{MINERU,DOCLING}_ENGINE_VERSION` | §3.7、§6.3 |
 | 目录 | `INPUT_DIR`、`WORKING_DIR`、`SCAN_SPOOL_DIR` | §6、§7.4 |
 | 并发 | `MAX_PARALLEL_*`、`QUEUE_SIZE_*` | §8.6 |
-| 准入与限制 | `MAX_UPLOAD_SIZE`、`MAX_REQUEST_BODY_BYTES`、`MAX_TEXTS_PER_REQUEST`、`MAX_PENDING_DOCUMENTS`、`PIPELINE_*`、`MAX_UNACKED_MANUAL_RETRIES`、`SCAN_ENQUEUE_BATCH_SIZE` | §8.7 |
+| 准入与限制 | `MAX_UPLOAD_SIZE`、`MAX_REQUEST_BODY_BYTES`、`MAX_TEXTS_PER_REQUEST`、`MAX_DOCUMENT_TEXT_BYTES`、`MAX_PENDING_DOCUMENTS`、`PIPELINE_*`、`MAX_UNACKED_MANUAL_RETRIES`、`SCAN_ENQUEUE_BATCH_SIZE` | §8.7 |
 | 查询期（不影响分块） | `ENABLE_CONTENT_HEADINGS` —— 组装回答上下文时为每个分块追加其标题路径；它不改变分块边界，也不改变已存储的分块文本 | [LightRAG Server](./LightRAG-API-Server-zh.md) |
 | 离线 / 分词器 | `TIKTOKEN_CACHE_DIR` | [OfflineDeployment.md](./OfflineDeployment.md) |

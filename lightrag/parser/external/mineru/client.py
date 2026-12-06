@@ -520,6 +520,12 @@ class MinerURawClient:
         if len(entries) != 1 or not entries[0].is_dir():
             return
         sub = entries[0]
+        # MinerU nests output as <doc>/<parse_method>/, so a document named
+        # after its parse method (auto.pdf -> auto/auto/) has a child sharing
+        # sub's name, which cannot be renamed onto sub itself. Leave such a
+        # bundle nested: _normalize_raw_bundle hoists the parse directory.
+        if (sub / sub.name).exists():
+            return
         for child in list(sub.iterdir()):
             child.rename(raw_dir / child.name)
         try:

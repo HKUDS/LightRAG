@@ -44,9 +44,10 @@ class FakeZaiError(Exception):
 
 
 class FakeAPIStatusError(FakeZaiError):
-    def __init__(self, status_code):
+    def __init__(self, status_code, response=None):
         super().__init__(f"Error code: {status_code}")
         self.status_code = status_code
+        self.response = response
 
 
 class FakeAPIConnectionError(FakeZaiError):
@@ -672,21 +673,95 @@ async def test_zhipu_complete_fails_fast_on_permanent_errors(monkeypatch, make_e
     assert len(calls) == 1
 
 
+def _zhipu_429(code=None, headers=None):
+    """A 429 carrying Zhipu's business ``code`` in the documented envelope."""
+    import httpx
+
+    body = {"error": {"code": code, "message": "rate limited"}} if code else {}
+    return FakeAPIStatusError(429, httpx.Response(429, json=body, headers=headers))
+
+
+async def _complete(zhipu_module, timeout):
+    # ``timeout`` plays LightRAG's LLM queue: ``default_llm_timeout`` is what
+    # the queue was sized from.
+    hashing_kv = SimpleNamespace(global_config={"default_llm_timeout": timeout})
+    return await zhipu_module.zhipu_complete_if_cache(
+        prompt="hello", api_key="test-key", hashing_kv=hashing_kv
+    )
+
+
+async def _embed(zhipu_module, timeout):
+    # ``timeout`` binds the embedding timeout the queue was sized from.
+    from lightrag.utils import bind_embedding_timeout
+
+    return await bind_embedding_timeout(zhipu_module.zhipu_embedding.func, timeout)(
+        ["hello"], api_key="test-key"
+    )
+
+
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_zhipu_complete_reraises_the_sdk_error_after_the_last_attempt(
-    monkeypatch,
+@pytest.mark.parametrize(
+    "call, timeout, make_error, expected_sleeps",
+    [
+        # 1302 (rate limit reached): the backoff doubles until the next wait
+        # would overrun the queue's timeout. It used to stop at 4, 4.
+        pytest.param(
+            _complete, 30, lambda: _zhipu_429("1302"), [4, 8, 16], id="complete-1302"
+        ),
+        # The backoff stops doubling at 60 s within the 240 s default.
+        pytest.param(
+            _complete,
+            None,
+            lambda: _zhipu_429("1305"),
+            [4, 8, 16, 32, 60, 60, 60],
+            id="complete-1305-default-timeout",
+        ),
+        # A gateway 429 without Zhipu's envelope is a throttle too.
+        pytest.param(
+            _embed, None, lambda: _zhipu_429(), [4, 8, 16], id="embed-no-code"
+        ),
+        # A Retry-After longer than the backoff is waited out in full.
+        pytest.param(
+            _complete,
+            30,
+            lambda: _zhipu_429("1302", {"Retry-After": "20"}),
+            [20],
+            id="complete-retry-after",
+        ),
+        # An account in arrears does not clear within the window: it keeps
+        # the transient schedule, as does every other non-429 error.
+        pytest.param(
+            _complete, 30, lambda: _zhipu_429("1113"), [4, 4], id="complete-1113"
+        ),
+        pytest.param(
+            _embed, None, lambda: FakeAPIStatusError(503), [4, 4], id="embed-503"
+        ),
+    ],
+)
+async def test_zhipu_reraises_the_sdk_error_after_the_last_attempt(
+    monkeypatch, call, timeout, make_error, expected_sleeps
 ):
-    calls = []
-    errors = [FakeAPIStatusError(429) for _ in range(3)]
+    """A throughput 429 backs off 4, 8, 16, 32, 60 s, never sooner than the
+    server's Retry-After, within the call's queue timeout (the shared schedule
+    pinned in tests/llm/openai_impl/test_openai_permanent_rate_limit.py). Then
+    the SDK's own error -- not a tenacity.RetryError -- reaches the caller."""
+    calls, sleeps = [], []
+    errors = [make_error() for _ in range(len(expected_sleeps) + 1)]
     zhipu_module = _load_zhipu_module(monkeypatch, _failing_client(errors, calls))
-    _no_retry_wait(monkeypatch, zhipu_module)
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(zhipu_module.zhipu_complete_if_cache.retry, "sleep", sleep)
+    monkeypatch.setattr(zhipu_module.zhipu_embedding.func.retry, "sleep", sleep)
 
     with pytest.raises(FakeAPIStatusError) as exc_info:
-        await zhipu_module.zhipu_complete_if_cache(prompt="hello", api_key="test-key")
+        await call(zhipu_module, timeout)
 
-    assert exc_info.value.status_code == 429
-    assert len(calls) == 3
+    assert exc_info.value is errors[-1]
+    assert sleeps == expected_sleeps
+    assert len(calls) == len(expected_sleeps) + 1
 
 
 @pytest.mark.offline
@@ -774,3 +849,16 @@ def test_retry_predicate_matches_real_zai_error_classes(monkeypatch):
     assert [zhipu_module._is_retryable_zhipu_error(e) for e in permanent] == [
         False
     ] * len(permanent)
+
+    # The throughput classification reads the business code off the real
+    # error's response: 1302 waits out the window, 1113 (arrears) does not.
+    def reach_limit(code):
+        response = httpx.Response(
+            429, json={"error": {"code": code, "message": "x"}}, request=request
+        )
+        return errors.APIReachLimitError(message="Error code: 429", response=response)
+
+    assert {
+        code: zhipu_module._is_zhipu_rate_limit_error(reach_limit(code))
+        for code in ("1302", "1113")
+    } == {"1302": True, "1113": False}

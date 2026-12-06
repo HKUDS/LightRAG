@@ -266,6 +266,8 @@ def _hd(
     *,
     outline_level: int | None = None,
     is_title_block: bool = False,
+    all_bold: bool = False,
+    font_size_pt: float | None = None,
 ) -> HeadingDecision:
     return HeadingDecision(
         record_index=idx,
@@ -275,6 +277,8 @@ def _hd(
         outline_level=outline_level,
         is_title_block=is_title_block,
         numbering=classify_numbering(text),
+        all_bold=all_bold,
+        font_size_pt=font_size_pt,
     )
 
 
@@ -299,6 +303,401 @@ def test_postmerge_demotion_cascades_to_subtree() -> None:
     assert "subtree_demoted" not in decs[0].rule_trail
     assert "subtree_demoted" not in decs[3].rule_trail
     assert warnings["smart_subtree_demotions"] == 2
+
+
+_CLAUSE_A = "第三条第一款规定应当申报。申报程序如下。"
+_CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
+
+
+@pytest.mark.parametrize(
+    ("decs", "expected", "seq_break"),
+    [
+        pytest.param(
+            # The shape the pipeline builds for #4891: the CnClause series
+            # outranks the bold EnNum headings and holds level 1 alone.
+            [
+                _hd(0, "1. 概述", 2, all_bold=True),
+                _hd(1, _CLAUSE_A, 1),
+                _hd(2, "2. 程序", 2, all_bold=True),
+                _hd(3, "（一）申报材料", 3),
+                _hd(4, _CLAUSE_B, 1),
+            ],
+            # kept, its own non-bold sub-item kept with it, level 1 closed
+            [1, None, 1, 2, None],
+            None,
+            id="vacated-level-closed",
+        ),
+        pytest.param(
+            # Two non-bold clause ancestors above the kept child, the L2 one
+            # only through the cascade: both levels are closed.
+            [
+                _hd(0, "1. 概述", 3, all_bold=True),
+                _hd(1, _CLAUSE_A, 1),
+                _hd(2, "第二款 申报程序", 2),
+                _hd(3, "2. 目的", 3, all_bold=True),
+                _hd(4, _CLAUSE_B, 1),
+            ],
+            [1, None, None, 1, None],
+            None,
+            id="every-vacated-ancestor-level-closed",
+        ),
+        pytest.param(
+            # The same with the L2 ancestor demoted by its own evidence: the
+            # clause's scan still records it as demoted, so L1 is closed too.
+            # 第二款 then scans 2. 目的 again, after the outer scan cascaded
+            # 3. 程序 and ended the run: the outer scan's verdict stands, for
+            # 2. 目的 and for the sub-item it parents.
+            [
+                _hd(0, "1. 概述", 3, all_bold=True),
+                _hd(1, _CLAUSE_A, 1),
+                _hd(2, "第二款 申报程序如下。", 2),
+                _hd(3, "2. 目的", 3, all_bold=True),
+                _hd(4, "（一）细则", 4),
+                _hd(5, "3. 程序", 3),
+                _hd(6, _CLAUSE_B, 1),
+            ],
+            [1, None, None, 1, 2, None, None],
+            None,
+            id="every-vacated-ancestor-level-closed-own-hit",
+        ),
+        pytest.param(
+            # Chapters share level 1 with the clauses: nothing is vacated.
+            [
+                _hd(0, "一、总则", 1, all_bold=True),
+                _hd(1, "1. 目的", 2, all_bold=True),
+                _hd(2, "二、管理", 1, all_bold=True),
+                _hd(3, _CLAUSE_A, 1),
+                _hd(4, "2. 程序", 2, all_bold=True),
+                _hd(5, _CLAUSE_B, 1),
+            ],
+            [1, 2, 1, None, 2, None],
+            None,
+            id="level-still-occupied",
+        ),
+        pytest.param(
+            # Level 1 is vacated, but closing it would move an outline heading.
+            [
+                _hd(0, "1. 概述", 2, outline_level=1, all_bold=True),
+                _hd(1, _CLAUSE_A, 1),
+                _hd(2, "2. 程序", 2, all_bold=True),
+                _hd(3, _CLAUSE_B, 1),
+            ],
+            [2, None, 2, None],
+            None,
+            id="outline-below-keeps-level-open",
+        ),
+        pytest.param(
+            # Level 2 is vacated, but closing it would erase the MultiLevelNum
+            # family's deliberate raw-level gap (1.1 at L1, 1.1.1.1 at L3).
+            [
+                _hd(0, "一、总则", 3, all_bold=True),
+                _hd(1, "1.1 概述", 1, all_bold=True),
+                _hd(2, "1.1.1.1 深层小节", 3, all_bold=True),
+                _hd(3, _CLAUSE_A, 2),
+                _hd(4, "二、程序", 3, all_bold=True),
+                _hd(5, _CLAUSE_B, 2),
+            ],
+            [3, 1, 3, None, 3, None],
+            None,
+            id="mln-below-keeps-level-open",
+        ),
+        pytest.param(
+            # A non-bold child of another series is still cascaded.
+            [
+                _hd(0, "1. 概述", 2, all_bold=True),
+                _hd(1, _CLAUSE_A, 1),
+                _hd(2, "2. 程序", 2),
+                _hd(3, _CLAUSE_B, 1),
+            ],
+            [2, None, None, None],
+            None,
+            id="non-bold-child-cascades",
+        ),
+        pytest.param(
+            # An outlined clause holds its level by the document's own
+            # outline, not by class ranking: its child cascades with it.
+            [
+                _hd(0, "1. 概述", 2, all_bold=True),
+                _hd(1, _CLAUSE_A, 1, outline_level=0),
+                _hd(2, "2. 程序", 2, all_bold=True),
+            ],
+            [2, None, None],
+            None,
+            id="outlined-clause-ancestor-cascades",
+        ),
+        pytest.param(
+            # A clause set larger than its bold child parents it by font size
+            # as well as by class ranking: the child cascades with it.
+            [
+                _hd(0, "1. 概述", 2, all_bold=True, font_size_pt=14.0),
+                _hd(1, _CLAUSE_A, 1, font_size_pt=16.0),
+                _hd(2, "2. 程序", 2, all_bold=True, font_size_pt=14.0),
+            ],
+            [2, None, None],
+            None,
+            id="larger-clause-ancestor-cascades",
+        ),
+        pytest.param(
+            # （一）/（二） open their series under the clause: they are its own
+            # sub-items, not a structure that survives elsewhere, so they go
+            # down with it even though they are bold.
+            [
+                _hd(0, _CLAUSE_A, 1),
+                _hd(1, "（一）节能乘用车标准", 2, all_bold=True),
+                _hd(2, "（二）节能商用车标准", 2, all_bold=True),
+                _hd(3, _CLAUSE_B, 1),
+            ],
+            [None, None, None, None],
+            None,
+            id="series-opened-under-clause-cascades",
+        ),
+        pytest.param(
+            # The clause restarts the （一） list used before it: a restart is
+            # the clause's own list and cascades, and so does its （三）,
+            # although that ordinal exceeds the earlier list's last.
+            [
+                _hd(0, "（一）目的", 2, all_bold=True),
+                _hd(1, "（二）范围", 2, all_bold=True),
+                _hd(2, _CLAUSE_A, 1),
+                _hd(3, "（一）材料", 2, all_bold=True),
+                _hd(4, "（二）审核", 2, all_bold=True),
+                _hd(5, "（三）复议", 2, all_bold=True),
+                _hd(6, _CLAUSE_B, 1),
+            ],
+            [2, 2, None, None, None, None, None],
+            None,
+            id="restarted-series-cascades",
+        ),
+        pytest.param(
+            # The restarted list's first item is demoted by its own evidence
+            # rather than by the cascade: it ends the earlier run all the
+            # same, so （二） is not read as continuing （一）目的. One hit in
+            # six keeps CB2 from demoting the list by itself.
+            [
+                _hd(0, "（一）目的", 2, all_bold=True),
+                _hd(1, _CLAUSE_A, 1),
+                _hd(2, "（一）材料如下。", 2, all_bold=True),
+                _hd(3, "（二）审核", 2, all_bold=True),
+                _hd(4, "（三）复议", 2, all_bold=True),
+                _hd(5, "（四）监督", 2, all_bold=True),
+                _hd(6, "（五）附则", 2, all_bold=True),
+                _hd(7, "（六）施行", 2, all_bold=True),
+                _hd(8, _CLAUSE_B, 1),
+            ],
+            [2, None, None, None, None, None, None, None, None],
+            None,
+            id="restart-with-own-hit-first-item-cascades",
+        ),
+        pytest.param(
+            # The same when that first item sits outside the clause, as a
+            # scan root of its own: 2. 审核 under the clause is its list's
+            # remainder, although 二、 reopened the scope before it.
+            [
+                _hd(0, "一、总则", 1),
+                _hd(1, "1. 目的", 2, all_bold=True),
+                _hd(2, "二、管理", 1),
+                _hd(3, "1. 材料如下。", 2, all_bold=True),
+                _hd(4, _CLAUSE_A, 1),
+                _hd(5, "2. 审核", 2, all_bold=True),
+            ],
+            [1, 2, 1, None, None, None],
+            None,
+            id="restart-with-hit-first-item-before-clause-cascades",
+        ),
+        pytest.param(
+            # A restart after a surviving chapter heading is that chapter's
+            # new list, not the demoted clause's: 1. 职责 is kept. The clause
+            # ranks above the chapters (the pipeline's layout), yet as a
+            # demoted heading of another class it does not close 二、's scope.
+            [
+                _hd(0, "一、总则", 2, all_bold=True),
+                _hd(1, "1. 目的", 3, all_bold=True),
+                _hd(2, "2. 范围", 3, all_bold=True),
+                _hd(3, "二、管理", 2, all_bold=True),
+                _hd(4, _CLAUSE_A, 1),
+                _hd(5, "1. 职责", 3, all_bold=True),
+                _hd(6, "三、附则", 2, all_bold=True),
+            ],
+            [1, 2, 2, 1, None, 2, 1],
+            None,
+            id="restart-in-reopened-scope-kept",
+        ),
+        pytest.param(
+            # In 二、's reopened scope the non-bold 1. 职责 cascades and ends
+            # the run, so the bold 2. 程序 after it cascades too. 三、 then
+            # opens a new scope, and its 1. 解释 under the next clause is kept.
+            [
+                _hd(0, "一、总则", 2, all_bold=True),
+                _hd(1, "1. 目的", 3, all_bold=True),
+                _hd(2, "2. 范围", 3, all_bold=True),
+                _hd(3, "二、管理", 2, all_bold=True),
+                _hd(4, _CLAUSE_A, 1),
+                _hd(5, "1. 职责", 3),
+                _hd(6, "2. 程序", 3, all_bold=True),
+                _hd(7, "三、附则", 2, all_bold=True),
+                _hd(8, _CLAUSE_B, 1),
+                _hd(9, "1. 解释", 3, all_bold=True),
+            ],
+            [1, 2, 2, 1, None, None, None, 1, None, 2],
+            None,
+            id="break-in-reopened-scope-until-next-opener",
+        ),
+        pytest.param(
+            # 第二条 reopens the scope, but the demoted 第三条 at its depth and
+            # of its class closes it again: its restarted list cascades.
+            [
+                _hd(0, "第一条 总则", 1, all_bold=True),
+                _hd(1, "（一）目的", 2, all_bold=True),
+                _hd(2, "（二）范围", 2, all_bold=True),
+                _hd(3, "第二条 管理", 1, all_bold=True),
+                _hd(4, _CLAUSE_A, 1),
+                _hd(5, "（一）材料", 2, all_bold=True),
+                _hd(6, "第四条 监督", 1, all_bold=True),
+                _hd(7, "第五条 附则", 1, all_bold=True),
+                _hd(8, "第六条 施行", 1, all_bold=True),
+            ],
+            [1, 2, 2, 1, None, None, 1, 1, 1],
+            None,
+            id="reopened-scope-closed-by-demoted-peer",
+        ),
+        pytest.param(
+            # Only a shallower heading reopens the scope: 1. 说明 sits at
+            # （二）'s own depth, so the restart under the clause cascades.
+            [
+                _hd(0, "一、总则", 1),
+                _hd(1, "（一）目的", 2, all_bold=True),
+                _hd(2, "（二）范围", 2, all_bold=True),
+                _hd(3, "1. 说明", 2, all_bold=True),
+                _hd(4, _CLAUSE_A, 3),
+                _hd(5, "（一）材料", 4, all_bold=True),
+                _hd(6, "二、管理", 1),
+            ],
+            [1, 2, 2, 2, None, None, 1],
+            None,
+            id="same-level-heading-opens-no-scope",
+        ),
+        pytest.param(
+            # 背景说明 reopens the scope of the deep 1. 概述, but the restarted
+            # 1. 程序 sits at its own depth: a peer, not enclosed, so it
+            # cascades.
+            [
+                _hd(0, "1. 概述", 4, all_bold=True),
+                _hd(1, "背景说明", 3),
+                _hd(2, _CLAUSE_A, 1),
+                _hd(3, "1. 程序", 3, all_bold=True),
+                _hd(4, _CLAUSE_B, 1),
+            ],
+            [4, 3, None, None, None],
+            None,
+            id="opener-not-enclosing-child-cascades",
+        ),
+        pytest.param(
+            # 1.2 continues 1.1 by its full multilevel number (the leading 1
+            # alone would read as a restart).
+            [
+                _hd(0, "1.1 概述", 2, all_bold=True),
+                _hd(1, _CLAUSE_A, 1),
+                _hd(2, "1.2 程序", 2, all_bold=True),
+                _hd(3, _CLAUSE_B, 1),
+            ],
+            [2, None, 2, None],
+            None,
+            id="mln-continuation-kept",
+        ),
+        pytest.param(
+            # 二、程序 is kept, but 第二款 below it is still the demoted
+            # clause's own structure: a kept heading does not shelter it.
+            [
+                _hd(0, "一、范围", 2, all_bold=True),
+                _hd(1, _CLAUSE_A, 1),
+                _hd(2, "二、程序", 2, all_bold=True),
+                _hd(3, "第二款 材料", 3, all_bold=True),
+                _hd(4, _CLAUSE_B, 1),
+            ],
+            [1, None, 1, None, None],
+            None,
+            id="family-link-below-kept-heading",
+        ),
+        pytest.param(
+            # Only clause paragraphs are known to outrank real headings by
+            # class alone. 三、 is cascaded with the clause, and under a
+            # demoted heading of another class the nesting is taken at face
+            # value: its bold sub-items cascade although their series
+            # survives earlier and 二、 reopened its scope.
+            [
+                _hd(0, "一、总则", 2, all_bold=True),
+                _hd(1, "（一）目的", 3, all_bold=True),
+                _hd(2, "（二）范围", 3, all_bold=True),
+                _hd(3, "二、管理", 2, all_bold=True),
+                _hd(4, _CLAUSE_A, 1),
+                _hd(5, "三、附则", 2),
+                _hd(6, "（一）解释", 3, all_bold=True),
+            ],
+            [2, 3, 3, 2, None, None, None],
+            None,
+            id="non-clause-demoted-ancestor-cascades",
+        ),
+        pytest.param(
+            # 第一款 is a unit below 第三条 in the same CnClause class: the
+            # unit makes the series keys differ, the class still links them.
+            [
+                _hd(0, "第一款 总则", 2, all_bold=True),
+                _hd(1, _CLAUSE_A, 1),
+                _hd(2, "第二款 申报材料", 2, all_bold=True),
+                _hd(3, _CLAUSE_B, 1),
+            ],
+            [2, None, None, None],
+            None,
+            id="same-class-other-unit-cascades",
+        ),
+        pytest.param(
+            # An outline heading inside the kept subtree is still a hard
+            # boundary: the scan stops there, so the later non-bold sibling
+            # is not cascaded with the clause.
+            [
+                _hd(0, "1. 概述", 2, all_bold=True),
+                _hd(1, _CLAUSE_A, 1),
+                _hd(2, "2. 目的", 2, all_bold=True),
+                _hd(3, "2.1 子项", 3, outline_level=2),
+                _hd(4, "3. 程序", 2),
+                _hd(5, _CLAUSE_B, 1),
+            ],
+            [2, None, 2, 3, 2, None],
+            None,
+            id="outline-inside-kept-subtree-stops-scan",
+        ),
+        pytest.param(
+            # Body runs split the clauses into two series groups, so the bold
+            # L2 clause is demoted only by the cascade and never runs as a
+            # parent itself; its child is judged against it, not against the
+            # non-bold L1 clause, and is cascaded.
+            [
+                _hd(0, "1. 概述", 3, all_bold=True),
+                _hd(1, _CLAUSE_B, 1),
+                _hd(4, "第三条 适用范围", 2, all_bold=True),
+                _hd(5, "2. 目的", 3, all_bold=True),
+            ],
+            [3, None, None, None],
+            "1",
+            id="cascaded-bold-ancestor-blocks-sparing",
+        ),
+    ],
+)
+def test_demoted_parent_keeps_independent_bold_series(
+    decs, expected, seq_break, monkeypatch
+) -> None:
+    """A bold heading of another series under a non-bold demoted parent was
+    nested there only because the parent's series ranked higher (#4891): it
+    survives with its own subtree, and the level the parent leaves empty is
+    closed unless an outline heading would have to move."""
+    if seq_break is not None:
+        monkeypatch.setenv("DOCX_SMART_SEQ_BREAK_PARAS", seq_break)
+    warnings: dict = {}
+    demote_strong_body_headings(decs, strong_body=_stub_strong_body, warnings=warnings)
+    assert [d.level if d.is_heading else None for d in decs] == expected
+    kept = [d for d in decs if "subtree_spared_independent_series" in d.rule_trail]
+    assert all(d.is_heading for d in kept)
+    assert warnings.get("smart_subtree_spared", 0) == len(kept)
 
 
 def test_subtree_demotion_stops_at_outline_member() -> None:
@@ -4260,3 +4659,38 @@ def test_title_block_never_takes_a_bibliography_record(monkeypatch):
     assert "某某研究院" in title["content"]
     refs = [b for b in blocks if b.get("session_type") == "references"]
     assert [b["content"] for b in refs] == ["[1] 张三：某论文"]
+
+
+def test_clause_reference_body_keeps_bold_numbered_sections(monkeypatch):
+    """#4891 end to end: two body paragraphs opening with 第N条 form a clause
+    series that outranks the bold 1./2. headings; once the series is demoted
+    as body, both numbered sections survive at level 1."""
+    from lightrag.parser.docx.smart_heading.heading_flow import run_smart_heading
+
+    monkeypatch.setenv("DOCX_SMART_MIN_TOKENS", "10")
+    monkeypatch.setenv("DOCX_SMART_SUBDOC_MIN_TOKENS", "10")
+    fill = "正文内容说明句子。具体事项由实施条例规定。" * 8
+    records = [
+        _para("1. 概述", all_bold=True),
+        _para(_CLAUSE_A),
+        _para(fill),
+        _para("2. 程序", all_bold=True),
+        _para(fill),
+        _para(_CLAUSE_B),
+        _para(fill),
+    ]
+    result = run_smart_heading(
+        records,
+        llm_judge=_no_title_llm,
+        warnings={},
+        strong_body=_stub_strong_body,
+        numbering_veto=_stub_no_veto,
+        caption_veto=_stub_no_caption,
+    )
+    assert result is not None
+    headings = [
+        (records[i].text, d.level)
+        for i, d in sorted(result.decisions.items())
+        if d.is_heading
+    ]
+    assert headings == [("1. 概述", 1), ("2. 程序", 1)]

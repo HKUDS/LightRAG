@@ -54,6 +54,7 @@ from lightrag.constants import (
 )
 from lightrag.exceptions import (
     ChunkBlockMatchError,
+    DocumentTextTooLargeError,
     MultimodalAnalysisError,
     PipelineCancelledException,
     PipelineRecoveryRequiredError,
@@ -164,6 +165,7 @@ from lightrag.utils_pipeline import (
     resolve_doc_status_parse_engine,
     SIDECAR_LOCATION_UNKNOWN,
     source_candidate_set_lock,
+    document_text_bytes_over_limit,
     strip_lightrag_doc_prefix,
 )
 
@@ -5153,6 +5155,19 @@ class _PipelineMixin:
                     (content_data or {}).get("content"),
                     (content_data or {}).get("parse_format"),
                 )
+
+                # Bound one document's memory before anything tokenizes it:
+                # chunking, chunks and extracted entities/relations all grow
+                # with the text and are held at once. Before the stale-
+                # extraction purge, so a refused resume keeps what it had.
+                text_bytes = document_text_bytes_over_limit(
+                    content if isinstance(content, str) else "",
+                    self.max_document_text_bytes,
+                )
+                if text_bytes is not None:
+                    raise DocumentTextTooLargeError(
+                        text_bytes, self.max_document_text_bytes
+                    )
 
                 # Decode per-document processing options once; later stages
                 # (multimodal hook / KG extraction) re-read them from

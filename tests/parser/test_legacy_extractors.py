@@ -406,8 +406,9 @@ def test_extract_text_pptx_preserves_grouped_text_and_order(group_depth):
     file_bytes = BytesIO()
     presentation.save(file_bytes)
 
+    # The soft break comes out as "\n": the pipeline's sanitizer deletes "\v".
     assert extract_text(file_bytes.getvalue(), "pptx") == (
-        "Before\nGrouped paragraph\nSecond paragraph\vSoft break\n\n"
+        "Before\nGrouped paragraph\nSecond paragraph\nSoft break\n\n"
         "Group sibling\nAfter\nNext slide\n"
     )
 

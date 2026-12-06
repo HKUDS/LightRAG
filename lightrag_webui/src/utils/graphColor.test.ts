@@ -53,6 +53,10 @@ describe('resolveNodeColor — reserved string entity types (1a)', () => {
     expect(resolveNodeColor('organization', undefined).color).toBe('#00cc00')
     // Synonyms still map through.
     expect(resolveNodeColor('company', undefined).color).toBe('#00cc00')
+    // Chinese synonyms get the same color as their English twins.
+    expect(resolveNodeColor('技术', undefined).color).toBe('#4421af')
+    expect(resolveNodeColor('科技', undefined).color).toBe('#4421af')
+    expect(resolveNodeColor('政策', undefined).color).toBe('#e3493b')
   })
 
   test('an unknown but ordinary type gets an extended color, not a crash', () => {
