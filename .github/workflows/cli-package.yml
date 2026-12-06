@@ -9,6 +9,8 @@ on:
     branches: [ main, dev, 'dev-*' ]
     paths: &cli_package_paths
       - 'lightrag-cli/**'
+      # The pin check reads the core version from here.
+      - 'lightrag/_version.py'
       - 'pyproject.toml'
       - 'setup.py'
       - 'scripts/release/**'
