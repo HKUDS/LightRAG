@@ -176,14 +176,49 @@ def test_split_long_block_character_fallback_keeps_configured_overlap(monkeypatc
 
 
 @pytest.mark.offline
-def test_split_long_block_uses_later_short_anchor():
-    # Sanity check: a short paragraph at idx>0 IS still a valid divider.
-    tokenizer = _make_tokenizer()
-    paragraphs = [
-        {"text": "x" * 1500},  # idx 0 — huge
-        {"text": "Mid anchor."},  # idx 1 — short, eligible
-        {"text": "y" * 1500},  # idx 2 — huge
-    ]
+@pytest.mark.parametrize(
+    ("paragraphs", "expected_heading", "use_zero_ws_tok"),
+    [
+        (
+            [
+                {"text": "x" * 1500},  # idx 0 — huge
+                {"text": "Mid anchor."},  # idx 1 — short, eligible
+                {"text": "y" * 1500},  # idx 2 — huge
+            ],
+            "Mid anchor.",
+            False,
+        ),
+        (
+            [
+                {"text": "a " * 60},
+                {"text": "   "},  # eligible (len>0), 0 alnum tokens -> tied position
+                {"text": "..."},  # same cumulative position; earlier anchor must win
+                {"text": "b " * 60},
+            ],
+            "   ",
+            True,
+        ),
+    ],
+)
+def test_split_long_block_uses_later_short_anchor(
+    paragraphs, expected_heading, use_zero_ws_tok
+):
+    # Sanity check: a short paragraph at idx>0 is a valid divider, and tied
+    # cumulative positions pick the earliest candidate (matching min()).
+    if use_zero_ws_tok:
+
+        class _ZeroPunctTok:
+            def encode(self, text: str) -> list[int]:
+                return [1] * sum(any(ch.isalnum() for ch in w) for w in text.split())
+
+            def decode(self, tokens: list[int]) -> str:
+                return " ".join("w" for _ in tokens)
+
+        tokenizer = _ZeroPunctTok()
+        target_max, target_ideal = 80, 60
+    else:
+        tokenizer = _make_tokenizer()
+        target_max, target_ideal = 1000, 750
 
     blocks = _split_long_block(
         paragraphs,
@@ -192,13 +227,12 @@ def test_split_long_block_uses_later_short_anchor():
         level=2,
         table_chunk_role="none",
         tokenizer=tokenizer,
-        target_max=1000,
-        target_ideal=750,
+        target_max=target_max,
+        target_ideal=target_ideal,
     )
 
     assert len(blocks) >= 2
-    # Anchor paragraph becomes the heading of the post-split sub-block.
-    assert any(b["heading"] == "Mid anchor." for b in blocks)
+    assert any(b["heading"] == expected_heading for b in blocks)
 
 
 @pytest.mark.offline
