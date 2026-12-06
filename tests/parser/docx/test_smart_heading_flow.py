@@ -1856,7 +1856,7 @@ def test_backfill_linkage_waives_size_threshold(
         ds.append(d)
     ds[5].outline_level = childless_outline
     warnings: dict = {}
-    backfill_top_level(ds, warnings=warnings)
+    backfill_top_level(ds, warnings=warnings, strong_body=lambda _text: None)
     assert ds[0].numbering.style_key == "MultiLevelNum"
     assert ds[0].numbering.raw_level == 1
     # Levels rose above the raw-2 layer (min raw level was 3 → parents at 2).
