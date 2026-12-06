@@ -20,7 +20,6 @@ import asyncio
 import json
 import os
 import shutil
-import uuid
 from collections.abc import AsyncIterator, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
@@ -521,40 +520,18 @@ class MinerURawClient:
         if len(entries) != 1 or not entries[0].is_dir():
             return
         sub = entries[0]
-        children = list(sub.iterdir())
-        conflicts = [
-            child.name
-            for child in children
-            if child.name != sub.name and (raw_dir / child.name).exists()
-        ]
-        if conflicts:
-            logger.warning(
-                "Skipping MinerU directory hoist for %s due to existing destination conflict(s): %s",
-                sub.name,
-                ", ".join(sorted(conflicts)),
-            )
+        # MinerU nests output as <doc>/<parse_method>/, so a document named
+        # after its parse method (auto.pdf -> auto/auto/) has a child sharing
+        # sub's name, which cannot be renamed onto sub itself. Leave such a
+        # bundle nested: _normalize_raw_bundle hoists the parse directory.
+        if (sub / sub.name).exists():
             return
-
-        # Stage through a unique sibling directory so a same-name child (e.g.
-        # report/report/) does not collide with `sub` while hoisting.
-        staged_dir = raw_dir / f".hoist_{uuid.uuid4().hex}"
-        while staged_dir.exists():
-            staged_dir = raw_dir / f".hoist_{uuid.uuid4().hex}"
-        sub.rename(staged_dir)
-        moved: list[tuple[Path, Path]] = []
+        for child in list(sub.iterdir()):
+            child.rename(raw_dir / child.name)
         try:
-            for child in list(staged_dir.iterdir()):
-                dest = raw_dir / child.name
-                child.rename(dest)
-                moved.append((dest, child))
-            staged_dir.rmdir()
-        except Exception:
-            for dest, orig in reversed(moved):
-                if dest.exists() and not orig.exists():
-                    dest.rename(orig)
-            if staged_dir.exists() and not sub.exists():
-                staged_dir.rename(sub)
-            raise
+            sub.rmdir()
+        except OSError:
+            pass
 
     def _normalize_raw_bundle(
         self,

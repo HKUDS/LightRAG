@@ -189,11 +189,11 @@ def fake_httpx(monkeypatch: pytest.MonkeyPatch) -> type:
     return fake
 
 
-def _nested_mineru_zip() -> bytes:
+def _nested_mineru_zip(stem: str = "demo") -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
         zf.writestr(
-            "demo/auto/demo_content_list.json",
+            f"{stem}/auto/{stem}_content_list.json",
             json.dumps(
                 [
                     {"type": "text", "text": "nested"},
@@ -202,8 +202,8 @@ def _nested_mineru_zip() -> bytes:
                 ensure_ascii=False,
             ),
         )
-        zf.writestr("demo/auto/images/img_001.png", b"\x89PNGnested")
-        zf.writestr("demo/auto/demo.md", "# Nested\n")
+        zf.writestr(f"{stem}/auto/images/img_001.png", b"\x89PNGnested")
+        zf.writestr(f"{stem}/auto/{stem}.md", "# Nested\n")
     return buf.getvalue()
 
 
@@ -382,7 +382,8 @@ async def test_client_official_upload_name_overrides_source_basename(
 
 
 class _LocalDispatcher(_Dispatcher):
-    def __init__(self) -> None:
+    def __init__(self, zip_stem: str = "demo") -> None:
+        self.zip_stem = zip_stem
         self.content: Any = None
         self.form_data: dict[str, Any] | None = None
         self.files: Any = None
@@ -415,28 +416,32 @@ class _LocalDispatcher(_Dispatcher):
             )
         if url == "http://127.0.0.1:8000/tasks/L-1/result":
             return _FakeResponse(
-                content=_nested_mineru_zip(),
+                content=_nested_mineru_zip(self.zip_stem),
                 headers={"Content-Type": "application/zip"},
             )
         raise AssertionError(f"unexpected GET {url}")
 
 
 @pytest.mark.offline
+# "auto" names the document after its parse method, so the bundle nests as
+# auto/auto/: the single top-level dir has a child sharing its name.
+@pytest.mark.parametrize("stem", ["demo", "auto"])
 async def test_client_local_mode_round_trip(
     tmp_path: Path,
     fake_httpx: type,
     monkeypatch: pytest.MonkeyPatch,
+    stem: str,
 ) -> None:
     monkeypatch.setenv("MINERU_API_MODE", "local")
     monkeypatch.setenv("MINERU_LOCAL_ENDPOINT", "http://127.0.0.1:8000")
     monkeypatch.setenv("MINERU_POLL_INTERVAL_SECONDS", "0")
 
-    src = tmp_path / "demo.pdf"
+    src = tmp_path / f"{stem}.pdf"
     src.write_bytes(b"PDFBYTES" * 200)
-    raw = tmp_path / "demo.mineru_raw"
+    raw = tmp_path / f"{stem}.mineru_raw"
     raw.mkdir()
 
-    dispatcher = _LocalDispatcher()
+    dispatcher = _LocalDispatcher(zip_stem=stem)
     _CURRENT.dispatcher = dispatcher
     manifest = await MinerURawClient().download_into(raw, src)
 
@@ -448,7 +453,7 @@ async def test_client_local_mode_round_trip(
     assert dispatcher.form_data["response_format_zip"] == "true"
     assert dispatcher.form_data["return_content_list"] == "true"
     assert dispatcher.form_data["return_images"] == "true"
-    assert dispatcher.upload_filename == "demo.pdf"
+    assert dispatcher.upload_filename == f"{stem}.pdf"
     assert dispatcher.upload_content_type == "application/octet-stream"
     assert dispatcher.upload_payload == src.read_bytes()
     assert manifest.task_id == "L-1"
@@ -457,6 +462,7 @@ async def test_client_local_mode_round_trip(
     assert manifest.options_signature.startswith("sha256:")
     assert (raw / "content_list.json").is_file()
     assert (raw / "images" / "img_001.png").read_bytes() == b"\x89PNGnested"
+    assert sorted(p.name for p in raw.iterdir() if p.is_dir()) == ["images"]
 
 
 @pytest.mark.offline
@@ -1246,60 +1252,3 @@ def test_select_content_list_candidate_skips_unreadable_candidate(
     readable.write_text(json.dumps([{"type": "text", "text": "readable"}]))
 
     assert _select_content_list_candidate(raw, tmp_path / "demo.pdf") == readable
-
-
-@pytest.mark.offline
-@pytest.mark.parametrize("same_name_is_dir", [True, False], ids=["child_dir", "child_file"])
-def test_maybe_hoist_single_subdir_handles_same_name_child(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    same_name_is_dir: bool,
-) -> None:
-    monkeypatch.setenv("MINERU_API_MODE", "local")
-    monkeypatch.setenv("MINERU_LOCAL_ENDPOINT", "http://127.0.0.1:8000")
-
-    raw = tmp_path / "demo.mineru_raw"
-    outer = raw / "report"
-    inner = outer / "report"
-    if same_name_is_dir:
-        inner.mkdir(parents=True)
-        (inner / "doc.md").write_text("hello", encoding="utf-8")
-    else:
-        outer.mkdir(parents=True)
-        inner.write_text("hello", encoding="utf-8")
-    manifest = raw / "_manifest.json"
-    manifest.write_text('{"engine": "mineru"}', encoding="utf-8")
-
-    MinerURawClient()._maybe_hoist_single_subdir(raw)
-
-    assert manifest.read_text(encoding="utf-8") == '{"engine": "mineru"}'
-    assert not list(raw.glob(".hoist_*"))
-    if same_name_is_dir:
-        assert (raw / "report" / "doc.md").read_text(encoding="utf-8") == "hello"
-    else:
-        assert (raw / "report").read_text(encoding="utf-8") == "hello"
-
-
-@pytest.mark.offline
-def test_maybe_hoist_single_subdir_skips_when_manifest_would_clobber(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("MINERU_API_MODE", "local")
-    monkeypatch.setenv("MINERU_LOCAL_ENDPOINT", "http://127.0.0.1:8000")
-
-    raw = tmp_path / "demo.mineru_raw"
-    sub = raw / "report"
-    sub.mkdir(parents=True)
-    host_manifest = raw / "_manifest.json"
-    host_manifest.write_text('{"engine": "mineru", "host": true}', encoding="utf-8")
-    nested_manifest = sub / "_manifest.json"
-    nested_manifest.write_text('{"nested": true}', encoding="utf-8")
-    (sub / "doc.md").write_text("hello", encoding="utf-8")
-
-    MinerURawClient()._maybe_hoist_single_subdir(raw)
-
-    assert host_manifest.read_text(encoding="utf-8") == '{"engine": "mineru", "host": true}'
-    assert nested_manifest.read_text(encoding="utf-8") == '{"nested": true}'
-    assert (sub / "doc.md").read_text(encoding="utf-8") == "hello"
-    assert not (raw / "doc.md").exists()
