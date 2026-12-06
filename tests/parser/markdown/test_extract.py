@@ -263,6 +263,68 @@ def test_indented_heading_inside_a_list_stays_text(body, expected):
     assert all(line.strip() in content for line in body.splitlines())
 
 
+_FRONT_MATTER = "---\ntitle: Guide\n# draft: true\ntags:\n  # tag list\n\n  - a\n"
+
+
+@pytest.mark.parametrize(
+    ("md", "headings", "preface"),
+    [
+        # YAML comments, column 0 or indented, are no headings; the block stays
+        # verbatim, blank line included, at the start of the preface.
+        pytest.param(
+            _FRONT_MATTER + "---\n# Intro\ntext\n",
+            ["Intro"],
+            _FRONT_MATTER + "---",
+            id="front-matter",
+        ),
+        pytest.param(
+            _FRONT_MATTER + "...\n# Intro\ntext\n",
+            ["Intro"],
+            _FRONT_MATTER + "...",
+            id="dots-closer",
+        ),
+        # A document may open with a thematic break: a line that is no
+        # ``key:`` line, such as a quote or a list item holding a colon, means
+        # the block is no front matter.
+        pytest.param(
+            "---\n# Intro\n> Phase: production\n---\n## Details\nBody\n",
+            ["Intro", "Details"],
+            "---",
+            id="thematic-break",
+        ),
+        pytest.param(
+            "---\n# Intro\n1. Step: deploy\n---\nBody\n",
+            ["Intro"],
+            "---",
+            id="ordered-list-item",
+        ),
+        # Comments alone are no mapping.
+        pytest.param(
+            "---\n# Only a comment\n---\nbody\n",
+            ["Only a comment"],
+            "---",
+            id="no-key",
+        ),
+        pytest.param(
+            "---\ntitle: Guide\n# Real heading\n",
+            ["Real heading"],
+            "---\ntitle: Guide",
+            id="unclosed",
+        ),
+        pytest.param(
+            "intro\ntitle: Guide\n# Real heading\n---\n",
+            ["Real heading"],
+            "intro\ntitle: Guide",
+            id="not-on-first-line",
+        ),
+    ],
+)
+def test_front_matter_stays_verbatim_preface_text(md, headings, preface):
+    ex = _extract(md)
+    assert [b["heading"] for b in ex.blocks] == [PREFACE_HEADING, *headings]
+    assert ex.blocks[0]["content"] == preface
+
+
 def test_skipped_heading_levels_keep_same_level_headings_as_siblings():
     ex = _extract("# A\n### B\n### C")
     summary = [(b["heading"], b["parent_headings"]) for b in ex.blocks]

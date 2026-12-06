@@ -30,7 +30,9 @@ inline ``![alt](src)`` images, and HTML ``<table>`` blocks. Escaped pipes
 text. Reference-style images, nested tables, setext headings and
 list/quote-nested structures are left as verbatim text rather than
 misrecognised. An ATX heading may be indented by up to three spaces, except
-while a list may be open: there an indented ``#`` line stays text.
+while a list may be open: there an indented ``#`` line stays text. A YAML
+front matter block at the top of the file stays verbatim text in the preface:
+see ``_front_matter_length``.
 """
 
 from __future__ import annotations
@@ -92,6 +94,37 @@ _DELIMITER_CELL_RE = re.compile(r"^:?-+:?$")
 # A list item marker (``-``, ``+``, ``*``, ``1.`` or ``1)``) at most three
 # columns deep, followed by a space, a tab or the end of the line.
 _LIST_ITEM_RE = re.compile(r"^ {0,3}(?:[-+*]|[0-9]{1,9}[.)])(?:[ \t]|$)")
+# A top-level YAML mapping key line: a key that starts with a word character
+# or a quote, up to its first ``:``, which is followed by a space, a tab or the
+# end of the line. Markdown block markers (``- ``, ``> ``, ``* ``) never start
+# one; an ordered list item (``1. Step: x``) is ruled out by ``_LIST_ITEM_RE``.
+_FRONT_MATTER_KEY_RE = re.compile(r"^[\w\"'][^:]*:(?:[ \t]|$)")
+
+
+def _front_matter_length(lines: list[str]) -> int:
+    """Return how many leading lines form a YAML front matter block, or 0.
+
+    The block opens with ``---`` on the first line and closes at the next
+    ``---`` or ``...`` line. A document may also open with a thematic break,
+    so the block counts only when it reads as a top-level YAML mapping: every
+    column-0 line that is not blank or a ``#`` comment is a ``key:`` line, and
+    there is at least one. A thematic-break-led document whose lines between
+    two breaks all look like ``Word: text`` is taken for front matter; that
+    only stops heading detection there, the text is kept.
+    """
+    if not lines or lines[0].rstrip() != "---":
+        return 0
+    has_key = False
+    for j in range(1, len(lines)):
+        line = lines[j]
+        if line.rstrip() in ("---", "..."):
+            return j + 1 if has_key else 0
+        if not line[:1].strip() or line[:1] == "#":
+            continue
+        if not _FRONT_MATTER_KEY_RE.match(line) or _LIST_ITEM_RE.match(line):
+            return 0
+        has_key = True
+    return 0
 
 
 def table_marker(ref: str) -> str:
@@ -781,6 +814,10 @@ def extract_markdown(
     # column-0 line after a blank line (without one it can be a lazy
     # continuation of the item's paragraph).
     in_list = False
+    # Front matter is metadata, not markdown: its ``# comment`` lines are no
+    # headings. It stays verbatim at the start of the preface block.
+    i = _front_matter_length(lines)
+    cur_lines.extend(lines[:i])
     while i < n:
         line = lines[i]
         stripped = line.strip()
