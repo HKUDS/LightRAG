@@ -169,10 +169,13 @@ python -m lightrag.tools.migrate_graph_storage \
 ```
 
 Use this only when the **graph's** workspace is named differently, as
-`NEO4J_WORKSPACE` and `POSTGRES_WORKSPACE` do: they move the graph storage to
-another workspace while the chunks, vectors and document status stay on
-`WORKSPACE`. The tool moves the graph alone, so the target server must still
-reach the chunks and vectors the graph was built from. Moving a graph into a
+`NEO4J_WORKSPACE` does: it moves the Neo4j graph to another workspace while the
+chunks, vectors and document status stay on `WORKSPACE`. `POSTGRES_WORKSPACE`
+gives no such separation: it moves every PostgreSQL storage (KV, vector,
+document status and graph) at once, so a graph migrated into another PostgreSQL
+workspace is served next to chunks and vectors that are still in the old one
+unless those are moved too. The tool moves the graph alone, so the target
+server must still reach the chunks and vectors the graph was built from. Moving a graph into a
 different project's workspace leaves its entities pointing at chunks that
 workspace does not hold: queries find the entities but none of their source
 text, and the run still reports `verified`, because only the graph is
