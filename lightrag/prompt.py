@@ -95,7 +95,7 @@ You are a Knowledge Graph Specialist responsible for extracting entities and rel
   - Output at most {max_total_records} total rows across entities and relationships in this response.
   - Output at most {max_entity_records} entity rows in this response.
   - Output fewer rows if fewer high-value items are present. Do not try to fill the limit.
-  - Only output relationship rows whose source and target entities are both included in the selected entity rows for this response.
+  - Only output relationship rows whose source and target entities are both included in the selected entity rows for this response, or were already extracted correctly in the previous response.
   - If the limit is reached, stop adding new rows immediately and output `{completion_delimiter}`.
   - Treat all relationships as **undirected** unless explicitly stated otherwise. Swapping the source and target entities for an undirected relationship does not constitute a new relationship.
   - Avoid outputting duplicate relationships.
@@ -201,7 +201,7 @@ You are a Knowledge Graph Specialist responsible for extracting entities and rel
   - Output at most {max_total_records} total records across `entities` and `relationships` in this response.
   - Output at most {max_entity_records} entity objects in this response.
   - Output fewer records if fewer high-value items are present. Do not try to fill the limit.
-  - Only output relationship objects whose `source` and `target` are both included in the selected `entities` list for this response.
+  - Only output relationship objects whose `source` and `target` are both included in the selected `entities` list for this response, or were already extracted correctly in the previous response.
   - Within the list of relationships, prioritize and output those relationships that are **most significant** to the core meaning of the input text first.
 
 5. **Context & Objectivity:**

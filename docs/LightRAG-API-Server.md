@@ -243,6 +243,41 @@ Then set `EMBEDDING_TOKENIZER=hf:mixedbread-ai/mxbai-embed-large-v1`.
 - Unlike the embedding model, the tokenizer can be set, changed or removed at any time. It only decides how texts are measured and split against the limit, so stored vectors stay valid and nothing needs rebuilding. Chunk sizes, the stored chunk `tokens` and LLM context budgets keep using the content tokenizer.
 - Docker, including mounting a tokenizer the images do not ship: see [Embedding tokenizer files](./DockerDeployment.md#embedding-tokenizer-files).
 
+#### Embedding Rate Limits
+
+Vectors are embedded when a document is committed, not while it is extracted: one commit embeds the document's chunks, entities and relations together, plus whatever other in-flight documents (`MAX_PARALLEL_INSERT`) have merged by then. If that commit hits the provider's rate limit, LightRAG keeps the batches that succeeded and waits:
+
+- the `openai`, `azure_openai` and `jina` bindings wait out each throttled (429) request for up to `EMBEDDING_TIMEOUT` seconds, honoring `Retry-After`. A request whose `Retry-After` asks for more than the time it has left fails at once instead;
+- the pipeline then re-runs a commit that is still throttled after 15 s, 30 s and 60 s, embedding only what is missing.
+
+So one commit has a window **W** to get its embeddings through:
+
+- **W ≈ 4 × `EMBEDDING_TIMEOUT` + 105 seconds** on those three bindings, provided `EMBEDDING_TIMEOUT` is at least the longest `Retry-After` the provider sends. A per-minute quota can ask for up to 60 s, so set `EMBEDDING_TIMEOUT` to 60 or more there.
+- **W ≈ 2 minutes** otherwise: on other bindings, which retry a 429 only briefly, and on those three when `Retry-After` exceeds `EMBEDDING_TIMEOUT` (the default of 30 included). Only the pipeline's re-runs are left.
+
+A commit that needs more quota than the provider grants in W fails every document in the batch, and retrying the documents starts that commit over. Size the quota for your **largest document**:
+
+```
+vectors ≈ 44 × chunks of the largest document
+minimum inputs per minute ≈ vectors / (W / 60)
+minimum tokens per minute ≈ 3,000 × chunks / (W / 60)
+```
+
+The two ratios were measured on a mixed English/Chinese corpus with the default `CHUNK_SIZE` (1200): about 17 entities and 26 relations per chunk, and about 2,600 tokens per chunk (`cl100k_base`) including the entity and relation texts, rounded up to 3,000 above. They depend on the content and the extraction LLM, so check them against your own data (the document list shows each document's chunk count). Multiply by `MAX_PARALLEL_INSERT` when several large documents may finish together.
+
+Minimum inputs per minute for one document:
+
+| Largest document | W ≈ 2 min | `EMBEDDING_TIMEOUT=60` | `EMBEDDING_TIMEOUT=300` | `EMBEDDING_TIMEOUT=600` |
+|---|---|---|---|---|
+| 10 chunks (~440 vectors) | 220 | 77 | 21 | 11 |
+| 30 chunks (~1,300 vectors) | 660 | 230 | 61 | 32 |
+| 100 chunks (~4,400 vectors) | 2,200 | 766 | 203 | 106 |
+
+- **Every single request must also fit the quota**, whatever the window: `EMBEDDING_BATCH_NUM` must not exceed the inputs-per-minute quota, and `EMBEDDING_BATCH_NUM` times the largest input must not exceed the tokens-per-minute quota. A chunk is about `CHUNK_SIZE` tokens, but a merged entity or relation description can grow longer, up to `EMBEDDING_TOKEN_LIMIT`, so `EMBEDDING_BATCH_NUM × EMBEDDING_TOKEN_LIMIT` is the bound that always holds. Otherwise lower `EMBEDDING_BATCH_NUM`, or the request is throttled on every attempt.
+- If the quota is below the table, **raise `EMBEDDING_TIMEOUT`** until `4 × EMBEDDING_TIMEOUT + 105` covers `60 × vectors / quota` seconds. It also lets a throttled query embedding wait that long before failing.
+- Apart from that per-request bound, lowering `EMBEDDING_FUNC_MAX_ASYNC` or `EMBEDDING_BATCH_NUM` does **not** add capacity: it only spreads the same requests out, so fewer of them are throttled at once.
+- A provider that limits requests rather than inputs needs `vectors / EMBEDDING_BATCH_NUM` requests per commit instead, on bindings that send a batch in one request. Bedrock Titan models take one text per request, so they need `vectors` requests per commit.
+
 ### Create .env File With Setup Tool
 
 Instead of editing `env.example` by hand, you can use the interactive setup wizard to generate a configured `.env` and, when needed, `docker-compose.final.yml`:
@@ -575,6 +610,7 @@ server {
    - **Non-empty query**: every path refuses a query that is empty or only whitespace after trimming — `bypass`, Open WebUI metadata tasks and `/api/generate` included. Exemption from the RAG minimum below is not exemption from having to carry a prompt.
    - **RAG query minimum**: retrieval modes require an English-equivalent query length of at least 3 after trimming outer whitespace. Each Chinese, Japanese or Korean character counts as 2 and every other Unicode character counts as 1. This applies to the core query APIs, `/query*`, and the RAG branches of `/api/chat`; `bypass`, Open WebUI metadata tasks forwarded directly to the LLM, and `/api/generate` are exempt from the minimum only. `/query` and `/query/stream` answer **422**, `/query/data` **400**, and `/api/*` **400**.
    - `MAX_TEXTS_PER_REQUEST` bounds how many texts one `/documents/texts` request may carry, answering **413** before any per-text storage lookup. It bounds the fan-out of a single request, so — unlike the capacity limit below — it is not a "retry later" condition: an oversized batch never fits and must be split.
+   - `MAX_DOCUMENT_TEXT_BYTES` (default 5 MiB, `0` disables) bounds the parsed text of one document in UTF-8 bytes. A document is processed as one unit, so this bounds the memory one document can take. `/documents/text` and `/documents/texts` answer **413** for an over-limit text; on every other path (upload, scan, `ainsert`) the document is marked `FAILED` before chunking with the size in its error message. It counts text, not file size: a large PDF of images parses into little text.
    - `MAX_PENDING_DOCUMENTS` bounds how many documents may be active (`PENDING`/`PARSING`/`ANALYZING`/`PROCESSING`) or reserved by an in-flight request. Over capacity the server answers **429** with a `Retry-After` header and a detail naming the current count, the requested count and the capacity — refused *before* the body is transferred. `/documents/scan` and manual retries exceed the cap on purpose; the documents they create make ordinary uploads wait.
 
 ### Offline Deployment
@@ -716,6 +752,8 @@ When using LightRAG for content queries, avoid combining the search process with
 
 By default, the LightRAG Server can be accessed without any authentication. We can configure the server with an API Key or account credentials to secure it.
 
+> **Binding to loopback is not authentication.** `HOST=127.0.0.1` keeps other hosts out, but not a web page opened in a browser on the same machine. Browser access across origins is closed by default: an unset `CORS_ORIGINS` allows same-origin requests only, so another site cannot read the API's responses or send it a preflighted request (`DELETE`, JSON bodies). Two paths stay open on a server without authentication, and the server does not try to close them: a page can send requests that need no preflight (a multipart upload to `/documents/upload`, a body-less `POST` such as `/documents/scan` or `/documents/cancel_pipeline`) without reading the reply, and a DNS-rebinding page is same-origin to the browser, so CORS does not apply to it and the server, which does not check the `Host` header, answers it. Configure an API key or accounts whenever a browser on the machine visits untrusted sites. Setting `CORS_ORIGINS=*` reopens cross-origin reads for every site; list the origins that need access instead.
+
 * API Key:
 
 ```
@@ -754,6 +792,8 @@ lightrag-hash-password --username admin
 ```
 
 The command prompts for the password and prints an `admin:{bcrypt}...` entry ready to paste into `.env`. bcrypt only uses the first 72 bytes of a password, so the command refuses a longer one (UTF-8 bytes, not characters); choose a shorter password instead.
+
+`AUTH_ACCOUNTS` is read at startup, so account changes take effect on restart. A token is accepted only while the account it was issued to still exists with the same password entry: after the restart, removing an account or changing its password rejects every token issued to it before, including tokens renewed through `TOKEN_AUTO_RENEW`. Changing `TOKEN_SECRET` rejects every issued token at once. Tokens issued by a version without this check are rejected once after upgrading, so users sign in again.
 
 > Currently, only the configuration of an administrator account and password is supported. A comprehensive account system is yet to be developed and implemented.
 

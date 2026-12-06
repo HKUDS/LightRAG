@@ -1154,6 +1154,7 @@ PENDING ─►├─ parse_queues["mineru"]  ─► [mineru 池  × N2] ─┼�
 | `MAX_UPLOAD_SIZE` | `104857600`（100 MB） | `413` —— 单个上传文件过大 |
 | `MAX_REQUEST_BODY_BYTES` | `1048576`（1 MiB） | `413` —— 原始请求体过大。作用于**所有**路由且分档：普通路由取该值，`/documents/text` 与 `/documents/texts` 在**未设置该变量时**取内置 50 MiB，`/documents/upload` 由 `MAX_UPLOAD_SIZE` + 1 MiB 派生。显式配置任意正值（含 1 MiB 默认值）会让它统一作用于所有非上传路由。设为 `0` 则全部关闭 |
 | `MAX_TEXTS_PER_REQUEST` | `0`（关闭） | `413` —— 单次 `/documents/texts` 携带的文本条数过多 |
+| `MAX_DOCUMENT_TEXT_BYTES` | `5242880`（5 MiB） | `/documents/text(s)` 返回 `413`；其他路径（上传、扫描、`ainsert`）在分块前把文档标记为 `FAILED` —— 解析后的文本过大。按文本的 UTF-8 字节数计，而非文件大小。`0` 关闭 |
 | `MAX_PENDING_DOCUMENTS` | `0`（关闭） | `429` —— 处于 PENDING / PARSING / ANALYZING / PROCESSING 的文档已过多 |
 
 它们的完整语义（含 `MAX_UPLOAD_SIZE` 与反向代理自身请求体上限的关系）见 [LightRAG Server](./LightRAG-API-Server-zh.md)。
@@ -1341,6 +1342,6 @@ per-file 个性化的典型场景：管理 UI 单独配置某个文件的 separa
 | 解析缓存 | `LIGHTRAG_FORCE_REPARSE_{NATIVE,MINERU,DOCLING}`、`{MINERU,DOCLING}_ENGINE_VERSION` | §3.7、§6.3 |
 | 目录 | `INPUT_DIR`、`WORKING_DIR`、`SCAN_SPOOL_DIR` | §6、§7.4 |
 | 并发 | `MAX_PARALLEL_*`、`QUEUE_SIZE_*` | §8.6 |
-| 准入与限制 | `MAX_UPLOAD_SIZE`、`MAX_REQUEST_BODY_BYTES`、`MAX_TEXTS_PER_REQUEST`、`MAX_PENDING_DOCUMENTS`、`PIPELINE_*`、`MAX_UNACKED_MANUAL_RETRIES`、`SCAN_ENQUEUE_BATCH_SIZE` | §8.7 |
+| 准入与限制 | `MAX_UPLOAD_SIZE`、`MAX_REQUEST_BODY_BYTES`、`MAX_TEXTS_PER_REQUEST`、`MAX_DOCUMENT_TEXT_BYTES`、`MAX_PENDING_DOCUMENTS`、`PIPELINE_*`、`MAX_UNACKED_MANUAL_RETRIES`、`SCAN_ENQUEUE_BATCH_SIZE` | §8.7 |
 | 查询期（不影响分块） | `ENABLE_CONTENT_HEADINGS` —— 组装回答上下文时为每个分块追加其标题路径；它不改变分块边界，也不改变已存储的分块文本 | [LightRAG Server](./LightRAG-API-Server-zh.md) |
 | 离线 / 分词器 | `TIKTOKEN_CACHE_DIR` | [OfflineDeployment.md](./OfflineDeployment.md) |

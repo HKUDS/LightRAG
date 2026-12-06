@@ -354,12 +354,17 @@ def test_pipe_table_with_header():
     assert table["header"] == [["Name", "Age"]]
 
 
-def test_pipe_table_stops_at_atx_heading_with_pipe():
+@pytest.mark.parametrize(
+    "fence", ["", "```", "~~~"], ids=["heading", "backtick-fence", "tilde-fence"]
+)
+def test_pipe_table_stops_at_heading_or_fence_with_pipe(fence):
+    code_block = f"{fence}text title=day|night\none | two\n{fence}\n" if fence else ""
     md = (
         "# Regional inventory\n"
         "| Item | Quantity |\n"
         "| --- | --- |\n"
         "| # Available | 2 |\n"
+        f"{code_block}"
         "## Delivery | Next steps\n"
         "Confirm the shipment date.\n"
     )
@@ -372,6 +377,8 @@ def test_pipe_table_stops_at_atx_heading_with_pipe():
         "Delivery | Next steps",
     ]
     assert ex.blocks[1]["parent_headings"] == ["Regional inventory"]
+    if code_block:
+        assert code_block.rstrip() in ex.blocks[0]["content"]
     assert "Confirm the shipment date." in ex.blocks[1]["content"]
 
 

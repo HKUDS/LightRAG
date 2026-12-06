@@ -299,9 +299,19 @@ _MLN_NER_QUANTITY_ESCAPE_MAX_TOP = 99
 #: An EnNum ordinal terminated by a dot / 、 ("4." / "12." / "2026." / "4、").
 #: classify_numbering gives MultiLevelNum priority over "N.N", so an EnNum whose
 #: number is followed by a dot always has a NON-digit after it — a list-ordinal
-#: shape, never a date/time (which use 年/月/日, "-"/"/"/":"). The discriminator
-#: is the DOT, not the digit count.
+#: shape, never a date/time (which use 年/月/日, "-"/"/"/":") unless it opens a
+#: dot date (``_DOT_DATE_RE``). The discriminator is the DOT, not the digit count.
 _EN_NUM_DOT_ORDINAL_RE = re.compile(r"^\s*\d+[.、]")
+
+#: A dot date: year, dot, month, dot — how Korean orthography writes an
+#: all-digit date ("2026. 12. 4." / "2026. 12."), also seen unspaced
+#: ("2026.3.15."). The en NER that Korean routes to tags the spaced form DATE,
+#: which the EnNum dot-ordinal carve-out would lift, and the unspaced one not
+#: at all, so the shape itself vetoes. Only the year and the month need their
+#: dots, so a Chinese "2026.12.04 召开会议" (MultiLevelNum, tagged CARDINAL) is
+#: vetoed too. A two-digit year ("26. 12. 4.") is left alone: it cannot be told
+#: from a two-digit list ordinal.
+_DOT_DATE_RE = re.compile(r"^\s*\d{4}\.\s*\d{1,2}\.")
 
 
 def numbering_homophone_reason(
@@ -314,7 +324,9 @@ def numbering_homophone_reason(
     - version-token veto: the token after a leading number is 版;
     - P1 blacklist (NER blind-spot backstop): an EnNum digit run directly
       followed by a blacklisted CJK unit/measure word (2026年 / 1个 / 1条);
-      MultiLevelNum version shapes (3.14 版).
+      MultiLevelNum version shapes (3.14 版);
+    - dot-date veto (NER blind-spot backstop): the paragraph opens with a
+      dot date (2026. 12. 4. / 2026.3.15.).
 
     Only digit-led styleKeys are exposed to this veto — 一、/（一）forms
     with their mandatory separators are already unambiguous.
@@ -338,6 +350,8 @@ def numbering_homophone_reason(
             # the single-char defaults.
             if after and any(after.startswith(item) for item in blacklist):
                 return "homophone_unit_blacklist"
+        if _DOT_DATE_RE.match(text):
+            return "homophone_dot_date"
 
     label = nlp.leading_entity_label(text)
     if label in nlp.HOMOPHONE_ENTITY_LABELS:
@@ -346,9 +360,10 @@ def numbering_homophone_reason(
         # list heading's numbering identity. That shape — number + dot +
         # NON-digit — is structurally never a date/time/money/percent/quantity
         # (MultiLevelNum already claimed "N.N"), so trust the structure over ANY
-        # NER label. Genuine homophones (2026年…, 100元…) are caught upstream by
-        # the unit blacklist and never reach here; real "%"/"$" phrases aren't
-        # EnNum dot-ordinals. MultiLevelNum keeps the NER veto.
+        # NER label. Genuine homophones (2026年…, 100元…, 2026. 12. 4.) are
+        # caught upstream by the unit blacklist / _DOT_DATE_RE and never reach
+        # here; real "%"/"$" phrases aren't EnNum dot-ordinals. MultiLevelNum
+        # keeps the NER veto.
         if (
             classification.style_key == EN_NUM
             and _EN_NUM_DOT_ORDINAL_RE.match(text) is not None
@@ -372,6 +387,9 @@ def numbering_homophone_reason(
         ):
             return None
         return "homophone_ner_entity"
+    # A MultiLevelNum dot date the NER missed ("2026.3.15. 기본계획 수립").
+    if _DOT_DATE_RE.match(text):
+        return "homophone_dot_date"
     token_after = nlp.token_following_leading_number(text)
     if token_after == "版":
         return "homophone_version_token"
