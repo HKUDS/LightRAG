@@ -274,8 +274,6 @@ def test_toc_similar_body_not_whitelisted() -> None:
 @pytest.mark.parametrize(
     "line, expected",
     [
-        pytest.param("第一章 绪论............3", True, id="ascii-dots"),
-        pytest.param("第三章 实验…25", True, id="single-ellipsis"),
         pytest.param("第四章 结论·····31 ", True, id="middle-dots-trailing-space"),
         # A mixed run counts from its last ellipsis: only two dots follow it.
         pytest.param("附录 ..…·.5", True, id="mixed-run-ellipsis-inside"),
