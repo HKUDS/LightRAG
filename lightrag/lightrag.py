@@ -4400,21 +4400,37 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         (the document's ``chunks_list``, in order), never by editing the
         stored content, so a stale row cannot carry into the result. Call it
         under ``busy`` with the chunk set the status write that follows will
-        commit. Returns the new content, or ``None`` when the row lacks the
-        ``custom_chunks`` marker (it is left untouched). A missing chunk row
-        is skipped. A write a per-process buffer kept raises
-        ``IndexFlushError`` (see ``_require_tracking_commit_landed``); if one
-        lands late anyway, the next patch or rollback rewrites the row.
+        commit. Returns the new content, or ``None`` when the row is left
+        untouched: it lacks the ``custom_chunks`` marker, or a chunk of the
+        set cannot be read. In the second case the stored row may hold the
+        only remaining copy of that chunk's text, so it is kept, not
+        rewritten without it (logged as a warning); it then lags the chunk
+        set until a rewrite finds every row. A write a per-process buffer
+        kept raises ``IndexFlushError`` (see
+        ``_require_tracking_commit_landed``); if one lands late anyway, the
+        next patch or rollback rewrites the row.
         """
         full_doc = await self.full_docs.get_by_id(doc_id)
         if not is_custom_chunk_full_doc(full_doc):
             return None
         rows = await self.text_chunks.get_by_ids(chunk_ids) if chunk_ids else []
-        segments = [
-            row["content"]
-            for row in rows
-            if isinstance(row, dict) and isinstance(row.get("content"), str)
-        ]
+        if len(rows) != len(chunk_ids):
+            missing = list(chunk_ids)
+        else:
+            missing = [
+                chunk_id
+                for chunk_id, row in zip(chunk_ids, rows)
+                if not (isinstance(row, dict) and isinstance(row.get("content"), str))
+            ]
+        if missing:
+            logger.warning(
+                f"Kept full_docs of custom-chunk document {doc_id} unchanged: "
+                f"{len(missing)} chunk row(s) of its chunk set could not be read "
+                f"(e.g. {missing[0]}), and the stored content may hold their only "
+                "copy. It is rewritten once every chunk row is readable."
+            )
+            return None
+        segments = [row["content"] for row in rows]
         record = build_custom_chunk_full_doc(
             segments,
             full_doc.get("file_path") or "",

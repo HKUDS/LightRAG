@@ -408,15 +408,22 @@ async def test_repeating_committed_input_is_noop(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_patch_unions_chunks_and_anchors(tmp_path, monkeypatch):
+@pytest.mark.parametrize("base_drift", ["stale_row", "lost_chunk_row"])
+async def test_patch_unions_chunks_and_anchors(tmp_path, monkeypatch, base_drift):
+    """``stale_row``: a full_docs copy a per-process buffer landed late; the
+    patch rebuilds the row from the chunks, never from that content.
+    ``lost_chunk_row``: a committed chunk's text_chunks row is gone, so the
+    stored row may hold its only copy and is kept unchanged."""
     rag = await _build_rag(tmp_path)
     try:
         _fake_extraction(rag, monkeypatch)
         await rag.ainsert_custom_chunks("base", ["alice is here"], doc_id="doc-1")
-        # A stale full_docs copy (one a per-process buffer landed late): the
-        # patch rebuilds the row from the chunks, never from this content.
-        stale = await rag.full_docs.get_by_id("doc-1")
-        await rag.full_docs.upsert({"doc-1": {**stale, "content": "stale"}})
+        base_row = await rag.doc_status.get_by_id("doc-1")
+        if base_drift == "stale_row":
+            stale = await rag.full_docs.get_by_id("doc-1")
+            await rag.full_docs.upsert({"doc-1": {**stale, "content": "stale"}})
+        else:
+            await rag.text_chunks.delete([_chunk_id("doc-1", "alice is here")])
         await rag.ainsert_custom_chunks("base", ["bob is there"], doc_id="doc-1")
 
         row = await rag.doc_status.get_by_id("doc-1")
@@ -431,10 +438,15 @@ async def test_patch_unions_chunks_and_anchors(tmp_path, monkeypatch):
             "patch must union anchors, not overwrite the base document's"
         )
 
+        full_doc = await rag.full_docs.get_by_id("doc-1")
+        if base_drift == "lost_chunk_row":
+            assert full_doc["content"] == "alice is here"
+            assert row["content_hash"] == base_row["content_hash"]
+            return
+
         # full_docs holds the committed chunk set and the doc_status content
         # fields describe it.
         expected = _joined("alice is here", "bob is there")
-        full_doc = await rag.full_docs.get_by_id("doc-1")
         assert full_doc["content"] == expected
         assert full_doc["parse_format"] == FULL_DOCS_FORMAT_CUSTOM_CHUNKS
         assert row["content_length"] == len(expected)
