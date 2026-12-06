@@ -2207,18 +2207,33 @@ def demote_strong_body_headings(
     last_surviving: dict[tuple, _SeriesTail] = {}
     seen_upto = 0
     for pos in sorted(demote):
-        for q in range(seen_upto, pos):
+        # Up to and including the root: a heading at a scope's depth or
+        # shallower closes it. A demoted one does so only as a peer of the
+        # opener (same numbering class, like a demoted 三、 after 二、): the
+        # level of a demoted heading of another class is an artifact of its
+        # class ranking (a 第N条 body paragraph above 二、管理), not structure.
+        for q in range(seen_upto, pos + 1):
             d = decisions[q]
-            if not d.is_heading or d.level is None or q in demote:
+            if not d.is_heading or d.level is None:
+                continue
+            demoted = q in demote
+            for tail in last_surviving.values():
+                if (
+                    tail.opener is not None
+                    and d.level <= tail.opener.level
+                    and (not demoted or _same_numbering_class(d, tail.opener))
+                ):
+                    tail.opener = None
+            if demoted:
                 continue
             for tail in last_surviving.values():
                 if tail.level > d.level:
-                    tail.scope_reopened = True
+                    tail.opener = d
             if d.numbering is not None:
                 last_surviving[d.numbering.series_key()] = _SeriesTail(
                     _ordinal_key(d), d.level
                 )
-        seen_upto = max(seen_upto, pos)
+        seen_upto = max(seen_upto, pos + 1)
         parent = decisions[pos]
         if parent.level is None:
             continue
@@ -2302,9 +2317,19 @@ class _SeriesTail:
 
     ordinal: tuple[int, ...] | None
     level: int
-    # A shallower surviving heading followed it: a new scope, so a restarted
-    # list there is a new list rather than the demoted parent's own.
-    scope_reopened: bool = False
+    # A shallower surviving heading that followed it and whose scope is still
+    # open: a restarted list there is a new list rather than the demoted
+    # parent's own.
+    opener: HeadingDecision | None = None
+
+
+def _same_numbering_class(a: HeadingDecision, b: HeadingDecision) -> bool:
+    """Both numbered with the same styleKey."""
+    return (
+        a.numbering is not None
+        and b.numbering is not None
+        and a.numbering.style_key == b.numbering.style_key
+    )
 
 
 def _ordinal_key(d: HeadingDecision) -> tuple[int, ...] | None:
@@ -2326,16 +2351,17 @@ def _continues_surviving_series(
 ) -> bool:
     """True when ``child`` continues a series whose last surviving heading
     precedes the scan root: same series key, and a strictly higher ordinal
-    or a scope reopened by a shallower surviving heading since (每章 restarts
-    its 1./2. after the chapter heading). A restart with no such heading in
-    between (a second （一） under a demoted 二、) is the demoted parent's own
+    or a scope reopened by a shallower surviving heading that still encloses
+    the child (每章 restarts its 1./2. after the chapter heading). A restart
+    with no such heading in between (a second （一） under a demoted 二、, or
+    under a demoted 三、 that closed 二、's scope) is the demoted parent's own
     list; an unparseable ordinal is never a continuation."""
     if child.numbering is None:
         return False
     tail = last_surviving.get(child.numbering.series_key())
     if tail is None:
         return False
-    if tail.scope_reopened:
+    if tail.opener is not None:
         return True
     own = _ordinal_key(child)
     return tail.ordinal is not None and own is not None and own > tail.ordinal

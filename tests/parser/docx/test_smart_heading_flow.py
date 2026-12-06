@@ -422,40 +422,75 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
         ),
         pytest.param(
             # The demoted 二、 restarts the （一） list 一、 used: a restart is
-            # the parent's own list, so it cascades; 三、 onwards survive. A
-            # same-level heading in between (1. 说明) opens no new scope.
+            # the parent's own list, so it cascades; 三、 onwards survive.
             [
                 _hd(0, "一、总则", 1),
                 _hd(1, "（一）目的", 2, all_bold=True),
                 _hd(2, "（二）范围", 2, all_bold=True),
-                _hd(3, "1. 说明", 2, all_bold=True),
-                _hd(4, "二、申报程序如下。", 1),
-                _hd(5, "（一）材料", 2, all_bold=True),
-                _hd(6, "（二）审核", 2, all_bold=True),
-                _hd(7, "三、管理", 1),
-                _hd(8, "四、监督", 1),
-                _hd(9, "五、附则", 1),
-                _hd(10, "六、施行", 1),
+                _hd(3, "二、申报程序如下。", 1),
+                _hd(4, "（一）材料", 2, all_bold=True),
+                _hd(5, "（二）审核", 2, all_bold=True),
+                _hd(6, "三、管理", 1),
+                _hd(7, "四、监督", 1),
+                _hd(8, "五、附则", 1),
+                _hd(9, "六、施行", 1),
             ],
-            [1, 2, 2, 2, None, None, None, 1, 1, 1, 1],
+            [1, 2, 2, None, None, None, 1, 1, 1, 1],
             None,
             id="restarted-series-cascades",
         ),
         pytest.param(
             # A restart after a surviving chapter heading is that chapter's
-            # new list, not the demoted clause's: 1. 职责 is kept.
+            # new list, not the demoted clause's: 1. 职责 is kept. The clause
+            # ranks above the chapters (the pipeline's layout), yet as a
+            # demoted heading of another class it does not close 二、's scope.
             [
-                _hd(0, "一、总则", 1),
-                _hd(1, "1. 目的", 2, all_bold=True),
-                _hd(2, "2. 范围", 2, all_bold=True),
-                _hd(3, "二、管理", 1),
-                _hd(4, _CLAUSE_A, 2),
+                _hd(0, "一、总则", 2, all_bold=True),
+                _hd(1, "1. 目的", 3, all_bold=True),
+                _hd(2, "2. 范围", 3, all_bold=True),
+                _hd(3, "二、管理", 2, all_bold=True),
+                _hd(4, _CLAUSE_A, 1),
                 _hd(5, "1. 职责", 3, all_bold=True),
-                _hd(6, "三、附则", 1),
+                _hd(6, "三、附则", 2, all_bold=True),
             ],
-            [1, 2, 2, 1, None, 3, 1],
+            [1, 2, 2, 1, None, 2, 1],
             None,
             id="restart-in-reopened-scope-kept",
+        ),
+        pytest.param(
+            # 二、 reopens the scope, but the demoted 三、 at its depth closes
+            # it again: 三、's restarted list is its own and cascades.
+            [
+                _hd(0, "一、总则", 1),
+                _hd(1, "（一）目的", 2, all_bold=True),
+                _hd(2, "（二）范围", 2, all_bold=True),
+                _hd(3, "二、管理", 1),
+                _hd(4, "三、申报程序如下。", 1),
+                _hd(5, "（一）材料", 2, all_bold=True),
+                _hd(6, "（二）审核", 2, all_bold=True),
+                _hd(7, "四、监督", 1),
+                _hd(8, "五、附则", 1),
+                _hd(9, "六、施行", 1),
+            ],
+            [1, 2, 2, 1, None, None, None, 1, 1, 1],
+            None,
+            id="reopened-scope-closed-by-demoted-peer",
+        ),
+        pytest.param(
+            # Only a shallower heading reopens the scope: 1. 说明 sits at
+            # （二）'s own depth, so the restart under the clause cascades.
+            [
+                _hd(0, "一、总则", 1),
+                _hd(1, "（一）目的", 2, all_bold=True),
+                _hd(2, "（二）范围", 2, all_bold=True),
+                _hd(3, "1. 说明", 2, all_bold=True),
+                _hd(4, _CLAUSE_A, 3),
+                _hd(5, "（一）材料", 4, all_bold=True),
+                _hd(6, "二、管理", 1),
+            ],
+            [1, 2, 2, 2, None, None, 1],
+            None,
+            id="same-level-heading-opens-no-scope",
         ),
         pytest.param(
             # 1.2 continues 1.1 by its full multilevel number (the leading 1
