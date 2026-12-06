@@ -5,9 +5,8 @@ the three ingestion routes admission cares about — so an operator could set it
 watch ``/documents/text`` reject an oversized body in milliseconds, and still
 have ``/api/chat`` accept the same body and stall the process on it.
 
-These tests drive the raw ASGI callable rather than a TestClient because the
-property that matters is *whether ``receive()`` was called at all*, which a
-client-level test cannot observe.
+Most tests drive the raw ASGI callable to observe whether ``receive()`` was
+called at all. A TestClient also checks FastAPI's JSON body parsing path.
 """
 
 from __future__ import annotations
@@ -18,6 +17,8 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from fastapi import FastAPI, Request
+from fastapi.testclient import TestClient
 
 _original_argv = sys.argv[:]
 sys.argv = [sys.argv[0]]
@@ -25,6 +26,7 @@ _body_limit_mod = importlib.import_module("lightrag.api.body_limit_middleware")
 _admission_mod = importlib.import_module("lightrag.api.admission_middleware")
 _shared_storage = importlib.import_module("lightrag.kg.shared_storage")
 _utils_api = importlib.import_module("lightrag.api.utils_api")
+_ollama_api = importlib.import_module("lightrag.api.routers.ollama_api")
 sys.argv = _original_argv
 
 BodyLimitMiddleware = _body_limit_mod.BodyLimitMiddleware
@@ -128,7 +130,7 @@ async def test_oversized_declared_length_is_refused_before_the_body():
     assert app.completed is False
 
 
-async def test_understated_length_is_still_cut_off_mid_stream():
+async def test_understated_length_is_still_cut_off_mid_stream(lightrag_log_records):
     """Content-Length is a hint, not the protection.
 
     A body that keeps coming is stopped by the counting wrapper, and nothing was
@@ -148,6 +150,59 @@ async def test_understated_length_is_still_cut_off_mid_stream():
     # body and the stream was not drained past the ceiling.
     assert app.completed is False
     assert recorder.delivered == 2
+    assert [
+        r.getMessage() for r in lightrag_log_records if r.levelname == "WARNING"
+    ] == [
+        "Rejected /api/chat: request body exceeded the "
+        "150-byte ceiling for this route after 200 bytes"
+    ]
+
+
+async def _parsed_by_fastapi(data: dict):
+    return data
+
+
+async def _parsed_by_ollama_helper(raw: Request):
+    return await _ollama_api.parse_request_body(raw, _ollama_api.OllamaChatRequest)
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        pytest.param(_parsed_by_fastapi, id="fastapi-body-parsing"),
+        pytest.param(_parsed_by_ollama_helper, id="ollama-parse_request_body"),
+    ],
+)
+def test_streamed_json_body_over_limit_returns_413(endpoint, lightrag_log_records):
+    """A streamed body over the limit is a 413 whoever reads it.
+
+    test_understated_length_is_still_cut_off_mid_stream drives a raw ASGI app,
+    so it cannot see a FastAPI route relabel the exception: FastAPI's own body
+    parsing turns non-HTTPException errors into a 400, and so does the
+    ``except Exception`` in the Ollama routes' ``parse_request_body``.
+    """
+    app = FastAPI()
+    app.post("/query")(endpoint)
+
+    with TestClient(_mw(app, default_limit=8)) as client:
+        response = client.post(
+            "/query",
+            content=iter([b"{", b" " * 20, b"}"]),
+            headers={"content-type": "application/json"},
+        )
+
+    assert "content-length" not in response.request.headers
+    assert response.status_code == 413
+    assert response.json() == {
+        "detail": "Request body too large. This endpoint accepts at most 8 bytes."
+    }
+    warnings = [
+        r.getMessage() for r in lightrag_log_records if r.levelname == "WARNING"
+    ]
+    assert warnings == [
+        "Rejected /query: request body exceeded the "
+        "8-byte ceiling for this route after 22 bytes"
+    ]
 
 
 async def test_body_within_the_limit_streams_through_untouched():
@@ -286,9 +341,11 @@ async def test_mid_body_413_still_releases_the_admission_reservation(_open_auth)
     """Stacked exactly as production stacks them: body limit outside admission.
 
     BodyLimitExceeded is raised from a receive() wrapper installed by the outer
-    middleware and travels up through admission's finally block, which is what
-    returns the reservation. If admission ever stops wrapping its downstream call
-    in try/finally, this leaks a capacity slot per oversized upload.
+    middleware. Here (a raw ASGI app) it travels up through admission's finally
+    block; behind a FastAPI route the 413 is answered inside and the call
+    returns normally. Either way that finally block returns the reservation. If
+    admission ever stops wrapping its downstream call in try/finally, this leaks
+    a capacity slot per oversized upload.
     """
     rag = await _rag(capacity=10)
     app = _BodyReader()

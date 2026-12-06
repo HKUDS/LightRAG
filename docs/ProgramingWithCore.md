@@ -97,7 +97,7 @@ Notes:
 | **enable_llm_cache_for_entity_extract** | `bool` | If `TRUE`, stores LLM results in cache for entity extraction; Good for beginners to debug your application | `TRUE` |
 | **enable_relation_candidate_limit** | `bool` | Bound the relations local retrieval reads from the graph storage. See [Relation candidate limit](#relation-candidate-limit) | `True` (configured by env var ENABLE_RELATION_CANDIDATE_LIMIT) |
 | **addon_params** | `dict` | Runtime knobs for extraction prompts and chunking. See [addon_params](#addon_params). | Env-backed defaults from `SUMMARY_LANGUAGE`, `ENTITY_TYPE_PROMPT_FILE`, and `CHUNK_*` |
-| **embedding_cache_config** | `dict` | Configuration for question-answer caching. Contains three parameters: `enabled`: Boolean value to enable/disable cache lookup functionality. When enabled, the system will check cached responses before generating new answers. `similarity_threshold`: Float value (0-1), similarity threshold. When a new question's similarity with a cached question exceeds this threshold, the cached answer will be returned directly without calling the LLM. `use_llm_check`: Boolean value to enable/disable LLM similarity verification. When enabled, LLM will be used as a secondary check to verify the similarity between questions before returning cached answers. | Default: `{"enabled": False, "similarity_threshold": 0.95, "use_llm_check": False}` |
+| **embedding_cache_config** | `dict` | Deprecated and has no effect: the similarity-based answer cache it configured was removed. Accepted only for compatibility; `"enabled": True` emits a `UserWarning`. LLM response caching is controlled by `enable_llm_cache`. | Default: `{"enabled": False, "similarity_threshold": 0.95, "use_llm_check": False}` |
 
 
 ## addon_params

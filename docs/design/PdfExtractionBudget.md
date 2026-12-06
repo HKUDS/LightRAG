@@ -86,8 +86,9 @@ Each extraction holds one thread of the caller (`LegacyParser` uses
 - **How many children.** At most `MAX_PARALLEL_PARSE_NATIVE` (default 5) per
   server process. The pipeline's native parse pool, which the legacy engine
   shares, already runs that many documents at a time, but only per pipeline
-  run. `_child_slot` in `pdf_budget.py` enforces the same number for the whole
-  process, read from the environment: several LightRAG instances, a caller's
+  run. `child_slot` in `lightrag/parser/child_slots.py` enforces the same
+  number for the whole process, read from the environment, and shares it with
+  SVG rasterization ([SvgRasterizationBudget.md](SvgRasterizationBudget.md)): several LightRAG instances, a caller's
   own threads and children left over from a cancelled run all count against
   it. A call that finds no free slot waits in its thread. Measured on a real
   server: 20 PDFs uploaded at once ran in 5 children at a time.

@@ -2592,7 +2592,7 @@ class PostgreSQLDB:
                 )
 
     async def _migrate_field_lengths(self):
-        """Migrate database field lengths: entity_name, source_id, target_id, and file_path"""
+        """Migrate database field lengths: entity_name, source_id, target_id, file_path and the relation tracking id"""
         # Define the field changes needed
         field_migrations = [
             {
@@ -2629,6 +2629,16 @@ class PostgreSQLDB:
                 "old_type": "character varying(256)",
                 "new_type": "TEXT",
                 "description": "file_path to TEXT NULL",
+            },
+            {
+                # A relation tracking key is "<src><SEP><tgt>": two entity names
+                # of up to DEFAULT_ENTITY_NAME_MAX_LENGTH characters each, so
+                # up to 517 characters -- more than the original VARCHAR(512).
+                "table": "LIGHTRAG_RELATION_CHUNKS",
+                "column": "id",
+                "old_type": "character varying(512)",
+                "new_type": "VARCHAR(1024)",
+                "description": "id from 512 to 1024",
             },
         ]
 
@@ -2705,6 +2715,12 @@ class PostgreSQLDB:
                         and current_type == "character varying"
                     ):
                         needs_migration = True
+                    elif (
+                        migration["column"] == "id"
+                        and current_length is not None
+                        and current_length < 1024
+                    ):
+                        needs_migration = True
 
                     if needs_migration:
                         logger.info(
@@ -2775,10 +2791,22 @@ class PostgreSQLDB:
             if not await self.check_table_exists(k):
                 try:
                     logger.info(f"PostgreSQL, Try Creating table {k} in database")
-                    await self.execute(v["ddl"])
-                    logger.info(
-                        f"PostgreSQL, Creation success table {k} in PostgreSQL database"
-                    )
+                    # Another process may create it between the probe and here
+                    # (two instances first-starting on one database);
+                    # PostgreSQL then raises 23505 on pg_type, not 42P07.
+                    # ignore_if_exists also swallows 3F000, which a search_path
+                    # naming no existing schema raises, so the outcome is
+                    # decided by probing again, not by the absence of an error.
+                    # The index creation below is not fenced: a lost race there
+                    # logs an error and goes on, the index being present.
+                    await self.execute(v["ddl"], ignore_if_exists=True)
+                    if not await self.check_table_exists(k):
+                        raise PostgresSchemaProvisioningError(
+                            f"PostgreSQL, table {k} does not exist after "
+                            "CREATE TABLE; check that the connection's "
+                            "search_path names an existing schema"
+                        )
+                    logger.info(f"PostgreSQL, table {k} is present in database")
                 except Exception as e:
                     logger.error(
                         f"PostgreSQL, Failed to create table {k} in database, Please verify the connection with PostgreSQL database, Got: {e}"
@@ -10771,7 +10799,7 @@ TABLES = {
     },
     "LIGHTRAG_RELATION_CHUNKS": {
         "ddl": """CREATE TABLE LIGHTRAG_RELATION_CHUNKS (
-                    id VARCHAR(512),
+                    id VARCHAR(1024),
                     workspace VARCHAR(255),
                     chunk_ids JSONB,
                     count INTEGER,

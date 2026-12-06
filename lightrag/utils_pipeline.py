@@ -152,6 +152,21 @@ def apply_trusted_sentence_split_regex(
     return sanitized
 
 
+def document_text_bytes_over_limit(text: str, limit: int) -> int | None:
+    """Return the UTF-8 size of ``text`` when it exceeds ``limit``, else ``None``.
+
+    A non-positive ``limit`` disables the check. The character count brackets
+    the byte count (one to four bytes per character), so most texts are decided
+    without encoding them.
+    """
+    if limit <= 0 or len(text) * 4 <= limit:
+        return None
+    if len(text) > limit:
+        return len(text.encode("utf-8", "surrogatepass"))
+    size = len(text.encode("utf-8", "surrogatepass"))
+    return size if size > limit else None
+
+
 def build_chunks_dict_from_chunking_result(
     chunking_result: list[dict[str, Any]],
     *,
