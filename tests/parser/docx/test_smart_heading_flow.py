@@ -344,14 +344,19 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
         pytest.param(
             # The same with the L2 ancestor demoted by its own evidence: the
             # clause's scan still records it as demoted, so L1 is closed too.
+            # 第二款 then scans 2. 目的 again, after the outer scan cascaded
+            # 3. 程序 and ended the run: the outer scan's verdict stands, for
+            # 2. 目的 and for the sub-item it parents.
             [
                 _hd(0, "1. 概述", 3, all_bold=True),
                 _hd(1, _CLAUSE_A, 1),
                 _hd(2, "第二款 申报程序如下。", 2),
                 _hd(3, "2. 目的", 3, all_bold=True),
-                _hd(4, _CLAUSE_B, 1),
+                _hd(4, "（一）细则", 4),
+                _hd(5, "3. 程序", 3),
+                _hd(6, _CLAUSE_B, 1),
             ],
-            [1, None, None, 1, None],
+            [1, None, None, 1, 2, None, None],
             None,
             id="every-vacated-ancestor-level-closed-own-hit",
         ),

@@ -2268,6 +2268,12 @@ def demote_strong_body_headings(
                 _mark_series_broken(child, last_surviving)
                 path.append((child, True))
                 continue
+            if cpos in spared:
+                # Kept by an enclosing root's scan, which saw every demoted
+                # heading this one sees. Its verdict stands: the series
+                # state has since moved past this child.
+                path.append((child, False))
+                continue
             # A heading of a demoted ancestor's numbering family is that
             # ancestor's own structure, even below a kept heading.
             if not any(_same_numbering_class(child, a) for a in demoted_above):
@@ -2291,9 +2297,7 @@ def demote_strong_body_headings(
                 )
             path.append((child, True))
 
-    # A kept child is never cascaded by a later root: every root between the
-    # scan root and the child is on the ancestor stack of the earlier scan,
-    # which is the stricter of the two.
+    # A kept child is never cascaded by a later root: the scan skips it.
     vacated: set[int] = set()
     for cpos, ancestor_levels in spared.items():
         decisions[cpos].note("subtree_spared_independent_series")
