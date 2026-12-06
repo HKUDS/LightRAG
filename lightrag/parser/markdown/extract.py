@@ -29,7 +29,8 @@ inline ``![alt](src)`` images, and HTML ``<table>`` blocks. Escaped pipes
 ``\\![`` and an image inside a single-line inline code span stay literal
 text. Reference-style images, nested tables, setext headings and
 list/quote-nested structures are left as verbatim text rather than
-misrecognised.
+misrecognised. An ATX heading may be indented by up to three spaces, except
+while a list may be open: there an indented ``#`` line stays text.
 """
 
 from __future__ import annotations
@@ -88,6 +89,9 @@ _DELIMITER_ROW_RE = re.compile(
 # A single delimiter cell (after splitting on ``|``): ``---`` with optional
 # ``:`` alignment markers, nothing else.
 _DELIMITER_CELL_RE = re.compile(r"^:?-+:?$")
+# A list item marker (``-``, ``+``, ``*``, ``1.`` or ``1)``) at most three
+# columns deep, followed by a space, a tab or the end of the line.
+_LIST_ITEM_RE = re.compile(r"^ {0,3}(?:[-+*]|[0-9]{1,9}[.)])(?:[ \t]|$)")
 
 
 def table_marker(ref: str) -> str:
@@ -769,6 +773,14 @@ def extract_markdown(
     n = len(lines)
     i = 0
     fence: tuple[str, int, int] | None = None  # (char, length, indent columns)
+    # Whether a list may still be open. An indented ``#`` line inside a list
+    # item is list-nested content, left as text; telling it from an indented
+    # top-level heading would need list parsing, so while a list may be open
+    # every indented ``#`` line stays text, as it did before indented headings
+    # were read. The list counts as closed only at a column-0 heading, or at a
+    # column-0 line after a blank line (without one it can be a lazy
+    # continuation of the item's paragraph).
+    in_list = False
     while i < n:
         line = lines[i]
         stripped = line.strip()
@@ -808,7 +820,11 @@ def extract_markdown(
 
         # --- ATX heading ---------------------------------------------------
         heading_match = _HEADING_RE.match(line)
-        if heading_match:
+        if _LIST_ITEM_RE.match(line):
+            in_list = True
+        elif line[:1].strip() and (heading_match or i == 0 or not lines[i - 1].strip()):
+            in_list = False
+        if heading_match and not (in_list and line[:1] == " "):
             level = len(heading_match.group(1))
             raw = heading_match.group(2)
             clean = _clean_heading(raw)

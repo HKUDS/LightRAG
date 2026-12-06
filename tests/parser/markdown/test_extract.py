@@ -228,6 +228,41 @@ def test_headings_split_blocks_and_track_parents(indent):
     assert "    # not a heading" in ex.blocks[1]["content"]
 
 
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        # An indented ``#`` line inside a list item is list-nested text, and
+        # the paragraph after the list stays under the outer heading.
+        pytest.param(
+            "- item\n\n  # Nested\n\nTail\n", [("Main", [])], id="item-after-blank"
+        ),
+        # A column-0 line right after an item can be a lazy continuation of
+        # its paragraph, so the list stays open.
+        pytest.param(
+            "1. step\nlazy line\n   # comment\n", [("Main", [])], id="lazy-continuation"
+        ),
+        # A column-0 paragraph after a blank line closes the list.
+        pytest.param(
+            "- item\n\nAfter the list.\n  ## Next\nbody\n",
+            [("Main", []), ("Next", ["Main"])],
+            id="closed-by-paragraph",
+        ),
+        # A column-0 heading closes the list without a blank line.
+        pytest.param(
+            "- item\n## Sub\n  ### Deep\nbody\n",
+            [("Main", []), ("Sub", ["Main"]), ("Deep", ["Main", "Sub"])],
+            id="closed-by-heading",
+        ),
+    ],
+)
+def test_indented_heading_inside_a_list_stays_text(body, expected):
+    ex = _extract(f"# Main\n\n{body}")
+    assert [(b["heading"], b["parent_headings"]) for b in ex.blocks] == expected
+    # Every source line survives in some block's content.
+    content = "\n".join(b["content"] for b in ex.blocks)
+    assert all(line.strip() in content for line in body.splitlines())
+
+
 def test_skipped_heading_levels_keep_same_level_headings_as_siblings():
     ex = _extract("# A\n### B\n### C")
     summary = [(b["heading"], b["parent_headings"]) for b in ex.blocks]
