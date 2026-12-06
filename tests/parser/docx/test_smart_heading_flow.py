@@ -484,6 +484,22 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
             id="restart-with-own-hit-first-item-cascades",
         ),
         pytest.param(
+            # The same when that first item sits outside the clause, as a
+            # scan root of its own: 2. 审核 under the clause is its list's
+            # remainder, although 二、 reopened the scope before it.
+            [
+                _hd(0, "一、总则", 1),
+                _hd(1, "1. 目的", 2, all_bold=True),
+                _hd(2, "二、管理", 1),
+                _hd(3, "1. 材料如下。", 2, all_bold=True),
+                _hd(4, _CLAUSE_A, 1),
+                _hd(5, "2. 审核", 2, all_bold=True),
+            ],
+            [1, 2, 1, None, None, None],
+            None,
+            id="restart-with-hit-first-item-before-clause-cascades",
+        ),
+        pytest.param(
             # A restart after a surviving chapter heading is that chapter's
             # new list, not the demoted clause's: 1. 职责 is kept. The clause
             # ranks above the chapters (the pipeline's layout), yet as a

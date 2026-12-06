@@ -2226,6 +2226,7 @@ def demote_strong_body_headings(
                 ):
                     tail.opener = None
             if demoted:
+                _mark_series_broken(d, last_surviving)
                 continue
             for tail in last_surviving.values():
                 if tail.level > d.level:
@@ -2325,7 +2326,7 @@ class _SeriesTail:
     # open: a restarted list there is a new list rather than the demoted
     # parent's own.
     opener: HeadingDecision | None = None
-    # A member of the series was demoted under a scan root after it: what
+    # A member of the series was demoted after it: what
     # follows is that demoted list's remainder (（三） after a demoted,
     # restarted （一）/（二）), not a continuation of this heading, even in a
     # reopened scope; only a later opener clears it.
@@ -2382,9 +2383,9 @@ def _continues_surviving_series(
 def _mark_series_broken(
     d: HeadingDecision, last_surviving: dict[tuple, _SeriesTail]
 ) -> None:
-    """A member demoted inside a scan, cascaded there or by its own evidence,
-    ends the run its series' last surviving heading began, for the rest of
-    that scan and for later roots."""
+    """A demoted member, wherever it sits (a scan root, a hit inside a scan
+    or a heading cascaded there), ends the run its series' last surviving
+    heading began, until a later opener starts a new one."""
     if d.numbering is None:
         return
     tail = last_surviving.get(d.numbering.series_key())
