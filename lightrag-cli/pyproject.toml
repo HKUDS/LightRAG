@@ -28,8 +28,14 @@ dependencies = [
     "aiohttp",
 ]
 
+[project.optional-dependencies]
+mcp = [
+    "mcp>=2.0,<3",
+]
+
 [project.scripts]
 lightrag = "lightrag_cli.cli:main"
+lightrag-mcp = "lightrag_cli.mcp_server:main"
 
 [project.urls]
 Homepage = "https://github.com/HKUDS/LightRAG"
