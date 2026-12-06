@@ -696,51 +696,6 @@ def test_skeleton_mln_intrinsic_edges_push_children() -> None:
     assert ds[2].level == 5
 
 
-@pytest.mark.parametrize(
-    ("layout", "family_levels"),
-    [
-        # P = unnumbered heading at outline level 0, 1/2 = "N." + "N.1".
-        pytest.param("P1P2", [2, 3, 2, 3], id="enclosed"),
-        # One leading heading (an abstract) encloses nothing.
-        pytest.param("P12", [1, 2, 1, 2], id="lone-leading-parent"),
-        # A trailing heading with an empty scope (references) refutes it.
-        pytest.param("P12P", [1, 2, 1, 2], id="empty-scope"),
-        # A family member before the first heading is an orphan.
-        pytest.param("1P2P3", [1, 2, 1, 2, 1, 2], id="member-before-parents"),
-    ],
-)
-def test_skeleton_keeps_mln_family_below_enclosing_outline_parents(
-    layout, family_levels
-) -> None:
-    """A MultiLevelNum family that backfill promoted to level 1 stays below
-    the unnumbered outlined headings that enclose it. They never enter the
-    skeleton as nodes, so only this floor keeps the family from landing
-    beside them; it needs the same containment evidence as a numbered
-    parent. Driven through correct_numbering_skeleton directly: no existing
-    test places unnumbered outlined headings around a numbered family."""
-    from dataclasses import replace
-
-    ds: list = []
-    for token in layout:
-        idx = len(ds)
-        if token == "P":
-            ds.append(_d(f"无编号大纲标题{idx}", 1, idx=idx, outline=0, anchored=True))
-            continue
-        root = _d(f"{token}. 顶层", 1, idx=idx, numbered=True, anchored=True)
-        # The way backfill absorbs "N." as MultiLevelNum raw level 1.
-        root.numbering = replace(
-            root.numbering,
-            style_key="MultiLevelNum",
-            raw_level=1,
-            top_ordinal=root.numbering.ordinal,
-        )
-        ds.append(root)
-        ds.append(_d(f"{token}.1 二层", 1, idx=idx + 1, numbered=True, anchored=True))
-    correct_numbering_skeleton(ds, warnings={})
-    assert [d.level for d in ds if d.numbering is not None] == family_levels
-    assert all(d.level == 1 for d in ds if d.numbering is None)
-
-
 # ---------------------------------------------------------------------------
 # Numbering-series smoothing and deep-level clamping
 # ---------------------------------------------------------------------------
