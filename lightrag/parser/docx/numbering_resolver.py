@@ -4,6 +4,7 @@ ABOUTME: Resolves automatic numbering labels from DOCX documents
 ABOUTME: Parses numbering.xml and computes rendered number strings
 """
 
+import re
 import zipfile
 from defusedxml import ElementTree as ET
 from typing import Dict
@@ -13,6 +14,9 @@ from lightrag.utils import logger
 from .ooxml import is_on
 
 NSMAP = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+
+#: lvlText of a dotted compound label once its empty placeholders are gone.
+_DOTTED_COMPOUND_TEMPLATE = re.compile(r"\s*%[1-9](?:\.%[1-9])+\.?\s*")
 
 
 def _parse_lvl_restart(lvl, ilvl: int) -> tuple[int | None, bool]:
@@ -263,7 +267,8 @@ class NumberingResolver:
         self.last_label_format: str | None = None
         # The label as smart heading reads it: SHADOW_DECIMAL_FORMATS
         # placeholders in decimal, a dotted SHADOW_LETTER_FORMATS label in
-        # lowerLetter. None when no placeholder was shadowed. Reset with
+        # lowerLetter, and a compound label with any non-decimal placeholder
+        # all in decimal. None when no placeholder was shadowed. Reset with
         # last_label_format.
         self.last_shadow_label: str | None = None
         # (abstractNumId, level) of the placeholder a SHADOW_LETTER_FORMATS
@@ -782,6 +787,12 @@ class NumberingResolver:
             shadow = lvl_text
             shadowed = False
             letter_source: tuple[str, int] | None = None
+            # The all-decimal rendering, for a mixed compound label (below),
+            # and the template less its empty placeholders.
+            decimal_shadow = lvl_text
+            rendered_template = lvl_text
+            rendered = 0
+            non_decimal = False
             current_is_lgl = levels[ilvl].get("isLgl", False)
             # numFmt of the leftmost placeholder that actually substituted a
             # NON-EMPTY token, by its position in the ORIGINAL template
@@ -794,6 +805,8 @@ class NumberingResolver:
                     # A level Word hides renders empty in deeper templates.
                     result = result.replace(f"%{i + 1}", "")
                     shadow = shadow.replace(f"%{i + 1}", "")
+                    decimal_shadow = decimal_shadow.replace(f"%{i + 1}", "")
+                    rendered_template = rendered_template.replace(f"%{i + 1}", "")
                 elif i in levels and i in self.counters.get(num_id, {}):
                     num_fmt = levels[i]["numFmt"]
                     if current_is_lgl and i < ilvl:
@@ -830,6 +843,29 @@ class NumberingResolver:
                     else:
                         shadow = shadow.replace(placeholder, formatted)
                     result = result.replace(placeholder, formatted)
+                    if formatted and pos != -1:
+                        rendered += 1
+                        non_decimal = non_decimal or formatted != str(count)
+                        decimal_shadow = decimal_shadow.replace(placeholder, str(count))
+                    else:
+                        decimal_shadow = decimal_shadow.replace(placeholder, "")
+                        rendered_template = rendered_template.replace(placeholder, "")
+
+            # A dotted compound label (two or more rendered placeholders
+            # joined by ".") with any non-decimal one is shadowed all in
+            # decimal: 1.가 / 1.a / 一.2 / I.1 then read as multi-level
+            # numbers instead of as their leading token, which takes them
+            # for the parent level's own label. A compound cannot collide
+            # with its parent, so decimal is safe for letters too. Other
+            # joiners stay as they are: 一、一 or A 1 in decimal would read
+            # as a single number, the parent's count.
+            if (
+                rendered >= 2
+                and non_decimal
+                and _DOTTED_COMPOUND_TEMPLATE.fullmatch(rendered_template)
+            ):
+                shadowed = True
+                shadow = decimal_shadow
 
             # An empty render carries no token to attribute a format to.
             self.last_label_format = leading_fmt if result else None

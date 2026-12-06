@@ -581,15 +581,45 @@ def test_provenance_is_none_when_nothing_renders() -> None:
             ("CnChapter", 10),
             id="unit-bearing",
         ),
-        # Only shadowed placeholders change: a leading letter keeps its text.
+        # A compound label with any non-decimal placeholder shadows every
+        # placeholder in decimal: it cannot collide with its parent, and
+        # Word's 1.나 / 1.b / 一.2 otherwise read as the parent's leading
+        # token.
         pytest.param(
             ("lowerLetter", "koreanDigital"),
             (2, 10),
             "%1.%2",
             "b.일영",
-            "b.10",
-            ("EnAlpha", 2),
-            id="leading-token-not-shadowed",
+            "2.10",
+            ("MultiLevelNum", None),
+            id="compound-letter-parent",
+        ),
+        pytest.param(
+            ("decimal", "ganada"),
+            (1, 2),
+            "%1.%2",
+            "1.나",
+            "1.2",
+            ("MultiLevelNum", None),
+            id="compound-hangul-letter-child",
+        ),
+        pytest.param(
+            ("decimal", "lowerLetter"),
+            (1, 2),
+            "%1.%2.",
+            "1.b.",
+            "1.2.",
+            ("MultiLevelNum", None),
+            id="compound-latin-letter-child",
+        ),
+        pytest.param(
+            ("chineseCounting", "decimal"),
+            (1, 2),
+            "%1.%2",
+            "一.2",
+            "1.2",
+            ("MultiLevelNum", None),
+            id="compound-counting-parent",
         ),
         # A hidden level renders empty in the shadow as in Word's label.
         pytest.param(
@@ -603,7 +633,56 @@ def test_provenance_is_none_when_nothing_renders() -> None:
         ),
         # No shadowed placeholder: no shadow at all.
         pytest.param(
-            ("decimal", "ganada"), (1, 2), "%1.%2", "1.나", None, None, id="no-shadow"
+            ("decimal", "decimal"), (1, 2), "%1.%2", "1.2", None, None, id="no-shadow"
+        ),
+        pytest.param(
+            ("decimal", "lowerLetter"),
+            (1, 2),
+            "%2.",
+            "b.",
+            None,
+            None,
+            id="single-letter",
+        ),
+        # Only placeholders that render count toward a compound: a hidden or
+        # "none" middle level leaves 1..b, and a level the abstractNum does
+        # not define leaves its placeholder as literal text.
+        pytest.param(
+            ("decimal", "hidden", "lowerLetter"),
+            (1, 1, 2),
+            "%1.%2.%3",
+            "1..b",
+            None,
+            None,
+            id="compound-hidden-middle",
+        ),
+        pytest.param(
+            ("decimal", "none", "lowerLetter"),
+            (1, 1, 2),
+            "%1.%2.%3",
+            "1..b",
+            None,
+            None,
+            id="compound-empty-middle",
+        ),
+        pytest.param(
+            ("missing", "lowerLetter"),
+            (1, 2),
+            "%1.%2",
+            "%1.b",
+            None,
+            None,
+            id="compound-undefined-level",
+        ),
+        # Only a dotted compound: 一、二 in decimal would read as EnNum 1.
+        pytest.param(
+            ("chineseCounting", "chineseCounting"),
+            (1, 2),
+            "%1、%2",
+            "一、二",
+            None,
+            None,
+            id="compound-not-dotted",
         ),
         # A dotted Hangul letter label reads as lowerLetter.
         pytest.param(
@@ -637,28 +716,26 @@ def test_shadow_label_classifies_like_the_decimal_fallback(
     """Shadowed placeholders render Word's label for the text and the
     smart pass's rendering beside it: decimal for SHADOW_DECIMAL_FORMATS
     across every template shape, lowerLetter for a dotted
-    SHADOW_LETTER_FORMATS label only. The carried numFmt stays the label's
-    own, as it was when these rendered decimal."""
-    hidden = fmts[0] == "hidden"
-    r = _bare_resolver(
-        {
-            0: {
-                "start": starts[0],
-                "numFmt": "decimal" if hidden else fmts[0],
-                "hidden": hidden,
-                "lvlText": "%1.",
-                "isLgl": False,
-            },
-            1: {
-                "start": starts[1],
-                "numFmt": fmts[1],
-                "lvlText": lvl_text,
-                "isLgl": False,
-            },
+    SHADOW_LETTER_FORMATS label only, and decimal for every placeholder of a
+    compound label with any non-decimal one. The carried numFmt stays the
+    label's own, as it was when these rendered decimal."""
+    last = len(fmts) - 1
+    levels = {
+        i: {
+            "start": start,
+            "numFmt": "decimal" if fmt == "hidden" else fmt,
+            "hidden": fmt == "hidden",
+            "lvlText": lvl_text if i == last else f"%{i + 1}.",
+            "isLgl": False,
         }
-    )
-    r.get_label(_para(num_id="100", ilvl=0))
-    assert r.get_label(_para(num_id="100", ilvl=1)) == label
+        for i, (fmt, start) in enumerate(zip(fmts, starts))
+        if fmt != "missing"
+    }
+    r = _bare_resolver(levels)
+    for i in range(last):
+        if i in levels:
+            r.get_label(_para(num_id="100", ilvl=i))
+    assert r.get_label(_para(num_id="100", ilvl=last)) == label
     assert r.last_shadow_label == shadow
     if shadow is None:
         return
