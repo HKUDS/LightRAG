@@ -22,7 +22,6 @@ from lightrag.parser.markdown.extract import (
     PREFACE_HEADING,
     ResolvedImage,
     _PAREN_SOURCE_MAX_CHARS,
-    _clean_heading,
     _has_unescaped_pipe,
     _replace_inline_images,
     _split_pipe_row,
@@ -1043,14 +1042,12 @@ def test_escape_check_on_a_shared_alt_end_scales_linearly():
             lambda n: "a | b\n" + " " * n + "\n",
             id="delimiter-row",
         ),
+        # Through both heading patterns: the match, then the closing-hash
+        # search over its text.
         pytest.param(
             lambda md: extract_markdown(md, image_resolver=_StubResolver()),
             lambda n: "# x" + " " * n + "x\n",
             id="heading",
-        ),
-        # The closing-hash search over heading text with no closing hashes.
-        pytest.param(
-            _clean_heading, lambda n: "x" + " " * n + "x", id="closing-hashes"
         ),
         pytest.param(_svg_length_px, lambda n: "1" * n + "!", id="svg-length"),
     ],
