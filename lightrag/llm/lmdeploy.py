@@ -14,7 +14,7 @@ from tenacity import (
     retry_if_exception,
 )
 
-from lightrag.utils import TruncatedResponse
+from lightrag.utils import TruncatedResponse, logger
 
 
 from functools import lru_cache
@@ -137,8 +137,6 @@ async def lmdeploy_model_if_cache(
             Default to be False, which means greedy decoding will be applied.
     """
     if enable_cot:
-        from lightrag.utils import logger
-
         logger.debug(
             "enable_cot=True is not supported for lmdeploy and will be ignored."
         )
@@ -165,6 +163,13 @@ async def lmdeploy_model_if_cache(
             stacklevel=2,
         )
     kwargs.pop("response_format", None)
+    # The query pipeline always passes `stream`, which GenerationConfig
+    # rejects. Streaming is not implemented here: complete without it.
+    if kwargs.pop("stream", None):
+        logger.warning(
+            "lmdeploy_model_if_cache: streaming is not supported by this "
+            "binding; completing the request without streaming"
+        )
     max_tokens = kwargs.pop("max_tokens", 512)
     max_new_tokens = kwargs.pop("max_new_tokens", max_tokens)
     tp = kwargs.pop("tp", 1)
