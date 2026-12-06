@@ -607,6 +607,18 @@ DEFAULT_MAX_PENDING_DOCUMENTS = 0
 # otherwise do all of them before being refused.
 DEFAULT_MAX_TEXTS_PER_REQUEST = 0
 
+# Ceiling on the text of ONE document, in UTF-8 bytes, checked on the parsed
+# body before chunking (``MAX_DOCUMENT_TEXT_BYTES``; ``0`` disables it). A
+# document is processed as one unit, so its tokenization, chunks and extracted
+# entities and relations are all in memory at once and grow with its text: a
+# single 40 MB text drove the chunker past 2 GB. Counted in bytes rather than
+# characters because a byte-level BPE token covers at least one byte, so the
+# byte count bounds the token count whatever the script; characters do not (a
+# CJK character is about two tokens). 5 MB is roughly 1.1M tokens of English
+# or 1.7M CJK characters, above any thousand-page document. This bounds TEXT,
+# not files: a large PDF of images parses into little text and is unaffected.
+DEFAULT_MAX_DOCUMENT_TEXT_BYTES = 5 * 1024 * 1024
+
 # Hard ceiling on the raw request body ANY route may receive, counted as it
 # streams through the ASGI ``receive`` channel. ``0`` disables every body limit,
 # including the upload one derived below. Distinct from ``MAX_UPLOAD_SIZE``,

@@ -1,5 +1,7 @@
 """``MAX_TEXTS_PER_REQUEST``: the per-request document fan-out ceiling (LR2 §11).
 
+The last test pins the text routes' other 413, ``MAX_DOCUMENT_TEXT_BYTES``.
+
 Distinct from the other two ingestion limits, and the tests below pin what makes
 it distinct:
 
@@ -40,9 +42,10 @@ class _Rag:
     workspace = "texts-limit-test"
     addon_params: dict = {}
     doc_status = SimpleNamespace()
+    max_document_text_bytes = 0
 
 
-def _make_client(monkeypatch, limit):
+def _make_client(monkeypatch, limit, text_bytes_limit=0):
     """A client whose reservation and indexing are no-ops, and whose per-text
     existence lookup is counted so the ordering claim is testable."""
     calls = {"lookups": 0, "reservations": 0, "indexed": 0}
@@ -69,8 +72,10 @@ def _make_client(monkeypatch, limit):
 
     app = FastAPI()
     app.state.background_tasks = set()
+    rag = _Rag()
+    rag.max_document_text_bytes = text_bytes_limit
     app.include_router(
-        _dr.create_document_routes(_Rag(), SimpleNamespace(), api_key="test-key")
+        _dr.create_document_routes(rag, SimpleNamespace(), api_key="test-key")
     )
     return TestClient(app), calls
 
@@ -139,3 +144,39 @@ def test_the_limit_is_read_per_request_not_captured_at_import(monkeypatch):
 
     monkeypatch.setattr(_dr.global_args, "max_texts_per_request", 10, raising=False)
     assert _post(client, 4).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "route, payload",
+    [
+        ("/documents/text", {"text": "汉字汉字", "file_source": "a.md"}),
+        (
+            "/documents/texts",
+            {"texts": ["ok", "汉字汉字"], "file_sources": ["a.md", "b.md"]},
+        ),
+    ],
+    ids=["text", "texts"],
+)
+def test_a_text_over_the_document_byte_limit_is_refused_with_413_up_front(
+    monkeypatch, route, payload
+):
+    """``MAX_DOCUMENT_TEXT_BYTES`` would fail the document in the pipeline;
+    the text routes say so before answering 200. 4 characters, 12 bytes: the
+    limit counts UTF-8 bytes, not characters."""
+    client, calls = _make_client(monkeypatch, 0, text_bytes_limit=10)
+
+    resp = client.post(route, headers=_HEADERS, json=payload)
+
+    assert resp.status_code == 413
+    assert "12 bytes" in resp.json()["detail"]
+    assert calls == {"lookups": 0, "reservations": 0, "indexed": 0}
+
+    # At the limit (6 + 4 bytes) the same route accepts.
+    client, calls = _make_client(monkeypatch, 0, text_bytes_limit=10)
+    at_limit = dict(payload)
+    if "text" in at_limit:
+        at_limit["text"] = "汉字abcd"
+    else:
+        at_limit["texts"] = ["ok", "汉字abcd"]
+    assert client.post(route, headers=_HEADERS, json=at_limit).status_code == 200
+    assert calls["indexed"] == 1
