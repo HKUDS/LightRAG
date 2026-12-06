@@ -1304,3 +1304,79 @@ def test_korean_letter_children_keep_word_labels_and_outline_levels(
     expected = expected.replace("o. 세부 항목", "ㄱ. 세부 항목")
     assert json.dumps(korean, ensure_ascii=False) == expected
     assert korean_warnings == latin_warnings
+
+
+def _typed_statute_blocks(lang: str, tmp_path, monkeypatch):
+    """Extract a two-chapter statute whose labels are typed at body size."""
+    from docx import Document
+
+    from lightrag.parser.docx.parse_document import extract_docx_blocks
+
+    if lang == "ko":
+        chapters = (
+            (
+                "제1장 총칙",
+                (
+                    "제1조(목적) 이 법은 공공기록물의 관리에 필요한 사항을 정함을 목적으로 한다.",
+                    "제2조(정의) 이 법에서 사용하는 용어의 뜻은 다음과 같다.",
+                ),
+            ),
+            (
+                "제2장 기록물관리기관",
+                (
+                    "제3조(설치) 중앙기록물관리기관을 둔다.",
+                    "제4조(기능) 기관은 다음 각 호의 업무를 수행한다.",
+                ),
+            ),
+        )
+        filler = "본문 내용을 설명하는 문장입니다. 세부 사항은 시행령으로 정한다."
+    else:
+        chapters = (
+            (
+                "第一章 总则",
+                (
+                    "第一条 为了加强公共档案管理，制定本法。",
+                    "第二条 本法所称档案，是指下列材料。",
+                ),
+            ),
+            (
+                "第二章 档案机构",
+                ("第三条 设立中央档案管理机构。", "第四条 机构履行下列职责。"),
+            ),
+        )
+        filler = "正文内容说明句子。具体事项由实施条例规定。"
+    doc = Document()
+    for chapter, articles in chapters:
+        _p(doc, chapter)
+        for article in articles:
+            _p(doc, article)
+            _p(doc, filler)
+            _p(doc, filler)
+    path = tmp_path / f"statute_{lang}.docx"
+    doc.save(str(path))
+
+    monkeypatch.setenv("DOCX_SMART_MIN_TOKENS", "10")
+    warnings: dict = {}
+    blocks = extract_docx_blocks(
+        str(path),
+        parse_warnings=warnings,
+        parse_metadata={},
+        smart_heading_runtime=_Runtime(_make_llm({})),
+    )
+    return blocks, warnings
+
+
+def test_typed_korean_statute_labels_read_like_chinese(monkeypatch, tmp_path) -> None:
+    """제N장 / 제N조 get the decisions 第N章 / 第N条 get.
+
+    With no size, bold or outline evidence the chapter labels are the only
+    heading signal; a pass that cannot read them leaves the whole statute
+    under one preface block.
+    """
+    chinese, chinese_warnings = _typed_statute_blocks("zh", tmp_path, monkeypatch)
+    korean, korean_warnings = _typed_statute_blocks("ko", tmp_path, monkeypatch)
+
+    assert [b["heading"] for b in chinese] == ["第一章 总则", "第二章 档案机构"]
+    assert [b["heading"] for b in korean] == ["제1장 총칙", "제2장 기록물관리기관"]
+    assert [b["level"] for b in korean] == [b["level"] for b in chinese]
+    assert korean_warnings == chinese_warnings
