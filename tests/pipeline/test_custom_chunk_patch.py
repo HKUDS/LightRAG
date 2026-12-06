@@ -953,25 +953,34 @@ async def test_summary_truncation_is_journaled_before_the_graph_write(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("store", ["entity_chunks", "text_chunks", "full_docs"])
+@pytest.mark.parametrize(
+    ("store", "patch"),
+    [
+        ("entity_chunks", False),
+        ("text_chunks", False),
+        ("full_docs", False),
+        ("full_docs", True),
+    ],
+    ids=["entity_chunks", "text_chunks", "full_docs-create", "full_docs-rewrite"],
+)
 async def test_retained_tracking_write_fails_the_operation_and_resume_commits(
-    tmp_path, monkeypatch, store
+    tmp_path, monkeypatch, store, patch
 ):
     """A tracking write the commit kept after a transient failure would land
     after ``busy`` is released, over a newer commit: the operation fails with
     its journal kept and takes the discard path, and the same call resumes.
 
-    ``text_chunks``: the chunk rows themselves. ``full_docs``: the row a
-    patch rewrites after the commit flush, so it is reported retained only
-    from that write on.
+    ``text_chunks``: the chunk rows themselves. ``full_docs-create``: the
+    row a create writes. ``full_docs-rewrite``: the row a patch rewrites
+    after the commit flush, so it is reported retained only from that write
+    on.
     """
     from lightrag.exceptions import IndexFlushError
 
     rag = await _build_rag(tmp_path)
     try:
         _fake_extraction(rag, monkeypatch)
-        if store == "full_docs":
-            # The rewrite only happens on a patch of an existing document.
+        if patch:
             await rag.ainsert_custom_chunks("fresh doc", ["bob base"], doc_id="doc-7")
         storage = getattr(rag, store)
         monkeypatch.setattr(
@@ -980,13 +989,13 @@ async def test_retained_tracking_write_fails_the_operation_and_resume_commits(
         monkeypatch.setattr(
             lightrag_module, "_TRACKING_RETAINED_FLUSH_BACKOFF_SECONDS", 0
         )
-        retained = [store != "full_docs"]
+        retained = [not patch]
 
         async def has_retained_writes():
             return retained[0]
 
         monkeypatch.setattr(storage, "has_retained_writes", has_retained_writes)
-        if store == "full_docs":
+        if patch:
             orig_upsert = storage.upsert
             rewrites: list[bool] = []
 
@@ -1028,8 +1037,8 @@ async def test_retained_tracking_write_fails_the_operation_and_resume_commits(
         if store == "entity_chunks":
             assert row["content_hash"] == compute_text_content_hash("alice is here")
         if store == "full_docs":
-            assert (await rag.full_docs.get_by_id("doc-7"))["content"] == _joined(
-                "bob base", "alice is here"
+            assert (await rag.full_docs.get_by_id("doc-7"))["content"] == (
+                _joined("bob base", "alice is here") if patch else "alice is here"
             )
     finally:
         await rag.finalize_storages()
