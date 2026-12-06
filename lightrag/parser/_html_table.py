@@ -124,95 +124,95 @@ def extract_thead_html(html: str) -> str | None:
     survive into ``tables.json`` and, later, into every repeated header chunk
     of a split table. Returns ``None`` when the table has no top-level
     ``<thead>`` or the ``<thead>`` carries no visible text (a blank spacer row,
-    which would otherwise emit empty ``<th>`` headers).
+    which would otherwise emit empty ``<th>`` headers). A ``<thead>`` of a
+    nested table is never the outer table's header, nor does its
+    ``</thead>`` end it.
     """
     stripped = (html or "").strip()
-    lower = stripped.translate(_ASCII_LOWER)
-    span = _find_top_level_thead_span(stripped, lower)
-    if span is None:
+    finder = _TopLevelTheadFinder()
+    try:
+        finder.feed(stripped)
+        finder.close()
+    except _TheadScanDone:
+        pass
+    except Exception as exc:  # pragma: no cover - HTMLParser is forgiving.
+        logger.debug("[html_table] failed to scan table HTML for <thead>: %s", exc)
         return None
-    thead = stripped[span[0] : span[1]]
+    if finder.start is None or finder.end is None:
+        return None
+    start = _pos_to_index(stripped, finder.start)
+    close_gt = stripped.find(">", _pos_to_index(stripped, finder.end))
+    if close_gt < 0:
+        return None
+    thead = stripped[start : close_gt + 1]
     # Blank check: drop a header whose cells hold no non-whitespace text.
     if not unescape(re.sub(r"<[^>]+>", "", thead)).strip():
         return None
     return thead
 
 
-def _find_top_level_thead_span(stripped: str, lower: str) -> tuple[int, int] | None:
-    """Return the ``(start, end)`` indices of the first top-level
-    ``<thead>…</thead>``, or ``None`` when there is none.
+class _TheadScanDone(Exception):
+    """Stops :class:`_TopLevelTheadFinder` once the answer is known."""
 
-    A ``<thead>`` / ``</thead>`` inside a nested ``<table>`` neither starts nor
-    ends the outer header. The top level is the depth of the first table or
-    table-section tag, so an unwrapped fragment (``<thead>…`` with no
-    ``<table>``) works too. Comments are skipped, a ``<`` not followed by a
-    letter is text, and a trailing ``/`` is ignored as in HTML (``<table/>``
-    still opens a table).
+
+class _TopLevelTheadFinder(HTMLParser):
+    """Record where the first top-level ``<thead>`` starts and ends.
+
+    Tokenization (quoted attributes, comments, raw-text elements) is left to
+    the standard library, as in the markdown extractor's
+    ``_HTMLTableBoundaryFinder``; this class only tracks ``<table>`` depth.
+    The top level is the depth of the first table or table-section tag, so an
+    unwrapped fragment (``<thead>…`` with no ``<table>``) works too.
     """
-    n = len(lower)
-    pos = 0
-    table_depth = 0
-    top_depth: int | None = None
-    thead_start: int | None = None
-    quotes_balanced = True
 
-    while True:
-        pos = lower.find("<", pos)
-        if pos < 0:
-            return None
-        if lower.startswith("<!--", pos):
-            comment_end = lower.find("-->", pos + 4)
-            if comment_end < 0:
-                return None
-            pos = comment_end + 3
-            continue
+    # As in ``_HTMLTableBoundaryFinder``: HTMLParser's raw-text list omits the
+    # RCDATA elements, so a literal ``<table>`` inside them would count.
+    CDATA_CONTENT_ELEMENTS = HTMLParser.CDATA_CONTENT_ELEMENTS + (
+        "textarea",
+        "title",
+    )
 
-        is_closing = lower.startswith("</", pos)
-        name_start = pos + 2 if is_closing else pos + 1
-        if name_start >= n or not ("a" <= lower[name_start] <= "z"):
-            # A bare '<' (e.g. '1 < 2' inside cell text) is not an HTML tag.
-            pos += 1
-            continue
-        name_end = name_start
-        while name_end < n and (
-            "a" <= lower[name_end] <= "z" or "0" <= lower[name_end] <= "9"
-        ):
-            name_end += 1
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self._depth = 0
+        self._top_depth: int | None = None
+        # ``getpos()`` (line, column) of the ``<thead`` / ``</thead`` tokens.
+        self.start: tuple[int, int] | None = None
+        self.end: tuple[int, int] | None = None
 
-        tag_end = _open_tag_end(stripped, pos) if quotes_balanced else -1
-        if tag_end < 0:
-            # An unbalanced quote after unescaped text such as ``a<b's`` is not
-            # an attribute value: end the pseudo-tag at the next ``>`` instead
-            # of giving up on the whole header. Quote-aware scanning stays off
-            # from here on, or every later tag would rescan to the end.
-            quotes_balanced = False
-            tag_end = lower.find(">", pos)
-            if tag_end < 0:
-                return None
-        tag_start, pos = pos, tag_end + 1
-
-        if lower[name_end] not in {" ", "\t", "\r", "\n", ">", "/"}:
-            continue  # e.g. ``<tablefoo>``
-        tag = lower[name_start:name_end]
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag == "table":
-            if not is_closing:
-                if top_depth is None:
-                    top_depth = table_depth + 1
-                table_depth += 1
-                continue
-            table_depth = max(0, table_depth - 1)
-            if thead_start is not None and table_depth < top_depth:
-                return None  # the outer table ended inside its own header
+            if self._top_depth is None:
+                self._top_depth = self._depth + 1
+            self._depth += 1
         elif tag in {"thead", "tbody", "tfoot", "tr"}:
-            if top_depth is None and not is_closing:
-                top_depth = table_depth
-            if tag != "thead" or table_depth != top_depth:
-                continue
-            if not is_closing:
-                if thead_start is None:
-                    thead_start = tag_start
-            elif thead_start is not None:
-                return thead_start, tag_end + 1
+            if self._top_depth is None:
+                self._top_depth = self._depth
+            if tag == "thead" and self.start is None and self._at_top():
+                self.start = self.getpos()
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "table":
+            self._depth = max(0, self._depth - 1)
+            if self.start is not None and not self._at_top():
+                # The outer table ended inside its own, never closed, header.
+                raise _TheadScanDone
+        elif tag == "thead" and self.start is not None and self._at_top():
+            self.end = self.getpos()
+            raise _TheadScanDone
+
+    def _at_top(self) -> bool:
+        return self._depth == self._top_depth
+
+
+def _pos_to_index(text: str, pos: tuple[int, int]) -> int:
+    """Convert an ``HTMLParser.getpos()`` (1-based line, column) into an
+    index of ``text``; HTMLParser counts lines by ``\\n`` only."""
+    line, column = pos
+    index = 0
+    for _ in range(line - 1):
+        index = text.index("\n", index) + 1
+    return index + column
 
 
 def looks_like_html_table_payload(body: str) -> bool:
@@ -284,13 +284,12 @@ def html_table_inner_body(html: str) -> str:
     return stripped[open_end + 1 : close_start].strip()
 
 
-def _open_tag_end(html: str, start: int = 0) -> int:
-    """Index of the ``>`` closing the tag at ``start``, skipping quoted
-    attribute values so a ``>`` inside an attribute (e.g. ``<table data-x="a>b">``)
-    does not terminate the tag early. Returns -1 when no closing ``>`` is found."""
+def _open_tag_end(html: str) -> int:
+    """Index of the ``>`` closing the leading tag, skipping quoted attribute
+    values so a ``>`` inside an attribute (e.g. ``<table data-x="a>b">``) does
+    not terminate the tag early. Returns -1 when no closing ``>`` is found."""
     quote: str | None = None
-    for idx in range(start, len(html)):
-        ch = html[idx]
+    for idx, ch in enumerate(html):
         if quote is not None:
             if ch == quote:
                 quote = None

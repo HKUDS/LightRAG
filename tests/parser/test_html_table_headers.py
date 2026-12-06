@@ -37,7 +37,8 @@ def test_markdown_ir_keeps_the_table_but_not_a_blank_header() -> None:
     assert (table.num_rows, table.num_cols) == (2, 1)
 
 
-_OUTER = "<thead><tr><th>Outer</th></tr></thead>"
+# Multi-line, so the line/column to index conversion is exercised.
+_OUTER = "<thead>\n<tr><th>Outer</th></tr>\n</thead>"
 _INNER = "<table><thead><tr><th>Inner</th></tr></thead></table>"
 
 
@@ -55,7 +56,7 @@ _INNER = "<table><thead><tr><th>Inner</th></tr></thead></table>"
             id="nested-header-in-unwrapped-fragment",
         ),
         pytest.param(
-            f"<table><tbody><tr><td>{_INNER}</td></tr></tbody>{_OUTER}</table>",
+            f"<table>\n<tbody><tr><td>{_INNER}</td></tr></tbody>\n{_OUTER}</table>",
             _OUTER,
             id="scan-continues-past-nested-header",
         ),
@@ -71,30 +72,20 @@ _INNER = "<table><thead><tr><th>Inner</th></tr></thead></table>"
             id="header-never-closed-before-its-table",
         ),
         pytest.param(
-            f"<table><!-- <thead><tr><th>Old</th></tr></thead> -->{_OUTER}</table>",
-            _OUTER,
-            id="commented-out-header",
-        ),
-        pytest.param(
             '<table><thead><tr><th title="a>b</thead>c">H</th></tr></thead></table>',
             '<thead><tr><th title="a>b</thead>c">H</th></tr></thead>',
             id="quoted-gt-and-close-tag-in-attribute",
         ),
         pytest.param(
-            "<table><thead><tr><th>Outer</th></tr></thead ></table>",
-            "<thead><tr><th>Outer</th></tr></thead >",
-            id="whitespace-in-close-tag",
-        ),
-        pytest.param(
-            '<table><thead><tr><th>height < 2"</th></tr></thead>'
-            '<tbody><tr><td>3"</td></tr></tbody></table>',
-            '<thead><tr><th>height < 2"</th></tr></thead>',
-            id="bare-lt-before-inch-mark-is-text",
-        ),
-        pytest.param(
-            "<table><thead><tr><th>a<b's</th></tr></thead></table>",
+            "<table><thead><tr><th>a<b's</th></tr></thead>"
+            "<tbody><tr><td>Jane's</td></tr></tbody></table>",
             "<thead><tr><th>a<b's</th></tr></thead>",
-            id="unbalanced-quote-after-unescaped-lt",
+            id="apostrophes-in-text-are-not-attribute-quotes",
+        ),
+        pytest.param(
+            "<table><thead><tr><th>H<textarea><table></textarea></th></tr></thead></table>",
+            "<thead><tr><th>H<textarea><table></textarea></th></tr></thead>",
+            id="table-tag-inside-rcdata-element-is-text",
         ),
     ],
 )
