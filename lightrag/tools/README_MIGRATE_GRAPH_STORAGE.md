@@ -157,10 +157,10 @@ its own flag nor `--workspace`, whose default is the `WORKSPACE` environment
 variable, names a workspace) means that backend's default workspace (`""` on
 NetworkX, `"base"` on Neo4j, `"default"` on PostgreSQL): with the sides allowed
 to differ, nothing else would stop an environment override from moving it, and
-`--force-empty-target` would then drop a target the run never named. The report shows both
-(`source_workspace` and `workspace`, the target's). For example, a NetworkX
-test graph on the default workspace into a Neo4j deployment that runs with
-`NEO4J_WORKSPACE=prod`:
+`--force-empty-target` would then drop a target the run never named. The
+report shows both (`source_workspace` and `workspace`, the target's). For
+example, a NetworkX test graph on the default workspace into an existing Neo4j
+deployment that already runs with `NEO4J_WORKSPACE=prod`:
 
 ```bash
 python -m lightrag.tools.migrate_graph_storage \
@@ -175,11 +175,17 @@ gives no such separation: it moves every PostgreSQL storage (KV, vector,
 document status and graph) at once, so a graph migrated into another PostgreSQL
 workspace is served next to chunks and vectors that are still in the old one
 unless those are moved too. The tool moves the graph alone, so the target
-server must still reach the chunks and vectors the graph was built from. Moving a graph into a
-different project's workspace leaves its entities pointing at chunks that
-workspace does not hold: queries find the entities but none of their source
-text, and the run still reports `verified`, because only the graph is
-compared.
+server must still reach the chunks and vectors the graph was built from.
+Moving a graph into a different project's workspace leaves its entities
+pointing at chunks that workspace does not hold: queries find the entities but
+none of their source text, and the run still reports `verified`, because only
+the graph is compared.
+
+`NEO4J_WORKSPACE`, `POSTGRES_WORKSPACE` and the other per-storage workspace
+variables are deprecated: they exist only to keep legacy data reachable, and
+the server warns at startup while one is in effect. Name the workspace the
+target deployment already serves. Never set, change or clear one of them to
+reach a migrated graph; migrate into the server's own workspace instead.
 
 Exit code is 0 on success and non-zero on any failure.
 
@@ -238,10 +244,14 @@ variables and `WORKING_DIR` in step 3, and skip the AGE clean-up:
 3. Leave `WORKSPACE` / `POSTGRES_WORKSPACE` and the `POSTGRES_*` connection
    variables as they were for the migration, so the server opens the slice
    that was written (the `workspace` field of the report). After a run with
-   `--target-workspace`, the server's graph storage must resolve to that
-   workspace, for example `NEO4J_WORKSPACE=prod`, while its other storages
-   keep the workspace the source used; otherwise the server opens another
-   slice, which is empty or holds a different graph.
+   `--target-workspace`, that workspace must be the one the server's graph
+   storage already resolves to, for example through a `NEO4J_WORKSPACE=prod`
+   the deployment already runs with, while its other storages keep the
+   workspace the source used. Do not set or change a workspace override to
+   reach the migrated graph (they are deprecated, see *Different workspaces on
+   each side*): run the migration again into the workspace the server serves.
+   Otherwise the server opens another slice, which is empty or holds a
+   different graph.
 4. Start the server and spot-check the graph, for example in the WebUI graph
    view or with a `local` query.
 
