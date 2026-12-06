@@ -9,6 +9,7 @@ LightRAG is a Retrieval-Augmented Generation (RAG) framework that uses graph-bas
 Top-level directories:
 
 - **lightrag/**: Core Python package — see *Module Layout* below.
+- **lightrag_cli/**: REST client and `lightrag` JSON CLI for a running server (`docs/ClientCLI.md`). Must never import `lightrag`: it is to be published on its own as `lightrag-cli`.
 - **lightrag_webui/**: React 19 + TypeScript client (Bun + Vite + Tailwind). UI components in `src/`.
 - **scripts/**: `test.sh` (preferred test runner), `setup/` interactive environment wizard (use `make env-*` rather than calling `setup.sh` directly — see *Configuration > Setup Wizard Outputs*), and release tooling.
 - **tests/**: Pytest coverage, organized into subdirectories that mirror `lightrag/` (see *Testing* below for layout). Working datasets stay in `inputs/`, `rag_storage/`, and `temp/`; deployment collateral lives in `docs/`, `k8s-deploy/`, and compose files.
