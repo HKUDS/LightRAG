@@ -146,37 +146,32 @@ def test_the_limit_is_read_per_request_not_captured_at_import(monkeypatch):
     assert _post(client, 4).status_code == 200
 
 
+def _text_payload(route, text):
+    if route == "/documents/text":
+        return {"text": text, "file_source": "a.md"}
+    return {"texts": ["ok", text], "file_sources": ["a.md", "b.md"]}
+
+
+@pytest.mark.parametrize("route", ["/documents/text", "/documents/texts"])
 @pytest.mark.parametrize(
-    "route, payload",
-    [
-        ("/documents/text", {"text": "汉字汉字", "file_source": "a.md"}),
-        (
-            "/documents/texts",
-            {"texts": ["ok", "汉字汉字"], "file_sources": ["a.md", "b.md"]},
-        ),
-    ],
-    ids=["text", "texts"],
+    "text, expected",
+    # 4 characters, 12 UTF-8 bytes: a character count would let it through.
+    # 6 + 4 bytes: exactly at the limit, which is a maximum.
+    [("汉字汉字", 413), ("汉字abcd", 200)],
+    ids=["over-in-bytes", "at-limit"],
 )
-def test_a_text_over_the_document_byte_limit_is_refused_with_413_up_front(
-    monkeypatch, route, payload
+def test_the_text_routes_pre_check_the_document_byte_limit(
+    monkeypatch, route, text, expected
 ):
     """``MAX_DOCUMENT_TEXT_BYTES`` would fail the document in the pipeline;
-    the text routes say so before answering 200. 4 characters, 12 bytes: the
-    limit counts UTF-8 bytes, not characters."""
+    the text routes say so with 413 before answering 200."""
     client, calls = _make_client(monkeypatch, 0, text_bytes_limit=10)
 
-    resp = client.post(route, headers=_HEADERS, json=payload)
+    resp = client.post(route, headers=_HEADERS, json=_text_payload(route, text))
 
-    assert resp.status_code == 413
-    assert "12 bytes" in resp.json()["detail"]
-    assert calls == {"lookups": 0, "reservations": 0, "indexed": 0}
-
-    # At the limit (6 + 4 bytes) the same route accepts.
-    client, calls = _make_client(monkeypatch, 0, text_bytes_limit=10)
-    at_limit = dict(payload)
-    if "text" in at_limit:
-        at_limit["text"] = "汉字abcd"
+    assert resp.status_code == expected
+    if expected == 413:
+        assert "12 bytes" in resp.json()["detail"]
+        assert calls == {"lookups": 0, "reservations": 0, "indexed": 0}
     else:
-        at_limit["texts"] = ["ok", "汉字abcd"]
-    assert client.post(route, headers=_HEADERS, json=at_limit).status_code == 200
-    assert calls["indexed"] == 1
+        assert calls["indexed"] == 1
