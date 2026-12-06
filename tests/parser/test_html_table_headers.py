@@ -37,56 +37,66 @@ def test_markdown_ir_keeps_the_table_but_not_a_blank_header() -> None:
     assert (table.num_rows, table.num_cols) == (2, 1)
 
 
-def test_extract_thead_ignores_nested_table_header_when_outer_has_none() -> None:
-    html = (
-        "<table><tbody><tr><td>"
-        "<table><thead><tr><th>Inner</th></tr></thead>"
-        "<tbody><tr><td>1</td></tr></tbody></table>"
-        "</td></tr></tbody></table>"
-    )
-
-    assert extract_thead_html(html) is None
+_OUTER = "<thead><tr><th>Outer</th></tr></thead>"
+_INNER = "<table><thead><tr><th>Inner</th></tr></thead></table>"
 
 
-def test_extract_thead_ignores_nested_table_header_in_unwrapped_fragment() -> None:
-    html = (
-        "<tbody><tr><td>"
-        "<table><thead><tr><th>Inner</th></tr></thead></table>"
-        "</td></tr></tbody>"
-    )
-
-    assert extract_thead_html(html) is None
-
-
-def test_extract_thead_keeps_complete_outer_header_containing_nested_table() -> None:
-    header = (
-        "<thead><tr><th>"
-        "<table><thead><tr><th>Sub</th></tr></thead><tbody><tr><td>x</td></tr></tbody></table>"
-        "Outer</th></tr></thead>"
-    )
-    html = f"<table>{header}<tbody><tr><td>body</td></tr></tbody></table>"
-
-    assert extract_thead_html(html) == header
-
-
-def test_extract_thead_returns_outer_header_after_nested_table_in_tbody() -> None:
-    outer_header = "<thead><tr><th>Outer</th></tr></thead>"
-    html = (
-        "<table><tbody><tr><td>"
-        "<table><thead><tr><th>Inner</th></tr></thead></table>"
-        f"</td></tr></tbody>{outer_header}</table>"
-    )
-
-    assert extract_thead_html(html) == outer_header
-
-
-def test_extract_thead_handles_quoted_gt_closing_whitespace_and_literal_lt() -> None:
-    header = '<thead data-note="a>b"><tr><th>1 < 2</th></tr></thead >'
-    html = (
-        "<table>"
-        "<!-- <thead><tr><th>Commented</th></tr></thead> -->"
-        f"{header}"
-        "<tbody><tr><td>ok</td></tr></tbody></table>"
-    )
-
-    assert extract_thead_html(html) == header
+@pytest.mark.parametrize(
+    "html, expected",
+    [
+        pytest.param(
+            f"<table><tbody><tr><td>{_INNER}</td></tr></tbody></table>",
+            None,
+            id="nested-header-is-not-the-outer-header",
+        ),
+        pytest.param(
+            f"<tbody><tr><td>{_INNER}</td></tr></tbody>",
+            None,
+            id="nested-header-in-unwrapped-fragment",
+        ),
+        pytest.param(
+            f"<table><tbody><tr><td>{_INNER}</td></tr></tbody>{_OUTER}</table>",
+            _OUTER,
+            id="scan-continues-past-nested-header",
+        ),
+        pytest.param(
+            f"<table><thead><tr><th>{_INNER}Outer</th></tr></thead></table>",
+            f"<thead><tr><th>{_INNER}Outer</th></tr></thead>",
+            id="outer-header-holding-nested-table-is-not-truncated",
+        ),
+        pytest.param(
+            "<table><thead><tr><th>A</th></tr></table>"
+            "<table><thead><tr><th>B</th></tr></thead></table>",
+            None,
+            id="header-never-closed-before-its-table",
+        ),
+        pytest.param(
+            f"<table><!-- <thead><tr><th>Old</th></tr></thead> -->{_OUTER}</table>",
+            _OUTER,
+            id="commented-out-header",
+        ),
+        pytest.param(
+            '<table><thead><tr><th title="a>b</thead>c">H</th></tr></thead></table>',
+            '<thead><tr><th title="a>b</thead>c">H</th></tr></thead>',
+            id="quoted-gt-and-close-tag-in-attribute",
+        ),
+        pytest.param(
+            "<table><thead><tr><th>Outer</th></tr></thead ></table>",
+            "<thead><tr><th>Outer</th></tr></thead >",
+            id="whitespace-in-close-tag",
+        ),
+        pytest.param(
+            '<table><thead><tr><th>height < 2"</th></tr></thead>'
+            '<tbody><tr><td>3"</td></tr></tbody></table>',
+            '<thead><tr><th>height < 2"</th></tr></thead>',
+            id="bare-lt-before-inch-mark-is-text",
+        ),
+        pytest.param(
+            "<table><thead><tr><th>a<b's</th></tr></thead></table>",
+            "<thead><tr><th>a<b's</th></tr></thead>",
+            id="unbalanced-quote-after-unescaped-lt",
+        ),
+    ],
+)
+def test_extract_thead_returns_only_the_top_level_header(html, expected) -> None:
+    assert extract_thead_html(html) == expected
