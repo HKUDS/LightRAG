@@ -13,6 +13,7 @@ import random
 import re
 import time
 import tracemalloc
+from collections.abc import Callable
 
 import pytest
 
@@ -26,6 +27,7 @@ from lightrag.parser.markdown.extract import (
     _split_pipe_row,
     extract_markdown,
 )
+from lightrag.parser.markdown.parser import _svg_length_px
 
 
 pytestmark = pytest.mark.offline
@@ -162,8 +164,14 @@ class _StubResolver:
         )
 
 
-def _scan_time_ratio(small: str, large: str) -> float:
-    """How much longer ``large`` takes to scan than ``small``.
+def _scan_time_ratio(
+    small: str,
+    large: str,
+    scan: Callable[[str], object] = lambda line: _replace_inline_images(
+        line, lambda src: src
+    ),
+) -> float:
+    """How much longer ``large`` takes to ``scan`` than ``small``.
 
     Timing on a shared machine is noisy in one direction only: a scan can be
     delayed, never sped up. So each line is timed by its fastest scan, and the
@@ -175,7 +183,7 @@ def _scan_time_ratio(small: str, large: str) -> float:
         best = float("inf")
         for _ in range(5):
             started = time.perf_counter()
-            _replace_inline_images(line, lambda src: src)
+            scan(line)
             best = min(best, time.perf_counter() - started)
         return best
 
@@ -370,9 +378,16 @@ def test_pipe_table_with_header():
 
 
 @pytest.mark.parametrize(
-    "fence", ["", "```", "~~~"], ids=["heading", "backtick-fence", "tilde-fence"]
+    ("fence", "heading_indent"),
+    [
+        pytest.param("", "", id="heading"),
+        # An indented ATX heading ends the table too.
+        pytest.param("", "  ", id="indented-heading"),
+        pytest.param("```", "", id="backtick-fence"),
+        pytest.param("~~~", "", id="tilde-fence"),
+    ],
 )
-def test_pipe_table_stops_at_heading_or_fence_with_pipe(fence):
+def test_pipe_table_stops_at_heading_or_fence_with_pipe(fence, heading_indent):
     code_block = f"{fence}text title=day|night\none | two\n{fence}\n" if fence else ""
     md = (
         "# Regional inventory\n"
@@ -380,7 +395,7 @@ def test_pipe_table_stops_at_heading_or_fence_with_pipe(fence):
         "| --- | --- |\n"
         "| # Available | 2 |\n"
         f"{code_block}"
-        "## Delivery | Next steps\n"
+        f"{heading_indent}## Delivery | Next steps\n"
         "Confirm the shipment date.\n"
     )
     ex = _extract(md)
@@ -1038,6 +1053,29 @@ def test_escape_check_on_a_shared_alt_end_scales_linearly():
         return "![" * count + "\\" * (2 * count + 1) + "](x.png)"
 
     assert _scan_time_ratio(line_with(1_024), line_with(8_192)) < 16
+
+
+@pytest.mark.parametrize(
+    ("scan", "line_with"),
+    [
+        # A pipe header, then a whitespace-only line tried as its delimiter row.
+        pytest.param(
+            lambda md: extract_markdown(md, image_resolver=_StubResolver()),
+            lambda n: "a | b\n" + " " * n + "\n",
+            id="delimiter-row",
+        ),
+        # Through both heading patterns: the match, then the closing-hash
+        # search over its text.
+        pytest.param(
+            lambda md: extract_markdown(md, image_resolver=_StubResolver()),
+            lambda n: "# x" + " " * n + "x\n",
+            id="heading",
+        ),
+        pytest.param(_svg_length_px, lambda n: "1" * n + "!", id="svg-length"),
+    ],
+)
+def test_line_patterns_scale_linearly_on_long_runs(scan, line_with):
+    assert _scan_time_ratio(line_with(1_024), line_with(8_192), scan=scan) < 16
 
 
 class _CopyCountingLine(str):
