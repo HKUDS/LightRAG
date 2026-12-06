@@ -4710,11 +4710,17 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             else []
         )
         committed_set = set(committed_chunk_ids)
-        staged_chunk_ids = [
+        journal_chunk_ids = [
             cid
             for cid in (journal.get("chunk_ids") or [])
-            if isinstance(cid, str) and cid and cid not in committed_set
+            if isinstance(cid, str) and cid
         ]
+        staged_chunk_ids = [
+            cid for cid in journal_chunk_ids if cid not in committed_set
+        ]
+        # The failed attempt merged into the graph from these committed
+        # chunks, and that merge is kept (see above).
+        retains_attempt_merge = len(staged_chunk_ids) < len(journal_chunk_ids)
         candidate_entities = [
             name
             for name in (journal.get("entity_names") or [])
@@ -4787,6 +4793,14 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # previous attempt may have failed after the commit union), then
         # restore the base document to PROCESSED with the journal cleared and
         # its pre-operation chunks_list (see committed_chunk_ids above).
+        if retains_attempt_merge:
+            # A kept merge can have created objects that only the journal
+            # anchors (the attempt failed before its commit union). Union the
+            # candidates first so the prune below keeps every one a committed
+            # chunk still sources, or a later deletion would never visit it.
+            await self._union_doc_recovery_anchors(
+                doc_id, candidate_entities, candidate_relations
+            )
         await self._prune_doc_recovery_anchors(
             doc_id,
             candidate_entities,
@@ -4801,10 +4815,16 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # journal's pre-operation snapshot is the authority: reinstate it, or
         # drop the key when the base never truncated. A journal written before
         # the snapshot existed has no key and changes nothing (its attempts
-        # never stamped a tally either).
+        # never stamped a tally either). A kept merge may carry truncated
+        # output, so its attempts' record is merged back in; it can also name
+        # purged chunks, which over-reports rather than hides truncation.
         truncation_restore: dict[str, Any] = {}
         if "prior_llm_truncation" in journal:
             prior_truncation = journal["prior_llm_truncation"]
+            if retains_attempt_merge:
+                prior_truncation = merge_truncation_metadata(
+                    prior_truncation, journal.get("operation_llm_truncation")
+                )
             if prior_truncation is None:
                 truncation_restore["metadata_drop"] = (LLM_TRUNCATION_METADATA_KEY,)
             else:
