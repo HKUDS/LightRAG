@@ -2190,15 +2190,16 @@ def demote_strong_body_headings(
     #     numbered), NOT a reliable subtree link: when EnNum claims are
     #     demoted, independent "技术领域"/"背景技术" sections must survive and rise to L2 via
     #     close_unnumbered_level_gaps, not cascade with the claims).
-    #   - an independent child (see _is_independent_series_child) that
-    #     continues a series whose last surviving heading precedes the scan
-    #     root (_continues_surviving_series; a series opened or restarted
-    #     inside the demoted subtree, like （一）/（二） under a demoted 一、,
-    #     is the parent's own structure): kept, together with
-    #     the deeper headings it parents except those of a demoted ancestor's
-    #     numbering family (1.2.1 under a kept 二、 under a demoted 1.2); the
-    #     levels its demoted ancestors leave empty are closed afterwards
-    #     (_close_vacated_levels).
+    #   - a bold child whose demoted ancestors are all non-bold clause
+    #     paragraphs (_is_independent_series_child) and that continues a
+    #     series whose last surviving heading precedes the scan root
+    #     (_continues_surviving_series; a list opened or restarted under the
+    #     clause is the clause's own): kept, together with the deeper
+    #     headings it parents except those of a demoted ancestor's numbering
+    #     class (第二款 under a kept 二、 under a demoted 第三条); the levels its
+    #     demoted ancestors leave empty are closed afterwards
+    #     (_close_vacated_levels). Under a demoted heading of any other
+    #     class every numbered child cascades.
     # kept child position -> levels of the demoted headings above it
     spared: dict[int, set[int]] = {}
     # Series key -> the last surviving heading of that series before the
@@ -2266,7 +2267,7 @@ def demote_strong_body_headings(
                 continue
             # A heading of a demoted ancestor's numbering family is that
             # ancestor's own structure, even below a kept heading.
-            if not any(_same_numbering_family(child, a) for a in demoted_above):
+            if not any(_same_numbering_class(child, a) for a in demoted_above):
                 if not path[-1][1]:
                     path.append((child, False))  # inside a kept child's subtree
                     continue
@@ -2279,6 +2280,7 @@ def demote_strong_body_headings(
                     path.append((child, False))
                     continue
             demote.add(cpos)
+            _mark_series_broken(child, last_surviving)
             child.note("subtree_demoted")
             if warnings is not None:
                 warnings["smart_subtree_demotions"] = (
@@ -2321,10 +2323,15 @@ class _SeriesTail:
     # open: a restarted list there is a new list rather than the demoted
     # parent's own.
     opener: HeadingDecision | None = None
+    # A member of the series was cascaded after it: what follows is that
+    # demoted list's remainder (（三） after a cascaded, restarted （一）/（二）),
+    # not a continuation of this heading.
+    broken: bool = False
 
 
 def _same_numbering_class(a: HeadingDecision, b: HeadingDecision) -> bool:
-    """Both numbered with the same styleKey."""
+    """Both numbered with the same styleKey. Series keys tell a class's own
+    units and levels apart (``第一款`` / ``第三条``), the class links them."""
     return (
         a.numbering is not None
         and b.numbering is not None
@@ -2363,8 +2370,22 @@ def _continues_surviving_series(
         return False
     if tail.opener is not None:
         return True
+    if tail.broken:
+        return False
     own = _ordinal_key(child)
     return tail.ordinal is not None and own is not None and own > tail.ordinal
+
+
+def _mark_series_broken(
+    d: HeadingDecision, last_surviving: dict[tuple, _SeriesTail]
+) -> None:
+    """A member cascaded in a scan ends the run its series' last surviving
+    heading began, for the rest of that scan and for later roots."""
+    if d.numbering is None:
+        return
+    tail = last_surviving.get(d.numbering.series_key())
+    if tail is not None:
+        tail.broken = True
 
 
 def _is_independent_series_child(
@@ -2373,39 +2394,24 @@ def _is_independent_series_child(
     """A numbered child the subtree cascade must not take down with its
     demoted ``ancestors`` (the path from the scan root, nearest last).
 
-    Bold where the nearest demoted ancestor is not, and of no numbering family
-    on the whole path (:func:`_same_numbering_family`): the bold run is the
-    child's own heading evidence, so it was nested there only because the
-    ancestors' classes ranked higher (a run of body paragraphs opening with
-    ``第N条`` above real ``1.``/``2.`` headings). The family check covers the
-    whole path because an unrelated heading in between (``（一）`` between
-    ``1.2`` and ``1.2.1``) does not break the link.
+    Holds only when the child is bold and every demoted ancestor is a
+    non-bold clause-class heading (``第N条`` / ``Article N``); the caller has
+    already cascaded a child of an ancestor's own class. Body paragraphs that
+    open with a clause reference rank above every other class, so a real bold
+    heading was nested under them by that ranking alone. Under a demoted
+    heading of any other class the nesting is taken at face value and the
+    child cascades, as it did before the exemption existed: telling an
+    independent series from the parent's own list there needs evidence this
+    pass does not have.
     """
-    parent = ancestors[-1]
-    if not (child.all_bold and not parent.all_bold):
+    if not child.all_bold or child.numbering is None:
         return False
-    if child.numbering is None or parent.numbering is None:
-        return False
-    return not any(_same_numbering_family(child, a) for a in ancestors)
-
-
-def _same_numbering_family(child: HeadingDecision, ancestor: HeadingDecision) -> bool:
-    """Whether ``child`` continues ``ancestor``'s numbering rather than starting
-    its own. Series keys tell a family's own levels apart, so compare the
-    class (style key): ``1.2.1`` belongs to ``1.2``, ``第一款`` to ``第三条``,
-    ``第一节`` to ``第一章``. A MultiLevelNum child also belongs to the EnNum
-    heading its leading component names (``2.1`` under ``2.``)."""
-    c, a = child.numbering, ancestor.numbering
-    if c is None or a is None:
-        return False
-    if c.style_key == a.style_key:
-        return True
-    return (
-        a.style_key == EN_NUM
-        and c.style_key == MULTI_LEVEL_NUM
-        and a.ordinal is not None
-        and c.top_ordinal == a.ordinal
-    )
+    for a in ancestors:
+        if a.all_bold or a.numbering is None:
+            return False
+        if a.numbering.style_key not in (CN_CLAUSE, EN_CLAUSE):
+            return False
+    return True
 
 
 def _close_vacated_levels(

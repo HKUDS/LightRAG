@@ -326,12 +326,12 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
             id="vacated-level-closed",
         ),
         pytest.param(
-            # Two non-bold demoted ancestors above the kept child, the L2 one
+            # Two non-bold clause ancestors above the kept child, the L2 one
             # only through the cascade: both levels are closed.
             [
                 _hd(0, "1. 概述", 3, all_bold=True),
                 _hd(1, _CLAUSE_A, 1),
-                _hd(2, "（一）申报程序", 2),
+                _hd(2, "第二款 申报程序", 2),
                 _hd(3, "2. 目的", 3, all_bold=True),
                 _hd(4, _CLAUSE_B, 1),
             ],
@@ -345,7 +345,7 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
             [
                 _hd(0, "1. 概述", 3, all_bold=True),
                 _hd(1, _CLAUSE_A, 1),
-                _hd(2, "（一）申报程序如下。", 2),
+                _hd(2, "第二款 申报程序如下。", 2),
                 _hd(3, "2. 目的", 3, all_bold=True),
                 _hd(4, _CLAUSE_B, 1),
             ],
@@ -407,35 +407,33 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
             id="non-bold-child-cascades",
         ),
         pytest.param(
-            # （一）/（二） open their series inside the demoted 一、: they are
-            # its own sub-items, not a structure that survives elsewhere, so
-            # they go down with it even though they are bold.
+            # （一）/（二） open their series under the clause: they are its own
+            # sub-items, not a structure that survives elsewhere, so they go
+            # down with it even though they are bold.
             [
-                _hd(0, "一、对节能汽车，减半征收车船税。", 1),
+                _hd(0, _CLAUSE_A, 1),
                 _hd(1, "（一）节能乘用车标准", 2, all_bold=True),
                 _hd(2, "（二）节能商用车标准", 2, all_bold=True),
-                _hd(3, "二、对新能源车船，免征车船税。", 1),
+                _hd(3, _CLAUSE_B, 1),
             ],
             [None, None, None, None],
             None,
-            id="series-opened-inside-demoted-parent-cascades",
+            id="series-opened-under-clause-cascades",
         ),
         pytest.param(
-            # The demoted 二、 restarts the （一） list 一、 used: a restart is
-            # the parent's own list, so it cascades; 三、 onwards survive.
+            # The clause restarts the （一） list used before it: a restart is
+            # the clause's own list and cascades, and so does its （三）,
+            # although that ordinal exceeds the earlier list's last.
             [
-                _hd(0, "一、总则", 1),
-                _hd(1, "（一）目的", 2, all_bold=True),
-                _hd(2, "（二）范围", 2, all_bold=True),
-                _hd(3, "二、申报程序如下。", 1),
-                _hd(4, "（一）材料", 2, all_bold=True),
-                _hd(5, "（二）审核", 2, all_bold=True),
-                _hd(6, "三、管理", 1),
-                _hd(7, "四、监督", 1),
-                _hd(8, "五、附则", 1),
-                _hd(9, "六、施行", 1),
+                _hd(0, "（一）目的", 2, all_bold=True),
+                _hd(1, "（二）范围", 2, all_bold=True),
+                _hd(2, _CLAUSE_A, 1),
+                _hd(3, "（一）材料", 2, all_bold=True),
+                _hd(4, "（二）审核", 2, all_bold=True),
+                _hd(5, "（三）复议", 2, all_bold=True),
+                _hd(6, _CLAUSE_B, 1),
             ],
-            [1, 2, 2, None, None, None, 1, 1, 1, 1],
+            [2, 2, None, None, None, None, None],
             None,
             id="restarted-series-cascades",
         ),
@@ -458,21 +456,20 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
             id="restart-in-reopened-scope-kept",
         ),
         pytest.param(
-            # 二、 reopens the scope, but the demoted 三、 at its depth closes
-            # it again: 三、's restarted list is its own and cascades.
+            # 第二条 reopens the scope, but the demoted 第三条 at its depth and
+            # of its class closes it again: its restarted list cascades.
             [
-                _hd(0, "一、总则", 1),
+                _hd(0, "第一条 总则", 1, all_bold=True),
                 _hd(1, "（一）目的", 2, all_bold=True),
                 _hd(2, "（二）范围", 2, all_bold=True),
-                _hd(3, "二、管理", 1),
-                _hd(4, "三、申报程序如下。", 1),
+                _hd(3, "第二条 管理", 1, all_bold=True),
+                _hd(4, _CLAUSE_A, 1),
                 _hd(5, "（一）材料", 2, all_bold=True),
-                _hd(6, "（二）审核", 2, all_bold=True),
-                _hd(7, "四、监督", 1),
-                _hd(8, "五、附则", 1),
-                _hd(9, "六、施行", 1),
+                _hd(6, "第四条 监督", 1, all_bold=True),
+                _hd(7, "第五条 附则", 1, all_bold=True),
+                _hd(8, "第六条 施行", 1, all_bold=True),
             ],
-            [1, 2, 2, 1, None, None, None, 1, 1, 1],
+            [1, 2, 2, 1, None, None, 1, 1, 1],
             None,
             id="reopened-scope-closed-by-demoted-peer",
         ),
@@ -506,40 +503,37 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
             id="mln-continuation-kept",
         ),
         pytest.param(
-            # 1.2.1 is a deeper raw level of the 1.2 family, not another
-            # class: it is cascaded even though it is bold. One hit among
-            # six keeps CB2 from demoting the 1.x peers.
+            # 二、程序 is kept, but 第二款 below it is still the demoted
+            # clause's own structure: a kept heading does not shelter it.
             [
-                _hd(0, "1.1 总则", 1),
-                _hd(1, "1.1.1 范围", 2, all_bold=True),
-                _hd(2, "1.2 申报程序如下。", 1),
-                _hd(3, "1.2.1 材料", 2, all_bold=True),
-                _hd(4, "1.3 审核", 1),
-                _hd(5, "1.4 复议", 1),
-                _hd(6, "1.5 附则", 1),
-                _hd(7, "1.6 施行", 1),
+                _hd(0, "一、范围", 2, all_bold=True),
+                _hd(1, _CLAUSE_A, 1),
+                _hd(2, "二、程序", 2, all_bold=True),
+                _hd(3, "第二款 材料", 3, all_bold=True),
+                _hd(4, _CLAUSE_B, 1),
             ],
-            [1, 2, None, None, 1, 1, 1, 1],
-            None,
-            id="mln-child-of-mln-parent-cascades",
-        ),
-        pytest.param(
-            # 二、程序 is kept, but 1.2.1 below it is still the demoted 1.2's
-            # own structure: a kept heading does not shelter it.
-            [
-                _hd(0, "1.1 总则", 1),
-                _hd(1, "一、范围", 2, all_bold=True),
-                _hd(2, "1.2 申报程序如下。", 1),
-                _hd(3, "二、程序", 2, all_bold=True),
-                _hd(4, "1.2.1 材料", 3, all_bold=True),
-                _hd(5, "1.3 审核", 1),
-                _hd(6, "1.4 复议", 1),
-                _hd(7, "1.5 附则", 1),
-                _hd(8, "1.6 施行", 1),
-            ],
-            [1, 2, None, 2, None, 1, 1, 1, 1],
+            [1, None, 1, None, None],
             None,
             id="family-link-below-kept-heading",
+        ),
+        pytest.param(
+            # Only clause paragraphs are known to outrank real headings by
+            # class alone. 三、 is cascaded with the clause, and under a
+            # demoted heading of another class the nesting is taken at face
+            # value: its bold sub-items cascade although their series
+            # survives earlier and 二、 reopened its scope.
+            [
+                _hd(0, "一、总则", 2, all_bold=True),
+                _hd(1, "（一）目的", 3, all_bold=True),
+                _hd(2, "（二）范围", 3, all_bold=True),
+                _hd(3, "二、管理", 2, all_bold=True),
+                _hd(4, _CLAUSE_A, 1),
+                _hd(5, "三、附则", 2),
+                _hd(6, "（一）解释", 3, all_bold=True),
+            ],
+            [2, 3, 3, 2, None, None, None],
+            None,
+            id="non-clause-demoted-ancestor-cascades",
         ),
         pytest.param(
             # 第一款 is a unit below 第三条 in the same CnClause class: the
@@ -553,41 +547,6 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
             [2, None, None, None],
             None,
             id="same-class-other-unit-cascades",
-        ),
-        pytest.param(
-            # 2.1 continues the 2. it is numbered under, although EnNum and
-            # MultiLevelNum are different classes.
-            [
-                _hd(0, "1. 总则", 1),
-                _hd(1, "1.1 范围", 2, all_bold=True),
-                _hd(2, "2. 申报程序如下。", 1),
-                _hd(3, "2.1 材料", 2, all_bold=True),
-                _hd(4, "3. 审核", 1),
-                _hd(5, "4. 复议", 1),
-                _hd(6, "5. 附则", 1),
-                _hd(7, "6. 施行", 1),
-            ],
-            [1, 2, None, None, 1, 1, 1, 1],
-            None,
-            id="mln-child-of-its-ennum-root-cascades",
-        ),
-        pytest.param(
-            # The cascaded （一） between 1.2 and 1.2.1 is the nearest demoted
-            # ancestor, but 1.2.1 still belongs to the 1.2 above it.
-            [
-                _hd(0, "1.1 总则", 1),
-                _hd(1, "1.1.1 范围", 3, all_bold=True),
-                _hd(2, "1.2 申报程序如下。", 1),
-                _hd(3, "（一）申报材料", 2),
-                _hd(4, "1.2.1 明细", 3, all_bold=True),
-                _hd(5, "1.3 审核", 1),
-                _hd(6, "1.4 复议", 1),
-                _hd(7, "1.5 附则", 1),
-                _hd(8, "1.6 施行", 1),
-            ],
-            [1, 3, None, None, None, 1, 1, 1, 1],
-            None,
-            id="family-link-across-intervening-ancestor",
         ),
         pytest.param(
             # An outline heading inside the kept subtree is still a hard
@@ -604,20 +563,6 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
             [2, None, 2, 3, 2, None],
             None,
             id="outline-inside-kept-subtree-stops-scan",
-        ),
-        pytest.param(
-            # A bold demoted ancestor between the clause and the child (here
-            # a strong-body hit of its own) withholds the exemption.
-            [
-                _hd(0, "1. 概述", 3, all_bold=True),
-                _hd(1, _CLAUSE_A, 1),
-                _hd(2, "（一）申报程序如下。", 2, all_bold=True),
-                _hd(3, "2. 程序", 3, all_bold=True),
-                _hd(4, _CLAUSE_B, 1),
-            ],
-            [3, None, None, None, None],
-            None,
-            id="bold-ancestor-blocks-sparing",
         ),
         pytest.param(
             # Body runs split the clauses into two series groups, so the bold
