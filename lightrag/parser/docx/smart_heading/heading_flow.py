@@ -2263,6 +2263,7 @@ def demote_strong_body_headings(
                 path.pop()
             demoted_above = [h for h, is_demoted in path if is_demoted]
             if cpos in demote:
+                _mark_series_broken(child, last_surviving)
                 path.append((child, True))
                 continue
             # A heading of a demoted ancestor's numbering family is that
@@ -2323,9 +2324,9 @@ class _SeriesTail:
     # open: a restarted list there is a new list rather than the demoted
     # parent's own.
     opener: HeadingDecision | None = None
-    # A member of the series was cascaded after it: what follows is that
-    # demoted list's remainder (（三） after a cascaded, restarted （一）/（二）),
-    # not a continuation of this heading.
+    # A member of the series was demoted under a scan root after it: what
+    # follows is that demoted list's remainder (（三） after a demoted,
+    # restarted （一）/（二）), not a continuation of this heading.
     broken: bool = False
 
 
@@ -2379,8 +2380,9 @@ def _continues_surviving_series(
 def _mark_series_broken(
     d: HeadingDecision, last_surviving: dict[tuple, _SeriesTail]
 ) -> None:
-    """A member cascaded in a scan ends the run its series' last surviving
-    heading began, for the rest of that scan and for later roots."""
+    """A member demoted inside a scan, cascaded there or by its own evidence,
+    ends the run its series' last surviving heading began, for the rest of
+    that scan and for later roots."""
     if d.numbering is None:
         return
     tail = last_surviving.get(d.numbering.series_key())
@@ -2395,7 +2397,8 @@ def _is_independent_series_child(
     demoted ``ancestors`` (the path from the scan root, nearest last).
 
     Holds only when the child is bold and every demoted ancestor is a
-    non-bold clause-class heading (``第N条`` / ``Article N``); the caller has
+    non-bold clause-class heading (``第N条`` / ``Article N``) with no
+    physical-outline evidence; the caller has
     already cascaded a child of an ancestor's own class. Body paragraphs that
     open with a clause reference rank above every other class, so a real bold
     heading was nested under them by that ranking alone. Under a demoted
@@ -2409,6 +2412,8 @@ def _is_independent_series_child(
     for a in ancestors:
         if a.all_bold or a.numbering is None:
             return False
+        if a.outline_level is not None or a.outline_anchored:
+            return False  # its level is the document's own, not the ranking's
         if a.numbering.style_key not in (CN_CLAUSE, EN_CLAUSE):
             return False
     return True

@@ -407,6 +407,18 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
             id="non-bold-child-cascades",
         ),
         pytest.param(
+            # An outlined clause holds its level by the document's own
+            # outline, not by class ranking: its child cascades with it.
+            [
+                _hd(0, "1. 概述", 2, all_bold=True),
+                _hd(1, _CLAUSE_A, 1, outline_level=0),
+                _hd(2, "2. 程序", 2, all_bold=True),
+            ],
+            [2, None, None],
+            None,
+            id="outlined-clause-ancestor-cascades",
+        ),
+        pytest.param(
             # （一）/（二） open their series under the clause: they are its own
             # sub-items, not a structure that survives elsewhere, so they go
             # down with it even though they are bold.
@@ -436,6 +448,26 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
             [2, 2, None, None, None, None, None],
             None,
             id="restarted-series-cascades",
+        ),
+        pytest.param(
+            # The restarted list's first item is demoted by its own evidence
+            # rather than by the cascade: it ends the earlier run all the
+            # same, so （二） is not read as continuing （一）目的. One hit in
+            # six keeps CB2 from demoting the list by itself.
+            [
+                _hd(0, "（一）目的", 2, all_bold=True),
+                _hd(1, _CLAUSE_A, 1),
+                _hd(2, "（一）材料如下。", 2, all_bold=True),
+                _hd(3, "（二）审核", 2, all_bold=True),
+                _hd(4, "（三）复议", 2, all_bold=True),
+                _hd(5, "（四）监督", 2, all_bold=True),
+                _hd(6, "（五）附则", 2, all_bold=True),
+                _hd(7, "（六）施行", 2, all_bold=True),
+                _hd(8, _CLAUSE_B, 1),
+            ],
+            [2, None, None, None, None, None, None, None, None],
+            None,
+            id="restart-with-own-hit-first-item-cascades",
         ),
         pytest.param(
             # A restart after a surviving chapter heading is that chapter's
