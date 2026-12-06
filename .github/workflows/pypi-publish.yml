@@ -1,4 +1,4 @@
-name: Upload LightRAG-hku Package
+name: Upload LightRAG-hku and LightRAG-cli Packages
 
 on:
   release:
@@ -65,12 +65,25 @@ jobs:
       - name: Update version definitions
         run: |
           python scripts/release/set_version.py --core-version "${{ steps.get_version.outputs.package_version }}"
-          grep '__version__ = ' lightrag/_version.py
+          grep '__version__ = ' lightrag/_version.py lightrag-cli/lightrag_cli/_version.py
+          grep '"lightrag-cli==' pyproject.toml
 
+      # Two distributions, released together with the same version:
+      # lightrag-hku pins lightrag-cli==<version> and no longer ships the
+      # lightrag_cli package or the `lightrag` command itself.
       - name: Build release distributions
         run: |
           python -m pip install build
-          python -m build
+          python -m build --outdir dist/hku .
+          python -m build --outdir dist/cli lightrag-cli
+
+      - name: Check the split
+        run: |
+          if unzip -l dist/hku/*.whl | grep -q 'lightrag_cli/'; then
+            echo "lightrag-hku wheel still contains lightrag_cli"
+            exit 1
+          fi
+          unzip -l dist/cli/*.whl | grep -q 'lightrag_cli/cli.py'
 
       - name: Upload distributions
         uses: actions/upload-artifact@v7
@@ -95,7 +108,14 @@ jobs:
           name: release-dists
           path: dist/
 
-      - name: Publish release distributions to PyPI
+      # lightrag-cli goes first: lightrag-hku pins it exactly, so an
+      # lightrag-hku release without its lightrag-cli would not install.
+      - name: Publish lightrag-cli to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          packages-dir: dist/
+          packages-dir: dist/cli/
+
+      - name: Publish lightrag-hku to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/hku/

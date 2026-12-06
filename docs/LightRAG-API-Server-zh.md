@@ -99,7 +99,7 @@ source .venv/bin/activate  # 激活虚拟环境 (Linux/macOS)
 # 或使用 pip 与虚拟环境
 # python -m venv .venv
 # source .venv/bin/activate  # Windows: .venv\Scripts\activate
-# pip install -e ".[test,offline]"
+# pip install -e ./lightrag-cli -e ".[test,offline]"
 
 # 构建前端代码
 cd lightrag_webui

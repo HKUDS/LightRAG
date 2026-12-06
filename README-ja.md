@@ -158,7 +158,7 @@ uv sync --extra api
 uv sync --extra test --extra offline
 ```
 
-`uv sync` は `.venv/` に仮想環境を作成します。`source .venv/bin/activate`（Windows：`.venv\Scripts\activate`）で有効化してください。uv の代わりに pip を使う場合：`python -m venv .venv` で作成して有効化し、`pip install -e ".[api]"`（または `pip install -e ".[test,offline]"`）を実行します。
+`uv sync` は `.venv/` に仮想環境を作成します。`source .venv/bin/activate`（Windows：`.venv\Scripts\activate`）で有効化してください。uv の代わりに pip を使う場合：`python -m venv .venv` で作成して有効化し、`pip install -e ./lightrag-cli -e ".[api]"`（または `pip install -e ./lightrag-cli -e ".[test,offline]"`）を実行します。`./lightrag-cli` はチェックアウトから `lightrag` コマンドをインストールします。省略すると pip は固定バージョンの `lightrag-cli` を PyPI から探します。
 
 **ステップ 3 — WebUI のビルド**
 
@@ -461,7 +461,7 @@ uv sync
 source .venv/bin/activate  # 仮想環境の有効化（Linux/macOS）
 # Windows の場合: .venv\Scripts\activate
 
-# または: pip install -e .
+# または: pip install -e ./lightrag-cli -e .
 ```
 
 * PyPI からのインストール

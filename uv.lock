@@ -16,6 +16,12 @@ resolution-markers = [
     "python_full_version < '3.12' and sys_platform != 'emscripten' and sys_platform != 'win32'",
 ]
 
+[manifest]
+members = [
+    "lightrag-cli",
+    "lightrag-hku",
+]
+
 [[package]]
 name = "aioboto3"
 version = "15.5.0"
@@ -2176,6 +2182,16 @@ wheels = [
 ]
 
 [[package]]
+name = "lightrag-cli"
+source = { editable = "lightrag-cli" }
+dependencies = [
+    { name = "aiohttp" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "aiohttp" }]
+
+[[package]]
 name = "lightrag-hku"
 source = { editable = "." }
 dependencies = [
@@ -2184,6 +2200,7 @@ dependencies = [
     { name = "google-api-core" },
     { name = "google-genai" },
     { name = "json-repair" },
+    { name = "lightrag-cli" },
     { name = "nano-vectordb" },
     { name = "networkx" },
     { name = "numpy" },
@@ -2494,6 +2511,7 @@ requires-dist = [
     { name = "langchain-experimental", marker = "extra == 'api'", specifier = ">=0.3.2,<1" },
     { name = "langchain-text-splitters", marker = "extra == 'api'", specifier = ">=0.3,<2" },
     { name = "langfuse", marker = "extra == 'observability'", specifier = ">=3.8.1" },
+    { name = "lightrag-cli", editable = "lightrag-cli" },
     { name = "lightrag-hku", extras = ["api"], marker = "extra == 'evaluation'" },
     { name = "lightrag-hku", extras = ["api", "hf-tokenizer"], marker = "extra == 'test'" },
     { name = "lightrag-hku", extras = ["api", "hf-tokenizer", "offline-llm", "offline-storage"], marker = "extra == 'offline'" },

@@ -99,7 +99,7 @@ source .venv/bin/activate  # Activate the virtual environment (Linux/macOS)
 # Or using pip with virtual environment
 # python -m venv .venv
 # source .venv/bin/activate  # Windows: .venv\Scripts\activate
-# pip install -e ".[test,offline]"
+# pip install -e ./lightrag-cli -e ".[test,offline]"
 
 # Build front-end artifacts
 cd lightrag_webui

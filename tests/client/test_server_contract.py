@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tomllib
 from typing import get_args
 
 import pytest
@@ -60,10 +61,16 @@ def test_client_enums_match_server_models(monkeypatch):
 
 
 def test_cli_version_matches_core_version():
-    """lightrag-cli is released in lockstep with lightrag-hku."""
+    """lightrag-cli is released in lockstep with lightrag-hku, which pins it exactly."""
     from lightrag._version import __version__ as core_version
 
     assert lightrag_cli.__version__ == core_version
+    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    dependencies = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"][
+        "dependencies"
+    ]
+    cli_pins = [d for d in dependencies if d.startswith("lightrag-cli")]
+    assert cli_pins == [f"lightrag-cli=={core_version}"]
 
 
 def test_client_runtime_does_not_import_lightrag_or_fastapi():
