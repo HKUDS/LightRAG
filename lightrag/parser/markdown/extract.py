@@ -94,9 +94,11 @@ _DELIMITER_CELL_RE = re.compile(r"^:?-+:?$")
 # A list item marker (``-``, ``+``, ``*``, ``1.`` or ``1)``) at most three
 # columns deep, followed by a space, a tab or the end of the line.
 _LIST_ITEM_RE = re.compile(r"^ {0,3}(?:[-+*]|[0-9]{1,9}[.)])(?:[ \t]|$)")
-# A top-level YAML mapping key line: a plain key up to its first ``:``, which
-# is followed by a space, a tab or the end of the line.
-_FRONT_MATTER_KEY_RE = re.compile(r"^[^\s#:][^:]*:(?:[ \t]|$)")
+# A top-level YAML mapping key line: a key that starts with a word character
+# or a quote, up to its first ``:``, which is followed by a space, a tab or the
+# end of the line. Markdown block markers (``- ``, ``> ``, ``* ``) never start
+# one; an ordered list item (``1. Step: x``) is ruled out by ``_LIST_ITEM_RE``.
+_FRONT_MATTER_KEY_RE = re.compile(r"^[\w\"'][^:]*:(?:[ \t]|$)")
 
 
 def _front_matter_length(lines: list[str]) -> int:
@@ -119,7 +121,7 @@ def _front_matter_length(lines: list[str]) -> int:
             return j + 1 if has_key else 0
         if not line[:1].strip() or line[:1] == "#":
             continue
-        if not _FRONT_MATTER_KEY_RE.match(line):
+        if not _FRONT_MATTER_KEY_RE.match(line) or _LIST_ITEM_RE.match(line):
             return 0
         has_key = True
     return 0

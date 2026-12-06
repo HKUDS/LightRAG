@@ -284,12 +284,19 @@ _FRONT_MATTER = "---\ntitle: Guide\n# draft: true\ntags:\n  # tag list\n\n  - a\
             id="dots-closer",
         ),
         # A document may open with a thematic break: a line that is no
-        # ``key:`` line means the block is no front matter.
+        # ``key:`` line, such as a quote or a list item holding a colon, means
+        # the block is no front matter.
         pytest.param(
-            "---\n# Title\nSome text.\n---\nbody\n",
-            ["Title"],
+            "---\n# Intro\n> Phase: production\n---\n## Details\nBody\n",
+            ["Intro", "Details"],
             "---",
             id="thematic-break",
+        ),
+        pytest.param(
+            "---\n# Intro\n1. Step: deploy\n---\nBody\n",
+            ["Intro"],
+            "---",
+            id="ordered-list-item",
         ),
         # Comments alone are no mapping.
         pytest.param(
