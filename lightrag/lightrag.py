@@ -4466,7 +4466,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         ``full_entities`` / ``full_relations`` rows — the base document keeps
         owning its previously committed contributions — so the patch
         candidates are unioned in and both rows flushed via the narrow
-        barrier (the write-ahead barrier's commit step).
+        barrier (the write-ahead barrier's commit step). Both callers clear
+        the journal next, after which the anchors are the only durable record
+        of the candidates, so a write a per-process buffer kept raises
+        ``IndexFlushError`` here (see ``_require_tracking_commit_landed``).
         """
         entity_row = await self.full_entities.get_by_id(doc_id) or {}
         union_names = set(entity_row.get("entity_names") or []) | set(entity_names)
@@ -4493,6 +4496,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         )
 
         await self._flush_storages([self.full_entities, self.full_relations])
+        await self._require_tracking_commit_landed(
+            [self.full_entities, self.full_relations]
+        )
 
     async def arollback_failed_custom_chunk_patches(
         self,

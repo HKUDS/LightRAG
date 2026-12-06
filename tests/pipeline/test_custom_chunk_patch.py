@@ -960,8 +960,15 @@ async def test_summary_truncation_is_journaled_before_the_graph_write(
         ("text_chunks", False),
         ("full_docs", False),
         ("full_docs", True),
+        ("full_entities", True),
     ],
-    ids=["entity_chunks", "text_chunks", "full_docs-create", "full_docs-rewrite"],
+    ids=[
+        "entity_chunks",
+        "text_chunks",
+        "full_docs-create",
+        "full_docs-rewrite",
+        "full_entities-union",
+    ],
 )
 async def test_retained_tracking_write_fails_the_operation_and_resume_commits(
     tmp_path, monkeypatch, store, patch
@@ -973,7 +980,8 @@ async def test_retained_tracking_write_fails_the_operation_and_resume_commits(
     ``text_chunks``: the chunk rows themselves. ``full_docs-create``: the
     row a create writes. ``full_docs-rewrite``: the row a patch rewrites
     after the commit flush, so it is reported retained only from that write
-    on.
+    on. ``full_entities-union``: the anchor union a patch commit (and a
+    rollback keeping a merge) writes right before clearing the journal.
     """
     from lightrag.exceptions import IndexFlushError
 
