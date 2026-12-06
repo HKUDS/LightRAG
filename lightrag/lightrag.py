@@ -1145,6 +1145,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     ``__post_init__`` (a non-positive limit would dispatch no workers).
     """
 
+    # TODO: Deprecated, no-op since the embedding-similarity cache was removed
     embedding_cache_config: dict[str, Any] = field(
         default_factory=lambda: {
             "enabled": False,
@@ -1152,10 +1153,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             "use_llm_check": False,
         }
     )
-    """Configuration for embedding cache.
-    - enabled: If True, enables caching to avoid redundant computations.
-    - similarity_threshold: Minimum similarity score to use cached embeddings.
-    - use_llm_check: If True, validates cached embeddings using an LLM.
+    """Accepted for backward compatibility only: the similarity-based answer
+    cache it configured no longer exists, so no key changes behavior.
+    ``enabled: True`` emits a ``UserWarning`` at construction. LLM response
+    caching is controlled by ``enable_llm_cache``.
     """
 
     default_embedding_timeout: int = field(
@@ -2076,13 +2077,26 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             warnings.warn(
                 "WARNING: log_level parameter is deprecated, use setup_logger in utils.py instead",
                 UserWarning,
-                stacklevel=2,
+                stacklevel=3,
             )
         if self.log_file_path is not None:
             warnings.warn(
                 "WARNING: log_file_path parameter is deprecated, use setup_logger in utils.py instead",
                 UserWarning,
-                stacklevel=2,
+                stacklevel=3,
+            )
+        # Any value was accepted silently before, None included, so only a
+        # dict can enable the warning; nothing here may make construction fail.
+        if isinstance(self.embedding_cache_config, dict) and (
+            self.embedding_cache_config.get("enabled")
+        ):
+            warnings.warn(
+                "WARNING: embedding_cache_config has no effect: the "
+                "similarity-based answer cache it configured was removed, so "
+                "enabling it saves no LLM calls. LLM response caching is "
+                "controlled by enable_llm_cache.",
+                UserWarning,
+                stacklevel=3,
             )
 
         # Remove these attributes to prevent their use
