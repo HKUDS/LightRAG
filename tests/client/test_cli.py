@@ -347,33 +347,39 @@ def _track(**summary: int) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize(
-    "argv,states,expected_exit,expected_polls",
+    "argv,states,expected_exit,expected_sleeps",
     [
         # Idle must hold on two consecutive polls: the idle blip between two
-        # busy states does not end the wait.
-        (["pipeline"], [_busy(), _IDLE, _busy(), _IDLE, _IDLE], 0, 5),
+        # busy states does not end the wait. The confirming poll follows a
+        # fixed 2 s delay instead of the 3 s interval.
+        (["pipeline"], [_busy(), _IDLE, _busy(), _IDLE, _IDLE], 0, [3, 2, 3, 2]),
+        # An interval shorter than the confirm delay is kept.
+        (["pipeline", "--interval", "1"], [_IDLE], 0, [1]),
         # A fence does not clear by itself: stop at once with exit 1.
-        (["pipeline"], [_busy(), _FENCED, _IDLE], 1, 2),
-        # Polls at t=0, 2, 4; the next would land past the 5 s timeout.
-        (["pipeline", "--wait-timeout", "5"], [_busy()], 3, 3),
+        (["pipeline"], [_busy(), _FENCED, _IDLE], 1, [3]),
+        # Polls at t=0, 3; the next would land past the 5 s timeout.
+        (["pipeline", "--wait-timeout", "5"], [_busy()], 3, [3]),
+        # The 2 s confirm still fits where a full interval would not:
+        # polls at t=0 (busy), 3 (idle), 5 (idle) within a 5.5 s timeout.
+        (["pipeline", "--wait-timeout", "5.5"], [_busy(), _IDLE], 0, [3, 2]),
         # An empty track (enqueue still in flight) is not finished.
         (
             ["documents", "status", "t-1"],
             [_track(), _track(processing=2), _track(processed=2)],
             0,
-            3,
+            [3, 3],
         ),
-        (["documents", "status", "t-1"], [_track(processed=1, failed=1)], 1, 1),
+        (["documents", "status", "t-1"], [_track(processed=1, failed=1)], 1, []),
         (
             ["documents", "status", "t-1", "--wait-timeout", "5"],
             [_track(parsing=1)],
             3,
-            3,
+            [3],
         ),
     ],
 )
 async def test_cli_wait_polls_until_done_failed_or_timeout(
-    argv, states, expected_exit, expected_polls
+    argv, states, expected_exit, expected_sleeps
 ):
     fake = _RecordingClient()
     if argv[0] == "pipeline":
@@ -388,7 +394,8 @@ async def test_cli_wait_polls_until_done_failed_or_timeout(
         now[0] += seconds
 
     err = io.StringIO()
-    args = build_parser().parse_args([*argv, "--wait", "--interval", "2"])
+    interval = [] if "--interval" in argv else ["--interval", "3"]
+    args = build_parser().parse_args([*argv, "--wait", *interval])
     outcome = await dispatch_command(
         fake,  # type: ignore[arg-type]
         args,
@@ -397,8 +404,9 @@ async def test_cli_wait_polls_until_done_failed_or_timeout(
         clock=lambda: now[0],
     )
     assert outcome.exit_code == expected_exit
+    assert slept == expected_sleeps
+    expected_polls = len(expected_sleeps) + 1
     assert len(fake.calls) == expected_polls
-    assert slept == [2.0] * (expected_polls - 1)
     # One progress line per poll goes to stderr (stdout gets only the result).
     reported = [
         line

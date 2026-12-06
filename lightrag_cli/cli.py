@@ -40,6 +40,8 @@ from lightrag_cli import views
 # A ``--wait`` that ran out of time; the last state observed is still printed.
 EXIT_WAIT_TIMEOUT = 3
 DEFAULT_WAIT_INTERVAL_SECONDS = 5.0
+# Delay before the poll that confirms an idle pipeline (capped by --interval).
+IDLE_CONFIRM_SECONDS = 2.0
 
 
 @dataclass(frozen=True)
@@ -482,15 +484,18 @@ async def _pipeline_command(
             return DispatchOutcome(render(raw), exit_code=1)
         if views.pipeline_is_idle(raw):
             # An enqueue can leave the pipeline idle for a moment before
-            # processing starts: idle must hold on two consecutive polls.
+            # processing starts: idle must hold on two consecutive polls. The
+            # confirming poll comes after a short fixed delay, not a full
+            # --interval, so an idle pipeline answers in about two seconds.
             if idle_seen:
                 return DispatchOutcome(render(raw))
             idle_seen = True
         else:
             idle_seen = False
-        if plan.deadline is not None and clock() + plan.interval > plan.deadline:
+        delay = min(plan.interval, IDLE_CONFIRM_SECONDS) if idle_seen else plan.interval
+        if plan.deadline is not None and clock() + delay > plan.deadline:
             return _wait_expired(stderr, render(raw))
-        await sleep(plan.interval)
+        await sleep(delay)
         latest = await _fetch_within(plan, clock, fetch)
         if latest is _WAIT_EXPIRED:
             return _wait_expired(stderr, render(raw))
