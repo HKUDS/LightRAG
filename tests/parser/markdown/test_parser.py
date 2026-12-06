@@ -101,6 +101,9 @@ def test_svg_dimensions_parsed_from_width_height_and_viewbox():
     # Unit conversion: 1in = 96px, 2in = 192px.
     svg_in = b'<svg xmlns="http://www.w3.org/2000/svg" width="1in" height="2in"/>'
     assert md_parser._svg_pixel_dimensions(svg_in) == (96, 192)
+    # Decimal lengths, with and without an integer part: 1.5in, .5in.
+    svg_dec = b'<svg xmlns="http://www.w3.org/2000/svg" width="1.5in" height=".5in"/>'
+    assert md_parser._svg_pixel_dimensions(svg_dec) == (144, 48)
     # width/height missing or relative (%) -> fall back to viewBox w/h.
     svg_vb = (
         b'<svg xmlns="http://www.w3.org/2000/svg" width="100%" viewBox="0 0 30 20"/>'

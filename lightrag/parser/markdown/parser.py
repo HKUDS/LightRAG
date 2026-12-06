@@ -160,7 +160,10 @@ _SVG_UNIT_TO_PX = {
     "mm": 96.0 / 25.4,
     "q": 96.0 / 25.4 / 4.0,
 }
-_SVG_LENGTH_RE = re.compile(r"^([0-9]*\.?[0-9]+)\s*([a-z%]*)$")
+# ``123``, ``1.5`` or ``.5``, then an optional unit. Written without the
+# ``[0-9]*\.?[0-9]+`` shape, whose two digit runs split a long attribute value
+# every possible way before failing: that is quadratic in its length.
+_SVG_LENGTH_RE = re.compile(r"^([0-9]++(?:\.[0-9]++)?+|\.[0-9]++)\s*+([a-z%]*+)$")
 
 
 def _svg_length_px(value: str) -> float | None:
