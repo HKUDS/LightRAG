@@ -1021,3 +1021,56 @@ async def test_cancellation_between_merge_phases_keeps_the_journaled_summary_eve
         )
     finally:
         await rag.finalize_storages()
+
+
+@pytest.mark.asyncio
+async def test_rollback_keeps_a_committed_chunk_whose_row_was_lost(
+    tmp_path, monkeypatch
+):
+    """Re-submitting a committed chunk whose text_chunks row is missing must
+    not make the rollback treat it as this operation's staged work: the
+    deterministic id is already in the document's chunks_list, so it was
+    committed even though its content cannot be read back. A failed patch that
+    also adds a new chunk rolls back only the new one."""
+    rag = await _build_rag(tmp_path)
+    try:
+        _fake_extraction(rag, monkeypatch)
+        await rag.ainsert_custom_chunks(
+            "base", ["alice is here", "carol"], doc_id="doc-1"
+        )
+        alice_id = _chunk_id("doc-1", "alice is here")
+        carol_id = _chunk_id("doc-1", "carol")
+        base_row = await rag.doc_status.get_by_id("doc-1")
+        assert base_row["chunks_list"] == [alice_id, carol_id]
+
+        # Simulate a lost row (a write buffered by a per-process storage that
+        # never landed): the id is still committed in chunks_list.
+        await rag.text_chunks.delete([carol_id])
+        assert await rag.text_chunks.get_by_id(carol_id) is None
+
+        await _fail_one_merge(monkeypatch)
+        with pytest.raises(RuntimeError, match="merge boom"):
+            await rag.ainsert_custom_chunks(
+                "base", ["carol", "bob is there"], doc_id="doc-1"
+            )
+
+        failed_journal = _journal(await rag.doc_status.get_by_id("doc-1"))
+        bob_id = _chunk_id("doc-1", "bob is there")
+
+        result = await rag.arollback_failed_custom_chunk_patches()
+        assert result["rolled_back_count"] == 1
+
+        row = await rag.doc_status.get_by_id("doc-1")
+        assert _status_text(row) == DocStatus.PROCESSED.value
+        assert _journal(row) is None
+        assert row["chunks_list"] == [alice_id, carol_id], (
+            "rolling back the failed patch dropped a chunk that was committed "
+            "before the operation"
+        )
+        assert failed_journal["chunk_ids"] == [bob_id], (
+            "the committed id was journaled as staged merely because its "
+            "text_chunks row could not be read back"
+        )
+        assert await rag.text_chunks.get_by_id(bob_id) is None
+    finally:
+        await rag.finalize_storages()

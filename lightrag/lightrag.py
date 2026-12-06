@@ -3661,15 +3661,23 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         return
 
                 if mode == "patch":
-                    # Committed-content dedup: drop chunks whose content the
-                    # base document already owns, so repeating an
-                    # already-committed patch (or re-adding base content) is
-                    # idempotent instead of double-merging contributions.
+                    # Committed-content dedup: drop chunks the base document
+                    # already owns, so repeating an already-committed patch (or
+                    # re-adding base content) is idempotent instead of
+                    # double-merging contributions. A chunk id in the
+                    # document's ``chunks_list`` is committed even when its
+                    # ``text_chunks`` row cannot be read back (a lost buffered
+                    # write): the content hash is then unavailable, but the
+                    # deterministic id still proves ownership. Staging such a
+                    # chunk would let a rollback of this operation strip it
+                    # from the document. The hash side still covers content
+                    # the pipeline chunked under ids this path did not mint.
                     committed_ids = [
                         cid
                         for cid in ((existing_row or {}).get("chunks_list") or [])
                         if isinstance(cid, str) and cid
                     ]
+                    committed_id_set = set(committed_ids)
                     committed_hashes: set[str] = set()
                     if committed_ids:
                         committed_rows = await self.text_chunks.get_by_ids(
@@ -3683,7 +3691,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     chunk_entries = [
                         entry
                         for entry in chunk_entries
-                        if entry[2] not in committed_hashes
+                        if entry[0] not in committed_id_set
+                        and entry[2] not in committed_hashes
                     ]
                     if not chunk_entries and not resume:
                         logger.warning(
