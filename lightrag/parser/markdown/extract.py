@@ -56,9 +56,21 @@ EQUATION_MARKER_RE = re.compile(r'<mdequation ref="([^"]+)"/>')
 DRAWING_MARKER_RE = re.compile(r'<mddrawing ref="([^"]+)"/>')
 
 # --- markdown token patterns ----------------------------------------------
-_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*$")
-# Trailing closing-hash run of an ATX heading (``## Foo ##`` → ``Foo``).
-_HEADING_TRAILING_HASHES_RE = re.compile(r"\s+#+\s*$")
+# Every pattern below runs on untrusted lines of unbounded length, so each must
+# match in linear time: never put two quantifiers that can match the same
+# character side by side (``.*?\s*$``, ``\s*\|?\s*``), and never let a search
+# restart inside a run it has already scanned. A quadratic pattern here holds
+# the GIL for the whole match and freezes the event loop with it. Possessive
+# quantifiers (``*+``, ``++``) and atomic groups need Python 3.11, which is the
+# supported floor.
+#
+# An ATX heading. Group 2 is the text with surrounding whitespace dropped: it
+# ends at the last non-space character, found by one backtrack of ``.*``.
+_HEADING_RE = re.compile(r"^(#{1,6})\s+((?:.*\S)?)\s*$")
+# Trailing closing-hash run of an ATX heading (``## Foo ##`` → ``Foo``). The
+# lookbehind starts a match only at the first space of a run, so a long run
+# that is not followed by ``#`` is scanned once rather than once per position.
+_HEADING_TRAILING_HASHES_RE = re.compile(r"(?<!\s)\s++#++\s*+$")
 # A fence opener or closer, with its leading whitespace in group 1. As in
 # CommonMark, the info string after a backtick run may not contain a backtick: a
 # line holding only an inline code span such as ```pip install x``` is text, not
@@ -66,7 +78,11 @@ _HEADING_TRAILING_HASHES_RE = re.compile(r"\s+#+\s*$")
 # fence is decided in ``extract_markdown``: see ``_FENCE_MAX_INDENT``.
 _FENCE_RE = re.compile(r"^(\s*)(`{3,}(?=[^`]*$)|~{3,})(.*)$")
 # A GFM delimiter row: one or more ``---`` cells with optional ``:`` alignment.
-_DELIMITER_ROW_RE = re.compile(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$")
+# Every quantifier is possessive: adjacent tokens never share a character, so
+# giving one back can never help, and a whitespace-only line fails at once.
+_DELIMITER_ROW_RE = re.compile(
+    r"^\s*+\|?+\s*+:?+-++:?+\s*+(?:\|\s*+:?+-++:?+\s*+)*+\|?+\s*+$"
+)
 # A single delimiter cell (after splitting on ``|``): ``---`` with optional
 # ``:`` alignment markers, nothing else.
 _DELIMITER_CELL_RE = re.compile(r"^:?-+:?$")
