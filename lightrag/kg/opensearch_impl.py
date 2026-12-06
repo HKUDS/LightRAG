@@ -2802,14 +2802,11 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
         result = {}
         batch_size = 10000
         try:
-            params = {"keep_alive": "1m"}
-            if strict:
-                params["allow_partial_pit_creation"] = "false"
-            pit = await self.client.create_pit(index=self._index_name, params=params)
+            pit = await self.client.create_pit(
+                index=self._index_name, params={"keep_alive": "1m"}
+            )
             pit_id = pit["pit_id"]
             try:
-                if strict and pit.get("_shards", {}).get("failed"):
-                    raise RuntimeError(f"Incomplete OpenSearch PIT: {pit['_shards']}")
                 search_after = None
                 while True:
                     body = {
@@ -2821,14 +2818,6 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
                     if search_after:
                         body["search_after"] = search_after
                     response = await self.client.search(body=body)
-                    if strict and (
-                        response.get("timed_out")
-                        or response.get("_shards", {}).get("failed")
-                    ):
-                        raise RuntimeError(
-                            f"Incomplete OpenSearch status scan: timed_out={response.get('timed_out')}, "
-                            f"shards={response.get('_shards')}"
-                        )
                     hits = response["hits"]["hits"]
                     if not hits:
                         break

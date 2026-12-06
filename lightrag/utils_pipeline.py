@@ -16,7 +16,6 @@ import re
 import sys
 import time
 import unicodedata
-from collections.abc import Collection
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, cast
@@ -24,7 +23,6 @@ from urllib.parse import unquote, urlsplit
 from urllib.request import url2pathname
 
 from lightrag.base import (
-    BaseKVStorage,
     DocProcessingStatus,
     DocStatus,
     DocStatusStorage,
@@ -474,92 +472,6 @@ def doc_status_custom_chunk_patch(status_doc: Any) -> dict[str, Any] | None:
         return None
     journal = raw_metadata.get(CUSTOM_CHUNK_PATCH_METADATA_KEY)
     return journal if isinstance(journal, dict) else None
-
-
-LEGACY_CHUNK_ID = re.compile(r"chunk-[0-9a-f]{32}")
-CUSTOM_KG_CHUNK_ID = re.compile(r"kg-chunk-[0-9a-f]{32}")
-
-
-def doc_status_chunk_references(status: DocProcessingStatus) -> list[str]:
-    """Chunk IDs claimed by the manifest or an in-flight custom chunk patch."""
-    chunks = doc_status_field(status, "chunks_list", []) or []
-    patch = doc_status_custom_chunk_patch(status)
-    if patch:
-        return [*chunks, *(patch.get("chunk_ids") or ())]
-    return chunks
-
-
-def chunk_owners_from_manifests(
-    documents: dict[str, DocProcessingStatus], chunk_ids: set[str] | None = None
-) -> dict[str, set[str]]:
-    """Map each requested chunk to every document whose manifest claims it."""
-    owners: dict[str, set[str]] = {}
-    for doc_id, status in documents.items():
-        for cid in doc_status_chunk_references(status):
-            if chunk_ids is None or cid in chunk_ids:
-                owners.setdefault(cid, set()).add(doc_id)
-    return owners
-
-
-async def read_chunk_ownership_rows(
-    storage: BaseKVStorage, keys: list[str], claimed: Collection[str]
-) -> list[dict[str, Any] | None]:
-    """Confirm missing manifest rows before treating their custom owner as absent.
-
-    OpenSearch bulk reads can return misses when the entire index is missing.
-    The strict point read distinguishes this from an absent chunk on a healthy
-    index. Normal hits and keys outside the contested manifests stay batched.
-    """
-    rows = await storage.get_by_ids(keys)
-    for index, (key, row) in enumerate(zip(keys, rows, strict=True)):
-        if row is None and key in claimed:
-            rows[index] = await storage.get_by_id_strict(key)
-    return rows
-
-
-def stored_custom_kg_owner(
-    row: dict[str, Any] | None,
-    manifest_owners: set[str],
-    documents: dict[str, DocProcessingStatus],
-) -> str | None:
-    """Recognize a direct KG write on a content hash also claimed by a manifest.
-
-    PostgreSQL omits the source alias. A different live document recorded on
-    the chunk is still evidence of a separate owner. A deleted last writer
-    alone is not: legacy pipeline chunks routinely outlive that document.
-    """
-    if not row:
-        return None
-    owner = row.get("full_doc_id")
-    if (
-        isinstance(owner, str)
-        and owner
-        and (
-            "source_id" in row or (owner in documents and owner not in manifest_owners)
-        )
-    ):
-        return owner
-    return None
-
-
-async def legacy_chunk_owners(
-    doc_status: DocStatusStorage,
-    chunk_ids: set[str],
-    *,
-    stored_rows: dict[str, dict[str, Any] | None] | None = None,
-) -> dict[str, set[str]]:
-    """Use a strict workspace scan only for possible content-hashed chunks."""
-    legacy = {cid for cid in chunk_ids if LEGACY_CHUNK_ID.fullmatch(cid)}
-    if not legacy:
-        return {}
-    documents = await doc_status.get_docs_by_statuses(list(DocStatus), strict=True)
-    owners = chunk_owners_from_manifests(documents, legacy)
-    if stored_rows is not None:
-        for cid, claimants in owners.items():
-            custom = stored_custom_kg_owner(stored_rows.get(cid), claimants, documents)
-            if custom is not None:
-                owners[cid] = {custom}
-    return owners
 
 
 def make_kg_purge_operation_id(doc_key: str, chunk_ids: list[str]) -> str:

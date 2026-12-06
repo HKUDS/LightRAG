@@ -4,7 +4,6 @@ import traceback
 import asyncio
 import math
 import contextvars
-import json
 import os
 import threading
 import time
@@ -171,12 +170,6 @@ from lightrag.utils_pipeline import (
     CUSTOM_CHUNK_PATCH_METADATA_KEY,
     KG_RECOVERY_WARNINGS_METADATA_KEY,
     compute_text_content_hash,
-    LEGACY_CHUNK_ID,
-    chunk_owners_from_manifests,
-    doc_status_chunk_references,
-    legacy_chunk_owners,
-    read_chunk_ownership_rows,
-    stored_custom_kg_owner,
     doc_status_custom_chunk_patch,
     doc_status_field,
     doc_status_kg_purge_journal,
@@ -189,6 +182,7 @@ from lightrag.utils_pipeline import (
     require_doc_status_record,
 )
 from lightrag.constants import GRAPH_FIELD_SEP, RELATION_NO_EVIDENCE_SOURCE_IDS
+from lightrag.legacy_chunks import SharedChunkConflict, guard_legacy_purge
 from lightrag.vector_space_gate import StartupEvidence, check_vector_space_at_startup
 from lightrag.config_store import (
     BaselineOrigin,
@@ -575,10 +569,6 @@ def _release_admin_busy(status) -> None:
     status.update({"busy": False, "busy_owner": None})
 
 
-class _SharedChunkPurgeConflict(RuntimeError):
-    """Another document still needs a legacy chunk that cannot safely be retained."""
-
-
 class _PurgeStageError(Exception):
     """A purge step failed, tagged with which step it was.
 
@@ -614,7 +604,6 @@ class _PurgeRecoveryProof:
     write_state: str | None = None
     missing_namespaces: tuple[str, ...] = ()
     missing_reason: str | None = None
-    retained_chunk_ids: frozenset[str] = frozenset()
     # Candidates anchored ONLY in an unfinished custom-chunk patch journal.
     # Patch-mode merges deliberately skip the write-ahead anchor prewrite (the
     # journal is that operation's anchor) and union into the base document's
@@ -624,11 +613,6 @@ class _PurgeRecoveryProof:
     # objects orphaned.
     patch_candidate_entities: tuple[str, ...] = ()
     patch_candidate_relations: tuple[tuple[str, str], ...] = ()
-
-    def chunks_to_remove(self, chunk_ids: list[str]) -> list[str]:
-        if not self.retained_chunk_ids:
-            return chunk_ids
-        return [cid for cid in chunk_ids if cid not in self.retained_chunk_ids]
 
     def phase_at_least(self, phase: str) -> bool:
         """True when the journal records ``phase`` or a later one."""
@@ -4665,17 +4649,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         surviving_chunk_ids = sorted(report.surviving_chunk_ids)
         if surviving_chunk_ids:
             chunk_rows = await self.text_chunks.get_by_ids(surviving_chunk_ids)
-            manifest_owners = await legacy_chunk_owners(
-                self.doc_status,
-                set(surviving_chunk_ids),
-                stored_rows=dict(zip(surviving_chunk_ids, chunk_rows, strict=True)),
-            )
-            for chunk_id, chunk_row in zip(
-                surviving_chunk_ids, chunk_rows, strict=True
-            ):
-                if chunk_id in manifest_owners:
-                    owner_doc_ids.update(manifest_owners[chunk_id])
-                    continue
+            for chunk_row in chunk_rows:
                 if not isinstance(chunk_row, dict):
                     continue
                 owner_doc_id = chunk_row.get("full_doc_id")
@@ -5487,37 +5461,6 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             owning_loop=self._owning_loop,
         )
 
-    async def _resolve_custom_kg_chunk_ids(
-        self, content_ids: dict[str, str], chunks: dict[str, dict]
-    ) -> dict[str, str]:
-        """Keep a direct writer's existing key without overwriting another source."""
-        documents = await self.doc_status.get_docs_by_statuses(
-            list(DocStatus), strict=True
-        )
-        claims = chunk_owners_from_manifests(documents, set(content_ids.values()))
-        keys = list(dict.fromkeys([*content_ids, *content_ids.values()]))
-        values = await read_chunk_ownership_rows(self.text_chunks, keys, set(claims))
-        rows = dict(zip(keys, values, strict=True))
-        resolved = {}
-        for scoped, content_id in content_ids.items():
-            row = rows[content_id]
-            owners = claims.get(content_id, set())
-            writer = chunks[scoped]["full_doc_id"]
-            if rows[scoped] is not None:
-                # A replay keeps the separate key even after the last legacy
-                # manifest and its physical chunk have gone.
-                resolved[scoped] = scoped
-            elif owners and (
-                not writer or stored_custom_kg_owner(row, owners, documents) != writer
-            ):
-                resolved[scoped] = scoped
-            elif row and row.get("full_doc_id") != writer:
-                resolved[scoped] = scoped
-            else:
-                resolved[scoped] = content_id
-                rows[content_id] = chunks[scoped]
-        return resolved
-
     async def ainsert_custom_kg(
         self,
         custom_kg: dict[str, Any],
@@ -5537,9 +5480,6 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         A relationship weight is bounded below by its number of distinct real
         evidence sources. Explicit weights may boost that baseline; omit the
         relationship ``source_id`` to use a fractional source-less weight.
-
-        A chunk colliding with another owner gets a stable owner-specific ID.
-        Replaying a direct write reuses its existing source.
 
         Writing an entity or relation that already exists replaces its
         description, type and keywords but MERGES its provenance: the custom
@@ -5687,7 +5627,6 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 # Insert chunks into vector storage
                 all_chunks_data: dict[str, dict[str, str]] = {}
                 chunk_to_source_map: dict[str, str] = {}
-                content_ids: dict[str, str] = {}
 
                 def _build_custom_kg_chunks() -> None:
                     """Encode and assemble every custom-KG chunk in one hop.
@@ -5711,19 +5650,16 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                             if "chunk_order_index" not in chunk_data.keys()
                             else chunk_data["chunk_order_index"]
                         )
-                        content_id = compute_mdhash_id(chunk_content, prefix="chunk-")
-                        owner = full_doc_id if full_doc_id is not None else source_id
-                        chunk_id = compute_mdhash_id(
-                            json.dumps([owner, content_id]), prefix="kg-chunk-"
-                        )
-                        content_ids[chunk_id] = content_id
+                        chunk_id = compute_mdhash_id(chunk_content, prefix="chunk-")
 
                         chunk_entry = {
                             "content": chunk_content,
                             "source_id": source_id,
                             "tokens": tokens,
                             "chunk_order_index": chunk_order_index,
-                            "full_doc_id": owner,
+                            "full_doc_id": full_doc_id
+                            if full_doc_id is not None
+                            else source_id,
                             "file_path": file_path,
                             "status": DocStatus.PROCESSED,
                         }
@@ -5732,54 +5668,31 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
                 await run_in_chunking_executor(_build_custom_kg_chunks)
 
-                # Two direct writers can claim the same unused content hash on
-                # database backends. Publish the chunk before releasing its key.
-                chunk_lock = (
-                    get_storage_keyed_lock(
-                        list(content_ids.values()),
-                        namespace=f"{self.workspace}:CustomKGChunk",
+                # Validate the source IDs that will actually be persisted. Custom
+                # KG relationships refer to chunk aliases, and even a historical
+                # no-source placeholder can be a real alias that resolves to a
+                # chunk hash. This second pass must run before the chunk upserts
+                # below so an invalid mapped relation leaves every storage clean.
+                for index, relationship_data in enumerate(normalized_relationships):
+                    source_alias = relationship_data["source_id"]
+                    source_id = (
+                        chunk_to_source_map.get(source_alias, "UNKNOWN")
+                        if source_alias
+                        else ""
                     )
-                    if content_ids
-                    else nullcontext()
-                )
-                async with chunk_lock:
-                    if content_ids:
-                        resolved = await self._resolve_custom_kg_chunk_ids(
-                            content_ids, all_chunks_data
-                        )
-                        all_chunks_data = {
-                            resolved[key]: row for key, row in all_chunks_data.items()
-                        }
-                        chunk_to_source_map = {
-                            alias: resolved[key]
-                            for alias, key in chunk_to_source_map.items()
-                        }
+                    relationship_data["source_id"] = source_id
+                    relationship_data["weight"] = validate_relation_weight(
+                        relationship_data["weight"],
+                        source_id,
+                        context=f"Custom KG relationships[{index}]",
+                    )
 
-                    # Validate the source IDs that will actually be persisted. Custom
-                    # KG relationships refer to chunk aliases, and even a historical
-                    # no-source placeholder can be a real alias that resolves to a
-                    # chunk hash. This second pass must run before the chunk upserts
-                    # below so an invalid mapped relation leaves every storage clean.
-                    for index, relationship_data in enumerate(normalized_relationships):
-                        source_alias = relationship_data["source_id"]
-                        source_id = (
-                            chunk_to_source_map.get(source_alias, "UNKNOWN")
-                            if source_alias
-                            else ""
-                        )
-                        relationship_data["source_id"] = source_id
-                        relationship_data["weight"] = validate_relation_weight(
-                            relationship_data["weight"],
-                            source_id,
-                            context=f"Custom KG relationships[{index}]",
-                        )
-
-                    if all_chunks_data:
-                        update_storage = True
-                        await asyncio.gather(
-                            self.chunks_vdb.upsert(all_chunks_data),
-                            self.text_chunks.upsert(all_chunks_data),
-                        )
+                if all_chunks_data:
+                    update_storage = True
+                    await asyncio.gather(
+                        self.chunks_vdb.upsert(all_chunks_data),
+                        self.text_chunks.upsert(all_chunks_data),
+                    )
 
                 # Keep the last declaration for each entity_name so batch backends
                 # preserve the old serial upsert semantics deterministically.
@@ -7581,162 +7494,6 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             missing_namespaces=proof.missing_namespaces,
         )
 
-    async def _check_shared_chunk_anchors(
-        self, doc_id: str, proof: _PurgeRecoveryProof, owners: dict[str, set[str]]
-    ) -> None:
-        """Prove each surviving owner can later find the KG objects it retains."""
-        entities = set(proof.patch_candidate_entities)
-        relations = {tuple(sorted(pair)) for pair in proof.patch_candidate_relations}
-        if proof.proof_kind == "anchors":
-            nodes = await self.full_entities.get_by_id_strict(doc_id)
-            edges = await self.full_relations.get_by_id_strict(doc_id)
-            entities.update(nodes["entity_names"])
-            relations.update(tuple(sorted(pair)) for pair in edges["relation_pairs"])
-        entities.update(end for pair in relations for end in pair)
-        if not entities and not relations:
-            return
-
-        for owner, shared in owners.items():
-            nodes = await self.full_entities.get_by_id_strict(owner)
-            edges = await self.full_relations.get_by_id_strict(owner)
-            owner_nodes = set()
-            owner_edges = set()
-            if (
-                nodes
-                and isinstance(nodes.get("entity_names"), list)
-                and edges
-                and isinstance(edges.get("relation_pairs"), list)
-            ):
-                owner_edges = {tuple(sorted(pair)) for pair in edges["relation_pairs"]}
-                owner_nodes.update(nodes["entity_names"])
-                owner_nodes.update(end for pair in owner_edges for end in pair)
-            # A missing candidate is harmless if tracking proves it belongs
-            # exclusively to other chunks (e.g. A's private paragraph).
-            graph = self.chunk_entity_relation_graph
-            missing = [
-                (self.entity_chunks, name, graph.get_node, (name,))
-                for name in entities - owner_nodes
-            ]
-            missing.extend(
-                (
-                    self.relation_chunks,
-                    make_relation_chunk_key(*pair),
-                    graph.get_edge,
-                    pair,
-                )
-                for pair in relations - owner_edges
-            )
-            for storage, key, read_object, args in missing:
-                row = await storage.get_by_id_strict(key)
-                sources = row["chunk_ids"] if has_chunk_tracking_row(row) else []
-                overlap = shared.intersection(sources)
-                if not sources or overlap:
-                    # Admin deletion leaves historical names in document anchors.
-                    obj = await read_object(*args)
-                    if obj is None:
-                        continue
-                    # A recreated manual object or an explicitly cleared source
-                    # has no chunk evidence when its tracking row is also empty.
-                    if (
-                        has_chunk_tracking_row(row)
-                        and not sources
-                        and isinstance(obj.get("source_id"), str)
-                        and not _real_graph_chunk_ids(obj["source_id"])
-                    ):
-                        continue
-                    raise _SharedChunkPurgeConflict(
-                        f"Cannot purge {doc_id}: shared chunk {min(overlap or shared)} "
-                        f"may support {key!r}, which {owner} lacks usable anchors "
-                        f"to recover. Run audit_kg_integrity(..., apply=True) before retrying."
-                    )
-
-    async def _prepare_document_purge(
-        self,
-        doc_id: str,
-        chunk_ids: list[str],
-        legacy_ids: set[str],
-        *,
-        stamp_deleting: bool,
-    ) -> _PurgeRecoveryProof:
-        """Reserve the cleanup scope before mutating the graph or collecting legacy cache keys."""
-        # Two pipeline reprocesses can run together. Publish the retained set
-        # before a competing purge can decide to leave the same chunk to us.
-        gate = (
-            get_storage_keyed_lock(
-                "prepare", namespace=f"{self.workspace}:LegacyChunkPurge"
-            )
-            if legacy_ids
-            else nullcontext()
-        )
-        async with gate:
-            proof = await self._resolve_purge_recovery_proof(doc_id, chunk_ids)
-            if legacy_ids and (proof.proof_kind or proof.journal_phase):
-                docs = await self.doc_status.get_docs_by_statuses(
-                    list(DocStatus), strict=True
-                )
-                claims = chunk_owners_from_manifests(docs, legacy_ids)
-                ordered = sorted(legacy_ids)
-                rows = await read_chunk_ownership_rows(
-                    self.text_chunks, ordered, legacy_ids
-                )
-                # Older custom KG writes could overwrite a pipeline chunk of the
-                # same text. Such a row survives even its last manifest claimant.
-                custom_ids = {
-                    cid
-                    for cid, row in zip(ordered, rows, strict=True)
-                    if stored_custom_kg_owner(row, claims.get(cid, set()), docs)
-                    is not None
-                }
-                owners = {}
-                for other, status in docs.items():
-                    if other == doc_id:
-                        continue
-                    other_chunks = doc_status_chunk_references(status)
-                    shared = legacy_ids.intersection(other_chunks)
-                    if shared:
-                        journal = doc_status_kg_purge_journal(status)
-                        if journal and (
-                            journal.get("phase") != KG_PURGE_PHASE_COMPLETED
-                            or journal.get("operation_id")
-                            == make_kg_purge_operation_id(other, other_chunks)
-                        ):
-                            raise _SharedChunkPurgeConflict(
-                                f"Finish the pending purge of {other} before purging "
-                                f"{doc_id} (shared chunk {min(shared)})."
-                            )
-                        if handoff := shared - custom_ids:
-                            owners[other] = handoff
-                retained = frozenset(custom_ids.union(*owners.values()))
-                if proof.journal_phase is not None:
-                    journal = doc_status_kg_purge_journal(docs[doc_id])
-                    if retained != frozenset(journal.get("retained_chunk_ids", ())):
-                        raise _SharedChunkPurgeConflict(
-                            f"Cannot resume the purge of {doc_id}: the surviving "
-                            "references differ from its journaled scope. Verify the "
-                            "shared chunks and their graph sources before retrying."
-                        )
-                elif owners:
-                    await self._check_shared_chunk_anchors(doc_id, proof, owners)
-                proof = replace(proof, retained_chunk_ids=retained)
-
-            # An existing prepared journal may have lost an anchor. A delete
-            # taking over that purge still stamps DELETING before the refusal.
-            write_phase = (
-                stamp_deleting if proof.journal_phase else proof.proof_kind is not None
-            )
-            if write_phase:
-                await self._write_kg_purge_phase(
-                    doc_id,
-                    proof.journal_phase or KG_PURGE_PHASE_PREPARED,
-                    operation_id=proof.operation_id,
-                    chunk_count=len(chunk_ids),
-                    stamp_deleting=stamp_deleting,
-                    retained_chunk_ids=proof.retained_chunk_ids,
-                )
-            if proof.proof_kind is None:
-                self._raise_missing_recovery_proof(doc_id, proof)
-            return proof
-
     async def _write_kg_purge_phase(
         self,
         doc_id: str,
@@ -7745,7 +7502,6 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         operation_id: str,
         chunk_count: int,
         stamp_deleting: bool = False,
-        retained_chunk_ids: frozenset[str] = frozenset(),
     ) -> None:
         """Persist (and flush) the purge journal's phase for ``doc_id``.
 
@@ -7784,10 +7540,6 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             "chunk_count": chunk_count,
             "updated_at": int(time.time()),
         }
-        if retained_chunk_ids:
-            metadata[KG_PURGE_METADATA_KEY]["retained_chunk_ids"] = sorted(
-                retained_chunk_ids
-            )
         # missing_ok=False: the row vanishing between the read above and this
         # write is the same unjournaled-purge hazard, not a tolerable race.
         fields: dict[str, Any] = {"metadata": metadata}
@@ -7850,7 +7602,6 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         candidate_relations: list[tuple[str, str]] | None = None,
         patch_only: bool = False,
         stamp_deleting: bool = False,
-        prepared_proof: _PurgeRecoveryProof | None = None,
         rebuild_policy: Literal["best_effort", "rollback"] = "best_effort",
         pipeline_status: dict,
         pipeline_status_lock: Any,
@@ -7936,20 +7687,27 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             and not patch_only
         )
 
+        await guard_legacy_purge(self, doc_id, chunk_ids)
+
         proof: _PurgeRecoveryProof | None = None
         if journaled:
-            proof = prepared_proof or await self._prepare_document_purge(
-                doc_id,
-                chunk_ids,
-                {cid for cid in chunk_ids if LEGACY_CHUNK_ID.fullmatch(cid)},
-                stamp_deleting=stamp_deleting,
-            )
+            proof = await self._resolve_purge_recovery_proof(doc_id, chunk_ids)
+            if stamp_deleting and proof.journal_phase is not None:
+                await self._write_kg_purge_phase(
+                    doc_id,
+                    proof.journal_phase,
+                    operation_id=proof.operation_id,
+                    chunk_count=len(chunk_ids),
+                    stamp_deleting=True,
+                )
             if proof.phase_at_least(KG_PURGE_PHASE_COMPLETED):
                 logger.info(
                     f"[purge] {doc_id}: journal reports this purge already "
                     f"completed; nothing left to delete"
                 )
                 return KGRebuildReport()
+            if proof.proof_kind is None:
+                self._raise_missing_recovery_proof(doc_id, proof)
             if proof.proof_kind == "pre_graph":
                 # The document's OWN merge provably never ran, so force an
                 # EXPLICIT empty candidate set rather than inferring "no
@@ -7982,22 +7740,27 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 )
                 candidate_entities = []
                 candidate_relations = []
+            if proof.journal_phase is None:
+                # Journal BEFORE the first destructive write. A crash between
+                # here and step 8 is then distinguishable from a document that
+                # never had anchors at all.
+                await self._write_kg_purge_phase(
+                    doc_id,
+                    KG_PURGE_PHASE_PREPARED,
+                    operation_id=proof.operation_id,
+                    chunk_count=len(chunk_ids),
+                    stamp_deleting=stamp_deleting,
+                )
         elif not chunk_ids:
             return KGRebuildReport()
 
         rebuild_report = KGRebuildReport()
-        purge_ids = proof.chunks_to_remove(chunk_ids) if proof else chunk_ids
 
         # ---- Steps 1-6: repair or remove every derived contribution ----
-        needs_derived = proof is None or not proof.phase_at_least(
-            KG_PURGE_PHASE_DERIVED_COMMITTED
-        )
-        # All chunks can be shared. The anchors still retire, but there is
-        # no source to subtract or rebuild, even on a retry.
-        if needs_derived and (purge_ids or not chunk_ids):
+        if proof is None or not proof.phase_at_least(KG_PURGE_PHASE_DERIVED_COMMITTED):
             rebuild_report = await self._purge_derived_kg_contributions(
                 doc_id,
-                purge_ids,
+                chunk_ids,
                 candidate_entities=candidate_entities,
                 candidate_relations=candidate_relations,
                 extra_candidate_entities=(
@@ -8013,23 +7776,22 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 # persisted narrowed tracking before its rebuild failed.
                 resuming=proof is not None and proof.journal_phase is not None,
             )
-        if needs_derived and proof is not None:
-            await self._write_kg_purge_phase(
-                doc_id,
-                KG_PURGE_PHASE_DERIVED_COMMITTED,
-                operation_id=proof.operation_id,
-                chunk_count=len(chunk_ids),
-                stamp_deleting=stamp_deleting,
-                retained_chunk_ids=proof.retained_chunk_ids,
-            )
-        elif not needs_derived:
+            if journaled and proof is not None:
+                await self._write_kg_purge_phase(
+                    doc_id,
+                    KG_PURGE_PHASE_DERIVED_COMMITTED,
+                    operation_id=proof.operation_id,
+                    chunk_count=len(chunk_ids),
+                    stamp_deleting=stamp_deleting,
+                )
+        else:
             logger.info(
                 f"[purge] {doc_id}: resuming at phase "
                 f"'{proof.journal_phase}'; derived contributions already clean"
             )
 
         # ---- 7. Delete chunks themselves ----
-        if purge_ids and (
+        if chunk_ids and (
             proof is None or not proof.phase_at_least(KG_PURGE_PHASE_ANCHORS_PENDING)
         ):
             # Deleted only AFTER every derived graph/vector/tracking contribution
@@ -8041,11 +7803,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             # leaves the chunks in place, so graph objects never reference
             # deleted chunks.
             try:
-                await self.chunks_vdb.delete(purge_ids)
-                await self.text_chunks.delete(purge_ids)
+                await self.chunks_vdb.delete(chunk_ids)
+                await self.text_chunks.delete(chunk_ids)
                 await self._flush_storages([self.chunks_vdb, self.text_chunks])
                 async with pipeline_status_lock:
-                    log_message = f"[purge] {doc_id}: deleted {len(purge_ids)} chunk(s) from storage"
+                    log_message = f"[purge] {doc_id}: deleted {len(chunk_ids)} chunk(s) from storage"
                     logger.info(log_message)
                     pipeline_status["latest_message"] = log_message
                     append_pipeline_history(pipeline_status, log_message)
@@ -8069,7 +7831,6 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 KG_PURGE_PHASE_ANCHORS_PENDING,
                 operation_id=proof.operation_id,
                 chunk_count=len(chunk_ids),
-                retained_chunk_ids=proof.retained_chunk_ids,
             )
 
         # ---- 8. Delete per-doc full_entities / full_relations index rows ----
@@ -8102,7 +7863,6 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 KG_PURGE_PHASE_COMPLETED,
                 operation_id=proof.operation_id,
                 chunk_count=len(chunk_ids),
-                retained_chunk_ids=proof.retained_chunk_ids,
             )
 
         return rebuild_report
@@ -9035,14 +8795,6 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             # Mark that deletion operations have started
             deletion_operations_started = True
 
-            prepared_proof = None
-            legacy_ids = {cid for cid in chunk_ids if LEGACY_CHUNK_ID.fullmatch(cid)}
-            if legacy_ids:
-                deletion_stage = "validate_recovery_anchors"
-                prepared_proof = await self._prepare_document_purge(
-                    doc_id, chunk_ids, legacy_ids, stamp_deleting=True
-                )
-
             if chunk_ids:
                 # Always collect/persist cache IDs for chunk-backed documents, even when
                 # this call does not request cache deletion. If a delete fails after the
@@ -9058,30 +8810,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     )
                 else:
                     try:
-                        cache_chunk_ids = chunk_ids
-                        protected_cache_ids: set[str] = set()
-                        if prepared_proof and prepared_proof.retained_chunk_ids:
-                            cache_chunk_ids = prepared_proof.chunks_to_remove(chunk_ids)
-                            for cid in prepared_proof.retained_chunk_ids:
-                                row = await self.text_chunks.get_by_id_strict(cid)
-                                if row is None:
-                                    raise RuntimeError(
-                                        f"Surviving shared chunk {cid} is missing"
-                                    )
-                                protected_cache_ids.update(
-                                    row.get("llm_cache_list") or ()
-                                )
-                            doc_llm_cache_ids = [
-                                key
-                                for key in doc_llm_cache_ids
-                                if key not in protected_cache_ids
-                            ]
-                        chunk_data_list = (
-                            await self.text_chunks.get_by_ids(cache_chunk_ids)
-                            if cache_chunk_ids
-                            else []
-                        )
-                        seen_cache_ids = protected_cache_ids.union(doc_llm_cache_ids)
+                        chunk_data_list = await self.text_chunks.get_by_ids(chunk_ids)
+                        seen_cache_ids: set[str] = set(doc_llm_cache_ids)
                         for chunk_data in chunk_data_list:
                             if not chunk_data or not isinstance(chunk_data, dict):
                                 continue
@@ -9169,7 +8899,6 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     doc_id,
                     chunk_ids,
                     stamp_deleting=True,
-                    prepared_proof=prepared_proof,
                     pipeline_status=pipeline_status,
                     pipeline_status_lock=pipeline_status_lock,
                 )
@@ -9253,13 +8982,21 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 file_path=file_path,
             )
 
-        except (
-            RecoveryAnchorMissingError,
-            KGPurgeOperationConflictError,
-            _SharedChunkPurgeConflict,
-        ) as e:
-            # Precondition conflicts preserve the data needed for recovery.
-            # The exception tells the caller which purge or anchor to repair.
+        except SharedChunkConflict as e:
+            return DeletionResult(
+                status="fail",
+                doc_id=doc_id,
+                message=str(e),
+                status_code=409,
+                file_path=file_path,
+            )
+        except (RecoveryAnchorMissingError, KGPurgeOperationConflictError) as e:
+            # A refused PRECONDITION, not a failed deletion: the purge raised
+            # before its first write, so nothing was deleted and the document
+            # is exactly as it was. Surfaced as 409 rather than 500 because
+            # retrying unchanged will refuse again — the operator has to run
+            # the integrity audit first. The message is written to be
+            # client-safe and names that remedy.
             error_message = str(e)
             logger.error(f"Refusing to delete document {doc_id}: {e}")
             try:
