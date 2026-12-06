@@ -95,6 +95,7 @@ POSITIVE_CASES = [
     # a title that merely opens with 제 is no reference
     ("제3조 제출 서류", CN_CLAUSE, "제3조"),
     ("제4조 제1차 회의", CN_CLAUSE, "제4조"),
+    ("제5조 전단 배포", CN_CLAUSE, "제5조"),  # 전단 the leaflet, no particle
     # EnClause
     ("Art. 2", EN_CLAUSE, "Art. 2"),
     ("Article 12 Scope", EN_CLAUSE, "Article 12"),
@@ -195,6 +196,11 @@ NEGATIVE_CASES = [
     "제1조 및 제2조의 규정은 적용하지 아니한다.",
     "제2조 내지 제5조는 준용한다",
     "제3조 또는 제4조에 해당하는 경우",
+    "제4조 본문에 따른 신고",
+    "제4조 단서의 예외",
+    "제4조 전단은 적용하지 아니한다",
+    "제4조 후단을 준용한다",
+    "제4조 각 호의 어느 하나에 해당하는 경우",
     "제1장의 내용을 요약한다.",
     "제1항 내용",  # 항 is no unit: statute paragraphs are numbered ①, ②
     "제10조의2(특례) 내용",  # inserted articles are left to body

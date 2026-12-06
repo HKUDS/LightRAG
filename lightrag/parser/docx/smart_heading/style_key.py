@@ -86,11 +86,14 @@ _P_CN_CHAPTER = re.compile(
 # statutes number paragraphs ①, ②, and a line opening with 제N항 is a
 # cross-reference.
 #
-# 제N조 followed by another reference (제3조 제1항에 따라, 제1조 및 제2조의) is
-# a cross-reference sentence too, not an article. The 第 pattern reads the
-# same shape as a clause (第二条规定了处罚), and two such body paragraphs then
-# form a series that can take real headings down with it; Korean writes the
-# shape with a space after 조, where the particle rule does not see it.
+# 제N조 followed by a part of an article (제3조 제1항에 따라, 제4조 본문에 따른,
+# 제4조 각 호의) or by a connective (제1조 및 제2조의) is a cross-reference
+# sentence too, not an article. The 第 pattern reads the same shape as a
+# clause (第二条规定了处罚), and such body paragraphs then join the series of
+# the real articles and can take them down with it; Korean writes the shape
+# with a space after 조, where the particle rule does not see it. Only this
+# closed vocabulary is refused: a reference that goes on in free prose
+# (제4조 규정에 따라, 제4조 위반 시) still classifies, as it does after 第.
 _KO_LABEL_END = r"(?:\s|、|：|:|$|(?=[(（]))"
 _P_KO_CHAPTER = re.compile(rf"^\s*(제\s*\d+\s*[편부장절관]){_KO_LABEL_END}")
 _P_EN_CHAPTER = re.compile(
@@ -101,7 +104,10 @@ _P_EN_CHAPTER = re.compile(
 _P_CN_CLAUSE = re.compile(
     rf"^\s*(第\s*[{_CN_ORD}\d]+\s*[条款项])(?:\s|、|：|:|$|(?=[一-龥]))"
 )
-_KO_CROSS_REFERENCE = r"(?:제\s*\d+\s*[조항호목]|및|내지|또는)"
+_KO_CROSS_REFERENCE = (
+    r"(?:제\s*\d+\s*[조항호]|각\s*[호목]"
+    r"|(?:본문|단서|전단|후단)[에의은는이을]|및|내지|또는)"
+)
 _P_KO_CLAUSE = re.compile(
     rf"^\s*(제\s*\d+\s*조){_KO_LABEL_END}(?!\s*{_KO_CROSS_REFERENCE})"
 )
