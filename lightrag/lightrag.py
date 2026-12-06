@@ -191,6 +191,7 @@ from lightrag.constants import (
     GRAPH_FIELD_SEP,
     RELATION_NO_EVIDENCE_SOURCE_IDS,
 )
+from lightrag.legacy_chunks import SharedChunkConflict, guard_legacy_purge
 from lightrag.vector_space_gate import StartupEvidence, check_vector_space_at_startup
 from lightrag.config_store import (
     BaselineOrigin,
@@ -7939,6 +7940,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             and not patch_only
         )
 
+        await guard_legacy_purge(self, doc_id, chunk_ids)
+
         proof: _PurgeRecoveryProof | None = None
         if journaled:
             proof = await self._resolve_purge_recovery_proof(doc_id, chunk_ids)
@@ -9232,6 +9235,14 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 file_path=file_path,
             )
 
+        except SharedChunkConflict as e:
+            return DeletionResult(
+                status="fail",
+                doc_id=doc_id,
+                message=str(e),
+                status_code=409,
+                file_path=file_path,
+            )
         except (RecoveryAnchorMissingError, KGPurgeOperationConflictError) as e:
             # A refused PRECONDITION, not a failed deletion: the purge raised
             # before its first write, so nothing was deleted and the document
