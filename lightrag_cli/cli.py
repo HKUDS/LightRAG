@@ -303,7 +303,13 @@ def resolve_client_config(
 ) -> LightRAGClientConfig:
     """Resolve CLI flags and environment variables into ``LightRAGClientConfig``."""
     environ = os.environ if env is None else env
-    base_url = args.url or environ.get("LIGHTRAG_URL") or DEFAULT_SERVER_URL
+    # An explicit --url, even an empty one (``--url "$UNSET"``), wins and is
+    # validated: falling back would send writes to a server nobody named.
+    base_url = (
+        args.url
+        if args.url is not None
+        else environ.get("LIGHTRAG_URL") or DEFAULT_SERVER_URL
+    )
     api_key = (
         args.api_key if args.api_key is not None else environ.get("LIGHTRAG_API_KEY")
     )

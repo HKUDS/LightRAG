@@ -548,6 +548,10 @@ def test_resolve_client_config_precedence_and_errors():
     assert overridden.api_key == "cli-key"
     assert overridden.timeout_seconds == 10.0
 
+    # An explicitly empty --url is rejected, not replaced by LIGHTRAG_URL.
+    with pytest.raises(LightRAGConfigError, match="base_url"):
+        resolve_client_config(parser.parse_args(["--url", "", "status"]), env=env)
+
     with pytest.raises(LightRAGConfigError, match="LIGHTRAG_TIMEOUT"):
         resolve_client_config(
             parser.parse_args(["status"]), env={"LIGHTRAG_TIMEOUT": "not-a-number"}
