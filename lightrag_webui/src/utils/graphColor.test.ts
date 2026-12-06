@@ -2,6 +2,18 @@
 import { describe, expect, test } from 'bun:test'
 
 import { resolveNodeColor } from '@/utils/graphColor'
+import ar from '@/locales/ar.json'
+import de from '@/locales/de.json'
+import en from '@/locales/en.json'
+import fr from '@/locales/fr.json'
+import id from '@/locales/id.json'
+import ja from '@/locales/ja.json'
+import ko from '@/locales/ko.json'
+import ru from '@/locales/ru.json'
+import uk from '@/locales/uk.json'
+import vi from '@/locales/vi.json'
+import zh from '@/locales/zh.json'
+import zh_TW from '@/locales/zh_TW.json'
 
 // entity_type comes from extracted document text (or a caller of
 // ainsert_custom_kg), so it is untrusted. Two hazards must never crash the
@@ -80,6 +92,22 @@ describe('resolveNodeColor — non-string entity types (1b)', () => {
     test(`does not throw and returns a string color for a ${label} type`, () => {
       expect(() => resolveNodeColor(value, undefined)).not.toThrow()
       assertSafe(value)
+    })
+  }
+})
+
+describe('legend labels — graphPanel.nodeTypes', () => {
+  // The Legend translates the keys of the type-color map, and resolveNodeColor
+  // stores a type under the standard type TYPE_SYNONYMS gives it. A label
+  // whose key is a synonym of another type can never be shown.
+  const locales = { ar, de, en, fr, id, ja, ko, ru, uk, vi, zh, zh_TW }
+
+  for (const [name, locale] of Object.entries(locales)) {
+    test(`every ${name} label is a key the legend can render`, () => {
+      const unreachable = Object.keys(locale.graphPanel.nodeTypes).filter(
+        (key) => !resolveNodeColor(key, undefined).map.has(key)
+      )
+      expect(unreachable).toEqual([])
     })
   }
 })
