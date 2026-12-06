@@ -1532,24 +1532,29 @@ def backfill_top_level(
         not be split from its linked siblings. A member failing all three (a
         smaller-font, non-outlined, unlinked body list item) keeps its
         original class/level."""
-        return (
-            d.record_index in linked_records
-            or d.outline_level == 0
-            or (d.font_size_pt is not None and d.font_size_pt >= member_threshold)
+        if d.record_index in linked_records or d.outline_level == 0:
+            return True
+        if d.font_size_pt is None:
+            return False
+        return d.font_size_pt >= threshold or (
+            sibling_size is not None
+            and d.font_size_pt >= sibling_size
+            and d.outline_level in linked_outlines
         )
 
     # A clause label (第N条 / Article N) is no body-list marker, unlike a bare
-    # "1.", so a clause typed like its linked siblings is one of them even
-    # when linkage waived the size gate (parents smaller than children).
-    member_threshold = threshold
+    # "1.", so a clause typed like its linked siblings, at their physical
+    # outline level, is one of them even when linkage waived the size gate
+    # (parents smaller than children). A clause outlined deeper is not.
+    sibling_size: float | None = None
+    linked_outlines: set[int | None] = set()
     if _key[0] in _LINKAGE_ONLY_BACKFILL_KEYS:
-        linked_sizes = [
-            d.font_size_pt
-            for d in members
-            if d.record_index in linked_records and d.font_size_pt is not None
-        ]
-        if linked_sizes:
-            member_threshold = min(threshold, min(linked_sizes))
+        linked_members = [d for d in members if d.record_index in linked_records]
+        linked_outlines = {d.outline_level for d in linked_members}
+        sibling_size = min(
+            (d.font_size_pt for d in linked_members if d.font_size_pt is not None),
+            default=None,
+        )
 
     for d in members:
         if not _is_top_level_member(d):

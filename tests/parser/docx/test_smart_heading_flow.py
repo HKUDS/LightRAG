@@ -1824,18 +1824,23 @@ def test_backfill_absorbs_ennum_with_ordinal_linkage() -> None:
 
 
 @pytest.mark.parametrize(
-    ("template", "childless_key"),
+    ("template", "childless_outline", "childless_key"),
     [
         # A bare "3." typed like the parents may be a body list item.
-        pytest.param("%d.", "EnNum", id="bare-number"),
+        pytest.param("%d.", None, "EnNum", id="bare-number"),
         # A clause label is no list marker: it stays with its siblings.
-        pytest.param("第%d条", "MultiLevelNum", id="clause"),
+        pytest.param("第%d条", None, "MultiLevelNum", id="clause"),
+        # A clause outlined deeper than its linked namesakes is no sibling.
+        pytest.param("第%d条", 2, "CnClause", id="clause-outlined-deeper"),
     ],
 )
-def test_backfill_linkage_waives_size_threshold(template, childless_key) -> None:
+def test_backfill_linkage_waives_size_threshold(
+    template, childless_outline, childless_key
+) -> None:
     """G6-6 main group: parents typed SMALLER than children (10.5 < 12) are
     still absorbed when ≥2 ordinal linkages hold. A parent without children
-    follows them only when its label cannot be a body list item."""
+    follows them only when its label cannot be a body list item and it sits
+    at their physical outline level."""
     texts = [
         (f"{template % 1} 总则", 10.5, 4),
         ("1.1 范围", 12.0, 3),
@@ -1849,6 +1854,7 @@ def test_backfill_linkage_waives_size_threshold(template, childless_key) -> None
         d = _decision(text, size=size, idx=i)
         d.level = level
         ds.append(d)
+    ds[5].outline_level = childless_outline
     warnings: dict = {}
     backfill_top_level(ds, warnings=warnings)
     assert ds[0].numbering.style_key == "MultiLevelNum"
