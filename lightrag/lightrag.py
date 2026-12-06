@@ -4411,7 +4411,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         set cannot be read. In the second case the stored row may hold the
         only remaining copy of that chunk's text, so it is kept, not
         rewritten without it (logged as a warning); it then lags the chunk
-        set until a rewrite finds every row. A write a per-process buffer
+        set until a rewrite finds every row. Accepted residue: a rollback
+        rewrites from the restored ``chunks_list``, and a patch that
+        re-submitted the text of a committed chunk whose row was lost
+        journals that chunk as staged, so its rollback drops the chunk from
+        ``chunks_list`` (as before this rewrite existed) and now also from
+        this row. A write a per-process buffer
         kept raises ``IndexFlushError`` (see
         ``_require_tracking_commit_landed``); if one lands late anyway, the
         next patch or rollback rewrites the row.
