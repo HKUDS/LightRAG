@@ -2633,6 +2633,44 @@ def _nesting_evidence(
     return ua is not None and ub is not None and ua < ub
 
 
+def _outline_parent_floor(
+    decisions: list[HeadingDecision], member_positions: list[int]
+) -> int | None:
+    """The shallowest level a numbering family may take under the unnumbered
+    outlined headings that enclose it; None when none encloses it.
+
+    Unnumbered headings never enter the skeleton, so a family promoted above
+    its children would otherwise land beside the outlined heading that holds
+    it. The headings of one physical outline level enclose the family on the
+    same evidence a numbered parent needs: at least two of them, no family
+    member before the first, and every one of their scopes holding a member.
+    A lone leading heading (an abstract) or a trailing one (references)
+    therefore encloses nothing.
+    """
+    by_outline: dict[int, list[int]] = {}
+    for pos, d in enumerate(decisions):
+        if (
+            d.is_heading
+            and d.numbering is None
+            and d.outline_level is not None
+            and not d.is_title_block
+            and d.level is not None
+        ):
+            by_outline.setdefault(d.outline_level, []).append(pos)
+    members = sorted(member_positions)
+    floor: int | None = None
+    for parents in by_outline.values():
+        if len(parents) < 2 or members[0] < parents[0]:
+            continue
+        bounds = [*parents[1:], float("inf")]
+        if all(
+            any(start < p < end for p in members) for start, end in zip(parents, bounds)
+        ):
+            below = max(decisions[p].level for p in parents) + 1
+            floor = below if floor is None else max(floor, below)
+    return floor
+
+
 def correct_numbering_skeleton(
     decisions: list[HeadingDecision], *, warnings: dict | None = None
 ) -> list[dict]:
@@ -2642,8 +2680,9 @@ def correct_numbering_skeleton(
     other styleKey gets one node per open-interval series. A node holding a
     member anchored by its own physical outline is FIXED (round-2 anchoring
     of an outline-free heading does not fix it). Edges: MultiLevelNum
-    intrinsic raw k → k+1 plus nesting-evidence edges. A cycle abandons the
-    whole correction.
+    intrinsic raw k → k+1 plus nesting-evidence edges, and the MultiLevelNum
+    family sits below the unnumbered outlined headings that enclose it
+    (:func:`_outline_parent_floor`). A cycle abandons the whole correction.
     Solve once in topological order (ties by first appearance):
     solved(b) = max(snapshot(b), max(solved(a)+1)); fixed nodes never move
     (a conflicting demand only warns — anchors out-rank size/evidence).
@@ -2766,9 +2805,22 @@ def correct_numbering_skeleton(
     for i, outs in edges.items():
         for j in outs:
             preds[j].append(i)
+    # The MultiLevelNum family as a whole sits below the unnumbered outlined
+    # headings that enclose it; its deeper raw levels follow by the intrinsic
+    # edges.
+    mln_root = mln_by_raw[raws[0]] if raws else None
+    mln_floor = (
+        _outline_parent_floor(
+            decisions, [p for n in mln_by_raw.values() for p in n.positions]
+        )
+        if mln_root is not None and not mln_root.fixed
+        else None
+    )
     for i in order:
         node = nodes[i]
         demanded = max((solved[p] + 1 for p in preds[i]), default=None)
+        if node is mln_root and mln_floor is not None:
+            demanded = max(demanded or 0, mln_floor)
         if node.fixed:
             solved[i] = node.snapshot
             if demanded is not None and demanded > node.snapshot:
