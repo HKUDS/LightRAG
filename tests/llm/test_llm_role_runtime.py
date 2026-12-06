@@ -10,7 +10,12 @@ import pytest
 from lightrag import LightRAG, ROLES, RoleLLMConfig
 from lightrag.base import StoragesStatus
 from lightrag.llm.binding_options import OpenAILLMOptions
-from lightrag.llm_roles import apply_llm_timeout
+from lightrag.llm_roles import (
+    ROLES_BY_NAME,
+    _role_cache_system_prompt_seed,
+    _supports_cache_system_prompt,
+    apply_llm_timeout,
+)
 from lightrag.utils import EmbeddingFunc, TokenTracker, Tokenizer
 
 
@@ -135,6 +140,135 @@ def test_role_max_async_env_override_keeps_other_roles_inherited(tmp_path, monke
     assert rag._get_effective_role_llm_max_async("keyword") == 10
     assert rag._get_effective_role_llm_max_async("query") == 10
     assert rag._get_effective_role_llm_max_async("vlm") == 10
+
+
+ROLE_CACHE_SYSTEM_PROMPT_ENV_KEYS = (
+    "EXTRACT_LLM_CACHE_SYSTEM_PROMPT",
+    "KEYWORD_LLM_CACHE_SYSTEM_PROMPT",
+    "QUERY_LLM_CACHE_SYSTEM_PROMPT",
+    "VLM_LLM_CACHE_SYSTEM_PROMPT",
+)
+
+
+@pytest.mark.parametrize(
+    "env_value, expected",
+    [
+        ("true", True),
+        ("false", False),
+        ("", None),
+    ],
+)
+def test_role_cache_system_prompt_seed_boolean_edge_cases(
+    monkeypatch, env_value, expected
+):
+    """_role_cache_system_prompt_seed is env-only now (no role_llm_configs
+    override path -- see finding 3 of the PR #4941 review). The common
+    true/false spellings are shared code covered by get_env_value's own
+    tests; what is specific here is the one case that code gets wrong for
+    this purpose: a blank value (EXTRACT_LLM_CACHE_SYSTEM_PROMPT=, the usual
+    "unset" idiom in .env/Compose) must parse to None, not get_env_value's
+    own blank-is-False."""
+    for env_key in ROLE_CACHE_SYSTEM_PROMPT_ENV_KEYS:
+        monkeypatch.delenv(env_key, raising=False)
+    monkeypatch.setenv("EXTRACT_LLM_CACHE_SYSTEM_PROMPT", env_value)
+
+    value, source = _role_cache_system_prompt_seed(ROLES_BY_NAME["extract"])
+
+    assert value is expected
+    assert source == "EXTRACT_LLM_CACHE_SYSTEM_PROMPT"
+
+
+@pytest.mark.asyncio
+async def test_role_cache_system_prompt_env_seed_reaches_real_anthropic_complete(
+    tmp_path, monkeypatch
+):
+    """End-to-end with the real, public anthropic_complete -- the function
+    most setups actually pass as llm_model_func -- not the synthetic
+    _supporting_role_func stand-in the original test used (which took
+    prompt first, a shape no bundled function with this parameter has
+    today; anthropic_complete_if_cache / bedrock_complete_if_cache take
+    model first and can never be used this way). Confirms both that the
+    seed reaches the real function's effective kwargs and that the
+    resulting kwarg actually changes the request the SDK sends."""
+    from lightrag.llm.anthropic import anthropic_complete, anthropic_complete_if_cache
+    from lightrag.llm.bedrock import bedrock_complete
+
+    # bedrock_complete got the same fix; cheap to confirm here too without
+    # standing up a mocked boto3 client.
+    assert _supports_cache_system_prompt(bedrock_complete) is True
+    assert _supports_cache_system_prompt(anthropic_complete) is True
+    assert _supports_cache_system_prompt(anthropic_complete_if_cache) is True
+
+    for env_key in ROLE_CACHE_SYSTEM_PROMPT_ENV_KEYS:
+        monkeypatch.delenv(env_key, raising=False)
+    monkeypatch.setenv("EXTRACT_LLM_CACHE_SYSTEM_PROMPT", "true")
+
+    rag = _make_rag(tmp_path, extract_llm_model_func=anthropic_complete)
+
+    assert rag._get_effective_role_llm_kwargs("extract")["cache_system_prompt"] is True
+
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
+
+    response = SimpleNamespace(
+        content=[SimpleNamespace(type="text", text="answer")],
+        stop_reason="end_turn",
+        usage=SimpleNamespace(
+            input_tokens=10,
+            output_tokens=4,
+            cache_creation_input_tokens=None,
+            cache_read_input_tokens=None,
+        ),
+    )
+    create = AsyncMock(return_value=response)
+    client = SimpleNamespace(messages=SimpleNamespace(create=create), close=AsyncMock())
+
+    with patch("lightrag.llm.anthropic.AsyncAnthropic", return_value=client):
+        result = await rag.role_llm_funcs["extract"](
+            "extract prompt", system_prompt="shared extraction rules"
+        )
+
+    assert result == "answer"
+    sent_system = create.await_args.kwargs["system"]
+    # cache_system_prompt=True must have reached anthropic_complete_if_cache
+    # through anthropic_complete's own kwargs, all the way from the env var,
+    # and put a real cache_control breakpoint on the outgoing request.
+    assert sent_system == [
+        {
+            "type": "text",
+            "text": "shared extraction rules",
+            "cache_control": {"type": "ephemeral"},
+        }
+    ]
+
+
+def test_role_cache_system_prompt_gate_warns_for_real_nonsupporting_function(
+    tmp_path, monkeypatch, caplog, lightrag_caplog
+):
+    """The gate must reject a real non-supporting function bound to a role
+    whose OWN env var is set -- not, as the original flawed test did, a role
+    whose env var was never set (which could never have exercised the gate;
+    see finding 1 of the PR #4941 review). openai_complete_if_cache forwards
+    **kwargs wholesale to its real SDK call and has no cache_system_prompt
+    parameter, so seeding it would send Anthropic's OpenAI client an unknown
+    keyword. A construction-time warning fires instead of a silent no-op."""
+    from lightrag.llm.openai import openai_complete_if_cache
+
+    assert _supports_cache_system_prompt(openai_complete_if_cache) is False
+
+    for env_key in ROLE_CACHE_SYSTEM_PROMPT_ENV_KEYS:
+        monkeypatch.delenv(env_key, raising=False)
+    monkeypatch.setenv("KEYWORD_LLM_CACHE_SYSTEM_PROMPT", "true")
+
+    with caplog.at_level("WARNING", logger="lightrag"):
+        rag = _make_rag(tmp_path, keyword_llm_model_func=openai_complete_if_cache)
+
+    assert "cache_system_prompt" not in rag._get_effective_role_llm_kwargs("keyword")
+    assert any(
+        "KEYWORD_LLM_CACHE_SYSTEM_PROMPT" in record.getMessage()
+        and "keyword" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 @pytest.mark.asyncio
