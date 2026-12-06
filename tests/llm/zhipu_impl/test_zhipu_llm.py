@@ -858,7 +858,7 @@ def test_retry_predicate_matches_real_zai_error_classes(monkeypatch):
         )
         return errors.APIReachLimitError(message="Error code: 429", response=response)
 
-    assert [
-        zhipu_module._is_zhipu_rate_limit_error(reach_limit(code))
+    assert {
+        code: zhipu_module._is_zhipu_rate_limit_error(reach_limit(code))
         for code in ("1302", "1113")
-    ] == [True, False]
+    } == {"1302": True, "1113": False}
