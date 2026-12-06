@@ -498,14 +498,25 @@ def test_cb2_outlined_series_stops_propagation() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_skeleton_nests_cnnum_under_cnparent_scope() -> None:
+@pytest.mark.parametrize(
+    ("plain", "plain_level"),
+    [
+        pytest.param({}, 5, id="unanchored"),
+        # Round-2 anchoring without an outline of its own: still entrained.
+        pytest.param({"anchored": True}, 5, id="round-2-anchor"),
+        # Its own outline level is the entrainment boundary.
+        pytest.param({"anchored": True, "outline": 2}, 3, id="own-outline"),
+    ],
+)
+def test_skeleton_nests_cnnum_under_cnparent_scope(plain, plain_level) -> None:
     """G8-7: 一、(10.5pt) holds （一）(12pt) — size leveled them inverted;
     the nesting evidence pushes （一） below 一、 and entrains deeper
-    unnumbered headings behind it."""
+    unnumbered headings behind it, up to one with a physical outline."""
     ds = [
         _d("一、总纲", 3, idx=0, numbered=True),
         _d("（一）分项甲", 2, idx=1, numbered=True),  # inverted by size
-        _d("无编号深标题", 3, idx=2),  # deeper than （一）'s snapshot → entrains
+        # deeper than （一）'s snapshot → entrains
+        _d("无编号深标题", 3, idx=2, **plain),
         _d("（二）分项乙", 2, idx=3, numbered=True),
         _d("二、次纲", 3, idx=4, numbered=True),
         _d("（一）分项丙", 2, idx=5, numbered=True),
@@ -514,8 +525,8 @@ def test_skeleton_nests_cnnum_under_cnparent_scope() -> None:
     audit = correct_numbering_skeleton(ds, warnings=warnings)
     parens = [d for d in ds if d.text.startswith("（")]
     assert all(d.level == 4 for d in parens)  # pushed to 一、+1
-    assert ds[2].level == 5  # entrained (+2, was deeper than snapshot 2)
-    assert any(a["rule"] == "skeleton_entrain" for a in audit)
+    assert ds[2].level == plain_level  # entrained: +2, deeper than snapshot 2
+    assert any(a["rule"] == "skeleton_entrain" for a in audit) == (plain_level == 5)
     # CnNum itself untouched
     assert ds[0].level == 3 and ds[4].level == 3
 
@@ -533,6 +544,17 @@ def test_skeleton_nests_cnnum_under_cnparent_scope() -> None:
             ),
             "章",
             "条",
+        ),
+        (
+            (
+                "Chapter 1 General",
+                "Article 1 Purpose",
+                "Article 2 Scope",
+                "Chapter 2 Management",
+                "Article 3 Duties",
+            ),
+            "chapter",
+            "article",
         ),
         (
             ("제1편 총칙", "제1장 통칙", "제2장 정의", "제2편 각칙", "제3장 관리"),
@@ -562,6 +584,7 @@ def test_skeleton_nests_cnnum_under_cnparent_scope() -> None:
     ],
     ids=[
         "zh-chapter-clause",
+        "en-chapter-article",
         "ko-part-chapter",
         "ko-bu-chapter",
         "ko-chapter-section",
@@ -601,21 +624,35 @@ def test_skeleton_no_edge_without_alternating_containment() -> None:
     assert audit == []
 
 
-def test_skeleton_fixed_node_never_moves_only_warns() -> None:
-    """G8-10: an anchored series demanded deeper by evidence stays put with
-    a warning; the invariant I3 anchor semantics win."""
+@pytest.mark.parametrize(
+    ("outline", "clause_level", "conflicts"),
+    [
+        pytest.param(2, 3, 1, id="own-outline-fixed"),
+        # Round-2 anchoring flags an outline-free heading as anchored too;
+        # that bookkeeping alone does not fix the node.
+        pytest.param(None, 4, 0, id="round-2-anchor-movable"),
+    ],
+)
+def test_skeleton_fixed_node_never_moves_only_warns(
+    outline, clause_level, conflicts
+) -> None:
+    """G8-10: a series anchored by its physical outline and demanded deeper
+    by evidence stays put with a warning; the invariant I3 anchor semantics
+    win."""
     ds = [
         _d("第一章 总则", 3, idx=0, numbered=True),
-        _d("第一条 锚定条款", 3, idx=1, numbered=True, outline=2, anchored=True),
+        _d("第一条 锚定条款", 3, idx=1, numbered=True, outline=outline, anchored=True),
         _d("第二章 管理", 3, idx=2, numbered=True),
-        _d("第二条 锚定条款乙", 3, idx=3, numbered=True, outline=2, anchored=True),
+        _d(
+            "第二条 锚定条款乙", 3, idx=3, numbered=True, outline=outline, anchored=True
+        ),
     ]
     warnings: dict = {}
     correct_numbering_skeleton(ds, warnings=warnings)
-    # 章→条 edge demands the anchored 条 go to 4, but anchors never move.
-    assert ds[1].level == 3 and ds[3].level == 3
+    # 章→条 edge demands the anchored 条 go to 4; only outline anchors stay.
+    assert ds[1].level == clause_level and ds[3].level == clause_level
     assert ds[0].level == 3 and ds[2].level == 3
-    assert warnings.get("smart_skeleton_anchor_conflict", 0) >= 1
+    assert warnings.get("smart_skeleton_anchor_conflict", 0) == conflicts
 
 
 def test_skeleton_orphan_head_blocks_edge() -> None:
@@ -657,6 +694,77 @@ def test_skeleton_mln_intrinsic_edges_push_children() -> None:
     assert ds[0].level == 3 and ds[3].level == 3
     assert ds[1].level == 4 and ds[4].level == 4
     assert ds[2].level == 5
+
+
+@pytest.mark.parametrize(
+    ("layout", "child_outline", "family_levels"),
+    [
+        # P / D = unnumbered heading at outline level 0 / 2, 1/2/3 = "N." +
+        # "N.1".
+        pytest.param("P1P2", None, [2, 3, 2, 3], id="enclosed"),
+        # A deep heading's scope ends at the shallower one that follows it.
+        pytest.param("DP1DP2", None, [2, 3, 2, 3], id="scope-ends-at-shallower"),
+        # Children fixed at level 2 by their own outline bound the floor.
+        pytest.param("P1P2", 1, [1, 2, 1, 2], id="fixed-children-bound"),
+        # One leading heading (an abstract) encloses nothing.
+        pytest.param("P12", None, [1, 2, 1, 2], id="lone-leading-parent"),
+        # A trailing heading with an empty scope (references) refutes it.
+        pytest.param("P12P", None, [1, 2, 1, 2], id="empty-scope"),
+        # A family member before the first heading is an orphan.
+        pytest.param("1P2P3", None, [1, 2, 1, 2, 1, 2], id="member-before-parents"),
+    ],
+)
+def test_skeleton_keeps_mln_family_below_enclosing_outline_parents(
+    layout, child_outline, family_levels
+) -> None:
+    """A MultiLevelNum family that backfill promoted to level 1 stays below
+    the unnumbered outlined headings that enclose it. They never enter the
+    skeleton as nodes, so only this floor keeps the family from landing
+    beside them; it needs the same containment evidence as a numbered
+    parent. Driven through correct_numbering_skeleton directly: no existing
+    test places unnumbered outlined headings around a numbered family."""
+    from dataclasses import replace
+
+    child_level = 1 if child_outline is None else child_outline + 1
+    ds: list = []
+    for token in layout:
+        idx = len(ds)
+        if token in "PD":
+            outline = 0 if token == "P" else 2
+            ds.append(
+                _d(
+                    f"无编号大纲标题{idx}",
+                    outline + 1,
+                    idx=idx,
+                    outline=outline,
+                    anchored=True,
+                )
+            )
+            continue
+        root = _d(f"{token}. 顶层", 1, idx=idx, numbered=True, anchored=True)
+        # The way backfill absorbs "N." as MultiLevelNum raw level 1.
+        root.numbering = replace(
+            root.numbering,
+            style_key="MultiLevelNum",
+            raw_level=1,
+            top_ordinal=root.numbering.ordinal,
+        )
+        ds.append(root)
+        ds.append(
+            _d(
+                f"{token}.1 二层",
+                child_level,
+                idx=idx + 1,
+                numbered=True,
+                outline=child_outline,
+                anchored=True,
+            )
+        )
+    correct_numbering_skeleton(ds, warnings={})
+    assert [d.level for d in ds if d.numbering is not None] == family_levels
+    assert [d.level for d in ds if d.numbering is None] == [
+        d.outline_level + 1 for d in ds if d.numbering is None
+    ]
 
 
 # ---------------------------------------------------------------------------

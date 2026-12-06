@@ -1823,27 +1823,45 @@ def test_backfill_absorbs_ennum_with_ordinal_linkage() -> None:
     assert en1.level == 2 and en2.level == 2  # already shallower than 1.x → kept
 
 
-def test_backfill_linkage_waives_size_threshold() -> None:
+@pytest.mark.parametrize(
+    ("template", "childless_outline", "childless_key"),
+    [
+        # A bare "3." typed like the parents may be a body list item.
+        pytest.param("%d.", None, "EnNum", id="bare-number"),
+        # A clause label is no list marker: it stays with its siblings.
+        pytest.param("第%d条", None, "MultiLevelNum", id="clause"),
+        # A clause outlined deeper than its linked namesakes is no sibling.
+        pytest.param("第%d条", 2, "CnClause", id="clause-outlined-deeper"),
+    ],
+)
+def test_backfill_linkage_waives_size_threshold(
+    template, childless_outline, childless_key
+) -> None:
     """G6-6 main group: parents typed SMALLER than children (10.5 < 12) are
-    still absorbed when ≥2 ordinal linkages hold."""
+    still absorbed when ≥2 ordinal linkages hold. A parent without children
+    follows them only when its label cannot be a body list item and it sits
+    at their physical outline level."""
     texts = [
-        ("1. 总则", 10.5, 4),
+        (f"{template % 1} 总则", 10.5, 4),
         ("1.1 范围", 12.0, 3),
         ("1.2 定义", 12.0, 3),
-        ("2. 要求", 10.5, 4),
+        (f"{template % 2} 要求", 10.5, 4),
         ("2.1 基本要求", 12.0, 3),
+        (f"{template % 3} 附则", 10.5, 4),
     ]
     ds = []
     for i, (text, size, level) in enumerate(texts):
         d = _decision(text, size=size, idx=i)
         d.level = level
         ds.append(d)
+    ds[5].outline_level = childless_outline
     warnings: dict = {}
     backfill_top_level(ds, warnings=warnings)
     assert ds[0].numbering.style_key == "MultiLevelNum"
     assert ds[0].numbering.raw_level == 1
     # Levels rose above the raw-2 layer (min raw level was 3 → parents at 2).
     assert ds[0].level == 2 and ds[3].level == 2
+    assert ds[5].numbering.style_key == childless_key
 
 
 def test_backfill_single_linkage_pair_skipped_with_warning() -> None:
@@ -1865,22 +1883,45 @@ def test_backfill_single_linkage_pair_skipped_with_warning() -> None:
     assert warnings.get("smart_backfill_single_linkage") == 1
 
 
-def test_backfill_counter_example_blocks_linkage() -> None:
+@pytest.mark.parametrize(
+    ("texts", "parent_key"),
+    [
+        pytest.param(
+            [
+                ("1. 总则", 10.5, 4),
+                # top=2 inside the scope of 1: a counter-example
+                ("2.1 错位小节", 12.0, 3),
+                ("2. 要求", 10.5, 4),
+                ("2.2 又一节", 12.0, 3),
+            ],
+            "EnNum",
+            id="size-too-low",
+        ),
+        # A clause class has no size channel: typed above its children, it
+        # is still not absorbed when its children do not repeat its number.
+        pytest.param(
+            [
+                ("第1条 总则", 14.0, 4),
+                ("3.1 错位小节", 12.0, 3),
+                ("第2条 要求", 14.0, 4),
+                ("4.1 又一节", 12.0, 3),
+            ],
+            "CnClause",
+            id="clause-without-linkage",
+        ),
+    ],
+)
+def test_backfill_counter_example_blocks_linkage(texts, parent_key) -> None:
     """A foreign top value inside a parent scope refutes the linkage; with
-    the size channel also failing, nothing is absorbed."""
-    texts = [
-        ("1. 总则", 10.5, 4),
-        ("2.1 错位小节", 12.0, 3),  # top=2 inside scope of 1 → counter-example
-        ("2. 要求", 10.5, 4),
-        ("2.2 又一节", 12.0, 3),
-    ]
+    no size channel left to admit the class, nothing is absorbed."""
     ds = []
     for i, (text, size, level) in enumerate(texts):
         d = _decision(text, size=size, idx=i)
         d.level = level
         ds.append(d)
     backfill_top_level(ds, warnings={})
-    assert ds[0].numbering.style_key == "EnNum"  # linkage refuted, size too low
+    assert ds[0].numbering.style_key == parent_key
+    assert ds[2].numbering.style_key == parent_key
 
 
 def test_backfill_only_promotes_top_level_roots() -> None:
@@ -2019,6 +2060,62 @@ def test_backfill_noop_without_mln() -> None:
     backfill_top_level(ds, warnings={})
     assert all(d.numbering.style_key == "EnNum" for d in ds)
     assert all("backfill_top_level" not in d.rule_trail for d in ds)
+
+
+@pytest.mark.parametrize("template", ["%d.", "Article %d", "第%d条"])
+@pytest.mark.parametrize("parents_outlined", [False, True])
+def test_clause_and_outlined_parents_nest_dotted_children(
+    monkeypatch, template: str, parents_outlined: bool
+) -> None:
+    """Dotted-decimal children (``1.1``/``1.2``, MultiLevelNum) must sit one
+    level below BOTH a clause parent (``Article 1`` / ``第1条``) and an
+    outlined single-number parent. The clause classes backfill only on ordinal
+    linkage; the outline lock belongs to the physically outlined parents, not
+    to round-2 bookkeeping anchors on their children. The third parent has no
+    children and must stay beside its siblings, linked or not."""
+    from lightrag.parser.docx.smart_heading.heading_flow import run_smart_heading
+
+    monkeypatch.setenv("DOCX_SMART_MIN_TOKENS", "10")
+    monkeypatch.setenv("DOCX_SMART_SUBDOC_MIN_TOKENS", "10")
+
+    body = (
+        "This ordinary body paragraph is deliberately long enough to keep the "
+        "average inter-heading spacing above the sparse-body threshold."
+    )
+    records = []
+    expected_texts = []
+    for parent in (1, 2, 3):
+        parent_text = (template % parent) + " Parent title"
+        records.append(
+            _para(
+                parent_text,
+                size=12.0,
+                outline_level=0 if parents_outlined else None,
+            )
+        )
+        expected_texts.append(parent_text)
+        if parent == 3:
+            records.extend(_para(body, size=12.0) for _ in range(3))
+            continue
+        for child in (1, 2):
+            child_text = f"{parent}.{child} Child title"
+            records.append(_para(child_text, size=12.0))
+            expected_texts.append(child_text)
+            for _ in range(3):
+                records.append(_para(body, size=12.0))
+
+    result = run_smart_heading(
+        records,
+        llm_judge=None,
+        warnings={},
+        strong_body=_stub_strong_body,
+        numbering_veto=_stub_no_veto,
+        caption_veto=_stub_no_caption,
+    )
+    assert result is not None
+    headings = [d for _, d in sorted(result.decisions.items()) if d.is_heading]
+    assert [d.text for d in headings] == expected_texts
+    assert [d.level for d in headings] == [1, 2, 2, 1, 2, 2, 1]
 
 
 def test_fs_base_excludes_toc_lines() -> None:

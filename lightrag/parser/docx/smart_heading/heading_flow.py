@@ -1376,6 +1376,16 @@ def assign_levels_by_size(decisions: list[HeadingDecision]) -> None:
 # ---------------------------------------------------------------------------
 
 _BACKFILL_KEYS = (EN_NUM, CN_CHAPTER, EN_CHAPTER)
+#: Clause classes may also parent a MultiLevelNum family, but the CLASS is
+#: admitted ONLY on ordinal linkage: in regulations 第N条 / Article N normally
+#: sits below a chapter and above enumerations, so size alone (a clause typed
+#: at/above the child size) is too weak an admission signal for the clause's
+#: own top-level status. Once admitted, its members are absorbed like any
+#: other class's, so a clause without sub-items stays with its siblings.
+#: Accepted residue: clauses whose children do not repeat their number (3.1
+#: under 第1条) are never admitted and keep ranking below the children.
+_LINKAGE_ONLY_BACKFILL_KEYS = (CN_CLAUSE, EN_CLAUSE)
+_BACKFILL_CANDIDATE_KEYS = _BACKFILL_KEYS + _LINKAGE_ONLY_BACKFILL_KEYS
 
 
 def backfill_top_level(
@@ -1415,11 +1425,12 @@ def backfill_top_level(
 
     # Group ALL parent-class headings; the size threshold is one of two
     # admission channels below (ordinal linkage can waive it — parents typed
-    # smaller than their children are a real-world anomaly).
+    # smaller than their children are a real-world anomaly). Clause classes
+    # are linkage-only (see ``_LINKAGE_ONLY_BACKFILL_KEYS``).
     groups: dict[tuple, list[HeadingDecision]] = {}
     for d in decisions:
         cls = d.numbering
-        if cls is not None and cls.style_key in _BACKFILL_KEYS:
+        if cls is not None and cls.style_key in _BACKFILL_CANDIDATE_KEYS:
             groups.setdefault(cls.series_key(), []).append(d)
     if not groups:
         return
@@ -1467,7 +1478,7 @@ def backfill_top_level(
     eligible: list[tuple[tuple, list[HeadingDecision], set[int]]] = []
     for key, members in groups.items():
         sizes = [d.font_size_pt for d in members if d.font_size_pt is not None]
-        size_ok = bool(sizes) and max(sizes) >= threshold
+        size_ok = key[0] in _BACKFILL_KEYS and bool(sizes) and max(sizes) >= threshold
         linked = _ordinal_linkage(members)
         if size_ok or len(linked) >= 2:
             eligible.append((key, members, linked))
@@ -1516,12 +1527,33 @@ def backfill_top_level(
         shallowest physical outline (``== 0``, not any level — a deep
         outline-2/3 heading is not a top-level parent); or, as the heuristic
         fallback that mirrors the class-level size gate, a size at/above the
-        threshold. A member failing all three (a smaller-font, non-outlined,
-        unlinked body list item) keeps its original class/level."""
-        return (
-            d.record_index in linked_records
-            or d.outline_level == 0
-            or (d.font_size_pt is not None and d.font_size_pt >= threshold)
+        threshold. The size channel applies to clause classes too: only their
+        class admission is linkage-only, and a clause without sub-items must
+        not be split from its linked siblings. A member failing all three (a
+        smaller-font, non-outlined, unlinked body list item) keeps its
+        original class/level."""
+        if d.record_index in linked_records or d.outline_level == 0:
+            return True
+        if d.font_size_pt is None:
+            return False
+        return d.font_size_pt >= threshold or (
+            sibling_size is not None
+            and d.font_size_pt >= sibling_size
+            and d.outline_level in linked_outlines
+        )
+
+    # A clause label (第N条 / Article N) is no body-list marker, unlike a bare
+    # "1.", so a clause typed like its linked siblings, at their physical
+    # outline level, is one of them even when linkage waived the size gate
+    # (parents smaller than children). A clause outlined deeper is not.
+    sibling_size: float | None = None
+    linked_outlines: set[int | None] = set()
+    if _key[0] in _LINKAGE_ONLY_BACKFILL_KEYS:
+        linked_members = [d for d in members if d.record_index in linked_records]
+        linked_outlines = {d.outline_level for d in linked_members}
+        sibling_size = min(
+            (d.font_size_pt for d in linked_members if d.font_size_pt is not None),
+            default=None,
         )
 
     for d in members:
@@ -2521,6 +2553,7 @@ _GLOBAL_UNIT_ORDER = {
     "part": 0,
     "chapter": 1,
     "section": 2,
+    "article": 4,
 }
 
 
@@ -2600,15 +2633,63 @@ def _nesting_evidence(
     return ua is not None and ub is not None and ua < ub
 
 
+def _outline_parent_floor(
+    decisions: list[HeadingDecision], member_positions: list[int]
+) -> int | None:
+    """The shallowest level a numbering family may take under the unnumbered
+    outlined headings that enclose it; None when none encloses it.
+
+    Unnumbered headings never enter the skeleton, so a family promoted above
+    its children would otherwise land beside the outlined heading that holds
+    it. The headings of one physical outline level enclose the family on the
+    same evidence a numbered parent needs: at least two of them, no family
+    member before the first, and every one of their scopes holding a member.
+    A scope ends at the next heading whose physical outline is as shallow or
+    shallower, a family member included, so a deep heading does not reach
+    across the section that follows it. A lone leading heading (an abstract)
+    or a trailing one (references) therefore encloses nothing.
+    """
+    members = sorted(member_positions)
+    outlined = [
+        (pos, d.outline_level)
+        for pos, d in enumerate(decisions)
+        if d.is_heading and d.outline_level is not None
+    ]
+    by_outline: dict[int, list[int]] = {}
+    for pos, outline in outlined:
+        d = decisions[pos]
+        if d.numbering is None and not d.is_title_block and d.level is not None:
+            by_outline.setdefault(outline, []).append(pos)
+
+    def holds_member(start: int, outline: int) -> bool:
+        end = next(
+            (pos for pos, other in outlined if pos > start and other <= outline),
+            float("inf"),
+        )
+        return any(start < p < end for p in members)
+
+    floor: int | None = None
+    for outline, parents in by_outline.items():
+        if len(parents) < 2 or members[0] < parents[0]:
+            continue
+        if all(holds_member(start, outline) for start in parents):
+            below = max(decisions[p].level for p in parents) + 1
+            floor = below if floor is None else max(floor, below)
+    return floor
+
+
 def correct_numbering_skeleton(
     decisions: list[HeadingDecision], *, warnings: dict | None = None
 ) -> list[dict]:
     """Single-shot skeleton solve over numbering families.
 
     Nodes: MultiLevelNum gets ONE node per raw level (document-wide); every
-    other styleKey gets one node per open-interval series. A node holding an
-    anchored member is FIXED. Edges: MultiLevelNum intrinsic raw k → k+1
-    plus nesting-evidence edges. A cycle abandons the whole correction.
+    other styleKey gets one node per open-interval series. A node holding a
+    member anchored by its own physical outline is FIXED (round-2 anchoring
+    of an outline-free heading does not fix it). Edges: MultiLevelNum
+    intrinsic raw k → k+1 plus nesting-evidence edges, and the MultiLevelNum
+    family sits below the unnumbered outlined headings that enclose it
+    (:func:`_outline_parent_floor`). A cycle abandons the whole correction.
     Solve once in topological order (ties by first appearance):
     solved(b) = max(snapshot(b), max(solved(a)+1)); fixed nodes never move
     (a conflicting demand only warns — anchors out-rank size/evidence).
@@ -2658,9 +2739,17 @@ def correct_numbering_skeleton(
         # window shifts may have pushed part of a series deeper; the
         # shallowest member represents the series' un-displaced position.
         # Fixed nodes were already unified to the anchored mode by
-        # anchor_outline_levels, where min == mode.
+        # anchor_outline_levels, where min == mode. Fixed requires PHYSICAL
+        # outline evidence: round 2 also flags every processed heading
+        # ``anchored`` purely as bookkeeping, and those no-outline members
+        # must stay correctable here (otherwise an outlined parent that
+        # anchoring unified with its outline-free children would pin the
+        # whole family flat).
         node.snapshot = min(levels)
-        node.fixed = any(decisions[p].anchored for p in node.positions)
+        node.fixed = any(
+            decisions[p].anchored and decisions[p].outline_level is not None
+            for p in node.positions
+        )
 
     # --- edges -------------------------------------------------------------
     index_of = {id(n): i for i, n in enumerate(nodes)}
@@ -2723,9 +2812,30 @@ def correct_numbering_skeleton(
     for i, outs in edges.items():
         for j in outs:
             preds[j].append(i)
+    # The MultiLevelNum family as a whole sits below the unnumbered outlined
+    # headings that enclose it; its deeper raw levels follow by the intrinsic
+    # edges.
+    mln_root = mln_by_raw[raws[0]] if raws else None
+    mln_floor = (
+        _outline_parent_floor(
+            decisions, [p for n in mln_by_raw.values() for p in n.positions]
+        )
+        if mln_root is not None and not mln_root.fixed
+        else None
+    )
+    # A deeper raw level fixed by its own outline bounds the floor: the root
+    # is never pushed to or below a child that cannot follow it.
+    if mln_floor is not None and any(
+        n.fixed and n.snapshot <= mln_floor
+        for n in mln_by_raw.values()
+        if n is not mln_root
+    ):
+        mln_floor = None
     for i in order:
         node = nodes[i]
         demanded = max((solved[p] + 1 for p in preds[i]), default=None)
+        if node is mln_root and mln_floor is not None:
+            demanded = max(demanded or 0, mln_floor)
         if node.fixed:
             solved[i] = node.snapshot
             if demanded is not None and demanded > node.snapshot:
@@ -2765,7 +2875,11 @@ def correct_numbering_skeleton(
                     e = decisions[k]
                     if not e.is_heading:
                         continue
-                    if k in skeleton_positions or e.anchored or e.is_title_block:
+                    if (
+                        k in skeleton_positions
+                        or e.outline_level is not None
+                        or e.is_title_block
+                    ):
                         break
                     if pre_levels[k] is not None and pre_levels[k] > (
                         pre_levels[p] or 0
