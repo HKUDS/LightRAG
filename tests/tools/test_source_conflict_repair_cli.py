@@ -8,6 +8,7 @@ than from a fabricated placeholder.
 
 from __future__ import annotations
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -695,3 +696,45 @@ async def test_the_absent_recovery_hint_matches_what_actually_happened(tmp_path)
     with pytest.raises(StorageControlPlaneError) as gone:
         await verify_repair_outcome(storage, "a.pdf", "doc-keep", result)
     assert "re-ingest the file" in str(gone.value)
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected_workspace"),
+    [
+        # The server sanitizes WORKSPACE to "off_line"; the tool must open the same.
+        ([], "off_line"),
+        # An explicit --workspace names a workspace exactly.
+        (["--workspace", "off-line"], "off-line"),
+    ],
+)
+def test_cli_opens_the_servers_workspace(monkeypatch, argv, expected_workspace):
+    import lightrag
+    from lightrag.tools import source_conflict_repair
+
+    opened: dict[str, object] = {}
+
+    class _Store:
+        async def initialize(self):
+            return None
+
+        async def finalize(self):
+            return None
+
+    class _FakeRAG:
+        def __init__(self, **kwargs):
+            opened.update(kwargs)
+            self.workspace = kwargs["workspace"]
+            self.doc_status = _Store()
+            self.full_docs = _Store()
+
+    async def _collect(_doc_status, *, limit, all_pages):
+        return []
+
+    monkeypatch.setenv("WORKSPACE", "off-line")
+    monkeypatch.setattr(lightrag, "LightRAG", _FakeRAG)
+    monkeypatch.setattr(source_conflict_repair, "collect_source_conflicts", _collect)
+    monkeypatch.setattr(source_conflict_repair, "_print_conflicts", lambda _c: None)
+    monkeypatch.setattr(sys, "argv", ["source_conflict_repair", *argv, "list"])
+
+    source_conflict_repair.main()
+    assert opened["workspace"] == expected_workspace

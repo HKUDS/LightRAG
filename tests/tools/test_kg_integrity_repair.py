@@ -28,12 +28,15 @@ async def test_cli_embedding_dim(monkeypatch, embedding_dim, expected_embedding_
         return object()
 
     monkeypatch.setenv("EMBEDDING_DIM", embedding_dim)
+    # The server sanitizes this name to "off_line"; the tool must open the same.
+    monkeypatch.setenv("WORKSPACE", "off-line")
     monkeypatch.setattr(lightrag, "LightRAG", _FakeRAG)
     monkeypatch.setattr(kg_integrity_repair, "audit_kg_integrity", _audit)
     monkeypatch.setattr(kg_integrity_repair, "_print_report", lambda *_args: None)
 
     assert await kg_integrity_repair._async_main(apply=False, verbose=False) is True
     assert opened["embedding_func"].embedding_dim == expected_embedding_dim
+    assert opened["workspace"] == "off_line"
 
 
 class _FakeGraph:
