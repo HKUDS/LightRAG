@@ -12,6 +12,7 @@ import json_repair
 from typing import Any, AsyncIterator, overload, Literal, Callable, Awaitable
 from collections import Counter, defaultdict
 
+from lightrag.config_store import CORPUS_VERSION_EMPTY, read_corpus_version
 from lightrag.exceptions import (
     EmptySummaryResponseError,
     IndexFlushError,
@@ -95,6 +96,10 @@ from lightrag.constants import (
     DEFAULT_QUERY_PRIORITY,
     DEFAULT_SUMMARY_PRIORITY,
     DEFAULT_RELATED_CHUNK_NUMBER,
+    DEFAULT_ENABLE_RELATION_CANDIDATE_LIMIT,
+    RELATION_CANDIDATE_LIMIT_FLOOR,
+    RELATION_CANDIDATE_LIMIT_MULTIPLIER,
+    RELATION_CANDIDATE_MIN_RECORD_TOKENS,
     DEFAULT_KG_CHUNK_PICK_METHOD,
     DEFAULT_SUMMARY_LANGUAGE,
     SOURCE_IDS_LIMIT_METHOD_KEEP,
@@ -4626,9 +4631,8 @@ async def extract_entities(
     # The system prompt (and, in JSON mode, the continue prompt) is built
     # solely from context_base, which is fixed for the whole extraction run.
     # Format them once here instead of re-formatting per chunk, and reuse a
-    # precomputed token count for the same strings in the gleaning guard —
-    # the system prompt embeds the multi-thousand-token examples block. The
-    # encodes stay lazy behind the same condition that gates the gleaning
+    # precomputed token count for the same strings in the gleaning guard.
+    # The encodes stay behind the same condition that gates the gleaning
     # guard, so runs with gleaning off never pay them.
     gleaning_precheck = (
         entity_extract_max_gleaning > 0
@@ -5185,6 +5189,51 @@ def _answer_cache_kv(
     return hashing_kv
 
 
+async def _answer_cache_with_corpus_version(
+    query_param: QueryParam,
+    hashing_kv: BaseKVStorage | None,
+    global_config: dict[str, Any],
+) -> tuple[BaseKVStorage | None, str]:
+    """``(answer cache storage or None, corpus version)`` for one query.
+
+    Call it ONCE, before retrieval: the same token must key both the cache
+    lookup and the cache write, so an answer computed while the corpus moves
+    is filed under the version it started from, where no later query looks.
+
+    - A request that does not use the answer cache does not read the version:
+      one ``_answer_cache_kv`` already bypasses, a context or prompt preview,
+      or a deployment with ``enable_llm_cache`` off.
+    - A read that FAILS returns ``(None, "")``: the query bypasses the answer
+      cache (no lookup, no write) and still answers. It must never be taken
+      for the empty token, which would serve answers cached before the first
+      version write.
+    - Keyword rows are not versioned; they depend on the query text alone, so
+      keyword extraction keeps using ``hashing_kv`` directly.
+    """
+    answer_cache_kv = _answer_cache_kv(query_param, hashing_kv)
+    if (
+        answer_cache_kv is None
+        or query_param.only_need_context
+        or query_param.only_need_prompt
+        or not answer_cache_kv.global_config.get("enable_llm_cache")
+    ):
+        return answer_cache_kv, CORPUS_VERSION_EMPTY
+    config = global_config.get("configuration_storage")
+    if config is None:
+        # No configuration storage: a direct caller of the query functions.
+        return answer_cache_kv, CORPUS_VERSION_EMPTY
+    try:
+        return answer_cache_kv, await read_corpus_version(
+            config, global_config.get("workspace", "")
+        )
+    except Exception as e:
+        logger.warning(
+            " == LLM cache == Could not read the corpus version; bypassing the "
+            f"query-answer cache for this request: {type(e).__name__}: {e}"
+        )
+        return None, CORPUS_VERSION_EMPTY
+
+
 def _rerank_cache_key(rerank_applied: bool, config: dict[str, Any]) -> tuple:
     """Answer-cache key components for chunk reranking; empty when none was used.
 
@@ -5298,6 +5347,11 @@ async def kg_query(
     )
     llm_cache_identity = get_llm_cache_identity(global_config, "query")
 
+    # Read once, before retrieval; see the helper for the rules.
+    answer_cache_kv, corpus_version = await _answer_cache_with_corpus_version(
+        query_param, hashing_kv, global_config
+    )
+
     if progress_callback:
         await progress_callback(QueryProgress.EXTRACTING_KEYWORDS)
     hl_keywords, ll_keywords = await get_keywords_from_query(
@@ -5408,7 +5462,6 @@ async def kg_query(
         )
 
     # Handle cache
-    answer_cache_kv = _answer_cache_kv(query_param, hashing_kv)
     # The chunk-selection settings must be read from the STORAGE snapshot, not
     # from the `global_config` parameter, even though the two usually agree.
     # A storage captures `asdict(self)` once at construction, while `aquery`
@@ -5484,6 +5537,11 @@ async def kg_query(
             .get("rerank_applied", False),
             retrieval_config,
         ),
+        # The corpus version, so an answer computed against an older corpus is
+        # never looked up again. Keywords stay unversioned: they depend on the
+        # query text alone.
+        "\n<corpus_version>\n",
+        corpus_version,
         "\n<llm_identity>\n",
         serialize_llm_cache_identity(llm_cache_identity),
     )
@@ -5521,6 +5579,7 @@ async def kg_query(
         ):
             queryparam_dict = {
                 "answer_cache_version": _ANSWER_CACHE_POLICY_VERSION,
+                "corpus_version": corpus_version,
                 "mode": query_param.mode,
                 "response_type": query_param.response_type,
                 "top_k": query_param.top_k,
@@ -7277,34 +7336,22 @@ async def _find_most_related_edges_from_entities(
     knowledge_graph_inst: BaseGraphStorage,
 ):
     node_names = [dp["entity_name"] for dp in node_datas]
-    batch_edges_dict = await knowledge_graph_inst.get_nodes_edges_batch(node_names)
+    limit = _relation_candidate_limit(query_param, knowledge_graph_inst)
+    ranked_edges, total = await knowledge_graph_inst.get_ranked_edges_batch(
+        node_names, limit
+    )
+    if len(ranked_edges) < total:
+        logger.info(
+            f"Relation candidate limit hit: kept {len(ranked_edges)} of {total} relations"
+        )
 
-    all_edges = []
-    seen = set()
-
-    for node_name in node_names:
-        this_edges = batch_edges_dict.get(node_name, [])
-        for e in this_edges:
-            sorted_edge = tuple(sorted(e))
-            if sorted_edge not in seen:
-                seen.add(sorted_edge)
-                all_edges.append(sorted_edge)
-
-    # Prepare edge pairs in two forms:
-    # For the batch edge properties function, use dicts.
-    edge_pairs_dicts = [{"src": e[0], "tgt": e[1]} for e in all_edges]
-    # For edge degrees, use tuples.
-    edge_pairs_tuples = list(all_edges)  # all_edges is already a list of tuples
-
-    # Call the batched functions concurrently.
-    edge_data_dict, edge_degrees_dict = await asyncio.gather(
-        knowledge_graph_inst.get_edges_batch(edge_pairs_dicts),
-        knowledge_graph_inst.edge_degrees_batch(edge_pairs_tuples),
+    edge_data_dict = await knowledge_graph_inst.get_edges_batch(
+        [{"src": src, "tgt": tgt} for src, tgt, _ in ranked_edges]
     )
 
-    # Reconstruct edge_datas list in the same order as the deduplicated results.
     all_edges_data = []
-    for pair in all_edges:
+    for src, tgt, rank in ranked_edges:
+        pair = (src, tgt)
         edge_props = edge_data_dict.get(pair)
         if edge_props is not None:
             if "weight" not in edge_props:
@@ -7315,16 +7362,33 @@ async def _find_most_related_edges_from_entities(
 
             combined = {
                 "src_tgt": pair,
-                "rank": edge_degrees_dict.get(pair, 0),
+                "rank": rank,
                 **edge_props,
             }
             all_edges_data.append(combined)
 
-    all_edges_data = sorted(
-        all_edges_data, key=lambda x: (x["rank"], x["weight"]), reverse=True
-    )
+    # Pair first, so (rank, weight) ties don't follow the storage's order.
+    all_edges_data.sort(key=lambda x: x["src_tgt"])
+    all_edges_data.sort(key=lambda x: (x["rank"], x["weight"]), reverse=True)
 
     return all_edges_data
+
+
+def _relation_candidate_limit(
+    query_param: QueryParam, knowledge_graph_inst: BaseGraphStorage
+) -> int | None:
+    config = knowledge_graph_inst.global_config
+    if not config.get(
+        "enable_relation_candidate_limit", DEFAULT_ENABLE_RELATION_CANDIDATE_LIMIT
+    ):
+        return None
+    max_relations = (
+        query_param.max_relation_tokens // RELATION_CANDIDATE_MIN_RECORD_TOKENS
+    )
+    return max(
+        RELATION_CANDIDATE_LIMIT_FLOOR,
+        RELATION_CANDIDATE_LIMIT_MULTIPLIER * max_relations,
+    )
 
 
 def _vector_chunk_quota(max_related_chunks: int, group_count: int) -> int:
@@ -7958,6 +8022,11 @@ async def naive_query(
     )
     llm_cache_identity = get_llm_cache_identity(global_config, "query")
 
+    # Read once, before retrieval; see the helper for the rules.
+    answer_cache_kv, corpus_version = await _answer_cache_with_corpus_version(
+        query_param, hashing_kv, global_config
+    )
+
     tokenizer: Tokenizer = global_config["tokenizer"]
     if not tokenizer:
         logger.error("Tokenizer not found in global configuration.")
@@ -8107,7 +8176,6 @@ async def naive_query(
         )
 
     # Handle cache
-    answer_cache_kv = _answer_cache_kv(query_param, hashing_kv)
     args_hash = compute_args_hash(
         _ANSWER_CACHE_POLICY_VERSION,
         query_param.mode,
@@ -8142,6 +8210,9 @@ async def naive_query(
         *(("\n<naive_total_budget>\n",) if budget_dropped_chunks else ()),
         *(("\n<system_prompt>\n", system_prompt) if system_prompt else ()),
         *_rerank_cache_key(rerank_applied, global_config),
+        # The corpus version -- see kg_query. Only the answer cache carries it.
+        "\n<corpus_version>\n",
+        corpus_version,
         "\n<llm_identity>\n",
         serialize_llm_cache_identity(llm_cache_identity),
     )
@@ -8175,6 +8246,7 @@ async def naive_query(
         ):
             queryparam_dict = {
                 "answer_cache_version": _ANSWER_CACHE_POLICY_VERSION,
+                "corpus_version": corpus_version,
                 "mode": query_param.mode,
                 "response_type": query_param.response_type,
                 "top_k": query_param.top_k,

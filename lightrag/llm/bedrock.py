@@ -845,6 +845,26 @@ def check_bedrock_embedding_model(model: str, base_model: str | None = None) -> 
         )
 
 
+def bedrock_embedding_model_provider(model: str, base_model: str | None = None) -> str:
+    """Return the provider segment of a Bedrock embedding model ID.
+
+    ``bedrock_embed`` shapes its request by this value ("amazon" or "cohere";
+    anything else is unsupported). ``base_model`` names the model behind an
+    opaque ARN and wins over ``model``.
+    """
+    # ARNs can end in a model ID, and cross-region IDs prefix the provider.
+    model_parts = (base_model or model).rsplit("/", 1)[-1].split(".", 2)
+    model_provider = model_parts[0]
+    supported_providers = ("amazon", "cohere")
+    if (
+        len(model_parts) == 3
+        and model_provider not in supported_providers
+        and model_parts[1] in supported_providers
+    ):
+        model_provider = model_parts[1]
+    return model_provider
+
+
 @wrap_embedding_func_with_attrs(
     embedding_dim=1024, max_token_size=8192, model_name="amazon.titan-embed-text-v2:0"
 )
@@ -868,6 +888,8 @@ async def bedrock_embed(
     embedding_dim: int | None = None,
     timeout: float | None = None,
     base_model: str | None = None,
+    input_type: str | None = None,
+    context: str | None = None,
 ) -> np.ndarray:
     """Generate embeddings with Amazon Bedrock Runtime.
 
@@ -880,6 +902,18 @@ async def bedrock_embed(
     Cohere Embed v3 is not supported (see ``check_bedrock_embedding_model``).
     Cohere takes the whole batch in one request, which Bedrock limits to 96
     texts; a larger batch raises ``BedrockError`` before any request.
+
+    Cohere Embed is asymmetric: its ``input_type`` tells a search query from
+    an indexed document. An explicit ``input_type`` is sent as given;
+    otherwise LightRAG's ``context`` selects it: "query" sends
+    "search_query", anything else (including no context) "search_document".
+    Titan has no such modes and ignores both arguments. ``context`` reaches
+    this function only through an ``EmbeddingFunc`` that has
+    ``supports_asymmetric=True``: ``bedrock_embed`` itself has it, but an
+    ``EmbeddingFunc`` built around ``bedrock_embed.func`` (needed for any
+    model other than the default Titan V2) must set it, or every query is
+    still embedded as a document. The API server passes ``context`` only
+    when ``EMBEDDING_ASYMMETRIC=true``.
 
     The request body depends on the model behind ``model``, which must be one
     of: a model ID (``cohere.embed-v4:0``), a system inference profile ID
@@ -916,6 +950,9 @@ async def bedrock_embed(
 
     check_bedrock_embedding_model(model, base_model)
 
+    if input_type is None:
+        input_type = "search_query" if context == "query" else "search_document"
+
     region = aws_region
     endpoint_url = _normalize_bedrock_endpoint_url(endpoint_url)
 
@@ -937,15 +974,7 @@ async def bedrock_embed(
             # ``base_model`` names the model behind an opaque ARN; ``model`` is
             # still the ID Bedrock is called with.
             model_id = (base_model or model).rsplit("/", 1)[-1]
-            model_parts = model_id.split(".", 2)
-            model_provider = model_parts[0]
-            supported_providers = ("amazon", "cohere")
-            if (
-                len(model_parts) == 3
-                and model_provider not in supported_providers
-                and model_parts[1] in supported_providers
-            ):
-                model_provider = model_parts[1]
+            model_provider = bedrock_embedding_model_provider(model, base_model)
 
             if model_provider == "amazon":
                 # Titan takes one text per request, and botocore's retries are
@@ -982,7 +1011,7 @@ async def bedrock_embed(
                 try:
                     request_body = {
                         "texts": texts,
-                        "input_type": "search_document",
+                        "input_type": input_type,
                         "truncate": "NONE",
                     }
                     if embedding_dim is not None and "embed-v4" in model_id:

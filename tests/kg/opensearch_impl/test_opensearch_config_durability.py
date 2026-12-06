@@ -70,6 +70,13 @@ class _FakeServer:
         self.client.indices.refresh = AsyncMock()
         self.client.indices.get_mapping = AsyncMock(return_value={})
         self.client.mget = AsyncMock(side_effect=self._mget)
+        self.client.update = AsyncMock(side_effect=self._update)
+
+    async def _update(self, *, index, id, body, **_):
+        if self.rate_limited:
+            raise OpenSearchException("rate limited")
+        self.docs[id] = dict(body["script"]["params"]["doc"])
+        return {"result": "updated"}
 
     async def _mget(self, *, index, body, **_):
         items = []
@@ -240,6 +247,43 @@ async def test_a_refresh_failure_over_a_landed_bulk_still_claims():
 # ---------------------------------------------------------------------------
 # The container identity: the same retained-buffer rule, for the bind
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("rate_limited", [False, True])
+async def test_the_corpus_version_never_passes_through_the_buffer(rate_limited):
+    """A strict read answers from this storage's per-process buffer, so a
+    buffered token would be a version this worker sees and no other does, and
+    a late or cancelled flush could publish it over a newer one. The token is
+    written straight to the server: stored when the call returns, or a
+    failure with nothing left to replay."""
+    server = _FakeServer(rate_limited=rate_limited)
+    key = cs.corpus_version_key(WORKSPACE)
+    server.docs[key] = cs.make_config_row(
+        scope_workspace=WORKSPACE,
+        suffix=cs.CORPUS_VERSION_SUFFIX,
+        value={"token": "before"},
+        updated_by="test",
+    )
+    storage = await _config_storage(server)
+    # A stale buffered write of the same row must not land later, over it.
+    await storage.upsert({key: dict(server.docs[key])})
+
+    with patch(
+        "lightrag.kg.opensearch_impl.helpers.async_bulk", side_effect=server.bulk
+    ):
+        if rate_limited:
+            with pytest.raises(ConfigurationStorageError, match="could not write"):
+                await cs.write_corpus_version(storage, WORKSPACE)
+            token = "before"
+        else:
+            token = await cs.write_corpus_version(storage, WORKSPACE)
+            assert token != "before"
+        await storage.index_done_callback()
+
+    assert server.bulk_calls == 0
+    assert not await storage.has_pending_index_ops(include_deletes=True)
+    assert server.docs[key]["value"] == {"token": token}
+    assert await cs.read_corpus_version(storage, WORKSPACE) == token
 
 
 async def _bind(storage, tmp_path):

@@ -33,6 +33,9 @@ class _FakeResult:
         except StopIteration:
             raise StopAsyncIteration
 
+    async def single(self):
+        return self._records[0] if self._records else None
+
     async def consume(self):
         self.consumed = True
         return None
@@ -116,6 +119,45 @@ async def test_get_node_edges_returns_connected_pairs():
         ("Alpha", "Beta"),
         ("Alpha", "Gamma"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_get_nodes_edges_batch_lists_a_repeated_id_once():
+    """A repeated id would be unwound twice and list every edge twice.
+
+    No existing test drives ``get_nodes_edges_batch`` on Neo4j.
+    """
+    storage, calls = _make_storage(
+        [
+            {
+                "queried_id": "A",
+                "node_entity_id": "A",
+                "connected_entity_id": "B",
+                "start_entity_id": "B",
+            }
+        ]
+    )
+
+    edges = await storage.get_nodes_edges_batch(["A", "ghost", "A"])
+
+    assert edges == {"A": [("B", "A")], "ghost": []}
+    assert calls[0][1] == {"node_ids": ["A", "ghost"]}
+
+
+@pytest.mark.asyncio
+async def test_get_ranked_edges_batch_cuts_in_the_query():
+    storage, calls = _make_storage(
+        [{"total": 3, "kept": [["Hub", "Beta", 7], ["Alpha", "Hub", 7]]}]
+    )
+
+    edges, total = await storage.get_ranked_edges_batch(["Hub"], 2)
+
+    assert (edges, total) == ([("Beta", "Hub", 7), ("Alpha", "Hub", 7)], 3)
+    query, params = calls[0]
+    assert params == {"node_ids": ["Hub"], "limit": 2}
+    assert "count { (a)--() } + count { (b)--() } AS rank" in query
+    assert "ORDER BY rank DESC, src ASC, tgt ASC" in query
+    assert "edges[..$limit]" in query
 
 
 @pytest.mark.asyncio

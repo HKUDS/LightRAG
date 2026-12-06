@@ -73,6 +73,13 @@ DEFAULT_COSINE_THRESHOLD = 0.2
 DEFAULT_RELATED_CHUNK_NUMBER = 5
 DEFAULT_KG_CHUNK_PICK_METHOD = "VECTOR"
 
+# Local retrieval reads at most max(FLOOR, MULTIPLIER * max_relation_tokens //
+# MIN_RECORD_TOKENS) relations; no relation record is shorter than 16 tokens.
+DEFAULT_ENABLE_RELATION_CANDIDATE_LIMIT = True
+RELATION_CANDIDATE_LIMIT_FLOOR = 2000
+RELATION_CANDIDATE_LIMIT_MULTIPLIER = 4
+RELATION_CANDIDATE_MIN_RECORD_TOKENS = 16
+
 # Rerank configuration defaults
 DEFAULT_MIN_RERANK_SCORE = 0.0
 DEFAULT_RERANK_BINDING = "null"
@@ -311,7 +318,8 @@ DEFAULT_DOCX_SMART_ENNUM_BLACKLIST = (
 )
 # P3 caption prefixes: a paragraph starting with one of these + a numbering
 # shape is a figure/table caption, never a heading. Comma/pipe-separated.
-DEFAULT_DOCX_SMART_CAPTION_PREFIXES = "图,表,公式,Figure,Table,Fig.,Eq.,Chart"
+# Korean writes 표 / 그림, which are not the code points of 表 / 图.
+DEFAULT_DOCX_SMART_CAPTION_PREFIXES = "图,表,公式,Figure,Table,Fig.,Eq.,Chart,표,그림"
 # 公文版记 (imprint) ANCHORS: a paragraph opening with one of these + [：:]
 # (抄送：各区人民政府 / 主题词：经济 管理) starts a 版记 region. It is imprint
 # metadata — body, never a heading — and it vetoes title-block membership for
@@ -598,6 +606,18 @@ DEFAULT_MAX_PENDING_DOCUMENTS = 0
 # reads — those are one storage round-trip each, so an oversized batch would
 # otherwise do all of them before being refused.
 DEFAULT_MAX_TEXTS_PER_REQUEST = 0
+
+# Ceiling on the text of ONE document, in UTF-8 bytes, checked on the parsed
+# body before chunking (``MAX_DOCUMENT_TEXT_BYTES``; ``0`` disables it). A
+# document is processed as one unit, so its tokenization, chunks and extracted
+# entities and relations are all in memory at once and grow with its text: a
+# single 40 MB text drove the chunker past 2 GB. Counted in bytes rather than
+# characters because a byte-level BPE token covers at least one byte, so the
+# byte count bounds the token count whatever the script; characters do not (a
+# CJK character is about two tokens). 5 MB is roughly 1.1M tokens of English
+# or 1.7M CJK characters, above any thousand-page document. This bounds TEXT,
+# not files: a large PDF of images parses into little text and is unaffected.
+DEFAULT_MAX_DOCUMENT_TEXT_BYTES = 5 * 1024 * 1024
 
 # Hard ceiling on the raw request body ANY route may receive, counted as it
 # streams through the ASGI ``receive`` channel. ``0`` disables every body limit,

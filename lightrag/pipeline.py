@@ -54,6 +54,7 @@ from lightrag.constants import (
 )
 from lightrag.exceptions import (
     ChunkBlockMatchError,
+    DocumentTextTooLargeError,
     MultimodalAnalysisError,
     PipelineCancelledException,
     PipelineRecoveryRequiredError,
@@ -164,6 +165,7 @@ from lightrag.utils_pipeline import (
     resolve_doc_status_parse_engine,
     SIDECAR_LOCATION_UNKNOWN,
     source_candidate_set_lock,
+    document_text_bytes_over_limit,
     strip_lightrag_doc_prefix,
 )
 
@@ -1824,6 +1826,11 @@ class _PipelineMixin:
         # one run.
         drain_progress = _ManualDrainProgress()
 
+        # Whether this run handed at least one document to processing. A failed
+        # document may still have written to the graph before it failed, so the
+        # corpus version moves for the run whatever the documents' final status.
+        processed_any_batch = False
+
         try:
             # Resolve the ingress handle BEFORE the reservation: the acquire's
             # busy-refusal arms the auto-rescan flag inside its own critical
@@ -2120,6 +2127,7 @@ class _PipelineMixin:
                 )
                 append_pipeline_history(pipeline_status, log_message)
 
+                processed_any_batch = True
                 await self._run_pipeline_batch(
                     to_process_docs,
                     pipeline_status=pipeline_status,
@@ -2295,6 +2303,29 @@ class _PipelineMixin:
                         append_pipeline_history(status_snapshot, internal_halt)
 
             await run_to_completion(_finalize)
+
+            # Move the corpus version once, at the end of the run, after every
+            # commit of the batches it handed to processing. Doing it after the
+            # release above is deliberate: it is not part of the documents'
+            # durable state and must never keep the pipeline busy. A failure is
+            # reported (log + history) but cannot change their outcome. The
+            # slot may have a new owner by now, so the history line is appended
+            # under the lock and touches no other status field.
+            if processed_any_batch:
+                from lightrag.config_store import (
+                    UPDATED_BY_INSERT,
+                    advance_corpus_version,
+                )
+
+                await run_to_completion(
+                    lambda: advance_corpus_version(
+                        self.configuration_storage,
+                        self.workspace,
+                        source=UPDATED_BY_INSERT,
+                        pipeline_status=pipeline_status,
+                        pipeline_status_lock=pipeline_status_lock,
+                    )
+                )
 
     # ============================================================
     # Pipeline orchestration
@@ -5125,6 +5156,19 @@ class _PipelineMixin:
                     (content_data or {}).get("parse_format"),
                 )
 
+                # Bound one document's memory before anything tokenizes it:
+                # chunking, chunks and extracted entities/relations all grow
+                # with the text and are held at once. Before the stale-
+                # extraction purge, so a refused resume keeps what it had.
+                text_bytes = document_text_bytes_over_limit(
+                    content if isinstance(content, str) else "",
+                    self.max_document_text_bytes,
+                )
+                if text_bytes is not None:
+                    raise DocumentTextTooLargeError(
+                        text_bytes, self.max_document_text_bytes
+                    )
+
                 # Decode per-document processing options once; later stages
                 # (multimodal hook / KG extraction) re-read them from
                 # full_docs as well.
@@ -5882,8 +5926,12 @@ class _PipelineMixin:
                     # upsert, so writing PROCESSED first opens a crash window
                     # where the status is durable but the graph/vector/chunk
                     # data is not — a false PROCESSED that recovery can never
-                    # detect (status is the commit record).
-                    await self._insert_done()
+                    # detect (status is the commit record). A transient
+                    # failure (timeout, throttling 429, 5xx) is re-flushed in
+                    # place first, so a quota window does not abort the batch.
+                    await self._insert_done_retrying_transient(
+                        ctx.pipeline_status, ctx.pipeline_status_lock
+                    )
                     # A tracking write the flush kept after a transient failure
                     # would land after busy is released, over a newer commit.
                     # Re-flushed here, else the batch aborts like a raised flush.

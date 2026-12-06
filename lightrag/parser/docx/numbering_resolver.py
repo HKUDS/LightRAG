@@ -180,12 +180,45 @@ class NumberingResolver:
     #: while the document text keeps Word's label
     #: (``parse_document._smart_heading_view``). Decimal is what these
     #: formats rendered as before they had converters, so smart heading
-    #: results for them are unchanged. A label without such a placeholder
-    #: has no shadow. ganada / chosung are not here: a decimal shadow would
-    #: repeat the parent level's "1." and merge the two levels.
+    #: results for them are unchanged. ganada / chosung are not here: a
+    #: decimal shadow would repeat the parent level's "1." and merge the two
+    #: levels; they have :attr:`SHADOW_LETTER_FORMATS` instead.
     SHADOW_DECIMAL_FORMATS = frozenset(
         {"koreanCounting", "koreanDigital", "koreanDigital2", "koreanLegal"}
     )
+
+    #: numFmts smart heading detection reads as lowerLetter, and only in a
+    #: dotted single-placeholder label (lvlText "%N.": 가. reads as a.,
+    #: ㄱ. as a.). The rules a change must keep:
+    #:
+    #: - Dotted only. 가) / (가) would share EnSingleParen / EnDoubleParen with
+    #:   1) / (1), and a mixed Korean outline (1. 가. 1) 가) (1) (가)) then
+    #:   splits sibling digit labels across levels; those forms stay unread
+    #:   until series grouping tells digit markers from letter markers.
+    #: - The shadow follows the counter, not Word's 14-letter cycle: item 15
+    #:   shows 가. in Word and reads as o., so it is not taken for item 1.
+    #: - The shadow stops at lowerLetter's 78: past it :meth:`_to_alpha`
+    #:   degrades to decimal, which would read as the parent's "1." level.
+    #:   Such a label keeps Word's rendering and has no shadow.
+    #: - The smart pass must also read the record's format as lowerLetter
+    #:   (``parse_document._smart_heading_view``); otherwise i. / v. / x. are
+    #:   promoted to Roman numerals beside a Roman heading such as Ⅰ.
+    #: - One source per document. The smart pass groups numbering by style
+    #:   key alone, so every EnAlpha label is one series: a.-parents over
+    #:   가.-children, 가. over ㄱ., or 가. at two list levels would collapse
+    #:   into one level. A letter shadow is therefore taken only when every
+    #:   letter-shadowed label comes from one list level
+    #:   (:attr:`last_letter_shadow_source`) and no other label reads as
+    #:   EnAlpha (``parse_document._letter_shadows_allowed``); otherwise the
+    #:   Hangul labels stay unread, as before they had a shadow.
+    #:
+    #: Accepted residue: 가) / (가) stay mis-levelled as before, and a 가.
+    #: that now holds its own level moves every deeper level down by one, so
+    #: in a six-level mixed outline such a label can pass level 9 and fall to
+    #: body (``heading_flow.clamp_deep_levels``, counted in
+    #: ``smart_clamp_demotions``). It heals when the parenthesized forms are
+    #: read.
+    SHADOW_LETTER_FORMATS = frozenset({"ganada", "chosung"})
 
     #: numFmts whose converter renders from 1 upward and degrades to the decimal
     #: string below that, exactly as an over-limit count degrades above the
@@ -228,10 +261,15 @@ class NumberingResolver:
         # that paragraph carried no automatic numbering. Reset on every
         # get_label call, so a reader never sees an earlier paragraph's value.
         self.last_label_format: str | None = None
-        # The same label with every SHADOW_DECIMAL_FORMATS placeholder in
-        # decimal; None unless such a placeholder rendered. Reset with
+        # The label as smart heading reads it: SHADOW_DECIMAL_FORMATS
+        # placeholders in decimal, a dotted SHADOW_LETTER_FORMATS label in
+        # lowerLetter. None when no placeholder was shadowed. Reset with
         # last_label_format.
         self.last_shadow_label: str | None = None
+        # (abstractNumId, level) of the placeholder a SHADOW_LETTER_FORMATS
+        # shadow rendered, None for any other label: which list level the
+        # letter series comes from. Reset with last_label_format.
+        self.last_letter_shadow_source: tuple[str, int] | None = None
         # numFmt values this resolver cannot render, collected the first time
         # each is hit. An unknown numFmt is a legitimate OOXML value we simply
         # do not implement (not corruption), so the label still degrades to
@@ -571,6 +609,7 @@ class NumberingResolver:
         """
         self.last_label_format = None
         self.last_shadow_label = None
+        self.last_letter_shadow_source = None
         try:
             pPr = para_element.find(f"{{{NSMAP['w']}}}pPr")
             if pPr is None:
@@ -739,9 +778,10 @@ class NumberingResolver:
         try:
             lvl_text = levels[ilvl]["lvlText"]
             result = lvl_text
-            # The SHADOW_DECIMAL_FORMATS rendering, built alongside.
+            # The smart-heading rendering, built alongside Word's label.
             shadow = lvl_text
             shadowed = False
+            letter_source: tuple[str, int] | None = None
             current_is_lgl = levels[ilvl].get("isLgl", False)
             # numFmt of the leftmost placeholder that actually substituted a
             # NON-EMPTY token, by its position in the ORIGINAL template
@@ -778,6 +818,15 @@ class NumberingResolver:
                     if num_fmt in self.SHADOW_DECIMAL_FORMATS and pos != -1:
                         shadowed = True
                         shadow = shadow.replace(placeholder, str(count))
+                    elif (
+                        num_fmt in self.SHADOW_LETTER_FORMATS
+                        and lvl_text.strip() == f"{placeholder}."
+                        and 1 <= count <= self.LIMITED_DOMAIN_FORMATS["lowerLetter"]
+                    ):
+                        # Rules and bounds: SHADOW_LETTER_FORMATS.
+                        shadowed = True
+                        letter_source = (self.num_to_abstract.get(num_id, num_id), i)
+                        shadow = shadow.replace(placeholder, self._to_alpha(count))
                     else:
                         shadow = shadow.replace(placeholder, formatted)
                     result = result.replace(placeholder, formatted)
@@ -786,6 +835,7 @@ class NumberingResolver:
             self.last_label_format = leading_fmt if result else None
             if shadowed and result:
                 self.last_shadow_label = shadow
+                self.last_letter_shadow_source = letter_source
             return result
         except Exception:
             return ""

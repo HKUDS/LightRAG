@@ -195,6 +195,41 @@ class PostgresSchemaProvisioningError(RuntimeError):
     """
 
 
+class GraphEntityIdNotUniqueError(RuntimeError):
+    """A graph workspace holds several vertices with one ``entity_id``.
+
+    Raised at startup, before the storage changes anything, when the
+    uniqueness constraint on ``entity_id`` cannot be created because the
+    workspace already violates it. The graph reads assume one vertex per
+    ``entity_id``, so the instance refuses to start instead of answering from
+    one of the copies. Never catch it to continue. LightRAG's own writes do
+    not produce this state; it comes from writes made outside LightRAG or
+    from data older than the constraint. The message names some of the
+    duplicated ids and the query that lists them all.
+    """
+
+    def __init__(
+        self, *, storage: str, workspace_label: str, total: int, sample: list[str]
+    ) -> None:
+        self.storage = storage
+        self.workspace_label = workspace_label
+        self.total = total
+        self.sample = list(sample)
+        shown = ", ".join(repr(entity_id) for entity_id in self.sample)
+        more = "" if total <= len(self.sample) else f" (first {len(self.sample)})"
+        super().__init__(
+            f"{storage}: {total} entity_id value(s) in workspace label "
+            f"`{workspace_label}` are held by more than one vertex{more}: {shown}. "
+            "The uniqueness constraint on entity_id cannot be created. "
+            "List them with: "
+            f"MATCH (n:`{workspace_label}`) WHERE n.entity_id IS NOT NULL "
+            "WITH n.entity_id AS entity_id, "
+            "count(*) AS vertices WHERE vertices > 1 RETURN entity_id, vertices. "
+            "Keep one vertex per entity_id, moving or deleting the relationships "
+            "of the others, then restart."
+        )
+
+
 class SharedNamespaceBackingConflictError(RuntimeError):
     """Two file-backed storages in one process tree claimed one namespace
     while backed by DIFFERENT files.
@@ -631,7 +666,29 @@ class IndexFlushError(Exception):
     def __init__(self, storage_name: str, namespace: str, cause: BaseException):
         self.storage_name = storage_name
         self.namespace = namespace
+        # The other failures of the same flush barrier, set by
+        # ``LightRAG._flush_storages`` when several storages failed together.
+        self.additional_failures: tuple[BaseException, ...] = ()
         super().__init__(f"{storage_name}[{namespace}] index flush failed: {cause}")
+
+
+class PendingEmbeddingError(RuntimeError):
+    """A vector flush failed while embedding, before it wrote anything.
+
+    Raised by ``BaseVectorStorage._embed_pending_batches``; the first failed
+    batch's error is the ``__cause__``. It promises that the storage's pending
+    buffer is intact (batches that succeeded keep their vectors), so running
+    the same flush again loses nothing. Raise it only where that holds: a
+    failure after the store write began, or one that dropped a buffered
+    operation, must not be this type. ``batch_failures`` holds every failed
+    batch's error (the cause first); a retry must accept all of them.
+    """
+
+    def __init__(
+        self, message: str, batch_failures: tuple[BaseException, ...] = ()
+    ) -> None:
+        super().__init__(message)
+        self.batch_failures = batch_failures
 
 
 class ReferencesIntactFlushError(Exception):
@@ -754,6 +811,24 @@ class ChunkTokenLimitExceededError(ValueError):
         self.chunk_tokens = chunk_tokens
         self.chunk_token_limit = chunk_token_limit
         self.chunk_preview = truncated_preview
+
+
+class DocumentTextTooLargeError(ValueError):
+    """Raised when a document's parsed text exceeds ``max_document_text_bytes``.
+
+    The document is marked FAILED before chunking; re-trying it fails the same
+    way until the limit is raised (``MAX_DOCUMENT_TEXT_BYTES``) or the document
+    is split.
+    """
+
+    def __init__(self, text_bytes: int, limit_bytes: int) -> None:
+        super().__init__(
+            f"Document text is {text_bytes} bytes (UTF-8), over the "
+            f"max_document_text_bytes limit of {limit_bytes}. Split the document "
+            f"or raise MAX_DOCUMENT_TEXT_BYTES."
+        )
+        self.text_bytes = text_bytes
+        self.limit_bytes = limit_bytes
 
 
 class ChunkBlockMatchError(ValueError):

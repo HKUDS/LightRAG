@@ -686,10 +686,12 @@ class ParagraphRecord:
     full_text_raw: str | None = None  # pre-policy label+text (keeps "\n")
     label: str = ""  # auto-numbering label, if any
     numbering_format: str | None = None  # OOXML provenance; disambiguates ii/xx
-    # ``label`` with its NumberingResolver.SHADOW_DECIMAL_FORMATS
-    # placeholders in decimal: what the smart pass reads in place of the
-    # label (_smart_heading_view). None for a label with no such placeholder.
+    # Alternate rendering for smart heading detection (_smart_heading_view).
+    # None when the resolver uses Word's label for both views.
     shadow_label: str | None = None
+    # (abstractNumId, level) when shadow_label is a Hangul letter label read
+    # as lowerLetter (NumberingResolver.last_letter_shadow_source).
+    letter_shadow_source: tuple[str, int] | None = None
     outline_level_raw: int | None = None  # pre-policy outline level
     style_id: str | None = None
     font_size_pt: float | None = None  # char-weighted dominant (0.5pt grid)
@@ -881,6 +883,7 @@ def _read_document_records(
                 rec.label = label or ""
                 rec.numbering_format = resolver.last_label_format
                 rec.shadow_label = resolver.last_shadow_label
+                rec.letter_shadow_source = resolver.last_letter_shadow_source
                 rec.outline_level_raw = outline_level_raw
                 rec.style_id = phys.style_id
                 rec.font_size_pt = phys.font_size_pt
@@ -1372,20 +1375,54 @@ def _shadow_text(rec: ParagraphRecord) -> str | None:
     return shadow_text
 
 
+def _letter_shadows_allowed(records: list[ParagraphRecord]) -> bool:
+    """True when the document's letter shadows can form one EnAlpha series.
+
+    The smart pass groups numbering by style key alone, so a letter shadow
+    is taken only when every letter-shadowed record comes from one list
+    level and no other record reads as EnAlpha (a Latin a., or a typed one);
+    see :attr:`NumberingResolver.SHADOW_LETTER_FORMATS`.
+    """
+    sources = {
+        rec.letter_shadow_source
+        for rec in records
+        if rec.shadow_label and rec.letter_shadow_source is not None
+    }
+    if len(sources) != 1:
+        return False
+    from .smart_heading.style_key import EN_ALPHA, classify_numbering
+
+    for rec in records:
+        if not rec.text or rec.letter_shadow_source is not None:
+            continue
+        cls = classify_numbering(rec.text, numbering_format=rec.numbering_format)
+        if cls is not None and cls.style_key == EN_ALPHA:
+            return False
+    return True
+
+
 def _smart_heading_view(records: list[ParagraphRecord]) -> list[ParagraphRecord]:
     """The records as the smart pass reads them: shadow labels swapped in.
 
     A record whose label has a shadow rendering (``shadow_label``) is copied
     with that rendering in place of the label in ``text`` and
-    ``full_text_raw``; every other record is the same object. The
-    smart pass never writes to a record, so the originals keep Word's label
+    ``full_text_raw``; every other record is the same object. A letter
+    shadow (``letter_shadow_source``) is taken only when
+    :func:`_letter_shadows_allowed`, and its copy also carries
+    ``numbering_format`` lowerLetter, so it reads as letters, never as Roman
+    numerals. The smart pass never writes to a record, so the originals keep Word's label
     for assembly, and :func:`_restore_display_labels` puts it back into the
     decision texts. A record whose text does not open with its label (never
     the case for text this module built), or whose shadow label does not
     read as numbering (:func:`_shadow_text`), is left unshadowed.
     """
+    letter_shadows = _letter_shadows_allowed(records)
     view: list[ParagraphRecord] = []
     for rec in records:
+        letter = rec.letter_shadow_source is not None
+        if letter and not letter_shadows:
+            view.append(rec)
+            continue
         shadow_text = _shadow_text(rec)
         if shadow_text is None:
             view.append(rec)
@@ -1394,6 +1431,7 @@ def _smart_heading_view(records: list[ParagraphRecord]) -> list[ParagraphRecord]
             replace(
                 rec,
                 text=shadow_text,
+                numbering_format=("lowerLetter" if letter else rec.numbering_format),
                 full_text_raw=_swap_leading_label(
                     rec.full_text_raw, rec.label, rec.shadow_label
                 )

@@ -27,6 +27,7 @@ import lightrag.lightrag as lightrag_module
 import lightrag.operate as operate_module
 from lightrag import LightRAG
 from lightrag.base import DocStatus
+from lightrag.config_store import UPDATED_BY_CUSTOM_CHUNKS, corpus_version_key
 from lightrag.exceptions import ChunkTokenLimitExceededError
 from lightrag.utils import (
     LLM_TRUNCATION_METADATA_KEY,
@@ -275,6 +276,15 @@ def _fake_extraction(rag, monkeypatch):
     monkeypatch.setattr(rag, "_process_extract_entities", fake_extract)
 
 
+async def _corpus_version(rag) -> tuple[str, str] | None:
+    """``(token, writer)`` of the workspace's corpus version, the record the
+    query-answer cache keys on; ``None`` while nothing has changed the corpus."""
+    row = await rag.configuration_storage.get_by_id_strict(
+        corpus_version_key(rag.workspace)
+    )
+    return None if row is None else (row["value"]["token"], row["updated_by"])
+
+
 def _status_text(row: dict) -> str:
     raw = row.get("status")
     return raw.value if isinstance(raw, DocStatus) else str(raw)
@@ -325,12 +335,20 @@ async def test_repeating_committed_input_is_noop(tmp_path, monkeypatch):
     rag = await _build_rag(tmp_path)
     try:
         _fake_extraction(rag, monkeypatch)
+        assert await _corpus_version(rag) is None
         await rag.ainsert_custom_chunks("base", ["alice is here"], doc_id="doc-1")
         row_before = await rag.doc_status.get_by_id("doc-1")
+        # The insert changed what a query retrieves, so answers cached before
+        # it must not be served: the corpus version moved.
+        version_before = await _corpus_version(rag)
+        assert version_before is not None
+        assert version_before[1] == UPDATED_BY_CUSTOM_CHUNKS
 
         # Same logical input again: committed no-op (content dedup).
         await rag.ainsert_custom_chunks("base", ["alice is here"], doc_id="doc-1")
         row_after = await rag.doc_status.get_by_id("doc-1")
+        # ... which changed nothing, so cached answers stay valid.
+        assert await _corpus_version(rag) == version_before
         assert row_after["chunks_list"] == row_before["chunks_list"]
         assert _status_text(row_after) == DocStatus.PROCESSED.value
         assert _journal(row_after) is None
@@ -489,6 +507,9 @@ async def test_failed_create_records_failed_doc_status(tmp_path, monkeypatch):
         row = await rag.doc_status.get_by_id("doc-9")
         assert row is not None, "failed create must be discoverable in doc_status"
         assert _status_text(row) == DocStatus.FAILED.value
+        # The failed create had already staged chunks, so it counts as a
+        # corpus change as well.
+        assert await _corpus_version(rag) is not None
         journal = _journal(row)
         assert journal is not None and journal["mode"] == "create"
 

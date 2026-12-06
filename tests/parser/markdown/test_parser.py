@@ -10,15 +10,14 @@ from __future__ import annotations
 
 import codecs
 import io
-import sys
 import zipfile
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 from lightrag.parser.markdown import parser as md_parser
+from lightrag.parser.markdown import svg_budget
 from lightrag.parser.markdown.parser import (
     NativeMarkdownParser,
     _host_is_public,
@@ -49,6 +48,20 @@ _SVG_BYTES = (
 )
 
 
+@pytest.fixture
+def svg_children(monkeypatch) -> list:
+    """Every SVG rendering process the test starts, in order."""
+    children: list = []
+    real_popen = svg_budget.subprocess.Popen
+
+    def popen(*args, **kwargs):
+        children.append(real_popen(*args, **kwargs))
+        return children[-1]
+
+    monkeypatch.setattr(svg_budget.subprocess, "Popen", popen)
+    return children
+
+
 @pytest.fixture(scope="module")
 def require_svg_rasterizer():
     if md_parser.check_svg_rasterizer() is not None:
@@ -70,10 +83,14 @@ def test_looks_like_svg():
     assert _looks_like_svg(b"<html><body>no svg</body></html>") is False
 
 
-def test_svg_rasterized_to_png_via_coerce(require_svg_rasterizer):
+def test_svg_rasterized_to_png_via_coerce(require_svg_rasterizer, svg_children):
     coerced = _image_bytes_and_ext(
         _SVG_BYTES, max_bytes=25 * 1024 * 1024, max_svg_pixels=16_000_000
     )
+    # Without a document's renderer the image is still rendered in a bounded
+    # child, which is stopped once the image is done.
+    assert len(svg_children) == 1
+    assert svg_children[0].poll() is not None
     assert coerced is not None
     data, ext = coerced
     assert ext == "png"
@@ -101,6 +118,9 @@ def test_svg_dimensions_parsed_from_width_height_and_viewbox():
     # Unit conversion: 1in = 96px, 2in = 192px.
     svg_in = b'<svg xmlns="http://www.w3.org/2000/svg" width="1in" height="2in"/>'
     assert md_parser._svg_pixel_dimensions(svg_in) == (96, 192)
+    # Decimal lengths, with and without an integer part: 1.5in, .5in.
+    svg_dec = b'<svg xmlns="http://www.w3.org/2000/svg" width="1.5in" height=".5in"/>'
+    assert md_parser._svg_pixel_dimensions(svg_dec) == (144, 48)
     # width/height missing or relative (%) -> fall back to viewBox w/h.
     svg_vb = (
         b'<svg xmlns="http://www.w3.org/2000/svg" width="100%" viewBox="0 0 30 20"/>'
@@ -113,25 +133,24 @@ def test_svg_dimensions_parsed_from_width_height_and_viewbox():
 
 def test_svg_oversized_canvas_rejected_before_render(monkeypatch):
     # A tiny SVG declaring a huge canvas is rejected on the pre-render pixel
-    # budget — cairosvg.svg2png must never be reached.
-    render = Mock(
-        side_effect=AssertionError(
-            "cairosvg.svg2png should not run for oversized canvas"
-        )
-    )
-    monkeypatch.setitem(sys.modules, "cairosvg", SimpleNamespace(svg2png=render))
+    # budget, in the server: no rendering process may be started for it.
+    spawn = Mock(side_effect=AssertionError("SVG rendering process started"))
+    monkeypatch.setattr(svg_budget.subprocess, "Popen", spawn)
     big = b'<svg xmlns="http://www.w3.org/2000/svg" width="100000" height="100000"/>'
     assert md_parser._rasterize_svg(big, max_pixels=16_000_000) is None
-    render.assert_not_called()
+    spawn.assert_not_called()
 
 
-def test_base64_svg_decoded_and_rasterized(require_svg_rasterizer):
+def test_base64_svg_decoded_and_rasterized(require_svg_rasterizer, svg_children):
     import base64 as _b64
 
     p = _make_parser()
     b64 = _b64.b64encode(_SVG_BYTES).decode()
     md = f"# H\n\n![x](data:image/svg+xml;base64,{b64})\n"
     _, warnings, meta = p._extract_text(md, bundle_root=None)
+    # The document's rendering process must not outlive its parse.
+    assert len(svg_children) == 1
+    assert svg_children[0].poll() is not None
     (asset,) = meta["md_assets"].values()
     assert asset["fmt"] == "png"
     assert asset["data"].startswith(b"\x89PNG")

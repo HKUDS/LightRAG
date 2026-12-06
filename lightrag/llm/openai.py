@@ -6,7 +6,7 @@ import warnings
 from json import JSONDecodeError
 
 import inspect
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 
 import pipmaster as pm
 import tiktoken
@@ -26,8 +26,8 @@ from openai import (
 
 
 from tenacity import (
+    RetryCallState,
     retry,
-    stop_after_attempt,
     wait_exponential,
     retry_if_exception,
     retry_if_exception_type,
@@ -53,6 +53,12 @@ from lightrag.llm._error_utils import (
     CONTENT_POLICY_FINISH_REASONS,
     is_content_policy_error,
     is_permanent_rate_limit_error,
+)
+from lightrag.llm._rate_limit_retry import (
+    RateLimitAwareRetry,
+    complete_rate_limit_budget,
+    embedding_rate_limit_budget,
+    retry_after_from_headers,
 )
 
 import numpy as np
@@ -181,6 +187,43 @@ def _is_retryable_rate_limit_error(error: BaseException) -> bool:
     )
 
 
+# A throughput 429 waits out the provider's window on the shared schedule in
+# ``lightrag.llm._rate_limit_retry``; every other retryable error keeps its
+# three attempts and its decorator's own wait.
+
+
+def _retry_after_seconds(error: BaseException | None) -> float | None:
+    """The server's ``retry-after-ms`` / ``Retry-After`` hint in seconds, or None.
+
+    Reads the forms the SDK's own retry loop read before ``max_retries=0``
+    turned it off: milliseconds, seconds, or an HTTP date.
+    """
+    return retry_after_from_headers(
+        getattr(getattr(error, "response", None), "headers", None)
+    )
+
+
+class _RateLimitAwareRetry(RateLimitAwareRetry):
+    """The shared 429 schedule, bound to the OpenAI SDK's errors and headers.
+
+    ``transient_wait`` is the decorator's wait for every error but a
+    throughput 429; ``budget`` maps the retry state to the seconds of 429
+    retrying the call may take (see ``rate_limit_budget``).
+    """
+
+    def __init__(
+        self,
+        transient_wait: Callable[[RetryCallState], float],
+        budget: Callable[[RetryCallState], float],
+    ) -> None:
+        super().__init__(
+            transient_wait,
+            budget,
+            is_rate_limit=_is_retryable_rate_limit_error,
+            retry_after=_retry_after_seconds,
+        )
+
+
 def _validate_openai_response_format(response_format: Any | None) -> None:
     """Reject typed structured-output helpers; only wire-format dicts are supported."""
     if response_format is None or isinstance(response_format, dict):
@@ -260,9 +303,9 @@ def create_openai_async_client(
     (LiteLLM ``budget_exceeded``, OpenAI ``insufficient_quota``) that the
     tenacity predicate exists to fail fast on, so those would still cost three
     HTTP requests plus SDK backoff per call. It also multiplied with the outer
-    loop, making a transient failure cost up to 3x3 requests. Overridable
-    through ``client_configs`` for anyone who wants the SDK's ``Retry-After``
-    handling back.
+    loop, making a transient failure cost up to 3x3 requests. The tenacity
+    layer reads ``Retry-After`` itself (``_RateLimitAwareRetry``). Overridable
+    through ``client_configs``.
 
     Taking ownership means covering everything the SDK's loop covered:
     connection errors, timeouts, 429 and >=500 already had predicates, and
@@ -396,6 +439,11 @@ async def _close_openai_stream_response(response: Any) -> None:
         )
 
 
+_COMPLETE_RETRY = _RateLimitAwareRetry(
+    wait_exponential(multiplier=1, min=4, max=10), complete_rate_limit_budget
+)
+
+
 # Token-limit-truncated completions (finish_reason == "length") are returned
 # wrapped in TruncatedResponse so the cache layer skips persisting incomplete
 # output. See the "Note on truncated structured output" in the docstring below.
@@ -406,8 +454,8 @@ async def _close_openai_stream_response(response: Any) -> None:
 # is deterministic for a given prompt, so retrying re-buys the same rejection
 # at full price.
 @retry(
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=4, max=10),
+    stop=_COMPLETE_RETRY.stop,
+    wait=_COMPLETE_RETRY.wait,
     retry=(
         retry_if_exception(_is_retryable_rate_limit_error)
         # 408 / 409 -- retried by the SDK loop this client no longer runs.
@@ -1203,6 +1251,11 @@ async def nvidia_openai_complete(
     return result
 
 
+_EMBED_RETRY = _RateLimitAwareRetry(
+    wait_exponential(multiplier=1, min=4, max=60), embedding_rate_limit_budget
+)
+
+
 @wrap_embedding_func_with_attrs(
     embedding_dim=1536,
     max_token_size=8192,
@@ -1210,8 +1263,8 @@ async def nvidia_openai_complete(
     supports_asymmetric=True,
 )
 @retry(
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=4, max=60),
+    stop=_EMBED_RETRY.stop,
+    wait=_EMBED_RETRY.wait,
     retry=(
         retry_if_exception(_is_retryable_rate_limit_error)
         # 408 / 409 -- retried by the SDK loop this client no longer runs.

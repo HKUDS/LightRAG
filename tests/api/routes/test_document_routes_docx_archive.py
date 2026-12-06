@@ -3437,6 +3437,90 @@ async def test_background_delete_keeps_shared_archive_when_lookup_fails(tmp_path
     )
 
 
+class _VersionConfigKV:
+    """Configuration storage double that counts corpus-version writes."""
+
+    supports_strict_point_reads = True
+
+    def __init__(self):
+        self.rows = {}
+        self.writers = []
+
+    async def get_by_id_strict(self, key):
+        return self.rows.get(key)
+
+    async def upsert(self, data):
+        self.rows.update(data)
+        self.writers.extend(row["updated_by"] for row in data.values())
+
+    async def index_done_callback(self):
+        return None
+
+
+def _delete_result(status, status_code):
+    return DeletionResult(
+        status=status, doc_id="-", message=status, status_code=status_code
+    )
+
+
+@pytest.mark.parametrize(
+    "results, version_writes",
+    [
+        # One write per batch, not one per deleted document.
+        pytest.param(
+            [_delete_result("success", 200), _delete_result("success", 200)],
+            1,
+            id="two-deleted",
+        ),
+        # A deletion that failed after it could have changed data counts.
+        pytest.param(
+            [_delete_result("not_found", 404), _delete_result("fail", 500)],
+            1,
+            id="failed-after-mutation",
+        ),
+        # These exits delete nothing, so cached answers stay valid.
+        pytest.param(
+            [
+                _delete_result("not_found", 404),
+                _delete_result("not_allowed", 403),
+                _delete_result("fail", 409),
+            ],
+            0,
+            id="nothing-deleted",
+        ),
+    ],
+)
+async def test_background_delete_moves_the_corpus_version_once_per_batch(
+    tmp_path, results, version_writes
+):
+    shared_storage = importlib.import_module("lightrag.kg.shared_storage")
+    rag = _DeleteRag(None)
+    rag.configuration_storage = config = _VersionConfigKV()
+    outcomes = iter(results)
+
+    told_the_batch_owns_the_write = []
+
+    async def _adelete(doc_id, delete_llm_cache=False):
+        told_the_batch_owns_the_write.append(owned_by_batch.get())
+        return next(outcomes)
+
+    owned_by_batch = _document_routes.CORPUS_VERSION_WRITE_OWNED_BY_BATCH
+    rag.adelete_by_doc_id = _adelete
+    shared_storage.initialize_share_data()
+    await shared_storage.initialize_pipeline_status(workspace=rag.workspace)
+
+    await _document_routes.background_delete_documents(
+        rag, DocumentManager(str(tmp_path)), [f"doc-{i}" for i in range(len(results))]
+    )
+
+    assert next(outcomes, None) is None  # every document was attempted
+    # Each deletion is told the batch writes the version, so it skips its
+    # own -- and only for the length of that call.
+    assert told_the_batch_owns_the_write == [True] * len(results)
+    assert owned_by_batch.get() is False
+    assert config.writers == ["lightrag.delete_document"] * version_writes
+
+
 async def test_background_delete_removes_parser_hint_file_variants(tmp_path):
     shared_storage = importlib.import_module("lightrag.kg.shared_storage")
     parsed_dir = tmp_path / PARSED_DIR_NAME

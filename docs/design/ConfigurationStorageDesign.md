@@ -140,6 +140,16 @@ never re-parsed: business rows carry their real `workspace` field, metadata
 rows are recognized by their registered key and carry no `workspace` at all.
 Every suffix is declared in `CONFIG_KEY_REGISTRY` before anything writes it.
 
+The per-workspace keys are the three embedding baselines and the **corpus
+version**, the first record that is not about embeddings: a random token the
+query-answer cache keys on, rewritten after every corpus change and never
+deleted. It lives here rather than in `pipeline_status` or in the cache
+namespace because this storage is durable, is opened by every `LightRAG`
+instance, is shared by every server that shares the workspace's data, and
+its commit is not a cache commit. It is also the first key added after the
+registry shipped, which is what makes a JSON snapshot written by this
+version unreadable to an older one (see the contract's *Corpus version*).
+
 *Why `$` prefixes.* The first layout used `_lightrag_server/...` for
 metadata and `/embedding/...` for the empty workspace. `_lightrag_server` is
 a legal tenant name, so a tenant could collide with the server scope, and
