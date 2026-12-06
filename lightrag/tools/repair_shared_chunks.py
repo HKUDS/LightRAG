@@ -28,6 +28,7 @@ from lightrag.utils import (
     has_chunk_tracking_row,
     make_relation_chunk_key,
     make_relation_vdb_ids,
+    normalize_server_workspace,
 )
 from lightrag.utils_graph import apply_relation_weight_floor
 from lightrag.utils_pipeline import (
@@ -457,7 +458,8 @@ async def _run(apply):
 
     rag = LightRAG(
         working_dir=os.getenv("WORKING_DIR", DEFAULT_WORKING_DIR),
-        workspace=os.getenv("WORKSPACE", ""),
+        # The server sanitizes WORKSPACE; a raw name would open another namespace.
+        workspace=normalize_server_workspace(os.getenv("WORKSPACE", "")) or "",
         kv_storage=os.getenv("LIGHTRAG_KV_STORAGE", "JsonKVStorage"),
         doc_status_storage=os.getenv(
             "LIGHTRAG_DOC_STATUS_STORAGE", "JsonDocStatusStorage"

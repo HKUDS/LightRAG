@@ -112,11 +112,18 @@ async def test_repair_shared_legacy_chunk_and_delete_each_owner(
     creation_rag, monkeypatch
 ):
     rag = creation_rag
+
+    async def by_content(texts, **kwargs):
+        # Unequal per-text vectors: copying the wrong source must not match.
+        return np.array([[len(t), sum(map(ord, t)) % 101, *[1.0] * 6] for t in texts])
+
+    monkeypatch.setattr(rag.chunks_vdb.embedding_func, "func", by_content)
     shared, private = await _seed_shared_legacy_chunks(rag)
     await rag.full_entities.upsert({"B": {"entity_names": ["Archived"], "count": 1}})
     cache_id = "default:extract:legacy"
     await rag._insert_done()
-    original = await rag.chunks_vdb.get_vectors_by_ids([shared])
+    original = await rag.chunks_vdb.get_vectors_by_ids([shared, private])
+    assert original[shared] != pytest.approx(original[private])
     refused = await rag.adelete_by_doc_id("A")
     assert refused.status_code == 409 and "repair_shared_chunks" in refused.message
     assert await repair_shared_chunks(rag) == {shared: ["A", "B"]}
@@ -377,7 +384,8 @@ async def test_offline_repair_cli_without_embedding_dim(
     import lightrag
     from lightrag.llm.openai import openai_embed
 
-    monkeypatch.setenv("WORKSPACE", "offline")
+    # The server sanitizes this name to "off_line"; the tool must open the same.
+    monkeypatch.setenv("WORKSPACE", "off-line")
     monkeypatch.setenv("WORKING_DIR", str(tmp_path))
     monkeypatch.setenv("LIGHTRAG_VECTOR_STORAGE", backend)
     monkeypatch.setenv("EMBEDDING_BINDING", "openai")
@@ -394,7 +402,7 @@ async def test_offline_repair_cli_without_embedding_dim(
     monkeypatch.setattr(lightrag, "LightRAG", build)
     options = dict(
         working_dir=str(tmp_path),
-        workspace="offline",
+        workspace="off_line",
         vector_storage=backend,
         embedding_func=None
         if backend == "NoopVectorDBStorage"
