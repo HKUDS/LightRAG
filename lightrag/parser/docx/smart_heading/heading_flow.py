@@ -1382,8 +1382,13 @@ _BACKFILL_KEYS = (EN_NUM, CN_CHAPTER, EN_CHAPTER)
 #: at/above the child size) is too weak an admission signal for the clause's
 #: own top-level status. Once admitted, its members are absorbed like any
 #: other class's, so a clause without sub-items stays with its siblings.
-#: Accepted residue: clauses whose children do not repeat their number (3.1
-#: under 第1条) are never admitted and keep ranking below the children.
+#: A clause class is also left alone when any MultiLevelNum heading carries
+#: its own physical outline: the author's outline then places the children,
+#: and lifting the clauses to level 1 would pull them out of whatever
+#: outlined heading encloses them.
+#: Accepted residues: clauses whose children do not repeat their number (3.1
+#: under 第1条), or whose children are outlined, are never admitted and keep
+#: the level the earlier passes gave them.
 _LINKAGE_ONLY_BACKFILL_KEYS = (CN_CLAUSE, EN_CLAUSE)
 _BACKFILL_CANDIDATE_KEYS = _BACKFILL_KEYS + _LINKAGE_ONLY_BACKFILL_KEYS
 
@@ -1476,7 +1481,10 @@ def backfill_top_level(
     # pairs (waives the size gate). Exactly one linked pair never waives —
     # too weak, surfaced as a warning.
     eligible: list[tuple[tuple, list[HeadingDecision], set[int]]] = []
+    mln_outlined = any(d.outline_level is not None for d in mln)
     for key, members in groups.items():
+        if mln_outlined and key[0] in _LINKAGE_ONLY_BACKFILL_KEYS:
+            continue
         sizes = [d.font_size_pt for d in members if d.font_size_pt is not None]
         size_ok = key[0] in _BACKFILL_KEYS and bool(sizes) and max(sizes) >= threshold
         linked = _ordinal_linkage(members)
