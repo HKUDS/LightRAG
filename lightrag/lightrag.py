@@ -4412,12 +4412,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         set cannot be read. In the second case the stored row may hold the
         only remaining copy of that chunk's text, so it is kept, not
         rewritten without it (logged as a warning); it then lags the chunk
-        set until a rewrite finds every row. Accepted residue: a rollback
-        rewrites from the restored ``chunks_list``, and a patch that
-        re-submitted the text of a committed chunk whose row was lost
-        journals that chunk as staged, so its rollback drops the chunk from
-        ``chunks_list`` (as before this rewrite existed) and now also from
-        this row. A write a per-process buffer
+        set until a rewrite finds every row. A write a per-process buffer
         kept raises ``IndexFlushError`` (see
         ``_require_tracking_commit_landed``); if one lands late anyway, the
         next patch or rollback rewrites the row.
@@ -4692,11 +4687,40 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     ) -> None:
         """Roll a single journaled custom-chunk operation back (see caller)."""
         mode = journal.get("mode") or "patch"
-        staged_chunk_ids = [
+        # Only the commit and the rollback write chunks_list, both together
+        # with clearing the journal, so a row that still carries a journal
+        # holds the pre-operation chunk set. An id the journal staged that is
+        # already in it was committed before this operation: the patch
+        # re-submitted the text of a committed chunk whose text_chunks row
+        # was lost (the committed-content dedup reads rows, and chunk ids are
+        # deterministic). It is base data, not this operation's, so it is
+        # neither purged nor stripped. Accepted residue: what the failed
+        # attempt merged from that chunk stays, the re-created row included.
+        # Its text is the committed one (the id hashes it) and the extraction
+        # is normally a cache hit, so the merge repeats what the graph holds;
+        # a successful patch keeps exactly the same, and purging would delete
+        # the base document's own contributions instead.
+        committed_chunk_ids = (
+            [
+                cid
+                for cid in ((row or {}).get("chunks_list") or [])
+                if isinstance(cid, str) and cid
+            ]
+            if mode == "patch"
+            else []
+        )
+        committed_set = set(committed_chunk_ids)
+        journal_chunk_ids = [
             cid
             for cid in (journal.get("chunk_ids") or [])
             if isinstance(cid, str) and cid
         ]
+        staged_chunk_ids = [
+            cid for cid in journal_chunk_ids if cid not in committed_set
+        ]
+        # The failed attempt merged into the graph from these committed
+        # chunks, and that merge is kept (see above).
+        retains_attempt_merge = len(staged_chunk_ids) < len(journal_chunk_ids)
         candidate_entities = [
             name
             for name in (journal.get("entity_names") or [])
@@ -4768,24 +4792,22 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # Patch mode: prune anchor unions this document no longer owns (a
         # previous attempt may have failed after the commit union), then
         # restore the base document to PROCESSED with the journal cleared and
-        # any staged ids stripped from chunks_list.
-        staged_set = set(staged_chunk_ids)
-        base_chunk_ids = {
-            cid
-            for cid in ((row or {}).get("chunks_list") or [])
-            if isinstance(cid, str) and cid and cid not in staged_set
-        }
+        # its pre-operation chunks_list (see committed_chunk_ids above).
+        if retains_attempt_merge:
+            # A kept merge can have created objects that only the journal
+            # anchors (the attempt failed before its commit union). Union the
+            # candidates first so the prune below keeps every one a committed
+            # chunk still sources, or a later deletion would never visit it.
+            await self._union_doc_recovery_anchors(
+                doc_id, candidate_entities, candidate_relations
+            )
         await self._prune_doc_recovery_anchors(
             doc_id,
             candidate_entities,
             candidate_relations,
-            owned_chunk_ids=base_chunk_ids,
+            owned_chunk_ids=committed_set,
         )
-        cleaned_chunks = [
-            cid
-            for cid in ((row or {}).get("chunks_list") or [])
-            if isinstance(cid, str) and cid and cid not in staged_set
-        ]
+        cleaned_chunks = committed_chunk_ids
         # The FAILED row this restore copies from carries the failed attempt's
         # llm_truncation stamp, describing extractions the purge above just
         # removed — restoring it verbatim would leave a clean base document
@@ -4793,10 +4815,16 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # journal's pre-operation snapshot is the authority: reinstate it, or
         # drop the key when the base never truncated. A journal written before
         # the snapshot existed has no key and changes nothing (its attempts
-        # never stamped a tally either).
+        # never stamped a tally either). A kept merge may carry truncated
+        # output, so its attempts' record is merged back in; it can also name
+        # purged chunks, which over-reports rather than hides truncation.
         truncation_restore: dict[str, Any] = {}
         if "prior_llm_truncation" in journal:
             prior_truncation = journal["prior_llm_truncation"]
+            if retains_attempt_merge:
+                prior_truncation = merge_truncation_metadata(
+                    prior_truncation, journal.get("operation_llm_truncation")
+                )
             if prior_truncation is None:
                 truncation_restore["metadata_drop"] = (LLM_TRUNCATION_METADATA_KEY,)
             else:

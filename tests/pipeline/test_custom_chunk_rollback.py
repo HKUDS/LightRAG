@@ -136,20 +136,41 @@ async def _fail_after_one_merge(monkeypatch):
     return calls
 
 
-async def _seed_base_then_fail_patch(rag, monkeypatch) -> None:
-    """Base doc with ALICE committed, then a failed BOB patch left journaled."""
+async def _seed_base_then_fail_patch(
+    rag, monkeypatch, *, resubmit_lost_base_chunk: bool = False
+) -> None:
+    """Base doc with ALICE committed, then a failed BOB patch left journaled.
+
+    ``resubmit_lost_base_chunk``: the base chunk's text_chunks row is lost and
+    the patch re-submits its text, so the journal also stages that committed
+    chunk id.
+    """
     _fake_extraction(rag, monkeypatch)
     await rag.ainsert_custom_chunks("base", ["alice is here"], doc_id="doc-1")
+    patch_chunks = ["bob is there"]
+    if resubmit_lost_base_chunk:
+        await rag.text_chunks.delete([_chunk_id("doc-1", "alice is here")])
+        patch_chunks.insert(0, "alice is here")
     await _fail_one_merge(monkeypatch)
     with pytest.raises(RuntimeError, match="merge boom"):
-        await rag.ainsert_custom_chunks("base", ["bob is there"], doc_id="doc-1")
+        await rag.ainsert_custom_chunks("base", patch_chunks, doc_id="doc-1")
+    if resubmit_lost_base_chunk:
+        journal = _journal(await rag.doc_status.get_by_id("doc-1"))
+        assert _chunk_id("doc-1", "alice is here") in journal["chunk_ids"]
 
 
 @pytest.mark.asyncio
-async def test_rollback_restores_exact_pre_patch_state(tmp_path, monkeypatch):
+@pytest.mark.parametrize("resubmit_lost_base_chunk", [False, True])
+async def test_rollback_restores_exact_pre_patch_state(
+    tmp_path, monkeypatch, resubmit_lost_base_chunk
+):
+    """``resubmit_lost_base_chunk`` (issue #4972): the journal stages a chunk
+    committed before the patch; rollback must keep it as base data."""
     rag = await _build_rag(tmp_path)
     try:
-        await _seed_base_then_fail_patch(rag, monkeypatch)
+        await _seed_base_then_fail_patch(
+            rag, monkeypatch, resubmit_lost_base_chunk=resubmit_lost_base_chunk
+        )
         staged_id = _chunk_id("doc-1", "bob is there")
         version_key = corpus_version_key(rag.workspace)
         staged_version = await rag.configuration_storage.get_by_id_strict(version_key)
@@ -190,6 +211,65 @@ async def test_rollback_restores_exact_pre_patch_state(tmp_path, monkeypatch):
         # ...and the anchors were pruned back to the base set.
         anchors = await rag.full_entities.get_by_id("doc-1")
         assert anchors["entity_names"] == ["ALICE"]
+        full_doc = await rag.full_docs.get_by_id("doc-1")
+        assert full_doc["content"] == "alice is here"
+    finally:
+        await rag.finalize_storages()
+
+
+@pytest.mark.asyncio
+async def test_rollback_keeps_anchors_and_truncation_of_a_retained_merge(
+    tmp_path, monkeypatch
+):
+    """The rollback keeps what a failed attempt merged from a committed chunk
+    it re-submitted. That merge can create an object only the journal
+    anchored (here DAVE: a fresh, truncated extraction of the re-created
+    row), so the rollback must anchor it and keep the truncation record. The
+    exact-state test above cannot take this case: its extraction is fixed and
+    it fails before the merge."""
+    rag = await _build_rag(tmp_path)
+    try:
+        _fake_extraction(rag, monkeypatch)
+        await rag.ainsert_custom_chunks("base", ["alice is here"], doc_id="doc-1")
+        alice_id = _chunk_id("doc-1", "alice is here")
+        await rag.text_chunks.delete([alice_id])
+
+        async def _fresh_extract(chunks, *args, truncation_tally=None, **kwargs):
+            results = []
+            for chunk_id, payload in chunks.items():
+                if chunk_id == alice_id:
+                    truncation_tally.record("initial", chunk_id)
+                    results.append(_entity_result("DAVE", chunk_id))
+                else:
+                    results.append(
+                        _entity_result(payload["content"].split()[0].upper(), chunk_id)
+                    )
+            return results
+
+        monkeypatch.setattr(rag, "_process_extract_entities", _fresh_extract)
+        await _fail_after_one_merge(monkeypatch)
+        with pytest.raises(RuntimeError, match="post-merge boom"):
+            await rag.ainsert_custom_chunks(
+                "base", ["alice is here", "bob is there"], doc_id="doc-1"
+            )
+        assert (await rag.full_entities.get_by_id("doc-1"))["entity_names"] == [
+            "ALICE"
+        ], "setup must fail before the commit anchors DAVE"
+
+        await rag.arollback_failed_custom_chunk_patches()
+
+        row = await rag.doc_status.get_by_id("doc-1")
+        assert row["chunks_list"] == [alice_id]
+        assert await rag.chunk_entity_relation_graph.get_node("BOB") is None
+        anchors = await rag.full_entities.get_by_id("doc-1")
+        assert anchors["entity_names"] == ["ALICE", "DAVE"]
+        record = (row.get("metadata") or {}).get(LLM_TRUNCATION_METADATA_KEY)
+        assert record is not None and record["samples"] == [alice_id]
+
+        # The anchors are what a deletion purges by: nothing is left behind.
+        await rag.adelete_by_doc_id("doc-1")
+        assert await rag.chunk_entity_relation_graph.get_node("DAVE") is None
+        assert await rag.chunk_entity_relation_graph.get_node("ALICE") is None
     finally:
         await rag.finalize_storages()
 
