@@ -44,7 +44,7 @@ lightrag documents upload ./docs/paper.pdf
 lightrag documents status "<track_id>"
 
 # Block until an upload is processed (exit 1 if a document failed, 3 on timeout)
-track=$(lightrag documents upload ./docs/paper.pdf | jq -r '.results[0].response.track_id')
+track=$(lightrag documents upload ./docs/paper.pdf | jq -r '.track_id')
 lightrag documents status "$track" --wait --interval 5 --wait-timeout 1800
 
 # Block until the pipeline is idle
@@ -68,7 +68,7 @@ lightrag documents types
 
 ### Waiting with `--wait`
 
-`documents status --wait` and `pipeline --wait` poll every `--interval` seconds (default 5) and print a progress line per poll on `stderr`; `stdout` gets only the final state. `--wait-timeout` bounds the wait (default: no limit); the global `--timeout` is the per-request HTTP timeout. `--interval` and `--wait-timeout` without `--wait` are rejected with exit 2.
+`documents status --wait` and `pipeline --wait` poll every `--interval` seconds (default 5) and print a progress line per poll on `stderr`; `stdout` gets only the final state. `--wait-timeout` bounds the whole wait, a request still in flight at the deadline included (default: no limit); the global `--timeout` is the per-request HTTP timeout. When the wait times out, `stdout` gets the last state observed, or `null` if no poll answered in time. `--interval` and `--wait-timeout` without `--wait` are rejected with exit 2.
 
 - `documents status --wait` returns when the track has documents and none is `pending`, `parsing`, `analyzing` or `processing`. A track with no documents yet counts as unfinished, because an upload is enqueued in the background after the request returns.
 - `pipeline --wait` returns when it sees the pipeline idle (not `busy`, not `scanning`, not `destructive_busy`, no `pending_enqueues`) on two consecutive polls, so the short idle gap between an enqueue and the start of processing does not end it. It returns at once with exit 1 when the server reports a recovery fence, which needs an operator.

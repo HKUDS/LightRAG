@@ -30,6 +30,10 @@ from lightrag_cli.client import (
 pytestmark = pytest.mark.offline
 
 
+# A poll state that never answers (a server stuck on the request).
+_HANG: Any = {"hang": True}
+
+
 class _RecordingClient:
     """Stub client recording exact method name and kwargs for CLI dispatch tests."""
 
@@ -51,7 +55,10 @@ class _RecordingClient:
     async def get_pipeline_status(self) -> dict[str, Any]:
         self.calls.append(("get_pipeline_status", (), {}))
         state = self.pipeline_states
-        return state.pop(0) if len(state) > 1 else state[0]
+        current = state.pop(0) if len(state) > 1 else state[0]
+        if current is _HANG:
+            await asyncio.Event().wait()
+        return current
 
     async def get_supported_file_types(self) -> dict[str, Any]:
         self.calls.append(("get_supported_file_types", (), {}))
@@ -85,7 +92,10 @@ class _RecordingClient:
         if not self.track_states:
             return {"track_id": track_id, "status_summary": {"processed": 1}}
         state = self.track_states
-        return state.pop(0) if len(state) > 1 else state[0]
+        current = state.pop(0) if len(state) > 1 else state[0]
+        if current is _HANG:
+            await asyncio.Event().wait()
+        return current
 
     async def insert_text(self, text: str, **kwargs: Any) -> dict[str, Any]:
         self.calls.append(("insert_text", (text,), kwargs))
@@ -355,6 +365,50 @@ async def test_cli_wait_polls_until_done_failed_or_timeout(
 
 
 @pytest.mark.parametrize(
+    "argv,states,expected",
+    [
+        # A request in flight at the deadline is cut short; the last observed
+        # state is printed. The interval leaves 10 ms of budget for poll two.
+        (
+            ["pipeline", "--wait-timeout", "5", "--interval", "4.99"],
+            [_busy("first"), _HANG],
+            lambda payload: payload["job_name"] == "first",
+        ),
+        # Nothing observed before the deadline: no state to print.
+        (
+            ["documents", "status", "t-1", "--wait-timeout", "0.01"],
+            [_HANG],
+            lambda payload: payload is None,
+        ),
+    ],
+)
+async def test_cli_wait_timeout_bounds_a_hanging_poll(argv, states, expected):
+    fake = _RecordingClient()
+    if argv[0] == "pipeline":
+        fake.pipeline_states = list(states)
+    else:
+        fake.track_states = list(states)
+    now = [0.0]
+
+    async def fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    outcome = await asyncio.wait_for(
+        dispatch_command(
+            fake,  # type: ignore[arg-type]
+            build_parser().parse_args([*argv, "--wait"]),
+            stderr=io.StringIO(),
+            sleep=fake_sleep,
+            clock=lambda: now[0],
+        ),
+        timeout=5,
+    )
+    assert outcome.exit_code == 3
+    assert len(fake.calls) == len(states)
+    assert expected(outcome.payload)
+
+
+@pytest.mark.parametrize(
     "argv,match",
     [
         (["pipeline", "--interval", "2"], "need --wait"),
@@ -503,19 +557,21 @@ def test_resolve_client_config_precedence_and_errors():
 @pytest.mark.parametrize(
     "encoding,expected",
     [
-        ("utf-8", '{"labels":["报告"]}'),
-        ("cp1252", '{"labels":["\\u62a5\\u544a"]}'),
+        ("utf-8", '{"labels":["café 报告"]}'),
+        # cp1252 can encode "é" but not the CJK: both are escaped, so the
+        # bytes stay valid UTF-8 for a JSON consumer reading the pipe.
+        ("cp1252", '{"labels":["caf\\u00e9 \\u62a5\\u544a"]}'),
     ],
 )
 def test_emit_json_survives_a_narrow_stdout_encoding(monkeypatch, encoding, expected):
     raw = io.BytesIO()
     stream = io.TextIOWrapper(raw, encoding=encoding, newline="\n")
     monkeypatch.setattr("sys.stdout", stream)
-    _emit_json({"labels": ["报告"]}, compact=True)
+    _emit_json({"labels": ["café 报告"]}, compact=True)
     stream.flush()
-    out = raw.getvalue().decode(encoding)
+    out = raw.getvalue().decode("utf-8")
     assert out == expected + "\n"
-    assert json.loads(out) == {"labels": ["报告"]}
+    assert json.loads(out) == {"labels": ["café 报告"]}
 
 
 async def test_main_end_to_end_compact_json_and_api_error(capsys):

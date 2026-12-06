@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import codecs
 from dataclasses import dataclass
 import json
 import os
@@ -347,6 +348,29 @@ def _wait_plan(args: argparse.Namespace, clock: Clock) -> _WaitPlan | None:
     return _WaitPlan(interval=interval, deadline=deadline)
 
 
+_WAIT_EXPIRED = object()
+
+
+async def _fetch_within(
+    plan: _WaitPlan, clock: Clock, fetch: Callable[[], Awaitable[Any]]
+) -> Any:
+    """Run one poll, cut short at the wait deadline (``_WAIT_EXPIRED``)."""
+    if plan.deadline is None:
+        return await fetch()
+    remaining = plan.deadline - clock()
+    if remaining <= 0:
+        return _WAIT_EXPIRED
+    try:
+        return await asyncio.wait_for(fetch(), remaining)
+    except asyncio.TimeoutError:
+        return _WAIT_EXPIRED
+
+
+def _wait_expired(stderr: TextIO, payload: Any) -> DispatchOutcome:
+    _progress(stderr, "gave up waiting (--wait-timeout)")
+    return DispatchOutcome(payload, exit_code=EXIT_WAIT_TIMEOUT)
+
+
 def _progress(stream: TextIO, line: str) -> None:
     print(f"lightrag: {line}", file=stream, flush=True)
 
@@ -385,9 +409,13 @@ async def _pipeline_command(
     def render(raw: Mapping[str, Any]) -> Any:
         return raw if args.full else views.pipeline_view(raw, history=args.history)
 
-    raw = await client.get_pipeline_status()
     if plan is None:
-        return DispatchOutcome(render(raw))
+        return DispatchOutcome(render(await client.get_pipeline_status()))
+    fetch = lambda: client.get_pipeline_status()  # noqa: E731
+    raw = await _fetch_within(plan, clock, fetch)
+    if raw is _WAIT_EXPIRED:
+        # Nothing was observed before the deadline: there is no state to show.
+        return _wait_expired(stderr, None)
     idle_seen = False
     while True:
         _progress(stderr, _pipeline_line(raw))
@@ -403,10 +431,12 @@ async def _pipeline_command(
         else:
             idle_seen = False
         if plan.deadline is not None and clock() + plan.interval > plan.deadline:
-            _progress(stderr, "gave up waiting (--wait-timeout)")
-            return DispatchOutcome(render(raw), exit_code=EXIT_WAIT_TIMEOUT)
+            return _wait_expired(stderr, render(raw))
         await sleep(plan.interval)
-        raw = await client.get_pipeline_status()
+        latest = await _fetch_within(plan, clock, fetch)
+        if latest is _WAIT_EXPIRED:
+            return _wait_expired(stderr, render(raw))
+        raw = latest
 
 
 async def _track_command(
@@ -421,19 +451,25 @@ async def _track_command(
     def render(raw: Mapping[str, Any]) -> Any:
         return raw if args.full else views.track_view(raw)
 
-    raw = await client.get_track_status(args.track_id)
     if plan is None:
-        return DispatchOutcome(render(raw))
+        return DispatchOutcome(render(await client.get_track_status(args.track_id)))
+    fetch = lambda: client.get_track_status(args.track_id)  # noqa: E731
+    raw = await _fetch_within(plan, clock, fetch)
+    if raw is _WAIT_EXPIRED:
+        # Nothing was observed before the deadline: there is no state to show.
+        return _wait_expired(stderr, None)
     while True:
         _progress(stderr, _track_line(raw))
         if views.track_is_finished(raw):
             failed = views.track_has_failures(raw)
             return DispatchOutcome(render(raw), exit_code=1 if failed else 0)
         if plan.deadline is not None and clock() + plan.interval > plan.deadline:
-            _progress(stderr, "gave up waiting (--wait-timeout)")
-            return DispatchOutcome(render(raw), exit_code=EXIT_WAIT_TIMEOUT)
+            return _wait_expired(stderr, render(raw))
         await sleep(plan.interval)
-        raw = await client.get_track_status(args.track_id)
+        latest = await _fetch_within(plan, clock, fetch)
+        if latest is _WAIT_EXPIRED:
+            return _wait_expired(stderr, render(raw))
+        raw = latest
 
 
 async def dispatch_command(
@@ -591,20 +627,20 @@ def _read_stdin_text(stream: TextIO) -> str:
 def _emit_json(payload: Any, *, compact: bool) -> None:
     """Print ``payload`` as one JSON document, whatever ``stdout``'s encoding.
 
-    Non-ASCII text is kept readable where ``stdout`` can encode it; elsewhere
-    (a cp1252 or ASCII pipe) it is ASCII-escaped, which is still the same JSON,
-    so a completed write is never lost to a ``UnicodeEncodeError``.
+    Non-ASCII text is kept readable when ``stdout`` is UTF-8; on any other
+    encoding (a cp1252 or ASCII pipe) it is ASCII-escaped, which is still the
+    same JSON: the output stays valid UTF-8 for a JSON consumer, and a
+    completed write is never lost to a ``UnicodeEncodeError``.
     """
     dump_kwargs: dict[str, Any] = (
         {"separators": (",", ":")} if compact else {"indent": 2}
     )
-    text = json.dumps(payload, ensure_ascii=False, **dump_kwargs)
     encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
     try:
-        text.encode(encoding)
-    except (UnicodeEncodeError, LookupError):
-        text = json.dumps(payload, ensure_ascii=True, **dump_kwargs)
-    print(text)
+        utf8 = codecs.lookup(encoding).name == "utf-8"
+    except LookupError:
+        utf8 = False
+    print(json.dumps(payload, ensure_ascii=not utf8, **dump_kwargs))
 
 
 async def _run(
