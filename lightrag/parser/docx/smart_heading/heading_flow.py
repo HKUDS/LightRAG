@@ -2300,9 +2300,9 @@ def _close_vacated_levels(
     children take the vacated slot. A uniform shift of all deeper levels keeps
     same-series equality and the relative depth of everything it moves.
 
-    Never moves a physical-outline heading (I3: level == outlineLvl + 1) or a
-    member anchored to one: a level with such a heading below it stays open, and the kept children
-    keep their depth. A level still occupied by a survivor is not vacated
+    Never moves a pinned heading (:func:`_level_is_pinned`: a physical
+    outline or a MultiLevelNum raw level): a level with one below it stays
+    open, and the kept children keep their depth. A level still occupied by a survivor is not vacated
     (the parent shared it with headings that remain) and nothing moves.
     """
     for level in sorted(levels, reverse=True):
@@ -2314,9 +2314,7 @@ def _close_vacated_levels(
         if any(d.level == level for d in survivors):
             continue
         deeper = [d for d in survivors if d.level > level]
-        if not deeper or any(
-            d.outline_level is not None or d.outline_anchored for d in deeper
-        ):
+        if not deeper or any(_level_is_pinned(d) for d in deeper):
             continue
         for d in deeper:
             d.level -= 1
@@ -2325,6 +2323,17 @@ def _close_vacated_levels(
             warnings["smart_vacated_level_closed"] = warnings.get(
                 "smart_vacated_level_closed", 0
             ) + len(deeper)
+
+
+def _level_is_pinned(d: HeadingDecision) -> bool:
+    """A level other passes give a meaning a uniform shift would break: a
+    physical outline (I3) or a MultiLevelNum raw level, whose gaps are the
+    author's (see :func:`close_unnumbered_level_gaps`)."""
+    return (
+        d.outline_level is not None
+        or d.outline_anchored
+        or (d.numbering is not None and d.numbering.style_key == MULTI_LEVEL_NUM)
+    )
 
 
 def _collect_series_group_containing(

@@ -365,6 +365,20 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
             id="outline-below-keeps-level-open",
         ),
         pytest.param(
+            # Level 2 is vacated, but closing it would erase the MultiLevelNum
+            # family's deliberate raw-level gap (1.1 at L1, 1.1.1.1 at L3).
+            [
+                _hd(0, "1.1 概述", 1, all_bold=True),
+                _hd(1, "1.1.1.1 深层小节", 3, all_bold=True),
+                _hd(2, _CLAUSE_A, 2),
+                _hd(3, "一、程序", 3, all_bold=True),
+                _hd(4, _CLAUSE_B, 2),
+            ],
+            [1, 3, None, 3, None],
+            None,
+            id="mln-below-keeps-level-open",
+        ),
+        pytest.param(
             # A non-bold child of another series is still cascaded.
             [
                 _hd(0, "1. 概述", 2, all_bold=True),
