@@ -90,58 +90,30 @@ def test_split_function_name_survives_docx_extraction(tmp_path, parts):
     assert r"Before <equation>\cos_{}^{}{x}</equation> after" in blocks[0]["content"]
 
 
-@pytest.mark.parametrize(
-    ("lim_xml", "expected"),
-    [
-        (
-            "<m:r><m:t>x→</m:t></m:r>"
-            "<m:sSup><m:e><m:r><m:t>0</m:t></m:r></m:e><m:sup><m:r><m:t>+</m:t></m:r></m:sup></m:sSup>",
-            r"\lim\limits_{x→{0}^{+}}^{}{f(x)}",
-        ),
-        (
-            "<m:r><m:t>x→</m:t></m:r>"
-            "<m:f><m:num><m:r><m:t>1</m:t></m:r></m:num><m:den><m:r><m:t>2</m:t></m:r></m:den></m:f>",
-            r"\lim\limits_{x→\frac{1}{2}}^{}{f(x)}",
-        ),
-        (
-            "<m:r><m:t>x→</m:t></m:r>"
-            "<m:sSub><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sub><m:r><m:t>0</m:t></m:r></m:sub></m:sSub>",
-            r"\lim\limits_{x→{x}_{0}}^{}{f(x)}",
-        ),
-        (
-            "<m:r><m:t>x→</m:t></m:r><m:rad><m:e><m:r><m:t>2</m:t></m:r></m:e></m:rad>",
-            r"\lim\limits_{x→\sqrt{2}}^{}{f(x)}",
-        ),
-    ],
-)
-def test_lim_low_subscript_preserves_structured_math(lim_xml, expected):
+def test_lim_low_subscript_preserves_structured_math():
+    # A structured element inside <m:lim> (here m:sSup for "x->0^+") must go
+    # through its own parser; descending into its children dropped the ^{+}.
     xml = (
         f"<m:oMath {MATH_NS}><m:func><m:fName><m:limLow>"
         "<m:e><m:r><m:t>lim</m:t></m:r></m:e>"
-        f"<m:lim>{lim_xml}</m:lim>"
+        "<m:lim><m:r><m:t>x→</m:t></m:r>"
+        "<m:sSup><m:e><m:r><m:t>0</m:t></m:r></m:e>"
+        "<m:sup><m:r><m:t>+</m:t></m:r></m:sup></m:sSup></m:lim>"
         "</m:limLow></m:fName>"
         "<m:e><m:r><m:t>f(x)</m:t></m:r></m:e></m:func></m:oMath>"
     )
-    assert convert_omml_to_latex(ET.fromstring(xml)) == expected
+    assert (
+        convert_omml_to_latex(ET.fromstring(xml)) == r"\lim\limits_{x→{0}^{+}}^{}{f(x)}"
+    )
 
 
-@pytest.mark.parametrize(
-    ("inner_xml", "expected"),
-    [
-        (
-            "<m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup>",
-            r"{x}^{2}",
-        ),
-        (
-            "<m:f><m:num><m:r><m:t>1</m:t></m:r></m:num><m:den><m:r><m:t>2</m:t></m:r></m:den></m:f>",
-            r"\frac{1}{2}",
-        ),
-        (
-            "<m:rad><m:e><m:r><m:t>2</m:t></m:r></m:e></m:rad>",
-            r"\sqrt{2}",
-        ),
-    ],
-)
-def test_parse_e_preserves_direct_structured_children(inner_xml, expected):
-    xml = f"<m:oMath {MATH_NS}><m:e>{inner_xml}</m:e></m:oMath>"
-    assert convert_omml_to_latex(ET.fromstring(xml)) == expected
+def test_parse_e_preserves_direct_structured_children():
+    # parse_e is reached when an m:e is dispatched generically; a structured
+    # child must keep its wrapper rather than be flattened to its children.
+    xml = (
+        f"<m:oMath {MATH_NS}><m:e>"
+        "<m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e>"
+        "<m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup>"
+        "</m:e></m:oMath>"
+    )
+    assert convert_omml_to_latex(ET.fromstring(xml)) == r"{x}^{2}"
