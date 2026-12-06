@@ -1,18 +1,19 @@
 """JSON-emitting CLI for ``lightrag-server`` (console script ``lightrag``).
 
-All command outputs are printed as JSON on ``stdout``; errors go to ``stderr``
-with non-zero exit codes (``2`` for configuration or input validation errors,
-``1`` for upstream API or connection errors).
+All command outputs are printed as one JSON document on ``stdout``; errors go
+to ``stderr`` with non-zero exit codes (``2`` for configuration or input
+validation errors before any request is sent, ``1`` for upstream API or
+connection errors, including partial multi-file upload failures).
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+from dataclasses import dataclass
 import json
 import os
 import sys
-from pathlib import Path
 from typing import Any, Mapping, Sequence, TextIO
 
 from lightrag.client.client import (
@@ -29,7 +30,20 @@ from lightrag.client.client import (
     LightRAGConfigError,
     LightRAGConnectionError,
     LightRAGValidationError,
+    validate_upload_path,
 )
+
+
+@dataclass(frozen=True)
+class DispatchOutcome:
+    """Result payload and process exit code produced by a CLI command."""
+
+    payload: Any
+    exit_code: int = 0
+
+
+def _omit_none(**kwargs: Any) -> dict[str, Any]:
+    return {k: v for k, v in kwargs.items() if v is not None}
 
 
 def _parse_float_env(name: str, raw: str | None, default: float) -> float:
@@ -93,7 +107,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_query.add_argument("query", help="Question to answer")
     p_query.add_argument(
-        "--mode", choices=QUERY_MODES, default="mix", help="Retrieval mode"
+        "--mode", choices=QUERY_MODES, default=None, help="Retrieval mode"
     )
     p_query.add_argument("--top-k", type=int, default=None)
     p_query.add_argument("--chunk-top-k", type=int, default=None)
@@ -131,7 +145,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ret.add_argument("query", help="Retrieval query")
     p_ret.add_argument(
-        "--mode", choices=RETRIEVE_MODES, default="mix", help="Retrieval mode"
+        "--mode", choices=RETRIEVE_MODES, default=None, help="Retrieval mode"
     )
     p_ret.add_argument("--top-k", type=int, default=None)
     p_ret.add_argument("--chunk-top-k", type=int, default=None)
@@ -156,14 +170,14 @@ def build_parser() -> argparse.ArgumentParser:
         "search", help="Fuzzy-search entity labels in the knowledge graph"
     )
     p_gsearch.add_argument("query", help="Partial or full entity label")
-    p_gsearch.add_argument("--limit", type=int, default=20)
+    p_gsearch.add_argument("--limit", type=int, default=None)
 
     p_gsub = graph_sub.add_parser(
         "subgraph", help="Fetch a connected subgraph around an entity label"
     )
     p_gsub.add_argument("label", help="Starting entity label")
-    p_gsub.add_argument("--max-depth", type=int, default=2)
-    p_gsub.add_argument("--max-nodes", type=int, default=100)
+    p_gsub.add_argument("--max-depth", type=int, default=None)
+    p_gsub.add_argument("--max-nodes", type=int, default=None)
 
     # documents
     p_docs = subparsers.add_parser(
@@ -172,8 +186,8 @@ def build_parser() -> argparse.ArgumentParser:
     docs_sub = p_docs.add_subparsers(dest="documents_command", required=True)
 
     p_dlist = docs_sub.add_parser("list", help="List indexed documents")
-    p_dlist.add_argument("--page", type=int, default=1)
-    p_dlist.add_argument("--page-size", type=int, default=20)
+    p_dlist.add_argument("--page", type=int, default=None)
+    p_dlist.add_argument("--page-size", type=int, default=None)
     p_dlist.add_argument(
         "--status",
         dest="status_filters",
@@ -182,8 +196,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Filter by document status (repeatable)",
     )
-    p_dlist.add_argument("--sort-field", choices=SORT_FIELDS, default="updated_at")
-    p_dlist.add_argument("--sort-direction", choices=SORT_DIRECTIONS, default="desc")
+    p_dlist.add_argument("--sort-field", choices=SORT_FIELDS, default=None)
+    p_dlist.add_argument("--sort-direction", choices=SORT_DIRECTIONS, default=None)
 
     p_dstatus = docs_sub.add_parser("status", help="Track ingestion status by track_id")
     p_dstatus.add_argument("track_id", help="Tracking ID returned by insert/upload")
@@ -239,15 +253,14 @@ async def dispatch_command(
     args: argparse.Namespace,
     *,
     stdin: TextIO | None = None,
-) -> Any:
+) -> DispatchOutcome:
     """Execute the parsed CLI subcommand against ``client``."""
     cmd = args.command
     if cmd == "status":
-        return await client.status()
+        return DispatchOutcome(await client.status())
 
     if cmd == "query":
-        return await client.query(
-            args.query,
+        kwargs = _omit_none(
             mode=args.mode,
             top_k=args.top_k,
             chunk_top_k=args.chunk_top_k,
@@ -260,10 +273,10 @@ async def dispatch_command(
             include_chunk_content=args.include_chunk_content,
             max_total_tokens=args.max_total_tokens,
         )
+        return DispatchOutcome(await client.query(args.query, **kwargs))
 
     if cmd == "retrieve":
-        return await client.retrieve(
-            args.query,
+        kwargs = _omit_none(
             mode=args.mode,
             top_k=args.top_k,
             chunk_top_k=args.chunk_top_k,
@@ -274,48 +287,67 @@ async def dispatch_command(
             max_relation_tokens=args.max_relation_tokens,
             max_total_tokens=args.max_total_tokens,
         )
+        return DispatchOutcome(await client.retrieve(args.query, **kwargs))
 
     if cmd == "graph":
         if args.graph_command == "search":
-            labels = await client.search_graph_labels(args.query, limit=args.limit)
-            return {"query": args.query.strip(), "count": len(labels), "labels": labels}
+            kwargs = _omit_none(limit=args.limit)
+            labels = await client.search_graph_labels(args.query, **kwargs)
+            return DispatchOutcome(
+                {"query": args.query.strip(), "count": len(labels), "labels": labels}
+            )
         if args.graph_command == "subgraph":
-            return await client.get_knowledge_graph(
-                args.label,
+            kwargs = _omit_none(
                 max_depth=args.max_depth,
                 max_nodes=args.max_nodes,
+            )
+            return DispatchOutcome(
+                await client.get_knowledge_graph(args.label, **kwargs)
             )
 
     if cmd == "documents":
         sub = args.documents_command
         if sub == "list":
-            return await client.list_documents(
+            kwargs = _omit_none(
                 page=args.page,
                 page_size=args.page_size,
                 status_filters=args.status_filters,
                 sort_field=args.sort_field,
                 sort_direction=args.sort_direction,
             )
+            return DispatchOutcome(await client.list_documents(**kwargs))
         if sub == "status":
-            return await client.get_track_status(args.track_id)
+            return DispatchOutcome(await client.get_track_status(args.track_id))
         if sub == "insert-text":
             text = (stdin or sys.stdin).read() if args.text == "-" else args.text
-            return await client.insert_text(text, file_source=args.file_source)
+            kwargs = _omit_none(file_source=args.file_source)
+            return DispatchOutcome(await client.insert_text(text, **kwargs))
         if sub == "upload":
-            paths = [Path(p) for p in args.files]
+            # Validate every local file before sending the first request.
+            paths = [validate_upload_path(p) for p in args.files]
             if len(paths) == 1:
-                return await client.upload_file(paths[0])
-            results = []
-            for path in paths:
-                results.append(
-                    {"file": str(path), "response": await client.upload_file(path)}
-                )
-            return {"results": results}
+                return DispatchOutcome(await client.upload_file(paths[0]))
+            results: list[dict[str, Any]] = []
+            had_error = False
+            for raw_path, path in zip(args.files, paths):
+                try:
+                    response = await client.upload_file(path)
+                except (LightRAGAPIError, LightRAGConnectionError) as exc:
+                    had_error = True
+                    results.append({"file": raw_path, "error": str(exc)})
+                else:
+                    results.append({"file": raw_path, "response": response})
+            return DispatchOutcome(
+                payload={"results": results},
+                exit_code=1 if had_error else 0,
+            )
 
     raise LightRAGValidationError(f"Unsupported command: {cmd}")
 
 
-async def _run(config: LightRAGClientConfig, args: argparse.Namespace) -> Any:
+async def _run(
+    config: LightRAGClientConfig, args: argparse.Namespace
+) -> DispatchOutcome:
     async with LightRAGClient(config) as client:
         return await dispatch_command(client, args)
 
@@ -331,7 +363,7 @@ def main(
 
     try:
         config = resolve_client_config(args, env=env)
-        result = asyncio.run(_run(config, args))
+        outcome = asyncio.run(_run(config, args))
     except (LightRAGConfigError, LightRAGValidationError) as exc:
         print(f"lightrag error: {exc}", file=sys.stderr)
         return 2
@@ -342,10 +374,10 @@ def main(
         return 130
 
     if args.compact:
-        print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+        print(json.dumps(outcome.payload, ensure_ascii=False, separators=(",", ":")))
     else:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 0
+        print(json.dumps(outcome.payload, ensure_ascii=False, indent=2))
+    return outcome.exit_code
 
 
 if __name__ == "__main__":

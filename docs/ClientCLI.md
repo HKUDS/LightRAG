@@ -5,9 +5,12 @@
 ## Design Notes
 
 - **One server per workspace:** Per [ServerInstanceContract.md](design/ServerInstanceContract.md), each `lightrag-server` instance serves a single workspace. Target a specific workspace by pointing `--url` (or `LIGHTRAG_URL`) at the corresponding server instance.
-- **Authentication:** Pass the server's API key via `--api-key` or `LIGHTRAG_API_KEY` (sent as `X-API-Key`). Static JWTs expire after `TOKEN_EXPIRE_HOURS` and are intentionally not used as long-lived client credentials.
+- **Authentication:** Pass the server's API key via `--api-key` or `LIGHTRAG_API_KEY` (sent as `X-API-Key`). Static JWTs expire after `TOKEN_EXPIRE_HOURS` and are intentionally not used as long-lived client credentials. Note that `lightrag-server` accepts `X-API-Key` only when `LIGHTRAG_API_KEY` is configured on the server; an instance protected solely by `AUTH_ACCOUNTS` cannot be used from the CLI until `LIGHTRAG_API_KEY` is also set (a client-side login flow is not planned).
 - **Client-only isolation:** `lightrag.client` depends only on the Python standard library and `aiohttp` and never imports `lightrag.api` or FastAPI at runtime.
-- **Composable JSON output:** Every command writes JSON to `stdout` and errors to `stderr`, making it easy to pipe into `jq`, scripts, CI jobs, or shell-capable coding agents. Destructive operations (`delete`, `clear`) are intentionally omitted.
+- **Composable JSON output and exit codes:** Every command writes one JSON document to `stdout` and errors to `stderr`, making it easy to pipe into `jq`, scripts, CI jobs, or shell-capable coding agents. Destructive operations (`delete`, `clear`) are intentionally omitted.
+  - `0` — Success.
+  - `1` — Upstream API or connection error, or partial failure during multi-file `documents upload` (for multi-file uploads, every file's outcome—including `track_id`s of succeeded uploads and `error` messages of failed ones—is printed to `stdout` so callers know which files to retry).
+  - `2` — Local configuration or input validation error rejected before any request is sent (for multi-file uploads, all paths are validated locally before the first upload begins).
 
 ## CLI Usage
 

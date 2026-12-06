@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
 import subprocess
 import sys
 from typing import get_args
 
 import pytest
 
+import lightrag
 from lightrag.base import DocStatus
 from lightrag.client.client import (
     DOC_STATUSES,
@@ -52,6 +55,10 @@ def test_client_enums_match_server_models(monkeypatch):
 
 def test_client_runtime_does_not_import_api_or_fastapi():
     """Importing ``lightrag.client`` must stay decoupled from ``lightrag.api``."""
+    repo_root = str(Path(lightrag.__file__).resolve().parents[1])
+    env = dict(os.environ)
+    existing = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{existing}" if existing else repo_root
     probe = (
         "import sys; "
         "import lightrag.client; "
@@ -64,6 +71,7 @@ def test_client_runtime_does_not_import_api_or_fastapi():
         [sys.executable, "-c", probe],
         capture_output=True,
         text=True,
+        env=env,
         check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout

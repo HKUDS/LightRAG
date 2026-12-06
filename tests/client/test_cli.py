@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 from pathlib import Path
@@ -17,7 +18,11 @@ from lightrag.client.cli import (
     main,
     resolve_client_config,
 )
-from lightrag.client.client import LightRAGConfigError
+from lightrag.client.client import (
+    LightRAGAPIError,
+    LightRAGConfigError,
+    LightRAGValidationError,
+)
 
 pytestmark = pytest.mark.offline
 
@@ -27,6 +32,7 @@ class _RecordingClient:
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+        self.upload_errors: dict[str, Exception] = {}
 
     async def status(self) -> dict[str, Any]:
         self.calls.append(("status", (), {}))
@@ -62,6 +68,8 @@ class _RecordingClient:
 
     async def upload_file(self, path: Path) -> dict[str, Any]:
         self.calls.append(("upload_file", (path,), {}))
+        if path.name in self.upload_errors:
+            raise self.upload_errors[path.name]
         return {"status": "success", "track_id": f"up-{path.name}"}
 
 
@@ -69,24 +77,7 @@ class _RecordingClient:
     "argv,expected_method,expected_args,expected_kwargs",
     [
         (["status"], "status", (), {}),
-        (
-            ["query", "What is LightRAG?"],
-            "query",
-            ("What is LightRAG?",),
-            {
-                "mode": "mix",
-                "top_k": None,
-                "chunk_top_k": None,
-                "response_type": None,
-                "hl_keywords": None,
-                "ll_keywords": None,
-                "user_prompt": None,
-                "enable_rerank": None,
-                "include_references": None,
-                "include_chunk_content": None,
-                "max_total_tokens": None,
-            },
-        ),
+        (["query", "What is LightRAG?"], "query", ("What is LightRAG?",), {}),
         (
             [
                 "query",
@@ -147,10 +138,6 @@ class _RecordingClient:
             {
                 "mode": "hybrid",
                 "top_k": 8,
-                "chunk_top_k": None,
-                "hl_keywords": None,
-                "ll_keywords": None,
-                "enable_rerank": None,
                 "max_entity_tokens": 900,
                 "max_relation_tokens": 1100,
                 "max_total_tokens": 3500,
@@ -168,6 +155,7 @@ class _RecordingClient:
             ("LightRAG",),
             {"max_depth": 3, "max_nodes": 50},
         ),
+        (["documents", "list"], "list_documents", (), {}),
         (
             [
                 "documents",
@@ -218,33 +206,71 @@ async def test_cli_dispatch_forwards_exact_arguments(
     parser = build_parser()
     args = parser.parse_args(argv)
     fake = _RecordingClient()
-    await dispatch_command(fake, args)  # type: ignore[arg-type]
+    outcome = await dispatch_command(fake, args)  # type: ignore[arg-type]
+    assert outcome.exit_code == 0
     assert fake.calls == [(expected_method, expected_args, expected_kwargs)]
 
 
-async def test_cli_insert_text_stdin_and_multi_file_upload():
+async def test_cli_insert_text_stdin_and_multi_file_upload(tmp_path: Path):
     parser = build_parser()
     fake = _RecordingClient()
 
     stdin_args = parser.parse_args(["documents", "insert-text", "-"])
-    await dispatch_command(fake, stdin_args, stdin=io.StringIO("piped content"))  # type: ignore[arg-type]
-    assert fake.calls[-1] == ("insert_text", ("piped content",), {"file_source": None})
+    stdin_outcome = await dispatch_command(
+        fake,
+        stdin_args,
+        stdin=io.StringIO("piped content"),  # type: ignore[arg-type]
+    )
+    assert stdin_outcome.exit_code == 0
+    assert fake.calls[-1] == ("insert_text", ("piped content",), {})
 
-    single_args = parser.parse_args(["documents", "upload", "a.pdf"])
-    single_res = await dispatch_command(fake, single_args)  # type: ignore[arg-type]
-    assert single_res == {"status": "success", "track_id": "up-a.pdf"}
+    file_a = tmp_path / "a.pdf"
+    file_b = tmp_path / "b.md"
+    file_a.write_bytes(b"alpha")
+    file_b.write_bytes(b"beta")
 
-    multi_args = parser.parse_args(["documents", "upload", "a.pdf", "b.md"])
-    multi_res = await dispatch_command(fake, multi_args)  # type: ignore[arg-type]
-    assert multi_res == {
+    # Pre-flight validation must reject missing files before sending any upload.
+    fake.calls.clear()
+    missing_args = parser.parse_args(
+        ["documents", "upload", str(file_a), str(tmp_path / "missing.md")]
+    )
+    with pytest.raises(LightRAGValidationError, match="File not found"):
+        await dispatch_command(fake, missing_args)  # type: ignore[arg-type]
+    assert fake.calls == []
+
+    single_args = parser.parse_args(["documents", "upload", str(file_a)])
+    single_outcome = await dispatch_command(fake, single_args)  # type: ignore[arg-type]
+    assert single_outcome.exit_code == 0
+    assert single_outcome.payload == {"status": "success", "track_id": "up-a.pdf"}
+
+    multi_args = parser.parse_args(["documents", "upload", str(file_a), str(file_b)])
+    multi_outcome = await dispatch_command(fake, multi_args)  # type: ignore[arg-type]
+    assert multi_outcome.exit_code == 0
+    assert multi_outcome.payload == {
         "results": [
             {
-                "file": "a.pdf",
+                "file": str(file_a),
                 "response": {"status": "success", "track_id": "up-a.pdf"},
             },
-            {"file": "b.md", "response": {"status": "success", "track_id": "up-b.md"}},
+            {
+                "file": str(file_b),
+                "response": {"status": "success", "track_id": "up-b.md"},
+            },
         ]
     }
+
+    # Partial failure preserves succeeded track_id and reports non-zero exit code.
+    fake.upload_errors["b.md"] = LightRAGAPIError(
+        500, "backend exploded", "/documents/upload"
+    )
+    partial_outcome = await dispatch_command(fake, multi_args)  # type: ignore[arg-type]
+    assert partial_outcome.exit_code == 1
+    assert partial_outcome.payload["results"][0] == {
+        "file": str(file_a),
+        "response": {"status": "success", "track_id": "up-a.pdf"},
+    }
+    assert partial_outcome.payload["results"][1]["file"] == str(file_b)
+    assert "backend exploded" in partial_outcome.payload["results"][1]["error"]
 
 
 def test_resolve_client_config_precedence_and_errors():
@@ -283,15 +309,6 @@ def test_resolve_client_config_precedence_and_errors():
         )
 
 
-def test_main_exit_codes_and_json_stdout(capsys):
-    # Validation / config error -> exit 2, stderr message, empty stdout
-    code = main(["--url", "ftp://bad", "status"], env={})
-    captured = capsys.readouterr()
-    assert code == 2
-    assert captured.out == ""
-    assert "lightrag error:" in captured.err
-
-
 async def test_main_end_to_end_compact_json_and_api_error(capsys):
     async def handle_labels(_request: web.Request) -> web.Response:
         return web.json_response(["Alpha", "Beta"])
@@ -305,8 +322,6 @@ async def test_main_end_to_end_compact_json_and_api_error(capsys):
 
     async with TestServer(app) as server:
         url = f"http://{server.host}:{server.port}"
-        # Run main() in a worker thread because this test runs inside an event loop
-        import asyncio
 
         ok_code = await asyncio.to_thread(
             main, ["--url", url, "--compact", "graph", "search", "Al"], env={}
@@ -326,3 +341,10 @@ async def test_main_end_to_end_compact_json_and_api_error(capsys):
         assert err_code == 1
         assert err_out.out == ""
         assert "Unauthorized" in err_out.err
+
+    # Config / input validation error -> exit 2, stderr message, empty stdout.
+    bad_code = main(["--url", "ftp://bad", "status"], env={})
+    bad_out = capsys.readouterr()
+    assert bad_code == 2
+    assert bad_out.out == ""
+    assert "lightrag error:" in bad_out.err

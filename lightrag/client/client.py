@@ -135,24 +135,26 @@ def _optional_non_empty_str(value: Any, name: str) -> str | None:
     return value.strip()
 
 
-def _validate_int(
-    value: Any, name: str, *, minimum: int, maximum: int | None = None
-) -> int:
+def _validate_int(value: Any, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise LightRAGValidationError(f"'{name}' must be an integer")
-    if value < minimum:
-        raise LightRAGValidationError(f"'{name}' must be >= {minimum}")
-    if maximum is not None and value > maximum:
-        raise LightRAGValidationError(f"'{name}' must be <= {maximum}")
     return value
 
 
-def _optional_int(
-    value: Any, name: str, *, minimum: int, maximum: int | None = None
-) -> int | None:
+def _optional_int(value: Any, name: str) -> int | None:
     if value is None:
         return None
-    return _validate_int(value, name, minimum=minimum, maximum=maximum)
+    return _validate_int(value, name)
+
+
+def validate_upload_path(file_path: str | Path) -> Path:
+    """Validate that ``file_path`` points to an existing regular file."""
+    path = Path(file_path)
+    if not path.exists():
+        raise LightRAGValidationError(f"File not found: {path}")
+    if not path.is_file():
+        raise LightRAGValidationError(f"Path is not a regular file: {path}")
+    return path
 
 
 def _optional_bool(value: Any, name: str) -> bool | None:
@@ -361,7 +363,7 @@ class LightRAGClient:
             ("chunk_top_k", chunk_top_k),
             ("max_total_tokens", max_total_tokens),
         ):
-            if (val := _optional_int(raw, key, minimum=1)) is not None:
+            if (val := _optional_int(raw, key)) is not None:
                 payload[key] = val
         for key, raw in (
             ("response_type", response_type),
@@ -406,7 +408,7 @@ class LightRAGClient:
             ("max_relation_tokens", max_relation_tokens),
             ("max_total_tokens", max_total_tokens),
         ):
-            if (val := _optional_int(raw, key, minimum=1)) is not None:
+            if (val := _optional_int(raw, key)) is not None:
                 payload[key] = val
         for key, raw in (("hl_keywords", hl_keywords), ("ll_keywords", ll_keywords)):
             if (val := _optional_str_list(raw, key)) is not None:
@@ -417,7 +419,7 @@ class LightRAGClient:
 
     async def search_graph_labels(self, query: str, *, limit: int = 20) -> list[str]:
         cleaned = _require_non_empty_str(query, "query")
-        validated_limit = _validate_int(limit, "limit", minimum=1, maximum=100)
+        validated_limit = _validate_int(limit, "limit")
         return await self._request(
             "GET",
             "/graph/label/search",
@@ -428,8 +430,8 @@ class LightRAGClient:
         self, label: str, *, max_depth: int = 2, max_nodes: int = 100
     ) -> dict[str, Any]:
         cleaned = _require_non_empty_str(label, "label")
-        depth = _validate_int(max_depth, "max_depth", minimum=1, maximum=10)
-        nodes = _validate_int(max_nodes, "max_nodes", minimum=1, maximum=1000)
+        depth = _validate_int(max_depth, "max_depth")
+        nodes = _validate_int(max_nodes, "max_nodes")
         return await self._request(
             "GET",
             "/graphs",
@@ -446,8 +448,8 @@ class LightRAGClient:
         sort_direction: str = "desc",
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
-            "page": _validate_int(page, "page", minimum=1),
-            "page_size": _validate_int(page_size, "page_size", minimum=10, maximum=200),
+            "page": _validate_int(page, "page"),
+            "page_size": _validate_int(page_size, "page_size"),
             "sort_field": _validate_enum(sort_field, "sort_field", SORT_FIELDS),
             "sort_direction": _validate_enum(
                 sort_direction, "sort_direction", SORT_DIRECTIONS
@@ -476,11 +478,7 @@ class LightRAGClient:
 
     async def upload_file(self, file_path: str | Path) -> dict[str, Any]:
         """Upload a local file via multipart ``POST /documents/upload``."""
-        path = Path(file_path)
-        if not path.exists():
-            raise LightRAGValidationError(f"File not found: {path}")
-        if not path.is_file():
-            raise LightRAGValidationError(f"Path is not a regular file: {path}")
+        path = validate_upload_path(file_path)
 
         content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         with path.open("rb") as fh:
