@@ -197,6 +197,34 @@ async def test_graphml_refuses_a_node_id_xml_cannot_carry(tmp_path):
     assert _outputs(out) == []
 
 
+async def test_graphml_moves_bool_and_non_finite_weights_to_extra(tmp_path):
+    nodes = {n: {"entity_id": n} for n in ("a", "b", "c", "d", "e")}
+    edges = [
+        {"source": "a", "target": "b", "weight": True},
+        {"source": "b", "target": "c", "weight": float("nan")},
+        {"source": "c", "target": "d", "weight": float("inf")},
+        {"source": "d", "target": "e", "weight": "nan"},
+        {"source": "a", "target": "e", "weight": 2.5},
+    ]
+    fake = FakeGraph(list(nodes), nodes, edges)
+    out = tmp_path / "out"
+
+    report = await eg.export_graph(fake, str(out), fmt="graphml")
+
+    graph = nx.read_graphml(out / "graph.graphml")
+    assert "weight" not in graph.edges["a", "b"]
+    assert json.loads(graph.edges["a", "b"]["extra"]) == {"weight": True}
+    assert "weight" not in graph.edges["b", "c"]
+    assert json.loads(graph.edges["b", "c"]["extra"]) == {"weight": "NaN"}
+    assert "weight" not in graph.edges["c", "d"]
+    assert json.loads(graph.edges["c", "d"]["extra"]) == {"weight": "Infinity"}
+    assert "weight" not in graph.edges["d", "e"]
+    assert json.loads(graph.edges["d", "e"]["extra"]) == {"weight": "nan"}
+    assert graph.edges["a", "e"]["weight"] == 2.5
+    assert "extra" not in graph.edges["a", "e"]
+    assert report.non_finite_floats == 2
+
+
 async def test_a_second_export_into_the_same_directory_is_refused(tmp_path):
     out = tmp_path / "out"
     inner = FakeGraph(["inner"], {"inner": {"entity_id": "inner"}}, [])

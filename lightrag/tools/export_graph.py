@@ -459,11 +459,18 @@ class GraphmlWriter(_Writer):
                 continue
             value = fixed[name]
             if name == "weight":
+                if isinstance(value, bool):
+                    extra = {**extra, "weight": value}
+                    continue
                 try:
-                    value = repr(float(value))
+                    numeric = float(value)
                 except (TypeError, ValueError):
                     extra = {**extra, "weight": value}
                     continue
+                if not math.isfinite(numeric):
+                    extra = {**extra, "weight": value}
+                    continue
+                value = repr(numeric)
             parts.append(
                 f'<data key="{prefix}_{name}">{escape(self._text(self._cell(value)))}</data>'
             )
