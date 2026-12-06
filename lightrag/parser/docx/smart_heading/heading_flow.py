@@ -2378,8 +2378,8 @@ def _continues_surviving_series(
         return False
     if tail.broken:
         return False
-    if tail.opener is not None:
-        return True
+    if tail.opener is not None and tail.opener.level < child.level:
+        return True  # the opener encloses the child
     own = _ordinal_key(child)
     return tail.ordinal is not None and own is not None and own > tail.ordinal
 

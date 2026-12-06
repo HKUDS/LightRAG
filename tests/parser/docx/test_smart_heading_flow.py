@@ -577,6 +577,21 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
             id="same-level-heading-opens-no-scope",
         ),
         pytest.param(
+            # 背景说明 reopens the scope of the deep 1. 概述, but the restarted
+            # 1. 程序 sits at its own depth: a peer, not enclosed, so it
+            # cascades.
+            [
+                _hd(0, "1. 概述", 4, all_bold=True),
+                _hd(1, "背景说明", 3),
+                _hd(2, _CLAUSE_A, 1),
+                _hd(3, "1. 程序", 3, all_bold=True),
+                _hd(4, _CLAUSE_B, 1),
+            ],
+            [4, 3, None, None, None],
+            None,
+            id="opener-not-enclosing-child-cascades",
+        ),
+        pytest.param(
             # 1.2 continues 1.1 by its full multilevel number (the leading 1
             # alone would read as a restart).
             [
