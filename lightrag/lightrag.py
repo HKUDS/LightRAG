@@ -4042,6 +4042,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     # A retained tracking write would outlive busy; raising
                     # sends the operation down the op_failed discard path.
                     await self._require_tracking_commit_landed()
+                    # So would the chunk rows and a create's full_docs row:
+                    # PROCESSED must not be written while the only durable
+                    # copy of the chunks' text is still in this process.
+                    await self._require_tracking_commit_landed(
+                        [self.text_chunks, self.full_docs]
+                    )
 
                     # Patch mode AND resumed creates, not patch alone. Patch
                     # merges pass None for the anchor storages, so this union

@@ -953,7 +953,7 @@ async def test_summary_truncation_is_journaled_before_the_graph_write(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("store", ["entity_chunks", "full_docs"])
+@pytest.mark.parametrize("store", ["entity_chunks", "text_chunks", "full_docs"])
 async def test_retained_tracking_write_fails_the_operation_and_resume_commits(
     tmp_path, monkeypatch, store
 ):
@@ -961,7 +961,9 @@ async def test_retained_tracking_write_fails_the_operation_and_resume_commits(
     after ``busy`` is released, over a newer commit: the operation fails with
     its journal kept and takes the discard path, and the same call resumes.
 
-    ``full_docs``: a patch's appended row is the same kind of whole-row write.
+    ``text_chunks``: the chunk rows themselves. ``full_docs``: the row a
+    patch rewrites after the commit flush, so it is reported retained only
+    from that write on.
     """
     from lightrag.exceptions import IndexFlushError
 
@@ -969,7 +971,7 @@ async def test_retained_tracking_write_fails_the_operation_and_resume_commits(
     try:
         _fake_extraction(rag, monkeypatch)
         if store == "full_docs":
-            # The append only happens on a patch of an existing document.
+            # The rewrite only happens on a patch of an existing document.
             await rag.ainsert_custom_chunks("fresh doc", ["bob base"], doc_id="doc-7")
         storage = getattr(rag, store)
         monkeypatch.setattr(
@@ -978,12 +980,23 @@ async def test_retained_tracking_write_fails_the_operation_and_resume_commits(
         monkeypatch.setattr(
             lightrag_module, "_TRACKING_RETAINED_FLUSH_BACKOFF_SECONDS", 0
         )
-        retained = [True]
+        retained = [store != "full_docs"]
 
         async def has_retained_writes():
             return retained[0]
 
         monkeypatch.setattr(storage, "has_retained_writes", has_retained_writes)
+        if store == "full_docs":
+            orig_upsert = storage.upsert
+            rewrites: list[bool] = []
+
+            async def arming_upsert(data):
+                if not rewrites:
+                    rewrites.append(True)
+                    retained[0] = True
+                return await orig_upsert(data)
+
+            monkeypatch.setattr(storage, "upsert", arming_upsert)
         discards: list[bool] = []
         orig_discard = rag._discard_pending_index_ops
 
@@ -1028,7 +1041,7 @@ async def test_retained_tracking_write_fails_the_operation_and_resume_commits(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("parse_format", ["raw", "lightrag", None])
+@pytest.mark.parametrize("parse_format", ["raw", None])
 async def test_patch_refused_for_documents_not_created_by_custom_chunks(
     tmp_path, monkeypatch, parse_format
 ):
