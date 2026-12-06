@@ -233,6 +233,38 @@ def test_client_config_normalizes_and_hides_api_key():
             {},
             {"text": "Hello knowledge base", "file_source": "notes.md"},
         ),
+        (
+            "delete_documents",
+            (["doc-1", "doc-2"],),
+            {"delete_llm_cache": True},
+            "DELETE",
+            "/api/documents/delete_document",
+            {},
+            {
+                "doc_ids": ["doc-1", "doc-2"],
+                "delete_file": False,
+                "delete_llm_cache": True,
+            },
+        ),
+        (
+            "delete_documents",
+            (["doc-3"],),
+            {"delete_file": True},
+            "DELETE",
+            "/api/documents/delete_document",
+            {},
+            {"doc_ids": ["doc-3"], "delete_file": True, "delete_llm_cache": False},
+        ),
+        ("clear_documents", (), {}, "DELETE", "/api/documents", {}, None),
+        (
+            "clear_documents",
+            (),
+            {"delete_parsed_files": True},
+            "DELETE",
+            "/api/documents",
+            {"delete_parsed_files": "true"},
+            None,
+        ),
     ],
 )
 async def test_client_forwards_exact_payloads_and_headers(
@@ -400,6 +432,9 @@ async def test_client_upload_file_track_status_and_status_aggregation(tmp_path: 
         ("list_documents", (), {"sort_field": "bad"}, "'sort_field'"),
         ("insert_text", ("",), {"file_source": "a.md"}, "'text'"),
         ("insert_text", ("hi",), {"file_source": " "}, "'file_source'"),
+        ("delete_documents", ([],), {}, "doc_ids"),
+        ("delete_documents", ("doc-1",), {}, "doc_ids"),
+        ("delete_documents", (["doc-1", " "],), {}, "'doc_id'"),
     ],
 )
 async def test_client_validation_fails_before_http_request(
@@ -487,18 +522,31 @@ async def test_client_maps_http_and_timeout_errors_and_respects_external_session
             with pytest.raises(LightRAGAPIError, match="expected JSON"):
                 await client.get_status_counts()
 
+    limits: list[float | None] = []
+
     class _TimeoutSession:
         closed = False
 
         def request(self, *args: Any, **kwargs: Any) -> Any:
+            limits.append(kwargs["timeout"].total)
             raise asyncio.TimeoutError
 
     timeout_client = LightRAGClient(
         LightRAGClientConfig(timeout_seconds=7),
         session=_TimeoutSession(),  # type: ignore[arg-type]
     )
-    with pytest.raises(LightRAGConnectionError, match="timed out after 7s"):
+    with pytest.raises(LightRAGConnectionError, match="timed out after 7s") as read:
         await timeout_client.get_pipeline_status()
+    assert "outcome is unknown" not in str(read.value)
+    # A write that timed out may still be running on the server.
+    with pytest.raises(LightRAGConnectionError, match="outcome is unknown"):
+        await timeout_client.delete_documents(["doc-1"])
+    # A clear has no limit unless the caller sets one; the config's does not apply.
+    with pytest.raises(LightRAGConnectionError, match="timed out;"):
+        await timeout_client.clear_documents()
+    with pytest.raises(LightRAGConnectionError, match="after 30s"):
+        await timeout_client.clear_documents(timeout_seconds=30)
+    assert limits == [7.0, 7.0, None, 30]
 
     async with aiohttp.ClientSession() as external_session:
         client = LightRAGClient(LightRAGClientConfig(), session=external_session)

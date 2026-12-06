@@ -267,7 +267,59 @@ def build_parser() -> argparse.ArgumentParser:
         "files", nargs="+", help="Local file path(s) to upload to /documents/upload"
     )
 
+    p_ddelete = docs_sub.add_parser(
+        "delete",
+        help="Delete documents and everything indexed from them (asynchronous)",
+    )
+    p_ddelete.add_argument("doc_ids", nargs="+", metavar="doc_id")
+    p_ddelete.add_argument(
+        "--delete-file",
+        action="store_true",
+        help="Also delete the source file in the server's input directory",
+    )
+    p_ddelete.add_argument(
+        "--delete-llm-cache",
+        action="store_true",
+        help="Also delete the documents' cached LLM extraction results",
+    )
+    _add_yes_flag(p_ddelete)
+
+    p_dclear = docs_sub.add_parser(
+        "clear",
+        help=(
+            "Delete every document, the knowledge graph and the input files of "
+            "the server's workspace (synchronous)"
+        ),
+    )
+    p_dclear.add_argument(
+        "--delete-parsed-files",
+        action="store_true",
+        help="Also delete parsed artifacts (kept by default for re-adding files)",
+    )
+    p_dclear.add_argument(
+        "--clear-llm-cache",
+        action="store_true",
+        help="Also drop the whole LLM response cache (only when every storage drop succeeds)",
+    )
+    _add_yes_flag(p_dclear)
+
     return parser
+
+
+def _add_yes_flag(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="Required: confirm the deletion (there is no interactive prompt)",
+    )
+
+
+def _require_yes(args: argparse.Namespace) -> None:
+    if not args.yes:
+        raise LightRAGValidationError(
+            f"documents {args.documents_command} deletes data and needs --yes; "
+            "nothing was sent"
+        )
 
 
 def _add_full_flag(parser: argparse.ArgumentParser) -> None:
@@ -611,6 +663,27 @@ async def dispatch_command(
                 payload={"results": results},
                 exit_code=1 if had_error else 0,
             )
+        if sub == "delete":
+            _require_yes(args)
+            raw = await client.delete_documents(
+                args.doc_ids,
+                delete_file=args.delete_file,
+                delete_llm_cache=args.delete_llm_cache,
+            )
+            # HTTP 200 also carries a refusal (busy, not_allowed).
+            started = raw.get("status") == "deletion_started"
+            return DispatchOutcome(raw, exit_code=0 if started else 1)
+        if sub == "clear":
+            _require_yes(args)
+            raw = await client.clear_documents(
+                delete_parsed_files=args.delete_parsed_files,
+                clear_llm_cache=args.clear_llm_cache,
+                # Only an explicit --timeout limits a clear: LIGHTRAG_TIMEOUT
+                # and the default are for ordinary requests.
+                timeout_seconds=args.timeout,
+            )
+            done = raw.get("status") == "success"
+            return DispatchOutcome(raw, exit_code=0 if done else 1)
 
     raise LightRAGValidationError(f"Unsupported command: {cmd}")
 

@@ -43,6 +43,8 @@ class _RecordingClient:
         # Successive poll answers for the --wait tests (the last one repeats).
         self.pipeline_states: list[dict[str, Any]] = [{"busy": False}]
         self.track_states: list[dict[str, Any]] = []
+        self.delete_response: dict[str, Any] = {"status": "deletion_started"}
+        self.clear_response: dict[str, Any] = {"status": "success"}
 
     async def status(self) -> dict[str, Any]:
         self.calls.append(("status", (), {}))
@@ -100,6 +102,14 @@ class _RecordingClient:
     async def insert_text(self, text: str, **kwargs: Any) -> dict[str, Any]:
         self.calls.append(("insert_text", (text,), kwargs))
         return {"status": "success", "track_id": "t-1"}
+
+    async def delete_documents(self, doc_ids: list[str], **kwargs: Any) -> Any:
+        self.calls.append(("delete_documents", (list(doc_ids),), kwargs))
+        return self.delete_response
+
+    async def clear_documents(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(("clear_documents", (), kwargs))
+        return self.clear_response
 
     async def upload_file(self, path: Path) -> dict[str, Any]:
         self.calls.append(("upload_file", (path,), {}))
@@ -243,6 +253,40 @@ class _RecordingClient:
             "list_documents",
             (),
             {"status_filters": ["failed"], "page": 3, "page_size": 15},
+        ),
+        (
+            ["documents", "delete", "d1", "d2", "--yes"],
+            "delete_documents",
+            (["d1", "d2"],),
+            {"delete_file": False, "delete_llm_cache": False},
+        ),
+        (
+            ["documents", "delete", "d1", "--yes", "--delete-file"],
+            "delete_documents",
+            (["d1"],),
+            {"delete_file": True, "delete_llm_cache": False},
+        ),
+        # A clear has no time limit unless --timeout is given on the command
+        # line (LIGHTRAG_TIMEOUT is for ordinary requests).
+        (
+            ["documents", "clear", "--yes", "--clear-llm-cache"],
+            "clear_documents",
+            (),
+            {
+                "delete_parsed_files": False,
+                "clear_llm_cache": True,
+                "timeout_seconds": None,
+            },
+        ),
+        (
+            ["--timeout", "30", "documents", "clear", "--yes", "--delete-parsed-files"],
+            "clear_documents",
+            (),
+            {
+                "delete_parsed_files": True,
+                "clear_llm_cache": False,
+                "timeout_seconds": 30.0,
+            },
         ),
     ],
 )
@@ -409,6 +453,26 @@ async def test_cli_wait_timeout_bounds_a_hanging_poll(argv, states, expected):
 
 
 @pytest.mark.parametrize(
+    "argv,attr,status",
+    [
+        (["documents", "delete", "d1", "--yes"], "delete_response", "busy"),
+        (["documents", "delete", "d1", "--yes"], "delete_response", "not_allowed"),
+        (["documents", "clear", "--yes"], "clear_response", "busy"),
+        (["documents", "clear", "--yes"], "clear_response", "partial_success"),
+        (["documents", "clear", "--yes"], "clear_response", "fail"),
+    ],
+)
+async def test_cli_destructive_refusal_in_http_200_exits_1(argv, attr, status):
+    fake = _RecordingClient()
+    response = {"status": status, "message": "server explains why"}
+    setattr(fake, attr, response)
+    outcome = await dispatch_command(fake, build_parser().parse_args(argv))  # type: ignore[arg-type]
+    assert outcome.exit_code == 1
+    # The whole answer is still printed: the message says what to do next.
+    assert outcome.payload == response
+
+
+@pytest.mark.parametrize(
     "argv,match",
     [
         (["pipeline", "--interval", "2"], "need --wait"),
@@ -419,6 +483,8 @@ async def test_cli_wait_timeout_bounds_a_hanging_poll(argv, states, expected):
             "--wait-timeout",
         ),
         (["pipeline", "--history", "0"], "--history"),
+        (["documents", "delete", "d1", "--delete-file"], "needs --yes"),
+        (["documents", "clear"], "needs --yes"),
     ],
 )
 async def test_cli_wait_and_history_flags_are_checked_before_sending(argv, match):

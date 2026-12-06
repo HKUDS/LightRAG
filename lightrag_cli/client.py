@@ -70,6 +70,10 @@ class LightRAGAPIError(RuntimeError):
         super().__init__(f"LightRAG API {path} returned HTTP {status}: {detail}")
 
 
+# ``_request``'s default: the configured per-request timeout.
+_CONFIG_TIMEOUT = object()
+
+
 def _validate_base_url(url: str) -> str:
     if not isinstance(url, str) or not url.strip():
         raise LightRAGConfigError("base_url must be a non-empty http(s) URL")
@@ -284,9 +288,16 @@ class LightRAGClient:
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
         data: Any | None = None,
+        timeout_seconds: float | None | object = _CONFIG_TIMEOUT,
     ) -> Any:
+        """Send one request; ``timeout_seconds=None`` means no time limit."""
         url = f"{self.config.base_url}{path}"
         session = self._ensure_session()
+        limit = (
+            self.config.timeout_seconds
+            if timeout_seconds is _CONFIG_TIMEOUT
+            else timeout_seconds
+        )
         try:
             async with session.request(
                 method,
@@ -295,6 +306,7 @@ class LightRAGClient:
                 params=params,
                 json=json_body,
                 data=data,
+                timeout=aiohttp.ClientTimeout(total=limit),
             ) as resp:
                 raw_text = await resp.text()
                 try:
@@ -316,15 +328,73 @@ class LightRAGClient:
         except LightRAGAPIError:
             raise
         except asyncio.TimeoutError as exc:
-            raise LightRAGConnectionError(
-                f"LightRAG request {method} {path} timed out after "
-                f"{self.config.timeout_seconds:g}s"
-            ) from exc
+            after = f" after {limit:g}s" if limit is not None else ""
+            message = f"LightRAG request {method} {path} timed out{after}"
+            if method != "GET":
+                # The server does not stop when the client gives up.
+                message += (
+                    "; the request may have reached the server, which may still"
+                    " be carrying it out: its outcome is unknown"
+                )
+            raise LightRAGConnectionError(message) from exc
         except aiohttp.ClientError as exc:
             raise LightRAGConnectionError(
                 f"Failed to reach LightRAG server at {self.config.base_url} "
                 f"({method} {path}): {exc}"
             ) from exc
+
+    async def delete_documents(
+        self,
+        doc_ids: Sequence[str],
+        *,
+        delete_file: bool = False,
+        delete_llm_cache: bool = False,
+    ) -> dict[str, Any]:
+        """Start deleting documents via ``DELETE /documents/delete_document``.
+
+        The server answers HTTP 200 whether it starts the deletion or refuses
+        it: read ``status`` (``deletion_started``, ``busy``, ``not_allowed``).
+        ``deletion_started`` means a background job began, not that it
+        finished.
+        """
+        if isinstance(doc_ids, str) or not doc_ids:
+            raise LightRAGValidationError("doc_ids must be a non-empty list")
+        body = {
+            "doc_ids": [_require_non_empty_str(d, "doc_id") for d in doc_ids],
+            "delete_file": delete_file,
+            "delete_llm_cache": delete_llm_cache,
+        }
+        return await self._request(
+            "DELETE", "/documents/delete_document", json_body=body
+        )
+
+    async def clear_documents(
+        self,
+        *,
+        delete_parsed_files: bool = False,
+        clear_llm_cache: bool = False,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        """Delete every document of the workspace via ``DELETE /documents``.
+
+        Synchronous on the server and possibly long, so it has no time limit
+        unless ``timeout_seconds`` sets one. The server answers HTTP 200 with
+        ``status`` ``success``, ``partial_success``, ``busy`` or ``fail``.
+        """
+        params = {
+            key: "true"
+            for key, enabled in (
+                ("delete_parsed_files", delete_parsed_files),
+                ("clear_llm_cache", clear_llm_cache),
+            )
+            if enabled
+        }
+        return await self._request(
+            "DELETE",
+            "/documents",
+            params=params or None,
+            timeout_seconds=timeout_seconds,
+        )
 
     async def health(self) -> dict[str, Any]:
         return await self._request("GET", "/health")

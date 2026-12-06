@@ -7,10 +7,10 @@
 - **One server per workspace:** Per [ServerInstanceContract.md](design/ServerInstanceContract.md), each `lightrag-server` instance serves a single workspace. Target a specific workspace by pointing `--url` (or `LIGHTRAG_URL`) at the corresponding server instance.
 - **Authentication:** Pass the server's API key via `--api-key` or `LIGHTRAG_API_KEY` (sent as `X-API-Key`). Static JWTs expire after `TOKEN_EXPIRE_HOURS` and are intentionally not used as long-lived client credentials. Note that `lightrag-server` accepts `X-API-Key` only when `LIGHTRAG_API_KEY` is configured on the server; an instance protected solely by `AUTH_ACCOUNTS` cannot be used from the CLI until `LIGHTRAG_API_KEY` is also set (a client-side login flow is not planned).
 - **Client-only isolation:** `lightrag_cli` depends only on the Python standard library and `aiohttp` and never imports the `lightrag` package or FastAPI. It is currently shipped inside `lightrag-hku`; it is planned to be published on its own as `lightrag-cli`, so the CLI can be installed without the server stack (see RFC [#4947](https://github.com/HKUDS/LightRAG/issues/4947)).
-- **Composable JSON output and exit codes:** Every command writes one JSON document to `stdout` and errors to `stderr`, making it easy to pipe into `jq`, scripts, CI jobs, or shell-capable coding agents. Destructive operations (`delete`, `clear`) are not included yet; they are planned behind `--yes` (RFC [#4947](https://github.com/HKUDS/LightRAG/issues/4947)).
+- **Composable JSON output and exit codes:** Every command writes one JSON document to `stdout` and errors to `stderr`, making it easy to pipe into `jq`, scripts, CI jobs, or shell-capable coding agents. The destructive commands `documents delete` and `documents clear` require `--yes` (see [Deleting documents](#deleting-documents)).
   - `0` — Success.
   - `1` — Upstream API or connection error, or partial failure during multi-file `documents upload` (for multi-file uploads, every file's outcome—including `track_id`s of succeeded uploads and `error` messages of failed ones—is printed to `stdout` so callers know which files to retry).
-  - `1` is also returned when a `--wait` ends on a failure: `documents status --wait` when any tracked document failed, `pipeline --wait` when the pipeline reports a recovery fence (`recovery.required`).
+  - `1` is also returned when the server answers HTTP 200 but refuses or only partly performs a deletion (`documents delete` / `documents clear`, see below), and when a `--wait` ends on a failure: `documents status --wait` when any tracked document failed, `pipeline --wait` when the pipeline reports a recovery fence (`recovery.required`).
   - `2` — Local configuration or input validation error rejected before any request is sent (for multi-file uploads, all paths are validated locally before the first upload begins).
   - `3` — A `--wait` gave up at `--wait-timeout`. The last state is still printed on `stdout`, so a caller can tell how far it got.
 
@@ -76,6 +76,24 @@ lightrag documents types
 `documents insert-text` requires `--file-source`: the server rejects text without a source label, which becomes the document's file path. Text piped through `-` is read as UTF-8 regardless of the locale.
 
 You can also invoke the CLI via `python -m lightrag_cli`. `lightrag --version` prints the client version (`lightrag-cli X.Y.Z`); it is released in lockstep with `lightrag-hku`, so it matches the server's `core_version` (shown by `lightrag status`) when both come from the same release. Every request carries `User-Agent: lightrag-cli/X.Y.Z`.
+
+### Deleting documents
+
+```bash
+# Delete documents by ID (from `documents list`); the deletion runs in the background
+lightrag documents delete doc-1a2b doc-3c4d --yes
+lightrag pipeline --wait && lightrag pipeline --history 20
+
+# Delete every document of the server's workspace
+lightrag documents clear --yes
+```
+
+- **`--yes` is required.** Without it the command exits `2` and sends nothing; there is no interactive prompt.
+- `documents delete <doc_id>... [--delete-file] [--delete-llm-cache]` calls `DELETE /documents/delete_document`. `--delete-file` also removes the source file from the server's input directory; `--delete-llm-cache` also removes the documents' cached LLM extraction results (other documents that shared a cached result are re-extracted later).
+- `documents clear [--delete-parsed-files] [--clear-llm-cache]` calls `DELETE /documents`: it removes every document, the knowledge graph and the files in the server's input directory. Parsed artifacts (`__parsed__`) are kept unless `--delete-parsed-files` is given, so re-adding the same files does not parse them again. The LLM response cache is kept unless `--clear-llm-cache` is given, and even then only when every storage was dropped (`success`).
+- **A refusal exits `1`.** Both endpoints answer HTTP 200 with a `status`. Only `deletion_started` (delete) and `success` (clear) exit `0`; `busy`, `not_allowed`, `partial_success` and `fail` exit `1`. The whole response is printed either way, and its `message` says what happened.
+- **A deletion is asynchronous.** `deletion_started` means a background job started, not that it finished. It holds the pipeline from the moment it is accepted, so `lightrag pipeline --wait` returns once it is over; its outcome per document is in the pipeline history (`lightrag pipeline --history N`), and a deleted document no longer appears in `documents list`. It can still fail, retryably, while it rebuilds the entities and relations other documents also support.
+- **A clear is synchronous and has no time limit.** It can take long on a large workspace, so neither the default timeout nor `LIGHTRAG_TIMEOUT` applies to it; only an explicit `--timeout` does. If that limit expires, or a write is cut off by any timeout, the error says that the outcome is unknown: the server keeps going after the client gives up, so check with `lightrag status`.
 
 ## Python Client Usage
 
