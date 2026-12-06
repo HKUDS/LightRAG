@@ -937,19 +937,27 @@ async def test_summary_truncation_is_journaled_before_the_graph_write(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("store", ["entity_chunks", "full_docs"])
 async def test_retained_tracking_write_fails_the_operation_and_resume_commits(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, store
 ):
     """A tracking write the commit kept after a transient failure would land
     after ``busy`` is released, over a newer commit: the operation fails with
-    its journal kept and takes the discard path, and the same call resumes."""
+    its journal kept and takes the discard path, and the same call resumes.
+
+    ``full_docs``: a patch's appended row is the same kind of whole-row write.
+    """
     from lightrag.exceptions import IndexFlushError
 
     rag = await _build_rag(tmp_path)
     try:
         _fake_extraction(rag, monkeypatch)
+        if store == "full_docs":
+            # The append only happens on a patch of an existing document.
+            await rag.ainsert_custom_chunks("fresh doc", ["bob base"], doc_id="doc-7")
+        storage = getattr(rag, store)
         monkeypatch.setattr(
-            type(rag.entity_chunks), "buffers_writes_per_process", True, raising=False
+            type(storage), "buffers_writes_per_process", True, raising=False
         )
         monkeypatch.setattr(
             lightrag_module, "_TRACKING_RETAINED_FLUSH_BACKOFF_SECONDS", 0
@@ -959,9 +967,7 @@ async def test_retained_tracking_write_fails_the_operation_and_resume_commits(
         async def has_retained_writes():
             return retained[0]
 
-        monkeypatch.setattr(
-            rag.entity_chunks, "has_retained_writes", has_retained_writes
-        )
+        monkeypatch.setattr(storage, "has_retained_writes", has_retained_writes)
         discards: list[bool] = []
         orig_discard = rag._discard_pending_index_ops
 
@@ -985,6 +991,10 @@ async def test_retained_tracking_write_fails_the_operation_and_resume_commits(
         row = await rag.doc_status.get_by_id("doc-7")
         assert _status_text(row) == DocStatus.PROCESSED.value
         assert _journal(row) is None
+        if store == "full_docs":
+            assert (await rag.full_docs.get_by_id("doc-7"))["content"] == _joined(
+                "bob base", "alice is here"
+            )
     finally:
         await rag.finalize_storages()
 
@@ -1040,34 +1050,22 @@ async def test_patch_refused_for_documents_not_created_by_custom_chunks(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["create", "patch"])
-async def test_chunk_containing_the_separator_is_rejected(tmp_path, monkeypatch, mode):
-    """Chunk text containing the reserved separator is refused at ingress.
+async def test_chunk_containing_the_separator_is_rejected():
+    """Chunk text containing the reserved separator is refused at ingress,
+    before the mode is resolved or any storage is touched: the instance here
+    has no storages, tokenizer or configuration, so a check that ran any
+    later would fail with AttributeError instead.
 
     Not a case of test_oversized_custom_chunk_rejected_before_journal: its
-    parameters drive the token-limit check and its fake asserts on token
-    counts, which this rejection never reaches.
+    parameters drive the token-limit check, which needs a tokenizer.
     """
-    rag = await _build_rag(tmp_path)
-    try:
-        _fake_extraction(rag, monkeypatch)
-        if mode == "patch":
-            await rag.ainsert_custom_chunks("base", ["alice is here"], doc_id="doc-1")
-        row_before = await rag.doc_status.get_by_id("doc-1")
-
-        with pytest.raises(ValueError, match="reserved separator"):
-            await rag.ainsert_custom_chunks(
-                "base",
-                ["bob is there", f"carol{CUSTOM_CHUNK_SEPARATOR}dave"],
-                doc_id="doc-1",
-            )
-
-        assert await rag.doc_status.get_by_id("doc-1") == row_before
-        assert (
-            await rag.text_chunks.get_by_id(_chunk_id("doc-1", "bob is there")) is None
+    rag = LightRAG.__new__(LightRAG)
+    with pytest.raises(ValueError, match="reserved separator"):
+        await rag.ainsert_custom_chunks(
+            "base",
+            ["bob is there", f"carol{CUSTOM_CHUNK_SEPARATOR}dave"],
+            doc_id="doc-1",
         )
-    finally:
-        await rag.finalize_storages()
 
 
 def _fail_processed_status_once(rag, monkeypatch):
@@ -1117,13 +1115,16 @@ async def test_commit_failure_after_full_docs_append_resumes_without_duplicates(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("strip_retained", [False, True], ids=["landed", "retained"])
 async def test_rollback_strips_a_failed_patchs_chunks_from_full_docs(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, strip_retained
 ):
     """Scan rollback removes an appended-but-uncommitted patch from full_docs.
 
     test_rollback_restores_exact_pre_patch_state fails in the merge, where
     full_docs was never appended to, so the strip would be a no-op there.
+    ``retained``: a stripped row the flush kept buffered fails the rollback
+    with the journal kept, and the next rollback finishes it.
     """
     rag = await _build_rag(tmp_path)
     try:
@@ -1134,6 +1135,26 @@ async def test_rollback_strips_a_failed_patchs_chunks_from_full_docs(
         _fail_processed_status_once(rag, monkeypatch)
         with pytest.raises(RuntimeError, match="commit boom"):
             await rag.ainsert_custom_chunks("base", ["bob is there"], doc_id="doc-1")
+
+        if strip_retained:
+            monkeypatch.setattr(
+                type(rag.full_docs), "buffers_writes_per_process", True, raising=False
+            )
+            monkeypatch.setattr(
+                lightrag_module, "_TRACKING_RETAINED_FLUSH_BACKOFF_SECONDS", 0
+            )
+            retained = [True]
+
+            async def has_retained_writes():
+                return retained[0]
+
+            monkeypatch.setattr(
+                rag.full_docs, "has_retained_writes", has_retained_writes
+            )
+            result = await rag.arollback_failed_custom_chunk_patches()
+            assert (result["rolled_back_count"], result["failed_count"]) == (0, 1)
+            assert _journal(await rag.doc_status.get_by_id("doc-1")) is not None
+            retained[0] = False
 
         result = await rag.arollback_failed_custom_chunk_patches()
         assert result["rolled_back_count"] == 1

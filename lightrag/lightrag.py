@@ -4106,6 +4106,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         # branch).
                         await self.full_docs.upsert({doc_key: full_doc_record})
                         await self._flush_storages([self.full_docs])
+                        # The appended row is a whole-row read-modify-write:
+                        # left buffered past busy, it would land over a later
+                        # patch committed by another worker.
+                        await self._require_tracking_commit_landed([self.full_docs])
                         content_override = full_doc_record["content"]
 
                     await self._upsert_custom_chunk_status(
@@ -4443,6 +4447,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             }
         )
         await self._flush_storages([self.full_docs])
+        await self._require_tracking_commit_landed([self.full_docs])
 
     async def _union_doc_recovery_anchors(
         self,
@@ -5540,7 +5545,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 pipeline_status["latest_message"] = log_message
                 append_pipeline_history(pipeline_status, log_message)
 
-    async def _require_tracking_commit_landed(self) -> None:
+    async def _require_tracking_commit_landed(
+        self, storages: list[Any] | None = None
+    ) -> None:
         """Fail when chunk tracking is still buffered after a commit returned.
 
         Call it after ``_insert_done()`` and BEFORE the PROCESSED write, from a
@@ -5562,13 +5569,20 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         recovery, as a tracking flush that raised. Only storages declaring
         ``buffers_writes_per_process`` are asked. See *Per-process tracking
         buffers* in ``docs/design/PipelineConcurrencyContract.md``.
+
+        ``storages`` replaces the default set (the two tracking stores) for
+        another whole-row read-modify-write with the same hazard: a
+        custom-chunk patch passes ``full_docs`` after appending to it.
         """
-        storages = [
-            storage_inst
-            for storage_inst in (
+        label = "chunk tracking" if storages is None else "the commit"
+        if storages is None:
+            storages = [
                 getattr(self, "entity_chunks", None),
                 getattr(self, "relation_chunks", None),
-            )
+            ]
+        storages = [
+            storage_inst
+            for storage_inst in storages
             if storage_inst is not None
             and getattr(type(storage_inst), "buffers_writes_per_process", False)
         ]
@@ -5583,7 +5597,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 break
             delay = _TRACKING_RETAINED_FLUSH_BACKOFF_SECONDS * (2**attempt)
             logger.warning(
-                "Chunk tracking kept a transiently failed write buffered "
+                f"{label.capitalize()} kept a transiently failed write buffered "
                 f"({', '.join(str(s.namespace) for s in retained)}); "
                 f"re-flushing in {delay:.1f}s "
                 f"(attempt {attempt + 1}/{_TRACKING_RETAINED_FLUSH_RETRIES})"
@@ -5597,7 +5611,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             storage_inst, "namespace", ""
         )
         cause = RuntimeError(
-            "chunk tracking was not made durable: the storage kept a "
+            f"{label} was not made durable: the storage kept a "
             "transiently failed write buffered after "
             f"{_TRACKING_RETAINED_FLUSH_RETRIES} re-flushes"
         )
