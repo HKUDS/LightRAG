@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import os
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -30,6 +31,18 @@ def _optional_env_int(env_key: str) -> int | None:
 
 
 def _optional_env_bool(env_key: str) -> bool | None:
+    """Like ``get_env_value(env_key, None, bool)``, but a blank value
+    (``KEY=`` in .env/Compose) reads as unset (``None``) rather than the
+    shared boolean parser's ``False``.
+
+    ``get_env_value``'s blank-is-``False`` rule is relied on elsewhere (its
+    own docstring states it), so it is not changed here; a role seed instead
+    needs "not configured" and "explicitly turned off" to stay distinct, and
+    that distinction is normalized at this call site only.
+    """
+    raw = os.getenv(env_key)
+    if raw is not None and raw.strip() == "":
+        return None
     return get_env_value(env_key, None, bool)
 
 
@@ -179,19 +192,25 @@ def _role_max_async_seed(
     return _optional_env_int(env_key), env_key
 
 
-def _role_cache_system_prompt_seed(
-    spec: RoleSpec, role_llm_configs: Any
-) -> tuple[bool | None, str]:
-    """Construction-time ``cache_system_prompt`` seed for one role, and who supplied it.
+def _role_cache_system_prompt_seed(spec: RoleSpec) -> tuple[bool | None, str]:
+    """Construction-time ``cache_system_prompt`` seed for one role, from its
+    ``{ROLE}_LLM_CACHE_SYSTEM_PROMPT`` env var alone, and the env var's name.
 
-    Mirrors :func:`_role_max_async_seed`: an explicit
-    ``role_llm_configs[role].kwargs["cache_system_prompt"]`` wins over the
-    ``{ROLE}_LLM_CACHE_SYSTEM_PROMPT`` env var, and ``value`` is None when
-    neither is set. Unlike ``max_async`` there is no dedicated
-    ``RoleLLMConfig`` field for this setting — the explicit override and the
-    seed both live in the role's ``kwargs`` — so this seed is never written
-    into ``RoleLLMConfig.kwargs`` at construction time. It is folded into the
-    *effective* call kwargs on every rebuild instead (see
+    ``value`` is ``None`` when the env var is unset or blank (see
+    :func:`_optional_env_bool`). There is no ``role_llm_configs`` override
+    path here: an explicit ``kwargs["cache_system_prompt"]`` the caller
+    passed at construction time is already present in the role's
+    ``RoleLLMConfig.kwargs`` and reaches the call directly, so a seed
+    computed from it would never be read (see
+    ``_RoleLLMMixin._apply_cache_system_prompt_seed``'s early-return) while
+    still being stored on ``_RoleLLMState.cache_system_prompt_seed`` --
+    stale state that resurfaces if a later runtime update replaces the
+    role's ``kwargs`` with a dict that omits the key. Keeping this seed
+    env-only avoids that.
+
+    Unlike ``max_async`` there is no dedicated ``RoleLLMConfig`` field for
+    this setting -- the seed lives only in the role's effective ``kwargs``,
+    folded in on every rebuild (see
     ``_RoleLLMMixin._get_effective_role_llm_kwargs``), so a role that
     otherwise inherits the base ``llm_model_kwargs`` object keeps doing so
     for every other key: this seed never forces a role onto its own kwargs
@@ -203,24 +222,6 @@ def _role_cache_system_prompt_seed(
     ``anthropic_complete_if_cache``'s and ``bedrock_complete_if_cache``'s own
     docstrings).
     """
-    override = (
-        role_llm_configs.get(spec.name)
-        if isinstance(role_llm_configs, Mapping)
-        else None
-    )
-    explicit_kwargs = None
-    if isinstance(override, RoleLLMConfig):
-        explicit_kwargs = override.kwargs
-    elif isinstance(override, Mapping):
-        explicit_kwargs = override.get("kwargs")
-    if (
-        isinstance(explicit_kwargs, Mapping)
-        and "cache_system_prompt" in explicit_kwargs
-    ):
-        return (
-            explicit_kwargs["cache_system_prompt"],
-            f"role_llm_configs[{spec.name!r}].kwargs['cache_system_prompt']",
-        )
     env_key = f"{spec.env_prefix}_LLM_CACHE_SYSTEM_PROMPT"
     return _optional_env_bool(env_key), env_key
 

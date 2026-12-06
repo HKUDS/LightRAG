@@ -272,6 +272,7 @@ from lightrag.llm_roles import (
     _role_max_async_seed,
     _RoleLLMMixin,
     _RoleLLMState,
+    _supports_cache_system_prompt,
 )
 from lightrag.storage_migrations import _StorageMigrationMixin
 
@@ -2447,9 +2448,21 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 )
 
             max_async, _ = _role_max_async_seed(spec, user_role_configs)
-            cache_system_prompt_seed, _ = _role_cache_system_prompt_seed(
-                spec, user_role_configs
+            cache_system_prompt_seed, cache_system_prompt_env_key = (
+                _role_cache_system_prompt_seed(spec)
             )
+            resolved_role_func = cfg.func or base_llm_func
+            if cache_system_prompt_seed and not _supports_cache_system_prompt(
+                resolved_role_func
+            ):
+                logger.warning(
+                    f"{cache_system_prompt_env_key} is set but the {spec.name!r} "
+                    "role's resolved LLM function does not accept "
+                    "cache_system_prompt as a named parameter, so this setting "
+                    "has no effect. Use anthropic_complete / bedrock_complete "
+                    "(or any function that names cache_system_prompt "
+                    "explicitly) as this role's function to enable it."
+                )
 
             metadata = {}
             if cfg.metadata is not None:
@@ -2461,7 +2474,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 metadata = deepcopy(dict(cfg.metadata))
 
             self._role_llm_states[spec.name] = _RoleLLMState(
-                raw_func=cfg.func or base_llm_func,
+                raw_func=resolved_role_func,
                 kwargs=cfg.kwargs,
                 max_async=max_async,
                 timeout=cfg.timeout,

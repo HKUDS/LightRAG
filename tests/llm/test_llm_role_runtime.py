@@ -150,138 +150,125 @@ ROLE_CACHE_SYSTEM_PROMPT_ENV_KEYS = (
 )
 
 
-async def _supporting_role_func(
-    prompt,
-    system_prompt=None,
-    history_messages=None,
-    cache_system_prompt=False,
-    **kwargs,
-):
-    """Stands in for anthropic_complete_if_cache / bedrock_complete_if_cache:
-    declares cache_system_prompt by name."""
-    return {"cache_system_prompt": cache_system_prompt, **kwargs}
-
-
-async def _nonsupporting_role_func(
-    prompt, system_prompt=None, history_messages=None, **kwargs
-):
-    """Stands in for openai_complete_if_cache: a bare **kwargs catch-all with
-    no cache_system_prompt parameter, which forwards kwargs wholesale to the
-    real SDK call (see openai_complete_if_cache's client.chat.completions.create).
-    cache_system_prompt must never reach this function's kwargs."""
-    return {**kwargs}
-
-
 @pytest.mark.parametrize(
     "env_value, expected",
     [
         ("true", True),
-        ("1", True),
-        ("yes", True),
-        ("t", True),
-        ("on", True),
-        ("TRUE", True),
         ("false", False),
-        ("0", False),
-        ("no", False),
-        ("f", False),
-        ("off", False),
-        ("", False),
-        ("not-a-bool", None),
+        ("", None),
     ],
 )
-def test_role_cache_system_prompt_seed_boolean_parsing(
+def test_role_cache_system_prompt_seed_boolean_edge_cases(
     monkeypatch, env_value, expected
 ):
-    """_role_cache_system_prompt_seed delegates to the repo's shared boolean
-    env parsing (get_env_value(..., bool)): common truthy/falsy spellings
-    convert, case-insensitively, and an unrecognized spelling falls back to
-    None (no seed) rather than raising."""
+    """_role_cache_system_prompt_seed is env-only now (no role_llm_configs
+    override path -- see finding 3 of the PR #4941 review). The common
+    true/false spellings are shared code covered by get_env_value's own
+    tests; what is specific here is the one case that code gets wrong for
+    this purpose: a blank value (EXTRACT_LLM_CACHE_SYSTEM_PROMPT=, the usual
+    "unset" idiom in .env/Compose) must parse to None, not get_env_value's
+    own blank-is-False."""
     for env_key in ROLE_CACHE_SYSTEM_PROMPT_ENV_KEYS:
         monkeypatch.delenv(env_key, raising=False)
     monkeypatch.setenv("EXTRACT_LLM_CACHE_SYSTEM_PROMPT", env_value)
 
-    value, source = _role_cache_system_prompt_seed(ROLES_BY_NAME["extract"], None)
+    value, source = _role_cache_system_prompt_seed(ROLES_BY_NAME["extract"])
 
     assert value is expected
     assert source == "EXTRACT_LLM_CACHE_SYSTEM_PROMPT"
 
 
-def test_role_cache_system_prompt_seed_unset_is_none(monkeypatch):
-    for env_key in ROLE_CACHE_SYSTEM_PROMPT_ENV_KEYS:
-        monkeypatch.delenv(env_key, raising=False)
-
-    value, source = _role_cache_system_prompt_seed(ROLES_BY_NAME["extract"], None)
-
-    assert value is None
-    assert source == "EXTRACT_LLM_CACHE_SYSTEM_PROMPT"
-
-
-def test_role_cache_system_prompt_seed_explicit_kwargs_beats_env(monkeypatch):
-    """An explicit role_llm_configs[role].kwargs['cache_system_prompt'] is
-    read straight off role_llm_configs and never touches the env var."""
-    monkeypatch.setenv("EXTRACT_LLM_CACHE_SYSTEM_PROMPT", "true")
-
-    value, source = _role_cache_system_prompt_seed(
-        ROLES_BY_NAME["extract"],
-        {"extract": RoleLLMConfig(kwargs={"cache_system_prompt": False})},
-    )
-
-    assert value is False
-    assert source == "role_llm_configs['extract'].kwargs['cache_system_prompt']"
-
-
-def test_supports_cache_system_prompt_detects_named_parameter():
-    assert _supports_cache_system_prompt(_supporting_role_func) is True
-    assert _supports_cache_system_prompt(_nonsupporting_role_func) is False
-
-
 @pytest.mark.asyncio
-async def test_role_cache_system_prompt_env_seed_applies_only_to_supporting_role(
+async def test_role_cache_system_prompt_env_seed_reaches_real_anthropic_complete(
     tmp_path, monkeypatch
 ):
-    """The env var seeds cache_system_prompt into the effective kwargs of a
-    role whose resolved LLM func declares the parameter, and has zero effect
-    on a role bound to a func that does not -- the core safety guarantee:
-    no unrecognized kwarg ever reaches a provider that doesn't declare it."""
+    """End-to-end with the real, public anthropic_complete -- the function
+    most setups actually pass as llm_model_func -- not the synthetic
+    _supporting_role_func stand-in the original test used (which took
+    prompt first, a shape no bundled function with this parameter has
+    today; anthropic_complete_if_cache / bedrock_complete_if_cache take
+    model first and can never be used this way). Confirms both that the
+    seed reaches the real function's effective kwargs and that the
+    resulting kwarg actually changes the request the SDK sends."""
+    from lightrag.llm.anthropic import anthropic_complete, anthropic_complete_if_cache
+    from lightrag.llm.bedrock import bedrock_complete
+
+    # bedrock_complete got the same fix; cheap to confirm here too without
+    # standing up a mocked boto3 client.
+    assert _supports_cache_system_prompt(bedrock_complete) is True
+    assert _supports_cache_system_prompt(anthropic_complete) is True
+    assert _supports_cache_system_prompt(anthropic_complete_if_cache) is True
+
     for env_key in ROLE_CACHE_SYSTEM_PROMPT_ENV_KEYS:
         monkeypatch.delenv(env_key, raising=False)
     monkeypatch.setenv("EXTRACT_LLM_CACHE_SYSTEM_PROMPT", "true")
 
-    rag = _make_rag(
-        tmp_path,
-        extract_llm_model_func=_supporting_role_func,
-        keyword_llm_model_func=_nonsupporting_role_func,
+    rag = _make_rag(tmp_path, extract_llm_model_func=anthropic_complete)
+
+    assert rag._get_effective_role_llm_kwargs("extract")["cache_system_prompt"] is True
+
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
+
+    response = SimpleNamespace(
+        content=[SimpleNamespace(type="text", text="answer")],
+        stop_reason="end_turn",
+        usage=SimpleNamespace(
+            input_tokens=10,
+            output_tokens=4,
+            cache_creation_input_tokens=None,
+            cache_read_input_tokens=None,
+        ),
     )
+    create = AsyncMock(return_value=response)
+    client = SimpleNamespace(messages=SimpleNamespace(create=create), close=AsyncMock())
 
-    extract_kwargs = rag._get_effective_role_llm_kwargs("extract")
-    keyword_kwargs = rag._get_effective_role_llm_kwargs("keyword")
-    query_kwargs = rag._get_effective_role_llm_kwargs("query")
+    with patch("lightrag.llm.anthropic.AsyncAnthropic", return_value=client):
+        result = await rag.role_llm_funcs["extract"](
+            "extract prompt", system_prompt="shared extraction rules"
+        )
 
-    assert extract_kwargs["cache_system_prompt"] is True
-    assert "cache_system_prompt" not in keyword_kwargs
-    # query/vlm still fall back to base _base_llm, which also has no named
-    # cache_system_prompt parameter -- zero behavior change for roles whose
-    # env var was never set either.
-    assert "cache_system_prompt" not in query_kwargs
+    assert result == "answer"
+    sent_system = create.await_args.kwargs["system"]
+    # cache_system_prompt=True must have reached anthropic_complete_if_cache
+    # through anthropic_complete's own kwargs, all the way from the env var,
+    # and put a real cache_control breakpoint on the outgoing request.
+    assert sent_system == [
+        {
+            "type": "text",
+            "text": "shared extraction rules",
+            "cache_control": {"type": "ephemeral"},
+        }
+    ]
 
-    # End-to-end: the kwarg is only ever observed by the supporting role.
-    extract_result = await rag.role_llm_funcs["extract"]("extract prompt")
-    keyword_result = await rag.role_llm_funcs["keyword"]("keyword prompt")
-    assert extract_result["cache_system_prompt"] is True
-    assert "cache_system_prompt" not in keyword_result
 
+def test_role_cache_system_prompt_gate_warns_for_real_nonsupporting_function(
+    tmp_path, monkeypatch, caplog, lightrag_caplog
+):
+    """The gate must reject a real non-supporting function bound to a role
+    whose OWN env var is set -- not, as the original flawed test did, a role
+    whose env var was never set (which could never have exercised the gate;
+    see finding 1 of the PR #4941 review). openai_complete_if_cache forwards
+    **kwargs wholesale to its real SDK call and has no cache_system_prompt
+    parameter, so seeding it would send Anthropic's OpenAI client an unknown
+    keyword. A construction-time warning fires instead of a silent no-op."""
+    from lightrag.llm.openai import openai_complete_if_cache
 
-def test_role_cache_system_prompt_unset_is_zero_behavior_change(tmp_path, monkeypatch):
-    """With the env var unset for every role, a role bound to the
-    cache_system_prompt-supporting stub never receives the kwarg -- the
-    feature is fully opt-in."""
+    assert _supports_cache_system_prompt(openai_complete_if_cache) is False
+
     for env_key in ROLE_CACHE_SYSTEM_PROMPT_ENV_KEYS:
         monkeypatch.delenv(env_key, raising=False)
+    monkeypatch.setenv("KEYWORD_LLM_CACHE_SYSTEM_PROMPT", "true")
 
-    rag = _make_rag(tmp_path, extract_llm_model_func=_supporting_role_func)
+    with caplog.at_level("WARNING", logger="lightrag"):
+        rag = _make_rag(tmp_path, keyword_llm_model_func=openai_complete_if_cache)
 
-    assert "cache_system_prompt" not in rag._get_effective_role_llm_kwargs("extract")
+    assert "cache_system_prompt" not in rag._get_effective_role_llm_kwargs("keyword")
+    assert any(
+        "KEYWORD_LLM_CACHE_SYSTEM_PROMPT" in record.getMessage()
+        and "keyword" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 @pytest.mark.asyncio

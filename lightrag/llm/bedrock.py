@@ -738,8 +738,18 @@ async def bedrock_complete(
     history_messages=[],
     keyword_extraction=False,
     entity_extraction=False,
+    cache_system_prompt: bool = False,
     **kwargs,
 ) -> Union[str, AsyncIterator[str]]:
+    """Generic Bedrock completion function.
+
+    ``cache_system_prompt`` is named explicitly (not left to the ``**kwargs``
+    this forwards) so that a signature inspection -- such as LightRAG's
+    ``{ROLE}_LLM_CACHE_SYSTEM_PROMPT`` env-var seed -- finds it here, on the
+    function most callers actually pass as ``llm_model_func``, not only on
+    :func:`bedrock_complete_if_cache`. See that function's docstring for what
+    the flag does.
+    """
     apply_llm_timeout(kwargs)
     # Bedrock Converse API has no JSON mode; the shim booleans are absorbed
     # and forwarded so bedrock_complete_if_cache can emit DeprecationWarnings
@@ -752,6 +762,7 @@ async def bedrock_complete(
         history_messages=history_messages,
         keyword_extraction=keyword_extraction,
         entity_extraction=entity_extraction,
+        cache_system_prompt=cache_system_prompt,
         **kwargs,
     )
     return result
