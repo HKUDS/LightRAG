@@ -849,3 +849,16 @@ def test_retry_predicate_matches_real_zai_error_classes(monkeypatch):
     assert [zhipu_module._is_retryable_zhipu_error(e) for e in permanent] == [
         False
     ] * len(permanent)
+
+    # The throughput classification reads the business code off the real
+    # error's response: 1302 waits out the window, 1113 (arrears) does not.
+    def reach_limit(code):
+        response = httpx.Response(
+            429, json={"error": {"code": code, "message": "x"}}, request=request
+        )
+        return errors.APIReachLimitError(message="Error code: 429", response=response)
+
+    assert [
+        zhipu_module._is_zhipu_rate_limit_error(reach_limit(code))
+        for code in ("1302", "1113")
+    ] == [True, False]
