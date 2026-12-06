@@ -2194,8 +2194,10 @@ def demote_strong_body_headings(
     #     series already has a surviving heading before the scan root (a
     #     series opened inside the demoted subtree, like （一）/（二） under a
     #     demoted 一、, is the parent's own structure): kept, together with
-    #     the deeper headings it parents; the levels its demoted
-    #     ancestors leave empty are closed afterwards (_close_vacated_levels).
+    #     the deeper headings it parents except those of a demoted ancestor's
+    #     numbering family (1.2.1 under a kept 二、 under a demoted 1.2); the
+    #     levels its demoted ancestors leave empty are closed afterwards
+    #     (_close_vacated_levels).
     # kept child position -> levels of the demoted headings above it
     spared: dict[int, set[int]] = {}
     # Series keys of the surviving headings before the current scan root. A
@@ -2212,8 +2214,12 @@ def demote_strong_body_headings(
         parent = decisions[pos]
         if parent.level is None:
             continue
-        shield: int | None = None  # level of the kept child being skipped over
-        ancestors = [parent]  # demoted headings on the path down to the child
+        # The headings on the path from the root down to the child, each with
+        # whether it is demoted, kept as a stack while scanning (linear in the
+        # scan). A parent cascaded earlier in this same pass is not in the
+        # sorted(demote) snapshot and never runs its own iteration, so it must
+        # still withhold the exemption from its children here.
+        path: list[tuple[HeadingDecision, bool]] = [(parent, True)]
         for cpos in range(pos + 1, len(decisions)):
             child = decisions[cpos]
             if child.is_title_block or child.level == 0:
@@ -2222,39 +2228,40 @@ def demote_strong_body_headings(
                 continue  # body between headings never breaks a subtree
             if child.level is None or child.level <= parent.level:
                 break  # subtree ends (sibling or shallower)
-            # Hard boundaries are checked before the shield shortcut: an
-            # outlined or unnumbered heading inside a kept child's subtree
-            # still ends the cascade, so a later continuation is not demoted.
+            # Hard boundaries hold inside a kept child's subtree too, so a
+            # later continuation is not demoted.
             if child.outline_level is not None or child.outline_anchored:
                 break  # outline evidence (own, or same-series anchor_outline_levels round-1
                 # propagation) = hard boundary, kept — never split a series
             if child.numbering is None:
                 break  # unnumbered: heuristic depth, leave it to gap-close
-            if shield is not None and child.level > shield:
-                continue  # inside a kept child's own subtree
-            shield = None
-            # The nearest demoted heading above the child, kept as a stack
-            # while scanning (linear in the scan): a parent cascaded earlier in
-            # this same pass is not in the sorted(demote) snapshot and never
-            # runs its own iteration, so a bold intermediate clause must still
-            # withhold the exemption from its children here.
-            while ancestors[-1].level >= child.level:
-                ancestors.pop()
-            if cpos not in demote:
-                if (
-                    child.numbering.series_key() in surviving_keys
-                    and _is_independent_series_child(child, ancestors)
-                ):
-                    spared.setdefault(cpos, set()).update(a.level for a in ancestors)
-                    shield = child.level
+            while path[-1][0].level >= child.level:
+                path.pop()
+            demoted_above = [h for h, is_demoted in path if is_demoted]
+            if cpos in demote:
+                path.append((child, True))
+                continue
+            # A heading of a demoted ancestor's numbering family is that
+            # ancestor's own structure, even below a kept heading.
+            if not any(_same_numbering_family(child, a) for a in demoted_above):
+                if not path[-1][1]:
+                    path.append((child, False))  # inside a kept child's subtree
                     continue
-                demote.add(cpos)
-                child.note("subtree_demoted")
-                if warnings is not None:
-                    warnings["smart_subtree_demotions"] = (
-                        warnings.get("smart_subtree_demotions", 0) + 1
+                if child.numbering.series_key() in surviving_keys and (
+                    _is_independent_series_child(child, demoted_above)
+                ):
+                    spared.setdefault(cpos, set()).update(
+                        a.level for a in demoted_above
                     )
-            ancestors.append(child)
+                    path.append((child, False))
+                    continue
+            demote.add(cpos)
+            child.note("subtree_demoted")
+            if warnings is not None:
+                warnings["smart_subtree_demotions"] = (
+                    warnings.get("smart_subtree_demotions", 0) + 1
+                )
+            path.append((child, True))
 
     # A kept child is never cascaded by a later root: every root between the
     # scan root and the child is on the ancestor stack of the earlier scan,

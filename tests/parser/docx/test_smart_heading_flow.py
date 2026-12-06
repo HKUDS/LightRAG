@@ -340,6 +340,20 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
             id="every-vacated-ancestor-level-closed",
         ),
         pytest.param(
+            # The same with the L2 ancestor demoted by its own evidence: the
+            # clause's scan still records it as demoted, so L1 is closed too.
+            [
+                _hd(0, "1. 概述", 3, all_bold=True),
+                _hd(1, _CLAUSE_A, 1),
+                _hd(2, "（一）申报程序如下。", 2),
+                _hd(3, "2. 目的", 3, all_bold=True),
+                _hd(4, _CLAUSE_B, 1),
+            ],
+            [1, None, None, 1, None],
+            None,
+            id="every-vacated-ancestor-level-closed-own-hit",
+        ),
+        pytest.param(
             # Chapters share level 1 with the clauses: nothing is vacated.
             [
                 _hd(0, "一、总则", 1, all_bold=True),
@@ -423,6 +437,24 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
             [1, 2, None, None, 1, 1, 1, 1],
             None,
             id="mln-child-of-mln-parent-cascades",
+        ),
+        pytest.param(
+            # 二、程序 is kept, but 1.2.1 below it is still the demoted 1.2's
+            # own structure: a kept heading does not shelter it.
+            [
+                _hd(0, "1.1 总则", 1),
+                _hd(1, "一、范围", 2, all_bold=True),
+                _hd(2, "1.2 申报程序如下。", 1),
+                _hd(3, "二、程序", 2, all_bold=True),
+                _hd(4, "1.2.1 材料", 3, all_bold=True),
+                _hd(5, "1.3 审核", 1),
+                _hd(6, "1.4 复议", 1),
+                _hd(7, "1.5 附则", 1),
+                _hd(8, "1.6 施行", 1),
+            ],
+            [1, 2, None, 2, None, 1, 1, 1, 1],
+            None,
+            id="family-link-below-kept-heading",
         ),
         pytest.param(
             # 第一款 is a unit below 第三条 in the same CnClause class: the
