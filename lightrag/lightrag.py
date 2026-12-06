@@ -4795,18 +4795,22 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # its pre-operation chunks_list (see committed_chunk_ids above).
         if retains_attempt_merge:
             # A kept merge can have created objects that only the journal
-            # anchors (the attempt failed before its commit union). Union the
-            # candidates first so the prune below keeps every one a committed
-            # chunk still sources, or a later deletion would never visit it.
+            # anchors (the attempt failed before its commit union), so every
+            # candidate is unioned in and none is pruned: ownership cannot be
+            # read from tracking here, whose buffered rows an aborted attempt
+            # may have discarded while its graph writes landed. Anchors are a
+            # candidate superset; a deletion checks each candidate's sources
+            # and leaves one this document does not source alone.
             await self._union_doc_recovery_anchors(
                 doc_id, candidate_entities, candidate_relations
             )
-        await self._prune_doc_recovery_anchors(
-            doc_id,
-            candidate_entities,
-            candidate_relations,
-            owned_chunk_ids=committed_set,
-        )
+        else:
+            await self._prune_doc_recovery_anchors(
+                doc_id,
+                candidate_entities,
+                candidate_relations,
+                owned_chunk_ids=committed_set,
+            )
         cleaned_chunks = committed_chunk_ids
         # The FAILED row this restore copies from carries the failed attempt's
         # llm_truncation stamp, describing extractions the purge above just

@@ -208,9 +208,14 @@ async def test_rollback_restores_exact_pre_patch_state(
         assert await rag.chunk_entity_relation_graph.get_node("BOB") is None
         # ...the base contribution is untouched...
         assert await rag.chunk_entity_relation_graph.get_node("ALICE") is not None
-        # ...and the anchors were pruned back to the base set.
+        # ...and the anchors were pruned back to the base set, except that a
+        # rollback keeping a re-submitted chunk's merge keeps every candidate
+        # (a superset: a deletion skips BOB, which this document no longer
+        # sources).
         anchors = await rag.full_entities.get_by_id("doc-1")
-        assert anchors["entity_names"] == ["ALICE"]
+        assert anchors["entity_names"] == (
+            ["ALICE", "BOB"] if resubmit_lost_base_chunk else ["ALICE"]
+        )
         full_doc = await rag.full_docs.get_by_id("doc-1")
         assert full_doc["content"] == "alice is here"
     finally:
@@ -226,7 +231,9 @@ async def test_rollback_keeps_anchors_and_truncation_of_a_retained_merge(
     anchored (here DAVE: a fresh, truncated extraction of the re-created
     row), so the rollback must anchor it and keep the truncation record. The
     exact-state test above cannot take this case: its extraction is fixed and
-    it fails before the merge."""
+    it fails before the merge. The patch re-submits only that chunk, so no
+    purge runs to rebuild DAVE's tracking row, which is dropped as an aborted
+    attempt's discarded buffer would be: anchoring cannot rely on it."""
     rag = await _build_rag(tmp_path)
     try:
         _fake_extraction(rag, monkeypatch)
@@ -236,31 +243,24 @@ async def test_rollback_keeps_anchors_and_truncation_of_a_retained_merge(
 
         async def _fresh_extract(chunks, *args, truncation_tally=None, **kwargs):
             results = []
-            for chunk_id, payload in chunks.items():
-                if chunk_id == alice_id:
-                    truncation_tally.record("initial", chunk_id)
-                    results.append(_entity_result("DAVE", chunk_id))
-                else:
-                    results.append(
-                        _entity_result(payload["content"].split()[0].upper(), chunk_id)
-                    )
+            for chunk_id in chunks:
+                truncation_tally.record("initial", chunk_id)
+                results.append(_entity_result("DAVE", chunk_id))
             return results
 
         monkeypatch.setattr(rag, "_process_extract_entities", _fresh_extract)
         await _fail_after_one_merge(monkeypatch)
         with pytest.raises(RuntimeError, match="post-merge boom"):
-            await rag.ainsert_custom_chunks(
-                "base", ["alice is here", "bob is there"], doc_id="doc-1"
-            )
+            await rag.ainsert_custom_chunks("base", ["alice is here"], doc_id="doc-1")
         assert (await rag.full_entities.get_by_id("doc-1"))["entity_names"] == [
             "ALICE"
         ], "setup must fail before the commit anchors DAVE"
+        await rag.entity_chunks.delete(["DAVE"])
 
         await rag.arollback_failed_custom_chunk_patches()
 
         row = await rag.doc_status.get_by_id("doc-1")
         assert row["chunks_list"] == [alice_id]
-        assert await rag.chunk_entity_relation_graph.get_node("BOB") is None
         anchors = await rag.full_entities.get_by_id("doc-1")
         assert anchors["entity_names"] == ["ALICE", "DAVE"]
         record = (row.get("metadata") or {}).get(LLM_TRUNCATION_METADATA_KEY)
