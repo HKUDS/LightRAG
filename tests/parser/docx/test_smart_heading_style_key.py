@@ -92,6 +92,9 @@ POSITIVE_CASES = [
     ("제12조（정의）", CN_CLAUSE, "제12조"),
     ("제 3 조 벌칙", CN_CLAUSE, "제 3 조"),
     ("제7조", CN_CLAUSE, "제7조"),
+    # a title that merely opens with 제 is no reference
+    ("제3조 제출 서류", CN_CLAUSE, "제3조"),
+    ("제4조 제1차 회의", CN_CLAUSE, "제4조"),
     # EnClause
     ("Art. 2", EN_CLAUSE, "Art. 2"),
     ("Article 12 Scope", EN_CLAUSE, "Article 12"),
@@ -186,6 +189,12 @@ NEGATIVE_CASES = [
     # 제N + non-unit word, or a unit with a particle attached, is body text
     "제2회 정기총회",
     "제3조에 따른 신고는 생략한다.",
+    # 제N조 followed by another reference is a cross-reference sentence
+    "제3조 제1항에 따라 신고하여야 한다.",
+    "제3조 제2호의 서류를 제출한다.",
+    "제1조 및 제2조의 규정은 적용하지 아니한다.",
+    "제2조 내지 제5조는 준용한다",
+    "제3조 또는 제4조에 해당하는 경우",
     "제1장의 내용을 요약한다.",
     "제1항 내용",  # 항 is no unit: statute paragraphs are numbered ①, ②
     "제10조의2(특례) 내용",  # inserted articles are left to body
