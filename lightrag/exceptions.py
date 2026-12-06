@@ -813,6 +813,24 @@ class ChunkTokenLimitExceededError(ValueError):
         self.chunk_preview = truncated_preview
 
 
+class DocumentTextTooLargeError(ValueError):
+    """Raised when a document's parsed text exceeds ``max_document_text_bytes``.
+
+    The document is marked FAILED before chunking; re-trying it fails the same
+    way until the limit is raised (``MAX_DOCUMENT_TEXT_BYTES``) or the document
+    is split.
+    """
+
+    def __init__(self, text_bytes: int, limit_bytes: int) -> None:
+        super().__init__(
+            f"Document text is {text_bytes} bytes (UTF-8), over the "
+            f"max_document_text_bytes limit of {limit_bytes}. Split the document "
+            f"or raise MAX_DOCUMENT_TEXT_BYTES."
+        )
+        self.text_bytes = text_bytes
+        self.limit_bytes = limit_bytes
+
+
 class ChunkBlockMatchError(ValueError):
     """Raised when a chunk's provenance cannot be located in the source document.
 

@@ -68,6 +68,7 @@ from lightrag.constants import (
     DEFAULT_SUMMARY_CONTEXT_SIZE,
     DEFAULT_SUMMARY_LENGTH_RECOMMENDED,
     DEFAULT_MAX_ASYNC,
+    DEFAULT_MAX_DOCUMENT_TEXT_BYTES,
     DEFAULT_MAX_PARALLEL_INSERT,
     DEFAULT_MAX_GRAPH_NODES,
     DEFAULT_MAX_SOURCE_IDS_PER_ENTITY,
@@ -1625,6 +1626,19 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
     See "Relation candidate limit" in docs/ProgramingWithCore.md. Declared at
     the end because field order is public API."""
+
+    max_document_text_bytes: int = field(
+        default=get_env_value(
+            "MAX_DOCUMENT_TEXT_BYTES", DEFAULT_MAX_DOCUMENT_TEXT_BYTES, int
+        )
+    )
+    """Largest parsed text one document may have, in UTF-8 bytes; ``0`` disables.
+
+    Checked before chunking: a larger document is marked FAILED with
+    ``DocumentTextTooLargeError`` instead of being tokenized. A document is
+    processed as one unit, so this bounds the memory one document can take.
+    Declared at the end because field order is public API.
+    """
 
     def _mark_addon_params_dirty(self) -> None:
         self._addon_params_dirty = True

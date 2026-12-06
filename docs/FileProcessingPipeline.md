@@ -1154,6 +1154,7 @@ Before a document reaches any of the mechanisms above, the server may refuse it 
 | `MAX_UPLOAD_SIZE` | `104857600` (100 MB) | `413` — a single uploaded file is too large |
 | `MAX_REQUEST_BODY_BYTES` | `1048576` (1 MiB) | `413` — the raw request body is too large. It applies to **all** routes, in tiers: ordinary routes take this value, `/documents/text` and `/documents/texts` take a built-in 50 MiB **when the variable is unset**, and `/documents/upload` derives its limit from `MAX_UPLOAD_SIZE` + 1 MiB. Setting any positive value explicitly (including the 1 MiB default) applies it uniformly to every non-upload route. `0` disables all of them |
 | `MAX_TEXTS_PER_REQUEST` | `0` (off) | `413` — too many texts in a single `/documents/texts` call |
+| `MAX_DOCUMENT_TEXT_BYTES` | `5242880` (5 MiB) | `413` from `/documents/text(s)`; any other path (upload, scan, `ainsert`) marks the document `FAILED` before chunking — its parsed text is too large. Counts UTF-8 bytes of text, not file size. `0` disables |
 | `MAX_PENDING_DOCUMENTS` | `0` (off) | `429` — too many documents already in PENDING / PARSING / ANALYZING / PROCESSING |
 
 Their full semantics (including how `MAX_UPLOAD_SIZE` relates to a reverse proxy's own body limit) are in [LightRAG Server](./LightRAG-API-Server.md).
@@ -1341,6 +1342,6 @@ Where to find each family of file-processing variables. This is an index, not a 
 | Parse cache | `LIGHTRAG_FORCE_REPARSE_{NATIVE,MINERU,DOCLING}`, `{MINERU,DOCLING}_ENGINE_VERSION` | §3.7, §6.3 |
 | Directories | `INPUT_DIR`, `WORKING_DIR`, `SCAN_SPOOL_DIR` | §6, §7.4 |
 | Concurrency | `MAX_PARALLEL_*`, `QUEUE_SIZE_*` | §8.6 |
-| Admission and limits | `MAX_UPLOAD_SIZE`, `MAX_REQUEST_BODY_BYTES`, `MAX_TEXTS_PER_REQUEST`, `MAX_PENDING_DOCUMENTS`, `PIPELINE_*`, `MAX_UNACKED_MANUAL_RETRIES`, `SCAN_ENQUEUE_BATCH_SIZE` | §8.7 |
+| Admission and limits | `MAX_UPLOAD_SIZE`, `MAX_REQUEST_BODY_BYTES`, `MAX_TEXTS_PER_REQUEST`, `MAX_DOCUMENT_TEXT_BYTES`, `MAX_PENDING_DOCUMENTS`, `PIPELINE_*`, `MAX_UNACKED_MANUAL_RETRIES`, `SCAN_ENQUEUE_BATCH_SIZE` | §8.7 |
 | Query-time (not chunking) | `ENABLE_CONTENT_HEADINGS` — appends each chunk's heading path when assembling the answer context; it does not change chunk boundaries or stored chunk text | [LightRAG Server](./LightRAG-API-Server.md) |
 | Offline / tokenizer | `TIKTOKEN_CACHE_DIR` | [OfflineDeployment.md](./OfflineDeployment.md) |
