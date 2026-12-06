@@ -73,12 +73,12 @@ def test_image_over_its_cpu_budget_is_refused_and_the_child_keeps_serving(
         return spawned[-1]
 
     monkeypatch.setattr(svg_budget.subprocess, "Popen", popen)
-    rasterizer, refusals = _rasterizer(max_cpu_seconds=1)
+    rasterizer, refusals = _rasterizer(max_cpu_seconds=0.3)
     with rasterizer:
         assert rasterizer.render(_nested_use_svg()) is None
         assert refusals == ["refused"]
         # Stopped at its own allowance, not at the end of the render.
-        assert 1 <= rasterizer.cpu_used < 3
+        assert 0.3 <= rasterizer.cpu_used < 2
         png = rasterizer.render(_PLAIN_SVG)
     assert png is not None and png.startswith(b"\x89PNG")
     assert len(spawned) == 1
@@ -104,26 +104,37 @@ def test_document_budget_caps_each_request_and_then_refuses_without_rendering():
 
 
 @pytest.mark.parametrize(
-    "worker_source",
+    ("worker_source", "wall_clock_factor", "reason"),
     [
         pytest.param(
             "import sys, time\nsys.stdin.buffer.readline()\ntime.sleep(60)\n",
+            # A 50 ms deadline: the kill path, without a real wait worth noting.
+            0.05,
+            "did not finish within",
             id="hangs",
         ),
         pytest.param(
             "import sys\nsys.stdin.buffer.readline()\nsys.stdin.buffer.readline()\n",
+            # A deadline the child's exit always beats, so death is what stops it.
+            30,
+            "rendering process stopped",
             id="dies-mid-request",
         ),
     ],
 )
 def test_child_that_never_answers_is_stopped_and_charged(
-    tmp_path, monkeypatch, worker_source
+    tmp_path,
+    monkeypatch,
+    lightrag_log_records,
+    worker_source,
+    wall_clock_factor,
+    reason,
 ):
     script = tmp_path / "fake_worker.py"
     script.write_text(worker_source, encoding="utf-8")
     monkeypatch.setattr(svg_budget, "_WORKER_PATH", str(script))
-    monkeypatch.setattr(svg_budget, "_WALL_CLOCK_FACTOR", 1)
-    monkeypatch.setattr(svg_budget, "_WALL_CLOCK_SLACK_SECONDS", 0.5)
+    monkeypatch.setattr(svg_budget, "_WALL_CLOCK_FACTOR", wall_clock_factor)
+    monkeypatch.setattr(svg_budget, "_WALL_CLOCK_SLACK_SECONDS", 0)
     rasterizer, refusals = _rasterizer(max_cpu_seconds=1)
 
     assert rasterizer.render(_PLAIN_SVG) is None
@@ -131,10 +142,26 @@ def test_child_that_never_answers_is_stopped_and_charged(
     # What the child used is unknown, so its whole allowance is charged.
     assert rasterizer.cpu_used == 1
     assert rasterizer._proc is None
+    messages = [record.getMessage() for record in lightrag_log_records]
+    assert any(reason in message for message in messages), messages
+
+
+class _SignallingCondition(threading.Condition):
+    """A Condition that reports when a thread starts waiting on it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.waiting = threading.Event()
+
+    def wait(self, timeout=None):
+        self.waiting.set()
+        return super().wait(timeout)
 
 
 def test_rendering_holds_the_shared_child_slot(monkeypatch):
     monkeypatch.setenv("MAX_PARALLEL_PARSE_NATIVE", "1")
+    condition = _SignallingCondition()
+    monkeypatch.setattr(child_slots, "_slot_available", condition)
     rasterizer, _ = _rasterizer()
     rendered = threading.Event()
 
@@ -147,7 +174,9 @@ def test_rendering_holds_the_shared_child_slot(monkeypatch):
     with child_slots.child_slot():
         worker = threading.Thread(target=lambda: results.append(rasterizer.render(b"")))
         worker.start()
-        assert not rendered.wait(0.3)
+        # The render is queued behind the held slot, not running beside it.
+        assert condition.waiting.wait(timeout=10)
+        assert not rendered.is_set()
     worker.join(timeout=10)
     assert rendered.is_set()
     assert results == [b"\x89PNG"]
