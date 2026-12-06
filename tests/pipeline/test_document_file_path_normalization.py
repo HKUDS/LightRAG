@@ -90,10 +90,12 @@ class _FakeKeyedLock:
 def _patch_custom_chunk_saga(monkeypatch, rag):
     """Wire a bare LightRAG for the #3400 Phase-3 custom-chunk saga: a
     doc_status store for the journal, a flushable llm_response_cache for the
-    staging barrier, and a stubbed per-document keyed lock (the real one
-    needs initialized shared storage)."""
+    staging barrier, a stubbed per-document keyed lock (the real one
+    needs initialized shared storage), and the ``chunk_token_size`` that
+    ``__post_init__`` always resolves to an int (the full_docs row stores it)."""
     import lightrag.lightrag as lightrag_module
 
+    rag.chunk_token_size = 1200
     rag.doc_status = CaptureKV()
     rag.llm_response_cache = CaptureKV()
     monkeypatch.setattr(
