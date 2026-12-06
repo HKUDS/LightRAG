@@ -335,25 +335,20 @@ class LightRAGClient:
     async def get_pipeline_status(self) -> dict[str, Any]:
         return await self._request("GET", "/documents/pipeline_status")
 
+    async def get_supported_file_types(self) -> dict[str, Any]:
+        return await self._request("GET", "/documents/supported_file_types")
+
     async def status(self) -> dict[str, Any]:
-        """Fetch server health, document counts, and pipeline state together."""
+        """Fetch ``/health``, status counts and pipeline status together, unchanged.
+
+        ``lightrag_cli.views.status_view`` turns the result into a summary.
+        """
         health, counts, pipeline = await asyncio.gather(
             self.health(),
             self.get_status_counts(),
             self.get_pipeline_status(),
         )
-        return {
-            "health": health,
-            "document_status_counts": counts.get("status_counts", counts),
-            "pipeline": {
-                "busy": pipeline.get("busy"),
-                "job_name": pipeline.get("job_name"),
-                "docs": pipeline.get("docs"),
-                "cur_batch": pipeline.get("cur_batch"),
-                "batchs": pipeline.get("batchs"),
-                "latest_message": pipeline.get("latest_message"),
-            },
-        }
+        return {"health": health, "status_counts": counts, "pipeline": pipeline}
 
     async def query(
         self,

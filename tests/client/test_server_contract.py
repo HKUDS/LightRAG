@@ -12,6 +12,7 @@ import pytest
 
 import lightrag_cli
 from lightrag.base import DocStatus
+from lightrag_cli.views import ACTIVE_DOC_STATUSES
 from lightrag_cli.client import (
     DOC_STATUSES,
     QUERY_MODES,
@@ -40,6 +41,11 @@ def test_client_enums_match_server_models(monkeypatch):
     assert _DELIBERATELY_EXCLUDED_DOC_STATUSES <= server_doc_statuses
     assert (
         set(DOC_STATUSES) == server_doc_statuses - _DELIBERATELY_EXCLUDED_DOC_STATUSES
+    )
+    # Every status is either still moving (a --wait keeps polling) or settled:
+    # a status added to DocStatus must be classified here.
+    assert set(ACTIVE_DOC_STATUSES) | {"processed", "failed", "deleting"} == set(
+        DOC_STATUSES
     )
 
     server_sort_fields = set(

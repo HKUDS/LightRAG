@@ -7,10 +7,12 @@
 - **One server per workspace:** Per [ServerInstanceContract.md](design/ServerInstanceContract.md), each `lightrag-server` instance serves a single workspace. Target a specific workspace by pointing `--url` (or `LIGHTRAG_URL`) at the corresponding server instance.
 - **Authentication:** Pass the server's API key via `--api-key` or `LIGHTRAG_API_KEY` (sent as `X-API-Key`). Static JWTs expire after `TOKEN_EXPIRE_HOURS` and are intentionally not used as long-lived client credentials. Note that `lightrag-server` accepts `X-API-Key` only when `LIGHTRAG_API_KEY` is configured on the server; an instance protected solely by `AUTH_ACCOUNTS` cannot be used from the CLI until `LIGHTRAG_API_KEY` is also set (a client-side login flow is not planned).
 - **Client-only isolation:** `lightrag_cli` depends only on the Python standard library and `aiohttp` and never imports the `lightrag` package or FastAPI. It is currently shipped inside `lightrag-hku`; it is planned to be published on its own as `lightrag-cli`, so the CLI can be installed without the server stack (see RFC [#4947](https://github.com/HKUDS/LightRAG/issues/4947)).
-- **Composable JSON output and exit codes:** Every command writes one JSON document to `stdout` and errors to `stderr`, making it easy to pipe into `jq`, scripts, CI jobs, or shell-capable coding agents. Destructive operations (`delete`, `clear`) are intentionally omitted.
+- **Composable JSON output and exit codes:** Every command writes one JSON document to `stdout` and errors to `stderr`, making it easy to pipe into `jq`, scripts, CI jobs, or shell-capable coding agents. Destructive operations (`delete`, `clear`) are not included yet; they are planned behind `--yes` (RFC [#4947](https://github.com/HKUDS/LightRAG/issues/4947)).
   - `0` — Success.
   - `1` — Upstream API or connection error, or partial failure during multi-file `documents upload` (for multi-file uploads, every file's outcome—including `track_id`s of succeeded uploads and `error` messages of failed ones—is printed to `stdout` so callers know which files to retry).
+  - `1` is also returned when a `--wait` ends on a failure: `documents status --wait` when any tracked document failed, `pipeline --wait` when the pipeline reports a recovery fence (`recovery.required`).
   - `2` — Local configuration or input validation error rejected before any request is sent (for multi-file uploads, all paths are validated locally before the first upload begins).
+  - `3` — A `--wait` gave up at `--wait-timeout`. The last state is still printed on `stdout`, so a caller can tell how far it got.
 
 ## CLI Usage
 
@@ -18,8 +20,11 @@
 export LIGHTRAG_URL="http://127.0.0.1:9621"
 export LIGHTRAG_API_KEY="your-api-key"
 
-# Server health, document counts, and pipeline state
+# Server versions, models, storages, document counts, and pipeline state
 lightrag status
+
+# Pipeline progress, with the last 20 history messages
+lightrag pipeline --history 20
 
 # Synthesized answer with references
 lightrag query "How does LightRAG build the knowledge graph?" --mode mix --top-k 20
@@ -37,7 +42,36 @@ lightrag documents insert-text "Architecture notes..." --file-source notes.md
 cat notes.md | lightrag documents insert-text - --file-source notes.md
 lightrag documents upload ./docs/paper.pdf
 lightrag documents status "<track_id>"
+
+# Block until an upload is processed (exit 1 if a document failed, 3 on timeout)
+track=$(lightrag documents upload ./docs/paper.pdf | jq -r '.results[0].response.track_id')
+lightrag documents status "$track" --wait --interval 5 --wait-timeout 1800
+
+# Block until the pipeline is idle
+lightrag pipeline --wait
+
+# Failed documents with their error messages, and the accepted file types
+lightrag documents failed --page-size 50
+lightrag documents types
 ```
+
+### Compact views and `--full`
+
+`status`, `pipeline`, `documents status` and `documents failed` print a compact view by default and the server's raw response with `--full`:
+
+- `status` — `server` (status, `core_version`, `api_version`, `client_version`, `auth_mode`, `authenticated`, `workspace`), `models` (`binding/model` for the LLM, the embedding and, when enabled, the reranker), `storage`, `documents` (counts per status) and `pipeline`. `/health` returns the server's configuration only to authenticated callers; without it `authenticated` is `false` and `models`, `storage` and `workspace` are `null`.
+- `pipeline` — `busy`, the job name and start, `progress` (`cur_batch`, `batchs`, `docs`), `latest_message`, the fields that refuse or delay an enqueue (`scanning`, `scanning_exclusive`, `destructive_busy`, `pending_enqueues`, `cancellation_requested`) and `recovery`. The history (up to 1000 messages on the server) is left out unless `--history N` asks for its last N messages.
+- `documents status` — the per-status `status_summary`, `finished`, and the failed documents with `error_msg`; document content is left out.
+- `documents failed` — the total number of failed documents and one page of them (`--page`, `--page-size`, 10 to 200) with `error_msg`.
+
+`--compact` is independent: it only prints the JSON on one line.
+
+### Waiting with `--wait`
+
+`documents status --wait` and `pipeline --wait` poll every `--interval` seconds (default 5) and print a progress line per poll on `stderr`; `stdout` gets only the final state. `--wait-timeout` bounds the wait (default: no limit); the global `--timeout` is the per-request HTTP timeout. `--interval` and `--wait-timeout` without `--wait` are rejected with exit 2.
+
+- `documents status --wait` returns when the track has documents and none is `pending`, `parsing`, `analyzing` or `processing`. A track with no documents yet counts as unfinished, because an upload is enqueued in the background after the request returns.
+- `pipeline --wait` returns when it sees the pipeline idle (not `busy`, not `scanning`, not `destructive_busy`, no `pending_enqueues`) on two consecutive polls, so the short idle gap between an enqueue and the start of processing does not end it. It returns at once with exit 1 when the server reports a recovery fence, which needs an operator.
 
 `documents insert-text` requires `--file-source`: the server rejects text without a source label, which becomes the document's file path. Text piped through `-` is read as UTF-8 regardless of the locale.
 

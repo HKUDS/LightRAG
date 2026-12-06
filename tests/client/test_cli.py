@@ -13,6 +13,7 @@ from aiohttp.test_utils import TestServer
 import pytest
 
 import lightrag_cli
+from lightrag_cli import views
 from lightrag_cli.cli import (
     _emit_json,
     build_parser,
@@ -35,10 +36,26 @@ class _RecordingClient:
     def __init__(self) -> None:
         self.calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
         self.upload_errors: dict[str, Exception] = {}
+        # Successive poll answers for the --wait tests (the last one repeats).
+        self.pipeline_states: list[dict[str, Any]] = [{"busy": False}]
+        self.track_states: list[dict[str, Any]] = []
 
     async def status(self) -> dict[str, Any]:
         self.calls.append(("status", (), {}))
-        return {"health": {"status": "healthy"}}
+        return {
+            "health": {"status": "healthy", "core_version": "1.0.0"},
+            "status_counts": {"status_counts": {"processed": 3}},
+            "pipeline": {"busy": False, "job_name": "idle job"},
+        }
+
+    async def get_pipeline_status(self) -> dict[str, Any]:
+        self.calls.append(("get_pipeline_status", (), {}))
+        state = self.pipeline_states
+        return state.pop(0) if len(state) > 1 else state[0]
+
+    async def get_supported_file_types(self) -> dict[str, Any]:
+        self.calls.append(("get_supported_file_types", (), {}))
+        return {"supported_extensions": [".pdf"], "engines": {}}
 
     async def query(self, query: str, **kwargs: Any) -> dict[str, Any]:
         self.calls.append(("query", (query,), kwargs))
@@ -58,11 +75,17 @@ class _RecordingClient:
 
     async def list_documents(self, **kwargs: Any) -> dict[str, Any]:
         self.calls.append(("list_documents", (), kwargs))
-        return {"documents": []}
+        return {
+            "documents": [{"id": "d1", "status": "failed", "error_msg": "boom"}],
+            "pagination": {"total_count": 7},
+        }
 
     async def get_track_status(self, track_id: str) -> dict[str, Any]:
         self.calls.append(("get_track_status", (track_id,), {}))
-        return {"track_id": track_id}
+        if not self.track_states:
+            return {"track_id": track_id, "status_summary": {"processed": 1}}
+        state = self.track_states
+        return state.pop(0) if len(state) > 1 else state[0]
 
     async def insert_text(self, text: str, **kwargs: Any) -> dict[str, Any]:
         self.calls.append(("insert_text", (text,), kwargs))
@@ -197,6 +220,20 @@ class _RecordingClient:
             ("hello",),
             {"file_source": "doc.txt"},
         ),
+        (["pipeline"], "get_pipeline_status", (), {}),
+        (["documents", "types"], "get_supported_file_types", (), {}),
+        (
+            ["documents", "failed"],
+            "list_documents",
+            (),
+            {"status_filters": ["failed"]},
+        ),
+        (
+            ["documents", "failed", "--page", "3", "--page-size", "15"],
+            "list_documents",
+            (),
+            {"status_filters": ["failed"], "page": 3, "page_size": 15},
+        ),
     ],
 )
 async def test_cli_dispatch_forwards_exact_arguments(
@@ -211,6 +248,130 @@ async def test_cli_dispatch_forwards_exact_arguments(
     outcome = await dispatch_command(fake, args)  # type: ignore[arg-type]
     assert outcome.exit_code == 0
     assert fake.calls == [(expected_method, expected_args, expected_kwargs)]
+
+
+@pytest.mark.parametrize(
+    "argv,view",
+    [
+        (
+            ["status"],
+            lambda raw: views.status_view(
+                raw["health"],
+                raw["status_counts"],
+                raw["pipeline"],
+                client_version=lightrag_cli.__version__,
+            ),
+        ),
+        (
+            ["pipeline", "--history", "1"],
+            lambda raw: views.pipeline_view(raw, history=1),
+        ),
+        (["documents", "status", "t-9"], views.track_view),
+        (["documents", "failed"], views.failed_view),
+    ],
+)
+async def test_cli_status_commands_print_compact_view_or_raw_with_full(argv, view):
+    parser = build_parser()
+    fake = _RecordingClient()
+    fake.pipeline_states = [{"busy": True, "history_messages": ["a", "b"]}]
+    compact = await dispatch_command(fake, parser.parse_args(argv))  # type: ignore[arg-type]
+    full = await dispatch_command(fake, parser.parse_args([*argv, "--full"]))  # type: ignore[arg-type]
+    assert compact.payload == view(full.payload)
+    assert compact.payload != full.payload
+
+
+def _busy(job: str = "job") -> dict[str, Any]:
+    return {"busy": True, "job_name": job, "cur_batch": 1, "batchs": 2}
+
+
+_IDLE: dict[str, Any] = {"busy": False, "scanning": False, "pending_enqueues": 0}
+_FENCED: dict[str, Any] = {**_busy(), "recovery_required": True}
+
+
+def _track(**summary: int) -> dict[str, Any]:
+    return {"track_id": "t-1", "status_summary": summary, "documents": []}
+
+
+@pytest.mark.parametrize(
+    "argv,states,expected_exit,expected_polls",
+    [
+        # Idle must hold on two consecutive polls: the idle blip between two
+        # busy states does not end the wait.
+        (["pipeline"], [_busy(), _IDLE, _busy(), _IDLE, _IDLE], 0, 5),
+        # A fence does not clear by itself: stop at once with exit 1.
+        (["pipeline"], [_busy(), _FENCED, _IDLE], 1, 2),
+        # Polls at t=0, 2, 4; the next would land past the 5 s timeout.
+        (["pipeline", "--wait-timeout", "5"], [_busy()], 3, 3),
+        # An empty track (enqueue still in flight) is not finished.
+        (
+            ["documents", "status", "t-1"],
+            [_track(), _track(processing=2), _track(processed=2)],
+            0,
+            3,
+        ),
+        (["documents", "status", "t-1"], [_track(processed=1, failed=1)], 1, 1),
+        (
+            ["documents", "status", "t-1", "--wait-timeout", "5"],
+            [_track(parsing=1)],
+            3,
+            3,
+        ),
+    ],
+)
+async def test_cli_wait_polls_until_done_failed_or_timeout(
+    argv, states, expected_exit, expected_polls
+):
+    fake = _RecordingClient()
+    if argv[0] == "pipeline":
+        fake.pipeline_states = list(states)
+    else:
+        fake.track_states = list(states)
+    now = [0.0]
+    slept: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        slept.append(seconds)
+        now[0] += seconds
+
+    err = io.StringIO()
+    args = build_parser().parse_args([*argv, "--wait", "--interval", "2"])
+    outcome = await dispatch_command(
+        fake,  # type: ignore[arg-type]
+        args,
+        stderr=err,
+        sleep=fake_sleep,
+        clock=lambda: now[0],
+    )
+    assert outcome.exit_code == expected_exit
+    assert len(fake.calls) == expected_polls
+    assert slept == [2.0] * (expected_polls - 1)
+    # One progress line per poll goes to stderr (stdout gets only the result).
+    reported = [
+        line
+        for line in err.getvalue().splitlines()
+        if line.startswith(("lightrag: pipeline", "lightrag: track"))
+    ]
+    assert len(reported) == expected_polls
+
+
+@pytest.mark.parametrize(
+    "argv,match",
+    [
+        (["pipeline", "--interval", "2"], "need --wait"),
+        (["pipeline", "--wait-timeout", "2"], "need --wait"),
+        (["pipeline", "--wait", "--interval", "0"], "--interval"),
+        (
+            ["documents", "status", "t", "--wait", "--wait-timeout", "-1"],
+            "--wait-timeout",
+        ),
+        (["pipeline", "--history", "0"], "--history"),
+    ],
+)
+async def test_cli_wait_and_history_flags_are_checked_before_sending(argv, match):
+    fake = _RecordingClient()
+    with pytest.raises(LightRAGValidationError, match=match):
+        await dispatch_command(fake, build_parser().parse_args(argv))  # type: ignore[arg-type]
+    assert fake.calls == []
 
 
 async def test_cli_insert_text_stdin_and_multi_file_upload(tmp_path: Path):

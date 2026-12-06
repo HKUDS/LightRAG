@@ -14,7 +14,8 @@ from dataclasses import dataclass
 import json
 import os
 import sys
-from typing import Any, Mapping, Sequence, TextIO
+import time
+from typing import Any, Awaitable, Callable, Mapping, Sequence, TextIO
 
 from lightrag_cli._version import __version__
 from lightrag_cli.client import (
@@ -33,6 +34,11 @@ from lightrag_cli.client import (
     LightRAGValidationError,
     validate_upload_path,
 )
+from lightrag_cli import views
+
+# A ``--wait`` that ran out of time; the last state observed is still printed.
+EXIT_WAIT_TIMEOUT = 3
+DEFAULT_WAIT_INTERVAL_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
@@ -101,10 +107,26 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     # status
-    subparsers.add_parser(
+    p_status = subparsers.add_parser(
         "status",
-        help="Show server health, document status counts, and pipeline state",
+        help="Summarize server version, models, storage, document counts and pipeline",
     )
+    _add_full_flag(p_status)
+
+    # pipeline
+    p_pipe = subparsers.add_parser(
+        "pipeline",
+        help="Show what the indexing pipeline is doing and what blocks an enqueue",
+    )
+    p_pipe.add_argument(
+        "--history",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Include the last N pipeline history messages",
+    )
+    _add_full_flag(p_pipe)
+    _add_wait_flags(p_pipe, "until the pipeline is idle (exit 1 if it is fenced)")
 
     # query
     p_query = subparsers.add_parser(
@@ -207,6 +229,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_dstatus = docs_sub.add_parser("status", help="Track ingestion status by track_id")
     p_dstatus.add_argument("track_id", help="Tracking ID returned by insert/upload")
+    _add_full_flag(p_dstatus)
+    _add_wait_flags(
+        p_dstatus, "until every document is processed or failed (exit 1 if any failed)"
+    )
+
+    p_dfailed = docs_sub.add_parser(
+        "failed", help="List failed documents with their error messages"
+    )
+    p_dfailed.add_argument("--page", type=int, default=None)
+    p_dfailed.add_argument("--page-size", type=int, default=None)
+    _add_full_flag(p_dfailed)
+
+    docs_sub.add_parser(
+        "types", help="Show the file types and parser engines the server accepts"
+    )
 
     p_dtext = docs_sub.add_parser(
         "insert-text",
@@ -230,6 +267,33 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     return parser
+
+
+def _add_full_flag(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--full",
+        action="store_true",
+        help="Print the server's raw response instead of the compact view",
+    )
+
+
+def _add_wait_flags(parser: argparse.ArgumentParser, what: str) -> None:
+    parser.add_argument("--wait", action="store_true", help=f"Poll {what}")
+    parser.add_argument(
+        "--interval",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help=f"Seconds between polls (default {DEFAULT_WAIT_INTERVAL_SECONDS:g})",
+    )
+    parser.add_argument(
+        "--wait-timeout",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help=f"Give up after this many seconds with exit {EXIT_WAIT_TIMEOUT} "
+        "(default: no limit)",
+    )
 
 
 def resolve_client_config(
@@ -258,16 +322,152 @@ def resolve_client_config(
     )
 
 
+Sleep = Callable[[float], Awaitable[Any]]
+Clock = Callable[[], float]
+
+
+@dataclass(frozen=True)
+class _WaitPlan:
+    interval: float
+    deadline: float | None
+
+
+def _wait_plan(args: argparse.Namespace, clock: Clock) -> _WaitPlan | None:
+    """Validate the wait flags before anything is sent; ``None`` = no wait."""
+    if not getattr(args, "wait", False):
+        if args.interval is not None or args.wait_timeout is not None:
+            raise LightRAGValidationError("--interval and --wait-timeout need --wait")
+        return None
+    interval = DEFAULT_WAIT_INTERVAL_SECONDS if args.interval is None else args.interval
+    if not interval > 0:
+        raise LightRAGValidationError("--interval must be > 0")
+    if args.wait_timeout is not None and not args.wait_timeout > 0:
+        raise LightRAGValidationError("--wait-timeout must be > 0")
+    deadline = None if args.wait_timeout is None else clock() + args.wait_timeout
+    return _WaitPlan(interval=interval, deadline=deadline)
+
+
+def _progress(stream: TextIO, line: str) -> None:
+    print(f"lightrag: {line}", file=stream, flush=True)
+
+
+def _pipeline_line(raw: Mapping[str, Any]) -> str:
+    if views.pipeline_is_idle(raw):
+        return "pipeline idle"
+    gates = [k for k in ("scanning", "destructive_busy") if raw.get(k)] + (
+        ["pending_enqueues"] if (raw.get("pending_enqueues") or 0) > 0 else []
+    )
+    batch = f"batch {raw.get('cur_batch')}/{raw.get('batchs')}"
+    extra = f" [{', '.join(gates)}]" if gates else ""
+    return (
+        f"pipeline busy: {raw.get('job_name')} {batch}{extra}: "
+        f"{raw.get('latest_message') or ''}"
+    ).rstrip(": ")
+
+
+def _track_line(raw: Mapping[str, Any]) -> str:
+    summary = raw.get("status_summary") or {}
+    counts = (
+        ", ".join(f"{k} {v}" for k, v in sorted(summary.items())) or "no documents yet"
+    )
+    return f"track {raw.get('track_id')}: {counts}"
+
+
+async def _pipeline_command(
+    client: LightRAGClient,
+    args: argparse.Namespace,
+    plan: _WaitPlan | None,
+    *,
+    stderr: TextIO,
+    sleep: Sleep,
+    clock: Clock,
+) -> DispatchOutcome:
+    def render(raw: Mapping[str, Any]) -> Any:
+        return raw if args.full else views.pipeline_view(raw, history=args.history)
+
+    raw = await client.get_pipeline_status()
+    if plan is None:
+        return DispatchOutcome(render(raw))
+    idle_seen = False
+    while True:
+        _progress(stderr, _pipeline_line(raw))
+        if views.pipeline_is_fenced(raw):
+            _progress(stderr, "workspace is fenced pending recovery; not waiting")
+            return DispatchOutcome(render(raw), exit_code=1)
+        if views.pipeline_is_idle(raw):
+            # An enqueue can leave the pipeline idle for a moment before
+            # processing starts: idle must hold on two consecutive polls.
+            if idle_seen:
+                return DispatchOutcome(render(raw))
+            idle_seen = True
+        else:
+            idle_seen = False
+        if plan.deadline is not None and clock() + plan.interval > plan.deadline:
+            _progress(stderr, "gave up waiting (--wait-timeout)")
+            return DispatchOutcome(render(raw), exit_code=EXIT_WAIT_TIMEOUT)
+        await sleep(plan.interval)
+        raw = await client.get_pipeline_status()
+
+
+async def _track_command(
+    client: LightRAGClient,
+    args: argparse.Namespace,
+    plan: _WaitPlan | None,
+    *,
+    stderr: TextIO,
+    sleep: Sleep,
+    clock: Clock,
+) -> DispatchOutcome:
+    def render(raw: Mapping[str, Any]) -> Any:
+        return raw if args.full else views.track_view(raw)
+
+    raw = await client.get_track_status(args.track_id)
+    if plan is None:
+        return DispatchOutcome(render(raw))
+    while True:
+        _progress(stderr, _track_line(raw))
+        if views.track_is_finished(raw):
+            failed = views.track_has_failures(raw)
+            return DispatchOutcome(render(raw), exit_code=1 if failed else 0)
+        if plan.deadline is not None and clock() + plan.interval > plan.deadline:
+            _progress(stderr, "gave up waiting (--wait-timeout)")
+            return DispatchOutcome(render(raw), exit_code=EXIT_WAIT_TIMEOUT)
+        await sleep(plan.interval)
+        raw = await client.get_track_status(args.track_id)
+
+
 async def dispatch_command(
     client: LightRAGClient,
     args: argparse.Namespace,
     *,
     stdin: TextIO | None = None,
+    stderr: TextIO | None = None,
+    sleep: Sleep = asyncio.sleep,
+    clock: Clock = time.monotonic,
 ) -> DispatchOutcome:
     """Execute the parsed CLI subcommand against ``client``."""
     cmd = args.command
+    err = stderr or sys.stderr
     if cmd == "status":
-        return DispatchOutcome(await client.status())
+        raw = await client.status()
+        if args.full:
+            return DispatchOutcome(raw)
+        return DispatchOutcome(
+            views.status_view(
+                raw["health"],
+                raw["status_counts"],
+                raw["pipeline"],
+                client_version=__version__,
+            )
+        )
+
+    if cmd == "pipeline":
+        if args.history is not None and args.history < 1:
+            raise LightRAGValidationError("--history must be >= 1")
+        plan = _wait_plan(args, clock)
+        return await _pipeline_command(
+            client, args, plan, stderr=err, sleep=sleep, clock=clock
+        )
 
     if cmd == "query":
         kwargs = _omit_none(
@@ -327,7 +527,16 @@ async def dispatch_command(
             )
             return DispatchOutcome(await client.list_documents(**kwargs))
         if sub == "status":
-            return DispatchOutcome(await client.get_track_status(args.track_id))
+            plan = _wait_plan(args, clock)
+            return await _track_command(
+                client, args, plan, stderr=err, sleep=sleep, clock=clock
+            )
+        if sub == "failed":
+            kwargs = _omit_none(page=args.page, page_size=args.page_size)
+            raw = await client.list_documents(status_filters=["failed"], **kwargs)
+            return DispatchOutcome(raw if args.full else views.failed_view(raw))
+        if sub == "types":
+            return DispatchOutcome(await client.get_supported_file_types())
         if sub == "insert-text":
             text = (
                 _read_stdin_text(stdin or sys.stdin) if args.text == "-" else args.text

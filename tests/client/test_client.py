@@ -163,6 +163,15 @@ def test_client_config_normalizes_and_hides_api_key():
             None,
         ),
         (
+            "get_supported_file_types",
+            (),
+            {},
+            "GET",
+            "/api/documents/supported_file_types",
+            {},
+            None,
+        ),
+        (
             "get_knowledge_graph",
             ("LightRAG",),
             {},
@@ -320,7 +329,7 @@ async def test_client_upload_file_track_status_and_status_aggregation(tmp_path: 
                 "cur_batch": 1,
                 "batchs": 2,
                 "latest_message": "parsing",
-                "history_messages": ["ignored"],
+                "history_messages": ["kept"],
             }
         )
 
@@ -347,10 +356,12 @@ async def test_client_upload_file_track_status_and_status_aggregation(tmp_path: 
             track = await client.get_track_status("job/1 2?x=3")
             assert track["track_id"] == "job/1 2?x=3"
 
+            # The three responses come back unchanged; summarizing them is
+            # the job of lightrag_cli.views.
             summary = await client.status()
             assert summary == {
                 "health": {"status": "healthy"},
-                "document_status_counts": {"processed": 4, "parsing": 1},
+                "status_counts": {"status_counts": {"processed": 4, "parsing": 1}},
                 "pipeline": {
                     "busy": True,
                     "job_name": "indexing",
@@ -358,6 +369,7 @@ async def test_client_upload_file_track_status_and_status_aggregation(tmp_path: 
                     "cur_batch": 1,
                     "batchs": 2,
                     "latest_message": "parsing",
+                    "history_messages": ["kept"],
                 },
             }
 
