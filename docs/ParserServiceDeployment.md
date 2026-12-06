@@ -1,6 +1,6 @@
 # Parser Service Deployment
 
-MinerU and Docling are **external services**: LightRAG talks to them over HTTP and never runs their models in-process. You need this document only if you route files to the `mineru` or `docling` engine and want to host that service yourself instead of using a hosted endpoint.
+MinerU, Docling and PaddleOCR-VL are **external services**: LightRAG talks to them over HTTP and never runs their models in-process. You need this document only if you route files to the `mineru`, `docling` or `paddleocr_vl` engine and want to host that service yourself instead of using a hosted endpoint.
 
 Everything here is container-side configuration for those upstream projects. Nothing on this page is a LightRAG environment variable — for the LightRAG side (which engine handles which extension, endpoints, credentials, per-engine options) see [FileProcessingPipeline.md](./FileProcessingPipeline.md).
 
@@ -226,3 +226,33 @@ and preset settings.
 > than the HTTP upload. LightRAG names that requirement in the task-failure
 > message, including `DOCLING_SERVE_ALLOWED_VLM_PRESETS` when the serve host
 > restricts presets.
+
+## 3. Local Deployment of PaddleOCR-VL
+
+The `paddleocr_vl` engine posts each document to the `/layout-parsing` endpoint of a [PaddleOCR-VL](https://huggingface.co/PaddlePaddle/PaddleOCR-VL) service, which is PaddleX's basic serving of the `PaddleOCR-VL` pipeline. The pipeline runs a layout model plus the 0.9B vision-language model and returns, per page, typed blocks (titles, text, tables as HTML, formulas as LaTeX, pictures) in reading order.
+
+**GPU or CPU.** An NVIDIA GPU is much faster: use the official Docker images and vLLM / SGLang acceleration described in the [PaddleOCR-VL usage guide](https://www.paddleocr.ai/latest/version3.x/pipeline_usage/PaddleOCR-VL.html). The steps below run the service with the PaddlePaddle CPU build, which needs no GPU and is enough for testing and small volumes: on a laptop CPU (Intel i5-13420H) a PDF page takes about 3-4 minutes and the service peaks at about 8 GB of RAM.
+
+**1. Create an environment and install PaddlePaddle (CPU), PaddleOCR and the serving extra**
+
+```bash
+python3.12 -m venv paddleocr-vl && . paddleocr-vl/bin/activate
+pip install paddlepaddle==3.2.1 -i https://www.paddlepaddle.org.cn/packages/stable/cpu/
+pip install "paddleocr[doc-parser]"
+pip install "paddlex[serving]==$(python -c 'import paddlex; print(paddlex.__version__)')"
+```
+
+**2. Start the service**
+
+The pipeline configuration ships with PaddleX. `PaddleOCR-VL-1.6.yaml` selects the 1.6 model; the models (about 2 GB) are downloaded on the first start into `PADDLE_PDX_CACHE_HOME` (default `~/.paddlex`).
+
+```bash
+PIPELINE_DIR=$(python -c 'import os, paddlex; print(os.path.join(os.path.dirname(paddlex.__file__), "configs", "pipelines"))')
+paddlex --serve --pipeline "$PIPELINE_DIR/PaddleOCR-VL-1.6.yaml" --device cpu --host 0.0.0.0 --port 8080
+```
+
+Wait for `Uvicorn running on http://0.0.0.0:8080`.
+
+**3. Point LightRAG at it**
+
+The service is now at `http://<host>:8080`. The LightRAG side (the endpoint, the whole-document timeout to raise for long documents on a CPU, and which files go to `paddleocr_vl`) is configured as described in [FileProcessingPipeline.md](./FileProcessingPipeline.md) and the PaddleOCR-VL block of `env.example`. Each request carries a whole document, so the engine uses one parse worker by default, like MinerU and Docling; raise it only if your service handles requests in parallel.

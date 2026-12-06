@@ -2,7 +2,7 @@
 
 从版本 v1.5.0 （目前在dev分支）开始，LightRAG的文件处理流水线进行了重大的升级：
 
-* 支持多种文件内容抽引擎：legacy、native、mineru、docling
+* 支持多种文件内容抽引擎：legacy、native、mineru、docling、paddleocr_vl
 * 支持多种文本块分块方法：Fix、Recursive、Vector、Paragraph
 * 支持对个别文件关闭实体关系抽取
 
@@ -168,8 +168,9 @@ filename.[-OPTIONS].ext
   | `native` | 内置结构化抽取器，完全本地，不依赖外部服务 | `docx` / `md` / `textpack`，且希望不部署任何东西就用上 `P` 分块或模态分析 |
   | `mineru` | 外部 MinerU 服务 | PDF、扫描件，以及需要版面识别与 OCR 的 office / 图片格式 |
   | `docling` | 外部 docling-serve | MinerU 的替代方案；也是内置路径里唯一能出 LaTeX 公式的 |
+  | `paddleocr_vl` | 外部 PaddleOCR-VL 服务 | PDF 与页面图片（扫描件亦可）：由同一个视觉语言模型给出版面、表格、LaTeX 公式与图片，中文效果尤佳 |
 
-  只有 `native`、`mineru`、`docling` 会产出 sidecar，因此也只有它们能支撑 `i` / `t` / `e` 选项与 `P` 分块器。各引擎的能力、配置与部署见 [§3](#3-文件解析引擎)。
+  只有 `native`、`mineru`、`docling`、`paddleocr_vl` 会产出 sidecar，因此也只有它们能支撑 `i` / `t` / `e` 选项与 `P` 分块器。各引擎的能力、配置与部署见 [§3](#3-文件解析引擎)。
 - `OPTIONS` 是处理选项字符组合，例如 `iet`、`R!`、`P`。选项最终写入 `process_options`，由后续流水线阶段读取。
 - `ENGINE-OPTIONS` 中的连字符只用于分隔引擎和选项，不属于选项本身。
 - 仅指定处理选项时必须写成 `[-OPTIONS]`，例如 `[-!]`。无横线的 `[abc]` 会被严格解释为引擎名并报错，不会回退为选项串。
@@ -258,14 +259,14 @@ Server 部署可以通过 `CUSTOM_CHUNKER=<注册名>`（或 `--custom-chunker`�
 ### 2.7 校验、优先级与回退
 
 - 启动时会严格校验 `LIGHTRAG_PARSER`：未知内容提取引擎、错误后缀写法、显式使用不支持的后缀、外部引擎缺少 endpoint、处理选项中的非法字符都会导致启动失败。
-- **通配符规则匹配某后缀时**，引擎需通过两道可用性检查（见 `parser_routing._engine_is_usable`）：(a) 该引擎能力表支持此后缀；(b) 若是外部引擎（`mineru` / `docling`），对应 endpoint/token 环境变量已配置。任一检查不过，本规则跳过，继续匹配下一条规则。例如 `*:mineru;html:docling` 中：MinerU 不支持 `html` 后缀（条件 a 不过），`html` 继续命中 `docling`；如果 `MINERU_API_MODE=local` 但未设置 `MINERU_LOCAL_ENDPOINT`，所有 PDF 也会跳过 `*:mineru` 落到下一条规则（条件 b 不过）。这一行为对 `LIGHTRAG_PARSER` 规则匹配和文件名 hint 引擎选择都生效。
+- **通配符规则匹配某后缀时**，引擎需通过两道可用性检查（见 `parser_routing._engine_is_usable`）：(a) 该引擎能力表支持此后缀；(b) 若是外部引擎（`mineru` / `docling` / `paddleocr_vl`），对应 endpoint/token 环境变量已配置。任一检查不过，本规则跳过，继续匹配下一条规则。例如 `*:mineru;html:docling` 中：MinerU 不支持 `html` 后缀（条件 a 不过），`html` 继续命中 `docling`；如果 `MINERU_API_MODE=local` 但未设置 `MINERU_LOCAL_ENDPOINT`，所有 PDF 也会跳过 `*:mineru` 落到下一条规则（条件 b 不过）。这一行为对 `LIGHTRAG_PARSER` 规则匹配和文件名 hint 引擎选择都生效。
 - 文件名 hint 的优先级高于 `LIGHTRAG_PARSER`。如果 hint 指定的引擎不支持该后缀，系统会回退到默认规则继续选择可用引擎。
 - 如果文件名 hint 提供了非空选项串，则以 hint 为准；否则使用 `LIGHTRAG_PARSER` 规则中匹配项的默认选项；都没有则使用全部默认。
 - 如果所有规则都不可用，文件内容提取方式会回退到 `legacy`；如果 `legacy` 也不支持对应的文件后缀，会向系统添加一个错误条目，上传文件保留在 `INPUT` 目录。
 - F/R/V/P/C 至多出现一个；同一选项重复时只生效一次但不报错。
 - 大小写敏感：分块选项 F/R/V/P/C 必须大写；其它选项 i/t/e 小写。
 - 中括号内出现非法字符时，整个 hint 失效，引擎按默认规则解析，选项按 `LIGHTRAG_PARSER` 默认或全部默认；同时落日志 warning。
-- `P` 对任何能产出 `.blocks.jsonl` sidecar 的引擎（`native` / `mineru` / `docling`）抽取出的结构化结果有效；对 `legacy` 路径或无 sidecar 的输出会自动降级到 `R` 并记录 warning。
+- `P` 对任何能产出 `.blocks.jsonl` sidecar 的引擎（`native` / `mineru` / `docling` / `paddleocr_vl`）抽取出的结构化结果有效；对 `legacy` 路径或无 sidecar 的输出会自动降级到 `R` 并记录 warning。
 - `C` 在有同步调用方的入口必须已经注入自定义回调。`/documents/upload` 会在写文件前同时检查文件名 hint 与命中的 `LIGHTRAG_PARSER` 规则；回调缺失时返回 422。目录扫描与重处理无法让调用方当场修正已持久化 selector，因此接受 C，每次处理告警一次并走 fixed-token fallback。
 
 ## 3. 文件解析引擎
@@ -278,12 +279,13 @@ Server 部署可以通过 `CUSTOM_CHUNKER=<注册名>`（或 `--custom-chunker`�
 | `native` | 内置智能结构化内容抽取器 | `docx` `md` `textpack` |
 | `mineru` | 外部 MinerU 内容提取引擎 | `pdf` `docx` `pptx` `xlsx` `png` `jpg` `jpeg` `jp2` `webp` `gif` `bmp`（可扩展，见 `MINERU_ADDITIONAL_SUFFIXES`） |
 | `docling` | 外部 Docling 内容提取引擎 | `pdf` `docx` `pptx` `xlsx` `md` `html` `xhtml` `png` `jpg` `jpeg` `tiff` `webp` `bmp`（可扩展，见 `DOCLING_ADDITIONAL_SUFFIXES`） |
+| `paddleocr_vl` | 外部 PaddleOCR-VL 内容提取引擎 | `pdf` `png` `jpg` `jpeg` `bmp` `tif` `tiff` `webp` |
 
-`mineru` 和 `docling` 是外部内容提取引擎，启用相关规则前必须先把服务跑起来，再在 LightRAG 配置对应 endpoint/token。
+`mineru`、`docling` 和 `paddleocr_vl` 是外部内容提取引擎，启用相关规则前必须先把服务跑起来，再在 LightRAG 配置对应 endpoint/token。
 
 两个外部引擎上表列的都是**基线**格式集 —— 即引擎开箱即可处理的格式。它们其余的输入格式（旧版 Office `doc` / `xls` / `ppt`，docling 还有 ODF、EPUB、AsciiDoc、LaTeX、CSV 等）取决于**服务侧而非 LightRAG 侧**安装的组件 —— 旧版 Office 转换需要服务侧装有 LibreOffice —— MinerU 还额外取决于当前的 `MINERU_API_MODE`。因此这些格式不全局对外声明：请用 `MINERU_ADDITIONAL_SUFFIXES` / `DOCLING_ADDITIONAL_SUFFIXES` 声明你自己的部署实际能处理哪些（见下文各引擎小节，以及 [env.example](https://github.com/HKUDS/LightRAG/blob/main/env.example) 里的 MinerU / Docling 配置块），再用 `LIGHTRAG_PARSER` 规则或文件名 hint 把这些后缀路由过去 —— 只声明后缀并不会让裸 `x.doc` 变成可上传。
 
-LightRAG 在本地会缓存 `mineru` 和 `docling` 引擎的解析结果。重复上传相同的文件通常不会重新调用引擎解析文档。如果需要删除解析缓存，必须在文档管理界面删除文件弹窗中点击“同时删除文件”选项。修改 `mineru` 和 `docling` 引擎的端点地址和有效提取参数也会导致缓存失效，下次上传相同文件的时候会重新调用引擎解析文件内容。
+LightRAG 在本地会缓存 `mineru`、`docling` 和 `paddleocr_vl` 引擎的解析结果。重复上传相同的文件通常不会重新调用引擎解析文档。如果需要删除解析缓存，必须在文档管理界面删除文件弹窗中点击“同时删除文件”选项。修改 `mineru`、`docling` 和 `paddleocr_vl` 引擎的端点地址和有效提取参数也会导致缓存失效，下次上传相同文件的时候会重新调用引擎解析文件内容。
 
 ### 3.2 使用 legacy 内容抽取器
 
@@ -292,7 +294,7 @@ LightRAG 在本地会缓存 `mineru` 和 `docling` 引擎的解析结果。重�
 - **它永不产出 sidecar。** 输出是 `parse_format=raw`，不存在 `drawings.json` / `tables.json` / `equations.json` 供分析阶段读取。因此 `i` / `t` / `e` 选项对 legacy 解析的文档完全无效，`P` 也会因为没有标题结构可切而退化为 `R`（§2.7）。
 - **它没有原始缓存目录**，所以 `LIGHTRAG_FORCE_REPARSE_*` 对它不适用（§3.7）。
 - **它唯一的配置项是 `PDF_DECRYPT_PASSWORD`**，用于打开受密码保护的 PDF。
-- **无文本层的扫描版 PDF 会硬失败**，而不是产出一个空文档。这类文件应改路由到能做 OCR 的 `mineru` 或 `docling`。
+- **无文本层的扫描版 PDF 会硬失败**，而不是产出一个空文档。这类文件应改路由到能做 OCR 的 `mineru`、`docling` 或 `paddleocr_vl`。
 
 ### 3.3 使用 Native 文件解析引擎
 
@@ -504,13 +506,14 @@ LIGHTRAG_PARSER=pdf:mineru(language=en);*:legacy-R                       # 规�
 
 ### 3.7 解析缓存与强制重解析
 
-`native`、`mineru`、`docling` 三个引擎各自在解析产物旁保留一份原始产物缓存，这样重新解析未变更的文件时不必重复昂贵的工作——一次外部服务往返，或一轮 markdown 外链图片下载。目录布局与失效规则见 §6.3；配置时需要知道的是：
+`native`、`mineru`、`docling`、`paddleocr_vl` 四个引擎各自在解析产物旁保留一份原始产物缓存，这样重新解析未变更的文件时不必重复昂贵的工作——一次外部服务往返，或一轮 markdown 外链图片下载。目录布局与失效规则见 §6.3；配置时需要知道的是：
 
 | 引擎 | 缓存目录 | 内容 | 强制重解析 |
 | --- | --- | --- | --- |
 | `native` | `<base>.native_raw/` | markdown / textpack 路径下载的外部图片 | `LIGHTRAG_FORCE_REPARSE_NATIVE=true` |
 | `mineru` | `<base>.mineru_raw/` | MinerU 服务返回的产物包 | `LIGHTRAG_FORCE_REPARSE_MINERU=true` |
 | `docling` | `<base>.docling_raw/` | docling-serve 返回的产物包 | `LIGHTRAG_FORCE_REPARSE_DOCLING=true` |
+| `paddleocr_vl` | `<base>.paddleocr_vl_raw/` | PaddleOCR-VL 服务返回的版面解析结果 | `LIGHTRAG_FORCE_REPARSE_PADDLEOCR_VL=true` |
 | `legacy` | — | 无缓存 | 不适用 |
 
 每个产物包都在 manifest 里记录引擎版本与生效参数签名，所以改服务端点、改抽取参数、或改 `MINERU_ENGINE_VERSION` / `DOCLING_ENGINE_VERSION` 本身就会让缓存失效。强制标志是为 manifest 察觉不到的那种情况准备的：**服务**变了而它的版本串没变。删除文档时勾选"同时删除文件"会把缓存目录连同 `.parsed/` 一并移除。
@@ -778,12 +781,12 @@ selector → 子字典映射：F → `fixed_token`，R → `recursive_character`
 | --- | --- |
 | `file_path` | 文件名 basename（不含目录），**保留用户提供的原始名（含中括号 hint）**，例如 `abc.[native-iet].docx` 原样写入。未提供有效来源时保存为 `unknown_source`。文件名 hint 不会被剥离，方便管理 UI 直接展示用户原本的命名意图。 |
 | `canonical_basename` | 去掉处理提示 hint 后的规范化 basename（例如 `abc.docx`）。文件名查重以此字段为索引 key，保证 `abc.docx` 与 `abc.[native-iet].docx` 视为同一逻辑文档。 |
-| `source_path` | 入队时提供的原始路径（仅当含目录分隔符或绝对路径时才写入），供 `native` / `mineru` / `docling` 解析器定位真实文件位置。 |
+| `source_path` | 入队时提供的原始路径（仅当含目录分隔符或绝对路径时才写入），供 `native` / `mineru` / `docling` / `paddleocr_vl` 解析器定位真实文件位置。 |
 | `parse_format` | 内容格式：`pending_parse`, `raw`, `lightrag`。 |
 | `content` | `raw` 时保存抽取文本；`pending_parse` 时为空字符串；`lightrag` 时存储以 `{{LRdoc}}` 开头的**完整合并文本**（拼接 `.blocks.jsonl` 中所有 `type=="content"` 行的 body 段），解析阶段的 reuse handler（`ReuseParser`）会剥离前缀后再交给 chunking_func，与 `raw` 走完全相同的代码路径。 |
 | `content_hash` | 跨文件名查重使用的内容指纹，计算规则见 §7.1。 |
 | `lightrag_document_path` | `parse_format=lightrag` 时保存结构化 LightRAG Document 的路径；新记录优先保存为相对 `INPUT_DIR` 的路径，例如 `__parsed__/report.docx.parsed/report.blocks.jsonl`。注意路径中的子目录与 blocks 文件名都使用规范化 basename（不含 hint）。 |
-| `parse_engine` | 实际完成抽取的引擎：`legacy`, `native`, `mineru`, `docling`。对于待抽取文件，也可暂存目标引擎。 |
+| `parse_engine` | 实际完成抽取的引擎：`legacy`, `native`, `mineru`, `docling`, `paddleocr_vl`。对于待抽取文件，也可暂存目标引擎。 |
 | `process_options` | 入队时记录的原始处理选项串（不含引擎名和分隔 `-`），例如 `"iet"`、`"R!"`、`"C"`、`""`。下游各阶段以此字段为权威源，决定是否启用图像/表格/公式分析（`i/t/e`）、是否禁止知识图谱构建（`!`）以及分块方式（`F/R/V/P/C`）。空字符串等价于全部默认值。 |
 | `chunk_options` | 入队时**冻结**的分块器参数快照（精简字典：只保留 `process_options` 选中的那一路策略子字典，其它策略丢弃）。由 SDK 路径调用方传入或由 `resolve_chunk_options(self.addon_params, process_options=…)` 从实例字段（含 env 默认）兜底（见 §5.1）。`process_options` 选哪种分块策略（F/R/V/P/C），`chunk_options` 决定那一路分块器使用哪些参数；C 复用 `fixed_token` 子字典。下游 `process_single_document` 在分块前读取该快照；持久化保证 env 变化、续跑、重启后老文档行为可复现。重新解析时与 `process_options` 一同改写。 |
 
@@ -796,7 +799,7 @@ selector → 子字典映射：F → `fixed_token`，R → `recursive_character`
 
 `__parsed__` 是输入目录旁的归档与分析结果目录。它同时保存已经处理过的原始文档，以及结构化解析产生的 LightRAG Document （lightrag格式）的文件和图片等资源。
 
-- 原始文件归档：`legacy` 本地抽取成功并入队后，原文件会移动到同级 `__parsed__` 目录；`native` / `mineru` / `docling` 会先保留原文件供 pipeline 解析，解析成功并写入 `full_docs` 后再移动到 `__parsed__`。**归档时保留原始文件名（含 `[hint]`）**，例如 `report.[native-iet].docx` 归档为 `__parsed__/report.[native-iet].docx`，便于追溯用户最初的命名与处理选项。
+- 原始文件归档：`legacy` 本地抽取成功并入队后，原文件会移动到同级 `__parsed__` 目录；`native` / `mineru` / `docling` / `paddleocr_vl` 会先保留原文件供 pipeline 解析，解析成功并写入 `full_docs` 后再移动到 `__parsed__`。**归档时保留原始文件名（含 `[hint]`）**，例如 `report.[native-iet].docx` 归档为 `__parsed__/report.[native-iet].docx`，便于追溯用户最初的命名与处理选项。
 - 分析结果目录：结构化解析结果会写入以**规范化文件名**（去掉 `[hint]`）加 `.parsed` 后缀命名的子目录，避免与归档原文件同名冲突，并保证当文件名 hint 或处理选项变化时同一逻辑文档继续指向同一目录。例如 `report.docx`、`report.[native].docx`、`report.[native-iet].docx` 的分析结果都写入 `__parsed__/report.docx.parsed/`。
 - 分析结果文件：LightRAG Document blocks 文件以及 sidecar 都使用规范化文件名的主干命名，例如 `__parsed__/report.docx.parsed/report.blocks.jsonl`；同一目录下还可能包含 `report.tables.json`、`report.drawings.json`、`report.equations.json` 和 `report.blocks.assets/` 图片资源目录。**sidecar 是否生成由文档内容决定**：解析器只在文档实际包含表格/图片/公式时写出对应文件。这是模态可用性的唯一信号 —— 引擎不需要在 meta 中声明能力。`i`/`t`/`e` 选项决定下一阶段是否分析已存在的 sidecar：图片分析使用 VLM，表格和公式分析使用 `EXTRACT` role。
 - 解析失败时，原文件不会移动，便于修复配置后重新处理。
@@ -815,6 +818,7 @@ selector → 子字典映射：F → `fixed_token`，R → `recursive_character`
 | `<base>.native_raw/` | `native`（markdown / textpack 路径） | 下载并栅格化外部 `http(s)` 图片 | 每张缓存图片一个文件，名为 `sha256(url)[:16]`，存放栅格化之后的字节 |
 | `<base>.mineru_raw/` | `mineru` | 与 MinerU 服务的上传 / 轮询 / 下载往返 | `content_list.json`，以及可选的 `full.md` / `middle.json` / `layout.pdf` / `images/` |
 | `<base>.docling_raw/` | `docling` | 与 docling-serve 的上传 / 轮询 / 下载往返 | `<base>.json`（DoclingDocument，含 `pages[].image` base64）、供人工查看的 `<base>.md`、以及被 `pictures[*].image.uri` 引用的 `artifacts/image_*.png` |
+| `<base>.paddleocr_vl_raw/` | `paddleocr_vl` | 向 PaddleOCR-VL 服务发起的 `/layout-parsing` 请求 | `<base>.json`（服务返回的 `result`：每页的 `prunedResult` 版面块与 `markdown`，其 `images` 映射改为指向包内文件）以及从响应解码出的 `images/p<页码>/*.jpg` |
 
 产物包是 `.parsed/` 的**兄弟目录**而非子目录，因此能在每次重新抽取前的目录清空中存活下来。
 
@@ -867,12 +871,13 @@ __parsed__/<base>.docling_raw/
 | `native` | 下载参数签名变化——即 §3.3 的大小 / SVG 像素 / CIDR 相关选项 |
 | `mineru` | `MINERU_ENGINE_VERSION` 与记录的 `engine_version` 不一致；`MINERU_API_MODE` 与记录的 `api_mode` 不一致；当前模式对应的端点（`MINERU_OFFICIAL_ENDPOINT` / `MINERU_LOCAL_ENDPOINT`）与记录的 `endpoint_signature` 不一致；`content_list.json` 大小或 sha256 不符；任一记录在案的非关键文件（图片、`middle.json` 等）大小不符 |
 | `docling` | `DOCLING_ENDPOINT` 与记录的 `endpoint_signature` 不一致；已设置 `DOCLING_ENGINE_VERSION` 且与记录的 `engine_version` 不一致；`options_signature` 不一致——它既覆盖可调环境变量（`DOCLING_DO_OCR` / `DOCLING_FORCE_OCR` / `DOCLING_OCR_ENGINE` / `DOCLING_OCR_PRESET` / `DOCLING_OCR_LANG` / `DOCLING_DO_FORMULA_ENRICHMENT`），**也**覆盖硬编码常量 `pipeline` / `target_type` / `to_formats` / `image_export_mode`，把它们写进签名是为了将来改动这些值时不会悄悄复用旧产物包；主 JSON 缺失或大小 / sha256 不符；`artifacts/` 中任一图片缺失或大小不符 |
+| `paddleocr_vl` | `PADDLEOCR_VL_ENDPOINT` 与记录的 `endpoint_signature` 不一致；已设置 `PADDLEOCR_VL_ENGINE_VERSION` 且与记录的 `engine_version` 不一致；`options_signature` 不一致——覆盖 `PADDLEOCR_VL_USE_CHART_RECOGNITION` / `PADDLEOCR_VL_USE_DOC_ORIENTATION_CLASSIFY` / `PADDLEOCR_VL_USE_DOC_UNWARPING` **以及**固定请求常量 `visualize` / `returnMarkdownImages` / `restructurePages`；主 JSON 大小或 sha256 不符；任一已存图片缺失或大小不符 |
 
 > **"任一侧为空即跳过"** 适用于两个外部引擎的 `engine_version` 与 `endpoint_signature`。若写 manifest 时该字段为空（例如首次解析时未配置 `MINERU_ENGINE_VERSION`），或当前环境变量未设置，则跳过该项检查。因此，在产物包已经存在**之后**才设置版本号变量，并不会追溯性地让它失效——这种情况需要用对应的 `LIGHTRAG_FORCE_REPARSE_*` 标志。
 
 ## 7. 同名与重复文档
 
-文件上传、目录扫描和文本接口都会查重。同一份内容重复入库会浪费 LLM 配额，还会在知识图谱里造出重复实体，所以 LightRAG 用文件名和内容两条规则查重：命中任一即判为重复，本次记录写为 `FAILED`，**已有文档永远不会被覆盖**。所有查重都在分块、实体抽取和图谱写入**之前**完成——但这不等于"落库之前"：`native` / `mineru` / `docling` 必须先持久化待解析记录、再持久化解析结果，才拿得到内容 hash，所以这条路径上会短暂存在一条随后被撤销的记录（见 §7.1、§7.2）。
+文件上传、目录扫描和文本接口都会查重。同一份内容重复入库会浪费 LLM 配额，还会在知识图谱里造出重复实体，所以 LightRAG 用文件名和内容两条规则查重：命中任一即判为重复，本次记录写为 `FAILED`，**已有文档永远不会被覆盖**。所有查重都在分块、实体抽取和图谱写入**之前**完成——但这不等于"落库之前"：`native` / `mineru` / `docling` / `paddleocr_vl` 必须先持久化待解析记录、再持久化解析结果，才拿得到内容 hash，所以这条路径上会短暂存在一条随后被撤销的记录（见 §7.1、§7.2）。
 
 ### 7.1 两条查重规则
 
@@ -892,7 +897,7 @@ __parsed__/<base>.docling_raw/
 
 历史含图文档在重新解析前仍使用旧的纯正文指纹。因此升级后，以新文件名提交的完全相同的文档可能再次入库一次。
 
-这也决定了内容查重发生在什么时候：`legacy` 在本地抽完文本、入队时就能判；`native` / `mineru` / `docling` 要等解析真正完成才判，此时本次记录会**停在建库之前**——不分块、不抽实体、不写图谱，并删掉本次临时写入的 `full_docs`。
+这也决定了内容查重发生在什么时候：`legacy` 在本地抽完文本、入队时就能判；`native` / `mineru` / `docling` / `paddleocr_vl` 要等解析真正完成才判，此时本次记录会**停在建库之前**——不分块、不抽实体、不写图谱，并删掉本次临时写入的 `full_docs`。
 
 两条补充规则：
 
@@ -914,7 +919,7 @@ __parsed__/<base>.docling_raw/
 上传路径是 **fail-fast** 的：前两种情况直接 409，不写文件、也不在 `doc_status` 里留下任何痕迹。后三种会在文档列表里留下记录，但**记录形态不同**——运维时不能只按 `dup-` 前缀查找：
 
 - **入队时发现的重复**（同名，或 `legacy` 路径上正文 hash 已存在）：新建一条 doc id 以 `dup-` 开头的 `FAILED` 记录，原文档不受影响。`metadata` 带 `duplicate_kind`（`filename` / `content_hash`）、`original_doc_id` 和 `original_track_id`，指向保留下来的那份正本。
-- **解析完成后才发现的内容重复**（`native` / `mineru` / `docling` 入队时还没有正文 hash）：**不会**新建 `dup-*` 记录，而是把本文档原有的 `doc-*` 记录就地改成 `FAILED`，写入 `metadata.is_duplicate=true` 与 `duplicate_kind=content_hash`，删掉本次临时写入的 `full_docs`，并把源文件归档到 `__parsed__`。
+- **解析完成后才发现的内容重复**（`native` / `mineru` / `docling` / `paddleocr_vl` 入队时还没有正文 hash）：**不会**新建 `dup-*` 记录，而是把本文档原有的 `doc-*` 记录就地改成 `FAILED`，写入 `metadata.is_duplicate=true` 与 `duplicate_kind=content_hash`，删掉本次临时写入的 `full_docs`，并把源文件归档到 `__parsed__`。
 - **`filename_conflict`**：库里已有多条主记录占用同一个文件名，系统**故意不替你选正本**，因此这条记录上的 `original_doc_id` 并不指向某个"保留下来的正本"——必须先按 [§7.3](#73-怎么处理) 修复冲突。
 
 ### 7.3 怎么处理
@@ -1023,7 +1028,7 @@ WebUI 入口是文档管理页「流水线状态」对话框里的**「中断」
 | 外部解析服务没起来 / 端点写错 | ⚠️ 修好配置后重试；命中原始产物包缓存时不会重复调用外部服务（§6.3） |
 | 想换解析引擎、换分块策略、改 `i/t/e/!` | ❌ 删除后重新上传（[§9.3](#93-分支-b已抽取)） |
 | 文件名 hint 写错、分块参数非法（`[File Extraction]` 开头、从未抽出正文的记录） | ❌ `reprocess_failed` 会跳过它；改好文件名后用 `/documents/scan`，或删掉记录后重传 |
-| 扫描版 PDF 走了 `legacy`，抽不出文字 | ❌ 先把该后缀路由到 `mineru` / `docling`，再删除重传（[§3.2](#32-使用-legacy-内容抽取器)） |
+| 扫描版 PDF 走了 `legacy`，抽不出文字 | ❌ 先把该后缀路由到 `mineru` / `docling` / `paddleocr_vl`，再删除重传（[§3.2](#32-使用-legacy-内容抽取器)） |
 | 重复文档 `dup-*` | ❌ 惰性记录，重试不会动它，直接删除（[§7.3](#73-怎么处理)） |
 | 删除文档时报 409（缺少 recovery anchor） | ❌ 原样重试仍会被拒；先跑 `audit_kg_integrity(..., apply=True)` 修复 |
 
@@ -1214,7 +1219,7 @@ PENDING ─►├─ parse_queues["mineru"]  ─► [mineru 池  × N2] ─┼�
 | 文档 FAILED，报 "VLM analysis required but VLM role is not available" | 启用了 `i`，且有图片通过了前置过滤，而 VLM 未配置（§4.3） | 设 `VLM_PROCESS_ENABLE=true` 并配好支持视觉的 binding，**或者**删除该文档、改用 `te` 重新上传——直接重试不会去掉 `i` |
 | 部分图片被分析，另一些被静默跳过 | 非栅格格式、小于 `VLM_MIN_IMAGE_PIXEL`、或大于 `VLM_MAX_IMAGE_BYTES`（§4.3） | 看该 item 的 `llm_analyze_result` 消息；图片确实需要就调高字节上限 |
 | 多模态 item 因 token 预算失败 | 上下文预算挤占了 item 自身的空间（§4.4） | 调高 `MAX_EXTRACT_INPUT_TOKENS`，或调低 `SURROUNDING_LEADING_MAX_TOKENS` / `SURROUNDING_TRAILING_MAX_TOKENS` |
-| 指定了 `P`，分块结果却像 `R` | 没有产出结构化的 `LightRAG Document`，`P` 已退化（§2.7、§3.2） | 把文件路由给 `native` / `mineru` / `docling`，而不是 `legacy` |
+| 指定了 `P`，分块结果却像 `R` | 没有产出结构化的 `LightRAG Document`，`P` 已退化（§2.7、§3.2） | 把文件路由给 `native` / `mineru` / `docling` / `paddleocr_vl`，而不是 `legacy` |
 | 文档 FAILED，提示 "blocks.jsonl at … is corrupt" | `blocks.jsonl` sidecar 存在，但含有格式错误的 JSON 行、非法 UTF-8，或内容行缺少字符串类型的 `content` 字段，`P` 拒绝对其分块（§2.7） | 删除该文档后重新上传，让解析器重新生成 sidecar——重试会复用已损坏的 sidecar 并以同样方式失败。如果反复出现，请检查 `*.parsed/` 所在的存储 |
 | `.docx` 标题识别不准，导致 `P` 切分很差 | 该文档的 Word 大纲不可靠 | 试试 `native(smart_heading=true)`（§3.3）：用 `report.[native(smart_heading)].docx` 这样的文件名提示重新上传，再查看 `.parsed/` 目录下的 `<文件名>.smart_audit.json`。parser CLI 目前还不能运行 smart_heading（无法传入引擎参数，也没有判定标题块所需的 LLM）。正文短于 `DOCX_SMART_MIN_TOKENS`（1800）的文档会被跳过，日志中记为 `[smart_heading] skipped` |
 | 日志提示部分段落缺少 `paraId` | 由 LibreOffice / WPS / 旧版 Word 产生（§3.3） | 仅提示性。只有确实需要段落级溯源时，才用 Word 2013+ 另存一次 |
@@ -1228,7 +1233,7 @@ PENDING ─►├─ parse_queues["mineru"]  ─► [mineru 池  × N2] ─┼�
 | 重启服务后文档卡在 `PROCESSING` / `PARSING` | 中断态会自动恢复，但服务启动本身不会触发流水线（§8.2） | 调一次 `POST /documents/scan`，或上传任意文件触发 |
 | 改了引擎或选项，输出却没变 | 引擎与 `process_options` 在入队时就冻结进 doc_status 记录。自动续跑与 `/documents/reprocess_failed` 都沿用存量值；改 `LIGHTRAG_PARSER` 或 hint 只对新上传生效（§8.3、§9.3） | 删除该文档（勾选"同时删除文件"）后重新上传 |
 | 修好了外部引擎的服务配置，它却一直返回旧结果 | 命中了原始产物包缓存（§6.3） | 打开对应的 `LIGHTRAG_FORCE_REPARSE_*`（§3.7），或删除文档时勾选"同时删除文件" |
-| 扫描版 PDF 报 "extracted no usable text" | `legacy` 读不了没有文本层的 PDF（§3.2） | 改路由到开启 OCR 的 `mineru` 或 `docling` |
+| 扫描版 PDF 报 "extracted no usable text" | `legacy` 读不了没有文本层的 PDF（§3.2） | 改路由到开启 OCR 的 `mineru`、`docling` 或 `paddleocr_vl` |
 | MinerU 拒绝多段页码范围 | 多段范围只有 `official` 模式支持，`local` 只接受单页或一个简单区间（§3.6） | `local` 下改用单个区间，或切换模式 |
 | 启动时报缺少 spaCy 模型 | `DOCX_SMART_HEADING=true` 或规则里带 `native(smart_heading=true)` 触发了启动期快速失败检查（§3.3） | 执行 `lightrag-download-cache --spacy-install`，或改用已内置模型的主 Docker 镜像 |
 
