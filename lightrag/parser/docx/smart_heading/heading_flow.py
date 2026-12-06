@@ -2644,35 +2644,28 @@ def _outline_parent_floor(
     it. The headings of one physical outline level enclose the family on the
     same evidence a numbered parent needs: at least two of them, no family
     member before the first, and every one of their scopes holding a member.
-    A scope ends at the next heading whose physical outline is as shallow or
-    shallower, a family member included, so a deep heading does not reach
-    across the section that follows it. A lone leading heading (an abstract)
-    or a trailing one (references) therefore encloses nothing.
+    A lone leading heading (an abstract) or a trailing one (references)
+    therefore encloses nothing.
     """
-    members = sorted(member_positions)
-    outlined = [
-        (pos, d.outline_level)
-        for pos, d in enumerate(decisions)
-        if d.is_heading and d.outline_level is not None
-    ]
     by_outline: dict[int, list[int]] = {}
-    for pos, outline in outlined:
-        d = decisions[pos]
-        if d.numbering is None and not d.is_title_block and d.level is not None:
-            by_outline.setdefault(outline, []).append(pos)
-
-    def holds_member(start: int, outline: int) -> bool:
-        end = next(
-            (pos for pos, other in outlined if pos > start and other <= outline),
-            float("inf"),
-        )
-        return any(start < p < end for p in members)
-
+    for pos, d in enumerate(decisions):
+        if (
+            d.is_heading
+            and d.numbering is None
+            and d.outline_level is not None
+            and not d.is_title_block
+            and d.level is not None
+        ):
+            by_outline.setdefault(d.outline_level, []).append(pos)
+    members = sorted(member_positions)
     floor: int | None = None
-    for outline, parents in by_outline.items():
+    for parents in by_outline.values():
         if len(parents) < 2 or members[0] < parents[0]:
             continue
-        if all(holds_member(start, outline) for start in parents):
+        bounds = [*parents[1:], float("inf")]
+        if all(
+            any(start < p < end for p in members) for start, end in zip(parents, bounds)
+        ):
             below = max(decisions[p].level for p in parents) + 1
             floor = below if floor is None else max(floor, below)
     return floor
@@ -2823,14 +2816,6 @@ def correct_numbering_skeleton(
         if mln_root is not None and not mln_root.fixed
         else None
     )
-    # A deeper raw level fixed by its own outline bounds the floor: the root
-    # is never pushed to or below a child that cannot follow it.
-    if mln_floor is not None and any(
-        n.fixed and n.snapshot <= mln_floor
-        for n in mln_by_raw.values()
-        if n is not mln_root
-    ):
-        mln_floor = None
     for i in order:
         node = nodes[i]
         demanded = max((solved[p] + 1 for p in preds[i]), default=None)

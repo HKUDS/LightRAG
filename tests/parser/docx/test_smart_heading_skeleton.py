@@ -697,25 +697,20 @@ def test_skeleton_mln_intrinsic_edges_push_children() -> None:
 
 
 @pytest.mark.parametrize(
-    ("layout", "child_outline", "family_levels"),
+    ("layout", "family_levels"),
     [
-        # P / D = unnumbered heading at outline level 0 / 2, 1/2/3 = "N." +
-        # "N.1".
-        pytest.param("P1P2", None, [2, 3, 2, 3], id="enclosed"),
-        # A deep heading's scope ends at the shallower one that follows it.
-        pytest.param("DP1DP2", None, [2, 3, 2, 3], id="scope-ends-at-shallower"),
-        # Children fixed at level 2 by their own outline bound the floor.
-        pytest.param("P1P2", 1, [1, 2, 1, 2], id="fixed-children-bound"),
+        # P = unnumbered heading at outline level 0, 1/2 = "N." + "N.1".
+        pytest.param("P1P2", [2, 3, 2, 3], id="enclosed"),
         # One leading heading (an abstract) encloses nothing.
-        pytest.param("P12", None, [1, 2, 1, 2], id="lone-leading-parent"),
+        pytest.param("P12", [1, 2, 1, 2], id="lone-leading-parent"),
         # A trailing heading with an empty scope (references) refutes it.
-        pytest.param("P12P", None, [1, 2, 1, 2], id="empty-scope"),
+        pytest.param("P12P", [1, 2, 1, 2], id="empty-scope"),
         # A family member before the first heading is an orphan.
-        pytest.param("1P2P3", None, [1, 2, 1, 2, 1, 2], id="member-before-parents"),
+        pytest.param("1P2P3", [1, 2, 1, 2, 1, 2], id="member-before-parents"),
     ],
 )
 def test_skeleton_keeps_mln_family_below_enclosing_outline_parents(
-    layout, child_outline, family_levels
+    layout, family_levels
 ) -> None:
     """A MultiLevelNum family that backfill promoted to level 1 stays below
     the unnumbered outlined headings that enclose it. They never enter the
@@ -725,21 +720,11 @@ def test_skeleton_keeps_mln_family_below_enclosing_outline_parents(
     test places unnumbered outlined headings around a numbered family."""
     from dataclasses import replace
 
-    child_level = 1 if child_outline is None else child_outline + 1
     ds: list = []
     for token in layout:
         idx = len(ds)
-        if token in "PD":
-            outline = 0 if token == "P" else 2
-            ds.append(
-                _d(
-                    f"无编号大纲标题{idx}",
-                    outline + 1,
-                    idx=idx,
-                    outline=outline,
-                    anchored=True,
-                )
-            )
+        if token == "P":
+            ds.append(_d(f"无编号大纲标题{idx}", 1, idx=idx, outline=0, anchored=True))
             continue
         root = _d(f"{token}. 顶层", 1, idx=idx, numbered=True, anchored=True)
         # The way backfill absorbs "N." as MultiLevelNum raw level 1.
@@ -750,21 +735,10 @@ def test_skeleton_keeps_mln_family_below_enclosing_outline_parents(
             top_ordinal=root.numbering.ordinal,
         )
         ds.append(root)
-        ds.append(
-            _d(
-                f"{token}.1 二层",
-                child_level,
-                idx=idx + 1,
-                numbered=True,
-                outline=child_outline,
-                anchored=True,
-            )
-        )
+        ds.append(_d(f"{token}.1 二层", 1, idx=idx + 1, numbered=True, anchored=True))
     correct_numbering_skeleton(ds, warnings={})
     assert [d.level for d in ds if d.numbering is not None] == family_levels
-    assert [d.level for d in ds if d.numbering is None] == [
-        d.outline_level + 1 for d in ds if d.numbering is None
-    ]
+    assert all(d.level == 1 for d in ds if d.numbering is None)
 
 
 # ---------------------------------------------------------------------------
