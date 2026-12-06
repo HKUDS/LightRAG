@@ -1378,8 +1378,8 @@ def _shadow_text(rec: ParagraphRecord) -> str | None:
 def _letter_shadows_allowed(records: list[ParagraphRecord]) -> bool:
     """True when the document's letter shadows can form one EnAlpha series.
 
-    The smart pass groups numbering by style key alone, so a letter shadow
-    is taken only when every letter-shadowed record comes from one list
+    The smart pass groups EnAlpha labels by style key alone, so a letter
+    shadow is taken only when every letter-shadowed record comes from one list
     level and no other record reads as EnAlpha (a Latin a., or a typed one);
     see :attr:`NumberingResolver.SHADOW_LETTER_FORMATS`.
     """
