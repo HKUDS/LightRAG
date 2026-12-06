@@ -113,20 +113,27 @@ async def _replacements(rag, owners, *, fresh):
     return replacements
 
 
-async def _write_copies(rag, docs, owners):
+async def _write_copies(rag, docs, owners, updates):
+    # The updated manifests also describe positions after a partial switch.
+    positions = {
+        doc: {chunk: index for index, chunk in enumerate(fields["chunks_list"])}
+        for doc, fields in updates.items()
+    }
     for old, doc_ids in owners.items():
         source = await rag.text_chunks.get_by_id_strict(old)
         rows = {}
         for doc in doc_ids:
+            destination = _new_id(doc, old)
             row = dict(
                 source,
+                chunk_order_index=positions[doc][destination],
                 full_doc_id=doc,
                 file_path=doc_status_field(docs[doc], "file_path"),
             )
             # Some backends return their own storage ID in the payload.
             for key in ("_id", "__id__", "id", "source_id"):
                 row.pop(key, None)
-            rows[_new_id(doc, old)] = row
+            rows[destination] = row
         await rag.text_chunks.upsert(rows)
         await rag._flush_storages([rag.text_chunks])
         if await rag.text_chunks.has_retained_writes():
@@ -135,7 +142,12 @@ async def _write_copies(rag, docs, owners):
             stored = await rag.text_chunks.get_by_id_strict(key)
             if not stored or any(
                 stored.get(f) != row.get(f)
-                for f in ("full_doc_id", "content", "llm_cache_list")
+                for f in (
+                    "full_doc_id",
+                    "content",
+                    "llm_cache_list",
+                    "chunk_order_index",
+                )
             ):
                 raise RuntimeError(f"Text copy {key} did not persist")
         if getattr(rag.chunks_vdb, "persists_vectors", True):
@@ -185,46 +197,6 @@ async def _rewrite_vector(rag, store, names, source):
             await _copy_vector(rag, store, key, {key: payload})
 
 
-async def _rewrite_object(
-    rag, names, record, replacements, affected_ids, manifest_owners, anchors
-):
-    edge = len(names) == 2
-    graph = rag.chunk_entity_relation_graph
-    tracker = rag.relation_chunks if edge else rag.entity_chunks
-    key = make_relation_chunk_key(*names) if edge else names[0]
-    tracked = await tracker.get_by_id_strict(key)
-    if tracked is not None and not has_chunk_tracking_row(tracked):
-        raise ValueError(f"Invalid chunk tracking row {key}")
-    visible = (record.get("source_id") or "").split(GRAPH_FIELD_SEP)
-    tracked_ids = (
-        tracked["chunk_ids"] if tracked is not None else [c for c in visible if c]
-    )
-    for chunk in tracked_ids:
-        for doc in manifest_owners.get(chunk, ()):
-            anchors[doc][int(edge)].add(names if edge else names[0])
-    if affected_ids.isdisjoint(visible) and affected_ids.isdisjoint(tracked_ids):
-        return
-    ids = _expand(tracked_ids, replacements)
-    await tracker.upsert({key: {"chunk_ids": ids, "count": len(ids)}})
-    await rag._flush_storages([tracker])
-    source = GRAPH_FIELD_SEP.join(
-        apply_source_ids_limit(
-            ids,
-            rag.max_source_ids_per_relation if edge else rag.max_source_ids_per_entity,
-            rag.source_ids_limit_method,
-        )
-    )
-    store = rag.relationships_vdb if edge else rag.entities_vdb
-    if getattr(store, "persists_vectors", True):
-        await _rewrite_vector(rag, store, names, source)
-    record = {**record, "source_id": source}
-    if edge:
-        record["weight"] = apply_relation_weight_floor(record.get("weight", 1), source)
-        await graph.upsert_edge(*names, record)
-    else:
-        await graph.upsert_node(names[0], record)
-
-
 async def _rewrite_graph(rag, replacements, updates, owners):
     manifest_owners = defaultdict(set)
     for doc, fields in updates.items():
@@ -237,33 +209,74 @@ async def _rewrite_graph(rag, replacements, updates, owners):
     }
     anchors = {doc: (set(), set()) for doc in updates}
     graph = rag.chunk_entity_relation_graph
-    # Finish iteration before mutating: some backends iterate a live graph.
-    labels = [name async for batch in graph.iter_labels(500) for name in batch]
-    edges = [
-        (e["source"], e["target"])
+    pending = []
+
+    async def stage_object(names, record, tracker, key, tracked):
+        edge = len(names) == 2
+        # A batch miss alone does not guarantee absence on every KV backend.
+        if tracked is None:
+            tracked = await tracker.get_by_id_strict(key)
+        if tracked is not None and not has_chunk_tracking_row(tracked):
+            raise ValueError(f"Invalid chunk tracking row {key}")
+        visible = (record.get("source_id") or "").split(GRAPH_FIELD_SEP)
+        tracked_ids = (
+            tracked["chunk_ids"] if tracked is not None else [c for c in visible if c]
+        )
+        for chunk in tracked_ids:
+            for doc in manifest_owners.get(chunk, ()):
+                anchors[doc][int(edge)].add(names if edge else names[0])
+        if affected_ids.isdisjoint(visible) and affected_ids.isdisjoint(tracked_ids):
+            return
+        ids = _expand(tracked_ids, replacements)
+        await tracker.upsert({key: {"chunk_ids": ids, "count": len(ids)}})
+        source = GRAPH_FIELD_SEP.join(
+            apply_source_ids_limit(
+                ids,
+                rag.max_source_ids_per_relation
+                if edge
+                else rag.max_source_ids_per_entity,
+                rag.source_ids_limit_method,
+            )
+        )
+        pending.append((names, {**record, "source_id": source}))
+
+    # Some backends iterate a live graph. Stage only affected objects and
+    # publish their complete tracking before writing capped graph sources.
+    # Release scan cursors before requesting a second backend connection.
+    label_batches = [list(labels) async for labels in graph.iter_labels(500)]
+    for labels in label_batches:
+        nodes = await graph.get_nodes_batch(labels)
+        tracking = await rag.entity_chunks.get_by_ids(labels)
+        for name, tracked in zip(labels, tracking, strict=True):
+            await stage_object((name,), nodes[name], rag.entity_chunks, name, tracked)
+    edge_batches = [
+        [tuple(sorted((e["source"], e["target"]))) for e in batch]
         async for batch in graph.iter_edges(500)
-        for e in batch
     ]
-    for name in labels:
-        node = await graph.get_node(name)
-        if node is None:
-            raise RuntimeError(f"Graph scan lost node {name}")
-        await _rewrite_object(
-            rag, (name,), node, replacements, affected_ids, manifest_owners, anchors
-        )
-    for src, tgt in edges:
-        edge = await graph.get_edge(src, tgt)
-        if edge is None:
-            raise RuntimeError(f"Graph scan lost edge {src}, {tgt}")
-        await _rewrite_object(
-            rag,
-            tuple(sorted((src, tgt))),
-            edge,
-            replacements,
-            affected_ids,
-            manifest_owners,
-            anchors,
-        )
+    for pairs in edge_batches:
+        edges = await graph.get_edges_batch([{"src": s, "tgt": t} for s, t in pairs])
+        keys = [make_relation_chunk_key(*pair) for pair in pairs]
+        tracking = await rag.relation_chunks.get_by_ids(keys)
+        for pair, key, tracked in zip(pairs, keys, tracking, strict=True):
+            await stage_object(pair, edges[pair], rag.relation_chunks, key, tracked)
+
+    await rag._flush_storages([rag.entity_chunks, rag.relation_chunks])
+    for tracker in (rag.entity_chunks, rag.relation_chunks):
+        if await tracker.has_retained_writes():
+            raise RuntimeError(f"Repair writes still pending in {tracker.namespace}")
+    for names, record in pending:
+        edge = len(names) == 2
+        source = record["source_id"]
+        store = rag.relationships_vdb if edge else rag.entities_vdb
+        if getattr(store, "persists_vectors", True):
+            await _rewrite_vector(rag, store, names, source)
+        if edge:
+            record["weight"] = apply_relation_weight_floor(
+                record.get("weight", 1), source
+            )
+            await graph.upsert_edge(*names, record)
+        else:
+            await graph.upsert_node(names[0], record)
     await rag._flush_storages([graph])
     # The complete walk includes each affected document's private chunks.
     # Union existing anchors too: legacy rows may name candidates that are
@@ -286,12 +299,7 @@ async def _rewrite_graph(rag, replacements, updates, owners):
                 items = [list(pair) for pair in items]
             await store.upsert({doc: {field: items, "count": len(items)}})
     await rag._flush_storages([rag.full_entities, rag.full_relations])
-    for store in (
-        rag.entity_chunks,
-        rag.relation_chunks,
-        rag.full_entities,
-        rag.full_relations,
-    ):
+    for store in (rag.full_entities, rag.full_relations):
         if await store.has_retained_writes():
             raise RuntimeError(f"Repair writes still pending in {store.namespace}")
 
@@ -353,7 +361,7 @@ async def repair_shared_chunks(rag, *, apply=False):
         plan = [{"chunk_id": old, "doc_ids": docs} for old, docs in owners.items()]
         if not state:
             await record_ownership(rag, {"phase": "copy", "owners": plan}, WRITER)
-        await _write_copies(rag, docs, owners)
+        await _write_copies(rag, docs, owners, updates)
         await _rewrite_graph(rag, replacements, updates, owners)
         for doc, fields in updates.items():
             await rag.doc_status.update_doc_status_fields(doc, fields)
@@ -449,6 +457,13 @@ async def _run(apply):
     )
     await rag.initialize_storages()
     try:
+        if not apply:
+            state = await read_ownership(rag)
+            if state and state != VERIFIED:
+                print(
+                    f"Repair in progress ({state['phase']} phase). Resume with --apply."
+                )
+                return
         owners = await repair_shared_chunks(rag, apply=apply)
         for key, docs in owners.items():
             print(f"{key}: {', '.join(docs)}")

@@ -11,6 +11,7 @@ from lightrag.config_store import (
     make_config_row,
     read_config_row_strict,
 )
+from lightrag.utils import logger
 from lightrag.utils_pipeline import doc_status_custom_chunk_patch, doc_status_field
 
 LEGACY_ID = re.compile(r"chunk-[0-9a-f]{32}")
@@ -130,3 +131,9 @@ async def guard_legacy_purge(rag, doc_id, chunk_ids):
             )
     if not any(len(claims) > 1 for claims in owners.values()):
         await record_ownership(rag, VERIFIED, "lightrag.purge")
+    else:
+        logger.warning(
+            "[%s] Other documents share legacy chunk IDs. Stop workspace writers and run %s.",
+            rag.workspace,
+            REPAIR_TOOL,
+        )
