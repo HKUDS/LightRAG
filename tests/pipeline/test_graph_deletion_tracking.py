@@ -9,13 +9,15 @@ import numpy as np
 import pytest
 
 from lightrag import LightRAG, utils_graph
-from lightrag.constants import GRAPH_FIELD_SEP
+from lightrag.base import DocStatus
+from lightrag.constants import GRAPH_FIELD_SEP, KG_PURGE_PHASE_PREPARED
 from lightrag.utils import (
     EmbeddingFunc,
     Tokenizer,
     compute_mdhash_id,
     make_relation_chunk_key,
 )
+from lightrag.utils_pipeline import make_kg_purge_operation_id
 
 pytestmark = pytest.mark.offline
 
@@ -182,6 +184,120 @@ async def creation_rag(tmp_path):
         yield rag
     finally:
         await rag.finalize_storages()
+
+
+async def _seed_shared_legacy_chunks(rag, *, custom_owner=False):
+    """Model the upgraded manifests A=[X,Y], B=[X] and their physical rows."""
+    shared = compute_mdhash_id("shared paragraph", prefix="chunk-")
+    private = compute_mdhash_id("private paragraph", prefix="chunk-")
+    shared_row = {"content": "shared paragraph", "full_doc_id": "A"}
+    if custom_owner:
+        # A direct KG import before the fix overwrote X at the same physical key.
+        shared_row.update(full_doc_id="C", source_id="curated-source")
+    chunks = {
+        shared: shared_row,
+        private: {"content": "private paragraph", "full_doc_id": "A"},
+    }
+    await rag.text_chunks.upsert(chunks)
+    await rag.chunks_vdb.upsert(chunks)
+    await rag.acreate_entity(
+        "Atlas",
+        {
+            "source_id": shared,
+            "description": "Curated Atlas" if custom_owner else "Atlas",
+        },
+    )
+    for doc_id, manifest in (("A", [shared, private]), ("B", [shared])):
+        await rag.doc_status.upsert(
+            {
+                doc_id: {
+                    "status": DocStatus.PROCESSED,
+                    "content_summary": doc_id,
+                    "content_length": sum(
+                        len(chunks[key]["content"]) for key in manifest
+                    ),
+                    "file_path": f"{doc_id}.txt",
+                    "created_at": "2026-01-01T00:00:00",
+                    "updated_at": "2026-01-01T00:00:00",
+                    "chunks_count": len(manifest),
+                    "chunks_list": manifest,
+                }
+            }
+        )
+        await rag.full_entities.upsert(
+            {doc_id: {"entity_names": ["Atlas"], "count": 1}}
+        )
+        await rag.full_relations.upsert({doc_id: {"relation_pairs": [], "count": 0}})
+    return shared, private
+
+
+@pytest.mark.asyncio
+async def test_delete_shared_legacy_chunk_only_after_last_owner(creation_rag):
+    rag = creation_rag
+    shared, private = await _seed_shared_legacy_chunks(rag)
+    result = await rag.adelete_by_doc_id("A")
+    assert result.status_code == 200, result.message
+    assert (await rag.doc_status.get_by_id("B"))["chunks_list"] == [shared]
+    for store in (rag.text_chunks, rag.chunks_vdb):
+        row = await store.get_by_id(shared)
+        assert row is not None and row["content"] == "shared paragraph"
+        assert await store.get_by_id(private) is None
+    assert (await rag.chunk_entity_relation_graph.get_node("Atlas"))[
+        "source_id"
+    ] == shared
+    assert (await rag.entity_chunks.get_by_id("Atlas"))["chunk_ids"] == [shared]
+
+    result = await rag.adelete_by_doc_id("B")
+    assert result.status_code == 200, result.message
+    assert await rag.text_chunks.get_by_id(shared) is None
+    assert await rag.chunks_vdb.get_by_id(shared) is None
+    assert await rag.chunk_entity_relation_graph.get_node("Atlas") is None
+    assert await rag.entity_chunks.get_by_id("Atlas") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "order", [("A", "B"), ("B", "A")], ids=["A-then-B", "B-then-A"]
+)
+async def test_delete_preserves_legacy_custom_kg_owner(creation_rag, order):
+    rag = creation_rag
+    shared, _ = await _seed_shared_legacy_chunks(rag, custom_owner=True)
+    for doc_id in order:
+        result = await rag.adelete_by_doc_id(doc_id)
+        assert result.status_code == 200, result.message
+        for store in (rag.text_chunks, rag.chunks_vdb):
+            row = await store.get_by_id(shared)
+            assert row is not None and row["full_doc_id"] == "C"
+        node = await rag.chunk_entity_relation_graph.get_node("Atlas")
+        assert node["source_id"] == shared
+        assert node["description"] == "Curated Atlas"
+        assert (await rag.entity_chunks.get_by_id("Atlas"))["chunk_ids"] == [shared]
+
+
+@pytest.mark.asyncio
+async def test_delete_refuses_shared_legacy_chunk_with_pending_purge(creation_rag):
+    rag = creation_rag
+    shared, private = await _seed_shared_legacy_chunks(rag)
+    # An interrupted pre-upgrade purge has no recorded retained_chunk_ids.
+    await rag._write_kg_purge_phase(
+        "B",
+        KG_PURGE_PHASE_PREPARED,
+        operation_id=make_kg_purge_operation_id("B", [shared]),
+        chunk_count=1,
+        stamp_deleting=True,
+    )
+    result = await rag.adelete_by_doc_id("A")
+    assert result.status_code == 409, result.message
+    assert "pending purge of B" in result.message
+    assert shared in result.message
+    assert (await rag.doc_status.get_by_id("A"))["status"] == DocStatus.PROCESSED
+    assert (await rag.full_entities.get_by_id("A"))["entity_names"] == ["Atlas"]
+    assert (await rag.chunk_entity_relation_graph.get_node("Atlas"))[
+        "source_id"
+    ] == shared
+    for store in (rag.text_chunks, rag.chunks_vdb):
+        assert (await store.get_by_id(shared))["content"] == "shared paragraph"
+        assert (await store.get_by_id(private))["content"] == "private paragraph"
 
 
 _MIXED_SOURCE_ID = GRAPH_FIELD_SEP.join(
