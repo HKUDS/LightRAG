@@ -501,19 +501,6 @@ def join_custom_chunks(chunk_texts: list[str]) -> str:
     return CUSTOM_CHUNK_SEPARATOR.join(chunk_texts)
 
 
-def split_custom_chunks(content: str | None) -> list[str]:
-    """Split custom-chunk ``full_docs`` content back into the caller's chunks.
-
-    The inverse of :func:`join_custom_chunks`; this is also what the
-    fixed-token chunker does with the ``chunk_options`` stored on the row
-    (``split_by_character=CUSTOM_CHUNK_SEPARATOR``,
-    ``split_by_character_only=True``), minus its whitespace stripping.
-    """
-    if not content:
-        return []
-    return content.split(CUSTOM_CHUNK_SEPARATOR)
-
-
 def custom_chunk_token_size(
     tokenizer: Any, chunk_texts: list[str], workspace_chunk_token_size: int
 ) -> int:

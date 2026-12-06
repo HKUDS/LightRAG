@@ -413,6 +413,10 @@ async def test_patch_unions_chunks_and_anchors(tmp_path, monkeypatch):
     try:
         _fake_extraction(rag, monkeypatch)
         await rag.ainsert_custom_chunks("base", ["alice is here"], doc_id="doc-1")
+        # A stale full_docs copy (one a per-process buffer landed late): the
+        # patch rebuilds the row from the chunks, never from this content.
+        stale = await rag.full_docs.get_by_id("doc-1")
+        await rag.full_docs.upsert({"doc-1": {**stale, "content": "stale"}})
         await rag.ainsert_custom_chunks("base", ["bob is there"], doc_id="doc-1")
 
         row = await rag.doc_status.get_by_id("doc-1")
@@ -427,8 +431,8 @@ async def test_patch_unions_chunks_and_anchors(tmp_path, monkeypatch):
             "patch must union anchors, not overwrite the base document's"
         )
 
-        # The committed patch is appended to full_docs and the doc_status
-        # content fields describe the new chunk set.
+        # full_docs holds the committed chunk set and the doc_status content
+        # fields describe it.
         expected = _joined("alice is here", "bob is there")
         full_doc = await rag.full_docs.get_by_id("doc-1")
         assert full_doc["content"] == expected
@@ -987,10 +991,17 @@ async def test_retained_tracking_write_fails_the_operation_and_resume_commits(
         assert discards == [True]
 
         retained[0] = False
+        if store == "entity_chunks":
+            # A create journaled by an older build described full_text.
+            await rag.doc_status.upsert(
+                {"doc-7": {**row, "content_hash": compute_text_content_hash("x")}}
+            )
         await rag.ainsert_custom_chunks("fresh doc", ["alice is here"], doc_id="doc-7")
         row = await rag.doc_status.get_by_id("doc-7")
         assert _status_text(row) == DocStatus.PROCESSED.value
         assert _journal(row) is None
+        if store == "entity_chunks":
+            assert row["content_hash"] == compute_text_content_hash("alice is here")
         if store == "full_docs":
             assert (await rag.full_docs.get_by_id("doc-7"))["content"] == _joined(
                 "bob base", "alice is here"
@@ -1086,7 +1097,7 @@ def _fail_processed_status_once(rag, monkeypatch):
 async def test_commit_failure_after_full_docs_append_resumes_without_duplicates(
     tmp_path, monkeypatch
 ):
-    """A resume after the commit's full_docs write appends nothing twice.
+    """A resume after the commit's full_docs write lands rewrites, not appends.
 
     test_failed_patch_keeps_journal_pipeline_skips_and_resume_commits fails
     in the merge, before full_docs is written, so it cannot reach this state.
@@ -1155,9 +1166,21 @@ async def test_rollback_strips_a_failed_patchs_chunks_from_full_docs(
             assert (result["rolled_back_count"], result["failed_count"]) == (0, 1)
             assert _journal(await rag.doc_status.get_by_id("doc-1")) is not None
             retained[0] = False
+            # The retry must write the row again, not trust the copy the failed
+            # attempt left (in a buffer it would be served back as stripped).
+            writes: list[dict] = []
+            orig_upsert = rag.full_docs.upsert
+
+            async def spy_upsert(data):
+                writes.append(data)
+                return await orig_upsert(data)
+
+            monkeypatch.setattr(rag.full_docs, "upsert", spy_upsert)
 
         result = await rag.arollback_failed_custom_chunk_patches()
         assert result["rolled_back_count"] == 1
+        if strip_retained:
+            assert [list(w) for w in writes] == [["doc-1"]]
 
         full_doc = await rag.full_docs.get_by_id("doc-1")
         assert full_doc["content"] == "alice is here"
