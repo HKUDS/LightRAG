@@ -61,8 +61,10 @@ _INNER = "<table><thead><tr><th>Inner</th></tr></thead></table>"
             id="scan-continues-past-nested-header",
         ),
         pytest.param(
-            f"<table><thead><tr><th>{_INNER}Outer</th></tr></thead></table>",
-            f"<thead><tr><th>{_INNER}Outer</th></tr></thead>",
+            f"<table><thead><tr><th><table><tr><td>{_INNER}</td></tr></table>"
+            "Outer</th></tr></thead></table>",
+            f"<thead><tr><th><table><tr><td>{_INNER}</td></tr></table>"
+            "Outer</th></tr></thead>",
             id="outer-header-holding-nested-table-is-not-truncated",
         ),
         pytest.param(

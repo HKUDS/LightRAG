@@ -194,7 +194,11 @@ class _TopLevelTheadFinder(HTMLParser):
     def handle_endtag(self, tag: str) -> None:
         if tag == "table":
             self._depth = max(0, self._depth - 1)
-            if self.start is not None and not self._at_top():
+            if (
+                self.start is not None
+                and self._top_depth is not None
+                and self._depth < self._top_depth
+            ):
                 # The outer table ended inside its own, never closed, header.
                 raise _TheadScanDone
         elif tag == "thead" and self.start is not None and self._at_top():
