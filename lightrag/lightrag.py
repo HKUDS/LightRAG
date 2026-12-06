@@ -68,6 +68,7 @@ from lightrag.constants import (
     DEFAULT_SUMMARY_CONTEXT_SIZE,
     DEFAULT_SUMMARY_LENGTH_RECOMMENDED,
     DEFAULT_MAX_ASYNC,
+    DEFAULT_MAX_DOCUMENT_TEXT_BYTES,
     DEFAULT_MAX_PARALLEL_INSERT,
     DEFAULT_MAX_GRAPH_NODES,
     DEFAULT_MAX_SOURCE_IDS_PER_ENTITY,
@@ -169,20 +170,28 @@ from lightrag.operate import (
 from lightrag.utils_pipeline import (
     CUSTOM_CHUNK_PATCH_METADATA_KEY,
     KG_RECOVERY_WARNINGS_METADATA_KEY,
+    build_custom_chunk_full_doc,
     compute_text_content_hash,
+    custom_chunk_token_size,
     doc_status_custom_chunk_patch,
     doc_status_field,
     doc_status_kg_purge_journal,
     doc_status_kg_write_state,
     enforce_strict_storage_capabilities,
     is_replayable_flush_failure,
+    is_custom_chunk_full_doc,
     make_custom_chunk_id,
     make_custom_chunk_operation_id,
     make_kg_purge_operation_id,
     normalize_document_file_path,
     require_doc_status_record,
 )
-from lightrag.constants import GRAPH_FIELD_SEP, RELATION_NO_EVIDENCE_SOURCE_IDS
+from lightrag.constants import (
+    CUSTOM_CHUNK_SEPARATOR,
+    GRAPH_FIELD_SEP,
+    RELATION_NO_EVIDENCE_SOURCE_IDS,
+)
+from lightrag.legacy_chunks import SharedChunkConflict, guard_legacy_purge
 from lightrag.vector_space_gate import StartupEvidence, check_vector_space_at_startup
 from lightrag.config_store import (
     BaselineOrigin,
@@ -1145,6 +1154,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     ``__post_init__`` (a non-positive limit would dispatch no workers).
     """
 
+    # TODO: Deprecated, no-op since the embedding-similarity cache was removed
     embedding_cache_config: dict[str, Any] = field(
         default_factory=lambda: {
             "enabled": False,
@@ -1152,10 +1162,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             "use_llm_check": False,
         }
     )
-    """Configuration for embedding cache.
-    - enabled: If True, enables caching to avoid redundant computations.
-    - similarity_threshold: Minimum similarity score to use cached embeddings.
-    - use_llm_check: If True, validates cached embeddings using an LLM.
+    """Accepted for backward compatibility only: the similarity-based answer
+    cache it configured no longer exists, so no key changes behavior.
+    ``enabled: True`` emits a ``UserWarning`` at construction. LLM response
+    caching is controlled by ``enable_llm_cache``.
     """
 
     default_embedding_timeout: int = field(
@@ -1625,6 +1635,19 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     See "Relation candidate limit" in docs/ProgramingWithCore.md. Declared at
     the end because field order is public API."""
 
+    max_document_text_bytes: int = field(
+        default=get_env_value(
+            "MAX_DOCUMENT_TEXT_BYTES", DEFAULT_MAX_DOCUMENT_TEXT_BYTES, int
+        )
+    )
+    """Largest parsed text one document may have, in UTF-8 bytes; ``0`` disables.
+
+    Checked before chunking: a larger document is marked FAILED with
+    ``DocumentTextTooLargeError`` instead of being tokenized. A document is
+    processed as one unit, so this bounds the memory one document can take.
+    Declared at the end because field order is public API.
+    """
+
     def _mark_addon_params_dirty(self) -> None:
         self._addon_params_dirty = True
 
@@ -2076,13 +2099,26 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             warnings.warn(
                 "WARNING: log_level parameter is deprecated, use setup_logger in utils.py instead",
                 UserWarning,
-                stacklevel=2,
+                stacklevel=3,
             )
         if self.log_file_path is not None:
             warnings.warn(
                 "WARNING: log_file_path parameter is deprecated, use setup_logger in utils.py instead",
                 UserWarning,
-                stacklevel=2,
+                stacklevel=3,
+            )
+        # Any value was accepted silently before, None included, so only a
+        # dict can enable the warning; nothing here may make construction fail.
+        if isinstance(self.embedding_cache_config, dict) and (
+            self.embedding_cache_config.get("enabled")
+        ):
+            warnings.warn(
+                "WARNING: embedding_cache_config has no effect: the "
+                "similarity-based answer cache it configured was removed, so "
+                "enabling it saves no LLM calls. LLM response caching is "
+                "controlled by enable_llm_cache.",
+                UserWarning,
+                stacklevel=3,
             )
 
         # Remove these attributes to prevent their use
@@ -3382,9 +3418,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         - Target document absent → **create** mode: the document is created
           with full doc_status bookkeeping (the legacy behavior of this
           deprecated API, now crash-discoverable).
-        - Target document ``PROCESSED`` → **patch** mode: the chunks are added
-          to the document; recovery anchors and ``chunks_list`` are unioned at
-          commit, never overwritten.
+        - Target document ``PROCESSED`` and created by this method → **patch**
+          mode: the chunks are added to the document; recovery anchors and
+          ``chunks_list`` are unioned at commit, never overwritten. A document
+          that came in through the file pipeline (or a legacy row without the
+          ``custom_chunks`` marker) is refused: its source file, not the
+          index, is its source of truth.
         - Target document carrying a journal for the SAME operation (same
           doc + same chunk set) → resume/roll-forward; for a DIFFERENT
           operation → rejected until the original is retried or rolled back
@@ -3400,6 +3439,15 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         marked ``FAILED`` with the journal (and any staged data) retained —
         the same call can be retried by the SDK caller, and ``/documents/scan``
         can roll the operation back. Partial work is never blind-flushed.
+
+        The document's ``full_docs`` row is self-describing: ``content`` holds
+        the caller's chunks joined by ``CUSTOM_CHUNK_SEPARATOR`` (create writes
+        it, a committed patch or a rollback rewrites it from the document's
+        chunks), with ``parse_format`` set to
+        ``custom_chunks`` and ``chunk_options`` naming the fixed-token
+        split that reproduces the chunks exactly. ``full_text`` only derives
+        the default ``doc_id``; chunk text containing the separator raises
+        ``ValueError``.
 
         Caller boundaries are preserved: when the embedding function declares a
         positive ``max_token_size``, a chunk over it raises
@@ -3436,6 +3484,15 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 strip_control_characters(chunk).strip() for chunk in text_chunks
             ]
             file_path = normalize_document_file_path("")
+            # The separator joins the chunks in full_docs.content, so a chunk
+            # that contains it could not be split back out. Rejected before
+            # anything is reserved or written; escaping it would defeat the
+            # point of storing the segmentation.
+            if any(CUSTOM_CHUNK_SEPARATOR in chunk for chunk in text_chunks):
+                raise ValueError(
+                    f"Custom chunk text must not contain the reserved "
+                    f"separator {CUSTOM_CHUNK_SEPARATOR!r}."
+                )
 
             # Process cleaned texts
             if doc_id is None:
@@ -3623,6 +3680,23 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         "operation) can receive a custom-chunk insert."
                     )
 
+                # Patch mode only appends to documents this method created
+                # (the caller owns their segmentation). A resume finishes the
+                # document's own journaled operation, so it is not re-gated;
+                # an operation journaled before the marker existed commits
+                # without touching full_docs (base_full_doc is not marked).
+                base_full_doc: dict[str, Any] | None = None
+                if mode == "patch":
+                    base_full_doc = await self.full_docs.get_by_id(doc_key)
+                    if not resume and not is_custom_chunk_full_doc(base_full_doc):
+                        raise RuntimeError(
+                            f"Document {doc_key} was not created by "
+                            "ainsert_custom_chunks; custom chunks can only be "
+                            "added to documents created by "
+                            "ainsert_custom_chunks. For an ingested file, "
+                            "replace the source file and re-ingest it instead."
+                        )
+
                 if mode == "create" and not resume:
                     # Legacy dedup: a document created by an earlier call (or
                     # an old build without doc_status bookkeeping) is a
@@ -3722,12 +3796,31 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     "created_at": (existing_journal or {}).get("created_at") or now_iso,
                     "updated_at": now_iso,
                 }
+                # full_docs row a create writes with its chunks. A patch
+                # rewrites the row from the document's chunks at commit
+                # (_rewrite_custom_chunk_full_doc).
+                if mode == "create":
+                    full_doc_record: dict[str, Any] | None = (
+                        build_custom_chunk_full_doc(
+                            [content for _, content, _ in chunk_entries],
+                            file_path,
+                            chunk_token_size=max(
+                                [*chunk_token_counts.values(), self.chunk_token_size]
+                            ),
+                        )
+                    )
+                else:
+                    full_doc_record = None
                 status_row = await self._upsert_custom_chunk_status(
                     doc_key,
                     DocStatus.PROCESSING,
                     base_row=existing_row,
                     journal=journal,
-                    full_text=full_text,
+                    full_text=(
+                        full_doc_record["content"]
+                        if mode == "create" and full_doc_record
+                        else full_text
+                    ),
                     file_path=file_path,
                 )
                 # Operation-scoped truncation record, fed by both KG stages
@@ -3834,14 +3927,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     ]
                     if mode == "create":
                         stage1_writes.append(
-                            self.full_docs.upsert(
-                                {
-                                    doc_key: {
-                                        "content": full_text,
-                                        "file_path": file_path,
-                                    }
-                                }
-                            )
+                            self.full_docs.upsert({doc_key: full_doc_record})
                         )
                     await asyncio.gather(*stage1_writes)
 
@@ -3957,6 +4043,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     # A retained tracking write would outlive busy; raising
                     # sends the operation down the op_failed discard path.
                     await self._require_tracking_commit_landed()
+                    # So would the chunk rows and a create's full_docs row:
+                    # PROCESSED must not be written while the only durable
+                    # copy of the chunks' text is still in this process.
+                    await self._require_tracking_commit_landed(
+                        [self.text_chunks, self.full_docs]
+                    )
 
                     # Patch mode AND resumed creates, not patch alone. Patch
                     # merges pass None for the anchor storages, so this union
@@ -3987,12 +4079,31 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     else:
                         final_chunks_list = list(inserting_chunks.keys())
 
+                    content_override: str | None = None
+                    if mode == "patch":
+                        # Rewrite full_docs from the committed chunk set
+                        # before the commit clears the journal: if this write
+                        # lands and the status write below does not, a resume
+                        # rewrites it again and a rollback rewrites it from
+                        # the base chunks. A row without the custom_chunks
+                        # marker (an operation journaled before it existed)
+                        # is left alone.
+                        content_override = await self._rewrite_custom_chunk_full_doc(
+                            doc_key, final_chunks_list
+                        )
+                    elif full_doc_record is not None:
+                        # create: the status row describes the stored chunks
+                        # even when a resume finishes a create journaled
+                        # before full_docs stored them.
+                        content_override = full_doc_record["content"]
+
                     await self._upsert_custom_chunk_status(
                         doc_key,
                         DocStatus.PROCESSED,
                         base_row=status_row,
                         journal=None,
                         chunks_list=final_chunks_list,
+                        content=content_override,
                         **_terminal_truncation_kwargs(),
                     )
                 except BaseException as op_exc:
@@ -4199,6 +4310,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         error_msg: str | None = None,
         metadata_extra: dict[str, Any] | None = None,
         metadata_drop: tuple[str, ...] = (),
+        content: str | None = None,
     ) -> dict[str, Any]:
         """Upsert the doc_status row for a custom-chunk operation.
 
@@ -4209,6 +4321,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         (``journal``) or removed (``journal=None``, at commit). Returns the
         upserted payload so consecutive transitions can pass it back in as
         ``base_row`` without refetching.
+
+        ``content`` (the document's new ``full_docs`` content) recomputes
+        ``content_summary`` / ``content_length`` / ``content_hash`` instead of
+        carrying them from ``base_row``; a committed patch passes it so the
+        row describes the document's actual chunk set.
         """
         now_iso = datetime.now(timezone.utc).isoformat()
         if base_row:
@@ -4245,6 +4362,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             }
             existing_chunks = []
 
+        if content is not None:
+            payload["content_summary"] = get_content_summary(content)
+            payload["content_length"] = len(content)
+            payload["content_hash"] = compute_text_content_hash(content)
+
         effective_chunks = chunks_list if chunks_list is not None else existing_chunks
         payload["chunks_list"] = list(effective_chunks)
         payload["chunks_count"] = len(effective_chunks)
@@ -4275,6 +4397,67 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         await self.doc_status.upsert({doc_key: payload})
         return payload
+
+    async def _rewrite_custom_chunk_full_doc(
+        self, doc_id: str, chunk_ids: list[str]
+    ) -> str | None:
+        """Rewrite a custom-chunk document's ``full_docs`` row from its chunks.
+
+        ``content`` is rebuilt from the ``text_chunks`` rows of ``chunk_ids``
+        (the document's ``chunks_list``, in order), never by editing the
+        stored content, so a stale row cannot carry into the result. Call it
+        under ``busy`` with the chunk set the status write that follows will
+        commit. Returns the new content, or ``None`` when the row is left
+        untouched: it lacks the ``custom_chunks`` marker, or a chunk of the
+        set cannot be read. In the second case the stored row may hold the
+        only remaining copy of that chunk's text, so it is kept, not
+        rewritten without it (logged as a warning); it then lags the chunk
+        set until a rewrite finds every row. Accepted residue: a rollback
+        rewrites from the restored ``chunks_list``, and a patch that
+        re-submitted the text of a committed chunk whose row was lost
+        journals that chunk as staged, so its rollback drops the chunk from
+        ``chunks_list`` (as before this rewrite existed) and now also from
+        this row. A write a per-process buffer
+        kept raises ``IndexFlushError`` (see
+        ``_require_tracking_commit_landed``); if one lands late anyway, the
+        next patch or rollback rewrites the row.
+        """
+        full_doc = await self.full_docs.get_by_id(doc_id)
+        if not is_custom_chunk_full_doc(full_doc):
+            return None
+        rows = await self.text_chunks.get_by_ids(chunk_ids) if chunk_ids else []
+        if len(rows) != len(chunk_ids):
+            missing = list(chunk_ids)
+        else:
+            missing = [
+                chunk_id
+                for chunk_id, row in zip(chunk_ids, rows)
+                if not (isinstance(row, dict) and isinstance(row.get("content"), str))
+            ]
+        if missing:
+            logger.warning(
+                f"Kept full_docs of custom-chunk document {doc_id} unchanged: "
+                f"{len(missing)} chunk row(s) of its chunk set could not be read "
+                f"(e.g. {missing[0]}), and the stored content may hold their only "
+                "copy. It is rewritten once every chunk row is readable."
+            )
+            return None
+        segments = [row["content"] for row in rows]
+        record = build_custom_chunk_full_doc(
+            segments,
+            full_doc.get("file_path") or "",
+            base=full_doc,
+            chunk_token_size=await run_in_chunking_executor(
+                custom_chunk_token_size,
+                self.tokenizer,
+                segments,
+                self.chunk_token_size,
+            ),
+        )
+        await self.full_docs.upsert({doc_id: record})
+        await self._flush_storages([self.full_docs])
+        await self._require_tracking_commit_landed([self.full_docs])
+        return record["content"]
 
     async def _union_doc_recovery_anchors(
         self,
@@ -4620,6 +4803,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 truncation_restore["metadata_extra"] = {
                     LLM_TRUNCATION_METADATA_KEY: prior_truncation
                 }
+        # A failed commit may have rewritten full_docs with the staged chunks
+        # before its status write failed: rewrite it from the base chunks.
+        restored_content = await self._rewrite_custom_chunk_full_doc(
+            doc_id, cleaned_chunks
+        )
         await self._upsert_custom_chunk_status(
             doc_id,
             DocStatus.PROCESSED,
@@ -4627,6 +4815,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             journal=None,
             chunks_list=cleaned_chunks,
             error_msg="",
+            content=restored_content,
             **truncation_restore,
         )
 
@@ -5363,7 +5552,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 pipeline_status["latest_message"] = log_message
                 append_pipeline_history(pipeline_status, log_message)
 
-    async def _require_tracking_commit_landed(self) -> None:
+    async def _require_tracking_commit_landed(
+        self, storages: list[Any] | None = None
+    ) -> None:
         """Fail when chunk tracking is still buffered after a commit returned.
 
         Call it after ``_insert_done()`` and BEFORE the PROCESSED write, from a
@@ -5385,13 +5576,20 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         recovery, as a tracking flush that raised. Only storages declaring
         ``buffers_writes_per_process`` are asked. See *Per-process tracking
         buffers* in ``docs/design/PipelineConcurrencyContract.md``.
+
+        ``storages`` replaces the default set (the two tracking stores) for
+        another whole-row read-modify-write with the same hazard: a
+        custom-chunk patch passes ``full_docs`` after appending to it.
         """
-        storages = [
-            storage_inst
-            for storage_inst in (
+        label = "chunk tracking" if storages is None else "the commit"
+        if storages is None:
+            storages = [
                 getattr(self, "entity_chunks", None),
                 getattr(self, "relation_chunks", None),
-            )
+            ]
+        storages = [
+            storage_inst
+            for storage_inst in storages
             if storage_inst is not None
             and getattr(type(storage_inst), "buffers_writes_per_process", False)
         ]
@@ -5406,7 +5604,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 break
             delay = _TRACKING_RETAINED_FLUSH_BACKOFF_SECONDS * (2**attempt)
             logger.warning(
-                "Chunk tracking kept a transiently failed write buffered "
+                f"{label.capitalize()} kept a transiently failed write buffered "
                 f"({', '.join(str(s.namespace) for s in retained)}); "
                 f"re-flushing in {delay:.1f}s "
                 f"(attempt {attempt + 1}/{_TRACKING_RETAINED_FLUSH_RETRIES})"
@@ -5420,7 +5618,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             storage_inst, "namespace", ""
         )
         cause = RuntimeError(
-            "chunk tracking was not made durable: the storage kept a "
+            f"{label} was not made durable: the storage kept a "
             "transiently failed write buffered after "
             f"{_TRACKING_RETAINED_FLUSH_RETRIES} re-flushes"
         )
@@ -7742,6 +7940,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             and not patch_only
         )
 
+        await guard_legacy_purge(self, doc_id, chunk_ids)
+
         proof: _PurgeRecoveryProof | None = None
         if journaled:
             proof = await self._resolve_purge_recovery_proof(doc_id, chunk_ids)
@@ -9035,6 +9235,14 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 file_path=file_path,
             )
 
+        except SharedChunkConflict as e:
+            return DeletionResult(
+                status="fail",
+                doc_id=doc_id,
+                message=str(e),
+                status_code=409,
+                file_path=file_path,
+            )
         except (RecoveryAnchorMissingError, KGPurgeOperationConflictError) as e:
             # A refused PRECONDITION, not a failed deletion: the purge raised
             # before its first write, so nothing was deleted and the document

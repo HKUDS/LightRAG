@@ -520,21 +520,70 @@ def test_skeleton_nests_cnnum_under_cnparent_scope() -> None:
     assert ds[0].level == 3 and ds[4].level == 3
 
 
-def test_skeleton_unit_semantics_chapter_over_clause() -> None:
+@pytest.mark.parametrize(
+    ("texts", "outer", "inner"),
+    [
+        (
+            (
+                "第一章 总则",
+                "第一条 目的",
+                "第二条 适用范围",
+                "第二章 管理",
+                "第三条 职责",
+            ),
+            "章",
+            "条",
+        ),
+        (
+            ("제1편 총칙", "제1장 통칙", "제2장 정의", "제2편 각칙", "제3장 관리"),
+            "편",
+            "장",
+        ),
+        (
+            ("제1부 총론", "제1장 배경", "제2장 범위", "제2부 각론", "제3장 계획"),
+            "부",
+            "장",
+        ),
+        (
+            ("제1장 총칙", "제1절 목적", "제2절 정의", "제2장 관리", "제3절 책무"),
+            "장",
+            "절",
+        ),
+        (
+            ("제1절 통칙", "제1관 총칙", "제2관 효력", "제2절 소유권", "제3관 취득"),
+            "절",
+            "관",
+        ),
+        (
+            ("제1관 총칙", "제1조(목적)", "제2조(정의)", "제2관 효력", "제3조(책무)"),
+            "관",
+            "조",
+        ),
+    ],
+    ids=[
+        "zh-chapter-clause",
+        "ko-part-chapter",
+        "ko-bu-chapter",
+        "ko-chapter-section",
+        "ko-section-subsection",
+        "ko-subsection-clause",
+    ],
+)
+def test_skeleton_unit_semantics_chapter_over_clause(texts, outer, inner) -> None:
     """G8-8: 法规 — 条 runs through 章 without resetting; the unit hierarchy
-    (章 > 条) provides the (ii-c) evidence, pushing 条 below 章."""
+    (章 > 条) provides the (ii-c) evidence, pushing 条 below 章. The Korean
+    cases pin each adjacent pair of 편/부 > 장 > 절 > 관 > 조, the inner
+    numbering running through the outer one."""
+    levels = (4, 3, 3, 4, 3)  # outer sized deep, inner sized shallow
     ds = [
-        _d("第一章 总则", 4, idx=0, numbered=True),  # 10.5pt sized deep
-        _d("第一条 目的", 3, idx=1, numbered=True),  # 12pt sized shallow
-        _d("第二条 适用范围", 3, idx=2, numbered=True),
-        _d("第二章 管理", 4, idx=3, numbered=True),
-        _d("第三条 职责", 3, idx=4, numbered=True),  # continuous numbering
+        _d(text, level, idx=i, numbered=True)
+        for i, (text, level) in enumerate(zip(texts, levels))
     ]
     correct_numbering_skeleton(ds, warnings={})
-    clauses = [d for d in ds if d.numbering.unit == "条"]
-    chapters = [d for d in ds if d.numbering.unit == "章"]
-    assert all(c.level == 4 for c in chapters)
-    assert all(c.level == 5 for c in clauses)  # 章 + 1
+    inners = [d for d in ds if d.numbering.unit == inner]
+    outers = [d for d in ds if d.numbering.unit == outer]
+    assert all(c.level == 4 for c in outers)
+    assert all(c.level == 5 for c in inners)  # outer + 1
 
 
 def test_skeleton_no_edge_without_alternating_containment() -> None:

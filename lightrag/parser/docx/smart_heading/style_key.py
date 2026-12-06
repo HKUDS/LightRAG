@@ -2,10 +2,11 @@
 
 Twelve numbering shapes, each with a unique ``styleKey``, a priority order
 (smaller = shallower level when font sizes tie), optional unit-word sub-order
-(篇/部/编/卷 > 章 > 节; 条 > 款 > 项; volume/part > chapter > section), and an
-"allow empty title" flag. Classification is pure text analysis — candidacy
-(font size / outline / bold gates) and homophone defenses (NER, blacklists)
-live in the algorithm layer.
+(篇/部/编/卷 > 章 > 节; 条 > 款 > 项; volume/part > chapter > section;
+Korean 편/부 > 장 > 절 > 관), and an "allow empty title" flag. Korean
+``제N편/부/장/절/관`` and ``제N조`` labels share the CnChapter / CnClause keys.
+Classification is pure text analysis — candidacy (font size / outline / bold
+gates) and homophone defenses (NER, blacklists) live in the algorithm layer.
 
 Matching order: ``MultiLevelNum`` first (so ``1.1.2`` is not clipped by the
 single-number rule), then the table order top-down, first hit wins
@@ -75,6 +76,26 @@ _P_MULTI_LEVEL_SHAPE = re.compile(r"^\s*(?:§+\s*)?\d+(?:\.\d+)+")
 _P_CN_CHAPTER = re.compile(
     rf"^\s*(第\s*[{_CN_ORD}\d]+\s*[章节篇卷部编])(?:\s|、|：|:|$|(?=[一-龥]))"
 )
+# Korean 제N편/부/장/절/관 (chapter class) and 제N조 (clause class). N is a
+# digit run (\d, as in the 第 patterns), never a Hangul numeral: a rendering
+# such as 제일장 reaches the smart pass as its decimal shadow label. A Hangul
+# letter right after the unit is a particle (제3조에 따른, 제1장의), so it does
+# not end the label; an opening bracket does, as in the statute form
+# 제1조(목적). Inserted articles (제5조의2) stay body: read as ordinal 5 right
+# after 제5조 they would look like a series reset. 제N항 has no pattern either:
+# statutes number paragraphs ①, ②, and a line opening with 제N항 is a
+# cross-reference.
+#
+# 제N조 followed by a part of an article (제3조 제1항에 따라, 제4조 본문에 따른,
+# 제4조 각 호의) or by a connective (제1조 및 제2조의) is a cross-reference
+# sentence too, not an article. The 第 pattern reads the same shape as a
+# clause (第二条规定了处罚), and such body paragraphs then join the series of
+# the real articles and can take them down with it; Korean writes the shape
+# with a space after 조, where the particle rule does not see it. Only this
+# closed vocabulary is refused: a reference that goes on in free prose
+# (제4조 규정에 따라, 제4조 위반 시) still classifies, as it does after 第.
+_KO_LABEL_END = r"(?:\s|、|：|:|$|(?=[(（]))"
+_P_KO_CHAPTER = re.compile(rf"^\s*(제\s*\d+\s*[편부장절관]){_KO_LABEL_END}")
 _P_EN_CHAPTER = re.compile(
     r"^\s*((?:Chapter|Section|Part|Volume)(?![A-Za-z])\s*(?:\d+|[A-Za-z]+))"
     r"(?:\s|:|[.、]|$)",
@@ -82,6 +103,13 @@ _P_EN_CHAPTER = re.compile(
 )
 _P_CN_CLAUSE = re.compile(
     rf"^\s*(第\s*[{_CN_ORD}\d]+\s*[条款项])(?:\s|、|：|:|$|(?=[一-龥]))"
+)
+_KO_CROSS_REFERENCE = (
+    r"(?:제\s*\d+\s*[조항호]|각\s*[호목]"
+    r"|(?:본문|단서|전단|후단)[에의은는이을]|및|내지|또는)"
+)
+_P_KO_CLAUSE = re.compile(
+    rf"^\s*(제\s*\d+\s*조){_KO_LABEL_END}(?!\s*{_KO_CROSS_REFERENCE})"
 )
 _P_EN_CLAUSE = re.compile(
     r"^\s*((?:(?:Art(?:icle)?|Sec(?:tion)?|Clause|Para(?:graph)?)(?![A-Za-z])\.?"
@@ -112,8 +140,10 @@ _P_EN_SINGLE_PAREN_ROMAN = re.compile(r"^\s*((?:\d+|[IVX]+|[ivx]+|[Ⅰ-Ⅻⅰ-�
 _MATCH_ORDER: tuple[tuple[str, re.Pattern], ...] = (
     (MULTI_LEVEL_NUM, _P_MULTI_LEVEL),
     (CN_CHAPTER, _P_CN_CHAPTER),
+    (CN_CHAPTER, _P_KO_CHAPTER),
     (EN_CHAPTER, _P_EN_CHAPTER),
     (CN_CLAUSE, _P_CN_CLAUSE),
+    (CN_CLAUSE, _P_KO_CLAUSE),
     (EN_CLAUSE, _P_EN_CLAUSE),
     (CN_NUM, _P_CN_NUM),
     (CN_PARENT_NUM, _P_CN_PARENT),
@@ -145,7 +175,7 @@ _MATCH_ORDER_ROMAN_PAREN: tuple[tuple[str, re.Pattern], ...] = tuple(
 #: the Section/Sec keywords. ``test_first_char_gate_covers_every_pattern``
 #: fails when this set misses a character a pattern accepts.
 _NUMBERING_MARKER_HEADS = frozenset(
-    "§¶第（(ſ"
+    "§¶第제（(ſ"
     + _CN_ORD
     + "".join(chr(cp) for cp in range(0x2160, 0x216C))  # Ⅰ..Ⅻ
     + "".join(chr(cp) for cp in range(0x2170, 0x217C))  # ⅰ..ⅻ
@@ -270,11 +300,23 @@ def parse_alpha_ordinal(text: str) -> int | None:
 
 
 #: Normalized unit ranks (smaller = shallower). Spec: 篇/部/编/卷 > 章 > 节;
-#: 条 > 款 > 项; volume/part > chapter > section. EnClause units carry no
-#: defined sub-order.
+#: 条 > 款 > 项; volume/part > chapter > section; Korean 편/부 > 장 > 절 > 관 and
+#: 조 at the 条 rank. EnClause units carry no defined sub-order.
 _UNIT_RANKS: dict[str, dict[str, int]] = {
-    CN_CHAPTER: {"篇": 0, "部": 0, "编": 0, "卷": 0, "章": 1, "节": 2},
-    CN_CLAUSE: {"条": 0, "款": 1, "项": 2},
+    CN_CHAPTER: {
+        "篇": 0,
+        "部": 0,
+        "编": 0,
+        "卷": 0,
+        "章": 1,
+        "节": 2,
+        "편": 0,
+        "부": 0,
+        "장": 1,
+        "절": 2,
+        "관": 3,
+    },
+    CN_CLAUSE: {"条": 0, "款": 1, "项": 2, "조": 0},
     EN_CHAPTER: {"volume": 0, "part": 0, "chapter": 1, "section": 2},
 }
 
@@ -319,12 +361,24 @@ class NumberingClassification:
         """Grouping key for the "same-series numbering" judgment.
 
         Unit-bearing styleKeys require the same normalized unit;
-        MultiLevelNum groups by raw level.
+        MultiLevelNum groups by raw level. EnSingleParen and EnDoubleParen
+        also require the same marker kind, digit or letter: ``1)`` and
+        ``a)`` (or ``(1)`` and ``(a)``) are separate lists that share a
+        styleKey, and one series would align a list's items with the
+        other list's. The kind is read from the label text alone, so
+        letter case and Roman numerals are not told apart (``(A)``,
+        ``(a)`` and ``(i)`` stay one series), and an item that Word renders
+        as a number because its counter is outside the letter or Roman
+        range (a letter list started at 0, or past item 78) reads as a
+        digit and leaves its list's series.
         """
         if self.style_key == MULTI_LEVEL_NUM:
             return (self.style_key, self.raw_level)
         if self.style_key in (CN_CHAPTER, EN_CHAPTER, CN_CLAUSE, EN_CLAUSE):
             return (self.style_key, self.unit)
+        if self.style_key in (EN_SINGLE_PAREN, EN_DOUBLE_PAREN):
+            marker = self.label_text.strip("（()）")
+            return (self.style_key, "digit" if marker.isdigit() else "letter")
         return (self.style_key,)
 
 
@@ -332,7 +386,7 @@ def _extract_unit_and_ordinal(
     style_key: str, label: str, *, numbering_format: str | None = None
 ) -> tuple[str | None, int | None]:
     if style_key in (CN_CHAPTER, CN_CLAUSE):
-        m = re.match(rf"^第\s*([{_CN_ORD}\d]+)\s*(.)$", label.strip())
+        m = re.match(rf"^[第제]\s*([{_CN_ORD}\d]+)\s*(.)$", label.strip())
         if not m:
             return None, None
         return m.group(2), parse_cn_ordinal(m.group(1))

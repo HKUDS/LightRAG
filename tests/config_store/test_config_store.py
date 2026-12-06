@@ -196,6 +196,7 @@ class TestKeysAndRows:
             "storage_identity",
             "json_shard",
             "corpus_version",
+            "legacy_chunk_ownership",
             "embedding/entities",
             "embedding/relationships",
             "embedding/chunks",
@@ -634,13 +635,20 @@ class TestRebuildRecord:
 
 
 class TestDrop:
-    async def test_the_three_records_are_deleted_and_flushed(self):
-        kv = FakeConfigKV({_key(t): _row(target=t) for t in cs.EMBEDDING_TARGETS})
+    async def test_workspace_baselines_and_ownership_are_deleted_and_flushed(self):
+        rows = {_key(t): _row(target=t) for t in cs.EMBEDDING_TARGETS}
+        rows[cs.config_key("ws", cs.CHUNK_OWNERSHIP_SUFFIX)] = cs.make_config_row(
+            scope_workspace="ws",
+            suffix=cs.CHUNK_OWNERSHIP_SUFFIX,
+            value={"phase": "verified"},
+            updated_by="lightrag.purge",
+        )
+        kv = FakeConfigKV(dict(rows))
         await cs.delete_workspace_configuration(kv, "ws")
         assert kv.visible == {}
         deletes = [c for c in kv.calls if c[0] == "delete"]
         assert len(deletes) == 1
-        assert set(deletes[0][1]) == {_key(t) for t in cs.EMBEDDING_TARGETS}
+        assert set(deletes[0][1]) == set(rows)
         assert kv.calls.index(("flush",)) > kv.calls.index(deletes[0])
 
     async def test_a_swallowed_delete_is_caught_by_the_read_back(self):

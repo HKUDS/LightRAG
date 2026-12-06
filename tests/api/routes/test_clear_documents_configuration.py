@@ -196,11 +196,19 @@ async def _init_workspace(workspace):
     await shared_storage.initialize_pipeline_status(workspace=workspace)
 
 
-async def test_every_drop_succeeding_deletes_the_three_records_last(tmp_path):
+async def test_every_drop_succeeding_deletes_workspace_records_last(tmp_path):
     """Scenario 14, the endpoint's half."""
     workspace = f"clear-config-ok-{uuid4().hex[:8]}"
     await _init_workspace(workspace)
     rag = _ClearRag(workspace)
+
+    ownership_key = cs.config_key(workspace, cs.CHUNK_OWNERSHIP_SUFFIX)
+    rag.configuration_storage.rows[ownership_key] = cs.make_config_row(
+        scope_workspace=workspace,
+        suffix=cs.CHUNK_OWNERSHIP_SUFFIX,
+        value={"phase": "verified"},
+        updated_by="test",
+    )
 
     response = await _clear_endpoint(rag, tmp_path)()
 
@@ -213,7 +221,7 @@ async def test_every_drop_succeeding_deletes_the_three_records_last(tmp_path):
     assert len(config.deleted) == 1
     assert set(config.deleted[0]) == {
         cs.embedding_baseline_key(workspace, t) for t in cs.EMBEDDING_TARGETS
-    }
+    } | {ownership_key}
     assert config.flushes == 2  # the record delete, then the version write
 
 
