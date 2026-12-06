@@ -499,7 +499,10 @@ class LightRAGClient:
             # Nothing has been sent yet, so this is a local input error.
             raise LightRAGValidationError(f"Cannot open file {path}: {exc}") from exc
         with fh:
-            form = aiohttp.FormData()
+            # quote_fields=False sends the basename as is: the server does not
+            # percent-decode it, so quoting would break non-ASCII names and the
+            # parser hints carried in the filename.
+            form = aiohttp.FormData(quote_fields=False)
             form.add_field(
                 "file",
                 fh,

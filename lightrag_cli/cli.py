@@ -351,6 +351,25 @@ async def dispatch_command(
     raise LightRAGValidationError(f"Unsupported command: {cmd}")
 
 
+def _emit_json(payload: Any, *, compact: bool) -> None:
+    """Print ``payload`` as one JSON document, whatever ``stdout``'s encoding.
+
+    Non-ASCII text is kept readable where ``stdout`` can encode it; elsewhere
+    (a cp1252 or ASCII pipe) it is ASCII-escaped, which is still the same JSON,
+    so a completed write is never lost to a ``UnicodeEncodeError``.
+    """
+    dump_kwargs: dict[str, Any] = (
+        {"separators": (",", ":")} if compact else {"indent": 2}
+    )
+    text = json.dumps(payload, ensure_ascii=False, **dump_kwargs)
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        text.encode(encoding)
+    except (UnicodeEncodeError, LookupError):
+        text = json.dumps(payload, ensure_ascii=True, **dump_kwargs)
+    print(text)
+
+
 async def _run(
     config: LightRAGClientConfig, args: argparse.Namespace
 ) -> DispatchOutcome:
@@ -379,10 +398,7 @@ def main(
     except KeyboardInterrupt:
         return 130
 
-    if args.compact:
-        print(json.dumps(outcome.payload, ensure_ascii=False, separators=(",", ":")))
-    else:
-        print(json.dumps(outcome.payload, ensure_ascii=False, indent=2))
+    _emit_json(outcome.payload, compact=args.compact)
     return outcome.exit_code
 
 

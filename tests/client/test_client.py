@@ -282,7 +282,9 @@ async def test_client_forwards_exact_payloads_and_headers(
 
 
 async def test_client_upload_file_track_status_and_status_aggregation(tmp_path: Path):
-    sample = tmp_path / "notes.md"
+    # A space, a parser hint and non-ASCII: the server takes the multipart
+    # filename verbatim (no percent-decoding), so it must arrive unquoted.
+    sample = tmp_path / "notes [native] 报告.md"
     sample.write_bytes(b"# LightRAG\nGraph retrieval notes.\n")
 
     uploaded: list[dict[str, Any]] = []
@@ -296,6 +298,7 @@ async def test_client_upload_file_track_status_and_status_aggregation(tmp_path: 
             {
                 "name": field.name,
                 "filename": field.filename,
+                "disposition": field.headers["Content-Disposition"],
                 "data": await field.read(),
                 "api_key": request.headers.get("X-API-Key"),
             }
@@ -367,7 +370,8 @@ async def test_client_upload_file_track_status_and_status_aggregation(tmp_path: 
     assert uploaded == [
         {
             "name": "file",
-            "filename": "notes.md",
+            "filename": "notes [native] 报告.md",
+            "disposition": 'form-data; name="file"; filename="notes [native] 报告.md"',
             "data": b"# LightRAG\nGraph retrieval notes.\n",
             "api_key": "upload-key",
         }

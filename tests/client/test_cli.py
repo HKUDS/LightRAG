@@ -13,6 +13,7 @@ from aiohttp.test_utils import TestServer
 import pytest
 
 from lightrag_cli.cli import (
+    _emit_json,
     build_parser,
     dispatch_command,
     main,
@@ -324,6 +325,24 @@ def test_resolve_client_config_precedence_and_errors():
         resolve_client_config(
             parser.parse_args(["status"]), env={"LIGHTRAG_TIMEOUT": "not-a-number"}
         )
+
+
+@pytest.mark.parametrize(
+    "encoding,expected",
+    [
+        ("utf-8", '{"labels":["报告"]}'),
+        ("cp1252", '{"labels":["\\u62a5\\u544a"]}'),
+    ],
+)
+def test_emit_json_survives_a_narrow_stdout_encoding(monkeypatch, encoding, expected):
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding=encoding, newline="\n")
+    monkeypatch.setattr("sys.stdout", stream)
+    _emit_json({"labels": ["报告"]}, compact=True)
+    stream.flush()
+    out = raw.getvalue().decode(encoding)
+    assert out == expected + "\n"
+    assert json.loads(out) == {"labels": ["报告"]}
 
 
 async def test_main_end_to_end_compact_json_and_api_error(capsys):
