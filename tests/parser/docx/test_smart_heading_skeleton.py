@@ -601,21 +601,35 @@ def test_skeleton_no_edge_without_alternating_containment() -> None:
     assert audit == []
 
 
-def test_skeleton_fixed_node_never_moves_only_warns() -> None:
-    """G8-10: an anchored series demanded deeper by evidence stays put with
-    a warning; the invariant I3 anchor semantics win."""
+@pytest.mark.parametrize(
+    ("outline", "clause_level", "conflicts"),
+    [
+        pytest.param(2, 3, 1, id="own-outline-fixed"),
+        # Round-2 anchoring flags an outline-free heading as anchored too;
+        # that bookkeeping alone does not fix the node.
+        pytest.param(None, 4, 0, id="round-2-anchor-movable"),
+    ],
+)
+def test_skeleton_fixed_node_never_moves_only_warns(
+    outline, clause_level, conflicts
+) -> None:
+    """G8-10: a series anchored by its physical outline and demanded deeper
+    by evidence stays put with a warning; the invariant I3 anchor semantics
+    win."""
     ds = [
         _d("第一章 总则", 3, idx=0, numbered=True),
-        _d("第一条 锚定条款", 3, idx=1, numbered=True, outline=2, anchored=True),
+        _d("第一条 锚定条款", 3, idx=1, numbered=True, outline=outline, anchored=True),
         _d("第二章 管理", 3, idx=2, numbered=True),
-        _d("第二条 锚定条款乙", 3, idx=3, numbered=True, outline=2, anchored=True),
+        _d(
+            "第二条 锚定条款乙", 3, idx=3, numbered=True, outline=outline, anchored=True
+        ),
     ]
     warnings: dict = {}
     correct_numbering_skeleton(ds, warnings=warnings)
-    # 章→条 edge demands the anchored 条 go to 4, but anchors never move.
-    assert ds[1].level == 3 and ds[3].level == 3
+    # 章→条 edge demands the anchored 条 go to 4; only outline anchors stay.
+    assert ds[1].level == clause_level and ds[3].level == clause_level
     assert ds[0].level == 3 and ds[2].level == 3
-    assert warnings.get("smart_skeleton_anchor_conflict", 0) >= 1
+    assert warnings.get("smart_skeleton_anchor_conflict", 0) == conflicts
 
 
 def test_skeleton_orphan_head_blocks_edge() -> None:

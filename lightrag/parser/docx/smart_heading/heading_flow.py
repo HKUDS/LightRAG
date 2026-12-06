@@ -1376,10 +1376,14 @@ def assign_levels_by_size(decisions: list[HeadingDecision]) -> None:
 # ---------------------------------------------------------------------------
 
 _BACKFILL_KEYS = (EN_NUM, CN_CHAPTER, EN_CHAPTER)
-#: Clause classes may also parent a MultiLevelNum family, but ONLY on ordinal
-#: linkage: in regulations 第N条 / Article N normally sits below a chapter and
-#: above enumerations, so size alone (a clause typed at/above the child size)
-#: is too weak an admission signal for the clause's own top-level status.
+#: Clause classes may also parent a MultiLevelNum family, but the CLASS is
+#: admitted ONLY on ordinal linkage: in regulations 第N条 / Article N normally
+#: sits below a chapter and above enumerations, so size alone (a clause typed
+#: at/above the child size) is too weak an admission signal for the clause's
+#: own top-level status. Once admitted, its members are absorbed like any
+#: other class's, so a clause without sub-items stays with its siblings.
+#: Accepted residue: clauses whose children do not repeat their number (3.1
+#: under 第1条) are never admitted and keep ranking below the children.
 _LINKAGE_ONLY_BACKFILL_KEYS = (CN_CLAUSE, EN_CLAUSE)
 _BACKFILL_CANDIDATE_KEYS = _BACKFILL_KEYS + _LINKAGE_ONLY_BACKFILL_KEYS
 
@@ -1474,9 +1478,7 @@ def backfill_top_level(
     eligible: list[tuple[tuple, list[HeadingDecision], set[int]]] = []
     for key, members in groups.items():
         sizes = [d.font_size_pt for d in members if d.font_size_pt is not None]
-        size_ok = (
-            key[0] in _BACKFILL_KEYS and bool(sizes) and max(sizes) >= threshold
-        )
+        size_ok = key[0] in _BACKFILL_KEYS and bool(sizes) and max(sizes) >= threshold
         linked = _ordinal_linkage(members)
         if size_ok or len(linked) >= 2:
             eligible.append((key, members, linked))
@@ -1525,16 +1527,14 @@ def backfill_top_level(
         shallowest physical outline (``== 0``, not any level — a deep
         outline-2/3 heading is not a top-level parent); or, as the heuristic
         fallback that mirrors the class-level size gate, a size at/above the
-        threshold. Clause classes are linkage-only, so their unlinked members
-        are never absorbed. A member failing every applicable channel (a
+        threshold. The size channel applies to clause classes too: only their
+        class admission is linkage-only, and a clause without sub-items must
+        not be split from its linked siblings. A member failing all three (a
         smaller-font, non-outlined, unlinked body list item) keeps its
         original class/level."""
-        if d.record_index in linked_records:
-            return True
-        if _key[0] in _LINKAGE_ONLY_BACKFILL_KEYS:
-            return False
         return (
-            d.outline_level == 0
+            d.record_index in linked_records
+            or d.outline_level == 0
             or (d.font_size_pt is not None and d.font_size_pt >= threshold)
         )
 
@@ -2620,9 +2620,11 @@ def correct_numbering_skeleton(
     """Single-shot skeleton solve over numbering families.
 
     Nodes: MultiLevelNum gets ONE node per raw level (document-wide); every
-    other styleKey gets one node per open-interval series. A node holding an
-    anchored member is FIXED. Edges: MultiLevelNum intrinsic raw k → k+1
-    plus nesting-evidence edges. A cycle abandons the whole correction.
+    other styleKey gets one node per open-interval series. A node holding a
+    member anchored by its own physical outline is FIXED (round-2 anchoring
+    of an outline-free heading does not fix it). Edges: MultiLevelNum
+    intrinsic raw k → k+1 plus nesting-evidence edges. A cycle abandons the
+    whole correction.
     Solve once in topological order (ties by first appearance):
     solved(b) = max(snapshot(b), max(solved(a)+1)); fixed nodes never move
     (a conflicting demand only warns — anchors out-rank size/evidence).
