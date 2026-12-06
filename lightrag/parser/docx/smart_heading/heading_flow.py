@@ -1535,8 +1535,21 @@ def backfill_top_level(
         return (
             d.record_index in linked_records
             or d.outline_level == 0
-            or (d.font_size_pt is not None and d.font_size_pt >= threshold)
+            or (d.font_size_pt is not None and d.font_size_pt >= member_threshold)
         )
+
+    # A clause label (第N条 / Article N) is no body-list marker, unlike a bare
+    # "1.", so a clause typed like its linked siblings is one of them even
+    # when linkage waived the size gate (parents smaller than children).
+    member_threshold = threshold
+    if _key[0] in _LINKAGE_ONLY_BACKFILL_KEYS:
+        linked_sizes = [
+            d.font_size_pt
+            for d in members
+            if d.record_index in linked_records and d.font_size_pt is not None
+        ]
+        if linked_sizes:
+            member_threshold = min(threshold, min(linked_sizes))
 
     for d in members:
         if not _is_top_level_member(d):
@@ -2535,6 +2548,7 @@ _GLOBAL_UNIT_ORDER = {
     "part": 0,
     "chapter": 1,
     "section": 2,
+    "article": 4,
 }
 
 
@@ -2789,7 +2803,11 @@ def correct_numbering_skeleton(
                     e = decisions[k]
                     if not e.is_heading:
                         continue
-                    if k in skeleton_positions or e.anchored or e.is_title_block:
+                    if (
+                        k in skeleton_positions
+                        or e.outline_level is not None
+                        or e.is_title_block
+                    ):
                         break
                     if pre_levels[k] is not None and pre_levels[k] > (
                         pre_levels[p] or 0

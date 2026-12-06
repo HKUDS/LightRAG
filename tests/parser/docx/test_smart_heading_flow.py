@@ -1823,15 +1823,26 @@ def test_backfill_absorbs_ennum_with_ordinal_linkage() -> None:
     assert en1.level == 2 and en2.level == 2  # already shallower than 1.x → kept
 
 
-def test_backfill_linkage_waives_size_threshold() -> None:
+@pytest.mark.parametrize(
+    ("template", "childless_key"),
+    [
+        # A bare "3." typed like the parents may be a body list item.
+        pytest.param("%d.", "EnNum", id="bare-number"),
+        # A clause label is no list marker: it stays with its siblings.
+        pytest.param("第%d条", "MultiLevelNum", id="clause"),
+    ],
+)
+def test_backfill_linkage_waives_size_threshold(template, childless_key) -> None:
     """G6-6 main group: parents typed SMALLER than children (10.5 < 12) are
-    still absorbed when ≥2 ordinal linkages hold."""
+    still absorbed when ≥2 ordinal linkages hold. A parent without children
+    follows them only when its label cannot be a body list item."""
     texts = [
-        ("1. 总则", 10.5, 4),
+        (f"{template % 1} 总则", 10.5, 4),
         ("1.1 范围", 12.0, 3),
         ("1.2 定义", 12.0, 3),
-        ("2. 要求", 10.5, 4),
+        (f"{template % 2} 要求", 10.5, 4),
         ("2.1 基本要求", 12.0, 3),
+        (f"{template % 3} 附则", 10.5, 4),
     ]
     ds = []
     for i, (text, size, level) in enumerate(texts):
@@ -1844,6 +1855,7 @@ def test_backfill_linkage_waives_size_threshold() -> None:
     assert ds[0].numbering.raw_level == 1
     # Levels rose above the raw-2 layer (min raw level was 3 → parents at 2).
     assert ds[0].level == 2 and ds[3].level == 2
+    assert ds[5].numbering.style_key == childless_key
 
 
 def test_backfill_single_linkage_pair_skipped_with_warning() -> None:

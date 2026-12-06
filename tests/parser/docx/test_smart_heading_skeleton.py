@@ -498,14 +498,25 @@ def test_cb2_outlined_series_stops_propagation() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_skeleton_nests_cnnum_under_cnparent_scope() -> None:
+@pytest.mark.parametrize(
+    ("plain", "plain_level"),
+    [
+        pytest.param({}, 5, id="unanchored"),
+        # Round-2 anchoring without an outline of its own: still entrained.
+        pytest.param({"anchored": True}, 5, id="round-2-anchor"),
+        # Its own outline level is the entrainment boundary.
+        pytest.param({"anchored": True, "outline": 2}, 3, id="own-outline"),
+    ],
+)
+def test_skeleton_nests_cnnum_under_cnparent_scope(plain, plain_level) -> None:
     """G8-7: 一、(10.5pt) holds （一）(12pt) — size leveled them inverted;
     the nesting evidence pushes （一） below 一、 and entrains deeper
-    unnumbered headings behind it."""
+    unnumbered headings behind it, up to one with a physical outline."""
     ds = [
         _d("一、总纲", 3, idx=0, numbered=True),
         _d("（一）分项甲", 2, idx=1, numbered=True),  # inverted by size
-        _d("无编号深标题", 3, idx=2),  # deeper than （一）'s snapshot → entrains
+        # deeper than （一）'s snapshot → entrains
+        _d("无编号深标题", 3, idx=2, **plain),
         _d("（二）分项乙", 2, idx=3, numbered=True),
         _d("二、次纲", 3, idx=4, numbered=True),
         _d("（一）分项丙", 2, idx=5, numbered=True),
@@ -514,8 +525,8 @@ def test_skeleton_nests_cnnum_under_cnparent_scope() -> None:
     audit = correct_numbering_skeleton(ds, warnings=warnings)
     parens = [d for d in ds if d.text.startswith("（")]
     assert all(d.level == 4 for d in parens)  # pushed to 一、+1
-    assert ds[2].level == 5  # entrained (+2, was deeper than snapshot 2)
-    assert any(a["rule"] == "skeleton_entrain" for a in audit)
+    assert ds[2].level == plain_level  # entrained: +2, deeper than snapshot 2
+    assert any(a["rule"] == "skeleton_entrain" for a in audit) == (plain_level == 5)
     # CnNum itself untouched
     assert ds[0].level == 3 and ds[4].level == 3
 
@@ -533,6 +544,17 @@ def test_skeleton_nests_cnnum_under_cnparent_scope() -> None:
             ),
             "章",
             "条",
+        ),
+        (
+            (
+                "Chapter 1 General",
+                "Article 1 Purpose",
+                "Article 2 Scope",
+                "Chapter 2 Management",
+                "Article 3 Duties",
+            ),
+            "chapter",
+            "article",
         ),
         (
             ("제1편 총칙", "제1장 통칙", "제2장 정의", "제2편 각칙", "제3장 관리"),
@@ -562,6 +584,7 @@ def test_skeleton_nests_cnnum_under_cnparent_scope() -> None:
     ],
     ids=[
         "zh-chapter-clause",
+        "en-chapter-article",
         "ko-part-chapter",
         "ko-bu-chapter",
         "ko-chapter-section",
