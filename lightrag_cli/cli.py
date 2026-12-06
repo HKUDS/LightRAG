@@ -16,7 +16,7 @@ import os
 import sys
 from typing import Any, Mapping, Sequence, TextIO
 
-from lightrag.client.client import (
+from lightrag_cli.client import (
     DEFAULT_SERVER_URL,
     DEFAULT_TIMEOUT_SECONDS,
     DOC_STATUSES,
@@ -332,7 +332,13 @@ async def dispatch_command(
             for raw_path, path in zip(args.files, paths):
                 try:
                     response = await client.upload_file(path)
-                except (LightRAGAPIError, LightRAGConnectionError) as exc:
+                except (
+                    LightRAGAPIError,
+                    LightRAGConnectionError,
+                    # A file that became unreadable or vanished after the
+                    # pre-flight check: earlier files are already sent.
+                    LightRAGValidationError,
+                ) as exc:
                     had_error = True
                     results.append({"file": raw_path, "error": str(exc)})
                 else:

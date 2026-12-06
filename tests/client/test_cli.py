@@ -1,4 +1,4 @@
-"""Offline tests for ``lightrag.client.cli`` argument parsing, dispatch, and output."""
+"""Offline tests for ``lightrag_cli.cli`` argument parsing, dispatch, and output."""
 
 from __future__ import annotations
 
@@ -12,13 +12,13 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 import pytest
 
-from lightrag.client.cli import (
+from lightrag_cli.cli import (
     build_parser,
     dispatch_command,
     main,
     resolve_client_config,
 )
-from lightrag.client.client import (
+from lightrag_cli.client import (
     LightRAGAPIError,
     LightRAGConfigError,
     LightRAGValidationError,
@@ -259,18 +259,35 @@ async def test_cli_insert_text_stdin_and_multi_file_upload(tmp_path: Path):
         ]
     }
 
-    # Partial failure preserves succeeded track_id and reports non-zero exit code.
+    # Partial failure preserves succeeded track_id and reports non-zero exit
+    # code, for a server error and for a local error met after the pre-flight
+    # check (a file that became unreadable), and the upload goes on past both.
+    file_c = tmp_path / "c.txt"
+    file_d = tmp_path / "d.txt"
+    file_c.write_bytes(b"gamma")
+    file_d.write_bytes(b"delta")
     fake.upload_errors["b.md"] = LightRAGAPIError(
         500, "backend exploded", "/documents/upload"
     )
-    partial_outcome = await dispatch_command(fake, multi_args)  # type: ignore[arg-type]
+    fake.upload_errors["c.txt"] = LightRAGValidationError(
+        "Cannot open file c.txt: permission denied"
+    )
+    partial_args = parser.parse_args(
+        ["documents", "upload", str(file_a), str(file_b), str(file_c), str(file_d)]
+    )
+    partial_outcome = await dispatch_command(fake, partial_args)  # type: ignore[arg-type]
     assert partial_outcome.exit_code == 1
-    assert partial_outcome.payload["results"][0] == {
-        "file": str(file_a),
-        "response": {"status": "success", "track_id": "up-a.pdf"},
-    }
-    assert partial_outcome.payload["results"][1]["file"] == str(file_b)
-    assert "backend exploded" in partial_outcome.payload["results"][1]["error"]
+    results = partial_outcome.payload["results"]
+    assert [r["file"] for r in results] == [
+        str(file_a),
+        str(file_b),
+        str(file_c),
+        str(file_d),
+    ]
+    assert results[0]["response"] == {"status": "success", "track_id": "up-a.pdf"}
+    assert "backend exploded" in results[1]["error"]
+    assert "permission denied" in results[2]["error"]
+    assert results[3]["response"] == {"status": "success", "track_id": "up-d.txt"}
 
 
 def test_resolve_client_config_precedence_and_errors():

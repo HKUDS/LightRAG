@@ -1,4 +1,4 @@
-"""Offline tests for ``lightrag.client.client`` against an in-process HTTP server."""
+"""Offline tests for ``lightrag_cli.client`` against an in-process HTTP server."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 import pytest
 
-from lightrag.client.client import (
+from lightrag_cli.client import (
     LightRAGAPIError,
     LightRAGClient,
     LightRAGClientConfig,
@@ -410,12 +410,26 @@ async def test_client_validation_fails_before_http_request(
     assert called == []
 
 
-async def test_upload_file_rejects_missing_or_directory_path(tmp_path: Path):
+async def test_upload_file_rejects_missing_directory_or_unreadable_path(
+    tmp_path: Path, monkeypatch
+):
     client = LightRAGClient(LightRAGClientConfig())
     with pytest.raises(LightRAGValidationError, match="File not found"):
         await client.upload_file(tmp_path / "missing.pdf")
     with pytest.raises(LightRAGValidationError, match="regular file"):
         await client.upload_file(tmp_path)
+
+    # An existing file that cannot be opened is a local input error, not an
+    # OSError traceback (chmod is not used: it does not bind root).
+    locked = tmp_path / "locked.pdf"
+    locked.write_bytes(b"x")
+
+    def _deny(self, *args, **kwargs):
+        raise PermissionError(13, "Permission denied", str(self))
+
+    monkeypatch.setattr(Path, "open", _deny)
+    with pytest.raises(LightRAGValidationError, match="Cannot open file"):
+        await client.upload_file(locked)
 
 
 async def test_client_maps_http_and_timeout_errors_and_respects_external_session():

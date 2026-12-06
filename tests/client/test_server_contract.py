@@ -1,4 +1,4 @@
-"""Contract drift guards and runtime-isolation checks for ``lightrag.client``."""
+"""Contract drift guards and runtime-isolation checks for ``lightrag_cli``."""
 
 from __future__ import annotations
 
@@ -10,9 +10,9 @@ from typing import get_args
 
 import pytest
 
-import lightrag
+import lightrag_cli
 from lightrag.base import DocStatus
-from lightrag.client.client import (
+from lightrag_cli.client import (
     DOC_STATUSES,
     QUERY_MODES,
     RETRIEVE_MODES,
@@ -53,18 +53,18 @@ def test_client_enums_match_server_models(monkeypatch):
     assert set(SORT_DIRECTIONS) == server_sort_directions
 
 
-def test_client_runtime_does_not_import_api_or_fastapi():
-    """Importing ``lightrag.client`` must stay decoupled from ``lightrag.api``."""
-    repo_root = str(Path(lightrag.__file__).resolve().parents[1])
+def test_client_runtime_does_not_import_lightrag_or_fastapi():
+    """``lightrag_cli`` must run where only the ``lightrag-cli`` distribution is installed."""
+    repo_root = str(Path(lightrag_cli.__file__).resolve().parents[1])
     env = dict(os.environ)
     existing = env.get("PYTHONPATH")
     env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{existing}" if existing else repo_root
     probe = (
         "import sys; "
-        "import lightrag.client; "
-        "import lightrag.client.cli; "
+        "import lightrag_cli; "
+        "import lightrag_cli.cli; "
         "forbidden = [m for m in sys.modules if m == 'fastapi' or m.startswith('fastapi.') "
-        "or m == 'lightrag.api' or m.startswith('lightrag.api.')]; "
+        "or m == 'lightrag' or m.startswith('lightrag.')]; "
         "assert not forbidden, f'Unexpected server imports: {forbidden}'"
     )
     proc = subprocess.run(

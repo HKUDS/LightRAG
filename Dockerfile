@@ -49,6 +49,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 # Copy project sources after dependency layer
 COPY lightrag/ ./lightrag/
+COPY lightrag_cli/ ./lightrag_cli/
 
 # Include pre-built frontend assets from the previous stage
 COPY --from=frontend-builder /app/lightrag/api/webui ./lightrag/api/webui

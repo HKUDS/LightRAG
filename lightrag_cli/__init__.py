@@ -1,10 +1,10 @@
 """Thin async REST client and JSON CLI for ``lightrag-server``.
 
-This package must not import from ``lightrag.api`` at runtime so client-only
-installations stay free of FastAPI and the server stack.
+This package must never import ``lightrag`` (or FastAPI): it is published on its
+own as the ``lightrag-cli`` distribution and must run without the server stack.
 """
 
-from lightrag.client.client import (
+from lightrag_cli.client import (
     DEFAULT_SERVER_URL,
     DEFAULT_TIMEOUT_SECONDS,
     DOC_STATUSES,

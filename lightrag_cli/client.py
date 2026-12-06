@@ -3,7 +3,8 @@
 Targets one server instance (and therefore one workspace, per
 ``docs/design/ServerInstanceContract.md``) via ``base_url`` and authenticates
 with ``X-API-Key``. Keeps runtime imports restricted to the standard library
-and ``aiohttp`` so client-only installs do not pull in ``lightrag.api``.
+and ``aiohttp``: this package must never import ``lightrag``, so it runs where
+only the ``lightrag-cli`` distribution is installed.
 """
 
 from __future__ import annotations
@@ -481,7 +482,12 @@ class LightRAGClient:
         path = validate_upload_path(file_path)
 
         content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-        with path.open("rb") as fh:
+        try:
+            fh = path.open("rb")
+        except OSError as exc:
+            # Nothing has been sent yet, so this is a local input error.
+            raise LightRAGValidationError(f"Cannot open file {path}: {exc}") from exc
+        with fh:
             form = aiohttp.FormData()
             form.add_field(
                 "file",

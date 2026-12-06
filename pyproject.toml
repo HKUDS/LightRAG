@@ -220,7 +220,7 @@ lightrag-rebuild-vdb = "lightrag.tools.rebuild_vdb:main"
 lightrag-clear-storage = "lightrag.tools.clear_storage:main"
 lightrag-migrate-config = "lightrag.tools.migrate_config:main"
 lightrag-export-graph = "lightrag.tools.export_graph:main"
-lightrag = "lightrag.client.cli:main"
+lightrag = "lightrag_cli.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/HKUDS/LightRAG"

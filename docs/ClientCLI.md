@@ -1,12 +1,12 @@
 # LightRAG REST Client & CLI (`lightrag`)
 
-`lightrag` is a thin, zero-extra-dependency Python REST client (`lightrag.client`) and JSON-emitting CLI for a running `lightrag-server` instance.
+`lightrag` is a thin, zero-extra-dependency Python REST client (`lightrag_cli`) and JSON-emitting CLI for a running `lightrag-server` instance.
 
 ## Design Notes
 
 - **One server per workspace:** Per [ServerInstanceContract.md](design/ServerInstanceContract.md), each `lightrag-server` instance serves a single workspace. Target a specific workspace by pointing `--url` (or `LIGHTRAG_URL`) at the corresponding server instance.
 - **Authentication:** Pass the server's API key via `--api-key` or `LIGHTRAG_API_KEY` (sent as `X-API-Key`). Static JWTs expire after `TOKEN_EXPIRE_HOURS` and are intentionally not used as long-lived client credentials. Note that `lightrag-server` accepts `X-API-Key` only when `LIGHTRAG_API_KEY` is configured on the server; an instance protected solely by `AUTH_ACCOUNTS` cannot be used from the CLI until `LIGHTRAG_API_KEY` is also set (a client-side login flow is not planned).
-- **Client-only isolation:** `lightrag.client` depends only on the Python standard library and `aiohttp` and never imports `lightrag.api` or FastAPI at runtime.
+- **Client-only isolation:** `lightrag_cli` depends only on the Python standard library and `aiohttp` and never imports the `lightrag` package or FastAPI. It is currently shipped inside `lightrag-hku`; it is planned to be published on its own as `lightrag-cli`, so the CLI can be installed without the server stack (see RFC [#4947](https://github.com/HKUDS/LightRAG/issues/4947)).
 - **Composable JSON output and exit codes:** Every command writes one JSON document to `stdout` and errors to `stderr`, making it easy to pipe into `jq`, scripts, CI jobs, or shell-capable coding agents. Destructive operations (`delete`, `clear`) are intentionally omitted.
   - `0` — Success.
   - `1` — Upstream API or connection error, or partial failure during multi-file `documents upload` (for multi-file uploads, every file's outcome—including `track_id`s of succeeded uploads and `error` messages of failed ones—is printed to `stdout` so callers know which files to retry).
@@ -39,13 +39,13 @@ lightrag documents upload ./docs/paper.pdf
 lightrag documents status "<track_id>"
 ```
 
-You can also invoke the CLI via `python -m lightrag.client`.
+You can also invoke the CLI via `python -m lightrag_cli`.
 
 ## Python Client Usage
 
 ```python
 import asyncio
-from lightrag.client import LightRAGClient, LightRAGClientConfig
+from lightrag_cli import LightRAGClient, LightRAGClientConfig
 
 
 async def main() -> None:
