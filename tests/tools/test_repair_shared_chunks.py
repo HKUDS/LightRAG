@@ -268,7 +268,8 @@ async def test_clean_legacy_workspace_certified_once(
 
 
 @pytest.mark.asyncio
-async def test_offline_repair_refuses_started_purge(creation_rag):
+@pytest.mark.parametrize("apply", [False, True], ids=["preview", "apply"])
+async def test_offline_repair_refuses_started_purge(creation_rag, apply):
     rag = creation_rag
     shared, _ = await _seed_shared_legacy_chunks(rag, custom_owner=True)
     await rag._insert_done()
@@ -283,9 +284,8 @@ async def test_offline_repair_refuses_started_purge(creation_rag):
     await graph.delete_node("Atlas")
     await rag._flush_storages([graph])
     before = await rag.doc_status.get_by_id_strict("B")
-    for apply in (False, True):
-        with pytest.raises(ValueError, match="consistent pre-purge backup"):
-            await repair_shared_chunks(rag, apply=apply)
+    with pytest.raises(ValueError, match="consistent pre-purge backup"):
+        await repair_shared_chunks(rag, apply=apply)
     assert await read_ownership(rag) is None
     assert await rag.doc_status.get_by_id_strict("B") == before
     assert await rag.text_chunks.get_by_id_strict(_new_id("A", shared)) is None
