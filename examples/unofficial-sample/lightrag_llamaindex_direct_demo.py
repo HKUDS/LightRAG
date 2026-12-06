@@ -36,17 +36,16 @@ if not os.path.exists(WORKING_DIR):
 # Initialize LLM function
 async def llm_model_func(prompt, system_prompt=None, history_messages=[], **kwargs):
     try:
-        # Initialize OpenAI if not in kwargs
-        if "llm_instance" not in kwargs:
-            llm_instance = OpenAI(
-                model=LLM_MODEL,
-                api_key=OPENAI_API_KEY,
-                temperature=0.7,
-            )
-            kwargs["llm_instance"] = llm_instance
+        # LightRAG's own kwargs (stream=, enable_cot=, ...) are not forwarded:
+        # llama_index_complete_if_cache() does not accept them.
+        llm_instance = kwargs.get("llm_instance") or OpenAI(
+            model=LLM_MODEL,
+            api_key=OPENAI_API_KEY,
+            temperature=0.7,
+        )
 
         response = await llama_index_complete_if_cache(
-            kwargs["llm_instance"],
+            llm_instance,
             prompt,
             system_prompt=system_prompt,
             history_messages=history_messages,
