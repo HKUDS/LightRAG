@@ -4412,12 +4412,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         set cannot be read. In the second case the stored row may hold the
         only remaining copy of that chunk's text, so it is kept, not
         rewritten without it (logged as a warning); it then lags the chunk
-        set until a rewrite finds every row. Accepted residue: a rollback
-        rewrites from the restored ``chunks_list``, and a patch that
-        re-submitted the text of a committed chunk whose row was lost
-        journals that chunk as staged, so its rollback drops the chunk from
-        ``chunks_list`` (as before this rewrite existed) and now also from
-        this row. A write a per-process buffer
+        set until a rewrite finds every row. A write a per-process buffer
         kept raises ``IndexFlushError`` (see
         ``_require_tracking_commit_landed``); if one lands late anyway, the
         next patch or rollback rewrites the row.
@@ -4692,10 +4687,33 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     ) -> None:
         """Roll a single journaled custom-chunk operation back (see caller)."""
         mode = journal.get("mode") or "patch"
+        # Only the commit and the rollback write chunks_list, both together
+        # with clearing the journal, so a row that still carries a journal
+        # holds the pre-operation chunk set. An id the journal staged that is
+        # already in it was committed before this operation: the patch
+        # re-submitted the text of a committed chunk whose text_chunks row
+        # was lost (the committed-content dedup reads rows, and chunk ids are
+        # deterministic). It is base data, not this operation's, so it is
+        # neither purged nor stripped. Accepted residue: what the failed
+        # attempt merged from that chunk stays, the re-created row included.
+        # Its text is the committed one (the id hashes it) and the extraction
+        # is normally a cache hit, so the merge repeats what the graph holds;
+        # a successful patch keeps exactly the same, and purging would delete
+        # the base document's own contributions instead.
+        committed_chunk_ids = (
+            [
+                cid
+                for cid in ((row or {}).get("chunks_list") or [])
+                if isinstance(cid, str) and cid
+            ]
+            if mode == "patch"
+            else []
+        )
+        committed_set = set(committed_chunk_ids)
         staged_chunk_ids = [
             cid
             for cid in (journal.get("chunk_ids") or [])
-            if isinstance(cid, str) and cid
+            if isinstance(cid, str) and cid and cid not in committed_set
         ]
         candidate_entities = [
             name
@@ -4768,24 +4786,14 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # Patch mode: prune anchor unions this document no longer owns (a
         # previous attempt may have failed after the commit union), then
         # restore the base document to PROCESSED with the journal cleared and
-        # any staged ids stripped from chunks_list.
-        staged_set = set(staged_chunk_ids)
-        base_chunk_ids = {
-            cid
-            for cid in ((row or {}).get("chunks_list") or [])
-            if isinstance(cid, str) and cid and cid not in staged_set
-        }
+        # its pre-operation chunks_list (see committed_chunk_ids above).
         await self._prune_doc_recovery_anchors(
             doc_id,
             candidate_entities,
             candidate_relations,
-            owned_chunk_ids=base_chunk_ids,
+            owned_chunk_ids=committed_set,
         )
-        cleaned_chunks = [
-            cid
-            for cid in ((row or {}).get("chunks_list") or [])
-            if isinstance(cid, str) and cid and cid not in staged_set
-        ]
+        cleaned_chunks = committed_chunk_ids
         # The FAILED row this restore copies from carries the failed attempt's
         # llm_truncation stamp, describing extractions the purge above just
         # removed — restoring it verbatim would leave a clean base document

@@ -136,20 +136,41 @@ async def _fail_after_one_merge(monkeypatch):
     return calls
 
 
-async def _seed_base_then_fail_patch(rag, monkeypatch) -> None:
-    """Base doc with ALICE committed, then a failed BOB patch left journaled."""
+async def _seed_base_then_fail_patch(
+    rag, monkeypatch, *, resubmit_lost_base_chunk: bool = False
+) -> None:
+    """Base doc with ALICE committed, then a failed BOB patch left journaled.
+
+    ``resubmit_lost_base_chunk``: the base chunk's text_chunks row is lost and
+    the patch re-submits its text, so the journal also stages that committed
+    chunk id.
+    """
     _fake_extraction(rag, monkeypatch)
     await rag.ainsert_custom_chunks("base", ["alice is here"], doc_id="doc-1")
+    patch_chunks = ["bob is there"]
+    if resubmit_lost_base_chunk:
+        await rag.text_chunks.delete([_chunk_id("doc-1", "alice is here")])
+        patch_chunks.insert(0, "alice is here")
     await _fail_one_merge(monkeypatch)
     with pytest.raises(RuntimeError, match="merge boom"):
-        await rag.ainsert_custom_chunks("base", ["bob is there"], doc_id="doc-1")
+        await rag.ainsert_custom_chunks("base", patch_chunks, doc_id="doc-1")
+    if resubmit_lost_base_chunk:
+        journal = _journal(await rag.doc_status.get_by_id("doc-1"))
+        assert _chunk_id("doc-1", "alice is here") in journal["chunk_ids"]
 
 
 @pytest.mark.asyncio
-async def test_rollback_restores_exact_pre_patch_state(tmp_path, monkeypatch):
+@pytest.mark.parametrize("resubmit_lost_base_chunk", [False, True])
+async def test_rollback_restores_exact_pre_patch_state(
+    tmp_path, monkeypatch, resubmit_lost_base_chunk
+):
+    """``resubmit_lost_base_chunk`` (issue #4972): the journal stages a chunk
+    committed before the patch; rollback must keep it as base data."""
     rag = await _build_rag(tmp_path)
     try:
-        await _seed_base_then_fail_patch(rag, monkeypatch)
+        await _seed_base_then_fail_patch(
+            rag, monkeypatch, resubmit_lost_base_chunk=resubmit_lost_base_chunk
+        )
         staged_id = _chunk_id("doc-1", "bob is there")
         version_key = corpus_version_key(rag.workspace)
         staged_version = await rag.configuration_storage.get_by_id_strict(version_key)
@@ -190,6 +211,8 @@ async def test_rollback_restores_exact_pre_patch_state(tmp_path, monkeypatch):
         # ...and the anchors were pruned back to the base set.
         anchors = await rag.full_entities.get_by_id("doc-1")
         assert anchors["entity_names"] == ["ALICE"]
+        full_doc = await rag.full_docs.get_by_id("doc-1")
+        assert full_doc["content"] == "alice is here"
     finally:
         await rag.finalize_storages()
 
