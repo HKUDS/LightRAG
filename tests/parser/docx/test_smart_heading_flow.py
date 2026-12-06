@@ -329,12 +329,13 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
             # Two non-bold demoted ancestors above the kept child, the L2 one
             # only through the cascade: both levels are closed.
             [
-                _hd(0, _CLAUSE_A, 1),
-                _hd(1, "（一）申报程序", 2),
-                _hd(2, "1. 目的", 3, all_bold=True),
-                _hd(3, _CLAUSE_B, 1),
+                _hd(0, "1. 概述", 3, all_bold=True),
+                _hd(1, _CLAUSE_A, 1),
+                _hd(2, "（一）申报程序", 2),
+                _hd(3, "2. 目的", 3, all_bold=True),
+                _hd(4, _CLAUSE_B, 1),
             ],
-            [None, None, 1, None],
+            [1, None, None, 1, None],
             None,
             id="every-vacated-ancestor-level-closed",
         ),
@@ -368,13 +369,14 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
             # Level 2 is vacated, but closing it would erase the MultiLevelNum
             # family's deliberate raw-level gap (1.1 at L1, 1.1.1.1 at L3).
             [
-                _hd(0, "1.1 概述", 1, all_bold=True),
-                _hd(1, "1.1.1.1 深层小节", 3, all_bold=True),
-                _hd(2, _CLAUSE_A, 2),
-                _hd(3, "一、程序", 3, all_bold=True),
-                _hd(4, _CLAUSE_B, 2),
+                _hd(0, "一、总则", 3, all_bold=True),
+                _hd(1, "1.1 概述", 1, all_bold=True),
+                _hd(2, "1.1.1.1 深层小节", 3, all_bold=True),
+                _hd(3, _CLAUSE_A, 2),
+                _hd(4, "二、程序", 3, all_bold=True),
+                _hd(5, _CLAUSE_B, 2),
             ],
-            [1, 3, None, 3, None],
+            [3, 1, 3, None, 3, None],
             None,
             id="mln-below-keeps-level-open",
         ),
@@ -391,19 +393,34 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
             id="non-bold-child-cascades",
         ),
         pytest.param(
+            # （一）/（二） open their series inside the demoted 一、: they are
+            # its own sub-items, not a structure that survives elsewhere, so
+            # they go down with it even though they are bold.
+            [
+                _hd(0, "一、对节能汽车，减半征收车船税。", 1),
+                _hd(1, "（一）节能乘用车标准", 2, all_bold=True),
+                _hd(2, "（二）节能商用车标准", 2, all_bold=True),
+                _hd(3, "二、对新能源车船，免征车船税。", 1),
+            ],
+            [None, None, None, None],
+            None,
+            id="series-opened-inside-demoted-parent-cascades",
+        ),
+        pytest.param(
             # 1.2.1 is a deeper raw level of the 1.2 family, not another
             # class: it is cascaded even though it is bold. One hit among
             # six keeps CB2 from demoting the 1.x peers.
             [
                 _hd(0, "1.1 总则", 1),
-                _hd(1, "1.2 申报程序如下。", 1),
-                _hd(2, "1.2.1 材料", 2, all_bold=True),
-                _hd(3, "1.3 审核", 1),
-                _hd(4, "1.4 复议", 1),
-                _hd(5, "1.5 附则", 1),
-                _hd(6, "1.6 施行", 1),
+                _hd(1, "1.1.1 范围", 2, all_bold=True),
+                _hd(2, "1.2 申报程序如下。", 1),
+                _hd(3, "1.2.1 材料", 2, all_bold=True),
+                _hd(4, "1.3 审核", 1),
+                _hd(5, "1.4 复议", 1),
+                _hd(6, "1.5 附则", 1),
+                _hd(7, "1.6 施行", 1),
             ],
-            [1, None, None, 1, 1, 1, 1],
+            [1, 2, None, None, 1, 1, 1, 1],
             None,
             id="mln-child-of-mln-parent-cascades",
         ),
@@ -411,11 +428,12 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
             # 第一款 is a unit below 第三条 in the same CnClause class: the
             # unit makes the series keys differ, the class still links them.
             [
-                _hd(0, _CLAUSE_A, 1),
-                _hd(1, "第一款 申报材料", 2, all_bold=True),
-                _hd(2, _CLAUSE_B, 1),
+                _hd(0, "第一款 总则", 2, all_bold=True),
+                _hd(1, _CLAUSE_A, 1),
+                _hd(2, "第二款 申报材料", 2, all_bold=True),
+                _hd(3, _CLAUSE_B, 1),
             ],
-            [None, None, None],
+            [2, None, None, None],
             None,
             id="same-class-other-unit-cascades",
         ),
@@ -424,44 +442,65 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
             # MultiLevelNum are different classes.
             [
                 _hd(0, "1. 总则", 1),
-                _hd(1, "2. 申报程序如下。", 1),
-                _hd(2, "2.1 材料", 2, all_bold=True),
-                _hd(3, "3. 审核", 1),
-                _hd(4, "4. 复议", 1),
-                _hd(5, "5. 附则", 1),
-                _hd(6, "6. 施行", 1),
+                _hd(1, "1.1 范围", 2, all_bold=True),
+                _hd(2, "2. 申报程序如下。", 1),
+                _hd(3, "2.1 材料", 2, all_bold=True),
+                _hd(4, "3. 审核", 1),
+                _hd(5, "4. 复议", 1),
+                _hd(6, "5. 附则", 1),
+                _hd(7, "6. 施行", 1),
             ],
-            [1, None, None, 1, 1, 1, 1],
+            [1, 2, None, None, 1, 1, 1, 1],
             None,
             id="mln-child-of-its-ennum-root-cascades",
+        ),
+        pytest.param(
+            # The cascaded （一） between 1.2 and 1.2.1 is the nearest demoted
+            # ancestor, but 1.2.1 still belongs to the 1.2 above it.
+            [
+                _hd(0, "1.1 总则", 1),
+                _hd(1, "1.1.1 范围", 3, all_bold=True),
+                _hd(2, "1.2 申报程序如下。", 1),
+                _hd(3, "（一）申报材料", 2),
+                _hd(4, "1.2.1 明细", 3, all_bold=True),
+                _hd(5, "1.3 审核", 1),
+                _hd(6, "1.4 复议", 1),
+                _hd(7, "1.5 附则", 1),
+                _hd(8, "1.6 施行", 1),
+            ],
+            [1, 3, None, None, None, 1, 1, 1, 1],
+            None,
+            id="family-link-across-intervening-ancestor",
         ),
         pytest.param(
             # An outline heading inside the kept subtree is still a hard
             # boundary: the scan stops there, so the later non-bold sibling
             # is not cascaded with the clause.
             [
-                _hd(0, _CLAUSE_A, 1),
-                _hd(1, "1. 目的", 2, all_bold=True),
-                _hd(2, "1.1 子项", 3, outline_level=2),
-                _hd(3, "2. 程序", 2),
-                _hd(4, _CLAUSE_B, 1),
+                _hd(0, "1. 概述", 2, all_bold=True),
+                _hd(1, _CLAUSE_A, 1),
+                _hd(2, "2. 目的", 2, all_bold=True),
+                _hd(3, "2.1 子项", 3, outline_level=2),
+                _hd(4, "3. 程序", 2),
+                _hd(5, _CLAUSE_B, 1),
             ],
-            [None, 2, 3, 2, None],
+            [2, None, 2, 3, 2, None],
             None,
             id="outline-inside-kept-subtree-stops-scan",
         ),
         pytest.param(
-            # Kept under the clause, but a bold demoted ancestor between them
-            # still cascades it: that demotion wins.
+            # A bold demoted ancestor between the clause and the child (here
+            # a strong-body hit of its own) withholds the exemption.
             [
-                _hd(0, _CLAUSE_A, 1),
-                _hd(1, "（一）申报程序如下。", 2, all_bold=True),
-                _hd(2, "2. 程序", 3, all_bold=True),
-                _hd(3, _CLAUSE_B, 1),
+                _hd(0, "1. 概述", 3, all_bold=True),
+                _hd(1, _CLAUSE_A, 1),
+                _hd(2, "（一）申报程序如下。", 2, all_bold=True),
+                _hd(3, "2. 程序", 3, all_bold=True),
+                _hd(4, _CLAUSE_B, 1),
             ],
-            [None, None, None, None],
+            [3, None, None, None, None],
             None,
-            id="bold-ancestor-demotion-wins",
+            id="bold-ancestor-blocks-sparing",
         ),
         pytest.param(
             # Body runs split the clauses into two series groups, so the bold
@@ -469,11 +508,12 @@ _CLAUSE_B = "第一条和第二条的规定不适用于此情形。"
             # parent itself; its child is judged against it, not against the
             # non-bold L1 clause, and is cascaded.
             [
-                _hd(0, _CLAUSE_B, 1),
-                _hd(3, "第三条 适用范围", 2, all_bold=True),
-                _hd(4, "1. 目的", 3, all_bold=True),
+                _hd(0, "1. 概述", 3, all_bold=True),
+                _hd(1, _CLAUSE_B, 1),
+                _hd(4, "第三条 适用范围", 2, all_bold=True),
+                _hd(5, "2. 目的", 3, all_bold=True),
             ],
-            [None, None, None],
+            [3, None, None, None],
             "1",
             id="cascaded-bold-ancestor-blocks-sparing",
         ),
