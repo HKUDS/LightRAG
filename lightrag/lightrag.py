@@ -1134,11 +1134,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     ``__post_init__`` (a non-positive limit would dispatch no workers).
     """
 
-    # TODO: Deprecated. The embedding-similarity lookup this config once
-    # drove (``get_best_cached_response`` / ``quantize_embedding``) was
-    # removed from ``handle_cache`` in utils.py; only exact-hash caching
-    # (``enable_llm_cache``) remains. Kept for constructor compatibility;
-    # setting ``enabled: True`` now does nothing but warns.
+    # TODO: Deprecated, no-op since the embedding-similarity cache was removed
     embedding_cache_config: dict[str, Any] = field(
         default_factory=lambda: {
             "enabled": False,
@@ -1146,11 +1142,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             "use_llm_check": False,
         }
     )
-    """Accepted for backward compatibility only; the semantic/similarity cache
-    it used to configure no longer exists, so no key in this dict changes
-    behavior. Setting ``enabled: True`` raises a ``UserWarning`` at
-    construction instead of silently buying nothing. Exact-hash LLM response
-    caching (unrelated to this field) is controlled by ``enable_llm_cache``.
+    """Accepted for backward compatibility only: the similarity-based answer
+    cache it configured no longer exists, so no key changes behavior.
+    ``enabled: True`` emits a ``UserWarning`` at construction. LLM response
+    caching is controlled by ``enable_llm_cache``.
     """
 
     default_embedding_timeout: int = field(
@@ -2063,23 +2058,26 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             warnings.warn(
                 "WARNING: log_level parameter is deprecated, use setup_logger in utils.py instead",
                 UserWarning,
-                stacklevel=2,
+                stacklevel=3,
             )
         if self.log_file_path is not None:
             warnings.warn(
                 "WARNING: log_file_path parameter is deprecated, use setup_logger in utils.py instead",
                 UserWarning,
-                stacklevel=2,
+                stacklevel=3,
             )
-        if self.embedding_cache_config.get("enabled"):
+        # Any value was accepted silently before, None included, so only a
+        # dict can enable the warning; nothing here may make construction fail.
+        if isinstance(self.embedding_cache_config, dict) and (
+            self.embedding_cache_config.get("enabled")
+        ):
             warnings.warn(
-                "WARNING: embedding_cache_config={'enabled': True, ...} has no "
-                "effect: the embedding-similarity cache it used to configure "
-                "was removed from handle_cache(). No semantic cache lookup "
-                "runs and no LLM calls are saved by this setting. Exact-hash "
-                "caching (unaffected) is controlled by enable_llm_cache.",
+                "WARNING: embedding_cache_config has no effect: the "
+                "similarity-based answer cache it configured was removed, so "
+                "enabling it saves no LLM calls. LLM response caching is "
+                "controlled by enable_llm_cache.",
                 UserWarning,
-                stacklevel=2,
+                stacklevel=3,
             )
 
         # Remove these attributes to prevent their use

@@ -1,18 +1,8 @@
-"""``embedding_cache_config`` is declared and documented as a working
-semantic/question-answer cache (enable it, set a similarity threshold, get
-fewer LLM calls), but the embedding-similarity lookup it once drove
-(``get_best_cached_response`` / ``quantize_embedding`` in a now-removed
-``handle_cache()`` code path) was deleted from the codebase in April 2025
-(commits ``e7063b5f1``, ``2d59ac1ec``) while the config field itself, its
-docstring and the public docs table row were left behind.
+"""Deprecated ``LightRAG`` constructor parameters warn at the caller's line.
 
-A caller who follows the documented API exactly --
-``LightRAG(..., embedding_cache_config={"enabled": True, ...})`` -- gets no
-error, no warning, and no behavioral change: no semantic cache lookup ever
-runs, and no LLM call is ever saved by this setting. This pins the fix:
-``enabled: True`` must raise a loud ``UserWarning`` at construction, the same
-pattern this module already uses for the ``log_level`` / ``log_file_path``
-deprecated parameters.
+``embedding_cache_config`` has been a no-op since its similarity cache was
+removed, so enabling it warns instead of silently saving nothing; any other
+value, ``None`` included, still constructs without a warning.
 """
 
 from __future__ import annotations
@@ -51,34 +41,44 @@ def _shared_storage():
     finalize_share_data()
 
 
-def _make_rag(tmp_path, **kwargs):
-    return LightRAG(
-        working_dir=str(tmp_path),
-        llm_model_func=_mock_llm,
-        embedding_func=EmbeddingFunc(
-            embedding_dim=8, max_token_size=4096, func=_mock_embed
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        pytest.param(
+            {"embedding_cache_config": {"enabled": True, "similarity_threshold": 0.9}},
+            "embedding_cache_config",
+            id="cache-enabled",
         ),
-        tokenizer=Tokenizer("mock-tokenizer", _SimpleTokenizer()),
-        **kwargs,
-    )
-
-
-def test_enabling_embedding_cache_config_warns_it_is_a_no_op(tmp_path):
-    """The documented way to turn this feature on must not fail silently."""
-    with pytest.warns(UserWarning, match="embedding_cache_config"):
-        _make_rag(
-            tmp_path,
-            embedding_cache_config={
-                "enabled": True,
-                "similarity_threshold": 0.9,
-                "use_llm_check": False,
-            },
-        )
-
-
-def test_default_embedding_cache_config_warns_nothing(tmp_path):
-    """Leaving the (disabled-by-default) field untouched stays silent."""
+        pytest.param({}, None, id="default"),
+        pytest.param({"embedding_cache_config": None}, None, id="cache-none"),
+        pytest.param({"log_level": "DEBUG"}, "log_level", id="log-level"),
+    ],
+)
+def test_deprecated_parameter_warnings(tmp_path, kwargs, expected):
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        _make_rag(tmp_path)
-    assert not any("embedding_cache_config" in str(w.message) for w in caught)
+        LightRAG(
+            working_dir=str(tmp_path),
+            llm_model_func=_mock_llm,
+            embedding_func=EmbeddingFunc(
+                embedding_dim=8, max_token_size=4096, func=_mock_embed
+            ),
+            tokenizer=Tokenizer("mock-tokenizer", _SimpleTokenizer()),
+            **kwargs,
+        )
+    deprecations = [
+        (str(w.message), w.filename)
+        for w in caught
+        if any(
+            name in str(w.message) for name in ("embedding_cache_config", "log_level")
+        )
+    ]
+    if expected is None:
+        assert deprecations == []
+    else:
+        # One warning, attributed to this file rather than the dataclass
+        # __init__ (whose filename is "<string>").
+        assert len(deprecations) == 1
+        message, filename = deprecations[0]
+        assert expected in message
+        assert filename == __file__
