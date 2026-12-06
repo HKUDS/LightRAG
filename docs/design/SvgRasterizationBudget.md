@@ -84,6 +84,15 @@ device so a library that prints cannot corrupt a response.
   `MAX_PARALLEL_PARSE_NATIVE` cores, for as long as they keep uploading.
   Limiting upload rates belongs to the reverse proxy and to authentication,
   not to the parser; the PDF budget makes the same choice.
+- **The budget is CPU time, so a small host stretches it in wall-clock time.**
+  One wave of `MAX_PARALLEL_PARSE_NATIVE` such uploads holds every native
+  parse slot for about `MAX_PARALLEL_PARSE_NATIVE x 60 s / cores`: 60 s with
+  five or more cores, about 150 s on two. The cap is not derived from the
+  core count, and could not be reliably: inside a container `os.cpu_count()`
+  reports the host's cores, not the CPU quota. On a host or container with
+  fewer cores than `MAX_PARALLEL_PARSE_NATIVE`, lower
+  `MAX_PARALLEL_PARSE_NATIVE` to the cores available, and lower
+  `NATIVE_MD_IMAGE_SVG_TOTAL_CPU_SECONDS` if its documents carry few SVGs.
 - **Windows has no profiling timer.** There the per-image limit is the
   wall-clock timeout (4 x 5 s + 30 s = 50 s at the defaults), after which the
   child is killed and restarted; the per-document accounting still applies,
