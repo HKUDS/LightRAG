@@ -605,8 +605,16 @@ def is_symbolic_line(text: str) -> bool:
 
 _HEADING_PREFIX_RE = re.compile(r"^#{1,6}\s*")
 # Dot leader: ≥3 ASCII/middle dots, or any run holding an ellipsis char
-# (one … renders as three dots; Chinese TOCs typically use ……).
-_TOC_DOT_LEADER_RE = re.compile(r"(?:…[.…·]*|[.·]{3,})\s*\d+\s*$")
+# (one … renders as three dots; Chinese TOCs typically use ……). TOC checks run
+# on paragraph text of unbounded length, so each must take linear time:
+# CPython's ``re`` holds the GIL for a whole match, and a quadratic one freezes
+# the event loop even from a worker thread.
+_TOC_LEADER_CHARS = frozenset(".…·")
+_TOC_DOT_CHARS = frozenset(".·")
+# A dot-leader TOC line is a short title, a leader and a page number; a longer
+# line is body text. The scan below is linear anyway; the cap keeps a TOC check
+# from walking a paragraph-sized line at all.
+_TOC_LEADER_LINE_MAX_CHARS = 512
 
 # --- TOC third channel: a plain (leaderless) numbered run under a 目次 title ---
 # A standalone 目次 / 目录 / (Table of) Contents line anchors the channel.
@@ -615,7 +623,9 @@ _TOC_TITLE_RE = re.compile(
 )
 # Trailing page number after ≥1 space/tab/ideographic-space, stripped before the
 # duplicate-line comparison (a TOC entry "1 范围　3" matches body "1 范围").
-_TOC_TRAILING_PAGENO_RE = re.compile(r"[ \t　]+\d{1,4}\s*$")
+# The lookbehind starts a match only at the first space of a run, so a long run
+# not followed by a page number is scanned once rather than once per position.
+_TOC_TRAILING_PAGENO_RE = re.compile(r"(?<![ \t　])[ \t　]++\d{1,4}\s*+$")
 # Anchor front-part limit: a 目次 title is only accepted while fewer than this
 # many long (body) paragraphs have been seen — a mid/late-document "Contents"
 # heading must not anchor the channel.
@@ -628,6 +638,42 @@ _TOC_SIZE_PROBE_MEMBERS = 3
 # the output multiset): a single source-of-truth prevents the two from drifting
 # apart, which would silently defeat the I1 subtraction.
 TOC_ELLIPSIS = "……"
+
+
+def is_toc_dot_leader_line(line: str) -> bool:
+    """True when ``line`` ends in a dot leader and a page number.
+
+    Same language as ``(?:…[.…·]*|[.·]{3,})\\s*\\d+\\s*$`` searched anywhere in
+    the line (``\\s`` / ``\\d`` in their Unicode sense), except that a line
+    over ``_TOC_LEADER_LINE_MAX_CHARS`` is never a leader line. Implemented as
+    one backward scan instead of that regex, which backtracks quadratically on
+    a long leader run with no page number after it.
+    """
+    if len(line) > _TOC_LEADER_LINE_MAX_CHARS:
+        return False
+    end = len(line)
+    while end and line[end - 1].isspace():
+        end -= 1
+    digits_end = end
+    while end and line[end - 1].isdecimal():
+        end -= 1
+    if end == digits_end:
+        return False  # no page number
+    while end and line[end - 1].isspace():
+        end -= 1
+    # The maximal leader run before the page number. A leader suffix of it
+    # either holds an ellipsis or is ≥3 trailing ASCII/middle dots.
+    dots = 0
+    while end and line[end - 1] in _TOC_DOT_CHARS:
+        end -= 1
+        dots += 1
+    if dots >= 3:
+        return True
+    while end and line[end - 1] in _TOC_LEADER_CHARS:
+        if line[end - 1] == "…":
+            return True
+        end -= 1
+    return False
 
 
 def canonicalize_paragraph_text(text: str) -> str:
@@ -808,7 +854,7 @@ def detect_toc_records(records: Sequence[Any]) -> tuple[set[int], list[dict]]:
             lines = [ln.strip() for ln in rec.text.split("\n") if ln.strip()]
             # A paragraph joins the run only if EVERY visible line is a dot
             # leader; its soft-break lines each count toward the line total.
-            if lines and all(_TOC_DOT_LEADER_RE.search(ln) for ln in lines):
+            if lines and all(is_toc_dot_leader_line(ln) for ln in lines):
                 run.append(i)
                 run_lines += len(lines)
                 continue
