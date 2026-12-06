@@ -16,6 +16,7 @@ import os
 import sys
 from typing import Any, Mapping, Sequence, TextIO
 
+from lightrag_cli._version import __version__
 from lightrag_cli.client import (
     DEFAULT_SERVER_URL,
     DEFAULT_TIMEOUT_SECONDS,
@@ -63,6 +64,11 @@ def build_parser() -> argparse.ArgumentParser:
             "instance. Each server instance serves one workspace; select a "
             "workspace by pointing --url at the corresponding instance."
         ),
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"lightrag-cli {__version__}",
     )
     parser.add_argument(
         "--url",

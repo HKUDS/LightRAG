@@ -19,6 +19,8 @@ from urllib.parse import quote, urlparse
 
 import aiohttp
 
+from lightrag_cli._version import __version__
+
 DEFAULT_SERVER_URL = "http://127.0.0.1:9621"
 DEFAULT_TIMEOUT_SECONDS = 120.0
 _ERROR_BODY_PREVIEW_CHARS = 500
@@ -266,7 +268,10 @@ class LightRAGClient:
             await self._session.close()
 
     def _headers(self) -> dict[str, str]:
-        headers: dict[str, str] = {"Accept": "application/json"}
+        headers: dict[str, str] = {
+            "Accept": "application/json",
+            "User-Agent": f"lightrag-cli/{__version__}",
+        }
         if self.config.api_key:
             headers["X-API-Key"] = self.config.api_key
         return headers

@@ -12,6 +12,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 import pytest
 
+import lightrag_cli
 from lightrag_cli.cli import (
     _emit_json,
     build_parser,
@@ -377,6 +378,11 @@ async def test_main_end_to_end_compact_json_and_api_error(capsys):
         assert err_code == 1
         assert err_out.out == ""
         assert "Unauthorized" in err_out.err
+
+    with pytest.raises(SystemExit) as version_exit:
+        main(["--version"], env={})
+    assert version_exit.value.code == 0
+    assert capsys.readouterr().out == f"lightrag-cli {lightrag_cli.__version__}\n"
 
     # Config / input validation error -> exit 2, stderr message, empty stdout.
     bad_code = main(["--url", "ftp://bad", "status"], env={})

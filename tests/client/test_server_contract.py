@@ -53,6 +53,13 @@ def test_client_enums_match_server_models(monkeypatch):
     assert set(SORT_DIRECTIONS) == server_sort_directions
 
 
+def test_cli_version_matches_core_version():
+    """lightrag-cli is released in lockstep with lightrag-hku."""
+    from lightrag._version import __version__ as core_version
+
+    assert lightrag_cli.__version__ == core_version
+
+
 def test_client_runtime_does_not_import_lightrag_or_fastapi():
     """``lightrag_cli`` must run where only the ``lightrag-cli`` distribution is installed."""
     repo_root = str(Path(lightrag_cli.__file__).resolve().parents[1])

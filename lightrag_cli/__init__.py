@@ -4,6 +4,7 @@ This package must never import ``lightrag`` (or FastAPI): it is published on its
 own as the ``lightrag-cli`` distribution and must run without the server stack.
 """
 
+from lightrag_cli._version import __version__
 from lightrag_cli.client import (
     DEFAULT_SERVER_URL,
     DEFAULT_TIMEOUT_SECONDS,
@@ -34,4 +35,5 @@ __all__ = [
     "LightRAGConfigError",
     "LightRAGConnectionError",
     "LightRAGValidationError",
+    "__version__",
 ]

@@ -11,6 +11,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 import pytest
 
+import lightrag_cli
 from lightrag_cli.client import (
     LightRAGAPIError,
     LightRAGClient,
@@ -255,6 +256,7 @@ async def test_client_forwards_exact_payloads_and_headers(
                 "body": body,
                 "api_key": request.headers.get("X-API-Key"),
                 "workspace": request.headers.get("LIGHTRAG-WORKSPACE"),
+                "user_agent": request.headers.get("User-Agent"),
             }
         )
         return web.json_response({"ok": True})
@@ -279,6 +281,7 @@ async def test_client_forwards_exact_payloads_and_headers(
     assert req["body"] == expected_body
     assert req["api_key"] == "key-789"
     assert req["workspace"] is None
+    assert req["user_agent"] == f"lightrag-cli/{lightrag_cli.__version__}"
 
 
 async def test_client_upload_file_track_status_and_status_aggregation(tmp_path: Path):
