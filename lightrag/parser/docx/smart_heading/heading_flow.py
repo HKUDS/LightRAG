@@ -2190,26 +2190,34 @@ def demote_strong_body_headings(
     #     numbered), NOT a reliable subtree link: when EnNum claims are
     #     demoted, independent "技术领域"/"背景技术" sections must survive and rise to L2 via
     #     close_unnumbered_level_gaps, not cascade with the claims).
-    #   - an independent child (see _is_independent_series_child) whose
-    #     series already has a surviving heading before the scan root (a
-    #     series opened inside the demoted subtree, like （一）/（二） under a
-    #     demoted 一、, is the parent's own structure): kept, together with
+    #   - an independent child (see _is_independent_series_child) that
+    #     continues a series whose last surviving heading precedes the scan
+    #     root (_continues_surviving_series; a series opened or restarted
+    #     inside the demoted subtree, like （一）/（二） under a demoted 一、,
+    #     is the parent's own structure): kept, together with
     #     the deeper headings it parents except those of a demoted ancestor's
     #     numbering family (1.2.1 under a kept 二、 under a demoted 1.2); the
     #     levels its demoted ancestors leave empty are closed afterwards
     #     (_close_vacated_levels).
     # kept child position -> levels of the demoted headings above it
     spared: dict[int, set[int]] = {}
-    # Series keys of the surviving headings before the current scan root. A
-    # heading there can only be cascaded by an earlier root, so its status is
-    # final once the roots have passed it.
-    surviving_keys: set[tuple] = set()
+    # Series key -> the last surviving heading of that series before the
+    # current scan root. A heading there can only be cascaded by an earlier
+    # root, so its status is final once the roots have passed it.
+    last_surviving: dict[tuple, _SeriesTail] = {}
     seen_upto = 0
     for pos in sorted(demote):
         for q in range(seen_upto, pos):
             d = decisions[q]
-            if d.is_heading and d.numbering is not None and q not in demote:
-                surviving_keys.add(d.numbering.series_key())
+            if not d.is_heading or d.level is None or q in demote:
+                continue
+            for tail in last_surviving.values():
+                if tail.level > d.level:
+                    tail.scope_reopened = True
+            if d.numbering is not None:
+                last_surviving[d.numbering.series_key()] = _SeriesTail(
+                    _ordinal_key(d), d.level
+                )
         seen_upto = max(seen_upto, pos)
         parent = decisions[pos]
         if parent.level is None:
@@ -2247,7 +2255,7 @@ def demote_strong_body_headings(
                 if not path[-1][1]:
                     path.append((child, False))  # inside a kept child's subtree
                     continue
-                if child.numbering.series_key() in surviving_keys and (
+                if _continues_surviving_series(child, last_surviving) and (
                     _is_independent_series_child(child, demoted_above)
                 ):
                     spared.setdefault(cpos, set()).update(
@@ -2286,6 +2294,51 @@ def demote_strong_body_headings(
             )
 
     _close_vacated_levels(decisions, vacated, warnings=warnings)
+
+
+@dataclass
+class _SeriesTail:
+    """The last surviving heading of a numbering series before a scan root."""
+
+    ordinal: tuple[int, ...] | None
+    level: int
+    # A shallower surviving heading followed it: a new scope, so a restarted
+    # list there is a new list rather than the demoted parent's own.
+    scope_reopened: bool = False
+
+
+def _ordinal_key(d: HeadingDecision) -> tuple[int, ...] | None:
+    """Comparable position of ``d`` in its series: the ordinal, or every
+    component of a multilevel number; None when unparseable."""
+    n = d.numbering
+    if n is None:
+        return None
+    if n.style_key == MULTI_LEVEL_NUM:
+        parts = n.label_text.strip().rstrip(".").split(".")
+        if not all(p.isdigit() for p in parts):
+            return None
+        return tuple(int(p) for p in parts)
+    return None if n.ordinal is None else (n.ordinal,)
+
+
+def _continues_surviving_series(
+    child: HeadingDecision, last_surviving: dict[tuple, _SeriesTail]
+) -> bool:
+    """True when ``child`` continues a series whose last surviving heading
+    precedes the scan root: same series key, and a strictly higher ordinal
+    or a scope reopened by a shallower surviving heading since (每章 restarts
+    its 1./2. after the chapter heading). A restart with no such heading in
+    between (a second （一） under a demoted 二、) is the demoted parent's own
+    list; an unparseable ordinal is never a continuation."""
+    if child.numbering is None:
+        return False
+    tail = last_surviving.get(child.numbering.series_key())
+    if tail is None:
+        return False
+    if tail.scope_reopened:
+        return True
+    own = _ordinal_key(child)
+    return tail.ordinal is not None and own is not None and own > tail.ordinal
 
 
 def _is_independent_series_child(
