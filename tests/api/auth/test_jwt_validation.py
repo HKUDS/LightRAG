@@ -57,6 +57,17 @@ def _b64(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
 
+def _valid_account_payload(handler) -> dict:
+    """Claims the handler accepts once correctly signed, so each forgery test
+    below fails on the one property it corrupts, not on the account check."""
+    return {
+        "sub": "admin",
+        "role": "user",
+        "exp": 4102444800,
+        "cred": handler._credential_version("admin"),
+    }
+
+
 def _assert_rejected(handler, token: str) -> None:
     with pytest.raises(HTTPException) as exc_info:
         handler.validate_token(token)
@@ -71,6 +82,10 @@ def test_valid_token_round_trips(handler):
 
     assert info["username"] == "admin"
     assert info["role"] == "user"
+    # The base payload of the forgery tests below is valid once signed, so
+    # each of them fails only on the property it corrupts.
+    signed = jwt.encode(_valid_account_payload(handler), _SECRET, algorithm="HS256")
+    assert handler.validate_token(signed)["username"] == "admin"
 
 
 @pytest.mark.offline
@@ -133,7 +148,7 @@ def test_credential_version_claim_is_keyed_by_the_token_secret(make_handler):
 
 @pytest.mark.offline
 def test_tampered_signature_is_rejected(handler):
-    header, payload, signature = handler.create_token("alice").split(".")
+    header, payload, signature = handler.create_token("admin").split(".")
     flipped = ("A" if signature[0] != "A" else "B") + signature[1:]
 
     _assert_rejected(handler, ".".join([header, payload, flipped]))
@@ -142,7 +157,7 @@ def test_tampered_signature_is_rejected(handler):
 @pytest.mark.offline
 def test_token_signed_with_other_secret_is_rejected(handler):
     forged = jwt.encode(
-        {"sub": "alice", "role": "user", "exp": 4102444800},
+        _valid_account_payload(handler),
         "some-other-secret-that-is-32-bytes-long",
         algorithm="HS256",
     )
@@ -153,18 +168,14 @@ def test_token_signed_with_other_secret_is_rejected(handler):
 @pytest.mark.offline
 def test_unsigned_alg_none_token_is_rejected(handler):
     header = _b64(json.dumps({"alg": "none", "typ": "JWT"}).encode())
-    payload = _b64(
-        json.dumps({"sub": "admin", "role": "user", "exp": 4102444800}).encode()
-    )
+    payload = _b64(json.dumps(_valid_account_payload(handler)).encode())
 
     _assert_rejected(handler, f"{header}.{payload}.")
 
 
 @pytest.mark.offline
 def test_swapped_payload_with_old_signature_is_rejected(handler):
-    header, _, signature = handler.create_token("alice").split(".")
-    forged_payload = _b64(
-        json.dumps({"sub": "admin", "role": "user", "exp": 4102444800}).encode()
-    )
+    header, _, signature = handler.create_token("admin").split(".")
+    forged_payload = _b64(json.dumps(_valid_account_payload(handler)).encode())
 
     _assert_rejected(handler, ".".join([header, forged_payload, signature]))
