@@ -34,8 +34,9 @@ pip install lightrag-hku[api]
 git clone https://github.com/HKUDS/LightRAG.git
 cd LightRAG
 
-# Install in editable mode (no frontend build required yet)
-pip install -e ".[api]"
+# Install in editable mode (no frontend build required yet).
+# ./lightrag-cli installs the `lightrag` command from the checkout.
+pip install -e ./lightrag-cli -e ".[api]"
 
 # Build frontend when needed (can be done anytime)
 cd lightrag_webui
@@ -70,8 +71,8 @@ bun install --frozen-lockfile
 bun run build
 cd ..
 
-# Now install
-pip install ".[api]"
+# Now install (./lightrag-cli: the `lightrag` command from the checkout)
+pip install ./lightrag-cli ".[api]"
 ```
 
 **What happens:**
@@ -127,8 +128,8 @@ When creating a release on GitHub:
 | Scenario | Command | Frontend Required | Can Build After |
 |----------|---------|-------------------|-----------------|
 | From PyPI | `pip install lightrag-hku[api]` | Included | No (already installed) |
-| Development | `pip install -e ".[api]"` | No | ✅ Yes (anytime) |
-| Normal Install | `pip install ".[api]"` | ✅ Yes (before) | No (must reinstall) |
+| Development | `pip install -e ./lightrag-cli -e ".[api]"` | No | ✅ Yes (anytime) |
+| Normal Install | `pip install ./lightrag-cli ".[api]"` | ✅ Yes (before) | No (must reinstall) |
 | Create Package | `python -m build` | ✅ Yes (before) | N/A |
 
 ---

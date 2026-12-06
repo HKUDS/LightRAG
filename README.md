@@ -158,7 +158,7 @@ uv sync --extra api
 uv sync --extra test --extra offline
 ```
 
-`uv sync` creates the virtual environment in `.venv/`. Activate it with `source .venv/bin/activate` (Windows: `.venv\Scripts\activate`). With pip instead of uv: `python -m venv .venv`, activate it, then `pip install -e ".[api]"` (or `pip install -e ".[test,offline]"`).
+`uv sync` creates the virtual environment in `.venv/`. Activate it with `source .venv/bin/activate` (Windows: `.venv\Scripts\activate`). With pip instead of uv: `python -m venv .venv`, activate it, then `pip install -e ./lightrag-cli -e ".[api]"` (or `pip install -e ./lightrag-cli -e ".[test,offline]"`). `./lightrag-cli` installs the `lightrag` command from the checkout; without it pip looks for the pinned `lightrag-cli` on PyPI.
 
 **Step 3 — Build the WebUI**
 
@@ -461,7 +461,7 @@ uv sync
 source .venv/bin/activate  # 激活虚拟环境 (Linux/macOS)
 # Windows 系统: .venv\Scripts\activate
 
-# 或: pip install -e .
+# 或: pip install -e ./lightrag-cli -e .
 ```
 
 * Install from PyPI

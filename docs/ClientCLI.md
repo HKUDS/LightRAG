@@ -6,13 +6,25 @@
 
 - **One server per workspace:** Per [ServerInstanceContract.md](design/ServerInstanceContract.md), each `lightrag-server` instance serves a single workspace. Target a specific workspace by pointing `--url` (or `LIGHTRAG_URL`) at the corresponding server instance.
 - **Authentication:** Pass the server's API key via `--api-key` or `LIGHTRAG_API_KEY` (sent as `X-API-Key`). Static JWTs expire after `TOKEN_EXPIRE_HOURS` and are intentionally not used as long-lived client credentials. Note that `lightrag-server` accepts `X-API-Key` only when `LIGHTRAG_API_KEY` is configured on the server; an instance protected solely by `AUTH_ACCOUNTS` cannot be used from the CLI until `LIGHTRAG_API_KEY` is also set (a client-side login flow is not planned).
-- **Client-only isolation:** `lightrag_cli` depends only on the Python standard library and `aiohttp` and never imports the `lightrag` package or FastAPI. It is currently shipped inside `lightrag-hku`; it is planned to be published on its own as `lightrag-cli`, so the CLI can be installed without the server stack (see RFC [#4947](https://github.com/HKUDS/LightRAG/issues/4947)).
+- **Client-only isolation:** `lightrag_cli` depends only on the Python standard library and `aiohttp` and never imports the `lightrag` package or FastAPI. It is published on its own as `lightrag-cli` (source: `lightrag-cli/` in this repository), so the CLI installs without the server stack. `lightrag-hku` depends on the `lightrag-cli` release with its own version number, so a server installation also has the `lightrag` command (see RFC [#4947](https://github.com/HKUDS/LightRAG/issues/4947)).
 - **Composable JSON output and exit codes:** Every command writes one JSON document to `stdout` and errors to `stderr`, making it easy to pipe into `jq`, scripts, CI jobs, or shell-capable coding agents. The destructive commands `documents delete` and `documents clear` require `--yes` (see [Deleting documents](#deleting-documents)).
   - `0` — Success.
   - `1` — Upstream API or connection error, or partial failure during multi-file `documents upload` (for multi-file uploads, every file's outcome—including `track_id`s of succeeded uploads and `error` messages of failed ones—is printed to `stdout` so callers know which files to retry).
   - `1` is also returned when the server answers HTTP 200 but refuses or only partly performs a deletion (`documents delete` / `documents clear`, see below), and when a `--wait` ends on a failure: `documents status --wait` when any tracked document failed, `pipeline --wait` when the pipeline reports a recovery fence (`recovery.required`).
   - `2` — Local configuration or input validation error rejected before any request is sent (for multi-file uploads, all paths are validated locally before the first upload begins).
   - `3` — A `--wait` gave up at `--wait-timeout`. The last state is still printed on `stdout`, so a caller can tell how far it got.
+
+## Installation
+
+```bash
+# The CLI alone: aiohttp is its only dependency
+pip install lightrag-cli
+
+# Already there with the server: lightrag-hku depends on lightrag-cli
+pip install "lightrag-hku[api]"
+```
+
+In a checkout, `uv sync` installs `lightrag-cli/` as a workspace member, editable. With pip, name it next to the server: `pip install -e ./lightrag-cli -e ".[api]"`. Otherwise pip looks for the pinned `lightrag-cli` release on PyPI.
 
 ## CLI Usage
 
