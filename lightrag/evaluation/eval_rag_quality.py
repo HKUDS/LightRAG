@@ -45,6 +45,7 @@ import math
 import os
 import sys
 import time
+import uuid
 import warnings
 from datetime import datetime
 from pathlib import Path
@@ -679,12 +680,20 @@ class RAGEvaluator:
 
         return list(results)
 
-    def _export_to_csv(self, results: List[Dict[str, Any]]) -> Path:
+    @staticmethod
+    def _new_run_id() -> str:
+        """Timestamp for readability, UUID suffix so two runs cannot collide."""
+        return f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
+
+    def _export_to_csv(
+        self, results: List[Dict[str, Any]], run_id: str | None = None
+    ) -> Path:
         """
         Export evaluation results to CSV file
 
         Args:
             results: List of evaluation results
+            run_id: Shared timestamp+UUID stem for this run; generated when omitted
 
         Returns:
             Path to the CSV file
@@ -699,9 +708,8 @@ class RAGEvaluator:
             - ragas_score: Overall RAGAS score (0-1)
             - timestamp: When evaluation was run
         """
-        csv_path = (
-            self.results_dir / f"results_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
-        )
+        run_id = run_id or self._new_run_id()
+        csv_path = self.results_dir / f"results_{run_id}.csv"
 
         with open(csv_path, "w", newline="", encoding="utf-8") as f:
             fieldnames = [
@@ -953,18 +961,19 @@ class RAGEvaluator:
         # Display results table
         self._display_results_table(results)
 
+        # One run id for both artifacts: a second boundary between the two
+        # writes used to produce mismatched stems.
+        run_id = self._new_run_id()
+
         # Save JSON results
-        json_path = (
-            self.results_dir
-            / f"results_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
-        )
+        json_path = self.results_dir / f"results_{run_id}.json"
         # A metric RAGAS could not score is a NaN. It is written as null so
         # the file stays valid JSON; the returned summary keeps the NaN.
         with open(json_path, "w") as f:
             json.dump(_nan_to_null(summary), f, indent=2)
 
         # Export to CSV
-        csv_path = self._export_to_csv(results)
+        csv_path = self._export_to_csv(results, run_id)
 
         # Print summary
         logger.info("")

@@ -305,3 +305,27 @@ async def test_run_completes_and_writes_valid_json_when_metrics_are_nan(
     assert [
         name for name, value in returned_metrics.items() if module._is_nan(value)
     ] == [name for name, value in written_metrics.items() if value is None]
+
+
+async def test_run_writes_json_and_csv_with_the_same_run_id(tmp_path, monkeypatch):
+    """A second boundary between the JSON and CSV writes used to split them."""
+
+    class _AllNanResults:
+        def to_pandas(self):
+            return pd.DataFrame([dict.fromkeys(_METRIC_COLUMNS, NAN)])
+
+    _patch_ragas_stack(monkeypatch, lambda **kwargs: _AllNanResults())
+    monkeypatch.setenv("EVAL_MAX_CONCURRENT", "1")
+
+    evaluator = object.__new__(RAGEvaluator)
+    evaluator.eval_llm = None
+    evaluator.eval_embeddings = None
+    evaluator.results_dir = tmp_path
+    evaluator.test_cases = [{"question": "q", "ground_truth": "gt", "project": "p"}]
+    evaluator.generate_rag_response = fake_generate_rag_response
+
+    await evaluator.run()
+
+    files = sorted(tmp_path.glob("results_*"))
+    assert {path.suffix for path in files} == {".json", ".csv"}
+    assert len({path.stem for path in files}) == 1
