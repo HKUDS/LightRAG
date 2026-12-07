@@ -1883,6 +1883,61 @@ def test_backfill_counter_example_blocks_linkage() -> None:
     assert ds[0].numbering.style_key == "EnNum"  # linkage refuted, size too low
 
 
+@pytest.mark.parametrize(
+    ("template", "parent_outline", "holder"),
+    [
+        # Clause classes take no part in backfill: 1.1 used to rank above.
+        pytest.param("第%d条 %s", None, None, id="clause"),
+        # The clause keeps its place under an unnumbered outlined heading.
+        pytest.param("第%d条 %s", None, "总则部分", id="clause-under-outlined"),
+        # An absorbed "1." pinned at outline 0 used to flatten its 1.1.
+        pytest.param("%d. %s", 0, None, id="outlined-bare-number"),
+    ],
+)
+def test_same_size_dotted_children_nest_under_their_parent(
+    monkeypatch, template, parent_outline, holder
+) -> None:
+    """End to end through the assembler: same-size ``N.1`` headings land
+    below the heading that numbers them, which itself stays where it was."""
+    from lightrag.parser.docx.parse_document import _assemble_blocks_smart
+    from lightrag.parser.docx.smart_heading.heading_flow import run_smart_heading
+
+    monkeypatch.setenv("DOCX_SMART_MIN_TOKENS", "10")
+    monkeypatch.setenv("DOCX_SMART_SUBDOC_MIN_TOKENS", "10")
+    body = "这是一段长度正常的正文内容，用来撑起基准字号统计并拉开标题间距，本段以句号结尾。"
+    kw = {} if parent_outline is None else {"outline_level": parent_outline}
+    titles = [template % (1, "总则"), template % (2, "要求")]
+    headings = [
+        _para(titles[0], **kw),
+        _para("1.1 范围"),
+        _para("1.2 定义"),
+        _para(titles[1], **kw),
+        _para("2.1 基本要求"),
+    ]
+    if holder:
+        headings.insert(0, _para(holder, outline_level=0))
+    records = [r for h in headings for r in (h, _para(body), _para(body))]
+    result = run_smart_heading(
+        records,
+        llm_judge=None,
+        warnings={},
+        strong_body=_stub_strong_body,
+        numbering_veto=_stub_no_veto,
+        caption_veto=_stub_no_caption,
+    )
+    blocks = _assemble_blocks_smart(records, result, {}, {})
+    parents = {b["heading"]: b["parent_headings"] for b in blocks if b.get("heading")}
+    above = [holder] if holder else []
+    assert parents == {
+        **({holder: []} if holder else {}),
+        titles[0]: above,
+        "1.1 范围": [*above, titles[0]],
+        "1.2 定义": [*above, titles[0]],
+        titles[1]: above,
+        "2.1 基本要求": [*above, titles[1]],
+    }
+
+
 def test_backfill_only_promotes_top_level_roots() -> None:
     """test11 bug: backfill must absorb ONLY the genuine top-level parents,
     not a nested body list sharing the bare numbering key. The gate keys the

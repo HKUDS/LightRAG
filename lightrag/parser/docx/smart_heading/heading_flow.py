@@ -2812,6 +2812,192 @@ def _shift_subtree_unlocked(
         d.level += delta
 
 
+_DOTTED_PARENT_KEYS = (CN_CLAUSE, EN_CLAUSE)
+
+
+def nest_dotted_under_clauses(
+    decisions: list[HeadingDecision], *, warnings: dict | None = None
+) -> None:
+    """Push dotted-decimal headings below the heading that numbers them
+    (1.1 / 1.2 under 第1条, Article 1 or an absorbed ``1.``), in place.
+
+    Clause classes take no part in top-level backfill, so the size bands can
+    leave a same-size 1.1 above or beside its clause; and a parent class
+    that backfill did absorb is flattened onto its children when the outline
+    anchor pins it at level 1. The numbering heading is the parent only on
+    ordinal evidence: at least two headings of one series whose scope holds
+    dotted headings, every such heading repeating its parent's number. One
+    foreign leading number refutes the whole series; so does a dotted
+    heading outside every scope (in front of the first parent, or after a
+    heading that closed one), and a series whose numbers do not rise.
+
+    The parent stays where the earlier passes put it, so its place under a
+    chapter or an unnumbered outlined heading is untouched; only the dotted
+    family in its scope moves, with whatever it holds. A series is repaired
+    whole or not at all: one scope holding a heading pinned by a physical
+    outline, its own or one its series was anchored to, leaves every scope
+    of the series alone, wherever in the scope that heading sits; and so
+    does a repair that would make ``nest_numbered_under_parent``, which runs
+    next, place any heading outside the dotted families differently.
+
+    Accepted residues: the level the size bands gave the clause is kept, so
+    Chapter / Article / 1.1 of one size come out as 1 / 3 / 4 with level 2
+    unused; and under a second numbering tier between the clause and the
+    dotted family (第1条 > Article 1 > 1.1.1) the family lands below the
+    clause, beside that tier, not below it.
+    """
+    series: dict[tuple, list[int]] = {}
+    for pos, d in enumerate(decisions):
+        if (
+            not d.is_heading
+            or d.is_title_block
+            or d.level is None
+            or d.numbering is None
+        ):
+            continue
+        if d.numbering.style_key in _DOTTED_PARENT_KEYS:
+            series.setdefault(d.numbering.series_key(), []).append(pos)
+        elif "backfill_top_level" in d.rule_trail:
+            # an absorbed parent class the outline anchor then flattened
+            series.setdefault(("backfilled",), []).append(pos)
+
+    def is_dotted(d: HeadingDecision) -> bool:
+        return (
+            d.is_heading
+            and d.level is not None
+            and d.numbering is not None
+            and d.numbering.style_key == MULTI_LEVEL_NUM
+            and d.numbering.top_ordinal is not None
+            # a parent class absorbed by backfill is no dotted heading
+            and "backfill_top_level" not in d.rule_trail
+        )
+
+    def is_pinned(d: HeadingDecision) -> bool:
+        """Placed by a physical outline: its own, or its series'."""
+        return d.outline_level is not None or d.outline_anchored
+
+    dotted = {pos for pos, d in enumerate(decisions) if is_dotted(d)}
+    for positions in series.values():
+        # A repeated or falling number is a restart: the later pass nests a
+        # restarted heading under what precedes it, which this pass would
+        # have moved.
+        ordinals = [decisions[pos].numbering.ordinal for pos in positions]
+        if None in ordinals or any(a >= b for a, b in zip(ordinals, ordinals[1:])):
+            continue
+        scopes: list[tuple[int, list[int], int]] = []
+        for idx, start in enumerate(positions):
+            end = positions[idx + 1] if idx + 1 < len(positions) else len(decisions)
+            # The scope also ends where the parent itself is closed: at a
+            # non-dotted heading shallower than it (a title block is level
+            # 0), or level with it when an outline put it there. A heading
+            # below a dotted one (``held``: the shallowest dotted level
+            # since the last heading that closed it) belongs to that
+            # heading and closes nothing.
+            parent_level = decisions[start].level
+            held: int | None = None
+            for k in range(start + 1, end):
+                d = decisions[k]
+                if not d.is_heading or d.level is None:
+                    continue
+                if k in dotted:
+                    held = d.level if held is None else min(held, d.level)
+                    continue
+                if held is not None and d.level > held:
+                    continue
+                held = None
+                if d.level < parent_level or (d.level == parent_level and is_pinned(d)):
+                    end = k
+                    break
+            # A scope claims its dotted headings only when every one of
+            # them repeats the parent's number.
+            family = [k for k in range(start + 1, end) if k in dotted]
+            if family and {decisions[k].numbering.top_ordinal for k in family} == {
+                decisions[start].numbering.ordinal
+            }:
+                scopes.append((start, family, end))
+        # A dotted heading no scope claims refutes the series: one with a
+        # foreign number, one in front of the first parent, or one after a
+        # heading that closed its parent. The dotted family is then the
+        # outer structure, or another one altogether.
+        claimed = {k for _start, family, _end in scopes for k in family}
+        if len(scopes) < 2 or dotted - claimed:
+            continue
+        # A pinned heading cannot move, and moving the dotted family past
+        # it, in front of it or around it, would re-parent one of the two.
+        # Skipping only that scope would leave the series half repaired,
+        # for the later pass to align its parents around what did move: a
+        # series with a pinned heading in any scope is left as it is.
+        if any(
+            d.is_heading and is_pinned(d)
+            for start, _family, end in scopes
+            for d in decisions[start + 1 : end]
+        ):
+            continue
+        # position -> (level delta, position of the parent it moves below)
+        moves: dict[int, tuple[int, int]] = {}
+        repaired = 0
+        for start, family, end in scopes:
+            top = min(decisions[k].level for k in family)
+            delta = decisions[start].level + 1 - top
+            if delta <= 0:
+                continue
+            repaired += 1
+            family_set = set(family)
+            # ``holder``: the level of the shallowest family member whose
+            # subtree the walk is in; None once a heading closed it.
+            holder: int | None = None
+            for k in range(family[0], end):
+                d = decisions[k]
+                if not d.is_heading or d.level is None:
+                    continue
+                if k in family_set:
+                    holder = d.level if holder is None else min(holder, d.level)
+                elif holder is None or d.level <= holder:
+                    holder = None
+                    continue
+                moves[k] = (delta, start)
+        # The pass that follows nests and aligns numbered headings by the
+        # levels around them. The repair may only place the dotted
+        # families: when moving them would make that pass put any other
+        # heading somewhere else, or pull a moved heading away from its
+        # parent again, the series is left as it is.
+        if not moves or not _later_nesting_unaffected(decisions, moves):
+            continue
+        for k, (delta, _start) in moves.items():
+            decisions[k].level += delta
+            decisions[k].note("nest_under_clause")
+        if warnings is not None:
+            warnings["smart_nest_under_clause"] = (
+                warnings.get("smart_nest_under_clause", 0) + repaired
+            )
+
+
+def _later_nesting_unaffected(
+    decisions: list[HeadingDecision], moves: dict[int, tuple[int, int]]
+) -> bool:
+    """Whether ``nest_numbered_under_parent`` leaves the repair in ``moves``
+    (position -> (level delta, parent position)) as it was made: every
+    heading outside ``moves`` gets the same level with and without the
+    moves, and every moved heading stays as far below its parent as the
+    move put it. Works on copies."""
+    plain = copy.deepcopy(decisions)
+    moved = copy.deepcopy(decisions)
+    for k, (delta, _start) in moves.items():
+        moved[k].level += delta
+    nest_numbered_under_parent(plain)
+    nest_numbered_under_parent(moved)
+    for k, (a, b) in enumerate(zip(plain, moved)):
+        if k not in moves:
+            if a.level != b.level:
+                return False
+            continue
+        delta, start = moves[k]
+        placed = decisions[k].level + delta - decisions[start].level
+        if b.level - moved[start].level != placed:
+            return False
+    return True
+
+
 def nest_numbered_under_parent(
     decisions: list[HeadingDecision], *, warnings: dict | None = None
 ) -> None:
@@ -3606,6 +3792,7 @@ def run_smart_heading(
         # nest same-size non-MLN numbered lists under their structural
         # parent — AFTER smoothing (else series-align would overwrite it),
         # before clamp.
+        nest_dotted_under_clauses(ds, warnings=warnings)
         nest_numbered_under_parent(ds, warnings=warnings)
         clamp_deep_levels(ds, warnings=warnings)
 
