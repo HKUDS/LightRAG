@@ -17,20 +17,16 @@ WORKING_DIR = "./rag_storage"
 if not os.path.exists(WORKING_DIR):
     os.mkdir(WORKING_DIR)
 
-async def initialize_rag():
-    rag = LightRAG(
-        working_dir=WORKING_DIR,
-        embedding_func=openai_embed,
-        llm_model_func=gpt_4o_mini_complete,
-    )
-    # IMPORTANT: Both initialization calls are required!
-    await rag.initialize_storages()  # Initialize storage backends
-    return rag
-
 async def main():
+    rag = None
     try:
-        # Initialize RAG instance
-        rag = await initialize_rag()
+        rag = LightRAG(
+            working_dir=WORKING_DIR,
+            embedding_func=openai_embed,
+            llm_model_func=gpt_4o_mini_complete,
+        )
+        # REQUIRED: initialize the storage backends before any other call
+        await rag.initialize_storages()
         await rag.ainsert("Your text")
 
         # Perform hybrid search
@@ -45,7 +41,7 @@ async def main():
     except Exception as e:
         print(f"An error occurred: {e}")
     finally:
-        if rag:
+        if rag is not None:
             await rag.finalize_storages()
 
 if __name__ == "__main__":
