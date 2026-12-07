@@ -75,8 +75,10 @@ use `jsonl` when types matter.
 
 An undirected GraphML graph with the same fixed attributes as the CSV columns
 plus `extra`, written in one pass. The header object is stored in the graph's
-`<desc>`. `weight` is typed `double`; a stored weight that is not a number
-moves to `extra`. XML 1.0 cannot carry some control characters (for example
+`<desc>`. `weight` is typed `double`; a stored weight that is not a finite
+number (text that does not parse as one, a boolean, NaN, infinity, or an
+integer too large for a double) moves to `extra`, where a non-finite float is
+written as described under *Non-finite numbers*. XML 1.0 cannot carry some control characters (for example
 U+0007); in text attributes they are replaced with U+FFFD, and the summary
 counts them under `graphml_replaced_xml_chars`. A node id containing one is
 refused instead, because replacing it could give two distinct nodes the same
