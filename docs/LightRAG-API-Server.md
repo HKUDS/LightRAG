@@ -1437,7 +1437,7 @@ memo.[native-R!].docx
 notes.[-R].md
 ```
 
-The `/documents/upload` and `/documents/scan` paths honor filename hints and `LIGHTRAG_PARSER`. The `/documents/text` and `/documents/texts` endpoints insert already-provided text and currently use fixed chunking on the server path.
+The `/documents/upload` and `/documents/scan` paths honor filename hints and `LIGHTRAG_PARSER`. The `/documents/text` and `/documents/texts` endpoints insert text supplied by the caller. They use fixed-token chunking by default. To choose a strategy or set its parameters, pass `chunking` in the request body. See the request schemas in the server's Swagger UI (`/docs`).
 
 ### Processing Options
 
