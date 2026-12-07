@@ -815,6 +815,10 @@ def _base_never_wrote_graph(status_row: Any) -> bool:
     would take the ``pre_graph`` proof and skip the graph, stranding the
     patch's objects. Accepted residue: the marker is not advanced by the
     patch, so it misleads a deletion only if these rows are lost later.
+
+    Only an operation journaled before patches were limited to documents
+    ``ainsert_custom_chunks`` created can meet such a base (on its resume or
+    its rollback): a document this method creates never carries the marker.
     """
     return doc_status_kg_write_state(status_row) == KG_WRITE_STATE_PRE_GRAPH
 
