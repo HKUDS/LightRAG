@@ -182,7 +182,12 @@ def _merge_splits_with_spans(
     length_function: Callable[[str], int],
     strip_whitespace: bool,
 ) -> list[_SpanPiece]:
-    """Mirror ``TextSplitter._merge_splits`` while preserving source spans."""
+    """Mirror ``TextSplitter._merge_splits`` while preserving source spans.
+
+    Each split carries its length, which must equal
+    ``length_function(split[0][0])``: the window budget and overlap eviction
+    use the stored value and never re-measure a piece.
+    """
     separator_len = length_function(separator)
     docs: list[_SpanPiece] = []
     current_doc: deque[_SizedSpanPiece] = deque()
