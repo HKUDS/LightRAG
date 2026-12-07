@@ -1907,9 +1907,9 @@ def test_backfill_single_linkage_pair_skipped_with_warning() -> None:
         # author's outline places that family (4th field = outline level).
         pytest.param(
             [
-                ("第1条 总则", 12.0, 2),
+                ("第1条 总则", 12.0, 4),
                 ("1.1 小节", 12.0, 3, 2),
-                ("第2条 要求", 12.0, 2),
+                ("第2条 要求", 12.0, 4),
                 ("2.1 又一节", 12.0, 3),
             ],
             "CnClause",
@@ -1920,33 +1920,21 @@ def test_backfill_single_linkage_pair_skipped_with_warning() -> None:
         # when it has no children of its own: it reads as body text ...
         pytest.param(
             [
-                ("第1条 总则", 12.0, 2),
+                ("第1条 总则", 12.0, 4),
                 ("1.1 小节", 12.0, 3),
-                ("第2条 要求", 12.0, 2),
+                ("第2条 要求", 12.0, 4),
                 ("2.1 又一节", 12.0, 3),
-                ("第3条 适用于全体员工；", 12.0, 2),
+                ("第3条 适用于全体员工；", 12.0, 4),
             ],
             "CnClause",
             id="clause-member-body-like",
         ),
-        # ... or is outlined apart from them, at any size ...
+        # ... or two members are outlined apart, linked ones included ...
         pytest.param(
             [
-                ("第1条 总则", 12.0, 2),
+                ("第1条 总则", 12.0, 4, 0),
                 ("1.1 小节", 12.0, 3),
-                ("第2条 要求", 12.0, 2),
-                ("2.1 又一节", 12.0, 3),
-                ("第3条 附则", 12.0, 4, 2),
-            ],
-            "CnClause",
-            id="clause-member-outlined-apart",
-        ),
-        # ... as are two linked members outlined apart from each other ...
-        pytest.param(
-            [
-                ("第1条 总则", 12.0, 1, 0),
-                ("1.1 小节", 12.0, 3),
-                ("第2条 要求", 12.0, 3, 2),
+                ("第2条 要求", 12.0, 4, 2),
                 ("2.1 又一节", 12.0, 3),
             ],
             "CnClause",
@@ -1955,14 +1943,37 @@ def test_backfill_single_linkage_pair_skipped_with_warning() -> None:
         # ... or is typed smaller than the smallest of them.
         pytest.param(
             [
-                ("第1条 总则", 12.0, 2),
+                ("第1条 总则", 12.0, 4),
                 ("1.1 小节", 12.0, 3),
-                ("第2条 要求", 12.0, 2),
+                ("第2条 要求", 12.0, 4),
                 ("2.1 又一节", 12.0, 3),
                 ("第3条 附则", 10.5, 4),
             ],
             "CnClause",
             id="clause-member-smaller",
+        ),
+        # Clauses that already rank above their children need no repair.
+        pytest.param(
+            [
+                ("第1条 总则", 12.0, 2),
+                ("1.1 小节", 12.0, 3),
+                ("第2条 要求", 12.0, 2),
+                ("2.1 又一节", 12.0, 3),
+            ],
+            "CnClause",
+            id="clause-already-above-children",
+        ),
+        # A unit word without a rank in the unit hierarchy cannot be placed
+        # below a chapter once absorbed.
+        pytest.param(
+            [
+                ("Paragraph 1 Scope", 12.0, 4),
+                ("1.1 Item", 12.0, 3),
+                ("Paragraph 2 Terms", 12.0, 4),
+                ("2.1 Item", 12.0, 3),
+            ],
+            "EnClause",
+            id="clause-unit-unranked",
         ),
     ],
 )

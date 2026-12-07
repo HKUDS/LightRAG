@@ -557,6 +557,17 @@ def test_skeleton_nests_cnnum_under_cnparent_scope(plain, plain_level) -> None:
             "article",
         ),
         (
+            (
+                "Chapter 1 General",
+                "Clause 1 Purpose",
+                "Clause 2 Scope",
+                "Chapter 2 Management",
+                "Clause 3 Duties",
+            ),
+            "chapter",
+            "clause",
+        ),
+        (
             ("제1편 총칙", "제1장 통칙", "제2장 정의", "제2편 각칙", "제3장 관리"),
             "편",
             "장",
@@ -585,6 +596,7 @@ def test_skeleton_nests_cnnum_under_cnparent_scope(plain, plain_level) -> None:
     ids=[
         "zh-chapter-clause",
         "en-chapter-article",
+        "en-chapter-clause",
         "ko-part-chapter",
         "ko-bu-chapter",
         "ko-chapter-section",

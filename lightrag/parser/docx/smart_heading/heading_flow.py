@@ -1388,11 +1388,35 @@ _BACKFILL_KEYS = (EN_NUM, CN_CHAPTER, EN_CHAPTER)
 #: and lifting the clauses to level 1 would pull them out of whatever
 #: outlined heading encloses them.
 #: Accepted residues: clauses whose children do not repeat their number (3.1
-#: under 第1条), whose children are outlined, or which are not a uniform
-#: class (one member outlined or sized apart, or reading as body text), are
-#: never admitted and keep the level the earlier passes gave them.
+#: under 第1条), whose children are outlined, which are not a uniform class
+#: (one member outlined or sized apart, or reading as body text), or whose
+#: unit word has no rank in the unit hierarchy, are never admitted and keep
+#: the level the earlier passes gave them.
+#: An admitted class becomes the top of its numbering family, at level 1:
+#: an unnumbered outlined heading in front of it (General provisions) is not
+#: a numbering parent, so the clauses land beside it, not below it. Before,
+#: such clauses ranked below their own children.
 _LINKAGE_ONLY_BACKFILL_KEYS = (CN_CLAUSE, EN_CLAUSE)
 _BACKFILL_CANDIDATE_KEYS = _BACKFILL_KEYS + _LINKAGE_ONLY_BACKFILL_KEYS
+
+
+def _clause_class_needs_backfill(
+    key: tuple, members: list[HeadingDecision], shallow_level: int | None
+) -> bool:
+    """Whether backfill has something to repair in a clause class, and the
+    means to place the result.
+
+    A class whose members all rank above the dotted children already is
+    left alone: absorbing it would only lift it to level 1, out of whatever
+    unnumbered heading holds it. A unit word without a rank in the unit
+    hierarchy (Paragraph, §) is left alone too: once absorbed, nothing
+    could order it below a chapter.
+    """
+    if _GLOBAL_UNIT_ORDER.get(key[1]) is None:
+        return False
+    return shallow_level is None or any(
+        d.level is None or d.level >= shallow_level for d in members
+    )
 
 
 def _clause_class_is_uniform(
@@ -1529,8 +1553,9 @@ def backfill_top_level(
         sizes = [d.font_size_pt for d in members if d.font_size_pt is not None]
         size_ok = key[0] in _BACKFILL_KEYS and bool(sizes) and max(sizes) >= threshold
         linked = _ordinal_linkage(members)
-        if key[0] in _LINKAGE_ONLY_BACKFILL_KEYS and not _clause_class_is_uniform(
-            members, linked, strong_body
+        if key[0] in _LINKAGE_ONLY_BACKFILL_KEYS and not (
+            _clause_class_needs_backfill(key, members, shallow_level)
+            and _clause_class_is_uniform(members, linked, strong_body)
         ):
             continue
         if size_ok or len(linked) >= 2:
@@ -2589,6 +2614,7 @@ _GLOBAL_UNIT_ORDER = {
     "chapter": 1,
     "section": 2,
     "article": 4,
+    "clause": 4,
 }
 
 
