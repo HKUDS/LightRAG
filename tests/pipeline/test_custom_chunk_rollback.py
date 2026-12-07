@@ -10,6 +10,7 @@ deterministic fake — same harness as test_custom_chunk_patch.py.
 
 from __future__ import annotations
 
+import asyncio
 from uuid import uuid4
 
 import numpy as np
@@ -550,12 +551,24 @@ async def test_recovery_warning_deduplicates_and_keeps_latest_ten(
 
 
 @pytest.mark.asyncio
-async def test_failed_rollback_keeps_journal_and_retries(tmp_path, monkeypatch):
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_failed_rollback_keeps_journal_and_retries(
+    tmp_path, monkeypatch, cancelled
+):
     """A rollback failure must keep FAILED + journal (never report success),
-    and a later rollback attempt succeeds."""
+    drop the writes it left buffered (they would land later over another
+    worker's commit), and a later rollback attempt succeeds."""
     rag = await _build_rag(tmp_path)
     try:
         await _seed_base_then_fail_patch(rag, monkeypatch)
+        discards: list[dict] = []
+        orig_discard = rag._discard_pending_index_ops
+
+        async def spy_discard(*args, **kwargs):
+            discards.append(kwargs)
+            return await orig_discard(*args, **kwargs)
+
+        monkeypatch.setattr(rag, "_discard_pending_index_ops", spy_discard)
 
         purge_calls = {"n": 0}
         orig_purge = rag._purge_kg_contributions
@@ -563,10 +576,18 @@ async def test_failed_rollback_keeps_journal_and_retries(tmp_path, monkeypatch):
         async def purge_boom(*args, **kwargs):
             purge_calls["n"] += 1
             if purge_calls["n"] == 1:
-                raise RuntimeError("purge boom")
+                raise asyncio.CancelledError() if cancelled else RuntimeError("boom")
             return await orig_purge(*args, **kwargs)
 
         monkeypatch.setattr(rag, "_purge_kg_contributions", purge_boom)
+
+        if cancelled:
+            # A cancellation leaves the same buffers and still propagates.
+            with pytest.raises(asyncio.CancelledError):
+                await rag.arollback_failed_custom_chunk_patches()
+            assert discards == [{"skip_enqueue_owned": False}]
+            assert _journal(await rag.doc_status.get_by_id("doc-1")) is not None
+            return
 
         result = await rag.arollback_failed_custom_chunk_patches()
         assert result == {
@@ -578,6 +599,7 @@ async def test_failed_rollback_keeps_journal_and_retries(tmp_path, monkeypatch):
         row = await rag.doc_status.get_by_id("doc-1")
         assert _status_text(row) == DocStatus.FAILED.value
         assert _journal(row) is not None, "journal must survive a failed rollback"
+        assert discards == [{"skip_enqueue_owned": False}]
 
         # The next scan's rollback succeeds.
         result = await rag.arollback_failed_custom_chunk_patches()
@@ -590,6 +612,7 @@ async def test_failed_rollback_keeps_journal_and_retries(tmp_path, monkeypatch):
         row = await rag.doc_status.get_by_id("doc-1")
         assert _status_text(row) == DocStatus.PROCESSED.value
         assert _journal(row) is None
+        assert len(discards) == 1, "a successful rollback discards nothing"
     finally:
         await rag.finalize_storages()
 

@@ -4580,8 +4580,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
           so its remaining rows (``full_docs``, ``doc_status``) are removed.
 
         A rollback failure keeps the journal and the FAILED status — the next
-        scan retries it. Absent objects are idempotent no-ops, but success is
-        never reported merely because something was already missing.
+        scan retries it — and drops this process's buffered index writes, so
+        call it, as the scan does, while no other writer is active. Absent
+        objects are idempotent no-ops, but success is never reported merely
+        because something was already missing.
 
         Returns ``{"rolled_back_count": int, "failed_count": int,
         "rolled_back_sample": [...], "failed_sample": [...]}``. Counts are
@@ -4642,8 +4644,28 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         async with pipeline_status_lock:
                             pipeline_status["latest_message"] = log_message
                             append_pipeline_history(pipeline_status, log_message)
-                    except Exception as rollback_error:
-                        # Journal and FAILED status remain; the next scan retries.
+                    except BaseException as rollback_error:
+                        # Journal and FAILED status remain; the next scan
+                        # retries. A write this rollback left buffered (e.g.
+                        # an anchor union or full_docs rewrite an OpenSearch
+                        # KV retained) would otherwise land at this process's
+                        # next flush, over whatever another worker commits to
+                        # the document meanwhile. The scan's exclusive phase
+                        # admits no other writer, so the buffers hold only
+                        # this rollback's writes; drop them, like a failed SDK
+                        # operation does.
+                        try:
+                            await self._discard_pending_index_ops(
+                                skip_enqueue_owned=False
+                            )
+                        except Exception as discard_error:
+                            logger.error(
+                                f"[rollback] Failed to discard buffered writes "
+                                f"after a failed rollback of {doc_id}: "
+                                f"{discard_error}"
+                            )
+                        if not isinstance(rollback_error, Exception):
+                            raise
                         failed_count += 1
                         if len(failed_sample) < ROLLBACK_REPORT_SAMPLE_CAP:
                             failed_sample.append(doc_id)
