@@ -46,9 +46,7 @@ def record(
         entry["error"] = "SECRET ERROR"
         return entry
 
-    entry["metrics"] = {
-        name: metrics.get(name, 0.9) for name in _METRICS
-    }
+    entry["metrics"] = {name: metrics.get(name, 0.9) for name in _METRICS}
     entry["ragas_score"] = ragas_score
     return entry
 
@@ -160,9 +158,7 @@ def test_mismatched_case_sets_are_rejected_by_default_and_reportable(tmp_path):
     with pytest.raises(module.EvaluationComparisonError, match="case sets differ"):
         compare(tmp_path, baseline, candidate)
 
-    summary = compare(
-        tmp_path, baseline, candidate, allow_case_mismatch=True
-    )
+    summary = compare(tmp_path, baseline, candidate, allow_case_mismatch=True)
     assert summary["paired_cases"] == 1
     assert summary["excluded"]["baseline_only"] == ["Lost?"]
     assert summary["excluded"]["candidate_only"] == ["New?"]
@@ -224,9 +220,7 @@ def test_decline_within_the_configured_tolerance_passes(tmp_path):
     baseline = [record("A", faithfulness=0.9)]
     candidate = [record("A", faithfulness=0.8)]
 
-    summary = compare(
-        tmp_path, baseline, candidate, max_decline={"faithfulness": 0.1}
-    )
+    summary = compare(tmp_path, baseline, candidate, max_decline={"faithfulness": 0.1})
 
     assert summary["passed"] is True
     assert summary["violations"] == []
@@ -308,13 +302,9 @@ def test_non_finite_metric_is_unscored(tmp_path):
     assert summary["metrics"]["faithfulness"]["delta"] is None
 
 
-def test_cli_fails_on_a_threshold_violation_and_writes_the_summary(
-    tmp_path, capsys
-):
+def test_cli_fails_on_a_threshold_violation_and_writes_the_summary(tmp_path, capsys):
     baseline = write_run(tmp_path, "baseline", [record("A", context_recall=0.9)])
-    candidate = write_run(
-        tmp_path, "candidate", [record("A", context_recall=0.7)]
-    )
+    candidate = write_run(tmp_path, "candidate", [record("A", context_recall=0.7)])
     output = tmp_path / "comparison.json"
 
     exit_code = module.compare_eval_runs_cli(

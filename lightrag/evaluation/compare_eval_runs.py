@@ -76,9 +76,7 @@ def _load_comparison_run(path: Any) -> List[Dict[str, Any]]:
     return results
 
 
-def _optional_case_ids(
-    records: Sequence[Dict[str, Any]], source: str
-) -> List[Any]:
+def _optional_case_ids(records: Sequence[Dict[str, Any]], source: str) -> List[Any]:
     ids = []
     for index, record in enumerate(records, 1):
         case_id = record.get("case_id")
@@ -105,9 +103,7 @@ def _question_keys(records: Sequence[Dict[str, Any]], source: str) -> List[str]:
     return questions
 
 
-def _unique_case_index(
-    keys: Sequence[str], label: str, source: str
-) -> Dict[str, int]:
+def _unique_case_index(keys: Sequence[str], label: str, source: str) -> Dict[str, int]:
     index: Dict[str, int] = {}
     duplicates = []
     for position, key in enumerate(keys):
@@ -165,9 +161,7 @@ def _metric_names(record: Dict[str, Any]) -> set[str]:
     return names
 
 
-def _metric_values(
-    record: Dict[str, Any], source: str, index: int
-) -> Dict[str, float]:
+def _metric_values(record: Dict[str, Any], source: str, index: int) -> Dict[str, float]:
     if not _is_successful(record, source, index):
         return {}
 
@@ -335,10 +329,16 @@ def compare_eval_runs(
             baseline_mean = sum(pair[0] for pair in pairs) / len(pairs)
             candidate_mean = sum(pair[1] for pair in pairs) / len(pairs)
             delta = candidate_mean - baseline_mean
-            improved = sum(1 for baseline_value, candidate_value in pairs
-                           if candidate_value > baseline_value)
-            degraded = sum(1 for baseline_value, candidate_value in pairs
-                           if candidate_value < baseline_value)
+            improved = sum(
+                1
+                for baseline_value, candidate_value in pairs
+                if candidate_value > baseline_value
+            )
+            degraded = sum(
+                1
+                for baseline_value, candidate_value in pairs
+                if candidate_value < baseline_value
+            )
             unchanged = len(pairs) - improved - degraded
         else:
             baseline_mean = candidate_mean = delta = None
@@ -394,12 +394,8 @@ def compare_eval_runs(
         case_summaries.append(
             {
                 "case": key,
-                "baseline_status": (
-                    "success" if baseline_status[key] else "failure"
-                ),
-                "candidate_status": (
-                    "success" if candidate_status[key] else "failure"
-                ),
+                "baseline_status": ("success" if baseline_status[key] else "failure"),
+                "candidate_status": ("success" if candidate_status[key] else "failure"),
                 "metrics": case_metrics,
             }
         )
@@ -439,12 +435,8 @@ def compare_eval_runs(
             raise EvaluationComparisonError(
                 "max_new_failures must be a non-negative integer"
             )
-        baseline_failures = sum(
-            1 for key in common if not baseline_status[key]
-        )
-        candidate_failures = sum(
-            1 for key in common if not candidate_status[key]
-        )
+        baseline_failures = sum(1 for key in common if not baseline_status[key])
+        candidate_failures = sum(1 for key in common if not candidate_status[key])
         increase = candidate_failures - baseline_failures
         if increase > max_new_failures:
             violations.append(
