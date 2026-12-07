@@ -1892,6 +1892,9 @@ def test_backfill_counter_example_blocks_linkage() -> None:
         pytest.param("第%d条 %s", None, "总则部分", id="clause-under-outlined"),
         # An absorbed "1." pinned at outline 0 used to flatten its 1.1.
         pytest.param("%d. %s", 0, None, id="outlined-bare-number"),
+        # A same-size absorbed "1." family under an unnumbered outlined
+        # heading: the family must sit below that heading, not beside it.
+        pytest.param("%d. %s", None, "总则部分", id="bare-number-under-outlined"),
     ],
 )
 def test_same_size_dotted_children_nest_under_their_parent(
@@ -1936,6 +1939,122 @@ def test_same_size_dotted_children_nest_under_their_parent(
         titles[1]: above,
         "2.1 基本要求": [*above, titles[1]],
     }
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected_levels"),
+    [
+        # A dotted family directly under an unnumbered outlined heading is
+        # not flat: each family sits one level below the heading enclosing
+        # it, and a same-outline-level heading closes that scope.
+        pytest.param(
+            [
+                ("Overview", 0),
+                ("1.1 范围", None),
+                ("1.2 定义", None),
+                ("Scope", 0),
+                ("2.1 基本要求", None),
+                ("2.2 其他要求", None),
+            ],
+            [1, 2, 2, 1, 2, 2],
+            id="dotted-family-under-outlined-headings",
+        ),
+        # A numbered family with nested dotted children moves as a whole:
+        # the parents below the outlined heading, their children below them.
+        pytest.param(
+            [
+                ("总则部分", 0),
+                ("1. 总则", None),
+                ("1.1 范围", None),
+                ("2. 要求", None),
+                ("2.1 基本要求", None),
+                ("附则部分", 0),
+                ("3. 结果", None),
+                ("3.1 数据", None),
+            ],
+            [1, 2, 3, 2, 3, 1, 2, 3],
+            id="numbered-family-under-outlined-headings",
+        ),
+        # A deeper outlined heading does not reach across the shallower
+        # heading that closed it: Main's scope, not Preface's, holds the
+        # article family, which already sits below Main.
+        pytest.param(
+            [
+                ("Preface", 2),
+                ("Main", 0),
+                ("Article 1", None),
+                ("1.1 范围", 2),
+                ("Article 2", None),
+                ("2.1 要求", 2),
+            ],
+            [3, 1, 2, 3, 2, 3],
+            id="scope-ends-at-shallower-outline",
+        ),
+        # The floor must fit above an outline-pinned descendant at every
+        # intermediate numbering level; here it cannot, so the family keeps
+        # main's levels rather than collapsing 1.1.1 onto its child.
+        pytest.param(
+            [
+                ("Preface", 0),
+                ("1.1 范围", None),
+                ("1.1.1 细则", None),
+                ("1.1.1.1 细节", 2),
+                ("Middle", 0),
+                ("2.1 范围", None),
+                ("2.1.1 细则", None),
+                ("2.1.1.1 细节", 2),
+            ],
+            [1, 1, 2, 3, 1, 1, 2, 3],
+            id="pinned-descendant-declines-floor",
+        ),
+        # Two outlined tiers already place the dotted family below the
+        # deeper tier; the shallow tier adds nothing.
+        pytest.param(
+            [
+                ("Overview", 0),
+                ("Part one", 1),
+                ("1.1 范围", None),
+                ("1.2 定义", None),
+            ],
+            [1, 2, 3, 3],
+            id="two-outlined-tiers",
+        ),
+    ],
+)
+def test_outlined_unnumbered_parent_contains_numbered_family(
+    monkeypatch, rows, expected_levels
+) -> None:
+    """A numbered family under an unnumbered outlined heading stays below it.
+
+    The issue layouts: same-size headings where the size bands put the
+    numbered family at the outlined heading's level. The family moves as a
+    whole, but only when no headed row interrupts it before the scope closes
+    and no outline-pinned descendant refuses the shift. Driven through
+    ``run_smart_heading`` because the enclosing-scope interaction (anchor,
+    skeleton, clause nesting) is what the unit passes miss. The existing
+    ``test_same_size_dotted_children_nest_under_their_parent`` could not take
+    these rows: its builder always inserts two numbered parents, while the
+    first layout has none and the counterexamples need different structures.
+    """
+    from lightrag.parser.docx.smart_heading.heading_flow import run_smart_heading
+
+    monkeypatch.setenv("DOCX_SMART_MIN_TOKENS", "10")
+    monkeypatch.setenv("DOCX_SMART_SUBDOC_MIN_TOKENS", "10")
+    body = "这是一段长度正常的正文内容，用来撑起基准字号统计并拉开标题间距，本段以句号结尾。"
+    headings = [_para(text, outline_level=outline) for text, outline in rows]
+    records = [r for h in headings for r in (h, _para(body), _para(body))]
+    result = run_smart_heading(
+        records,
+        llm_judge=None,
+        warnings={},
+        strong_body=_stub_strong_body,
+        numbering_veto=_stub_no_veto,
+        caption_veto=_stub_no_caption,
+    )
+    assert result is not None
+    levels = [result.decisions[records.index(h)].level for h in headings]
+    assert levels == expected_levels
+    assert all(result.decisions[records.index(h)].is_heading for h in headings)
 
 
 def test_backfill_only_promotes_top_level_roots() -> None:
