@@ -946,11 +946,42 @@ def _handle_single_relationship_extraction(
         return None
 
 
+def _starts_with_record_keyword(record: str) -> bool:
+    """Whether a text-mode record opens with its type keyword, in any case."""
+    return record.lower().startswith(("entity", "relation"))
+
+
+def _split_on_record_keyword(
+    record: str, tuple_delimiter: str, keywords: list[str]
+) -> list[str]:
+    """Split records an LLM put on one line at ``<delim>keyword<delim>``.
+
+    The keyword matches in any case: models write ``Entity`` / ``RELATION``
+    as readily as the prompt's lowercase form.
+    """
+    pattern = "|".join(
+        re.escape(f"{tuple_delimiter}{keyword}{tuple_delimiter}")
+        for keyword in keywords
+    )
+    pieces = re.split(pattern, record, flags=re.IGNORECASE)
+    return [piece.strip() for piece in pieces if piece.strip()]
+
+
 def _normalize_text_extraction_record_attributes(
     record_attributes: list[str], chunk_key: str
 ) -> list[str]:
-    """Recover the known text-mode failure where relation rows use the entity prefix."""
+    """Normalize the record-type field of one text-mode record.
 
+    The type keyword is matched case-insensitively, so it is lowercased
+    here for the entity and relation handlers. Also recovers the known
+    failure where relation rows use the entity prefix.
+    """
+
+    if record_attributes:
+        record_attributes = [
+            record_attributes[0].lower(),
+            *record_attributes[1:],
+        ]
     if len(record_attributes) != 5:
         return record_attributes
 
@@ -2005,35 +2036,32 @@ async def _process_extraction_result(
         if record is None:
             continue
         entity_marker = f"{tuple_delimiter}entity{tuple_delimiter}"
-        entity_records = split_string_by_multi_markers(record, [entity_marker])
+        entity_records = _split_on_record_keyword(record, tuple_delimiter, ["entity"])
         # Every piece after the first, and the first one too when the line
         # opens with the marker (the split drops the empty piece before it),
         # lost its "entity<|#|>" prefix to the split. Put the whole prefix back
         # by position, not by peeking at the text: a bare "entity<|" leaves the
         # record one field short, and a name that itself starts with "entity"
         # or "relation" must not decide what the record is.
-        first_piece_split = record.startswith(entity_marker)
+        first_piece_split = (
+            record[: len(entity_marker)].lower() == entity_marker.lower()
+        )
         for idx, entity_record in enumerate(entity_records):
             if idx > 0 or first_piece_split:
                 entity_record = f"entity{tuple_delimiter}{entity_record}"
-            elif not entity_record.startswith(
-                "entity"
-            ) and not entity_record.startswith("relation"):
+            elif not _starts_with_record_keyword(entity_record):
                 entity_record = f"entity<|{entity_record}"
-            entity_relation_records = split_string_by_multi_markers(
+            entity_relation_records = _split_on_record_keyword(
                 # treat "relationship" and "relation" interchangeable
                 entity_record,
-                [
-                    f"{tuple_delimiter}relationship{tuple_delimiter}",
-                    f"{tuple_delimiter}relation{tuple_delimiter}",
-                ],
+                tuple_delimiter,
+                ["relationship", "relation"],
             )
             # entity_record now starts with a record keyword, never with a
             # marker, so exactly the pieces after the first lost one.
             for rel_idx, entity_relation_record in enumerate(entity_relation_records):
-                if rel_idx > 0 or (
-                    not entity_relation_record.startswith("entity")
-                    and not entity_relation_record.startswith("relation")
+                if rel_idx > 0 or not _starts_with_record_keyword(
+                    entity_relation_record
                 ):
                     entity_relation_record = (
                         f"relation{tuple_delimiter}{entity_relation_record}"

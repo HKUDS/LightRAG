@@ -75,3 +75,26 @@ async def test_line_opening_with_the_delimiter_keeps_its_first_entity():
 
     assert set(nodes) == {"Alice", "Bob"}
     assert set(edges) == {("Alice", "Bob")}
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entity_kw", "relation_kw"),
+    [("Entity", "Relation"), ("ENTITY", "RELATION"), ("entity", "Relationship")],
+)
+@pytest.mark.parametrize("one_line", [False, True])
+async def test_record_keyword_case_does_not_drop_records(
+    entity_kw, relation_kw, one_line
+):
+    records = [
+        ALICE.replace("entity", entity_kw, 1),
+        BOB.replace("entity", entity_kw, 1),
+        REL.replace("relation", relation_kw, 1),
+    ]
+    separator = D if one_line else "\n"
+    nodes, edges = await _parse(separator.join(records) + "\n<|COMPLETE|>")
+
+    assert set(nodes) == {"Alice", "Bob"}
+    assert set(edges) == {("Alice", "Bob")}
+    assert edges[("Alice", "Bob")][0]["description"] == "Alice reports to Bob."
