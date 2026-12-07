@@ -8,15 +8,33 @@ pytestmark = pytest.mark.offline
 @pytest.mark.parametrize(
     ("embedding_dim", "expected_embedding_dim"), [("", 1024), ("1536", 1536)]
 )
-async def test_cli_embedding_dim(monkeypatch, embedding_dim, expected_embedding_dim):
+async def test_cli_opens_the_configured_backends(
+    monkeypatch, capsys, embedding_dim, expected_embedding_dim
+):
+    """The constructor's defaults are file-backed: a CLI naming no backends
+    audits an empty local directory against a server deployment and reports
+    it clean."""
     import lightrag
     from lightrag.tools import kg_integrity_repair
 
     opened: dict[str, object] = {}
 
+    class _Graph:
+        pass
+
+    class _KV:
+        pass
+
+    class _DocStatus:
+        pass
+
     class _FakeRAG:
         def __init__(self, **kwargs):
             opened.update(kwargs)
+            self.workspace = kwargs.get("workspace")
+            self.chunk_entity_relation_graph = _Graph()
+            self.text_chunks = _KV()
+            self.doc_status = _DocStatus()
 
         async def initialize_storages(self):
             return None
@@ -30,6 +48,9 @@ async def test_cli_embedding_dim(monkeypatch, embedding_dim, expected_embedding_
     monkeypatch.setenv("EMBEDDING_DIM", embedding_dim)
     # The server sanitizes this name to "off_line"; the tool must open the same.
     monkeypatch.setenv("WORKSPACE", "off-line")
+    monkeypatch.setenv("LIGHTRAG_KV_STORAGE", "PGKVStorage")
+    monkeypatch.setenv("LIGHTRAG_GRAPH_STORAGE", "Neo4JStorage")
+    monkeypatch.setenv("LIGHTRAG_DOC_STATUS_STORAGE", "MongoDocStatusStorage")
     monkeypatch.setattr(lightrag, "LightRAG", _FakeRAG)
     monkeypatch.setattr(kg_integrity_repair, "audit_kg_integrity", _audit)
     monkeypatch.setattr(kg_integrity_repair, "_print_report", lambda *_args: None)
@@ -37,6 +58,13 @@ async def test_cli_embedding_dim(monkeypatch, embedding_dim, expected_embedding_
     assert await kg_integrity_repair._async_main(apply=False, verbose=False) is True
     assert opened["embedding_func"].embedding_dim == expected_embedding_dim
     assert opened["workspace"] == "off_line"
+    assert opened["kv_storage"] == "PGKVStorage"
+    assert opened["graph_storage"] == "Neo4JStorage"
+    assert opened["doc_status_storage"] == "MongoDocStatusStorage"
+    # The audit never touches vectors, so no real vector store is opened.
+    assert opened["vector_storage"] == "NoopVectorDBStorage"
+    out = capsys.readouterr().out
+    assert "'off_line': graph _Graph, KV _KV, doc status _DocStatus" in out
 
 
 class _FakeGraph:

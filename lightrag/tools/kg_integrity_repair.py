@@ -28,9 +28,9 @@ Usage (library — works with any configured backend combination):
     report = await audit_kg_integrity(rag)              # report only
     report = await audit_kg_integrity(rag, apply=True)  # repair anchors
 
-Usage (CLI — file-based default backends, honoring WORKING_DIR / WORKSPACE /
-LIGHTRAG_* storage env vars; server-backend deployments should prefer the
-library call from a small script wired to their own LightRAG construction):
+Usage (CLI — opens the backends the server's environment names:
+WORKING_DIR / WORKSPACE / LIGHTRAG_KV_STORAGE / LIGHTRAG_GRAPH_STORAGE /
+LIGHTRAG_DOC_STATUS_STORAGE, read from ``.env`` in the current directory):
 
     python -m lightrag.tools.kg_integrity_repair [--apply] [--verbose]
 """
@@ -446,6 +446,16 @@ async def _async_main(apply: bool, verbose: bool) -> bool:
         working_dir=os.getenv("WORKING_DIR", DEFAULT_WORKING_DIR),
         # The server sanitizes WORKSPACE; a raw name would open another namespace.
         workspace=normalize_server_workspace(os.getenv("WORKSPACE", "")) or "",
+        # The constructor's defaults are file-backed: without the configured
+        # backends the audit would open an empty local directory and report a
+        # clean result against a server deployment. The audit reads and
+        # writes no vectors, so no real vector store is opened.
+        kv_storage=os.getenv("LIGHTRAG_KV_STORAGE", "JsonKVStorage"),
+        graph_storage=os.getenv("LIGHTRAG_GRAPH_STORAGE", "NetworkXStorage"),
+        doc_status_storage=os.getenv(
+            "LIGHTRAG_DOC_STATUS_STORAGE", "JsonDocStatusStorage"
+        ),
+        vector_storage="NoopVectorDBStorage",
         llm_model_func=_noop_llm,
         embedding_func=EmbeddingFunc(
             embedding_dim=get_env_value("EMBEDDING_DIM", 1024, int),
@@ -455,6 +465,13 @@ async def _async_main(apply: bool, verbose: bool) -> bool:
     )
     await rag.initialize_storages()
     try:
+        # Printed first, so a run against the wrong target is visible.
+        print(
+            f"Auditing workspace {rag.workspace or '(default)'!r}: graph "
+            f"{type(rag.chunk_entity_relation_graph).__name__}, KV "
+            f"{type(rag.text_chunks).__name__}, doc status "
+            f"{type(rag.doc_status).__name__}"
+        )
         report = await audit_kg_integrity(rag, apply=apply)
         _print_report(report, verbose)
         return True
