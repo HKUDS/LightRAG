@@ -1045,9 +1045,15 @@ def _interpret_mget_item(
         raise RuntimeError(
             f"OpenSearch mget returned a non-object entry for id '{doc_id}': {item!r}"
         )
-    if item.get("error") is not None:
-        if _is_missing_index_error(Exception(str(item["error"]))):
-            raise NotFoundError(404, "index_not_found_exception", item["error"])
+    item_error = item.get("error")
+    if item_error is not None:
+        # The structured type, never the serialized text: a reason or an index
+        # name can mention the string while the failure is a shard error.
+        if (
+            isinstance(item_error, dict)
+            and item_error.get("type") == "index_not_found_exception"
+        ):
+            raise NotFoundError(404, "index_not_found_exception", item_error)
         raise RuntimeError(
             f"OpenSearch mget item error for id '{doc_id}': {item['error']}"
         )
