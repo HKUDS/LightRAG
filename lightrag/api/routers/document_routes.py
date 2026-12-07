@@ -90,6 +90,7 @@ from lightrag.exceptions import (
     StorageNotInitializedError,
 )
 from lightrag.constants import (
+    DEFAULT_MAX_DOCUMENT_TEXT_BYTES,
     DEFAULT_SCAN_ENQUEUE_BATCH_SIZE,
     FILE_EXTRACTION_SUMMARY_PREFIX,
     FULL_DOCS_FORMAT_PENDING_PARSE,
@@ -137,6 +138,7 @@ from lightrag.kg.shared_storage import append_pipeline_history
 from lightrag.utils_pipeline import (
     count_active_documents,
     document_source_spellings,
+    document_text_bytes_over_limit,
     read_source_file_basename,
     resolve_source_key_spellings,
 )
@@ -3723,6 +3725,33 @@ class _ScanCandidateSpool:
         self.close()
 
 
+def _document_text_limit(rag: Any) -> int:
+    """``rag.max_document_text_bytes``, read per request so a change applies."""
+    limit = getattr(rag, "max_document_text_bytes", DEFAULT_MAX_DOCUMENT_TEXT_BYTES)
+    return limit if isinstance(limit, int) and not isinstance(limit, bool) else 0
+
+
+def _enforce_document_text_bytes(texts: list[str], limit: int) -> None:
+    """Refuse with 413 a text the pipeline would fail for its size.
+
+    The pipeline enforces ``max_document_text_bytes`` on every ingestion path
+    (``DocumentTextTooLargeError``); this preflight only lets the text routes
+    say so up front instead of answering 200 and failing the document later.
+    """
+    for index, text in enumerate(texts):
+        size = document_text_bytes_over_limit(text, limit)
+        if size is not None:
+            where = f"Text {index}" if len(texts) > 1 else "Text"
+            raise HTTPException(
+                status_code=413,
+                detail=(
+                    f"{where} is {size} bytes (UTF-8), over the {limit}-byte "
+                    "per-document limit (MAX_DOCUMENT_TEXT_BYTES). Split it "
+                    "into smaller documents."
+                ),
+            )
+
+
 def _enforce_texts_per_request(count: int) -> None:
     """Refuse an oversized ``/documents/texts`` batch with 413 (LR2 §11).
 
@@ -5858,13 +5887,16 @@ def create_document_routes(
 
         Raises:
             HTTPException: 400 invalid file_source, 409 same-name conflict
-                or scan/destructive job in flight, 500 other errors.
+                or scan/destructive job in flight, 413 text over
+                ``MAX_DOCUMENT_TEXT_BYTES``, 500 other errors.
         """
         from lightrag.kg.shared_storage import start_reserved_background_task
 
         enqueue_token, admission_adopted = _adopt_or_new_enqueue_token(http_request)
         handed_off = False
         try:
+            _enforce_document_text_bytes([request.text], _document_text_limit(rag))
+
             # Reject text insertion while a scan is in progress AND reserve
             # a pending-enqueue slot — see /upload for the rationale.
             if not admission_adopted:
@@ -5991,7 +6023,8 @@ def create_document_routes(
         Raises:
             HTTPException: 400 invalid file_sources, 409 same-name
                 conflict or scan/destructive job in flight, 413 more texts
-                than ``MAX_TEXTS_PER_REQUEST`` allows, 500 other errors.
+                than ``MAX_TEXTS_PER_REQUEST`` allows or a text over
+                ``MAX_DOCUMENT_TEXT_BYTES``, 500 other errors.
         """
         from lightrag.kg.shared_storage import start_reserved_background_task
 
@@ -6002,6 +6035,7 @@ def create_document_routes(
             # a batch over the per-request ceiling is refused on its shape alone,
             # independent of pipeline state.
             _enforce_texts_per_request(len(request.texts))
+            _enforce_document_text_bytes(request.texts, _document_text_limit(rag))
 
             # Reject batch text insertion while a scan is in progress AND
             # reserve a pending-enqueue slot — see /upload for the rationale.

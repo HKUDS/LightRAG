@@ -3,6 +3,8 @@
 import asyncio
 import json
 from argparse import Namespace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import numpy as np
 import pytest
@@ -135,6 +137,111 @@ def test_role_max_async_env_override_keeps_other_roles_inherited(tmp_path, monke
     assert rag._get_effective_role_llm_max_async("keyword") == 10
     assert rag._get_effective_role_llm_max_async("query") == 10
     assert rag._get_effective_role_llm_max_async("vlm") == 10
+
+
+ROLE_CACHE_SYSTEM_PROMPT_ENV_KEYS = (
+    "EXTRACT_LLM_CACHE_SYSTEM_PROMPT",
+    "KEYWORD_LLM_CACHE_SYSTEM_PROMPT",
+    "QUERY_LLM_CACHE_SYSTEM_PROMPT",
+    "VLM_LLM_CACHE_SYSTEM_PROMPT",
+)
+
+
+@pytest.mark.asyncio
+async def test_role_cache_system_prompt_env_seed_reaches_anthropic_request(
+    tmp_path, monkeypatch
+):
+    """{ROLE}_LLM_CACHE_SYSTEM_PROMPT reaches the request anthropic_complete
+    sends, and an explicit cache_system_prompt in the role's kwargs wins."""
+    from lightrag.llm.anthropic import anthropic_complete
+
+    for env_key in ROLE_CACHE_SYSTEM_PROMPT_ENV_KEYS:
+        monkeypatch.delenv(env_key, raising=False)
+    monkeypatch.setenv("EXTRACT_LLM_CACHE_SYSTEM_PROMPT", "true")
+    monkeypatch.setenv("QUERY_LLM_CACHE_SYSTEM_PROMPT", "true")
+
+    rag = _make_rag(
+        tmp_path,
+        extract_llm_model_func=anthropic_complete,
+        query_llm_model_func=anthropic_complete,
+        query_llm_model_kwargs={"cache_system_prompt": False},
+    )
+
+    assert rag._get_effective_role_llm_kwargs("query") == {"cache_system_prompt": False}
+    # The seed is not written into the role's own kwargs.
+    assert rag._role_llm_states["extract"].kwargs is None
+
+    response = SimpleNamespace(
+        content=[SimpleNamespace(type="text", text="answer")],
+        stop_reason="end_turn",
+        usage=SimpleNamespace(
+            input_tokens=10,
+            output_tokens=4,
+            cache_creation_input_tokens=None,
+            cache_read_input_tokens=None,
+        ),
+    )
+    create = AsyncMock(return_value=response)
+    client = SimpleNamespace(messages=SimpleNamespace(create=create), close=AsyncMock())
+
+    with patch("lightrag.llm.anthropic.AsyncAnthropic", return_value=client):
+        result = await rag.role_llm_funcs["extract"](
+            "extract prompt", system_prompt="shared extraction rules"
+        )
+
+    assert result == "answer"
+    assert create.await_args.kwargs["system"] == [
+        {
+            "type": "text",
+            "text": "shared extraction rules",
+            "cache_control": {"type": "ephemeral"},
+        }
+    ]
+
+
+def test_role_cache_system_prompt_env_seed_is_ignored_with_warning(
+    tmp_path, monkeypatch, lightrag_log_records
+):
+    """A role function that does not declare cache_system_prompt never gets
+    the seed (openai_complete_if_cache would forward it into the SDK call),
+    and the ignored variable is reported: at construction, and again when a
+    runtime update moves a seeded role onto such a function. A blank value
+    is unset, not False."""
+    from lightrag.llm.anthropic import anthropic_complete
+    from lightrag.llm.openai import openai_complete_if_cache
+
+    def ignored_warnings() -> list[str]:
+        return [
+            record.getMessage().split(" ", 1)[0]
+            for record in lightrag_log_records
+            if record.levelname == "WARNING" and "has no effect" in record.getMessage()
+        ]
+
+    for env_key in ROLE_CACHE_SYSTEM_PROMPT_ENV_KEYS:
+        monkeypatch.delenv(env_key, raising=False)
+    monkeypatch.setenv("KEYWORD_LLM_CACHE_SYSTEM_PROMPT", "true")
+    monkeypatch.setenv("QUERY_LLM_CACHE_SYSTEM_PROMPT", "true")
+    monkeypatch.setenv("VLM_LLM_CACHE_SYSTEM_PROMPT", "")
+
+    rag = _make_rag(
+        tmp_path,
+        keyword_llm_model_func=openai_complete_if_cache,
+        query_llm_model_func=anthropic_complete,
+        vlm_llm_model_func=anthropic_complete,
+    )
+
+    assert "cache_system_prompt" not in rag._get_effective_role_llm_kwargs("keyword")
+    assert "cache_system_prompt" not in rag._get_effective_role_llm_kwargs("vlm")
+    assert rag._get_effective_role_llm_kwargs("query")["cache_system_prompt"] is True
+    assert ignored_warnings() == ["KEYWORD_LLM_CACHE_SYSTEM_PROMPT"]
+
+    rag.update_llm_role_config("query", model_func=openai_complete_if_cache)
+
+    assert "cache_system_prompt" not in rag._get_effective_role_llm_kwargs("query")
+    assert ignored_warnings() == [
+        "KEYWORD_LLM_CACHE_SYSTEM_PROMPT",
+        "QUERY_LLM_CACHE_SYSTEM_PROMPT",
+    ]
 
 
 @pytest.mark.asyncio

@@ -659,7 +659,8 @@ touches a row, and `tests/config_store/test_config_store.py` pins the lists.
 | `storage_identity` | server | startup, rebuild tool, clear tool, migration | startup (bind), migration (into its target) |
 | `json_shard` | server, JSON snapshots only | startup, rebuild tool, clear tool, migration | startup (registration), migration (into a JSON target); never copied out of JSON |
 | `embedding/entities`, `embedding/relationships`, `embedding/chunks` | workspace | startup, rebuild tool, clear tool, migration | startup (claim), rebuild tool (record), `/documents/clear` and clear tool (delete), migration (copy) |
-| `corpus_version` | workspace | queries, migration | insert pipeline, document deletion, admin graph writes, `ainsert_custom_chunks`, rebuild tool, `/documents/clear` and clear tool (rewrite), migration (copy) |
+| `legacy_chunk_ownership` | workspace | purge, shared-chunk repair, migration | purge, shared-chunk repair, both workspace clears, migration |
+| `corpus_version` | workspace | queries, migration | insert pipeline, document deletion, admin graph writes, `ainsert_custom_chunks`, shared-chunk repair, rebuild tool, `/documents/clear` and clear tool (rewrite), migration (copy) |
 
 No key is `sensitive` yet. What that flag must *do* is an open item (*Not
 implemented yet*).
@@ -991,6 +992,10 @@ start the server once, stop it and rerun the tool.
   complete listing to converge from. The refusal says the target is this
   migration's residue, and that removing the row, or discarding the target
   container, is safe.
+
+## Legacy chunk ownership
+
+`<workspace>/legacy_chunk_ownership` (schema 1) records a completed manifest-ownership check, or the temporary ownership list (`[{"chunk_id": "...", "doc_ids": ["...", "..."]}]`) and retirement set of an interrupted offline repair. Chunk IDs are values so additional chunks do not create OpenSearch mapping fields. A clean online scan and a completed offline repair write `{"phase":"verified"}`. A partial scan never authorizes verification. The offline repair publishes its plan before touching business data, then writes verification after retirement. Both clear paths remove the record after dropping the workspace data; configuration migration copies it with the rest of the workspace. The repair also advances the corpus version after its data changes. The operator procedure and replay rules are in [PurgeRecoveryContract.md](PurgeRecoveryContract.md#upgraded-manifests-that-share-a-chunk).
 
 ## Corpus version: the answer cache's invalidation token
 

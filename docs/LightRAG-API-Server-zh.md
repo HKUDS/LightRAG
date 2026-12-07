@@ -99,7 +99,7 @@ source .venv/bin/activate  # 激活虚拟环境 (Linux/macOS)
 # 或使用 pip 与虚拟环境
 # python -m venv .venv
 # source .venv/bin/activate  # Windows: .venv\Scripts\activate
-# pip install -e ".[test,offline]"
+# pip install -e ./lightrag-cli -e ".[test,offline]"
 
 # 构建前端代码
 cd lightrag_webui
@@ -247,13 +247,13 @@ curl -L -o tokenizers/hf/mixedbread-ai/mxbai-embed-large-v1/tokenizer.json \
 
 向量在文档提交时才嵌入，而不是在抽取过程中：一次提交会一起嵌入该文档的 chunk、实体和关系，以及此时其他并行处理中的文档（`MAX_PARALLEL_INSERT`）已合并的内容。提交遇到服务商限流时，LightRAG 会保留已成功的批次并等待：
 
-- `openai`、`azure_openai` 和 `jina` binding 对每个被限流（429）的请求最多等待 `EMBEDDING_TIMEOUT` 秒，并遵循 `Retry-After`。若 `Retry-After` 要求的等待超过该请求剩余的时间，请求会立即失败；
+- `openai`、`azure_openai`、`jina`、`zhipu` 和 `gemini` binding 对每个被限流（429）的请求最多等待 `EMBEDDING_TIMEOUT` 秒，并遵循 `Retry-After`（`gemini` 为 `RetryInfo` 的延迟）。若 `Retry-After` 要求的等待超过该请求剩余的时间，请求会立即失败；
 - 若提交仍被限流，流水线会在 15 秒、30 秒、60 秒后各重新提交一次，每次只嵌入尚缺的部分。
 
 因此一次提交有一个时间窗口 **W** 来完成嵌入：
 
-- 在上述三个 binding 上，**W ≈ 4 × `EMBEDDING_TIMEOUT` + 105 秒**，前提是 `EMBEDDING_TIMEOUT` 不小于服务商发出的最长 `Retry-After`。按分钟计的额度可能要求等待 60 秒，这时请把 `EMBEDDING_TIMEOUT` 设为 60 或更大。
-- 其他情况下 **W ≈ 2 分钟**：其他 binding 对 429 只做短暂重试；上述三个 binding 在 `Retry-After` 超过 `EMBEDDING_TIMEOUT`（包括默认值 30）时也是如此。这时只剩流水线的重新提交。
+- 在上述 binding 上，**W ≈ 4 × `EMBEDDING_TIMEOUT` + 105 秒**，前提是 `EMBEDDING_TIMEOUT` 不小于服务商发出的最长 `Retry-After`。按分钟计的额度可能要求等待 60 秒，这时请把 `EMBEDDING_TIMEOUT` 设为 60 或更大。
+- 其他情况下 **W ≈ 2 分钟**：其他 binding 对 429 只做短暂重试；上述 binding 在 `Retry-After` 超过 `EMBEDDING_TIMEOUT`（包括默认值 30）时也是如此。这时只剩流水线的重新提交。
 
 若一次提交所需额度超过服务商在 W 内给出的额度，整批文档都会失败，重试这些文档时这次提交又从头开始。请按**最大的文档**估算额度：
 
@@ -529,7 +529,7 @@ docker compose -f docker-compose.final.yml up -d
 处理生产数据前请注意：
 
 - 首次上传前确定 Embedding 模型、向量维度和非对称嵌入设置。之后修改这些配置需要清空对应 workspace/向量数据并重新索引文档。
-- 首次上传前确定存储后端。当前不支持在不同存储实现之间直接迁移，但有一个例外：已抽取的图可以从 `PGGraphStorage` 迁移到 `PGTableGraphStorage`，或在 `NetworkXStorage` 与 `Neo4JStorage` 之间迁移，而无需重新索引 —— 参见下文*在图存储后端之间迁移图数据*。
+- 首次上传前确定存储后端。当前不支持在不同存储实现之间直接迁移，但有以下例外：已抽取的图可以从 `PGGraphStorage` 迁移到 `PGTableGraphStorage`，或在 `NetworkXStorage` 与 `Neo4JStorage` 之间迁移，而无需重新索引 —— 参见下文*在图存储后端之间迁移图数据*。单个工作空间的 KV 与文档状态数据可以从 `JsonKVStorage` / `JsonDocStatusStorage` 迁移到 `PGKVStorage` / `PGDocStatusStorage` —— 参见 [README_MIGRATE_KV_STORAGE.md](../lightrag/tools/README_MIGRATE_KV_STORAGE.md)。
 - 修改 `LIGHTRAG_PARSER` 只影响新上传文件。如需让已有文档使用新的解析路由，请删除后重新上传。
 
 ### Nginx 反向代理配置
@@ -610,6 +610,7 @@ server {
    - **查询不得为空**：去除首尾空白后为空的查询在所有路径上都会被拒绝，包括 `bypass`、Open WebUI 元数据任务和 `/api/generate`。豁免下面的最小长度并不等于可以不带提示词。
    - **RAG 查询最小长度**：去除首尾空白后，检索模式要求查询的英文等效长度至少为 3。每个中日韩字符按 2 计算，其他 Unicode 字符按 1 计算。该规则适用于核心查询 API、`/query*` 和 `/api/chat` 的 RAG 分支；`bypass`、直接转发给 LLM 的 Open WebUI 元数据任务以及 `/api/generate` 仅豁免最小长度这一条。`/query` 与 `/query/stream` 返回 **422**，`/query/data` 返回 **400**，`/api/*` 返回 **400**。
    - `MAX_TEXTS_PER_REQUEST` 限制单个 `/documents/texts` 请求可携带的文本数量，在任何逐条存储查询之前就返回 **413**。它限制的是单个请求的扇出，因此与下面的容量上限不同，**不是**"稍后重试"类条件：超限的批次无论等多久都不会被接受，必须拆分。
+   - `MAX_DOCUMENT_TEXT_BYTES`（默认 5 MiB，`0` 关闭）按 UTF-8 字节数限制单篇文档解析后的文本。文档以整篇为单位处理，因此它限制了单篇文档能占用的内存。`/documents/text` 和 `/documents/texts` 对超限文本返回 **413**；其他路径（上传、扫描、`ainsert`）会在分块前把文档标记为 `FAILED`，错误信息中写明实际大小。它限制的是文本而非文件大小：图片很多的大 PDF 解析出的文本往往很少。
    - `MAX_PENDING_DOCUMENTS` 限制可同时处于活跃状态（`PENDING`/`PARSING`/`ANALYZING`/`PROCESSING`）或被在飞请求预留的文档数。超容量时返回 **429**,带 `Retry-After` 头,detail 里给出当前数量、本次请求数量与容量——且**在 body 传输之前**就拒绝。`/documents/scan` 与人工重试按设计突破该上限;它们产生的文档会让普通上传排队等待。
 
 ### 离线部署
@@ -789,6 +790,8 @@ lightrag-hash-password --username admin
 ```
 
 该命令会安全提示输入密码，并输出可直接粘贴到 `.env` 的 `admin:{bcrypt}...` 条目。bcrypt 只使用密码的前 72 个字节，因此该命令会拒绝更长的密码（按 UTF-8 字节计算，而非字符数）；请改用更短的密码。
+
+`AUTH_ACCOUNTS` 在启动时读取，账户变更需重启后生效。token 只在其签发账户仍存在且密码条目未变时有效：重启后，删除账户或修改其密码，会使此前签发给该账户的所有 token 失效，包括经 `TOKEN_AUTO_RENEW` 续期得到的 token。修改 `TOKEN_SECRET` 会使所有已签发的 token 一起失效。升级前（无此检查的版本）签发的 token 在升级后会失效一次，用户需重新登录。
 
 > 目前仅支持配置一个管理员账户和密码。尚未开发和实现完整的账户系统。
 
@@ -1050,7 +1053,9 @@ LightRAG 使用 4 种类型的存储用于不同目的：
 
 > **已废弃：** `RedisKVStorage`、`RedisDocStatusStorage` 与 `PGGraphStorage` 已被标记为废弃，将在未来版本中移除。目前仍可正常使用，但启动时会输出警告，Server 启动画面也会标注。请迁移到 `PGKVStorage` / `PGDocStatusStorage` / `PGTableGraphStorage`（PostgreSQL）。图的迁移方法见下文“在图存储后端之间迁移图数据”。
 
-在生产环境中，如果希望用单一后端同时承担全部四种存储，可以选择 PostgreSQL（推荐）、MongoDB 或 OpenSearch；也可以为不同存储类型分别选择专用数据库，例如用 Milvus 或 Qdrant 承担向量存储，用 Neo4j 或 Memgraph 承担图存储。
+> **已废弃 —— OpenSearch 存储将在 LightRAG 2.0 中移除：** `OpenSearchKVStorage`、`OpenSearchVectorDBStorage`、`OpenSearchGraphStorage` 与 `OpenSearchDocStatusStorage` 已被标记为废弃，计划在 LightRAG 2.0 中正式移除，新部署请不要选择它们。OpenSearch 不是强一致性的数据库：写入要等索引刷新（refresh）之后才对搜索可见，因此 LightRAG 必须为它增加专门的机制，才能保证流水线和图编辑流程的正确性（刷新状态跟踪、chunk tracking 的进程内写缓冲，以及包住每一次图编辑写入的工作空间级闸门），这些机制的维护成本很高。现有的 OpenSearch 部署在 1.x 版本中仍可继续使用，但必须在升级到 2.0 之前迁移到 PostgreSQL，方法见下文“从 OpenSearch 存储迁出”。
+
+在生产环境中，如果希望用单一后端同时承担全部四种存储，可以选择 PostgreSQL（推荐）或 MongoDB（OpenSearch 也可以，但已废弃并将在 2.0 中移除，见上文）；也可以为不同存储类型分别选择专用数据库，例如用 Milvus 或 Qdrant 承担向量存储，用 Neo4j 或 Memgraph 承担图存储。
 
 **PostgreSQL 图存储使用 `PGTableGraphStorage`：** `PGTableGraphStorage` 是 PostgreSQL 上的 `GRAPH_STORAGE` 实现，用于替代已废弃的 `PGGraphStorage`。它不经由 Apache AGE，而是把实体关系图直接存放在普通表中（JSONB 属性配合 B-tree 索引），由此带来两点实际优势：
 
@@ -1112,6 +1117,20 @@ python -m lightrag.tools.migrate_graph_storage --apply
 使用 Docker Compose 部署时，请在 `lightrag` 服务的一次性容器中运行该工具，并按照 [Migrate from PGGraphStorage to PGTableGraphStorage](DockerDeployment.md#migrate-from-pggraphstorage-to-pgtablegraphstorage) 的步骤操作；这些步骤也包括在切换 PostgreSQL 镜像之前删除 AGE 图。
 
 同一工具也可以在 `NetworkXStorage` 与 `Neo4JStorage` 之间双向迁移图数据，检查项与默认 dry run 行为相同。指定迁移组合即可，例如 `--source-backend NetworkXStorage --target-backend Neo4JStorage`，并使用与服务器相同的 `NEO4J_*` 变量和 `WORKING_DIR` 运行。
+
+### 从 OpenSearch 存储迁出
+
+OpenSearch 存储已被标记为废弃，计划在 LightRAG 2.0 中正式移除（见上文“支持的存储类型”中的说明）。新部署请直接使用 PostgreSQL；现有部署请在升级到 2.0 之前完成迁移，2.0 将无法再读取 OpenSearch 中的数据。
+
+目前没有工具能把文档、文本块、向量和图从 OpenSearch 中直接复制出来，因此迁移就是把文档重新索引到新后端。下面两个工具可以降低成本，并保持服务器自身的记录完整：
+
+1. **停止所有使用这些 OpenSearch 数据和该 `WORKING_DIR` 的服务器、SDK 进程和维护工具**，并准备好原始文件（或 `INPUT_DIR`）以便重新上传。
+2. **把 LLM 缓存迁移到 `PGKVStorage`**，方法见上文“在不同存储类型之间迁移LLM缓存”。重新索引时，未变化的文本块会复用缓存中的抽取、摘要和分析结果，而不必再次调用 LLM。
+3. **迁移配置存储**（当 `LIGHTRAG_CONFIG_STORAGE` 未设置且 `LIGHTRAG_KV_STORAGE=OpenSearchKVStorage` 时，配置存储就在 OpenSearch 上）：运行 `lightrag-migrate-config --target-backend PGKVStorage`（详见 [README_MIGRATE_CONFIG.md](../lightrag/tools/README_MIGRATE_CONFIG.md)），然后设置 `LIGHTRAG_CONFIG_STORAGE=PGKVStorage`，或在 KV 存储也换成 PostgreSQL 后保持不设置。跳过这一步，下一次启动会被拒绝，因为该部署已绑定到 OpenSearch 上的配置容器。
+4. **把四种存储切换为** `PGKVStorage`、`PGVectorStorage`、`PGTableGraphStorage` 和 `PGDocStatusStorage`，保持同一个 Embedding 模型，启动服务器后重新上传文档。
+5. **核对结果**（文档数量、几条查询）之后，再删除 OpenSearch 中的索引。
+
+如果是用安装向导部署的，重新运行 `make env-storage`，为四种存储选择 PostgreSQL；向导随后会把 PostgreSQL 配置写入 `.env`，并生成 PostgreSQL 服务。
 
 ### LightRAG API 服务器命令行选项
 
@@ -1371,7 +1390,7 @@ memo.[native-R!].docx
 notes.[-R].md
 ```
 
-`/documents/upload` 和 `/documents/scan` 会读取文件名 hint 和 `LIGHTRAG_PARSER`。`/documents/text` 与 `/documents/texts` 插入的是调用方已经提供的纯文本，在当前服务端路径中使用固定分块。
+`/documents/upload` 和 `/documents/scan` 会读取文件名 hint 和 `LIGHTRAG_PARSER`。`/documents/text` 与 `/documents/texts` 插入调用方提供的纯文本，默认使用固定 token 分块。要选择分块策略或设置参数，可在请求体中传入 `chunking`。具体字段见服务端 Swagger UI（`/docs`）中的请求结构。
 
 ### 处理选项
 
@@ -1401,7 +1420,7 @@ notes.[-R].md
 
 `MAX_PARALLEL_INSERT` 控制并行处理的文件数量，不控制单个文档内的 chunk 或图合并 task 上限。`MAX_ASYNC_LLM`（兼容旧名：`MAX_ASYNC`）是基础 LLM 并发；对每个文档，它将 chunk 的实体/关系抽取 task 限制为 `MAX_ASYNC_LLM` 个，并将每个实体合并或关系合并阶段限制为 `2 × MAX_ASYNC_LLM` 个 task。实际 Extract 角色 LLM 请求在设置了 `EXTRACT_MAX_ASYNC_LLM` 时使用该值，否则使用 `MAX_ASYNC_LLM`；该角色覆盖不会改变流水线 task 上限。解析压力较大的部署可以使用可选的分阶段流水线变量，例如 `MAX_PARALLEL_PARSE_NATIVE`、`MAX_PARALLEL_PARSE_MINERU`、`MAX_PARALLEL_PARSE_DOCLING` 和 `MAX_PARALLEL_ANALYZE`。完整拓扑见[文件处理流水线规格](./FileProcessingPipeline-zh.md#86-流水线并发参数)。
 
-当处理循环 busy 时，上传和文本插入仍可被接受；运行中的循环会被通知并拾取新 pending 文档。`/documents/clear`、单文档删除等破坏性任务，以及 `/documents/scan` 的分类阶段仍会拒绝并发入队，以保护存储一致性。失败文件可通过 WebUI 重新处理，也可以触发 `/documents/scan`。
+当处理循环 busy 时，上传和文本插入仍可被接受；运行中的循环会被通知并拾取新 pending 文档。`DELETE /documents`、单文档删除等破坏性任务，以及 `/documents/scan` 的分类阶段仍会拒绝并发入队，以保护存储一致性。失败文件可通过 WebUI 重新处理，也可以触发 `/documents/scan`。
 
 ## API 端点
 

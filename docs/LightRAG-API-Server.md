@@ -1,6 +1,6 @@
 # LightRAG Server and WebUI
 
-The LightRAG Server is designed to provide a Web UI and API support. The Web UI facilitates document indexing, knowledge graph exploration, and a simple RAG query interface. LightRAG Server also provides an Ollama-compatible interface, aiming to emulate LightRAG as an Ollama chat model. This allows AI chat bots, such as Open WebUI, to access LightRAG easily.
+The LightRAG Server is designed to provide a Web UI and API support. The Web UI facilitates document indexing, knowledge graph exploration, and a simple RAG query interface. LightRAG Server also provides an Ollama-compatible interface, aiming to emulate LightRAG as an Ollama chat model. This allows AI chat bots, such as Open WebUI, to access LightRAG easily. For scripting, CI, and shell-capable agents, see the [LightRAG REST Client & CLI (`lightrag`)](ClientCLI.md).
 
 ![image-20250323122538997](./LightRAG-API-Server.assets/image-20250323122538997.png)
 
@@ -99,7 +99,7 @@ source .venv/bin/activate  # Activate the virtual environment (Linux/macOS)
 # Or using pip with virtual environment
 # python -m venv .venv
 # source .venv/bin/activate  # Windows: .venv\Scripts\activate
-# pip install -e ".[test,offline]"
+# pip install -e ./lightrag-cli -e ".[test,offline]"
 
 # Build front-end artifacts
 cd lightrag_webui
@@ -247,13 +247,13 @@ Then set `EMBEDDING_TOKENIZER=hf:mixedbread-ai/mxbai-embed-large-v1`.
 
 Vectors are embedded when a document is committed, not while it is extracted: one commit embeds the document's chunks, entities and relations together, plus whatever other in-flight documents (`MAX_PARALLEL_INSERT`) have merged by then. If that commit hits the provider's rate limit, LightRAG keeps the batches that succeeded and waits:
 
-- the `openai`, `azure_openai` and `jina` bindings wait out each throttled (429) request for up to `EMBEDDING_TIMEOUT` seconds, honoring `Retry-After`. A request whose `Retry-After` asks for more than the time it has left fails at once instead;
+- the `openai`, `azure_openai`, `jina`, `zhipu` and `gemini` bindings wait out each throttled (429) request for up to `EMBEDDING_TIMEOUT` seconds, honoring `Retry-After` (on `gemini`, the `RetryInfo` delay). A request whose `Retry-After` asks for more than the time it has left fails at once instead;
 - the pipeline then re-runs a commit that is still throttled after 15 s, 30 s and 60 s, embedding only what is missing.
 
 So one commit has a window **W** to get its embeddings through:
 
-- **W ≈ 4 × `EMBEDDING_TIMEOUT` + 105 seconds** on those three bindings, provided `EMBEDDING_TIMEOUT` is at least the longest `Retry-After` the provider sends. A per-minute quota can ask for up to 60 s, so set `EMBEDDING_TIMEOUT` to 60 or more there.
-- **W ≈ 2 minutes** otherwise: on other bindings, which retry a 429 only briefly, and on those three when `Retry-After` exceeds `EMBEDDING_TIMEOUT` (the default of 30 included). Only the pipeline's re-runs are left.
+- **W ≈ 4 × `EMBEDDING_TIMEOUT` + 105 seconds** on those bindings, provided `EMBEDDING_TIMEOUT` is at least the longest `Retry-After` the provider sends. A per-minute quota can ask for up to 60 s, so set `EMBEDDING_TIMEOUT` to 60 or more there.
+- **W ≈ 2 minutes** otherwise: on other bindings, which retry a 429 only briefly, and on those bindings when `Retry-After` exceeds `EMBEDDING_TIMEOUT` (the default of 30 included). Only the pipeline's re-runs are left.
 
 A commit that needs more quota than the provider grants in W fails every document in the batch, and retrying the documents starts that commit over. Size the quota for your **largest document**:
 
@@ -610,6 +610,7 @@ server {
    - **Non-empty query**: every path refuses a query that is empty or only whitespace after trimming — `bypass`, Open WebUI metadata tasks and `/api/generate` included. Exemption from the RAG minimum below is not exemption from having to carry a prompt.
    - **RAG query minimum**: retrieval modes require an English-equivalent query length of at least 3 after trimming outer whitespace. Each Chinese, Japanese or Korean character counts as 2 and every other Unicode character counts as 1. This applies to the core query APIs, `/query*`, and the RAG branches of `/api/chat`; `bypass`, Open WebUI metadata tasks forwarded directly to the LLM, and `/api/generate` are exempt from the minimum only. `/query` and `/query/stream` answer **422**, `/query/data` **400**, and `/api/*` **400**.
    - `MAX_TEXTS_PER_REQUEST` bounds how many texts one `/documents/texts` request may carry, answering **413** before any per-text storage lookup. It bounds the fan-out of a single request, so — unlike the capacity limit below — it is not a "retry later" condition: an oversized batch never fits and must be split.
+   - `MAX_DOCUMENT_TEXT_BYTES` (default 5 MiB, `0` disables) bounds the parsed text of one document in UTF-8 bytes. A document is processed as one unit, so this bounds the memory one document can take. `/documents/text` and `/documents/texts` answer **413** for an over-limit text; on every other path (upload, scan, `ainsert`) the document is marked `FAILED` before chunking with the size in its error message. It counts text, not file size: a large PDF of images parses into little text.
    - `MAX_PENDING_DOCUMENTS` bounds how many documents may be active (`PENDING`/`PARSING`/`ANALYZING`/`PROCESSING`) or reserved by an in-flight request. Over capacity the server answers **429** with a `Retry-After` header and a detail naming the current count, the requested count and the capacity — refused *before* the body is transferred. `/documents/scan` and manual retries exceed the cap on purpose; the documents they create make ordinary uploads wait.
 
 ### Offline Deployment
@@ -751,6 +752,8 @@ When using LightRAG for content queries, avoid combining the search process with
 
 By default, the LightRAG Server can be accessed without any authentication. We can configure the server with an API Key or account credentials to secure it.
 
+> **Binding to loopback is not authentication.** `HOST=127.0.0.1` keeps other hosts out, but not a web page opened in a browser on the same machine. Browser access across origins is closed by default: an unset `CORS_ORIGINS` allows same-origin requests only, so another site cannot read the API's responses or send it a preflighted request (`DELETE`, JSON bodies). Two paths stay open on a server without authentication, and the server does not try to close them: a page can send requests that need no preflight (a multipart upload to `/documents/upload`, a body-less `POST` such as `/documents/scan` or `/documents/cancel_pipeline`) without reading the reply, and a DNS-rebinding page is same-origin to the browser, so CORS does not apply to it and the server, which does not check the `Host` header, answers it. Configure an API key or accounts whenever a browser on the machine visits untrusted sites. Setting `CORS_ORIGINS=*` reopens cross-origin reads for every site; list the origins that need access instead.
+
 * API Key:
 
 ```
@@ -789,6 +792,8 @@ lightrag-hash-password --username admin
 ```
 
 The command prompts for the password and prints an `admin:{bcrypt}...` entry ready to paste into `.env`. bcrypt only uses the first 72 bytes of a password, so the command refuses a longer one (UTF-8 bytes, not characters); choose a shorter password instead.
+
+`AUTH_ACCOUNTS` is read at startup, so account changes take effect on restart. A token is accepted only while the account it was issued to still exists with the same password entry: after the restart, removing an account or changing its password rejects every token issued to it before, including tokens renewed through `TOKEN_AUTO_RENEW`. Changing `TOKEN_SECRET` rejects every issued token at once. Tokens issued by a version without this check are rejected once after upgrading, so users sign in again.
 
 > Currently, only the configuration of an administrator account and password is supported. A comprehensive account system is yet to be developed and implemented.
 
@@ -1066,7 +1071,9 @@ Each storage type offers multiple implementations. By default, LightRAG Server u
 
 > **Deprecated:** `RedisKVStorage`, `RedisDocStatusStorage` and `PGGraphStorage` are deprecated and will be removed in a future release. They still work, but startup logs a warning and the server splash screen marks them. Migrate to `PGKVStorage` / `PGDocStatusStorage` / `PGTableGraphStorage` (PostgreSQL). For the graph, see *Graph Migration Between Graph Storage Backends* below.
 
-For production deployments, PostgreSQL (recommended), MongoDB, or OpenSearch can provide all four storage types through a single backend. You can also select a specialized database for each storage type, such as Milvus or Qdrant for vector storage and Neo4j or Memgraph for graph storage.
+> **Deprecated — OpenSearch storages will be removed in LightRAG 2.0:** `OpenSearchKVStorage`, `OpenSearchVectorDBStorage`, `OpenSearchGraphStorage` and `OpenSearchDocStatusStorage` are deprecated and are planned to be removed in LightRAG 2.0. Do not choose them for a new deployment. OpenSearch is not a strongly consistent database: writes become visible to searches only after an index refresh, so LightRAG needs backend-specific machinery to keep its pipeline and admin flows correct on it (refresh bookkeeping, per-process write buffers for chunk tracking, and a workspace-wide gate around every admin graph write), and that machinery is costly to maintain. Existing OpenSearch deployments keep working on 1.x releases, but must move to PostgreSQL before upgrading to 2.0; see *Migrating Off OpenSearch Storage* below.
+
+For production deployments, PostgreSQL (recommended) or MongoDB can provide all four storage types through a single backend (OpenSearch can too, but it is deprecated and will be removed in 2.0, see above). You can also select a specialized database for each storage type, such as Milvus or Qdrant for vector storage and Neo4j or Memgraph for graph storage.
 
 **Configuration Storage — a fifth category, selected separately.** Besides the four storage types above, the server keeps a small **configuration storage**: one namespace holding each workspace's embedding baselines, the record that lets a start refuse a changed embedding model *before* it writes vectors the existing ones cannot be compared with. It is chosen with `LIGHTRAG_CONFIG_STORAGE` and admits four implementations:
 
@@ -1129,6 +1136,7 @@ LIGHTRAG_DOC_STATUS_STORAGE=PGDocStatusStorage
 You cannot change storage implementation selection after adding documents to LightRAG. Data migration from one storage implementation to another is not supported yet, except for:
 - the graph moving from `PGGraphStorage` to `PGTableGraphStorage`, or between `NetworkXStorage` and `Neo4JStorage` (see *Graph Migration Between Graph Storage Backends* below);
 - the LLM cache (see *LLM Cache Migration Between Storage Types* below);
+- the KV and doc-status data of one workspace from `JsonKVStorage` / `JsonDocStatusStorage` to `PGKVStorage` / `PGDocStatusStorage` (see [README_MIGRATE_KV_STORAGE.md](../lightrag/tools/README_MIGRATE_KV_STORAGE.md));
 - the configuration storage (see *Configuration Storage Migration Between Backend Types* below). For further information, please read the sample `env.example` file.
 
 > The [dev-lancedb](https://github.com/HKUDS/LightRAG/tree/dev-lancedb) development branch provides community-contributed LanceDB storage implementations for all four storage types: key-value (KV), vector, graph, and document status. The [dev-nebula-graph](https://github.com/HKUDS/LightRAG/tree/dev-nebula-graph) development branch provides a community-contributed Nebula graph storage implementation. Developers who need these storage options are welcome to try them and help improve them.
@@ -1172,6 +1180,20 @@ Only the graph moves; vector and KV data are untouched and stay valid, because t
 In a Docker Compose deployment, run the tool in a one-off container of the `lightrag` service and follow [Migrate from PGGraphStorage to PGTableGraphStorage](DockerDeployment.md#migrate-from-pggraphstorage-to-pgtablegraphstorage), which also removes the AGE graph before the PostgreSQL image is switched.
 
 The same tool also moves a graph between `NetworkXStorage` and `Neo4JStorage`, in either direction, with the same checks and the same dry-run default. Name the pair, for example `--source-backend NetworkXStorage --target-backend Neo4JStorage`, and run it with the server's `NEO4J_*` variables and `WORKING_DIR`.
+
+### Migrating Off OpenSearch Storage
+
+The OpenSearch storages are deprecated and are planned to be removed in LightRAG 2.0 (see the note under *Storage Types Supported* above). New deployments should start on PostgreSQL. Existing deployments must move before upgrading to 2.0, which will no longer read OpenSearch data.
+
+There is no tool that copies the documents, chunks, vectors and graph out of OpenSearch, so the move means re-indexing the documents into the new backend. Two tools keep it cheap and keep the server's records intact:
+
+1. **Stop every server, SDK process and maintenance tool** that uses the OpenSearch data and this `WORKING_DIR`, and keep the original files (or `INPUT_DIR`) at hand for re-uploading.
+2. **Carry the LLM cache over** to `PGKVStorage` with the LLM cache migration tool (see *LLM Cache Migration Between Storage Types* above). Re-indexing then reuses the cached extraction, summary and analysis results instead of calling the LLM again for unchanged chunks.
+3. **Move the configuration storage** when it is on OpenSearch (it is when `LIGHTRAG_CONFIG_STORAGE` is unset and `LIGHTRAG_KV_STORAGE=OpenSearchKVStorage`): run `lightrag-migrate-config --target-backend PGKVStorage` (see *Configuration Storage Migration Between Backend Types* above), then set `LIGHTRAG_CONFIG_STORAGE=PGKVStorage` or leave it unset once the KV storage is PostgreSQL too. Without this step the next start is refused, because the deployment is bound to the OpenSearch configuration container.
+4. **Switch the four storages** to `PGKVStorage`, `PGVectorStorage`, `PGTableGraphStorage` and `PGDocStatusStorage`, keep the same embedding model, start the server and upload the documents again.
+5. **Check the result** (document counts, a few queries) before you retire the OpenSearch indices.
+
+If you deployed with the setup wizard, run `make env-storage` again and choose PostgreSQL for the four storages; the wizard then writes the PostgreSQL settings into `.env` and generates the PostgreSQL service.
 
 ### LightRAG API Server Command Line Options
 
@@ -1431,7 +1453,7 @@ memo.[native-R!].docx
 notes.[-R].md
 ```
 
-The `/documents/upload` and `/documents/scan` paths honor filename hints and `LIGHTRAG_PARSER`. The `/documents/text` and `/documents/texts` endpoints insert already-provided text and currently use fixed chunking on the server path.
+The `/documents/upload` and `/documents/scan` paths honor filename hints and `LIGHTRAG_PARSER`. The `/documents/text` and `/documents/texts` endpoints insert text supplied by the caller. They use fixed-token chunking by default. To choose a strategy or set its parameters, pass `chunking` in the request body. See the request schemas in the server's Swagger UI (`/docs`).
 
 ### Processing Options
 

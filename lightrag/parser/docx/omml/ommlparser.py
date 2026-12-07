@@ -143,10 +143,7 @@ class OMMLParser:
         return text
 
     def parse_e(self, root: Element) -> str:
-        text = ""
-        for child in root:
-            text += self.parse(child)
-        return text
+        return self.parse(root)
 
     def parse_r(self, root: Element) -> str:
         # TODO: Add support for m:rPr and m:scr to support different character styles
@@ -466,8 +463,7 @@ class OMMLParser:
                     elif child2.tag == qn("m:limLow"):
                         for child3 in child2:
                             if child3.tag == qn("m:lim"):
-                                for child4 in child3:
-                                    subscript += self.parse(child4)
+                                subscript += self.parse(child3)
                             if child3.tag == qn("m:e"):
                                 func_name += self.parse(child3)
                     elif child2.tag in self.parsers:

@@ -8,8 +8,9 @@ import pytest
 class _FakeGeminiAPIError(Exception):
     """Stand-in for google.genai.errors.APIError."""
 
-    def __init__(self, code):
+    def __init__(self, code, details=None):
         self.code = code
+        self.details = details
         super().__init__(f"fake gemini api error {code}")
 
 
@@ -898,17 +899,119 @@ def test_gemini_embed_retry_predicate_matches_native_genai_server_error(
     assert would_retry is True
 
 
+def _gemini_429_body(*quota_ids, retry_delay=None):
+    """A 429 RESOURCE_EXHAUSTED body as the Gemini API sends it."""
+    details = [
+        {
+            "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+            "violations": [{"quotaId": quota_id} for quota_id in quota_ids],
+        }
+    ]
+    if retry_delay is not None:
+        details.append(
+            {
+                "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                "retryDelay": retry_delay,
+            }
+        )
+    return {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "details": details}}
+
+
+def _gemini_429(*quota_ids, retry_delay=None):
+    return _FakeGeminiClientError(
+        429, _gemini_429_body(*quota_ids, retry_delay=retry_delay)
+    )
+
+
+_PER_MINUTE = "GenerateRequestsPerMinutePerProjectPerModel-FreeTier"
+_PER_DAY = "GenerateRequestsPerDayPerProjectPerModel-FreeTier"
+
+
+async def _gemini_embed(gemini_module, timeout):
+    # ``timeout`` binds the embedding timeout the queue was sized from.
+    from lightrag.utils import bind_embedding_timeout
+
+    return await bind_embedding_timeout(gemini_module.gemini_embed.func, timeout)(
+        ["hello"], api_key="test-key"
+    )
+
+
+async def _gemini_complete(gemini_module, timeout):
+    # ``timeout`` plays LightRAG's LLM queue: ``default_llm_timeout`` is what
+    # the queue was sized from.
+    hashing_kv = SimpleNamespace(global_config={"default_llm_timeout": timeout})
+    return await gemini_module.gemini_complete_if_cache(
+        model="gemini-model", prompt="hi", api_key="test-key", hashing_kv=hashing_kv
+    )
+
+
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_gemini_embed_exhausted_retries_reraise_the_sdk_error(
-    monkeypatch, request
+@pytest.mark.parametrize(
+    "call, timeout, make_error, expected_sleeps",
+    [
+        # A per-minute throttle: the backoff doubles until the next wait would
+        # overrun the 30 s default embedding timeout. It used to stop at 4, 4.
+        pytest.param(
+            _gemini_embed,
+            None,
+            lambda: _gemini_429(_PER_MINUTE),
+            [4, 8, 16],
+            id="embed-per-minute",
+        ),
+        # RetryInfo longer than the backoff is waited out, within the queue's
+        # timeout.
+        pytest.param(
+            _gemini_complete,
+            90,
+            lambda: _gemini_429(_PER_MINUTE, retry_delay="37.5s"),
+            [37.5, 37.5],
+            id="complete-retry-info",
+        ),
+        # Without QuotaFailure details (Vertex AI) a 429 is a throttle.
+        pytest.param(
+            _gemini_complete,
+            30,
+            lambda: _FakeGeminiClientError(429),
+            [4, 8, 16],
+            id="complete-no-details",
+        ),
+        # A per-day quota does not refill within the timeout, even listed
+        # beside a per-minute one (a free-tier ``limit: 0`` names both); its
+        # RetryInfo is the minute window's. It keeps the transient schedule.
+        pytest.param(
+            _gemini_complete,
+            None,
+            lambda: _gemini_429(_PER_MINUTE, _PER_DAY, retry_delay="37s"),
+            [4, 4],
+            id="complete-per-day",
+        ),
+        # Every other retryable error keeps three attempts on its own wait.
+        pytest.param(
+            _gemini_embed,
+            None,
+            lambda: _FakeGeminiServerError(503),
+            [4, 4],
+            id="embed-5xx-unchanged",
+        ),
+    ],
+)
+async def test_gemini_exhausted_retries_reraise_the_sdk_error(
+    monkeypatch, request, call, timeout, make_error, expected_sleeps
 ):
-    """Same exhausted-retry path in gemini_embed: a persistent 429 must reach
-    the caller as the SDK's ClientError, not as tenacity.RetryError."""
-    from tenacity import wait_none
-
+    """A throughput 429 backs off 4, 8, 16, 32, 60 s, never sooner than
+    Gemini's RetryInfo delay, within the call's queue timeout (the shared
+    schedule pinned in tests/llm/openai_impl/test_openai_permanent_rate_limit.py).
+    The exhausted error reaches the caller as the SDK's own, not as
+    tenacity.RetryError."""
     gemini_module = _load_gemini_module(monkeypatch, request)
-    monkeypatch.setattr(gemini_module.gemini_embed.func.retry, "wait", wait_none())
+    sleeps = []
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(gemini_module.gemini_embed.func.retry, "sleep", sleep)
+    monkeypatch.setattr(gemini_module.gemini_complete_if_cache.retry, "sleep", sleep)
     for request_type in ("EmbedContentConfig", "Content", "Part"):
         monkeypatch.setattr(
             gemini_module.types,
@@ -917,23 +1020,94 @@ async def test_gemini_embed_exhausted_retries_reraise_the_sdk_error(
             raising=False,
         )
 
-    calls = {"n": 0}
+    errors = []
 
-    async def _failing_embed_content(**kwargs):
-        calls["n"] += 1
-        raise _FakeGeminiClientError(429)
+    async def _failing_call(**kwargs):
+        errors.append(make_error())
+        raise errors[-1]
 
     fake_client = SimpleNamespace(
         aio=SimpleNamespace(
-            models=SimpleNamespace(embed_content=_failing_embed_content)
+            models=SimpleNamespace(
+                embed_content=_failing_call, generate_content=_failing_call
+            )
         )
     )
     monkeypatch.setattr(gemini_module, "_get_gemini_client", lambda *args: fake_client)
 
-    with pytest.raises(_FakeGeminiClientError, match="429"):
-        await gemini_module.gemini_embed.func(["hello"], api_key="test-key")
+    with pytest.raises(_FakeGeminiAPIError) as excinfo:
+        await call(gemini_module, timeout)
 
-    assert calls["n"] == 3
+    assert excinfo.value is errors[-1]
+    assert sleeps == expected_sleeps
+    assert len(errors) == len(expected_sleeps) + 1
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body, headers, expected_sleeps",
+    [
+        pytest.param(
+            _gemini_429_body(_PER_MINUTE, retry_delay="37.5s"),
+            {},
+            [37.5, 37.5],
+            id="per-minute-retry-info",
+        ),
+        # No google.rpc details: the hint comes from the real error's response.
+        pytest.param(
+            {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED"}},
+            {"Retry-After": "20"},
+            [20, 20, 20],
+            id="retry-after-header",
+        ),
+    ],
+)
+async def test_gemini_429_schedule_matches_real_genai_client_error(
+    monkeypatch, body, headers, expected_sleeps
+):
+    """Pin the 429 classification and hint to the real google-genai error,
+    as the SDK builds it from the HTTP response, so a change to its error
+    type or to where it keeps the body and the response is caught."""
+    genai_errors = pytest.importorskip("google.genai.errors")
+    httpx = pytest.importorskip("httpx")
+    monkeypatch.delitem(sys.modules, "lightrag.llm.gemini", raising=False)
+    gemini_module = importlib.import_module("lightrag.llm.gemini")
+    sleeps = []
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(gemini_module.gemini_complete_if_cache.retry, "sleep", sleep)
+
+    errors = []
+
+    async def _failing_call(**kwargs):
+        response = httpx.Response(
+            429,
+            json=body,
+            headers=headers,
+            request=httpx.Request(
+                "POST", "https://generativelanguage.googleapis.com/v1beta/x"
+            ),
+        )
+        try:
+            genai_errors.APIError.raise_for_response(response)
+        except genai_errors.ClientError as exc:
+            errors.append(exc)
+            raise
+
+    fake_client = SimpleNamespace(
+        aio=SimpleNamespace(models=SimpleNamespace(generate_content=_failing_call))
+    )
+    monkeypatch.setattr(gemini_module, "_get_gemini_client", lambda *args: fake_client)
+
+    with pytest.raises(genai_errors.ClientError) as excinfo:
+        await _gemini_complete(gemini_module, 90)
+
+    assert excinfo.value is errors[-1]
+    assert sleeps == expected_sleeps
+    assert len(errors) == len(expected_sleeps) + 1
 
 
 @pytest.mark.offline

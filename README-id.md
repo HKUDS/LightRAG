@@ -158,7 +158,7 @@ uv sync --extra api
 uv sync --extra test --extra offline
 ```
 
-`uv sync` membuat virtual environment di `.venv/`. Aktifkan dengan `source .venv/bin/activate` (Windows: `.venv\Scripts\activate`). Dengan pip alih-alih uv: `python -m venv .venv`, aktifkan, lalu `pip install -e ".[api]"` (atau `pip install -e ".[test,offline]"`).
+`uv sync` membuat virtual environment di `.venv/`. Aktifkan dengan `source .venv/bin/activate` (Windows: `.venv\Scripts\activate`). Dengan pip alih-alih uv: `python -m venv .venv`, aktifkan, lalu `pip install -e ./lightrag-cli -e ".[api]"` (atau `pip install -e ./lightrag-cli -e ".[test,offline]"`). `./lightrag-cli` memasang perintah `lightrag` dari checkout; tanpanya pip mencari `lightrag-cli` versi yang dipatok di PyPI.
 
 **Langkah 3 — Build WebUI**
 
@@ -311,6 +311,25 @@ LightRAG server tidak hanya menyediakan UI berbasis web untuk mengeksplorasi fun
 
 ![iShot_2025-03-23_12.40.08](./README.assets/iShot_2025-03-23_12.40.08.png)
 
+### LightRAG Client CLI
+
+Perintah `lightrag` adalah REST client untuk LightRAG server yang sedang berjalan: menjalankan query, mengunggah dan melacak dokumen, serta menjelajahi knowledge graph, dengan satu dokumen JSON per perintah sehingga mudah digabungkan dengan `jq`, skrip, job CI, dan coding agent. Perintah ini terpasang bersama `lightrag-hku`, dan juga dirilis terpisah sebagai `lightrag-cli`, yang hanya bergantung pada `aiohttp` dan dapat dipasang tanpa dependensi server.
+
+```bash
+# Hanya CLI, untuk mesin yang tidak menjalankan server
+pip install lightrag-cli
+
+# Arahkan ke server; server harus memiliki LIGHTRAG_API_KEY
+export LIGHTRAG_URL="http://127.0.0.1:9621"
+export LIGHTRAG_API_KEY="your-api-key"
+
+lightrag status
+lightrag query "How does LightRAG build the knowledge graph?" --mode mix
+lightrag documents upload ./docs/paper.pdf
+```
+
+Untuk semua perintah, exit code, dan Python client (`lightrag_cli`), lihat [ClientCLI.md](./docs/ClientCLI.md).
+
 ## Panduan Konfigurasi Utama
 
 ### Memilih Model LLM
@@ -393,7 +412,7 @@ LightRAG membutuhkan empat jenis backend storage:
 
 **Keempat storage default adalah database in-memory** (`JsonKVStorage`, `NanoVectorDBStorage`, `NetworkXStorage`, `JsonDocStatusStorage`): seluruh dataset berada di memori proses server dan file lokal di bawah `WORKING_DIR` hanya berfungsi sebagai persistensi, sehingga kapasitasnya dibatasi oleh RAM yang tersedia. Karena itu, storage default **hanya ditujukan untuk pengujian, evaluasi, dan debugging skala kecil, dan tidak cocok untuk production**.
 
-Untuk production, **PostgreSQL adalah backend yang direkomendasikan** — PostgreSQL dapat melayani keempat jenis storage sendirian; MongoDB dan OpenSearch adalah opsi single-backend lainnya. Sebagai alternatif, Anda dapat memilih database khusus untuk vector atau graph storage, misalnya Milvus atau Qdrant untuk vector storage, serta Neo4j atau Memgraph untuk graph storage.
+Untuk production, **PostgreSQL adalah backend yang direkomendasikan** — PostgreSQL dapat melayani keempat jenis storage sendirian; MongoDB adalah opsi single-backend lainnya. Storage OpenSearch **tidak direkomendasikan**: storage ini sudah deprecated dan akan dihapus di LightRAG 2.0, sehingga deployment OpenSearch yang sudah ada perlu merencanakan [migrasi ke PostgreSQL](docs/LightRAG-API-Server.md#migrating-off-opensearch-storage). Sebagai alternatif, Anda dapat memilih database khusus untuk vector atau graph storage, misalnya Milvus atau Qdrant untuk vector storage, serta Neo4j atau Memgraph untuk graph storage.
 
 Untuk daftar lengkap implementasi yang tersedia per jenis storage, lihat [Storage Types Supported](./docs/LightRAG-API-Server.md#storage-types-supported).
 
@@ -456,19 +475,19 @@ Dua hal yang perlu diketahui sebelum mengarahkan end user ke `/workspace`. Perta
 
 ```bash
 cd LightRAG
-# 注意: uv sync 会自动在 .venv/ 目录创建虚拟环境
+# Catatan: uv sync otomatis membuat virtual environment di .venv/
 uv sync
-source .venv/bin/activate  # 激活虚拟环境 (Linux/macOS)
-# Windows 系统: .venv\Scripts\activate
+source .venv/bin/activate  # Aktifkan virtual environment (Linux/macOS)
+# Di Windows: .venv\Scripts\activate
 
-# 或: pip install -e .
+# Atau: pip install -e ./lightrag-cli -e .
 ```
 
 * Instal dari PyPI
 
 ```bash
 uv pip install lightrag-hku
-# 或: pip install lightrag-hku
+# Atau: pip install lightrag-hku
 ```
 
 ### Contoh Kode LightRAG SDK
@@ -550,6 +569,8 @@ Entri yang ditandai 🇨🇳 juga menyediakan terjemahan bahasa Mandarin sebagai
 |---|---|
 | [LightRAG-API-Server.md](./docs/LightRAG-API-Server.md) [🇨🇳](./docs/LightRAG-API-Server-zh.md) | Panduan server lengkap: startup, konfigurasi, autentikasi, REST endpoint, dan penggunaan WebUI |
 | [UserDefinedUI.md](./docs/UserDefinedUI.md) [🇨🇳](./docs/UserDefinedUI-zh.md) | Mengganti welcome page, teks login page, user agreement, query empty state, copyright line, dan brand logo per bahasa (`UI_TEMPLATES_DIR`) |
+| [ClientCLI.md](./docs/ClientCLI.md) | Perintah `lightrag` dan REST client `lightrag_cli` untuk server yang sedang berjalan: instalasi, perintah, output JSON, dan exit code |
+| [MCPServer.md](./docs/MCPServer.md) | Adapter stdio opsional `lightrag-mcp` (`lightrag-cli[mcp]`) untuk host MCP tanpa shell: instalasi, tool, tool tulis yang harus diaktifkan secara eksplisit, dan konfigurasi |
 
 **Pemrosesan Dokumen**
 

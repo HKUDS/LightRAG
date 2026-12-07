@@ -299,9 +299,19 @@ _MLN_NER_QUANTITY_ESCAPE_MAX_TOP = 99
 #: An EnNum ordinal terminated by a dot / 、 ("4." / "12." / "2026." / "4、").
 #: classify_numbering gives MultiLevelNum priority over "N.N", so an EnNum whose
 #: number is followed by a dot always has a NON-digit after it — a list-ordinal
-#: shape, never a date/time (which use 年/月/日, "-"/"/"/":"). The discriminator
-#: is the DOT, not the digit count.
+#: shape, never a date/time (which use 年/月/日, "-"/"/"/":") unless it opens a
+#: dot date (``_DOT_DATE_RE``). The discriminator is the DOT, not the digit count.
 _EN_NUM_DOT_ORDINAL_RE = re.compile(r"^\s*\d+[.、]")
+
+#: A dot date: year, dot, month, dot — how Korean orthography writes an
+#: all-digit date ("2026. 12. 4." / "2026. 12."), also seen unspaced
+#: ("2026.3.15."). The en NER that Korean routes to tags the spaced form DATE,
+#: which the EnNum dot-ordinal carve-out would lift, and the unspaced one not
+#: at all, so the shape itself vetoes. Only the year and the month need their
+#: dots, so a Chinese "2026.12.04 召开会议" (MultiLevelNum, tagged CARDINAL) is
+#: vetoed too. A two-digit year ("26. 12. 4.") is left alone: it cannot be told
+#: from a two-digit list ordinal.
+_DOT_DATE_RE = re.compile(r"^\s*\d{4}\.\s*\d{1,2}\.")
 
 
 def numbering_homophone_reason(
@@ -314,7 +324,9 @@ def numbering_homophone_reason(
     - version-token veto: the token after a leading number is 版;
     - P1 blacklist (NER blind-spot backstop): an EnNum digit run directly
       followed by a blacklisted CJK unit/measure word (2026年 / 1个 / 1条);
-      MultiLevelNum version shapes (3.14 版).
+      MultiLevelNum version shapes (3.14 版);
+    - dot-date veto (NER blind-spot backstop): the paragraph opens with a
+      dot date (2026. 12. 4. / 2026.3.15.).
 
     Only digit-led styleKeys are exposed to this veto — 一、/（一）forms
     with their mandatory separators are already unambiguous.
@@ -338,6 +350,8 @@ def numbering_homophone_reason(
             # the single-char defaults.
             if after and any(after.startswith(item) for item in blacklist):
                 return "homophone_unit_blacklist"
+        if _DOT_DATE_RE.match(text):
+            return "homophone_dot_date"
 
     label = nlp.leading_entity_label(text)
     if label in nlp.HOMOPHONE_ENTITY_LABELS:
@@ -346,9 +360,10 @@ def numbering_homophone_reason(
         # list heading's numbering identity. That shape — number + dot +
         # NON-digit — is structurally never a date/time/money/percent/quantity
         # (MultiLevelNum already claimed "N.N"), so trust the structure over ANY
-        # NER label. Genuine homophones (2026年…, 100元…) are caught upstream by
-        # the unit blacklist and never reach here; real "%"/"$" phrases aren't
-        # EnNum dot-ordinals. MultiLevelNum keeps the NER veto.
+        # NER label. Genuine homophones (2026年…, 100元…, 2026. 12. 4.) are
+        # caught upstream by the unit blacklist / _DOT_DATE_RE and never reach
+        # here; real "%"/"$" phrases aren't EnNum dot-ordinals. MultiLevelNum
+        # keeps the NER veto.
         if (
             classification.style_key == EN_NUM
             and _EN_NUM_DOT_ORDINAL_RE.match(text) is not None
@@ -372,6 +387,9 @@ def numbering_homophone_reason(
         ):
             return None
         return "homophone_ner_entity"
+    # A MultiLevelNum dot date the NER missed ("2026.3.15. 기본계획 수립").
+    if _DOT_DATE_RE.match(text):
+        return "homophone_dot_date"
     token_after = nlp.token_following_leading_number(text)
     if token_after == "版":
         return "homophone_version_token"
@@ -587,8 +605,16 @@ def is_symbolic_line(text: str) -> bool:
 
 _HEADING_PREFIX_RE = re.compile(r"^#{1,6}\s*")
 # Dot leader: ≥3 ASCII/middle dots, or any run holding an ellipsis char
-# (one … renders as three dots; Chinese TOCs typically use ……).
-_TOC_DOT_LEADER_RE = re.compile(r"(?:…[.…·]*|[.·]{3,})\s*\d+\s*$")
+# (one … renders as three dots; Chinese TOCs typically use ……). TOC checks run
+# on paragraph text of unbounded length, so each must take linear time:
+# CPython's ``re`` holds the GIL for a whole match, and a quadratic one freezes
+# the event loop even from a worker thread.
+_TOC_LEADER_CHARS = frozenset(".…·")
+_TOC_DOT_CHARS = frozenset(".·")
+# A dot-leader TOC line is a short title, a leader and a page number; a longer
+# line is body text. The scan below is linear anyway; the cap keeps a TOC check
+# from walking a paragraph-sized line at all.
+_TOC_LEADER_LINE_MAX_CHARS = 512
 
 # --- TOC third channel: a plain (leaderless) numbered run under a 目次 title ---
 # A standalone 目次 / 目录 / (Table of) Contents line anchors the channel.
@@ -597,7 +623,9 @@ _TOC_TITLE_RE = re.compile(
 )
 # Trailing page number after ≥1 space/tab/ideographic-space, stripped before the
 # duplicate-line comparison (a TOC entry "1 范围　3" matches body "1 范围").
-_TOC_TRAILING_PAGENO_RE = re.compile(r"[ \t　]+\d{1,4}\s*$")
+# The lookbehind starts a match only at the first space of a run, so a long run
+# not followed by a page number is scanned once rather than once per position.
+_TOC_TRAILING_PAGENO_RE = re.compile(r"(?<![ \t　])[ \t　]++\d{1,4}\s*+$")
 # Anchor front-part limit: a 目次 title is only accepted while fewer than this
 # many long (body) paragraphs have been seen — a mid/late-document "Contents"
 # heading must not anchor the channel.
@@ -610,6 +638,42 @@ _TOC_SIZE_PROBE_MEMBERS = 3
 # the output multiset): a single source-of-truth prevents the two from drifting
 # apart, which would silently defeat the I1 subtraction.
 TOC_ELLIPSIS = "……"
+
+
+def is_toc_dot_leader_line(line: str) -> bool:
+    """True when ``line`` ends in a dot leader and a page number.
+
+    Same language as ``(?:…[.…·]*|[.·]{3,})\\s*\\d+\\s*$`` searched anywhere in
+    the line (``\\s`` / ``\\d`` in their Unicode sense), except that a line
+    over ``_TOC_LEADER_LINE_MAX_CHARS`` is never a leader line. Implemented as
+    one backward scan instead of that regex, which backtracks quadratically on
+    a long leader run with no page number after it.
+    """
+    if len(line) > _TOC_LEADER_LINE_MAX_CHARS:
+        return False
+    end = len(line)
+    while end and line[end - 1].isspace():
+        end -= 1
+    digits_end = end
+    while end and line[end - 1].isdecimal():
+        end -= 1
+    if end == digits_end:
+        return False  # no page number
+    while end and line[end - 1].isspace():
+        end -= 1
+    # The maximal leader run before the page number. A leader suffix of it
+    # either holds an ellipsis or is ≥3 trailing ASCII/middle dots.
+    dots = 0
+    while end and line[end - 1] in _TOC_DOT_CHARS:
+        end -= 1
+        dots += 1
+    if dots >= 3:
+        return True
+    while end and line[end - 1] in _TOC_LEADER_CHARS:
+        if line[end - 1] == "…":
+            return True
+        end -= 1
+    return False
 
 
 def canonicalize_paragraph_text(text: str) -> str:
@@ -790,7 +854,7 @@ def detect_toc_records(records: Sequence[Any]) -> tuple[set[int], list[dict]]:
             lines = [ln.strip() for ln in rec.text.split("\n") if ln.strip()]
             # A paragraph joins the run only if EVERY visible line is a dot
             # leader; its soft-break lines each count toward the line total.
-            if lines and all(_TOC_DOT_LEADER_RE.search(ln) for ln in lines):
+            if lines and all(is_toc_dot_leader_line(ln) for ln in lines):
                 run.append(i)
                 run_lines += len(lines)
                 continue

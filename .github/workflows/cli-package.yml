@@ -1,0 +1,76 @@
+name: CLI Package
+
+# lightrag-cli is its own distribution (lightrag-cli/pyproject.toml) so that the
+# `lightrag` command installs without the server stack, and lightrag-hku pins it
+# in lockstep instead of shipping lightrag_cli. This job builds both wheels and
+# checks that split: it runs only when the packaging or the CLI changes.
+on:
+  push:
+    branches: [ main, dev, 'dev-*' ]
+    paths: &cli_package_paths
+      - 'lightrag-cli/**'
+      # The pin check reads the core version from here.
+      - 'lightrag/_version.py'
+      - 'pyproject.toml'
+      - 'setup.py'
+      - 'scripts/release/**'
+      - '.github/workflows/cli-package.yml'
+  pull_request:
+    branches: [ main, dev, 'dev-*' ]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths: *cli_package_paths
+
+permissions:
+  contents: read
+
+jobs:
+  cli-package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Build both wheels
+        run: |
+          python -m pip install build
+          python -m build --wheel --outdir dist/hku .
+          python -m build --wheel --outdir dist/cli lightrag-cli
+
+      - name: lightrag-hku pins lightrag-cli and does not ship it
+        run: |
+          version=$(python -c 'import runpy; print(runpy.run_path("lightrag/_version.py")["__version__"])')
+          wheel=$(ls dist/hku/*.whl)
+          if unzip -l "$wheel" | grep -q 'lightrag_cli/'; then
+            echo "lightrag-hku wheel still contains lightrag_cli"; exit 1
+          fi
+          metadata=$(unzip -p "$wheel" '*.dist-info/METADATA')
+          echo "$metadata" | grep -qx "Requires-Dist: lightrag-cli==$version"
+          if unzip -p "$wheel" '*.dist-info/entry_points.txt' | grep -q '^lightrag = '; then
+            echo "lightrag-hku still declares the lightrag command"; exit 1
+          fi
+
+      - name: lightrag-cli installs and runs alone
+        # Outside the checkout, and with -I, so the source tree's lightrag/
+        # cannot be imported in place of an installed package.
+        working-directory: ${{ runner.temp }}
+        run: |
+          python -m venv cli-only
+          cli-only/bin/pip install "$GITHUB_WORKSPACE"/dist/cli/*.whl
+          cli-only/bin/lightrag --version
+          cli-only/bin/lightrag --help > /dev/null
+          cli-only/bin/python -I -m lightrag_cli --version
+          cli-only/bin/python -I - <<'PY'
+          import importlib.util
+          present = [m for m in ("lightrag", "numpy", "fastapi", "mcp") if importlib.util.find_spec(m)]
+          assert not present, f"installed without being asked for: {present}"
+          PY
+          set +e
+          msg=$(cli-only/bin/lightrag-mcp 2>&1)
+          status=$?
+          set -e
+          test "$status" -eq 2
+          echo "$msg" | grep -q "lightrag-cli\[mcp\]"

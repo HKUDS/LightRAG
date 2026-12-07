@@ -459,11 +459,16 @@ class GraphmlWriter(_Writer):
                 continue
             value = fixed[name]
             if name == "weight":
+                # A bool is an int to float(), and xs:double has no spelling
+                # for Python's nan / inf: neither belongs in a double key.
                 try:
-                    value = repr(float(value))
-                except (TypeError, ValueError):
+                    numeric = None if isinstance(value, bool) else float(value)
+                except (TypeError, ValueError, OverflowError):
+                    numeric = None
+                if numeric is None or not math.isfinite(numeric):
                     extra = {**extra, "weight": value}
                     continue
+                value = repr(numeric)
             parts.append(
                 f'<data key="{prefix}_{name}">{escape(self._text(self._cell(value)))}</data>'
             )

@@ -1870,11 +1870,10 @@ def create_app(args):
     def get_cors_origins():
         """Get allowed origins from global_args.
 
-        Returns a list of allowed origins. The wildcard default ["*"] applies
-        only when CORS_ORIGINS is unset (config defaults the value to "*"). An
-        explicitly empty or origin-less value (e.g. CORS_ORIGINS= or a stray
-        comma) fails closed, returning an empty list so that no cross-origin
-        browser access is granted rather than silently widening to "*". Empty
+        Returns a list of allowed origins. An unset, empty or origin-less
+        CORS_ORIGINS (e.g. CORS_ORIGINS= or a stray comma) fails closed: the
+        list is empty and no cross-origin browser access is granted. The
+        wildcard ["*"] applies only when CORS_ORIGINS is explicitly "*". Empty
         entries (e.g. from a trailing comma) are dropped.
         """
         origins_str = global_args.cors_origins

@@ -17,7 +17,6 @@ if not pm.is_installed("zai-sdk"):
 
 from tenacity import (
     retry,
-    stop_after_attempt,
     wait_exponential,
     retry_if_exception,
 )
@@ -27,6 +26,12 @@ from lightrag.exceptions import (
     EmptyTruncatedResponseError,
 )
 from lightrag.embedding_usage import report_embedding_usage
+from lightrag.llm._rate_limit_retry import (
+    RateLimitAwareRetry,
+    complete_rate_limit_budget,
+    embedding_rate_limit_budget,
+    retry_after_from_headers,
+)
 from lightrag.llm_roles import apply_llm_timeout
 from lightrag.utils import (
     embedding_timeout,
@@ -117,6 +122,37 @@ def _is_retryable_zhipu_error(error: BaseException) -> bool:
     return False
 
 
+def _zhipu_error_code(error: BaseException) -> str | None:
+    """The business code of a zai-sdk status error, or None.
+
+    zai-sdk raises its own ``APIStatusError`` (``APIRequestFailedError`` for a
+    400, ``APIReachLimitError`` for a 429) that carries ``.status_code`` and
+    ``.response`` but no ``.body`` / ``.code``, so the provider's code is read
+    from the raw HTTP response body. A body that is absent, non-JSON or not the
+    documented ``{"error": {"code": ...}}`` envelope has no code. ``str(code)``
+    also matches a numeric code an SDK version might hand back.
+    """
+    try:
+        from zai.core._errors import APIStatusError
+    except ImportError:
+        return None
+    if not isinstance(error, APIStatusError):
+        return None
+    response = getattr(error, "response", None)
+    if response is None:
+        return None
+    try:
+        body = response.json()
+    except (AttributeError, ValueError):
+        return None
+    if not isinstance(body, dict):
+        return None
+    error_body = body.get("error")
+    if not isinstance(error_body, dict) or error_body.get("code") is None:
+        return None
+    return str(error_body.get("code"))
+
+
 # Zhipu's content-safety verdict code. A flagged request is answered with
 # HTTP 400 and ``{"error": {"code": "1301", ...}}``; the code is a STRING in
 # the provider's envelope.
@@ -124,39 +160,57 @@ _ZHIPU_CONTENT_SENSITIVE_CODE = "1301"
 
 
 def _is_zhipu_content_policy_error(error: BaseException) -> bool:
-    """Report whether a zai-sdk status error is Zhipu's content-safety verdict.
+    """Report whether a zai-sdk status error is Zhipu's content-safety verdict."""
+    return _zhipu_error_code(error) == _ZHIPU_CONTENT_SENSITIVE_CODE
 
-    zai-sdk raises its own ``APIStatusError`` (``APIRequestFailedError`` for a
-    400) that carries ``.status_code`` and ``.response`` but no ``.body`` /
-    ``.code``, so the provider's code is read from the raw HTTP response body.
-    A body that is absent, non-JSON or not the documented ``{"error": {...}}``
-    envelope is not a verdict. ``str(code)`` also matches a numeric code an SDK
-    version might hand back.
-    """
-    try:
-        from zai.core._errors import APIStatusError
-    except ImportError:
+
+# Zhipu answers its quota and plan stops with HTTP 429 as well, told apart by
+# the business code (docs.bigmodel.cn/cn/api/api-code, docs.z.ai/api-reference/
+# api-code). Only 1302 (rate limit reached) and 1305 (model overloaded) clear
+# within a provider window. The others -- 1113 (account in arrears), 1308-1321
+# (usage limits that reset in hours or days, expired or restricted plans) --
+# do not, so they keep the transient schedule instead of waiting out the
+# window. A 429 with no Zhipu code (a gateway in front) is a throttle.
+_ZHIPU_THROUGHPUT_429_CODES = frozenset({"1302", "1305"})
+
+
+def _is_zhipu_rate_limit_error(error: BaseException) -> bool:
+    """A throughput 429: retried on the shared 429 schedule."""
+    if getattr(error, "status_code", None) != 429:
         return False
-    if not isinstance(error, APIStatusError):
+    if not _is_retryable_zhipu_error(error):
         return False
-    response = getattr(error, "response", None)
-    if response is None:
-        return False
-    try:
-        body = response.json()
-    except (AttributeError, ValueError):
-        return False
-    if not isinstance(body, dict):
-        return False
-    error_body = body.get("error")
-    if not isinstance(error_body, dict):
-        return False
-    return str(error_body.get("code")) == _ZHIPU_CONTENT_SENSITIVE_CODE
+    code = _zhipu_error_code(error)
+    return code is None or code in _ZHIPU_THROUGHPUT_429_CODES
+
+
+def _zhipu_retry_after(error: BaseException) -> float | None:
+    """The ``Retry-After`` hint of a zai-sdk status error, in seconds."""
+    return retry_after_from_headers(
+        getattr(getattr(error, "response", None), "headers", None)
+    )
+
+
+# A throughput 429 is waited out within the timeout the call's queue was sized
+# from (the shared schedule in lightrag.llm._rate_limit_retry); every other
+# retryable error gets three attempts.
+_COMPLETE_RETRY = RateLimitAwareRetry(
+    wait_exponential(multiplier=1, min=4, max=10),
+    complete_rate_limit_budget,
+    is_rate_limit=_is_zhipu_rate_limit_error,
+    retry_after=_zhipu_retry_after,
+)
+_EMBED_RETRY = RateLimitAwareRetry(
+    wait_exponential(multiplier=1, min=4, max=60),
+    embedding_rate_limit_budget,
+    is_rate_limit=_is_zhipu_rate_limit_error,
+    retry_after=_zhipu_retry_after,
+)
 
 
 @retry(
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=4, max=10),
+    stop=_COMPLETE_RETRY.stop,
+    wait=_COMPLETE_RETRY.wait,
     retry=retry_if_exception(_is_retryable_zhipu_error),
     reraise=True,
 )
@@ -459,8 +513,8 @@ async def zhipu_complete(
     embedding_dim=1024, max_token_size=8192, model_name="embedding-3"
 )
 @retry(
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=4, max=60),
+    stop=_EMBED_RETRY.stop,
+    wait=_EMBED_RETRY.wait,
     retry=retry_if_exception(_is_retryable_zhipu_error),
     reraise=True,
 )
