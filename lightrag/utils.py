@@ -8121,6 +8121,13 @@ async def _rerank_documents(
     reranking disabled, no reranker configured, or a reranker that raised or
     returned nothing usable. Those paths yield the same chunks as a deployment
     without a reranker, which is what the answer cache keys on.
+
+    A reranker returns either indexed results (``{"index", "relevance_score"}``)
+    or legacy documents carrying ``content`` in rank order. A row holding both
+    ``index`` and ``relevance_score`` is always read as an indexed result, never
+    as a legacy document, wherever it appears: a legacy document whose own
+    metadata uses both keys is therefore dropped, and when every row looks like
+    that the original order is kept.
     """
     if not enable_rerank or not retrieved_docs:
         return retrieved_docs, False
@@ -8160,24 +8167,27 @@ async def _rerank_documents(
 
         # Process rerank results based on return format
         if rerank_results and len(rerank_results) > 0:
-            # An incomplete result without an index or document content cannot
-            # distinguish the two formats. Ignore it when selecting the parser.
-            first_candidate = next(
-                (
-                    result
-                    for result in rerank_results
-                    if isinstance(result, dict)
-                    and ("index" in result or isinstance(result.get("content"), str))
-                ),
-                None,
-            )
-            if first_candidate is None:
+            # A legacy document may carry its own index metadata. Only a
+            # usable index/score pair identifies an indexed reranker result.
+            for result in rerank_results:
+                if not isinstance(result, dict):
+                    continue
+                if "index" in result and "relevance_score" in result:
+                    normalized, _ = normalize_rerank_result(result, len(retrieved_docs))
+                    if normalized is None:
+                        continue
+                    indexed = True
+                    break
+                if isinstance(result.get("content"), str):
+                    indexed = False
+                    break
+            else:
                 logger.warning(
                     "Rerank returned no usable results, using original chunks"
                 )
                 return retrieved_docs, False
 
-            if "index" in first_candidate:
+            if indexed:
                 # New format: [{"index": 0, "relevance_score": 0.85}, ...]
                 # One entry per document: a repeated index would otherwise
                 # take several chunk_top_k slots. Keep its highest score,
@@ -8227,6 +8237,7 @@ async def _rerank_documents(
                     for result in rerank_results
                     if isinstance(result, dict)
                     and isinstance(result.get("content"), str)
+                    and not ("index" in result and "relevance_score" in result)
                 ]
                 logger.info(f"Using legacy rerank format: {len(reranked_docs)} chunks")
                 return (reranked_docs[:top_n] if top_n else reranked_docs), True

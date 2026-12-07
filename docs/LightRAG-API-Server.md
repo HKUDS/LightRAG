@@ -247,7 +247,7 @@ Then set `EMBEDDING_TOKENIZER=hf:mixedbread-ai/mxbai-embed-large-v1`.
 
 Vectors are embedded when a document is committed, not while it is extracted: one commit embeds the document's chunks, entities and relations together, plus whatever other in-flight documents (`MAX_PARALLEL_INSERT`) have merged by then. If that commit hits the provider's rate limit, LightRAG keeps the batches that succeeded and waits:
 
-- the `openai`, `azure_openai`, `jina` and `zhipu` bindings wait out each throttled (429) request for up to `EMBEDDING_TIMEOUT` seconds, honoring `Retry-After`. A request whose `Retry-After` asks for more than the time it has left fails at once instead;
+- the `openai`, `azure_openai`, `jina`, `zhipu` and `gemini` bindings wait out each throttled (429) request for up to `EMBEDDING_TIMEOUT` seconds, honoring `Retry-After` (on `gemini`, the `RetryInfo` delay). A request whose `Retry-After` asks for more than the time it has left fails at once instead;
 - the pipeline then re-runs a commit that is still throttled after 15 s, 30 s and 60 s, embedding only what is missing.
 
 So one commit has a window **W** to get its embeddings through:
@@ -1134,6 +1134,7 @@ LIGHTRAG_DOC_STATUS_STORAGE=PGDocStatusStorage
 You cannot change storage implementation selection after adding documents to LightRAG. Data migration from one storage implementation to another is not supported yet, except for:
 - the graph moving from `PGGraphStorage` to `PGTableGraphStorage`, or between `NetworkXStorage` and `Neo4JStorage` (see *Graph Migration Between Graph Storage Backends* below);
 - the LLM cache (see *LLM Cache Migration Between Storage Types* below);
+- the KV and doc-status data of one workspace from `JsonKVStorage` / `JsonDocStatusStorage` to `PGKVStorage` / `PGDocStatusStorage` (see [README_MIGRATE_KV_STORAGE.md](../lightrag/tools/README_MIGRATE_KV_STORAGE.md));
 - the configuration storage (see *Configuration Storage Migration Between Backend Types* below). For further information, please read the sample `env.example` file.
 
 > The [dev-lancedb](https://github.com/HKUDS/LightRAG/tree/dev-lancedb) development branch provides community-contributed LanceDB storage implementations for all four storage types: key-value (KV), vector, graph, and document status. The [dev-nebula-graph](https://github.com/HKUDS/LightRAG/tree/dev-nebula-graph) development branch provides a community-contributed Nebula graph storage implementation. Developers who need these storage options are welcome to try them and help improve them.
@@ -1436,7 +1437,7 @@ memo.[native-R!].docx
 notes.[-R].md
 ```
 
-The `/documents/upload` and `/documents/scan` paths honor filename hints and `LIGHTRAG_PARSER`. The `/documents/text` and `/documents/texts` endpoints insert already-provided text and currently use fixed chunking on the server path.
+The `/documents/upload` and `/documents/scan` paths honor filename hints and `LIGHTRAG_PARSER`. The `/documents/text` and `/documents/texts` endpoints insert text supplied by the caller. They use fixed-token chunking by default. To choose a strategy or set its parameters, pass `chunking` in the request body. See the request schemas in the server's Swagger UI (`/docs`).
 
 ### Processing Options
 

@@ -139,7 +139,8 @@ async def audit_kg_integrity(
     - ``entities_total`` / ``relations_total``: graph object counts;
     - ``missing_entity_anchors`` / ``missing_relation_anchors``:
       ``{doc_id: [entity_name | [src, tgt], ...]}`` contributions absent from
-      the document's anchor row;
+      the document's anchor row (an empty list denotes an empty row that is
+      missing or unusable on a side the document contributed nothing to);
     - ``orphan_entities`` / ``orphan_relations``: contributions with no
       resolvable source chunk (reported, never modified);
     - ``anchorless_docs``: documents with no anchor rows that own nothing in
@@ -296,12 +297,37 @@ async def audit_kg_integrity(
         if missing:
             missing_relation_anchors[doc_id] = [list(p) for p in missing]
 
-    # Documents that own nothing in the graph AND carry no anchor rows. The
-    # completed scan above is what makes this a positive statement rather than
-    # an absence of evidence: every graph object was visited and none was
-    # attributed to these documents.
-    anchorless_docs = await _find_anchorless_docs(
-        rag, doc_entities, doc_relations, batch_size
+    # A populated side was checked above. For each terminal document, check
+    # row presence on the sides where the graph scan found no contributions.
+    terminal_docs = await rag.doc_status.get_docs_by_statuses(
+        [DocStatus.PROCESSED, DocStatus.FAILED], strict=True
+    )
+    # A repair already scheduled for missing names or pairs writes both rows.
+    unchecked_docs = (
+        terminal_docs.keys()
+        - missing_entity_anchors.keys()
+        - missing_relation_anchors.keys()
+    )
+    missing_empty_entities = await _missing_anchor_rows(
+        rag.full_entities,
+        "entity_names",
+        unchecked_docs - doc_entities.keys(),
+        batch_size,
+    )
+    missing_empty_relations = await _missing_anchor_rows(
+        rag.full_relations,
+        "relation_pairs",
+        unchecked_docs - doc_relations.keys(),
+        batch_size,
+    )
+    for doc_id in missing_empty_entities & doc_relations.keys():
+        missing_entity_anchors[doc_id] = []
+    for doc_id in missing_empty_relations & doc_entities.keys():
+        missing_relation_anchors[doc_id] = []
+    anchorless_docs = sorted(
+        (missing_empty_entities | missing_empty_relations)
+        - doc_entities.keys()
+        - doc_relations.keys()
     )
 
     repaired_docs: list[str] = []
@@ -343,52 +369,25 @@ async def audit_kg_integrity(
     }
 
 
-async def _find_anchorless_docs(
-    rag,
-    doc_entities: dict[str, set[str]],
-    doc_relations: dict[str, set[tuple[str, str]]],
-    batch_size: int,
-) -> list[str]:
-    """Documents proven to own nothing in the graph and holding no anchor rows.
+async def _missing_anchor_rows(
+    storage, field: str, doc_ids: set[str], batch_size: int
+) -> set[str]:
+    """Return the documents whose anchor row would not count as a purge proof.
 
-    Only documents in a TERMINAL state are considered. A document still moving
-    through the pipeline may be about to write its anchors, and while writing
-    empty rows for it would be harmless in itself (merge Phase 0 overwrites
-    them unconditionally), reporting it as anchorless would be misleading — it
-    is unfinished, not empty.
-
-    The doc_status enumeration is strict (complete-or-raise) and failures
-    propagate. This function's answer is a PROOF of absence, and a
-    best-effort read that silently dropped rows would narrow it: every
-    dropped row is a document the audit was asked to certify and quietly
-    did not. An empty result must mean "no such documents", never "the scan
-    did not run" — so the audit fails loudly rather than reporting a
-    certainty it does not have.
+    The test must match the purge's own (``_resolve_purge_recovery_proof``): a
+    row counts only when it is a dict whose ``field`` is a list. A looser test
+    would certify a row the purge still refuses, and the delete would stay
+    blocked after the repair reported nothing to do.
     """
-    rows = await rag.doc_status.get_docs_by_statuses(
-        [DocStatus.PROCESSED, DocStatus.FAILED], strict=True
-    )
-
-    candidates = [
-        doc_id
-        for doc_id in sorted(rows)
-        if doc_id not in doc_entities and doc_id not in doc_relations
-    ]
-
-    anchorless: list[str] = []
+    candidates = sorted(doc_ids)
+    missing = set()
     for start in range(0, len(candidates), batch_size):
         batch = candidates[start : start + batch_size]
-        entity_rows = await rag.full_entities.get_by_ids(batch)
-        relation_rows = await rag.full_relations.get_by_ids(batch)
-        for doc_id, entities_row, relations_row in zip(
-            batch, entity_rows, relation_rows
-        ):
-            # Row PRESENCE is the test, matching the purge contract: a present
-            # but empty row already is a valid proof and needs no repair.
-            if isinstance(entities_row, dict) and isinstance(relations_row, dict):
-                continue
-            anchorless.append(doc_id)
-    return anchorless
+        rows = await storage.get_by_ids(batch)
+        for doc_id, row in zip(batch, rows, strict=True):
+            if not isinstance(row, dict) or not isinstance(row.get(field), list):
+                missing.add(doc_id)
+    return missing
 
 
 def _print_report(report: dict[str, Any], verbose: bool) -> None:
@@ -409,9 +408,15 @@ def _print_report(report: dict[str, Any], verbose: bool) -> None:
         print(f"Repaired anchors for: {', '.join(report['repaired_docs'])}")
     if verbose:
         for doc_id, names in report["missing_entity_anchors"].items():
-            print(f"  {doc_id}: missing entity anchors: {names}")
+            if names:
+                print(f"  {doc_id}: missing entity anchors: {names}")
+            else:
+                print(f"  {doc_id}: missing empty entity anchor row")
         for doc_id, pairs in report["missing_relation_anchors"].items():
-            print(f"  {doc_id}: missing relation anchors: {pairs}")
+            if pairs:
+                print(f"  {doc_id}: missing relation anchors: {pairs}")
+            else:
+                print(f"  {doc_id}: missing empty relation anchor row")
         for name in report["orphan_entities"]:
             print(f"  orphan entity: {name}")
         for pair in report["orphan_relations"]:
@@ -422,7 +427,11 @@ async def _async_main(apply: bool, verbose: bool) -> bool:
     import numpy as np
 
     from lightrag import LightRAG
-    from lightrag.utils import EmbeddingFunc, get_env_value
+    from lightrag.utils import (
+        EmbeddingFunc,
+        get_env_value,
+        normalize_server_workspace,
+    )
 
     async def _noop_llm(*args, **kwargs) -> str:
         raise RuntimeError("kg_integrity_repair never calls the LLM")
@@ -432,7 +441,8 @@ async def _async_main(apply: bool, verbose: bool) -> bool:
 
     rag = LightRAG(
         working_dir=os.getenv("WORKING_DIR", DEFAULT_WORKING_DIR),
-        workspace=os.getenv("WORKSPACE", ""),
+        # The server sanitizes WORKSPACE; a raw name would open another namespace.
+        workspace=normalize_server_workspace(os.getenv("WORKSPACE", "")) or "",
         llm_model_func=_noop_llm,
         embedding_func=EmbeddingFunc(
             embedding_dim=get_env_value("EMBEDDING_DIM", 1024, int),

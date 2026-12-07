@@ -76,6 +76,7 @@ Read ``docs/design/VectorSpaceProvenance.md`` before changing the verdicts.
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 from dataclasses import dataclass, field
 from typing import Any, Collection
@@ -188,9 +189,9 @@ def _probe_timeout() -> float:
             f"using {DEFAULT_PROBE_TIMEOUT}s"
         )
         return DEFAULT_PROBE_TIMEOUT
-    if value <= 0:
+    if not math.isfinite(value) or value <= 0:
         logger.warning(
-            f"{_PROBE_TIMEOUT_ENV}={raw!r} is not positive; "
+            f"{_PROBE_TIMEOUT_ENV}={raw!r} is not a finite positive number; "
             f"using {DEFAULT_PROBE_TIMEOUT}s"
         )
         return DEFAULT_PROBE_TIMEOUT
