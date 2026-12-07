@@ -422,7 +422,11 @@ async def _async_main(apply: bool, verbose: bool) -> bool:
     import numpy as np
 
     from lightrag import LightRAG
-    from lightrag.utils import EmbeddingFunc, get_env_value
+    from lightrag.utils import (
+        EmbeddingFunc,
+        get_env_value,
+        normalize_server_workspace,
+    )
 
     async def _noop_llm(*args, **kwargs) -> str:
         raise RuntimeError("kg_integrity_repair never calls the LLM")
@@ -432,7 +436,8 @@ async def _async_main(apply: bool, verbose: bool) -> bool:
 
     rag = LightRAG(
         working_dir=os.getenv("WORKING_DIR", DEFAULT_WORKING_DIR),
-        workspace=os.getenv("WORKSPACE", ""),
+        # The server sanitizes WORKSPACE; a raw name would open another namespace.
+        workspace=normalize_server_workspace(os.getenv("WORKSPACE", "")) or "",
         llm_model_func=_noop_llm,
         embedding_func=EmbeddingFunc(
             embedding_dim=get_env_value("EMBEDDING_DIM", 1024, int),
