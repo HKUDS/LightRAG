@@ -686,6 +686,46 @@ def test_provenance_is_none_when_nothing_renders() -> None:
             None,
             id="compound-legal-numbering-roman-parent",
         ),
+        # A level in between must label itself with the compound's prefix:
+        # 1.A under 1., not a. whose child 1.1.1 would rank above it.
+        pytest.param(
+            ("decimal", "upperLetter", "lowerLetter"),
+            (1, 1, 2),
+            ("%1.", "%1.%2", "%1.%2.%3"),
+            "1.A.b",
+            "1.1.2",
+            ("MultiLevelNum", None),
+            id="compound-under-compound-parent",
+        ),
+        pytest.param(
+            ("decimal", "lowerLetter", "lowerRoman"),
+            (1, 1, 2),
+            "%1.%2.%3",
+            "1.a.ii",
+            None,
+            None,
+            id="compound-under-single-letter-parent",
+        ),
+        # So must a level the template skips, and the leading level must
+        # label itself with its own number alone.
+        pytest.param(
+            ("decimal", "lowerLetter", "lowerRoman"),
+            (1, 1, 2),
+            "%1.%3",
+            "1.ii",
+            None,
+            None,
+            id="compound-skips-parent-level",
+        ),
+        pytest.param(
+            ("upperLetter", "decimal", "lowerLetter"),
+            (1, 1, 2),
+            ("%1.", "%1.%2", "%2.%3"),
+            "1.b",
+            None,
+            None,
+            id="compound-leading-level-is-compound",
+        ),
         # Only a dotted compound: 一、二 in decimal would read as EnNum 1.
         pytest.param(
             ("chineseCounting", "chineseCounting"),
@@ -731,8 +771,11 @@ def test_shadow_label_classifies_like_the_decimal_fallback(
     SHADOW_LETTER_FORMATS label only, and decimal for every placeholder of a
     compound label that leads with a numbered level and has any non-decimal
     one. The carried numFmt stays the label's own, as it was when these
-    rendered decimal. A "lgl:" prefix marks the level as w:isLgl."""
+    rendered decimal. A "lgl:" prefix marks the level as w:isLgl; a tuple
+    of templates gives every level's own, where the default is "%N."."""
     last = len(fmts) - 1
+    if isinstance(lvl_text, str):
+        lvl_text = (*(f"%{i + 1}." for i in range(last)), lvl_text)
     lgl = [fmt.startswith("lgl:") for fmt in fmts]
     fmts = [fmt.removeprefix("lgl:") for fmt in fmts]
     levels = {
@@ -740,7 +783,7 @@ def test_shadow_label_classifies_like_the_decimal_fallback(
             "start": start,
             "numFmt": "decimal" if fmt == "hidden" else fmt,
             "hidden": fmt == "hidden",
-            "lvlText": lvl_text if i == last else f"%{i + 1}.",
+            "lvlText": lvl_text[i],
             "isLgl": lgl[i],
         }
         for i, (fmt, start) in enumerate(zip(fmts, starts))

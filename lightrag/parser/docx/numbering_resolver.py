@@ -870,13 +870,16 @@ class NumberingResolver:
             # for letters too. A compound that leads with a letter or a
             # numeral word (A.1, 가.1, I.1, 一.2) stays as it is: its
             # parent's own label is no number, so a decimal child would
-            # rank above it. Other joiners stay as they are too: 一、一 or
+            # rank above it. So does one whose ancestors' own labels are
+            # not its prefixes (1.a.i or 1.i under a parent labelled a.):
+            # _ancestors_read_as_prefixes. Other joiners stay as they are too: 一、一 or
             # A 1 in decimal would read as a single number, the parent's
             # count.
             if (
                 rendered >= 2
                 and non_decimal
                 and leading_decimal
+                and self._ancestors_read_as_prefixes(levels, ilvl, lvl_text)
                 and _DOTTED_COMPOUND_TEMPLATE.fullmatch(rendered_template)
             ):
                 shadowed = True
@@ -890,6 +893,29 @@ class NumberingResolver:
             return result
         except Exception:
             return ""
+
+    @staticmethod
+    def _ancestors_read_as_prefixes(levels: dict, ilvl: int, lvl_text: str) -> bool:
+        """Whether the levels above a compound label read as its prefixes.
+
+        The template must name consecutive levels down to its own, the
+        leading one must label itself with its own number alone, and each
+        one in between with the template's prefix up to it. Otherwise some
+        ancestor's own label is not what the decimal shadow nests under.
+        """
+        template = lvl_text.strip()
+        found = list(re.finditer(r"%([1-9])", template))
+        named = [int(match.group(1)) - 1 for match in found]
+        if named != list(range(named[0], ilvl + 1)):
+            return False
+        leading = levels.get(named[0], {}).get("lvlText", "")
+        if re.findall(r"%[1-9]", leading) != [f"%{named[0] + 1}"]:
+            return False
+        for match, level in list(zip(found, named))[1:-1]:
+            own = levels.get(level, {}).get("lvlText", "")
+            if own.strip().rstrip(".") != template[: match.end()]:
+                return False
+        return True
 
     @staticmethod
     def _to_alpha(n: int) -> str:
