@@ -1057,7 +1057,7 @@ JsonKVStorage        JsonFile (default)
 PGKVStorage          Postgres
 RedisKVStorage       Redis
 MongoKVStorage       MongoDB
-OpenSearchKVStorage  OpenSearch
+OpenSearchKVStorage  OpenSearch (deprecated, removed in 2.0)
 ```
 
 **GRAPH_STORAGE**
@@ -1067,7 +1067,7 @@ Neo4JStorage             Neo4J
 PGGraphStorage           PostgreSQL with AGE plugin (deprecated)
 PGTableGraphStorage      PostgreSQL, plain tables (no AGE, no extensions)
 MemgraphStorage          Memgraph
-OpenSearchGraphStorage   OpenSearch
+OpenSearchGraphStorage   OpenSearch (deprecated, removed in 2.0)
 ```
 
 > Testing has shown that Neo4J delivers superior performance in production environments compared to PostgreSQL with AGE plugin.
@@ -1089,7 +1089,7 @@ MilvusVectorDBStorage       Milvus
 FaissVectorDBStorage        Faiss
 QdrantVectorDBStorage       Qdrant
 MongoVectorDBStorage        MongoDB
-OpenSearchVectorDBStorage   OpenSearch
+OpenSearchVectorDBStorage   OpenSearch (deprecated, removed in 2.0)
 ```
 
 #### Graph-only ingestion
@@ -1170,7 +1170,7 @@ details.
 JsonDocStatusStorage        JsonFile (default)
 PGDocStatusStorage          Postgres
 MongoDocStatusStorage       MongoDB
-OpenSearchDocStatusStorage  OpenSearch
+OpenSearchDocStatusStorage  OpenSearch (deprecated, removed in 2.0)
 ```
 
 Example connection configurations for each storage type can be found in the repository's `env.example` file. The database instance in the connection string must be created beforehand — LightRAG only creates tables within the instance, not the instance itself.
@@ -1345,6 +1345,8 @@ maxclients 500
 When the interactive setup manages a local Redis container, it stages a user-editable config at `./data/config/redis.conf` and mounts it into the container. Setup preserves that file on reruns so local Redis tuning can be adjusted without losing manual edits.
 
 #### Using OpenSearch Storage
+
+> **Not recommended for new deployments.** The OpenSearch storages are deprecated and will be removed in LightRAG 2.0. OpenSearch is not a strongly consistent database, and keeping LightRAG correct on it needs backend-specific machinery that is costly to maintain. Use PostgreSQL instead; an existing OpenSearch deployment must move before upgrading to 2.0, as described in [Migrating Off OpenSearch Storage](./LightRAG-API-Server.md#migrating-off-opensearch-storage).
 
 OpenSearch provides a unified storage solution for all four LightRAG storage types (KV, Vector, Graph, DocStatus). It offers native k-NN vector search, full-text search, and horizontal scalability without cloud-only restrictions.
 
