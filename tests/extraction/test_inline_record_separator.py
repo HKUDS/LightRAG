@@ -38,11 +38,13 @@ async def test_entities_on_one_line_are_all_kept():
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_entity_named_like_a_record_keyword_on_one_line():
-    relational = f"entity{D}relational database{D}concept{D}A kind of database."
-    nodes, _ = await _parse(D.join([ALICE, relational]) + "\n<|COMPLETE|>")
+# "Relation": a whole field is a name, not a record marker.
+@pytest.mark.parametrize("name", ["relational database", "Relation"])
+async def test_entity_named_like_a_record_keyword_on_one_line(name):
+    named = f"entity{D}{name}{D}concept{D}A kind of database."
+    nodes, _ = await _parse(D.join([ALICE, named]) + "\n<|COMPLETE|>")
 
-    assert set(nodes) == {"Alice", "relational database"}
+    assert set(nodes) == {"Alice", name}
 
 
 @pytest.mark.offline
@@ -58,7 +60,8 @@ async def test_parenthesised_first_record_still_parses():
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "source",
-    ["entity framework", "relation store", "relationship graph"],
+    # "Entity": a whole field is a name, not a record marker.
+    ["entity framework", "relation store", "relationship graph", "Entity"],
 )
 async def test_relation_endpoint_named_like_a_record_keyword_on_one_line(source):
     relation = f"relation{D}{source}{D}Alice{D}uses{D}{source} is used by Alice."
@@ -83,17 +86,13 @@ async def test_line_opening_with_the_delimiter_keeps_its_first_entity():
     ("entity_kw", "relation_kw"),
     [("Entity", "Relation"), ("ENTITY", "RELATION"), ("entity", "Relationship")],
 )
-@pytest.mark.parametrize("one_line", [False, True])
-async def test_record_keyword_case_does_not_drop_records(
-    entity_kw, relation_kw, one_line
-):
+async def test_record_keyword_case_does_not_drop_records(entity_kw, relation_kw):
     records = [
         ALICE.replace("entity", entity_kw, 1),
         BOB.replace("entity", entity_kw, 1),
         REL.replace("relation", relation_kw, 1),
     ]
-    separator = D if one_line else "\n"
-    nodes, edges = await _parse(separator.join(records) + "\n<|COMPLETE|>")
+    nodes, edges = await _parse("\n".join(records) + "\n<|COMPLETE|>")
 
     assert set(nodes) == {"Alice", "Bob"}
     assert set(edges) == {("Alice", "Bob")}
