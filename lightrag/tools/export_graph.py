@@ -459,15 +459,13 @@ class GraphmlWriter(_Writer):
                 continue
             value = fixed[name]
             if name == "weight":
-                if isinstance(value, bool):
-                    extra = {**extra, "weight": value}
-                    continue
+                # A bool is an int to float(), and xs:double has no spelling
+                # for Python's nan / inf: neither belongs in a double key.
                 try:
-                    numeric = float(value)
-                except (TypeError, ValueError):
-                    extra = {**extra, "weight": value}
-                    continue
-                if not math.isfinite(numeric):
+                    numeric = None if isinstance(value, bool) else float(value)
+                except (TypeError, ValueError, OverflowError):
+                    numeric = None
+                if numeric is None or not math.isfinite(numeric):
                     extra = {**extra, "weight": value}
                     continue
                 value = repr(numeric)

@@ -204,6 +204,7 @@ async def test_graphml_moves_bool_and_non_finite_weights_to_extra(tmp_path):
         {"source": "b", "target": "c", "weight": float("nan")},
         {"source": "c", "target": "d", "weight": float("inf")},
         {"source": "d", "target": "e", "weight": "nan"},
+        {"source": "b", "target": "d", "weight": 10**400},  # float() overflows
         {"source": "a", "target": "e", "weight": 2.5},
     ]
     fake = FakeGraph(list(nodes), nodes, edges)
@@ -220,6 +221,8 @@ async def test_graphml_moves_bool_and_non_finite_weights_to_extra(tmp_path):
     assert json.loads(graph.edges["c", "d"]["extra"]) == {"weight": "Infinity"}
     assert "weight" not in graph.edges["d", "e"]
     assert json.loads(graph.edges["d", "e"]["extra"]) == {"weight": "nan"}
+    assert "weight" not in graph.edges["b", "d"]
+    assert json.loads(graph.edges["b", "d"]["extra"]) == {"weight": 10**400}
     assert graph.edges["a", "e"]["weight"] == 2.5
     assert "extra" not in graph.edges["a", "e"]
     assert report.non_finite_floats == 2
