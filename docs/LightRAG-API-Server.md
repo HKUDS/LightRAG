@@ -156,6 +156,23 @@ EMBEDDING_DIM=1024
 # EMBEDDING_BINDING_API_KEY=your_api_key
 ```
 
+* OpenAI-Compatible LLM ([Inference.net](https://inference.net/)) + Ollama Embedding:
+
+```
+LLM_BINDING=openai
+LLM_MODEL=deepseek-v4.1-flash-1017
+LLM_BINDING_HOST=https://api.inference.net/v1
+LLM_BINDING_API_KEY=your_inference_api_key
+
+EMBEDDING_BINDING=ollama
+EMBEDDING_BINDING_HOST=http://localhost:11434
+EMBEDDING_MODEL=bge-m3:latest
+EMBEDDING_DIM=1024
+# EMBEDDING_BINDING_API_KEY=your_api_key
+```
+
+> Any model listed at `https://api.inference.net/v1/models` (such as `deepseek-v4.1-flash-1017`, `moonshotai/kimi-k3.1-pro`, or `glm-5.3`) can be used with `LLM_BINDING=openai` and `LLM_BINDING_HOST=https://api.inference.net/v1`.
+
 > When targeting Google Gemini, set `LLM_BINDING=gemini`, choose a model such as `LLM_MODEL=gemini-flash-latest`, and provide your Gemini key via `LLM_BINDING_API_KEY` (or `GEMINI_API_KEY`).
 
 * Ollama LLM + Ollama Embedding:

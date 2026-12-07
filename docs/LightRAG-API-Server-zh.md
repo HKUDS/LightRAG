@@ -156,6 +156,23 @@ EMBEDDING_DIM=1024
 # EMBEDDING_BINDING_API_KEY=your_api_key
 ```
 
+* 兼容 OpenAI 的 LLM（[Inference.net](https://inference.net/)）+ Ollama 嵌入
+
+```
+LLM_BINDING=openai
+LLM_MODEL=deepseek-v4.1-flash-1017
+LLM_BINDING_HOST=https://api.inference.net/v1
+LLM_BINDING_API_KEY=your_inference_api_key
+
+EMBEDDING_BINDING=ollama
+EMBEDDING_BINDING_HOST=http://localhost:11434
+EMBEDDING_MODEL=bge-m3:latest
+EMBEDDING_DIM=1024
+# EMBEDDING_BINDING_API_KEY=your_api_key
+```
+
+> 使用 `LLM_BINDING=openai` 和 `LLM_BINDING_HOST=https://api.inference.net/v1` 时，可选择 `https://api.inference.net/v1/models` 中的任意模型（例如 `deepseek-v4.1-flash-1017`、`moonshotai/kimi-k3.1-pro` 或 `glm-5.3`）。
+
 > 如果改为使用 Google Gemini, 设置 `LLM_BINDING=gemini`, 选择模型 `LLM_MODEL=gemini-flash-latest`, 并设置访问密钥 `LLM_BINDING_API_KEY` (或 `GEMINI_API_KEY`).
 
 * Ollama LLM + Ollama 嵌入
