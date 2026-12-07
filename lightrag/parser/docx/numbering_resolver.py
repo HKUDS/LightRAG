@@ -799,7 +799,7 @@ class NumberingResolver:
             # (earlier substitutions shift offsets in `result`).
             leading_fmt: str | None = None
             leading_pos: int | None = None
-            # Whether the smart pass reads that leading token as a number.
+            # Whether the smart pass reads that level's own label as a number.
             leading_decimal = False
 
             for i in range(ilvl + 1):
@@ -830,9 +830,13 @@ class NumberingResolver:
                     ):
                         leading_pos = pos
                         leading_fmt = num_fmt
+                        # By the level's own format: isLgl renders an
+                        # ancestor in decimal here, not in its own label.
+                        own_fmt = levels[i]["numFmt"]
+                        own = self.FORMAT_CONVERTERS.get(own_fmt, str)
                         leading_decimal = (
-                            formatted == str(count)
-                            or num_fmt in self.SHADOW_DECIMAL_FORMATS
+                            own(count) == str(count)
+                            or own_fmt in self.SHADOW_DECIMAL_FORMATS
                         )
                     if num_fmt in self.SHADOW_DECIMAL_FORMATS and pos != -1:
                         shadowed = True
@@ -858,7 +862,7 @@ class NumberingResolver:
                         rendered_template = rendered_template.replace(placeholder, "")
 
             # A dotted compound label (two or more rendered placeholders
-            # joined by ".") that leads with a number and has any
+            # joined by ".") that leads with a numbered level and has any
             # non-decimal placeholder is shadowed all in decimal: 1.가 / 1.a
             # / 1.A.b then read as multi-level numbers, like 1.1 under the
             # same parent, instead of as a label of their own class. A

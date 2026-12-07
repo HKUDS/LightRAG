@@ -675,6 +675,17 @@ def test_provenance_is_none_when_nothing_renders() -> None:
             None,
             id="compound-undefined-level",
         ),
+        # isLgl renders the Roman ancestor in decimal, but its own label
+        # stays I., which 1.2 would rank above.
+        pytest.param(
+            ("upperRoman", "lgl:lowerLetter"),
+            (1, 2),
+            "%1.%2",
+            "1.b",
+            None,
+            None,
+            id="compound-legal-numbering-roman-parent",
+        ),
         # Only a dotted compound: 一、二 in decimal would read as EnNum 1.
         pytest.param(
             ("chineseCounting", "chineseCounting"),
@@ -718,16 +729,19 @@ def test_shadow_label_classifies_like_the_decimal_fallback(
     smart pass's rendering beside it: decimal for SHADOW_DECIMAL_FORMATS
     across every template shape, lowerLetter for a dotted
     SHADOW_LETTER_FORMATS label only, and decimal for every placeholder of a
-    compound label that leads with a number and has any non-decimal one. The carried numFmt stays the
-    label's own, as it was when these rendered decimal."""
+    compound label that leads with a numbered level and has any non-decimal
+    one. The carried numFmt stays the label's own, as it was when these
+    rendered decimal. A "lgl:" prefix marks the level as w:isLgl."""
     last = len(fmts) - 1
+    lgl = [fmt.startswith("lgl:") for fmt in fmts]
+    fmts = [fmt.removeprefix("lgl:") for fmt in fmts]
     levels = {
         i: {
             "start": start,
             "numFmt": "decimal" if fmt == "hidden" else fmt,
             "hidden": fmt == "hidden",
             "lvlText": lvl_text if i == last else f"%{i + 1}.",
-            "isLgl": False,
+            "isLgl": lgl[i],
         }
         for i, (fmt, start) in enumerate(zip(fmts, starts))
         if fmt != "missing"
