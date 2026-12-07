@@ -898,18 +898,36 @@ class NumberingResolver:
     def _ancestors_read_as_prefixes(levels: dict, ilvl: int, lvl_text: str) -> bool:
         """Whether the levels above a compound label read as its prefixes.
 
-        The template must name consecutive levels down to its own, the
-        leading one must label itself with its own number alone, and each
-        one in between with the template's prefix up to it. Otherwise some
-        ancestor's own label is not what the decimal shadow nests under.
+        The template must name every level from the first down to its own.
+        The first must label itself as a class smart heading puts above a
+        multi-level number or nests one under (1., Chapter 1, Article 1,
+        not (1) or 1)), and each one in between with the template's prefix
+        up to it. Otherwise some ancestor's own label is not what the
+        decimal shadow nests under.
         """
+        from .smart_heading.style_key import (
+            CN_CHAPTER,
+            CN_CLAUSE,
+            EN_CHAPTER,
+            EN_CLAUSE,
+            EN_NUM,
+            classify_numbering,
+        )
+
         template = lvl_text.strip()
         found = list(re.finditer(r"%([1-9])", template))
         named = [int(match.group(1)) - 1 for match in found]
-        if named != list(range(named[0], ilvl + 1)):
+        if named != list(range(ilvl + 1)):
             return False
-        leading = levels.get(named[0], {}).get("lvlText", "")
-        if re.findall(r"%[1-9]", leading) != [f"%{named[0] + 1}"]:
+        leading = levels.get(0, {}).get("lvlText", "").replace("%1", "1")
+        cls = classify_numbering(f"{leading} Heading")
+        if cls is None or cls.style_key not in (
+            EN_NUM,
+            CN_CHAPTER,
+            EN_CHAPTER,
+            CN_CLAUSE,
+            EN_CLAUSE,
+        ):
             return False
         for match, level in list(zip(found, named))[1:-1]:
             own = levels.get(level, {}).get("lvlText", "")

@@ -706,8 +706,8 @@ def test_provenance_is_none_when_nothing_renders() -> None:
             None,
             id="compound-under-single-letter-parent",
         ),
-        # So must a level the template skips, and the leading level must
-        # label itself with its own number alone.
+        # So must a level the template skips, in between or above, and the
+        # first level must read as a class 1.2 nests under: (1) is none.
         pytest.param(
             ("decimal", "lowerLetter", "lowerRoman"),
             (1, 1, 2),
@@ -720,11 +720,20 @@ def test_provenance_is_none_when_nothing_renders() -> None:
         pytest.param(
             ("upperLetter", "decimal", "lowerLetter"),
             (1, 1, 2),
-            ("%1.", "%1.%2", "%2.%3"),
+            ("%1.", "%2.", "%2.%3"),
             "1.b",
             None,
             None,
-            id="compound-leading-level-is-compound",
+            id="compound-skips-outer-level",
+        ),
+        pytest.param(
+            ("decimal", "lowerLetter"),
+            (1, 2),
+            ("(%1)", "%1.%2"),
+            "1.b",
+            None,
+            None,
+            id="compound-under-parenthesized-parent",
         ),
         # Only a dotted compound: 一、二 in decimal would read as EnNum 1.
         pytest.param(
