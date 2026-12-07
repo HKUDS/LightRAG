@@ -545,10 +545,13 @@ async def test_the_cli_refuses_to_apply_when_full_docs_cannot_be_opened(
         async def initialize(self):
             raise ConnectionError("full_docs socket refused")
 
+    opened_workspaces: list[str] = []
+
     class _FakeRAG:
         def __init__(self, **kwargs):
             storage.global_config["embedding_func"] = kwargs["embedding_func"]
-            self.workspace = kwargs.get("workspace") or "cli-refuse-ws"
+            opened_workspaces.append(kwargs["workspace"])
+            self.workspace = kwargs["workspace"]
             self.doc_status = storage
             self.full_docs = _BrokenFullDocs()
 
@@ -571,6 +574,8 @@ async def test_the_cli_refuses_to_apply_when_full_docs_cannot_be_opened(
     assert (
         storage.global_config["embedding_func"].embedding_dim == expected_embedding_dim
     )
+    # An explicit --workspace names a workspace exactly; it is never sanitized.
+    assert opened_workspaces == ["cli-refuse-ws"]
     assert committed == []  # nothing reached the backend, not even a dry-run
     assert "Refused" in capsys.readouterr().out
     assert isinstance(await storage.resolve_doc_source_strict("a.pdf"), SourceConflict)
@@ -698,16 +703,10 @@ async def test_the_absent_recovery_hint_matches_what_actually_happened(tmp_path)
     assert "re-ingest the file" in str(gone.value)
 
 
-@pytest.mark.parametrize(
-    ("argv", "expected_workspace"),
-    [
-        # The server sanitizes WORKSPACE to "off_line"; the tool must open the same.
-        ([], "off_line"),
-        # An explicit --workspace names a workspace exactly.
-        (["--workspace", "off-line"], "off-line"),
-    ],
-)
-def test_cli_opens_the_servers_workspace(monkeypatch, argv, expected_workspace):
+def test_cli_opens_the_servers_workspace(monkeypatch):
+    """Without --workspace the tool falls back to WORKSPACE, sanitized as the
+    server does. The explicit flag is pinned by
+    test_the_cli_refuses_to_apply_when_full_docs_cannot_be_opened."""
     import lightrag
     from lightrag.tools import source_conflict_repair
 
@@ -734,7 +733,8 @@ def test_cli_opens_the_servers_workspace(monkeypatch, argv, expected_workspace):
     monkeypatch.setattr(lightrag, "LightRAG", _FakeRAG)
     monkeypatch.setattr(source_conflict_repair, "collect_source_conflicts", _collect)
     monkeypatch.setattr(source_conflict_repair, "_print_conflicts", lambda _c: None)
-    monkeypatch.setattr(sys, "argv", ["source_conflict_repair", *argv, "list"])
+    monkeypatch.setattr(sys, "argv", ["source_conflict_repair", "list"])
 
     source_conflict_repair.main()
-    assert opened["workspace"] == expected_workspace
+    # The server sanitizes WORKSPACE to "off_line"; the tool must open the same.
+    assert opened["workspace"] == "off_line"
