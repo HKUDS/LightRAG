@@ -2827,8 +2827,9 @@ def nest_dotted_under_clauses(
     anchor pins it at level 1. The numbering heading is the parent only on
     ordinal evidence: at least two headings of one series whose scope holds
     dotted headings, every such heading repeating its parent's number. One
-    foreign leading number refutes the whole series, and so does a dotted
-    heading in front of its first member.
+    foreign leading number refutes the whole series; so does a dotted
+    heading outside every scope (in front of the first parent, or after a
+    heading that closed one), and a series whose numbers do not rise.
 
     The parent stays where the earlier passes put it, so its place under a
     chapter or an unnumbered outlined heading is untouched; only the dotted
@@ -2872,16 +2873,15 @@ def nest_dotted_under_clauses(
         """Placed by a physical outline: its own, or its series'."""
         return d.outline_level is not None or d.outline_anchored
 
-    first_dotted = next(
-        (pos for pos, d in enumerate(decisions) if is_dotted(d)), len(decisions)
-    )
+    dotted = {pos for pos, d in enumerate(decisions) if is_dotted(d)}
     for positions in series.values():
-        # A dotted heading in front of the first parent is an orphan: the
-        # dotted family is the outer structure there, not the inner one.
-        if first_dotted < positions[0]:
+        # A repeated or falling number is a restart: the later pass nests a
+        # restarted heading under what precedes it, which this pass would
+        # have moved.
+        ordinals = [decisions[pos].numbering.ordinal for pos in positions]
+        if None in ordinals or any(a >= b for a, b in zip(ordinals, ordinals[1:])):
             continue
         scopes: list[tuple[int, list[int], int]] = []
-        refuted = False
         for idx, start in enumerate(positions):
             end = positions[idx + 1] if idx + 1 < len(positions) else len(decisions)
             # The scope also ends where the parent itself is closed: at a
@@ -2901,17 +2901,19 @@ def nest_dotted_under_clauses(
                 ):
                     end = k
                     break
-            family = [k for k in range(start + 1, end) if is_dotted(decisions[k])]
-            if not family:
-                continue
-            ordinal = decisions[start].numbering.ordinal
-            if ordinal is None or {
-                decisions[k].numbering.top_ordinal for k in family
-            } != {ordinal}:
-                refuted = True
-                break
-            scopes.append((start, family, end))
-        if refuted or len(scopes) < 2:
+            # A scope claims its dotted headings only when every one of
+            # them repeats the parent's number.
+            family = [k for k in range(start + 1, end) if k in dotted]
+            if family and {decisions[k].numbering.top_ordinal for k in family} == {
+                decisions[start].numbering.ordinal
+            }:
+                scopes.append((start, family, end))
+        # A dotted heading no scope claims refutes the series: one with a
+        # foreign number, one in front of the first parent, or one after a
+        # heading that closed its parent. The dotted family is then the
+        # outer structure, or another one altogether.
+        claimed = {k for _start, family, _end in scopes for k in family}
+        if len(scopes) < 2 or dotted - claimed:
             continue
         for start, family, end in scopes:
             # A pinned heading cannot move, and moving the dotted family
@@ -3029,11 +3031,6 @@ def nest_numbered_under_parent(
             parent = p
             break
         if parent is None or d.level > parent.level:
-            continue
-        # A heading the outline anchor placed through its series sat above
-        # this parent until nest_dotted_under_clauses pushed the parent
-        # down: the push must not turn into a re-nest of the pinned heading.
-        if d.outline_anchored and "nest_under_clause" in parent.rule_trail:
             continue
         _shift_subtree_unlocked(decisions, i, d.level, parent.level + 1 - d.level)
         d.note("nest_under_parent")

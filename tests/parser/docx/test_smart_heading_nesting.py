@@ -70,12 +70,6 @@ def _series_pinned(idx, text, level, **kw):
     return d
 
 
-def _title(idx, text):
-    d = _d(idx, text, 0, plain=True)
-    d.is_title_block = True
-    return d
-
-
 # ---------------------------------------------------------------------------
 # nest_dotted_under_clauses
 # ---------------------------------------------------------------------------
@@ -173,6 +167,17 @@ def _title(idx, text):
             [2, 1, 2, 1, 2, 1],
             id="foreign-number-refutes",
         ),
+        # So does a clause number that does not rise: a restart.
+        pytest.param(
+            [
+                (_d, "Article 1 Intro", 2, {}),
+                (_d, "1.1.1 Item", 2, {}),
+                (_d, "Article 1 Other", 2, {}),
+                (_d, "1.1 Item", 2, {}),
+            ],
+            [2, 2, 2, 2],
+            id="repeated-clause-number",
+        ),
         # So does a dotted heading in front of the first clause: there the
         # dotted sections hold the clauses, not the reverse.
         pytest.param(
@@ -201,7 +206,7 @@ def _title(idx, text):
             id="nested-member-keeps-outer-holder",
         ),
         # A heading shallower than the clause closes it: the dotted heading
-        # after it is not the clause's.
+        # after it is not the clause's, and as an orphan refutes the series.
         pytest.param(
             [
                 (_d, "Article 1 Scope", 2, {}),
@@ -211,7 +216,7 @@ def _title(idx, text):
                 (_d, "Final provisions", 1, {"plain": True}),
                 (_d, "2.2 Late item", 1, {}),
             ],
-            [2, 3, 2, 3, 1, 1],
+            [2, 1, 2, 1, 1, 1],
             id="shallower-heading-closes-clause",
         ),
         # So does a heading an outline put level with the clause; an
@@ -225,22 +230,8 @@ def _title(idx, text):
                 (_d, "Overview", 2, {"plain": True, "outline": 1}),
                 (_d, "2.2 Late item", 2, {}),
             ],
-            [2, 3, 2, 3, 2, 2],
+            [2, 2, 2, 2, 2, 2],
             id="outlined-peer-closes-clause",
-        ),
-        # A title block ends the clause's scope: what follows it is another
-        # document's numbering.
-        pytest.param(
-            [
-                (_d, "第1条 总则", 2, {}),
-                (_d, "1.1 范围", 1, {}),
-                (_d, "第2条 要求", 2, {}),
-                (_d, "2.1 基本要求", 1, {}),
-                (_title, "附件", None, {}),
-                (_d, "5.1 另一文档", 1, {}),
-            ],
-            [2, 3, 2, 3, 0, 1],
-            id="title-block-ends-scope",
         ),
         # A family already below its clause is left alone, and one with a
         # member pinned by an outline, its own (2.1) or its series' (4.1),
@@ -264,14 +255,13 @@ def _title(idx, text):
 )
 def test_nest_dotted_under_clauses(rows, expected) -> None:
     ds = [
-        build(i, text, **kw) if build is _title else build(i, text, level, **kw)
-        for i, (build, text, level, kw) in enumerate(rows)
+        build(i, text, level, **kw) for i, (build, text, level, kw) in enumerate(rows)
     ]
     warnings: dict = {}
     nest_dotted_under_clauses(ds, warnings=warnings)
     assert [d.level for d in ds] == expected
     moved = sum("nest_under_clause" in d.rule_trail for d in ds)
-    before = [0 if build is _title else level for build, _t, level, _k in rows]
+    before = [level for _build, _t, level, _k in rows]
     assert moved == sum(a != b for a, b in zip(before, expected))
     assert bool(warnings.get("smart_nest_under_clause")) == bool(moved)
 
@@ -317,32 +307,6 @@ def test_iv_outlined_ennum_is_not_touched() -> None:
     nest_numbered_under_parent(ds)
     assert ds[1].level == 7
     assert ds[1].rule_trail == []
-
-
-@pytest.mark.parametrize(
-    ("build", "pushed", "level"),
-    [
-        # Placed by its series' outline and only overtaken because the
-        # dotted heading before it was pushed below its clause: it stays.
-        pytest.param(_series_pinned, True, 3, id="series-anchored-after-push"),
-        # Either fact alone leaves the ordinary re-nest in force.
-        pytest.param(_series_pinned, False, 5, id="series-anchored-only"),
-        pytest.param(_d, True, 5, id="pushed-only"),
-    ],
-)
-def test_iv_b_series_anchored_clause_not_nested_under_pushed_family(
-    build, pushed, level
-) -> None:
-    # Not foldable into test_iv: that one needs no preceding pushed heading.
-    ds = [
-        _d(0, "Article 1 Scope", 3, outline=2),
-        _d(1, "1.1.1 Item", 4),
-        build(2, "Article 1 Terms", 3),
-    ]
-    if pushed:
-        ds[1].note("nest_under_clause")
-    nest_numbered_under_parent(ds)
-    assert ds[2].level == level
 
 
 def test_v_locked_descendant_not_dragged() -> None:
