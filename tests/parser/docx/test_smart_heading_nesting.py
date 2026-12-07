@@ -105,22 +105,23 @@ def _title(idx, text):
             [2, 3, 2, 1, 4, 2, 3, 3, 2, 3, 2],
             id="pushed-below-clause",
         ),
-        # An outlined clause keeps its level. A scope moves whole or not
-        # at all: one holding a heading that an outline pinned, through its
-        # series (a)) or its own (Own), stays as it is.
+        # An outlined clause keeps its level. A scope holding a heading
+        # that an outline pinned stays as it is, whether the pin sits in
+        # front of the dotted family (a), through its series) or below it
+        # (Own, by its own outline).
         pytest.param(
             [
                 (_d, "Article 1 Scope", 1, {"outline": 0}),
+                (_series_pinned, "a) Sub-item", 2, {}),
                 (_d, "1.1 Item", 1, {}),
-                (_series_pinned, "a) Sub-item", 4, {}),
-                (_d, "Sibling", 3, {"plain": True}),
                 (_d, "Article 2 Terms", 1, {"outline": 0}),
                 (_d, "2.1 Item", 1, {}),
+                (_body, "A demoted outlined paragraph is no pin.", 2, {"outline": 1}),
                 (_d, "Article 3 More", 1, {"outline": 0}),
                 (_d, "3.1 Item", 1, {}),
                 (_d, "Own", 2, {"plain": True, "outline": 1}),
             ],
-            [1, 1, 4, 3, 1, 2, 1, 1, 2],
+            [1, 2, 1, 1, 2, 2, 1, 1, 2],
             id="outlined-clause",
         ),
         # A parent class backfill absorbed and the outline anchor flattened.

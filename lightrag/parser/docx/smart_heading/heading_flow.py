@@ -2832,9 +2832,9 @@ def nest_dotted_under_clauses(
 
     The parent stays where the earlier passes put it, so its place under a
     chapter or an unnumbered outlined heading is untouched; only the dotted
-    family in its scope moves, with whatever it holds, whole or not at all:
-    when the family or a heading it holds is pinned by a physical outline,
-    its own or one its series was anchored to, that scope is left alone.
+    family in its scope moves, with whatever it holds. A scope holding a
+    heading pinned by a physical outline, its own or one its series was
+    anchored to, is left alone, wherever in the scope that heading sits.
 
     Accepted residues: the level the size bands gave the clause is kept, so
     Chapter / Article / 1.1 of one size come out as 1 / 3 / 4 with level 2
@@ -2914,6 +2914,11 @@ def nest_dotted_under_clauses(
         if refuted or len(scopes) < 2:
             continue
         for start, family, end in scopes:
+            # A pinned heading cannot move, and moving the dotted family
+            # past it, in front of it or around it, would re-parent one of
+            # the two: a scope holding one is left as it is.
+            if any(d.is_heading and is_pinned(d) for d in decisions[start + 1 : end]):
+                continue
             top = min(decisions[k].level for k in family)
             delta = decisions[start].level + 1 - top
             if delta <= 0:
@@ -2922,7 +2927,6 @@ def nest_dotted_under_clauses(
             # ``holder``: the level of the shallowest family member whose
             # subtree the walk is in; None once a heading closed it.
             holder: int | None = None
-            moving: list[HeadingDecision] = []
             for k in range(family[0], end):
                 d = decisions[k]
                 if not d.is_heading or d.level is None:
@@ -2932,13 +2936,6 @@ def nest_dotted_under_clauses(
                 elif holder is None or d.level <= holder:
                     holder = None
                     continue
-                moving.append(d)
-            # A pinned heading cannot move, and moving the rest around it
-            # would re-parent its neighbours: the scope moves whole or not
-            # at all.
-            if any(is_pinned(d) for d in moving):
-                continue
-            for d in moving:
                 d.level += delta
                 d.note("nest_under_clause")
             if warnings is not None:
