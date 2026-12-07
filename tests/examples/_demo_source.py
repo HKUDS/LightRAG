@@ -14,7 +14,14 @@ def load_demo_definition(demo: str, name: str, namespace: dict):
     own. ``namespace`` must stub every global the definition reads.
     """
     path = EXAMPLES_DIR / demo
-    tree = ast.parse(path.read_text(encoding="utf-8"))
+    return load_source_definition(
+        path.read_text(encoding="utf-8"), str(path), name, namespace
+    )
+
+
+def load_source_definition(source: str, filename: str, name: str, namespace: dict):
+    """Execute only the top-level definition ``name`` of ``source``."""
+    tree = ast.parse(source)
     node = next(
         node
         for node in tree.body
@@ -22,7 +29,7 @@ def load_demo_definition(demo: str, name: str, namespace: dict):
         and node.name == name
     )
     exec(  # noqa: S102 - trusted repository source, see the docstring
-        compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"),
+        compile(ast.Module(body=[node], type_ignores=[]), filename, "exec"),
         namespace,
     )
     return namespace[name]
