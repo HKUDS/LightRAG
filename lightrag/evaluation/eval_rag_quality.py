@@ -530,7 +530,9 @@ class RAGEvaluator:
         matched_expected = [
             expected
             for expected in expected_sources
-            if any(_source_key_matches(expected, actual) for actual in retrieved_sources)
+            if any(
+                _source_key_matches(expected, actual) for actual in retrieved_sources
+            )
         ]
         coverage: Dict[str, Any] = {
             "expected_sources": expected_sources,
@@ -1031,7 +1033,9 @@ class RAGEvaluator:
             logger.info("%s", "=" * 115)
             logger.info("📄 SOURCE-DOCUMENT COVERAGE")
             logger.info("%s", "=" * 115)
-            logger.info("%-4s | %-50s | %6s | %10s", "#", "Question", "Recall", "All Hit")
+            logger.info(
+                "%-4s | %-50s | %6s | %10s", "#", "Question", "Recall", "All Hit"
+            )
             logger.info("%s", "-" * 115)
             for result in coverage_results:
                 coverage = result["source_coverage"]
@@ -1226,9 +1230,7 @@ class RAGEvaluator:
             average_recall = coverage_stats["average_document_recall"]
             logger.info(
                 "Average Document Recall:   %s",
-                "N/A"
-                if average_recall is None
-                else f"{average_recall:.4f}",
+                "N/A" if average_recall is None else f"{average_recall:.4f}",
             )
             logger.info(
                 "All Required Docs Hit:     %.2f%%",
