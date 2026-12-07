@@ -570,6 +570,7 @@ LightRAG 在农业、计算机科学、法律和混合等领域均显著优于 N
 | [LightRAG-API-Server-zh.md](./docs/LightRAG-API-Server-zh.md) | 服务器完整指南：启动、配置、认证、REST 接口与 WebUI 使用 |
 | [UserDefinedUI-zh.md](./docs/UserDefinedUI-zh.md) | 按语言替换欢迎页、登录页文字、用户协议、查询空状态、版权行和品牌 Logo（`UI_TEMPLATES_DIR`） |
 | [ClientCLI.md](./docs/ClientCLI.md) | 面向运行中服务器的 `lightrag` 命令和 `lightrag_cli` REST 客户端：安装、命令、JSON 输出与退出码 |
+| [MCPServer.md](./docs/MCPServer.md) | 面向没有 shell 的 MCP 宿主的可选 stdio 适配器 `lightrag-mcp`（`lightrag-cli[mcp]`）：安装、工具、需显式开启的写入工具与配置 |
 
 **文档处理**
 

@@ -59,6 +59,21 @@ def test_client_enums_match_server_models(monkeypatch):
     )
     assert set(SORT_DIRECTIONS) == server_sort_directions
 
+    # Keep MCP tool Literal types in lockstep with lightrag_cli.client constants.
+    from lightrag_cli.mcp_server import (
+        DocStatusValue,
+        QueryMode,
+        RetrieveMode,
+        SortDirection,
+        SortField,
+    )
+
+    assert set(get_args(QueryMode)) == set(QUERY_MODES)
+    assert set(get_args(RetrieveMode)) == set(RETRIEVE_MODES)
+    assert set(get_args(DocStatusValue)) == set(DOC_STATUSES)
+    assert set(get_args(SortField)) == set(SORT_FIELDS)
+    assert set(get_args(SortDirection)) == set(SORT_DIRECTIONS)
+
 
 def test_cli_version_matches_core_version():
     """lightrag-cli is released in lockstep with lightrag-hku, which pins it exactly."""
@@ -84,8 +99,9 @@ def test_client_runtime_does_not_import_lightrag_or_fastapi():
         "import lightrag_cli; "
         "import lightrag_cli.cli; "
         "forbidden = [m for m in sys.modules if m == 'fastapi' or m.startswith('fastapi.') "
-        "or m == 'lightrag' or m.startswith('lightrag.')]; "
-        "assert not forbidden, f'Unexpected server imports: {forbidden}'"
+        "or m == 'lightrag' or m.startswith('lightrag.') "
+        "or m == 'mcp' or m.startswith('mcp.')]; "
+        "assert not forbidden, f'Unexpected server/MCP imports: {forbidden}'"
     )
     proc = subprocess.run(
         [sys.executable, "-c", probe],
