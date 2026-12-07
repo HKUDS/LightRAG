@@ -311,23 +311,29 @@ def _is_reference_heading(heading: str, prefixes: Sequence[str]) -> bool:
 
     ASCII prefixes (``References``/``Bibliography``) match case-insensitively at
     a word boundary, so ``Referenced work`` does NOT match.  Non-ASCII prefixes
-    (the Chinese ``参考文献``) match as a plain prefix — CJK has no word boundary,
-    so ``参考文献列表`` still matches.
+    (the Chinese ``参考文献``, the Korean ``참고문헌``) match as a plain prefix —
+    CJK has no word boundary, so ``参考文献列表`` still matches — with spaces
+    ignored on both sides, so a letter-spaced title (``참 고 문 헌``,
+    ``参 考 文 献``) matches too.
     """
     low = (heading or "").strip().casefold()
     if not low:
         return False
+    unspaced = "".join(low.split())
     for prefix in prefixes:
         pref = (prefix or "").strip()
         if not pref:
             continue
         pl = pref.casefold()
+        if not pref.isascii():
+            if unspaced.startswith("".join(pl.split())):
+                return True
+            continue
         if not low.startswith(pl):
             continue
-        if pref.isascii():
-            rest = low[len(pl) :]
-            if rest and rest[0].isalnum():
-                continue  # e.g. "Referenced" — not a standalone word
+        rest = low[len(pl) :]
+        if rest and rest[0].isalnum():
+            continue  # e.g. "Referenced work" — not a standalone word
         return True
     return False
 

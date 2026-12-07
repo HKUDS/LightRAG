@@ -85,6 +85,11 @@ def _all_content(chunks: list[dict]) -> str:
         ("Bibliography", True),
         ("References [1-50]", True),  # word boundary: next char is non-alnum
         ("参考文献列表", True),  # CJK: plain prefix, no word boundary
+        ("参 考 文 献", True),  # CJK: letter-spaced title, spaces ignored
+        ("참고문헌", True),  # Korean
+        ("참 고 문 헌", True),  # Korean letter-spaced title
+        ("참고 문헌 목록", True),
+        ("참고자료", False),  # reference material, not a bibliography
         ("Referenced work", False),  # ASCII word boundary excludes this
         ("", False),
     ],
