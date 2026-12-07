@@ -581,19 +581,20 @@ def test_provenance_is_none_when_nothing_renders() -> None:
             ("CnChapter", 10),
             id="unit-bearing",
         ),
-        # A compound label with any non-decimal placeholder shadows every
-        # placeholder in decimal: it cannot collide with its parent, and
-        # Word's 1.나 / 1.b / 一.2 otherwise read as the parent's leading
-        # token.
+        # Only shadowed placeholders change: a leading letter keeps its text,
+        # because 2.10 would rank above a parent labelled b.
         pytest.param(
             ("lowerLetter", "koreanDigital"),
             (2, 10),
             "%1.%2",
             "b.일영",
-            "2.10",
-            ("MultiLevelNum", None),
-            id="compound-letter-parent",
+            "b.10",
+            ("EnAlpha", 2),
+            id="leading-token-not-shadowed",
         ),
+        # A compound label that leads with a number shadows every
+        # placeholder in decimal: it cannot collide with its parent, and
+        # Word's 1.나 / 1.b otherwise read as the parent's own label.
         pytest.param(
             ("decimal", "ganada"),
             (1, 2),
@@ -613,13 +614,13 @@ def test_provenance_is_none_when_nothing_renders() -> None:
             id="compound-latin-letter-child",
         ),
         pytest.param(
-            ("chineseCounting", "decimal"),
+            ("koreanDigital", "lowerLetter"),
             (1, 2),
             "%1.%2",
-            "一.2",
+            "일.b",
             "1.2",
             ("MultiLevelNum", None),
-            id="compound-counting-parent",
+            id="compound-shadowed-number-parent",
         ),
         # A hidden level renders empty in the shadow as in Word's label.
         pytest.param(
@@ -717,7 +718,7 @@ def test_shadow_label_classifies_like_the_decimal_fallback(
     smart pass's rendering beside it: decimal for SHADOW_DECIMAL_FORMATS
     across every template shape, lowerLetter for a dotted
     SHADOW_LETTER_FORMATS label only, and decimal for every placeholder of a
-    compound label with any non-decimal one. The carried numFmt stays the
+    compound label that leads with a number and has any non-decimal one. The carried numFmt stays the
     label's own, as it was when these rendered decimal."""
     last = len(fmts) - 1
     levels = {

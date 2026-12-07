@@ -267,9 +267,9 @@ class NumberingResolver:
         self.last_label_format: str | None = None
         # The label as smart heading reads it: SHADOW_DECIMAL_FORMATS
         # placeholders in decimal, a dotted SHADOW_LETTER_FORMATS label in
-        # lowerLetter, and a compound label with any non-decimal placeholder
-        # all in decimal. None when no placeholder was shadowed. Reset with
-        # last_label_format.
+        # lowerLetter, and a compound label that leads with a number and has
+        # any non-decimal placeholder all in decimal. None when no
+        # placeholder was shadowed. Reset with last_label_format.
         self.last_shadow_label: str | None = None
         # (abstractNumId, level) of the placeholder a SHADOW_LETTER_FORMATS
         # shadow rendered, None for any other label: which list level the
@@ -799,6 +799,8 @@ class NumberingResolver:
             # (earlier substitutions shift offsets in `result`).
             leading_fmt: str | None = None
             leading_pos: int | None = None
+            # Whether the smart pass reads that leading token as a number.
+            leading_decimal = False
 
             for i in range(ilvl + 1):
                 if levels.get(i, {}).get("hidden"):
@@ -828,6 +830,10 @@ class NumberingResolver:
                     ):
                         leading_pos = pos
                         leading_fmt = num_fmt
+                        leading_decimal = (
+                            formatted == str(count)
+                            or num_fmt in self.SHADOW_DECIMAL_FORMATS
+                        )
                     if num_fmt in self.SHADOW_DECIMAL_FORMATS and pos != -1:
                         shadowed = True
                         shadow = shadow.replace(placeholder, str(count))
@@ -852,16 +858,21 @@ class NumberingResolver:
                         rendered_template = rendered_template.replace(placeholder, "")
 
             # A dotted compound label (two or more rendered placeholders
-            # joined by ".") with any non-decimal one is shadowed all in
-            # decimal: 1.가 / 1.a / 一.2 / I.1 then read as multi-level
-            # numbers instead of as their leading token, which takes them
-            # for the parent level's own label. A compound cannot collide
-            # with its parent, so decimal is safe for letters too. Other
-            # joiners stay as they are: 一、一 or A 1 in decimal would read
-            # as a single number, the parent's count.
+            # joined by ".") that leads with a number and has any
+            # non-decimal placeholder is shadowed all in decimal: 1.가 / 1.a
+            # / 1.A.b then read as multi-level numbers, like 1.1 under the
+            # same parent, instead of as a label of their own class. A
+            # compound cannot collide with its parent, so decimal is safe
+            # for letters too. A compound that leads with a letter or a
+            # numeral word (A.1, 가.1, I.1, 一.2) stays as it is: its
+            # parent's own label is no number, so a decimal child would
+            # rank above it. Other joiners stay as they are too: 一、一 or
+            # A 1 in decimal would read as a single number, the parent's
+            # count.
             if (
                 rendered >= 2
                 and non_decimal
+                and leading_decimal
                 and _DOTTED_COMPOUND_TEMPLATE.fullmatch(rendered_template)
             ):
                 shadowed = True
