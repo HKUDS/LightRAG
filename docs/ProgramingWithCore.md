@@ -25,6 +25,7 @@ async def main():
             embedding_func=openai_embed,
             llm_model_func=gpt_4o_mini_complete,
         )
+        # REQUIRED: initialize the storage backends before any other call
         await rag.initialize_storages()
         await rag.ainsert("Your text")
 
