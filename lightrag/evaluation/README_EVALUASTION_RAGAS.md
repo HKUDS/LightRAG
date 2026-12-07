@@ -316,6 +316,44 @@ EVAL_LLM_TIMEOUT=180     # 3-minute timeout per request
 }
 ```
 
+**Optional source-document coverage:**
+
+When a question has known supporting documents, add `expected_sources` with
+the reference file paths used by the API (`references[].file_path`). The
+evaluator keeps the existing flattened `contexts` for RAGAS and also reports
+per-document coverage from the grouped references:
+
+```json
+{
+  "test_cases": [
+    {
+      "question": "Which two components are required?",
+      "ground_truth": "The two components are ...",
+      "expected_sources": ["docs/A.md", "docs/B.md"],
+      "source_judgments_exhaustive": true
+    }
+  ]
+}
+```
+
+- `document_recall` is the fraction of distinct expected documents that were
+  retrieved. Repeated chunks or references from the same document count once.
+- `all_required_documents_hit` is true only when every expected document was
+  retrieved.
+- `document_precision` is reported only when `source_judgments_exhaustive` is
+  true, because it is meaningful only when the expected list names every
+  relevant document.
+- A missing `expected_sources` field means no judgment: the case keeps its
+  legacy output and contributes nothing to coverage averages. An explicitly
+  empty list means no document is required; recall is `null` (undefined) and
+  `all_required_documents_hit` is true.
+- Relative and absolute paths are compared after separator/`.` normalization.
+  The check uses only the supplied judgments and never infers relevance from
+  filenames or asks an LLM to label documents.
+
+Coverage fields are written to the JSON results; the CSV gets the three
+coverage columns only when at least one case has judgments.
+
 ---
 
 ## 📊 Interpreting Results

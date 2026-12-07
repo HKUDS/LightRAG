@@ -305,3 +305,291 @@ async def test_run_completes_and_writes_valid_json_when_metrics_are_nan(
     assert [
         name for name, value in returned_metrics.items() if module._is_nan(value)
     ] == [name for name, value in written_metrics.items() if value is None]
+
+
+# --- Optional source-document coverage -------------------------------------
+
+
+def _reference(file_path, *chunks, reference_id="1"):
+    return {
+        "reference_id": reference_id,
+        "file_path": file_path,
+        "content": list(chunks),
+    }
+
+
+def _api_payload(*references, answer="an answer"):
+    return {"response": answer, "references": list(references)}
+
+
+class _FakeApiResponse:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return self._payload
+
+
+class _FakeApiClient:
+    def __init__(self, payload):
+        self.payload = payload
+        self.requests = []
+
+    async def post(self, url, json=None, headers=None):
+        self.requests.append({"url": url, "json": json, "headers": headers})
+        return _FakeApiResponse(self.payload)
+
+
+async def _evaluate_with_api(monkeypatch, test_case, payload, scores=None):
+    """Run one case through the real API-response handling in the module."""
+
+    scores = scores or dict.fromkeys(_METRIC_COLUMNS, 0.8)
+
+    class _FakeResults:
+        def to_pandas(self):
+            return pd.DataFrame([{name: scores[name] for name in _METRIC_COLUMNS}])
+
+    _patch_ragas_stack(monkeypatch, lambda **kwargs: _FakeResults())
+
+    evaluator = object.__new__(RAGEvaluator)
+    evaluator.eval_llm = None
+    evaluator.eval_embeddings = None
+    evaluator.rag_api_url = "http://lightrag.test"
+    client = _FakeApiClient(payload)
+
+    position_pool = asyncio.Queue()
+    position_pool.put_nowait(0)
+    result = await evaluator.evaluate_single_case(
+        1,
+        test_case,
+        asyncio.Semaphore(1),
+        asyncio.Semaphore(1),
+        client,
+        {"completed": 0},
+        position_pool,
+        asyncio.Lock(),
+    )
+    return result, client
+
+
+async def test_generate_rag_response_preserves_reference_identities_and_contexts():
+    evaluator = object.__new__(RAGEvaluator)
+    evaluator.rag_api_url = "http://lightrag.test"
+    payload = _api_payload(
+        _reference("docs/A.md", "a1", "a2", reference_id="1"),
+        _reference("docs/C.md", "c1", reference_id="2"),
+    )
+
+    response = await evaluator.generate_rag_response("q", _FakeApiClient(payload))
+
+    assert response["contexts"] == ["a1", "a2", "c1"]
+    assert [
+        (reference["source"], reference["reference_id"], reference["content"])
+        for reference in response["references"]
+    ] == [
+        ("docs/A.md", "1", ["a1", "a2"]),
+        ("docs/C.md", "2", ["c1"]),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("references", "expected_sources", "retrieved_sources", "recall", "all_hit"),
+    [
+        pytest.param(
+            [_reference("A", "a1", "a2"), _reference("C", "c1")],
+            ["A", "B"],
+            ["A", "C"],
+            0.5,
+            False,
+            id="missing_one_required_document",
+        ),
+        pytest.param(
+            [_reference("A", "a1"), _reference("B", "b1")],
+            ["A", "B"],
+            ["A", "B"],
+            1.0,
+            True,
+            id="all_required_documents_present",
+        ),
+        pytest.param(
+            [],
+            ["A", "B"],
+            [],
+            0.0,
+            False,
+            id="no_references",
+        ),
+    ],
+)
+async def test_source_coverage_counts_distinct_documents(
+    monkeypatch,
+    references,
+    expected_sources,
+    retrieved_sources,
+    recall,
+    all_hit,
+):
+    result, _ = await _evaluate_with_api(
+        monkeypatch,
+        {
+            "question": "q",
+            "ground_truth": "gt",
+            "expected_sources": expected_sources,
+        },
+        _api_payload(*references),
+    )
+
+    coverage = result["source_coverage"]
+    assert coverage["expected_sources"] == expected_sources
+    assert coverage["retrieved_sources"] == retrieved_sources
+    assert coverage["document_recall"] == recall
+    assert coverage["all_required_documents_hit"] is all_hit
+
+
+async def test_source_coverage_deduplicates_repeated_references(monkeypatch):
+    result, _ = await _evaluate_with_api(
+        monkeypatch,
+        {"question": "q", "ground_truth": "gt", "expected_sources": ["A"]},
+        _api_payload(
+            _reference("A", "a1", reference_id="1"),
+            _reference("A", "a2", reference_id="1"),
+            _reference("A", "a3", reference_id="2"),
+        ),
+    )
+
+    coverage = result["source_coverage"]
+    assert coverage["retrieved_sources"] == ["A"]
+    assert coverage["document_recall"] == 1.0
+    assert coverage["all_required_documents_hit"] is True
+
+
+async def test_source_coverage_normalizes_reference_paths(monkeypatch):
+    result, _ = await _evaluate_with_api(
+        monkeypatch,
+        {
+            "question": "q",
+            "ground_truth": "gt",
+            "expected_sources": ["./docs/A.md", "docs\\B.md"],
+        },
+        _api_payload(
+            _reference("/root/docs/A.md", "a1"),
+            _reference("docs\\B.md", "b1"),
+        ),
+    )
+
+    coverage = result["source_coverage"]
+    assert coverage["expected_sources"] == ["docs/A.md", "docs/B.md"]
+    assert coverage["retrieved_sources"] == ["root/docs/A.md", "docs/B.md"]
+    assert coverage["document_recall"] == 1.0
+    assert coverage["all_required_documents_hit"] is True
+
+
+async def test_source_coverage_absent_judgments_leave_legacy_results_unchanged(
+    monkeypatch,
+):
+    result, _ = await _evaluate_with_api(
+        monkeypatch,
+        {"question": "q", "ground_truth": "gt"},
+        _api_payload(_reference("A", "a1")),
+    )
+
+    assert "source_coverage" not in result
+    assert result["metrics"] == {
+        "faithfulness": 0.8,
+        "answer_relevance": 0.8,
+        "context_recall": 0.8,
+        "context_precision": 0.8,
+    }
+
+
+async def test_source_coverage_distinguishes_explicit_empty_judgments(monkeypatch):
+    test_case = {"question": "q", "ground_truth": "gt", "expected_sources": []}
+
+    result, _ = await _evaluate_with_api(
+        monkeypatch, test_case, _api_payload(_reference("A", "a1"))
+    )
+
+    coverage = result["source_coverage"]
+    assert coverage["expected_sources"] == []
+    assert coverage["retrieved_sources"] == ["A"]
+    assert coverage["document_recall"] is None
+    assert coverage["all_required_documents_hit"] is True
+
+
+@pytest.mark.parametrize(
+    ("exhaustive", "expected_precision"),
+    [
+        pytest.param(True, 0.5, id="exhaustive_judgments"),
+        pytest.param(False, None, id="non_exhaustive_judgments"),
+    ],
+)
+async def test_source_coverage_reports_precision_only_with_exhaustive_judgments(
+    monkeypatch, exhaustive, expected_precision
+):
+    result, _ = await _evaluate_with_api(
+        monkeypatch,
+        {
+            "question": "q",
+            "ground_truth": "gt",
+            "expected_sources": ["A", "B"],
+            "source_judgments_exhaustive": exhaustive,
+        },
+        _api_payload(
+            _reference("A", "a1", "a2"),
+            _reference("C", "c1"),
+        ),
+    )
+
+    coverage = result["source_coverage"]
+    if expected_precision is None:
+        assert "document_precision" not in coverage
+    else:
+        assert coverage["document_precision"] == expected_precision
+
+
+def test_benchmark_stats_aggregate_source_coverage_only_for_judged_cases():
+    evaluator = object.__new__(RAGEvaluator)
+    metrics = {
+        "faithfulness": 0.8,
+        "answer_relevance": 0.8,
+        "context_recall": 0.8,
+        "context_precision": 0.8,
+    }
+    judged = {
+        "metrics": metrics,
+        "ragas_score": 0.8,
+        "source_coverage": {
+            "expected_sources": ["A", "B"],
+            "retrieved_sources": ["A", "C"],
+            "document_recall": 0.5,
+            "all_required_documents_hit": False,
+        },
+    }
+    unjudged = {
+        "metrics": metrics,
+        "ragas_score": 0.8,
+    }
+
+    stats = evaluator._calculate_benchmark_stats([judged, unjudged])
+
+    assert stats["source_coverage"] == {
+        "judged_tests": 1,
+        "average_document_recall": 0.5,
+        "all_required_documents_hit_rate": 0.0,
+    }
+    assert "source_coverage" not in evaluator._calculate_benchmark_stats([unjudged])
+
+
+async def test_generate_rag_response_handles_missing_references_field():
+    evaluator = object.__new__(RAGEvaluator)
+    evaluator.rag_api_url = "http://lightrag.test"
+
+    response = await evaluator.generate_rag_response(
+        "q", _FakeApiClient({"response": "an answer"})
+    )
+
+    assert response["contexts"] == []
+    assert response["references"] == []
