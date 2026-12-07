@@ -683,10 +683,30 @@ class TestKVStorage:
             mock_client.count.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("reported", ["request", "item"])
     async def test_read_missing_index_demotes_readiness(
-        self, global_config, embed_func, mock_client
+        self, global_config, embed_func, mock_client, reported
     ):
-        mock_client.mget = AsyncMock(side_effect=_missing_index_error())
+        """``item``: an index another worker dropped is reported per mget item
+        (HTTP 200), not as a request error; it must take the same branch, or
+        every read on this worker raises until it restarts."""
+        if reported == "request":
+            mock_client.mget = AsyncMock(side_effect=_missing_index_error())
+        else:
+            mock_client.mget = AsyncMock(
+                return_value={
+                    "docs": [
+                        {
+                            "_index": "kv",
+                            "_id": "doc1",
+                            "error": {
+                                "type": "index_not_found_exception",
+                                "reason": "no such index [kv]",
+                            },
+                        }
+                    ]
+                }
+            )
         with patch.object(ClientManager, "get_client", return_value=mock_client):
             s = self._make(global_config, embed_func)
             await s.initialize()
