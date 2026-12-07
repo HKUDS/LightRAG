@@ -81,13 +81,13 @@ def _series_pinned(idx, text, level, **kw):
         # The family moves below its clause with what it holds (小标题);
         # a heading that closes the family's subtree (附注, 说明) stays, and
         # so does the clause. Demoted paragraphs are neither clauses nor
-        # dotted headings.
+        # dotted headings, and an outline on one pins nothing.
         pytest.param(
             [
                 (_d, "第1条 总则", 2, {}),
                 (_d, "1.1 范围", 2, {}),
                 (_body, "第9条规定的情形；", 2, {}),
-                (_body, "7.1 正文段落。", 1, {}),
+                (_body, "7.1 正文段落。", 1, {"outline": 0}),
                 (_d, "小标题", 3, {"plain": True}),
                 (_d, "附注", 2, {"plain": True}),
                 (_d, "说明", 3, {"plain": True}),
@@ -99,10 +99,9 @@ def _series_pinned(idx, text, level, **kw):
             [2, 3, 2, 1, 4, 2, 3, 3, 2, 3, 2],
             id="pushed-below-clause",
         ),
-        # An outlined clause keeps its level. A scope holding a heading
-        # that an outline pinned stays as it is, whether the pin sits in
-        # front of the dotted family (a), through its series) or below it
-        # (Own, by its own outline).
+        # A heading pinned through its series (a)) inside one scope leaves
+        # the whole series as it is, the scope without a pin (Article 2)
+        # included. The outlines on the clauses themselves are in no scope.
         pytest.param(
             [
                 (_d, "Article 1 Scope", 1, {"outline": 0}),
@@ -110,13 +109,21 @@ def _series_pinned(idx, text, level, **kw):
                 (_d, "1.1 Item", 1, {}),
                 (_d, "Article 2 Terms", 1, {"outline": 0}),
                 (_d, "2.1 Item", 1, {}),
-                (_body, "A demoted outlined paragraph is no pin.", 2, {"outline": 1}),
-                (_d, "Article 3 More", 1, {"outline": 0}),
-                (_d, "3.1 Item", 1, {}),
-                (_d, "Own", 2, {"plain": True, "outline": 1}),
             ],
-            [1, 2, 1, 1, 2, 2, 1, 1, 2],
-            id="outlined-clause",
+            [1, 2, 1, 1, 1],
+            id="series-pin-in-one-scope",
+        ),
+        # So does one pinned by its own outline, below the dotted family.
+        pytest.param(
+            [
+                (_d, "Article 1 Scope", 2, {}),
+                (_d, "1.1 Item", 2, {}),
+                (_d, "Article 2 Terms", 2, {}),
+                (_d, "2.1 Item", 2, {}),
+                (_d, "Own", 3, {"plain": True, "outline": 2}),
+            ],
+            [2, 2, 2, 2, 3],
+            id="own-outline-pin-in-one-scope",
         ),
         # A parent class backfill absorbed and the outline anchor flattened.
         pytest.param(
@@ -193,16 +200,18 @@ def _series_pinned(idx, text, level, **kw):
         ),
         # A deeper family member does not hide the outer one: a heading
         # below 1.1 but above 1.1.1 still travels with 1.1.
+        # So does one shallower than the clause (小标题 at 2 under a level-3
+        # clause): it is 1.1's, and does not close the clause.
         pytest.param(
             [
-                (_d, "第1条 总则", 2, {}),
+                (_d, "第1条 总则", 3, {}),
                 (_d, "1.1 范围", 1, {}),
                 (_d, "1.1.1 细则", 4, {}),
-                (_d, "小标题", 3, {"plain": True}),
-                (_d, "第2条 要求", 2, {}),
+                (_d, "小标题", 2, {"plain": True}),
+                (_d, "第2条 要求", 3, {}),
                 (_d, "2.1 基本要求", 1, {}),
             ],
-            [2, 3, 6, 5, 2, 3],
+            [3, 4, 7, 5, 3, 4],
             id="nested-member-keeps-outer-holder",
         ),
         # A heading shallower than the clause closes it: the dotted heading
@@ -233,23 +242,16 @@ def _series_pinned(idx, text, level, **kw):
             [2, 2, 2, 2, 2, 2],
             id="outlined-peer-closes-clause",
         ),
-        # A family already below its clause is left alone, and one with a
-        # member pinned by an outline, its own (2.1) or its series' (4.1),
-        # is not moved at all.
+        # A family already below its clause is left alone.
         pytest.param(
             [
                 (_d, "第1条 总则", 2, {}),
                 (_d, "1.1 范围", 4, {}),
                 (_d, "第2条 要求", 2, {}),
-                (_d, "2.1 基本要求", 2, {"outline": 1}),
-                (_d, "2.2 其他要求", 2, {}),
-                (_d, "第3条 附则", 2, {}),
-                (_d, "3.1 生效", 2, {}),
-                (_d, "第4条 其他", 2, {}),
-                (_series_pinned, "4.1 解释", 1, {}),
+                (_d, "2.1 基本要求", 2, {}),
             ],
-            [2, 4, 2, 2, 2, 2, 3, 2, 1],
-            id="already-below-or-pinned",
+            [2, 4, 2, 3],
+            id="already-below",
         ),
     ],
 )

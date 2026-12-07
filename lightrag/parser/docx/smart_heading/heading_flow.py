@@ -2833,9 +2833,10 @@ def nest_dotted_under_clauses(
 
     The parent stays where the earlier passes put it, so its place under a
     chapter or an unnumbered outlined heading is untouched; only the dotted
-    family in its scope moves, with whatever it holds. A scope holding a
-    heading pinned by a physical outline, its own or one its series was
-    anchored to, is left alone, wherever in the scope that heading sits.
+    family in its scope moves, with whatever it holds. A series is repaired
+    whole or not at all: one scope holding a heading pinned by a physical
+    outline, its own or one its series was anchored to, leaves every scope
+    of the series alone, wherever in the scope that heading sits.
 
     Accepted residues: the level the size bands gave the clause is kept, so
     Chapter / Article / 1.1 of one size come out as 1 / 3 / 4 with level 2
@@ -2886,19 +2887,23 @@ def nest_dotted_under_clauses(
             end = positions[idx + 1] if idx + 1 < len(positions) else len(decisions)
             # The scope also ends where the parent itself is closed: at a
             # non-dotted heading shallower than it (a title block is level
-            # 0), or level with it when an outline put it there.
+            # 0), or level with it when an outline put it there. A heading
+            # below a dotted one (``held``: the shallowest dotted level
+            # since the last heading that closed it) belongs to that
+            # heading and closes nothing.
             parent_level = decisions[start].level
+            held: int | None = None
             for k in range(start + 1, end):
                 d = decisions[k]
-                if (
-                    d.is_heading
-                    and d.level is not None
-                    and not is_dotted(d)
-                    and (
-                        d.level < parent_level
-                        or (d.level == parent_level and is_pinned(d))
-                    )
-                ):
+                if not d.is_heading or d.level is None:
+                    continue
+                if k in dotted:
+                    held = d.level if held is None else min(held, d.level)
+                    continue
+                if held is not None and d.level > held:
+                    continue
+                held = None
+                if d.level < parent_level or (d.level == parent_level and is_pinned(d)):
                     end = k
                     break
             # A scope claims its dotted headings only when every one of
@@ -2915,12 +2920,18 @@ def nest_dotted_under_clauses(
         claimed = {k for _start, family, _end in scopes for k in family}
         if len(scopes) < 2 or dotted - claimed:
             continue
+        # A pinned heading cannot move, and moving the dotted family past
+        # it, in front of it or around it, would re-parent one of the two.
+        # Skipping only that scope would leave the series half repaired,
+        # for the later pass to align its parents around what did move: a
+        # series with a pinned heading in any scope is left as it is.
+        if any(
+            d.is_heading and is_pinned(d)
+            for start, _family, end in scopes
+            for d in decisions[start + 1 : end]
+        ):
+            continue
         for start, family, end in scopes:
-            # A pinned heading cannot move, and moving the dotted family
-            # past it, in front of it or around it, would re-parent one of
-            # the two: a scope holding one is left as it is.
-            if any(d.is_heading and is_pinned(d) for d in decisions[start + 1 : end]):
-                continue
             top = min(decisions[k].level for k in family)
             delta = decisions[start].level + 1 - top
             if delta <= 0:
