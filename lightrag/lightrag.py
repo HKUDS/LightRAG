@@ -806,6 +806,19 @@ def _real_graph_chunk_ids(source_id: Any) -> list[str]:
     ]
 
 
+def _base_never_wrote_graph(status_row: Any) -> bool:
+    """Whether a patched document's base owns nothing in the graph.
+
+    Its ``kg_write_state`` is still ``pre_graph`` (a ``skip_kg`` document), so
+    it has no anchor rows to extend and the patch candidates are its whole
+    candidate set: the union may create them. Left uncreated, a deletion
+    would take the ``pre_graph`` proof and skip the graph, stranding the
+    patch's objects. Accepted residue: the marker is not advanced by the
+    patch, so it misleads a deletion only if these rows are lost later.
+    """
+    return doc_status_kg_write_state(status_row) == KG_WRITE_STATE_PRE_GRAPH
+
+
 def _anchor_row_usable(row: Any, list_key: str) -> bool:
     """The purge proof's test for one recovery anchor row: present, with a list."""
     return isinstance(row, dict) and isinstance(row.get(list_key), list)
@@ -4073,7 +4086,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                             doc_key,
                             candidate_entities,
                             candidate_relations,
-                            allow_create=(mode == "create"),
+                            allow_create=(
+                                mode == "create" or _base_never_wrote_graph(status_row)
+                            ),
                         )
                     if mode == "patch":
                         base_chunks = [
@@ -4481,8 +4496,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         of the candidates, so a write a per-process buffer kept raises
         ``IndexFlushError`` here (see ``_require_tracking_commit_landed``).
 
-        ``allow_create`` is for a create (and its resume) only, whose
-        candidates are the whole document. A patch extends a row only when it
+        ``allow_create`` is for a writer whose candidates are the whole
+        document: a create (and its resume), or a patch of a base that never
+        wrote the graph (``_base_never_wrote_graph``). A patch extends a row only when it
         is usable by the purge proof's own test: built from the patch
         candidates alone, a missing row would read as a complete ``anchors``
         proof, and a deletion would strand the base document's other
@@ -4839,7 +4855,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             # candidate superset; a deletion checks each candidate's sources
             # and leaves one this document does not source alone.
             await self._union_doc_recovery_anchors(
-                doc_id, candidate_entities, candidate_relations, allow_create=False
+                doc_id,
+                candidate_entities,
+                candidate_relations,
+                allow_create=_base_never_wrote_graph(row),
             )
         else:
             await self._prune_doc_recovery_anchors(
