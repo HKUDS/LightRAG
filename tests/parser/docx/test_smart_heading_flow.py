@@ -1941,6 +1941,17 @@ def test_backfill_single_linkage_pair_skipped_with_warning() -> None:
             "CnClause",
             id="clause-member-outlined-apart",
         ),
+        # ... as are two linked members outlined apart from each other ...
+        pytest.param(
+            [
+                ("第1条 总则", 12.0, 1, 0),
+                ("1.1 小节", 12.0, 3),
+                ("第2条 要求", 12.0, 3, 2),
+                ("2.1 又一节", 12.0, 3),
+            ],
+            "CnClause",
+            id="clause-linked-outlined-apart",
+        ),
         # ... or is typed smaller than the smallest of them.
         pytest.param(
             [

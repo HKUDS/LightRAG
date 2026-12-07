@@ -1404,21 +1404,21 @@ def _clause_class_is_uniform(
     members (those whose scope holds matching dotted children).
 
     A clause class is absorbed whole or not at all, because a member left
-    behind or wrongly taken along is mis-nested by the later passes. Each
-    member must be outlined like a linked one, typed at least as large as
-    the smallest of them, and none may read as body text: clause strong-body
+    behind or wrongly taken along is mis-nested by the later passes. All
+    members must share one physical outline level (or all have none), each
+    be typed at least as large as the smallest linked one, and none may read
+    as body text: clause strong-body
     checks run after backfill, and the demotion of a promoted reference
     spreads over its series and the dotted headings below it.
     """
     linked_members = [d for d in members if d.record_index in linked]
-    outlines = {d.outline_level for d in linked_members}
+    if len({d.outline_level for d in members}) > 1:
+        return False
     sibling_size = min(
         (d.font_size_pt for d in linked_members if d.font_size_pt is not None),
         default=None,
     )
     for d in members:
-        if d.outline_level not in outlines:
-            return False
         if d.record_index not in linked and (
             d.font_size_pt is None
             or sibling_size is None
