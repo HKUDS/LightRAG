@@ -29,8 +29,8 @@ lightrag/evaluation/
 │   └── README.md
 ├── __init__.py              # Package init
 ├── results/                 # Output directory
-│   ├── results_YYYYMMDD_HHMMSS.json    # Raw metrics in JSON
-│   └── results_YYYYMMDD_HHMMSS.csv     # Metrics in CSV format
+│   ├── results_YYYYMMDD_HHMMSS_<id>.json    # Raw metrics in JSON
+│   └── results_YYYYMMDD_HHMMSS_<id>.csv     # Metrics in CSV format
 └── README.md                # This file
 ```
 
@@ -110,9 +110,11 @@ Results are saved automatically in `lightrag/evaluation/results/`:
 
 ```
 results/
-├── results_20241023_143022.json     ← Raw metrics in JSON format
-└── results_20241023_143022.csv      ← Metrics in CSV format (for spreadsheets)
+├── results_20241023_143022_9f1c2a7b.json     ← Raw metrics in JSON format
+└── results_20241023_143022_9f1c2a7b.csv      ← Metrics in CSV format (for spreadsheets)
 ```
+
+The two files of one run share a name. Its 8-character suffix is unique per run, so runs that finish in the same second do not overwrite each other.
 
 **Results include:**
 - ✅ Overall RAGAS score
