@@ -53,6 +53,11 @@ from typing import Any, Dict, List
 import httpx
 from dotenv import load_dotenv
 from lightrag.utils import logger
+from lightrag.evaluation.compare_eval_runs import (
+    EvaluationComparisonError as EvaluationComparisonError,
+    compare_eval_runs as compare_eval_runs,
+    compare_eval_runs_cli as compare_eval_runs_cli,
+)
 
 # Suppress LangchainLLMWrapper deprecation warning
 # We use LangchainLLMWrapper for stability and compatibility with all RAGAS versions
@@ -473,6 +478,7 @@ class RAGEvaluator:
         async with rag_semaphore:
             question = test_case["question"]
             ground_truth = test_case["ground_truth"]
+            case_id = test_case.get("case_id")
 
             # Stage 1: Generate RAG response
             try:
@@ -482,7 +488,7 @@ class RAGEvaluator:
             except Exception as e:
                 logger.error("Error generating response for test %s: %s", idx, str(e))
                 progress_counter["completed"] += 1
-                return {
+                result = {
                     "test_number": idx,
                     "question": question,
                     "error": str(e),
@@ -490,6 +496,9 @@ class RAGEvaluator:
                     "ragas_score": 0,
                     "timestamp": datetime.now().isoformat(),
                 }
+                if case_id is not None:
+                    result["case_id"] = case_id
+                return result
 
             # *** CRITICAL FIX: Use actual retrieved contexts, NOT ground_truth ***
             retrieved_contexts = rag_response["contexts"]
@@ -591,12 +600,14 @@ class RAGEvaluator:
                     # Update progress counter
                     progress_counter["completed"] += 1
 
+                    if case_id is not None:
+                        result["case_id"] = case_id
                     return result
 
                 except Exception as e:
                     logger.error("Error evaluating test %s: %s", idx, str(e))
                     progress_counter["completed"] += 1
-                    return {
+                    result = {
                         "test_number": idx,
                         "question": question,
                         "error": str(e),
@@ -604,6 +615,9 @@ class RAGEvaluator:
                         "ragas_score": 0,
                         "timestamp": datetime.now().isoformat(),
                     }
+                    if case_id is not None:
+                        result["case_id"] = case_id
+                    return result
                 finally:
                     # Force close progress bar to ensure completion
                     if pbar is not None:

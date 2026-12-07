@@ -19,6 +19,7 @@
 ```
 lightrag/evaluation/
 ├── eval_rag_quality.py      # Main evaluation script
+├── compare_eval_runs.py     # Paired comparison of exported result files
 ├── sample_dataset.json        # 3 test questions about LightRAG
 ├── sample_documents/          # Matching markdown files for testing
 │   ├── 01_lightrag_overview.md
@@ -123,6 +124,38 @@ results/
 A metric that RAGAS could not score for a test case shows as `N/A` in the
 summary table, `null` in the JSON file and `nan` in the CSV file. It is left
 out of that metric's average.
+
+### Compare Two Exported Runs
+
+`compare_eval_runs.py` compares two result JSON files without calling an LLM or
+reading retrieved content, answers or prompts:
+
+```bash
+python -m lightrag.evaluation.compare_eval_runs baseline.json candidate.json
+```
+
+Cases are matched by `case_id` when every result carries one, otherwise by
+exact question; duplicate questions without `case_id` are rejected as
+ambiguous. The summary reports per-case and per-metric paired deltas, the
+paired denominator, unscored `null` metrics, excluded baseline-only and
+candidate-only cases, and success/failure transitions. Mismatched case sets are
+rejected unless `--allow-case-mismatch` is passed.
+
+To fail CI on a regression, configure the allowed drop explicitly:
+
+```bash
+python -m lightrag.evaluation.compare_eval_runs baseline.json candidate.json \
+  --max-decline context_recall=0.05 --max-decline faithfulness=0.05 \
+  --max-new-failures 0 --output comparison.json
+```
+
+The command exits `0` when the comparison passes, `1` when a configured
+threshold is violated, and `2` for unreadable or ambiguous inputs. The JSON
+printed to stdout (and written by `--output`) is the machine-readable summary.
+
+A test case may include an optional stable `case_id`; the evaluator copies it
+into the result so later runs can still be paired after reordering or when two
+cases share the same question.
 
 
 

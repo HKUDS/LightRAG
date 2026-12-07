@@ -144,7 +144,9 @@ async def fake_generate_rag_response(question, client):
     return {"answer": "an answer", "contexts": ["a context"]}
 
 
-async def _evaluate_one_case(monkeypatch, scores: dict[str, float]) -> dict:
+async def _evaluate_one_case(
+    monkeypatch, scores: dict[str, float], test_case: dict | None = None
+) -> dict:
     """Run evaluate_single_case with RAGAS stubbed to return ``scores``."""
 
     class _FakeResults:
@@ -162,7 +164,7 @@ async def _evaluate_one_case(monkeypatch, scores: dict[str, float]) -> dict:
     position_pool.put_nowait(0)
     return await evaluator.evaluate_single_case(
         1,
-        {"question": "q", "ground_truth": "gt"},
+        test_case or {"question": "q", "ground_truth": "gt"},
         asyncio.Semaphore(1),
         asyncio.Semaphore(1),
         None,
@@ -170,6 +172,21 @@ async def _evaluate_one_case(monkeypatch, scores: dict[str, float]) -> dict:
         position_pool,
         asyncio.Lock(),
     )
+
+
+async def test_case_id_is_exported_when_the_dataset_provides_one(monkeypatch):
+    """A dataset case_id must survive into the exported result.
+
+    Without it, a comparison can only fall back to matching questions, which
+    is ambiguous when the same question appears more than once.
+    """
+    result = await _evaluate_one_case(
+        monkeypatch,
+        dict.fromkeys(_METRIC_COLUMNS, 0.8),
+        {"question": "q", "ground_truth": "gt", "case_id": "case-007"},
+    )
+
+    assert result["case_id"] == "case-007"
 
 
 async def test_all_nan_metrics_is_a_failed_case_not_a_zero_score(monkeypatch):
