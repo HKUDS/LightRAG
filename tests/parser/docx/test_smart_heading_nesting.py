@@ -105,21 +105,22 @@ def _title(idx, text):
             [2, 3, 2, 1, 4, 2, 3, 3, 2, 3, 2],
             id="pushed-below-clause",
         ),
-        # An outlined clause keeps its level; a heading inside the family's
-        # subtree that an outline pinned, its own or its series', stays too,
-        # and the heading after it (Sibling) still travels with 1.1.
+        # An outlined clause keeps its level. A scope moves whole or not
+        # at all: one holding a heading that an outline pinned, through its
+        # series (a)) or its own (Own), stays as it is.
         pytest.param(
             [
                 (_d, "Article 1 Scope", 1, {"outline": 0}),
                 (_d, "1.1 Item", 1, {}),
                 (_series_pinned, "a) Sub-item", 4, {}),
                 (_d, "Sibling", 3, {"plain": True}),
-                (_d, "1.2 Item", 1, {}),
-                (_d, "Pinned", 2, {"plain": True, "outline": 1}),
                 (_d, "Article 2 Terms", 1, {"outline": 0}),
                 (_d, "2.1 Item", 1, {}),
+                (_d, "Article 3 More", 1, {"outline": 0}),
+                (_d, "3.1 Item", 1, {}),
+                (_d, "Own", 2, {"plain": True, "outline": 1}),
             ],
-            [1, 2, 4, 4, 2, 2, 1, 2],
+            [1, 1, 4, 3, 1, 2, 1, 1, 2],
             id="outlined-clause",
         ),
         # A parent class backfill absorbed and the outline anchor flattened.
