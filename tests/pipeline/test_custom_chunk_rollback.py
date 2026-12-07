@@ -556,19 +556,40 @@ async def test_failed_rollback_keeps_journal_and_retries(
     tmp_path, monkeypatch, cancelled
 ):
     """A rollback failure must keep FAILED + journal (never report success),
-    drop the writes it left buffered (they would land later over another
-    worker's commit), and a later rollback attempt succeeds."""
+    drop the upserts it left buffered on the rows it rewrites (they would
+    land later over another worker's commit) while keeping every buffered
+    delete, and a later rollback attempt succeeds."""
     rag = await _build_rag(tmp_path)
     try:
         await _seed_base_then_fail_patch(rag, monkeypatch)
-        discards: list[dict] = []
-        orig_discard = rag._discard_pending_index_ops
+        upsert_drops: list[str] = []
+        full_drops: list[str] = []
+        for attr in (
+            "full_docs",
+            "full_entities",
+            "full_relations",
+            "text_chunks",
+            "entity_chunks",
+            "relation_chunks",
+            "llm_response_cache",
+            "entities_vdb",
+            "relationships_vdb",
+            "chunks_vdb",
+            "chunk_entity_relation_graph",
+        ):
+            storage = getattr(rag, attr)
 
-        async def spy_discard(*args, **kwargs):
-            discards.append(kwargs)
-            return await orig_discard(*args, **kwargs)
+            async def spy_upserts(*, cache_types=None, _attr=attr):
+                assert cache_types is None
+                upsert_drops.append(_attr)
+                return 0
 
-        monkeypatch.setattr(rag, "_discard_pending_index_ops", spy_discard)
+            async def spy_full(_attr=attr):
+                full_drops.append(_attr)
+
+            monkeypatch.setattr(storage, "drop_pending_upserts", spy_upserts)
+            monkeypatch.setattr(storage, "drop_pending_index_ops", spy_full)
+        rewritten = ["full_docs", "full_entities", "full_relations"]
 
         purge_calls = {"n": 0}
         orig_purge = rag._purge_kg_contributions
@@ -585,7 +606,8 @@ async def test_failed_rollback_keeps_journal_and_retries(
             # A cancellation leaves the same buffers and still propagates.
             with pytest.raises(asyncio.CancelledError):
                 await rag.arollback_failed_custom_chunk_patches()
-            assert discards == [{"skip_enqueue_owned": False}]
+            assert upsert_drops == rewritten
+            assert full_drops == [], "buffered deletes must survive"
             assert _journal(await rag.doc_status.get_by_id("doc-1")) is not None
             return
 
@@ -599,7 +621,8 @@ async def test_failed_rollback_keeps_journal_and_retries(
         row = await rag.doc_status.get_by_id("doc-1")
         assert _status_text(row) == DocStatus.FAILED.value
         assert _journal(row) is not None, "journal must survive a failed rollback"
-        assert discards == [{"skip_enqueue_owned": False}]
+        assert upsert_drops == rewritten
+        assert full_drops == [], "buffered deletes must survive"
 
         # The next scan's rollback succeeds.
         result = await rag.arollback_failed_custom_chunk_patches()
@@ -612,7 +635,7 @@ async def test_failed_rollback_keeps_journal_and_retries(
         row = await rag.doc_status.get_by_id("doc-1")
         assert _status_text(row) == DocStatus.PROCESSED.value
         assert _journal(row) is None
-        assert len(discards) == 1, "a successful rollback discards nothing"
+        assert upsert_drops == rewritten, "a successful rollback drops nothing"
     finally:
         await rag.finalize_storages()
 

@@ -4580,8 +4580,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
           so its remaining rows (``full_docs``, ``doc_status``) are removed.
 
         A rollback failure keeps the journal and the FAILED status — the next
-        scan retries it — and drops this process's buffered index writes, so
-        call it, as the scan does, while no other writer is active. Absent
+        scan retries it — and drops the buffered upserts of the rows it
+        rewrites (``full_docs`` and the recovery anchors), keeping buffered
+        deletes, so call it, as the scan does, while no other writer is active. Absent
         objects are idempotent no-ops, but success is never reported merely
         because something was already missing.
 
@@ -4646,24 +4647,15 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                             append_pipeline_history(pipeline_status, log_message)
                     except BaseException as rollback_error:
                         # Journal and FAILED status remain; the next scan
-                        # retries. A write this rollback left buffered (e.g.
-                        # an anchor union or full_docs rewrite an OpenSearch
-                        # KV retained) would otherwise land at this process's
+                        # retries. A write this rollback left buffered (an
+                        # anchor union or full_docs rewrite an OpenSearch KV
+                        # retained) would otherwise land at this process's
                         # next flush, over whatever another worker commits to
-                        # the document meanwhile. The scan's exclusive phase
-                        # admits no other writer, so the buffers hold only
-                        # this rollback's writes; drop them, like a failed SDK
-                        # operation does.
-                        try:
-                            await self._discard_pending_index_ops(
-                                skip_enqueue_owned=False
-                            )
-                        except Exception as discard_error:
-                            logger.error(
-                                f"[rollback] Failed to discard buffered writes "
-                                f"after a failed rollback of {doc_id}: "
-                                f"{discard_error}"
-                            )
+                        # the document meanwhile. Drop those UPSERTS only:
+                        # the purge's buffered DELETES are tombstones for
+                        # objects already gone from the graph, which no retry
+                        # reissues, so they must stay for a later flush.
+                        await self._drop_rollback_rewrite_upserts(doc_id)
                         if not isinstance(rollback_error, Exception):
                             raise
                         failed_count += 1
@@ -5174,6 +5166,27 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             ]
             if storage_inst is not None
         ]
+
+    async def _drop_rollback_rewrite_upserts(self, doc_id: str) -> None:
+        """Drop the buffered upserts a failed custom-chunk rollback left.
+
+        Only the namespaces the rollback rewrites as whole rows
+        (``full_docs`` and the recovery anchors) and only their UPSERTS:
+        buffered deletes are tombstones a retry cannot reissue. Call it
+        while no other writer is active, as the scan's exclusive phase
+        guarantees. Best effort: a failure is logged, never raised.
+        """
+        for storage in (self.full_docs, self.full_entities, self.full_relations):
+            if storage is None:
+                continue
+            try:
+                await cast(StorageNameSpace, storage).drop_pending_upserts()
+            except Exception as e:
+                logger.error(
+                    f"[rollback] Failed to drop buffered "
+                    f"{getattr(storage, 'namespace', storage)} upserts after a "
+                    f"failed rollback of {doc_id}: {e}"
+                )
 
     async def _discard_pending_index_ops(
         self, *, skip_enqueue_owned: bool = True
