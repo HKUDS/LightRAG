@@ -1824,23 +1824,18 @@ def test_backfill_absorbs_ennum_with_ordinal_linkage() -> None:
 
 
 @pytest.mark.parametrize(
-    ("template", "childless_outline", "childless_key"),
+    ("template", "childless_key"),
     [
         # A bare "3." typed like the parents may be a body list item.
-        pytest.param("%d.", None, "EnNum", id="bare-number"),
+        pytest.param("%d.", "EnNum", id="bare-number"),
         # A clause label is no list marker: it stays with its siblings.
-        pytest.param("第%d条", None, "MultiLevelNum", id="clause"),
-        # A clause outlined deeper than its linked namesakes is no sibling.
-        pytest.param("第%d条", 2, "CnClause", id="clause-outlined-deeper"),
+        pytest.param("第%d条", "MultiLevelNum", id="clause"),
     ],
 )
-def test_backfill_linkage_waives_size_threshold(
-    template, childless_outline, childless_key
-) -> None:
+def test_backfill_linkage_waives_size_threshold(template, childless_key) -> None:
     """G6-6 main group: parents typed SMALLER than children (10.5 < 12) are
     still absorbed when ≥2 ordinal linkages hold. A parent without children
-    follows them only when its label cannot be a body list item and it sits
-    at their physical outline level."""
+    follows them only when its label cannot be a body list item."""
     texts = [
         (f"{template % 1} 总则", 10.5, 4),
         ("1.1 范围", 12.0, 3),
@@ -1854,7 +1849,6 @@ def test_backfill_linkage_waives_size_threshold(
         d = _decision(text, size=size, idx=i)
         d.level = level
         ds.append(d)
-    ds[5].outline_level = childless_outline
     warnings: dict = {}
     backfill_top_level(ds, warnings=warnings, strong_body=lambda _text: None)
     assert ds[0].numbering.style_key == "MultiLevelNum"
@@ -1921,38 +1915,66 @@ def test_backfill_single_linkage_pair_skipped_with_warning() -> None:
             "CnClause",
             id="clause-children-outlined",
         ),
-        # A linked clause that reads as body text is a reference, not a
-        # parent: promoted, its later demotion would take 1.1 / 2.1 with it.
+        # A clause class is absorbed whole or not at all. One member that
+        # is no sibling of the linked ones keeps the whole class out, also
+        # when it has no children of its own: it reads as body text ...
         pytest.param(
             [
-                ("第1条 适用于全体员工；", 12.0, 2),
+                ("第1条 总则", 12.0, 2),
                 ("1.1 小节", 12.0, 3),
                 ("第2条 要求", 12.0, 2),
                 ("2.1 又一节", 12.0, 3),
+                ("第3条 适用于全体员工；", 12.0, 2),
             ],
             "CnClause",
-            id="clause-body-reference",
+            id="clause-member-body-like",
+        ),
+        # ... or is outlined apart from them, at any size ...
+        pytest.param(
+            [
+                ("第1条 总则", 12.0, 2),
+                ("1.1 小节", 12.0, 3),
+                ("第2条 要求", 12.0, 2),
+                ("2.1 又一节", 12.0, 3),
+                ("第3条 附则", 12.0, 4, 2),
+            ],
+            "CnClause",
+            id="clause-member-outlined-apart",
+        ),
+        # ... or is typed smaller than the smallest of them.
+        pytest.param(
+            [
+                ("第1条 总则", 12.0, 2),
+                ("1.1 小节", 12.0, 3),
+                ("第2条 要求", 12.0, 2),
+                ("2.1 又一节", 12.0, 3),
+                ("第3条 附则", 10.5, 4),
+            ],
+            "CnClause",
+            id="clause-member-smaller",
         ),
     ],
 )
 def test_backfill_counter_example_blocks_linkage(texts, parent_key) -> None:
     """A foreign top value inside a parent scope refutes the linkage, and an
-    outlined child or a body-like linked member keeps a clause class out;
-    with no size channel left to admit the class, nothing is absorbed."""
+    outlined child or a member that is no sibling of the linked ones keeps a
+    clause class out; with no size channel left to admit the class, nothing
+    is absorbed."""
     ds = []
     for i, (text, size, level, *outline) in enumerate(texts):
         d = _decision(text, size=size, idx=i)
         d.level = level
         d.outline_level = outline[0] if outline else None
         ds.append(d)
+    keys = [d.numbering.style_key for d in ds]
+    assert keys[0] == parent_key
     backfill_top_level(
         ds,
         warnings={},
         strong_body=lambda t: "strong_body_stub" if t.endswith("；") else None,
     )
     assert [d.level for d in ds] == [spec[2] for spec in texts]
-    assert ds[0].numbering.style_key == parent_key
-    assert ds[2].numbering.style_key == parent_key
+    assert [d.numbering.style_key for d in ds] == keys
 
 
 def test_backfill_only_promotes_top_level_roots() -> None:

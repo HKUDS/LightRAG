@@ -1380,21 +1380,54 @@ _BACKFILL_KEYS = (EN_NUM, CN_CHAPTER, EN_CHAPTER)
 #: admitted ONLY on ordinal linkage: in regulations 第N条 / Article N normally
 #: sits below a chapter and above enumerations, so size alone (a clause typed
 #: at/above the child size) is too weak an admission signal for the clause's
-#: own top-level status. Once admitted, its members are absorbed like any
-#: other class's, so a clause without sub-items stays with its siblings.
+#: own top-level status. It is admitted whole or not at all: only when every
+#: member is a sibling of the linked ones (:func:`_clause_class_is_uniform`),
+#: so a clause without sub-items stays with its siblings.
 #: A clause class is also left alone when any MultiLevelNum heading carries
 #: its own physical outline: the author's outline then places the children,
 #: and lifting the clauses to level 1 would pull them out of whatever
 #: outlined heading encloses them.
-#: So is a class with a linked member that reads as body text ("Article 1
-#: applies to ...;"): clause strong-body checks run after backfill, and the
-#: demotion of a promoted reference would take the dotted headings in its
-#: scope down with it.
 #: Accepted residues: clauses whose children do not repeat their number (3.1
-#: under 第1条), whose children are outlined, or one of which reads as body
-#: text, are never admitted and keep the level the earlier passes gave them.
+#: under 第1条), whose children are outlined, or which are not a uniform
+#: class (one member outlined or sized apart, or reading as body text), are
+#: never admitted and keep the level the earlier passes gave them.
 _LINKAGE_ONLY_BACKFILL_KEYS = (CN_CLAUSE, EN_CLAUSE)
 _BACKFILL_CANDIDATE_KEYS = _BACKFILL_KEYS + _LINKAGE_ONLY_BACKFILL_KEYS
+
+
+def _clause_class_is_uniform(
+    members: list[HeadingDecision],
+    linked: set[int],
+    strong_body: Callable[[str], str | None],
+) -> bool:
+    """Whether every member of a clause class is a sibling of its linked
+    members (those whose scope holds matching dotted children).
+
+    A clause class is absorbed whole or not at all, because a member left
+    behind or wrongly taken along is mis-nested by the later passes. Each
+    member must be outlined like a linked one, typed at least as large as
+    the smallest of them, and none may read as body text: clause strong-body
+    checks run after backfill, and the demotion of a promoted reference
+    spreads over its series and the dotted headings below it.
+    """
+    linked_members = [d for d in members if d.record_index in linked]
+    outlines = {d.outline_level for d in linked_members}
+    sibling_size = min(
+        (d.font_size_pt for d in linked_members if d.font_size_pt is not None),
+        default=None,
+    )
+    for d in members:
+        if d.outline_level not in outlines:
+            return False
+        if d.record_index not in linked and (
+            d.font_size_pt is None
+            or sibling_size is None
+            or d.font_size_pt < sibling_size
+        ):
+            return False
+        if _strong_body_with_outline_context(d.text, d.outline_level, strong_body)[0]:
+            return False
+    return True
 
 
 def backfill_top_level(
@@ -1496,10 +1529,8 @@ def backfill_top_level(
         sizes = [d.font_size_pt for d in members if d.font_size_pt is not None]
         size_ok = key[0] in _BACKFILL_KEYS and bool(sizes) and max(sizes) >= threshold
         linked = _ordinal_linkage(members)
-        if key[0] in _LINKAGE_ONLY_BACKFILL_KEYS and any(
-            _strong_body_with_outline_context(d.text, d.outline_level, strong_body)[0]
-            for d in members
-            if d.record_index in linked
+        if key[0] in _LINKAGE_ONLY_BACKFILL_KEYS and not _clause_class_is_uniform(
+            members, linked, strong_body
         ):
             continue
         if size_ok or len(linked) >= 2:
@@ -1549,34 +1580,16 @@ def backfill_top_level(
         shallowest physical outline (``== 0``, not any level — a deep
         outline-2/3 heading is not a top-level parent); or, as the heuristic
         fallback that mirrors the class-level size gate, a size at/above the
-        threshold. The size channel applies to clause classes too: only their
-        class admission is linkage-only, and a clause without sub-items must
-        not be split from its linked siblings. A member failing all three (a
-        smaller-font, non-outlined, unlinked body list item) keeps its
-        original class/level."""
+        threshold. A member failing all three (a smaller-font, non-outlined,
+        unlinked body list item) keeps its original class/level. A clause
+        class is absorbed whole: it was admitted only as a uniform class
+        (:func:`_clause_class_is_uniform`), so no member is a body list
+        item."""
+        if _key[0] in _LINKAGE_ONLY_BACKFILL_KEYS:
+            return True
         if d.record_index in linked_records or d.outline_level == 0:
             return True
-        if d.font_size_pt is None:
-            return False
-        return d.font_size_pt >= threshold or (
-            sibling_size is not None
-            and d.font_size_pt >= sibling_size
-            and d.outline_level in linked_outlines
-        )
-
-    # A clause label (第N条 / Article N) is no body-list marker, unlike a bare
-    # "1.", so a clause typed like its linked siblings, at their physical
-    # outline level, is one of them even when linkage waived the size gate
-    # (parents smaller than children). A clause outlined deeper is not.
-    sibling_size: float | None = None
-    linked_outlines: set[int | None] = set()
-    if _key[0] in _LINKAGE_ONLY_BACKFILL_KEYS:
-        linked_members = [d for d in members if d.record_index in linked_records]
-        linked_outlines = {d.outline_level for d in linked_members}
-        sibling_size = min(
-            (d.font_size_pt for d in linked_members if d.font_size_pt is not None),
-            default=None,
-        )
+        return d.font_size_pt is not None and d.font_size_pt >= threshold
 
     for d in members:
         if not _is_top_level_member(d):
