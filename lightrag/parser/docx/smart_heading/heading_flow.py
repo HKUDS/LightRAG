@@ -2933,7 +2933,8 @@ def nest_dotted_under_clauses(
             for d in decisions[start + 1 : end]
         ):
             continue
-        moves: dict[int, int] = {}
+        # position -> (level delta, position of the parent it moves below)
+        moves: dict[int, tuple[int, int]] = {}
         repaired = 0
         for start, family, end in scopes:
             top = min(decisions[k].level for k in family)
@@ -2954,14 +2955,15 @@ def nest_dotted_under_clauses(
                 elif holder is None or d.level <= holder:
                     holder = None
                     continue
-                moves[k] = delta
+                moves[k] = (delta, start)
         # The pass that follows nests and aligns numbered headings by the
         # levels around them. The repair may only place the dotted
         # families: when moving them would make that pass put any other
-        # heading somewhere else, the series is left as it is.
+        # heading somewhere else, or pull a moved heading away from its
+        # parent again, the series is left as it is.
         if not moves or not _later_nesting_unaffected(decisions, moves):
             continue
-        for k, delta in moves.items():
+        for k, (delta, _start) in moves.items():
             decisions[k].level += delta
             decisions[k].note("nest_under_clause")
         if warnings is not None:
@@ -2971,22 +2973,29 @@ def nest_dotted_under_clauses(
 
 
 def _later_nesting_unaffected(
-    decisions: list[HeadingDecision], moves: dict[int, int]
+    decisions: list[HeadingDecision], moves: dict[int, tuple[int, int]]
 ) -> bool:
-    """Whether ``nest_numbered_under_parent`` gives every heading outside
-    ``moves`` (position -> level delta) the same level with and without
-    those moves applied. Works on copies."""
+    """Whether ``nest_numbered_under_parent`` leaves the repair in ``moves``
+    (position -> (level delta, parent position)) as it was made: every
+    heading outside ``moves`` gets the same level with and without the
+    moves, and every moved heading stays as far below its parent as the
+    move put it. Works on copies."""
     plain = copy.deepcopy(decisions)
     moved = copy.deepcopy(decisions)
-    for k, delta in moves.items():
+    for k, (delta, _start) in moves.items():
         moved[k].level += delta
     nest_numbered_under_parent(plain)
     nest_numbered_under_parent(moved)
-    return all(
-        a.level == b.level
-        for k, (a, b) in enumerate(zip(plain, moved))
-        if k not in moves
-    )
+    for k, (a, b) in enumerate(zip(plain, moved)):
+        if k not in moves:
+            if a.level != b.level:
+                return False
+            continue
+        delta, start = moves[k]
+        placed = decisions[k].level + delta - decisions[start].level
+        if b.level - moved[start].level != placed:
+            return False
+    return True
 
 
 def nest_numbered_under_parent(

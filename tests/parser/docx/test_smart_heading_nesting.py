@@ -259,6 +259,20 @@ def _series_pinned(idx, text, level, **kw):
             [4, 1, 4, 1, 2, 4],
             id="later-nesting-would-move-a-clause",
         ),
+        # Or by pulling a moved heading away again: b) travels with 1.1,
+        # and the next pass would align it with a) above the clauses.
+        pytest.param(
+            [
+                (_d, "a) Overview", 2, {}),
+                (_d, "Article 1 Intro", 3, {"outline": 2}),
+                (_d, "1.1 General", 1, {}),
+                (_d, "b) Detail", 4, {}),
+                (_d, "Article 2 Terms", 3, {"outline": 2}),
+                (_d, "2.1 Rules", 1, {}),
+            ],
+            [2, 3, 1, 4, 3, 1],
+            id="later-nesting-would-pull-a-moved-heading",
+        ),
         # A family already below its clause is left alone.
         pytest.param(
             [
