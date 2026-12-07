@@ -2110,7 +2110,12 @@ def demote_strong_body_headings(
     is a hard
     boundary that is never demoted by ancestor propagation nor split off from
     its series (it keeps only whatever its own strong-body / CB2 evidence
-    already gave it). The scan stops at either kind of boundary."""
+    already gave it). The scan stops at either kind of boundary.
+
+    One numbered child is kept instead: a bold child of another series under a
+    non-bold parent (:func:`_is_independent_series_child`) whose series has a
+    surviving heading before the demoted one, with the headings it parents. Each level its demoted ancestors leave empty is closed
+    (:func:`_close_vacated_levels`), so the kept child moves up into it."""
     strong_body = strong_body or guardrails.strong_body_reason
     body_ratio = _env_float(
         "DOCX_SMART_CB2_BODY_RATIO", DEFAULT_DOCX_SMART_CB2_BODY_RATIO
@@ -2185,10 +2190,62 @@ def demote_strong_body_headings(
     #     numbered), NOT a reliable subtree link: when EnNum claims are
     #     demoted, independent "技术领域"/"背景技术" sections must survive and rise to L2 via
     #     close_unnumbered_level_gaps, not cascade with the claims).
+    #   - a bold child whose demoted ancestors are all non-bold clause
+    #     paragraphs (_is_independent_series_child) and that continues a
+    #     series whose last surviving heading precedes the scan root
+    #     (_continues_surviving_series; a list opened or restarted under the
+    #     clause is the clause's own): kept, together with the deeper
+    #     headings it parents except those of a demoted ancestor's numbering
+    #     class (第二款 under a kept 二、 under a demoted 第三条); the levels its
+    #     demoted ancestors leave empty are closed afterwards
+    #     (_close_vacated_levels). Under a demoted heading of any other
+    #     class every numbered child cascades.
+    # kept child position -> levels of the demoted headings above it
+    spared: dict[int, set[int]] = {}
+    # Series key -> the last surviving heading of that series before the
+    # current scan root. A heading there can only be cascaded by an earlier
+    # root, so its status is final once the roots have passed it.
+    last_surviving: dict[tuple, _SeriesTail] = {}
+    seen_upto = 0
     for pos in sorted(demote):
+        # Up to and including the root: a heading at a scope's depth or
+        # shallower closes it. A demoted one does so only as a peer of the
+        # opener (same numbering class, like a demoted 三、 after 二、): the
+        # level of a demoted heading of another class is an artifact of its
+        # class ranking (a 第N条 body paragraph above 二、管理), not structure.
+        for q in range(seen_upto, pos + 1):
+            d = decisions[q]
+            if not d.is_heading or d.level is None:
+                continue
+            demoted = q in demote
+            for tail in last_surviving.values():
+                if (
+                    tail.opener is not None
+                    and d.level <= tail.opener.level
+                    and (not demoted or _same_numbering_class(d, tail.opener))
+                ):
+                    tail.opener = None
+            if demoted:
+                _mark_series_broken(d, last_surviving)
+                continue
+            for tail in last_surviving.values():
+                if tail.level > d.level:
+                    tail.opener = d
+                    tail.broken = False  # a new scope starts a new run
+            if d.numbering is not None:
+                last_surviving[d.numbering.series_key()] = _SeriesTail(
+                    _ordinal_key(d), d.level
+                )
+        seen_upto = max(seen_upto, pos + 1)
         parent = decisions[pos]
         if parent.level is None:
             continue
+        # The headings on the path from the root down to the child, each with
+        # whether it is demoted, kept as a stack while scanning (linear in the
+        # scan). A parent cascaded earlier in this same pass is not in the
+        # sorted(demote) snapshot and never runs its own iteration, so it must
+        # still withhold the exemption from its children here.
+        path: list[tuple[HeadingDecision, bool]] = [(parent, True)]
         for cpos in range(pos + 1, len(decisions)):
             child = decisions[cpos]
             if child.is_title_block or child.level == 0:
@@ -2197,18 +2254,58 @@ def demote_strong_body_headings(
                 continue  # body between headings never breaks a subtree
             if child.level is None or child.level <= parent.level:
                 break  # subtree ends (sibling or shallower)
+            # Hard boundaries hold inside a kept child's subtree too, so a
+            # later continuation is not demoted.
             if child.outline_level is not None or child.outline_anchored:
                 break  # outline evidence (own, or same-series anchor_outline_levels round-1
                 # propagation) = hard boundary, kept — never split a series
             if child.numbering is None:
                 break  # unnumbered: heuristic depth, leave it to gap-close
-            if cpos not in demote:
-                demote.add(cpos)
-                child.note("subtree_demoted")
-                if warnings is not None:
-                    warnings["smart_subtree_demotions"] = (
-                        warnings.get("smart_subtree_demotions", 0) + 1
+            while path[-1][0].level >= child.level:
+                path.pop()
+            demoted_above = [h for h, is_demoted in path if is_demoted]
+            if cpos in demote:
+                _mark_series_broken(child, last_surviving)
+                path.append((child, True))
+                continue
+            if cpos in spared:
+                # Kept by an enclosing root's scan, which saw every demoted
+                # heading this one sees. Its verdict stands: the series
+                # state has since moved past this child.
+                path.append((child, False))
+                continue
+            # A heading of a demoted ancestor's numbering family is that
+            # ancestor's own structure, even below a kept heading.
+            if not any(_same_numbering_class(child, a) for a in demoted_above):
+                if not path[-1][1]:
+                    path.append((child, False))  # inside a kept child's subtree
+                    continue
+                if _continues_surviving_series(child, last_surviving) and (
+                    _is_independent_series_child(child, demoted_above)
+                ):
+                    spared.setdefault(cpos, set()).update(
+                        a.level for a in demoted_above
                     )
+                    path.append((child, False))
+                    continue
+            demote.add(cpos)
+            _mark_series_broken(child, last_surviving)
+            child.note("subtree_demoted")
+            if warnings is not None:
+                warnings["smart_subtree_demotions"] = (
+                    warnings.get("smart_subtree_demotions", 0) + 1
+                )
+            path.append((child, True))
+
+    # A kept child is never cascaded by a later root: the scan skips it.
+    vacated: set[int] = set()
+    for cpos, ancestor_levels in spared.items():
+        decisions[cpos].note("subtree_spared_independent_series")
+        vacated.update(ancestor_levels)
+        if warnings is not None:
+            warnings["smart_subtree_spared"] = (
+                warnings.get("smart_subtree_spared", 0) + 1
+            )
 
     for pos in demote:
         d = decisions[pos]
@@ -2219,6 +2316,170 @@ def demote_strong_body_headings(
             warnings["smart_strong_body_demotions"] = (
                 warnings.get("smart_strong_body_demotions", 0) + 1
             )
+
+    _close_vacated_levels(decisions, vacated, warnings=warnings)
+
+
+@dataclass
+class _SeriesTail:
+    """The last surviving heading of a numbering series before a scan root."""
+
+    ordinal: tuple[int, ...] | None
+    level: int
+    # A shallower surviving heading that followed it and whose scope is still
+    # open: a restarted list there is a new list rather than the demoted
+    # parent's own.
+    opener: HeadingDecision | None = None
+    # A member of the series was demoted after it: what
+    # follows is that demoted list's remainder (（三） after a demoted,
+    # restarted （一）/（二）), not a continuation of this heading, even in a
+    # reopened scope; only a later opener clears it.
+    broken: bool = False
+
+
+def _same_numbering_class(a: HeadingDecision, b: HeadingDecision) -> bool:
+    """Both numbered with the same styleKey. Series keys tell a class's own
+    units and levels apart (``第一款`` / ``第三条``), the class links them."""
+    return (
+        a.numbering is not None
+        and b.numbering is not None
+        and a.numbering.style_key == b.numbering.style_key
+    )
+
+
+def _ordinal_key(d: HeadingDecision) -> tuple[int, ...] | None:
+    """Comparable position of ``d`` in its series: the ordinal, or every
+    component of a multilevel number; None when unparseable."""
+    n = d.numbering
+    if n is None:
+        return None
+    if n.style_key == MULTI_LEVEL_NUM:
+        parts = n.label_text.strip().rstrip(".").split(".")
+        if not all(p.isdigit() for p in parts):
+            return None
+        return tuple(int(p) for p in parts)
+    return None if n.ordinal is None else (n.ordinal,)
+
+
+def _continues_surviving_series(
+    child: HeadingDecision, last_surviving: dict[tuple, _SeriesTail]
+) -> bool:
+    """True when ``child`` continues a series whose last surviving heading
+    precedes the scan root: same series key, and a strictly higher ordinal
+    or a scope reopened by a shallower surviving heading that still encloses
+    the child (每章 restarts its 1./2. after the chapter heading). A restart
+    with no such heading in between (a second （一） under a demoted 二、, or
+    under a demoted 三、 that closed 二、's scope) is the demoted parent's own
+    list; an unparseable ordinal is never a continuation."""
+    if child.numbering is None:
+        return False
+    tail = last_surviving.get(child.numbering.series_key())
+    if tail is None:
+        return False
+    if tail.broken:
+        return False
+    if tail.opener is not None and tail.opener.level < child.level:
+        return True  # the opener encloses the child
+    own = _ordinal_key(child)
+    return tail.ordinal is not None and own is not None and own > tail.ordinal
+
+
+def _mark_series_broken(
+    d: HeadingDecision, last_surviving: dict[tuple, _SeriesTail]
+) -> None:
+    """A demoted member, wherever it sits (a scan root, a hit inside a scan
+    or a heading cascaded there), ends the run its series' last surviving
+    heading began, until a later opener starts a new one."""
+    if d.numbering is None:
+        return
+    tail = last_surviving.get(d.numbering.series_key())
+    if tail is not None:
+        tail.broken = True
+
+
+def _is_independent_series_child(
+    child: HeadingDecision, ancestors: list[HeadingDecision]
+) -> bool:
+    """A numbered child the subtree cascade must not take down with its
+    demoted ``ancestors`` (the path from the scan root, nearest last).
+
+    Holds only when the child is bold and every demoted ancestor is a
+    non-bold clause-class heading (``第N条`` / ``Article N``) with no
+    physical-outline evidence and no larger font than the child; the caller has
+    already cascaded a child of an ancestor's own class. Body paragraphs that
+    open with a clause reference rank above every other class, so a real bold
+    heading was nested under them by that ranking alone. Under a demoted
+    heading of any other class the nesting is taken at face value and the
+    child cascades, as it did before the exemption existed: telling an
+    independent series from the parent's own list there needs evidence this
+    pass does not have.
+    """
+    if not child.all_bold or child.numbering is None:
+        return False
+    for a in ancestors:
+        if a.all_bold or a.numbering is None:
+            return False
+        if a.outline_level is not None or a.outline_anchored:
+            return False  # its level is the document's own, not the ranking's
+        if (
+            a.font_size_pt is not None
+            and child.font_size_pt is not None
+            and a.font_size_pt > child.font_size_pt
+        ):
+            return False  # nested by font size as well: a real parent
+        if a.numbering.style_key not in (CN_CLAUSE, EN_CLAUSE):
+            return False
+    return True
+
+
+def _close_vacated_levels(
+    decisions: list[HeadingDecision],
+    levels: set[int],
+    *,
+    warnings: dict | None = None,
+) -> None:
+    """Close each level in ``levels`` that the demotion sweep left empty.
+
+    ``levels`` are the levels of the demoted headings above a kept
+    independent child. When no surviving heading sits at such a level any
+    more, every surviving heading deeper than it moves up by one, so the kept
+    children take the vacated slot. A uniform shift of all deeper levels keeps
+    same-series equality and the relative depth of everything it moves.
+
+    Never moves a pinned heading (:func:`_level_is_pinned`: a physical
+    outline or a MultiLevelNum raw level): a level with one below it stays
+    open, and the kept children keep their depth. A level still occupied by a survivor is not vacated
+    (the parent shared it with headings that remain) and nothing moves.
+    """
+    for level in sorted(levels, reverse=True):
+        survivors = [
+            d
+            for d in decisions
+            if d.is_heading and not d.is_title_block and d.level is not None
+        ]
+        if any(d.level == level for d in survivors):
+            continue
+        deeper = [d for d in survivors if d.level > level]
+        if not deeper or any(_level_is_pinned(d) for d in deeper):
+            continue
+        for d in deeper:
+            d.level -= 1
+            d.note("vacated_level_closed")
+        if warnings is not None:
+            warnings["smart_vacated_level_closed"] = warnings.get(
+                "smart_vacated_level_closed", 0
+            ) + len(deeper)
+
+
+def _level_is_pinned(d: HeadingDecision) -> bool:
+    """A level other passes give a meaning a uniform shift would break: a
+    physical outline (I3) or a MultiLevelNum raw level, whose gaps are the
+    author's (see :func:`close_unnumbered_level_gaps`)."""
+    return (
+        d.outline_level is not None
+        or d.outline_anchored
+        or (d.numbering is not None and d.numbering.style_key == MULTI_LEVEL_NUM)
+    )
 
 
 def _collect_series_group_containing(
@@ -2236,7 +2497,10 @@ def _collect_series_group_containing(
 # ---------------------------------------------------------------------------
 
 #: Cross-class unit hierarchy for nesting-evidence edges (legal documents:
-#: 章 holds 条 even though 条 numbering runs through chapters).
+#: 章 holds 条 even though 条 numbering runs through chapters). Only the order
+#: matters. Korean statutes run 편 > 장 > 절 > 관 > 조, so 관 sits between
+#: 节/절 and 条/조; 부 (the part of a report or book) shares the rank of 편.
+#: Keep in step with ``style_key._UNIT_RANKS``.
 _GLOBAL_UNIT_ORDER = {
     "篇": 0,
     "部": 0,
@@ -2244,9 +2508,15 @@ _GLOBAL_UNIT_ORDER = {
     "卷": 0,
     "章": 1,
     "节": 2,
-    "条": 3,
-    "款": 4,
-    "项": 5,
+    "条": 4,
+    "款": 5,
+    "项": 6,
+    "편": 0,
+    "부": 0,
+    "장": 1,
+    "절": 2,
+    "관": 3,
+    "조": 4,
     "volume": 0,
     "part": 0,
     "chapter": 1,

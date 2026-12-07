@@ -219,7 +219,24 @@ UPDATED_BY_ADMIN_WRITE = "lightrag.admin_graph_write"
 UPDATED_BY_CUSTOM_CHUNKS = "lightrag.insert_custom_chunks"
 _CORPUS_VERSION_SCHEMA = "{token: str (random uuid4 hex; empty is the absent row)}"
 
+CHUNK_OWNERSHIP_SUFFIX = "legacy_chunk_ownership"
+
 CONFIG_KEY_REGISTRY: dict[str, ConfigKeySpec] = {
+    CHUNK_OWNERSHIP_SUFFIX: ConfigKeySpec(
+        suffix=CHUNK_OWNERSHIP_SUFFIX,
+        scope=ConfigScope.WORKSPACE,
+        schema_version=1,
+        schema="{phase: verified}, {phase: copy, owners: [{chunk_id, doc_ids}]}, or {phase: retire, owners, delete: old chunk IDs}",
+        readers=("lightrag.purge", "repair_shared_chunks", UPDATED_BY_MIGRATE),
+        writers=(
+            "lightrag.purge",
+            "repair_shared_chunks",
+            DELETED_BY_CLEAR_ENDPOINT,
+            DELETED_BY_CLEAR_TOOL,
+            UPDATED_BY_MIGRATE,
+        ),
+        sensitive=False,
+    ),
     STORAGE_IDENTITY_SUFFIX: ConfigKeySpec(
         suffix=STORAGE_IDENTITY_SUFFIX,
         scope=ConfigScope.SERVER,
@@ -273,6 +290,7 @@ CONFIG_KEY_REGISTRY: dict[str, ConfigKeySpec] = {
             UPDATED_BY_DELETE,
             UPDATED_BY_ADMIN_WRITE,
             UPDATED_BY_CUSTOM_CHUNKS,
+            "repair_shared_chunks",
             UPDATED_BY_REBUILD,
             DELETED_BY_CLEAR_ENDPOINT,
             DELETED_BY_CLEAR_TOOL,
@@ -1172,6 +1190,7 @@ async def delete_workspace_configuration(config: Any, workspace: str) -> None:
     first write reachable again; both clear callers write a new token instead.
     """
     keys = [embedding_baseline_key(workspace, target) for target in EMBEDDING_TARGETS]
+    keys.append(config_key(workspace, CHUNK_OWNERSHIP_SUFFIX))
     try:
         await config.delete(keys)
     except Exception as e:

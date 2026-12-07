@@ -199,8 +199,22 @@ def _extract(md: str):
     return extract_markdown(md, image_resolver=_StubResolver())
 
 
-def test_headings_split_blocks_and_track_parents():
-    md = "# A\nintro\n## B\nbody\n### C\ndeep\n# D\nlast"
+@pytest.mark.parametrize(
+    "indent",
+    [
+        pytest.param("", id="column-0"),
+        # CommonMark allows up to three spaces before the opening ``#``.
+        pytest.param(" ", id="one-space"),
+        pytest.param("   ", id="three-spaces"),
+    ],
+)
+def test_headings_split_blocks_and_track_parents(indent):
+    md = (
+        f"{indent}# A\nintro\n{indent}## B\nbody\n"
+        # Four spaces make an indented code line, never a heading.
+        "    # not a heading\n"
+        f"{indent}### C\ndeep\n{indent}# D\nlast"
+    )
     ex = _extract(md)
     summary = [(b["heading"], b["level"], b["parent_headings"]) for b in ex.blocks]
     assert summary == [
@@ -211,6 +225,104 @@ def test_headings_split_blocks_and_track_parents():
     ]
     # Heading line is rendered into the block body (markdown-style).
     assert ex.blocks[0]["content"].startswith("# A")
+    assert "    # not a heading" in ex.blocks[1]["content"]
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        # An indented ``#`` line inside a list item is list-nested text, and
+        # the paragraph after the list stays under the outer heading.
+        pytest.param(
+            "- item\n\n  # Nested\n\nTail\n", [("Main", [])], id="item-after-blank"
+        ),
+        # A column-0 line right after an item can be a lazy continuation of
+        # its paragraph, so the list stays open.
+        pytest.param(
+            "1. step\nlazy line\n   # comment\n", [("Main", [])], id="lazy-continuation"
+        ),
+        # A column-0 paragraph after a blank line closes the list.
+        pytest.param(
+            "- item\n\nAfter the list.\n  ## Next\nbody\n",
+            [("Main", []), ("Next", ["Main"])],
+            id="closed-by-paragraph",
+        ),
+        # A column-0 heading closes the list without a blank line.
+        pytest.param(
+            "- item\n## Sub\n  ### Deep\nbody\n",
+            [("Main", []), ("Sub", ["Main"]), ("Deep", ["Main", "Sub"])],
+            id="closed-by-heading",
+        ),
+    ],
+)
+def test_indented_heading_inside_a_list_stays_text(body, expected):
+    ex = _extract(f"# Main\n\n{body}")
+    assert [(b["heading"], b["parent_headings"]) for b in ex.blocks] == expected
+    # Every source line survives in some block's content.
+    content = "\n".join(b["content"] for b in ex.blocks)
+    assert all(line.strip() in content for line in body.splitlines())
+
+
+_FRONT_MATTER = "---\ntitle: Guide\n# draft: true\ntags:\n  # tag list\n\n  - a\n"
+
+
+@pytest.mark.parametrize(
+    ("md", "headings", "preface"),
+    [
+        # YAML comments, column 0 or indented, are no headings; the block stays
+        # verbatim, blank line included, at the start of the preface.
+        pytest.param(
+            _FRONT_MATTER + "---\n# Intro\ntext\n",
+            ["Intro"],
+            _FRONT_MATTER + "---",
+            id="front-matter",
+        ),
+        pytest.param(
+            _FRONT_MATTER + "...\n# Intro\ntext\n",
+            ["Intro"],
+            _FRONT_MATTER + "...",
+            id="dots-closer",
+        ),
+        # A document may open with a thematic break: a line that is no
+        # ``key:`` line, such as a quote or a list item holding a colon, means
+        # the block is no front matter.
+        pytest.param(
+            "---\n# Intro\n> Phase: production\n---\n## Details\nBody\n",
+            ["Intro", "Details"],
+            "---",
+            id="thematic-break",
+        ),
+        pytest.param(
+            "---\n# Intro\n1. Step: deploy\n---\nBody\n",
+            ["Intro"],
+            "---",
+            id="ordered-list-item",
+        ),
+        # Comments alone are no mapping.
+        pytest.param(
+            "---\n# Only a comment\n---\nbody\n",
+            ["Only a comment"],
+            "---",
+            id="no-key",
+        ),
+        pytest.param(
+            "---\ntitle: Guide\n# Real heading\n",
+            ["Real heading"],
+            "---\ntitle: Guide",
+            id="unclosed",
+        ),
+        pytest.param(
+            "intro\ntitle: Guide\n# Real heading\n---\n",
+            ["Real heading"],
+            "intro\ntitle: Guide",
+            id="not-on-first-line",
+        ),
+    ],
+)
+def test_front_matter_stays_verbatim_preface_text(md, headings, preface):
+    ex = _extract(md)
+    assert [b["heading"] for b in ex.blocks] == [PREFACE_HEADING, *headings]
+    assert ex.blocks[0]["content"] == preface
 
 
 def test_skipped_heading_levels_keep_same_level_headings_as_siblings():
@@ -363,9 +475,16 @@ def test_pipe_table_with_header():
 
 
 @pytest.mark.parametrize(
-    "fence", ["", "```", "~~~"], ids=["heading", "backtick-fence", "tilde-fence"]
+    ("fence", "heading_indent"),
+    [
+        pytest.param("", "", id="heading"),
+        # An indented ATX heading ends the table too.
+        pytest.param("", "  ", id="indented-heading"),
+        pytest.param("```", "", id="backtick-fence"),
+        pytest.param("~~~", "", id="tilde-fence"),
+    ],
 )
-def test_pipe_table_stops_at_heading_or_fence_with_pipe(fence):
+def test_pipe_table_stops_at_heading_or_fence_with_pipe(fence, heading_indent):
     code_block = f"{fence}text title=day|night\none | two\n{fence}\n" if fence else ""
     md = (
         "# Regional inventory\n"
@@ -373,7 +492,7 @@ def test_pipe_table_stops_at_heading_or_fence_with_pipe(fence):
         "| --- | --- |\n"
         "| # Available | 2 |\n"
         f"{code_block}"
-        "## Delivery | Next steps\n"
+        f"{heading_indent}## Delivery | Next steps\n"
         "Confirm the shipment date.\n"
     )
     ex = _extract(md)

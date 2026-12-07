@@ -46,7 +46,7 @@ Use the project's `evaluation` extra (recommended; it carries the version floor
 RAGAS needs):
 
 ```bash
-pip install -e ".[evaluation]"
+pip install -e ./lightrag-cli -e ".[evaluation]"
 ```
 
 Or install the packages by hand, keeping the same floor on `ragas`
@@ -372,7 +372,7 @@ EVAL_LLM_TIMEOUT=180     # 3-minute timeout per request
 ### "ModuleNotFoundError: No module named 'ragas'"
 
 ```bash
-pip install -e ".[evaluation]"
+pip install -e ./lightrag-cli -e ".[evaluation]"
 ```
 
 ### "No module named 'langchain_community.chat_models.vertexai'"

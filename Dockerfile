@@ -42,24 +42,27 @@ ENV PATH="/root/.cargo/bin:/root/.local/bin:${PATH}"
 COPY pyproject.toml .
 COPY setup.py .
 COPY uv.lock .
+# The lightrag-cli workspace member: its metadata here, its sources below
+COPY lightrag-cli/pyproject.toml ./lightrag-cli/
 
-# Install base, API, and offline extras without the project to improve caching
+# Install base, API, and offline extras without the workspace projects (lightrag-hku, lightrag-cli) to improve caching
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev --extra api --extra offline --no-install-project --no-editable
+    uv sync --frozen --no-dev --extra api --extra offline --no-install-workspace --no-editable
 
 # Copy project sources after dependency layer
 COPY lightrag/ ./lightrag/
+COPY lightrag-cli/ ./lightrag-cli/
 
 # Include pre-built frontend assets from the previous stage
 COPY --from=frontend-builder /app/lightrag/api/webui ./lightrag/api/webui
 
 # Sync project in non-editable mode and ensure pip is available for runtime installs.
-# --reinstall-package rebuilds the project itself: uv keys its cached wheel of a
+# --reinstall-package rebuilds the workspace projects themselves: uv keys its cached wheel of a
 # local project on pyproject.toml / setup.py only, so with the cache mount a
 # source-only change would otherwise install the previous build's code.
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --extra api --extra offline --no-editable \
-        --reinstall-package lightrag-hku \
+        --reinstall-package lightrag-hku --reinstall-package lightrag-cli \
     && /app/.venv/bin/python -m ensurepip --upgrade
 
 # Prepare offline cache directory, pre-populate tiktoken data, and download the

@@ -1172,6 +1172,101 @@ def test_object_only_paragraph_stays_body_at_chain_sz(monkeypatch, tmp_path) -> 
     assert all(r["is_heading"] is False for r in placeholder_rows)
 
 
+def test_paren_digit_and_letter_lists_keep_their_siblings_level(
+    tmp_path, monkeypatch
+) -> None:
+    """In a 1. a. 1) a) (1) (a) outline, (2) is (1)'s sibling and 2) is 1)'s.
+
+    1) and a) share EnSingleParen, (1) and (a) EnDoubleParen. Grouped as one
+    series, (2) took the level of the (a) before it and 2) dropped below
+    everything (RFC #4863 proposal 1b). Depths are counted over the levels in
+    use: the size band leaves one level unused under a., which is out of
+    scope here.
+    """
+    from docx import Document
+    from docx.oxml import parse_xml
+
+    from lightrag.parser.docx.parse_document import extract_docx_blocks
+
+    w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    doc = Document()
+    levels = "".join(
+        f'<w:lvl w:ilvl="{ilvl}"><w:start w:val="1"/><w:numFmt w:val="{fmt}"/>'
+        f'<w:lvlText w:val="{text}"/></w:lvl>'
+        for ilvl, (fmt, text) in enumerate(
+            [
+                ("decimal", "%1."),
+                ("lowerLetter", "%2."),
+                ("decimal", "%3)"),
+                ("lowerLetter", "%4)"),
+                ("decimal", "(%5)"),
+                ("lowerLetter", "(%6)"),
+            ]
+        )
+    )
+    numbering = doc.part.numbering_part.element
+    numbering.append(
+        parse_xml(
+            f'<w:abstractNum xmlns:w="{w}" w:abstractNumId="91">{levels}</w:abstractNum>'
+        )
+    )
+    numbering.append(
+        parse_xml(
+            f'<w:num xmlns:w="{w}" w:numId="91"><w:abstractNumId w:val="91"/></w:num>'
+        )
+    )
+    outline = [
+        (0, "Overview"),
+        (1, "Background"),
+        (2, "Current state"),
+        (3, "Data collection"),
+        (4, "Survey design"),
+        (5, "Sampling"),
+        (4, "Pilot run"),
+        (3, "Analysis plan"),
+        (2, "Reporting"),
+        (1, "Budget"),
+    ]
+    for ilvl, title in outline:
+        _p(doc, title, bold=True)._p.get_or_add_pPr().append(
+            parse_xml(
+                f'<w:numPr xmlns:w="{w}"><w:ilvl w:val="{ilvl}"/>'
+                '<w:numId w:val="91"/></w:numPr>'
+            )
+        )
+        for _ in range(2):
+            _p(
+                doc,
+                "This paragraph describes the planned work in enough detail to "
+                "read as body text. It names the schedule, the owner and the "
+                "budget line for the item.",
+            )
+    path = tmp_path / "paren_outline.docx"
+    doc.save(str(path))
+
+    monkeypatch.setenv("DOCX_SMART_MIN_TOKENS", "10")
+    blocks = extract_docx_blocks(
+        str(path),
+        parse_warnings={},
+        parse_metadata={},
+        smart_heading_runtime=_Runtime(_make_llm({})),
+    )
+    level = {b["heading"]: b["level"] for b in blocks}
+    in_use = sorted(set(level.values()))
+    assert {heading: in_use.index(lv) + 1 for heading, lv in level.items()} == {
+        "1. Overview": 1,
+        "a. Background": 2,
+        "1) Current state": 3,
+        "a) Data collection": 4,
+        "(1) Survey design": 5,
+        "(a) Sampling": 6,
+        "(2) Pilot run": 5,
+        "b) Analysis plan": 4,
+        "2) Reporting": 3,
+        "b. Budget": 2,
+    }
+
+
 def _numbered_outline_blocks(
     num_fmt: str, tmp_path, monkeypatch, *, letter_start: int | None = None
 ):
@@ -1304,3 +1399,79 @@ def test_korean_letter_children_keep_word_labels_and_outline_levels(
     expected = expected.replace("o. 세부 항목", "ㄱ. 세부 항목")
     assert json.dumps(korean, ensure_ascii=False) == expected
     assert korean_warnings == latin_warnings
+
+
+def _typed_statute_blocks(lang: str, tmp_path, monkeypatch):
+    """Extract a two-chapter statute whose labels are typed at body size."""
+    from docx import Document
+
+    from lightrag.parser.docx.parse_document import extract_docx_blocks
+
+    if lang == "ko":
+        chapters = (
+            (
+                "제1장 총칙",
+                (
+                    "제1조(목적) 이 법은 공공기록물의 관리에 필요한 사항을 정함을 목적으로 한다.",
+                    "제2조(정의) 이 법에서 사용하는 용어의 뜻은 다음과 같다.",
+                ),
+            ),
+            (
+                "제2장 기록물관리기관",
+                (
+                    "제3조(설치) 중앙기록물관리기관을 둔다.",
+                    "제4조(기능) 기관은 다음 각 호의 업무를 수행한다.",
+                ),
+            ),
+        )
+        filler = "본문 내용을 설명하는 문장입니다. 세부 사항은 시행령으로 정한다."
+    else:
+        chapters = (
+            (
+                "第一章 总则",
+                (
+                    "第一条 为了加强公共档案管理，制定本法。",
+                    "第二条 本法所称档案，是指下列材料。",
+                ),
+            ),
+            (
+                "第二章 档案机构",
+                ("第三条 设立中央档案管理机构。", "第四条 机构履行下列职责。"),
+            ),
+        )
+        filler = "正文内容说明句子。具体事项由实施条例规定。"
+    doc = Document()
+    for chapter, articles in chapters:
+        _p(doc, chapter)
+        for article in articles:
+            _p(doc, article)
+            _p(doc, filler)
+            _p(doc, filler)
+    path = tmp_path / f"statute_{lang}.docx"
+    doc.save(str(path))
+
+    monkeypatch.setenv("DOCX_SMART_MIN_TOKENS", "10")
+    warnings: dict = {}
+    blocks = extract_docx_blocks(
+        str(path),
+        parse_warnings=warnings,
+        parse_metadata={},
+        smart_heading_runtime=_Runtime(_make_llm({})),
+    )
+    return blocks, warnings
+
+
+def test_typed_korean_statute_labels_read_like_chinese(monkeypatch, tmp_path) -> None:
+    """제N장 / 제N조 get the decisions 第N章 / 第N条 get.
+
+    With no size, bold or outline evidence the chapter labels are the only
+    heading signal; a pass that cannot read them leaves the whole statute
+    under one preface block.
+    """
+    chinese, chinese_warnings = _typed_statute_blocks("zh", tmp_path, monkeypatch)
+    korean, korean_warnings = _typed_statute_blocks("ko", tmp_path, monkeypatch)
+
+    assert [b["heading"] for b in chinese] == ["第一章 总则", "第二章 档案机构"]
+    assert [b["heading"] for b in korean] == ["제1장 총칙", "제2장 기록물관리기관"]
+    assert [b["level"] for b in korean] == [b["level"] for b in chinese]
+    assert korean_warnings == chinese_warnings

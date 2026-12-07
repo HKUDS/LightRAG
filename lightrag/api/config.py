@@ -361,7 +361,7 @@ def default_whitelist_paths(api_key: str | None) -> str:
     return "/health" if api_key else "/health,/api/*"
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """
     Parse command line arguments with environment variable fallback
 
@@ -605,7 +605,7 @@ def parse_args() -> argparse.Namespace:
         "--embedding-binding", default=parser.get_default("embedding_binding")
     )
     try:
-        binding_args, _ = binding_parser.parse_known_args()
+        binding_args, _ = binding_parser.parse_known_args(argv)
     except argparse.ArgumentError:
         binding_args = binding_parser.parse_known_args([])[0]
     llm_binding_value = binding_args.llm_binding
@@ -630,7 +630,7 @@ def parse_args() -> argparse.Namespace:
     elif embedding_binding_value == "gemini":
         GeminiEmbeddingOptions.add_args(parser)
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     # argparse ``choices`` validates only values explicitly passed on the
     # command line — an env-provided default bypasses it (same shape as

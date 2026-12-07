@@ -158,7 +158,7 @@ uv sync --extra api
 uv sync --extra test --extra offline
 ```
 
-`uv sync` creates the virtual environment in `.venv/`. Activate it with `source .venv/bin/activate` (Windows: `.venv\Scripts\activate`). With pip instead of uv: `python -m venv .venv`, activate it, then `pip install -e ".[api]"` (or `pip install -e ".[test,offline]"`).
+`uv sync` creates the virtual environment in `.venv/`. Activate it with `source .venv/bin/activate` (Windows: `.venv\Scripts\activate`). With pip instead of uv: `python -m venv .venv`, activate it, then `pip install -e ./lightrag-cli -e ".[api]"` (or `pip install -e ./lightrag-cli -e ".[test,offline]"`). `./lightrag-cli` installs the `lightrag` command from the checkout; without it pip looks for the pinned `lightrag-cli` on PyPI.
 
 **Step 3 — Build the WebUI**
 
@@ -311,6 +311,25 @@ The LightRAG server offers not only a web-based UI for exploring LightRAG functi
 
 ![iShot_2025-03-23_12.40.08](./README.assets/iShot_2025-03-23_12.40.08.png)
 
+### LightRAG Client CLI
+
+The `lightrag` command is a REST client for a running LightRAG server: it queries, uploads and tracks documents, and explores the knowledge graph, printing one JSON document per command so it composes with `jq`, scripts, CI jobs and coding agents. It is installed together with `lightrag-hku`, and is also published on its own as `lightrag-cli`, which depends only on `aiohttp` and installs without the server stack.
+
+```bash
+# The CLI alone, on a machine that does not run the server
+pip install lightrag-cli
+
+# Point it at a server; the server must have LIGHTRAG_API_KEY configured
+export LIGHTRAG_URL="http://127.0.0.1:9621"
+export LIGHTRAG_API_KEY="your-api-key"
+
+lightrag status
+lightrag query "How does LightRAG build the knowledge graph?" --mode mix
+lightrag documents upload ./docs/paper.pdf
+```
+
+For every command, the exit codes and the Python client (`lightrag_cli`), see [ClientCLI.md](./docs/ClientCLI.md).
+
 ## Key Configuration Guide
 
 ### Selecting LLM Models
@@ -456,19 +475,19 @@ Two things to know before pointing end users at `/workspace`. First, query param
 
 ```bash
 cd LightRAG
-# 注意: uv sync 会自动在 .venv/ 目录创建虚拟环境
+# Note: uv sync creates the virtual environment in .venv/ automatically
 uv sync
-source .venv/bin/activate  # 激活虚拟环境 (Linux/macOS)
-# Windows 系统: .venv\Scripts\activate
+source .venv/bin/activate  # Activate the virtual environment (Linux/macOS)
+# On Windows: .venv\Scripts\activate
 
-# 或: pip install -e .
+# Or: pip install -e ./lightrag-cli -e .
 ```
 
 * Install from PyPI
 
 ```bash
 uv pip install lightrag-hku
-# 或: pip install lightrag-hku
+# Or: pip install lightrag-hku
 ```
 
 ### LightRAG SDK Sample Code
@@ -550,6 +569,7 @@ Entries marked 🇨🇳 also ship a Chinese translation as `*-zh.md` in the same
 |---|---|
 | [LightRAG-API-Server.md](./docs/LightRAG-API-Server.md) [🇨🇳](./docs/LightRAG-API-Server-zh.md) | The complete server guide: startup, configuration, authentication, REST endpoints, and WebUI usage |
 | [UserDefinedUI.md](./docs/UserDefinedUI.md) [🇨🇳](./docs/UserDefinedUI-zh.md) | Replacing the welcome page, login-page text, user agreement, query empty state, copyright line and brand logo per language (`UI_TEMPLATES_DIR`) |
+| [ClientCLI.md](./docs/ClientCLI.md) | The `lightrag` command and the `lightrag_cli` REST client for a running server: installation, commands, JSON output and exit codes |
 
 **Document Processing**
 

@@ -192,9 +192,9 @@ class NumberingResolver:
     #: ㄱ. as a.). The rules a change must keep:
     #:
     #: - Dotted only. 가) / (가) would share EnSingleParen / EnDoubleParen with
-    #:   1) / (1), and a mixed Korean outline (1. 가. 1) 가) (1) (가)) then
-    #:   splits sibling digit labels across levels; those forms stay unread
-    #:   until series grouping tells digit markers from letter markers.
+    #:   1) / (1). Series grouping keeps digit and letter markers apart
+    #:   (``NumberingClassification.series_key``), which reading those forms
+    #:   needs, but they are not read yet.
     #: - The shadow follows the counter, not Word's 14-letter cycle: item 15
     #:   shows 가. in Word and reads as o., so it is not taken for item 1.
     #: - The shadow stops at lowerLetter's 78: past it :meth:`_to_alpha`
@@ -203,8 +203,8 @@ class NumberingResolver:
     #: - The smart pass must also read the record's format as lowerLetter
     #:   (``parse_document._smart_heading_view``); otherwise i. / v. / x. are
     #:   promoted to Roman numerals beside a Roman heading such as Ⅰ.
-    #: - One source per document. The smart pass groups numbering by style
-    #:   key alone, so every EnAlpha label is one series: a.-parents over
+    #: - One source per document. The smart pass groups EnAlpha labels by
+    #:   style key alone, so every EnAlpha label is one series: a.-parents over
     #:   가.-children, 가. over ㄱ., or 가. at two list levels would collapse
     #:   into one level. A letter shadow is therefore taken only when every
     #:   letter-shadowed label comes from one list level

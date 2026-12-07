@@ -314,7 +314,9 @@ def _extract_pptx(file_bytes: bytes) -> str:
                     if any(cell for cell in row_text):
                         yield "\t".join(row_text) + "\n"
             elif hasattr(shape, "text"):
-                yield shape.text + "\n"
+                # python-pptx reads a soft break (Shift+Enter) as "\v", which
+                # the pipeline's sanitizer deletes, gluing the words together.
+                yield shape.text.replace("\v", "\n") + "\n"
 
     return "".join(text for slide in prs.slides for text in iter_text(slide.shapes))
 

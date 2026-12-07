@@ -23,6 +23,10 @@ classifiers = [
 dependencies = [
     "aiohttp",
     "configparser",
+    # The `lightrag` CLI, released in lockstep (scripts/release/set_version.py
+    # rewrites this pin). In a checkout it resolves to ./lightrag-cli through
+    # the uv workspace below.
+    "lightrag-cli==1.5.9",
     "google-api-core>=2.0.0,<3.0.0",
     # The 2.0.0 floor is a resolver guard, not an API requirement: google-genai
     # 2.x caps tenacity (<9.2.0 as of 2.34), and without the floor a tenacity
@@ -220,6 +224,7 @@ lightrag-rebuild-vdb = "lightrag.tools.rebuild_vdb:main"
 lightrag-clear-storage = "lightrag.tools.clear_storage:main"
 lightrag-migrate-config = "lightrag.tools.migrate_config:main"
 lightrag-export-graph = "lightrag.tools.export_graph:main"
+# The `lightrag` command is declared only by lightrag-cli.
 
 [project.urls]
 Homepage = "https://github.com/HKUDS/LightRAG"
@@ -228,8 +233,15 @@ Repository = "https://github.com/HKUDS/LightRAG"
 "Bug Tracker" = "https://github.com/HKUDS/LightRAG/issues"
 
 [tool.setuptools.packages.find]
-include = ["lightrag*"]
+# lightrag_cli is not packaged here: it ships as the lightrag-cli distribution.
+include = ["lightrag", "lightrag.*"]
 exclude = ["data*", "tests*", "scripts*", "examples*", "dickens*", "reproduce*", "output_complete*", "rag_storage*", "inputs*"]
+
+[tool.uv.workspace]
+members = ["lightrag-cli"]
+
+[tool.uv.sources]
+lightrag-cli = { workspace = true }
 
 [tool.setuptools]
 include-package-data = true
