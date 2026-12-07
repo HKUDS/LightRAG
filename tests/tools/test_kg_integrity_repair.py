@@ -71,11 +71,11 @@ class _FakeDocStatus:
 
 
 class _FakeRAG:
-    def __init__(self, nodes, edges, chunks, doc_ids):
+    def __init__(self, nodes, edges, chunks, doc_ids, entity_rows, relation_rows):
         self.chunk_entity_relation_graph = _FakeGraph(nodes, edges)
         self.text_chunks = _FakeKV(chunks)
-        self.full_entities = _FakeKV({})
-        self.full_relations = _FakeKV({})
+        self.full_entities = _FakeKV(entity_rows)
+        self.full_relations = _FakeKV(relation_rows)
         self.doc_status = _FakeDocStatus({d: {} for d in doc_ids})
         self.entity_chunks = None
         self.relation_chunks = None
@@ -93,17 +93,28 @@ async def test_audit_merges_source_ids_across_duplicate_edges_and_nodes():
         edges=[
             {"source": "A", "target": "B", "source_id": "orphan-chunk"},
             {"source": "B", "target": "A", "source_id": "chunk-2"},
+            # doc-3 owns this relation and no entity. Its relation row names
+            # the pair, so only its entity row is checked, and that row is a
+            # dict the purge still rejects (no ``entity_names`` list).
+            {"source": "C", "target": "D", "source_id": "chunk-3"},
         ],
         chunks={
             "chunk-1": {"full_doc_id": "doc-1"},
             "chunk-2": {"full_doc_id": "doc-2"},
+            "chunk-3": {"full_doc_id": "doc-3"},
         },
-        doc_ids=["doc-1", "doc-2"],
+        doc_ids=["doc-1", "doc-2", "doc-3"],
+        entity_rows={"doc-3": {"count": 0}},
+        relation_rows={"doc-3": {"relation_pairs": [["C", "D"]], "count": 1}},
     )
 
     report = await audit_kg_integrity(rag, apply=False)
 
     assert report["orphan_relations"] == []
     assert report["anchorless_docs"] == []
-    assert report["missing_entity_anchors"] == {"doc-1": ["A", "B"], "doc-2": ["A"]}
+    assert report["missing_entity_anchors"] == {
+        "doc-1": ["A", "B"],
+        "doc-2": ["A"],
+        "doc-3": [],
+    }
     assert report["missing_relation_anchors"] == {"doc-2": [["A", "B"]]}

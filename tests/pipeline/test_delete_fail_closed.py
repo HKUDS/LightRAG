@@ -80,8 +80,8 @@ def _deterministic_chunking(
     return [{"tokens": 1, "content": f"{content}::chunk1", "chunk_order_index": 0}]
 
 
-def _wire_fake_extraction(rag: LightRAG) -> None:
-    """One ALICE--ACME relation per chunk, so the graph has a node AND an edge."""
+def _wire_fake_extraction(rag: LightRAG, *, entity_only: bool = False) -> None:
+    """Extract ALICE alone or an ALICE--ACME relation for each chunk."""
 
     async def fake_extract(chunks, *args, **kwargs):
         results = []
@@ -113,7 +113,9 @@ def _wire_fake_extraction(rag: LightRAG) -> None:
                     }
                 ]
             }
-            results.append((nodes, edges))
+            results.append(
+                ({"ALICE": nodes["ALICE"]}, {}) if entity_only else (nodes, edges)
+            )
         return results
 
     rag._process_extract_entities = fake_extract
@@ -251,7 +253,10 @@ async def test_delete_refuses_and_preserves_everything_when_anchors_lost(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_audit_repair_unblocks_the_refused_delete(tmp_path):
+@pytest.mark.parametrize(
+    "entity_only", [False, True], ids=["missing-both", "v1.5.4-entity-only"]
+)
+async def test_audit_repair_unblocks_the_refused_delete(tmp_path, entity_only):
     """The documented remedy must actually close the loop.
 
     This is the whole point of failing closed rather than proceeding: while the
@@ -260,15 +265,34 @@ async def test_audit_repair_unblocks_the_refused_delete(tmp_path):
     """
     rag = await _build_rag(tmp_path, f"dfc-{uuid4().hex[:8]}")
     try:
+        if entity_only:
+            _wire_fake_extraction(rag, entity_only=True)
         doc_id = await _ingest(rag)
-        await _drop_anchors(rag, doc_id)
+        if entity_only:
+            # v1.5.4 wrote only the populated entity anchor.
+            await rag.full_relations.delete([doc_id])
+            await _strip_write_state(rag, doc_id)
+            await rag.check_and_migrate_data()
+            preview = await audit_kg_integrity(rag)
+            assert preview["missing_relation_anchors"] == {doc_id: []}
+            assert await rag.full_relations.get_by_id(doc_id) is None
+        else:
+            await _drop_anchors(rag, doc_id)
 
         assert (await rag.adelete_by_doc_id(doc_id)).status_code == 409
 
         # The report is the DIAGNOSIS (what was missing); repaired_docs is what
         # apply=True actually rebuilt from the surviving chunk provenance.
         report = await audit_kg_integrity(rag, apply=True)
-        assert doc_id in report["missing_entity_anchors"]
+        if entity_only:
+            assert report["missing_entity_anchors"] == {}
+            assert (await rag.full_entities.get_by_id(doc_id))["entity_names"] == [
+                "ALICE"
+            ]
+            assert (await rag.full_relations.get_by_id(doc_id))["relation_pairs"] == []
+            assert (await audit_kg_integrity(rag, apply=True))["repaired_docs"] == []
+        else:
+            assert doc_id in report["missing_entity_anchors"]
         assert doc_id in report["repaired_docs"]
         assert await rag.full_entities.get_by_id(doc_id) is not None
         assert await rag.full_relations.get_by_id(doc_id) is not None
