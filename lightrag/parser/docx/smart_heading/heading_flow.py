@@ -2930,8 +2930,12 @@ def nest_dotted_under_clauses(
                     continue
                 if k in family_set:
                     holder = d.level if holder is None else min(holder, d.level)
-                elif holder is None or d.level <= holder or is_pinned(d):
+                elif holder is None or d.level <= holder:
                     holder = None
+                    continue
+                elif is_pinned(d):
+                    # stays, but closes nothing: what follows it deeper
+                    # than the holder is still the holder's
                     continue
                 d.level += delta
                 d.note("nest_under_clause")
