@@ -318,6 +318,16 @@ def _chunk_id(doc_key: str, content: str) -> str:
     return make_custom_chunk_id(doc_key, content)
 
 
+async def _stamp_pre_graph_without_anchors(rag: LightRAG, doc_id: str) -> None:
+    """Make a document look like a ``skip_kg`` base: no anchor rows, and the
+    ``pre_graph`` marker of a document that never wrote the graph."""
+    await rag.full_entities.delete([doc_id])
+    await rag.full_relations.delete([doc_id])
+    row = await rag.doc_status.get_by_id(doc_id)
+    metadata = {**(row.get("metadata") or {}), "kg_write_state": "pre_graph"}
+    await rag.doc_status.upsert({doc_id: {**row, "metadata": metadata}})
+
+
 def _joined(*chunks: str) -> str:
     return CUSTOM_CHUNK_SEPARATOR.join(chunks)
 
@@ -408,22 +418,77 @@ async def test_repeating_committed_input_is_noop(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("base_drift", ["stale_row", "lost_chunk_row"])
+@pytest.mark.parametrize(
+    "base_drift",
+    [
+        "stale_row",
+        "lost_chunk_row",
+        "missing_anchor_row",
+        "unconfirmed_anchor_miss",
+        "pre_graph_base",
+    ],
+)
 async def test_patch_unions_chunks_and_anchors(tmp_path, monkeypatch, base_drift):
     """``stale_row``: a full_docs copy a per-process buffer landed late; the
     patch rebuilds the row from the chunks, never from that content.
     ``lost_chunk_row``: a committed chunk's text_chunks row is gone, so the
-    stored row may hold its only copy and is kept unchanged."""
+    stored row may hold its only copy and is kept unchanged.
+    ``missing_anchor_row``: the base full_entities row is gone; the patch must
+    not rebuild it from its own candidates (a partial row would pass the
+    purge proof), so deleting the document stays refused.
+    ``unconfirmed_anchor_miss``: the backend's best-effort read misses a
+    full_entities row that exists and its strict read cannot confirm the
+    absence; the patch must fail with its journal kept and the row untouched,
+    never skip the union and clear the journal.
+    ``pre_graph_base``: a base that never wrote the graph has no anchor rows
+    and keeps its ``pre_graph`` marker; the patch candidates are all it owns,
+    so the rows are created, or a deletion would take the ``pre_graph`` proof
+    and strand BOB."""
     rag = await _build_rag(tmp_path)
     try:
-        _fake_extraction(rag, monkeypatch)
+        if base_drift == "pre_graph_base":
+
+            async def _extract_nothing(chunks, *args, **kwargs):
+                return [({}, {}) for _ in chunks]
+
+            monkeypatch.setattr(rag, "_process_extract_entities", _extract_nothing)
+        else:
+            _fake_extraction(rag, monkeypatch)
         await rag.ainsert_custom_chunks("base", ["alice is here"], doc_id="doc-1")
+        _fake_extraction(rag, monkeypatch)
         base_row = await rag.doc_status.get_by_id("doc-1")
         if base_drift == "stale_row":
             stale = await rag.full_docs.get_by_id("doc-1")
             await rag.full_docs.upsert({"doc-1": {**stale, "content": "stale"}})
-        else:
+        elif base_drift == "lost_chunk_row":
             await rag.text_chunks.delete([_chunk_id("doc-1", "alice is here")])
+        elif base_drift == "missing_anchor_row":
+            await rag.full_entities.delete(["doc-1"])
+        elif base_drift == "unconfirmed_anchor_miss":
+            from lightrag.exceptions import StorageControlPlaneError
+
+            async def _best_effort_miss(doc_id):
+                return None
+
+            async def _unconfirmed(doc_id):
+                raise StorageControlPlaneError("index not ready")
+
+            with monkeypatch.context() as stale_worker:
+                stale_worker.setattr(rag.full_entities, "get_by_id", _best_effort_miss)
+                stale_worker.setattr(
+                    rag.full_entities, "get_by_id_strict", _unconfirmed
+                )
+                with pytest.raises(StorageControlPlaneError, match="not ready"):
+                    await rag.ainsert_custom_chunks(
+                        "base", ["bob is there"], doc_id="doc-1"
+                    )
+            assert _journal(await rag.doc_status.get_by_id("doc-1")) is not None
+            assert (await rag.full_entities.get_by_id("doc-1"))["entity_names"] == [
+                "ALICE"
+            ]
+            # The resume below, on a worker that can read the row, commits.
+        else:
+            await _stamp_pre_graph_without_anchors(rag, "doc-1")
         await rag.ainsert_custom_chunks("base", ["bob is there"], doc_id="doc-1")
 
         row = await rag.doc_status.get_by_id("doc-1")
@@ -434,6 +499,16 @@ async def test_patch_unions_chunks_and_anchors(tmp_path, monkeypatch, base_drift
         ], "patch must UNION into chunks_list, preserving committed chunks"
 
         anchors = await rag.full_entities.get_by_id("doc-1")
+        if base_drift == "pre_graph_base":
+            assert anchors["entity_names"] == ["BOB"]
+            assert (await rag.adelete_by_doc_id("doc-1")).status == "success"
+            assert await rag.chunk_entity_relation_graph.get_node("BOB") is None
+            return
+        if base_drift == "missing_anchor_row":
+            assert anchors is None
+            assert (await rag.full_relations.get_by_id("doc-1")) is not None
+            assert (await rag.adelete_by_doc_id("doc-1")).status_code == 409
+            return
         assert anchors["entity_names"] == ["ALICE", "BOB"], (
             "patch must union anchors, not overwrite the base document's"
         )
@@ -960,8 +1035,15 @@ async def test_summary_truncation_is_journaled_before_the_graph_write(
         ("text_chunks", False),
         ("full_docs", False),
         ("full_docs", True),
+        ("full_entities", True),
     ],
-    ids=["entity_chunks", "text_chunks", "full_docs-create", "full_docs-rewrite"],
+    ids=[
+        "entity_chunks",
+        "text_chunks",
+        "full_docs-create",
+        "full_docs-rewrite",
+        "full_entities-union",
+    ],
 )
 async def test_retained_tracking_write_fails_the_operation_and_resume_commits(
     tmp_path, monkeypatch, store, patch
@@ -973,7 +1055,8 @@ async def test_retained_tracking_write_fails_the_operation_and_resume_commits(
     ``text_chunks``: the chunk rows themselves. ``full_docs-create``: the
     row a create writes. ``full_docs-rewrite``: the row a patch rewrites
     after the commit flush, so it is reported retained only from that write
-    on.
+    on. ``full_entities-union``: the anchor union a patch commit (and a
+    rollback keeping a merge) writes right before clearing the journal.
     """
     from lightrag.exceptions import IndexFlushError
 

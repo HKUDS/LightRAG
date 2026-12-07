@@ -807,6 +807,28 @@ def _real_graph_chunk_ids(source_id: Any) -> list[str]:
     ]
 
 
+def _base_never_wrote_graph(status_row: Any) -> bool:
+    """Whether a patched document's base owns nothing in the graph.
+
+    Its ``kg_write_state`` is still ``pre_graph`` (a ``skip_kg`` document), so
+    it has no anchor rows to extend and the patch candidates are its whole
+    candidate set: the union may create them. Left uncreated, a deletion
+    would take the ``pre_graph`` proof and skip the graph, stranding the
+    patch's objects. Accepted residue: the marker is not advanced by the
+    patch, so it misleads a deletion only if these rows are lost later.
+
+    Only an operation journaled before patches were limited to documents
+    ``ainsert_custom_chunks`` created can meet such a base (on its resume or
+    its rollback): a document this method creates never carries the marker.
+    """
+    return doc_status_kg_write_state(status_row) == KG_WRITE_STATE_PRE_GRAPH
+
+
+def _anchor_row_usable(row: Any, list_key: str) -> bool:
+    """The purge proof's test for one recovery anchor row: present, with a list."""
+    return isinstance(row, dict) and isinstance(row.get(list_key), list)
+
+
 def _tracked_chunk_ids(stored_row: Any, existing_source_id: Any) -> list[str]:
     """Use the tracking row, including an empty one, before graph provenance."""
     if has_chunk_tracking_row(stored_row):
@@ -4067,7 +4089,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     # candidates.
                     if mode == "patch" or resume:
                         await self._union_doc_recovery_anchors(
-                            doc_key, candidate_entities, candidate_relations
+                            doc_key,
+                            candidate_entities,
+                            candidate_relations,
+                            allow_create=(
+                                mode == "create" or _base_never_wrote_graph(status_row)
+                            ),
                         )
                     if mode == "patch":
                         base_chunks = [
@@ -4414,12 +4441,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         set cannot be read. In the second case the stored row may hold the
         only remaining copy of that chunk's text, so it is kept, not
         rewritten without it (logged as a warning); it then lags the chunk
-        set until a rewrite finds every row. Accepted residue: a rollback
-        rewrites from the restored ``chunks_list``, and a patch that
-        re-submitted the text of a committed chunk whose row was lost
-        journals that chunk as staged, so its rollback drops the chunk from
-        ``chunks_list`` (as before this rewrite existed) and now also from
-        this row. A write a per-process buffer
+        set until a rewrite finds every row. A write a per-process buffer
         kept raises ``IndexFlushError`` (see
         ``_require_tracking_commit_landed``); if one lands late anyway, the
         next patch or rollback rewrites the row.
@@ -4466,6 +4488,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         doc_id: str,
         entity_names,
         relation_pairs,
+        *,
+        allow_create: bool,
     ) -> None:
         """Union a patch's candidates into the document's recovery anchors.
 
@@ -4473,33 +4497,73 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         ``full_entities`` / ``full_relations`` rows — the base document keeps
         owning its previously committed contributions — so the patch
         candidates are unioned in and both rows flushed via the narrow
-        barrier (the write-ahead barrier's commit step).
+        barrier (the write-ahead barrier's commit step). Both callers clear
+        the journal next, after which the anchors are the only durable record
+        of the candidates, so a write a per-process buffer kept raises
+        ``IndexFlushError`` here (see ``_require_tracking_commit_landed``).
+
+        ``allow_create`` is for a writer whose candidates are the whole
+        document: a create (and its resume), or a patch of a base that never
+        wrote the graph (``_base_never_wrote_graph``). A patch extends a row only when it
+        is usable by the purge proof's own test: built from the patch
+        candidates alone, a missing row would read as a complete ``anchors``
+        proof, and a deletion would strand the base document's other
+        objects. It stays missing instead, so a deletion still fails closed.
+
+        Rows are read strictly where the backend can: a best-effort miss of a
+        row that exists (an ``OpenSearchKVStorage`` worker that saw its index
+        dropped does not ask the server again) would skip the union, or
+        overwrite the row with these candidates alone, and the journal
+        would then go. An unconfirmed miss raises instead and keeps it.
         """
-        entity_row = await self.full_entities.get_by_id(doc_id) or {}
-        union_names = set(entity_row.get("entity_names") or []) | set(entity_names)
-        await self.full_entities.upsert(
-            {
-                doc_id: {
-                    "entity_names": sorted(union_names),
-                    "count": len(union_names),
-                }
-            }
-        )
 
-        relation_row = await self.full_relations.get_by_id(doc_id) or {}
-        union_pairs = {
-            tuple(pair) for pair in (relation_row.get("relation_pairs") or [])
-        } | {tuple(pair) for pair in relation_pairs}
-        await self.full_relations.upsert(
-            {
-                doc_id: {
-                    "relation_pairs": [list(pair) for pair in sorted(union_pairs)],
-                    "count": len(union_pairs),
-                }
-            }
-        )
+        async def _read_anchor_row(storage: Any) -> Any:
+            if getattr(type(storage), "supports_strict_point_reads", False):
+                return await storage.get_by_id_strict(doc_id)
+            return await storage.get_by_id(doc_id)
 
-        await self._flush_storages([self.full_entities, self.full_relations])
+        rows_written = []
+        entity_row = await _read_anchor_row(self.full_entities)
+        if allow_create or _anchor_row_usable(entity_row, "entity_names"):
+            entity_row = entity_row or {}
+            union_names = set(entity_row.get("entity_names") or []) | set(entity_names)
+            await self.full_entities.upsert(
+                {
+                    doc_id: {
+                        "entity_names": sorted(union_names),
+                        "count": len(union_names),
+                    }
+                }
+            )
+            rows_written.append(self.full_entities)
+
+        relation_row = await _read_anchor_row(self.full_relations)
+        if allow_create or _anchor_row_usable(relation_row, "relation_pairs"):
+            relation_row = relation_row or {}
+            union_pairs = {
+                tuple(pair) for pair in (relation_row.get("relation_pairs") or [])
+            } | {tuple(pair) for pair in relation_pairs}
+            await self.full_relations.upsert(
+                {
+                    doc_id: {
+                        "relation_pairs": [list(pair) for pair in sorted(union_pairs)],
+                        "count": len(union_pairs),
+                    }
+                }
+            )
+            rows_written.append(self.full_relations)
+
+        if len(rows_written) < 2:
+            logger.warning(
+                f"Recovery anchors of document {doc_id} are missing or unusable; "
+                "the patch candidates were not written into a new row, so "
+                "deleting this document stays refused until "
+                "`python -m lightrag.tools.kg_integrity_repair --apply` "
+                "rebuilds its anchors."
+            )
+        if rows_written:
+            await self._flush_storages(rows_written)
+            await self._require_tracking_commit_landed(rows_written)
 
     async def arollback_failed_custom_chunk_patches(
         self,
@@ -4534,8 +4598,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
           so its remaining rows (``full_docs``, ``doc_status``) are removed.
 
         A rollback failure keeps the journal and the FAILED status — the next
-        scan retries it. Absent objects are idempotent no-ops, but success is
-        never reported merely because something was already missing.
+        scan retries it — and drops the buffered upserts of the rows it
+        rewrites (``full_docs`` and the recovery anchors), keeping buffered
+        deletes, so call it, as the scan does, while no other writer is active. Absent
+        objects are idempotent no-ops, but success is never reported merely
+        because something was already missing.
 
         Returns ``{"rolled_back_count": int, "failed_count": int,
         "rolled_back_sample": [...], "failed_sample": [...]}``. Counts are
@@ -4596,8 +4663,19 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         async with pipeline_status_lock:
                             pipeline_status["latest_message"] = log_message
                             append_pipeline_history(pipeline_status, log_message)
-                    except Exception as rollback_error:
-                        # Journal and FAILED status remain; the next scan retries.
+                    except BaseException as rollback_error:
+                        # Journal and FAILED status remain; the next scan
+                        # retries. A write this rollback left buffered (an
+                        # anchor union or full_docs rewrite an OpenSearch KV
+                        # retained) would otherwise land at this process's
+                        # next flush, over whatever another worker commits to
+                        # the document meanwhile. Drop those UPSERTS only:
+                        # the purge's buffered DELETES are tombstones for
+                        # objects already gone from the graph, which no retry
+                        # reissues, so they must stay for a later flush.
+                        await self._drop_rollback_rewrite_upserts(doc_id)
+                        if not isinstance(rollback_error, Exception):
+                            raise
                         failed_count += 1
                         if len(failed_sample) < ROLLBACK_REPORT_SAMPLE_CAP:
                             failed_sample.append(doc_id)
@@ -4694,11 +4772,40 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     ) -> None:
         """Roll a single journaled custom-chunk operation back (see caller)."""
         mode = journal.get("mode") or "patch"
-        staged_chunk_ids = [
+        # Only the commit and the rollback write chunks_list, both together
+        # with clearing the journal, so a row that still carries a journal
+        # holds the pre-operation chunk set. An id the journal staged that is
+        # already in it was committed before this operation: the patch
+        # re-submitted the text of a committed chunk whose text_chunks row
+        # was lost (the committed-content dedup reads rows, and chunk ids are
+        # deterministic). It is base data, not this operation's, so it is
+        # neither purged nor stripped. Accepted residue: what the failed
+        # attempt merged from that chunk stays, the re-created row included.
+        # Its text is the committed one (the id hashes it) and the extraction
+        # is normally a cache hit, so the merge repeats what the graph holds;
+        # a successful patch keeps exactly the same, and purging would delete
+        # the base document's own contributions instead.
+        committed_chunk_ids = (
+            [
+                cid
+                for cid in ((row or {}).get("chunks_list") or [])
+                if isinstance(cid, str) and cid
+            ]
+            if mode == "patch"
+            else []
+        )
+        committed_set = set(committed_chunk_ids)
+        journal_chunk_ids = [
             cid
             for cid in (journal.get("chunk_ids") or [])
             if isinstance(cid, str) and cid
         ]
+        staged_chunk_ids = [
+            cid for cid in journal_chunk_ids if cid not in committed_set
+        ]
+        # The failed attempt merged into the graph from these committed
+        # chunks, and that merge is kept (see above).
+        retains_attempt_merge = len(staged_chunk_ids) < len(journal_chunk_ids)
         candidate_entities = [
             name
             for name in (journal.get("entity_names") or [])
@@ -4770,24 +4877,29 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # Patch mode: prune anchor unions this document no longer owns (a
         # previous attempt may have failed after the commit union), then
         # restore the base document to PROCESSED with the journal cleared and
-        # any staged ids stripped from chunks_list.
-        staged_set = set(staged_chunk_ids)
-        base_chunk_ids = {
-            cid
-            for cid in ((row or {}).get("chunks_list") or [])
-            if isinstance(cid, str) and cid and cid not in staged_set
-        }
-        await self._prune_doc_recovery_anchors(
-            doc_id,
-            candidate_entities,
-            candidate_relations,
-            owned_chunk_ids=base_chunk_ids,
-        )
-        cleaned_chunks = [
-            cid
-            for cid in ((row or {}).get("chunks_list") or [])
-            if isinstance(cid, str) and cid and cid not in staged_set
-        ]
+        # its pre-operation chunks_list (see committed_chunk_ids above).
+        if retains_attempt_merge:
+            # A kept merge can have created objects that only the journal
+            # anchors (the attempt failed before its commit union), so every
+            # candidate is unioned in and none is pruned: ownership cannot be
+            # read from tracking here, whose buffered rows an aborted attempt
+            # may have discarded while its graph writes landed. Anchors are a
+            # candidate superset; a deletion checks each candidate's sources
+            # and leaves one this document does not source alone.
+            await self._union_doc_recovery_anchors(
+                doc_id,
+                candidate_entities,
+                candidate_relations,
+                allow_create=_base_never_wrote_graph(row),
+            )
+        else:
+            await self._prune_doc_recovery_anchors(
+                doc_id,
+                candidate_entities,
+                candidate_relations,
+                owned_chunk_ids=committed_set,
+            )
+        cleaned_chunks = committed_chunk_ids
         # The FAILED row this restore copies from carries the failed attempt's
         # llm_truncation stamp, describing extractions the purge above just
         # removed — restoring it verbatim would leave a clean base document
@@ -4795,10 +4907,16 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # journal's pre-operation snapshot is the authority: reinstate it, or
         # drop the key when the base never truncated. A journal written before
         # the snapshot existed has no key and changes nothing (its attempts
-        # never stamped a tally either).
+        # never stamped a tally either). A kept merge may carry truncated
+        # output, so its attempts' record is merged back in; it can also name
+        # purged chunks, which over-reports rather than hides truncation.
         truncation_restore: dict[str, Any] = {}
         if "prior_llm_truncation" in journal:
             prior_truncation = journal["prior_llm_truncation"]
+            if retains_attempt_merge:
+                prior_truncation = merge_truncation_metadata(
+                    prior_truncation, journal.get("operation_llm_truncation")
+                )
             if prior_truncation is None:
                 truncation_restore["metadata_drop"] = (LLM_TRUNCATION_METADATA_KEY,)
             else:
@@ -5066,6 +5184,27 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             ]
             if storage_inst is not None
         ]
+
+    async def _drop_rollback_rewrite_upserts(self, doc_id: str) -> None:
+        """Drop the buffered upserts a failed custom-chunk rollback left.
+
+        Only the namespaces the rollback rewrites as whole rows
+        (``full_docs`` and the recovery anchors) and only their UPSERTS:
+        buffered deletes are tombstones a retry cannot reissue. Call it
+        while no other writer is active, as the scan's exclusive phase
+        guarantees. Best effort: a failure is logged, never raised.
+        """
+        for storage in (self.full_docs, self.full_entities, self.full_relations):
+            if storage is None:
+                continue
+            try:
+                await cast(StorageNameSpace, storage).drop_pending_upserts()
+            except Exception as e:
+                logger.error(
+                    f"[rollback] Failed to drop buffered "
+                    f"{getattr(storage, 'namespace', storage)} upserts after a "
+                    f"failed rollback of {doc_id}: {e}"
+                )
 
     async def _discard_pending_index_ops(
         self, *, skip_enqueue_owned: bool = True
@@ -7607,14 +7746,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         missing_namespaces: list[str] = []
         entities_row = await self.full_entities.get_by_id(doc_id)
-        if not isinstance(entities_row, dict) or not isinstance(
-            entities_row.get("entity_names"), list
-        ):
+        if not _anchor_row_usable(entities_row, "entity_names"):
             missing_namespaces.append("full_entities")
         relations_row = await self.full_relations.get_by_id(doc_id)
-        if not isinstance(relations_row, dict) or not isinstance(
-            relations_row.get("relation_pairs"), list
-        ):
+        if not _anchor_row_usable(relations_row, "relation_pairs"):
             missing_namespaces.append("full_relations")
 
         if not missing_namespaces:
