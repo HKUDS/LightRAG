@@ -62,6 +62,14 @@ def _body(idx, text, level, **kw):
     return d
 
 
+def _series_pinned(idx, text, level, **kw):
+    """A heading without an outline of its own whose series the outline
+    anchor pinned."""
+    d = _d(idx, text, level, **kw)
+    d.outline_anchored = True
+    return d
+
+
 def _title(idx, text):
     d = _d(idx, text, 0, plain=True)
     d.is_title_block = True
@@ -83,18 +91,18 @@ def _title(idx, text):
         pytest.param(
             [
                 (_d, "第1条 总则", 2, {}),
-                (_d, "1.1 范围", 1, {}),
+                (_d, "1.1 范围", 2, {}),
                 (_body, "第9条规定的情形；", 2, {}),
                 (_body, "7.1 正文段落。", 1, {}),
-                (_d, "小标题", 2, {"plain": True}),
-                (_d, "附注", 1, {"plain": True}),
+                (_d, "小标题", 3, {"plain": True}),
+                (_d, "附注", 2, {"plain": True}),
                 (_d, "说明", 3, {"plain": True}),
-                (_d, "1.2 定义", 1, {}),
+                (_d, "1.2 定义", 2, {}),
                 (_d, "第2条 要求", 2, {}),
                 (_d, "2.1 基本要求", 2, {}),
                 (_d, "第3条 附则", 2, {}),
             ],
-            [2, 3, 2, 1, 4, 1, 3, 3, 2, 3, 2],
+            [2, 3, 2, 1, 4, 2, 3, 3, 2, 3, 2],
             id="pushed-below-clause",
         ),
         # An outlined clause keeps its level; an outlined heading inside the
@@ -186,6 +194,20 @@ def _title(idx, text):
             [2, 3, 6, 5, 2, 3],
             id="nested-member-keeps-outer-holder",
         ),
+        # A heading shallower than the clause closes it: the dotted heading
+        # after it is not the clause's.
+        pytest.param(
+            [
+                (_d, "Article 1 Scope", 2, {}),
+                (_d, "1.1 Item", 1, {}),
+                (_d, "Article 2 Terms", 2, {}),
+                (_d, "2.1 Item", 1, {}),
+                (_d, "Final provisions", 1, {"plain": True}),
+                (_d, "2.2 Late item", 1, {}),
+            ],
+            [2, 3, 2, 3, 1, 1],
+            id="shallower-heading-closes-clause",
+        ),
         # A title block ends the clause's scope: what follows it is another
         # document's numbering.
         pytest.param(
@@ -201,7 +223,8 @@ def _title(idx, text):
             id="title-block-ends-scope",
         ),
         # A family already below its clause is left alone, and one with a
-        # member pinned by its own outline is not moved at all.
+        # member pinned by an outline, its own (2.1) or its series' (4.1),
+        # is not moved at all.
         pytest.param(
             [
                 (_d, "第1条 总则", 2, {}),
@@ -211,8 +234,10 @@ def _title(idx, text):
                 (_d, "2.2 其他要求", 2, {}),
                 (_d, "第3条 附则", 2, {}),
                 (_d, "3.1 生效", 2, {}),
+                (_d, "第4条 其他", 2, {}),
+                (_series_pinned, "4.1 解释", 1, {}),
             ],
-            [2, 4, 2, 2, 2, 2, 3],
+            [2, 4, 2, 2, 2, 2, 3, 2, 1],
             id="already-below-or-pinned",
         ),
     ],

@@ -2833,7 +2833,8 @@ def nest_dotted_under_clauses(
     The parent stays where the earlier passes put it, so its place under a
     chapter or an unnumbered outlined heading is untouched; only the dotted
     family in its scope moves, with whatever it holds. A family with a
-    member pinned by its own physical outline is left alone.
+    member pinned by a physical outline, its own or one its series was
+    anchored to, is left alone.
 
     Accepted residues: the level the size bands gave the clause is kept, so
     Chapter / Article / 1.1 of one size come out as 1 / 3 / 4 with level 2
@@ -2879,8 +2880,17 @@ def nest_dotted_under_clauses(
         refuted = False
         for idx, start in enumerate(positions):
             end = positions[idx + 1] if idx + 1 < len(positions) else len(decisions)
+            # The scope also ends where the parent itself is closed: at a
+            # non-dotted heading shallower than it (a title block is level 0).
+            parent_level = decisions[start].level
             for k in range(start + 1, end):
-                if decisions[k].is_title_block:
+                d = decisions[k]
+                if (
+                    d.is_heading
+                    and d.level is not None
+                    and d.level < parent_level
+                    and not is_dotted(d)
+                ):
                     end = k
                     break
             family = [k for k in range(start + 1, end) if is_dotted(decisions[k])]
@@ -2896,7 +2906,10 @@ def nest_dotted_under_clauses(
         if refuted or len(scopes) < 2:
             continue
         for start, family, end in scopes:
-            if any(decisions[k].outline_level is not None for k in family):
+            if any(
+                decisions[k].outline_level is not None or decisions[k].outline_anchored
+                for k in family
+            ):
                 continue
             top = min(decisions[k].level for k in family)
             delta = decisions[start].level + 1 - top
