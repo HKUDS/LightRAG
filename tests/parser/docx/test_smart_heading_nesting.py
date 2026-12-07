@@ -319,6 +319,32 @@ def test_iv_outlined_ennum_is_not_touched() -> None:
     assert ds[1].rule_trail == []
 
 
+@pytest.mark.parametrize(
+    ("build", "pushed", "level"),
+    [
+        # Placed by its series' outline and only overtaken because the
+        # dotted heading before it was pushed below its clause: it stays.
+        pytest.param(_series_pinned, True, 3, id="series-anchored-after-push"),
+        # Either fact alone leaves the ordinary re-nest in force.
+        pytest.param(_series_pinned, False, 5, id="series-anchored-only"),
+        pytest.param(_d, True, 5, id="pushed-only"),
+    ],
+)
+def test_iv_b_series_anchored_clause_not_nested_under_pushed_family(
+    build, pushed, level
+) -> None:
+    # Not foldable into test_iv: that one needs no preceding pushed heading.
+    ds = [
+        _d(0, "Article 1 Scope", 3, outline=2),
+        _d(1, "1.1.1 Item", 4),
+        build(2, "Article 1 Terms", 3),
+    ]
+    if pushed:
+        ds[1].note("nest_under_clause")
+    nest_numbered_under_parent(ds)
+    assert ds[2].level == level
+
+
 def test_v_locked_descendant_not_dragged() -> None:
     # An outline-locked descendant under the EnNum must NOT move with it.
     ds = [

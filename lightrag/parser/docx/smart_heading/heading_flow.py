@@ -3030,6 +3030,11 @@ def nest_numbered_under_parent(
             break
         if parent is None or d.level > parent.level:
             continue
+        # A heading the outline anchor placed through its series sat above
+        # this parent until nest_dotted_under_clauses pushed the parent
+        # down: the push must not turn into a re-nest of the pinned heading.
+        if d.outline_anchored and "nest_under_clause" in parent.rule_trail:
+            continue
         _shift_subtree_unlocked(decisions, i, d.level, parent.level + 1 - d.level)
         d.note("nest_under_parent")
 
