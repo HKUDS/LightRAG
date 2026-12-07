@@ -2,6 +2,7 @@ import asyncio
 import builtins
 import importlib.util
 import json
+from datetime import datetime
 
 import pandas as pd
 import pytest
@@ -269,6 +270,8 @@ async def test_run_completes_and_writes_valid_json_when_metrics_are_nan(
     its NaN metric, which json.dump wrote as the bare token NaN. JSON.parse
     and other strict parsers reject a file holding it, so the file carries
     null instead.
+
+    Both cases: the JSON and CSV exports share one run id, unique per run.
     """
 
     class _Results:
@@ -284,6 +287,13 @@ async def test_run_completes_and_writes_valid_json_when_metrics_are_nan(
     evaluator.results_dir = tmp_path
     evaluator.test_cases = [{"question": "q", "ground_truth": "gt", "project": "p"}]
     evaluator.generate_rag_response = fake_generate_rag_response
+
+    class _FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 7, 16, 25, 0)
+
+    monkeypatch.setattr(module, "datetime", _FixedClock)
 
     summary = await evaluator.run()
 
@@ -306,26 +316,13 @@ async def test_run_completes_and_writes_valid_json_when_metrics_are_nan(
         name for name, value in returned_metrics.items() if module._is_nan(value)
     ] == [name for name, value in written_metrics.items() if value is None]
 
-
-async def test_run_writes_json_and_csv_with_the_same_run_id(tmp_path, monkeypatch):
-    """A second boundary between the JSON and CSV writes used to split them."""
-
-    class _AllNanResults:
-        def to_pandas(self):
-            return pd.DataFrame([dict.fromkeys(_METRIC_COLUMNS, NAN)])
-
-    _patch_ragas_stack(monkeypatch, lambda **kwargs: _AllNanResults())
-    monkeypatch.setenv("EVAL_MAX_CONCURRENT", "1")
-
-    evaluator = object.__new__(RAGEvaluator)
-    evaluator.eval_llm = None
-    evaluator.eval_embeddings = None
-    evaluator.results_dir = tmp_path
-    evaluator.test_cases = [{"question": "q", "ground_truth": "gt", "project": "p"}]
-    evaluator.generate_rag_response = fake_generate_rag_response
-
+    # One run id names both artifacts of a run, and a second run finishing
+    # in the same second gets its own pair instead of overwriting the first.
     await evaluator.run()
-
-    files = sorted(tmp_path.glob("results_*"))
-    assert {path.suffix for path in files} == {".json", ".csv"}
-    assert len({path.stem for path in files}) == 1
+    names = sorted(path.name for path in tmp_path.glob("results_*"))
+    stems = sorted({name.rsplit(".", 1)[0] for name in names})
+    assert len(stems) == 2
+    assert all(stem.startswith("results_20261207_162500_") for stem in stems)
+    assert names == sorted(
+        f"{stem}{ext}" for stem in stems for ext in (".csv", ".json")
+    )
