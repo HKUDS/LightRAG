@@ -529,7 +529,7 @@ docker compose -f docker-compose.final.yml up -d
 处理生产数据前请注意：
 
 - 首次上传前确定 Embedding 模型、向量维度和非对称嵌入设置。之后修改这些配置需要清空对应 workspace/向量数据并重新索引文档。
-- 首次上传前确定存储后端。当前不支持在不同存储实现之间直接迁移，但有一个例外：已抽取的图可以从 `PGGraphStorage` 迁移到 `PGTableGraphStorage`，或在 `NetworkXStorage` 与 `Neo4JStorage` 之间迁移，而无需重新索引 —— 参见下文*在图存储后端之间迁移图数据*。
+- 首次上传前确定存储后端。当前不支持在不同存储实现之间直接迁移，但有以下例外：已抽取的图可以从 `PGGraphStorage` 迁移到 `PGTableGraphStorage`，或在 `NetworkXStorage` 与 `Neo4JStorage` 之间迁移，而无需重新索引 —— 参见下文*在图存储后端之间迁移图数据*。单个工作空间的 KV 与文档状态数据可以从 `JsonKVStorage` / `JsonDocStatusStorage` 迁移到 `PGKVStorage` / `PGDocStatusStorage` —— 参见 [README_MIGRATE_KV_STORAGE.md](../lightrag/tools/README_MIGRATE_KV_STORAGE.md)。
 - 修改 `LIGHTRAG_PARSER` 只影响新上传文件。如需让已有文档使用新的解析路由，请删除后重新上传。
 
 ### Nginx 反向代理配置
