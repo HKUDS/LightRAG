@@ -2836,7 +2836,9 @@ def nest_dotted_under_clauses(
     family in its scope moves, with whatever it holds. A series is repaired
     whole or not at all: one scope holding a heading pinned by a physical
     outline, its own or one its series was anchored to, leaves every scope
-    of the series alone, wherever in the scope that heading sits.
+    of the series alone, wherever in the scope that heading sits; and so
+    does a repair that would make ``nest_numbered_under_parent``, which runs
+    next, place any heading outside the dotted families differently.
 
     Accepted residues: the level the size bands gave the clause is kept, so
     Chapter / Article / 1.1 of one size come out as 1 / 3 / 4 with level 2
@@ -2931,11 +2933,14 @@ def nest_dotted_under_clauses(
             for d in decisions[start + 1 : end]
         ):
             continue
+        moves: dict[int, int] = {}
+        repaired = 0
         for start, family, end in scopes:
             top = min(decisions[k].level for k in family)
             delta = decisions[start].level + 1 - top
             if delta <= 0:
                 continue
+            repaired += 1
             family_set = set(family)
             # ``holder``: the level of the shallowest family member whose
             # subtree the walk is in; None once a heading closed it.
@@ -2949,12 +2954,39 @@ def nest_dotted_under_clauses(
                 elif holder is None or d.level <= holder:
                     holder = None
                     continue
-                d.level += delta
-                d.note("nest_under_clause")
-            if warnings is not None:
-                warnings["smart_nest_under_clause"] = (
-                    warnings.get("smart_nest_under_clause", 0) + 1
-                )
+                moves[k] = delta
+        # The pass that follows nests and aligns numbered headings by the
+        # levels around them. The repair may only place the dotted
+        # families: when moving them would make that pass put any other
+        # heading somewhere else, the series is left as it is.
+        if not moves or not _later_nesting_unaffected(decisions, moves):
+            continue
+        for k, delta in moves.items():
+            decisions[k].level += delta
+            decisions[k].note("nest_under_clause")
+        if warnings is not None:
+            warnings["smart_nest_under_clause"] = (
+                warnings.get("smart_nest_under_clause", 0) + repaired
+            )
+
+
+def _later_nesting_unaffected(
+    decisions: list[HeadingDecision], moves: dict[int, int]
+) -> bool:
+    """Whether ``nest_numbered_under_parent`` gives every heading outside
+    ``moves`` (position -> level delta) the same level with and without
+    those moves applied. Works on copies."""
+    plain = copy.deepcopy(decisions)
+    moved = copy.deepcopy(decisions)
+    for k, delta in moves.items():
+        moved[k].level += delta
+    nest_numbered_under_parent(plain)
+    nest_numbered_under_parent(moved)
+    return all(
+        a.level == b.level
+        for k, (a, b) in enumerate(zip(plain, moved))
+        if k not in moves
+    )
 
 
 def nest_numbered_under_parent(

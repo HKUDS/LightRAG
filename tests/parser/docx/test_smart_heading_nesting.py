@@ -81,10 +81,12 @@ def _series_pinned(idx, text, level, **kw):
         # The family moves below its clause with what it holds (小标题);
         # a heading that closes the family's subtree (附注, 说明) stays, and
         # so does the clause. Demoted paragraphs are neither clauses nor
-        # dotted headings, and an outline on one pins nothing.
+        # dotted headings, and an outline on one pins nothing. The clauses
+        # are outlined, as they are when the pipeline leaves a clause level
+        # with its dotted children.
         pytest.param(
             [
-                (_d, "第1条 总则", 2, {}),
+                (_d, "第1条 总则", 2, {"outline": 1}),
                 (_d, "1.1 范围", 2, {}),
                 (_body, "第9条规定的情形；", 2, {}),
                 (_body, "7.1 正文段落。", 1, {"outline": 0}),
@@ -92,9 +94,9 @@ def _series_pinned(idx, text, level, **kw):
                 (_d, "附注", 2, {"plain": True}),
                 (_d, "说明", 3, {"plain": True}),
                 (_d, "1.2 定义", 2, {}),
-                (_d, "第2条 要求", 2, {}),
+                (_d, "第2条 要求", 2, {"outline": 1}),
                 (_d, "2.1 基本要求", 2, {}),
-                (_d, "第3条 附则", 2, {}),
+                (_d, "第3条 附则", 2, {"outline": 1}),
             ],
             [2, 3, 2, 1, 4, 2, 3, 3, 2, 3, 2],
             id="pushed-below-clause",
@@ -241,6 +243,21 @@ def _series_pinned(idx, text, level, **kw):
             ],
             [2, 2, 2, 2, 2, 2],
             id="outlined-peer-closes-clause",
+        ),
+        # So does a repair the next pass would answer by moving another
+        # heading: with 1.1 and 2.1 below their clauses it aligns Article 3
+        # with them, level with the child an outline pinned.
+        pytest.param(
+            [
+                (_d, "Article 1 Scope", 4, {}),
+                (_d, "1.1 Item", 1, {}),
+                (_d, "Article 2 Terms", 4, {}),
+                (_d, "2.1 Item", 1, {}),
+                (_d, "Article 3 More", 2, {}),
+                (_d, "Pinned", 4, {"plain": True, "outline": 3}),
+            ],
+            [4, 1, 4, 1, 2, 4],
+            id="later-nesting-would-move-a-clause",
         ),
         # A family already below its clause is left alone.
         pytest.param(
