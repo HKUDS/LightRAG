@@ -2868,6 +2868,10 @@ def nest_dotted_under_clauses(
             and "backfill_top_level" not in d.rule_trail
         )
 
+    def is_pinned(d: HeadingDecision) -> bool:
+        """Placed by a physical outline: its own, or its series'."""
+        return d.outline_level is not None or d.outline_anchored
+
     first_dotted = next(
         (pos for pos, d in enumerate(decisions) if is_dotted(d)), len(decisions)
     )
@@ -2881,15 +2885,19 @@ def nest_dotted_under_clauses(
         for idx, start in enumerate(positions):
             end = positions[idx + 1] if idx + 1 < len(positions) else len(decisions)
             # The scope also ends where the parent itself is closed: at a
-            # non-dotted heading shallower than it (a title block is level 0).
+            # non-dotted heading shallower than it (a title block is level
+            # 0), or level with it when an outline put it there.
             parent_level = decisions[start].level
             for k in range(start + 1, end):
                 d = decisions[k]
                 if (
                     d.is_heading
                     and d.level is not None
-                    and d.level < parent_level
                     and not is_dotted(d)
+                    and (
+                        d.level < parent_level
+                        or (d.level == parent_level and is_pinned(d))
+                    )
                 ):
                     end = k
                     break
@@ -2906,10 +2914,7 @@ def nest_dotted_under_clauses(
         if refuted or len(scopes) < 2:
             continue
         for start, family, end in scopes:
-            if any(
-                decisions[k].outline_level is not None or decisions[k].outline_anchored
-                for k in family
-            ):
+            if any(is_pinned(decisions[k]) for k in family):
                 continue
             top = min(decisions[k].level for k in family)
             delta = decisions[start].level + 1 - top
@@ -2925,7 +2930,7 @@ def nest_dotted_under_clauses(
                     continue
                 if k in family_set:
                     holder = d.level if holder is None else min(holder, d.level)
-                elif holder is None or d.level <= holder or d.outline_level is not None:
+                elif holder is None or d.level <= holder or is_pinned(d):
                     holder = None
                     continue
                 d.level += delta
