@@ -152,8 +152,8 @@ def test_tail_absorption_preserves_blockids():
 @pytest.mark.parametrize(
     ("stopper_kwargs", "expect_count"),
     [
-        (None, 1),
-        ({"level": 2}, 2),
+        pytest.param(None, 1, id="run-to-end"),
+        pytest.param({"level": 2}, 2, id="deeper-level-ends-run"),
     ],
 )
 def test_tail_absorption_unions_multi_block_run_and_dedups(

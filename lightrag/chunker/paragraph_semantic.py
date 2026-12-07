@@ -1935,8 +1935,11 @@ def _merge_small_blocks(
         changed = True
         while changed:
             changed = False
-            # Precompute maximal contiguous same-level, unpinned, non-table sibling
-            # runs once per pass so tail absorption reads (end_idx, tail_total) in O(1).
+            # Precompute, once per pass, the maximal run of tail-absorbable
+            # blocks starting at each index: ``tail_end[idx]`` is the exclusive
+            # end of the run and ``tail_tokens[idx]`` its token sum (both 0 for
+            # a block that cannot be part of a run). ``result`` is not mutated
+            # during the pass, so tail absorption reads them in O(1).
             n_res = len(result)
             tail_end = [0] * n_res
             tail_tokens = [0] * n_res
@@ -1944,9 +1947,18 @@ def _merge_small_blocks(
                 blk = result[idx]
                 if (
                     blk.get("level", 1) == current_level
+                    # A split-table slice (first/middle/last) is frozen —
+                    # never pull one into a tail-absorption run, which
+                    # would re-merge it and duplicate its header.
                     and blk.get("table_chunk_role", "none") == "none"
+                    # Pinned title blocks end a tail run the same way.
                     and not _is_pinned(blk)
                 ):
+                    # Same-level only is not enough — a sibling under a
+                    # different parent would be cross-topic. Stop the run at
+                    # the first block whose parent path diverges (comparing
+                    # neighbours is enough: parent-path equality is
+                    # transitive).
                     if (
                         idx + 1 < n_res
                         and tail_end[idx + 1] > 0
