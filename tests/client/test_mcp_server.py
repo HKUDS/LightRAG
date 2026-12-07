@@ -16,11 +16,13 @@ from lightrag_cli.client import (
     LightRAGConnectionError,
     LightRAGValidationError,
 )
+from lightrag_cli._version import __version__
 from lightrag_cli.mcp_server import (
     create_mcp_server,
     main,
     resolve_mcp_settings,
 )
+from lightrag_cli.views import failed_view, pipeline_view, status_view, track_view
 
 pytestmark = pytest.mark.offline
 
@@ -41,6 +43,47 @@ _WRITE_TOOLS = {
     "lightrag_documents_upload",
 }
 
+# What the stub client answers. The compact views are tested in test_views.py;
+# here they are the oracle for "the tool applied the view" against "the tool
+# returned the raw response", so every raw payload differs from its view.
+_STATUS_RAW = {
+    "health": {"status": "healthy", "core_version": "1.5.9"},
+    "status_counts": {"status_counts": {"processed": 3}},
+    "pipeline": {"busy": False, "job_name": "", "docs": 0},
+}
+_PIPELINE_RAW = {
+    "busy": False,
+    "job_name": "indexing",
+    "docs": 2,
+    "cur_batch": 1,
+    "batchs": 1,
+    "latest_message": "done",
+    "history_messages": ["m1", "m2", "m3"],
+}
+_QUERY_RAW = {"response": "synthesized"}
+_RETRIEVE_RAW = {"status": "success", "data": {"entities": []}}
+_LABELS = ["LightRAG", "KnowledgeGraph"]
+_DOCUMENTS_RAW = {
+    "documents": [
+        {
+            "id": "doc-1",
+            "file_path": "bad.pdf",
+            "status": "failed",
+            "error_msg": "parse error",
+        }
+    ],
+    "pagination": {"page": 1, "total_count": 1},
+}
+_TRACK_RAW = {
+    "track_id": "trk-1",
+    "total_count": 1,
+    "status_summary": {"processed": 1},
+    "documents": [{"id": "doc-1", "file_path": "a.md", "status": "processed"}],
+}
+_TYPES_RAW = {"supported_extensions": [".pdf", ".md"]}
+_INSERT_RAW = {"status": "success", "track_id": "trk-text"}
+_UPLOAD_RAW = {"status": "success", "track_id": "trk-upload"}
+
 
 class _RecordingClient:
     """In-memory LightRAGClient stub recording exact calls and optional errors."""
@@ -56,35 +99,23 @@ class _RecordingClient:
 
     async def status(self) -> dict[str, Any]:
         self._record("status")
-        return {
-            "health": {"status": "healthy", "core_version": "1.5.9"},
-            "status_counts": {"status_counts": {"processed": 3}},
-            "pipeline": {"busy": False, "job_name": "", "docs": 0},
-        }
+        return _STATUS_RAW
 
     async def get_pipeline_status(self) -> dict[str, Any]:
         self._record("get_pipeline_status")
-        return {
-            "busy": False,
-            "job_name": "indexing",
-            "docs": 2,
-            "cur_batch": 1,
-            "batchs": 1,
-            "latest_message": "done",
-            "history_messages": ["m1", "m2", "m3"],
-        }
+        return _PIPELINE_RAW
 
     async def query(self, query: str, **kwargs: Any) -> dict[str, Any]:
         self._record("query", query, **kwargs)
-        return {"response": "synthesized"}
+        return _QUERY_RAW
 
     async def retrieve(self, query: str, **kwargs: Any) -> dict[str, Any]:
         self._record("retrieve", query, **kwargs)
-        return {"status": "success", "data": {"entities": []}}
+        return _RETRIEVE_RAW
 
     async def search_graph_labels(self, query: str, **kwargs: Any) -> list[str]:
         self._record("search_graph_labels", query, **kwargs)
-        return ["LightRAG", "KnowledgeGraph"]
+        return _LABELS
 
     async def get_knowledge_graph(self, label: str, **kwargs: Any) -> dict[str, Any]:
         self._record("get_knowledge_graph", label, **kwargs)
@@ -92,38 +123,23 @@ class _RecordingClient:
 
     async def list_documents(self, **kwargs: Any) -> dict[str, Any]:
         self._record("list_documents", **kwargs)
-        return {
-            "documents": [
-                {
-                    "id": "doc-1",
-                    "file_path": "bad.pdf",
-                    "status": "failed",
-                    "error_msg": "parse error",
-                }
-            ],
-            "pagination": {"page": 1, "total_count": 1},
-        }
+        return _DOCUMENTS_RAW
 
     async def get_track_status(self, track_id: str) -> dict[str, Any]:
         self._record("get_track_status", track_id)
-        return {
-            "track_id": track_id,
-            "total_count": 1,
-            "status_summary": {"processed": 1},
-            "documents": [{"id": "doc-1", "file_path": "a.md", "status": "processed"}],
-        }
+        return {**_TRACK_RAW, "track_id": track_id}
 
     async def get_supported_file_types(self) -> dict[str, Any]:
         self._record("get_supported_file_types")
-        return {"supported_extensions": [".pdf", ".md"]}
+        return _TYPES_RAW
 
     async def insert_text(self, text: str, *, file_source: str) -> dict[str, Any]:
         self._record("insert_text", text, file_source=file_source)
-        return {"status": "success", "track_id": "trk-text"}
+        return _INSERT_RAW
 
     async def upload_file(self, file_path: str) -> dict[str, Any]:
         self._record("upload_file", file_path)
-        return {"status": "success", "track_id": "trk-upload"}
+        return _UPLOAD_RAW
 
 
 async def test_write_tools_disabled_by_default_and_never_exposes_destructive_tools():
@@ -135,7 +151,6 @@ async def test_write_tools_disabled_by_default_and_never_exposes_destructive_too
         listed = await session.list_tools()
         names = {tool.name for tool in listed.tools}
         assert names == _READ_ONLY_TOOLS
-        assert not any("delete" in n or "clear" in n for n in names)
 
         blocked = await session.call_tool(
             "lightrag_documents_insert_text",
@@ -147,23 +162,56 @@ async def test_write_tools_disabled_by_default_and_never_exposes_destructive_too
     rw_server = create_mcp_server(LightRAGClientConfig(), allow_write=True, client=fake)
     async with Client(rw_server) as session:
         listed_rw = await session.list_tools()
-        names_rw = {tool.name for tool in listed_rw.tools}
-        assert names_rw == _READ_ONLY_TOOLS | _WRITE_TOOLS
-        assert not any("delete" in n or "clear" in n for n in names_rw)
+        # The exact set also proves no destructive tool exists, opted in or not.
+        assert {tool.name for tool in listed_rw.tools} == (
+            _READ_ONLY_TOOLS | _WRITE_TOOLS
+        )
+        # A host decides from readOnlyHint whether a call needs confirmation.
+        assert {
+            tool.name for tool in listed_rw.tools if tool.annotations.read_only_hint
+        } == _READ_ONLY_TOOLS
 
 
 @pytest.mark.parametrize(
-    "tool_name,arguments,expected_method,expected_args,expected_kwargs",
+    "tool_name,arguments,expected_method,expected_args,expected_kwargs,expected_output",
     [
-        ("lightrag_status", {}, "status", (), {}),
-        ("lightrag_status", {"full": True}, "status", (), {}),
-        ("lightrag_pipeline", {"history": 2}, "get_pipeline_status", (), {}),
+        (
+            "lightrag_status",
+            {},
+            "status",
+            (),
+            {},
+            status_view(
+                _STATUS_RAW["health"],
+                _STATUS_RAW["status_counts"],
+                _STATUS_RAW["pipeline"],
+                client_version=__version__,
+            ),
+        ),
+        ("lightrag_status", {"full": True}, "status", (), {}, _STATUS_RAW),
+        (
+            "lightrag_pipeline",
+            {"history": 2},
+            "get_pipeline_status",
+            (),
+            {},
+            pipeline_view(_PIPELINE_RAW, history=2),
+        ),
+        (
+            "lightrag_pipeline",
+            {"full": True},
+            "get_pipeline_status",
+            (),
+            {},
+            _PIPELINE_RAW,
+        ),
         (
             "lightrag_query",
             {"query": "What is LightRAG?"},
             "query",
             ("What is LightRAG?",),
             {},
+            _QUERY_RAW,
         ),
         (
             "lightrag_query",
@@ -196,8 +244,16 @@ async def test_write_tools_disabled_by_default_and_never_exposes_destructive_too
                 "include_chunk_content": True,
                 "max_total_tokens": 4096,
             },
+            _QUERY_RAW,
         ),
-        ("lightrag_retrieve", {"query": "graph"}, "retrieve", ("graph",), {}),
+        (
+            "lightrag_retrieve",
+            {"query": "graph"},
+            "retrieve",
+            ("graph",),
+            {},
+            _RETRIEVE_RAW,
+        ),
         (
             "lightrag_retrieve",
             {
@@ -225,13 +281,15 @@ async def test_write_tools_disabled_by_default_and_never_exposes_destructive_too
                 "max_relation_tokens": 1100,
                 "max_total_tokens": 3500,
             },
+            _RETRIEVE_RAW,
         ),
         (
             "lightrag_graph_search",
-            {"query": "Light"},
+            {"query": " Light "},
             "search_graph_labels",
-            ("Light",),
+            (" Light ",),
             {},
+            {"query": "Light", "count": 2, "labels": _LABELS},
         ),
         (
             "lightrag_graph_search",
@@ -239,6 +297,7 @@ async def test_write_tools_disabled_by_default_and_never_exposes_destructive_too
             "search_graph_labels",
             ("Light",),
             {"limit": 7},
+            {"query": "Light", "count": 2, "labels": _LABELS},
         ),
         (
             "lightrag_graph_subgraph",
@@ -246,6 +305,7 @@ async def test_write_tools_disabled_by_default_and_never_exposes_destructive_too
             "get_knowledge_graph",
             ("LightRAG",),
             {},
+            {"nodes": [{"id": "LightRAG"}], "edges": []},
         ),
         (
             "lightrag_graph_subgraph",
@@ -253,8 +313,9 @@ async def test_write_tools_disabled_by_default_and_never_exposes_destructive_too
             "get_knowledge_graph",
             ("LightRAG",),
             {"max_depth": 3, "max_nodes": 50},
+            {"nodes": [{"id": "LightRAG"}], "edges": []},
         ),
-        ("lightrag_documents_list", {}, "list_documents", (), {}),
+        ("lightrag_documents_list", {}, "list_documents", (), {}, _DOCUMENTS_RAW),
         (
             "lightrag_documents_list",
             {
@@ -273,6 +334,7 @@ async def test_write_tools_disabled_by_default_and_never_exposes_destructive_too
                 "sort_field": "file_path",
                 "sort_direction": "asc",
             },
+            _DOCUMENTS_RAW,
         ),
         (
             "lightrag_documents_status",
@@ -280,6 +342,15 @@ async def test_write_tools_disabled_by_default_and_never_exposes_destructive_too
             "get_track_status",
             ("trk-1",),
             {},
+            track_view(_TRACK_RAW),
+        ),
+        (
+            "lightrag_documents_status",
+            {"track_id": "trk-1", "full": True},
+            "get_track_status",
+            ("trk-1",),
+            {},
+            _TRACK_RAW,
         ),
         (
             "lightrag_documents_failed",
@@ -287,14 +358,31 @@ async def test_write_tools_disabled_by_default_and_never_exposes_destructive_too
             "list_documents",
             (),
             {"status_filters": ["failed"], "page": 2, "page_size": 15},
+            failed_view(_DOCUMENTS_RAW),
         ),
-        ("lightrag_documents_types", {}, "get_supported_file_types", (), {}),
+        (
+            "lightrag_documents_failed",
+            {"full": True},
+            "list_documents",
+            (),
+            {"status_filters": ["failed"]},
+            _DOCUMENTS_RAW,
+        ),
+        (
+            "lightrag_documents_types",
+            {},
+            "get_supported_file_types",
+            (),
+            {},
+            _TYPES_RAW,
+        ),
         (
             "lightrag_documents_insert_text",
             {"text": "notes", "file_source": "memo.md"},
             "insert_text",
             ("notes",),
             {"file_source": "memo.md"},
+            _INSERT_RAW,
         ),
         (
             "lightrag_documents_upload",
@@ -302,6 +390,7 @@ async def test_write_tools_disabled_by_default_and_never_exposes_destructive_too
             "upload_file",
             ("/tmp/paper.pdf",),
             {},
+            _UPLOAD_RAW,
         ),
     ],
 )
@@ -311,13 +400,14 @@ async def test_mcp_tools_forward_exact_arguments(
     expected_method: str,
     expected_args: tuple[Any, ...],
     expected_kwargs: dict[str, Any],
+    expected_output: dict[str, Any],
 ):
     fake = _RecordingClient()
     server = create_mcp_server(LightRAGClientConfig(), allow_write=True, client=fake)
     async with Client(server) as session:
         result = await session.call_tool(tool_name, arguments)
         assert result.is_error is False
-        assert json.loads(result.content[0].text)
+        assert json.loads(result.content[0].text) == expected_output
     assert fake.calls == [(expected_method, expected_args, expected_kwargs)]
 
 
@@ -341,7 +431,7 @@ async def test_client_errors_surface_as_mcp_tool_errors(
         assert expected_text in result.content[0].text
 
 
-def test_resolve_mcp_settings_and_missing_extra_error(monkeypatch, capsys):
+def test_resolve_mcp_settings():
     env = {
         "LIGHTRAG_URL": "http://env-host:9621",
         "LIGHTRAG_API_KEY": "env-key",
@@ -367,7 +457,8 @@ def test_resolve_mcp_settings_and_missing_extra_error(monkeypatch, capsys):
     with pytest.raises(LightRAGConfigError, match="LIGHTRAG_MCP_ALLOW_WRITE"):
         resolve_mcp_settings([], env={"LIGHTRAG_MCP_ALLOW_WRITE": "maybe"})
 
-    # Missing optional mcp dependency produces an actionable exit-2 message.
+
+def test_missing_mcp_extra_exits_2_with_install_hint(monkeypatch, capsys):
     real_import = builtins.__import__
 
     def _block_mcp(name: str, *args: Any, **kwargs: Any) -> Any:

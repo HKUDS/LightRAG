@@ -570,6 +570,7 @@ Entri yang ditandai 🇨🇳 juga menyediakan terjemahan bahasa Mandarin sebagai
 | [LightRAG-API-Server.md](./docs/LightRAG-API-Server.md) [🇨🇳](./docs/LightRAG-API-Server-zh.md) | Panduan server lengkap: startup, konfigurasi, autentikasi, REST endpoint, dan penggunaan WebUI |
 | [UserDefinedUI.md](./docs/UserDefinedUI.md) [🇨🇳](./docs/UserDefinedUI-zh.md) | Mengganti welcome page, teks login page, user agreement, query empty state, copyright line, dan brand logo per bahasa (`UI_TEMPLATES_DIR`) |
 | [ClientCLI.md](./docs/ClientCLI.md) | Perintah `lightrag` dan REST client `lightrag_cli` untuk server yang sedang berjalan: instalasi, perintah, output JSON, dan exit code |
+| [MCPServer.md](./docs/MCPServer.md) | Adapter stdio opsional `lightrag-mcp` (`lightrag-cli[mcp]`) untuk host MCP tanpa shell: instalasi, tool, tool tulis yang harus diaktifkan secara eksplisit, dan konfigurasi |
 
 **Pemrosesan Dokumen**
 

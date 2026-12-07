@@ -4,7 +4,7 @@
 
 ## Installation
 
-Install `lightrag-cli` with the optional `mcp` extra (pulls only `aiohttp` and `mcp`, without the `lightrag-hku` server stack):
+Install `lightrag-cli` with the optional `mcp` extra. It adds the official `mcp` SDK and that SDK's own dependencies (`pydantic`, `starlette`, `uvicorn`, `jsonschema` and others) to `aiohttp`, and still installs without the `lightrag-hku` server stack:
 
 ```bash
 pip install 'lightrag-cli[mcp]'
@@ -30,6 +30,8 @@ pip install 'lightrag-cli[mcp]'
 ```
 
 Write tools (`lightrag_documents_insert_text`, `lightrag_documents_upload`) are **disabled by default**. Pass `--allow-write` (or set `LIGHTRAG_MCP_ALLOW_WRITE=true`) to enable them. Destructive operations (`delete`, `clear`) are intentionally never exposed over MCP.
+
+> **Before enabling writes:** `lightrag_documents_upload` takes a path on the machine that runs `lightrag-mcp` and sends that file to the server. With `--allow-write`, the model can therefore upload any file the adapter's user account can read, and the file's content then becomes retrievable through queries. Enable writes only for a host and a server you trust with those files. A relative path is resolved against the adapter's working directory, which the MCP host chooses, so pass absolute paths.
 
 ## Tools
 

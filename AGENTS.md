@@ -9,7 +9,7 @@ LightRAG is a Retrieval-Augmented Generation (RAG) framework that uses graph-bas
 Top-level directories:
 
 - **lightrag/**: Core Python package — see *Module Layout* below.
-- **lightrag-cli/**: the separate `lightrag-cli` distribution (its own `pyproject.toml`, a uv workspace member): the `lightrag_cli` REST client and `lightrag` JSON CLI for a running server (`docs/ClientCLI.md`). Must never import `lightrag`: it installs without lightrag-hku, which pins it in lockstep (`scripts/release/set_version.py`).
+- **lightrag-cli/**: the separate `lightrag-cli` distribution (its own `pyproject.toml`, a uv workspace member): the `lightrag_cli` REST client and `lightrag` JSON CLI for a running server (`docs/ClientCLI.md`), plus the optional `lightrag-mcp` stdio MCP adapter over that client (`lightrag_cli/mcp_server.py`, extra `lightrag-cli[mcp]`, `docs/MCPServer.md`); only that module may import `mcp`, and lazily. Must never import `lightrag`: it installs without lightrag-hku, which pins it in lockstep (`scripts/release/set_version.py`).
 - **lightrag_webui/**: React 19 + TypeScript client (Bun + Vite + Tailwind). UI components in `src/`.
 - **scripts/**: `test.sh` (preferred test runner), `setup/` interactive environment wizard (use `make env-*` rather than calling `setup.sh` directly — see *Configuration > Setup Wizard Outputs*), and release tooling.
 - **tests/**: Pytest coverage, organized into subdirectories that mirror `lightrag/` (see *Testing* below for layout). Working datasets stay in `inputs/`, `rag_storage/`, and `temp/`; deployment collateral lives in `docs/`, `k8s-deploy/`, and compose files.

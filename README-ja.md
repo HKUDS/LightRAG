@@ -570,6 +570,7 @@ LightRAG は、農業、コンピュータサイエンス、法律、混合ド�
 | [LightRAG-API-Server.md](./docs/LightRAG-API-Server.md) [🇨🇳](./docs/LightRAG-API-Server-zh.md) | サーバー完全ガイド：起動、設定、認証、REST エンドポイント、WebUI の使い方 |
 | [UserDefinedUI.md](./docs/UserDefinedUI.md) [🇨🇳](./docs/UserDefinedUI-zh.md) | ウェルカムページ、ログイン画面のテキスト、利用規約、クエリの空状態、著作権表示、ブランドロゴを言語ごとに置き換える（`UI_TEMPLATES_DIR`） |
 | [ClientCLI.md](./docs/ClientCLI.md) | 稼働中のサーバー向けの `lightrag` コマンドと `lightrag_cli` REST クライアント：インストール、コマンド、JSON 出力、終了コード |
+| [MCPServer.md](./docs/MCPServer.md) | シェルを持たない MCP ホスト向けのオプションの stdio アダプター `lightrag-mcp`（`lightrag-cli[mcp]`）：インストール、ツール、明示的に有効化する書き込みツール、設定 |
 
 **ドキュメント処理**
 

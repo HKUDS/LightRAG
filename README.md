@@ -570,6 +570,7 @@ Entries marked 🇨🇳 also ship a Chinese translation as `*-zh.md` in the same
 | [LightRAG-API-Server.md](./docs/LightRAG-API-Server.md) [🇨🇳](./docs/LightRAG-API-Server-zh.md) | The complete server guide: startup, configuration, authentication, REST endpoints, and WebUI usage |
 | [UserDefinedUI.md](./docs/UserDefinedUI.md) [🇨🇳](./docs/UserDefinedUI-zh.md) | Replacing the welcome page, login-page text, user agreement, query empty state, copyright line and brand logo per language (`UI_TEMPLATES_DIR`) |
 | [ClientCLI.md](./docs/ClientCLI.md) | The `lightrag` command and the `lightrag_cli` REST client for a running server: installation, commands, JSON output and exit codes |
+| [MCPServer.md](./docs/MCPServer.md) | The optional `lightrag-mcp` stdio adapter (`lightrag-cli[mcp]`) for MCP hosts without a shell: installation, tools, opt-in write tools and configuration |
 
 **Document Processing**
 
