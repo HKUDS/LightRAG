@@ -1,7 +1,8 @@
 """Tests for numbered-list re-nesting and chapter-top backfill.
 
-The covered entry points are ``nest_numbered_under_parent`` and the
-``backfill_top_level`` chapter-top guard.
+The covered entry points are ``nest_numbered_under_parent``,
+``nest_dotted_under_clauses`` and the ``backfill_top_level`` chapter-top
+guard.
 
 The nesting pass repairs same-font-size layouts where `assign_levels_by_size`
 places a non-MultiLevelNum numbered class (EnNum, EnAlpha, …) at a flat class
@@ -14,6 +15,7 @@ from __future__ import annotations
 from lightrag.parser.docx.smart_heading.heading_flow import (
     HeadingDecision,
     backfill_top_level,
+    nest_dotted_under_clauses,
     nest_numbered_under_parent,
 )
 from lightrag.parser.docx.smart_heading.style_key import classify_numbering
@@ -35,6 +37,171 @@ def _d(idx, text, level, *, size=12.0, outline=None, plain=False, anchored=False
         outline_level=outline,
         anchored=anchored or outline is not None,
     )
+
+
+def _absorbed(idx, text, level, **kw):
+    """A parent the way ``backfill_top_level`` leaves it: MultiLevelNum raw
+    level 1 with the rule note."""
+    from dataclasses import replace
+
+    d = _d(idx, text, level, **kw)
+    d.numbering = replace(
+        d.numbering,
+        style_key="MultiLevelNum",
+        raw_level=1,
+        top_ordinal=d.numbering.ordinal,
+    )
+    d.note("backfill_top_level")
+    return d
+
+
+def _body(idx, text, level, **kw):
+    """A numbered paragraph an earlier pass demoted to body text."""
+    d = _d(idx, text, level, **kw)
+    d.is_heading = False
+    return d
+
+
+def _title(idx, text):
+    d = _d(idx, text, 0, plain=True)
+    d.is_title_block = True
+    return d
+
+
+# ---------------------------------------------------------------------------
+# nest_dotted_under_clauses
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        # The family moves below its clause with what it holds (小标题);
+        # a heading that closes the family's subtree (附注, 说明) stays, and
+        # so does the clause. Demoted paragraphs are neither clauses nor
+        # dotted headings.
+        pytest.param(
+            [
+                (_d, "第1条 总则", 2, {}),
+                (_d, "1.1 范围", 1, {}),
+                (_body, "第9条规定的情形；", 2, {}),
+                (_body, "7.1 正文段落。", 1, {}),
+                (_d, "小标题", 2, {"plain": True}),
+                (_d, "附注", 1, {"plain": True}),
+                (_d, "说明", 3, {"plain": True}),
+                (_d, "1.2 定义", 1, {}),
+                (_d, "第2条 要求", 2, {}),
+                (_d, "2.1 基本要求", 2, {}),
+                (_d, "第3条 附则", 2, {}),
+            ],
+            [2, 3, 2, 1, 4, 1, 3, 3, 2, 3, 2],
+            id="pushed-below-clause",
+        ),
+        # An outlined clause keeps its level; an outlined heading inside the
+        # family's subtree is pinned too.
+        pytest.param(
+            [
+                (_d, "Article 1 Scope", 1, {"outline": 0}),
+                (_d, "1.1 Item", 1, {}),
+                (_d, "Pinned", 2, {"plain": True, "outline": 1}),
+                (_d, "Article 2 Terms", 1, {"outline": 0}),
+                (_d, "2.1 Item", 1, {}),
+            ],
+            [1, 2, 2, 1, 2],
+            id="outlined-clause",
+        ),
+        # A parent class backfill absorbed and the outline anchor flattened.
+        pytest.param(
+            [
+                (_absorbed, "1. 概述", 1, {"outline": 0}),
+                (_d, "1.1 背景", 1, {}),
+                (_absorbed, "2. 方案", 1, {"outline": 0}),
+                (_d, "2.1 目标", 1, {}),
+            ],
+            [1, 2, 1, 2],
+            id="absorbed-parent-flattened",
+        ),
+        # An absorbed chapter between the clauses is no dotted heading: it
+        # neither moves nor refutes the clause it follows.
+        pytest.param(
+            [
+                (_d, "Article 1 Scope", 3, {}),
+                (_d, "1.1 Item", 2, {}),
+                (_d, "Article 2 Terms", 3, {}),
+                (_d, "2.1 Item", 2, {}),
+                (_absorbed, "Chapter 3 Final", 1, {}),
+                (_d, "Article 3 More", 3, {}),
+                (_d, "3.1 Item", 2, {}),
+            ],
+            [3, 4, 3, 4, 1, 3, 4],
+            id="absorbed-chapter-is-not-dotted",
+        ),
+        # One clause with children is no evidence.
+        pytest.param(
+            [
+                (_d, "第1条 总则", 2, {}),
+                (_d, "1.1 范围", 1, {}),
+                (_d, "第2条 要求", 2, {}),
+            ],
+            [2, 1, 2],
+            id="single-linked-clause",
+        ),
+        # A foreign leading number refutes the whole series.
+        pytest.param(
+            [
+                (_d, "第1条 总则", 2, {}),
+                (_d, "1.1 范围", 1, {}),
+                (_d, "第2条 要求", 2, {}),
+                (_d, "2.1 基本要求", 1, {}),
+                (_d, "第3条 附则", 2, {}),
+                (_d, "5.1 错位", 1, {}),
+            ],
+            [2, 1, 2, 1, 2, 1],
+            id="foreign-number-refutes",
+        ),
+        # A title block ends the clause's scope: what follows it is another
+        # document's numbering.
+        pytest.param(
+            [
+                (_d, "第1条 总则", 2, {}),
+                (_d, "1.1 范围", 1, {}),
+                (_d, "第2条 要求", 2, {}),
+                (_d, "2.1 基本要求", 1, {}),
+                (_title, "附件", None, {}),
+                (_d, "5.1 另一文档", 1, {}),
+            ],
+            [2, 3, 2, 3, 0, 1],
+            id="title-block-ends-scope",
+        ),
+        # A family already below its clause is left alone, and one with a
+        # member pinned by its own outline is not moved at all.
+        pytest.param(
+            [
+                (_d, "第1条 总则", 2, {}),
+                (_d, "1.1 范围", 4, {}),
+                (_d, "第2条 要求", 2, {}),
+                (_d, "2.1 基本要求", 2, {"outline": 1}),
+                (_d, "2.2 其他要求", 2, {}),
+                (_d, "第3条 附则", 2, {}),
+                (_d, "3.1 生效", 2, {}),
+            ],
+            [2, 4, 2, 2, 2, 2, 3],
+            id="already-below-or-pinned",
+        ),
+    ],
+)
+def test_nest_dotted_under_clauses(rows, expected) -> None:
+    ds = [
+        build(i, text, **kw) if build is _title else build(i, text, level, **kw)
+        for i, (build, text, level, kw) in enumerate(rows)
+    ]
+    warnings: dict = {}
+    nest_dotted_under_clauses(ds, warnings=warnings)
+    assert [d.level for d in ds] == expected
+    moved = sum("nest_under_clause" in d.rule_trail for d in ds)
+    before = [0 if build is _title else level for build, _t, level, _k in rows]
+    assert moved == sum(a != b for a, b in zip(before, expected))
+    assert bool(warnings.get("smart_nest_under_clause")) == bool(moved)
 
 
 # ---------------------------------------------------------------------------

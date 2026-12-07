@@ -2812,6 +2812,109 @@ def _shift_subtree_unlocked(
         d.level += delta
 
 
+_DOTTED_PARENT_KEYS = (CN_CLAUSE, EN_CLAUSE)
+
+
+def nest_dotted_under_clauses(
+    decisions: list[HeadingDecision], *, warnings: dict | None = None
+) -> None:
+    """Push dotted-decimal headings below the heading that numbers them
+    (1.1 / 1.2 under 第1条, Article 1 or an absorbed ``1.``), in place.
+
+    Clause classes take no part in top-level backfill, so the size bands can
+    leave a same-size 1.1 above or beside its clause; and a parent class
+    that backfill did absorb is flattened onto its children when the outline
+    anchor pins it at level 1. The numbering heading is the parent only on
+    ordinal evidence: at least two headings of one series whose scope holds
+    dotted headings, every such heading repeating its parent's number. One
+    foreign leading number refutes the whole series.
+
+    The parent stays where the earlier passes put it, so its place under a
+    chapter or an unnumbered outlined heading is untouched; only the dotted
+    family in its scope moves, with whatever it holds. A family with a
+    member pinned by its own physical outline is left alone.
+
+    Accepted residues: the level the size bands gave the clause is kept, so
+    Chapter / Article / 1.1 of one size come out as 1 / 3 / 4 with level 2
+    unused; and under a second numbering tier between the clause and the
+    dotted family (第1条 > Article 1 > 1.1.1) the family lands below the
+    clause, beside that tier, not below it.
+    """
+    series: dict[tuple, list[int]] = {}
+    for pos, d in enumerate(decisions):
+        if (
+            not d.is_heading
+            or d.is_title_block
+            or d.level is None
+            or d.numbering is None
+        ):
+            continue
+        if d.numbering.style_key in _DOTTED_PARENT_KEYS:
+            series.setdefault(d.numbering.series_key(), []).append(pos)
+        elif "backfill_top_level" in d.rule_trail:
+            # an absorbed parent class the outline anchor then flattened
+            series.setdefault(("backfilled",), []).append(pos)
+
+    def is_dotted(d: HeadingDecision) -> bool:
+        return (
+            d.is_heading
+            and d.level is not None
+            and d.numbering is not None
+            and d.numbering.style_key == MULTI_LEVEL_NUM
+            and d.numbering.top_ordinal is not None
+            # a parent class absorbed by backfill is no dotted heading
+            and "backfill_top_level" not in d.rule_trail
+        )
+
+    for positions in series.values():
+        scopes: list[tuple[int, list[int], int]] = []
+        refuted = False
+        for idx, start in enumerate(positions):
+            end = positions[idx + 1] if idx + 1 < len(positions) else len(decisions)
+            for k in range(start + 1, end):
+                if decisions[k].is_title_block:
+                    end = k
+                    break
+            family = [k for k in range(start + 1, end) if is_dotted(decisions[k])]
+            if not family:
+                continue
+            ordinal = decisions[start].numbering.ordinal
+            if ordinal is None or {
+                decisions[k].numbering.top_ordinal for k in family
+            } != {ordinal}:
+                refuted = True
+                break
+            scopes.append((start, family, end))
+        if refuted or len(scopes) < 2:
+            continue
+        for start, family, end in scopes:
+            if any(decisions[k].outline_level is not None for k in family):
+                continue
+            top = min(decisions[k].level for k in family)
+            delta = decisions[start].level + 1 - top
+            if delta <= 0:
+                continue
+            family_set = set(family)
+            # ``holder``: the pre-shift level of the family member whose
+            # subtree the walk is in; None once a heading closed it.
+            holder: int | None = None
+            for k in range(family[0], end):
+                d = decisions[k]
+                if not d.is_heading or d.level is None:
+                    continue
+                if k in family_set:
+                    holder = d.level
+                elif holder is None or d.level <= holder or d.outline_level is not None:
+                    holder = None
+                    continue
+                d.level += delta
+                d.note("nest_under_clause")
+            if warnings is not None:
+                warnings["smart_nest_under_clause"] = (
+                    warnings.get("smart_nest_under_clause", 0) + 1
+                )
+
+
 def nest_numbered_under_parent(
     decisions: list[HeadingDecision], *, warnings: dict | None = None
 ) -> None:
@@ -3606,6 +3709,7 @@ def run_smart_heading(
         # nest same-size non-MLN numbered lists under their structural
         # parent — AFTER smoothing (else series-align would overwrite it),
         # before clamp.
+        nest_dotted_under_clauses(ds, warnings=warnings)
         nest_numbered_under_parent(ds, warnings=warnings)
         clamp_deep_levels(ds, warnings=warnings)
 
