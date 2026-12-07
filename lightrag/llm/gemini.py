@@ -106,22 +106,22 @@ def _is_gemini_rate_limit_error(exc: BaseException) -> bool:
 
     Gemini reports a per-minute throttle and an exhausted per-day quota alike
     as 429 ``RESOURCE_EXHAUSTED``, told apart by the ``QuotaFailure``
-    violations (``quotaId`` ``...PerMinute...`` vs ``...PerDay...``). A
-    per-day quota does not refill within the call's timeout, and its
-    ``RetryInfo`` delay is that of the minute window, so a 429 whose
-    violations all name a per-day quota keeps the transient schedule. A 429
-    without violations (Vertex AI, a gateway) is a throttle.
+    violations (``quotaId`` ``...PerMinute...`` vs ``...PerDay...``). A 429
+    that names any per-day quota keeps the transient schedule: that quota
+    does not refill within the call's timeout, even when per-minute quotas
+    are listed beside it (a free-tier ``limit: 0`` names both), and its
+    ``RetryInfo`` delay is that of the minute window. A 429 without
+    violations (Vertex AI, a gateway) is a throttle.
     """
     if not _is_retryable_gemini_client_error(exc):
         return False
-    quota_ids = [
-        str(violation.get("quotaId", ""))
+    return not any(
+        "PerDay" in str(violation.get("quotaId", ""))
         for detail in _gemini_error_details(exc)
         if str(detail.get("@type", "")).endswith("google.rpc.QuotaFailure")
         for violation in detail.get("violations") or []
         if isinstance(violation, dict)
-    ]
-    return not quota_ids or not all("PerDay" in quota_id for quota_id in quota_ids)
+    )
 
 
 def _gemini_retry_after(exc: BaseException) -> float | None:

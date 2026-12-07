@@ -976,12 +976,13 @@ async def _gemini_complete(gemini_module, timeout):
             [4, 8, 16],
             id="complete-no-details",
         ),
-        # A per-day quota does not refill within the timeout; its RetryInfo is
-        # the minute window's. It keeps the transient schedule.
+        # A per-day quota does not refill within the timeout, even listed
+        # beside a per-minute one (a free-tier ``limit: 0`` names both); its
+        # RetryInfo is the minute window's. It keeps the transient schedule.
         pytest.param(
             _gemini_complete,
             None,
-            lambda: _gemini_429(_PER_DAY, retry_delay="37s"),
+            lambda: _gemini_429(_PER_MINUTE, _PER_DAY, retry_delay="37s"),
             [4, 4],
             id="complete-per-day",
         ),
@@ -1059,12 +1060,6 @@ async def test_gemini_exhausted_retries_reraise_the_sdk_error(
             {"Retry-After": "20"},
             [20, 20, 20],
             id="retry-after-header",
-        ),
-        pytest.param(
-            _gemini_429_body(_PER_DAY, retry_delay="37s"),
-            {},
-            [4, 4],
-            id="per-day",
         ),
     ],
 )
