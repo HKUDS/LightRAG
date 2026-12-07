@@ -490,13 +490,11 @@ async def anthropic_complete(
     cache_system_prompt: bool = False,
     **kwargs: Any,
 ) -> Union[str, AsyncIterator[str]]:
-    """Generic Anthropic completion function.
+    """Prompt-first Anthropic completion, usable as ``llm_model_func``.
 
-    ``cache_system_prompt`` is named explicitly (not left to the ``**kwargs``
-    this forwards) so that a signature inspection -- such as LightRAG's
-    ``{ROLE}_LLM_CACHE_SYSTEM_PROMPT`` env-var seed -- finds it here, on the
-    function most callers actually pass as ``llm_model_func``, not only on
-    :func:`anthropic_complete_if_cache`. See that function's docstring for
+    ``cache_system_prompt`` is a named parameter, not left to ``**kwargs``,
+    because the ``{ROLE}_LLM_CACHE_SYSTEM_PROMPT`` env seed is applied only to
+    a function that declares it; :func:`anthropic_complete_if_cache` documents
     what the flag does.
     """
     apply_llm_timeout(kwargs)

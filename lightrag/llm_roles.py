@@ -31,15 +31,8 @@ def _optional_env_int(env_key: str) -> int | None:
 
 
 def _optional_env_bool(env_key: str) -> bool | None:
-    """Like ``get_env_value(env_key, None, bool)``, but a blank value
-    (``KEY=`` in .env/Compose) reads as unset (``None``) rather than the
-    shared boolean parser's ``False``.
-
-    ``get_env_value``'s blank-is-``False`` rule is relied on elsewhere (its
-    own docstring states it), so it is not changed here; a role seed instead
-    needs "not configured" and "explicitly turned off" to stay distinct, and
-    that distinction is normalized at this call site only.
-    """
+    """``get_env_value(env_key, None, bool)``, except that a blank value reads
+    as unset (``None``) instead of the shared parser's ``False``."""
     raw = os.getenv(env_key)
     if raw is not None and raw.strip() == "":
         return None
@@ -155,13 +148,9 @@ class _RoleLLMState:
     metadata: dict[str, Any] = field(default_factory=dict)
     wrapped: Callable[..., object] | None = None
     cache_system_prompt_seed: bool | None = None
-    """Construction-time seed from :func:`_role_cache_system_prompt_seed`.
-
-    Folded into the effective call kwargs on every rebuild (see
-    ``_get_effective_role_llm_kwargs``); never written into ``kwargs``
-    itself, so it never overrides the "inherit base kwargs" fallback for a
-    role that has no explicit kwargs override.
-    """
+    """``{ROLE}_LLM_CACHE_SYSTEM_PROMPT`` as read at construction; ``None``
+    when unset. Never written into ``kwargs``: see
+    ``_RoleLLMMixin._apply_cache_system_prompt_seed``."""
 
 
 def _role_max_async_seed(
@@ -192,52 +181,28 @@ def _role_max_async_seed(
     return _optional_env_int(env_key), env_key
 
 
-def _role_cache_system_prompt_seed(spec: RoleSpec) -> tuple[bool | None, str]:
-    """Construction-time ``cache_system_prompt`` seed for one role, from its
-    ``{ROLE}_LLM_CACHE_SYSTEM_PROMPT`` env var alone, and the env var's name.
+def _cache_system_prompt_env_key(spec: RoleSpec) -> str:
+    return f"{spec.env_prefix}_LLM_CACHE_SYSTEM_PROMPT"
 
-    ``value`` is ``None`` when the env var is unset or blank (see
-    :func:`_optional_env_bool`). There is no ``role_llm_configs`` override
-    path here: an explicit ``kwargs["cache_system_prompt"]`` the caller
-    passed at construction time is already present in the role's
-    ``RoleLLMConfig.kwargs`` and reaches the call directly, so a seed
-    computed from it would never be read (see
-    ``_RoleLLMMixin._apply_cache_system_prompt_seed``'s early-return) while
-    still being stored on ``_RoleLLMState.cache_system_prompt_seed`` --
-    stale state that resurfaces if a later runtime update replaces the
-    role's ``kwargs`` with a dict that omits the key. Keeping this seed
-    env-only avoids that.
 
-    Unlike ``max_async`` there is no dedicated ``RoleLLMConfig`` field for
-    this setting -- the seed lives only in the role's effective ``kwargs``,
-    folded in on every rebuild (see
-    ``_RoleLLMMixin._get_effective_role_llm_kwargs``), so a role that
-    otherwise inherits the base ``llm_model_kwargs`` object keeps doing so
-    for every other key: this seed never forces a role onto its own kwargs
-    dict and never drops a base kwarg (e.g. a shared ``token_tracker``).
+def _role_cache_system_prompt_seed(spec: RoleSpec) -> bool | None:
+    """Construction-time ``cache_system_prompt`` seed for one role, read from
+    ``{ROLE}_LLM_CACHE_SYSTEM_PROMPT`` alone; ``None`` when unset or blank.
 
-    Turn this on for the ``extract`` role only. The query roles put the
+    Turn it on for the ``extract`` role only: the query roles put the
     retrieved context into the system prompt, so there every call would pay
-    for a cache write that is almost never read (see
-    ``anthropic_complete_if_cache``'s and ``bedrock_complete_if_cache``'s own
-    docstrings).
+    for a cache write that is almost never read.
     """
-    env_key = f"{spec.env_prefix}_LLM_CACHE_SYSTEM_PROMPT"
-    return _optional_env_bool(env_key), env_key
+    return _optional_env_bool(_cache_system_prompt_env_key(spec))
 
 
 def _supports_cache_system_prompt(func: Callable[..., object]) -> bool:
-    """Whether ``func``'s signature explicitly names a ``cache_system_prompt`` parameter.
+    """Whether ``func`` names a ``cache_system_prompt`` parameter itself.
 
-    Mirrors the signature-based detection ``wrap_embedding_func_with_attrs``
-    uses for ``supports_asymmetric`` (``lightrag/utils.py``). This is the
-    safety gate for the env-var seed: a provider wrapper that does not
-    declare this parameter either silently drops an unknown kwarg via a bare
-    ``**kwargs`` or, for at least one bundled provider, forwards ``**kwargs``
-    wholesale into its real SDK/HTTP call — either way, seeding the kwarg
-    would be either a no-op at best or a broken outbound call at worst. A
-    signature that cannot be inspected (builtins, some C extensions) is
-    treated as unsupported.
+    The gate for the env seed: a function that only takes ``**kwargs`` may
+    forward an unknown keyword into its provider SDK call (the OpenAI
+    functions do), so the seed is applied only where the parameter is
+    declared. A signature that cannot be inspected counts as unsupported.
     """
     try:
         return "cache_system_prompt" in inspect.signature(func).parameters
@@ -314,27 +279,28 @@ class _RoleLLMMixin:
         """Read-only mapping of role name → effective LLM kwargs (None means inherit base)."""
         return {name: state.kwargs for name, state in self._role_llm_states.items()}
 
+    def _get_role_llm_kwargs_before_seed(self, state: _RoleLLMState) -> dict[str, Any]:
+        if state.kwargs is not None:
+            return state.kwargs
+        if state.metadata.get("is_cross_provider"):
+            return {}
+        return self.llm_model_kwargs
+
     def _get_effective_role_llm_kwargs(self, role: str) -> dict[str, Any]:
         state = self._role_llm_states[self._normalize_llm_role(role)]
-        if state.kwargs is not None:
-            base = state.kwargs
-        elif state.metadata.get("is_cross_provider"):
-            base = {}
-        else:
-            base = self.llm_model_kwargs
-        return self._apply_cache_system_prompt_seed(state, base)
+        return self._apply_cache_system_prompt_seed(
+            state, self._get_role_llm_kwargs_before_seed(state)
+        )
 
     @staticmethod
     def _apply_cache_system_prompt_seed(
         state: _RoleLLMState, kwargs: dict[str, Any]
     ) -> dict[str, Any]:
-        """Fold ``state.cache_system_prompt_seed`` into ``kwargs`` without mutating it.
+        """Return ``kwargs`` with the role's env seed added, without mutating it.
 
-        A no-op (no seed, the key already present explicitly, or the role's
-        current ``raw_func`` doesn't declare the parameter — see
-        :func:`_supports_cache_system_prompt`) returns ``kwargs`` itself, so
-        the "inherits ``llm_model_kwargs`` by object identity" contract for
-        a role with no override holds whenever this seed does not apply.
+        An explicit ``cache_system_prompt`` already in ``kwargs`` wins, and a
+        role function that does not declare the parameter never receives the
+        seed (:func:`_supports_cache_system_prompt`).
         """
         seed = state.cache_system_prompt_seed
         if seed is None or "cache_system_prompt" in kwargs:
@@ -342,6 +308,31 @@ class _RoleLLMMixin:
         if not _supports_cache_system_prompt(state.raw_func):
             return kwargs
         return {**kwargs, "cache_system_prompt": seed}
+
+    def _report_cache_system_prompt_seed(self, role: str) -> None:
+        """Log whether a truthy env seed took effect for ``role``.
+
+        Called on every rebuild, so a runtime update that moves the role to
+        a function without the parameter is reported as well.
+        """
+        state = self._role_llm_states[role]
+        if not state.cache_system_prompt_seed:
+            return
+        if "cache_system_prompt" in self._get_role_llm_kwargs_before_seed(state):
+            return
+        env_key = _cache_system_prompt_env_key(ROLES_BY_NAME[role])
+        if _supports_cache_system_prompt(state.raw_func):
+            logger.info(
+                f"{env_key} is set: the {role!r} role calls its LLM function "
+                "with cache_system_prompt=True"
+            )
+        else:
+            logger.warning(
+                f"{env_key} is set but has no effect: the {role!r} role's LLM "
+                "function does not declare a cache_system_prompt parameter. "
+                "Use anthropic_complete / bedrock_complete, or a function "
+                "that names the parameter, as this role's function."
+            )
 
     def _get_effective_role_llm_timeout(self, role: str) -> int:
         state = self._role_llm_states[self._normalize_llm_role(role)]
@@ -411,6 +402,7 @@ class _RoleLLMMixin:
             self._get_effective_role_llm_timeout(role),
             self._get_effective_role_llm_kwargs(role),
         )
+        self._report_cache_system_prompt_seed(role)
 
     async def _shutdown_llm_wrapper(self, wrapped_func: Callable[..., object]) -> None:
         shutdown = getattr(wrapped_func, "shutdown", None)

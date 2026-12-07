@@ -74,19 +74,6 @@ QUERY_LLM_TIMEOUT=240
 | `{ROLE}_LLM_BINDING_API_KEY` | 覆盖角色 API key。Bedrock 不支持。 |
 | `{ROLE}_MAX_ASYNC_LLM` | 覆盖角色最大并发。未设置时继承 `MAX_ASYNC_LLM`。 |
 | `{ROLE}_LLM_TIMEOUT` | 覆盖角色 timeout。未设置时继承 `LLM_TIMEOUT`；`0` 表示该角色使用 provider SDK 的默认超时。 |
-| `{ROLE}_LLM_CACHE_SYSTEM_PROMPT` | 为该角色的 LLM 调用播种 `cache_system_prompt=True`（见下文）。 |
-
-### `{ROLE}_LLM_CACHE_SYSTEM_PROMPT`
-
-部分 provider 函数接受 `cache_system_prompt` 参数，会在 system prompt 上打一个 prompt 缓存断点，使共享同一个 system prompt 的后续调用（例如同一文档抽取过程中的每个文本块）从 provider 缓存中读取,而不必再次全价付费——`anthropic_complete` 与 `bedrock_complete`(大多数配置实际传给 `llm_model_func`,或角色 `func` 的那两个函数)都显式声明了此参数,并将其转发给 `anthropic_complete_if_cache` / `bedrock_complete_if_cache`。这两个 `_if_cache` 函数的第一个位置参数是 `model`,因此**不能**直接用作 `llm_model_func` 或角色的 `func`——LightRAG 总是以 `prompt` 作为该位置的第一个参数来调用。它默认关闭(缓存写入比普通输入更贵,较短的运行可能赚不回这笔开销),通常只为 `extract` 角色开启:
-
-```env
-EXTRACT_LLM_CACHE_SYSTEM_PROMPT=true
-```
-
-**不要为 `query`/`keyword` 角色设置此项**:它们会把检索到的上下文放进 system prompt,所以每次调用都要为几乎不会被读取的缓存写入付费。
-
-这个环境变量只会给角色的 kwargs “播种”——其他地方已显式设置的 `kwargs["cache_system_prompt"]`(`role_llm_configs[role].kwargs`)会被原样使用,不会受此环境变量影响。只有当角色当前解析到的 LLM 函数签名中显式声明了 `cache_system_prompt` 参数时(通过签名检测,与上文 `anthropic_complete` / `bedrock_complete` 的检测方式相同),此设置才会生效;对任何其他函数——包括仅通过裸 `**kwargs` 吸收参数的函数——此设置都会被忽略,并且 LightRAG 会在构造时记录一条警告,确保这种空操作不会被静默吞掉。这也意味着它对 API 服务器自带的 Bedrock 包装函数**没有效果**——该函数通过一个裸的 `**kwargs` 吸收参数,而不是显式声明它;这种情况下请使用 Bedrock 专属的 `{ROLE}_BEDROCK_LLM_CACHE_SYSTEM_PROMPT`(见[Provider 参数覆盖](#provider-参数覆盖))。
 
 ## Provider 参数覆盖
 

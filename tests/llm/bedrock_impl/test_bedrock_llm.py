@@ -173,9 +173,12 @@ async def test_bedrock_complete_forwards_keyword_extraction_to_if_cache():
             prompt="hello",
             hashing_kv=hashing_kv,
             keyword_extraction=True,
+            cache_system_prompt=True,
         )
 
     assert mocked_complete.await_args.kwargs["keyword_extraction"] is True
+    # Named on bedrock_complete, so it is no longer carried by **kwargs.
+    assert mocked_complete.await_args.kwargs["cache_system_prompt"] is True
 
 
 @pytest.mark.offline
