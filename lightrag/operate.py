@@ -946,11 +946,32 @@ def _handle_single_relationship_extraction(
         return None
 
 
+def _starts_with_record_keyword(record: str) -> bool:
+    """Whether a text-mode record opens with its type keyword, in any case.
+
+    Only the opening keyword is case-insensitive. The inline splitters in
+    ``_process_extraction_result`` stay lowercase-only: a whole field reading
+    ``Entity`` or ``Relation`` is an entity name as often as a keyword, so
+    capitalized records that a model also put on one line are not recovered.
+    """
+    return record.lower().startswith(("entity", "relation"))
+
+
 def _normalize_text_extraction_record_attributes(
     record_attributes: list[str], chunk_key: str
 ) -> list[str]:
-    """Recover the known text-mode failure where relation rows use the entity prefix."""
+    """Normalize the record-type field of one text-mode record.
 
+    The opening type keyword is matched case-insensitively, so it is
+    lowercased here for the entity and relation handlers. Also recovers the
+    known failure where relation rows use the entity prefix.
+    """
+
+    if record_attributes:
+        record_attributes = [
+            record_attributes[0].lower(),
+            *record_attributes[1:],
+        ]
     if len(record_attributes) != 5:
         return record_attributes
 
@@ -2016,9 +2037,7 @@ async def _process_extraction_result(
         for idx, entity_record in enumerate(entity_records):
             if idx > 0 or first_piece_split:
                 entity_record = f"entity{tuple_delimiter}{entity_record}"
-            elif not entity_record.startswith(
-                "entity"
-            ) and not entity_record.startswith("relation"):
+            elif not _starts_with_record_keyword(entity_record):
                 entity_record = f"entity<|{entity_record}"
             entity_relation_records = split_string_by_multi_markers(
                 # treat "relationship" and "relation" interchangeable
@@ -2031,9 +2050,8 @@ async def _process_extraction_result(
             # entity_record now starts with a record keyword, never with a
             # marker, so exactly the pieces after the first lost one.
             for rel_idx, entity_relation_record in enumerate(entity_relation_records):
-                if rel_idx > 0 or (
-                    not entity_relation_record.startswith("entity")
-                    and not entity_relation_record.startswith("relation")
+                if rel_idx > 0 or not _starts_with_record_keyword(
+                    entity_relation_record
                 ):
                     entity_relation_record = (
                         f"relation{tuple_delimiter}{entity_relation_record}"
