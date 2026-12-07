@@ -223,8 +223,9 @@ async def test_rollback_restores_exact_pre_patch_state(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("base_anchors_missing", [False, True])
 async def test_rollback_keeps_anchors_and_truncation_of_a_retained_merge(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, base_anchors_missing
 ):
     """The rollback keeps what a failed attempt merged from a committed chunk
     it re-submitted. That merge can create an object only the journal
@@ -233,7 +234,10 @@ async def test_rollback_keeps_anchors_and_truncation_of_a_retained_merge(
     exact-state test above cannot take this case: its extraction is fixed and
     it fails before the merge. The patch re-submits only that chunk, so no
     purge runs to rebuild DAVE's tracking row, which is dropped as an aborted
-    attempt's discarded buffer would be: anchoring cannot rely on it."""
+    attempt's discarded buffer would be: anchoring cannot rely on it.
+    ``base_anchors_missing``: the base full_entities row is gone, so the
+    rollback must not rebuild it from the candidates (a partial row would
+    pass the purge proof); deleting the document stays refused."""
     rag = await _build_rag(tmp_path)
     try:
         _fake_extraction(rag, monkeypatch)
@@ -256,15 +260,22 @@ async def test_rollback_keeps_anchors_and_truncation_of_a_retained_merge(
             "ALICE"
         ], "setup must fail before the commit anchors DAVE"
         await rag.entity_chunks.delete(["DAVE"])
+        if base_anchors_missing:
+            await rag.full_entities.delete(["doc-1"])
 
         await rag.arollback_failed_custom_chunk_patches()
 
         row = await rag.doc_status.get_by_id("doc-1")
         assert row["chunks_list"] == [alice_id]
-        anchors = await rag.full_entities.get_by_id("doc-1")
-        assert anchors["entity_names"] == ["ALICE", "DAVE"]
         record = (row.get("metadata") or {}).get(LLM_TRUNCATION_METADATA_KEY)
         assert record is not None and record["samples"] == [alice_id]
+        anchors = await rag.full_entities.get_by_id("doc-1")
+        if base_anchors_missing:
+            assert anchors is None
+            assert (await rag.adelete_by_doc_id("doc-1")).status_code == 409
+            assert await rag.chunk_entity_relation_graph.get_node("DAVE")
+            return
+        assert anchors["entity_names"] == ["ALICE", "DAVE"]
 
         # The anchors are what a deletion purges by: nothing is left behind.
         await rag.adelete_by_doc_id("doc-1")

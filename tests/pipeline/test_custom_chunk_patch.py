@@ -408,12 +408,17 @@ async def test_repeating_committed_input_is_noop(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("base_drift", ["stale_row", "lost_chunk_row"])
+@pytest.mark.parametrize(
+    "base_drift", ["stale_row", "lost_chunk_row", "missing_anchor_row"]
+)
 async def test_patch_unions_chunks_and_anchors(tmp_path, monkeypatch, base_drift):
     """``stale_row``: a full_docs copy a per-process buffer landed late; the
     patch rebuilds the row from the chunks, never from that content.
     ``lost_chunk_row``: a committed chunk's text_chunks row is gone, so the
-    stored row may hold its only copy and is kept unchanged."""
+    stored row may hold its only copy and is kept unchanged.
+    ``missing_anchor_row``: the base full_entities row is gone; the patch must
+    not rebuild it from its own candidates (a partial row would pass the
+    purge proof), so deleting the document stays refused."""
     rag = await _build_rag(tmp_path)
     try:
         _fake_extraction(rag, monkeypatch)
@@ -422,8 +427,10 @@ async def test_patch_unions_chunks_and_anchors(tmp_path, monkeypatch, base_drift
         if base_drift == "stale_row":
             stale = await rag.full_docs.get_by_id("doc-1")
             await rag.full_docs.upsert({"doc-1": {**stale, "content": "stale"}})
-        else:
+        elif base_drift == "lost_chunk_row":
             await rag.text_chunks.delete([_chunk_id("doc-1", "alice is here")])
+        else:
+            await rag.full_entities.delete(["doc-1"])
         await rag.ainsert_custom_chunks("base", ["bob is there"], doc_id="doc-1")
 
         row = await rag.doc_status.get_by_id("doc-1")
@@ -434,6 +441,11 @@ async def test_patch_unions_chunks_and_anchors(tmp_path, monkeypatch, base_drift
         ], "patch must UNION into chunks_list, preserving committed chunks"
 
         anchors = await rag.full_entities.get_by_id("doc-1")
+        if base_drift == "missing_anchor_row":
+            assert anchors is None
+            assert (await rag.full_relations.get_by_id("doc-1")) is not None
+            assert (await rag.adelete_by_doc_id("doc-1")).status_code == 409
+            return
         assert anchors["entity_names"] == ["ALICE", "BOB"], (
             "patch must union anchors, not overwrite the base document's"
         )

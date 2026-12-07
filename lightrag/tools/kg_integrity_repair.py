@@ -309,10 +309,13 @@ async def audit_kg_integrity(
         for doc_id in sorted(
             set(missing_entity_anchors) | set(missing_relation_anchors)
         ):
+            # The completed scan attributes every graph object, so these are
+            # the document's whole candidate set: a missing row may be created.
             await rag._union_doc_recovery_anchors(
                 doc_id,
                 missing_entity_anchors.get(doc_id, []),
                 [tuple(p) for p in missing_relation_anchors.get(doc_id, [])],
+                allow_create=True,
             )
             repaired_docs.append(doc_id)
         logger.info(
@@ -324,7 +327,7 @@ async def audit_kg_integrity(
         # namespaces, so a document with no contributions ends up with the
         # present-and-empty pair that IS the normal proof for one.
         for doc_id in anchorless_docs:
-            await rag._union_doc_recovery_anchors(doc_id, [], [])
+            await rag._union_doc_recovery_anchors(doc_id, [], [], allow_create=True)
             repaired_docs.append(doc_id)
         logger.info(
             f"[kg-integrity] Wrote empty recovery anchors for "

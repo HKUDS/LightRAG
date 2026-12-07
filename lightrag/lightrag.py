@@ -806,6 +806,11 @@ def _real_graph_chunk_ids(source_id: Any) -> list[str]:
     ]
 
 
+def _anchor_row_usable(row: Any, list_key: str) -> bool:
+    """The purge proof's test for one recovery anchor row: present, with a list."""
+    return isinstance(row, dict) and isinstance(row.get(list_key), list)
+
+
 def _tracked_chunk_ids(stored_row: Any, existing_source_id: Any) -> list[str]:
     """Use the tracking row, including an empty one, before graph provenance."""
     if has_chunk_tracking_row(stored_row):
@@ -4065,7 +4070,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     # candidates.
                     if mode == "patch" or resume:
                         await self._union_doc_recovery_anchors(
-                            doc_key, candidate_entities, candidate_relations
+                            doc_key,
+                            candidate_entities,
+                            candidate_relations,
+                            allow_create=(mode == "create"),
                         )
                     if mode == "patch":
                         base_chunks = [
@@ -4459,6 +4467,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         doc_id: str,
         entity_names,
         relation_pairs,
+        *,
+        allow_create: bool,
     ) -> None:
         """Union a patch's candidates into the document's recovery anchors.
 
@@ -4470,35 +4480,56 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         the journal next, after which the anchors are the only durable record
         of the candidates, so a write a per-process buffer kept raises
         ``IndexFlushError`` here (see ``_require_tracking_commit_landed``).
+
+        ``allow_create`` is for a create (and its resume) only, whose
+        candidates are the whole document. A patch extends a row only when it
+        is usable by the purge proof's own test: built from the patch
+        candidates alone, a missing row would read as a complete ``anchors``
+        proof, and a deletion would strand the base document's other
+        objects. It stays missing instead, so a deletion still fails closed.
         """
-        entity_row = await self.full_entities.get_by_id(doc_id) or {}
-        union_names = set(entity_row.get("entity_names") or []) | set(entity_names)
-        await self.full_entities.upsert(
-            {
-                doc_id: {
-                    "entity_names": sorted(union_names),
-                    "count": len(union_names),
+        rows_written = []
+        entity_row = await self.full_entities.get_by_id(doc_id)
+        if allow_create or _anchor_row_usable(entity_row, "entity_names"):
+            entity_row = entity_row or {}
+            union_names = set(entity_row.get("entity_names") or []) | set(entity_names)
+            await self.full_entities.upsert(
+                {
+                    doc_id: {
+                        "entity_names": sorted(union_names),
+                        "count": len(union_names),
+                    }
                 }
-            }
-        )
+            )
+            rows_written.append(self.full_entities)
 
-        relation_row = await self.full_relations.get_by_id(doc_id) or {}
-        union_pairs = {
-            tuple(pair) for pair in (relation_row.get("relation_pairs") or [])
-        } | {tuple(pair) for pair in relation_pairs}
-        await self.full_relations.upsert(
-            {
-                doc_id: {
-                    "relation_pairs": [list(pair) for pair in sorted(union_pairs)],
-                    "count": len(union_pairs),
+        relation_row = await self.full_relations.get_by_id(doc_id)
+        if allow_create or _anchor_row_usable(relation_row, "relation_pairs"):
+            relation_row = relation_row or {}
+            union_pairs = {
+                tuple(pair) for pair in (relation_row.get("relation_pairs") or [])
+            } | {tuple(pair) for pair in relation_pairs}
+            await self.full_relations.upsert(
+                {
+                    doc_id: {
+                        "relation_pairs": [list(pair) for pair in sorted(union_pairs)],
+                        "count": len(union_pairs),
+                    }
                 }
-            }
-        )
+            )
+            rows_written.append(self.full_relations)
 
-        await self._flush_storages([self.full_entities, self.full_relations])
-        await self._require_tracking_commit_landed(
-            [self.full_entities, self.full_relations]
-        )
+        if len(rows_written) < 2:
+            logger.warning(
+                f"Recovery anchors of document {doc_id} are missing or unusable; "
+                "the patch candidates were not written into a new row, so "
+                "deleting this document stays refused until "
+                "`python -m lightrag.tools.kg_integrity_repair --apply` "
+                "rebuilds its anchors."
+            )
+        if rows_written:
+            await self._flush_storages(rows_written)
+            await self._require_tracking_commit_landed(rows_written)
 
     async def arollback_failed_custom_chunk_patches(
         self,
@@ -4808,7 +4839,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             # candidate superset; a deletion checks each candidate's sources
             # and leaves one this document does not source alone.
             await self._union_doc_recovery_anchors(
-                doc_id, candidate_entities, candidate_relations
+                doc_id, candidate_entities, candidate_relations, allow_create=False
             )
         else:
             await self._prune_doc_recovery_anchors(
@@ -7643,14 +7674,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         missing_namespaces: list[str] = []
         entities_row = await self.full_entities.get_by_id(doc_id)
-        if not isinstance(entities_row, dict) or not isinstance(
-            entities_row.get("entity_names"), list
-        ):
+        if not _anchor_row_usable(entities_row, "entity_names"):
             missing_namespaces.append("full_entities")
         relations_row = await self.full_relations.get_by_id(doc_id)
-        if not isinstance(relations_row, dict) or not isinstance(
-            relations_row.get("relation_pairs"), list
-        ):
+        if not _anchor_row_usable(relations_row, "relation_pairs"):
             missing_namespaces.append("full_relations")
 
         if not missing_namespaces:
