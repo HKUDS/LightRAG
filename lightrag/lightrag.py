@@ -4507,9 +4507,21 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         candidates alone, a missing row would read as a complete ``anchors``
         proof, and a deletion would strand the base document's other
         objects. It stays missing instead, so a deletion still fails closed.
+
+        Rows are read strictly where the backend can: a best-effort miss of a
+        row that exists (an ``OpenSearchKVStorage`` worker that saw its index
+        dropped does not ask the server again) would skip the union, or
+        overwrite the row with these candidates alone, and the journal
+        would then go. An unconfirmed miss raises instead and keeps it.
         """
+
+        async def _read_anchor_row(storage: Any) -> Any:
+            if getattr(type(storage), "supports_strict_point_reads", False):
+                return await storage.get_by_id_strict(doc_id)
+            return await storage.get_by_id(doc_id)
+
         rows_written = []
-        entity_row = await self.full_entities.get_by_id(doc_id)
+        entity_row = await _read_anchor_row(self.full_entities)
         if allow_create or _anchor_row_usable(entity_row, "entity_names"):
             entity_row = entity_row or {}
             union_names = set(entity_row.get("entity_names") or []) | set(entity_names)
@@ -4523,7 +4535,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             )
             rows_written.append(self.full_entities)
 
-        relation_row = await self.full_relations.get_by_id(doc_id)
+        relation_row = await _read_anchor_row(self.full_relations)
         if allow_create or _anchor_row_usable(relation_row, "relation_pairs"):
             relation_row = relation_row or {}
             union_pairs = {

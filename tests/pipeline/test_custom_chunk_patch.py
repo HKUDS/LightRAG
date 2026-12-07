@@ -420,7 +420,13 @@ async def test_repeating_committed_input_is_noop(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "base_drift",
-    ["stale_row", "lost_chunk_row", "missing_anchor_row", "pre_graph_base"],
+    [
+        "stale_row",
+        "lost_chunk_row",
+        "missing_anchor_row",
+        "unconfirmed_anchor_miss",
+        "pre_graph_base",
+    ],
 )
 async def test_patch_unions_chunks_and_anchors(tmp_path, monkeypatch, base_drift):
     """``stale_row``: a full_docs copy a per-process buffer landed late; the
@@ -430,6 +436,10 @@ async def test_patch_unions_chunks_and_anchors(tmp_path, monkeypatch, base_drift
     ``missing_anchor_row``: the base full_entities row is gone; the patch must
     not rebuild it from its own candidates (a partial row would pass the
     purge proof), so deleting the document stays refused.
+    ``unconfirmed_anchor_miss``: the backend's best-effort read misses a
+    full_entities row that exists and its strict read cannot confirm the
+    absence; the patch must fail with its journal kept and the row untouched,
+    never skip the union and clear the journal.
     ``pre_graph_base``: a base that never wrote the graph has no anchor rows
     and keeps its ``pre_graph`` marker; the patch candidates are all it owns,
     so the rows are created, or a deletion would take the ``pre_graph`` proof
@@ -454,6 +464,29 @@ async def test_patch_unions_chunks_and_anchors(tmp_path, monkeypatch, base_drift
             await rag.text_chunks.delete([_chunk_id("doc-1", "alice is here")])
         elif base_drift == "missing_anchor_row":
             await rag.full_entities.delete(["doc-1"])
+        elif base_drift == "unconfirmed_anchor_miss":
+            from lightrag.exceptions import StorageControlPlaneError
+
+            async def _best_effort_miss(doc_id):
+                return None
+
+            async def _unconfirmed(doc_id):
+                raise StorageControlPlaneError("index not ready")
+
+            with monkeypatch.context() as stale_worker:
+                stale_worker.setattr(rag.full_entities, "get_by_id", _best_effort_miss)
+                stale_worker.setattr(
+                    rag.full_entities, "get_by_id_strict", _unconfirmed
+                )
+                with pytest.raises(StorageControlPlaneError, match="not ready"):
+                    await rag.ainsert_custom_chunks(
+                        "base", ["bob is there"], doc_id="doc-1"
+                    )
+            assert _journal(await rag.doc_status.get_by_id("doc-1")) is not None
+            assert (await rag.full_entities.get_by_id("doc-1"))["entity_names"] == [
+                "ALICE"
+            ]
+            # The resume below, on a worker that can read the row, commits.
         else:
             await _stamp_pre_graph_without_anchors(rag, "doc-1")
         await rag.ainsert_custom_chunks("base", ["bob is there"], doc_id="doc-1")
