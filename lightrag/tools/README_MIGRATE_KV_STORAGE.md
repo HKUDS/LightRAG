@@ -44,10 +44,13 @@ Other data has its own tool and is **not** moved by this one:
 **Stop every LightRAG process that serves the workspace.** The JSON storages
 keep their rows in memory and rewrite whole files, so a running server can
 change the source while it is read. The tool takes the workspace directory's
-claim (the one a JSON-configured server holds) for the whole run and refuses
-while another process holds it. On a filesystem without working locks (some
-NFS and SMB mounts) the claim cannot be taken, a warning is logged, and only
-you can make sure nothing is running.
+claim for the whole run and refuses while another process holds it. Only a
+server whose **configuration** storage is JSON takes that claim: a server
+running with `LIGHTRAG_CONFIG_STORAGE` set to a database backend holds no
+claim, so the tool cannot see it, even though its KV and doc-status data are
+still the JSON files being read. On a filesystem without working locks (some
+NFS and SMB mounts) the claim cannot be taken either, and a warning is logged.
+In both cases only you can make sure nothing is running.
 
 **The target must be empty for the workspace**, part by part. A non-empty part
 is refused before anything is written. `--force-empty-target` drops the seven
@@ -107,6 +110,11 @@ Before writing, the tool reads every source row and refuses the whole run when:
 - a `doc_status` date cannot be parsed (PostgreSQL would store NULL);
 - a value cannot be stored faithfully in PostgreSQL text or JSONB (NUL,
   lone surrogates, NaN, infinities, negative zero);
+- a value does not fit its PostgreSQL column: text longer than a fixed-width
+  column holds (an id over 255 characters, a `content_summary` over 255, a
+  `status` over 64, ...), or a count or index that is not an integer in
+  32-bit range. These would otherwise fail part-way through the write, after
+  `--force-empty-target` had already dropped the old target rows;
 - a `doc_status` row has a status LightRAG does not know, so the listing by
   status would be incomplete;
 - the source workspace directory does not exist, or holds no rows at all

@@ -236,34 +236,108 @@ def test_expected_target_row_applies_the_targets_defaults(part, row, expected_su
 
 
 @pytest.mark.parametrize(
-    "part, row, message",
+    "part, row, message, row_id",
     [
         pytest.param(
             "text_chunks",
             {k: v for k, v in ROW["text_chunks"].items() if k != "tokens"},
             "missing ['tokens']",
+            "id-1",
             id="missing-required",
         ),
         pytest.param(
             "doc_status",
             {**ROW["doc_status"], "created_at": "yesterday"},
             "unparseable created_at",
+            "id-1",
             id="bad-date-would-become-null",
         ),
         pytest.param(
             "full_docs",
             {**ROW["full_docs"], "content": "a\x00b"},
             "cannot store faithfully",
+            "id-1",
             id="nul-in-text",
         ),
-        pytest.param("entity_chunks", ["not", "a", "row"], "not a mapping", id="list"),
+        pytest.param(
+            "entity_chunks", ["not", "a", "row"], "not a mapping", "id-1", id="list"
+        ),
+        # Column limits come from postgres_schema.COMMON_TABLES, per table.
+        pytest.param(
+            "doc_status",
+            {**ROW["doc_status"], "content_summary": "s" * 256},
+            "content_summary has 256 characters, the column holds 255",
+            "id-1",
+            id="varchar-too-long",
+        ),
+        pytest.param(
+            "entity_chunks",
+            ROW["entity_chunks"],
+            "id has 513 characters, the column holds 512",
+            "E" * 513,
+            id="id-wider-than-its-table",
+        ),
+        pytest.param(
+            "full_docs",
+            {**ROW["full_docs"], "file_path": "p" * 1025},
+            "file_path has 1025 characters, the column holds 1024",
+            "id-1",
+            id="file_path-stored-as-doc_name",
+        ),
+        pytest.param(
+            "doc_status",
+            {**ROW["doc_status"], "track_id": 7},
+            "track_id is not text",
+            "id-1",
+            id="varchar-not-text",
+        ),
+        pytest.param(
+            "full_entities",
+            {**ROW["full_entities"], "count": True},
+            "count is not an integer",
+            "id-1",
+            id="int4-bool",
+        ),
+        pytest.param(
+            "text_chunks",
+            {**ROW["text_chunks"], "tokens": 2**31},
+            "out of int4 range",
+            "id-1",
+            id="int4-out-of-range",
+        ),
     ],
 )
 def test_validate_part_refuses_rows_the_target_would_reject_or_alter(
-    part, row, message
+    part, row, message, row_id
 ):
     with pytest.raises(mkv.MigrationDataError, match=message.replace("[", r"\[")):
-        mkv.validate_part(part, {"id-1": row})
+        mkv.validate_part(part, {row_id: row})
+    # The limit is the column's own, not a global one: one character less passes.
+    if row_id != "id-1":
+        mkv.validate_part(part, {row_id[:-1]: row})
+
+
+def test_target_fields_name_every_column_postgres_writes():
+    """A column PostgreSQL gains must reach TARGET_FIELDS, or the tool drops it
+    without reporting it and never compares it."""
+    from lightrag.kg import postgres_schema
+
+    columns = {
+        part: sorted(
+            mkv._PG_COLUMN.get((part, name), name) for name in mkv.TARGET_FIELDS[part]
+        )
+        for part in mkv.PARTS
+    }
+    not_payload = {"workspace", "id", "create_time", "update_time"}
+    written = {
+        part: sorted(
+            set(postgres_schema.COMMON_TABLES[table])
+            - not_payload
+            - postgres_schema._INSERT_OMITTED_COLUMNS.get(table, set())
+        )
+        for part, table in mkv._PG_TABLE.items()
+    }
+    assert columns == written
 
 
 def test_dropped_fields_ignore_bookkeeping():

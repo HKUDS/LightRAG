@@ -22,7 +22,10 @@ Rules a caller must know:
   storages keep their rows in memory and rewrite whole files, so a running
   server can change the source mid-read. The CLI takes the workspace's
   directory claim (``lightrag/kg/working_dir_lock.py``) for the whole run,
-  which refuses while a JSON-configured server holds it.
+  which refuses while a server holds it -- but only a server whose
+  CONFIGURATION storage is JSON takes that claim. A server with
+  ``LIGHTRAG_CONFIG_STORAGE`` on a database holds nothing here, so it is
+  not detected: stopping it is the operator's job.
 * The target must be empty for the workspace, part by part, or the run is
   refused; ``--force-empty-target`` drops the seven target parts instead.
 * The target keeps only what its schema stores (``TARGET_FIELDS``); every
@@ -149,6 +152,21 @@ REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     DOC_STATUS: ("content_summary", "content_length", "status", "file_path"),
 }
 _DATE_FIELDS = ("created_at", "updated_at")
+# The PostgreSQL table of each part, and the one field stored under another
+# column name. Widths and integer columns are read from
+# ``lightrag.kg.postgres_schema.COMMON_TABLES``, the catalogue the backend's
+# own schema checks use, so they are not copied here.
+_PG_TABLE: dict[str, str] = {
+    "full_docs": "LIGHTRAG_DOC_FULL",
+    "text_chunks": "LIGHTRAG_DOC_CHUNKS",
+    "full_entities": "LIGHTRAG_FULL_ENTITIES",
+    "full_relations": "LIGHTRAG_FULL_RELATIONS",
+    "entity_chunks": "LIGHTRAG_ENTITY_CHUNKS",
+    "relation_chunks": "LIGHTRAG_RELATION_CHUNKS",
+    DOC_STATUS: "LIGHTRAG_DOC_STATUS",
+}
+_PG_COLUMN: dict[tuple[str, str], str] = {("full_docs", "file_path"): "doc_name"}
+_INT4_RANGE = (-(2**31), 2**31 - 1)
 # A doc_status row with a missing or empty ``file_path`` reads back as this on
 # every backend (``JsonDocStatusStorage._normalize_status_row``, the
 # PostgreSQL scheduling reads), but PostgreSQL's upsert needs the key.
@@ -280,6 +298,40 @@ def fill_defaults(part: str, rows: dict[str, dict[str, Any]]) -> dict[str, int]:
     return filled
 
 
+def column_problems(part: str, row_id: str, row: dict[str, Any]) -> list[str]:
+    """Values a ``varchar(N)`` or ``int4`` column of the target would refuse.
+
+    Checked before any write because the write would otherwise fail part-way:
+    harmless on an empty target (the run compensates), but under
+    ``--force-empty-target`` the old rows are already dropped by then.
+    """
+    from lightrag.kg.postgres_schema import COMMON_TABLES
+
+    columns = COMMON_TABLES[_PG_TABLE[part]]
+    values = {"id": row_id, **expected_target_row(part, row)}
+    problems: list[str] = []
+    for name, value in values.items():
+        kind = columns.get(_PG_COLUMN.get((part, name), name), "")
+        if value is None:
+            continue
+        if kind.startswith("varchar:"):
+            width = int(kind.split(":", 1)[1])
+            if not isinstance(value, str):
+                problems.append(f"{row_id!r}: {name} is not text ({value!r})")
+            elif len(value) > width:
+                problems.append(
+                    f"{row_id!r}: {name} has {len(value)} characters, "
+                    f"the column holds {width}"
+                )
+        elif kind == "int4":
+            # bool is an int subclass but reads back as an int: refuse it too.
+            if type(value) is not int:
+                problems.append(f"{row_id!r}: {name} is not an integer ({value!r})")
+            elif not _INT4_RANGE[0] <= value <= _INT4_RANGE[1]:
+                problems.append(f"{row_id!r}: {name} {value} is out of int4 range")
+    return problems
+
+
 def validate_part(part: str, rows: dict[str, dict[str, Any]]) -> None:
     """Refuse, before any write, a row the target would reject or alter."""
     problems: list[str] = []
@@ -292,11 +344,17 @@ def validate_part(part: str, rows: dict[str, dict[str, Any]]) -> None:
             problems.append(f"{row_id!r}: missing {missing}")
             continue
         if part == DOC_STATUS:
+            bad_dates = []
             for name in _DATE_FIELDS:
                 try:
                     normalize_date(row.get(name))
                 except (ValueError, TypeError):
-                    problems.append(f"{row_id!r}: unparseable {name} {row[name]!r}")
+                    bad_dates.append(f"{row_id!r}: unparseable {name} {row[name]!r}")
+            if bad_dates:
+                # expected_target_row would raise on the same date.
+                problems.extend(bad_dates)
+                continue
+        problems.extend(column_problems(part, row_id, row))
     if problems:
         raise MigrationDataError(
             f"{part}: {len(problems)} row(s) the target would reject or "
