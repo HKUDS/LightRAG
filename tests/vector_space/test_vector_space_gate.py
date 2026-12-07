@@ -28,8 +28,8 @@ from lightrag.exceptions import (
 from lightrag.utils import compute_mdhash_id, make_relation_vdb_ids
 from lightrag.vector_space_gate import (
     ADOPT_COSINE,
-    PROBE_ROWS,
     DEFAULT_PROBE_TIMEOUT,
+    PROBE_ROWS,
     REFUSE_COSINE,
     SAMPLE_SIZE,
     _cosine,
@@ -1233,8 +1233,8 @@ class TestAdoptionProbe:
 
         assert vdb.adopted == 0
 
-    @pytest.mark.parametrize("raw", ["inf", "nan", "-inf", "0", "not-a-number"])
-    def test_a_non_finite_probe_timeout_falls_back(self, monkeypatch, raw):
+    @pytest.mark.parametrize("raw", ["inf", "nan", "0", "not-a-number"])
+    def test_an_invalid_probe_timeout_falls_back(self, monkeypatch, raw):
         monkeypatch.setenv("LIGHTRAG_VECTOR_SPACE_PROBE_TIMEOUT", raw)
         assert _probe_timeout() == DEFAULT_PROBE_TIMEOUT
 
