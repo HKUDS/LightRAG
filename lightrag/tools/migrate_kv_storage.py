@@ -31,7 +31,9 @@ Rules a caller must know:
 * The target keeps only what its schema stores (``TARGET_FIELDS``); every
   other source field is listed in the report under ``dropped_fields``.
   A legacy ``doc_status`` row without ``file_path`` gets ``"no-file-path"``,
-  what every backend reads it as, counted under ``filled_fields``.
+  and a ``processed`` row with ``multimodal_processed`` False gets
+  ``"preprocessed"``: what LightRAG already shows for them, counted under
+  ``filled_fields`` (``fill_defaults``).
   Storage-managed ``create_time`` / ``update_time`` are re-stamped by the
   target (``BaseKVStorage.upsert``); ``doc_status`` dates are kept.
 * Verification compares every kept field of every row, type-strict, by
@@ -60,6 +62,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
+from lightrag.base import DocStatus
 from lightrag.tools.migrate_graph_storage import (
     find_non_jsonb_representable,
     payloads_equal,
@@ -167,6 +170,9 @@ _PG_TABLE: dict[str, str] = {
 }
 _PG_COLUMN: dict[tuple[str, str], str] = {("full_docs", "file_path"): "doc_name"}
 _INT4_RANGE = (-(2**31), 2**31 - 1)
+# JSONB columns the PostgreSQL reads normalize to {} when they hold anything
+# but an object (``PGKVStorage.get_by_id`` / ``get_by_ids``).
+_DICT_FIELDS = frozenset({"chunk_options", "heading", "sidecar"})
 # A doc_status row with a missing or empty ``file_path`` reads back as this on
 # every backend (``JsonDocStatusStorage._normalize_status_row``, the
 # PostgreSQL scheduling reads), but PostgreSQL's upsert needs the key.
@@ -194,6 +200,16 @@ class MigrationWriteError(MigrationError):
 
     def __init__(self, message: str, report: MigrationRunReport):
         super().__init__(message)
+        self.report = report
+
+
+class MigrationCancelledError(asyncio.CancelledError):
+    """A cancellation (Ctrl-C) after writes began. Still a ``CancelledError``,
+    so cancellation propagates as before; it carries the report so the CLI can
+    print what was compensated, or the ids left to delete by hand."""
+
+    def __init__(self, report: MigrationRunReport):
+        super().__init__("migration cancelled after writes began")
         self.report = report
 
 
@@ -285,21 +301,42 @@ def dropped_fields(part: str, row: dict[str, Any]) -> list[str]:
 
 
 def fill_defaults(part: str, rows: dict[str, dict[str, Any]]) -> dict[str, int]:
-    """Give a legacy doc_status row without ``file_path`` the value every
-    backend already shows for it. Replaces the row with a copy (the source
-    is never written); returns the per-field count of rows filled."""
+    """Give a legacy doc_status row the value LightRAG already shows for it,
+    where PostgreSQL could not otherwise hold it:
+
+    * no or empty ``file_path`` -> ``"no-file-path"``;
+    * ``status == "processed"`` with ``multimodal_processed`` False (written
+      by RAG-Anything) -> ``"preprocessed"``, the status
+      ``DocProcessingStatus`` turns it into. PostgreSQL has no column for the
+      flag, so copying the raw status would show the document as completed.
+
+    Replaces each changed row with a copy (the source is never written);
+    returns the per-field count of rows filled.
+    """
     filled: dict[str, int] = {}
     if part != DOC_STATUS:
         return filled
     for row_id, row in rows.items():
-        if isinstance(row, dict) and not row.get("file_path"):
-            rows[row_id] = {**row, "file_path": _NO_FILE_PATH}
-            filled["file_path"] = filled.get("file_path", 0) + 1
+        if not isinstance(row, dict):
+            continue
+        changes: dict[str, Any] = {}
+        if not row.get("file_path"):
+            changes["file_path"] = _NO_FILE_PATH
+        if (
+            row.get("multimodal_processed") is False
+            and row.get("status") == DocStatus.PROCESSED.value
+        ):
+            changes["status"] = DocStatus.PREPROCESSED.value
+        if changes:
+            rows[row_id] = {**row, **changes}
+            for name in changes:
+                filled[name] = filled.get(name, 0) + 1
     return filled
 
 
 def column_problems(part: str, row_id: str, row: dict[str, Any]) -> list[str]:
-    """Values a ``varchar(N)`` or ``int4`` column of the target would refuse.
+    """Values a ``text`` / ``varchar(N)`` / ``int4`` column of the target would
+    refuse, and objects its reads would replace with ``{}``.
 
     Checked before any write because the write would otherwise fail part-way:
     harmless on an empty target (the run compensates), but under
@@ -314,11 +351,11 @@ def column_problems(part: str, row_id: str, row: dict[str, Any]) -> list[str]:
         kind = columns.get(_PG_COLUMN.get((part, name), name), "")
         if value is None:
             continue
-        if kind.startswith("varchar:"):
-            width = int(kind.split(":", 1)[1])
+        if kind == "text" or kind.startswith("varchar:"):
+            width = int(kind.split(":", 1)[1]) if ":" in kind else None
             if not isinstance(value, str):
                 problems.append(f"{row_id!r}: {name} is not text ({value!r})")
-            elif len(value) > width:
+            elif width is not None and len(value) > width:
                 problems.append(
                     f"{row_id!r}: {name} has {len(value)} characters, "
                     f"the column holds {width}"
@@ -329,6 +366,9 @@ def column_problems(part: str, row_id: str, row: dict[str, Any]) -> list[str]:
                 problems.append(f"{row_id!r}: {name} is not an integer ({value!r})")
             elif not _INT4_RANGE[0] <= value <= _INT4_RANGE[1]:
                 problems.append(f"{row_id!r}: {name} {value} is out of int4 range")
+        elif name in _DICT_FIELDS and not isinstance(value, dict):
+            # The PostgreSQL reads turn any non-object here into {}.
+            problems.append(f"{row_id!r}: {name} is not an object ({value!r})")
     return problems
 
 
@@ -461,8 +501,6 @@ async def read_doc_status(storage: Any) -> dict[str, dict[str, Any]]:
     would otherwise be skipped without a trace. Rows are then read raw
     through ``get_by_ids``, never rebuilt from ``DocProcessingStatus``.
     """
-    from lightrag.base import DocStatus
-
     try:
         counts = await storage.get_status_counts()
     except KeyError as exc:
@@ -652,7 +690,7 @@ async def migrate_kv(
         except Exception as compensation_exc:  # noqa: BLE001 - reported below
             report.compensation_error = repr(compensation_exc)
         if isinstance(exc, asyncio.CancelledError):
-            raise
+            raise MigrationCancelledError(report) from exc
         raise MigrationWriteError(
             f"migration failed after writes began ({exc}); "
             + (
@@ -899,6 +937,10 @@ async def _async_main(args: argparse.Namespace) -> int:
             )
         _emit(_report_dict(report, mode))
         return 0
+    except MigrationCancelledError as exc:
+        # Print the cleanup outcome, then let the cancellation propagate.
+        _emit(_report_dict(exc.report, mode, error=str(exc)))
+        raise
     except MigrationWriteError as exc:
         _emit(_report_dict(exc.report, mode, error=str(exc)))
         return exc.exit_code

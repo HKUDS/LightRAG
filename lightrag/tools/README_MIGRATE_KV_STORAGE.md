@@ -110,10 +110,12 @@ Before writing, the tool reads every source row and refuses the whole run when:
 - a `doc_status` date cannot be parsed (PostgreSQL would store NULL);
 - a value cannot be stored faithfully in PostgreSQL text or JSONB (NUL,
   lone surrogates, NaN, infinities, negative zero);
-- a value does not fit its PostgreSQL column: text longer than a fixed-width
-  column holds (an id over 255 characters, a `content_summary` over 255, a
-  `status` over 64, ...), or a count or index that is not an integer in
-  32-bit range. These would otherwise fail part-way through the write, after
+- a value does not fit its PostgreSQL column: a non-text value in a text
+  column, text longer than a fixed-width column holds (an id over 255
+  characters, a `content_summary` over 255, a `status` over 64, ...), a count
+  or index that is not an integer in 32-bit range, or a `chunk_options`,
+  `heading` or `sidecar` that is not an object (PostgreSQL reads it back as
+  `{}`). These would otherwise fail part-way through the write, after
   `--force-empty-target` had already dropped the old target rows;
 - a `doc_status` row has a status LightRAG does not know, so the listing by
   status would be incomplete;
@@ -125,8 +127,10 @@ A workspace from an older LightRAG that has no `full_entities`,
 parts empty. The server's startup migration fills them from the graph on its
 first start on PostgreSQL, exactly as it would have on JSON.
 A `doc_status` row with no `file_path`, or an empty one, is written as
-`no-file-path`, which is what LightRAG already shows for it, and counted in the
-report under `filled_fields`.
+`no-file-path`, which is what LightRAG already shows for it. A `processed` row
+with `multimodal_processed: false` (written by RAG-Anything) is written as
+`preprocessed`, the status LightRAG already shows for it: PostgreSQL has no
+column for the flag. Both are counted in the report under `filled_fields`.
 
 It writes `doc_status` last, so a run that stops part-way never leaves a status
 row pointing at chunks that were not written. It then reads every part back
@@ -135,8 +139,9 @@ and compares every kept field of every row, type for type.
 If a write or the verification fails, or the run is interrupted, the tool
 deletes exactly the ids it wrote (exact because the target was empty) and
 reports `compensated: true`. If that cleanup itself fails, the report says
-`compensation_error` and lists `written_ids` to delete by hand. The source is
-only read, never written.
+`compensation_error` and lists `written_ids` to delete by hand. An interrupted
+run prints the same report before it exits. The source is only read, never
+written.
 
 ## What PostgreSQL does not keep
 

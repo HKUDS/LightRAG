@@ -292,6 +292,20 @@ def test_expected_target_row_applies_the_targets_defaults(part, row, expected_su
             id="varchar-not-text",
         ),
         pytest.param(
+            "full_docs",
+            {**ROW["full_docs"], "content": {"text": "c"}},
+            "content is not text",
+            "id-1",
+            id="text-column-not-text",
+        ),
+        pytest.param(
+            "text_chunks",
+            {**ROW["text_chunks"], "heading": ["h1"]},
+            "heading is not an object",
+            "id-1",
+            id="object-read-back-as-empty",
+        ),
+        pytest.param(
             "full_entities",
             {**ROW["full_entities"], "count": True},
             "count is not an integer",
@@ -369,15 +383,19 @@ def test_migrate_copies_every_part_in_batches_and_never_writes_the_source():
     assert report.parts["text_chunks"].dropped_fields == {"split_part": 5}
 
 
-def test_legacy_status_row_without_file_path_migrates_as_no_file_path():
+def test_legacy_status_rows_migrate_as_lightrag_shows_them():
     """New test: no existing one feeds a legacy row (the main copy test
     compares target rows with source rows verbatim). JSON reads a missing or
-    empty ``file_path`` as "no-file-path"; PostgreSQL's upsert needs the key."""
+    empty ``file_path`` as "no-file-path" (PostgreSQL's upsert needs the key),
+    and a processed row with ``multimodal_processed`` False as "preprocessed"
+    (PostgreSQL has no column for the flag)."""
     sources = full_source()
     status = sources["doc_status"].rows
     del status["doc_status-0"]["file_path"]
     status["doc_status-1"]["file_path"] = ""
     status["doc_status-2"]["file_path"] = None
+    status["doc_status-3"]["multimodal_processed"] = False
+    status["doc_status-4"]["multimodal_processed"] = True
     before = copy.deepcopy(status)
     targets = make_side(False)
 
@@ -392,9 +410,12 @@ def test_legacy_status_row_without_file_path_migrates_as_no_file_path():
         "doc_status-3": "guido.md",
         "doc_status-4": "guido.md",
     }
+    statuses = {k: r["status"] for k, r in targets["doc_status"].rows.items()}
+    assert statuses["doc_status-3"] == "preprocessed"
+    assert statuses["doc_status-4"] == "processed"
     assert status == before  # the source rows are not mutated
     assert mkv._report_dict(report, "apply")["filled_fields"] == {
-        "doc_status": {"file_path": 3}
+        "doc_status": {"file_path": 3, "status": 1}
     }
 
 
@@ -669,3 +690,34 @@ def test_cli_reports_a_backend_failure_before_writing_as_json(
         "error": "ConnectionError: database went away",
     }
     assert all(t.writes == [] for t in targets.values())
+
+
+def test_cli_prints_the_cleanup_report_when_cancelled_mid_write(
+    monkeypatch, tmp_path, capsys
+):
+    """Ctrl-C after writes began still propagates as a cancellation, but only
+    after the report names the rows compensation could not remove."""
+    import json
+
+    from lightrag.kg import working_dir_lock
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("WORKING_DIR", str(tmp_path / "rag"))
+    (tmp_path / "rag" / "ws").mkdir(parents=True)
+    monkeypatch.setattr(working_dir_lock, "acquire_working_dir_lock", lambda _p: None)
+    monkeypatch.setattr(working_dir_lock, "release_working_dir_lock", lambda _p: None)
+    sources, targets = full_source(), make_side(False)
+    targets["doc_status"].fail_upsert = asyncio.CancelledError()
+    targets["full_docs"].fail_delete = RuntimeError("delete refused")
+    sides = iter([sources, targets])
+
+    async def build(_backend, _workspace):
+        return next(sides)
+
+    monkeypatch.setattr(mkv, "_build_parts", build)
+    with pytest.raises(asyncio.CancelledError):
+        mkv.main(["--workspace", "ws", "--apply"])
+    report = json.loads(capsys.readouterr().out)
+    assert report["compensated"] is False
+    assert "delete refused" in report["compensation_error"]
+    assert report["written_ids"]["full_docs"] == sorted(targets["full_docs"].rows)
