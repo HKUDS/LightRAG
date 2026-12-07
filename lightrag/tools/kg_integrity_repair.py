@@ -139,7 +139,8 @@ async def audit_kg_integrity(
     - ``entities_total`` / ``relations_total``: graph object counts;
     - ``missing_entity_anchors`` / ``missing_relation_anchors``:
       ``{doc_id: [entity_name | [src, tgt], ...]}`` contributions absent from
-      the document's anchor row (an empty list denotes a missing empty row);
+      the document's anchor row (an empty list denotes an empty row that is
+      missing or unusable on a side the document contributed nothing to);
     - ``orphan_entities`` / ``orphan_relations``: contributions with no
       resolvable source chunk (reported, never modified);
     - ``anchorless_docs``: documents with no anchor rows that own nothing in
@@ -308,10 +309,16 @@ async def audit_kg_integrity(
         - missing_relation_anchors.keys()
     )
     missing_empty_entities = await _missing_anchor_rows(
-        rag.full_entities, unchecked_docs - doc_entities.keys(), batch_size
+        rag.full_entities,
+        "entity_names",
+        unchecked_docs - doc_entities.keys(),
+        batch_size,
     )
     missing_empty_relations = await _missing_anchor_rows(
-        rag.full_relations, unchecked_docs - doc_relations.keys(), batch_size
+        rag.full_relations,
+        "relation_pairs",
+        unchecked_docs - doc_relations.keys(),
+        batch_size,
     )
     for doc_id in missing_empty_entities & doc_relations.keys():
         missing_entity_anchors[doc_id] = []
@@ -362,15 +369,23 @@ async def audit_kg_integrity(
     }
 
 
-async def _missing_anchor_rows(storage, doc_ids: set[str], batch_size: int) -> set[str]:
-    """Return documents whose expected empty anchor row is absent or unusable."""
+async def _missing_anchor_rows(
+    storage, field: str, doc_ids: set[str], batch_size: int
+) -> set[str]:
+    """Return the documents whose anchor row would not count as a purge proof.
+
+    The test must match the purge's own (``_resolve_purge_recovery_proof``): a
+    row counts only when it is a dict whose ``field`` is a list. A looser test
+    would certify a row the purge still refuses, and the delete would stay
+    blocked after the repair reported nothing to do.
+    """
     candidates = sorted(doc_ids)
     missing = set()
     for start in range(0, len(candidates), batch_size):
         batch = candidates[start : start + batch_size]
         rows = await storage.get_by_ids(batch)
         for doc_id, row in zip(batch, rows, strict=True):
-            if not isinstance(row, dict):
+            if not isinstance(row, dict) or not isinstance(row.get(field), list):
                 missing.add(doc_id)
     return missing
 
@@ -393,9 +408,15 @@ def _print_report(report: dict[str, Any], verbose: bool) -> None:
         print(f"Repaired anchors for: {', '.join(report['repaired_docs'])}")
     if verbose:
         for doc_id, names in report["missing_entity_anchors"].items():
-            print(f"  {doc_id}: missing entity anchors: {names}")
+            if names:
+                print(f"  {doc_id}: missing entity anchors: {names}")
+            else:
+                print(f"  {doc_id}: missing empty entity anchor row")
         for doc_id, pairs in report["missing_relation_anchors"].items():
-            print(f"  {doc_id}: missing relation anchors: {pairs}")
+            if pairs:
+                print(f"  {doc_id}: missing relation anchors: {pairs}")
+            else:
+                print(f"  {doc_id}: missing empty relation anchor row")
         for name in report["orphan_entities"]:
             print(f"  orphan entity: {name}")
         for pair in report["orphan_relations"]:
