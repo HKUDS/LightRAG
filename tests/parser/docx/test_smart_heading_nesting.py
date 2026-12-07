@@ -159,6 +159,33 @@ def _title(idx, text):
             [2, 1, 2, 1, 2, 1],
             id="foreign-number-refutes",
         ),
+        # So does a dotted heading in front of the first clause: there the
+        # dotted sections hold the clauses, not the reverse.
+        pytest.param(
+            [
+                (_d, "1.1 General", 1, {}),
+                (_d, "Article 1 Scope", 2, {}),
+                (_d, "1.2 Terms", 1, {}),
+                (_d, "Article 2 Scope", 2, {}),
+                (_d, "2.1 Rules", 1, {}),
+            ],
+            [1, 2, 1, 2, 1],
+            id="dotted-before-first-clause",
+        ),
+        # A deeper family member does not hide the outer one: a heading
+        # below 1.1 but above 1.1.1 still travels with 1.1.
+        pytest.param(
+            [
+                (_d, "第1条 总则", 2, {}),
+                (_d, "1.1 范围", 1, {}),
+                (_d, "1.1.1 细则", 4, {}),
+                (_d, "小标题", 3, {"plain": True}),
+                (_d, "第2条 要求", 2, {}),
+                (_d, "2.1 基本要求", 1, {}),
+            ],
+            [2, 3, 6, 5, 2, 3],
+            id="nested-member-keeps-outer-holder",
+        ),
         # A title block ends the clause's scope: what follows it is another
         # document's numbering.
         pytest.param(

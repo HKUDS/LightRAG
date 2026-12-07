@@ -2827,7 +2827,8 @@ def nest_dotted_under_clauses(
     anchor pins it at level 1. The numbering heading is the parent only on
     ordinal evidence: at least two headings of one series whose scope holds
     dotted headings, every such heading repeating its parent's number. One
-    foreign leading number refutes the whole series.
+    foreign leading number refutes the whole series, and so does a dotted
+    heading in front of its first member.
 
     The parent stays where the earlier passes put it, so its place under a
     chapter or an unnumbered outlined heading is untouched; only the dotted
@@ -2866,7 +2867,14 @@ def nest_dotted_under_clauses(
             and "backfill_top_level" not in d.rule_trail
         )
 
+    first_dotted = next(
+        (pos for pos, d in enumerate(decisions) if is_dotted(d)), len(decisions)
+    )
     for positions in series.values():
+        # A dotted heading in front of the first parent is an orphan: the
+        # dotted family is the outer structure there, not the inner one.
+        if first_dotted < positions[0]:
+            continue
         scopes: list[tuple[int, list[int], int]] = []
         refuted = False
         for idx, start in enumerate(positions):
@@ -2895,15 +2903,15 @@ def nest_dotted_under_clauses(
             if delta <= 0:
                 continue
             family_set = set(family)
-            # ``holder``: the pre-shift level of the family member whose
-            # subtree the walk is in; None once a heading closed it.
+            # ``holder``: the pre-shift level of the shallowest family member
+            # whose subtree the walk is in; None once a heading closed it.
             holder: int | None = None
             for k in range(family[0], end):
                 d = decisions[k]
                 if not d.is_heading or d.level is None:
                     continue
                 if k in family_set:
-                    holder = d.level
+                    holder = d.level if holder is None else min(holder, d.level)
                 elif holder is None or d.level <= holder or d.outline_level is not None:
                     holder = None
                     continue
