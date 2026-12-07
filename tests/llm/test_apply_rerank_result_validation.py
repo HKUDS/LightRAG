@@ -110,18 +110,31 @@ async def test_results_are_sorted_by_score_not_provider_order():
     assert [d["rerank_score"] for d in result] == [0.9, 0.5, 0.1]
 
 
+_MALFORMED_INDEXED_ROW = {
+    "index": True,
+    "relevance_score": 1.0,
+    "content": "echoed text",
+}
+
+
 @pytest.mark.parametrize(
-    ("leading", "metadata_at"),
+    ("leading", "metadata_at", "trailing"),
     [
-        ({}, 1),
-        ({}, 0),
-        ({"index": True, "relevance_score": 1.0, "content": "echoed text"}, 1),
+        ({}, 1, {"relevance_score": 0.99}),
+        ({}, 0, {"relevance_score": 0.99}),
+        (_MALFORMED_INDEXED_ROW, 1, {"relevance_score": 0.99}),
+        ({}, 1, _MALFORMED_INDEXED_ROW),
     ],
-    ids=["later-source-index", "first-source-index", "malformed-indexed-row"],
+    ids=[
+        "later-source-index",
+        "first-source-index",
+        "malformed-indexed-row",
+        "malformed-indexed-row-after-documents",
+    ],
 )
 @pytest.mark.asyncio
 async def test_legacy_documents_keep_their_order_with_index_metadata(
-    leading, metadata_at
+    leading, metadata_at, trailing
 ):
     legacy_results = [
         {"content": "ranked first"},
@@ -130,7 +143,7 @@ async def test_legacy_documents_keep_their_order_with_index_metadata(
     legacy_results[metadata_at]["index"] = "source-index"
 
     async def rerank_func(**_kwargs):
-        return [leading, *legacy_results, {"relevance_score": 0.99}]
+        return [leading, *legacy_results, trailing]
 
     result = await apply_rerank_if_enabled(
         query="query",

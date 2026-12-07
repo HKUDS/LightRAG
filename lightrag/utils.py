@@ -8121,6 +8121,13 @@ async def _rerank_documents(
     reranking disabled, no reranker configured, or a reranker that raised or
     returned nothing usable. Those paths yield the same chunks as a deployment
     without a reranker, which is what the answer cache keys on.
+
+    A reranker returns either indexed results (``{"index", "relevance_score"}``)
+    or legacy documents carrying ``content`` in rank order. A row holding both
+    ``index`` and ``relevance_score`` is always read as an indexed result, never
+    as a legacy document, wherever it appears: a legacy document whose own
+    metadata uses both keys is therefore dropped, and when every row looks like
+    that the original order is kept.
     """
     if not enable_rerank or not retrieved_docs:
         return retrieved_docs, False
@@ -8162,7 +8169,7 @@ async def _rerank_documents(
         if rerank_results and len(rerank_results) > 0:
             # A legacy document may carry its own index metadata. Only a
             # usable index/score pair identifies an indexed reranker result.
-            for first_usable, result in enumerate(rerank_results):
+            for result in rerank_results:
                 if not isinstance(result, dict):
                     continue
                 if "index" in result and "relevance_score" in result:
@@ -8227,9 +8234,10 @@ async def _rerank_documents(
                 # Legacy results carry document text directly, in rank order.
                 reranked_docs = [
                     result
-                    for result in rerank_results[first_usable:]
+                    for result in rerank_results
                     if isinstance(result, dict)
                     and isinstance(result.get("content"), str)
+                    and not ("index" in result and "relevance_score" in result)
                 ]
                 logger.info(f"Using legacy rerank format: {len(reranked_docs)} chunks")
                 return (reranked_docs[:top_n] if top_n else reranked_docs), True
