@@ -208,6 +208,17 @@ def test_success_failure_transitions_are_reported(tmp_path):
     # metric averages as a synthetic 0.
     assert summary["metrics"]["ragas_score"]["paired_cases"] == 1
 
+    # The summary names cases but copies no answer, ground truth, retrieved
+    # content or error text, from either a successful or a failed result.
+    serialized = json.dumps(summary)
+    for content in (
+        "SECRET ANSWER",
+        "SECRET GROUND TRUTH",
+        "SECRET RETRIEVED CONTENT",
+        "SECRET ERROR",
+    ):
+        assert content not in serialized
+
 
 def test_configured_metric_decline_fails_the_comparison(tmp_path):
     baseline = [
@@ -252,23 +263,6 @@ def test_failure_increase_fails_the_comparison(tmp_path):
 
     allowed = compare(tmp_path, baseline, candidate, max_new_failures=1)
     assert allowed["passed"] is True
-
-
-def test_summary_does_not_copy_answer_ground_truth_contexts_or_errors(tmp_path):
-    summary = compare(
-        tmp_path,
-        [record("A"), record("B", failed=True)],
-        [record("A"), record("B")],
-    )
-
-    serialized = json.dumps(summary)
-    for content in (
-        "SECRET ANSWER",
-        "SECRET GROUND TRUTH",
-        "SECRET RETRIEVED CONTENT",
-        "SECRET ERROR",
-    ):
-        assert content not in serialized
 
 
 @pytest.mark.parametrize(
