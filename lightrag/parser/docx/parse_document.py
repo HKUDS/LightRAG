@@ -1445,49 +1445,56 @@ def _result_parents(smart_result) -> dict[int, int | None]:
     return parents
 
 
-def _list_relation_matches(
-    records: list[ParagraphRecord], smart_result
-) -> dict[tuple[int, str], bool]:
-    """For each relation the document's lists state between two headings,
-    whether the smart result keeps it.
+def _list_links(
+    records: list[ParagraphRecord],
+) -> tuple[dict[int, int], dict[int, int]]:
+    """Each list paragraph's parent and sibling as its list states them.
 
-    A list paragraph's parent is the nearest earlier paragraph of the same
-    list at a shallower level, and the result keeps it when that is the
-    heading's parent in the result (:func:`_result_parents`). Its sibling is the nearest
-    earlier paragraph of the same list at the same level with no shallower
-    one between, and the result keeps it when both get the same level; this
-    is what judges a list's roots, which have no parent. A relation is
-    judged only when both paragraphs are headings.
+    The parent is the nearest earlier paragraph of the same list at a
+    shallower level; the sibling the nearest earlier one at the same level
+    with no shallower one between. A paragraph without one is left out.
     """
-    level_in_result = {
-        d.record_index: d.level
-        for d in smart_result.decisions.values()
-        if d.is_heading and d.level is not None
-    }
-    is_heading = set(level_in_result)
-    parent_in_result = _result_parents(smart_result)
-    matches: dict[tuple[int, str], bool] = {}
+    parents: dict[int, int] = {}
+    siblings: dict[int, int] = {}
     open_levels: dict[str, list[tuple[int, int]]] = {}
     for index, rec in enumerate(records):
         if rec.list_level is None:
             continue
         lst, level = rec.list_level
         chain = open_levels.setdefault(lst, [])
-        sibling = None
         while chain and chain[-1][1] >= level:
             popped, popped_level = chain.pop()
             if popped_level == level:
-                sibling = popped
-        parent = chain[-1][0] if chain else None
+                siblings[index] = popped
+        if chain:
+            parents[index] = chain[-1][0]
         chain.append((index, level))
-        if index not in is_heading:
-            continue
-        if parent in is_heading:
+    return parents, siblings
+
+
+def _list_relation_matches(
+    records: list[ParagraphRecord], smart_result
+) -> dict[tuple[int, str], bool]:
+    """For each relation :func:`_list_links` states between two headings,
+    whether the smart result keeps it: a parent when it is the heading's
+    parent in the result (:func:`_result_parents`), a sibling when both get
+    the same level. Siblings are what judge a list's roots, which have no
+    parent."""
+    level_in_result = {
+        d.record_index: d.level
+        for d in smart_result.decisions.values()
+        if d.is_heading and d.level is not None
+    }
+    parent_in_result = _result_parents(smart_result)
+    list_parents, list_siblings = _list_links(records)
+    matches: dict[tuple[int, str], bool] = {}
+    for index, level in level_in_result.items():
+        parent = list_parents.get(index)
+        if parent in level_in_result:
             matches[(index, "parent")] = parent_in_result[index] == parent
-        if sibling in is_heading:
-            matches[(index, "sibling")] = (
-                level_in_result[index] == level_in_result[sibling]
-            )
+        sibling = list_siblings.get(index)
+        if sibling in level_in_result:
+            matches[(index, "sibling")] = level == level_in_result[sibling]
     return matches
 
 
@@ -1496,9 +1503,12 @@ def _compound_reading_wins(
 ) -> bool:
     """Whether the compound reading improves on the plain one, judged by
     the document's own lists (:func:`_list_relation_matches`): it keeps
-    every heading of the plain reading, gives each heading outside a list
-    (typed Article 1) the parent the plain reading gave it, since no list
-    says what is right for it, breaks no list relation the plain reading
+    every heading of the plain reading, gives each heading whose list names
+    no parent for it (one in no list, such as a typed Article 1, or a
+    list's root) the parent the plain reading gave it, since no list says
+    what is right for it, unless that parent is in the root's own list,
+    which can only be wrong (2. under 1.b; the sibling relation judges
+    it), breaks no list relation the plain reading
     kept, and scores strictly higher, counting each kept relation as one
     and each broken one as minus one: a heading the compound reading adds
     counts against it when it lands under the wrong parent."""
@@ -1511,8 +1521,17 @@ def _compound_reading_wins(
     if not heading_indices(plain_result) <= heading_indices(compound_result):
         return False
     compound_parents = _result_parents(compound_result)
+    list_parents, _ = _list_links(records)
+
+    def same_list(index: int, other: int | None) -> bool:
+        own = records[index].list_level
+        theirs = records[other].list_level if other is not None else None
+        return own is not None and theirs is not None and own[0] == theirs[0]
+
     if any(
-        records[index].list_level is None and compound_parents.get(index) != parent
+        index not in list_parents
+        and not same_list(index, parent)
+        and compound_parents.get(index) != parent
         for index, parent in _result_parents(plain_result).items()
     ):
         return False

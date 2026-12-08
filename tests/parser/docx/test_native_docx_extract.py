@@ -1391,6 +1391,22 @@ _PLAIN = {0: 1, 1: 2, 2: 1, 3: 2, 4: 3, 5: 1, 6: 1}
             False,
             id="moves-a-heading-outside-lists",
         ),
+        # As more-right, but the root 5 of list M, which the plain run put
+        # under 2 of list L, loses that parent.
+        pytest.param(
+            {0: 1, 1: 2, 2: 1, 3: 2, 4: 2, 5: 1, 6: 2, 8: 3},
+            {**_PLAIN, 5: 2, 8: 1},
+            False,
+            id="moves-a-list-root",
+        ),
+        # The root 2 of list L, which the plain run wrongly nests under 1
+        # of its own list, may move: its sibling 0 judges it.
+        pytest.param(
+            {0: 1, 1: 2, 2: 1, 3: 2, 4: 2, 5: 1, 6: 2, 8: 3},
+            {**_PLAIN, 2: 3, 8: 1},
+            True,
+            id="moves-a-root-out-of-its-own-list",
+        ),
         # Adds headings 3 and 4: one sibling kept, two parents broken.
         pytest.param(
             {0: 1, 1: 2, 2: 1, 3: 1, 4: 1, 5: 1},
@@ -1407,7 +1423,8 @@ def test_compound_reading_wins_only_by_the_documents_lists(
     """The compound reading is kept only when, judged by each heading's
     parent and sibling in its own list, it scores strictly higher and
     breaks nothing the plain reading got right, and it keeps every
-    heading, each outside a list under the plain reading's parent."""
+    heading, each its list names no parent for under the plain reading's
+    parent unless that parent is in its own list."""
     from types import SimpleNamespace
 
     from lightrag.parser.docx.parse_document import (
