@@ -258,6 +258,11 @@ lightrag = ["api/webui/**/*", "api/static/**/*"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+# lightrag_cli lives under lightrag-cli/, which is not on sys.path the way the
+# checkout root is for lightrag, so without this entry the tests import
+# whatever checkout the venv's editable lightrag-cli install points at (a venv
+# shared by several worktrees points at only one of them).
+pythonpath = ["lightrag-cli"]
 # tests/setup drives the setup wizard's shell flows and never imports lightrag,
 # so plain recursive runs (`pytest`, `pytest tests`) skip it. Name it explicitly
 # to run it: `pytest tests/setup`. The first nine entries are pytest's defaults,
