@@ -627,6 +627,54 @@ def is_visually_centered(rec: Any) -> bool:
     return rec.leading_pad_em < CENTER_MAX_LEADING_PAD_EM
 
 
+def _without_placeholders(text: str) -> str:
+    """``text`` with every drawing / equation placeholder removed.
+
+    The placeholders are the markup the body extractor writes into paragraph
+    text: ``<drawing id=… />`` (a tag of exactly that name, so it ends at its
+    first ``>``, which ``/`` must precede) and ``<equation>latex</equation>``. An opening literal
+    that is not closed that way is ordinary text and stays. One left-to-right
+    pass with ``str.find``, so the cost stays linear in the paragraph length
+    whatever the text holds.
+    """
+    if "<" not in text:
+        return text
+    drawing = text.find("<drawing")
+    equation = text.find("<equation>")
+    kept: list[str] = []
+    pos = 0
+    while drawing >= 0 or equation >= 0:
+        if equation < 0 or 0 <= drawing < equation:
+            after = text[drawing + len("<drawing") : drawing + len("<drawing") + 1]
+            if after.isalnum() or after == "_":
+                # <drawings/> / <drawingML/>: another name, typed by the author
+                drawing = text.find("<drawing", drawing + 1)
+                continue
+            start, end = drawing, text.find(">", drawing)
+            if end < 0:
+                drawing = -1
+                continue
+            if text[end - 1] != "/":
+                # every "<drawing" before this ">" ends at it too
+                drawing = text.find("<drawing", end)
+                continue
+            end += 1
+        else:
+            start, end = equation, text.find("</equation>", equation)
+            if end < 0:
+                equation = -1
+                continue
+            end += len("</equation>")
+        kept.append(text[pos:start])
+        pos = end
+        if 0 <= drawing < pos:
+            drawing = text.find("<drawing", pos)
+        if 0 <= equation < pos:
+            equation = text.find("<equation>", pos)
+    kept.append(text[pos:])
+    return "".join(kept)
+
+
 def is_symbolic_line(text: str) -> bool:
     """True when the line carries no letter at all — page numbers (``- 1 -``),
     separators (``***`` / ``——``), bare figures. Positive detection: look for
@@ -634,8 +682,12 @@ def is_symbolic_line(text: str) -> bool:
     of stripping a punctuation set, so full-width symbols can never slip
     through an incomplete list. Used by the solo centered-heading channel —
     a centered decoration line must never read as a heading.
+
+    Drawing and equation placeholders are not the line's text: their
+    attribute names and LaTeX hold letters, and a numbered display formula
+    (``<equation>…</equation>\t（3）``) is as letter-free as its number.
     """
-    return not any(ch.isalpha() for ch in text)
+    return not any(ch.isalpha() for ch in _without_placeholders(text))
 
 
 # ---------------------------------------------------------------------------

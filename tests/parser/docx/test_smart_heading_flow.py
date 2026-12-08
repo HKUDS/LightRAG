@@ -1208,12 +1208,9 @@ def test_two_line_centered_title_both_admitted() -> None:
     assert "建设的工作方案" in texts
 
 
-def test_solo_centered_channel_exclusions() -> None:
-    """The solo channel's safety exclusions: a centered 成文日期 (every
-    format), a letter-free decoration line, and a caption never enter it."""
-    from lightrag.parser.docx.smart_heading import guardrails
-
-    excluded = (
+@pytest.mark.parametrize(
+    "text",
+    [
         "二〇二六年七月六日",
         "2026.7.31",
         "2026/7/31",
@@ -1223,16 +1220,21 @@ def test_solo_centered_channel_exclusions() -> None:
         "- 1 -",
         "***",
         "——",
+        '<drawing id="_x0000_i1025" name="" />\t（1）',
+        "<equation>{K}_{c}=\\frac{a}{b}</equation>\t（3）",
         "图 1 系统架构",
-    )
+    ],
+)
+def test_solo_centered_channel_exclusions(text: str) -> None:
+    """The solo channel's safety exclusions: a centered 成文日期 (every
+    format), a letter-free decoration line (a numbered display formula is one:
+    its placeholder markup is not text), and a caption never enter it."""
+    from lightrag.parser.docx.smart_heading import guardrails
+
     records = _body(30)
-    for t in excluded:
-        records.append(_para(t, size=12.0, alignment="center"))
-        records += _body(2)  # separate runs: exclusion, not anti-poetry
+    records.append(_para(text, size=12.0, alignment="center"))
     result = _gate(records, caption_veto=guardrails.caption_prefix_reason)
-    texts = _texts(result)
-    for t in excluded:
-        assert t not in texts
+    assert text not in _texts(result)
 
 
 def test_centered_run_of_four_loses_channel_but_not_size_path() -> None:

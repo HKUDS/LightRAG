@@ -543,6 +543,18 @@ def test_is_document_date(text: str, expected: bool) -> None:
         ("", True),  # nothing to judge
         ("完", False),  # a CJK ideograph is a letter
         ("Chapter 1", False),
+        # placeholder markup is not the line's text: a numbered display formula
+        ('<drawing id="_x0000_i1025" name="" />\t（1）', True),
+        ("<equation>{K}_{c}=\\frac{a}{b}</equation>\t\t（3）", True),
+        ('<equation>x</equation><drawing id="a" />（2）<equation>y</equation>', True),
+        ("关于<equation>x</equation>的讨论", False),  # a heading holding a formula
+        ("<equation>x（3）", False),  # unclosed: ordinary text
+        ('<drawing id="a" （3）', False),
+        # a drawing tag ends at its first ">": it cannot swallow what follows
+        ('<drawing id="a"> 标题 <drawing id="b" />', False),
+        # only the tag named drawing is a placeholder
+        ("<drawings/>（1）", False),
+        ('<drawing_x id="a" />（1）', False),
     ],
 )
 def test_is_symbolic_line(text: str, expected: bool) -> None:
