@@ -288,18 +288,21 @@ def test_disjoint_case_sets_are_rejected_even_when_mismatch_is_allowed(tmp_path)
 
 
 @pytest.mark.parametrize(
-    ("candidate_recall", "expected_exit"),
+    ("candidate_input", "expected_exit"),
     [
         pytest.param(0.69, 1, id="threshold-violation"),
-        pytest.param(None, 2, id="unreadable-input"),
+        pytest.param(None, 2, id="missing-input"),
+        pytest.param(b"\xff\xfe not utf-8", 2, id="undecodable-input"),
     ],
 )
-def test_cli_exit_code_and_summary(tmp_path, capsys, candidate_recall, expected_exit):
+def test_cli_exit_code_and_summary(tmp_path, capsys, candidate_input, expected_exit):
     baseline = write_run(tmp_path, "baseline", [record("A", context_recall=0.8)])
-    candidate = tmp_path / "missing.json"
-    if candidate_recall is not None:
+    candidate = tmp_path / "candidate.json"
+    if isinstance(candidate_input, bytes):
+        candidate.write_bytes(candidate_input)
+    elif candidate_input is not None:
         candidate = write_run(
-            tmp_path, "candidate", [record("A", context_recall=candidate_recall)]
+            tmp_path, "candidate", [record("A", context_recall=candidate_input)]
         )
     output = tmp_path / "comparison.json"
 

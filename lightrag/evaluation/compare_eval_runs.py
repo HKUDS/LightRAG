@@ -44,7 +44,7 @@ def _load_comparison_run(path: Any) -> List[Dict[str, Any]]:
     source = str(path)
     try:
         text = Path(path).read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise EvaluationComparisonError(
             f"{source}: cannot read evaluation results: {exc}"
         ) from exc
