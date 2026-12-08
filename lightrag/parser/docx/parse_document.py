@@ -1421,15 +1421,18 @@ def _compound_shadow_lists(records: list[ParagraphRecord]) -> set[str]:
     document uses a deeper level of it whose own label is not a compound
     shadow (1.a over i.). Either way part of the list would read in decimal
     and part not, and the two halves rank apart. A list headed by clauses
-    (Article 1, 第1条) is also left alone when its compound shadows span
-    more than one level: the smart pass nests one dotted tier under a
-    clause, not two.
+    (Article 1, 第1条) is also left alone when the document uses more than
+    one level of it below the clause, shadowed or already decimal (1.1 over
+    1.1.a): the smart pass nests one dotted tier under a clause, not two.
     """
     from .smart_heading.style_key import CN_CLAUSE, EN_CLAUSE, classify_numbering
 
     levels: dict[str, set[int]] = {}
+    used: dict[str, set[int]] = {}
     refused: set[str] = set()
     for rec in records:
+        if rec.list_level is not None:
+            used.setdefault(rec.list_level[0], set()).add(rec.list_level[1])
         if rec.compound_shadow and rec.list_level is not None:
             lst, level = rec.list_level
             levels.setdefault(lst, set()).add(level)
@@ -1443,7 +1446,7 @@ def _compound_shadow_lists(records: list[ParagraphRecord]) -> set[str]:
             continue
         if level > min(levels[lst]):
             refused.add(lst)
-        elif level == 0 and len(levels[lst]) > 1:
+        elif level == 0 and len(used[lst] - {0}) > 1:
             text = _shadow_text(rec) or rec.text
             cls = classify_numbering(text, numbering_format=rec.numbering_format)
             if cls is not None and cls.style_key in (CN_CLAUSE, EN_CLAUSE):

@@ -1384,6 +1384,16 @@ _CHILD_B = ("1.나 문제", "1.나", "1.2", None, ("7", 1), True)
             ["Article 1 범위", "1.가 현황", "1.가.ㄱ 세부"],
             id="clause-two-tiers",
         ),
+        # A decimal tier counts too: 1.1 over 1.1.a is two tiers.
+        pytest.param(
+            [
+                ("Article 1 범위", "Article 1", None, None, ("7", 0), False),
+                ("1.1 현황", "1.1", None, None, ("7", 1), False),
+                ("1.1.a 세부", "1.1.a", "1.1.1", None, ("7", 2), True),
+            ],
+            ["Article 1 범위", "1.1 현황", "1.1.a 세부"],
+            id="clause-decimal-tier-and-compound-tier",
+        ),
     ],
 )
 def test_smart_heading_view_takes_compound_shadows_per_list(
