@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Backend-to-backend graph storage migration (Phase 1).
+"""Backend-to-backend graph storage migration.
 
-Phase 1 migrates a graph from ``PGGraphStorage`` (Apache AGE) to
-``PGTableGraphStorage`` through the public storage API only:
+Migrates a graph between the allow-listed backend pairs
+(``ALLOWED_MIGRATION_PAIRS``: ``PGGraphStorage`` (Apache AGE) ->
+``PGTableGraphStorage``, and ``NetworkXStorage`` <-> ``Neo4JStorage``)
+through the public storage API only:
 ``get_all_nodes`` / ``get_all_edges`` to read, ``upsert_nodes_batch`` /
 ``upsert_edges_batch`` to write, ``remove_nodes`` / ``remove_edges`` to
 compensate on failure. The first half of this module is pure,
@@ -40,6 +42,7 @@ Usage (dry run is the default; no graph data is written without
 
     python -m lightrag.tools.migrate_graph_storage
     python -m lightrag.tools.migrate_graph_storage --apply [--workspace WS]
+        [--source-workspace WS] [--target-workspace WS]
 
 Payload comparison is deliberately TYPE-STRICT (see ``payloads_equal``).
 Residual risk accepted with that choice: if the agtype-to-JSONB round trip
@@ -605,20 +608,39 @@ def verify_source_side(
 # Async orchestration — preconditions, write pipeline, compensation
 # ---------------------------------------------------------------------------
 
-# Phase 1 supports exactly one migration pair, keyed by class NAME rather
-# than by imported class object so this module never has to import the DB
-# backends (the offline CI environment does not install asyncpg).
+# The supported migration pairs, keyed by class NAME rather than by imported
+# class object so this module never has to import the DB backends (the
+# offline CI environment does not install asyncpg). Phase 1 added the AGE
+# pair; Phase 2 adds NetworkX <-> Neo4j.
 ALLOWED_MIGRATION_PAIRS: frozenset[tuple[str, str]] = frozenset(
-    {("PGGraphStorage", "PGTableGraphStorage")}
+    {
+        ("PGGraphStorage", "PGTableGraphStorage"),
+        ("NetworkXStorage", "Neo4JStorage"),
+        ("Neo4JStorage", "NetworkXStorage"),
+    }
 )
 
-# Explicit extension points for Phase 2, deliberately empty: additional
-# pairs register a per-backend precondition hook (extra checks to run
-# before any write) and a compensation hook (how to undo that backend's
-# writes) keyed by backend class name. Phase 1 hard-codes the PGTable
-# behavior in migrate_graph instead of routing through these.
+# Per-backend checks run before ANY backend is constructed, keyed by backend
+# class name: each refuses a workspace override that outranks --workspace,
+# because initialize() already touches the workspace it lands in. Filled in
+# the CLI section, next to the checks themselves.
 PRECONDITION_HOOKS: dict[str, Any] = {}
+# Still empty: every allow-listed target is undone the same way
+# (compensate_partial_migration: remove_edges, remove_nodes, then a commit),
+# so no backend needs its own compensation yet.
 COMPENSATION_HOOKS: dict[str, Any] = {}
+
+# The workspace each backend resolves an empty request to. The names differ,
+# so a NetworkX "" and a Neo4j "base" are the same default workspace; any
+# other difference between the two sides is a real mismatch. In a per-side run
+# an unnamed side must land on its backend's default (see
+# _check_resolved_side_workspaces).
+_DEFAULT_WORKSPACE: dict[str, str] = {
+    "NetworkXStorage": "",
+    "Neo4JStorage": "base",
+    "PGGraphStorage": "default",
+    "PGTableGraphStorage": "default",
+}
 
 
 class MigrationError(RuntimeError):
@@ -670,6 +692,9 @@ class MigrationRunReport:
     # constructor argument). Reported so the slice a destructive run acted on
     # is never left implicit.
     resolved_workspace: str | None = None
+    # The source side's resolved workspace: equal to the target's unless the
+    # run named the sides separately (--source-workspace / --target-workspace).
+    resolved_source_workspace: str | None = None
     node_count: int = 0
     edge_count: int = 0
     # Everything this run wrote (or would have written when a write failed
@@ -692,7 +717,7 @@ class MigrationRunReport:
 
 
 def check_migration_pair(source: Any, target: Any) -> None:
-    """Reject any (source, target) pair outside the Phase 1 allowlist.
+    """Reject any (source, target) pair outside ``ALLOWED_MIGRATION_PAIRS``.
 
     Runs before every other precondition and therefore before any read or
     write on either storage.
@@ -702,8 +727,24 @@ def check_migration_pair(source: Any, target: Any) -> None:
         allowed = ", ".join(f"{s} -> {t}" for s, t in sorted(ALLOWED_MIGRATION_PAIRS))
         raise MigrationPreconditionError(
             f"unsupported migration pair {pair[0]} -> {pair[1]}; "
-            f"Phase 1 supports exactly: {allowed}"
+            f"supported pairs: {allowed}"
         )
+
+
+async def _commit_target(target: Any, context: str) -> None:
+    """Make the target's writes durable, or raise.
+
+    ``NetworkXStorage`` keeps the graph in memory and writes its GraphML file
+    only in ``index_done_callback``; without this call a run verifies the
+    in-memory copy, reports ``verified`` and leaves nothing on disk. It can
+    also DECLINE to write (another process changed the file), returning
+    ``False`` after discarding the in-memory change. ``_commit_graph_or_raise``
+    turns that into an error; database backends return ``None`` and are
+    unaffected.
+    """
+    from lightrag.utils_graph import _commit_graph_or_raise
+
+    await _commit_graph_or_raise(target, context)
 
 
 async def target_slice_is_empty(target: Any) -> bool:
@@ -724,6 +765,8 @@ async def compensate_partial_migration(
     target: Any,
     written_node_ids: Iterable[str],
     written_edge_keys: Iterable[tuple[str, str]],
+    *,
+    commit: bool = False,
 ) -> None:
     """Remove exactly what this run wrote: edges first, then nodes.
 
@@ -734,9 +777,18 @@ async def compensate_partial_migration(
     superset is always passed. Exact under the empty-target invariant only:
     on a target that was not empty at T0, these ids may name pre-existing
     rows the migration never created (see derive_written_node_ids).
+
+    ``commit=True`` commits the removal, and is passed only when the run's own
+    writes were committed (verification failed afterwards), so a NetworkX
+    target does not keep them on disk. Without a successful commit nothing of
+    this run is on disk, and committing would only make durable a removal
+    from whatever graph the backend reloaded -- after a declined commit, that
+    is another writer's graph, which may hold the same ids.
     """
     await target.remove_edges(sorted(written_edge_keys))
     await target.remove_nodes(sorted(written_node_ids))
+    if commit:
+        await _commit_target(target, "graph migration compensation")
 
 
 async def migrate_graph(
@@ -746,7 +798,7 @@ async def migrate_graph(
 
     Pipeline: pair allowlist -> empty-target gate -> enumerate + fail-closed
     source checks (parallel rows, divergent reciprocals, entity_id present)
-    -> upsert nodes -> upsert edges -> source-driven verification. Any
+    -> upsert nodes -> upsert edges -> commit -> source-driven verification. Any
     failure after writes begin triggers id-scoped compensation and raises
     MigrationWriteError carrying the run report.
 
@@ -773,6 +825,7 @@ async def migrate_graph(
         source, target
     )
     report.resolved_workspace = getattr(target, "workspace", None)
+    report.resolved_source_workspace = getattr(source, "workspace", None)
     report.target_was_non_empty = target_non_empty
 
     if target_non_empty:
@@ -786,8 +839,10 @@ async def migrate_graph(
         # RETURNING {"status": "error"}, but treating "anything that is not
         # error" as success would also bless None, {"status": "failed"} or a
         # missing status — after which the run writes into, and compensates
-        # against, rows it does not own. Phase 1 allow-lists exactly one target,
-        # so its contract can be required exactly.
+        # against, rows it does not own. Every allow-listed target
+        # (PGTableGraphStorage, Neo4JStorage, NetworkXStorage) returns
+        # {"status": "success"} only after the delete completed, so the
+        # contract can be required exactly.
         if not (
             isinstance(drop_result, dict) and drop_result.get("status") == "success"
         ):
@@ -797,9 +852,13 @@ async def migrate_graph(
             )
         report.dropped_target_slice = True
 
+    committed = False
     try:
         await target.upsert_nodes_batch(node_items)
         await target.upsert_edges_batch(edge_items)
+        # Commit BEFORE verifying, so `verified` describes what persisted.
+        await _commit_target(target, "graph migration")
+        committed = True
         report.verification = verify_source_side(
             source_nodes,
             source_edges,
@@ -815,7 +874,10 @@ async def migrate_graph(
         # report — the one failure mode the id-scoped undo exists to prevent.
         try:
             await compensate_partial_migration(
-                target, report.written_node_ids, report.written_edge_keys
+                target,
+                report.written_node_ids,
+                report.written_edge_keys,
+                commit=committed,
             )
             report.compensated = True
         except Exception as compensation_exc:  # noqa: BLE001 — report, then surface the original failure
@@ -856,6 +918,23 @@ async def _plan_migration(
     # and sorting or grouping that alongside real ids raises TypeError before
     # any check can report anything useful.
     validate_source_nodes(source_nodes)
+    if not source_nodes:
+        # An empty source is almost always the wrong one: a NetworkXStorage
+        # whose GraphML file is not under WORKING_DIR loads an empty graph,
+        # and a Neo4j pointed at another database or workspace enumerates
+        # nothing. Migrating it has no legitimate use, and with
+        # force_empty_target it would drop the target and still verify.
+        workspace = getattr(source, "workspace", None)
+        where = (
+            "the default workspace ('')"
+            if workspace == ""
+            else f"workspace {workspace!r}"
+        )
+        raise MigrationPreconditionError(
+            f"source graph {type(source).__name__} in {where} has no nodes; refusing to "
+            "migrate an empty graph. Check WORKING_DIR (NetworkX), the "
+            "workspace and the connection settings of the source backend."
+        )
 
     source_edges = sort_directed_edges(await source.get_all_edges())
 
@@ -979,6 +1058,7 @@ async def dry_run_migration(
     # clean-looking force-mode preview of a destructive apply is exactly the
     # operator trap this field exists to prevent.
     report.resolved_workspace = getattr(target, "workspace", None)
+    report.resolved_source_workspace = getattr(source, "workspace", None)
     report.target_was_non_empty = target_non_empty
     return report
 
@@ -1029,6 +1109,83 @@ def _precheck_requested_workspace(requested: str) -> None:
         )
 
 
+def _precheck_neo4j_workspace(requested: str) -> None:
+    """Refuse a ``NEO4J_WORKSPACE`` that outranks --workspace, before connecting.
+
+    ``Neo4JStorage`` replaces the workspace it is given with a non-blank
+    ``NEO4J_WORKSPACE`` (neo4j_impl.py ``__init__``), and its ``initialize()``
+    creates indexes in the workspace it lands in, so the resolved-workspace
+    backstop would speak only after the wrong workspace was touched.
+    """
+    env_workspace = os.getenv("NEO4J_WORKSPACE")
+    if (
+        requested
+        and env_workspace
+        and env_workspace.strip()
+        and env_workspace != requested
+    ):
+        raise MigrationPreconditionError(
+            f"requested workspace {requested!r} but NEO4J_WORKSPACE is set to "
+            f"{env_workspace!r} and outranks it; refusing before opening any "
+            "connection, because initializing a graph storage touches the "
+            "workspace it lands in"
+        )
+
+
+PRECONDITION_HOOKS.update(
+    {
+        "PGGraphStorage": _precheck_requested_workspace,
+        "PGTableGraphStorage": _precheck_requested_workspace,
+        "Neo4JStorage": _precheck_neo4j_workspace,
+        # NetworkXStorage has no workspace override to check.
+    }
+)
+
+
+def _run_side_prechecks(
+    sides: list[tuple[str, str, str]], *, per_side: bool = False
+) -> None:
+    """Run each ``(side, backend name, requested workspace)`` precheck once.
+
+    Runs before anything is constructed. Each side is checked against the
+    workspace requested for THAT side, so a per-side run
+    (``--source-workspace`` / ``--target-workspace``) refuses an env override
+    on either side before any connection is opened. A refusal names the side:
+    the PostgreSQL pair shares one check for both.
+
+    In a per-side run a side whose workspace is empty (neither its own flag
+    nor ``--workspace`` / ``WORKSPACE`` names one) must land on its backend's
+    default (``_check_resolved_side_workspaces``), so it is prechecked against
+    that default rather than ``""``: an env override moving it is then refused
+    before ``initialize()`` runs in the overriding workspace.
+    """
+    seen: set[tuple[Any, str]] = set()
+    for side, name, requested in sides:
+        hook = PRECONDITION_HOOKS.get(name)
+        default = _DEFAULT_WORKSPACE.get(name)
+        unnamed = per_side and not requested and default is not None
+        checked = default if unnamed else requested
+        if hook is None or (hook, checked) in seen:
+            continue
+        seen.add((hook, checked))
+        try:
+            hook(checked)
+        except MigrationPreconditionError as exc:
+            if unnamed:
+                raise MigrationPreconditionError(
+                    f"{side} side: no {side} workspace was named (neither "
+                    f"--{side}-workspace nor --workspace / WORKSPACE), so the "
+                    f"backend default {default!r} was checked: {exc}. Name the "
+                    f"{side} workspace with --{side}-workspace"
+                ) from exc
+            raise MigrationPreconditionError(f"{side} side: {exc}") from exc
+
+
+def _is_default_workspace(storage: Any) -> bool:
+    default = _DEFAULT_WORKSPACE.get(type(storage).__name__)
+    return default is not None and getattr(storage, "workspace", None) == default
+
+
 def _check_resolved_workspace(requested: str, source: Any, target: Any) -> None:
     """Fail closed when the backends did not land on the workspace we asked for.
 
@@ -1041,10 +1198,16 @@ def _check_resolved_workspace(requested: str, source: Any, target: Any) -> None:
     ``--workspace staging --force-empty-target`` could drop a slice the
     operator never named. An empty request means the operator named nothing, so
     any resolution is legitimate.
+
+    Two backends that name the default workspace differently (NetworkX ``""``,
+    Neo4j ``"base"``, see ``_DEFAULT_WORKSPACE``) both resolved to their
+    default is a match, not a divergence.
     """
     resolved_source = getattr(source, "workspace", None)
     resolved_target = getattr(target, "workspace", None)
-    if resolved_source != resolved_target:
+    if resolved_source != resolved_target and not (
+        _is_default_workspace(source) and _is_default_workspace(target)
+    ):
         raise MigrationPreconditionError(
             "source and target resolved to different workspaces "
             f"({resolved_source!r} vs {resolved_target!r}); refusing to migrate"
@@ -1057,6 +1220,48 @@ def _check_resolved_workspace(requested: str, source: Any, target: Any) -> None:
         )
 
 
+def _check_resolved_side_workspaces(
+    source_requested: str, target_requested: str, source: Any, target: Any
+) -> None:
+    """Per-side backstop: each side must land on the workspace named for it.
+
+    Used when the operator named a side with ``--source-workspace`` or
+    ``--target-workspace``: the two sides may then differ on purpose (a
+    NetworkX test graph on the default workspace into a Neo4j deployment that
+    runs with ``NEO4J_WORKSPACE=prod``), so the same-workspace rule of
+    ``_check_resolved_workspace`` does not apply. An env or ``config.ini``
+    override that moved a side away from its named workspace is still
+    refused.
+
+    A side whose requested workspace is empty (neither its own flag nor
+    ``--workspace`` / ``WORKSPACE`` named one) means its backend's DEFAULT
+    workspace here, not "any": with the same-workspace rule off, nothing else
+    would stop an env override from moving it, and ``--force-empty-target``
+    would then drop a target slice the operator never named.
+    """
+    for side, requested, storage in (
+        ("source", source_requested, source),
+        ("target", target_requested, target),
+    ):
+        resolved = getattr(storage, "workspace", None)
+        if requested and resolved != requested:
+            raise MigrationPreconditionError(
+                f"requested {side} workspace {requested!r} but the {side} "
+                f"backend resolved to {resolved!r} (an environment or config.ini "
+                "workspace outranks it); refusing to operate on a workspace "
+                "that was not named"
+            )
+        default = _DEFAULT_WORKSPACE.get(type(storage).__name__)
+        if not requested and default is not None and resolved != default:
+            raise MigrationPreconditionError(
+                f"no {side} workspace was named (neither --{side}-workspace nor "
+                f"--workspace / WORKSPACE), so its default {default!r} was "
+                f"expected, but the {side} backend resolved to {resolved!r} (an "
+                "environment or config.ini workspace); name it with "
+                f"--{side}-workspace to migrate {'from' if side == 'source' else 'into'} it"
+            )
+
+
 async def _build_graph_storage(backend_name: str, workspace: str) -> Any:
     """Instantiate and initialize one graph storage via the factory.
 
@@ -1065,6 +1270,7 @@ async def _build_graph_storage(backend_name: str, workspace: str) -> Any:
     its tests must never pull in a DB backend — only actually running the
     CLI may.
     """
+    from lightrag.constants import DEFAULT_WORKING_DIR
     from lightrag.kg.factory import get_storage_class
     from lightrag.namespace import NameSpace
     from lightrag.utils import EmbeddingFunc
@@ -1076,10 +1282,12 @@ async def _build_graph_storage(backend_name: str, workspace: str) -> Any:
     storage = cls(
         namespace=NameSpace.GRAPH_STORE_CHUNK_ENTITY_RELATION,
         workspace=workspace,
-        # Graph storages read their configuration via global_config.get(...)
-        # (connection settings come from POSTGRES_* env vars); nothing is
-        # required here for the graph-only paths this tool uses.
-        global_config={},
+        # Database backends take their connection settings from env vars
+        # (POSTGRES_*, NEO4J_*). NetworkXStorage keeps its GraphML file under
+        # working_dir and fails without it; resolved as the server does.
+        global_config={
+            "working_dir": os.getenv("WORKING_DIR", DEFAULT_WORKING_DIR),
+        },
         # Graph storages accept None at runtime (BaseVectorStorage validates
         # against None while the graph branch has no such guard — the
         # tolerance is deliberate), but the annotation is EmbeddingFunc and
@@ -1117,6 +1325,7 @@ def _report_dict(
         "source_backend": report.source_backend,
         "target_backend": report.target_backend,
         "workspace": report.resolved_workspace,
+        "source_workspace": report.resolved_source_workspace,
         "nodes": report.node_count,
         "edges": report.edge_count,
         "verified": report.verified,
@@ -1159,7 +1368,7 @@ async def _async_main(args: argparse.Namespace) -> int:
             {
                 "mode": mode,
                 "error": f"unsupported migration pair {pair[0]} -> {pair[1]}; "
-                f"Phase 1 supports exactly: {allowed}",
+                f"supported pairs: {allowed}",
             }
         )
         return MigrationPreconditionError.exit_code
@@ -1179,14 +1388,41 @@ async def _async_main(args: argparse.Namespace) -> int:
             initialize_share_data(workers=1)
 
             # Before ANY connection: initializing a graph storage mutates the
-            # workspace it lands in (DDL plus _normalize_legacy_edges, which
-            # deletes and re-inserts edge rows), so an env-overridden workspace
-            # has to be refused here rather than after the fact.
-            _precheck_requested_workspace(args.workspace)
+            # workspace it lands in (PostgreSQL: DDL plus
+            # _normalize_legacy_edges, which deletes and re-inserts edge rows;
+            # Neo4j: index creation), so an env-overridden workspace has to be
+            # refused here rather than after the fact.
+            # Each side defaults to --workspace; naming either side with
+            # --source-workspace / --target-workspace lets the two differ.
+            per_side = (
+                args.source_workspace is not None or args.target_workspace is not None
+            )
+            source_workspace = (
+                args.workspace
+                if args.source_workspace is None
+                else args.source_workspace
+            )
+            target_workspace = (
+                args.workspace
+                if args.target_workspace is None
+                else args.target_workspace
+            )
+            _run_side_prechecks(
+                [
+                    ("source", args.source_backend, source_workspace),
+                    ("target", args.target_backend, target_workspace),
+                ],
+                per_side=per_side,
+            )
 
-            source = await _build_graph_storage(args.source_backend, args.workspace)
-            target = await _build_graph_storage(args.target_backend, args.workspace)
-            _check_resolved_workspace(args.workspace, source, target)
+            source = await _build_graph_storage(args.source_backend, source_workspace)
+            target = await _build_graph_storage(args.target_backend, target_workspace)
+            if per_side:
+                _check_resolved_side_workspaces(
+                    source_workspace, target_workspace, source, target
+                )
+            else:
+                _check_resolved_workspace(args.workspace, source, target)
         except MigrationPreconditionError as exc:
             print({"mode": mode, "error": str(exc)})
             return exc.exit_code
@@ -1229,8 +1465,8 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description=(
             "Migrate a LightRAG graph between storage backends through the "
-            "public storage API (Phase 1: PGGraphStorage -> "
-            "PGTableGraphStorage). Stop every LightRAG writer first. "
+            "public storage API (PGGraphStorage -> PGTableGraphStorage, "
+            "NetworkXStorage <-> Neo4JStorage). Stop every LightRAG writer first. "
             "Default is a dry run: no graph data is migrated, though "
             "initializing the backends does touch their storage."
         )
@@ -1243,7 +1479,23 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--workspace",
         default=os.getenv("WORKSPACE", ""),
-        help="Workspace to migrate (default: WORKSPACE env / the default one)",
+        help=(
+            "Workspace to migrate, on both sides (default: WORKSPACE env / the "
+            "default one)"
+        ),
+    )
+    parser.add_argument(
+        "--source-workspace",
+        default=None,
+        help=(
+            "Workspace on the source side (default: --workspace). Naming either "
+            "side lets the source and target workspaces differ."
+        ),
+    )
+    parser.add_argument(
+        "--target-workspace",
+        default=None,
+        help="Workspace on the target side (default: --workspace)",
     )
     parser.add_argument(
         "--force-empty-target",

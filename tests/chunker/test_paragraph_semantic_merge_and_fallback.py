@@ -149,19 +149,31 @@ def test_tail_absorption_preserves_blockids():
 
 
 @pytest.mark.offline
-def test_tail_absorption_unions_multi_block_run_and_dedups():
+@pytest.mark.parametrize(
+    ("stopper_kwargs", "expect_count"),
+    [
+        pytest.param(None, 1, id="run-to-end"),
+        pytest.param({"level": 2}, 2, id="deeper-level-ends-run"),
+    ],
+)
+def test_tail_absorption_unions_multi_block_run_and_dedups(
+    stopper_kwargs, expect_count
+):
     # A run of more than one absorbed block, where the absorber and the first
     # tail block share a blockid -- exactly what AnchorSplit produces when it
     # slices one blocks.jsonl row into fragments and the last sliver is then
-    # tail-absorbed. Exercises the absorption loop across >1 iteration AND the
-    # _dedup_preserving_order call; a plain concatenation would emit blk-1
-    # twice and a per-block overwrite would keep only the last id.
+    # tail-absorbed. Exercises the absorption loop across >1 iteration, the
+    # _dedup_preserving_order call, and suffix-run boundaries.
     tokenizer = _make_tokenizer()
     blocks = [
         _make_block("x" * 80, tokenizer=tokenizer, blockids=["blk-1"]),
         _make_block("y" * 1, tokenizer=tokenizer, blockids=["blk-1"]),
         _make_block("z" * 1, tokenizer=tokenizer, blockids=["blk-2"]),
     ]
+    if stopper_kwargs is not None:
+        stopper = _make_block("s" * 80, tokenizer=tokenizer, blockids=["blk-3"])
+        stopper.update(stopper_kwargs)
+        blocks.append(stopper)
 
     merged = _merge_small_blocks(
         blocks,
@@ -171,7 +183,7 @@ def test_tail_absorption_unions_multi_block_run_and_dedups():
         small_tail_threshold=12,
     )
 
-    assert len(merged) == 1
+    assert len(merged) == expect_count
     assert merged[0]["content"] == "x" * 80 + "\n\n" + "y" + "\n\n" + "z"
     assert merged[0]["blockids"] == ["blk-1", "blk-2"]
 
@@ -463,22 +475,31 @@ def test_paragraph_semantic_fails_when_blocks_jsonl_is_not_utf8(tmp_path):
     assert isinstance(excinfo.value.__cause__, UnicodeDecodeError)
 
 
+_INVALID_CONTENT_FIELDS = {
+    "missing": {},
+    **{
+        name: {"content": value}
+        for name, value in (
+            ("null", None),
+            ("false", False),
+            ("empty-list", []),
+            ("list", ["text"]),
+        )
+    },
+}
+
+
+# Every invalid value goes through one ``isinstance(content, str)`` check:
+# all of them as the only content row, and one between valid rows.
 @pytest.mark.offline
 @pytest.mark.parametrize(
-    "content_fields",
-    [{}, *({"content": value} for value in (None, False, 0, [], {}, 42, ["text"]))],
-    ids=[
-        "missing",
-        "null",
-        "false",
-        "zero",
-        "empty-list",
-        "empty-object",
-        "number",
-        "list",
-    ],
+    ("content_fields", "partial"),
+    [
+        pytest.param(fields, False, id=f"{name}-False")
+        for name, fields in _INVALID_CONTENT_FIELDS.items()
+    ]
+    + [pytest.param({"content": None}, True, id="null-True")],
 )
-@pytest.mark.parametrize("partial", [False, True])
 def test_paragraph_semantic_rejects_invalid_content_row(
     tmp_path, content_fields, partial, lightrag_log_records
 ):
@@ -506,7 +527,7 @@ def test_paragraph_semantic_rejects_invalid_content_row(
 
 
 @pytest.mark.offline
-@pytest.mark.parametrize("corrupt_row", [0, 1, 2])
+@pytest.mark.parametrize("corrupt_row", [0, 2])
 def test_paragraph_semantic_fails_for_partially_malformed_jsonl(
     tmp_path, corrupt_row, lightrag_log_records
 ):

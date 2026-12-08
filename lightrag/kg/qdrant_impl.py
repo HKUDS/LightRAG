@@ -15,7 +15,11 @@ import pipmaster as pm
 
 from ..base import BaseVectorStorage
 from ..constants import DEFAULT_QUERY_PRIORITY, QDRANT_SUBMIT_LIMIT
-from ..exceptions import DataMigrationError, VectorSpaceMismatchError
+from ..exceptions import (
+    DataMigrationError,
+    StorageCapabilityError,
+    VectorSpaceMismatchError,
+)
 from ..kg.shared_storage import get_data_init_lock, get_namespace_lock
 from ..utils import (
     _bounded_submit_impl,
@@ -987,43 +991,18 @@ class QdrantVectorDBStorage(BaseVectorStorage):
             ]
 
             if docs_to_embed:
-                contents = [pdoc.content for _, pdoc in docs_to_embed]
-                batches = [
-                    contents[i : i + self._max_batch_size]
-                    for i in range(0, len(contents), self._max_batch_size)
-                ]
-                logger.info(
-                    f"[{self.workspace}] {self.namespace} flush: embedding "
-                    f"{len(docs_to_embed)} vectors in {len(batches)} batch(es) "
-                    f"(batch_num={self._max_batch_size})"
-                )
-                try:
-                    embeddings_list = await asyncio.gather(
-                        *[
-                            self.embedding_func(batch, context="document")
-                            for batch in batches
-                        ]
-                    )
-                except Exception as e:
-                    logger.error(
-                        f"[{self.workspace}] Error embedding pending vector ops "
-                        f"(upserts={len(docs_to_embed)}): {e}"
-                    )
-                    raise
 
-                embeddings = np.concatenate(embeddings_list)
-                if len(embeddings) != len(docs_to_embed):
-                    raise RuntimeError(
-                        f"[{self.workspace}] Embedding count mismatch: expected "
-                        f"{len(docs_to_embed)}, got {len(embeddings)}"
-                    )
-                for i, ((_, pdoc), embedding) in enumerate(
-                    zip(docs_to_embed, embeddings), start=1
-                ):
-                    # Cache the raw numpy row so a second flush after a
-                    # server-side error doesn't re-embed.
-                    pdoc.vector = np.array(embedding, dtype=np.float32).tolist()
-                    await _cooperative_yield(i)
+                def _store(batch, vectors) -> None:
+                    for (_, pdoc), embedding in zip(batch, vectors):
+                        # Cache the raw numpy row so a second flush after a
+                        # server-side error doesn't re-embed.
+                        pdoc.vector = np.array(embedding, dtype=np.float32).tolist()
+
+                await self._embed_pending_batches(
+                    docs_to_embed,
+                    [pdoc.content for _, pdoc in docs_to_embed],
+                    _store,
+                )
 
             # Build PointStruct list, converting caller-supplied ids to
             # Qdrant UUIDs only now (the buffer keeps caller ids so
@@ -1309,6 +1288,27 @@ class QdrantVectorDBStorage(BaseVectorStorage):
         )
         return not points
 
+    async def get_exact_count(self) -> int:
+        """Exact point count of this workspace. See ``BaseVectorStorage``.
+
+        Scoped by the workspace payload filter like ``is_empty``, and asked
+        with ``exact=True``: Qdrant's default count is approximate. No
+        ``except``: a failed read propagates.
+        """
+        async with self._flush_lock:
+            if self._pending_vector_docs or self._pending_vector_deletes:
+                raise StorageCapabilityError("pending_writes_not_flushed")
+
+        result = await run_in_qdrant_executor(
+            self._client.count,
+            collection_name=self.final_namespace,
+            count_filter=models.Filter(
+                must=[workspace_filter_condition(self.effective_workspace)]
+            ),
+            exact=True,
+        )
+        return int(result.count)
+
     async def get_by_id(self, id: str) -> dict[str, Any] | None:
         """Get vector data by its ID, with read-your-writes against the buffer."""
         async with self._flush_lock:
@@ -1350,6 +1350,16 @@ class QdrantVectorDBStorage(BaseVectorStorage):
 
     async def get_by_ids(self, ids: list[str]) -> list[dict[str, Any]]:
         """Get multiple vector data by their IDs (read-your-writes), preserving order."""
+        return await self._read_by_ids(ids, strict=False)
+
+    async def get_by_ids_strict(self, ids: list[str]) -> list[dict[str, Any] | None]:
+        """``get_by_ids`` that raises instead of reporting a failed read as a
+        miss. See ``BaseVectorStorage.get_by_ids_strict``."""
+        return await self._read_by_ids(ids, strict=True)
+
+    async def _read_by_ids(
+        self, ids: list[str], *, strict: bool
+    ) -> list[dict[str, Any] | None]:
         if not ids:
             return []
 
@@ -1401,6 +1411,8 @@ class QdrantVectorDBStorage(BaseVectorStorage):
                     if original_id is not None:
                         payload_by_original_id[str(original_id)] = payload
             except Exception as e:
+                if strict:
+                    raise
                 logger.error(
                     f"[{self.workspace}] Error retrieving vector data for IDs {remaining}: {e}"
                 )

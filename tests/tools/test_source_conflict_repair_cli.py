@@ -8,6 +8,7 @@ than from a fabricated placeholder.
 
 from __future__ import annotations
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -515,8 +516,11 @@ async def test_an_unverifiable_primary_refuses_instead_of_committing(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("embedding_dim", "expected_embedding_dim"), [("", 1024), ("1536", 1536)]
+)
 async def test_the_cli_refuses_to_apply_when_full_docs_cannot_be_opened(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, embedding_dim, expected_embedding_dim
 ):
     """The CLI's own fail-open: ``full_docs.initialize()`` failing used to print a
     warning and run the commit with the contentless-primary check disabled — the
@@ -541,9 +545,13 @@ async def test_the_cli_refuses_to_apply_when_full_docs_cannot_be_opened(
         async def initialize(self):
             raise ConnectionError("full_docs socket refused")
 
+    opened_workspaces: list[str] = []
+
     class _FakeRAG:
         def __init__(self, **kwargs):
-            self.workspace = kwargs.get("workspace") or "cli-refuse-ws"
+            storage.global_config["embedding_func"] = kwargs["embedding_func"]
+            opened_workspaces.append(kwargs["workspace"])
+            self.workspace = kwargs["workspace"]
             self.doc_status = storage
             self.full_docs = _BrokenFullDocs()
 
@@ -553,6 +561,7 @@ async def test_the_cli_refuses_to_apply_when_full_docs_cannot_be_opened(
 
     monkeypatch.setattr(lightrag, "LightRAG", _FakeRAG)
     monkeypatch.setattr(storage, "finalize", _keep_the_storage_open, raising=False)
+    monkeypatch.setenv("EMBEDDING_DIM", embedding_dim)
 
     args = SimpleNamespace(
         command="repair",
@@ -562,6 +571,11 @@ async def test_the_cli_refuses_to_apply_when_full_docs_cannot_be_opened(
         apply=True,
     )
     assert await tool._async_main(args) is False
+    assert (
+        storage.global_config["embedding_func"].embedding_dim == expected_embedding_dim
+    )
+    # An explicit --workspace names a workspace exactly; it is never sanitized.
+    assert opened_workspaces == ["cli-refuse-ws"]
     assert committed == []  # nothing reached the backend, not even a dry-run
     assert "Refused" in capsys.readouterr().out
     assert isinstance(await storage.resolve_doc_source_strict("a.pdf"), SourceConflict)
@@ -687,3 +701,40 @@ async def test_the_absent_recovery_hint_matches_what_actually_happened(tmp_path)
     with pytest.raises(StorageControlPlaneError) as gone:
         await verify_repair_outcome(storage, "a.pdf", "doc-keep", result)
     assert "re-ingest the file" in str(gone.value)
+
+
+def test_cli_opens_the_servers_workspace(monkeypatch):
+    """Without --workspace the tool falls back to WORKSPACE, sanitized as the
+    server does. The explicit flag is pinned by
+    test_the_cli_refuses_to_apply_when_full_docs_cannot_be_opened."""
+    import lightrag
+    from lightrag.tools import source_conflict_repair
+
+    opened: dict[str, object] = {}
+
+    class _Store:
+        async def initialize(self):
+            return None
+
+        async def finalize(self):
+            return None
+
+    class _FakeRAG:
+        def __init__(self, **kwargs):
+            opened.update(kwargs)
+            self.workspace = kwargs["workspace"]
+            self.doc_status = _Store()
+            self.full_docs = _Store()
+
+    async def _collect(_doc_status, *, limit, all_pages):
+        return []
+
+    monkeypatch.setenv("WORKSPACE", "off-line")
+    monkeypatch.setattr(lightrag, "LightRAG", _FakeRAG)
+    monkeypatch.setattr(source_conflict_repair, "collect_source_conflicts", _collect)
+    monkeypatch.setattr(source_conflict_repair, "_print_conflicts", lambda _c: None)
+    monkeypatch.setattr(sys, "argv", ["source_conflict_repair", "list"])
+
+    source_conflict_repair.main()
+    # The server sanitizes WORKSPACE to "off_line"; the tool must open the same.
+    assert opened["workspace"] == "off_line"

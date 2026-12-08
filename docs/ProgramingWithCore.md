@@ -17,20 +17,16 @@ WORKING_DIR = "./rag_storage"
 if not os.path.exists(WORKING_DIR):
     os.mkdir(WORKING_DIR)
 
-async def initialize_rag():
-    rag = LightRAG(
-        working_dir=WORKING_DIR,
-        embedding_func=openai_embed,
-        llm_model_func=gpt_4o_mini_complete,
-    )
-    # IMPORTANT: Both initialization calls are required!
-    await rag.initialize_storages()  # Initialize storage backends
-    return rag
-
 async def main():
+    rag = None
     try:
-        # Initialize RAG instance
-        rag = await initialize_rag()
+        rag = LightRAG(
+            working_dir=WORKING_DIR,
+            embedding_func=openai_embed,
+            llm_model_func=gpt_4o_mini_complete,
+        )
+        # REQUIRED: initialize the storage backends before any other call
+        await rag.initialize_storages()
         await rag.ainsert("Your text")
 
         # Perform hybrid search
@@ -45,7 +41,7 @@ async def main():
     except Exception as e:
         print(f"An error occurred: {e}")
     finally:
-        if rag:
+        if rag is not None:
             await rag.finalize_storages()
 
 if __name__ == "__main__":
@@ -70,8 +66,8 @@ Notes:
 | **working_dir** | `str` | Directory where the cache will be stored | `./rag_storage` |
 | **workspace** | str | Workspace name for data isolation between different LightRAG Instances; names starting with `$` are reserved and rejected | |
 | **kv_storage** | `str` | Storage type for documents and text chunks. Supported types: `JsonKVStorage`,`PGKVStorage`,`RedisKVStorage`,`MongoKVStorage`,`OpenSearchKVStorage` | `JsonKVStorage` |
-| **vector_storage** | `str` | Storage type for embedding vectors. Supported types: `NanoVectorDBStorage`,`PGVectorStorage`,`MilvusVectorDBStorage`,`ChromaVectorDBStorage`,`FaissVectorDBStorage`,`MongoVectorDBStorage`,`QdrantVectorDBStorage`,`OpenSearchVectorDBStorage` | `NanoVectorDBStorage` |
-| **graph_storage** | `str` | Storage type for graph edges and nodes. Supported types: `NetworkXStorage`,`Neo4JStorage`,`PGGraphStorage`,`PGTableGraphStorage`,`AGEStorage`,`OpenSearchGraphStorage` | `NetworkXStorage` |
+| **vector_storage** | `str` | Storage type for embedding vectors. Supported types: `NanoVectorDBStorage`,`PGVectorStorage`,`MilvusVectorDBStorage`,`FaissVectorDBStorage`,`MongoVectorDBStorage`,`QdrantVectorDBStorage`,`OpenSearchVectorDBStorage` | `NanoVectorDBStorage` |
+| **graph_storage** | `str` | Storage type for graph edges and nodes. Supported types: `NetworkXStorage`,`Neo4JStorage`,`PGGraphStorage`,`PGTableGraphStorage`,`MongoGraphStorage`,`MemgraphStorage`,`OpenSearchGraphStorage` | `NetworkXStorage` |
 | **doc_status_storage** | `str` | Storage type for documents process status. Supported types: `JsonDocStatusStorage`,`PGDocStatusStorage`,`MongoDocStatusStorage`,`OpenSearchDocStatusStorage` | `JsonDocStatusStorage` |
 | **config_storage** | `str` | Storage type for the server's own configuration — the per-workspace embedding baselines, in one container named in code rather than by a workspace. Supported types: `JsonKVStorage`,`PGKVStorage`,`MongoKVStorage`,`OpenSearchKVStorage`; anything else is refused at construction, by name. **Left unset it follows `kv_storage`**, which is where an existing deployment's records already are — except that a `RedisKVStorage` deployment defaults to `JsonKVStorage` with a warning, since Redis is not admitted here. Explicitly selecting Redis is still refused. The JSON backend keeps one snapshot per workspace at the fixed path `working_dir/<workspace>/kv_workspace_config.json` (`working_dir/kv_workspace_config.json` for the empty workspace); no parameter moves it, and a workspace registers itself in the group on its first start. Historical Redis configuration records are not migrated; missing baselines require a positive adoption probe or confirmed-empty data. The first `initialize_storages()` **binds** the deployment to the container it opened. The binding is recorded in `working_dir/config_storage_anchor.json` (backend type plus the container's UUID, and for JSON the registered workspaces; a fixed path). Every later start refuses another type or another UUID with a `ConfigurationIdentityError`, so changing `kv_storage` while this is unset is refused if it selects a different configuration container. Select the anchored backend explicitly, or move the container with `lightrag-migrate-config`. Deleting the anchor file is the sanctioned rebind, with every process using this `working_dir` (servers and SDK instances) stopped first: a running one never rereads the anchor, so a later start or worker respawn would bind the new selection while it keeps the old container. `working_dir` must persist whichever backends are selected. | follows `kv_storage`; JSON for Redis |
 | **chunk_token_size** | `int` | Maximum token size per chunk when splitting documents | `1200` |
@@ -79,26 +75,25 @@ Notes:
 | **embedding_chunk_overlap_token_size** | `int` | Overlap token size the embedding hard fallback borrows from the previous window when a chunk is still over the embedding model's context limit after chunking. Independent from `chunk_overlap_token_size` (some chunking strategies, e.g. V, deliberately zero that one out for unrelated reasons); `0` disables the fallback's overlap; negative values raise `ValueError` at construction. Configured by env var `EMBEDDING_CHUNK_OVERLAP_TOKEN_SIZE`. | `100` |
 | **tokenizer** | `Tokenizer` | The function used to convert text into tokens (numbers) and back using .encode() and .decode() functions following `TokenizerInterface` protocol. If you don't specify one, it will use the default Tiktoken tokenizer. An injected tokenizer must be safe to call concurrently from multiple threads and must survive `copy.deepcopy` — see [Injecting a custom tokenizer](#injecting-a-custom-tokenizer). | `TiktokenTokenizer` |
 | **tiktoken_model_name** | `str` | If you're using the default Tiktoken tokenizer, this is the name of the specific Tiktoken model to use. This setting is ignored if you provide your own tokenizer. | `gpt-4o-mini` |
-| **entity_extract_max_gleaning** | `int` | Number of loops in the entity extraction process, appending history messages | `1` |
+| **entity_extract_max_gleaning** | `int` | Number of loops in the entity extraction process, appending history messages | `1` (configured by env var MAX_GLEANING) |
 | **kg_extraction_validator** | `Callable \| None` | Optional per-chunk hook run after extraction and **before the merge**, so rejected entities/relations never enter the graph, the vector stores, or a `source_id` chain. Signature `(chunk_key, chunk_text, maybe_nodes, maybe_edges)` returning a filtered pair; sync or async. See [Extraction quality hook](#extraction-quality-hook-kg_extraction_validator). | `None` |
-| **node_embedding_algorithm** | `str` | Algorithm for node embedding (currently not used) | `node2vec` |
-| **node2vec_params** | `dict` | Parameters for node embedding | `{"dimensions": 1536,"num_walks": 10,"walk_length": 40,"window_size": 2,"iterations": 3,"random_seed": 3,}` |
-| **embedding_func** | `EmbeddingFunc` | Function to generate embedding vectors from text | `openai_embed` |
-| **embedding_batch_num** | `int` | Maximum batch size for embedding processes (multiple texts sent per batch) | `32` |
-| **embedding_func_max_async** | `int` | Maximum number of concurrent asynchronous embedding processes | `16` |
+| **embedding_func** | `EmbeddingFunc` | Function to generate embedding vectors from text. Required: there is no default | |
+| **embedding_batch_num** | `int` | Maximum batch size for embedding processes (multiple texts sent per batch) | `10` (configured by env var EMBEDDING_BATCH_NUM) |
+| **embedding_func_max_async** | `int` | Maximum number of concurrent asynchronous embedding processes | `8` (configured by env var EMBEDDING_FUNC_MAX_ASYNC) |
 | **default_embedding_timeout** | `int` | Embedding request timeout in seconds. It sizes the embedding queue (each call is capped at twice the timeout, which leaves room for a retry) and is also the client's request timeout: the bundled embedding bindings (`openai_embed`, `azure_openai_embed`, `ollama_embed`, `gemini_embed`, `bedrock_embed`, `jina_embed`, `voyageai_embed`, `zhipu_embedding`, `nvidia_openai_embed`, `lollms_embed`) read it during the call, including when they are reached through a `functools.partial` or a custom function. It is never passed to a custom `embedding_func` as an argument; one that builds its own client can read it with `lightrag.utils.embedding_timeout()`. A binding's own positive `timeout` argument takes precedence, and a `timeout` in `openai_embed`'s `client_configs` outranks the LightRAG value. `0` (or a negative value) means LightRAG sets no timeout: the queue applies no cap and the client keeps its SDK default (or the `client_configs` timeout, if one is set). | `30` (configured by env var EMBEDDING_TIMEOUT) |
-| **llm_model_func** | `callable` | Function for LLM generation | `gpt_4o_mini_complete` |
+| **llm_model_func** | `callable` | Function for LLM generation. Required: there is no default | |
 | **llm_model_name** | `str` | LLM model name for generation | `gpt-4o-mini` |
-| **summary_context_size** | `int` | Maximum tokens send to LLM to generate summaries for entity relation merging | `10000`（configured by env var SUMMARY_CONTEXT_SIZE) |
-| **summary_max_tokens** | `int` | Maximum token size for entity/relation description | `500`（configured by env var SUMMARY_MAX_TOKENS) |
+| **summary_context_size** | `int` | Maximum tokens send to LLM to generate summaries for entity relation merging | `12000`（configured by env var SUMMARY_CONTEXT_SIZE) |
+| **summary_max_tokens** | `int` | Maximum token size for entity/relation description | `1200`（configured by env var SUMMARY_MAX_TOKENS) |
 | **llm_model_max_async** | `int` | Base maximum LLM concurrency; also caps per-document chunk extraction tasks, while each entity/relation merge phase uses twice this task limit | `4`（default value changed by env var MAX_ASYNC_LLM; MAX_ASYNC is still accepted as a deprecated alias; `EXTRACT_MAX_ASYNC_LLM` can independently limit actual Extract-role requests) |
-| **llm_model_kwargs** | `dict` | Additional parameters for LLM generation | |
+| **llm_model_kwargs** | `dict` | Additional parameters for LLM generation. A role without its own `RoleLLMConfig(kwargs=...)` receives this dict, unless the role is cross-provider (`is_cross_provider` in its metadata, also set when a runtime update changes its binding away from `base_binding`): such a role receives no base kwargs at all. A role's own kwargs replace this dict as a whole (nothing is merged in). To count token usage, pass a `lightrag.utils.TokenTracker` here (`llm_model_kwargs={"token_tracker": tracker}`), and repeat it in every role's own kwargs (`kwargs` / `model_kwargs`), and in the kwargs of every cross-provider role; the OpenAI (incl. Azure OpenAI and OpenAI Responses), Ollama, Gemini, Anthropic, Bedrock and Zhipu provider functions add each call's usage to it. The OpenAI Chat Completions, OpenAI Responses, Gemini and Zhipu bindings also add the provider's `cached_prompt_tokens` (part of `prompt_tokens`) when the response reports it; `get_usage()` includes that key only once some call reported it. The Anthropic binding adds `cached_prompt_tokens` (cache reads) and `cache_creation_tokens` (cache writes) the same way, both part of `prompt_tokens`. It also takes `cache_system_prompt=True`, which marks the system prompt for Anthropic prompt caching; it is off by default because a cache write costs more than plain input. Set it only in the `extract` role's kwargs, where every chunk of an extraction run shares the system prompt: the query roles put the retrieved context into the system prompt, so caching it there pays for a write on every call and almost never reads it back. The Bedrock binding reports `cached_prompt_tokens` and `cache_creation_tokens` the same way: Converse reports cache reads and writes apart from `inputTokens`, and the binding adds them back into `prompt_tokens`. It takes the same `cache_system_prompt=True`, which puts a `cachePoint` after the system prompt; set it the same way, for the `extract` role only (on the API server, `EXTRACT_BEDROCK_LLM_CACHE_SYSTEM_PROMPT=true`), and only for a model that supports Bedrock prompt caching. A Core program can also turn it on with `{ROLE}_LLM_CACHE_SYSTEM_PROMPT` (normally `EXTRACT_LLM_CACHE_SYSTEM_PROMPT=true`), read once when `LightRAG` is constructed: it adds `cache_system_prompt` to the kwargs the role calls with, and an explicit `cache_system_prompt` in the role's kwargs (or in `llm_model_kwargs` when the role inherits them) wins. It applies only when the role's function declares a `cache_system_prompt` parameter, as `anthropic_complete` and `bedrock_complete` do; for any other function, including one that would forward it through `**kwargs`, it is ignored and a warning is logged. It therefore has no effect on the API server, whose binding wrappers do not declare the parameter: use `EXTRACT_BEDROCK_LLM_CACHE_SYSTEM_PROMPT` there. Either way, caching needs a system prompt at least as long as the model's minimum cacheable length (512 to 4,096 tokens depending on the model); a shorter one is sent uncached with no error or warning. The default extraction system prompt is about 1,700 tokens, so it is cached on Claude Sonnet 4.6 (minimum 1,024) but not on Claude Haiku 4.5 (minimum 4,096). Confirm from the tracker: `cache_creation_tokens` on the first call and `cached_prompt_tokens` on later ones; both staying at 0 means nothing was cached. `with tracker:` only resets the tracker and prints it on exit, it does not attach it to any call. | |
 | **default_llm_timeout** | `int` | Base LLM request timeout in seconds. A role uses it unless its `RoleLLMConfig(timeout=...)` is set. The role's effective timeout sizes its queue (each call is capped at twice the timeout, which leaves room for a retry) and is also the provider client's request timeout: the bundled `*_complete` provider wrappers read it during the role call, including when they are reached through a `functools.partial` or a custom function. It is never passed to a custom `llm_model_func` as an argument; one that calls a provider's `*_if_cache` function directly can apply it with `lightrag.llm_roles.apply_llm_timeout(kwargs)`. A `timeout` in `llm_model_kwargs`, in the role's kwargs or in `openai_client_configs` takes precedence. `0` (or a negative value) means LightRAG sets no timeout: the queue applies no cap and each provider client keeps its SDK default (for example 600 s for OpenAI, 60 s for Bedrock through botocore). | `240` (configured by env var LLM_TIMEOUT) |
 | **vector_db_storage_cls_kwargs** | `dict` | Additional parameters for vector database, like setting the threshold for nodes and relations retrieval | cosine_better_than_threshold: 0.2（default value changed by env var COSINE_THRESHOLD) |
 | **enable_llm_cache** | `bool` | If `TRUE`, stores LLM results in cache; repeated prompts return cached responses | `TRUE` |
 | **enable_llm_cache_for_entity_extract** | `bool` | If `TRUE`, stores LLM results in cache for entity extraction; Good for beginners to debug your application | `TRUE` |
+| **enable_relation_candidate_limit** | `bool` | Bound the relations local retrieval reads from the graph storage. See [Relation candidate limit](#relation-candidate-limit) | `True` (configured by env var ENABLE_RELATION_CANDIDATE_LIMIT) |
 | **addon_params** | `dict` | Runtime knobs for extraction prompts and chunking. See [addon_params](#addon_params). | Env-backed defaults from `SUMMARY_LANGUAGE`, `ENTITY_TYPE_PROMPT_FILE`, and `CHUNK_*` |
-| **embedding_cache_config** | `dict` | Configuration for question-answer caching. Contains three parameters: `enabled`: Boolean value to enable/disable cache lookup functionality. When enabled, the system will check cached responses before generating new answers. `similarity_threshold`: Float value (0-1), similarity threshold. When a new question's similarity with a cached question exceeds this threshold, the cached answer will be returned directly without calling the LLM. `use_llm_check`: Boolean value to enable/disable LLM similarity verification. When enabled, LLM will be used as a secondary check to verify the similarity between questions before returning cached answers. | Default: `{"enabled": False, "similarity_threshold": 0.95, "use_llm_check": False}` |
+| **embedding_cache_config** | `dict` | Deprecated and has no effect: the similarity-based answer cache it configured was removed. Accepted only for compatibility; `"enabled": True` emits a `UserWarning`. LLM response caching is controlled by `enable_llm_cache`. | Default: `{"enabled": False, "similarity_threshold": 0.95, "use_llm_check": False}` |
 
 
 ## addon_params
@@ -259,7 +254,8 @@ class QueryParam:
     """If True, only returns the generated prompt without producing a response."""
 
     response_type: str = "Multiple Paragraphs"
-    """Defines the response format. Examples: 'Multiple Paragraphs', 'Single Paragraph', 'Bullet Points'."""
+    """Defines the response format. Examples: 'Multiple Paragraphs', 'Single Paragraph', 'Bullet Points'.
+    A blank value (None, empty or whitespace-only) falls back to 'Multiple Paragraphs'; the REST API rejects whitespace-only text instead."""
 
     stream: bool = False
     """If True, enables streaming output for real-time responses."""
@@ -314,6 +310,34 @@ are filled before chunks: when they use up the budget, no chunk is sent, the ans
 relies on the graph context alone, and a "Token budget left no room" warning is
 logged. Conversation history and provider-specific message framing are outside
 this context budget.
+
+#### Relation candidate limit
+
+Local retrieval (`local`, `hybrid`, `mix`) reads at most
+`max(2000, 4 * (max_relation_tokens // 16))` relations of the matched entities
+from the graph storage, ranked by `degree(src) + degree(tgt)`. No relation
+record is shorter than 16 tokens, so this stays well above what the token
+truncation can keep. `ENABLE_RELATION_CANDIDATE_LIMIT=false` turns it off.
+
+Edges tied on rank at the cut are kept by entity name, not weight. This changes
+the context only when one rank group is larger than the limit, such as a hub
+with thousands of leaf neighbours; a "Relation candidate limit hit" log line
+shows when the limit applies, and turning it off restores the full set. The
+limit bounds what the storage returns, not what it reads, and once it applies
+`processing_info.total_relations_found` reports the bounded count.
+
+`Neo4JStorage`, `PGTableGraphStorage` and `MemgraphStorage` rank and cut inside
+the storage with their own `get_ranked_edges_batch`, so LightRAG holds at most
+the limit, however many relations a hub has. The other backends use the generic
+default: it holds every edge tuple and degree of the matched entities while it
+ranks them, and reads the ranks before the relation properties instead of
+alongside them, one more round trip per query.
+
+`naive` mode applies the same final check to its text chunks: trailing chunks are
+dropped, and the reference list is rebuilt from the chunks that are kept, until
+the rendered system prompt and the user query fit. If not even the first chunk
+fits, the query returns no result without calling the answer model and a "Token
+budget left no room" warning is logged.
 
 
 ### Streaming queries
@@ -647,6 +671,68 @@ async def custom_embed(texts: list[str]) -> np.ndarray:
 
 `max_token_size` declares the model's real input limit. It is what keeps an over-long text from reaching a service that would split it internally and return one vector per segment — which the return contract below rejects as a vector count mismatch.
 
+Embedding input limits use `EmbeddingFunc.count_tokens(text, context=...)`.
+Pass `EmbeddingFunc(tokenizer=...)` to choose the counter with the same specs the
+server's `EMBEDDING_TOKENIZER` takes: `tiktoken:<encoding>`,
+`tiktoken-model:<model>`, or `hf:<name>` for a model's local `tokenizer.json`
+(the `hf-tokenizer` extra). A relative `hf:` name resolves under
+`$TOKENIZER_DIR/hf/` (default `./tokenizers/hf/`), never under the working
+directory; an absolute path is used as is. The file is read locally, never
+downloaded at runtime (`lightrag-download-cache --hf-tokenizers` fetches the
+pinned `BAAI/bge-m3` file the Docker images ship), and loaded once when the
+`LightRAG` instance is built; a missing or
+unreadable file raises `ValueError` there. When a counter is needed, how to
+download the file, and the server and Docker setup are in
+[Embedding Tokenizer](./LightRAG-API-Server.md#embedding-tokenizer). The `hf:`
+counter includes the special tokens the model adds and is never capped by
+truncation settings saved in the file.
+
+An SDK caller can also pass a thread-safe, deep-copyable object with a `count(text)` method
+that counts the full text, including any special tokens added by the model.
+
+Without an explicit spec, LightRAG resolves the counter from the embedding
+model name, an explicitly supplied content tokenizer, or `cl100k_base`, in
+that order. For custom bindings, pass the same `document_prefix` and
+`query_prefix` to the wrapper that the underlying callable applies. The
+wrapper uses these values for counting. Chunk sizes, stored `tokens`, and
+LLM context budgeting continue to use the content tokenizer.
+
+The model-name and fallback steps load a `tiktoken` encoding (`cl100k_base` for
+OpenAI embedding models and for the fallback). An offline deployment needs it
+in the tiktoken cache: `lightrag-download-cache` fetches it.
+
+At startup LightRAG logs both tokenizers and how the embedding counter was
+selected (`Tokenizers: content=...; embedding limit counter=... (selected by: ...)`).
+
+When a limit is set, LightRAG also checks the counter against the token usage
+the provider reports:
+
+- After about 20,000 tokens it logs the ratio (provider tokens / local tokens)
+  once, at INFO. A ratio above 1 means the local counter under-counts.
+- It warns only when a text is actually at risk: one whose local count times
+  the worst ratio observed exceeds the limit, so the provider may reject or
+  truncate it. The warning is logged once per process, and again only if the
+  ratio gets at least 10% worse.
+- The fix for that warning is a tokenizer that matches the model. Until one is
+  configured, lower `max_token_size` (`EMBEDDING_TOKEN_LIMIT` on the API
+  server) to the model's real limit divided by the ratio in the warning: texts
+  then stay within the real limit. The warning still appears once after each
+  start, because LightRAG knows the configured limit, not the model's real
+  one, and cannot tell that it has been lowered on purpose.
+- The check only reports; it never changes the limit. It compares calls whose
+  texts are all at most half the limit, and after the first report it samples
+  one call in 16.
+
+The `openai`, `azure_openai`, `ollama`, `bedrock`, `jina`, `voyageai`, `zhipu`
+and `nvidia_openai` bindings report usage. `gemini` reports it in Vertex AI
+mode only: the Gemini Developer API returns no token count for embeddings.
+`hf`, `lollms` and `llama_index` do not report usage. A reported number that cannot be a tokenizer difference
+(a ratio outside 0.25 to 4) is logged once and not used. A custom embedding
+function takes part by calling
+`lightrag.embedding_usage.report_embedding_usage(n)` after each successful
+response, with the provider's input token count for the batch. The call is a
+no-op when nothing is collecting, so it is safe to leave in unconditionally.
+
 > **Pitfall — switching embedding models**: existing vectors do not match the new model's space, and nothing re-embeds them. Run `lightrag-rebuild-vdb` with the new embedding configuration; it drops each vector storage and rebuilds it from the knowledge graph and `text_chunks`, which are the authoritative sources. Do NOT clear the data directory — that destroys the graph the rebuild reads from. See [Switching embedding models](#switching-embedding-models).
 
 ### Embedding Function Return Contract
@@ -664,11 +750,14 @@ The array rank and the dimension are always checked. The row count is checked ag
 | Fewer rows than inputs | `ValueError: Vector count mismatch` |
 | Wrong number of columns | `ValueError: Embedding dimension mismatch` |
 | Flattened (1D) or nested (3D) array | `ValueError: unexpected shape` |
+| Right shape, but a NaN or infinite component | `ValueError: non-finite values` |
 
 The two mismatches that look alike are distinguished deliberately, because their fixes differ:
 
 - **Vector count mismatch** (more rows than inputs) usually means the embedding service split an over-long input internally and returned one vector per segment. Declare the model's real token limit so texts are truncated before the call — `EMBEDDING_TOKEN_LIMIT` on the API server, or `max_token_size` on `@wrap_embedding_func_with_attrs` for a custom function. A provider that legitimately emits several vectors per input needs a dedicated adapter that normalizes its output to one vector per input, with an explicit mapping, before it reaches `EmbeddingFunc`.
 - **Embedding dimension mismatch** (wrong number of columns) means the declared `embedding_dim` does not match the model actually being called, or the endpoint ignored the requested output dimension. Reconcile `EMBEDDING_DIM` / `embedding_dim` with the model. Vectors already stored under the previously declared dimension do not match the corrected one; rebuild them with `lightrag-rebuild-vdb` (see [Switching embedding models](#switching-embedding-models)) unless nothing has been indexed yet.
+
+A result of the right shape must also be finite. One NaN or infinite component fails the call, and with it the indexing batch or the query that made it; nothing is stored or searched with such a vector, because a backend that accepts it can rank the row first for every query.. A storage embeds several documents' chunks in one batch, so every document in that batch ends `failed` with the same message: the `logger.error` names the batch positions and quotes the first 40 characters of the first offending input text, which identifies a document to fix or delete before retrying the others. No more of the text is logged.
 
 Each `ValueError` is accompanied by a `logger.error` carrying the likely cause and the remedy, so the diagnosis stays in the server log even when only the short exception message surfaces.
 
@@ -968,7 +1057,7 @@ JsonKVStorage        JsonFile (default)
 PGKVStorage          Postgres
 RedisKVStorage       Redis
 MongoKVStorage       MongoDB
-OpenSearchKVStorage  OpenSearch
+OpenSearchKVStorage  OpenSearch (deprecated, removed in 2.0)
 ```
 
 **GRAPH_STORAGE**
@@ -978,7 +1067,7 @@ Neo4JStorage             Neo4J
 PGGraphStorage           PostgreSQL with AGE plugin (deprecated)
 PGTableGraphStorage      PostgreSQL, plain tables (no AGE, no extensions)
 MemgraphStorage          Memgraph
-OpenSearchGraphStorage   OpenSearch
+OpenSearchGraphStorage   OpenSearch (deprecated, removed in 2.0)
 ```
 
 > Testing has shown that Neo4J delivers superior performance in production environments compared to PostgreSQL with AGE plugin.
@@ -1000,7 +1089,7 @@ MilvusVectorDBStorage       Milvus
 FaissVectorDBStorage        Faiss
 QdrantVectorDBStorage       Qdrant
 MongoVectorDBStorage        MongoDB
-OpenSearchVectorDBStorage   OpenSearch
+OpenSearchVectorDBStorage   OpenSearch (deprecated, removed in 2.0)
 ```
 
 #### Graph-only ingestion
@@ -1081,7 +1170,7 @@ details.
 JsonDocStatusStorage        JsonFile (default)
 PGDocStatusStorage          Postgres
 MongoDocStatusStorage       MongoDB
-OpenSearchDocStatusStorage  OpenSearch
+OpenSearchDocStatusStorage  OpenSearch (deprecated, removed in 2.0)
 ```
 
 Example connection configurations for each storage type can be found in the repository's `env.example` file. The database instance in the connection string must be created beforehand — LightRAG only creates tables within the instance, not the instance itself.
@@ -1111,6 +1200,21 @@ export NEO4J_DATABASE="neo4j"  # Required for community edition
 3. If you must keep `neo4j://` against a single Docker container, set `server.default_advertised_address` on the Neo4j side to an address the client can reach.
 
 LightRAG retries transient `ServiceUnavailable` errors a few times with backoff, but it cannot recover from a database that stays unreachable; the storage call fails after the retries are exhausted.
+
+**One vertex per `entity_id`.** At startup LightRAG creates a uniqueness constraint on `entity_id` for the workspace label (`CREATE CONSTRAINT ... REQUIRE n.entity_id IS UNIQUE`), and the graph reads rely on it. Three consequences:
+
+- The account needs the privilege to create constraints and drop indexes on the database. A workspace created by an older version has a plain index on `entity_id`; the first start with this version drops it and creates the constraint, whose own index serves the same lookups.
+- A workspace that already holds several vertices with one `entity_id` cannot get the constraint, so the instance **refuses to start** (`GraphEntityIdNotUniqueError`) and leaves the workspace as it was. LightRAG's own writes do not produce this state; it comes from writes made outside LightRAG. The message names some of the ids. List them all with the query below, keep one vertex per `entity_id` (move or delete the relationships of the others), then restart.
+
+  ```cypher
+  MATCH (n:`<workspace label>`)
+  WHERE n.entity_id IS NOT NULL
+  WITH n.entity_id AS entity_id, count(*) AS vertices
+  WHERE vertices > 1
+  RETURN entity_id, vertices
+  ```
+
+- Afterwards a write from outside LightRAG that would duplicate an `entity_id` is rejected by Neo4j.
 
 ```python
 from lightrag.utils import setup_logger
@@ -1188,6 +1292,8 @@ async def initialize_rag():
     return rag
 ```
 
+**One vertex per `entity_id`.** As with Neo4j above, LightRAG creates a uniqueness constraint on `entity_id` for the workspace label at startup (`CREATE CONSTRAINT ON (n:<label>) ASSERT n.entity_id IS UNIQUE`), next to the index it already created. A workspace that already holds several vertices with one `entity_id` **refuses to start** (`GraphEntityIdNotUniqueError`) and is left as it was; the query shown for Neo4j lists them, and the way out is the same. Without the constraint, two writers adding one new entity at the same moment could each create it.
+
 #### Using Milvus for Vector Storage
 
 Milvus is a high-performance, scalable vector database for production-level vector storage. For full configuration options including index types (HNSW, HNSW_SQ, IVF, DISKANN, etc.) and metric types, see [docs/MilvusConfigurationGuide.md](./MilvusConfigurationGuide.md).
@@ -1239,6 +1345,8 @@ maxclients 500
 When the interactive setup manages a local Redis container, it stages a user-editable config at `./data/config/redis.conf` and mounts it into the container. Setup preserves that file on reruns so local Redis tuning can be adjusted without losing manual edits.
 
 #### Using OpenSearch Storage
+
+> **Not recommended for new deployments.** The OpenSearch storages are deprecated and will be removed in LightRAG 2.0. OpenSearch is not a strongly consistent database, and keeping LightRAG correct on it needs backend-specific machinery that is costly to maintain. Use PostgreSQL instead; an existing OpenSearch deployment must move before upgrading to 2.0, as described in [Migrating Off OpenSearch Storage](./LightRAG-API-Server.md#migrating-off-opensearch-storage).
 
 OpenSearch provides a unified storage solution for all four LightRAG storage types (KV, Vector, Graph, DocStatus). It offers native k-NN vector search, full-text search, and horizontal scalability without cloud-only restrictions.
 
@@ -1551,8 +1659,11 @@ field, copying the stored weight verbatim without touching the graph.
 
 A rebuild re-derives the relation from the extraction results cached for the
 surviving chunks, so — like the rebuilt description and keywords — the weight is
-recomputed rather than preserved: it becomes the summed fragment weights lifted
-to the surviving evidence count. Weight therefore follows evidence downward as a
+recomputed rather than preserved: each surviving chunk contributes the weight of
+its first cached fragment once, even when its extraction states the relation
+several times or in both directions, and the sum is lifted to the surviving
+evidence count. Extraction applies the same rule on insert, counting each new
+source once per merge. Weight therefore follows evidence downward as a
 purge removes chunks, and an importance boost applied through `edit_relation`
 does not survive a rebuild that finds cached fragments. When no cached fragment
 survives, the rebuild keeps the stored weight.
@@ -1566,6 +1677,13 @@ merged weight = max(all input weights, distinct merged real source IDs)
 
 This preserves a larger manual boost while preventing the merged weight from
 falling below its evidence count.
+
+When `insert_custom_kg` writes a relation that already exists, the same rule
+applies to the stored edge and the custom one:
+
+```text
+weight = max(custom weight, stored weight, distinct merged real source IDs)
+```
 
 ### Chunk tracking across a rename or merge
 
@@ -1590,6 +1708,15 @@ was supposed to persist no longer exists in memory either.
 Residue on failure is therefore always the recoverable direction: the old objects
 are live and still carry their rows, plus an orphaned row under the new key that a
 retry overwrites. Retrying the operation is the recovery step.
+
+**Deleting a document after a rename or merge does not remove what was moved.**
+Deletion finds a document's contributions through its recovery anchors, which
+still name the entities as they were extracted. The renamed entity, the merge
+target and the redirected relations therefore keep the deleted document's chunk
+ids and descriptions, and one that only that document supported stays in the
+graph. Once the graph has been curated this way, per-document deletion is no
+longer exact; edit or delete those objects by hand if they must go. See
+[Merge and rename failure model](design/PurgeRecoveryContract.md#merge-and-rename-failure-model).
 
 All operations are available in both synchronous and asynchronous versions. Async versions have the prefix "a" (e.g., `acreate_entity`, `aedit_relation`).
 
@@ -1660,6 +1787,14 @@ custom_kg = {
 
 rag.insert_custom_kg(custom_kg)
 ```
+
+Writing an entity or relation that already exists replaces its `description`,
+`entity_type` and `keywords` with the custom values but **merges** its
+provenance: the custom chunk is added to the chunk tracking rows
+(`entity_chunks` / `relation_chunks`), to `source_id` and to `file_path`, and
+an existing relationship endpoint gains the relationship's chunk, as a document
+merge does. Deleting a document that contributed to the object therefore keeps
+it, attributed to the custom chunk.
 
 * Other Entity and Relation Operations
   - **create_entity**: Creates a new entity with specified attributes
@@ -1745,13 +1880,16 @@ deletion is always the recovery step:
 
 #### Concurrent admin writes
 
-On a graph storage that declares `requires_single_writer` — `NetworkXStorage`,
-the only one — every public admin graph writer (`acreate_entity`,
+Every public admin graph writer (`acreate_entity`,
 `acreate_relation`, `aedit_entity`, `aedit_relation`, `adelete_by_entity`,
 `adelete_by_relation`, `amerge_entities`, `ainsert_custom_kg`, and therefore
 every `/graph/*` mutation endpoint) runs inside `LightRAG._admin_write_gate`
-(issue #3899), which serializes it in two directions for the whole
-mutate-and-commit body, embedding round-trip included:
+(issue #3899). On a graph storage that declares `requires_single_writer`
+(`NetworkXStorage`, the only one), or when chunk tracking sits on a KV storage
+that buffers writes per process (`OpenSearchKVStorage`, the only one), the gate
+serializes it in two directions for the whole mutate-and-commit body, embedding
+round-trip included; elsewhere only renames, merges and entity deletions, and
+only in the first:
 
 - **Against other admin writes**, through a workspace-wide admin lock
   (`{workspace}:GraphAdmin`, key `admin`; cross-process). A second admin write
@@ -1844,12 +1982,35 @@ has to act on it and does not read server logs. Every other failure on those
 endpoints keeps the sanitized body.
 
 Server-backed graph stores (Neo4j, PostgreSQL, Memgraph, MongoDB, OpenSearch)
-never take the gate, whatever the KV or vector storage beside them: only the
+take no reservation and no hold ceiling, whatever the vector storage beside them
+(chunk tracking on `OpenSearchKVStorage` is the exception above): only the
 graph storage can lose an uncommitted mutation to a peer commit
 (`NanoVectorDBStorage` / `FaissVectorDBStorage` replay their pending buffers over
-a reloaded snapshot, and `JsonKVStorage` has no reload path at all). There, two
-admin writes for different keys still run concurrently under per-entity keyed
-locks, as they always did.
+a reloaded snapshot, and `JsonKVStorage` has no reload path at all), so the
+pipeline runs beside an admin write as before. A rename (`edit_entity` with a new
+`entity_name`, with or without `allow_merge`), `merge_entities` and
+`delete_by_entity` still take the admin lock there. Renaming or merging an entity
+rewrites every incident edge without locking the edge's other endpoint and then
+deletes the old node, which removes its edges, so two concurrent edits of
+adjacent entities used to delete each other's rewritten edge and both report
+success. The other admin writes lock both endpoints of every edge they write, so
+the per-entity keyed locks order them, and they still run concurrently.
+
+Two consequences on these backends. A rename or merge stuck in a backend call
+holds the admin lock with no ceiling, so the next rename, merge or entity
+deletion in the workspace gets the 409 below after
+`ADMIN_WRITE_LOCK_ACQUIRE_TIMEOUT` until it returns. And a rename, a merge or an
+entity deletion racing a document deletion is still not serialized: the document
+deletion never takes the admin lock, and only its rebuild takes per-entity locks,
+not the step that removes objects and rewrites chunk tracking. The REST endpoints
+refuse the pair at their `busy` preflight; a direct SDK caller is not refused.
+After a rename or merge, the moved object can keep the deleted document's chunk
+ids, the same retaining residue as deleting the document after the edit (see
+[Merge and rename failure model](design/PurgeRecoveryContract.md#merge-and-rename-failure-model)).
+After an entity deletion, the document deletion can write the chunk-tracking rows
+of the deleted entity and of its relations back from the chunks that survive; the
+entity and its relations stay deleted (the rebuild skips an object that is gone),
+and deleting the entity again removes its own leftover row.
 
 **Two 409s, told apart by the `detail` text.** The graph endpoints return
 HTTP 409 for two different reasons, and the retry semantics differ, so the
@@ -1973,10 +2134,12 @@ What remains, and why it is tolerated:
 Serializing admin writers would not remove any of these: they are what a crash
 can leave behind, and the same residue is reachable with no concurrency at all.
 Concurrency is handled separately and per storage: when the graph backend
-declares `requires_single_writer` (`NetworkXStorage`, the only one), public admin
+declares `requires_single_writer` (`NetworkXStorage`, the only one), or chunk
+tracking sits on `OpenSearchKVStorage`, public admin
 graph writes run inside `LightRAG._admin_write_gate` — a workspace-wide admin
-lock plus the pipeline `busy` reservation. Other graph backends do not take that
-gate and rely on the per-entity keyed locks. See
+lock plus the pipeline `busy` reservation. Other backend combinations take only its
+admin lock, and only for a rename, a merge or an entity deletion; every other
+admin write relies on the per-entity keyed locks. See
 [Concurrent admin writes](#concurrent-admin-writes) for the supported boundaries
 and recovery behavior.
 

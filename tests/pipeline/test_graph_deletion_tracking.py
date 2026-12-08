@@ -5,7 +5,6 @@ import sys
 from pathlib import Path
 from uuid import uuid4
 
-import numpy as np
 import pytest
 
 from lightrag import LightRAG, utils_graph
@@ -16,58 +15,9 @@ from lightrag.utils import (
     compute_mdhash_id,
     make_relation_chunk_key,
 )
+from tests._graph_lifecycle import _Characters, _embed, _extract, _no_llm
 
 pytestmark = pytest.mark.offline
-
-
-class _Characters:
-    def encode(self, content):
-        return [ord(c) for c in content]
-
-    def decode(self, tokens):
-        return "".join(chr(c) for c in tokens)
-
-
-async def _embed(texts):
-    return np.ones((len(texts), 8))
-
-
-async def _no_llm(*args, **kwargs):
-    raise AssertionError("This lifecycle fixture must not call an LLM")
-
-
-async def _extract(chunks, *args, **kwargs):
-    results = []
-    for chunk_id, payload in chunks.items():
-        entities = {
-            name: [
-                {
-                    "entity_name": name,
-                    "entity_type": "company",
-                    "description": f"{name} company",
-                    "source_id": chunk_id,
-                    "file_path": payload["file_path"],
-                    "timestamp": 1,
-                }
-            ]
-            for name in ("Atlas", "Borealis")
-        }
-        relations = {
-            ("Atlas", "Borealis"): [
-                {
-                    "src_id": "Atlas",
-                    "tgt_id": "Borealis",
-                    "weight": 1.0,
-                    "description": "Atlas cooperates with Borealis",
-                    "keywords": "cooperates",
-                    "source_id": chunk_id,
-                    "file_path": payload["file_path"],
-                    "timestamp": 1,
-                }
-            ]
-        }
-        results.append((entities, relations))
-    return results
 
 
 @pytest.mark.asyncio
@@ -105,6 +55,7 @@ async def test_delete_removes_tracking_before_reinsert(
             monkeypatch.setattr(sys, "argv", [sys.argv[0]])
             from fastapi import FastAPI
             from httpx import ASGITransport, AsyncClient
+
             from lightrag.api.routers.graph_routes import create_graph_routes
 
             app = FastAPI()
@@ -166,41 +117,42 @@ async def test_delete_removes_tracking_before_reinsert(
         await rag.finalize_storages()
 
 
-@pytest.fixture
-async def creation_rag(tmp_path):
-    rag = LightRAG(
-        working_dir=str(tmp_path),
-        workspace=f"creation_{uuid4().hex}",
-        llm_model_func=_no_llm,
-        embedding_func=EmbeddingFunc(embedding_dim=8, func=_embed),
-        tokenizer=Tokenizer("characters", _Characters()),
-        max_parallel_insert=1,
-    )
-    await rag.initialize_storages()
-    rag._process_extract_entities = _extract
-    try:
-        yield rag
-    finally:
-        await rag.finalize_storages()
+_MIXED_SOURCE_ID = GRAPH_FIELD_SEP.join(
+    ["manual_creation", "chunk-new", "UNKNOWN", "", "chunk-new", "chunk-2"]
+)
+
+
+def _orphan_evidence_cases():
+    """Both branches (no real source, real sources) on every kind and entry
+    point; the other source-less spellings only on one of them, since every
+    path filters them through the same real-source-ID normalization."""
+    cases = []
+    for kind in ("entity", "relation"):
+        for entrypoint in ("sdk", "helper"):
+            cases.append(
+                pytest.param(kind, entrypoint, None, [], id=f"none-{kind}-{entrypoint}")
+            )
+            cases.append(
+                pytest.param(
+                    kind,
+                    entrypoint,
+                    _MIXED_SOURCE_ID,
+                    ["chunk-new", "chunk-2"],
+                    id=f"mixed-{kind}-{entrypoint}",
+                )
+            )
+    for spelling in ("", "manual_creation", "UNKNOWN"):
+        cases.append(
+            pytest.param(
+                "entity", "sdk", spelling, [], id=f"{spelling or 'empty'}-entity-sdk"
+            )
+        )
+    return cases
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("entrypoint", ["sdk", "helper"])
-@pytest.mark.parametrize("kind", ["entity", "relation"])
 @pytest.mark.parametrize(
-    "source_id,expected",
-    [
-        (None, []),
-        ("", []),
-        ("manual_creation", []),
-        ("UNKNOWN", []),
-        (
-            GRAPH_FIELD_SEP.join(
-                ["manual_creation", "chunk-new", "UNKNOWN", "", "chunk-new", "chunk-2"]
-            ),
-            ["chunk-new", "chunk-2"],
-        ),
-    ],
+    ("kind", "entrypoint", "source_id", "expected"), _orphan_evidence_cases()
 )
 async def test_explicit_creation_replaces_orphan_evidence(
     creation_rag, monkeypatch, kind, source_id, expected, entrypoint
@@ -478,6 +430,7 @@ async def test_creation_skips_migration_lock_after_success(creation_rag, monkeyp
 async def test_concurrent_creation_migration_checks_run_once(creation_rag, monkeypatch):
     import asyncio
     from contextlib import asynccontextmanager
+
     from lightrag import storage_migrations
 
     rag = creation_rag

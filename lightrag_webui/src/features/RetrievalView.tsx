@@ -81,6 +81,7 @@ export default function RetrievalView() {
           onSend={handleSend}
           onStop={session.handleStop}
           onClear={session.clearMessages}
+          hasMessages={session.messages.length > 0}
         />
       </div>
       <QuerySettings />

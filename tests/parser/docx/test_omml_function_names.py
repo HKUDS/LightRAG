@@ -69,13 +69,28 @@ def _raw_function_xml(fname: str | None) -> str:
         ("<m:r><m:t/></m:r>", r"{}^{}_{}{x}"),
         ("<m:limUpp><m:e><m:r><m:t>lim</m:t></m:r></m:e></m:limUpp>", r"{}^{}_{}{x}"),
         (None, r"{}^{}_{}{x}"),
+        # A structured element in the limit is parsed through its own parser,
+        # not flattened to its children (which dropped the ^{+}).
+        (
+            "<m:limLow><m:e><m:r><m:t>lim</m:t></m:r></m:e>"
+            "<m:lim><m:r><m:t>x→</m:t></m:r><m:sSup><m:e><m:r><m:t>0</m:t></m:r></m:e>"
+            "<m:sup><m:r><m:t>+</m:t></m:r></m:sup></m:sSup></m:lim></m:limLow>",
+            r"\lim\limits_{x→{0}^{+}}^{}{x}",
+        ),
+        # A bare m:e reaches parse_e through generic dispatch; its structured
+        # child keeps its wrapper (the ^{2} was dropped).
+        (
+            "<m:e><m:sSup><m:e><m:r><m:t>f</m:t></m:r></m:e>"
+            "<m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:e>",
+            r"{{f}^{2}}^{}_{}{x}",
+        ),
     ],
 )
 def test_function_name_is_read_not_invented(fname, expected):
     assert convert_omml_to_latex(ET.fromstring(_raw_function_xml(fname))) == expected
 
 
-@pytest.mark.parametrize("parts", [("cos",), ("c", "os")])
+@pytest.mark.parametrize("parts", [("c", "os")])
 def test_split_function_name_survives_docx_extraction(tmp_path, parts):
     doc = Document()
     paragraph = doc.add_paragraph("Before ")

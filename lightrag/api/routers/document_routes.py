@@ -13,6 +13,7 @@ import shutil
 import sqlite3
 import tempfile
 import time
+import unicodedata
 from dataclasses import dataclass
 from enum import Enum
 from uuid import uuid4
@@ -74,7 +75,13 @@ from lightrag.base import (
     SourceConflict,
     SourceUnique,
 )
-from lightrag.config_store import delete_workspace_configuration
+from lightrag.config_store import (
+    CORPUS_VERSION_WRITE_OWNED_BY_BATCH,
+    DELETED_BY_CLEAR_ENDPOINT,
+    UPDATED_BY_DELETE,
+    advance_corpus_version,
+    delete_workspace_configuration,
+)
 from lightrag.exceptions import (
     PipelineBackpressureError,
     SourceConflictPrimaryUnusableError,
@@ -84,6 +91,7 @@ from lightrag.exceptions import (
     StorageNotInitializedError,
 )
 from lightrag.constants import (
+    DEFAULT_MAX_DOCUMENT_TEXT_BYTES,
     DEFAULT_SCAN_ENQUEUE_BATCH_SIZE,
     FILE_EXTRACTION_SUMMARY_PREFIX,
     FULL_DOCS_FORMAT_PENDING_PARSE,
@@ -128,7 +136,13 @@ from lightrag.utils import (
     validate_file_path_security,
 )
 from lightrag.kg.shared_storage import append_pipeline_history
-from lightrag.utils_pipeline import count_active_documents, read_source_file_basename
+from lightrag.utils_pipeline import (
+    count_active_documents,
+    document_source_spellings,
+    document_text_bytes_over_limit,
+    read_source_file_basename,
+    resolve_source_key_spellings,
+)
 from lightrag.api.admission import adopt_admission_ticket
 from lightrag.api.utils_api import get_combined_auth_dependency
 from ..config import global_args
@@ -591,6 +605,35 @@ class ReprocessResponse(BaseModel):
                 "status": "reprocessing_started",
                 "message": "Reprocessing of failed documents has been initiated in background",
                 "track_id": "",
+            }
+        }
+    )
+
+
+class ClearQueryCacheResponse(BaseModel):
+    """Response model for clearing the query-answer cache
+
+    Attributes:
+        status: Always "success"; a failure is an HTTP error instead
+        deleted: Number of cache rows deleted
+        cache_types: The cache types that were cleared
+        message: Message describing the operation result
+    """
+
+    status: Literal["success"] = Field(description="Status of the clear operation")
+    deleted: int = Field(description="Number of cache rows deleted")
+    cache_types: list[Literal["query", "keywords"]] = Field(
+        description="The cache types that were cleared"
+    )
+    message: str = Field(description="Message describing the operation result")
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "status": "success",
+                "deleted": 42,
+                "cache_types": ["keywords", "query"],
+                "message": "Deleted 42 query cache rows (keywords, query).",
             }
         }
     )
@@ -1076,7 +1119,12 @@ class DeleteDocRequest(BaseModel):
     )
     delete_llm_cache: bool = Field(
         default=False,
-        description="Whether to delete cached LLM extraction results for the documents.",
+        description=(
+            "Whether to delete cached LLM extraction results for the documents. "
+            "Cached query answers are not covered: they are no longer served "
+            "after the deletion, but the rows, which may quote a deleted "
+            "document, stay until DELETE /documents/query_cache removes them."
+        ),
     )
 
     @field_validator("doc_ids", mode="after")
@@ -1186,7 +1234,7 @@ class TrackStatusResponse(BaseModel):
                         "id": "doc_123456",
                         "content_summary": "Research paper on machine learning",
                         "content_length": 15240,
-                        "status": "PROCESSED",
+                        "status": "processed",
                         "created_at": "2025-03-31T12:34:56",
                         "updated_at": "2025-03-31T12:35:30",
                         "track_id": "upload_20250729_170612_abc123",
@@ -1197,7 +1245,7 @@ class TrackStatusResponse(BaseModel):
                     }
                 ],
                 "total_count": 1,
-                "status_summary": {"PROCESSED": 1},
+                "status_summary": {"processed": 1},
             }
         }
     )
@@ -1304,7 +1352,7 @@ class PaginatedDocsResponse(BaseModel):
                         "id": "doc_123456",
                         "content_summary": "Research paper on machine learning",
                         "content_length": 15240,
-                        "status": "PROCESSED",
+                        "status": "processed",
                         "created_at": "2025-03-31T12:34:56",
                         "updated_at": "2025-03-31T12:35:30",
                         "track_id": "upload_20250729_170612_abc123",
@@ -1323,11 +1371,11 @@ class PaginatedDocsResponse(BaseModel):
                     "has_prev": False,
                 },
                 "status_counts": {
-                    "PENDING": 10,
-                    "PROCESSING": 5,
-                    "PREPROCESSED": 5,
-                    "PROCESSED": 130,
-                    "FAILED": 5,
+                    "pending": 10,
+                    "processing": 5,
+                    "preprocessed": 5,
+                    "processed": 130,
+                    "failed": 5,
                 },
             }
         }
@@ -1347,11 +1395,11 @@ class StatusCountsResponse(BaseModel):
         json_schema_extra={
             "example": {
                 "status_counts": {
-                    "PENDING": 10,
-                    "PROCESSING": 5,
-                    "PREPROCESSED": 5,
-                    "PROCESSED": 130,
-                    "FAILED": 5,
+                    "pending": 10,
+                    "processing": 5,
+                    "preprocessed": 5,
+                    "processed": 130,
+                    "failed": 5,
                 }
             }
         }
@@ -1617,15 +1665,27 @@ def get_doc_track_id(doc_status: Any) -> str:
 async def get_existing_doc_by_file_path_candidates(
     doc_status: Any, file_path: Path | str
 ) -> dict[str, Any] | None:
-    """Find an existing document by canonical basename."""
+    """Find an existing document by canonical basename, in any Unicode spelling.
+
+    The spelling received is tried first (see
+    :func:`lightrag.utils_pipeline.document_source_spellings`).
+    """
     basename = normalize_file_path(str(file_path))
     if basename == UNKNOWN_FILE_SOURCE:
         return None
-    match = await doc_status.get_doc_by_file_basename(basename)
-    if not match:
-        return None
-    _, existing_doc_data = match
-    return existing_doc_data
+    for spelling in document_source_spellings(basename):
+        match = await doc_status.get_doc_by_file_basename(spelling)
+        if match:
+            _, existing_doc_data = match
+            return existing_doc_data
+    return None
+
+
+def has_repeated_file_source(file_sources: list[str]) -> bool:
+    """Whether two canonical sources name one file, in any Unicode spelling."""
+    return len({unicodedata.normalize("NFC", s) for s in file_sources}) != len(
+        file_sources
+    )
 
 
 def _admission_capacity(rag: LightRAG) -> int:
@@ -1840,10 +1900,11 @@ async def check_pipeline_busy_or_raise(rag: LightRAG) -> None:
     takes the pipeline ``busy`` reservation (``kind="admin"``) for the
     duration of every admin write, deferring a pipeline start until the
     write commits, and refuses with its own 409 when the pipeline is
-    already busy or scanning. That gate runs only where the graph storage
-    declares ``requires_single_writer`` (``NetworkXStorage``, the one
-    backend whose reload discards uncommitted mutations); server-backed
-    graph stores never take it, so the cost once cited against holding
+    already busy or scanning. That reservation is taken only where the graph
+    storage declares ``requires_single_writer`` (``NetworkXStorage``, the one
+    backend whose reload discards uncommitted mutations) or chunk tracking
+    sits on a KV storage that buffers per process (``OpenSearchKVStorage``);
+    other server-backed stores take only its admin lock, for renames, merges and entity deletions, so the cost once cited against holding
     ``busy`` across a UI edit -- serialising every edit against ingestion --
     does not apply to them, and on the file backend it amounts to deferring
     a pipeline start by one short, LLM-free request. This router check is
@@ -2931,7 +2992,7 @@ async def pipeline_index_texts(
     normalized_file_sources = [normalize_file_path(source) for source in file_sources]
     if any(source == UNKNOWN_FILE_SOURCE for source in normalized_file_sources):
         raise ValueError("A valid file source is required for each text")
-    if len(set(normalized_file_sources)) != len(normalized_file_sources):
+    if has_repeated_file_source(normalized_file_sources):
         raise ValueError("File sources must be unique by filename")
 
     if resolved_chunking is None:
@@ -3243,7 +3304,8 @@ async def classify_scan_file(
     settled before any code path formats the raw name (see
     ``describe_rejected_document_source``).
 
-    Identity is resolved with ``resolve_doc_source_strict``: the doc ID is the
+    Identity is resolved with ``resolve_source_key_spellings`` (the strict
+    resolver, falling back to other Unicode spellings): the doc ID is the
     identity every later operation uses, and the canonical basename only LOCATES
     candidates — it is not assumed unique (custom-ID inserts, legacy ids and
     historical collisions can share one), which is why two primary candidates
@@ -3269,7 +3331,9 @@ async def classify_scan_file(
         # name turns out to be unusable.
         return _ScanFileDecision(_ScanFileClass.CLAIMED_NEW)
 
-    resolution = await rag.doc_status.resolve_doc_source_strict(canonical_source_key)
+    resolution = await resolve_source_key_spellings(
+        rag.doc_status, canonical_source_key
+    )
 
     if isinstance(resolution, SourceAbsent):
         return _ScanFileDecision(_ScanFileClass.CLAIMED_NEW)
@@ -3660,6 +3724,33 @@ class _ScanCandidateSpool:
 
     def __exit__(self, exc_type, exc_value, traceback_value) -> None:
         self.close()
+
+
+def _document_text_limit(rag: Any) -> int:
+    """``rag.max_document_text_bytes``, read per request so a change applies."""
+    limit = getattr(rag, "max_document_text_bytes", DEFAULT_MAX_DOCUMENT_TEXT_BYTES)
+    return limit if isinstance(limit, int) and not isinstance(limit, bool) else 0
+
+
+def _enforce_document_text_bytes(texts: list[str], limit: int) -> None:
+    """Refuse with 413 a text the pipeline would fail for its size.
+
+    The pipeline enforces ``max_document_text_bytes`` on every ingestion path
+    (``DocumentTextTooLargeError``); this preflight only lets the text routes
+    say so up front instead of answering 200 and failing the document later.
+    """
+    for index, text in enumerate(texts):
+        size = document_text_bytes_over_limit(text, limit)
+        if size is not None:
+            where = f"Text {index}" if len(texts) > 1 else "Text"
+            raise HTTPException(
+                status_code=413,
+                detail=(
+                    f"{where} is {size} bytes (UTF-8), over the {limit}-byte "
+                    "per-document limit (MAX_DOCUMENT_TEXT_BYTES). Split it "
+                    "into smaller documents."
+                ),
+            )
 
 
 def _enforce_texts_per_request(count: int) -> None:
@@ -4277,6 +4368,9 @@ async def background_delete_documents(
     total_docs = len(doc_ids)
     successful_deletions = []
     failed_deletions = []
+    # Whether any deletion may have changed the workspace's data: a success,
+    # or a failure that got past the checks that delete nothing.
+    corpus_may_have_changed = False
     pipeline_status = None
     pipeline_status_lock = None
 
@@ -4348,6 +4442,8 @@ async def background_delete_documents(
                 logger.info(start_msg)
                 pipeline_status.update({"cur_batch": i, "latest_message": start_msg})
                 append_pipeline_history(pipeline_status, start_msg)
+            # This batch moves the corpus version once, after finalization.
+            batch_owns_version = CORPUS_VERSION_WRITE_OWNED_BY_BATCH.set(True)
             try:
                 result = await rag.adelete_by_doc_id(
                     doc_id, delete_llm_cache=delete_llm_cache, defer_rebuild=True
@@ -4356,11 +4452,14 @@ async def background_delete_documents(
                 result = DeletionResult(
                     status="fail", doc_id=doc_id, message=str(error), status_code=500
                 )
+            finally:
+                CORPUS_VERSION_WRITE_OWNED_BY_BATCH.reset(batch_owns_version)
             deletion_results[doc_id] = result
             if result.status == "deferred":
                 deferred_docs.append(doc_id)
 
         if deferred_docs:
+            batch_owns_version = CORPUS_VERSION_WRITE_OWNED_BY_BATCH.set(True)
             try:
                 finalized = await rag.afinalize_document_deletions(
                     deferred_docs, delete_llm_cache=delete_llm_cache
@@ -4375,6 +4474,8 @@ async def background_delete_documents(
                         message=f"Batch finalization failed; re-run deletion: {error}",
                         status_code=500,
                     )
+            finally:
+                CORPUS_VERSION_WRITE_OWNED_BY_BATCH.reset(batch_owns_version)
 
         # Report results and remove files only after finalization succeeds.
         for i, doc_id in enumerate(doc_ids, 1):
@@ -4389,6 +4490,7 @@ async def background_delete_documents(
                 result = deletion_results[doc_id]
                 file_path = result.file_path or "-"
                 if result.status == "success":
+                    corpus_may_have_changed = True
                     if (
                         delete_file
                         and result.file_path
@@ -4558,6 +4660,10 @@ async def background_delete_documents(
                             pipeline_status["latest_message"] = no_file_msg
                             append_pipeline_history(pipeline_status, no_file_msg)
                 else:
+                    # 404 / 403 / the 409 recovery-anchor refusal delete
+                    # nothing; only the generic failure can follow a mutation.
+                    if getattr(result, "status_code", None) == 500:
+                        corpus_may_have_changed = True
                     failed_deletions.append(doc_id)
                     error_msg = f"Failed to delete {i}/{total_docs}: {doc_id}[{file_path}] - {result.message}"
                     logger.error(error_msg)
@@ -4566,6 +4672,7 @@ async def background_delete_documents(
                         append_pipeline_history(pipeline_status, error_msg)
 
             except Exception as e:
+                corpus_may_have_changed = True
                 failed_deletions.append(doc_id)
                 error_msg = f"Error deleting document {i}/{total_docs}: {doc_id}[{file_path}] - {str(e)}"
                 logger.error(error_msg)
@@ -4573,6 +4680,21 @@ async def background_delete_documents(
                 async with pipeline_status_lock:
                     pipeline_status["latest_message"] = error_msg
                     append_pipeline_history(pipeline_status, error_msg)
+
+        # One corpus-version write per batch, after the last deletion it
+        # handed to processing (a cancelled batch that still deleted some
+        # documents included). The per-document calls skip their own write
+        # when they joined this batch. A FAILED deletion counts: it may have
+        # removed chunks or rewritten the graph before it failed.
+        configuration_storage = getattr(rag, "configuration_storage", None)
+        if corpus_may_have_changed and configuration_storage is not None:
+            await advance_corpus_version(
+                configuration_storage,
+                rag.workspace,
+                source=UPDATED_BY_DELETE,
+                pipeline_status=pipeline_status,
+                pipeline_status_lock=pipeline_status_lock,
+            )
 
     except Exception as e:
         error_msg = f"Critical error during batch deletion: {str(e)}"
@@ -5805,13 +5927,16 @@ def create_document_routes(
 
         Raises:
             HTTPException: 400 invalid file_source, 409 same-name conflict
-                or scan/destructive job in flight, 500 other errors.
+                or scan/destructive job in flight, 413 text over
+                ``MAX_DOCUMENT_TEXT_BYTES``, 500 other errors.
         """
         from lightrag.kg.shared_storage import start_reserved_background_task
 
         enqueue_token, admission_adopted = _adopt_or_new_enqueue_token(http_request)
         handed_off = False
         try:
+            _enforce_document_text_bytes([request.text], _document_text_limit(rag))
+
             # Reject text insertion while a scan is in progress AND reserve
             # a pending-enqueue slot — see /upload for the rationale.
             if not admission_adopted:
@@ -5938,7 +6063,8 @@ def create_document_routes(
         Raises:
             HTTPException: 400 invalid file_sources, 409 same-name
                 conflict or scan/destructive job in flight, 413 more texts
-                than ``MAX_TEXTS_PER_REQUEST`` allows, 500 other errors.
+                than ``MAX_TEXTS_PER_REQUEST`` allows or a text over
+                ``MAX_DOCUMENT_TEXT_BYTES``, 500 other errors.
         """
         from lightrag.kg.shared_storage import start_reserved_background_task
 
@@ -5949,6 +6075,7 @@ def create_document_routes(
             # a batch over the per-request ceiling is refused on its shape alone,
             # independent of pipeline state.
             _enforce_texts_per_request(len(request.texts))
+            _enforce_document_text_bytes(request.texts, _document_text_limit(rag))
 
             # Reject batch text insertion while a scan is in progress AND
             # reserve a pending-enqueue slot — see /upload for the rationale.
@@ -5975,7 +6102,7 @@ def create_document_routes(
                     status_code=400,
                     detail="A valid file_source is required for each text",
                 )
-            if len(set(normalized_file_sources)) != len(normalized_file_sources):
+            if has_repeated_file_source(normalized_file_sources):
                 raise HTTPException(
                     status_code=400,
                     detail="file_sources must be unique by filename",
@@ -6103,8 +6230,8 @@ def create_document_routes(
         unless clear_llm_cache=True is passed AND every storage drop succeeded
         (a partial drop preserves it either way -- see below).
 
-        **Clearing the LLM cache is only available here**, folded into this
-        endpoint rather than exposed as its own route, because
+        **Clearing the whole LLM cache is only available here**, folded into
+        this endpoint rather than exposed as its own route, because
         ``llm_response_cache.drop()`` states a caller contract it cannot enforce
         itself: the caller must hold the pipeline ``busy`` reservation. A
         standalone endpoint held nothing, so clearing mid-ingestion wiped the
@@ -6113,6 +6240,8 @@ def create_document_routes(
         ``llm_cache_list`` naming rows that no longer exist. Running it here
         puts it inside the destructive reservation that already refuses while
         the pipeline is busy, and leaves one destructive path to reason about.
+        The query-answer cache alone, which no chunk references, is cleared
+        without a reservation by ``DELETE /documents/query_cache``.
 
         For the same reason the cache drop is skipped whenever ANY storage
         drop failed, not only when they all did: a surviving ``text_chunks``
@@ -6389,6 +6518,18 @@ def create_document_routes(
                 error_message = "All storage drop operations failed. Aborting document clearing process."
                 logger.error(error_message)
                 append_pipeline_history(pipeline_status, error_message)
+                # A drop that reported an error may still have removed part
+                # of its data (a graph backend drops nodes and edges
+                # separately), and what survives can still reach the answer
+                # cache. The baselines stay; the version moves.
+                failed_clear_config = getattr(rag, "configuration_storage", None)
+                if failed_clear_config is not None:
+                    await advance_corpus_version(
+                        failed_clear_config,
+                        rag.workspace,
+                        source=DELETED_BY_CLEAR_ENDPOINT,
+                        pipeline_status=pipeline_status,
+                    )
                 return ClearDocumentsResponse(status="fail", message=error_message)
 
             # Opt-in LLM cache drop, run here rather than from its own
@@ -6495,6 +6636,20 @@ def create_document_routes(
                     error_summaries.append(summary)
                     logger.error(error_msg)
                     append_pipeline_history(pipeline_status, f"Error: {summary}")
+
+            # The corpus itself moved, whether or not the cache was dropped
+            # with it (and whether or not every drop landed): answers computed
+            # before this clear must not be served afterwards. The record is
+            # REWRITTEN, never deleted with the others above. A failure here
+            # is reported in the log and the history and does not change the
+            # clear's own outcome.
+            if configuration_storage is not None:
+                await advance_corpus_version(
+                    configuration_storage,
+                    rag.workspace,
+                    source=DELETED_BY_CLEAR_ENDPOINT,
+                    pipeline_status=pipeline_status,
+                )
 
             # Log file deletion start
             append_pipeline_history(
@@ -6655,6 +6810,62 @@ def create_document_routes(
                 action=_clear_release,
             )
 
+    @router.delete(
+        "/query_cache",
+        response_model=ClearQueryCacheResponse,
+        dependencies=[Depends(combined_auth)],
+    )
+    async def clear_query_cache(
+        cache_type: Annotated[
+            list[Literal["query", "keywords"]] | None,
+            Query(
+                description=(
+                    "Cache types to clear; repeat the parameter for both. "
+                    "Omitted means both. 'query' holds generated answers and "
+                    "is what goes stale after ingestion; 'keywords' holds the "
+                    "keywords extracted from each query."
+                )
+            ),
+        ] = None,
+    ):
+        """
+        Clear the query-answer cache without touching documents.
+
+        Deletes the cached query answers (``query``) and query keyword
+        extractions (``keywords``) in every query mode. Use it after ingesting
+        documents when the query cache is enabled: a cached answer is keyed on
+        the query, not the corpus, so it is not refreshed by new documents.
+
+        Extraction cache rows are never touched, so documents can still reuse
+        the extraction results already paid for. No pipeline reservation is
+        taken: the call is safe, and accepted, while documents are being
+        ingested. A query already in flight may still cache its answer after
+        the call returns. To drop the whole LLM cache, use
+        ``DELETE /documents?clear_llm_cache=true``.
+
+        Returns:
+            ClearQueryCacheResponse: The number of rows deleted, once the
+            deletion is committed.
+
+        Raises:
+            HTTPException: 500 if the deletion or its commit failed, or the
+                commit landed only in part. The cache may be partly cleared;
+                re-run to finish it.
+        """
+        types = sorted(set(cache_type or ("query", "keywords")))
+        try:
+            deleted = await rag.aclear_query_cache(types)
+        except Exception as e:
+            logger.error(f"Error clearing the query cache: {e}")
+            logger.error(traceback.format_exc())
+            raise internal_server_error(e)
+        return ClearQueryCacheResponse(
+            status="success",
+            deleted=deleted,
+            cache_types=types,
+            message=f"Deleted {deleted} query cache rows ({', '.join(types)}).",
+        )
+
     @router.get(
         "/pipeline_status",
         dependencies=[Depends(combined_auth)],
@@ -6802,7 +7013,9 @@ def create_document_routes(
         deletion can call the LLM and fails, retryably, without it; the pipeline
         history lists the surviving documents re-extracted this way.
         ``delete_llm_cache=true`` can remove a cache row another document's
-        chunk shares, which costs that re-extraction later.
+        chunk shares, which costs that re-extraction later. It covers
+        extraction rows only: query answers cached before the deletion are no
+        longer served, and ``DELETE /documents/query_cache`` erases them.
 
         **Concurrency Constraint:**
         - Atomically reserves the destructive slot (sets ``busy=True``
@@ -6966,9 +7179,8 @@ def create_document_routes(
                     )
                 )
 
-                # Build status summary
-                # Handle both DocStatus enum and string cases for robust deserialization
-                status_key = str(doc_status.status)
+                # Enum- and string-safe: str(DocStatus.X) renders "DocStatus.X".
+                status_key = get_doc_status_value(doc_status)
                 status_summary[status_key] = status_summary.get(status_key, 0) + 1
 
             return TrackStatusResponse(

@@ -253,20 +253,25 @@ async def test_naive_distinct_histories_neither_share_nor_grow_the_cache():
 @pytest.mark.offline
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "history_overrides",
+    "history_overrides,first_overrides",
     [
-        pytest.param({}, id="unset"),
-        pytest.param({"conversation_history": []}, id="empty-list"),
-        pytest.param({"conversation_history": None}, id="none"),
+        # A blank response_type renders the default prompt, so it must be
+        # keyed as the default and share its entry.
+        pytest.param({}, {"response_type": None}, id="unset"),
+        pytest.param({"conversation_history": []}, {}, id="empty-list"),
+        pytest.param({"conversation_history": None}, {}, id="none"),
     ],
 )
-async def test_naive_single_turn_query_still_hits_cache(history_overrides):
+async def test_naive_single_turn_query_still_hits_cache(
+    history_overrides, first_overrides
+):
     """Over-fix guard: history-free turns keep sharing one cache entry.
 
     This passes before the bypass exists too -- its job is to fail if the bypass
     is ever widened. The ``none`` case is what distinguishes the truthiness test
     from an ``is not None`` test, which would disable caching for SDK callers
-    that pass ``conversation_history=None`` explicitly.
+    that pass ``conversation_history=None`` explicitly. The ``unset`` case also
+    sends a blank ``response_type`` first: it must share the default's entry.
     """
     cache = _FakeKVStorage()
     chunks_vdb = _FakeChunksVDB()
@@ -274,7 +279,11 @@ async def test_naive_single_turn_query_still_hits_cache(history_overrides):
     cfg = _query_global_config(model)
 
     first = await naive_query(
-        QUERY, chunks_vdb, _naive_param(**history_overrides), cfg, hashing_kv=cache
+        QUERY,
+        chunks_vdb,
+        _naive_param(**history_overrides, **first_overrides),
+        cfg,
+        hashing_kv=cache,
     )
     second = await naive_query(
         QUERY, chunks_vdb, _naive_param(**history_overrides), cfg, hashing_kv=cache

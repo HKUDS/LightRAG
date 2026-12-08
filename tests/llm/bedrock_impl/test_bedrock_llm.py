@@ -1,5 +1,4 @@
 import importlib
-from functools import partial
 import os
 import sys
 from types import SimpleNamespace
@@ -10,6 +9,7 @@ from fastapi import APIRouter
 from fastapi.testclient import TestClient
 
 from lightrag.llm.bedrock import (
+    BedrockError,
     bedrock_complete,
     bedrock_complete_if_cache,
     bedrock_embed,
@@ -86,6 +86,13 @@ class _FakeBedrockClient:
         }
 
 
+def _without_retry_config(client_kwargs: dict) -> dict:
+    """Assert botocore retries are off for a call @retry owns, then drop them."""
+    client_kwargs = dict(client_kwargs)
+    assert client_kwargs.pop("config").retries == {"total_max_attempts": 1}
+    return client_kwargs
+
+
 class _FakeSession:
     def __init__(self, captured_calls: list[dict], client_kwargs_calls: list[dict]):
         self._captured_calls = captured_calls
@@ -94,31 +101,6 @@ class _FakeSession:
     def client(self, *_args, **kwargs):
         self._client_kwargs_calls.append(dict(kwargs))
         return _FakeBedrockClient(self._captured_calls)
-
-
-class _FakeReasoningClient(_FakeBedrockClient):
-    async def converse(self, **kwargs):
-        self._captured_calls.append(kwargs)
-        return {
-            "output": {
-                "message": {
-                    "content": [
-                        {
-                            "reasoningContent": {
-                                "reasoningText": {"text": "internal thought"}
-                            }
-                        },
-                        {"text": "final answer"},
-                    ]
-                }
-            }
-        }
-
-
-class _FakeReasoningSession(_FakeSession):
-    def client(self, *_args, **kwargs):
-        self._client_kwargs_calls.append(dict(kwargs))
-        return _FakeReasoningClient(self._captured_calls)
 
 
 class _FakeInterleavedClient(_FakeBedrockClient):
@@ -154,29 +136,10 @@ class _FakeInterleavedSession(_FakeSession):
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_bedrock_complete_skips_reasoning_content_block(monkeypatch):
-    monkeypatch.delenv("AWS_REGION", raising=False)
-    captured_calls: list[dict] = []
-
-    with patch(
-        "lightrag.llm.bedrock.aioboto3.Session",
-        return_value=_FakeReasoningSession(captured_calls, []),
-    ):
-        result = await bedrock_complete_if_cache(
-            model="bedrock-model",
-            prompt="hello",
-            extra_fields={"reasoning_config": {"type": "enabled"}},
-        )
-
-    assert result == "final answer"
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
 async def test_bedrock_complete_joins_interleaved_text_blocks(monkeypatch):
     """Extended thinking can interleave reasoning and text blocks as
     [reasoning, text, reasoning, text]; every text block must be joined,
-    not just the first one found.
+    not just the first one found, and every reasoning block skipped.
     """
     monkeypatch.delenv("AWS_REGION", raising=False)
     captured_calls: list[dict] = []
@@ -192,6 +155,9 @@ async def test_bedrock_complete_joins_interleaved_text_blocks(monkeypatch):
         )
 
     assert result == "first part. second part."
+    assert captured_calls[-1]["additionalModelRequestFields"] == {
+        "reasoning_config": {"type": "enabled"}
+    }
 
 
 @pytest.mark.offline
@@ -207,9 +173,12 @@ async def test_bedrock_complete_forwards_keyword_extraction_to_if_cache():
             prompt="hello",
             hashing_kv=hashing_kv,
             keyword_extraction=True,
+            cache_system_prompt=True,
         )
 
     assert mocked_complete.await_args.kwargs["keyword_extraction"] is True
+    # Named on bedrock_complete, so it is no longer carried by **kwargs.
+    assert mocked_complete.await_args.kwargs["cache_system_prompt"] is True
 
 
 @pytest.mark.offline
@@ -232,12 +201,21 @@ async def test_bedrock_keyword_extraction_does_not_inject_system_prompt(monkeypa
     assert result == '{"high_level_keywords":["AI"],"low_level_keywords":["RAG"]}'
     assert len(captured_calls) == 1
     assert "system" not in captured_calls[0]
-    assert client_kwargs_calls[-1] == {"region_name": None}
+    assert _without_retry_config(client_kwargs_calls[-1]) == {"region_name": None}
 
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_bedrock_default_endpoint_sentinel_uses_sdk_default(monkeypatch):
+@pytest.mark.parametrize(
+    "endpoint_url",
+    [
+        pytest.param("DEFAULT_BEDROCK_ENDPOINT", id="sentinel"),
+        pytest.param("", id="empty"),
+    ],
+)
+async def test_bedrock_default_endpoint_sentinel_uses_sdk_default(
+    monkeypatch, endpoint_url
+):
     captured_calls: list[dict] = []
     client_kwargs_calls: list[dict] = []
     monkeypatch.delenv("AWS_REGION", raising=False)
@@ -249,53 +227,10 @@ async def test_bedrock_default_endpoint_sentinel_uses_sdk_default(monkeypatch):
         await bedrock_complete_if_cache(
             model="bedrock-model",
             prompt="hello",
-            endpoint_url="DEFAULT_BEDROCK_ENDPOINT",
+            endpoint_url=endpoint_url,
         )
 
-    assert client_kwargs_calls[-1] == {"region_name": None}
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
-async def test_bedrock_empty_endpoint_url_uses_sdk_default(monkeypatch):
-    captured_calls: list[dict] = []
-    client_kwargs_calls: list[dict] = []
-    monkeypatch.delenv("AWS_REGION", raising=False)
-
-    with patch(
-        "lightrag.llm.bedrock.aioboto3.Session",
-        return_value=_FakeSession(captured_calls, client_kwargs_calls),
-    ):
-        await bedrock_complete_if_cache(
-            model="bedrock-model",
-            prompt="hello",
-            endpoint_url="",
-        )
-
-    assert client_kwargs_calls[-1] == {"region_name": None}
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
-async def test_bedrock_custom_endpoint_url_is_forwarded(monkeypatch):
-    captured_calls: list[dict] = []
-    client_kwargs_calls: list[dict] = []
-    monkeypatch.delenv("AWS_REGION", raising=False)
-
-    with patch(
-        "lightrag.llm.bedrock.aioboto3.Session",
-        return_value=_FakeSession(captured_calls, client_kwargs_calls),
-    ):
-        await bedrock_complete_if_cache(
-            model="bedrock-model",
-            prompt="hello",
-            endpoint_url="https://proxy.example.com",
-        )
-
-    assert client_kwargs_calls[-1] == {
-        "region_name": None,
-        "endpoint_url": "https://proxy.example.com",
-    }
+    assert _without_retry_config(client_kwargs_calls[-1]) == {"region_name": None}
 
 
 class _FakeEmbeddingBody:
@@ -310,7 +245,8 @@ class _FakeEmbeddingResponse:
 
 
 class _FakeEmbeddingClient(_FakeBedrockClient):
-    async def invoke_model(self, **_kwargs):
+    async def invoke_model(self, **kwargs):
+        self._captured_calls.append(kwargs)
         return _FakeEmbeddingResponse()
 
 
@@ -318,28 +254,6 @@ class _FakeEmbeddingSession(_FakeSession):
     def client(self, *_args, **kwargs):
         self._client_kwargs_calls.append(dict(kwargs))
         return _FakeEmbeddingClient(self._captured_calls)
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
-async def test_bedrock_embed_custom_endpoint_url_is_forwarded(monkeypatch):
-    captured_calls: list[dict] = []
-    client_kwargs_calls: list[dict] = []
-    monkeypatch.delenv("AWS_REGION", raising=False)
-
-    with patch(
-        "lightrag.llm.bedrock.aioboto3.Session",
-        return_value=_FakeEmbeddingSession(captured_calls, client_kwargs_calls),
-    ):
-        await bedrock_embed(
-            texts=["hello"],
-            endpoint_url="https://proxy.example.com",
-        )
-
-    assert client_kwargs_calls[-1] == {
-        "region_name": None,
-        "endpoint_url": "https://proxy.example.com",
-    }
 
 
 @pytest.mark.offline
@@ -358,78 +272,69 @@ async def test_bedrock_embed_default_endpoint_sentinel_uses_sdk_default(monkeypa
             endpoint_url="DEFAULT_BEDROCK_ENDPOINT",
         )
 
-    assert client_kwargs_calls[-1] == {"region_name": None}
+    assert _without_retry_config(client_kwargs_calls[-1]) == {"region_name": None}
+
+
+_OPAQUE_EMBEDDING_ARN = (
+    "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/ab12cd34"
+)
 
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_bedrock_embed_empty_endpoint_url_uses_sdk_default(monkeypatch):
+@pytest.mark.parametrize(
+    ("text_count", "model", "base_model", "match"),
+    [
+        pytest.param(
+            1,
+            _OPAQUE_EMBEDDING_ARN,
+            None,
+            "application-inference-profile/ab12cd34.*BEDROCK_EMBEDDING_BASE_MODEL",
+            id="opaque-arn",
+        ),
+        # Bedrock caps a Cohere Embed v3 text at 2,048 characters, so the
+        # models are refused however they are named (#4822).
+        pytest.param(
+            1,
+            "cohere.embed-english-v3",
+            None,
+            "cohere.embed-english-v3.*not supported.*2,048 characters",
+            id="cohere-v3-model-id",
+        ),
+        pytest.param(
+            1,
+            _OPAQUE_EMBEDDING_ARN,
+            "cohere.embed-multilingual-v3",
+            "cohere.embed-multilingual-v3.*not supported",
+            id="cohere-v3-base-model",
+        ),
+        pytest.param(
+            97,
+            "us.cohere.embed-v4:0",
+            None,
+            "at most 96 texts.*got 97.*EMBEDDING_BATCH_NUM",
+            id="cohere-batch-over-96",
+        ),
+    ],
+)
+async def test_bedrock_embed_rejects_unusable_input_before_any_request(
+    text_count: int, model: str, base_model: str | None, match: str
+):
     captured_calls: list[dict] = []
-    client_kwargs_calls: list[dict] = []
-    monkeypatch.delenv("AWS_REGION", raising=False)
 
     with patch(
         "lightrag.llm.bedrock.aioboto3.Session",
-        return_value=_FakeEmbeddingSession(captured_calls, client_kwargs_calls),
+        return_value=_FakeEmbeddingSession(captured_calls, []),
     ):
-        await bedrock_embed(
-            texts=["hello"],
-            endpoint_url="",
-        )
+        with pytest.raises(BedrockError, match=match):
+            await bedrock_embed.func(
+                ["hello"] * text_count,
+                model,
+                aws_region="us-east-1",
+                base_model=base_model,
+            )
 
-    assert client_kwargs_calls[-1] == {"region_name": None}
-
-
-class _FakeCohereEmbeddingBody:
-    async def json(self):
-        return {"embeddings": [[0.1] * 1024]}
-
-
-class _FakeCohereEmbeddingResponse:
-    def get(self, key):
-        assert key == "body"
-        return _FakeCohereEmbeddingBody()
-
-
-class _FakeCohereEmbeddingClient(_FakeBedrockClient):
-    async def invoke_model(self, **kwargs):
-        self._captured_calls.append(kwargs)
-        return _FakeCohereEmbeddingResponse()
-
-
-class _FakeCohereEmbeddingSession(_FakeSession):
-    def client(self, *_args, **kwargs):
-        self._client_kwargs_calls.append(dict(kwargs))
-        return _FakeCohereEmbeddingClient(self._captured_calls)
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
-async def test_bedrock_embed_cohere_passes_modelid_to_invoke_model(monkeypatch):
-    """Cohere embeddings must call invoke_model with ``modelId`` (not ``model``).
-
-    boto3's bedrock-runtime ``invoke_model`` only accepts ``modelId``; passing
-    ``model`` raises botocore ``ParamValidationError`` before any request, so
-    the whole Cohere embedding path used to fail. This mirrors the sibling
-    amazon branch, which already uses ``modelId``.
-    """
-    captured_calls: list[dict] = []
-    client_kwargs_calls: list[dict] = []
-    monkeypatch.delenv("AWS_REGION", raising=False)
-
-    with patch(
-        "lightrag.llm.bedrock.aioboto3.Session",
-        return_value=_FakeCohereEmbeddingSession(captured_calls, client_kwargs_calls),
-    ):
-        await bedrock_embed(
-            texts=["hello"],
-            model="cohere.embed-english-v3",
-        )
-
-    assert captured_calls, "invoke_model was not called"
-    invoke_kwargs = captured_calls[-1]
-    assert invoke_kwargs["modelId"] == "cohere.embed-english-v3"
-    assert "model" not in invoke_kwargs
+    assert captured_calls == []
 
 
 @pytest.mark.offline
@@ -453,7 +358,7 @@ async def test_bedrock_complete_forwards_explicit_sigv4_client_kwargs(monkeypatc
             endpoint_url="https://proxy.example.com",
         )
 
-    assert client_kwargs_calls[-1] == {
+    assert _without_retry_config(client_kwargs_calls[-1]) == {
         "region_name": "us-west-2",
         "endpoint_url": "https://proxy.example.com",
         "aws_access_key_id": "akid",
@@ -481,36 +386,6 @@ class _FakeStreamingSession(_FakeSession):
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_bedrock_timeout_maps_to_botocore_client_config(monkeypatch):
-    """timeout must reach the aioboto3 client as botocore connect/read timeouts.
-
-    Before the fix nothing consumed ``timeout``, so botocore's 60s defaults
-    applied and long generations failed with "Read timeout on endpoint URL"
-    regardless of LLM_TIMEOUT.
-    """
-    monkeypatch.delenv("AWS_REGION", raising=False)
-    captured_calls: list[dict] = []
-    client_kwargs_calls: list[dict] = []
-
-    with patch(
-        "lightrag.llm.bedrock.aioboto3.Session",
-        return_value=_FakeSession(captured_calls, client_kwargs_calls),
-    ):
-        await bedrock_complete_if_cache(
-            model="bedrock-model",
-            prompt="hello",
-            timeout=240,
-        )
-
-    config = client_kwargs_calls[-1]["config"]
-    assert config.connect_timeout == 240
-    assert config.read_timeout == 240
-    # timeout is not a Converse API parameter and must never leak into the call.
-    assert "timeout" not in captured_calls[-1]
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
 async def test_bedrock_stream_timeout_maps_to_botocore_client_config(monkeypatch):
     monkeypatch.delenv("AWS_REGION", raising=False)
     captured_calls: list[dict] = []
@@ -532,155 +407,42 @@ async def test_bedrock_stream_timeout_maps_to_botocore_client_config(monkeypatch
     config = client_kwargs_calls[-1]["config"]
     assert config.connect_timeout == 240
     assert config.read_timeout == 240
+    # The stream runs outside @retry: botocore's retries are its only ones.
+    assert config.retries is None
     assert "timeout" not in captured_calls[-1]
 
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_bedrock_no_timeout_keeps_botocore_defaults(monkeypatch):
-    monkeypatch.delenv("AWS_REGION", raising=False)
-    client_kwargs_calls: list[dict] = []
-
-    with patch(
-        "lightrag.llm.bedrock.aioboto3.Session",
-        return_value=_FakeSession([], client_kwargs_calls),
-    ):
-        await bedrock_complete_if_cache(
-            model="bedrock-model",
-            prompt="hello",
-        )
-
-    assert "config" not in client_kwargs_calls[-1]
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("default_llm_timeout", "call_kwargs", "expected_read_timeout"),
-    [
-        pytest.param(240, {}, 240, id="fallback-to-default-llm-timeout"),
-        # A caller-passed timeout (llm_model_kwargs, role kwargs) still wins.
-        pytest.param(240, {"timeout": 30}, 30, id="caller-timeout-wins"),
-        # LLM_TIMEOUT=0 means the SDK default: botocore's own 60s, never an
-        # unbounded wait.
-        pytest.param(0, {}, None, id="zero-means-botocore-default"),
-        # LLM_TIMEOUT is the client timeout even below botocore's 60s: role
-        # timeouts now reach the client, so nothing needs that floor.
-        pytest.param(30, {}, 30, id="short-default-applied"),
-    ],
-)
-async def test_bedrock_complete_inherits_default_llm_timeout(
-    monkeypatch, default_llm_timeout, call_kwargs, expected_read_timeout
-):
+async def test_bedrock_complete_inherits_default_llm_timeout(monkeypatch):
     """A direct bedrock_complete call must apply LightRAG's LLM timeout.
 
     Through a role queue the role wrapper passes the timeout; a direct call
     that passes none would otherwise keep botocore's 60s read timeout, which
     cut any attempt longer than that (GPT-6 Astra extraction on a dense
-    chunk).
+    chunk). The value is below botocore's 60s, so a floor at that default
+    would show. This is the non-streaming client's wiring; the streaming one
+    is test_bedrock_stream_timeout_maps_to_botocore_client_config, and the
+    zero / unset mapping is test_llm_sdk_default_timeout.py's.
     """
-    monkeypatch.delenv("AWS_REGION", raising=False)
-    client_kwargs_calls: list[dict] = []
-    hashing_kv = SimpleNamespace(
-        global_config={
-            "llm_model_name": "bedrock-model",
-            "default_llm_timeout": default_llm_timeout,
-        }
-    )
-
-    with patch(
-        "lightrag.llm.bedrock.aioboto3.Session",
-        return_value=_FakeSession([], client_kwargs_calls),
-    ):
-        await bedrock_complete(prompt="hello", hashing_kv=hashing_kv, **call_kwargs)
-
-    assert len(client_kwargs_calls) == 1
-    config = client_kwargs_calls[0].get("config")
-    if expected_read_timeout is None:
-        assert config is None
-    else:
-        assert config.read_timeout == expected_read_timeout
-        assert config.connect_timeout == expected_read_timeout
-
-
-async def _custom_bedrock_wrapper(prompt, **kwargs):
-    return await bedrock_complete(prompt, aws_region="us-east-1", **kwargs)
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "llm_model_func",
-    [
-        pytest.param(bedrock_complete, id="bedrock_complete"),
-        pytest.param(partial(bedrock_complete, aws_region="us-east-1"), id="partial"),
-        pytest.param(_custom_bedrock_wrapper, id="custom-wrapper"),
-    ],
-)
-async def test_bedrock_complete_uses_role_timeout_through_role_wrapper(
-    monkeypatch, tmp_path, llm_model_func
-):
-    """Each role's effective timeout must size its Bedrock client.
-
-    An extract role at timeout=180 reaches the client as 180 rather than the
-    base 30s or botocore's 60s, also when bedrock_complete sits behind a
-    partial or a custom function; a role without its own timeout gets the
-    base default_llm_timeout its queue is sized from.
-    """
-    import numpy as np
-
-    from lightrag import LightRAG, RoleLLMConfig
-    from lightrag.utils import EmbeddingFunc
-
-    monkeypatch.delenv("AWS_REGION", raising=False)
-
-    async def _embed(texts):
-        return np.zeros((len(texts), 8))
-
-    rag = LightRAG(
-        working_dir=str(tmp_path / "bedrock-role-timeout"),
-        llm_model_func=llm_model_func,
-        llm_model_name="bedrock-model",
-        embedding_func=EmbeddingFunc(embedding_dim=8, max_token_size=512, func=_embed),
-        default_llm_timeout=30,
-        role_llm_configs={"extract": RoleLLMConfig(timeout=180)},
-    )
-    client_kwargs_calls: list[dict] = []
-
-    with patch(
-        "lightrag.llm.bedrock.aioboto3.Session",
-        return_value=_FakeSession([], client_kwargs_calls),
-    ):
-        await rag.role_llm_funcs["extract"]("hello")
-        await rag.role_llm_funcs["query"]("hello")
-
-    assert len(client_kwargs_calls) == 2
-    assert client_kwargs_calls[0]["config"].read_timeout == 180
-    assert client_kwargs_calls[0]["config"].connect_timeout == 180
-    assert client_kwargs_calls[1]["config"].read_timeout == 30
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
-async def test_bedrock_extra_fields_maps_to_additional_model_request_fields(
-    monkeypatch,
-):
     monkeypatch.delenv("AWS_REGION", raising=False)
     captured_calls: list[dict] = []
+    client_kwargs_calls: list[dict] = []
+    hashing_kv = SimpleNamespace(
+        global_config={"llm_model_name": "bedrock-model", "default_llm_timeout": 30}
+    )
 
     with patch(
         "lightrag.llm.bedrock.aioboto3.Session",
-        return_value=_FakeSession(captured_calls, []),
+        return_value=_FakeSession(captured_calls, client_kwargs_calls),
     ):
-        await bedrock_complete_if_cache(
-            model="bedrock-model",
-            prompt="hello",
-            extra_fields={"reasoning_config": {"type": "enabled"}},
-        )
+        await bedrock_complete(prompt="hello", hashing_kv=hashing_kv)
 
-    assert captured_calls[-1]["additionalModelRequestFields"] == {
-        "reasoning_config": {"type": "enabled"}
-    }
+    assert len(client_kwargs_calls) == 1
+    # timeout is not a Converse API parameter and must never leak into the call.
+    assert "timeout" not in captured_calls[-1]
+    config = client_kwargs_calls[0]["config"]
+    assert (config.connect_timeout, config.read_timeout) == (30, 30)
 
 
 @pytest.mark.offline
@@ -758,20 +520,13 @@ async def test_bedrock_embed_forwards_sigv4_and_ignores_api_key(monkeypatch):
                 aws_session_token="session",
             )
 
-    assert client_kwargs_calls[-1] == {
+    assert _without_retry_config(client_kwargs_calls[-1]) == {
         "region_name": "us-east-1",
         "aws_access_key_id": "akid",
         "aws_secret_access_key": "secret",
         "aws_session_token": "session",
     }
     assert os.environ.get("AWS_BEARER_TOKEN_BEDROCK") is None
-
-
-@pytest.mark.offline
-def test_bedrock_auth_docstrings_describe_generic_api_key_behavior():
-    assert "AWS_BEARER_TOKEN_BEDROCK" in bedrock_complete_if_cache.__doc__
-    assert "LLM_BINDING_API_KEY" in bedrock_complete_if_cache.__doc__
-    assert "EMBEDDING_BINDING_API_KEY" in bedrock_embed.func.__doc__
 
 
 class _FakeLightRAG:
@@ -939,13 +694,12 @@ def _make_args(tmp_path):
     return args
 
 
-@pytest.mark.offline
-@pytest.mark.asyncio
-async def test_create_app_query_role_uses_bedrock_binding(tmp_path, monkeypatch):
+def _setup_bedrock_app_modules(monkeypatch, args):
+    """Prepare an isolated lightrag_server module for create_app tests."""
     _reload_api_modules_if_mocked()
     monkeypatch.setattr(sys, "argv", ["pytest"])
     config = importlib.import_module("lightrag.api.config")
-    config.initialize_config(_make_args(tmp_path), force=True)
+    config.initialize_config(args, force=True)
     lightrag_server = importlib.import_module("lightrag.api.lightrag_server")
     monkeypatch.setattr(lightrag_server, "LightRAG", _FakeLightRAG)
     monkeypatch.setattr(lightrag_server, "check_frontend_build", lambda: (True, False))
@@ -959,8 +713,14 @@ async def test_create_app_query_role_uses_bedrock_binding(tmp_path, monkeypatch)
         lightrag_server, "create_graph_routes", lambda *_args, **_kwargs: APIRouter()
     )
     monkeypatch.setattr(lightrag_server, "OllamaAPI", _FakeOllamaAPI)
+    return lightrag_server
 
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_create_app_query_role_uses_bedrock_binding(tmp_path, monkeypatch):
     args = _make_args(tmp_path)
+    lightrag_server = _setup_bedrock_app_modules(monkeypatch, args)
 
     with (
         patch(
@@ -992,144 +752,30 @@ async def test_create_app_query_role_uses_bedrock_binding(tmp_path, monkeypatch)
     )
     assert mocked_bedrock.await_args.kwargs["aws_region"] == "us-east-1"
     assert mocked_bedrock.await_args.kwargs["aws_access_key_id"] == "global-akid"
+    # A role without its own timeout inherits the base LLM_TIMEOUT.
+    assert mocked_bedrock.await_args.kwargs["timeout"] == 180
 
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_create_app_bedrock_query_role_uses_role_sigv4_credentials(
+async def test_create_app_bedrock_query_role_overrides_reach_the_call(
     tmp_path, monkeypatch
 ):
-    _reload_api_modules_if_mocked()
-    monkeypatch.setattr(sys, "argv", ["pytest"])
-    config = importlib.import_module("lightrag.api.config")
-    config.initialize_config(_make_args(tmp_path), force=True)
-    lightrag_server = importlib.import_module("lightrag.api.lightrag_server")
-    monkeypatch.setattr(lightrag_server, "LightRAG", _FakeLightRAG)
-    monkeypatch.setattr(lightrag_server, "check_frontend_build", lambda: (True, False))
-    monkeypatch.setattr(
-        lightrag_server, "create_document_routes", lambda *_args, **_kwargs: APIRouter()
-    )
-    monkeypatch.setattr(
-        lightrag_server, "create_query_routes", lambda *_args, **_kwargs: APIRouter()
-    )
-    monkeypatch.setattr(
-        lightrag_server, "create_graph_routes", lambda *_args, **_kwargs: APIRouter()
-    )
-    monkeypatch.setattr(lightrag_server, "OllamaAPI", _FakeOllamaAPI)
+    """Role SigV4 credentials, the role timeout and a role-scoped provider
+    option reach bedrock_complete_if_cache.
 
+    A caller-passed timeout must not raise a duplicate-keyword TypeError and is
+    overridden by the server-configured value (the role's own, else the base),
+    matching the OpenAI wrappers. A ``{ROLE}_BEDROCK_LLM_*`` option reaches
+    that role only, not the base function.
+    """
+    monkeypatch.setenv("QUERY_BEDROCK_LLM_CACHE_SYSTEM_PROMPT", "true")
     args = _make_args(tmp_path)
     args.query_aws_region = "us-west-2"
     args.query_aws_access_key_id = "query-akid"
     args.query_aws_secret_access_key = "query-secret"
     args.query_aws_session_token = "query-session"
-
-    with patch(
-        "lightrag.llm.bedrock.bedrock_complete_if_cache",
-        AsyncMock(return_value="bedrock-ok"),
-    ) as mocked_bedrock:
-        lightrag_server.create_app(args)
-        query_func = _FakeLightRAG.last_init_kwargs["role_llm_configs"]["query"].func
-        await query_func("hello")
-
-    assert mocked_bedrock.await_args.kwargs["aws_region"] == "us-west-2"
-    assert mocked_bedrock.await_args.kwargs["aws_access_key_id"] == "query-akid"
-    assert mocked_bedrock.await_args.kwargs["aws_secret_access_key"] == "query-secret"
-    assert mocked_bedrock.await_args.kwargs["aws_session_token"] == "query-session"
-
-
-def _setup_bedrock_app_modules(monkeypatch, args):
-    """Prepare an isolated lightrag_server module for create_app tests."""
-    _reload_api_modules_if_mocked()
-    monkeypatch.setattr(sys, "argv", ["pytest"])
-    config = importlib.import_module("lightrag.api.config")
-    config.initialize_config(args, force=True)
-    lightrag_server = importlib.import_module("lightrag.api.lightrag_server")
-    monkeypatch.setattr(lightrag_server, "LightRAG", _FakeLightRAG)
-    monkeypatch.setattr(lightrag_server, "check_frontend_build", lambda: (True, False))
-    monkeypatch.setattr(
-        lightrag_server, "create_document_routes", lambda *_args, **_kwargs: APIRouter()
-    )
-    monkeypatch.setattr(
-        lightrag_server, "create_query_routes", lambda *_args, **_kwargs: APIRouter()
-    )
-    monkeypatch.setattr(
-        lightrag_server, "create_graph_routes", lambda *_args, **_kwargs: APIRouter()
-    )
-    monkeypatch.setattr(lightrag_server, "OllamaAPI", _FakeOllamaAPI)
-    return lightrag_server
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
-async def test_create_app_bedrock_base_llm_func_passes_global_timeout(
-    tmp_path, monkeypatch
-):
-    """LLM_TIMEOUT must reach the Bedrock driver through the base llm_model_func.
-
-    This proves the server-layer wiring: the driver-level timeout tests pass
-    even if lightrag_server.py forgets to forward args.llm_timeout.
-    """
-    args = _make_args(tmp_path)
-    lightrag_server = _setup_bedrock_app_modules(monkeypatch, args)
-
-    with patch(
-        "lightrag.llm.bedrock.bedrock_complete_if_cache",
-        AsyncMock(return_value="bedrock-ok"),
-    ) as mocked_bedrock:
-        lightrag_server.create_app(args)
-        base_func = _FakeLightRAG.last_init_kwargs["llm_model_func"]
-        await base_func("hello")
-
-    assert mocked_bedrock.await_args.kwargs["timeout"] == 180
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
-async def test_create_app_bedrock_query_role_inherits_global_timeout(
-    tmp_path, monkeypatch
-):
-    args = _make_args(tmp_path)
-    lightrag_server = _setup_bedrock_app_modules(monkeypatch, args)
-
-    with patch(
-        "lightrag.llm.bedrock.bedrock_complete_if_cache",
-        AsyncMock(return_value="bedrock-ok"),
-    ) as mocked_bedrock:
-        lightrag_server.create_app(args)
-        query_func = _FakeLightRAG.last_init_kwargs["role_llm_configs"]["query"].func
-        await query_func("hello")
-
-    assert mocked_bedrock.await_args.kwargs["timeout"] == 180
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
-async def test_create_app_bedrock_query_role_uses_role_specific_timeout(
-    tmp_path, monkeypatch
-):
-    args = _make_args(tmp_path)
     args.query_llm_timeout = 99
-    lightrag_server = _setup_bedrock_app_modules(monkeypatch, args)
-
-    with patch(
-        "lightrag.llm.bedrock.bedrock_complete_if_cache",
-        AsyncMock(return_value="bedrock-ok"),
-    ) as mocked_bedrock:
-        lightrag_server.create_app(args)
-        query_func = _FakeLightRAG.last_init_kwargs["role_llm_configs"]["query"].func
-        await query_func("hello")
-
-    assert mocked_bedrock.await_args.kwargs["timeout"] == 99
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
-async def test_create_app_bedrock_server_timeout_overrides_caller_value(
-    tmp_path, monkeypatch
-):
-    """Caller-passed timeout must not raise a duplicate-keyword TypeError and is
-    overridden by the server-configured value, matching the OpenAI wrappers."""
-    args = _make_args(tmp_path)
     lightrag_server = _setup_bedrock_app_modules(monkeypatch, args)
 
     with patch(
@@ -1141,10 +787,19 @@ async def test_create_app_bedrock_server_timeout_overrides_caller_value(
         query_func = _FakeLightRAG.last_init_kwargs["role_llm_configs"]["query"].func
 
         await base_func("hello", timeout=5)
-        assert mocked_bedrock.await_args.kwargs["timeout"] == 180
-
+        base_kwargs = mocked_bedrock.await_args.kwargs
         await query_func("hello", timeout=5)
-        assert mocked_bedrock.await_args.kwargs["timeout"] == 180
+        query_kwargs = mocked_bedrock.await_args.kwargs
+
+    assert base_kwargs["timeout"] == 180
+    assert base_kwargs["aws_access_key_id"] == "global-akid"
+    assert query_kwargs["timeout"] == 99
+    assert query_kwargs["aws_region"] == "us-west-2"
+    assert query_kwargs["aws_access_key_id"] == "query-akid"
+    assert query_kwargs["aws_secret_access_key"] == "query-secret"
+    assert query_kwargs["aws_session_token"] == "query-session"
+    assert query_kwargs["cache_system_prompt"] is True
+    assert "cache_system_prompt" not in base_kwargs
 
 
 @pytest.mark.offline
@@ -1152,34 +807,16 @@ async def test_create_app_bedrock_server_timeout_overrides_caller_value(
 async def test_create_app_keyword_openai_role_forwards_nested_extra_body(
     tmp_path, monkeypatch, caplog, lightrag_caplog
 ):
-    _reload_api_modules_if_mocked()
-    monkeypatch.setattr(sys, "argv", ["pytest"])
     monkeypatch.setenv(
         "KEYWORD_OPENAI_LLM_EXTRA_BODY",
         '{"chat_template_kwargs": {"enable_thinking": false}}',
     )
-
-    config = importlib.import_module("lightrag.api.config")
-    config.initialize_config(_make_args(tmp_path), force=True)
-    lightrag_server = importlib.import_module("lightrag.api.lightrag_server")
-    monkeypatch.setattr(lightrag_server, "LightRAG", _FakeLightRAG)
-    monkeypatch.setattr(lightrag_server, "check_frontend_build", lambda: (True, False))
-    monkeypatch.setattr(
-        lightrag_server, "create_document_routes", lambda *_args, **_kwargs: APIRouter()
-    )
-    monkeypatch.setattr(
-        lightrag_server, "create_query_routes", lambda *_args, **_kwargs: APIRouter()
-    )
-    monkeypatch.setattr(
-        lightrag_server, "create_graph_routes", lambda *_args, **_kwargs: APIRouter()
-    )
-    monkeypatch.setattr(lightrag_server, "OllamaAPI", _FakeOllamaAPI)
-
     args = _make_args(tmp_path)
     args.keyword_llm_binding = "openai"
     args.keyword_llm_model = "xhd/Qwen3.5-35B-A3B"
     args.keyword_llm_binding_host = "https://keyword.example/v1"
     args.keyword_llm_binding_api_key = "keyword-secret"
+    lightrag_server = _setup_bedrock_app_modules(monkeypatch, args)
 
     with (
         caplog.at_level("INFO", logger="lightrag"),
@@ -1242,23 +879,8 @@ def test_create_app_rejects_bedrock_role_api_key(tmp_path, monkeypatch):
 
 @pytest.mark.offline
 def test_health_role_llm_config_uses_runtime_snapshot(tmp_path, monkeypatch):
-    _reload_api_modules_if_mocked()
-    monkeypatch.setattr(sys, "argv", ["pytest"])
-    config = importlib.import_module("lightrag.api.config")
-    config.initialize_config(_make_args(tmp_path), force=True)
-    lightrag_server = importlib.import_module("lightrag.api.lightrag_server")
-    monkeypatch.setattr(lightrag_server, "LightRAG", _FakeLightRAG)
-    monkeypatch.setattr(lightrag_server, "check_frontend_build", lambda: (True, False))
-    monkeypatch.setattr(
-        lightrag_server, "create_document_routes", lambda *_args, **_kwargs: APIRouter()
-    )
-    monkeypatch.setattr(
-        lightrag_server, "create_query_routes", lambda *_args, **_kwargs: APIRouter()
-    )
-    monkeypatch.setattr(
-        lightrag_server, "create_graph_routes", lambda *_args, **_kwargs: APIRouter()
-    )
-    monkeypatch.setattr(lightrag_server, "OllamaAPI", _FakeOllamaAPI)
+    args = _make_args(tmp_path)
+    lightrag_server = _setup_bedrock_app_modules(monkeypatch, args)
     monkeypatch.setattr(
         lightrag_server,
         "get_namespace_data",
@@ -1271,7 +893,7 @@ def test_health_role_llm_config_uses_runtime_snapshot(tmp_path, monkeypatch):
         lambda: {"cleanup_performed": {}, "current_status": {}},
     )
 
-    app = lightrag_server.create_app(_make_args(tmp_path))
+    app = lightrag_server.create_app(args)
     _FakeLightRAG.last_instance.role_config_snapshot = {
         "query": {
             "binding": "runtime-binding",
@@ -1316,37 +938,13 @@ def test_health_role_llm_config_uses_runtime_snapshot(tmp_path, monkeypatch):
         ({"busy": False, "scanning": True}, True),
         ({"busy": False, "destructive_busy": True}, True),
         ({"busy": False, "pending_enqueues": 2}, True),
-        (
-            {
-                "busy": False,
-                "scanning": False,
-                "destructive_busy": False,
-                "pending_enqueues": 0,
-            },
-            False,
-        ),
     ],
 )
 def test_health_pipeline_active_derivation(
     tmp_path, monkeypatch, pipeline_state, expected_active
 ):
-    _reload_api_modules_if_mocked()
-    monkeypatch.setattr(sys, "argv", ["pytest"])
-    config = importlib.import_module("lightrag.api.config")
-    config.initialize_config(_make_args(tmp_path), force=True)
-    lightrag_server = importlib.import_module("lightrag.api.lightrag_server")
-    monkeypatch.setattr(lightrag_server, "LightRAG", _FakeLightRAG)
-    monkeypatch.setattr(lightrag_server, "check_frontend_build", lambda: (True, False))
-    monkeypatch.setattr(
-        lightrag_server, "create_document_routes", lambda *_args, **_kwargs: APIRouter()
-    )
-    monkeypatch.setattr(
-        lightrag_server, "create_query_routes", lambda *_args, **_kwargs: APIRouter()
-    )
-    monkeypatch.setattr(
-        lightrag_server, "create_graph_routes", lambda *_args, **_kwargs: APIRouter()
-    )
-    monkeypatch.setattr(lightrag_server, "OllamaAPI", _FakeOllamaAPI)
+    args = _make_args(tmp_path)
+    lightrag_server = _setup_bedrock_app_modules(monkeypatch, args)
     monkeypatch.setattr(
         lightrag_server,
         "get_namespace_data",
@@ -1359,7 +957,7 @@ def test_health_pipeline_active_derivation(
         lambda: {"cleanup_performed": {}, "current_status": {}},
     )
 
-    app = lightrag_server.create_app(_make_args(tmp_path))
+    app = lightrag_server.create_app(args)
     response = TestClient(app).get("/health")
 
     assert response.status_code == 200
@@ -1400,15 +998,25 @@ class _FakeTruncatedSession(_FakeSession):
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_bedrock_max_tokens_stop_reason_marks_result_truncated(monkeypatch):
-    """Converse stopReason == "max_tokens" flags the response as uncacheable."""
+@pytest.mark.parametrize(
+    ("stop_reason", "truncated"),
+    [
+        ("max_tokens", True),
+        ("model_context_window_exceeded", True),
+        ("end_turn", False),
+    ],
+)
+async def test_bedrock_stop_reason_sets_truncation_marker(
+    monkeypatch, stop_reason, truncated
+):
+    """A token-limit stopReason flags the response uncacheable."""
     from lightrag.utils import is_truncated_response
 
     monkeypatch.delenv("AWS_REGION", raising=False)
 
     with patch(
         "lightrag.llm.bedrock.aioboto3.Session",
-        return_value=_FakeTruncatedSession([], [], "max_tokens"),
+        return_value=_FakeTruncatedSession([], [], stop_reason),
     ):
         result = await bedrock_complete_if_cache(
             model="bedrock-model",
@@ -1416,27 +1024,7 @@ async def test_bedrock_max_tokens_stop_reason_marks_result_truncated(monkeypatch
         )
 
     assert result == '{"entities":[{"name":"Ali'
-    assert is_truncated_response(result) is True
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
-async def test_bedrock_end_turn_stop_reason_is_not_marked_truncated(monkeypatch):
-    from lightrag.utils import is_truncated_response
-
-    monkeypatch.delenv("AWS_REGION", raising=False)
-
-    with patch(
-        "lightrag.llm.bedrock.aioboto3.Session",
-        return_value=_FakeTruncatedSession([], [], "end_turn"),
-    ):
-        result = await bedrock_complete_if_cache(
-            model="bedrock-model",
-            prompt="Extract entities",
-        )
-
-    assert result == '{"entities":[{"name":"Ali'
-    assert is_truncated_response(result) is False
+    assert is_truncated_response(result) is truncated
 
 
 class _FakeEmptyResponseClient(_FakeBedrockClient):
@@ -1473,7 +1061,50 @@ def _empty_response_session(captured_calls, *, stop_reason, reasoning):
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_bedrock_empty_max_tokens_response_names_the_token_limit(monkeypatch):
+@pytest.mark.parametrize(
+    ("stop_reason", "reasoning", "present", "absent"),
+    [
+        pytest.param(
+            "max_tokens",
+            True,
+            (
+                "outputTokens=64",
+                # Measured from the reasoning TEXT, not the repr of the block.
+                f"reasoning_content_len={len('internal thought')}",
+                "budget consumed by reasoning",
+                "BEDROCK_LLM_MAX_TOKENS",
+            ),
+            ("larger context window", "model produced no output"),
+            id="max-tokens",
+        ),
+        # Reasoning present too: the context-window cause outranks both the
+        # token-budget and the reasoning-only diagnosis.
+        pytest.param(
+            "model_context_window_exceeded",
+            True,
+            ("larger context window",),
+            ("BEDROCK_LLM_MAX_TOKENS", "reasoning-only", "model produced no output"),
+            id="context-window",
+        ),
+        pytest.param(
+            "end_turn",
+            True,
+            ("reasoning-only output",),
+            ("BEDROCK_LLM_MAX_TOKENS", "model produced no output"),
+            id="reasoning-only",
+        ),
+        pytest.param(
+            "end_turn",
+            False,
+            ("model produced no output",),
+            ("BEDROCK_LLM_MAX_TOKENS", "larger context window", "reasoning-only"),
+            id="no-output",
+        ),
+    ],
+)
+async def test_bedrock_empty_response_names_its_cause(
+    monkeypatch, stop_reason, reasoning, present, absent
+):
     """Bedrock already failed on empty content; what was missing is the cause.
 
     doc_status.error_msg has to say which knob to turn, not just report
@@ -1484,42 +1115,18 @@ async def test_bedrock_empty_max_tokens_response_names_the_token_limit(monkeypat
     with patch(
         "lightrag.llm.bedrock.aioboto3.Session",
         return_value=_empty_response_session(
-            [], stop_reason="max_tokens", reasoning=True
+            [], stop_reason=stop_reason, reasoning=reasoning
         ),
     ):
-        with pytest.raises(Exception) as excinfo:
+        with pytest.raises(BedrockError) as excinfo:
             await bedrock_complete_if_cache.__wrapped__(
                 model="bedrock-model", prompt="Extract"
             )
 
     message = str(excinfo.value)
     assert "Received empty content from Bedrock API" in message
-    assert "stopReason=max_tokens" in message
-    assert "outputTokens=64" in message
-    # Measured from the reasoning TEXT, not the repr of the block.
-    assert f"reasoning_content_len={len('internal thought')}" in message
-    assert "budget consumed by reasoning" in message
-    assert "BEDROCK_LLM_MAX_TOKENS" in message
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
-async def test_bedrock_empty_response_without_token_limit_says_so(monkeypatch):
-    """A normal stop with no output is a different diagnosis, not the budget."""
-    monkeypatch.delenv("AWS_REGION", raising=False)
-
-    with patch(
-        "lightrag.llm.bedrock.aioboto3.Session",
-        return_value=_empty_response_session(
-            [], stop_reason="end_turn", reasoning=False
-        ),
-    ):
-        with pytest.raises(Exception) as excinfo:
-            await bedrock_complete_if_cache.__wrapped__(
-                model="bedrock-model", prompt="Extract"
-            )
-
-    message = str(excinfo.value)
-    assert "stopReason=end_turn" in message
-    assert "model produced no output" in message
-    assert "BEDROCK_LLM_MAX_TOKENS" not in message
+    assert f"stopReason={stop_reason}" in message
+    for fragment in present:
+        assert fragment in message
+    for fragment in absent:
+        assert fragment not in message

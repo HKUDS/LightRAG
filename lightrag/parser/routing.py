@@ -380,12 +380,14 @@ def slim_chunk_options(
 
 
 def _env_optional_str(key: str) -> str | None:
-    """Return the env value as a string, collapsing empty / 'None' to None."""
+    """Return the env value as a string, collapsing empty / 'None' to None.
+
+    A whitespace-only value is returned as is: it is a separator such as
+    ``"\\n\\n"`` (written ``CHUNK_F_SPLIT_BY_CHARACTER="\\n\\n"`` in ``.env``),
+    not a blank slot. An unquoted blank slot reaches the process as ``""``.
+    """
     raw = os.getenv(key)
-    if raw is None:
-        return None
-    stripped = raw.strip()
-    if not stripped or stripped.lower() == "none":
+    if not raw or raw.strip().lower() == "none":
         return None
     return raw
 
@@ -548,7 +550,19 @@ def _env_bool(key: str, default: bool = False) -> bool:
     raw = os.getenv(key)
     if raw is None:
         return default
-    return raw.strip().lower() in ("1", "true", "yes", "on", "t", "y")
+    if not raw.strip():
+        return False
+    parsed = _parse_bool(raw)
+    if parsed is not None:
+        return parsed
+    logger.warning(
+        "Environment variable %s=%r is not a recognized boolean "
+        "(expected one of 1/true/yes/on/t/y/0/false/no/off/f/n), using default %r",
+        key,
+        raw,
+        default,
+    )
+    return default
 
 
 def default_chunker_config() -> dict[str, Any]:

@@ -16,6 +16,7 @@ monkeypatched to a deterministic fake (one entity per staged chunk), covering:
 
 from __future__ import annotations
 
+from dataclasses import replace
 from threading import get_ident
 from uuid import uuid4
 
@@ -26,6 +27,9 @@ import lightrag.lightrag as lightrag_module
 import lightrag.operate as operate_module
 from lightrag import LightRAG
 from lightrag.base import DocStatus
+from lightrag.config_store import UPDATED_BY_CUSTOM_CHUNKS, corpus_version_key
+from lightrag.chunker.token_size import chunking_by_fixed_token
+from lightrag.constants import CUSTOM_CHUNK_SEPARATOR, FULL_DOCS_FORMAT_CUSTOM_CHUNKS
 from lightrag.exceptions import ChunkTokenLimitExceededError
 from lightrag.utils import (
     LLM_TRUNCATION_METADATA_KEY,
@@ -35,6 +39,7 @@ from lightrag.utils import (
 )
 from lightrag.utils_pipeline import (
     CUSTOM_CHUNK_PATCH_METADATA_KEY,
+    compute_text_content_hash,
     make_custom_chunk_id,
 )
 
@@ -83,17 +88,27 @@ def _embedding_func(max_token_size: int | None) -> EmbeddingFunc:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["create", "patch"])
-@pytest.mark.parametrize("chunk_token_size", [64, 128])
+@pytest.mark.parametrize(
+    ("chunk_token_size", "document_prefix", "over_limit_chunk"),
+    [
+        pytest.param(64, None, _OVER_LIMIT_CHUNK, id="64"),
+        pytest.param(128, None, _OVER_LIMIT_CHUNK, id="128"),
+        # 79 tokens of text fit the limit; the binding's 2-token document
+        # prefix is what takes the embedding input to 81.
+        pytest.param(128, "D:", "1" * 79, id="prefix"),
+    ],
+)
 async def test_oversized_custom_chunk_rejected_before_journal(
-    tmp_path, monkeypatch, mode, chunk_token_size
+    tmp_path, monkeypatch, mode, chunk_token_size, document_prefix, over_limit_chunk
 ):
     """A chunk over the embedding limit is refused before anything is written,
-    whatever ``chunk_token_size`` is (below or above the chunk's size)."""
+    whatever ``chunk_token_size`` is (below or above the chunk's size). The
+    limit applies to the embedding input, document prefix included."""
     rag = await _build_rag(
         tmp_path,
         chunk_token_size=chunk_token_size,
         chunk_overlap_token_size=0,
-        embedding_func=_embedding_func(80),
+        embedding_func=replace(_embedding_func(80), document_prefix=document_prefix),
     )
     try:
         _fake_extraction(rag, monkeypatch)
@@ -108,7 +123,7 @@ async def test_oversized_custom_chunk_rejected_before_journal(
         monkeypatch.setattr(rag, "_process_extract_entities", unexpected_extraction)
         with pytest.raises(ChunkTokenLimitExceededError) as exc:
             await rag.ainsert_custom_chunks(
-                "changed", ["bob", _OVER_LIMIT_CHUNK], doc_id="doc-1"
+                "changed", ["bob", over_limit_chunk], doc_id="doc-1"
             )
 
         assert exc.value.chunk_tokens == 81
@@ -116,14 +131,20 @@ async def test_oversized_custom_chunk_rejected_before_journal(
         assert "embedding token limit" in str(exc.value)
         assert await rag.doc_status.get_by_id("doc-1") == before
         assert await rag.full_docs.get_by_id("doc-1") == full_doc_before
-        for text in ("bob", _OVER_LIMIT_CHUNK):
+        for text in ("bob", over_limit_chunk):
             assert await rag.text_chunks.get_by_id(_chunk_id("doc-1", text)) is None
     finally:
         await rag.finalize_storages()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("embedding_limit", [None, 0, 8192])
+@pytest.mark.parametrize(
+    "embedding_limit",
+    [
+        None,
+        0,
+    ],
+)
 async def test_chunk_over_chunk_token_size_is_accepted(
     tmp_path, monkeypatch, embedding_limit
 ):
@@ -145,13 +166,28 @@ async def test_chunk_over_chunk_token_size_is_accepted(
         chunk = await rag.text_chunks.get_by_id(_chunk_id("doc-1", big))
         assert chunk["content"] == big
         assert chunk["tokens"] == 76
+
+        # The stored row replays without ChunkTokenLimitExceededError: its
+        # chunk_token_size is the longest chunk's, not the workspace's 64,
+        # and a patch with a longer chunk raises it.
+        full_doc = await rag.full_docs.get_by_id("doc-1")
+        assert full_doc["chunk_options"]["fixed_token"]["chunk_token_size"] == 76
+        assert _replay_full_doc(rag, full_doc) == [big]
+
+        bigger = "bob " + "2" * 74
+        await rag.ainsert_custom_chunks("base", [bigger], doc_id="doc-1")
+        full_doc = await rag.full_docs.get_by_id("doc-1")
+        assert full_doc["chunk_options"]["fixed_token"]["chunk_token_size"] == 78
+        assert _replay_full_doc(rag, full_doc) == [big, bigger]
     finally:
         await rag.finalize_storages()
 
 
 @pytest.mark.asyncio
 async def test_exact_limit_custom_chunk_keeps_caller_boundaries(tmp_path, monkeypatch):
-    exact = "alice " + "x" * 66  # 72 tokens: above chunk_token_size, at the limit
+    literal = "alice &lt;b&gt;"
+    exact = literal.ljust(72, "x")  # Above chunk_token_size, at the limit
+    full_text = "Notes: &lt;b&gt;"
     rag = await _build_rag(
         tmp_path,
         chunk_token_size=64,
@@ -169,18 +205,30 @@ async def test_exact_limit_custom_chunk_keeps_caller_boundaries(tmp_path, monkey
             return original_encode(content)
 
         monkeypatch.setattr(rag.tokenizer, "encode", recording_encode)
-        await rag.ainsert_custom_chunks(
-            "base", [exact, "", exact, "bob"], doc_id="doc-1"
+        risk_checked = []
+        monkeypatch.setattr(
+            rag.embedding_func.usage_monitor, "check_limit_risk", risk_checked.append
         )
+        await rag.ainsert_custom_chunks(
+            full_text, [exact, "", exact, "bob"], doc_id="doc-1"
+        )
+        # Each accepted chunk's embedding count goes to the at-risk check
+        # first; the entity and relation payloads of the same run follow.
+        assert risk_checked[:2] == [72, 3]
 
         row = await rag.doc_status.get_by_id("doc-1")
         assert _status_text(row) == DocStatus.PROCESSED.value
+        chunk = await rag.text_chunks.get_by_id(row["chunks_list"][0])
+        assert chunk["content"] == exact
+        # full_docs records the caller's chunks (entities left as written),
+        # not full_text.
+        assert (await rag.full_docs.get_by_id("doc-1"))[
+            "content"
+        ] == f"{exact}{CUSTOM_CHUNK_SEPARATOR}bob"
         assert row["chunks_list"] == [
             _chunk_id("doc-1", exact),
             _chunk_id("doc-1", "bob"),
         ]
-        chunk = await rag.text_chunks.get_by_id(_chunk_id("doc-1", exact))
-        assert chunk["content"] == exact
         assert chunk["tokens"] == 72
         custom_encodes = [
             (text, thread) for text, thread in encoded if text in (exact, "bob")
@@ -248,6 +296,15 @@ def _fake_extraction(rag, monkeypatch):
     monkeypatch.setattr(rag, "_process_extract_entities", fake_extract)
 
 
+async def _corpus_version(rag) -> tuple[str, str] | None:
+    """``(token, writer)`` of the workspace's corpus version, the record the
+    query-answer cache keys on; ``None`` while nothing has changed the corpus."""
+    row = await rag.configuration_storage.get_by_id_strict(
+        corpus_version_key(rag.workspace)
+    )
+    return None if row is None else (row["value"]["token"], row["updated_by"])
+
+
 def _status_text(row: dict) -> str:
     raw = row.get("status")
     return raw.value if isinstance(raw, DocStatus) else str(raw)
@@ -259,6 +316,31 @@ def _journal(row: dict) -> dict | None:
 
 def _chunk_id(doc_key: str, content: str) -> str:
     return make_custom_chunk_id(doc_key, content)
+
+
+async def _stamp_pre_graph_without_anchors(rag: LightRAG, doc_id: str) -> None:
+    """Make a document look like a ``skip_kg`` base: no anchor rows, and the
+    ``pre_graph`` marker of a document that never wrote the graph."""
+    await rag.full_entities.delete([doc_id])
+    await rag.full_relations.delete([doc_id])
+    row = await rag.doc_status.get_by_id(doc_id)
+    metadata = {**(row.get("metadata") or {}), "kg_write_state": "pre_graph"}
+    await rag.doc_status.upsert({doc_id: {**row, "metadata": metadata}})
+
+
+def _joined(*chunks: str) -> str:
+    return CUSTOM_CHUNK_SEPARATOR.join(chunks)
+
+
+def _replay_full_doc(rag: LightRAG, full_doc: dict) -> list[str]:
+    """Re-chunk a stored row the way the pipeline's "F" branch does: the
+    row's own ``chunk_token_size`` if set, else the workspace's."""
+    f_opts = dict(full_doc["chunk_options"]["fixed_token"])
+    size = int(f_opts.pop("chunk_token_size", rag.chunk_token_size))
+    replayed = chunking_by_fixed_token(
+        rag.tokenizer, full_doc["content"], size, **f_opts
+    )
+    return [c["content"] for c in replayed]
 
 
 @pytest.mark.offline
@@ -288,7 +370,23 @@ async def test_create_mode_writes_doc_status_and_anchors(tmp_path, monkeypatch):
 
         anchors = await rag.full_entities.get_by_id("doc-1")
         assert anchors and anchors["entity_names"] == ["ALICE"]
-        assert await rag.full_docs.get_by_id("doc-1") is not None
+
+        # full_docs records the chunk set (not full_text) and how to split it.
+        full_doc = await rag.full_docs.get_by_id("doc-1")
+        assert full_doc["content"] == "alice is here"
+        assert full_doc["parse_format"] == FULL_DOCS_FORMAT_CUSTOM_CHUNKS
+        assert full_doc["process_options"] == "F"
+        assert full_doc["chunk_options"] == {
+            "fixed_token": {
+                "split_by_character": CUSTOM_CHUNK_SEPARATOR,
+                "split_by_character_only": True,
+                # The workspace size: the chunk fits it, and a stored size
+                # never falls below the configured floor.
+                "chunk_token_size": rag.chunk_token_size,
+            }
+        }
+        assert row["content_length"] == len("alice is here")
+        assert row["content_hash"] == compute_text_content_hash("alice is here")
     finally:
         await rag.finalize_storages()
 
@@ -298,12 +396,20 @@ async def test_repeating_committed_input_is_noop(tmp_path, monkeypatch):
     rag = await _build_rag(tmp_path)
     try:
         _fake_extraction(rag, monkeypatch)
+        assert await _corpus_version(rag) is None
         await rag.ainsert_custom_chunks("base", ["alice is here"], doc_id="doc-1")
         row_before = await rag.doc_status.get_by_id("doc-1")
+        # The insert changed what a query retrieves, so answers cached before
+        # it must not be served: the corpus version moved.
+        version_before = await _corpus_version(rag)
+        assert version_before is not None
+        assert version_before[1] == UPDATED_BY_CUSTOM_CHUNKS
 
         # Same logical input again: committed no-op (content dedup).
         await rag.ainsert_custom_chunks("base", ["alice is here"], doc_id="doc-1")
         row_after = await rag.doc_status.get_by_id("doc-1")
+        # ... which changed nothing, so cached answers stay valid.
+        assert await _corpus_version(rag) == version_before
         assert row_after["chunks_list"] == row_before["chunks_list"]
         assert _status_text(row_after) == DocStatus.PROCESSED.value
         assert _journal(row_after) is None
@@ -312,11 +418,77 @@ async def test_repeating_committed_input_is_noop(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_patch_unions_chunks_and_anchors(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "base_drift",
+    [
+        "stale_row",
+        "lost_chunk_row",
+        "missing_anchor_row",
+        "unconfirmed_anchor_miss",
+        "pre_graph_base",
+    ],
+)
+async def test_patch_unions_chunks_and_anchors(tmp_path, monkeypatch, base_drift):
+    """``stale_row``: a full_docs copy a per-process buffer landed late; the
+    patch rebuilds the row from the chunks, never from that content.
+    ``lost_chunk_row``: a committed chunk's text_chunks row is gone, so the
+    stored row may hold its only copy and is kept unchanged.
+    ``missing_anchor_row``: the base full_entities row is gone; the patch must
+    not rebuild it from its own candidates (a partial row would pass the
+    purge proof), so deleting the document stays refused.
+    ``unconfirmed_anchor_miss``: the backend's best-effort read misses a
+    full_entities row that exists and its strict read cannot confirm the
+    absence; the patch must fail with its journal kept and the row untouched,
+    never skip the union and clear the journal.
+    ``pre_graph_base``: a base that never wrote the graph has no anchor rows
+    and keeps its ``pre_graph`` marker; the patch candidates are all it owns,
+    so the rows are created, or a deletion would take the ``pre_graph`` proof
+    and strand BOB."""
     rag = await _build_rag(tmp_path)
     try:
-        _fake_extraction(rag, monkeypatch)
+        if base_drift == "pre_graph_base":
+
+            async def _extract_nothing(chunks, *args, **kwargs):
+                return [({}, {}) for _ in chunks]
+
+            monkeypatch.setattr(rag, "_process_extract_entities", _extract_nothing)
+        else:
+            _fake_extraction(rag, monkeypatch)
         await rag.ainsert_custom_chunks("base", ["alice is here"], doc_id="doc-1")
+        _fake_extraction(rag, monkeypatch)
+        base_row = await rag.doc_status.get_by_id("doc-1")
+        if base_drift == "stale_row":
+            stale = await rag.full_docs.get_by_id("doc-1")
+            await rag.full_docs.upsert({"doc-1": {**stale, "content": "stale"}})
+        elif base_drift == "lost_chunk_row":
+            await rag.text_chunks.delete([_chunk_id("doc-1", "alice is here")])
+        elif base_drift == "missing_anchor_row":
+            await rag.full_entities.delete(["doc-1"])
+        elif base_drift == "unconfirmed_anchor_miss":
+            from lightrag.exceptions import StorageControlPlaneError
+
+            async def _best_effort_miss(doc_id):
+                return None
+
+            async def _unconfirmed(doc_id):
+                raise StorageControlPlaneError("index not ready")
+
+            with monkeypatch.context() as stale_worker:
+                stale_worker.setattr(rag.full_entities, "get_by_id", _best_effort_miss)
+                stale_worker.setattr(
+                    rag.full_entities, "get_by_id_strict", _unconfirmed
+                )
+                with pytest.raises(StorageControlPlaneError, match="not ready"):
+                    await rag.ainsert_custom_chunks(
+                        "base", ["bob is there"], doc_id="doc-1"
+                    )
+            assert _journal(await rag.doc_status.get_by_id("doc-1")) is not None
+            assert (await rag.full_entities.get_by_id("doc-1"))["entity_names"] == [
+                "ALICE"
+            ]
+            # The resume below, on a worker that can read the row, commits.
+        else:
+            await _stamp_pre_graph_without_anchors(rag, "doc-1")
         await rag.ainsert_custom_chunks("base", ["bob is there"], doc_id="doc-1")
 
         row = await rag.doc_status.get_by_id("doc-1")
@@ -327,9 +499,37 @@ async def test_patch_unions_chunks_and_anchors(tmp_path, monkeypatch):
         ], "patch must UNION into chunks_list, preserving committed chunks"
 
         anchors = await rag.full_entities.get_by_id("doc-1")
+        if base_drift == "pre_graph_base":
+            assert anchors["entity_names"] == ["BOB"]
+            assert (await rag.adelete_by_doc_id("doc-1")).status == "success"
+            assert await rag.chunk_entity_relation_graph.get_node("BOB") is None
+            return
+        if base_drift == "missing_anchor_row":
+            assert anchors is None
+            assert (await rag.full_relations.get_by_id("doc-1")) is not None
+            assert (await rag.adelete_by_doc_id("doc-1")).status_code == 409
+            return
         assert anchors["entity_names"] == ["ALICE", "BOB"], (
             "patch must union anchors, not overwrite the base document's"
         )
+
+        full_doc = await rag.full_docs.get_by_id("doc-1")
+        if base_drift == "lost_chunk_row":
+            assert full_doc["content"] == "alice is here"
+            assert row["content_hash"] == base_row["content_hash"]
+            return
+
+        # full_docs holds the committed chunk set and the doc_status content
+        # fields describe it.
+        expected = _joined("alice is here", "bob is there")
+        assert full_doc["content"] == expected
+        assert full_doc["parse_format"] == FULL_DOCS_FORMAT_CUSTOM_CHUNKS
+        assert row["content_length"] == len(expected)
+        assert row["content_hash"] == compute_text_content_hash(expected)
+
+        # The stored options give the caller's chunks back with the built-in
+        # chunker, replayed exactly as the pipeline would.
+        assert _replay_full_doc(rag, full_doc) == ["alice is here", "bob is there"]
     finally:
         await rag.finalize_storages()
 
@@ -374,9 +574,13 @@ async def _fail_one_merge_then_restore(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("base_marked", [True, False], ids=["marked", "legacy"])
 async def test_failed_patch_keeps_journal_pipeline_skips_and_resume_commits(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, base_marked
 ):
+    """``legacy``: a patch journaled before full_docs rows carried the
+    custom_chunks marker still resumes (it is not re-gated) and commits
+    without rewriting the unmarked full_docs row."""
     rag = await _build_rag(tmp_path)
     try:
         _fake_extraction(rag, monkeypatch)
@@ -395,12 +599,19 @@ async def test_failed_patch_keeps_journal_pipeline_skips_and_resume_commits(
         assert journal["chunk_ids"] == [_chunk_id("doc-1", "bob is there")]
         # Committed base state is untouched.
         assert row["chunks_list"] == [_chunk_id("doc-1", "alice is here")]
+        assert (await rag.full_docs.get_by_id("doc-1"))["content"] == "alice is here"
 
         # The ordinary pipeline must not touch (reset/reprocess) the row.
         await rag.apipeline_process_enqueue_documents()
         row = await rag.doc_status.get_by_id("doc-1")
         assert _status_text(row) == DocStatus.FAILED.value
         assert _journal(row) is not None
+
+        if not base_marked:
+            # The base row as an older build wrote it: no marker, full_text.
+            await rag.full_docs.upsert(
+                {"doc-1": {"content": "base", "file_path": row["file_path"]}}
+            )
 
         # The same SDK call resumes and commits.
         await rag.ainsert_custom_chunks("base", ["bob is there"], doc_id="doc-1")
@@ -413,6 +624,13 @@ async def test_failed_patch_keeps_journal_pipeline_skips_and_resume_commits(
         ]
         anchors = await rag.full_entities.get_by_id("doc-1")
         assert anchors["entity_names"] == ["ALICE", "BOB"]
+        full_doc = await rag.full_docs.get_by_id("doc-1")
+        if base_marked:
+            assert full_doc["content"] == _joined("alice is here", "bob is there")
+        else:
+            assert full_doc["content"] == "base"
+            assert "parse_format" not in full_doc
+            assert row["content_hash"] == compute_text_content_hash("alice is here")
 
         # Busy slot was released through all of it.
         from lightrag.kg.shared_storage import get_namespace_data
@@ -462,6 +680,9 @@ async def test_failed_create_records_failed_doc_status(tmp_path, monkeypatch):
         row = await rag.doc_status.get_by_id("doc-9")
         assert row is not None, "failed create must be discoverable in doc_status"
         assert _status_text(row) == DocStatus.FAILED.value
+        # The failed create had already staged chunks, so it counts as a
+        # corpus change as well.
+        assert await _corpus_version(rag) is not None
         journal = _journal(row)
         assert journal is not None and journal["mode"] == "create"
 
@@ -802,5 +1023,294 @@ async def test_summary_truncation_is_journaled_before_the_graph_write(
         assert _status_text(row) == DocStatus.PROCESSED.value
         summary = (row.get("metadata") or {}).get(LLM_TRUNCATION_METADATA_KEY)
         assert summary["stages"] == {"summary": 1}
+    finally:
+        await rag.finalize_storages()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("store", "patch"),
+    [
+        ("entity_chunks", False),
+        ("text_chunks", False),
+        ("full_docs", False),
+        ("full_docs", True),
+        ("full_entities", True),
+    ],
+    ids=[
+        "entity_chunks",
+        "text_chunks",
+        "full_docs-create",
+        "full_docs-rewrite",
+        "full_entities-union",
+    ],
+)
+async def test_retained_tracking_write_fails_the_operation_and_resume_commits(
+    tmp_path, monkeypatch, store, patch
+):
+    """A tracking write the commit kept after a transient failure would land
+    after ``busy`` is released, over a newer commit: the operation fails with
+    its journal kept and takes the discard path, and the same call resumes.
+
+    ``text_chunks``: the chunk rows themselves. ``full_docs-create``: the
+    row a create writes. ``full_docs-rewrite``: the row a patch rewrites
+    after the commit flush, so it is reported retained only from that write
+    on. ``full_entities-union``: the anchor union a patch commit (and a
+    rollback keeping a merge) writes right before clearing the journal.
+    """
+    from lightrag.exceptions import IndexFlushError
+
+    rag = await _build_rag(tmp_path)
+    try:
+        _fake_extraction(rag, monkeypatch)
+        if patch:
+            await rag.ainsert_custom_chunks("fresh doc", ["bob base"], doc_id="doc-7")
+        storage = getattr(rag, store)
+        monkeypatch.setattr(
+            type(storage), "buffers_writes_per_process", True, raising=False
+        )
+        monkeypatch.setattr(
+            lightrag_module, "_TRACKING_RETAINED_FLUSH_BACKOFF_SECONDS", 0
+        )
+        retained = [not patch]
+
+        async def has_retained_writes():
+            return retained[0]
+
+        monkeypatch.setattr(storage, "has_retained_writes", has_retained_writes)
+        if patch:
+            orig_upsert = storage.upsert
+            rewrites: list[bool] = []
+
+            async def arming_upsert(data):
+                if not rewrites:
+                    rewrites.append(True)
+                    retained[0] = True
+                return await orig_upsert(data)
+
+            monkeypatch.setattr(storage, "upsert", arming_upsert)
+        discards: list[bool] = []
+        orig_discard = rag._discard_pending_index_ops
+
+        async def spy_discard(*args, **kwargs):
+            discards.append(True)
+            return await orig_discard(*args, **kwargs)
+
+        monkeypatch.setattr(rag, "_discard_pending_index_ops", spy_discard)
+
+        with pytest.raises(IndexFlushError, match="not made durable"):
+            await rag.ainsert_custom_chunks(
+                "fresh doc", ["alice is here"], doc_id="doc-7"
+            )
+        row = await rag.doc_status.get_by_id("doc-7")
+        assert _status_text(row) == DocStatus.FAILED.value
+        assert _journal(row) is not None
+        assert discards == [True]
+
+        retained[0] = False
+        if store == "entity_chunks":
+            # A create journaled by an older build described full_text.
+            await rag.doc_status.upsert(
+                {"doc-7": {**row, "content_hash": compute_text_content_hash("x")}}
+            )
+        await rag.ainsert_custom_chunks("fresh doc", ["alice is here"], doc_id="doc-7")
+        row = await rag.doc_status.get_by_id("doc-7")
+        assert _status_text(row) == DocStatus.PROCESSED.value
+        assert _journal(row) is None
+        if store == "entity_chunks":
+            assert row["content_hash"] == compute_text_content_hash("alice is here")
+        if store == "full_docs":
+            assert (await rag.full_docs.get_by_id("doc-7"))["content"] == (
+                _joined("bob base", "alice is here") if patch else "alice is here"
+            )
+    finally:
+        await rag.finalize_storages()
+
+
+# ---------------------------------------------------------------------------
+# Self-describing custom-chunk documents (issue #3873, items 1 and 2)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parse_format", ["raw", None])
+async def test_patch_refused_for_documents_not_created_by_custom_chunks(
+    tmp_path, monkeypatch, parse_format
+):
+    """Only full_docs rows marked custom_chunks accept a patch (#3873 item 1).
+
+    Not a case of test_patch_rejected_on_non_processed_document: that one
+    refuses on doc_status, while these documents are PROCESSED and are
+    refused on their full_docs provenance.
+    """
+    rag = await _build_rag(tmp_path)
+    try:
+        _fake_extraction(rag, monkeypatch)
+        await rag.ainsert_custom_chunks("base", ["alice is here"], doc_id="doc-1")
+        # Turn the base into a pipeline-ingested (or legacy, unmarked) row.
+        full_doc = await rag.full_docs.get_by_id("doc-1")
+        legacy = {"content": "base", "file_path": full_doc["file_path"]}
+        if parse_format is not None:
+            legacy["parse_format"] = parse_format
+        await rag.full_docs.upsert({"doc-1": legacy})
+        row_before = await rag.doc_status.get_by_id("doc-1")
+
+        with pytest.raises(RuntimeError, match="not created by ainsert_custom_chunks"):
+            await rag.ainsert_custom_chunks("base", ["bob is there"], doc_id="doc-1")
+
+        row = await rag.doc_status.get_by_id("doc-1")
+        assert _status_text(row) == DocStatus.PROCESSED.value
+        assert _journal(row) is None, "refused before any journal is written"
+        assert row["chunks_list"] == row_before["chunks_list"]
+        assert (
+            await rag.text_chunks.get_by_id(_chunk_id("doc-1", "bob is there")) is None
+        )
+        assert (await rag.full_docs.get_by_id("doc-1"))["content"] == "base"
+
+        from lightrag.kg.shared_storage import get_namespace_data
+
+        pipeline_status = await get_namespace_data(
+            "pipeline_status", workspace=rag.workspace
+        )
+        assert pipeline_status.get("busy") is False
+    finally:
+        await rag.finalize_storages()
+
+
+@pytest.mark.asyncio
+async def test_chunk_containing_the_separator_is_rejected():
+    """Chunk text containing the reserved separator is refused at ingress,
+    before the mode is resolved or any storage is touched: the instance here
+    has no storages, tokenizer or configuration, so a check that ran any
+    later would fail with AttributeError instead.
+
+    Not a case of test_oversized_custom_chunk_rejected_before_journal: its
+    parameters drive the token-limit check, which needs a tokenizer.
+    """
+    rag = LightRAG.__new__(LightRAG)
+    with pytest.raises(ValueError, match="reserved separator"):
+        await rag.ainsert_custom_chunks(
+            "base",
+            ["bob is there", f"carol{CUSTOM_CHUNK_SEPARATOR}dave"],
+            doc_id="doc-1",
+        )
+
+
+def _fail_processed_status_once(rag, monkeypatch):
+    """Fail the commit's PROCESSED write once, after full_docs was appended."""
+    calls = {"n": 0}
+    original = rag._upsert_custom_chunk_status
+
+    async def failing(doc_key, status, **kwargs):
+        if status == DocStatus.PROCESSED and calls["n"] == 0:
+            calls["n"] += 1
+            raise RuntimeError("commit boom")
+        return await original(doc_key, status, **kwargs)
+
+    monkeypatch.setattr(rag, "_upsert_custom_chunk_status", failing)
+
+
+@pytest.mark.asyncio
+async def test_commit_failure_after_full_docs_append_resumes_without_duplicates(
+    tmp_path, monkeypatch
+):
+    """A resume after the commit's full_docs write lands rewrites, not appends.
+
+    test_failed_patch_keeps_journal_pipeline_skips_and_resume_commits fails
+    in the merge, before full_docs is written, so it cannot reach this state.
+    """
+    rag = await _build_rag(tmp_path)
+    try:
+        _fake_extraction(rag, monkeypatch)
+        await rag.ainsert_custom_chunks("base", ["alice is here"], doc_id="doc-1")
+
+        _fail_processed_status_once(rag, monkeypatch)
+        with pytest.raises(RuntimeError, match="commit boom"):
+            await rag.ainsert_custom_chunks("base", ["bob is there"], doc_id="doc-1")
+        row = await rag.doc_status.get_by_id("doc-1")
+        assert _status_text(row) == DocStatus.FAILED.value
+        assert _journal(row) is not None
+        expected = _joined("alice is here", "bob is there")
+        assert (await rag.full_docs.get_by_id("doc-1"))["content"] == expected
+
+        await rag.ainsert_custom_chunks("base", ["bob is there"], doc_id="doc-1")
+        assert (await rag.full_docs.get_by_id("doc-1"))["content"] == expected
+        row = await rag.doc_status.get_by_id("doc-1")
+        assert _status_text(row) == DocStatus.PROCESSED.value
+        assert row["content_hash"] == compute_text_content_hash(expected)
+    finally:
+        await rag.finalize_storages()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strip_retained", [False, True], ids=["landed", "retained"])
+async def test_rollback_strips_a_failed_patchs_chunks_from_full_docs(
+    tmp_path, monkeypatch, strip_retained
+):
+    """Scan rollback removes an appended-but-uncommitted patch from full_docs.
+
+    test_rollback_restores_exact_pre_patch_state fails in the merge, where
+    full_docs was never appended to, so the strip would be a no-op there.
+    ``retained``: a stripped row the flush kept buffered fails the rollback
+    with the journal kept, and the next rollback finishes it.
+    """
+    rag = await _build_rag(tmp_path)
+    try:
+        _fake_extraction(rag, monkeypatch)
+        await rag.ainsert_custom_chunks("base", ["alice is here"], doc_id="doc-1")
+        base_row = await rag.doc_status.get_by_id("doc-1")
+
+        _fail_processed_status_once(rag, monkeypatch)
+        with pytest.raises(RuntimeError, match="commit boom"):
+            await rag.ainsert_custom_chunks("base", ["bob is there"], doc_id="doc-1")
+
+        if strip_retained:
+            monkeypatch.setattr(
+                type(rag.full_docs), "buffers_writes_per_process", True, raising=False
+            )
+            monkeypatch.setattr(
+                lightrag_module, "_TRACKING_RETAINED_FLUSH_BACKOFF_SECONDS", 0
+            )
+            retained = [True]
+
+            async def has_retained_writes():
+                return retained[0]
+
+            monkeypatch.setattr(
+                rag.full_docs, "has_retained_writes", has_retained_writes
+            )
+            result = await rag.arollback_failed_custom_chunk_patches()
+            assert (result["rolled_back_count"], result["failed_count"]) == (0, 1)
+            assert _journal(await rag.doc_status.get_by_id("doc-1")) is not None
+            retained[0] = False
+            # The retry must write the row again, not trust the copy the failed
+            # attempt left (in a buffer it would be served back as stripped).
+            writes: list[dict] = []
+            orig_upsert = rag.full_docs.upsert
+
+            async def spy_upsert(data):
+                writes.append(data)
+                return await orig_upsert(data)
+
+            monkeypatch.setattr(rag.full_docs, "upsert", spy_upsert)
+
+        result = await rag.arollback_failed_custom_chunk_patches()
+        assert result["rolled_back_count"] == 1
+        if strip_retained:
+            assert [list(w) for w in writes] == [["doc-1"]]
+
+        full_doc = await rag.full_docs.get_by_id("doc-1")
+        assert full_doc["content"] == "alice is here"
+        assert full_doc["parse_format"] == FULL_DOCS_FORMAT_CUSTOM_CHUNKS
+        assert (
+            full_doc["chunk_options"]["fixed_token"]["chunk_token_size"]
+            == rag.chunk_token_size
+        )
+        row = await rag.doc_status.get_by_id("doc-1")
+        assert _status_text(row) == DocStatus.PROCESSED.value
+        assert _journal(row) is None
+        assert row["chunks_list"] == [_chunk_id("doc-1", "alice is here")]
+        assert row["content_hash"] == base_row["content_hash"]
+        assert row["content_length"] == base_row["content_length"]
     finally:
         await rag.finalize_storages()

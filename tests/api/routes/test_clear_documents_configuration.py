@@ -30,6 +30,9 @@ create_document_routes = _document_routes.create_document_routes
 pytestmark = pytest.mark.offline
 
 
+_TOKEN_BEFORE_CLEAR = "token-before-clear"
+
+
 class _NoopStorage:
     namespace = "noop"
 
@@ -99,12 +102,24 @@ class _FakeConfigKV:
             )
             for t in cs.EMBEDDING_TARGETS
         }
+        # The corpus version of a workspace that has already changed once: a
+        # clear must REWRITE it, so neither "kept" nor "deleted" passes.
+        self.version_key = cs.corpus_version_key(workspace)
+        self.rows[self.version_key] = cs.make_config_row(
+            scope_workspace=workspace,
+            suffix=cs.CORPUS_VERSION_SUFFIX,
+            value={"token": _TOKEN_BEFORE_CLEAR},
+            updated_by="test",
+        )
         self.deleted: list[list[str]] = []
         self.flushes = 0
 
     async def get_by_id_strict(self, key):
         row = self.rows.get(key)
         return None if row is None else dict(row)
+
+    async def upsert(self, data):
+        self.rows.update(data)
 
     async def delete(self, ids):
         self.deleted.append(list(ids))
@@ -114,6 +129,18 @@ class _FakeConfigKV:
     async def index_done_callback(self):
         self.flushes += 1
 
+    def baseline_rows(self) -> int:
+        return len(self.rows) - (self.version_key in self.rows)
+
+    def version_moved(self) -> bool:
+        """The version row is still there and carries a new token, written by
+        the clear endpoint."""
+        row = self.rows[self.version_key]
+        return (
+            row["value"]["token"] not in ("", _TOKEN_BEFORE_CLEAR)
+            and row["updated_by"] == cs.DELETED_BY_CLEAR_ENDPOINT
+        )
+
 
 class _ClearRag:
     def __init__(
@@ -121,13 +148,14 @@ class _ClearRag:
         workspace: str,
         *,
         failing_chunks: bool = False,
+        failing_everything: bool = False,
         cancelled_chunks: bool = False,
         failing_cache: bool = False,
     ):
         self.workspace = workspace
         self.failing_cache = failing_cache
         self.cache_cleared = 0
-        storage = _NoopStorage()
+        storage = _FailingStorage() if failing_everything else _NoopStorage()
         storage.workspace = workspace
         if failing_chunks or cancelled_chunks:
             chunks = _FailingStorage() if failing_chunks else _CancelledStorage()
@@ -168,38 +196,90 @@ async def _init_workspace(workspace):
     await shared_storage.initialize_pipeline_status(workspace=workspace)
 
 
-async def test_every_drop_succeeding_deletes_the_three_records_last(tmp_path):
+async def test_every_drop_succeeding_deletes_workspace_records_last(tmp_path):
     """Scenario 14, the endpoint's half."""
     workspace = f"clear-config-ok-{uuid4().hex[:8]}"
     await _init_workspace(workspace)
     rag = _ClearRag(workspace)
 
+    ownership_key = cs.config_key(workspace, cs.CHUNK_OWNERSHIP_SUFFIX)
+    rag.configuration_storage.rows[ownership_key] = cs.make_config_row(
+        scope_workspace=workspace,
+        suffix=cs.CHUNK_OWNERSHIP_SUFFIX,
+        value={"phase": "verified"},
+        updated_by="test",
+    )
+
     response = await _clear_endpoint(rag, tmp_path)()
 
     assert response.status == "success"
     config = rag.configuration_storage
-    assert config.rows == {}
+    # The baselines go; the corpus version is rewritten, never deleted with
+    # them (deleting it would make every earlier cached answer reachable).
+    assert set(config.rows) == {config.version_key}
+    assert config.version_moved()
     assert len(config.deleted) == 1
     assert set(config.deleted[0]) == {
         cs.embedding_baseline_key(workspace, t) for t in cs.EMBEDDING_TARGETS
-    }
-    assert config.flushes == 1
+    } | {ownership_key}
+    assert config.flushes == 2  # the record delete, then the version write
 
 
-async def test_a_partial_drop_keeps_all_three_records(tmp_path):
+@pytest.mark.parametrize("every_drop_fails", [False, True])
+async def test_a_partial_drop_keeps_all_three_records(tmp_path, every_drop_fails):
     """Scenario 13. text_chunks refused to drop; the records for the ten
     storages that DID drop are kept too -- deleting them would let a later
-    start bootstrap over the surviving chunk rows."""
+    start bootstrap over the surviving chunk rows. The same holds when every
+    drop reports an error."""
     workspace = f"clear-config-partial-{uuid4().hex[:8]}"
     await _init_workspace(workspace)
-    rag = _ClearRag(workspace, failing_chunks=True)
+    rag = _ClearRag(workspace, failing_chunks=True, failing_everything=every_drop_fails)
 
     response = await _clear_endpoint(rag, tmp_path)()
 
-    assert response.status == "partial_success"
+    assert response.status == ("fail" if every_drop_fails else "partial_success")
     config = rag.configuration_storage
     assert config.deleted == []
-    assert len(config.rows) == 3
+    assert config.baseline_rows() == 3
+    # The storages that did drop changed the corpus, so the version moves
+    # even though the baselines stay -- and a drop that reported an error
+    # may have removed part of its data all the same.
+    assert config.version_moved()
+
+
+async def test_a_failed_version_write_is_reported_and_changes_nothing_else(
+    tmp_path, lightrag_log_records
+):
+    class _ReadOnlyVersion(_FakeConfigKV):
+        async def upsert(self, data):
+            raise OSError("configuration storage is read-only")
+
+    workspace = f"clear-config-version-{uuid4().hex[:8]}"
+    await _init_workspace(workspace)
+    rag = _ClearRag(workspace)
+    rag.configuration_storage = config = _ReadOnlyVersion(workspace)
+
+    response = await _clear_endpoint(rag, tmp_path)()
+
+    # The clear itself landed and says so; the stale-answer risk is reported
+    # in the log and in the history clients read, with the remedy.
+    assert response.status == "success"
+    assert config.baseline_rows() == 0
+    assert config.rows[config.version_key]["value"] == {"token": _TOKEN_BEFORE_CLEAR}
+    errors = [
+        r.getMessage()
+        for r in lightrag_log_records
+        if r.levelname == "ERROR" and "corpus version" in r.getMessage()
+    ]
+    assert len(errors) == 1 and "read-only" in errors[0]
+    shared_storage = importlib.import_module("lightrag.kg.shared_storage")
+    status = await shared_storage.get_namespace_data(
+        "pipeline_status", workspace=workspace
+    )
+    remedies = [
+        m for m in status["history_messages"] if "DELETE /documents/query_cache" in m
+    ]
+    assert len(remedies) == 1 and "read-only" not in remedies[0]
 
 
 async def test_a_failed_record_delete_is_reported_not_hidden(tmp_path):
@@ -233,7 +313,7 @@ async def test_a_failed_cache_drop_keeps_all_three_records(tmp_path):
     assert "LLM response cache could not be cleared" in response.message
     config = rag.configuration_storage
     assert config.deleted == []
-    assert len(config.rows) == 3
+    assert config.baseline_rows() == 3
 
 
 async def test_a_successful_cache_drop_still_lets_the_records_go(tmp_path):
@@ -247,7 +327,7 @@ async def test_a_successful_cache_drop_still_lets_the_records_go(tmp_path):
 
     assert response.status == "success"
     assert rag.cache_cleared == 1
-    assert rag.configuration_storage.rows == {}
+    assert rag.configuration_storage.baseline_rows() == 0
     assert len(rag.configuration_storage.deleted) == 1
 
 
@@ -272,7 +352,7 @@ async def test_a_cancelled_drop_keeps_all_three_records(tmp_path):
     assert config.deleted == [], (
         "a cancelled drop was counted as a success and the records went with it"
     )
-    assert len(config.rows) == 3
+    assert config.baseline_rows() == 3
     assert rag.cache_cleared == 0, (
         "a cancelled drop was counted as a success and the LLM cache went too"
     )
@@ -292,7 +372,7 @@ async def test_a_vector_storage_is_cleared_for_every_embedding_model(tmp_path):
 
     assert response.status == "success"
     assert [vdb.calls for vdb in vdbs] == [["drop", "siblings"]] * 3
-    assert rag.configuration_storage.rows == {}
+    assert rag.configuration_storage.baseline_rows() == 0
 
 
 async def test_a_sibling_left_behind_keeps_all_three_records(tmp_path):
@@ -311,6 +391,6 @@ async def test_a_sibling_left_behind_keeps_all_three_records(tmp_path):
     assert rag.chunks_vdb.calls == ["drop", "siblings"]
     config = rag.configuration_storage
     assert config.deleted == []
-    assert len(config.rows) == 3
+    assert config.baseline_rows() == 3
     # The backend's text names a container; it stays in the server log.
     assert "a_chunks_x_8d" not in response.message

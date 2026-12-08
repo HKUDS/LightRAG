@@ -51,16 +51,19 @@ enforces, in the order a caller meets them:
   workspace, and the anchor lists the registered snapshots: a start
   registers its workspace once, under the bind lock.
 
-The first per-workspace keys are the three per-target embedding baselines.
-What a baseline MEANS -- the space adopted for that target, not the space its
-vectors were written in -- and why there are three of them is in the
-contract; the ``origin`` field records how each claim was established and
-never enters a verdict.
+The first per-workspace keys are the three per-target embedding baselines and
+the query-answer cache's corpus version. What a baseline MEANS -- the space
+adopted for that target, not the space its vectors were written in -- and why
+there are three of them is in the contract; the ``origin`` field records how
+each claim was established and never enters a verdict. The corpus version is a
+random token moved after every corpus change; an absent row is its empty value.
 """
 
 from __future__ import annotations
 
+import contextvars
 import os
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -202,7 +205,38 @@ STORAGE_IDENTITY_SUFFIX = "storage_identity"
 # configuration migrates to a database.
 JSON_SHARD_SUFFIX = "json_shard"
 
+# The workspace's corpus version: a random token that moves whenever the
+# corpus changes. The query-answer cache folds it into its key, so an answer
+# written against an older corpus is unreachable rather than cleared. An
+# absent row is the empty token -- a workspace that has not changed since this
+# feature landed needs no row. The row is rewritten, never deleted.
+CORPUS_VERSION_SUFFIX = "corpus_version"
+CORPUS_VERSION_EMPTY = ""
+UPDATED_BY_QUERY = "lightrag.query"
+UPDATED_BY_INSERT = "lightrag.pipeline"
+UPDATED_BY_DELETE = "lightrag.delete_document"
+UPDATED_BY_ADMIN_WRITE = "lightrag.admin_graph_write"
+UPDATED_BY_CUSTOM_CHUNKS = "lightrag.insert_custom_chunks"
+_CORPUS_VERSION_SCHEMA = "{token: str (random uuid4 hex; empty is the absent row)}"
+
+CHUNK_OWNERSHIP_SUFFIX = "legacy_chunk_ownership"
+
 CONFIG_KEY_REGISTRY: dict[str, ConfigKeySpec] = {
+    CHUNK_OWNERSHIP_SUFFIX: ConfigKeySpec(
+        suffix=CHUNK_OWNERSHIP_SUFFIX,
+        scope=ConfigScope.WORKSPACE,
+        schema_version=1,
+        schema="{phase: verified}, {phase: copy, owners: [{chunk_id, doc_ids}]}, or {phase: retire, owners, delete: old chunk IDs}",
+        readers=("lightrag.purge", "repair_shared_chunks", UPDATED_BY_MIGRATE),
+        writers=(
+            "lightrag.purge",
+            "repair_shared_chunks",
+            DELETED_BY_CLEAR_ENDPOINT,
+            DELETED_BY_CLEAR_TOOL,
+            UPDATED_BY_MIGRATE,
+        ),
+        sensitive=False,
+    ),
     STORAGE_IDENTITY_SUFFIX: ConfigKeySpec(
         suffix=STORAGE_IDENTITY_SUFFIX,
         scope=ConfigScope.SERVER,
@@ -236,6 +270,32 @@ CONFIG_KEY_REGISTRY: dict[str, ConfigKeySpec] = {
             UPDATED_BY_MIGRATE,
         ),
         writers=(UPDATED_BY_STARTUP, UPDATED_BY_MIGRATE),
+        sensitive=False,
+    ),
+    CORPUS_VERSION_SUFFIX: ConfigKeySpec(
+        suffix=CORPUS_VERSION_SUFFIX,
+        scope=ConfigScope.WORKSPACE,
+        schema_version=1,
+        schema=_CORPUS_VERSION_SCHEMA,
+        # Read by every answer-cache query (before retrieval) and copied by
+        # the migration. Written by everything that changes what a query
+        # retrieves: the insert pipeline, document deletion, the admin graph
+        # writes, ``ainsert_custom_chunks``, the vector rebuild tool, both
+        # clear paths, and the migration. Neither clear path deletes it:
+        # deleting the row would return the workspace to the empty token and
+        # make every answer cached before the first write reachable again.
+        readers=(UPDATED_BY_QUERY, UPDATED_BY_MIGRATE),
+        writers=(
+            UPDATED_BY_INSERT,
+            UPDATED_BY_DELETE,
+            UPDATED_BY_ADMIN_WRITE,
+            UPDATED_BY_CUSTOM_CHUNKS,
+            "repair_shared_chunks",
+            UPDATED_BY_REBUILD,
+            DELETED_BY_CLEAR_ENDPOINT,
+            DELETED_BY_CLEAR_TOOL,
+            UPDATED_BY_MIGRATE,
+        ),
         sensitive=False,
     ),
     **{
@@ -317,6 +377,166 @@ def config_key(scope_workspace: str | _ServerScope, suffix: str) -> str:
 def embedding_baseline_key(workspace: str, target: str) -> str:
     """``<workspace>/embedding/<target>``."""
     return config_key(workspace, embedding_baseline_suffix(target))
+
+
+def corpus_version_key(workspace: str) -> str:
+    """``<workspace>/corpus_version`` (``$default/...`` for the empty workspace)."""
+    return config_key(workspace, CORPUS_VERSION_SUFFIX)
+
+
+def _corpus_version_from_row(row: dict[str, Any], *, key: str) -> str:
+    """Parse a stored corpus-version row, or raise.
+
+    A row that exists but does not parse is NOT the empty token: treating it
+    as absent would make answers cached before the damage reachable again.
+    """
+    expected_version = registry_spec(CORPUS_VERSION_SUFFIX).schema_version
+    version = row.get("schema_version") if isinstance(row, dict) else None
+    if type(version) is not int or version != expected_version:
+        raise ConfigurationStorageError(
+            f"configuration row {key!r} has unsupported schema_version "
+            f"{version!r}; expected integer {expected_version}"
+        )
+    value = row.get("value") if isinstance(row, dict) else None
+    if not isinstance(value, dict):
+        raise ConfigurationStorageError(
+            f"configuration row {key!r} carries no value mapping: {row!r}"
+        )
+    token = value.get("token")
+    if not isinstance(token, str):
+        raise ConfigurationStorageError(
+            f"configuration row {key!r} records no corpus version token: {value!r}"
+        )
+    return token
+
+
+async def read_corpus_version(config: Any, workspace: str) -> str:
+    """Strict-read the workspace's corpus version.
+
+    A CONFIRMED absent row is the empty token (the version of a workspace that
+    has not changed since this feature landed). A read that cannot complete,
+    or a row that does not parse, RAISES -- it must never be mistaken for the
+    empty token, which would serve answers from before the first write.
+    """
+    key = corpus_version_key(workspace)
+    row = await read_config_row_strict(config, key)
+    if row is None:
+        return CORPUS_VERSION_EMPTY
+    return _corpus_version_from_row(row, key=key)
+
+
+async def write_corpus_version(
+    config: Any,
+    workspace: str,
+    *,
+    updated_by: str = UPDATED_BY_INSERT,
+) -> str:
+    """Write a fresh random corpus version, flush, read it back, and return it.
+
+    A random token, not a counter: KV storages have no atomic increment, and a
+    version only has to differ from every earlier one. Two writers racing both
+    leave a value no earlier answer was cached under, so there is no
+    read-modify-write and no lock -- and the read-back therefore accepts ANY
+    stored token, not only this call's: a concurrent writer's token moved the
+    version just as well. Raises ``ConfigurationStorageError`` when the write,
+    flush or read-back fails, or when no token is stored afterwards. Callers
+    go through ``advance_corpus_version``, which reports the failure without
+    changing the operation's own outcome.
+    """
+    key = corpus_version_key(workspace)
+    token = uuid.uuid4().hex
+    row = make_config_row(
+        scope_workspace=workspace,
+        suffix=CORPUS_VERSION_SUFFIX,
+        value={"token": token},
+        updated_by=updated_by,
+    )
+    # A backend that buffers writes per process offers a direct write. The
+    # token must not pass through that buffer: a strict read answers from it,
+    # so this process would see a version no other process does, and a
+    # cancelled or delayed flush could publish it over a newer one.
+    unbuffered = getattr(config, "upsert_unbuffered", None)
+    try:
+        if unbuffered is not None:
+            await unbuffered({key: row})
+        else:
+            await config.upsert({key: row})
+    except Exception as e:
+        raise ConfigurationStorageError(
+            f"could not write configuration record {key!r} ({type(e).__name__}: {e})"
+        ) from e
+    if unbuffered is None:
+        await flush_configuration_storage(config, f"the corpus version {key!r}")
+    stored = await read_corpus_version(config, workspace)
+    if stored == CORPUS_VERSION_EMPTY:
+        raise ConfigurationStorageError(
+            f"the configuration storage holds no corpus version for {key!r} "
+            f"right after writing {token!r}; the write is not visible or not "
+            f"durable"
+        )
+    return token
+
+
+CORPUS_VERSION_WRITE_OWNED_BY_BATCH: contextvars.ContextVar[bool] = (
+    contextvars.ContextVar("lightrag_corpus_version_owned_by_batch", default=False)
+)
+"""Set by a batch deletion around its own ``adelete_by_doc_id`` calls: the
+batch moves the corpus version once at its exit, so those calls skip theirs.
+A deletion that merely runs while a batch is active (a direct SDK call joining
+the slot) is not counted by the batch and writes its own."""
+
+CORPUS_VERSION_REMEDY = (
+    "Cached query answers may be stale; run DELETE /documents/query_cache "
+    "to clear them."
+)
+
+
+async def advance_corpus_version(
+    config: Any,
+    workspace: str,
+    *,
+    source: str,
+    pipeline_status: Any = None,
+    pipeline_status_lock: Any = None,
+) -> bool:
+    """Move the workspace's corpus version after a corpus change; never raises
+    an ``Exception``.
+
+    Call it AFTER the data is committed, once per operation, with the
+    operation's registered writer name as ``source``. A failed write is logged
+    at ERROR and, when ``pipeline_status`` is given, added to its history
+    (under ``pipeline_status_lock`` when one is given), naming the manual
+    query-cache clear as the remedy. It returns ``False`` and does NOT change
+    the caller's outcome, which is durable by then; the next corpus change
+    writes a new token anyway.
+    """
+    try:
+        token = await write_corpus_version(config, workspace, updated_by=source)
+    except Exception as e:
+        logger.error(
+            f"Failed to update the corpus version after {source}: "
+            f"{type(e).__name__}: {e}. {CORPUS_VERSION_REMEDY}"
+        )
+        if pipeline_status is not None:
+            # The history is served to clients, so it carries the category
+            # and the remedy; the raw error stays in the log above.
+            from lightrag.kg.shared_storage import append_pipeline_history
+
+            message = (
+                f"Error: the corpus version could not be updated. "
+                f"{CORPUS_VERSION_REMEDY}"
+            )
+            if pipeline_status_lock is None:
+                append_pipeline_history(pipeline_status, message)
+            else:
+                async with pipeline_status_lock:
+                    append_pipeline_history(pipeline_status, message)
+        return False
+    # One line per move: the log is then the timeline of which token was
+    # written when and by whom, which is what tells a replayed write (a
+    # storage driver retrying after a lost acknowledgement) from a fresh one.
+    logger.info(f"[{workspace}] Corpus version moved to {token[:8]} by {source}")
+    return True
 
 
 def make_config_row(
@@ -964,8 +1184,13 @@ async def delete_workspace_configuration(config: Any, workspace: str) -> None:
     Two callers: ``/documents/clear`` and ``lightrag-clear-storage``. A third
     one declares itself in ``CONFIG_KEY_REGISTRY``'s ``writers`` before it
     calls this; nothing enforces that list, which is exactly why it drifts.
+
+    The CORPUS VERSION is deliberately NOT deleted. Deleting it would return
+    the workspace to the empty token and make every answer cached before the
+    first write reachable again; both clear callers write a new token instead.
     """
     keys = [embedding_baseline_key(workspace, target) for target in EMBEDDING_TARGETS]
+    keys.append(config_key(workspace, CHUNK_OWNERSHIP_SUFFIX))
     try:
         await config.delete(keys)
     except Exception as e:

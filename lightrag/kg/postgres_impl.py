@@ -62,7 +62,9 @@ from ..base import (
 from ..constants import CUSTOM_CHUNK_PATCH_METADATA_KEY, DEFAULT_QUERY_PRIORITY
 from ..exceptions import (
     DataMigrationError,
+    PostgresSchemaProvisioningError,
     SourceConflictRepairCASError,
+    StorageCapabilityError,
     StorageControlPlaneError,
     StorageRecordNotFoundError,
     VectorSpaceMismatchError,
@@ -70,6 +72,8 @@ from ..exceptions import (
 from ..namespace import CONFIG_CONTAINER_TAG, NameSpace, is_namespace
 from ..utils import (
     logger,
+    ENV_BOOL_TRUE_WORDS,
+    ENV_BOOL_FALSE_WORDS,
     compute_mdhash_id,
     _cooperative_yield,
     get_env_value,
@@ -348,6 +352,13 @@ _ITERATIVE_SCAN_SQL: dict[str, str] = {
     "IVFFLAT": "SET LOCAL ivfflat.iterative_scan = relaxed_order",
 }
 
+# HNSW index types whose ANN scan is bounded by ``hnsw.ef_search``.
+_HNSW_INDEX_TYPES = frozenset({"HNSW", "HNSW_HALFVEC"})
+# pgvector's default for hnsw.ef_search, used when the GUC is not yet defined,
+# and the largest value the GUC accepts (setting more raises).
+_PGVECTOR_DEFAULT_EF_SEARCH = 40
+_PGVECTOR_MAX_EF_SEARCH = 1000
+
 _DISTANCE_COLUMN = "_distance"
 
 
@@ -474,6 +485,48 @@ def _safe_index_name(table_name: str, index_suffix: str) -> str:
     return shortened_name
 
 
+async def _pg_vector_sibling_tables(
+    db: "PostgreSQLDB", base_table: str, table_name: str
+) -> list[str]:
+    """Find the exact tables workspace cleanup would delete from.
+
+    Share discovery with No-DDL privilege validation so startup and cleanup
+    cannot disagree about the tables whose workspace rows must be removable.
+    Visibility follows the whole search path, not just current_schema().
+    """
+    rows = await db.query(
+        """
+        SELECT c.relname AS table_name
+        FROM pg_catalog.pg_class c
+        WHERE c.relkind IN ('r', 'p')
+          AND pg_catalog.pg_table_is_visible(c.oid)
+          AND c.relname LIKE $1
+          AND c.relname <> $2
+          AND EXISTS (
+              SELECT 1 FROM pg_catalog.pg_attribute a
+              WHERE a.attrelid = c.oid
+                AND a.attname = 'workspace'
+                AND NOT a.attisdropped)
+          AND EXISTS (
+              SELECT 1 FROM pg_catalog.pg_attribute a
+              WHERE a.attrelid = c.oid
+                AND a.attname = 'content_vector'
+                AND NOT a.attisdropped)
+        """,
+        [base_table.lower() + "\\_%", table_name.lower()],
+        multirows=True,
+    )
+    prefix = base_table.lower() + "_"
+    # LIKE treats underscores as wildcards; only names the suffix fold can
+    # produce may be formatted into a DELETE statement.
+    return [
+        row["table_name"]
+        for row in rows or []
+        if row["table_name"].startswith(prefix)
+        and _MODEL_TABLE_RE.fullmatch(row["table_name"])
+    ]
+
+
 def _timing_details_suffix(**details: Any) -> str:
     parts = [f"{key}={value}" for key, value in details.items()]
     return f" {' '.join(parts)}" if parts else ""
@@ -550,8 +603,22 @@ _INITIALIZED_GRAPHS_LOOKUP = (
 )
 
 
+def _postgres_auto_migrate(value: Any) -> bool:
+    """Parse an explicit migration policy strictly; typos must never enable DDL."""
+    if isinstance(value, bool):
+        return value
+    normalized = str(value).strip().lower()
+    if normalized not in ENV_BOOL_TRUE_WORDS + ENV_BOOL_FALSE_WORDS:
+        raise ValueError(
+            "POSTGRES_AUTO_MIGRATE / [postgres] auto_migrate must be a boolean "
+            "(true/false, yes/no, on/off, t/f, 1/0; blank means false)."
+        )
+    return normalized in ENV_BOOL_TRUE_WORDS
+
+
 class PostgreSQLDB:
     def __init__(self, config: dict[str, Any], **kwargs: Any):
+        self.auto_migrate = _postgres_auto_migrate(config.get("auto_migrate", True))
         self.host = config["host"]
         self.port = config["port"]
         self.user = config["user"]
@@ -1097,18 +1164,39 @@ class PostgreSQLDB:
         )
 
     async def configure_vector_extension(self, connection: asyncpg.Connection) -> None:
-        """Create VECTOR extension if it doesn't exist for vector similarity operations.
+        """Provision pgvector, or require an existing extension in No-DDL mode.
 
         When vector_index_type is HNSW_HALFVEC, validates that pgvector >= 0.7.0
         (required for halfvec support) and raises RuntimeError if older.
         """
-        try:
-            await connection.execute("CREATE EXTENSION IF NOT EXISTS vector")  # type: ignore
-            logger.info("PostgreSQL, VECTOR extension enabled")
-        except Exception as e:
-            logger.warning(f"Could not create VECTOR extension: {e}")
-            # Don't raise - let the system continue without vector extension
-            return
+        if getattr(self, "auto_migrate", True):
+            try:
+                await connection.execute("CREATE EXTENSION IF NOT EXISTS vector")
+                logger.info("PostgreSQL, VECTOR extension enabled")
+            except Exception as e:
+                logger.warning(f"Could not create VECTOR extension: {e}")
+                # Preserve the automatic mode's existing best-effort behavior.
+                return
+        else:
+            row = await connection.fetchrow(
+                "SELECT extversion FROM pg_extension WHERE extname = 'vector'"
+            )
+            if not row or not row["extversion"]:
+                raise PostgresSchemaProvisioningError(
+                    "POSTGRES_AUTO_MIGRATE=false: PGVectorStorage requires the vector "
+                    "extension. Have an administrator install pgvector in this database."
+                    " See docs/PostgreSQLNoDDL.md."
+                )
+            if self.vector_index_type == "VCHORDRQ":
+                extension = await connection.fetchrow(
+                    "SELECT extversion FROM pg_extension WHERE extname = 'vchord'"
+                )
+                if not extension:
+                    raise PostgresSchemaProvisioningError(
+                        "POSTGRES_AUTO_MIGRATE=false: VCHORDRQ requires the vchord "
+                        "extension. Have an administrator install VectorChord."
+                        " See docs/PostgreSQLNoDDL.md."
+                    )
 
         if getattr(self, "vector_index_type", None) == "HNSW_HALFVEC":
             row = await connection.fetchrow(
@@ -1578,23 +1666,67 @@ class PostgreSQLDB:
             return None  # reported once at startup by the version probe
         return _ITERATIVE_SCAN_SQL.get(getattr(self, "vector_index_type", None))
 
-    async def _fetch_with_iterative_scan(
-        self, connection: asyncpg.Connection, sql: str, params: tuple
-    ) -> list:
-        """Fetch ``sql`` in a transaction that first applies the scan setting.
+    def ef_search_statement(self, top_k: int | None) -> str | None:
+        """Return the statement that widens an HNSW scan to ``top_k`` candidates.
 
-        Best-effort: a failing ``SET LOCAL`` (aborting only its own
-        transaction) is logged once and the query runs without it, as it did
+        ``None`` means nothing to apply: a non-HNSW index type, or no positive
+        ``top_k``.
+
+        Rules:
+
+        * It only ever raises ``hnsw.ef_search`` for the query's own
+          transaction: the value in force (an operator's ``ALTER ROLE`` /
+          ``POSTGRES_SERVER_SETTINGS`` setting, else pgvector's default 40) is
+          kept when it is already larger.
+        * ``top_k`` is capped at 1000, the largest value the GUC accepts; a
+          larger ``top_k`` relies on the iterative scan for the remaining rows.
+        * Apply it only through ``_fetch_with_iterative_scan``.
+
+        Why: docs/design/PgVectorFilteredSearch.md#hnsw-candidate-list-ef_search.
+        """
+        if getattr(self, "vector_index_type", None) not in _HNSW_INDEX_TYPES:
+            return None
+        if top_k is None or int(top_k) <= 0:
+            return None
+        wanted = min(int(top_k), _PGVECTOR_MAX_EF_SEARCH)
+        return (
+            "SELECT set_config('hnsw.ef_search', GREATEST(COALESCE(NULLIF("
+            "current_setting('hnsw.ef_search', true), '')::int, "
+            f"{_PGVECTOR_DEFAULT_EF_SEARCH}), {wanted})::text, true)"
+        )
+
+    async def _fetch_with_iterative_scan(
+        self,
+        connection: asyncpg.Connection,
+        sql: str,
+        params: tuple,
+        top_k: int | None = None,
+    ) -> list:
+        """Fetch ``sql`` in a transaction that first applies the scan settings.
+
+        The settings are ``iterative_scan_statement()`` and, for an HNSW index,
+        ``ef_search_statement(top_k)``; both are sent in one round trip.
+
+        Best-effort: a failing setting (aborting only its own transaction) is
+        logged once and the query runs without either setting, as it did
         before. A failure of the query itself is re-raised: this helper adds
         no fallback and no retry of its own, so only the caller's normal
         transient-error retry (``_run_with_retry``) can run it again.
         """
-        statement = self.iterative_scan_statement()
-        if statement is not None:
+        statements = [
+            statement
+            for statement in (
+                self.iterative_scan_statement(),
+                self.ef_search_statement(top_k),
+            )
+            if statement is not None
+        ]
+        if statements:
             applied = False
             try:
                 async with connection.transaction():
-                    await connection.execute(statement)
+                    # No arguments: the simple protocol runs both statements.
+                    await connection.execute("; ".join(statements))
                     applied = True
                     return await connection.fetch(sql, *params)
             except Exception as exc:  # noqa: BLE001 - see docstring
@@ -1603,8 +1735,8 @@ class PostgreSQLDB:
                 if not getattr(self, "_iterative_scan_warned", False):
                     self._iterative_scan_warned = True
                     logger.warning(
-                        f"PostgreSQL, iterative scan not applied ({exc}); "
-                        "filtered vector search may return fewer rows than exist"
+                        f"PostgreSQL, vector scan settings not applied ({exc}); "
+                        "vector search may return fewer rows than exist"
                     )
         return await connection.fetch(sql, *params)
 
@@ -2460,7 +2592,7 @@ class PostgreSQLDB:
                 )
 
     async def _migrate_field_lengths(self):
-        """Migrate database field lengths: entity_name, source_id, target_id, and file_path"""
+        """Migrate database field lengths: entity_name, source_id, target_id, file_path and the relation tracking id"""
         # Define the field changes needed
         field_migrations = [
             {
@@ -2497,6 +2629,16 @@ class PostgreSQLDB:
                 "old_type": "character varying(256)",
                 "new_type": "TEXT",
                 "description": "file_path to TEXT NULL",
+            },
+            {
+                # A relation tracking key is "<src><SEP><tgt>": two entity names
+                # of up to DEFAULT_ENTITY_NAME_MAX_LENGTH characters each, so
+                # up to 517 characters -- more than the original VARCHAR(512).
+                "table": "LIGHTRAG_RELATION_CHUNKS",
+                "column": "id",
+                "old_type": "character varying(512)",
+                "new_type": "VARCHAR(1024)",
+                "description": "id from 512 to 1024",
             },
         ]
 
@@ -2573,6 +2715,12 @@ class PostgreSQLDB:
                         and current_type == "character varying"
                     ):
                         needs_migration = True
+                    elif (
+                        migration["column"] == "id"
+                        and current_length is not None
+                        and current_length < 1024
+                    ):
+                        needs_migration = True
 
                     if needs_migration:
                         logger.info(
@@ -2603,6 +2751,25 @@ class PostgreSQLDB:
             logger.error(f"Failed to batch check field lengths: {e}")
 
     async def check_tables(self):
+        if getattr(self, "auto_migrate", True) is False:
+            from .postgres_schema import COMMON_TABLES, validate_table
+
+            for table, columns in COMMON_TABLES.items():
+                await validate_table(self, table, columns)
+            # A failed read must not become "no migration needed" here.
+            legacy_cache = await self.query(
+                "SELECT 1 FROM LIGHTRAG_LLM_CACHE WHERE id NOT LIKE '%:%' LIMIT 1"
+            )
+            if legacy_cache is not None:
+                raise PostgresSchemaProvisioningError(
+                    "POSTGRES_AUTO_MIGRATE=false: LIGHTRAG_LLM_CACHE needs flattened "
+                    "cache keys. Have an administrator run initialization with "
+                    "POSTGRES_AUTO_MIGRATE=true before starting runtime workers. "
+                    "See docs/PostgreSQLNoDDL.md."
+                )
+            return
+        # A column added to TABLES or by a migration below must also be added to
+        # postgres_schema's catalogues, which No-DDL startup validates against.
         # Vector tables that should be skipped - they are created by PGVectorStorage.setup_table()
         # with proper embedding model and dimension suffix for data isolation
         vector_tables_to_skip = {
@@ -2624,10 +2791,22 @@ class PostgreSQLDB:
             if not await self.check_table_exists(k):
                 try:
                     logger.info(f"PostgreSQL, Try Creating table {k} in database")
-                    await self.execute(v["ddl"])
-                    logger.info(
-                        f"PostgreSQL, Creation success table {k} in PostgreSQL database"
-                    )
+                    # Another process may create it between the probe and here
+                    # (two instances first-starting on one database);
+                    # PostgreSQL then raises 23505 on pg_type, not 42P07.
+                    # ignore_if_exists also swallows 3F000, which a search_path
+                    # naming no existing schema raises, so the outcome is
+                    # decided by probing again, not by the absence of an error.
+                    # The index creation below is not fenced: a lost race there
+                    # logs an error and goes on, the index being present.
+                    await self.execute(v["ddl"], ignore_if_exists=True)
+                    if not await self.check_table_exists(k):
+                        raise PostgresSchemaProvisioningError(
+                            f"PostgreSQL, table {k} does not exist after "
+                            "CREATE TABLE; check that the connection's "
+                            "search_path names an existing schema"
+                        )
+                    logger.info(f"PostgreSQL, table {k} is present in database")
                 except Exception as e:
                     logger.error(
                         f"PostgreSQL, Failed to create table {k} in database, Please verify the connection with PostgreSQL database, Got: {e}"
@@ -3021,13 +3200,21 @@ class PostgreSQLDB:
         graph_name: str | None = None,
         timing_label: str | None = None,
         iterative_scan: bool = False,
+        ann_top_k: int | None = None,
     ) -> dict[str, Any] | None | list[dict[str, Any]]:
+        """Run ``sql`` and return its row(s).
+
+        ``iterative_scan=True`` marks an ANN vector query: it then runs through
+        ``_fetch_with_iterative_scan``, and ``ann_top_k`` (its ``LIMIT``) sizes
+        the HNSW candidate list. ``ann_top_k`` is ignored otherwise.
+        """
+
         async def _operation(connection: asyncpg.Connection) -> Any:
             prepared_params = tuple(params) if params else ()
             fetch_start = time.perf_counter()
             if iterative_scan:
                 rows = await self._fetch_with_iterative_scan(
-                    connection, sql, prepared_params
+                    connection, sql, prepared_params, top_k=ann_top_k
                 )
             elif prepared_params:
                 rows = await connection.fetch(sql, *prepared_params)
@@ -3172,8 +3359,8 @@ class ClientManager:
     """Manage the process-wide PostgreSQL client pool shared by PG storages.
 
     The first successful initialization defines the pool configuration for the
-    lifetime of the shared client. Reusing the pool with a different vector
-    storage setup is not supported and will raise a fail-fast error.
+    lifetime of the shared client. Reusing it with a different migration policy
+    or vector storage setup is not supported and raises a fail-fast error.
     """
 
     _instances: dict[str, Any] = {
@@ -3189,6 +3376,12 @@ class ClientManager:
         config.read("config.ini", "utf-8")
 
         return {
+            "auto_migrate": _postgres_auto_migrate(
+                os.environ.get(
+                    "POSTGRES_AUTO_MIGRATE",
+                    config.get("postgres", "auto_migrate", fallback="true"),
+                )
+            ),
             "host": os.environ.get(
                 "POSTGRES_HOST",
                 config.get("postgres", "host", fallback="localhost"),
@@ -3346,6 +3539,7 @@ class ClientManager:
         cls, config: dict[str, Any], vector_storage: str | None
     ) -> dict[str, Any]:
         signature = {
+            "auto_migrate": config.get("auto_migrate", True),
             "vector_storage": vector_storage,
             "enable_vector": config["enable_vector"],
         }
@@ -3383,16 +3577,28 @@ class ClientManager:
     async def get_client(cls, vector_storage: str | None = None) -> PostgreSQLDB:
         """Return the shared PostgreSQL client for all PG storages in this process.
 
-        The first caller fixes the vector-related pool configuration. Later calls
-        must provide a compatible vector storage setup or a RuntimeError is raised.
+        The first caller fixes the migration policy and vector pool configuration.
+        Later calls must provide compatible settings or a RuntimeError is raised.
         """
         async with cls._lock:
             config = ClientManager.get_config(vector_storage=vector_storage)
             requested_signature = cls._build_vector_signature(config, vector_storage)
             if cls._instances["db"] is None:
                 db = PostgreSQLDB(config)
-                await db.initdb()
-                await db.check_tables()
+                try:
+                    await db.initdb()
+                    await db.check_tables()
+                except BaseException:
+                    # A failed validator must not publish or leak an unowned pool.
+                    if db.pool is not None:
+                        try:
+                            await asyncio.wait_for(
+                                db.pool.close(), timeout=db.pool_close_timeout
+                            )
+                        except BaseException:
+                            db.pool.terminate()
+                        db.pool = None
+                    raise
                 cls._instances["db"] = db
                 cls._instances["ref_count"] = 0
                 cls._instances["vector_signature"] = requested_signature
@@ -4232,6 +4438,43 @@ class PGKVStorage(BaseKVStorage):
             )
             raise
 
+    async def delete_by_cache_types(self, cache_types: set[str]) -> int:
+        """Delete the matching cache rows (base contract), durable on return.
+
+        One parameterized statement. ``LIKE '%:%:%'`` plus ``split_part``
+        reproduce ``parse_cache_key`` (at least two colons, the type between
+        the first two), so no caller value is ever interpolated into the SQL.
+        """
+        if not cache_types:
+            return 0
+        table_name = namespace_to_table_name(self.namespace)
+        if not table_name:
+            raise ValueError(f"Unknown namespace: {self.namespace}")
+        delete_sql = (
+            f"DELETE FROM {table_name} WHERE workspace=$1 "
+            "AND id LIKE '%:%:%' AND split_part(id, ':', 2) = ANY($2::text[])"
+        )
+        types = sorted(cache_types)
+
+        async def _delete(connection: asyncpg.Connection) -> str:
+            return await connection.execute(delete_sql, self.workspace, types)
+
+        try:
+            # asyncpg returns the command tag, e.g. "DELETE 12".
+            status = await self.db._run_with_retry(_delete)
+        except Exception as e:
+            logger.error(
+                f"[{self.workspace}] Error deleting {types} cache rows from "
+                f"{self.namespace}: {e}"
+            )
+            raise
+        deleted = int(str(status).rsplit(" ", 1)[-1])
+        logger.info(
+            f"[{self.workspace}] Deleted {deleted} {types} cache rows from "
+            f"{self.namespace}"
+        )
+        return deleted
+
     async def drop(self) -> dict[str, str]:
         """Drop the storage"""
         try:
@@ -4647,6 +4890,14 @@ class PGVectorStorage(BaseVectorStorage):
         _check_vector_index_dimension(
             getattr(db, "vector_index_type", None), embedding_dim
         )
+
+        if getattr(db, "auto_migrate", True) is False:
+            from .postgres_schema import validate_vector_table
+
+            await validate_vector_table(
+                db, table_name, base_table, workspace, embedding_dim, legacy_table_name
+            )
+            return
 
         new_table_exists = await db.check_table_exists(table_name)
         legacy_exists = legacy_table_name and await db.check_table_exists(
@@ -5211,52 +5462,23 @@ class PGVectorStorage(BaseVectorStorage):
                 if pending_doc.vector is None
             ]
             if docs_to_embed:
-                contents = [
-                    pending_doc.item["content"] for _, pending_doc in docs_to_embed
-                ]
-                batches = [
-                    contents[i : i + self._max_batch_size]
-                    for i in range(0, len(contents), self._max_batch_size)
-                ]
-                logger.info(
-                    f"[{self.workspace}] {self.namespace} flush: embedding "
-                    f"{len(docs_to_embed)} vectors in {len(batches)} batch(es) "
-                    f"(batch_num={self._max_batch_size})"
-                )
+
+                def _store(batch, vectors) -> None:
+                    for (_, pending_doc), embedding in zip(batch, vectors):
+                        pending_doc.vector = embedding
+
                 embedding_start = time.perf_counter()
-                try:
-                    embeddings_list = await asyncio.gather(
-                        *[
-                            self.embedding_func(batch, context="document")
-                            for batch in batches
-                        ]
-                    )
-                except Exception as e:
-                    logger.error(
-                        f"[{self.workspace}] Error embedding pending vector ops "
-                        f"(upserts={len(docs_to_embed)}): {e}"
-                    )
-                    raise
+                await self._embed_pending_batches(
+                    docs_to_embed,
+                    [pending_doc.item["content"] for _, pending_doc in docs_to_embed],
+                    _store,
+                )
                 performance_timing_log(
-                    "[%s] embedding completed in %.4fs docs=%s batches=%s",
+                    "[%s] embedding completed in %.4fs docs=%s",
                     timing_label,
                     time.perf_counter() - embedding_start,
                     len(docs_to_embed),
-                    len(batches),
                 )
-                embeddings = np.concatenate(embeddings_list)
-                # Explicit check: a count mismatch under `python -O` would
-                # silently truncate via zip(), mispairing vectors with docs.
-                if len(embeddings) != len(docs_to_embed):
-                    raise RuntimeError(
-                        f"[{self.workspace}] Embedding count mismatch: "
-                        f"expected {len(docs_to_embed)}, got {len(embeddings)}"
-                    )
-                for i, ((_, pending_doc), embedding) in enumerate(
-                    zip(docs_to_embed, embeddings), start=1
-                ):
-                    pending_doc.vector = embedding
-                    await _cooperative_yield(i)
 
             # --- Build batch tuples ------------------------------------------
             if is_namespace(self.namespace, NameSpace.VECTOR_STORE_CHUNKS):
@@ -5451,6 +5673,7 @@ class PGVectorStorage(BaseVectorStorage):
             params=list(params.values()),
             multirows=True,
             iterative_scan=True,
+            ann_top_k=top_k,
         )
         if resort and results:
             for row in results:
@@ -5678,6 +5901,26 @@ class PGVectorStorage(BaseVectorStorage):
             )
         return not result["has_data"]
 
+    async def get_exact_count(self) -> int:
+        """Exact row count of this workspace. See ``BaseVectorStorage``.
+
+        Same scope as ``is_empty`` and ``get_by_ids``: this table, filtered by
+        ``workspace``. No ``except``: a failed read propagates.
+        """
+        async with self._flush_lock:
+            if self._pending_vector_docs or self._pending_vector_deletes:
+                raise StorageCapabilityError("pending_writes_not_flushed")
+
+        query = (
+            f"SELECT COUNT(*) AS row_count FROM {self.table_name} WHERE workspace=$1"
+        )
+        result = await self.db.query(query, [self.workspace])
+        if not result or result.get("row_count") is None:
+            raise RuntimeError(
+                f"[{self.workspace}] row count on {self.table_name} returned no row"
+            )
+        return int(result["row_count"])
+
     async def get_by_id(self, id: str) -> dict[str, Any] | None:
         """Get vector data by its ID with read-your-writes against the buffer.
 
@@ -5738,6 +5981,16 @@ class PGVectorStorage(BaseVectorStorage):
         Response shape: same buffered-vs-SQL inconsistency as
         ``get_by_id`` — see that docstring for details.
         """
+        return await self._read_by_ids(ids, strict=False)
+
+    async def get_by_ids_strict(self, ids: list[str]) -> list[dict[str, Any] | None]:
+        """``get_by_ids`` that raises instead of reporting a failed read as a
+        miss. See ``BaseVectorStorage.get_by_ids_strict``."""
+        return await self._read_by_ids(ids, strict=True)
+
+    async def _read_by_ids(
+        self, ids: list[str], *, strict: bool
+    ) -> list[dict[str, Any] | None]:
         if not ids:
             return []
 
@@ -5782,6 +6035,8 @@ class PGVectorStorage(BaseVectorStorage):
                     if row_id is not None:
                         id_map[str(row_id)] = record_dict
             except Exception as e:
+                if strict:
+                    raise
                 logger.error(
                     f"[{self.workspace}] Error retrieving vector data for IDs {ids}: {e}"
                 )
@@ -6025,45 +6280,11 @@ class PGVectorStorage(BaseVectorStorage):
         migrate back on the next start.
         """
         try:
-            # Visibility, not a schema name: ``pg_table_is_visible`` resolves
-            # exactly as the unqualified names in every other statement here
-            # do (and as ``check_table_exists``'s ``to_regclass``).
-            # ``current_schema()`` is only the FIRST schema on the search
-            # path, which is not where the tables are once another schema
-            # precedes ``public`` -- a ``"$user"`` schema, or ``ag_catalog``
-            # on a connection AGE configured -- and a sibling this query
-            # misses is reported as a clean sweep.
-            rows = await self.db.query(
-                """
-                SELECT c.relname AS table_name
-                FROM pg_catalog.pg_class c
-                WHERE c.relkind IN ('r', 'p')
-                  AND pg_catalog.pg_table_is_visible(c.oid)
-                  AND c.relname LIKE $1
-                  AND c.relname <> $2
-                  AND EXISTS (
-                      SELECT 1 FROM pg_catalog.pg_attribute a
-                      WHERE a.attrelid = c.oid
-                        AND a.attname = 'workspace'
-                        AND NOT a.attisdropped)
-                  AND EXISTS (
-                      SELECT 1 FROM pg_catalog.pg_attribute a
-                      WHERE a.attrelid = c.oid
-                        AND a.attname = 'content_vector'
-                        AND NOT a.attisdropped)
-                """,
-                [self.legacy_table_name.lower() + "\\_%", self.table_name.lower()],
-                multirows=True,
+            tables = await _pg_vector_sibling_tables(
+                self.db, self.legacy_table_name, self.table_name
             )
             cleared = []
-            prefix = self.legacy_table_name.lower() + "_"
-            for row in rows or []:
-                name = row["table_name"]
-                # LIKE treats the base name's own underscores as wildcards, and
-                # the name is formatted into SQL below: accept only the exact
-                # prefix and the identifier shape the suffix fold produces.
-                if not name.startswith(prefix) or not _MODEL_TABLE_RE.fullmatch(name):
-                    continue
+            for name in tables:
                 sql = SQL_TEMPLATES["drop_specifiy_table_workspace"].format(
                     table_name=name
                 )
@@ -7357,7 +7578,13 @@ class PGDocStatusStorage(DocStatusStorage):
         # that the LIMIT/OFFSET slice boundary and the display order are identical.
         # Without it, DESC defaults to NULLS FIRST: nulls land on earlier pages but
         # are re-sorted to the end by the outer ORDER BY, dropping non-null rows.
-        order_clause = f"ORDER BY {sort_field} {sort_direction.upper()} NULLS LAST"
+        # The unique id breaks ties: documents written in one batch share a
+        # timestamp, and LIMIT/OFFSET over a non-unique order is not stable
+        # across pages, so pages would repeat some documents and skip others.
+        direction = sort_direction.upper()
+        tie_break = "" if sort_field == "id" else f", id {direction}"
+        outer_tie_break = "" if sort_field == "id" else f", p.id {direction}"
+        order_clause = f"ORDER BY {sort_field} {direction} NULLS LAST{tie_break}"
 
         # Two-CTE query: total count + page data in a single round-trip.
         #
@@ -7396,7 +7623,7 @@ class PGDocStatusStorage(DocStatusStorage):
             SELECT p.*, t._total_count
             FROM total t
             LEFT JOIN paged p ON true
-            ORDER BY p.{sort_field} {sort_direction.upper()} NULLS LAST
+            ORDER BY p.{sort_field} {direction} NULLS LAST{outer_tie_break}
         """
         query_timing_label = f"{self.workspace} PGDocStatusStorage.get_docs_paginated"
         result = await self.db.query(
@@ -8064,6 +8291,19 @@ class PGGraphStorage(BaseGraphStorage):
         return normalized_id
 
     async def initialize(self):
+        policy = (
+            getattr(self.db, "auto_migrate", True)
+            if self.db is not None
+            else ClientManager.get_config(self.global_config.get("vector_storage"))[
+                "auto_migrate"
+            ]
+        )
+        if policy is False:
+            raise PostgresSchemaProvisioningError(
+                "POSTGRES_AUTO_MIGRATE=false does not support AGE-based PGGraphStorage. "
+                "Use PGTableGraphStorage or enable administrative automatic migrations. "
+                "See docs/PostgreSQLNoDDL.md."
+            )
         async with get_data_init_lock():
             if self.db is None:
                 self.db = await ClientManager.get_client(
@@ -10559,7 +10799,7 @@ TABLES = {
     },
     "LIGHTRAG_RELATION_CHUNKS": {
         "ddl": """CREATE TABLE LIGHTRAG_RELATION_CHUNKS (
-                    id VARCHAR(512),
+                    id VARCHAR(1024),
                     workspace VARCHAR(255),
                     chunk_ids JSONB,
                     count INTEGER,

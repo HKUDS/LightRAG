@@ -739,7 +739,11 @@ async def _async_main(args: argparse.Namespace) -> bool:
 
     from lightrag import LightRAG
     from lightrag.kg.shared_storage import initialize_share_data
-    from lightrag.utils import EmbeddingFunc
+    from lightrag.utils import (
+        EmbeddingFunc,
+        get_env_value,
+        normalize_server_workspace,
+    )
 
     async def _noop_llm(*_args, **_kwargs) -> str:
         raise RuntimeError("source_conflict_repair never calls the LLM")
@@ -750,10 +754,15 @@ async def _async_main(args: argparse.Namespace) -> bool:
     initialize_share_data(workers=1)
     rag = LightRAG(
         working_dir=os.getenv("WORKING_DIR", DEFAULT_WORKING_DIR),
-        workspace=args.workspace,
+        # Sanitize WORKSPACE as the server does; an explicit --workspace is exact.
+        workspace=(
+            args.workspace
+            if args.workspace is not None
+            else normalize_server_workspace(os.getenv("WORKSPACE", "")) or ""
+        ),
         llm_model_func=_noop_llm,
         embedding_func=EmbeddingFunc(
-            embedding_dim=int(os.getenv("EMBEDDING_DIM", "1024")),
+            embedding_dim=get_env_value("EMBEDDING_DIM", 1024, int),
             max_token_size=8192,
             func=_noop_embed,
         ),
@@ -841,8 +850,11 @@ def main() -> None:
     )
     parser.add_argument(
         "--workspace",
-        default=os.getenv("WORKSPACE", ""),
-        help="Workspace to operate on (default: WORKSPACE env / the default one)",
+        default=None,
+        help=(
+            "Workspace to operate on, used as given (default: the WORKSPACE env "
+            "var, sanitized as the server does, or the default workspace)"
+        ),
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 

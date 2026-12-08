@@ -9,7 +9,7 @@ objects behind.
 
 This tool enumerates the whole graph (expensive — deliberately OFFLINE-only;
 the ingestion/retry/delete/scan hot paths never do this), maps every node and
-edge back to its owning documents via chunk ``source_id`` → ``text_chunks`` →
+edge back to its owning documents via its chunk provenance → ``text_chunks`` →
 ``full_doc_id``, and:
 
 - reports per-document anchor gaps (graph contributions missing from
@@ -28,9 +28,9 @@ Usage (library — works with any configured backend combination):
     report = await audit_kg_integrity(rag)              # report only
     report = await audit_kg_integrity(rag, apply=True)  # repair anchors
 
-Usage (CLI — file-based default backends, honoring WORKING_DIR / WORKSPACE /
-LIGHTRAG_* storage env vars; server-backend deployments should prefer the
-library call from a small script wired to their own LightRAG construction):
+Usage (CLI — opens the backends the server's environment names:
+WORKING_DIR / WORKSPACE / LIGHTRAG_KV_STORAGE / LIGHTRAG_GRAPH_STORAGE /
+LIGHTRAG_DOC_STATUS_STORAGE, read from ``.env`` in the current directory):
 
     python -m lightrag.tools.kg_integrity_repair [--apply] [--verbose]
 """
@@ -44,12 +44,71 @@ from typing import Any
 
 from lightrag.base import DocStatus
 from lightrag.constants import DEFAULT_WORKING_DIR, GRAPH_FIELD_SEP
-from lightrag.utils import logger
+from lightrag.utils import has_chunk_tracking_row, logger, make_relation_chunk_key
 
 
 def _split_sources(record: dict[str, Any] | None) -> list[str]:
     raw = (record or {}).get("source_id") or ""
     return [chunk_id for chunk_id in raw.split(GRAPH_FIELD_SEP) if chunk_id]
+
+
+def _union_ids(tracked: list[str] | None, graph_sources: list[str]) -> list[str]:
+    """Order-preserving union of a tracking row and a graph ``source_id`` list.
+
+    Both inputs are already flat id lists — the graph half was just split on
+    ``GRAPH_FIELD_SEP`` by :func:`_split_sources`, the tracking half is a
+    stored list — so this does not re-run the write-path normalization
+    (``merge_source_ids``), which re-splits every element with a regex and
+    costs several times the whole audit on a large graph. A joined element is
+    still split, so a legacy or hand-written row cannot smuggle one in, and a
+    non-string element is coerced rather than dropped, as ``merge_source_ids``
+    does: dropping it would narrow the provenance this audit certifies.
+    """
+    merged: dict[str, None] = {}
+    for source in (tracked or (), graph_sources):
+        for chunk_id in source:
+            if chunk_id is None:
+                continue
+            if not isinstance(chunk_id, str):
+                chunk_id = str(chunk_id)
+            parts = (
+                chunk_id.split(GRAPH_FIELD_SEP)
+                if GRAPH_FIELD_SEP in chunk_id
+                else (chunk_id,)
+            )
+            for part in parts:
+                part = part.strip()
+                if part:
+                    merged[part] = None
+    return list(merged)
+
+
+async def _read_chunk_tracking(
+    storage, keys: list[str], batch_size: int
+) -> dict[str, list[str]]:
+    """Read a chunk-tracking namespace for ``keys``, keyed as given.
+
+    Returns only rows that are present and structurally usable per
+    :func:`has_chunk_tracking_row`; an absent or malformed row is omitted,
+    leaving the caller with the graph ``source_id`` alone for that object.
+    An unconfigured namespace yields an empty mapping.
+    """
+    if storage is None or not keys:
+        return {}
+
+    tracked: dict[str, list[str]] = {}
+    for start in range(0, len(keys), batch_size):
+        batch = keys[start : start + batch_size]
+        rows = await storage.get_by_ids(batch)
+        if len(rows) != len(batch):
+            raise RuntimeError(
+                f"chunk-tracking read returned {len(rows)} rows for "
+                f"{len(batch)} keys; refusing to misattribute provenance"
+            )
+        for key, row in zip(batch, rows):
+            if has_chunk_tracking_row(row):
+                tracked[key] = row["chunk_ids"]
+    return tracked
 
 
 async def _map_chunks_to_docs(
@@ -80,7 +139,8 @@ async def audit_kg_integrity(
     - ``entities_total`` / ``relations_total``: graph object counts;
     - ``missing_entity_anchors`` / ``missing_relation_anchors``:
       ``{doc_id: [entity_name | [src, tgt], ...]}`` contributions absent from
-      the document's anchor row;
+      the document's anchor row (an empty list denotes an empty row that is
+      missing or unusable on a side the document contributed nothing to);
     - ``orphan_entities`` / ``orphan_relations``: contributions with no
       resolvable source chunk (reported, never modified);
     - ``anchorless_docs``: documents with no anchor rows that own nothing in
@@ -96,39 +156,107 @@ async def audit_kg_integrity(
     rebuild from and the document would be permanently undeletable.
 
     This audit is the one place that CAN settle it. It enumerates the whole
-    graph — something the hot paths deliberately never do — so a document
-    absent from both ``doc_entities`` and ``doc_relations`` is not merely
-    unproven but *proven empty*. With ``apply=True`` those documents get
-    written empty anchor rows, which is simply the truth about them and
-    restores the normal ``anchors`` proof.
+    graph — something the hot paths deliberately never do — and resolves each
+    object's provenance from its chunk-tracking row unioned with the graph
+    ``source_id``, so the scan sees the authoritative chunk list rather than
+    the capped view. A document absent from both ``doc_entities`` and
+    ``doc_relations`` is therefore not merely unproven but *proven empty*.
+    With ``apply=True`` those documents get written empty anchor rows, which
+    is simply the truth about them and restores the normal ``anchors`` proof.
     """
     graph = rag.chunk_entity_relation_graph
 
     all_nodes = await graph.get_all_nodes()
     all_edges = await graph.get_all_edges()
 
-    # Node/edge -> owning docs via source chunks.
-    referenced_chunks: set[str] = set()
-    node_sources: dict[str, list[str]] = {}
+    # Node/edge -> owning docs via their chunk provenance.
+    #
+    # Chunk tracking outranks the graph ``source_id``: the latter is capped by
+    # ``apply_source_ids_limit``, so on any object that accumulated more source
+    # chunks than the cap it names a subset. A document whose chunks all fall
+    # outside that window would then be absent from the scan and certified as
+    # owning nothing, which is the one conclusion this audit must never reach
+    # wrongly.
+    #
+    # UNION rather than the purge's tracking-first-then-fallback: a purge must
+    # not act on stale ids, but an audit only reports, and here a miss is the
+    # expensive error. The union is a superset of what resolving from
+    # ``source_id`` alone produced, so it cannot attribute less than before,
+    # and an id no longer resolvable through ``text_chunks`` costs nothing —
+    # it is dropped by the chunk-to-doc mapping.
+    #
+    # Every backend returns each stored node and edge once, but one name or
+    # pair can still be stored as several rows (e.g. duplicate edges left by
+    # an old concurrent write, in either direction). Their source_ids are
+    # unioned too, so the row read first never hides chunks carried only on
+    # another.
+    graph_node_sources: dict[str, list[str]] = {}
     for node in all_nodes:
         name = node.get("entity_id") or node.get("id")
         if not name:
             continue
-        sources = _split_sources(node)
-        node_sources[name] = sources
-        referenced_chunks.update(sources)
+        graph_node_sources[name] = _union_ids(
+            graph_node_sources.get(name), _split_sources(node)
+        )
 
-    edge_sources: dict[tuple[str, str], list[str]] = {}
+    graph_edge_sources: dict[tuple[str, str], list[str]] = {}
     for edge in all_edges:
         src, tgt = edge.get("source"), edge.get("target")
         if not src or not tgt:
             continue
         pair = tuple(sorted((src, tgt)))
-        if pair in edge_sources:
-            continue  # some backends report undirected edges twice
-        sources = _split_sources(edge)
+        graph_edge_sources[pair] = _union_ids(
+            graph_edge_sources.get(pair), _split_sources(edge)
+        )
+
+    tracked_entities = await _read_chunk_tracking(
+        getattr(rag, "entity_chunks", None), sorted(graph_node_sources), batch_size
+    )
+    # Keyed BY PAIR, never the reverse: two distinct pairs can share one
+    # relation chunk key (an entity name may contain the separator), and a
+    # key-to-pair dict would drop one of those edges from the scan entirely.
+    edge_keys = {pair: make_relation_chunk_key(*pair) for pair in graph_edge_sources}
+    # A key shared by several pairs names one tracking row for all of them, so
+    # that row cannot say which edge a chunk belongs to. Unioning it into each
+    # pair would attribute one edge to another edge's document, and the purge
+    # of that document would then delete an edge whose own chunk is still live.
+    # Those pairs fall back to their own graph ``source_id`` -- exactly what the
+    # audit read before tracking was consulted, so they are never worse off.
+    pairs_by_key: dict[str, list[tuple[str, str]]] = {}
+    for pair, key in edge_keys.items():
+        pairs_by_key.setdefault(key, []).append(pair)
+    ambiguous_keys = {key for key, pairs in pairs_by_key.items() if len(pairs) > 1}
+    if ambiguous_keys:
+        logger.warning(
+            f"[kg-integrity] {len(ambiguous_keys)} relation tracking key(s) are "
+            f"shared by several entity pairs (an entity name contains the field "
+            f"separator); those relations are resolved from their graph "
+            f"source_id only: "
+            f"{sorted(pair for key in ambiguous_keys for pair in pairs_by_key[key])}"
+        )
+    tracked_relations = await _read_chunk_tracking(
+        getattr(rag, "relation_chunks", None),
+        sorted(set(edge_keys.values()) - ambiguous_keys),
+        batch_size,
+    )
+
+    referenced_chunks: set[str] = set()
+    node_sources: dict[str, list[str]] = {}
+    for name, graph_sources in graph_node_sources.items():
+        sources = _union_ids(tracked_entities.get(name), graph_sources)
+        node_sources[name] = sources
+        referenced_chunks.update(sources)
+
+    edge_sources: dict[tuple[str, str], list[str]] = {}
+    for pair, graph_sources in graph_edge_sources.items():
+        sources = _union_ids(tracked_relations.get(edge_keys[pair]), graph_sources)
         edge_sources[pair] = sources
         referenced_chunks.update(sources)
+
+    # The merged lists are what the rest of the audit reads; the tracking rows
+    # are the unbounded half, so releasing them here keeps peak memory at or
+    # below what resolving from ``source_id`` alone used.
+    del tracked_entities, tracked_relations, graph_node_sources, graph_edge_sources
 
     chunk_to_doc = await _map_chunks_to_docs(rag, referenced_chunks, batch_size)
 
@@ -169,12 +297,37 @@ async def audit_kg_integrity(
         if missing:
             missing_relation_anchors[doc_id] = [list(p) for p in missing]
 
-    # Documents that own nothing in the graph AND carry no anchor rows. The
-    # completed scan above is what makes this a positive statement rather than
-    # an absence of evidence: every graph object was visited and none was
-    # attributed to these documents.
-    anchorless_docs = await _find_anchorless_docs(
-        rag, doc_entities, doc_relations, batch_size
+    # A populated side was checked above. For each terminal document, check
+    # row presence on the sides where the graph scan found no contributions.
+    terminal_docs = await rag.doc_status.get_docs_by_statuses(
+        [DocStatus.PROCESSED, DocStatus.FAILED], strict=True
+    )
+    # A repair already scheduled for missing names or pairs writes both rows.
+    unchecked_docs = (
+        terminal_docs.keys()
+        - missing_entity_anchors.keys()
+        - missing_relation_anchors.keys()
+    )
+    missing_empty_entities = await _missing_anchor_rows(
+        rag.full_entities,
+        "entity_names",
+        unchecked_docs - doc_entities.keys(),
+        batch_size,
+    )
+    missing_empty_relations = await _missing_anchor_rows(
+        rag.full_relations,
+        "relation_pairs",
+        unchecked_docs - doc_relations.keys(),
+        batch_size,
+    )
+    for doc_id in missing_empty_entities & doc_relations.keys():
+        missing_entity_anchors[doc_id] = []
+    for doc_id in missing_empty_relations & doc_entities.keys():
+        missing_relation_anchors[doc_id] = []
+    anchorless_docs = sorted(
+        (missing_empty_entities | missing_empty_relations)
+        - doc_entities.keys()
+        - doc_relations.keys()
     )
 
     repaired_docs: list[str] = []
@@ -182,10 +335,13 @@ async def audit_kg_integrity(
         for doc_id in sorted(
             set(missing_entity_anchors) | set(missing_relation_anchors)
         ):
+            # The completed scan attributes every graph object, so these are
+            # the document's whole candidate set: a missing row may be created.
             await rag._union_doc_recovery_anchors(
                 doc_id,
                 missing_entity_anchors.get(doc_id, []),
                 [tuple(p) for p in missing_relation_anchors.get(doc_id, [])],
+                allow_create=True,
             )
             repaired_docs.append(doc_id)
         logger.info(
@@ -197,7 +353,7 @@ async def audit_kg_integrity(
         # namespaces, so a document with no contributions ends up with the
         # present-and-empty pair that IS the normal proof for one.
         for doc_id in anchorless_docs:
-            await rag._union_doc_recovery_anchors(doc_id, [], [])
+            await rag._union_doc_recovery_anchors(doc_id, [], [], allow_create=True)
             repaired_docs.append(doc_id)
         logger.info(
             f"[kg-integrity] Wrote empty recovery anchors for "
@@ -216,52 +372,25 @@ async def audit_kg_integrity(
     }
 
 
-async def _find_anchorless_docs(
-    rag,
-    doc_entities: dict[str, set[str]],
-    doc_relations: dict[str, set[tuple[str, str]]],
-    batch_size: int,
-) -> list[str]:
-    """Documents proven to own nothing in the graph and holding no anchor rows.
+async def _missing_anchor_rows(
+    storage, field: str, doc_ids: set[str], batch_size: int
+) -> set[str]:
+    """Return the documents whose anchor row would not count as a purge proof.
 
-    Only documents in a TERMINAL state are considered. A document still moving
-    through the pipeline may be about to write its anchors, and while writing
-    empty rows for it would be harmless in itself (merge Phase 0 overwrites
-    them unconditionally), reporting it as anchorless would be misleading — it
-    is unfinished, not empty.
-
-    The doc_status enumeration is strict (complete-or-raise) and failures
-    propagate. This function's answer is a PROOF of absence, and a
-    best-effort read that silently dropped rows would narrow it: every
-    dropped row is a document the audit was asked to certify and quietly
-    did not. An empty result must mean "no such documents", never "the scan
-    did not run" — so the audit fails loudly rather than reporting a
-    certainty it does not have.
+    The test must match the purge's own (``_resolve_purge_recovery_proof``): a
+    row counts only when it is a dict whose ``field`` is a list. A looser test
+    would certify a row the purge still refuses, and the delete would stay
+    blocked after the repair reported nothing to do.
     """
-    rows = await rag.doc_status.get_docs_by_statuses(
-        [DocStatus.PROCESSED, DocStatus.FAILED], strict=True
-    )
-
-    candidates = [
-        doc_id
-        for doc_id in sorted(rows)
-        if doc_id not in doc_entities and doc_id not in doc_relations
-    ]
-
-    anchorless: list[str] = []
+    candidates = sorted(doc_ids)
+    missing = set()
     for start in range(0, len(candidates), batch_size):
         batch = candidates[start : start + batch_size]
-        entity_rows = await rag.full_entities.get_by_ids(batch)
-        relation_rows = await rag.full_relations.get_by_ids(batch)
-        for doc_id, entities_row, relations_row in zip(
-            batch, entity_rows, relation_rows
-        ):
-            # Row PRESENCE is the test, matching the purge contract: a present
-            # but empty row already is a valid proof and needs no repair.
-            if isinstance(entities_row, dict) and isinstance(relations_row, dict):
-                continue
-            anchorless.append(doc_id)
-    return anchorless
+        rows = await storage.get_by_ids(batch)
+        for doc_id, row in zip(batch, rows, strict=True):
+            if not isinstance(row, dict) or not isinstance(row.get(field), list):
+                missing.add(doc_id)
+    return missing
 
 
 def _print_report(report: dict[str, Any], verbose: bool) -> None:
@@ -282,9 +411,15 @@ def _print_report(report: dict[str, Any], verbose: bool) -> None:
         print(f"Repaired anchors for: {', '.join(report['repaired_docs'])}")
     if verbose:
         for doc_id, names in report["missing_entity_anchors"].items():
-            print(f"  {doc_id}: missing entity anchors: {names}")
+            if names:
+                print(f"  {doc_id}: missing entity anchors: {names}")
+            else:
+                print(f"  {doc_id}: missing empty entity anchor row")
         for doc_id, pairs in report["missing_relation_anchors"].items():
-            print(f"  {doc_id}: missing relation anchors: {pairs}")
+            if pairs:
+                print(f"  {doc_id}: missing relation anchors: {pairs}")
+            else:
+                print(f"  {doc_id}: missing empty relation anchor row")
         for name in report["orphan_entities"]:
             print(f"  orphan entity: {name}")
         for pair in report["orphan_relations"]:
@@ -295,7 +430,11 @@ async def _async_main(apply: bool, verbose: bool) -> bool:
     import numpy as np
 
     from lightrag import LightRAG
-    from lightrag.utils import EmbeddingFunc
+    from lightrag.utils import (
+        EmbeddingFunc,
+        get_env_value,
+        normalize_server_workspace,
+    )
 
     async def _noop_llm(*args, **kwargs) -> str:
         raise RuntimeError("kg_integrity_repair never calls the LLM")
@@ -305,16 +444,34 @@ async def _async_main(apply: bool, verbose: bool) -> bool:
 
     rag = LightRAG(
         working_dir=os.getenv("WORKING_DIR", DEFAULT_WORKING_DIR),
-        workspace=os.getenv("WORKSPACE", ""),
+        # The server sanitizes WORKSPACE; a raw name would open another namespace.
+        workspace=normalize_server_workspace(os.getenv("WORKSPACE", "")) or "",
+        # The constructor's defaults are file-backed: without the configured
+        # backends the audit would open an empty local directory and report a
+        # clean result against a server deployment. The audit reads and
+        # writes no vectors, so no real vector store is opened.
+        kv_storage=os.getenv("LIGHTRAG_KV_STORAGE", "JsonKVStorage"),
+        graph_storage=os.getenv("LIGHTRAG_GRAPH_STORAGE", "NetworkXStorage"),
+        doc_status_storage=os.getenv(
+            "LIGHTRAG_DOC_STATUS_STORAGE", "JsonDocStatusStorage"
+        ),
+        vector_storage="NoopVectorDBStorage",
         llm_model_func=_noop_llm,
         embedding_func=EmbeddingFunc(
-            embedding_dim=int(os.getenv("EMBEDDING_DIM", "1024")),
+            embedding_dim=get_env_value("EMBEDDING_DIM", 1024, int),
             max_token_size=8192,
             func=_noop_embed,
         ),
     )
     await rag.initialize_storages()
     try:
+        # Printed first, so a run against the wrong target is visible.
+        print(
+            f"Auditing workspace {rag.workspace or '(default)'!r}: graph "
+            f"{type(rag.chunk_entity_relation_graph).__name__}, KV "
+            f"{type(rag.text_chunks).__name__}, doc status "
+            f"{type(rag.doc_status).__name__}"
+        )
         report = await audit_kg_integrity(rag, apply=apply)
         _print_report(report, verbose)
         return True

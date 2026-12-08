@@ -28,6 +28,7 @@ from lightrag.api import __api_version__
 
 import numpy as np
 from typing import Any, Optional, Union
+from lightrag.embedding_usage import report_embedding_usage
 from lightrag.llm_roles import apply_llm_timeout
 from lightrag.utils import (
     embedding_timeout,
@@ -204,12 +205,63 @@ def _ollama_usage_counts(payload: Any) -> dict[str, int] | None:
     }
 
 
+# Statuses worth another attempt besides 5xx: 429 is the documented
+# rate-limit status (https://docs.ollama.com/api/errors), mainly relevant to
+# Ollama Cloud models. 408 / 409 are not documented for Ollama, so they stay
+# fail-fast like every other 4xx.
+_RETRYABLE_OLLAMA_4XX_STATUS_CODES = frozenset({429})
+
+# Transport failures ollama.AsyncClient lets through unwrapped (it converts only
+# httpx.ConnectError, into the builtin ConnectionError). NetworkError covers a
+# read/write failing on an established connection; RemoteProtocolError is the
+# server closing the connection without a complete response -- what the client
+# sees when the `ollama serve` process itself dies mid-request.
+_RETRYABLE_OLLAMA_TRANSPORT_ERRORS = (
+    ConnectionError,
+    httpx.TimeoutException,
+    httpx.NetworkError,
+    httpx.RemoteProtocolError,
+)
+
+
+def _is_retryable_ollama_response_error(exc: BaseException) -> bool:
+    """True for an ``ollama.ResponseError`` with a 5xx or 429 status.
+
+    The Ollama server itself can fail mid-request -- its llama-server runner
+    subprocess dying under memory pressure from a large embedding batch is
+    the common case -- and reports that as an HTTP 500 whose body is the
+    runner's own error text (e.g. "Post http://127.0.0.1:PORT/embedding:
+    EOF"). ``ollama.AsyncClient`` converts that into
+    ``ollama.ResponseError(body, status_code=500)``, not a raw connection
+    exception, so this has to read the status code rather than rely on
+    exception type alone. Any other 4xx (bad model name, bad request) is a
+    caller error, not a transient one, and must not be retried.
+
+    A 429 is retried without distinguishing a short throttle from an exhausted
+    Ollama Cloud usage allowance: the docs give no field to tell them apart,
+    and the cost of a wrong retry is bounded at the two backoff waits.
+    """
+    if not isinstance(exc, ollama.ResponseError):
+        return False
+    status = exc.status_code
+    return status >= 500 or status in _RETRYABLE_OLLAMA_4XX_STATUS_CODES
+
+
 @retry(
     stop=stop_after_attempt(3),
     wait=wait_exponential(multiplier=1, min=4, max=10),
-    retry=retry_if_exception_type(
-        (RateLimitError, APIConnectionError, APITimeoutError)
+    # Same transient set as ollama_embed: see _RETRYABLE_OLLAMA_TRANSPORT_ERRORS
+    # and _is_retryable_ollama_response_error.
+    retry=(
+        retry_if_exception_type(
+            (RateLimitError, APIConnectionError, APITimeoutError)
+            + _RETRYABLE_OLLAMA_TRANSPORT_ERRORS
+        )
+        | retry_if_exception(_is_retryable_ollama_response_error)
     ),
+    # Surface the last attempt's own error (e.g. "Failed to connect to
+    # Ollama...") instead of an opaque tenacity.RetryError.
+    reraise=True,
 )
 async def _ollama_model_if_cache(
     model,
@@ -310,7 +362,9 @@ async def _ollama_model_if_cache(
     host = _coerce_host_for_cloud_model(host, model)
 
     ollama_client = ollama.AsyncClient(host=host, timeout=timeout, headers=headers)
-
+    # This function closes the client on every exit except a successful stream
+    # setup, which hands it to inner(): that generator's finally closes it.
+    stream_owns_client = False
     try:
         messages = []
         if system_prompt:
@@ -363,6 +417,7 @@ async def _ollama_model_if_cache(
                     except Exception as close_error:
                         logger.warning(f"Failed to close Ollama client: {close_error}")
 
+            stream_owns_client = True
             return inner()
         else:
             model_response = response["message"]["content"]
@@ -430,26 +485,13 @@ async def _ollama_model_if_cache(
                 model_response = TruncatedResponse(model_response)
 
             return model_response
-    except Exception as e:
-        try:
-            await ollama_client._client.aclose()
-            logger.debug("Successfully closed Ollama client after exception")
-        except Exception as close_error:
-            logger.warning(
-                f"Failed to close Ollama client after exception: {close_error}"
-            )
-        raise e
     finally:
-        if not stream:
+        if not stream_owns_client:
             try:
                 await ollama_client._client.aclose()
-                logger.debug(
-                    "Successfully closed Ollama client for non-streaming response"
-                )
+                logger.debug("Successfully closed Ollama client")
             except Exception as close_error:
-                logger.warning(
-                    f"Failed to close Ollama client in finally block: {close_error}"
-                )
+                logger.warning(f"Failed to close Ollama client: {close_error}")
 
 
 async def ollama_model_complete(
@@ -483,48 +525,6 @@ async def ollama_model_complete(
         token_tracker=token_tracker,
         **kwargs,
     )
-
-
-# Statuses worth another attempt besides 5xx: 429 is the documented
-# rate-limit status (https://docs.ollama.com/api/errors), mainly relevant to
-# Ollama Cloud models. 408 / 409 are not documented for Ollama, so they stay
-# fail-fast like every other 4xx.
-_RETRYABLE_OLLAMA_4XX_STATUS_CODES = frozenset({429})
-
-# Transport failures ollama.AsyncClient lets through unwrapped (it converts only
-# httpx.ConnectError, into the builtin ConnectionError). NetworkError covers a
-# read/write failing on an established connection; RemoteProtocolError is the
-# server closing the connection without a complete response -- what the client
-# sees when the `ollama serve` process itself dies mid-request.
-_RETRYABLE_OLLAMA_TRANSPORT_ERRORS = (
-    ConnectionError,
-    httpx.TimeoutException,
-    httpx.NetworkError,
-    httpx.RemoteProtocolError,
-)
-
-
-def _is_retryable_ollama_response_error(exc: BaseException) -> bool:
-    """True for an ``ollama.ResponseError`` with a 5xx or 429 status.
-
-    The Ollama server itself can fail mid-request -- its llama-server runner
-    subprocess dying under memory pressure from a large embedding batch is
-    the common case -- and reports that as an HTTP 500 whose body is the
-    runner's own error text (e.g. "Post http://127.0.0.1:PORT/embedding:
-    EOF"). ``ollama.AsyncClient`` converts that into
-    ``ollama.ResponseError(body, status_code=500)``, not a raw connection
-    exception, so this has to read the status code rather than rely on
-    exception type alone. Any other 4xx (bad model name, bad request) is a
-    caller error, not a transient one, and must not be retried.
-
-    A 429 is retried without distinguishing a short throttle from an exhausted
-    Ollama Cloud usage allowance: the docs give no field to tell them apart,
-    and the cost of a wrong retry is bounded at the two backoff waits.
-    """
-    if not isinstance(exc, ollama.ResponseError):
-        return False
-    status = exc.status_code
-    return status >= 500 or status in _RETRYABLE_OLLAMA_4XX_STATUS_CODES
 
 
 @wrap_embedding_func_with_attrs(
@@ -630,21 +630,16 @@ async def ollama_embed(
         if embedding_dim is not None:
             embed_kwargs["dimensions"] = embedding_dim
         data = await ollama_client.embed(**embed_kwargs)
-        if token_tracker:
-            usage_counts = _ollama_usage_counts(data)
-            if usage_counts is not None:
-                token_tracker.add_usage(usage_counts)
+        usage_counts = _ollama_usage_counts(data)
+        if token_tracker and usage_counts is not None:
+            token_tracker.add_usage(usage_counts)
+        # For the embedding token counter check; a no-op unless one is running.
+        if usage_counts is not None:
+            report_embedding_usage(usage_counts.get("prompt_tokens"))
         return np.array(data["embeddings"])
     except Exception as e:
         logger.error(f"Error in ollama_embed: {str(e)}")
-        try:
-            await ollama_client._client.aclose()
-            logger.debug("Successfully closed Ollama client after exception in embed")
-        except Exception as close_error:
-            logger.warning(
-                f"Failed to close Ollama client after exception in embed: {close_error}"
-            )
-        raise e
+        raise
     finally:
         try:
             await ollama_client._client.aclose()

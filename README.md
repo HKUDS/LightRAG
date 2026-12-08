@@ -46,9 +46,12 @@
 
 </div>
 
-<div align="center" style="margin: 30px 0;">
-  <img src="https://user-images.githubusercontent.com/74038190/212284100-561aa473-3905-4a80-b561-0d28506553ee.gif" width="800">
-</div>
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="assets/stargazers/stargazer-affiliations.png">
+    <img src="assets/stargazers/stargazer-affiliations.gif" width="900" alt="Selected organizations among the 304 identified from self-reported LightRAG stargazer affiliations on GitHub on November 23, 2026. Stars are personal.">
+  </picture>
+</p>
 
 <div align="center" style="margin: 30px 0;">
     <img src="./README.assets/b2aaf634151b4706892693ffb43d9093.png" width="800" alt="LightRAG Diagram">
@@ -155,7 +158,7 @@ uv sync --extra api
 uv sync --extra test --extra offline
 ```
 
-`uv sync` creates the virtual environment in `.venv/`. Activate it with `source .venv/bin/activate` (Windows: `.venv\Scripts\activate`). With pip instead of uv: `python -m venv .venv`, activate it, then `pip install -e ".[api]"` (or `pip install -e ".[test,offline]"`).
+`uv sync` creates the virtual environment in `.venv/`. Activate it with `source .venv/bin/activate` (Windows: `.venv\Scripts\activate`). With pip instead of uv: `python -m venv .venv`, activate it, then `pip install -e ./lightrag-cli -e ".[api]"` (or `pip install -e ./lightrag-cli -e ".[test,offline]"`). `./lightrag-cli` installs the `lightrag` command from the checkout; without it pip looks for the pinned `lightrag-cli` on PyPI.
 
 **Step 3 — Build the WebUI**
 
@@ -308,6 +311,25 @@ The LightRAG server offers not only a web-based UI for exploring LightRAG functi
 
 ![iShot_2025-03-23_12.40.08](./README.assets/iShot_2025-03-23_12.40.08.png)
 
+### LightRAG Client CLI
+
+The `lightrag` command is a REST client for a running LightRAG server: it queries, uploads and tracks documents, and explores the knowledge graph, printing one JSON document per command so it composes with `jq`, scripts, CI jobs and coding agents. It is installed together with `lightrag-hku`, and is also published on its own as `lightrag-cli`, which depends only on `aiohttp` and installs without the server stack.
+
+```bash
+# The CLI alone, on a machine that does not run the server
+pip install lightrag-cli
+
+# Point it at a server; the server must have LIGHTRAG_API_KEY configured
+export LIGHTRAG_URL="http://127.0.0.1:9621"
+export LIGHTRAG_API_KEY="your-api-key"
+
+lightrag status
+lightrag query "How does LightRAG build the knowledge graph?" --mode mix
+lightrag documents upload ./docs/paper.pdf
+```
+
+For every command, the exit codes and the Python client (`lightrag_cli`), see [ClientCLI.md](./docs/ClientCLI.md).
+
 ## Key Configuration Guide
 
 ### Selecting LLM Models
@@ -390,7 +412,7 @@ LightRAG requires four types of backend storage:
 
 **All four default storages are in-memory databases** (`JsonKVStorage`, `NanoVectorDBStorage`, `NetworkXStorage`, `JsonDocStatusStorage`): the whole dataset resides in the server process's memory and local files under `WORKING_DIR` serve only as persistence, so capacity is bounded by available RAM. The defaults are therefore intended **only for small-scale testing, evaluation, and debugging, and are not suitable for production**.
 
-For production, **PostgreSQL is the recommended backend** — it can serve all four storage types on its own; MongoDB and OpenSearch are the other single-backend options. Alternatively, you can select specialized databases for vector or graph storage, such as using Milvus or Qdrant for vector storage, and Neo4j or Memgraph for graph storage.
+For production, **PostgreSQL is the recommended backend** — it can serve all four storage types on its own; MongoDB is the other single-backend option. OpenSearch storage is **not recommended**: it is deprecated and will be removed in LightRAG 2.0, so existing OpenSearch deployments should plan, before upgrading to 2.0, a [move to PostgreSQL](docs/LightRAG-API-Server.md#migrating-off-opensearch-storage). Alternatively, you can select specialized databases for vector or graph storage, such as using Milvus or Qdrant for vector storage, and Neo4j or Memgraph for graph storage.
 
 For the complete list of available implementations per storage type, see [Storage Types Supported](./docs/LightRAG-API-Server.md#storage-types-supported).
 
@@ -428,6 +450,7 @@ During the document query stage, you may also want to adjust the following envir
 - **MAX_ENTITY_TOKENS / MAX_RELATION_TOKENS / MAX_TOTAL_TOKENS**: Controls the token length of the retrieved content sent to the LLM context. The retrieved content consists of three parts: `entities`, `relations`, and `text chunks`. The lengths of entities and relations can be controlled independently, while the text chunk length is determined by subtracting the entity and relation lengths from the total length.
 - **ENABLE_CONTENT_HEADINGS**: Controls whether the section heading where a text chunk resides is sent to the LLM; enabled by default, providing richer context for the LLM and improving answer quality.
 - **ENABLE_LLM_CACHE**: Whether to cache query results. Enabled by default; identical query questions, query modes, and LLM model parameters will return the same result.
+- **KEYWORD_EXTRACTION_JSON_MODE**: Controls how query keyword extraction asks the LLM for structured output. `auto` (the default) requests `response_format={"type": "json_object"}`, and retries once without it only when the provider rejects that field itself; `json_object` always sends it, and `none` never sends it. Only set `json_object` or `none` when you know your provider's position — servers such as LM Studio accept only `json_schema`/`text` and answer HTTP 400, which previously made every `hybrid`/`local`/`global` query return "No relevant context found".
 - **USER_PROMPT_PREFIX / USER_PROMPT_PREFIX_FILE**: Global instructions prepended to every request's `user_prompt` (the "Additional Instructions" section of the answer prompt), giving operators one place to customize LLM output. It is concatenated verbatim, so end the value with `\n\n` yourself. If a request's `user_prompt` is empty, the prefix alone becomes the instructions sent to the LLM; only the API field `disable_user_prompt_prefix` suppresses it, and a request can never read or replace it. Use `USER_PROMPT_PREFIX_FILE` (a `.md`/`.txt` file name under `PROMPT_DIR/user_prompt`) for long or multi-paragraph text, since a `.env` value must stay on one line.
 
 ### WebUI Entries and the Default Entry
@@ -452,19 +475,19 @@ Two things to know before pointing end users at `/workspace`. First, query param
 
 ```bash
 cd LightRAG
-# 注意: uv sync 会自动在 .venv/ 目录创建虚拟环境
+# Note: uv sync creates the virtual environment in .venv/ automatically
 uv sync
-source .venv/bin/activate  # 激活虚拟环境 (Linux/macOS)
-# Windows 系统: .venv\Scripts\activate
+source .venv/bin/activate  # Activate the virtual environment (Linux/macOS)
+# On Windows: .venv\Scripts\activate
 
-# 或: pip install -e .
+# Or: pip install -e ./lightrag-cli -e .
 ```
 
 * Install from PyPI
 
 ```bash
 uv pip install lightrag-hku
-# 或: pip install lightrag-hku
+# Or: pip install lightrag-hku
 ```
 
 ### LightRAG SDK Sample Code
@@ -546,6 +569,8 @@ Entries marked 🇨🇳 also ship a Chinese translation as `*-zh.md` in the same
 |---|---|
 | [LightRAG-API-Server.md](./docs/LightRAG-API-Server.md) [🇨🇳](./docs/LightRAG-API-Server-zh.md) | The complete server guide: startup, configuration, authentication, REST endpoints, and WebUI usage |
 | [UserDefinedUI.md](./docs/UserDefinedUI.md) [🇨🇳](./docs/UserDefinedUI-zh.md) | Replacing the welcome page, login-page text, user agreement, query empty state, copyright line and brand logo per language (`UI_TEMPLATES_DIR`) |
+| [ClientCLI.md](./docs/ClientCLI.md) | The `lightrag` command and the `lightrag_cli` REST client for a running server: installation, commands, JSON output and exit codes |
+| [MCPServer.md](./docs/MCPServer.md) | The optional `lightrag-mcp` stdio adapter (`lightrag-cli[mcp]`) for MCP hosts without a shell: installation, tools, opt-in write tools and configuration |
 
 **Document Processing**
 
@@ -595,7 +620,7 @@ Deletes query-mode LLM cache entries (`mix:*`, `hybrid:*`, `local:*`, `global:*`
 
 Deletes chunk-scoped LLM cache rows whose owning chunk no longer exists and that no live chunk still references — rows a document deletion could not reach, still holding the extraction prompt and its result. Reports by default; `--apply` deletes, and only after a strict read confirms the chunk is gone.
 
-**`migrate_llm_cache.py`** — `python -m lightrag.tools.migrate_llm_cache` — [README_MIGRATE_LLM_CACHE.md](./lightrag/tools/README_MIGRATE_LLM_CACHE.md)
+**`migrate_llm_cache.py`** — `lightrag-migrate-llm-cache` — [README_MIGRATE_LLM_CACHE.md](./lightrag/tools/README_MIGRATE_LLM_CACHE.md)
 
 Migrates default-mode caches (extraction, summary, multimodal analysis, smart-heading) between KV storage backends, preserving workspace isolation.
 

@@ -1,21 +1,29 @@
 """Startup validation for custom embedding dimensions across all bindings.
 
-Extends the Ollama-specific guard (test_ollama_embedding_dimension.py) to
-every binding that goes through create_optimized_embedding_function.
+Covers every binding that goes through create_optimized_embedding_function.
 See: https://github.com/HKUDS/LightRAG/issues/3644
 """
 
+import re
 import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
+from lightrag.llm.openai import openai_embed
 
 pytestmark = pytest.mark.offline
 
 
 def _create_embedding_function(
-    *, binding: str, model: str | None, embedding_dim: int | None
+    *,
+    binding: str,
+    model: str | None,
+    embedding_dim: int | None,
+    document_prefix: str | None = None,
+    query_prefix: str | None = None,
+    asymmetric: bool = False,
 ):
     with patch.object(sys, "argv", ["lightrag-server"]):
         from lightrag.api.lightrag_server import create_optimized_embedding_function
@@ -23,10 +31,10 @@ def _create_embedding_function(
     args = SimpleNamespace(
         embedding_dim=embedding_dim,
         embedding_token_limit=None,
-        embedding_asymmetric=False,
-        embedding_asymmetric_configured=False,
-        embedding_query_prefix_configured=False,
-        embedding_document_prefix_configured=False,
+        embedding_asymmetric=asymmetric,
+        embedding_asymmetric_configured=True,
+        embedding_query_prefix_configured=query_prefix is not None,
+        embedding_document_prefix_configured=document_prefix is not None,
     )
     return create_optimized_embedding_function(
         config_cache=MagicMock(ollama_embedding_options=None),
@@ -35,152 +43,114 @@ def _create_embedding_function(
         host="http://localhost:11434",
         api_key="test-key",
         args=args,
+        document_prefix=document_prefix,
+        query_prefix=query_prefix,
     )
 
 
-# --- OpenAI (default: text-embedding-3-small, dim=1536) ---
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asymmetric", [False, True])
+async def test_openai_counter_counts_the_prefix_given_to_the_binding(
+    monkeypatch, asymmetric
+):
+    requests = []
 
-
-class TestOpenAIEmbeddingDimGuard:
-    def test_custom_model_requires_explicit_dim(self):
-        with pytest.raises(ValueError, match=r"EMBEDDING_DIM.*text-embedding-3-large"):
-            _create_embedding_function(
-                binding="openai",
-                model="text-embedding-3-large",
-                embedding_dim=None,
-            )
-
-    def test_custom_model_accepts_explicit_dim(self):
-        func = _create_embedding_function(
-            binding="openai",
-            model="text-embedding-3-large",
-            embedding_dim=3072,
+    async def capture(texts, context="document", **kwargs):
+        requests.extend(
+            (kwargs.get(f"{context}_prefix") or "") + text for text in texts
         )
-        assert func.embedding_dim == 3072
+        return np.ones((len(texts), 2))
 
-    def test_default_model_keeps_provider_dimension(self):
-        func = _create_embedding_function(
-            binding="openai",
-            model=None,
-            embedding_dim=None,
+    monkeypatch.setattr(openai_embed, "func", capture)
+    argv = ["lightrag-server", "--embedding-binding", "openai"]
+    monkeypatch.setenv("EMBEDDING_MODEL", "text-embedding-3-large")
+    monkeypatch.setenv("EMBEDDING_DIM", "2")
+    monkeypatch.setenv("EMBEDDING_ASYMMETRIC", str(asymmetric))
+    monkeypatch.setenv("EMBEDDING_DOCUMENT_PREFIX", "passage: ")
+    monkeypatch.setenv("EMBEDDING_QUERY_PREFIX", "query: ")
+    monkeypatch.setenv("EMBEDDING_TOKENIZER", "tiktoken:o200k_base")
+    if asymmetric:
+        argv.extend(["--embedding-tokenizer", "tiktoken:cl100k_base"])
+    monkeypatch.setattr(sys, "argv", argv)
+    from lightrag.api.config import parse_args
+    from lightrag.api.lightrag_server import create_embedding_function_from_args
+
+    embedding = create_embedding_function_from_args(parse_args())
+    assert embedding.tokenizer == (
+        "tiktoken:cl100k_base" if asymmetric else "tiktoken:o200k_base"
+    )
+    await embedding(["工单驳回"], context="document")
+    await embedding(["工单驳回"], context="query")
+    assert requests == (
+        ["passage: 工单驳回", "query: 工单驳回"] if asymmetric else ["工单驳回"] * 2
+    )
+    counter = embedding.resolve_tokenizer()
+    assert [
+        embedding.count_tokens("工单驳回", context) for context in ("document", "query")
+    ] == [counter.count(request) for request in requests]
+
+
+# Each binding keeps its own guard membership and provider default, so both
+# are listed per binding. An explicit EMBEDDING_DIM is resolved by one shared
+# step for every guarded binding, so it is checked on OpenAI only.
+
+
+@pytest.mark.parametrize(
+    ("binding", "model"),
+    [
+        ("ollama", "nomic-embed-text"),
+        ("openai", "text-embedding-3-large"),
+        ("jina", "jina-embeddings-v3"),
+        ("gemini", "text-embedding-004"),
+        ("bedrock", "us.cohere.embed-v4:0"),
+        ("voyageai", "voyage-3-lite"),
+    ],
+)
+def test_custom_model_requires_explicit_dim(binding, model):
+    with pytest.raises(ValueError, match=rf"EMBEDDING_DIM.*{re.escape(model)}"):
+        _create_embedding_function(binding=binding, model=model, embedding_dim=None)
+
+
+def test_bedrock_refuses_cohere_embed_v3_at_startup():
+    """Not a case of the test above: the model is refused whatever the
+    dimension, so the server fails at startup, not on the first document."""
+    from lightrag.llm.bedrock import BedrockError
+
+    with pytest.raises(
+        BedrockError, match="cohere.embed-multilingual-v3.*not supported"
+    ):
+        _create_embedding_function(
+            binding="bedrock", model="cohere.embed-multilingual-v3", embedding_dim=1024
         )
-        assert func.embedding_dim == 1536
 
 
-# --- Jina (default: jina-embeddings-v4, dim=2048) ---
+@pytest.mark.parametrize(
+    ("binding", "model", "provider_dim"),
+    [
+        ("ollama", None, 1024),
+        # The configured name equals the default, with or without Ollama's
+        # ``:latest`` suffix.
+        ("ollama", "bge-m3", 1024),
+        ("ollama", "bge-m3:latest", 1024),
+        ("openai", None, 1536),
+        ("jina", None, 2048),
+        ("gemini", None, 1536),
+        ("bedrock", None, 1024),
+        ("voyageai", None, 1024),
+    ],
+)
+def test_default_model_keeps_provider_dimension(binding, model, provider_dim):
+    func = _create_embedding_function(binding=binding, model=model, embedding_dim=None)
+    assert func.embedding_dim == provider_dim
 
 
-class TestJinaEmbeddingDimGuard:
-    def test_custom_model_requires_explicit_dim(self):
-        with pytest.raises(ValueError, match=r"EMBEDDING_DIM.*jina-embeddings-v3"):
-            _create_embedding_function(
-                binding="jina",
-                model="jina-embeddings-v3",
-                embedding_dim=None,
-            )
-
-    def test_custom_model_accepts_explicit_dim(self):
-        func = _create_embedding_function(
-            binding="jina",
-            model="jina-embeddings-v3",
-            embedding_dim=1024,
-        )
-        assert func.embedding_dim == 1024
-
-    def test_default_model_keeps_provider_dimension(self):
-        func = _create_embedding_function(
-            binding="jina",
-            model=None,
-            embedding_dim=None,
-        )
-        assert func.embedding_dim == 2048
-
-
-# --- Gemini (default: gemini-embedding-001, dim=1536) ---
-
-
-class TestGeminiEmbeddingDimGuard:
-    def test_custom_model_requires_explicit_dim(self):
-        with pytest.raises(ValueError, match=r"EMBEDDING_DIM.*text-embedding-004"):
-            _create_embedding_function(
-                binding="gemini",
-                model="text-embedding-004",
-                embedding_dim=None,
-            )
-
-    def test_custom_model_accepts_explicit_dim(self):
-        func = _create_embedding_function(
-            binding="gemini",
-            model="text-embedding-004",
-            embedding_dim=768,
-        )
-        assert func.embedding_dim == 768
-
-    def test_default_model_keeps_provider_dimension(self):
-        func = _create_embedding_function(
-            binding="gemini",
-            model=None,
-            embedding_dim=None,
-        )
-        assert func.embedding_dim == 1536
-
-
-# --- Bedrock (default: amazon.titan-embed-text-v2:0, dim=1024) ---
-
-
-class TestBedrockEmbeddingDimGuard:
-    def test_custom_model_requires_explicit_dim(self):
-        with pytest.raises(ValueError, match=r"EMBEDDING_DIM.*cohere.embed-english-v3"):
-            _create_embedding_function(
-                binding="bedrock",
-                model="cohere.embed-english-v3",
-                embedding_dim=None,
-            )
-
-    def test_custom_model_accepts_explicit_dim(self):
-        func = _create_embedding_function(
-            binding="bedrock",
-            model="cohere.embed-english-v3",
-            embedding_dim=1024,
-        )
-        assert func.embedding_dim == 1024
-
-    def test_default_model_keeps_provider_dimension(self):
-        func = _create_embedding_function(
-            binding="bedrock",
-            model=None,
-            embedding_dim=None,
-        )
-        assert func.embedding_dim == 1024
-
-
-# --- VoyageAI (default: voyage-3, dim=1024) ---
-
-
-class TestVoyageAIEmbeddingDimGuard:
-    def test_custom_model_requires_explicit_dim(self):
-        with pytest.raises(ValueError, match=r"EMBEDDING_DIM.*voyage-3-lite"):
-            _create_embedding_function(
-                binding="voyageai",
-                model="voyage-3-lite",
-                embedding_dim=None,
-            )
-
-    def test_custom_model_accepts_explicit_dim(self):
-        func = _create_embedding_function(
-            binding="voyageai",
-            model="voyage-3-lite",
-            embedding_dim=512,
-        )
-        assert func.embedding_dim == 512
-
-    def test_default_model_keeps_provider_dimension(self):
-        func = _create_embedding_function(
-            binding="voyageai",
-            model=None,
-            embedding_dim=None,
-        )
-        assert func.embedding_dim == 1024
+def test_custom_model_accepts_explicit_dim():
+    func = _create_embedding_function(
+        binding="openai",
+        model="text-embedding-3-large",
+        embedding_dim=3072,
+    )
+    assert func.embedding_dim == 3072
 
 
 # --- Azure OpenAI (always requires explicit dim) ---

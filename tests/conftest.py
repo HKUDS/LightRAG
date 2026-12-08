@@ -258,7 +258,8 @@ def _refuse_package_installs(config) -> None:
 
     Provider modules install a missing SDK when they are imported
     (``if not pm.is_installed(...): pm.install(...)``), and collection imports
-    them: two test modules import ``lightrag.llm.lmdeploy`` at module level.
+    them: the ``tests/llm/lmdeploy_impl`` modules import ``lightrag.llm.lmdeploy``
+    at module level.
     CI's ``uv sync`` venv has no pip, so there the install fails on its own.
     An environment that ships pip (the README's ``pip install -e``, conda,
     ``python -m venv``) really installs, and ``lmdeploy[all]`` brings torch.
@@ -668,6 +669,7 @@ def deletion_batch(monkeypatch, request):
         ),
     )
     rag.workspace = "deferred-test"
+    rag.configuration_storage = None
     rag.full_docs = _KV(
         {f"d{i}": {"content": f"text {i}"} for i in range(1, document_count + 1)}
     )
@@ -675,4 +677,29 @@ def deletion_batch(monkeypatch, request):
     status.update(busy=True, destructive_busy=True, job_name="Deleting 2 Documents")
     monkeypatch.setattr(core, "get_namespace_data", AsyncMock(return_value=status))
     monkeypatch.setattr(core, "get_namespace_lock", lambda *args, **kwargs: lock)
+    monkeypatch.setattr(core, "advance_corpus_version", AsyncMock(return_value=True))
     return rag, status, lock
+
+
+@pytest.fixture
+async def creation_rag(tmp_path):
+    from uuid import uuid4
+
+    from lightrag import LightRAG
+    from lightrag.utils import EmbeddingFunc, Tokenizer
+    from tests._graph_lifecycle import _Characters, _embed, _extract, _no_llm
+
+    rag = LightRAG(
+        working_dir=str(tmp_path),
+        workspace=f"creation_{uuid4().hex}",
+        llm_model_func=_no_llm,
+        embedding_func=EmbeddingFunc(embedding_dim=8, func=_embed),
+        tokenizer=Tokenizer("characters", _Characters()),
+        max_parallel_insert=1,
+    )
+    await rag.initialize_storages()
+    rag._process_extract_entities = _extract
+    try:
+        yield rag
+    finally:
+        await rag.finalize_storages()

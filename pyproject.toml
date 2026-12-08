@@ -23,6 +23,10 @@ classifiers = [
 dependencies = [
     "aiohttp",
     "configparser",
+    # The `lightrag` CLI, released in lockstep (scripts/release/set_version.py
+    # rewrites this pin). In a checkout it resolves to ./lightrag-cli through
+    # the uv workspace below.
+    "lightrag-cli==1.5.9",
     "google-api-core>=2.0.0,<3.0.0",
     # The 2.0.0 floor is a resolver guard, not an API requirement: google-genai
     # 2.x caps tenacity (<9.2.0 as of 2.34), and without the floor a tenacity
@@ -55,6 +59,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+hf-tokenizer = ["tokenizers>=0.20,<1"]
+
 # Test framework dependencies (for CI/CD and testing)
 pytest = [
     "pytest>=8.4.2",
@@ -63,6 +69,7 @@ pytest = [
     "pre-commit",
     "ruff",
     "httpx2>=2.0.0",  # starlette>=1.3 testclient prefers httpx2 over httpx
+    "mcp>=2.0,<3",    # offline tests for lightrag-cli[mcp]
     "python-dotenv>=1.2.0",
 ]
 
@@ -169,7 +176,7 @@ offline-llm = [
     "ollama>=0.5.4,<1.0.0",
     "zai-sdk>=0.2.3,<1.0.0",
     "aioboto3>=12.0.0,<16.0.0",
-    "voyageai>=0.2.0,<1.0.0",
+    "voyageai>=0.3.7,<1.0.0",
     "llama-index>=0.14.0,<1.0.0",  # Updated to ensure compatibility with openai 2.x
     "llama-index-llms-openai>=0.6.12",  # Explicitly require version that supports openai 2.x
     "google-api-core>=2.0.0,<3.0.0",
@@ -178,27 +185,26 @@ offline-llm = [
 
 offline = [
     # Complete offline package (includes api for document processing, plus storage and LLM)
-    "lightrag-hku[api,offline-storage,offline-llm]",
+    "lightrag-hku[api,offline-storage,offline-llm,hf-tokenizer]",
 ]
 
 test = [
-    "lightrag-hku[api]",
+    "lightrag-hku[api,hf-tokenizer]",
     "pytest>=8.4.2",
     "pytest-asyncio>=1.2.0",
     "pytest-xdist>=3.6.0",  # local `-n auto` full-suite runs; see AGENTS.md
     "pre-commit",
     "ruff",
     "httpx2>=2.0.0",  # starlette>=1.3 testclient prefers httpx2 over httpx
+    "mcp>=2.0,<3",    # offline tests for lightrag-cli[mcp]
     "python-dotenv>=1.2.0",
 ]
 
 evaluation = [
     "lightrag-hku[api]",
-    "ragas>=0.3.7",
-    # ragas (<=0.4.3) imports langchain_community.chat_models.vertexai at
-    # import time; langchain-community 0.4.2 deleted that module, which
-    # makes `import ragas` fail. Lift this cap once ragas stops importing it.
-    "langchain-community<0.4.2",
+    # ragas <=0.4.3 imports langchain_community.chat_models.vertexai at import
+    # time, a module langchain-community 0.4.2 deleted; 0.4.4 made it optional.
+    "ragas>=0.4.4",
     "datasets>=4.3.0",
 ]
 
@@ -214,10 +220,13 @@ lightrag-gunicorn = "lightrag.api.run_with_gunicorn:main"
 lightrag-hash-password = "lightrag.tools.hash_password:main"
 lightrag-download-cache = "lightrag.tools.download_cache:main"
 lightrag-clean-llmqc = "lightrag.tools.clean_llm_query_cache:main"
+lightrag-migrate-llm-cache = "lightrag.tools.migrate_llm_cache:main"
 lightrag-gc-llm-cache = "lightrag.tools.gc_llm_cache:main"
 lightrag-rebuild-vdb = "lightrag.tools.rebuild_vdb:main"
 lightrag-clear-storage = "lightrag.tools.clear_storage:main"
 lightrag-migrate-config = "lightrag.tools.migrate_config:main"
+lightrag-export-graph = "lightrag.tools.export_graph:main"
+# The `lightrag` command is declared only by lightrag-cli.
 
 [project.urls]
 Homepage = "https://github.com/HKUDS/LightRAG"
@@ -226,8 +235,15 @@ Repository = "https://github.com/HKUDS/LightRAG"
 "Bug Tracker" = "https://github.com/HKUDS/LightRAG/issues"
 
 [tool.setuptools.packages.find]
-include = ["lightrag*"]
+# lightrag_cli is not packaged here: it ships as the lightrag-cli distribution.
+include = ["lightrag", "lightrag.*"]
 exclude = ["data*", "tests*", "scripts*", "examples*", "dickens*", "reproduce*", "output_complete*", "rag_storage*", "inputs*"]
+
+[tool.uv.workspace]
+members = ["lightrag-cli"]
+
+[tool.uv.sources]
+lightrag-cli = { workspace = true }
 
 [tool.setuptools]
 include-package-data = true

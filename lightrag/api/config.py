@@ -65,7 +65,7 @@ load_dotenv(dotenv_path=".env", override=False)
 ollama_server_infos = OllamaServerInfos()
 DEFAULT_TOKEN_SECRET = "lightrag-jwt-default-secret-key!"
 NO_PREFIX_SENTINEL = "NO_PREFIX"
-PROVIDER_ASYMMETRIC_EMBEDDING_BINDINGS = {"gemini", "jina", "voyageai"}
+PROVIDER_ASYMMETRIC_EMBEDDING_BINDINGS = {"bedrock", "gemini", "jina", "voyageai"}
 PREFIX_ASYMMETRIC_EMBEDDING_BINDINGS = {"azure_openai", "ollama", "openai"}
 
 
@@ -76,23 +76,24 @@ class DefaultRAGStorageConfig:
     DOC_STATUS_STORAGE = "JsonDocStatusStorage"
 
 
-def get_default_host(binding_type: str) -> str:
-    default_hosts = {
-        "ollama": os.getenv("LLM_BINDING_HOST", "http://localhost:11434"),
-        "lollms": os.getenv("LLM_BINDING_HOST", "http://localhost:9600"),
+def get_default_host(binding_type: str, *, use_llm_host: bool = True) -> str:
+    """Resolve a binding's endpoint, optionally applying the base host override."""
+    defaults = {
+        "ollama": "http://localhost:11434",
+        "lollms": "http://localhost:9600",
         "azure_openai": os.getenv("AZURE_OPENAI_ENDPOINT", "https://api.openai.com/v1"),
-        "openai": os.getenv("LLM_BINDING_HOST", "https://api.openai.com/v1"),
-        "openai_responses": os.getenv("LLM_BINDING_HOST", "https://api.openai.com/v1"),
-        # Let boto3 select the regional Bedrock endpoint unless the user
-        # explicitly overrides LLM_BINDING_HOST / EMBEDDING_BINDING_HOST.
-        "bedrock": os.getenv("LLM_BINDING_HOST", "DEFAULT_BEDROCK_ENDPOINT"),
-        # Let google-genai pick the correct default endpoint/version unless the
-        # user explicitly overrides LLM_BINDING_HOST / EMBEDDING_BINDING_HOST.
-        "gemini": os.getenv("LLM_BINDING_HOST", "DEFAULT_GEMINI_ENDPOINT"),
+        "openai": "https://api.openai.com/v1",
+        "openai_responses": "https://api.openai.com/v1",
+        # Let the SDK choose its regional endpoint unless explicitly overridden.
+        "bedrock": "DEFAULT_BEDROCK_ENDPOINT",
+        "gemini": "DEFAULT_GEMINI_ENDPOINT",
+        "voyageai": "DEFAULT_VOYAGEAI_ENDPOINT",
     }
-    return default_hosts.get(
-        binding_type, os.getenv("LLM_BINDING_HOST", "http://localhost:11434")
-    )  # fallback to ollama if unknown
+    default_host = defaults.get(binding_type, "http://localhost:11434")
+    # voyageai is embedding-only, so LLM_BINDING_HOST never names its endpoint.
+    if use_llm_host and binding_type not in {"azure_openai", "voyageai"}:
+        return os.getenv("LLM_BINDING_HOST", default_host)
+    return default_host
 
 
 def resolve_asymmetric_embedding_opt_in(
@@ -360,7 +361,7 @@ def default_whitelist_paths(api_key: str | None) -> str:
     return "/health" if api_key else "/health,/api/*"
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """
     Parse command line arguments with environment variable fallback
 
@@ -405,7 +406,11 @@ def parse_args() -> argparse.Namespace:
         "--timeout",
         default=get_env_value("TIMEOUT", DEFAULT_TIMEOUT, int, special_none=True),
         type=int,
-        help="Timeout in seconds (useful when using slow AI). Use None for infinite timeout",
+        help=(
+            "Base of the Gunicorn worker timeout in integer seconds "
+            "(worker timeout = value + 30; 0 does not disable it). "
+            "Ignored by lightrag-server; LLM requests use LLM_TIMEOUT"
+        ),
     )
 
     # RAG configuration
@@ -568,6 +573,12 @@ def parse_args() -> argparse.Namespace:
         help="Embedding binding type (default: from env or ollama)",
     )
     parser.add_argument(
+        "--embedding-tokenizer",
+        default=get_env_value("EMBEDDING_TOKENIZER", None) or None,
+        help="Embedding budget counter: hf:<name under $TOKENIZER_DIR/hf, or absolute path>, "
+        "tiktoken:<encoding>, or tiktoken-model:<model> (default: automatic)",
+    )
+    parser.add_argument(
         "--rerank-binding",
         type=str,
         default=get_env_value("RERANK_BINDING", DEFAULT_RERANK_BINDING),
@@ -594,7 +605,7 @@ def parse_args() -> argparse.Namespace:
         "--embedding-binding", default=parser.get_default("embedding_binding")
     )
     try:
-        binding_args, _ = binding_parser.parse_known_args()
+        binding_args, _ = binding_parser.parse_known_args(argv)
     except argparse.ArgumentError:
         binding_args = binding_parser.parse_known_args([])[0]
     llm_binding_value = binding_args.llm_binding
@@ -619,7 +630,7 @@ def parse_args() -> argparse.Namespace:
     elif embedding_binding_value == "gemini":
         GeminiEmbeddingOptions.add_args(parser)
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     # argparse ``choices`` validates only values explicitly passed on the
     # command line — an env-provided default bypasses it (same shape as
@@ -742,6 +753,11 @@ def parse_args() -> argparse.Namespace:
     # EMBEDDING_MODEL defaults to None - each binding will use its own default model
     # e.g., OpenAI uses "text-embedding-3-small", Jina uses "jina-embeddings-v4"
     args.embedding_model = get_env_value("EMBEDDING_MODEL", None, special_none=True)
+    # Model behind an opaque Bedrock ARN (application inference profile,
+    # provisioned throughput); shapes the request, EMBEDDING_MODEL is invoked.
+    args.bedrock_embedding_base_model = get_env_value(
+        "BEDROCK_EMBEDDING_BASE_MODEL", None, special_none=True
+    )
     # EMBEDDING_DIM defaults to None - each binding will use its own default dimension
     # Value is inherited from provider defaults via wrap_embedding_func_with_attrs decorator
     args.embedding_dim = get_env_value("EMBEDDING_DIM", None, int, special_none=True)
@@ -832,8 +848,13 @@ def parse_args() -> argparse.Namespace:
             if not role_model:
                 missing.append(model_key)
             if not role_host:
-                role_host = get_default_host(role_binding)
+                role_host = get_default_host(role_binding, use_llm_host=False)
                 setattr(args, f"{attr_prefix}_llm_binding_host", role_host)
+                logger.warning(
+                    f"Role '{spec.name}' ({role_binding}) has no {host_key}; "
+                    f"using the {role_binding} default host {role_host}, "
+                    "not LLM_BINDING_HOST"
+                )
             if role_binding != "bedrock" and not role_apikey:
                 missing.append(apikey_key)
             if missing:
@@ -865,7 +886,10 @@ def parse_args() -> argparse.Namespace:
             )
 
     # Add environment variables that were previously read directly
-    args.cors_origins = get_env_value("CORS_ORIGINS", "*")
+    # Unset means same-origin only: the bundled WebUI is served same-origin,
+    # and a wildcard would let any web page read an unauthenticated instance
+    # (even one bound to loopback). "*" must be opted into explicitly.
+    args.cors_origins = get_env_value("CORS_ORIGINS", "")
     args.summary_language = get_env_value("SUMMARY_LANGUAGE", DEFAULT_SUMMARY_LANGUAGE)
     args.whitelist_paths = get_env_value(
         "WHITELIST_PATHS", default_whitelist_paths(args.key)

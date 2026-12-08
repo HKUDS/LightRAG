@@ -90,10 +90,12 @@ class _FakeKeyedLock:
 def _patch_custom_chunk_saga(monkeypatch, rag):
     """Wire a bare LightRAG for the #3400 Phase-3 custom-chunk saga: a
     doc_status store for the journal, a flushable llm_response_cache for the
-    staging barrier, and a stubbed per-document keyed lock (the real one
-    needs initialized shared storage)."""
+    staging barrier, a stubbed per-document keyed lock (the real one
+    needs initialized shared storage), and the ``chunk_token_size`` that
+    ``__post_init__`` always resolves to an int (the full_docs row stores it)."""
     import lightrag.lightrag as lightrag_module
 
+    rag.chunk_token_size = 1200
     rag.doc_status = CaptureKV()
     rag.llm_response_cache = CaptureKV()
     monkeypatch.setattr(
@@ -103,15 +105,23 @@ def _patch_custom_chunk_saga(monkeypatch, rag):
     )
 
 
+@pytest.mark.parametrize(
+    "file_sources, message",
+    [
+        ([None], "valid file source"),
+        # One name in its two Unicode spellings (NFC, then NFD).
+        (["\u00e9t\u00e9.txt", "e\u0301te\u0301.txt"], "unique by filename"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_pipeline_index_texts_rejects_missing_file_sources():
+async def test_pipeline_index_texts_rejects_missing_file_sources(file_sources, message):
     rag = DummyRAG()
 
-    with pytest.raises(ValueError, match="valid file source"):
+    with pytest.raises(ValueError, match=message):
         await pipeline_index_texts(
             rag,
-            texts=["alpha"],
-            file_sources=[None],
+            texts=["alpha"] * len(file_sources),
+            file_sources=file_sources,
             track_id="track-1",
         )
 

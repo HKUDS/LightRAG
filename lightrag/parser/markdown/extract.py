@@ -29,7 +29,10 @@ inline ``![alt](src)`` images, and HTML ``<table>`` blocks. Escaped pipes
 ``\\![`` and an image inside a single-line inline code span stay literal
 text. Reference-style images, nested tables, setext headings and
 list/quote-nested structures are left as verbatim text rather than
-misrecognised.
+misrecognised. An ATX heading may be indented by up to three spaces, except
+while a list may be open: there an indented ``#`` line stays text. A YAML
+front matter block at the top of the file stays verbatim text in the preface:
+see ``_front_matter_length``.
 """
 
 from __future__ import annotations
@@ -56,15 +59,72 @@ EQUATION_MARKER_RE = re.compile(r'<mdequation ref="([^"]+)"/>')
 DRAWING_MARKER_RE = re.compile(r'<mddrawing ref="([^"]+)"/>')
 
 # --- markdown token patterns ----------------------------------------------
-_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*$")
-# Trailing closing-hash run of an ATX heading (``## Foo ##`` → ``Foo``).
-_HEADING_TRAILING_HASHES_RE = re.compile(r"\s+#+\s*$")
-_FENCE_RE = re.compile(r"^(`{3,}|~{3,})(.*)$")
+# Every pattern below runs on untrusted lines of unbounded length, so each must
+# match in linear time: never put two quantifiers that can match the same
+# character side by side (``.*?\s*$``, ``\s*\|?\s*``), and never let a search
+# restart inside a run it has already scanned. A quadratic pattern here holds
+# the GIL for the whole match and freezes the event loop with it. Possessive
+# quantifiers (``*+``, ``++``) and atomic groups need Python 3.11, which is the
+# supported floor.
+#
+# An ATX heading. As in CommonMark, up to three spaces may precede the opening
+# ``#`` run; four (or a tab) make an indented code line, which stays text.
+# Group 2 is the text with surrounding whitespace dropped: it ends at the last
+# non-space character, found by one backtrack of ``.*``.
+_HEADING_RE = re.compile(r"^ {0,3}(#{1,6})\s+((?:.*\S)?)\s*$")
+# Trailing closing-hash run of an ATX heading (``## Foo ##`` → ``Foo``). The
+# lookbehind starts a match only at the first space of a run, so a long run
+# that is not followed by ``#`` is scanned once rather than once per position.
+_HEADING_TRAILING_HASHES_RE = re.compile(r"(?<!\s)\s++#++\s*+$")
+# A fence opener or closer, with its leading whitespace in group 1. As in
+# CommonMark, the info string after a backtick run may not contain a backtick: a
+# line holding only an inline code span such as ```pip install x``` is text, not
+# a fence that swallows the rest of the file. Which indents open and close a
+# fence is decided in ``extract_markdown``: see ``_FENCE_MAX_INDENT``.
+_FENCE_RE = re.compile(r"^(\s*)(`{3,}(?=[^`]*$)|~{3,})(.*)$")
 # A GFM delimiter row: one or more ``---`` cells with optional ``:`` alignment.
-_DELIMITER_ROW_RE = re.compile(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$")
+# Every quantifier is possessive: adjacent tokens never share a character, so
+# giving one back can never help, and a whitespace-only line fails at once.
+_DELIMITER_ROW_RE = re.compile(
+    r"^\s*+\|?+\s*+:?+-++:?+\s*+(?:\|\s*+:?+-++:?+\s*+)*+\|?+\s*+$"
+)
 # A single delimiter cell (after splitting on ``|``): ``---`` with optional
 # ``:`` alignment markers, nothing else.
 _DELIMITER_CELL_RE = re.compile(r"^:?-+:?$")
+# A list item marker (``-``, ``+``, ``*``, ``1.`` or ``1)``) at most three
+# columns deep, followed by a space, a tab or the end of the line.
+_LIST_ITEM_RE = re.compile(r"^ {0,3}(?:[-+*]|[0-9]{1,9}[.)])(?:[ \t]|$)")
+# A top-level YAML mapping key line: a key that starts with a word character
+# or a quote, up to its first ``:``, which is followed by a space, a tab or the
+# end of the line. Markdown block markers (``- ``, ``> ``, ``* ``) never start
+# one; an ordered list item (``1. Step: x``) is ruled out by ``_LIST_ITEM_RE``.
+_FRONT_MATTER_KEY_RE = re.compile(r"^[\w\"'][^:]*:(?:[ \t]|$)")
+
+
+def _front_matter_length(lines: list[str]) -> int:
+    """Return how many leading lines form a YAML front matter block, or 0.
+
+    The block opens with ``---`` on the first line and closes at the next
+    ``---`` or ``...`` line. A document may also open with a thematic break,
+    so the block counts only when it reads as a top-level YAML mapping: every
+    column-0 line that is not blank or a ``#`` comment is a ``key:`` line, and
+    there is at least one. A thematic-break-led document whose lines between
+    two breaks all look like ``Word: text`` is taken for front matter; that
+    only stops heading detection there, the text is kept.
+    """
+    if not lines or lines[0].rstrip() != "---":
+        return 0
+    has_key = False
+    for j in range(1, len(lines)):
+        line = lines[j]
+        if line.rstrip() in ("---", "..."):
+            return j + 1 if has_key else 0
+        if not line[:1].strip() or line[:1] == "#":
+            continue
+        if not _FRONT_MATTER_KEY_RE.match(line) or _LIST_ITEM_RE.match(line):
+            return 0
+        has_key = True
+    return 0
 
 
 def table_marker(ref: str) -> str:
@@ -745,31 +805,63 @@ def extract_markdown(
 
     n = len(lines)
     i = 0
-    fence: tuple[str, int, bool] | None = None  # (char, length, is_open)
+    fence: tuple[str, int, int] | None = None  # (char, length, indent columns)
+    # Whether a list may still be open. An indented ``#`` line inside a list
+    # item is list-nested content, left as text; telling it from an indented
+    # top-level heading would need list parsing, so while a list may be open
+    # every indented ``#`` line stays text, as it did before indented headings
+    # were read. The list counts as closed only at a column-0 heading, or at a
+    # column-0 line after a blank line (without one it can be a lazy
+    # continuation of the item's paragraph).
+    in_list = False
+    # Front matter is metadata, not markdown: its ``# comment`` lines are no
+    # headings. It stays verbatim at the start of the preface block.
+    i = _front_matter_length(lines)
+    cur_lines.extend(lines[:i])
     while i < n:
         line = lines[i]
         stripped = line.strip()
 
         # --- fenced code blocks: verbatim, suppress all detection ----------
-        fence_match = _FENCE_RE.match(stripped)
+        fence_match = _FENCE_RE.match(line.rstrip())
         if fence is not None:
-            cur_lines.append(line)
-            if fence_match:
-                ch, run = fence_match.group(1)[0], len(fence_match.group(1))
-                # A closing fence is the same char, length >= opener, no info.
-                if ch == fence[0] and run >= fence[1] and not fence_match.group(2):
+            # A closing fence is the same char, length >= opener, no info, and
+            # at most three columns deeper than the opener.
+            closes = (
+                fence_match is not None
+                and fence_match.group(2)[0] == fence[0]
+                and len(fence_match.group(2)) >= fence[1]
+                and not fence_match.group(3)
+                and len(fence_match.group(1).expandtabs(4))
+                <= fence[2] + _FENCE_MAX_INDENT
+            )
+            if fence[2] > _FENCE_MAX_INDENT and line[:1].strip():
+                # An over-indented fence ends at column 0, even on a fence
+                # marker: dispatch this line normally.
+                fence = None
+            else:
+                cur_lines.append(line)
+                if closes:
                     fence = None
-            i += 1
-            continue
+                i += 1
+                continue
         if fence_match:
-            fence = (fence_match.group(1)[0], len(fence_match.group(1)), True)
+            fence = (
+                fence_match.group(2)[0],
+                len(fence_match.group(2)),
+                len(fence_match.group(1).expandtabs(4)),
+            )
             cur_lines.append(line)
             i += 1
             continue
 
         # --- ATX heading ---------------------------------------------------
         heading_match = _HEADING_RE.match(line)
-        if heading_match:
+        if _LIST_ITEM_RE.match(line):
+            in_list = True
+        elif line[:1].strip() and (heading_match or i == 0 or not lines[i - 1].strip()):
+            in_list = False
+        if heading_match and not (in_list and line[:1] == " "):
             level = len(heading_match.group(1))
             raw = heading_match.group(2)
             clean = _clean_heading(raw)
@@ -857,6 +949,32 @@ def extract_markdown(
     return out
 
 
+# CommonMark indents a fence by at most three columns relative to its container
+# (the document, or a list item's content column). This extractor has no list
+# model, so it cannot know that column; the two rules below need only the
+# opener's own indent, which is never left of it.
+#
+# - A closer may be at most three columns deeper than its opener. That accepts
+#   every closer CommonMark accepts, and keeps a deeper marker inside the fence
+#   literal: a fence example in a docstring no longer closes the block around it.
+# - An opener indented four or more columns is either a list-nested fence or
+#   the text of an indented code block. It is kept verbatim like a fence, but
+#   also ends at the first non-blank line in column 0, which ends a list item
+#   and an indented code block alike. An unclosed indented fence example thus
+#   cannot swallow the rest of the document, and a later column-0 fence opens
+#   a block of its own instead of closing it.
+#
+# Accepted residues, both from the missing list model:
+# - After an unclosed indented example, lines indented one to three columns
+#   stay verbatim up to the next column-0 line (CommonMark would parse them).
+#   The direction is harmless: text is kept, only structure in them is missed.
+# - Inside a top-level fence that is itself indented one to three columns, a
+#   marker up to three columns deeper still closes it, because it cannot be told
+#   apart from the valid closer of a list-nested fence. The real closer then
+#   opens a fence of its own, so text up to the next marker is misread.
+_FENCE_MAX_INDENT = 3
+
+
 def _consume_block_equation(lines: list[str], start: int) -> tuple[int, str]:
     """Parse a ``$$``-delimited block equation starting at ``lines[start]``.
 
@@ -870,6 +988,9 @@ def _consume_block_equation(lines: list[str], start: int) -> tuple[int, str]:
     if inner_first.rstrip().endswith("$$") and len(inner_first.rstrip()) >= 2:
         latex = inner_first.rstrip()[:-2].strip()
         return 1, latex
+    # ``$$ … $$`` followed by prose closes on its own line: not a block.
+    if "$$" in inner_first:
+        return 0, ""
     # Multi-line: collect until a line whose stripped text ends with ``$$``.
     body: list[str] = []
     if inner_first.strip():
@@ -984,18 +1105,20 @@ def _consume_pipe_table(
     """Parse a GFM pipe table whose header is ``lines[start]`` and delimiter is
     ``lines[start+1]``. Returns ``(consumed, body_rows, header_grid)``.
 
-    A body row is any following non-blank line containing a ``|`` unless it
-    starts an ATX heading recognized by ``extract_markdown``. An escaped pipe
+    A body row is a following line containing a ``|`` unless it starts an ATX
+    heading or code fence recognized by ``extract_markdown``. An escaped pipe
     counts as cell content once the table is established. This subset still
     requires a pipe in each body row and does not detect all GFM block types.
-    A row may carry fewer cells than the header; the IR builder pads it."""
+    Rows keep the cell count they were written with, shorter or longer than
+    the header; the IR builder pads every row, header included, to the widest
+    one."""
     header = _split_pipe_row(lines[start])
     body: list[list[str]] = []
     j = start + 2  # skip header + delimiter
     while j < len(lines):
-        s = lines[j].strip()
-        if not s or "|" not in s or _HEADING_RE.match(lines[j]):
+        line = lines[j]
+        if "|" not in line or _HEADING_RE.match(line) or _FENCE_RE.match(line.rstrip()):
             break
-        body.append(_split_pipe_row(lines[j]))
+        body.append(_split_pipe_row(line))
         j += 1
     return (j - start), body, [header] if header else None

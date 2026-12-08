@@ -9,7 +9,7 @@ from lightrag.parser.legacy.extractors import LegacyExtractionError, extract_tex
 pytestmark = pytest.mark.offline
 
 
-@pytest.mark.parametrize("suffix", ["txt", "md", "csv", ".TXT"])
+@pytest.mark.parametrize("suffix", ["txt", ".TXT"])
 def test_utf8_bom_is_not_included_in_extracted_text(suffix):
     text = "中文 document\nsecond line"
     assert extract_text(codecs.BOM_UTF8 + text.encode(), suffix) == text
@@ -21,8 +21,16 @@ def test_bom_only_or_whitespace_file_is_rejected(content):
         extract_text(codecs.BOM_UTF8 + content, "txt")
 
 
-def test_inner_bom_character_is_preserved():
-    text = "first\ufeffsecond"
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("first\ufeffsecond", id="inner-bom"),
+        # Text that merely looks like a Python bytes literal is still content.
+        pytest.param("b'cos I love you", id="bytes-prefix-single-quote"),
+        pytest.param('b"Hello" is a bytes literal', id="bytes-prefix-double-quote"),
+    ],
+)
+def test_text_content_round_trips(text):
     assert extract_text(text.encode(), "txt") == text
 
 

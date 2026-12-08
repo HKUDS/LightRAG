@@ -143,10 +143,7 @@ class OMMLParser:
         return text
 
     def parse_e(self, root: Element) -> str:
-        text = ""
-        for child in root:
-            text += self.parse(child)
-        return text
+        return self.parse(root)
 
     def parse_r(self, root: Element) -> str:
         # TODO: Add support for m:rPr and m:scr to support different character styles
@@ -229,13 +226,15 @@ class OMMLParser:
         return text
 
     def parse_bar(self, root: Element) -> str:
-        text = "\\overline{"
+        # m:pos defaults to "bot" when it, or its m:val, is absent, and Word
+        # writes an underbar that way; only an explicit "top" is an overbar.
+        text = "\\underline{"
         for child in root:
             if child.tag == qn("m:barPr"):
                 for child2 in child:
                     if child2.tag == qn("m:pos"):
-                        if child2.attrib.get(qn("m:val")) == "bot":
-                            text = "\\underline{"
+                        if child2.attrib.get(qn("m:val")) == "top":
+                            text = "\\overline{"
 
         for child in root:
             if child.tag == qn("m:e"):
@@ -320,16 +319,24 @@ class OMMLParser:
         for child in root:
             for child2 in child:
                 if child.tag == qn("m:dPr"):
+                    # Only an ABSENT begChr / sepChr / endChr selects its
+                    # default. One present without its schema-required m:val
+                    # is drawn by Word (verified on Word for Mac 16.64) as no
+                    # character, exactly like m:val="", so both read as "".
+                    # A None separator would fail the whole document on the
+                    # concatenation below.
                     if child2.tag == qn("m:begChr"):
-                        start_bracket = _normalize_delimiter(
-                            child2.attrib.get(qn("m:val"))
+                        start_bracket = (
+                            _normalize_delimiter(child2.attrib.get(qn("m:val"))) or ""
                         )
                     if child2.tag == qn("m:endChr"):
-                        end_bracket = _normalize_delimiter(
-                            child2.attrib.get(qn("m:val"))
+                        end_bracket = (
+                            _normalize_delimiter(child2.attrib.get(qn("m:val"))) or ""
                         )
                     if child2.tag == qn("m:sepChr"):
-                        seperator = _normalize_separator(child2.attrib.get(qn("m:val")))
+                        seperator = (
+                            _normalize_separator(child2.attrib.get(qn("m:val"))) or ""
+                        )
                 if child2.tag == qn("m:m"):
                     is_matrix = True
 
@@ -456,8 +463,7 @@ class OMMLParser:
                     elif child2.tag == qn("m:limLow"):
                         for child3 in child2:
                             if child3.tag == qn("m:lim"):
-                                for child4 in child3:
-                                    subscript += self.parse(child4)
+                                subscript += self.parse(child3)
                             if child3.tag == qn("m:e"):
                                 func_name += self.parse(child3)
                     elif child2.tag in self.parsers:

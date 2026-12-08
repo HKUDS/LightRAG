@@ -99,9 +99,9 @@ def _payload(bad_section: str, bad_path: str) -> dict:
 @pytest.mark.parametrize(
     ("bad_char", "code_point"),
     [
+        # The character classes are swept by tests/utils/
+        # test_graph_attribute_validator.py; each call site keeps one offender.
         pytest.param("\ud800", "U+D800", id="lone-surrogate"),
-        pytest.param("￾", "U+FFFE", id="non-character"),
-        pytest.param("\x01", "U+0001", id="control-char"),
     ],
 )
 async def test_unstorable_file_path_is_rejected_before_any_write(
@@ -165,11 +165,12 @@ async def test_rejected_chunk_path_leaves_default_storages_clean_and_writable(
         assert await rag.text_chunks.get_by_id(bad_id) is None
         assert await rag.chunks_vdb.get_by_id(bad_id) is None
 
+        content = "Clean chunk with &lt;b&gt;."
         await rag.ainsert_custom_kg(
             {
                 "chunks": [
                     {
-                        "content": "Clean chunk.",
+                        "content": f" \x00{content} ",
                         "source_id": "c2",
                         "file_path": "notes\tv2.txt",
                     }
@@ -185,12 +186,14 @@ async def test_rejected_chunk_path_leaves_default_storages_clean_and_writable(
                 "relationships": [],
             }
         )
-        good_id = compute_mdhash_id("Clean chunk.", prefix="chunk-")
+        node = await rag.chunk_entity_relation_graph.get_node("Alpha")
+        chunk = await rag.text_chunks.get_by_id(node["source_id"])
+        assert chunk["content"] == content
+        good_id = compute_mdhash_id(content, prefix="chunk-")
         # Tab is a legal XML character, so the path is stored unchanged.
         assert (await rag.chunks_vdb.get_by_id(good_id))["file_path"] == (
             "notes\tv2.txt"
         )
-        node = await rag.chunk_entity_relation_graph.get_node("Alpha")
         assert node["file_path"] == "notes\tv2.txt"
     finally:
         await rag.finalize_storages()

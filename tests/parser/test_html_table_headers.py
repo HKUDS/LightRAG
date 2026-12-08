@@ -9,18 +9,9 @@ from lightrag.parser.markdown.ir_builder import NativeMarkdownIRBuilder
 pytestmark = pytest.mark.offline
 
 
-@pytest.mark.parametrize(
-    "blank", ["", " \t\n", "&nbsp;", "&#160;", "&#xA0;", "&ensp;", "&emsp;"]
-)
-def test_entity_only_blank_headers_are_not_repeated(blank: str) -> None:
-    html = f"<table><thead><tr><th colspan='2'>{blank}</th></tr></thead></table>"
-
-    assert extract_thead_html(html) is None
-
-
-@pytest.mark.parametrize(
-    "text", ["Revenue", "&lt;ID&gt;", "&amp;", "&nbsp;Net profit&nbsp;"]
-)
+# Tag removal happens before entity decoding; the ordinary header is
+# tests/parser/markdown/test_ir_builder.py::test_html_table_becomes_html_irtable_with_thead_and_dims.
+@pytest.mark.parametrize("text", ["&lt;ID&gt;"])
 def test_visible_headers_keep_their_original_markup(text: str) -> None:
     header = f"<thead><tr><th colspan='2'>{text}</th></tr></thead>"
 
@@ -44,3 +35,61 @@ def test_markdown_ir_keeps_the_table_but_not_a_blank_header() -> None:
     assert table.html == html
     assert table.body_override and "<td>42</td>" in table.body_override
     assert (table.num_rows, table.num_cols) == (2, 1)
+
+
+# Multi-line, so the line/column to index conversion is exercised.
+_OUTER = "<thead>\n<tr><th>Outer</th></tr>\n</thead>"
+_INNER = "<table><thead><tr><th>Inner</th></tr></thead></table>"
+
+
+@pytest.mark.parametrize(
+    "html, expected",
+    [
+        pytest.param(
+            f"<table><tbody><tr><td>{_INNER}</td></tr></tbody></table>",
+            None,
+            id="nested-header-is-not-the-outer-header",
+        ),
+        pytest.param(
+            f"<tbody><tr><td>{_INNER}</td></tr></tbody>",
+            None,
+            id="nested-header-in-unwrapped-fragment",
+        ),
+        pytest.param(
+            f"<table>\n<tbody><tr><td>{_INNER}</td></tr></tbody>\n{_OUTER}</table>",
+            _OUTER,
+            id="scan-continues-past-nested-header",
+        ),
+        pytest.param(
+            f"<table><thead><tr><th><table><tr><td>{_INNER}</td></tr></table>"
+            "Outer</th></tr></thead></table>",
+            f"<thead><tr><th><table><tr><td>{_INNER}</td></tr></table>"
+            "Outer</th></tr></thead>",
+            id="outer-header-holding-nested-table-is-not-truncated",
+        ),
+        pytest.param(
+            "<table><thead><tr><th>A</th></tr></table>"
+            "<table><thead><tr><th>B</th></tr></thead></table>",
+            None,
+            id="header-never-closed-before-its-table",
+        ),
+        pytest.param(
+            '<table><thead><tr><th title="a>b</thead>c">H</th></tr></thead></table>',
+            '<thead><tr><th title="a>b</thead>c">H</th></tr></thead>',
+            id="quoted-gt-and-close-tag-in-attribute",
+        ),
+        pytest.param(
+            "<table><thead><tr><th>a<b's</th></tr></thead>"
+            "<tbody><tr><td>Jane's</td></tr></tbody></table>",
+            "<thead><tr><th>a<b's</th></tr></thead>",
+            id="apostrophes-in-text-are-not-attribute-quotes",
+        ),
+        pytest.param(
+            "<table><thead><tr><th>H<textarea><table></textarea></th></tr></thead></table>",
+            "<thead><tr><th>H<textarea><table></textarea></th></tr></thead>",
+            id="table-tag-inside-rcdata-element-is-text",
+        ),
+    ],
+)
+def test_extract_thead_returns_only_the_top_level_header(html, expected) -> None:
+    assert extract_thead_html(html) == expected

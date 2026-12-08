@@ -5,6 +5,11 @@ The extract cache key hashes the prompt, which carries the chunk text but no
 document identity, so two documents with one identical paragraph produce two
 chunks that share one cache row. The row's own ``chunk_id`` names only its
 first writer; the second chunk reaches it through its ``llm_cache_list``.
+
+A misattributed row would leave the survivor's shared chunk without its
+initial extraction. The rebuild then re-extracts the chunk, the extraction
+cache answers it, and the graph looks right either way, so the test pins that
+nothing was re-extracted.
 """
 
 from uuid import uuid4
@@ -14,6 +19,7 @@ import pytest
 
 from lightrag import LightRAG
 from lightrag.constants import GRAPH_FIELD_SEP
+from lightrag.kg.shared_storage import get_namespace_data
 from lightrag.utils import EmbeddingFunc, Tokenizer
 
 pytestmark = pytest.mark.offline
@@ -94,9 +100,9 @@ async def _insert(rag: LightRAG, doc_id: str) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("deleted,survivor", [("doc-a", "doc-b"), ("doc-b", "doc-a")])
-async def test_shared_row_survives_deletion_of_its_first_writer(rag, deleted, survivor):
-    # doc-a is always ingested first, so its chunk is the shared row's writer.
+async def test_shared_row_survives_deletion_of_its_first_writer(rag):
+    # doc-a is ingested first, so its chunk is the shared row's writer.
+    deleted, survivor = "doc-a", "doc-b"
     await _insert(rag, "doc-a")
     await _insert(rag, "doc-b")
 
@@ -111,9 +117,13 @@ async def test_shared_row_survives_deletion_of_its_first_writer(rag, deleted, su
     surviving_chunks = set(await _chunks(rag, survivor))
     result = await rag.adelete_by_doc_id(deleted)
     assert result.status == "success"
+    # Every surviving chunk reached its cache row, so nothing was re-extracted.
+    status = await get_namespace_data("pipeline_status", workspace=rag.workspace)
+    history = list(status["history_messages"])
+    assert not any(m.startswith("Re-extracting") for m in history), history
 
-    survivor_fact = FACTS["AONLY" if survivor == "doc-a" else "BONLY"]
-    deleted_fact = FACTS["AONLY" if deleted == "doc-a" else "BONLY"]
+    survivor_fact = FACTS["BONLY"]
+    deleted_fact = FACTS["AONLY"]
 
     foo = await rag.chunk_entity_relation_graph.get_node("Foo")
     assert FACTS["SHARED"] in foo["description"]

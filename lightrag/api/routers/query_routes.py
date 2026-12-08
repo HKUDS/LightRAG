@@ -60,7 +60,11 @@ class QueryRequest(BaseModel):
         min_length=1,
         max_length=MAX_RESPONSE_TYPE_CHARS,
         default=None,
-        description="Defines the response format. Examples: 'Multiple Paragraphs', 'Single Paragraph', 'Bullet Points'.",
+        description=(
+            "Defines the response format. Examples: 'Multiple Paragraphs', "
+            "'Single Paragraph', 'Bullet Points'. Omit or pass null for the "
+            "default; supplied text must contain a non-whitespace character."
+        ),
     )
 
     top_k: Optional[int] = Field(
@@ -177,6 +181,17 @@ class QueryRequest(BaseModel):
         # from having to carry a prompt at all. `min_length` on the field would
         # run before the strip and let "   " through.
         return validate_query_not_empty(query)
+
+    @field_validator("response_type", mode="after")
+    @classmethod
+    def response_type_not_blank(cls, response_type: Optional[str]) -> Optional[str]:
+        # `min_length=1` runs on raw length and lets whitespace-only strings
+        # through. Non-blank values are returned verbatim so REST and SDK
+        # callers produce the same answer-cache key and existing entries keep
+        # hitting.
+        if response_type is not None and not response_type.strip():
+            raise ValueError("response_type must not be empty or whitespace-only.")
+        return response_type
 
     @field_validator("hl_keywords", "ll_keywords", mode="after")
     @classmethod
@@ -1236,6 +1251,10 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                                                 "final_chunks_count": {
                                                     "type": "integer"
                                                 },
+                                                "rerank_applied": {
+                                                    "type": "boolean",
+                                                    "description": "Whether the chunks are in reranker order; false when reranking is off, no reranker is configured, or the reranker failed and retrieval order was kept",
+                                                },
                                             },
                                         },
                                     },
@@ -1305,6 +1324,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                                             "entities_after_truncation": 1,
                                             "relations_after_truncation": 1,
                                             "final_chunks_count": 1,
+                                            "rerank_applied": False,
                                         },
                                     },
                                 },

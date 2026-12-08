@@ -96,7 +96,10 @@ def write_sidecar(
 
     Returns:
         Dict shaped like the pipeline's existing ``parsed_data`` payload:
-        ``{doc_id, file_path, parse_format, content, blocks_path}``.
+        ``{doc_id, file_path, parse_format, content, blocks_path,
+        drawing_paths}``. ``drawing_paths`` lists the materialized local asset
+        of every declared drawing, in drawing-id order, for the content
+        fingerprint; the pipeline must not persist it.
         ``file_path`` is ``ir.document_name``; the caller resolves it to the
         actual on-disk path it wants persisted.
     """
@@ -396,6 +399,11 @@ def write_sidecar(
         "parse_format": FULL_DOCS_FORMAT_LIGHTRAG,
         "content": merged_text,
         "blocks_path": str(blocks_path),
+        # Only writer-materialized assets: a path written in source text is
+        # never read as a file.
+        "drawing_paths": [
+            str(parsed_dir / item["path"]) for item in drawings.values() if item["path"]
+        ],
     }
 
 

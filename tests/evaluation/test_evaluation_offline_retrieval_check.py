@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -5,10 +6,12 @@ from pathlib import Path
 import pytest
 
 from lightrag.evaluation.offline_retrieval_check import (
+    QueryResult,
     audit_samples,
     load_cases,
     load_documents,
     load_oracle,
+    main,
     summarize,
     tokenize,
 )
@@ -17,6 +20,18 @@ pytestmark = pytest.mark.offline
 
 
 class OfflineRetrievalCheckTests(unittest.TestCase):
+    def test_recall_at_ignores_duplicate_expected_documents(self):
+        # Oracle data can list the same expected document twice. The single
+        # relevant document is retrieved, so recall should be 1.0, not
+        # deflated by counting the duplicate in the denominator.
+        result = QueryResult(
+            question="dup",
+            expected=["alpha.md", "alpha.md"],
+            ranked=["alpha.md", "beta.md"],
+        )
+
+        self.assertEqual(result.recall_at(2), 1.0)
+
     def test_expected_document_ranks_first(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -181,6 +196,51 @@ class OfflineRetrievalCheckTests(unittest.TestCase):
 
         self.assertEqual(results[0].ranked, ["alpha.md"])
         self.assertEqual(summary["average_recall_at_k"], 1.0)
+
+
+@pytest.mark.parametrize(
+    "duplicate_question",
+    [
+        "Which file explains vector search?",
+        " \tWhich file explains vector search?\n",
+    ],
+    ids=["identical", "surrounding-whitespace"],
+)
+def test_main_rejects_duplicate_oracle_questions(tmp_path, capsys, duplicate_question):
+    question = "Which file explains vector search?"
+    dataset = tmp_path / "dataset.json"
+    dataset.write_text(
+        json.dumps({"test_cases": [{"question": question}]}), encoding="utf-8"
+    )
+    oracle = tmp_path / "oracle.json"
+    oracle.write_text(
+        json.dumps(
+            {
+                "oracle": [
+                    {"question": question, "expected_documents": ["beta.md"]},
+                    {
+                        "question": "Where is deployment?",
+                        "expected_documents": ["beta.md"],
+                    },
+                    {
+                        "question": duplicate_question,
+                        "expected_documents": ["alpha.md"],
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    exit_code = main(["--dataset", str(dataset), "--oracle", str(oracle)])
+
+    captured = capsys.readouterr()
+    assert exit_code == 2
+    assert captured.err == (
+        "Sample retrieval check failed: "
+        f"Duplicate oracle question at entry 3: {question!r}\n"
+    )
+    assert captured.out == ""
 
 
 if __name__ == "__main__":

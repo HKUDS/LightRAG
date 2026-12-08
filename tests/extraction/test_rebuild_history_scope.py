@@ -14,7 +14,7 @@ Coverage:
 - parameterized behavioral tests drive the three per-item failure paths
   (cache parse failure, entity rebuild failure, relationship rebuild
   failure) and assert the failure detail reaches history while completion
-  detail does not and the summaries survive;
+  detail does not and the summaries, with their failure counts, survive;
 - a static signature test pins that ``_rebuild_single_entity`` /
   ``_rebuild_single_relationship`` no longer accept ``pipeline_status`` at
   all, so their per-item completion logs cannot reach history by
@@ -119,7 +119,7 @@ async def _boom_parse(**_kwargs):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("case", "overrides", "failure_fragment"),
+    ("case", "overrides", "failure_fragment", "summary_fragment"),
     [
         # Cache parse failure (patched in the test body): the per-chunk
         # "Failed to parse cached extraction result ..." error must be visible.
@@ -128,6 +128,7 @@ async def _boom_parse(**_kwargs):
             "parse_failure",
             {"rebuild_policy": "rollback"},
             "Failed to parse cached extraction",
+            "KG rebuild completed:",
         ),
         # Entity rebuild failure: "Failed to rebuild `ALICE`: ..." must be
         # visible; the summary additionally reports the failure counts.
@@ -135,6 +136,7 @@ async def _boom_parse(**_kwargs):
             "entity_failure",
             {"knowledge_graph_inst": _FailingNodeGraph()},
             "Failed to rebuild `ALICE`",
+            "Failed: 1 entities, 0 relationships",
         ),
         # Relationship rebuild failure: "Failed to rebuild `A`~`B`: ..." must
         # be visible.
@@ -146,11 +148,12 @@ async def _boom_parse(**_kwargs):
                 "knowledge_graph_inst": _FailingEdgeGraph(),
             },
             "Failed to rebuild `A`~`B`",
+            "Failed: 0 entities, 1 relationships",
         ),
     ],
 )
 async def test_per_item_rebuild_failures_reach_history_but_completions_do_not(
-    monkeypatch, case, overrides, failure_fragment
+    monkeypatch, case, overrides, failure_fragment, summary_fragment
 ):
     if case == "parse_failure":
         # A merely malformed cached string is absorbed inside the parser (it
@@ -180,20 +183,10 @@ async def test_per_item_rebuild_failures_reach_history_but_completions_do_not(
     assert any(
         message.startswith("Starting parallel rebuild") for message in history
     ), history
-    assert any(message.startswith(summary_prefix) for message in history), history
-
-
-@pytest.mark.asyncio
-async def test_failure_counts_still_reach_the_summary():
-    """Besides the per-item failure lines, the failure summary carries the
-    aggregated failure counts into history before the failure propagates."""
-    kwargs = _rebuild_kwargs(knowledge_graph_inst=_FailingNodeGraph())
-    history = kwargs["pipeline_status"]["history_messages"]
-    with pytest.raises(RuntimeError, match="node lookup boom"):
-        await rebuild_knowledge_from_chunks(**kwargs)
+    # A raised per-item failure still publishes the summary, with the
+    # aggregated failure counts, before it propagates.
     assert any(
-        message.startswith("KG rebuild failed:")
-        and "Failed: 1 entities, 0 relationships" in message
+        message.startswith(summary_prefix) and summary_fragment in message
         for message in history
     ), history
 

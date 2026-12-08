@@ -29,8 +29,8 @@ lightrag/evaluation/
 │   └── README.md
 ├── __init__.py              # Package init
 ├── results/                 # Output directory
-│   ├── results_YYYYMMDD_HHMMSS.json    # Raw metrics in JSON
-│   └── results_YYYYMMDD_HHMMSS.csv     # Metrics in CSV format
+│   ├── results_YYYYMMDD_HHMMSS_<id>.json    # Raw metrics in JSON
+│   └── results_YYYYMMDD_HHMMSS_<id>.csv     # Metrics in CSV format
 └── README.md                # This file
 ```
 
@@ -42,18 +42,18 @@ lightrag/evaluation/
 
 ### 1. Install Dependencies
 
-Use the project's `evaluation` extra (recommended; it carries the version caps
+Use the project's `evaluation` extra (recommended; it carries the version floor
 RAGAS needs):
 
 ```bash
-pip install -e ".[evaluation]"
+pip install -e ./lightrag-cli -e ".[evaluation]"
 ```
 
-Or install the packages by hand, keeping the same cap on `langchain-community`
+Or install the packages by hand, keeping the same floor on `ragas`
 (see *Troubleshooting* below for why):
 
 ```bash
-pip install ragas datasets "langchain-community<0.4.2" langfuse
+pip install "ragas>=0.4.4" datasets langfuse
 ```
 
 ### 2. Run Evaluation
@@ -71,6 +71,12 @@ To check your own corpus instead, pass `--dataset`, `--oracle` and `--docs-dir`
 (a folder of Markdown files), shaped like the bundled samples. English words and
 CJK text are both tokenized; CJK runs are indexed as overlapping character
 bigrams, after NFKC normalization (so full-width `ＲＡＧ` matches `RAG`).
+
+Each question in the oracle must be unique after trimming leading and trailing
+whitespace. To mark multiple documents as relevant to one question, list them
+together in that entry's `expected_documents` array. Duplicate questions are
+reported as input errors with the duplicate entry's one-based position, and the
+check exits with code `2` without printing evaluation results.
 
 **Basic usage (uses defaults):**
 ```bash
@@ -104,15 +110,21 @@ Results are saved automatically in `lightrag/evaluation/results/`:
 
 ```
 results/
-├── results_20241023_143022.json     ← Raw metrics in JSON format
-└── results_20241023_143022.csv      ← Metrics in CSV format (for spreadsheets)
+├── results_20241023_143022_9f1c2a7b.json     ← Raw metrics in JSON format
+└── results_20241023_143022_9f1c2a7b.csv      ← Metrics in CSV format (for spreadsheets)
 ```
+
+The two files of one run share a name. Its 8-character suffix is unique per run, so runs that finish in the same second do not overwrite each other.
 
 **Results include:**
 - ✅ Overall RAGAS score
 - 📊 Per-metric averages (Faithfulness, Answer Relevance, Context Recall, Context Precision)
 - 📋 Individual test case results
 - 📈 Performance breakdown by question
+
+A metric that RAGAS could not score for a test case shows as `N/A` in the
+summary table, `null` in the JSON file and `nan` in the CSV file. It is left
+out of that metric's average.
 
 
 
@@ -362,17 +374,17 @@ EVAL_LLM_TIMEOUT=180     # 3-minute timeout per request
 ### "ModuleNotFoundError: No module named 'ragas'"
 
 ```bash
-pip install -e ".[evaluation]"
+pip install -e ./lightrag-cli -e ".[evaluation]"
 ```
 
 ### "No module named 'langchain_community.chat_models.vertexai'"
 
 RAGAS is installed but cannot be imported. ragas (up to 0.4.3) imports
 `langchain_community.chat_models.vertexai`, which `langchain-community` 0.4.2
-deleted. Downgrade it:
+deleted; ragas 0.4.4 made that import optional. Upgrade ragas:
 
 ```bash
-pip install "langchain-community<0.4.2"
+pip install "ragas>=0.4.4"
 ```
 
 The evaluator reports the underlying import error in its `ImportError`

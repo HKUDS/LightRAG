@@ -76,6 +76,7 @@ Read ``docs/design/VectorSpaceProvenance.md`` before changing the verdicts.
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 from dataclasses import dataclass, field
 from typing import Any, Collection
@@ -170,9 +171,10 @@ DEFAULT_PROBE_TIMEOUT = 30.0
 def _probe_timeout() -> float:
     """Seconds to wait for the probe's single embedding call.
 
-    Bounded because the providers retry: ``@retry(stop_after_attempt(3),
-    wait_exponential(min=4, max=10))`` means an unreachable endpoint can burn
-    30-60s, and a safety feature that delays every startup by a minute is an
+    Bounded because the providers retry: three attempts with 4s between them
+    for a transient error, and a rate-limited one for up to the embedding
+    timeout, so an unreachable or throttled endpoint can burn 30-60s, and a
+    safety feature that delays every startup by a minute is an
     availability cost of its own. A timeout is just another way the probe could
     not run, so it lands inconclusive like the rest.
     """
@@ -187,9 +189,9 @@ def _probe_timeout() -> float:
             f"using {DEFAULT_PROBE_TIMEOUT}s"
         )
         return DEFAULT_PROBE_TIMEOUT
-    if value <= 0:
+    if not math.isfinite(value) or value <= 0:
         logger.warning(
-            f"{_PROBE_TIMEOUT_ENV}={raw!r} is not positive; "
+            f"{_PROBE_TIMEOUT_ENV}={raw!r} is not a finite positive number; "
             f"using {DEFAULT_PROBE_TIMEOUT}s"
         )
         return DEFAULT_PROBE_TIMEOUT

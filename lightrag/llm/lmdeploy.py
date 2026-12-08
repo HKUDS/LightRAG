@@ -1,3 +1,4 @@
+import itertools
 import warnings
 
 import pipmaster as pm  # Pipmaster for dynamic library install
@@ -13,10 +14,18 @@ from tenacity import (
     retry_if_exception,
 )
 
-from lightrag.utils import TruncatedResponse
+from lightrag.utils import TruncatedResponse, logger
 
 
 from functools import lru_cache
+
+# Every generate() call needs its own lmdeploy session: LightRAG runs LLM calls
+# concurrently, and lmdeploy refuses (409 REQUEST_CONFLICT) or, in older
+# releases, serializes a request on a session that is already generating.
+# lmdeploy 0.18 drops a session when its request finishes. lmdeploy 0.6 keeps
+# a small per-id entry (id2step, id2generator) for every id it has seen, the
+# same cost its own batch_infer pays with an unbounded session counter.
+_session_ids = itertools.count(1)
 
 
 @lru_cache(maxsize=1)
@@ -128,8 +137,6 @@ async def lmdeploy_model_if_cache(
             Default to be False, which means greedy decoding will be applied.
     """
     if enable_cot:
-        from lightrag.utils import logger
-
         logger.debug(
             "enable_cot=True is not supported for lmdeploy and will be ignored."
         )
@@ -156,6 +163,13 @@ async def lmdeploy_model_if_cache(
             stacklevel=2,
         )
     kwargs.pop("response_format", None)
+    # The query pipeline always passes `stream`, which GenerationConfig
+    # rejects. Streaming is not implemented here: complete without it.
+    if kwargs.pop("stream", None):
+        logger.warning(
+            "lmdeploy_model_if_cache: streaming is not supported by this "
+            "binding; completing the request without streaming"
+        )
     max_tokens = kwargs.pop("max_tokens", 512)
     max_new_tokens = kwargs.pop("max_new_tokens", max_tokens)
     tp = kwargs.pop("tp", 1)
@@ -202,7 +216,7 @@ async def lmdeploy_model_if_cache(
         gen_config=gen_config,
         do_preprocess=do_preprocess,
         stream_response=False,
-        session_id=1,
+        session_id=next(_session_ids),
     ):
         response += getattr(res, "text", getattr(res, "response", ""))
         if getattr(res, "finish_reason", None) is not None:

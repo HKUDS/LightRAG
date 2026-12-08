@@ -109,6 +109,7 @@
       "generalError": "Upload Failed\n{{error}}",
       "fileTypes": "Supported types: {{types}}",
       "fileUploader": {
+        "uploadProgress": "Upload progress for {{name}}",
         "singleFileLimit": "Cannot upload more than 1 file at a time",
         "maxFilesLimit": "Cannot upload more than {{count}} files",
         "fileRejected": "File {{name}} was rejected",
@@ -122,6 +123,7 @@
       }
     },
     "documentManager": {
+      "selectDocument": "Select document {{name}}",
       "title": "Document Management",
       "scanButton": "Scan/Retry",
       "scanTooltip": "Scan and process documents in input folder, and also reprocess all failed documents",
@@ -188,6 +190,9 @@
       }
     },
     "pipelineStatus": {
+      "positionLeft": "Align left",
+      "positionCenter": "Align center",
+      "positionRight": "Align right",
       "title": "Pipeline Status",
       "busy": "Pipeline Busy",
       "cancellationRequested": "Cancellation Requested",
@@ -222,19 +227,11 @@
     "legend": "Legend",
     "nodeTypes": {
       "person": "Person",
-      "category": "Category",
-      "geo": "Geographic",
       "location": "Location",
       "organization": "Organization",
       "event": "Event",
-      "equipment": "Equipment",
-      "weapon": "Weapon",
-      "animal": "Animal",
       "unknown": "Unknown",
-      "object": "Object",
       "group": "Group",
-      "technology": "Technology",
-      "product": "Product",
       "document": "Document",
       "content": "Content",
       "data": "Data",
@@ -243,10 +240,6 @@
       "naturalobject": "Natural Object",
       "method": "Method",
       "creature": "Creature",
-      "plant": "Plant",
-      "disease": "Disease",
-      "drug": "Drug",
-      "food": "Food",
       "table": "Table",
       "drawing": "Drawing",
       "equation": "Equation",
@@ -447,7 +440,12 @@
       "queryModePrefixInvalid": "Invalid query mode prefix. Use: /<mode> [space] your query",
       "queryEmpty": "Please enter a question before sending.",
       "queryTooShort": "Your query is too short. Enter at least 3 English characters or an equivalent combination; each Chinese, Japanese or Korean character counts as 2.",
-      "dismissError": "Dismiss error"
+      "dismissError": "Dismiss error",
+      "clearConfirmTitle": "Clear Conversation?",
+      "clearConfirmDescription": "This will remove all messages and the saved conversation history. This action cannot be undone.",
+      "clearConfirmCancel": "Cancel",
+      "clearConfirmButton": "Clear Conversation",
+      "conversationLabel": "Conversation"
     },
     "querySettings": {
       "parametersTitle": "Parameters",

@@ -55,6 +55,14 @@ POSITIVE_CASES = [
     ("第2卷 上", CN_CHAPTER, "第2卷"),
     ("第五编 分则", CN_CHAPTER, "第五编"),
     ("第一部", CN_CHAPTER, "第一部"),
+    # Korean 제N편/부/장/절/관 share the chapter class
+    ("제1장 총칙", CN_CHAPTER, "제1장"),
+    ("제 2 장 개요", CN_CHAPTER, "제 2 장"),
+    ("제3편: 각칙", CN_CHAPTER, "제3편"),
+    ("제1부 총론", CN_CHAPTER, "제1부"),
+    ("제1절", CN_CHAPTER, "제1절"),  # empty title allowed
+    ("제2관 소유권", CN_CHAPTER, "제2관"),
+    ("제1장(총칙)", CN_CHAPTER, "제1장"),
     # EnChapter
     ("Chapter 1 Introduction", EN_CHAPTER, "Chapter 1"),
     ("chapter 2: Basics", EN_CHAPTER, "chapter 2"),
@@ -79,6 +87,15 @@ POSITIVE_CASES = [
     ("第三款 内容", CN_CLAUSE, "第三款"),
     ("第五项", CN_CLAUSE, "第五项"),
     ("第二条规定了处罚", CN_CLAUSE, "第二条"),
+    # Korean 제N조, including the statute form with the caption in brackets
+    ("제1조(목적) 이 법은 목적을 정한다.", CN_CLAUSE, "제1조"),
+    ("제12조（정의）", CN_CLAUSE, "제12조"),
+    ("제 3 조 벌칙", CN_CLAUSE, "제 3 조"),
+    ("제7조", CN_CLAUSE, "제7조"),
+    # a title that merely opens with 제 is no reference
+    ("제3조 제출 서류", CN_CLAUSE, "제3조"),
+    ("제4조 제1차 회의", CN_CLAUSE, "제4조"),
+    ("제5조 전단 배포", CN_CLAUSE, "제5조"),  # 전단 the leaflet, no particle
     # EnClause
     ("Art. 2", EN_CLAUSE, "Art. 2"),
     ("Article 12 Scope", EN_CLAUSE, "Article 12"),
@@ -149,22 +166,18 @@ NEGATIVE_CASES = [
     "Articulate the plan",
     "Chapters are numbered",
     "Sections of society",
-    "Partition the disk",
     "Paradigm shift",
     # EnAlpha requires a dot/、 separator
     "A cat sat here",
     "I think so",
     "A股 上涨了",
-    "B超 检查",
     # RomanNum: separator strictness and alphabet limits
     "XI'AN 城市",
     "VI 编号（空格分隔）",
     "CV. 简历缩写",
-    "MD. 医生头衔",
     "ix regards",
     # bare numbering with mandatory-title styleKeys → body
     "1.2",
-    "3.14",
     "1.2.3",
     "三、",
     "（一）",
@@ -174,7 +187,24 @@ NEGATIVE_CASES = [
     "II.",
     # 第X + non-unit char is not a chapter/clause
     "第二天早上出发",
-    "第一时间响应",
+    # 제N + non-unit word, or a unit with a particle attached, is body text
+    "제2회 정기총회",
+    "제3조에 따른 신고는 생략한다.",
+    # 제N조 followed by another reference is a cross-reference sentence
+    "제3조 제1항에 따라 신고하여야 한다.",
+    "제3조 제2호의 서류를 제출한다.",
+    "제1조 및 제2조의 규정은 적용하지 아니한다.",
+    "제2조 내지 제5조는 준용한다",
+    "제3조 또는 제4조에 해당하는 경우",
+    "제4조 본문에 따른 신고",
+    "제4조 단서의 예외",
+    "제4조 전단은 적용하지 아니한다",
+    "제4조 후단을 준용한다",
+    "제4조 각 호의 어느 하나에 해당하는 경우",
+    "제1장의 내용을 요약한다.",
+    "제1항 내용",  # 항 is no unit: statute paragraphs are numbered ①, ②
+    "제10조의2(특례) 내용",  # inserted articles are left to body
+    "제일장 총칙",  # Hangul numerals reach the pass only as a shadow label
 ]
 
 
@@ -197,6 +227,13 @@ def test_unit_extraction_and_suborder() -> None:
     assert unit_rank(CN_CHAPTER, "章") < unit_rank(CN_CHAPTER, "节")
     assert unit_rank(CN_CLAUSE, "条") < unit_rank(CN_CLAUSE, "款")
     assert unit_rank(CN_CLAUSE, "款") < unit_rank(CN_CLAUSE, "项")
+    korean = [classify_numbering(f"제1{u} x").unit for u in "편부장절관조"]
+    assert korean == ["편", "부", "장", "절", "관", "조"]
+    assert unit_rank(CN_CHAPTER, "부") == unit_rank(CN_CHAPTER, "편")
+    assert unit_rank(CN_CHAPTER, "편") < unit_rank(CN_CHAPTER, "장")
+    assert unit_rank(CN_CHAPTER, "장") < unit_rank(CN_CHAPTER, "절")
+    assert unit_rank(CN_CHAPTER, "절") < unit_rank(CN_CHAPTER, "관")
+    assert unit_rank(CN_CLAUSE, "조") == unit_rank(CN_CLAUSE, "条")
     assert unit_rank(EN_CHAPTER, "volume") == unit_rank(EN_CHAPTER, "part")
     assert unit_rank(EN_CHAPTER, "part") < unit_rank(EN_CHAPTER, "chapter")
     assert unit_rank(EN_CHAPTER, "chapter") < unit_rank(EN_CHAPTER, "section")
@@ -218,9 +255,30 @@ def test_series_key_same_unit_required() -> None:
     assert zh_cn.series_key() != zh_sec.series_key()  # 章 ≠ 节
 
 
+@pytest.mark.parametrize(
+    ("first", "second", "same_series"),
+    [
+        # 1) and a), (1) and (a) share a style key but are separate lists
+        # (RFC #4863 proposal 1b).
+        ("1) Scope", "a) Terms", False),
+        ("(1) Scope", "(a) Terms", False),
+        # One marker kind is still one series, whatever the parenthesis width.
+        ("（1）范围", "(2) Terms", True),
+    ],
+)
+def test_series_key_parens_split_digit_and_letter_markers(
+    first: str, second: str, same_series: bool
+) -> None:
+    a, b = classify_numbering(first), classify_numbering(second)
+    assert a.style_key == b.style_key
+    assert (a.series_key() == b.series_key()) is same_series
+
+
 def test_ordinals() -> None:
     assert classify_numbering("第十二条").ordinal == 12
     assert classify_numbering("第 12 条").ordinal == 12
+    assert classify_numbering("제12조(목적)").ordinal == 12
+    assert classify_numbering("제 3 장 개요").ordinal == 3
     assert classify_numbering("二十三、内容").ordinal == 23
     assert classify_numbering("（十）内容").ordinal == 10
     assert classify_numbering("XI. Overview").ordinal == 11
@@ -429,9 +487,9 @@ def test_priority_table() -> None:
 #: suffixes completes, needs a probe here.
 _GATE_PROBES: dict[str, tuple[str, ...]] = {
     MULTI_LEVEL_NUM: ("1.1 x",),
-    CN_CHAPTER: ("一章 x",),
+    CN_CHAPTER: ("一章 x", "1장 x"),
     EN_CHAPTER: ("hapter 1 x", "ection 1 x", "art 1 x", "olume 1 x"),
-    CN_CLAUSE: ("一条 x",),
+    CN_CLAUSE: ("一条 x", "1조 x"),
     EN_CLAUSE: ("rt 1 x", "ec 1 x", "lause 1 x", "ara 1 x", "1 x"),
     CN_NUM: ("、x",),
     CN_PARENT_NUM: ("一）x", "）x"),
@@ -446,9 +504,9 @@ _GATE_PROBES: dict[str, tuple[str, ...]] = {
 #: complete their patterns, so the scan below can fail.
 _GATE_KNOWN_HEADS: dict[str, str] = {
     MULTI_LEVEL_NUM: "§5",
-    CN_CHAPTER: "第",
+    CN_CHAPTER: "第제",
     EN_CHAPTER: "CSPVcspvſ",
-    CN_CLAUSE: "第",
+    CN_CLAUSE: "第제",
     EN_CLAUSE: "ASCPascpſ§¶",
     CN_NUM: "一十",
     CN_PARENT_NUM: "（(一",

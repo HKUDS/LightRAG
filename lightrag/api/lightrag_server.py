@@ -746,8 +746,16 @@ def create_optimized_embedding_function(
 
             provider_func = azure_openai_embed
         elif binding == "bedrock":
-            from lightrag.llm.bedrock import bedrock_embed
+            from lightrag.llm.bedrock import (
+                bedrock_embed,
+                check_bedrock_embedding_model,
+            )
 
+            # Refuse an unsupported model at startup, not on the first document.
+            if model:
+                check_bedrock_embedding_model(
+                    model, getattr(args, "bedrock_embedding_base_model", None)
+                )
             provider_func = bedrock_embed
         elif binding == "lollms":
             from lightrag.llm.lollms import lollms_embed
@@ -845,6 +853,40 @@ def create_optimized_embedding_function(
         document_prefix_configured=args.embedding_document_prefix_configured,
     )
 
+    if binding == "bedrock" and asymmetric_opt_in:
+        from lightrag.llm.bedrock import bedrock_embedding_model_provider
+
+        # Only Cohere Embed has query/document input types; accepting the
+        # flag for Titan would report an asymmetric mode that changes nothing.
+        bedrock_model = model or provider_func.model_name
+        if (
+            bedrock_embedding_model_provider(
+                bedrock_model, getattr(args, "bedrock_embedding_base_model", None)
+            )
+            != "cohere"
+        ):
+            raise ValueError(
+                "EMBEDDING_ASYMMETRIC=true is supported on Bedrock for Cohere "
+                f"Embed models only; '{bedrock_model}' has no query/document "
+                "input types. Unset EMBEDDING_ASYMMETRIC or use a Cohere Embed model."
+            )
+
+    # Keep token accounting and the provider's actual input on the same configuration.
+    prefix_kwargs = (
+        {
+            name: value
+            for name, value in (
+                ("document_prefix", document_prefix),
+                ("query_prefix", query_prefix),
+            )
+            if value
+        }
+        if provider_supports_asymmetric
+        and asymmetric_opt_in
+        and binding in PREFIX_ASYMMETRIC_EMBEDDING_BINDINGS
+        else {}
+    )
+
     # Step 3: Create optimized embedding function (calls underlying function directly)
     # Note: When model is None, each binding will use its own default model
     async def optimized_embedding_function(
@@ -891,10 +933,7 @@ def create_optimized_embedding_function(
                 }
                 if provider_supports_asymmetric and asymmetric_opt_in:
                     kwargs["context"] = context
-                    if query_prefix:
-                        kwargs["query_prefix"] = query_prefix
-                    if document_prefix:
-                        kwargs["document_prefix"] = document_prefix
+                    kwargs.update(prefix_kwargs)
                 if model:
                     kwargs["embed_model"] = model
                 return await actual_func(**kwargs)
@@ -916,10 +955,7 @@ def create_optimized_embedding_function(
                     kwargs["model"] = model
                 if provider_supports_asymmetric and asymmetric_opt_in:
                     kwargs["context"] = context
-                    if query_prefix:
-                        kwargs["query_prefix"] = query_prefix
-                    if document_prefix:
-                        kwargs["document_prefix"] = document_prefix
+                    kwargs.update(prefix_kwargs)
                 return await actual_func(**kwargs)
             elif binding == "bedrock":
                 from lightrag.llm.bedrock import bedrock_embed
@@ -944,6 +980,11 @@ def create_optimized_embedding_function(
                     kwargs["endpoint_url"] = host
                 if model:
                     kwargs["model"] = model
+                base_model = getattr(args, "bedrock_embedding_base_model", None)
+                if base_model:
+                    kwargs["base_model"] = base_model
+                if provider_supports_asymmetric and asymmetric_opt_in:
+                    kwargs["context"] = context
                 return await actual_func(**kwargs)
             elif binding == "jina":
                 from lightrag.llm.jina import jina_embed
@@ -1009,6 +1050,7 @@ def create_optimized_embedding_function(
                     "texts": texts,
                     "api_key": api_key,
                     "embedding_dim": embedding_dim,
+                    "base_url": host,
                 }
                 if model:
                     kwargs["model"] = model
@@ -1034,10 +1076,7 @@ def create_optimized_embedding_function(
                     kwargs["model"] = model
                 if provider_supports_asymmetric and asymmetric_opt_in:
                     kwargs["context"] = context
-                    if query_prefix:
-                        kwargs["query_prefix"] = query_prefix
-                    if document_prefix:
-                        kwargs["document_prefix"] = document_prefix
+                    kwargs.update(prefix_kwargs)
                 return await actual_func(**kwargs)
         except ImportError as e:
             raise Exception(f"Failed to import {binding} embedding: {e}")
@@ -1049,7 +1088,9 @@ def create_optimized_embedding_function(
         max_token_size=final_max_token_size,
         send_dimensions=False,  # Will be set later based on binding requirements
         model_name=model,
+        tokenizer=getattr(args, "embedding_tokenizer", None),
         supports_asymmetric=provider_supports_asymmetric and asymmetric_opt_in,
+        **prefix_kwargs,
     )
 
     # Log final embedding configuration. Only include prefix info when
@@ -1829,11 +1870,10 @@ def create_app(args):
     def get_cors_origins():
         """Get allowed origins from global_args.
 
-        Returns a list of allowed origins. The wildcard default ["*"] applies
-        only when CORS_ORIGINS is unset (config defaults the value to "*"). An
-        explicitly empty or origin-less value (e.g. CORS_ORIGINS= or a stray
-        comma) fails closed, returning an empty list so that no cross-origin
-        browser access is granted rather than silently widening to "*". Empty
+        Returns a list of allowed origins. An unset, empty or origin-less
+        CORS_ORIGINS (e.g. CORS_ORIGINS= or a stray comma) fails closed: the
+        list is empty and no cross-origin browser access is granted. The
+        wildcard ["*"] applies only when CORS_ORIGINS is explicitly "*". Empty
         entries (e.g. from a trailing comma) are dropped.
         """
         origins_str = global_args.cors_origins
@@ -1871,9 +1911,9 @@ def create_app(args):
     # Raw request-body ceilings (GHSA-r8jh-295g-vv42). Added AFTER the admission
     # middleware so it ends up outside it: an oversized body is then refused
     # before it can take a capacity slot, and the reservation a mid-body 413
-    # would otherwise strand is released by admission's own finally block as the
-    # exception travels back out. Still added before CORS, for the same reason
-    # admission is — a browser has to be able to read the 413.
+    # would otherwise strand is released by admission's own finally block even
+    # when FastAPI handles the exception. Still added before CORS, for the same
+    # reason admission is — a browser has to be able to read the 413.
     body_limits = resolve_body_limits(args)
     if body_limits is not None:
         app.add_middleware(BodyLimitMiddleware, api_prefix=api_prefix, **body_limits)
@@ -2559,8 +2599,8 @@ def create_app(args):
         rerank_enable_chunking = False
         rerank_max_tokens_per_doc = DEFAULT_RERANK_MAX_TOKENS_PER_DOC
         if args.rerank_binding == "cohere":
-            rerank_enable_chunking = (
-                os.getenv("RERANK_ENABLE_CHUNKING", "false").lower() == "true"
+            rerank_enable_chunking = get_env_value(
+                "RERANK_ENABLE_CHUNKING", False, bool
             )
             raw_max_tokens = os.getenv(
                 "RERANK_MAX_TOKENS_PER_DOC", str(DEFAULT_RERANK_MAX_TOKENS_PER_DOC)
@@ -3314,13 +3354,17 @@ def create_app(args):
             ):
                 response = self._inject_runtime_config(response)
 
+            # StaticFiles hands over `path` with OS separators ("assets\x.js"
+            # on Windows), so directory checks use a "/"-joined copy.
+            url_path = path.replace(os.sep, "/")
+
             if is_html:
                 response.headers["Cache-Control"] = (
                     "no-cache, no-store, must-revalidate"
                 )
                 response.headers["Pragma"] = "no-cache"
                 response.headers["Expires"] = "0"
-            elif path.startswith("assets/") or "/assets/" in path:
+            elif url_path.startswith("assets/") or "/assets/" in url_path:
                 # Assets (JS, CSS, images, fonts) generated by Vite with hash
                 # in filename. Inside a Mount, `path` is relative (no leading
                 # slash) — "assets/x.js" — so match the top-level assets dir

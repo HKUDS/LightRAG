@@ -66,8 +66,9 @@ class QueryResult:
     ranked: list[str]
 
     def recall_at(self, top_k: int) -> float:
-        hits = set(self.expected) & set(self.ranked[:top_k])
-        return len(hits) / len(self.expected)
+        expected = set(self.expected)
+        hits = expected & set(self.ranked[:top_k])
+        return len(hits) / len(expected)
 
     def reciprocal_rank(self) -> float:
         for rank, document in enumerate(self.ranked, start=1):
@@ -135,11 +136,15 @@ def load_oracle(oracle_path: Path) -> dict[str, list[str]]:
         raise ValueError(f"{oracle_path} must contain an oracle list")
 
     oracle: dict[str, list[str]] = {}
-    for entry in entries:
+    for entry_index, entry in enumerate(entries, start=1):
         question = str(entry.get("question", "")).strip()
         expected = entry.get("expected_documents")
         if not question or not isinstance(expected, list) or not expected:
             raise ValueError("Each oracle entry needs question and expected_documents")
+        if question in oracle:
+            raise ValueError(
+                f"Duplicate oracle question at entry {entry_index}: {question!r}"
+            )
         oracle[question] = [str(document) for document in expected]
     return oracle
 

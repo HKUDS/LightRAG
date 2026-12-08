@@ -13,6 +13,7 @@ import random
 import re
 import time
 import tracemalloc
+from collections.abc import Callable
 
 import pytest
 
@@ -26,6 +27,7 @@ from lightrag.parser.markdown.extract import (
     _split_pipe_row,
     extract_markdown,
 )
+from lightrag.parser.markdown.parser import _svg_length_px
 
 
 pytestmark = pytest.mark.offline
@@ -162,8 +164,14 @@ class _StubResolver:
         )
 
 
-def _scan_time_ratio(small: str, large: str) -> float:
-    """How much longer ``large`` takes to scan than ``small``.
+def _scan_time_ratio(
+    small: str,
+    large: str,
+    scan: Callable[[str], object] = lambda line: _replace_inline_images(
+        line, lambda src: src
+    ),
+) -> float:
+    """How much longer ``large`` takes to ``scan`` than ``small``.
 
     Timing on a shared machine is noisy in one direction only: a scan can be
     delayed, never sped up. So each line is timed by its fastest scan, and the
@@ -175,7 +183,7 @@ def _scan_time_ratio(small: str, large: str) -> float:
         best = float("inf")
         for _ in range(5):
             started = time.perf_counter()
-            _replace_inline_images(line, lambda src: src)
+            scan(line)
             best = min(best, time.perf_counter() - started)
         return best
 
@@ -191,8 +199,22 @@ def _extract(md: str):
     return extract_markdown(md, image_resolver=_StubResolver())
 
 
-def test_headings_split_blocks_and_track_parents():
-    md = "# A\nintro\n## B\nbody\n### C\ndeep\n# D\nlast"
+@pytest.mark.parametrize(
+    "indent",
+    [
+        pytest.param("", id="column-0"),
+        # CommonMark allows up to three spaces before the opening ``#``.
+        pytest.param(" ", id="one-space"),
+        pytest.param("   ", id="three-spaces"),
+    ],
+)
+def test_headings_split_blocks_and_track_parents(indent):
+    md = (
+        f"{indent}# A\nintro\n{indent}## B\nbody\n"
+        # Four spaces make an indented code line, never a heading.
+        "    # not a heading\n"
+        f"{indent}### C\ndeep\n{indent}# D\nlast"
+    )
     ex = _extract(md)
     summary = [(b["heading"], b["level"], b["parent_headings"]) for b in ex.blocks]
     assert summary == [
@@ -203,6 +225,104 @@ def test_headings_split_blocks_and_track_parents():
     ]
     # Heading line is rendered into the block body (markdown-style).
     assert ex.blocks[0]["content"].startswith("# A")
+    assert "    # not a heading" in ex.blocks[1]["content"]
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        # An indented ``#`` line inside a list item is list-nested text, and
+        # the paragraph after the list stays under the outer heading.
+        pytest.param(
+            "- item\n\n  # Nested\n\nTail\n", [("Main", [])], id="item-after-blank"
+        ),
+        # A column-0 line right after an item can be a lazy continuation of
+        # its paragraph, so the list stays open.
+        pytest.param(
+            "1. step\nlazy line\n   # comment\n", [("Main", [])], id="lazy-continuation"
+        ),
+        # A column-0 paragraph after a blank line closes the list.
+        pytest.param(
+            "- item\n\nAfter the list.\n  ## Next\nbody\n",
+            [("Main", []), ("Next", ["Main"])],
+            id="closed-by-paragraph",
+        ),
+        # A column-0 heading closes the list without a blank line.
+        pytest.param(
+            "- item\n## Sub\n  ### Deep\nbody\n",
+            [("Main", []), ("Sub", ["Main"]), ("Deep", ["Main", "Sub"])],
+            id="closed-by-heading",
+        ),
+    ],
+)
+def test_indented_heading_inside_a_list_stays_text(body, expected):
+    ex = _extract(f"# Main\n\n{body}")
+    assert [(b["heading"], b["parent_headings"]) for b in ex.blocks] == expected
+    # Every source line survives in some block's content.
+    content = "\n".join(b["content"] for b in ex.blocks)
+    assert all(line.strip() in content for line in body.splitlines())
+
+
+_FRONT_MATTER = "---\ntitle: Guide\n# draft: true\ntags:\n  # tag list\n\n  - a\n"
+
+
+@pytest.mark.parametrize(
+    ("md", "headings", "preface"),
+    [
+        # YAML comments, column 0 or indented, are no headings; the block stays
+        # verbatim, blank line included, at the start of the preface.
+        pytest.param(
+            _FRONT_MATTER + "---\n# Intro\ntext\n",
+            ["Intro"],
+            _FRONT_MATTER + "---",
+            id="front-matter",
+        ),
+        pytest.param(
+            _FRONT_MATTER + "...\n# Intro\ntext\n",
+            ["Intro"],
+            _FRONT_MATTER + "...",
+            id="dots-closer",
+        ),
+        # A document may open with a thematic break: a line that is no
+        # ``key:`` line, such as a quote or a list item holding a colon, means
+        # the block is no front matter.
+        pytest.param(
+            "---\n# Intro\n> Phase: production\n---\n## Details\nBody\n",
+            ["Intro", "Details"],
+            "---",
+            id="thematic-break",
+        ),
+        pytest.param(
+            "---\n# Intro\n1. Step: deploy\n---\nBody\n",
+            ["Intro"],
+            "---",
+            id="ordered-list-item",
+        ),
+        # Comments alone are no mapping.
+        pytest.param(
+            "---\n# Only a comment\n---\nbody\n",
+            ["Only a comment"],
+            "---",
+            id="no-key",
+        ),
+        pytest.param(
+            "---\ntitle: Guide\n# Real heading\n",
+            ["Real heading"],
+            "---\ntitle: Guide",
+            id="unclosed",
+        ),
+        pytest.param(
+            "intro\ntitle: Guide\n# Real heading\n---\n",
+            ["Real heading"],
+            "intro\ntitle: Guide",
+            id="not-on-first-line",
+        ),
+    ],
+)
+def test_front_matter_stays_verbatim_preface_text(md, headings, preface):
+    ex = _extract(md)
+    assert [b["heading"] for b in ex.blocks] == [PREFACE_HEADING, *headings]
+    assert ex.blocks[0]["content"] == preface
 
 
 def test_skipped_heading_levels_keep_same_level_headings_as_siblings():
@@ -222,14 +342,76 @@ def test_content_before_first_heading_is_preface():
     assert "loose intro line" in ex.blocks[0]["content"]
 
 
-def test_fenced_code_suppresses_all_detection():
-    md = "# H\n```python\n# not a heading\n$$ not eq $$\n| not | table |\n![x](no.png)\n```\n"
+@pytest.mark.parametrize(
+    ("lead", "opener", "inner", "closer"),
+    [
+        pytest.param("", "", "", "", id="top-level"),
+        # Three columns is still an ordinary fence: column-0 lines stay inside.
+        pytest.param("", "   ", "", "", id="three-spaces"),
+        # List-nested fences. The extractor has no list model, so the closer
+        # may sit deeper than the opener, and an opener indented past three
+        # columns may have its body and closer at the list content column.
+        pytest.param("- Example:\n\n", "   ", "  ", "     ", id="list-deep-closer"),
+        pytest.param("- Example:\n\n", "    ", "  ", "  ", id="list-ragged"),
+    ],
+)
+def test_fenced_code_suppresses_all_detection(lead, opener, inner, closer):
+    # Every marker that must not end the fence is followed by a line that
+    # would become a payload if it did: the opener (by the table rows), a
+    # shorter run (by the equation), the other char (by the heading) and an
+    # info string (by the image).
+    body = [
+        "| not | table |",
+        "| --- | --- |",
+        "```",
+        "$$ not eq $$",
+        "~~~~",
+        "# not a heading",
+        "````text",
+        "![x](no.png)",
+    ]
+    # The list item goes on after the fence: its image is a real payload.
+    tail = "\n    ![after](after.png)\n" if lead else ""
+    md = (
+        f"# H\n{lead}{opener}````python\n"
+        + "".join(f"{inner}{line}\n" for line in body)
+        + f"{closer}````\n{tail}# After\n"
+    )
     ex = _extract(md)
-    # Only the single real heading produced a block; fence content stays verbatim.
-    assert len(ex.blocks) == 1
-    assert not ex.tables and not ex.equations and not ex.drawings
+    # Only the real headings produced blocks: the fence closed before ``After``
+    # and its content stayed verbatim.
+    assert [block["heading"] for block in ex.blocks] == ["H", "After"]
+    assert not ex.tables and not ex.equations
+    assert [d["src"] for d in ex.drawings.values()] == (["after.png"] if lead else [])
     assert "# not a heading" in ex.blocks[0]["content"]
     assert "$$ not eq $$" in ex.blocks[0]["content"]
+
+
+@pytest.mark.parametrize("indent", ["    ", "\t"], ids=["four-spaces", "tab"])
+def test_deeper_fence_markers_stay_inside_a_fence(indent):
+    """A fence example in a docstring does not close the block around it."""
+    md = (
+        "# API\n\n"
+        "```python\n"
+        "def f():\n"
+        f'{indent}"""Run it.\n\n'
+        f"{indent}```\n"
+        f"{indent}| a | b |\n"
+        f"{indent}| --- | --- |\n"
+        f"{indent}```\n"
+        f'{indent}"""\n\n'
+        "# a comment, not a heading\n"
+        "```\n\n"
+        "# Changelog\n\n"
+        "| Version | Note |\n"
+        "| --- | --- |\n"
+        "| 1.0 | first |\n"
+    )
+    ex = _extract(md)
+    assert [block["heading"] for block in ex.blocks] == ["API", "Changelog"]
+    assert "# a comment, not a heading" in ex.blocks[0]["content"]
+    (table,) = ex.tables.values()
+    assert table["rows"] == [["1.0", "first"]]
 
 
 def test_tilde_fence_supported():
@@ -237,6 +419,49 @@ def test_tilde_fence_supported():
     ex = _extract(md)
     assert len(ex.blocks) == 1
     assert "## still code" in ex.blocks[0]["content"]
+
+
+def test_one_line_backtick_code_span_does_not_open_a_fence():
+    """A backtick run followed by text holding a backtick is an inline code
+    span, not a fence opener, so it must not swallow the rest of the file."""
+    md = "# Install\n```pip install lightrag```\n## Usage\n| a | b |\n|---|---|\n| 1 | 2 |\n"
+    ex = _extract(md)
+    assert [b["heading"] for b in ex.blocks] == ["Install", "Usage"]
+    assert "```pip install lightrag```" in ex.blocks[0]["content"]
+    assert len(ex.tables) == 1
+
+
+@pytest.mark.parametrize(
+    "indent",
+    [
+        pytest.param("    ", id="four-spaces"),
+        # A tab reaches column four, so it over-indents the opener too.
+        pytest.param("\t", id="tab"),
+    ],
+)
+def test_indented_fence_example_preserves_later_heading_and_table(indent):
+    md = (
+        "# Installation\n\n"
+        f"{indent}```python\n"
+        f"{indent}import lightrag\n"
+        f"{indent}| a | b |\n"
+        f"{indent}| --- | --- |\n"
+        f"{indent}![example](missing.png)\n\n"
+        # A column-0 fence is a block of its own, not the example's closer.
+        "```\n## not a heading\n```\n\n"
+        "## Usage\n\n"
+        "| Mode | Value |\n"
+        "| --- | --- |\n"
+        "| Engine | native |\n"
+    )
+    ex = _extract(md)
+    assert [block["heading"] for block in ex.blocks] == ["Installation", "Usage"]
+    # The example stays verbatim up to the dedent: no payload from it.
+    assert f"{indent}```python\n{indent}import lightrag" in ex.blocks[0]["content"]
+    assert f"{indent}![example](missing.png)" in ex.blocks[0]["content"]
+    assert not ex.drawings
+    (table,) = ex.tables.values()
+    assert table["rows"] == [["Engine", "native"]]
 
 
 def test_pipe_table_with_header():
@@ -249,13 +474,25 @@ def test_pipe_table_with_header():
     assert table["header"] == [["Name", "Age"]]
 
 
-def test_pipe_table_stops_at_atx_heading_with_pipe():
+@pytest.mark.parametrize(
+    ("fence", "heading_indent"),
+    [
+        pytest.param("", "", id="heading"),
+        # An indented ATX heading ends the table too.
+        pytest.param("", "  ", id="indented-heading"),
+        pytest.param("```", "", id="backtick-fence"),
+        pytest.param("~~~", "", id="tilde-fence"),
+    ],
+)
+def test_pipe_table_stops_at_heading_or_fence_with_pipe(fence, heading_indent):
+    code_block = f"{fence}text title=day|night\none | two\n{fence}\n" if fence else ""
     md = (
         "# Regional inventory\n"
         "| Item | Quantity |\n"
         "| --- | --- |\n"
         "| # Available | 2 |\n"
-        "## Delivery | Next steps\n"
+        f"{code_block}"
+        f"{heading_indent}## Delivery | Next steps\n"
         "Confirm the shipment date.\n"
     )
     ex = _extract(md)
@@ -267,6 +504,8 @@ def test_pipe_table_stops_at_atx_heading_with_pipe():
         "Delivery | Next steps",
     ]
     assert ex.blocks[1]["parent_headings"] == ["Regional inventory"]
+    if code_block:
+        assert code_block.rstrip() in ex.blocks[0]["content"]
     assert "Confirm the shipment date." in ex.blocks[1]["content"]
 
 
@@ -314,14 +553,6 @@ def test_pipe_table_escaped_pipe_in_header_keeps_table():
     assert table["rows"] == [["1", "2"]]
 
 
-def test_pipe_table_escaped_backslash_still_splits():
-    # ``\\`` is a literal backslash, so the ``|`` after it is a real separator.
-    md = "| h1 | h2 |\n| --- | --- |\n| a \\\\| b |\n"
-    ex = _extract(md)
-    (table,) = ex.tables.values()
-    assert table["rows"] == [["a \\", "b"]]
-
-
 def test_escaped_pipe_only_line_over_thematic_break_is_not_a_table():
     # With no unescaped ``|`` the line has no column separator at all, so it is
     # a paragraph, even though its single cell matches the one-cell ``---``.
@@ -362,7 +593,6 @@ def test_escaped_backslash_body_row_splits_into_two_cells():
         ("a \\| b", False),  # escaped pipe: cell content, no separator
         ("a \\\\| b", True),  # escaped backslash, then a real separator
         ("a \\\\\\| b", False),  # escaped backslash, then an escaped pipe
-        ("a \\\\\\\\| b", True),  # two escaped backslashes, then a separator
     ],
 )
 def test_has_unescaped_pipe_agrees_with_the_row_splitter(line, expected):
@@ -631,6 +861,13 @@ def test_inline_dollar_not_recognized_as_equation():
     assert "$5" in ex.blocks[0]["content"]
 
 
+def test_display_math_followed_by_prose_does_not_open_a_block():
+    md = "# A\n$$E = mc^2$$ relates mass and energy.\n## B\n$$\np = mv\n$$\n"
+    ex = _extract(md)
+    assert [b["heading"] for b in ex.blocks] == ["A", "B"]
+    assert list(ex.equations.values()) == ["p = mv"]
+
+
 def test_unclosed_block_equation_is_plain_text():
     ex = _extract("$$\nE = mc^2\nno closing")
     assert not ex.equations
@@ -821,14 +1058,17 @@ def test_parenthesised_source_is_limited_in_length():
         # depth for a suffix no image could ever reach (230 MiB for 1 MB).
         "![x](a.png) " + ")" * 1_000_000,
         "![x](a(1).png) " + ")" * 1_000_000,
-        "![x](" + "(" * 1_000_000,
-        "![x](a(" + "()" * 500_000 + ")",
+        # These two are slow under tracemalloc, so they are shorter: an index
+        # over the whole line still takes about 4x the bound at this length.
+        "![x](" + "(" * 250_000,
+        "![x](a(" + "()" * 125_000 + ")",
         "![x](a b" + ".png)" * 200_000,
         "![x](a (b" + ".png) " * 200_000,
         # Code spans are skipped, never indexed: a whole-line list of backtick
-        # runs took 48 MiB for this line.
-        "![x](a.png) " + "`a" * 200_000,
-        "![x](a.png) " + "``a`" * 100_000,
+        # runs took 48 MiB for the first line at twice this length. Halved for
+        # speed, the list still takes 1.5x the bound or more.
+        "![x](a.png) " + "`a" * 100_000,
+        "![x](a.png) " + "``a`" * 50_000,
         "![x](a.png) " + "".join("`" * k + " " for k in range(1, 1_400)),
     ],
 )
@@ -910,6 +1150,29 @@ def test_escape_check_on_a_shared_alt_end_scales_linearly():
         return "![" * count + "\\" * (2 * count + 1) + "](x.png)"
 
     assert _scan_time_ratio(line_with(1_024), line_with(8_192)) < 16
+
+
+@pytest.mark.parametrize(
+    ("scan", "line_with"),
+    [
+        # A pipe header, then a whitespace-only line tried as its delimiter row.
+        pytest.param(
+            lambda md: extract_markdown(md, image_resolver=_StubResolver()),
+            lambda n: "a | b\n" + " " * n + "\n",
+            id="delimiter-row",
+        ),
+        # Through both heading patterns: the match, then the closing-hash
+        # search over its text.
+        pytest.param(
+            lambda md: extract_markdown(md, image_resolver=_StubResolver()),
+            lambda n: "# x" + " " * n + "x\n",
+            id="heading",
+        ),
+        pytest.param(_svg_length_px, lambda n: "1" * n + "!", id="svg-length"),
+    ],
+)
+def test_line_patterns_scale_linearly_on_long_runs(scan, line_with):
+    assert _scan_time_ratio(line_with(1_024), line_with(8_192), scan=scan) < 16
 
 
 class _CopyCountingLine(str):

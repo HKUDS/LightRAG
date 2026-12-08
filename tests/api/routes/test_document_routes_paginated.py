@@ -66,11 +66,26 @@ class _FakeDocStatusStorage:
         return {"processed": 1, "parsing": 1, "analyzing": 1, "deleting": 1}
 
 
+async def _fake_docs_by_track_id(track_id):
+    # A live JsonDocStatusStorage holds DocStatus members; a reloaded row
+    # holds the plain string. The track_status summary must key both alike.
+    failed_plain = _doc(DocStatus.FAILED, "failed")
+    failed_plain.status = "failed"
+    return {
+        "processed-1": _doc(DocStatus.PROCESSED, "p1"),
+        "processed-2": _doc(DocStatus.PROCESSED, "p2"),
+        "failed-1": failed_plain,
+    }
+
+
 _fake_doc_status = _FakeDocStatusStorage()
 _app = FastAPI()
 _app.include_router(
     create_document_routes(
-        SimpleNamespace(doc_status=_fake_doc_status),
+        SimpleNamespace(
+            doc_status=_fake_doc_status,
+            aget_docs_by_track_id=_fake_docs_by_track_id,
+        ),
         SimpleNamespace(),
         api_key="test-key",
     )
@@ -132,6 +147,19 @@ def test_documents_paginated_status_filters_override_status_filter():
         "parsing-doc",
         "analyzing-doc",
     ]
+
+
+def test_track_status_summary_uses_plain_status_values():
+    response = _client.get("/documents/track_status/some-track", headers=_headers)
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert sorted(doc["status"] for doc in payload["documents"]) == [
+        "failed",
+        "processed",
+        "processed",
+    ]
+    assert payload["status_summary"] == {"processed": 2, "failed": 1}
 
 
 # --- internal metadata stripping ------------------------------------------

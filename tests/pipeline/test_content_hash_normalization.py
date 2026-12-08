@@ -13,6 +13,7 @@ from __future__ import annotations
 import pytest
 
 from lightrag.utils_pipeline import (
+    compute_parsed_content_hash,
     compute_text_content_hash,
     normalize_merged_text_for_hash,
 )
@@ -72,3 +73,40 @@ def test_asset_filename_still_distinguishes():
         f'path="doc.blocks.assets/image2.png" src="r1" />'
     )
     assert compute_text_content_hash(text_a) != compute_text_content_hash(text_b)
+
+
+@pytest.mark.parametrize(
+    ("images_a", "images_b", "same"),
+    [
+        pytest.param([b"red"], [b"red"], True, id="renamed-copy"),
+        pytest.param([b"red"], [b"blue"], False, id="other-image"),
+        pytest.param([b"red", b"blue"], [b"blue", b"red"], False, id="swapped"),
+    ],
+)
+def test_parsed_hash_binds_drawing_bytes_in_order(tmp_path, images_a, images_b, same):
+    """Equal text under two filenames is a duplicate only when the drawings'
+    bytes match position by position."""
+
+    def _paths(base_name, images):
+        assets = tmp_path / f"{base_name}.blocks.assets"
+        assets.mkdir()
+        paths = []
+        for index, data in enumerate(images, 1):
+            path = assets / f"image{index}.png"
+            path.write_bytes(data)
+            paths.append(str(path))
+        return paths
+
+    hash_a = compute_parsed_content_hash(
+        _render("a" * 32, "report-A"), _paths("report-A", images_a)
+    )
+    hash_b = compute_parsed_content_hash(
+        _render("b" * 32, "report-B"), _paths("report-B", images_b)
+    )
+    assert (hash_a == hash_b) is same
+
+
+def test_parsed_hash_without_drawings_keeps_text_hash():
+    """A text-only sidecar keeps its stored MD5 across the upgrade."""
+    text = _render("a" * 32, "report-A")
+    assert compute_parsed_content_hash(text, []) == compute_text_content_hash(text)

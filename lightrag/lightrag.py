@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import traceback
 import asyncio
+import math
 import contextvars
 import os
 import threading
@@ -25,6 +26,7 @@ from typing import (
     Awaitable,
     Callable,
     Coroutine,
+    Iterable,
     NoReturn,
     TypeVar,
     cast,
@@ -56,15 +58,17 @@ from lightrag.constants import (
     DEFAULT_MAX_RELATION_TOKENS,
     DEFAULT_MAX_TOTAL_TOKENS,
     ROLLBACK_REPORT_SAMPLE_CAP,
-    DEFAULT_SUMMARY_PRIORITY,
+    DEFAULT_QUERY_PRIORITY,
     DEFAULT_COSINE_THRESHOLD,
     DEFAULT_RELATED_CHUNK_NUMBER,
+    DEFAULT_ENABLE_RELATION_CANDIDATE_LIMIT,
     DEFAULT_KG_CHUNK_PICK_METHOD,
     DEFAULT_MIN_RERANK_SCORE,
     DEFAULT_SUMMARY_MAX_TOKENS,
     DEFAULT_SUMMARY_CONTEXT_SIZE,
     DEFAULT_SUMMARY_LENGTH_RECOMMENDED,
     DEFAULT_MAX_ASYNC,
+    DEFAULT_MAX_DOCUMENT_TEXT_BYTES,
     DEFAULT_MAX_PARALLEL_INSERT,
     DEFAULT_MAX_GRAPH_NODES,
     DEFAULT_MAX_SOURCE_IDS_PER_ENTITY,
@@ -77,6 +81,7 @@ from lightrag.constants import (
     DEFAULT_EMBEDDING_FUNC_MAX_ASYNC,
     DEFAULT_RERANK_TIMEOUT,
     DEFAULT_SOURCE_IDS_LIMIT_METHOD,
+    SOURCE_IDS_LIMIT_METHOD_FIFO,
     DEFAULT_MAX_FILE_PATHS,
     DEFAULT_MAX_PARALLEL_ANALYZE,
     DEFAULT_MAX_PARALLEL_PARSE_NATIVE,
@@ -160,27 +165,43 @@ from lightrag.operate import (
     kg_query,
     merge_nodes_and_edges,
     naive_query,
+    normalize_keyword_extraction_json_mode,
+    normalize_kg_chunk_pick_method,
     rebuild_knowledge_from_chunks,
 )
 from lightrag.utils_pipeline import (
     CUSTOM_CHUNK_PATCH_METADATA_KEY,
     KG_RECOVERY_WARNINGS_METADATA_KEY,
+    build_custom_chunk_full_doc,
     compute_text_content_hash,
+    custom_chunk_token_size,
     doc_status_custom_chunk_patch,
     doc_status_field,
     doc_status_kg_purge_journal,
     doc_status_kg_write_state,
     enforce_strict_storage_capabilities,
+    is_replayable_flush_failure,
+    is_custom_chunk_full_doc,
     make_custom_chunk_id,
     make_custom_chunk_operation_id,
     make_kg_purge_operation_id,
     normalize_document_file_path,
     require_doc_status_record,
 )
-from lightrag.constants import GRAPH_FIELD_SEP, RELATION_NO_EVIDENCE_SOURCE_IDS
+from lightrag.constants import (
+    CUSTOM_CHUNK_SEPARATOR,
+    GRAPH_FIELD_SEP,
+    RELATION_NO_EVIDENCE_SOURCE_IDS,
+)
+from lightrag.legacy_chunks import SharedChunkConflict, guard_legacy_purge
 from lightrag.vector_space_gate import StartupEvidence, check_vector_space_at_startup
 from lightrag.config_store import (
     BaselineOrigin,
+    UPDATED_BY_ADMIN_WRITE,
+    CORPUS_VERSION_WRITE_OWNED_BY_BATCH,
+    UPDATED_BY_CUSTOM_CHUNKS,
+    UPDATED_BY_DELETE,
+    advance_corpus_version,
     bind_configuration_identity,
     claim_embedding_baseline,
     configured_baseline,
@@ -214,12 +235,13 @@ from lightrag.utils import (
     mark_cancellation_deferred,
     TiktokenTokenizer,
     EmbeddingFunc,
+    describe_token_counter,
     always_get_an_event_loop,
     compute_mdhash_id,
     priority_limit_async_func_call,
     bind_embedding_timeout,
     bind_rerank_timeout,
-    sanitize_text_for_encoding,
+    strip_control_characters,
     check_storage_env_vars,
     generate_track_id,
     get_content_summary,
@@ -230,6 +252,9 @@ from lightrag.utils import (
     make_relation_vdb_ids,
     subtract_source_ids,
     make_relation_chunk_key,
+    apply_source_ids_limit,
+    has_chunk_tracking_row,
+    merge_source_ids,
     normalize_entity_name,
     normalize_source_ids_limit_method,
     normalize_string_list,
@@ -243,6 +268,7 @@ from lightrag.types import KnowledgeGraph
 from dotenv import load_dotenv
 from lightrag.pipeline import _PipelineMixin
 from lightrag.kg.factory import get_storage_class
+from lightrag.embedding_usage import EmbeddingUsageMonitor
 from lightrag.addon_params import (
     ObservableAddonParams,
     normalize_addon_params,
@@ -252,6 +278,7 @@ from lightrag.llm_roles import (
     ROLES,
     RoleLLMConfig,
     RoleSpec,  # noqa: F401  # re-exported via lightrag/__init__.py
+    _role_cache_system_prompt_seed,
     _role_max_async_seed,
     _RoleLLMMixin,
     _RoleLLMState,
@@ -273,8 +300,12 @@ _SyncResultT = TypeVar("_SyncResultT")
 # ``adelete_by_relation``, ``aedit_entity``, ``aedit_relation``,
 # ``acreate_entity``, ``acreate_relation``, ``amerge_entities``,
 # ``ainsert_custom_kg``) run their body inside ``LightRAG._admin_write_gate``.
-# On a graph storage that declares ``requires_single_writer`` (only
-# ``NetworkXStorage``) the gate takes, in this fixed order:
+# A rename, a merge and an entity deletion take the admin lock on every backend
+# (they rewrite edges whose far endpoint they do not lock). Where
+# ``_admin_write_gate_required()`` holds (a ``requires_single_writer`` graph
+# storage, i.e. ``NetworkXStorage``, or chunk tracking on a KV storage that
+# buffers per process, i.e. ``OpenSearchKVStorage``) it takes, in this fixed
+# order:
 #
 #     admin lock (WAITS, bounded)  ->  pipeline ``busy`` reservation (REFUSES)
 #                                  ->  the per-entity / per-edge keyed locks
@@ -290,6 +321,16 @@ _SyncResultT = TypeVar("_SyncResultT")
 # the lock order above trivially acyclic.
 ADMIN_WRITE_LOCK_NAMESPACE_SUFFIX = "GraphAdmin"
 ADMIN_WRITE_LOCK_KEY = "admin"
+
+# Re-flushes of a chunk-tracking write a commit kept after a transient failure,
+# and the first backoff (doubled per attempt: 0.5 s, 1 s, 2 s). Spent while the
+# caller still holds ``busy``; see ``LightRAG._require_tracking_commit_landed``.
+_TRACKING_RETAINED_FLUSH_RETRIES = 3
+_TRACKING_RETAINED_FLUSH_BACKOFF_SECONDS = 0.5
+# Waits before each re-run of a pipeline flush that failed transiently. Spans
+# a provider's per-minute quota window, on top of the binding's own 429 retry
+# inside one embedding call.
+_TRANSIENT_FLUSH_RETRY_DELAYS_SECONDS = (15.0, 30.0, 60.0)
 
 # How long an admin write waits for a peer admin write to finish before it is
 # refused (HTTP 409 with ``ADMIN_WRITE_LOCK_BUSY_PREFIX``). Admin writes are
@@ -342,8 +383,9 @@ def _default_admin_write_hold_seconds(embedding_timeout: float) -> float:
                                                                           -----
                                                                            115s
 
-    ``openai_embed`` retries three times (``stop_after_attempt(3)``) with a flat
-    4s ``wait_exponential(min=4)`` between attempts, and ``write_nx_graph``
+    ``openai_embed`` retries a transient error three times with a flat 4s
+    between attempts (a throughput 429 longer, but the embedding queue cancels
+    any call at 2 x EMBEDDING_TIMEOUT, inside this term), and ``write_nx_graph``
     serializes the WHOLE graph on every commit however small the edit was -- so
     both terms are floors the edit's own size cannot reduce. ``6x`` keeps
     ``6T >= 3T + 25`` for any ``T >= 9``, leaving the remainder as headroom for
@@ -752,6 +794,83 @@ def _run_sync(
 # extraction cache reachability* in ``docs/design/PurgeRecoveryContract.md``.
 _REFERENCE_CARRYING_CACHE_TYPES: frozenset[str] = frozenset({"extract"})
 
+# The query-answer cache: the only types ``aclear_query_cache`` may delete
+# outside the destructive reservation. Must stay disjoint from the set above.
+QUERY_CACHE_TYPES: frozenset[str] = frozenset({"query", "keywords"})
+
+
+def _real_graph_chunk_ids(source_id: Any) -> list[str]:
+    """Split a stored ``source_id`` into real chunk ids, dropping the
+    no-source placeholders (``UNKNOWN`` / ``manual_creation``)."""
+    if not isinstance(source_id, str):
+        return []
+    return [
+        chunk_id
+        for chunk_id in (part.strip() for part in source_id.split(GRAPH_FIELD_SEP))
+        if chunk_id and chunk_id not in RELATION_NO_EVIDENCE_SOURCE_IDS
+    ]
+
+
+def _base_never_wrote_graph(status_row: Any) -> bool:
+    """Whether a patched document's base owns nothing in the graph.
+
+    Its ``kg_write_state`` is still ``pre_graph`` (a ``skip_kg`` document), so
+    it has no anchor rows to extend and the patch candidates are its whole
+    candidate set: the union may create them. Left uncreated, a deletion
+    would take the ``pre_graph`` proof and skip the graph, stranding the
+    patch's objects. Accepted residue: the marker is not advanced by the
+    patch, so it misleads a deletion only if these rows are lost later.
+
+    Only an operation journaled before patches were limited to documents
+    ``ainsert_custom_chunks`` created can meet such a base (on its resume or
+    its rollback): a document this method creates never carries the marker.
+    """
+    return doc_status_kg_write_state(status_row) == KG_WRITE_STATE_PRE_GRAPH
+
+
+def _anchor_row_usable(row: Any, list_key: str) -> bool:
+    """The purge proof's test for one recovery anchor row: present, with a list."""
+    return isinstance(row, dict) and isinstance(row.get(list_key), list)
+
+
+def _tracked_chunk_ids(stored_row: Any, existing_source_id: Any) -> list[str]:
+    """Use the tracking row, including an empty one, before graph provenance."""
+    if has_chunk_tracking_row(stored_row):
+        return [
+            chunk_id
+            for chunk_id in stored_row["chunk_ids"]
+            if chunk_id and chunk_id not in RELATION_NO_EVIDENCE_SOURCE_IDS
+        ]
+    return _real_graph_chunk_ids(existing_source_id)
+
+
+def _merge_custom_kg_file_paths(
+    existing_file_path: Any,
+    new_file_path: str,
+    *,
+    max_file_paths: int,
+    placeholder: str,
+    limit_method: str,
+) -> str:
+    """Union an existing ``file_path`` with a custom KG one, capped the way the
+    pipeline merge caps it (``max_file_paths`` plus a ``...placeholder...``
+    marker)."""
+    paths: list[str] = []
+    seen: set[str] = set()
+    existing = existing_file_path if isinstance(existing_file_path, str) else ""
+    for path in [*existing.split(GRAPH_FIELD_SEP), new_file_path]:
+        path = path.strip()
+        if not path or path.startswith(f"...{placeholder}") or path in seen:
+            continue
+        seen.add(path)
+        paths.append(path)
+    if len(paths) > max_file_paths:
+        if limit_method == SOURCE_IDS_LIMIT_METHOD_FIFO:
+            paths = paths[-max_file_paths:] + [f"...{placeholder}...(FIFO)"]
+        else:
+            paths = paths[:max_file_paths] + [f"...{placeholder}...(KEEP Old)"]
+    return GRAPH_FIELD_SEP.join(paths)
+
 
 @final
 @dataclass
@@ -822,9 +941,17 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     """Number of related chunks to grab from single entity or relation."""
 
     kg_chunk_pick_method: str = field(
-        default=get_env_value("KG_CHUNK_PICK_METHOD", DEFAULT_KG_CHUNK_PICK_METHOD, str)
+        default_factory=lambda: (
+            get_env_value(
+                "KG_CHUNK_PICK_METHOD", DEFAULT_KG_CHUNK_PICK_METHOD, str
+            ).strip()
+            or DEFAULT_KG_CHUNK_PICK_METHOD
+        )
     )
-    """Method for selecting text chunks: 'WEIGHT' for weight-based selection, 'VECTOR' for embedding similarity-based selection."""
+    """Method for selecting text chunks: 'WEIGHT' for weight-based selection, 'VECTOR' for embedding similarity-based selection.
+
+    Case-insensitive; any other value raises ``ValueError`` at construction.
+    """
 
     enable_content_headings: bool = field(
         default_factory=lambda: get_env_value("ENABLE_CONTENT_HEADINGS", True, bool)
@@ -1054,6 +1181,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     ``__post_init__`` (a non-positive limit would dispatch no workers).
     """
 
+    # TODO: Deprecated, no-op since the embedding-similarity cache was removed
     embedding_cache_config: dict[str, Any] = field(
         default_factory=lambda: {
             "enabled": False,
@@ -1061,10 +1189,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             "use_llm_check": False,
         }
     )
-    """Configuration for embedding cache.
-    - enabled: If True, enables caching to avoid redundant computations.
-    - similarity_threshold: Minimum similarity score to use cached embeddings.
-    - use_llm_check: If True, validates cached embeddings using an LLM.
+    """Accepted for backward compatibility only: the similarity-based answer
+    cache it configured no longer exists, so no key changes behavior.
+    ``enabled: True`` emits a ``UserWarning`` at construction. LLM response
+    caching is controlled by ``enable_llm_cache``.
     """
 
     default_embedding_timeout: int = field(
@@ -1129,7 +1257,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     )
 
     entity_extraction_use_json: bool = field(
-        default=os.getenv("ENTITY_EXTRACTION_USE_JSON", "false").lower() == "true"
+        default=get_env_value("ENTITY_EXTRACTION_USE_JSON", False, bool)
     )
     """When True, entity extraction uses JSON structured output instead of delimiter-based text.
     JSON mode is slower but significantly improves extraction quality and compatibility with smaller models.
@@ -1439,8 +1567,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     ``LIGHTRAG_ADMIN_WRITE_MAX_HOLD_SECONDS``; an explicit value below the
     embedding timeout is refused in ``__post_init__``.
 
-    Applies only where the graph storage declares ``requires_single_writer``
-    (``NetworkXStorage``); other backends never take the gate.
+    Applies only where ``_admin_write_gate_required()`` holds (a
+    ``requires_single_writer`` graph storage, or chunk tracking on a KV storage
+    that buffers per process); elsewhere a rename, a merge or an entity
+    deletion takes the admin lock alone, with no ceiling.
 
     Declared LAST, away from the ``default_embedding_timeout`` it is derived
     from, because ``LightRAG`` is a plain dataclass without ``kw_only``: field
@@ -1494,6 +1624,55 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     backend keeps this workspace's snapshot at a fixed path under
     ``working_dir`` (``WORKING_DIR/<workspace>/kv_workspace_config.json``);
     no setting moves it. See docs/design/ConfigurationStorageContract.md.
+    """
+
+    keyword_extraction_json_mode: str = field(
+        default_factory=lambda: os.getenv("KEYWORD_EXTRACTION_JSON_MODE") or "auto"
+    )
+    """``response_format`` policy for query keyword extraction: ``auto``, ``json_object``
+    or ``none``.
+
+    - ``auto`` (default): ask for ``response_format={"type": "json_object"}`` first, and
+      retry the same prompt once *without* it, but only when the provider rejects that
+      field itself. This keeps the API-enforced JSON constraint everywhere it works and
+      confines the fallback to servers that cannot accept it (LM Studio, for example,
+      allows only ``json_schema``/``text`` and answers HTTP 400).
+    - ``json_object``: always send the constraint. Pick this for a provider known to
+      accept it when you also want failures to be loud rather than silently retried.
+    - ``none``: never send it, for a provider known to reject it. The keyword parser
+      tolerates fenced and repaired JSON, but it cannot turn genuinely free-form text
+      into keywords, so expect empty results from models that would have honored the
+      constraint.
+
+    Default: ``auto``. Set ``KEYWORD_EXTRACTION_JSON_MODE=auto|json_object|none`` in
+    .env.
+
+    Declared at the end, away from ``entity_extraction_use_json``: field order is
+    public API. See ``tests/test_dataclass_positional_compatibility.py``."""
+
+    enable_relation_candidate_limit: bool = field(
+        default=get_env_value(
+            "ENABLE_RELATION_CANDIDATE_LIMIT",
+            DEFAULT_ENABLE_RELATION_CANDIDATE_LIMIT,
+            bool,
+        )
+    )
+    """Bound the relations local retrieval reads from the graph storage.
+
+    See "Relation candidate limit" in docs/ProgramingWithCore.md. Declared at
+    the end because field order is public API."""
+
+    max_document_text_bytes: int = field(
+        default=get_env_value(
+            "MAX_DOCUMENT_TEXT_BYTES", DEFAULT_MAX_DOCUMENT_TEXT_BYTES, int
+        )
+    )
+    """Largest parsed text one document may have, in UTF-8 bytes; ``0`` disables.
+
+    Checked before chunking: a larger document is marked FAILED with
+    ``DocumentTextTooLargeError`` instead of being tokenized. A document is
+    processed as one unit, so this bounds the memory one document can take.
+    Declared at the end because field order is public API.
     """
 
     def _mark_addon_params_dirty(self) -> None:
@@ -1748,6 +1927,15 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # instance's, so every "independent" copy already shared one CoreBPE. Now
         # that the injection contract is thread safety, sharing is what it asks for.
         global_config["tokenizer"] = self.tokenizer
+        global_config["embedding_func"] = self.embedding_func
+        # The answer-cache queries read the workspace's corpus version from
+        # this storage. ``asdict`` cannot carry it (it is not a dataclass
+        # field), and during the first __post_init__ call it does not exist
+        # yet, so a missing attribute reads as ``None`` and the query uses the
+        # empty token.
+        global_config["configuration_storage"] = getattr(
+            self, "configuration_storage", None
+        )
         # Same identity restoration for the extraction-quality hook, for a
         # different reason: a validator is allowed to be STATEFUL (an audit log
         # of reject reasons, say). asdict deep-copies a bound method's __self__,
@@ -1843,6 +2031,15 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             ),
         )
 
+        # Fail fast on a mistyped policy instead of at the first query, and store
+        # the canonical spelling so a constructor argument such as "AUTO" works.
+        self.keyword_extraction_json_mode = normalize_keyword_extraction_json_mode(
+            self.keyword_extraction_json_mode
+        )
+        self.kg_chunk_pick_method = normalize_kg_chunk_pick_method(
+            self.kg_chunk_pick_method
+        )
+
         # Bounded scheduling page size: 0 disables paging (single-scan legacy
         # behaviour); a negative value is a misconfiguration, fail fast.
         if self.pipeline_scheduling_page_size < 0:
@@ -1929,13 +2126,26 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             warnings.warn(
                 "WARNING: log_level parameter is deprecated, use setup_logger in utils.py instead",
                 UserWarning,
-                stacklevel=2,
+                stacklevel=3,
             )
         if self.log_file_path is not None:
             warnings.warn(
                 "WARNING: log_file_path parameter is deprecated, use setup_logger in utils.py instead",
                 UserWarning,
-                stacklevel=2,
+                stacklevel=3,
+            )
+        # Any value was accepted silently before, None included, so only a
+        # dict can enable the warning; nothing here may make construction fail.
+        if isinstance(self.embedding_cache_config, dict) and (
+            self.embedding_cache_config.get("enabled")
+        ):
+            warnings.warn(
+                "WARNING: embedding_cache_config has no effect: the "
+                "similarity-based answer cache it configured was removed, so "
+                "enabling it saves no LLM calls. LLM response caching is "
+                "controlled by enable_llm_cache.",
+                UserWarning,
+                stacklevel=3,
             )
 
         # Remove these attributes to prevent their use
@@ -2001,6 +2211,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         # Init Tokenizer
         # Post-initialization hook to handle backward compatabile tokenizer initialization based on provided parameters
+        injected_content_tokenizer = self.tokenizer
         if self.tokenizer is None:
             if self.tiktoken_model_name:
                 self.tokenizer = TiktokenTokenizer(self.tiktoken_model_name)
@@ -2038,7 +2249,6 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         # Init Embedding
         # Step 1: Capture embedding_func and max_token_size before applying rate_limit decorator
-        original_embedding_func = self.embedding_func
         embedding_max_token_size = None
         if self.embedding_func and hasattr(self.embedding_func, "max_token_size"):
             embedding_max_token_size = self.embedding_func.max_token_size
@@ -2046,11 +2256,50 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 f"Captured embedding max_token_size: {embedding_max_token_size}"
             )
         self.embedding_token_limit = embedding_max_token_size
+        if self.embedding_func is not None:
+            explicit_embedding_tokenizer = self.embedding_func.tokenizer is not None
+            if explicit_embedding_tokenizer and not (
+                embedding_max_token_size and embedding_max_token_size > 0
+            ):
+                logger.warning(
+                    "Embedding tokenizer is configured without a positive max_token_size; "
+                    "the embedding token limit is disabled."
+                )
+            embedding_counter_note = "not used (no embedding token limit)"
+            if explicit_embedding_tokenizer or (
+                embedding_max_token_size and embedding_max_token_size > 0
+            ):
+                (
+                    embedding_counter,
+                    counter_source,
+                ) = self.embedding_func._resolve_tokenizer_with_source(
+                    injected_content_tokenizer
+                )
+                has_limit = bool(
+                    embedding_max_token_size and embedding_max_token_size > 0
+                )
+                self.embedding_func = replace(
+                    self.embedding_func,
+                    tokenizer=embedding_counter,
+                    # Without a limit nothing is enforced, so nothing is checked.
+                    usage_monitor=EmbeddingUsageMonitor(
+                        embedding_max_token_size, self.embedding_func.model_name
+                    )
+                    if has_limit
+                    else None,
+                )
+                embedding_counter_note = (
+                    f"{describe_token_counter(embedding_counter)} "
+                    f"(selected by: {counter_source}), "
+                    f"limit={embedding_max_token_size if has_limit else 'none'}"
+                )
+            logger.info(
+                f"Tokenizers: content={describe_token_counter(self.tokenizer)}; "
+                f"embedding limit counter={embedding_counter_note}"
+            )
 
         # Fix global_config now
         global_config = self._build_global_config()
-        # Restore original EmbeddingFunc object (asdict converts it to dict)
-        global_config["embedding_func"] = original_embedding_func
 
         _print_config = ",\n  ".join([f"{k} = {v}" for k, v in global_config.items()])
         logger.debug(f"LightRAG init with param:\n  {_print_config}\n")
@@ -2248,6 +2497,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 max_async=max_async,
                 timeout=cfg.timeout,
                 metadata=metadata,
+                cache_system_prompt_seed=_role_cache_system_prompt_seed(spec),
             )
 
         self._rebuild_role_llm_funcs()
@@ -3196,9 +3446,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         - Target document absent → **create** mode: the document is created
           with full doc_status bookkeeping (the legacy behavior of this
           deprecated API, now crash-discoverable).
-        - Target document ``PROCESSED`` → **patch** mode: the chunks are added
-          to the document; recovery anchors and ``chunks_list`` are unioned at
-          commit, never overwritten.
+        - Target document ``PROCESSED`` and created by this method → **patch**
+          mode: the chunks are added to the document; recovery anchors and
+          ``chunks_list`` are unioned at commit, never overwritten. A document
+          that came in through the file pipeline (or a legacy row without the
+          ``custom_chunks`` marker) is refused: its source file, not the
+          index, is its source of truth.
         - Target document carrying a journal for the SAME operation (same
           doc + same chunk set) → resume/roll-forward; for a DIFFERENT
           operation → rejected until the original is retried or rolled back
@@ -3214,6 +3467,15 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         marked ``FAILED`` with the journal (and any staged data) retained —
         the same call can be retried by the SDK caller, and ``/documents/scan``
         can roll the operation back. Partial work is never blind-flushed.
+
+        The document's ``full_docs`` row is self-describing: ``content`` holds
+        the caller's chunks joined by ``CUSTOM_CHUNK_SEPARATOR`` (create writes
+        it, a committed patch or a rollback rewrites it from the document's
+        chunks), with ``parse_format`` set to
+        ``custom_chunks`` and ``chunk_options`` naming the fixed-token
+        split that reproduces the chunks exactly. ``full_text`` only derives
+        the default ``doc_id``; chunk text containing the separator raises
+        ``ValueError``.
 
         Caller boundaries are preserved: when the embedding function declares a
         positive ``max_token_size``, a chunk over it raises
@@ -3234,11 +3496,31 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # discards partial buffers instead of flushing them
         # (failure finalization must not persist partial work).
         op_failed = False
+        # Set once the operation starts writing; read at the exit, after the
+        # flush. A dedup no-op returns before it and changes nothing.
+        corpus_version_due = False
         try:
-            # Clean input texts
-            full_text = sanitize_text_for_encoding(full_text)
-            text_chunks = [sanitize_text_for_encoding(chunk) for chunk in text_chunks]
+            # Clean input text without decoding literal HTML escapes (same
+            # cleanup as apipeline_enqueue_documents). Ids hash the cleaned
+            # text, so for text containing entities an operation journaled by a
+            # release that still decoded them is not this one: retried with the
+            # same doc_id it is refused as a DIFFERENT operation until
+            # /documents/scan rolls the old journal back; without a doc_id it
+            # targets a new document key instead.
+            full_text = strip_control_characters(full_text).strip()
+            text_chunks = [
+                strip_control_characters(chunk).strip() for chunk in text_chunks
+            ]
             file_path = normalize_document_file_path("")
+            # The separator joins the chunks in full_docs.content, so a chunk
+            # that contains it could not be split back out. Rejected before
+            # anything is reserved or written; escaping it would defeat the
+            # point of storing the segmentation.
+            if any(CUSTOM_CHUNK_SEPARATOR in chunk for chunk in text_chunks):
+                raise ValueError(
+                    f"Custom chunk text must not contain the reserved "
+                    f"separator {CUSTOM_CHUNK_SEPARATOR!r}."
+                )
 
             # Process cleaned texts
             if doc_id is None:
@@ -3279,21 +3561,36 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             embedding_token_limit = self.embedding_token_limit
             if embedding_token_limit is not None and embedding_token_limit <= 0:
                 embedding_token_limit = None
+            embedding = self.embedding_func
+            count_embedding_tokens = (
+                embedding.count_tokens
+                if embedding is not None
+                and (
+                    embedding.tokenizer is not self.tokenizer
+                    or embedding.document_prefix
+                )
+                else None
+            )
 
             def _count_chunk_tokens() -> dict[str, int]:
                 counts = {}
                 for chunk_id, content, _ in chunk_entries:
                     count = len(self.tokenizer.encode(content))
-                    if (
-                        embedding_token_limit is not None
-                        and count > embedding_token_limit
-                    ):
-                        raise ChunkTokenLimitExceededError(
-                            count,
-                            embedding_token_limit,
-                            chunk_preview=content,
-                            limit_name="the embedding token limit",
+                    if embedding_token_limit is not None:
+                        embedding_count = (
+                            count_embedding_tokens(content)
+                            if count_embedding_tokens is not None
+                            else count
                         )
+                        if embedding_count > embedding_token_limit:
+                            raise ChunkTokenLimitExceededError(
+                                embedding_count,
+                                embedding_token_limit,
+                                chunk_preview=content,
+                                limit_name="the embedding token limit",
+                            )
+                        if embedding is not None:
+                            embedding.check_limit_risk(embedding_count)
                     counts[chunk_id] = count
                 return counts
 
@@ -3411,6 +3708,23 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         "operation) can receive a custom-chunk insert."
                     )
 
+                # Patch mode only appends to documents this method created
+                # (the caller owns their segmentation). A resume finishes the
+                # document's own journaled operation, so it is not re-gated;
+                # an operation journaled before the marker existed commits
+                # without touching full_docs (base_full_doc is not marked).
+                base_full_doc: dict[str, Any] | None = None
+                if mode == "patch":
+                    base_full_doc = await self.full_docs.get_by_id(doc_key)
+                    if not resume and not is_custom_chunk_full_doc(base_full_doc):
+                        raise RuntimeError(
+                            f"Document {doc_key} was not created by "
+                            "ainsert_custom_chunks; custom chunks can only be "
+                            "added to documents created by "
+                            "ainsert_custom_chunks. For an ingested file, "
+                            "replace the source file and re-ingest it instead."
+                        )
+
                 if mode == "create" and not resume:
                     # Legacy dedup: a document created by an earlier call (or
                     # an old build without doc_status bookkeeping) is a
@@ -3510,12 +3824,31 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     "created_at": (existing_journal or {}).get("created_at") or now_iso,
                     "updated_at": now_iso,
                 }
+                # full_docs row a create writes with its chunks. A patch
+                # rewrites the row from the document's chunks at commit
+                # (_rewrite_custom_chunk_full_doc).
+                if mode == "create":
+                    full_doc_record: dict[str, Any] | None = (
+                        build_custom_chunk_full_doc(
+                            [content for _, content, _ in chunk_entries],
+                            file_path,
+                            chunk_token_size=max(
+                                [*chunk_token_counts.values(), self.chunk_token_size]
+                            ),
+                        )
+                    )
+                else:
+                    full_doc_record = None
                 status_row = await self._upsert_custom_chunk_status(
                     doc_key,
                     DocStatus.PROCESSING,
                     base_row=existing_row,
                     journal=journal,
-                    full_text=full_text,
+                    full_text=(
+                        full_doc_record["content"]
+                        if mode == "create" and full_doc_record
+                        else full_text
+                    ),
                     file_path=file_path,
                 )
                 # Operation-scoped truncation record, fed by both KG stages
@@ -3597,6 +3930,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                             },
                         )
 
+                corpus_version_due = True
                 try:
                     # Stage 1 (barrier): persist chunks BEFORE extraction.
                     # Extraction records per-chunk LLM cache references
@@ -3621,14 +3955,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     ]
                     if mode == "create":
                         stage1_writes.append(
-                            self.full_docs.upsert(
-                                {
-                                    doc_key: {
-                                        "content": full_text,
-                                        "file_path": file_path,
-                                    }
-                                }
-                            )
+                            self.full_docs.upsert({doc_key: full_doc_record})
                         )
                     await asyncio.gather(*stage1_writes)
 
@@ -3741,6 +4068,15 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     # write PROCESSED (the commit record) last with the
                     # journal cleared.
                     await self._insert_done()
+                    # A retained tracking write would outlive busy; raising
+                    # sends the operation down the op_failed discard path.
+                    await self._require_tracking_commit_landed()
+                    # So would the chunk rows and a create's full_docs row:
+                    # PROCESSED must not be written while the only durable
+                    # copy of the chunks' text is still in this process.
+                    await self._require_tracking_commit_landed(
+                        [self.text_chunks, self.full_docs]
+                    )
 
                     # Patch mode AND resumed creates, not patch alone. Patch
                     # merges pass None for the anchor storages, so this union
@@ -3757,7 +4093,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     # candidates.
                     if mode == "patch" or resume:
                         await self._union_doc_recovery_anchors(
-                            doc_key, candidate_entities, candidate_relations
+                            doc_key,
+                            candidate_entities,
+                            candidate_relations,
+                            allow_create=(
+                                mode == "create" or _base_never_wrote_graph(status_row)
+                            ),
                         )
                     if mode == "patch":
                         base_chunks = [
@@ -3771,12 +4112,31 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     else:
                         final_chunks_list = list(inserting_chunks.keys())
 
+                    content_override: str | None = None
+                    if mode == "patch":
+                        # Rewrite full_docs from the committed chunk set
+                        # before the commit clears the journal: if this write
+                        # lands and the status write below does not, a resume
+                        # rewrites it again and a rollback rewrites it from
+                        # the base chunks. A row without the custom_chunks
+                        # marker (an operation journaled before it existed)
+                        # is left alone.
+                        content_override = await self._rewrite_custom_chunk_full_doc(
+                            doc_key, final_chunks_list
+                        )
+                    elif full_doc_record is not None:
+                        # create: the status row describes the stored chunks
+                        # even when a resume finishes a create journaled
+                        # before full_docs stored them.
+                        content_override = full_doc_record["content"]
+
                     await self._upsert_custom_chunk_status(
                         doc_key,
                         DocStatus.PROCESSED,
                         base_row=status_row,
                         journal=None,
                         chunks_list=final_chunks_list,
+                        content=content_override,
                         **_terminal_truncation_kwargs(),
                     )
                 except BaseException as op_exc:
@@ -3928,6 +4288,16 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                             token=token,
                             action=_exit_action,
                         )
+                        # After the flush and before any handed-off run: the
+                        # chunks (and, on a failure, whatever an immediate-
+                        # write backend already committed) change what a
+                        # query retrieves.
+                        if corpus_version_due:
+                            await self._advance_corpus_version(
+                                UPDATED_BY_CUSTOM_CHUNKS,
+                                pipeline_status=pipeline_status,
+                                pipeline_status_lock=pipeline_status_lock,
+                            )
                         if decision == "handoff":
                             # busy is still True (ours); the handoff run takes
                             # over the slot and releases it at its own exit. Pass
@@ -3973,6 +4343,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         error_msg: str | None = None,
         metadata_extra: dict[str, Any] | None = None,
         metadata_drop: tuple[str, ...] = (),
+        content: str | None = None,
     ) -> dict[str, Any]:
         """Upsert the doc_status row for a custom-chunk operation.
 
@@ -3983,6 +4354,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         (``journal``) or removed (``journal=None``, at commit). Returns the
         upserted payload so consecutive transitions can pass it back in as
         ``base_row`` without refetching.
+
+        ``content`` (the document's new ``full_docs`` content) recomputes
+        ``content_summary`` / ``content_length`` / ``content_hash`` instead of
+        carrying them from ``base_row``; a committed patch passes it so the
+        row describes the document's actual chunk set.
         """
         now_iso = datetime.now(timezone.utc).isoformat()
         if base_row:
@@ -4019,6 +4395,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             }
             existing_chunks = []
 
+        if content is not None:
+            payload["content_summary"] = get_content_summary(content)
+            payload["content_length"] = len(content)
+            payload["content_hash"] = compute_text_content_hash(content)
+
         effective_chunks = chunks_list if chunks_list is not None else existing_chunks
         payload["chunks_list"] = list(effective_chunks)
         payload["chunks_count"] = len(effective_chunks)
@@ -4050,11 +4431,69 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         await self.doc_status.upsert({doc_key: payload})
         return payload
 
+    async def _rewrite_custom_chunk_full_doc(
+        self, doc_id: str, chunk_ids: list[str]
+    ) -> str | None:
+        """Rewrite a custom-chunk document's ``full_docs`` row from its chunks.
+
+        ``content`` is rebuilt from the ``text_chunks`` rows of ``chunk_ids``
+        (the document's ``chunks_list``, in order), never by editing the
+        stored content, so a stale row cannot carry into the result. Call it
+        under ``busy`` with the chunk set the status write that follows will
+        commit. Returns the new content, or ``None`` when the row is left
+        untouched: it lacks the ``custom_chunks`` marker, or a chunk of the
+        set cannot be read. In the second case the stored row may hold the
+        only remaining copy of that chunk's text, so it is kept, not
+        rewritten without it (logged as a warning); it then lags the chunk
+        set until a rewrite finds every row. A write a per-process buffer
+        kept raises ``IndexFlushError`` (see
+        ``_require_tracking_commit_landed``); if one lands late anyway, the
+        next patch or rollback rewrites the row.
+        """
+        full_doc = await self.full_docs.get_by_id(doc_id)
+        if not is_custom_chunk_full_doc(full_doc):
+            return None
+        rows = await self.text_chunks.get_by_ids(chunk_ids) if chunk_ids else []
+        if len(rows) != len(chunk_ids):
+            missing = list(chunk_ids)
+        else:
+            missing = [
+                chunk_id
+                for chunk_id, row in zip(chunk_ids, rows)
+                if not (isinstance(row, dict) and isinstance(row.get("content"), str))
+            ]
+        if missing:
+            logger.warning(
+                f"Kept full_docs of custom-chunk document {doc_id} unchanged: "
+                f"{len(missing)} chunk row(s) of its chunk set could not be read "
+                f"(e.g. {missing[0]}), and the stored content may hold their only "
+                "copy. It is rewritten once every chunk row is readable."
+            )
+            return None
+        segments = [row["content"] for row in rows]
+        record = build_custom_chunk_full_doc(
+            segments,
+            full_doc.get("file_path") or "",
+            base=full_doc,
+            chunk_token_size=await run_in_chunking_executor(
+                custom_chunk_token_size,
+                self.tokenizer,
+                segments,
+                self.chunk_token_size,
+            ),
+        )
+        await self.full_docs.upsert({doc_id: record})
+        await self._flush_storages([self.full_docs])
+        await self._require_tracking_commit_landed([self.full_docs])
+        return record["content"]
+
     async def _union_doc_recovery_anchors(
         self,
         doc_id: str,
         entity_names,
         relation_pairs,
+        *,
+        allow_create: bool,
     ) -> None:
         """Union a patch's candidates into the document's recovery anchors.
 
@@ -4062,33 +4501,73 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         ``full_entities`` / ``full_relations`` rows — the base document keeps
         owning its previously committed contributions — so the patch
         candidates are unioned in and both rows flushed via the narrow
-        barrier (the write-ahead barrier's commit step).
+        barrier (the write-ahead barrier's commit step). Both callers clear
+        the journal next, after which the anchors are the only durable record
+        of the candidates, so a write a per-process buffer kept raises
+        ``IndexFlushError`` here (see ``_require_tracking_commit_landed``).
+
+        ``allow_create`` is for a writer whose candidates are the whole
+        document: a create (and its resume), or a patch of a base that never
+        wrote the graph (``_base_never_wrote_graph``). A patch extends a row only when it
+        is usable by the purge proof's own test: built from the patch
+        candidates alone, a missing row would read as a complete ``anchors``
+        proof, and a deletion would strand the base document's other
+        objects. It stays missing instead, so a deletion still fails closed.
+
+        Rows are read strictly where the backend can: a best-effort miss of a
+        row that exists (an ``OpenSearchKVStorage`` worker that saw its index
+        dropped does not ask the server again) would skip the union, or
+        overwrite the row with these candidates alone, and the journal
+        would then go. An unconfirmed miss raises instead and keeps it.
         """
-        entity_row = await self.full_entities.get_by_id(doc_id) or {}
-        union_names = set(entity_row.get("entity_names") or []) | set(entity_names)
-        await self.full_entities.upsert(
-            {
-                doc_id: {
-                    "entity_names": sorted(union_names),
-                    "count": len(union_names),
-                }
-            }
-        )
 
-        relation_row = await self.full_relations.get_by_id(doc_id) or {}
-        union_pairs = {
-            tuple(pair) for pair in (relation_row.get("relation_pairs") or [])
-        } | {tuple(pair) for pair in relation_pairs}
-        await self.full_relations.upsert(
-            {
-                doc_id: {
-                    "relation_pairs": [list(pair) for pair in sorted(union_pairs)],
-                    "count": len(union_pairs),
-                }
-            }
-        )
+        async def _read_anchor_row(storage: Any) -> Any:
+            if getattr(type(storage), "supports_strict_point_reads", False):
+                return await storage.get_by_id_strict(doc_id)
+            return await storage.get_by_id(doc_id)
 
-        await self._flush_storages([self.full_entities, self.full_relations])
+        rows_written = []
+        entity_row = await _read_anchor_row(self.full_entities)
+        if allow_create or _anchor_row_usable(entity_row, "entity_names"):
+            entity_row = entity_row or {}
+            union_names = set(entity_row.get("entity_names") or []) | set(entity_names)
+            await self.full_entities.upsert(
+                {
+                    doc_id: {
+                        "entity_names": sorted(union_names),
+                        "count": len(union_names),
+                    }
+                }
+            )
+            rows_written.append(self.full_entities)
+
+        relation_row = await _read_anchor_row(self.full_relations)
+        if allow_create or _anchor_row_usable(relation_row, "relation_pairs"):
+            relation_row = relation_row or {}
+            union_pairs = {
+                tuple(pair) for pair in (relation_row.get("relation_pairs") or [])
+            } | {tuple(pair) for pair in relation_pairs}
+            await self.full_relations.upsert(
+                {
+                    doc_id: {
+                        "relation_pairs": [list(pair) for pair in sorted(union_pairs)],
+                        "count": len(union_pairs),
+                    }
+                }
+            )
+            rows_written.append(self.full_relations)
+
+        if len(rows_written) < 2:
+            logger.warning(
+                f"Recovery anchors of document {doc_id} are missing or unusable; "
+                "the patch candidates were not written into a new row, so "
+                "deleting this document stays refused until "
+                "`python -m lightrag.tools.kg_integrity_repair --apply` "
+                "rebuilds its anchors."
+            )
+        if rows_written:
+            await self._flush_storages(rows_written)
+            await self._require_tracking_commit_landed(rows_written)
 
     async def arollback_failed_custom_chunk_patches(
         self,
@@ -4123,8 +4602,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
           so its remaining rows (``full_docs``, ``doc_status``) are removed.
 
         A rollback failure keeps the journal and the FAILED status — the next
-        scan retries it. Absent objects are idempotent no-ops, but success is
-        never reported merely because something was already missing.
+        scan retries it — and drops the buffered upserts of the rows it
+        rewrites (``full_docs`` and the recovery anchors), keeping buffered
+        deletes, so call it, as the scan does, while no other writer is active. Absent
+        objects are idempotent no-ops, but success is never reported merely
+        because something was already missing.
 
         Returns ``{"rolled_back_count": int, "failed_count": int,
         "rolled_back_sample": [...], "failed_sample": [...]}``. Counts are
@@ -4142,6 +4624,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         rolled_back_count = 0
         failed_count = 0
+        attempted_rollback = False
         rolled_back_sample: list[str] = []
         failed_sample: list[str] = []
         doc_lock_namespace = (
@@ -4150,7 +4633,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         async def _roll_back_batch(doc_ids: list[str]) -> None:
             """Roll back one page's journaled docs, accumulating only counts."""
-            nonlocal rolled_back_count, failed_count
+            nonlocal rolled_back_count, failed_count, attempted_rollback
             for doc_id in doc_ids:
                 async with get_storage_keyed_lock(
                     [doc_id], namespace=doc_lock_namespace, enable_logging=False
@@ -4161,6 +4644,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     journal = doc_status_custom_chunk_patch(row)
                     if journal is None:
                         continue
+                    # A rollback removes staged chunks a query could already
+                    # retrieve, and a failed one may have removed some of them.
+                    attempted_rollback = True
                     try:
                         await self._rollback_one_custom_chunk_patch(
                             doc_id,
@@ -4181,8 +4667,19 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         async with pipeline_status_lock:
                             pipeline_status["latest_message"] = log_message
                             append_pipeline_history(pipeline_status, log_message)
-                    except Exception as rollback_error:
-                        # Journal and FAILED status remain; the next scan retries.
+                    except BaseException as rollback_error:
+                        # Journal and FAILED status remain; the next scan
+                        # retries. A write this rollback left buffered (an
+                        # anchor union or full_docs rewrite an OpenSearch KV
+                        # retained) would otherwise land at this process's
+                        # next flush, over whatever another worker commits to
+                        # the document meanwhile. Drop those UPSERTS only:
+                        # the purge's buffered DELETES are tombstones for
+                        # objects already gone from the graph, which no retry
+                        # reissues, so they must stay for a later flush.
+                        await self._drop_rollback_rewrite_upserts(doc_id)
+                        if not isinstance(rollback_error, Exception):
+                            raise
                         failed_count += 1
                         if len(failed_sample) < ROLLBACK_REPORT_SAMPLE_CAP:
                             failed_sample.append(doc_id)
@@ -4217,38 +4714,49 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # independent, idempotent unit committed under its own lock, and its
         # journal is gone, so the next scan simply skips it and picks up the
         # rest.
-        page_size = getattr(self, "pipeline_scheduling_page_size", 0)
-        if page_size > 0:
-            position: CursorPosition = CURSOR_START
-            while True:
-                page = await self.doc_status.get_docs_by_statuses_page(
-                    [DocStatus.FAILED, DocStatus.PROCESSING],
-                    limit=page_size,
-                    position=position,
-                    strict=True,
+        try:
+            page_size = getattr(self, "pipeline_scheduling_page_size", 0)
+            if page_size > 0:
+                position: CursorPosition = CURSOR_START
+                while True:
+                    page = await self.doc_status.get_docs_by_statuses_page(
+                        [DocStatus.FAILED, DocStatus.PROCESSING],
+                        limit=page_size,
+                        position=position,
+                        strict=True,
+                    )
+                    await _roll_back_batch(
+                        [
+                            doc_id
+                            for doc_id, record in page.docs.items()
+                            if record.has_custom_chunk_journal
+                        ]
+                    )
+                    if page.next_position is CURSOR_END:
+                        break
+                    position = page.next_position
+            else:
+                # Paging disabled (PIPELINE_SCHEDULING_PAGE_SIZE=0): legacy scan.
+                candidates = await self.doc_status.get_docs_by_statuses(
+                    [DocStatus.FAILED, DocStatus.PROCESSING], strict=True
                 )
                 await _roll_back_batch(
                     [
                         doc_id
-                        for doc_id, record in page.docs.items()
-                        if record.has_custom_chunk_journal
+                        for doc_id, status_doc in candidates.items()
+                        if doc_status_custom_chunk_patch(status_doc) is not None
                     ]
                 )
-                if page.next_position is CURSOR_END:
-                    break
-                position = page.next_position
-        else:
-            # Paging disabled (PIPELINE_SCHEDULING_PAGE_SIZE=0): legacy scan.
-            candidates = await self.doc_status.get_docs_by_statuses(
-                [DocStatus.FAILED, DocStatus.PROCESSING], strict=True
-            )
-            await _roll_back_batch(
-                [
-                    doc_id
-                    for doc_id, status_doc in candidates.items()
-                    if doc_status_custom_chunk_patch(status_doc) is not None
-                ]
-            )
+        finally:
+            # After the last rollback persisted, and also when the sweep
+            # raised part-way: answers cached while the staged chunks were
+            # retrievable must not be served once they are gone.
+            if attempted_rollback:
+                await self._advance_corpus_version(
+                    UPDATED_BY_CUSTOM_CHUNKS,
+                    pipeline_status=pipeline_status,
+                    pipeline_status_lock=pipeline_status_lock,
+                )
 
         return {
             "rolled_back_count": rolled_back_count,
@@ -4268,11 +4776,40 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     ) -> None:
         """Roll a single journaled custom-chunk operation back (see caller)."""
         mode = journal.get("mode") or "patch"
-        staged_chunk_ids = [
+        # Only the commit and the rollback write chunks_list, both together
+        # with clearing the journal, so a row that still carries a journal
+        # holds the pre-operation chunk set. An id the journal staged that is
+        # already in it was committed before this operation: the patch
+        # re-submitted the text of a committed chunk whose text_chunks row
+        # was lost (the committed-content dedup reads rows, and chunk ids are
+        # deterministic). It is base data, not this operation's, so it is
+        # neither purged nor stripped. Accepted residue: what the failed
+        # attempt merged from that chunk stays, the re-created row included.
+        # Its text is the committed one (the id hashes it) and the extraction
+        # is normally a cache hit, so the merge repeats what the graph holds;
+        # a successful patch keeps exactly the same, and purging would delete
+        # the base document's own contributions instead.
+        committed_chunk_ids = (
+            [
+                cid
+                for cid in ((row or {}).get("chunks_list") or [])
+                if isinstance(cid, str) and cid
+            ]
+            if mode == "patch"
+            else []
+        )
+        committed_set = set(committed_chunk_ids)
+        journal_chunk_ids = [
             cid
             for cid in (journal.get("chunk_ids") or [])
             if isinstance(cid, str) and cid
         ]
+        staged_chunk_ids = [
+            cid for cid in journal_chunk_ids if cid not in committed_set
+        ]
+        # The failed attempt merged into the graph from these committed
+        # chunks, and that merge is kept (see above).
+        retains_attempt_merge = len(staged_chunk_ids) < len(journal_chunk_ids)
         candidate_entities = [
             name
             for name in (journal.get("entity_names") or [])
@@ -4344,24 +4881,29 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # Patch mode: prune anchor unions this document no longer owns (a
         # previous attempt may have failed after the commit union), then
         # restore the base document to PROCESSED with the journal cleared and
-        # any staged ids stripped from chunks_list.
-        staged_set = set(staged_chunk_ids)
-        base_chunk_ids = {
-            cid
-            for cid in ((row or {}).get("chunks_list") or [])
-            if isinstance(cid, str) and cid and cid not in staged_set
-        }
-        await self._prune_doc_recovery_anchors(
-            doc_id,
-            candidate_entities,
-            candidate_relations,
-            owned_chunk_ids=base_chunk_ids,
-        )
-        cleaned_chunks = [
-            cid
-            for cid in ((row or {}).get("chunks_list") or [])
-            if isinstance(cid, str) and cid and cid not in staged_set
-        ]
+        # its pre-operation chunks_list (see committed_chunk_ids above).
+        if retains_attempt_merge:
+            # A kept merge can have created objects that only the journal
+            # anchors (the attempt failed before its commit union), so every
+            # candidate is unioned in and none is pruned: ownership cannot be
+            # read from tracking here, whose buffered rows an aborted attempt
+            # may have discarded while its graph writes landed. Anchors are a
+            # candidate superset; a deletion checks each candidate's sources
+            # and leaves one this document does not source alone.
+            await self._union_doc_recovery_anchors(
+                doc_id,
+                candidate_entities,
+                candidate_relations,
+                allow_create=_base_never_wrote_graph(row),
+            )
+        else:
+            await self._prune_doc_recovery_anchors(
+                doc_id,
+                candidate_entities,
+                candidate_relations,
+                owned_chunk_ids=committed_set,
+            )
+        cleaned_chunks = committed_chunk_ids
         # The FAILED row this restore copies from carries the failed attempt's
         # llm_truncation stamp, describing extractions the purge above just
         # removed — restoring it verbatim would leave a clean base document
@@ -4369,16 +4911,27 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         # journal's pre-operation snapshot is the authority: reinstate it, or
         # drop the key when the base never truncated. A journal written before
         # the snapshot existed has no key and changes nothing (its attempts
-        # never stamped a tally either).
+        # never stamped a tally either). A kept merge may carry truncated
+        # output, so its attempts' record is merged back in; it can also name
+        # purged chunks, which over-reports rather than hides truncation.
         truncation_restore: dict[str, Any] = {}
         if "prior_llm_truncation" in journal:
             prior_truncation = journal["prior_llm_truncation"]
+            if retains_attempt_merge:
+                prior_truncation = merge_truncation_metadata(
+                    prior_truncation, journal.get("operation_llm_truncation")
+                )
             if prior_truncation is None:
                 truncation_restore["metadata_drop"] = (LLM_TRUNCATION_METADATA_KEY,)
             else:
                 truncation_restore["metadata_extra"] = {
                     LLM_TRUNCATION_METADATA_KEY: prior_truncation
                 }
+        # A failed commit may have rewritten full_docs with the staged chunks
+        # before its status write failed: rewrite it from the base chunks.
+        restored_content = await self._rewrite_custom_chunk_full_doc(
+            doc_id, cleaned_chunks
+        )
         await self._upsert_custom_chunk_status(
             doc_id,
             DocStatus.PROCESSED,
@@ -4386,6 +4939,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             journal=None,
             chunks_list=cleaned_chunks,
             error_msg="",
+            content=restored_content,
             **truncation_restore,
         )
 
@@ -4652,6 +5206,27 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             ]
             if storage_inst is not None
         ]
+
+    async def _drop_rollback_rewrite_upserts(self, doc_id: str) -> None:
+        """Drop the buffered upserts a failed custom-chunk rollback left.
+
+        Only the namespaces the rollback rewrites as whole rows
+        (``full_docs`` and the recovery anchors) and only their UPSERTS:
+        buffered deletes are tombstones a retry cannot reissue. Call it
+        while no other writer is active, as the scan's exclusive phase
+        guarantees. Best effort: a failure is logged, never raised.
+        """
+        for storage in (self.full_docs, self.full_entities, self.full_relations):
+            if storage is None:
+                continue
+            try:
+                await cast(StorageNameSpace, storage).drop_pending_upserts()
+            except Exception as e:
+                logger.error(
+                    f"[rollback] Failed to drop buffered "
+                    f"{getattr(storage, 'namespace', storage)} upserts after a "
+                    f"failed rollback of {doc_id}: {e}"
+                )
 
     async def _discard_pending_index_ops(
         self, *, skip_enqueue_owned: bool = True
@@ -5123,6 +5698,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             )
             for extra in errors[1:]:
                 logger.error(f"Additional index flush failure: {extra}")
+            if isinstance(errors[0], IndexFlushError):
+                errors[0].additional_failures = tuple(errors[1:])
             raise errors[0]
 
     async def _insert_done(
@@ -5137,6 +5714,127 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             async with pipeline_status_lock:
                 pipeline_status["latest_message"] = log_message
                 append_pipeline_history(pipeline_status, log_message)
+
+    async def _require_tracking_commit_landed(
+        self, storages: list[Any] | None = None
+    ) -> None:
+        """Fail when chunk tracking is still buffered after a commit returned.
+
+        Call it after ``_insert_done()`` and BEFORE the PROCESSED write, from a
+        caller that holds the pipeline ``busy`` reservation and has a failure
+        path that discards the buffers (the document pipeline's batch abort,
+        ``ainsert_custom_chunks``' ``op_failed`` branch, the admin-write
+        gate's failure exit for ``ainsert_custom_kg``). It never discards
+        anything itself: on the pipeline other in-flight documents share the
+        buffer, and dropping their rows before the abort flag is set lets one
+        of them reach PROCESSED with its tracking gone.
+
+        A tracking row is a whole row produced by read-modify-write. Retained
+        in a per-process buffer past ``busy`` (``OpenSearchKVStorage`` keeps a
+        retryable bulk failure and returns normally), it lands later over
+        whatever another worker committed in between and erases that writer's
+        attribution. So a retained write is re-flushed a few times with
+        backoff while ``busy`` is still held, and when it still does not land
+        the caller fails with ``IndexFlushError``: the same path, and the same
+        recovery, as a tracking flush that raised. Only storages declaring
+        ``buffers_writes_per_process`` are asked. See *Per-process tracking
+        buffers* in ``docs/design/PipelineConcurrencyContract.md``.
+
+        ``storages`` replaces the default set (the two tracking stores) for
+        another whole-row read-modify-write with the same hazard: a
+        custom-chunk patch passes ``full_docs`` after appending to it.
+        """
+        label = "chunk tracking" if storages is None else "the commit"
+        if storages is None:
+            storages = [
+                getattr(self, "entity_chunks", None),
+                getattr(self, "relation_chunks", None),
+            ]
+        storages = [
+            storage_inst
+            for storage_inst in storages
+            if storage_inst is not None
+            and getattr(type(storage_inst), "buffers_writes_per_process", False)
+        ]
+        retained: list = []
+        for attempt in range(_TRACKING_RETAINED_FLUSH_RETRIES + 1):
+            retained = [
+                storage_inst
+                for storage_inst in storages
+                if await storage_inst.has_retained_writes()
+            ]
+            if not retained or attempt == _TRACKING_RETAINED_FLUSH_RETRIES:
+                break
+            delay = _TRACKING_RETAINED_FLUSH_BACKOFF_SECONDS * (2**attempt)
+            logger.warning(
+                f"{label.capitalize()} kept a transiently failed write buffered "
+                f"({', '.join(str(s.namespace) for s in retained)}); "
+                f"re-flushing in {delay:.1f}s "
+                f"(attempt {attempt + 1}/{_TRACKING_RETAINED_FLUSH_RETRIES})"
+            )
+            await asyncio.sleep(delay)
+            await self._flush_storages(retained)
+        if not retained:
+            return
+        storage_inst = retained[0]
+        namespace = getattr(storage_inst, "final_namespace", None) or getattr(
+            storage_inst, "namespace", ""
+        )
+        cause = RuntimeError(
+            f"{label} was not made durable: the storage kept a "
+            "transiently failed write buffered after "
+            f"{_TRACKING_RETAINED_FLUSH_RETRIES} re-flushes"
+        )
+        raise IndexFlushError(type(storage_inst).__name__, namespace, cause) from cause
+
+    async def _insert_done_retrying_transient(
+        self, pipeline_status: dict, pipeline_status_lock
+    ) -> None:
+        """``_insert_done`` for the document pipeline, re-run on a transient failure.
+
+        Call it only while holding the pipeline ``busy`` reservation, where a
+        failed flush otherwise aborts the whole batch. A flush is re-run in
+        place, after each delay of ``_TRANSIENT_FLUSH_RETRY_DELAYS_SECONDS``,
+        only when ``is_replayable_flush_failure`` holds: EVERY storage that
+        failed failed while embedding (``PendingEmbeddingError``, buffer
+        intact) and transiently (timeout, connection error, throttling 429,
+        5xx). A storage that failed in any other way may have dropped part of
+        its buffer (a graph save that reloaded, a bulk item rejected for
+        good), and a re-run would then succeed over the loss and write
+        PROCESSED. Any other failure, and the last replayable one, is raised
+        unchanged: it is never swallowed. A cancellation (the user's, or a
+        sibling document's abort), checked before and during each wait, stops
+        the retry by raising the flush failure itself, never
+        ``PipelineCancelledException``: the flush did fail, and only the
+        failure path marks the batch an internal abort, which is what makes
+        the pipeline discard the shared buffers once its workers stop. See
+        *Transient flush failures* in
+        ``docs/design/PipelineConcurrencyContract.md``.
+        """
+        delays = _TRANSIENT_FLUSH_RETRY_DELAYS_SECONDS
+        for attempt in range(len(delays) + 1):
+            try:
+                await self._insert_done()
+                return
+            except IndexFlushError as exc:
+                if attempt == len(delays) or not is_replayable_flush_failure(exc):
+                    raise
+                if await self._cancellation_requested(
+                    pipeline_status, pipeline_status_lock
+                ):
+                    raise
+                delay = delays[attempt]
+                logger.warning(
+                    f"Index flush failed transiently ({exc}); re-flushing in "
+                    f"{delay:.0f}s (attempt {attempt + 1}/{len(delays)})"
+                )
+                deadline = time.monotonic() + delay
+                while (remaining := deadline - time.monotonic()) > 0:
+                    await asyncio.sleep(min(remaining, 1.0))
+                    if await self._cancellation_requested(
+                        pipeline_status, pipeline_status_lock
+                    ):
+                        raise
 
     async def _insert_done_with_cleanup(self) -> None:
         """``_insert_done`` for UPSERT-oriented direct (non-pipeline) callers,
@@ -5199,6 +5897,15 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         evidence sources. Explicit weights may boost that baseline; omit the
         relationship ``source_id`` to use a fractional source-less weight.
 
+        Writing an entity or relation that already exists replaces its
+        description, type and keywords but MERGES its provenance: the custom
+        chunk joins the ``entity_chunks`` / ``relation_chunks`` row, the graph
+        ``source_id`` and ``file_path``, and an existing relationship endpoint
+        gains the relationship's chunk. A merged relation keeps
+        ``max(custom weight, stored weight, evidence count)``. Without the
+        merge, deleting an earlier document would delete the curated object
+        with it (see ``docs/ProgramingWithCore.md``, *Insert Custom KG*).
+
         .. warning:: (direct-writer audit)
            This path is OUTSIDE the document-level recovery guarantee. It has
            no durable operation journal and does not prewrite
@@ -5229,6 +5936,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             interrupted: BaseException | None = None
             try:
                 from lightrag.utils_graph import (
+                    _persist_graph_updates,
+                    apply_relation_weight_floor,
                     relation_evidence_source_ids,
                     validate_relation_weight,
                 )
@@ -5344,9 +6053,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     concurrently with a document being chunked.
                     """
                     for chunk_data in custom_chunks:
-                        chunk_content = sanitize_text_for_encoding(
+                        chunk_content = strip_control_characters(
                             chunk_data["content"]
-                        )
+                        ).strip()
                         source_id = chunk_data["source_id"]
                         file_path = normalize_document_file_path(
                             chunk_data.get("file_path", "custom_kg")
@@ -5472,22 +6181,233 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 workspace = self.workspace or ""
                 namespace = f"{workspace}:GraphDB" if workspace else "GraphDB"
 
+                async def _merge_existing_provenance(
+                    global_config: dict[str, Any],
+                ) -> dict[str, Any]:
+                    """Fold this call's chunks into the objects already stored.
+
+                    The caller's description, type and keywords replace the
+                    stored ones, but provenance is MERGED the way the pipeline
+                    merge does it: each tracking row (the purge's authority)
+                    gains the custom chunks, an entity also gains the chunks of
+                    the relationships naming it, and the graph ``source_id`` /
+                    ``file_path`` keep what earlier documents contributed.
+                    Without this, deleting an earlier document finds no
+                    remaining source in the tracking row and deletes the
+                    curated object with it.
+
+                    Mutates ``entity_nodes`` / ``all_entities_data`` in place
+                    and returns what the writes below need: the tracking rows,
+                    the merged edge fields keyed by the sorted endpoint pair,
+                    the updated stored endpoints, and the ``source_id`` of each
+                    placeholder endpoint.
+                    """
+                    limit_method = global_config["source_ids_limit_method"]
+
+                    def _merge_paths(existing: Any, new: str) -> str:
+                        return _merge_custom_kg_file_paths(
+                            existing,
+                            new,
+                            max_file_paths=global_config["max_file_paths"],
+                            placeholder=global_config["file_path_more_placeholder"],
+                            limit_method=limit_method,
+                        )
+
+                    def _merge_tracking(
+                        stored_row: Any, stored_source_id: Any, new_ids: list[str]
+                    ) -> tuple[list[str], bool]:
+                        baseline = _tracked_chunk_ids(stored_row, stored_source_id)
+                        full = merge_source_ids(baseline, new_ids)
+                        changed = bool(full) and (
+                            not has_chunk_tracking_row(stored_row) or full != baseline
+                        )
+                        return full, changed
+
+                    # Every chunk this call attributes to each entity: its own
+                    # declaration first, then each relationship naming it.
+                    entity_new_ids: dict[str, list[str]] = {
+                        name: _real_graph_chunk_ids(node_data["source_id"])
+                        for name, node_data in entity_nodes
+                    }
+                    first_relation_source: dict[str, str] = {}
+                    for relationship_data in deduped_relationships.values():
+                        for name in (
+                            relationship_data["src_id"],
+                            relationship_data["tgt_id"],
+                        ):
+                            entity_new_ids.setdefault(name, []).extend(
+                                _real_graph_chunk_ids(relationship_data["source_id"])
+                            )
+                            first_relation_source.setdefault(
+                                name, relationship_data["source_id"]
+                            )
+
+                    names = sorted(entity_new_ids)
+                    stored_nodes: dict[str, dict] = {}
+                    entity_rows: dict[str, Any] = {}
+                    if names:
+                        stored_nodes = (
+                            await self.chunk_entity_relation_graph.get_nodes_batch(
+                                names
+                            )
+                        )
+                        entity_rows = dict(
+                            zip(names, await self.entity_chunks.get_by_ids(names))
+                        )
+
+                    explicit = {name: node_data for name, node_data in entity_nodes}
+                    entity_vdb_data = {
+                        dp["entity_name"]: dp for dp in all_entities_data
+                    }
+                    entity_tracking: dict[str, dict[str, Any]] = {}
+                    endpoint_updates: list[tuple[str, dict[str, Any]]] = []
+                    placeholder_source_ids: dict[str, str] = {}
+                    for name in names:
+                        stored = stored_nodes.get(name)
+                        full, changed = _merge_tracking(
+                            entity_rows.get(name),
+                            stored.get("source_id") if stored else None,
+                            entity_new_ids[name],
+                        )
+                        if changed:
+                            entity_tracking[name] = {
+                                "chunk_ids": full,
+                                "count": len(full),
+                            }
+                        limited = apply_source_ids_limit(
+                            full,
+                            global_config["max_source_ids_per_entity"],
+                            limit_method,
+                            identifier=f"`{name}`",
+                        )
+                        merged_source_id = GRAPH_FIELD_SEP.join(limited)
+                        node_data = explicit.get(name)
+                        if node_data is not None:
+                            if merged_source_id:
+                                node_data["source_id"] = merged_source_id
+                            if stored is not None:
+                                node_data["file_path"] = _merge_paths(
+                                    stored.get("file_path"), node_data["file_path"]
+                                )
+                            entity_vdb_data[name]["source_id"] = node_data["source_id"]
+                            entity_vdb_data[name]["file_path"] = node_data["file_path"]
+                        elif stored is not None:
+                            # An existing endpoint keeps its own fields and
+                            # only gains the relationships' chunks.
+                            if merged_source_id and merged_source_id != stored.get(
+                                "source_id"
+                            ):
+                                endpoint_updates.append(
+                                    (name, {**stored, "source_id": merged_source_id})
+                                )
+                        else:
+                            placeholder_source_ids[name] = (
+                                merged_source_id or first_relation_source[name]
+                            )
+
+                    relation_tracking: dict[str, dict[str, Any]] = {}
+                    merged_edges: dict[tuple[str, str], dict[str, Any]] = {}
+                    pairs = list(deduped_relationships)
+                    if pairs:
+                        # Every pair is read, in one batch call. Endpoint
+                        # absence is NOT proof of edge absence: data written
+                        # before both endpoints were materialized (MongoDB,
+                        # OpenSearch) can hold an edge whose endpoint has no
+                        # node, and skipping it would overwrite its weight and
+                        # source_id instead of merging them.
+                        stored_edges = (
+                            await self.chunk_entity_relation_graph.get_edges_batch(
+                                [{"src": src, "tgt": tgt} for src, tgt in pairs]
+                            )
+                        )
+                        row_keys = [make_relation_chunk_key(*pair) for pair in pairs]
+                        relation_rows = dict(
+                            zip(
+                                row_keys,
+                                await self.relation_chunks.get_by_ids(row_keys),
+                            )
+                        )
+                    for pair in pairs:
+                        relationship_data = deduped_relationships[pair]
+                        row_key = make_relation_chunk_key(*pair)
+                        stored_edge = stored_edges.get(pair) or stored_edges.get(
+                            (pair[1], pair[0])
+                        )
+                        full, changed = _merge_tracking(
+                            relation_rows.get(row_key),
+                            stored_edge.get("source_id") if stored_edge else None,
+                            _real_graph_chunk_ids(relationship_data["source_id"]),
+                        )
+                        if changed:
+                            relation_tracking[row_key] = {
+                                "chunk_ids": full,
+                                "count": len(full),
+                            }
+                        if stored_edge is None:
+                            continue
+                        limited = apply_source_ids_limit(
+                            full,
+                            global_config["max_source_ids_per_relation"],
+                            limit_method,
+                            identifier=f"`{pair[0]}`~`{pair[1]}`",
+                        )
+                        source_id = (
+                            GRAPH_FIELD_SEP.join(limited)
+                            if limited
+                            else relationship_data["source_id"]
+                        )
+                        # The weight contract: never below the evidence count of
+                        # the stored edge, and an existing weight (accumulated
+                        # by earlier merges) is not lowered by a curated one.
+                        try:
+                            stored_weight = float(stored_edge.get("weight"))
+                        except (TypeError, ValueError):
+                            stored_weight = 0.0
+                        if not math.isfinite(stored_weight) or stored_weight < 0:
+                            stored_weight = 0.0
+                        merged_edges[pair] = {
+                            "source_id": source_id,
+                            "weight": apply_relation_weight_floor(
+                                max(relationship_data["weight"], stored_weight),
+                                source_id,
+                            ),
+                            "file_path": _merge_paths(
+                                stored_edge.get("file_path"),
+                                normalize_document_file_path(
+                                    relationship_data.get("file_path", "custom_kg")
+                                ),
+                            ),
+                        }
+                    return {
+                        "entity_tracking": entity_tracking,
+                        "relation_tracking": relation_tracking,
+                        "merged_edges": merged_edges,
+                        "endpoint_updates": endpoint_updates,
+                        "placeholder_source_ids": placeholder_source_ids,
+                    }
+
                 async def _do_graph_and_vdb_writes() -> None:
+                    # Skipped entirely when there is nothing to insert (e.g. a
+                    # chunks-only custom_kg) — _build_global_config is real
+                    # work callers with no entities/relationships should not
+                    # pay for. Built at most once per call and shared by the
+                    # provenance merge and both VDB payloads below.
+                    if not (all_entities_data or deduped_relationships):
+                        return
+                    global_config = self._build_global_config()
+                    provenance = await _merge_existing_provenance(global_config)
+                    entity_tracking = provenance["entity_tracking"]
+                    relation_tracking = provenance["relation_tracking"]
+                    merged_edges = provenance["merged_edges"]
+                    endpoint_updates = provenance["endpoint_updates"]
+                    placeholder_source_ids = provenance["placeholder_source_ids"]
                     # Construct and verify the entity VDB payload BEFORE the
                     # first graph mutation below (entity_nodes batch upsert): if
                     # truncation fails (a deterministic, non-retryable
                     # content-shape problem), nothing has been written yet. The
                     # actual VDB upsert I/O still happens after all graph writes,
-                    # at the end of this function. Skipped entirely when there is
-                    # nothing to insert (e.g. a chunks-only custom_kg) —
-                    # _build_global_config is real work callers with no
-                    # entities/relationships should not pay for. Shared with the
-                    # relationship VDB payload built further below in this same
-                    # function, so it is built at most once per call.
-                    global_config: dict[str, Any] | None = None
+                    # at the end of this function.
                     data_for_entities_vdb: dict[str, Any] = {}
-                    if all_entities_data or deduped_relationships:
-                        global_config = self._build_global_config()
                     if all_entities_data:
                         data_for_entities_vdb = {
                             compute_mdhash_id(dp["entity_name"], prefix="ent-"): {
@@ -5504,15 +6424,61 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                             }
                             for dp in all_entities_data
                         }
+                    # A stored endpoint that only gains chunks keeps its vector
+                    # in step with its node, as the pipeline's relation merge
+                    # does.
+                    for name, stored in endpoint_updates:
+                        data_for_entities_vdb[
+                            compute_mdhash_id(name, prefix="ent-")
+                        ] = {
+                            "content": _truncate_vdb_content(
+                                f"{name}\n{stored.get('description') or ''}",
+                                global_config,
+                                f"entity:{name}",
+                            ),
+                            "entity_name": name,
+                            "source_id": stored["source_id"],
+                            "description": stored.get("description") or "",
+                            "entity_type": stored.get("entity_type") or "UNKNOWN",
+                            "file_path": stored.get("file_path") or "custom_kg",
+                        }
+
+                    # Tracking rows are written AND committed under the keyed
+                    # lock, before the first graph mutation, as every admin
+                    # creation path does (see ``_persist_graph_updates``):
+                    # - committing after the lock is released would let the
+                    #   next writer of the same keys on another worker read the
+                    #   old row from a per-process-buffered KV backend and drop
+                    #   this call's addition when it merges its own;
+                    # - an immediate-write graph backend makes the node durable
+                    #   at once, so a row still in a buffer would leave an
+                    #   object durable without the row carrying its attribution.
+                    # The rows only GAIN chunks, so an interruption between here
+                    # and the graph writes leaves an object retained, never
+                    # lost, and a retry rewrites the same rows.
+                    if entity_tracking:
+                        await self.entity_chunks.upsert(entity_tracking)
+                    if relation_tracking:
+                        await self.relation_chunks.upsert(relation_tracking)
+                    if entity_tracking or relation_tracking:
+                        await _persist_graph_updates(
+                            entity_chunks_storage=self.entity_chunks
+                            if entity_tracking
+                            else None,
+                            relation_chunks_storage=self.relation_chunks
+                            if relation_tracking
+                            else None,
+                            context="ainsert_custom_kg",
+                        )
 
                     # Batch insert entities (reduces N serial awaits to 1).
                     # Writing entity_nodes here (before the relationship-endpoint
                     # discovery below) means has_nodes_batch naturally sees them,
                     # so a relationship endpoint that is also one of this batch's
                     # own explicit entities is never mistaken for a missing node.
-                    if entity_nodes:
+                    if entity_nodes or endpoint_updates:
                         await self.chunk_entity_relation_graph.upsert_nodes_batch(
-                            entity_nodes
+                            [*entity_nodes, *endpoint_updates]
                         )
 
                     # Insert relationships into knowledge graph (batch for performance)
@@ -5540,6 +6506,20 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         file_path = normalize_document_file_path(
                             relationship_data.get("file_path", "custom_kg")
                         )
+                        # An existing edge keeps the provenance merged above;
+                        # placeholder endpoints still get this call's source.
+                        merged_edge = merged_edges.get(tuple(sorted((src_id, tgt_id))))
+                        edge_source_id = (
+                            merged_edge["source_id"] if merged_edge else source_id
+                        )
+                        edge_file_path = (
+                            merged_edge["file_path"] if merged_edge else file_path
+                        )
+                        edge_weight = (
+                            merged_edge["weight"]
+                            if merged_edge
+                            else relationship_data["weight"]
+                        )
 
                         if source_id == "UNKNOWN":
                             logger.warning(
@@ -5548,12 +6528,15 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
                         for need_insert_id in [src_id, tgt_id]:
                             if need_insert_id not in existing_nodes:
+                                node_source_id = placeholder_source_ids.get(
+                                    need_insert_id, source_id
+                                )
                                 missing_nodes.append(
                                     (
                                         need_insert_id,
                                         {
                                             "entity_id": need_insert_id,
-                                            "source_id": source_id,
+                                            "source_id": node_source_id,
                                             "description": "UNKNOWN",
                                             "entity_type": "UNKNOWN",
                                             "file_path": file_path,
@@ -5575,7 +6558,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                                         f"entity:{need_insert_id}",
                                     ),
                                     "entity_name": need_insert_id,
-                                    "source_id": source_id,
+                                    "source_id": node_source_id,
                                     "description": "UNKNOWN",
                                     "entity_type": "UNKNOWN",
                                     "file_path": file_path,
@@ -5585,11 +6568,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         normalized_src_id, normalized_tgt_id = sorted((src_id, tgt_id))
 
                         edge_data = {
-                            "weight": relationship_data["weight"],
+                            "weight": edge_weight,
                             "description": relationship_data["description"],
                             "keywords": relationship_data["keywords"],
-                            "source_id": source_id,
-                            "file_path": file_path,
+                            "source_id": edge_source_id,
+                            "file_path": edge_file_path,
                             "created_at": int(time.time()),
                         }
                         edge_list.append((src_id, tgt_id, edge_data))
@@ -5600,9 +6583,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                                 "tgt_id": normalized_tgt_id,
                                 "description": relationship_data["description"],
                                 "keywords": relationship_data["keywords"],
-                                "source_id": source_id,
-                                "weight": relationship_data["weight"],
-                                "file_path": file_path,
+                                "source_id": edge_source_id,
+                                "weight": edge_weight,
+                                "file_path": edge_file_path,
                                 "created_at": int(time.time()),
                             }
                         )
@@ -5712,6 +6695,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     await self._insert_done_with_cleanup()
                     if interrupted is not None:
                         mark_cancellation_deferred(interrupted)
+            # Success path only: every failure exit has already propagated, and
+            # the gate drops the buffered tracking writes on those.
+            if update_storage:
+                await self._require_tracking_commit_landed()
 
     def query(
         self,
@@ -6097,11 +7084,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 progress_callback=progress_callback,
             )
         elif param.mode == "bypass":
-            # Bypass mode: directly use LLM without knowledge retrieval
-            # Apply higher priority to entity/relation summary tasks
+            # Bypass mode: directly use LLM without knowledge retrieval.
+            # It is an interactive answer like kg/naive queries, so it takes
+            # the same query priority on the query role queue.
             use_llm_func = partial(
                 global_config["role_llm_funcs"]["query"],
-                _priority=DEFAULT_SUMMARY_PRIORITY,
+                _priority=DEFAULT_QUERY_PRIORITY,
             )
 
             param.stream = True if param.stream is None else param.stream
@@ -6213,7 +7201,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             owning_loop=self._owning_loop,
         )
 
-    async def _query_done(self):
+    async def _query_done(self) -> bool:
         """Commit the query cache — ordered and fenced like every other one.
 
         A cache commit publishes the WHOLE namespace, so this one carries
@@ -6232,10 +7220,13 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         site returns before its own clear, so reading the record would let one
         transient failure suppress every later query cache commit for the life
         of a query-only worker. Retire the record when both halves land.
+
+        Returns whether the cache half committed. A query ignores it; a caller
+        that changed the cache itself (``aclear_query_cache``) must not report
+        success on ``False``. A cache-half raise propagates either way.
         """
         if self.text_chunks is None:
-            await self.llm_response_cache.index_done_callback()
-            return
+            return await self.llm_response_cache.index_done_callback() is not False
         async with get_extract_cache_fence(self.text_chunks):
             try:
                 committed = await self.text_chunks.index_done_callback()
@@ -6251,7 +7242,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 # quarantine and no other site to warn: this commit simply did
                 # not happen. Return either way -- the cache half must not run
                 # without a chunk commit that returned.
-                return
+                return False
             if committed is False:
                 # A DECLINED commit discarded the mutation, so the references
                 # are not on disk either -- recorded like every other failed
@@ -6264,7 +7255,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     "Skipping the query cache commit: chunk references are not on "
                     "disk, so it would publish extract rows nothing can reach"
                 )
-                return
+                return False
             # Gated on THIS call's chunk commit, not on the sticky flag. The
             # flag is the deferral mechanism for OTHER sites, which commit the
             # cache without committing the references first; here the
@@ -6274,11 +7265,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             # returns before the clear below, so a query-only worker would
             # suppress every later query cache commit for the rest of its life
             # over one transient failure.
-            await self.llm_response_cache.index_done_callback()
+            cache_committed = await self.llm_response_cache.index_done_callback()
             # The pair landed in order, so the namespaces are consistent again
             # and a flag set by an earlier failure is retired here too. Only a
             # full pair may clear it -- see the docstring.
             self._chunk_reference_commit_failed = False
+            return cache_committed is not False
 
     async def _update_delete_retry_state(
         self,
@@ -6402,7 +7394,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             The REST surface reaches this through
             ``DELETE /documents?clear_llm_cache=true``, which runs inside the
             destructive reservation. There is deliberately no endpoint that
-            calls it without one.
+            calls it without one. To clear only the query-answer cache, which
+            needs no reservation, use ``aclear_query_cache``.
 
         Gotcha: clearing the cache beside documents that stay makes every
         later deletion re-extract, with the LLM, the surviving chunks it
@@ -6464,6 +7457,78 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             lambda: self.aclear_cache(),
             sync_name="clear_cache",
             async_name="aclear_cache",
+            owning_loop=self._owning_loop,
+        )
+
+    async def aclear_query_cache(
+        self, cache_types: Iterable[str] = QUERY_CACHE_TYPES
+    ) -> int:
+        """Delete the query-answer cache rows of the given types, in every mode.
+
+        Unlike ``aclear_cache`` this needs no pipeline reservation and is safe
+        while documents are being ingested: ``query`` / ``keywords`` rows name
+        no chunk, so nothing references them, and the pipeline never writes or
+        reads them. Extraction rows are never touched.
+
+        Caller contract:
+            ``cache_types`` must be a non-empty subset of
+            ``QUERY_CACHE_TYPES``; anything else raises ``ValueError`` before
+            any row is deleted.
+
+        Returns:
+            The number of rows deleted. The deletion is committed when this
+            returns.
+
+        Raises:
+            RuntimeError: the rows were deleted but the commit did not land,
+                or landed only in part (on a deferred backend they are gone
+                from memory or sit in a buffer, and return after a restart).
+                Re-run to finish it.
+            Exception: propagated from the storage; the cache may be partly
+                cleared. Re-run to finish it.
+        """
+        types = set(cache_types)
+        if not types or not types <= QUERY_CACHE_TYPES:
+            raise ValueError(
+                f"cache_types must be a non-empty subset of "
+                f"{sorted(QUERY_CACHE_TYPES)}, got {sorted(types)}"
+            )
+        if not self.llm_response_cache:
+            logger.warning("No cache storage configured")
+            return 0
+
+        deleted = await self.llm_response_cache.delete_by_cache_types(types)
+        # A cache commit publishes the whole namespace, extract rows the
+        # pipeline has buffered included, so it must be the ordered, fenced
+        # pair a query commits -- never a bare index_done_callback. Unlike a
+        # query, this caller needs the outcome.
+        if not await self._query_done():
+            raise RuntimeError(
+                f"Deleted {deleted} {sorted(types)} cache rows, but the commit "
+                "did not land: the ordered text_chunks -> llm_response_cache "
+                "commit was withheld or declined. The rows may return after a "
+                "restart; re-run to finish."
+            )
+        # A per-item backend keeps a retryable bulk failure buffered and
+        # returns from the commit normally, so "it returned" is not "it
+        # landed". has_retained_writes ignores what concurrent queries
+        # buffered after that flush, so it does not fail a clean clear.
+        if await self.llm_response_cache.has_retained_writes():
+            raise RuntimeError(
+                f"Deleted {deleted} {sorted(types)} cache rows, but the commit "
+                "landed only in part: the cache storage kept operations it "
+                "could not write. They stay buffered in this process and are "
+                "lost with it; re-run to finish."
+            )
+        logger.info(f"Cleared {deleted} {sorted(types)} query cache rows")
+        return deleted
+
+    def clear_query_cache(self, cache_types: Iterable[str] = QUERY_CACHE_TYPES) -> int:
+        """Synchronous version of aclear_query_cache."""
+        return _run_sync(
+            lambda: self.aclear_query_cache(cache_types),
+            sync_name="clear_query_cache",
+            async_name="aclear_query_cache",
             owning_loop=self._owning_loop,
         )
 
@@ -6703,14 +7768,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         missing_namespaces: list[str] = []
         entities_row = await self.full_entities.get_by_id(doc_id)
-        if not isinstance(entities_row, dict) or not isinstance(
-            entities_row.get("entity_names"), list
-        ):
+        if not _anchor_row_usable(entities_row, "entity_names"):
             missing_namespaces.append("full_entities")
         relations_row = await self.full_relations.get_by_id(doc_id)
-        if not isinstance(relations_row, dict) or not isinstance(
-            relations_row.get("relation_pairs"), list
-        ):
+        if not _anchor_row_usable(relations_row, "relation_pairs"):
             missing_namespaces.append("full_relations")
 
         if not missing_namespaces:
@@ -6996,7 +8057,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                (``entity_chunks`` / ``relation_chunks``) and graph
                ``source_id`` lists, then classifies it as either
                *delete-outright* (no remaining sources) or *rebuild*
-               (still references chunks from other documents).
+               (still references chunks from other documents). A candidate
+               with no source at all holds nothing of the document and is
+               left alone.
             3. For *delete-outright* entries: removes the relationship /
                entity from the graph storage, vector storage, and chunk
                tracking, then persists via :py:meth:`_insert_done`.
@@ -7051,6 +8114,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             and candidate_relations is None
             and not patch_only
         )
+
+        await guard_legacy_purge(self, doc_id, chunk_ids)
 
         proof: _PurgeRecoveryProof | None = None
         if journaled:
@@ -7292,6 +8357,66 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         return rebuild_report
 
+    async def _surviving_endpoint_chunks(
+        self, endpoints: set[str], deleted_chunks: set[str]
+    ) -> dict[str, list[str]]:
+        """Stored chunks that the incident edges of ``endpoints`` still cite.
+
+        A purge calls this for the entities it is about to delete: an edge
+        that keeps a live chunk needs both of its endpoints. The rule and its
+        residue are *Endpoints kept by their edges* in
+        docs/design/PurgeRecoveryContract.md.
+        """
+        incident = await self.chunk_entity_relation_graph.get_nodes_edges_batch(
+            list(endpoints)
+        )
+        pairs = sorted(
+            {tuple(sorted(pair)) for edges in incident.values() for pair in edges}
+        )
+        if not pairs:
+            return {}
+
+        tracking = await self.relation_chunks.get_by_ids(
+            [make_relation_chunk_key(src, tgt) for src, tgt in pairs]
+        )
+        # Legacy relations can have graph provenance but no tracking row.
+        # A present, empty row still wins over the graph's capped source_id.
+        untracked = [
+            {"src": src, "tgt": tgt}
+            for (src, tgt), row in zip(pairs, tracking, strict=True)
+            if not has_chunk_tracking_row(row)
+        ]
+        graph_edges = (
+            await self.chunk_entity_relation_graph.get_edges_batch(untracked)
+            if untracked
+            else {}
+        )
+        cited: dict[str, list[str]] = {}
+        for pair, row in zip(pairs, tracking, strict=True):
+            source_id = (graph_edges.get(pair) or {}).get("source_id")
+            remaining = [
+                chunk_id
+                for chunk_id in _tracked_chunk_ids(row, source_id)
+                if chunk_id not in deleted_chunks
+            ]
+            for name in endpoints.intersection(pair):
+                cited[name] = merge_source_ids(cited.get(name, []), remaining)
+
+        # A tracking row can name a chunk that is gone; only a stored chunk
+        # supports an endpoint.
+        chunk_ids = list(dict.fromkeys(c for ids in cited.values() for c in ids))
+        if not chunk_ids:
+            return {}
+        stored = await self.text_chunks.get_by_ids(chunk_ids)
+        live = {
+            chunk_id for chunk_id, chunk in zip(chunk_ids, stored, strict=True) if chunk
+        }
+        return {
+            name: kept
+            for name, ids in cited.items()
+            if (kept := [chunk_id for chunk_id in ids if chunk_id in live])
+        }
+
     async def _purge_derived_kg_contributions(
         self,
         doc_id: str,
@@ -7348,15 +8473,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         relationships_to_rebuild: dict[tuple[str, str], list[str]] = {}
         entity_chunk_updates: dict[str, list[str]] = {}
         relation_chunk_updates: dict[tuple[str, str], list[str]] = {}
+        kept_without_source: list[str] = []
 
         try:
-            if candidate_entities is None:
-                doc_entities_data = await self.full_entities.get_by_id(doc_id)
-                candidate_entities = (
-                    doc_entities_data["entity_names"]
-                    if doc_entities_data and "entity_names" in doc_entities_data
-                    else []
-                )
             if candidate_relations is None:
                 doc_relations_data = await self.full_relations.get_by_id(doc_id)
                 candidate_relations = (
@@ -7364,6 +8483,21 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     if doc_relations_data and "relation_pairs" in doc_relations_data
                     else []
                 )
+
+            if candidate_entities is None:
+                doc_entities_data = await self.full_entities.get_by_id(doc_id)
+                entity_names = (
+                    doc_entities_data["entity_names"]
+                    if doc_entities_data and "entity_names" in doc_entities_data
+                    else []
+                )
+                # Migrated anchors can name an endpoint only in full_relations.
+                # Its own tracking still decides whether to remove or rebuild it.
+                names = dict.fromkeys(entity_names)
+                names.update(
+                    (name, None) for pair in candidate_relations for name in pair
+                )
+                candidate_entities = list(names)
 
             # Union the anchor-independent extras (order-preserving dedup).
             if extra_candidate_entities:
@@ -7440,9 +8574,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     # does NOT distinguish a present-but-empty tracking row from an
                     # absent one. Here an empty `existing_sources` falls back to the
                     # graph `source_id` below; treating a present-empty row as
-                    # authoritative (as the edit paths now do) would instead route
-                    # the object into `entities_to_delete`, a deletion-behavior
-                    # change that needs its own issue + tests before being applied.
+                    # authoritative (as the edit paths now do) would instead keep
+                    # an object whose `source_id` still names the deleted chunks,
+                    # a deletion-behavior change that needs its own issue + tests
+                    # before being applied.
                     if stored_chunks and isinstance(stored_chunks, dict):
                         existing_sources = [
                             chunk_id
@@ -7461,8 +8596,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     existing_sources = graph_sources
 
                 if not existing_sources:
-                    entities_to_delete.add(node_label)
-                    entity_chunk_updates[node_label] = []
+                    # No source at all, so nothing of this document's to
+                    # subtract (*Candidates without a source* in
+                    # docs/design/PurgeRecoveryContract.md).
+                    kept_without_source.append(node_label)
                     continue
 
                 remaining_sources = subtract_source_ids(existing_sources, chunk_ids)
@@ -7480,6 +8617,18 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 ):
                     entities_to_rebuild[node_label] = remaining_sources
                     entity_chunk_updates[node_label] = remaining_sources
+
+            # Older KEEP merges recorded over-cap chunks on the edge alone.
+            # Removing its endpoint would also remove a surviving document's
+            # edge (*Endpoints kept by their edges* in
+            # docs/design/PurgeRecoveryContract.md).
+            if entities_to_delete and self.relation_chunks:
+                surviving = await self._surviving_endpoint_chunks(
+                    entities_to_delete, chunk_ids_set
+                )
+                entities_to_delete.difference_update(surviving)
+                entities_to_rebuild.update(surviving)
+                entity_chunk_updates.update(surviving)
 
             async with pipeline_status_lock:
                 log_message = (
@@ -7511,8 +8660,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     # NOTE: as with the entity branch above, truthiness is
                     # kept here on purpose — a present-but-empty relation tracking
                     # row falls back to the graph `source_id` rather than being
-                    # treated as authoritative "tracks no chunks". Changing that is a
-                    # deletion-behavior change and belongs in its own issue + tests.
+                    # treated as authoritative "tracks no chunks", which would keep an
+                    # edge whose `source_id` still names the deleted chunks. Changing
+                    # that is a deletion-behavior change and belongs in its own
+                    # issue + tests.
                     if stored_chunks and isinstance(stored_chunks, dict):
                         existing_sources = [
                             chunk_id
@@ -7531,8 +8682,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     existing_sources = graph_sources
 
                 if not existing_sources:
-                    relationships_to_delete.add(edge_tuple)
-                    relation_chunk_updates[edge_tuple] = []
+                    # Same as for entities; an edge without a `source_id`
+                    # field is skipped above for the same reason. An edge
+                    # whose endpoint is deleted below goes with it (step 4),
+                    # so it is not reported as kept.
+                    if not entities_to_delete.intersection(edge_tuple):
+                        kept_without_source.append(f"{edge_tuple[0]}~{edge_tuple[1]}")
                     continue
 
                 remaining_sources = subtract_source_ids(existing_sources, chunk_ids)
@@ -7559,6 +8714,17 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 logger.info(log_message)
                 pipeline_status["latest_message"] = log_message
                 append_pipeline_history(pipeline_status, log_message)
+                if kept_without_source:
+                    # The accepted residue's recovery path: these are kept, so
+                    # say which, for an operator who wants them gone.
+                    log_message = (
+                        f"[purge] {doc_id}: kept {len(kept_without_source)} "
+                        "candidate(s) with no source: "
+                        + ", ".join(kept_without_source[:10])
+                        + (" ..." if len(kept_without_source) > 10 else "")
+                    )
+                    logger.info(log_message)
+                    append_pipeline_history(pipeline_status, log_message)
 
             # Update entity/relation chunk-tracking with the remaining sources.
             current_time = int(time.time())
@@ -8057,7 +9223,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         Args:
             doc_id (str): The unique identifier of the document to be deleted.
             delete_llm_cache (bool): Whether to delete cached LLM extraction results
-                associated with the document. Defaults to False.
+                associated with the document. Defaults to False. It does not
+                cover cached query ANSWERS: those become unreachable when the
+                deletion moves the workspace's corpus version, but the rows,
+                which may quote the document, stay until
+                ``aclear_query_cache`` removes them.
             defer_rebuild (bool): Stage an anchor-backed purge for aggregate
                 finalization. Requires the caller's destructive batch reservation.
                 A deferred result retains document records, anchors and cache IDs.
@@ -8088,11 +9258,19 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         deletion_operations_started = False
         deletion_fully_completed = False
         in_final_delete_stage = False
-        original_exception = None
         doc_llm_cache_ids: list[str] = []
         deletion_stage = "initializing"
         doc_status_data: dict[str, Any] | None = None
         file_path: str | None = None
+
+        # Set by the exits after which cached answers must not be served: a
+        # completed deletion, and a FAILED one, which may have removed chunks
+        # or rewritten the graph before it failed (the insert run moves the
+        # version on the same grounds). The write itself waits for the final
+        # flush in the ``finally`` below: a query that read the new token
+        # before that flush would cache an answer built from the old snapshot
+        # under it.
+        corpus_version_due = False
 
         # Acquire (or join a batch delete) INSIDE the same handoff-aware
         # try/finally as the deletion itself: any escape after the slot is
@@ -8376,6 +9554,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     append_pipeline_history(pipeline_status, log_message)
 
                 deletion_fully_completed = True
+                corpus_version_due = True
                 return DeletionResult(
                     status="success",
                     doc_id=doc_id,
@@ -8587,6 +9766,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 raise Exception(f"Failed to delete document and status: {e}") from e
 
             deletion_fully_completed = True
+            corpus_version_due = True
             return DeletionResult(
                 status="success",
                 doc_id=doc_id,
@@ -8595,6 +9775,14 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 file_path=file_path,
             )
 
+        except SharedChunkConflict as e:
+            return DeletionResult(
+                status="fail",
+                doc_id=doc_id,
+                message=str(e),
+                status_code=409,
+                file_path=file_path,
+            )
         except (RecoveryAnchorMissingError, KGPurgeOperationConflictError) as e:
             # A refused PRECONDITION, not a failed deletion: the purge raised
             # before its first write, so nothing was deleted and the document
@@ -8602,7 +9790,6 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             # retrying unchanged will refuse again — the operator has to run
             # the integrity audit first. The message is written to be
             # client-safe and names that remedy.
-            original_exception = e
             error_message = str(e)
             logger.error(f"Refusing to delete document {doc_id}: {e}")
             try:
@@ -8630,7 +9817,6 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             )
 
         except Exception as e:
-            original_exception = e
             error_message = f"Error while deleting document {doc_id}: {e}"
             logger.error(error_message)
             logger.error(traceback.format_exc())
@@ -8659,6 +9845,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     f"{error_message}. Additionally, failed to persist retry state: "
                     f"{status_update_error}. Manual cleanup may be required."
                 )
+            corpus_version_due = True
             return DeletionResult(
                 status="fail",
                 doc_id=doc_id,
@@ -8763,21 +9950,24 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                                 doc_id,
                                 persistence_error,
                             )
-                        elif original_exception is None:
-                            # Deletion stages were in-flight but the try-block return was never
-                            # reached; treat the persistence failure as the primary error.
-                            return DeletionResult(
-                                status="fail",
-                                doc_id=doc_id,
-                                message=f"Deletion completed but failed to persist changes: {persistence_error}",
-                                status_code=500,
-                                file_path=file_path,
-                            )
-                        # If there was an original exception, log the persistence error but
-                        # don't override it — the original error result was already returned.
+                        # Otherwise an except block already returned the fail result, or a
+                        # BaseException (e.g. a cancellation) is propagating. Only log the
+                        # persistence error: a return here would swallow that exception.
                 else:
                     logger.debug(
                         f"No deletion operations were started for document {doc_id}, skipping persistence"
+                    )
+
+                # After the flush, still inside the slot. A deletion the
+                # batch itself issued leaves the one write to the batch's
+                # exit; any other one, joined or not, writes its own.
+                if corpus_version_due and not CORPUS_VERSION_WRITE_OWNED_BY_BATCH.get():
+                    await advance_corpus_version(
+                        self.configuration_storage,
+                        self.workspace,
+                        source=UPDATED_BY_DELETE,
+                        pipeline_status=pipeline_status,
+                        pipeline_status_lock=pipeline_status_lock,
                     )
             finally:
                 # Exit the slot even if the flush above was cancelled or
@@ -8824,22 +10014,43 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     # ------------------------------------------------------------------
 
     def _admin_write_gate_required(self) -> bool:
-        """Whether this instance's graph storage needs the admin-write gate.
+        """Whether every admin write takes the whole gate.
 
-        Decided by the graph storage's class-level ``requires_single_writer``
-        declaration and by nothing else. Only the graph storage can lose an
-        uncommitted mutation to a peer commit: ``NanoVectorDBStorage`` and
+        Where this holds, every writer takes the admin lock, the ``busy``
+        reservation and its hold ceiling. Elsewhere only a rename, a merge and
+        an entity deletion take the admin lock (see ``_admin_write_gate``).
+
+        Decided by two class-level declarations and by nothing else:
+
+        * the graph storage's ``requires_single_writer`` (``NetworkXStorage``):
+          its reload on a peer commit discards an uncommitted mutation;
+        * a chunk-tracking KV storage's ``buffers_writes_per_process``
+          (``OpenSearchKVStorage``): the pipeline's tracking writes stay in
+          its worker's buffer until the document is flushed, so an admin write
+          on another worker would merge into a row that lacks them and
+          overwrite the pipeline's addition. Holding ``busy`` excludes that,
+          because the pipeline flushes every document before it releases
+          ``busy``.
+
+        Nothing else qualifies. ``NanoVectorDBStorage`` and
         ``FaissVectorDBStorage`` replay their pending buffers over a reloaded
         snapshot, ``JsonKVStorage`` / ``JsonDocStatusStorage`` have no reload
-        path at all (their data is a shared Manager mapping), and every
-        server-backed store has row/transaction-level concurrency of its own.
-        So a server-backed graph store combined with file-backed KV or vector
-        storages runs ungated -- serializing it workspace-wide would be a
-        throughput regression for no correctness gain.
+        path at all (their data is a shared Manager mapping), and every other
+        server-backed store writes immediately with row/transaction-level
+        concurrency of its own. Those combinations take the admin lock only for
+        the writers that need it: excluding the pipeline, or serializing
+        writers the keyed locks already order, would be a throughput
+        regression for no correctness gain.
         """
-        return bool(
-            getattr(
-                type(self.chunk_entity_relation_graph), "requires_single_writer", False
+        if getattr(
+            type(self.chunk_entity_relation_graph), "requires_single_writer", False
+        ):
+            return True
+        return any(
+            getattr(type(storage), "buffers_writes_per_process", False)
+            for storage in (
+                getattr(self, "entity_chunks", None),
+                getattr(self, "relation_chunks", None),
             )
         )
 
@@ -8865,8 +10076,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         """Refuse a hold ceiling that cannot survive one embedding round-trip.
 
         Called from ``__post_init__`` once the graph storage exists, and ONLY
-        when ``_admin_write_gate_required()`` -- a server-backed graph store
-        never takes the gate, so it must not be refused startup over a knob it
+        when ``_admin_write_gate_required()`` -- a backend combination that
+        never takes the reservation must not be refused startup over a knob it
         does not use.
 
         The relation was documented in ``env.example`` and enforced nowhere. A
@@ -8911,14 +10122,52 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             return f"{workspace}:{ADMIN_WRITE_LOCK_NAMESPACE_SUFFIX}"
         return ADMIN_WRITE_LOCK_NAMESPACE_SUFFIX
 
+    async def _acquire_admin_lock(self, admin_lock, operation: str) -> None:
+        """Wait for the workspace admin lock, bounded; 409 after the timeout."""
+        # WAIT for a peer admin write, bounded. ``_KeyedLockContext.__aenter__``
+        # rolls back partially acquired keys under a shield on cancellation, so
+        # a timeout here leaks nothing. ``asyncio.timeout`` (3.11+) runs the
+        # acquire in THIS task, so an acquisition that lands in the same tick
+        # as the expiry is either kept or rolled back -- never completed in a
+        # wrapper task whose result the timeout then throws away; ``wait_for``
+        # is the 3.10 fallback.
+        try:
+            timeout_cm = getattr(asyncio, "timeout", None)
+            if timeout_cm is not None:
+                async with timeout_cm(ADMIN_WRITE_LOCK_ACQUIRE_TIMEOUT):
+                    await admin_lock.__aenter__()
+            else:  # pragma: no cover - Python 3.10 only
+                await asyncio.wait_for(
+                    admin_lock.__aenter__(), timeout=ADMIN_WRITE_LOCK_ACQUIRE_TIMEOUT
+                )
+        except asyncio.TimeoutError:
+            raise AdminWriteGateRefusedError(
+                f"{ADMIN_WRITE_LOCK_BUSY_PREFIX}: `{operation}` waited "
+                f"{ADMIN_WRITE_LOCK_ACQUIRE_TIMEOUT:g}s for the workspace admin "
+                "lock held by another entity/relation edit. Retry once that edit "
+                "has finished.",
+                fence="admin_lock",
+            ) from None
+
     @asynccontextmanager
-    async def _admin_write_gate(self, operation: str):
+    async def _admin_write_gate(
+        self, operation: str, *, rewrites_neighbour_edges: bool = False
+    ):
         """Serialize an admin graph write against its peers and the pipeline.
 
         Wraps the body of every public admin graph writer -- the seven
-        ``utils_graph`` flows plus ``ainsert_custom_kg``. A no-op unless
-        ``_admin_write_gate_required()``, i.e. unless the graph storage's class
-        declares ``requires_single_writer`` (``NetworkXStorage`` only).
+        ``utils_graph`` flows plus ``ainsert_custom_kg``. Where
+        ``_admin_write_gate_required()`` -- the graph storage's class declares
+        ``requires_single_writer`` (``NetworkXStorage``), or a chunk-tracking
+        KV storage declares ``buffers_writes_per_process``
+        (``OpenSearchKVStorage``) -- every writer takes the whole gate.
+        Elsewhere only a writer passing ``rewrites_neighbour_edges`` (a rename,
+        a merge, an entity deletion) takes the admin lock, with no reservation
+        and no hold ceiling: a rename or merge rewrites edges whose far
+        endpoint it does not lock and then deletes the old node, so two
+        concurrent edits of adjacent entities lose the edge between them. The
+        other writers lock both endpoints of every edge they write, so the
+        per-entity keyed locks already order them.
 
         Two halves, one fixed acquisition order::
 
@@ -8945,6 +10194,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         * A pipeline start deferred during the hold is driven once on release;
           a cancellation exit gives up the operation's unpublished graph
           mutations. Both are handled below, in the ``except`` and ``finally``.
+        * Every exit after the body ran, a failed one included, moves the
+          workspace's corpus version so answers cached before the edit are
+          not served; a refused or cancelled write does not.
 
         **Accepted residue.** The hold ceiling stops a write by cancelling it,
         and a commit already in flight is allowed to finish, so an operation
@@ -8962,8 +10214,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         semantics, and the release-time drive obligation including why a
         synchronous wrapper must await it.
         """
-        if not self._admin_write_gate_required():
-            yield
+        gate_required = self._admin_write_gate_required()
+        if not gate_required and not rewrites_neighbour_edges:
+            async with self._corpus_version_after_admin_write():
+                yield
             return
 
         workspace = self.workspace or ""
@@ -8972,30 +10226,19 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             namespace=self._admin_write_lock_namespace(),
             enable_logging=False,
         )
-        # WAIT for a peer admin write, bounded. ``_KeyedLockContext.__aenter__``
-        # rolls back partially acquired keys under a shield on cancellation, so
-        # a timeout here leaks nothing. ``asyncio.timeout`` (3.11+) runs the
-        # acquire in THIS task, so an acquisition that lands in the same tick
-        # as the expiry is either kept or rolled back -- never completed in a
-        # wrapper task whose result the timeout then throws away; ``wait_for``
-        # is the 3.10 fallback.
-        try:
-            timeout_cm = getattr(asyncio, "timeout", None)
-            if timeout_cm is not None:
-                async with timeout_cm(ADMIN_WRITE_LOCK_ACQUIRE_TIMEOUT):
-                    await admin_lock.__aenter__()
-            else:  # pragma: no cover - Python 3.10 only
-                await asyncio.wait_for(
-                    admin_lock.__aenter__(), timeout=ADMIN_WRITE_LOCK_ACQUIRE_TIMEOUT
-                )
-        except asyncio.TimeoutError:
-            raise AdminWriteGateRefusedError(
-                f"{ADMIN_WRITE_LOCK_BUSY_PREFIX}: `{operation}` waited "
-                f"{ADMIN_WRITE_LOCK_ACQUIRE_TIMEOUT:g}s for the workspace admin "
-                "lock held by another entity/relation edit. Retry once that edit "
-                "has finished.",
-                fence="admin_lock",
-            ) from None
+        if not gate_required:
+            # The admin lock alone. A rename or merge rewrites every incident
+            # edge without locking its far endpoint and then deletes the old
+            # node, which cascades: two unserialized edits of adjacent
+            # entities each delete the edge the other has just written.
+            await self._acquire_admin_lock(admin_lock, operation)
+            try:
+                async with self._corpus_version_after_admin_write():
+                    yield
+            finally:
+                await admin_lock.__aexit__(None, None, None)
+            return
+        await self._acquire_admin_lock(admin_lock, operation)
 
         # Generated BEFORE any await so the ``finally`` can release by owner
         # even if the acquire below is cancelled at its lock exit.
@@ -9078,6 +10321,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             # commits successfully WITHOUT the changes it made.
             if entered_body:
                 self._discard_uncommitted_graph_mutations(operation)
+                self._discard_buffered_tracking_writes(operation)
             # Only a real cancellation suppresses the release-time drive:
             # driving the pipeline from a cancelled task would start work
             # nobody is waiting for, and the mailbox flag is sticky so the next
@@ -9089,6 +10333,15 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             # reservation lock's exit can leave ``busy`` ours, which is why
             # ``reserved`` is set before the acquire.
             cancelled = isinstance(exc, asyncio.CancelledError)
+            raise
+        except Exception:
+            # A failed write must not leave chunk-tracking rows in a
+            # per-process buffer: released from the gate, a later flush would
+            # publish them over whatever another worker committed since. Every
+            # failure exit drops them here, in one place, rather than in each
+            # flow -- see ``_discard_buffered_tracking_writes``.
+            if entered_body:
+                self._discard_buffered_tracking_writes(operation)
             raise
         finally:
             try:
@@ -9105,8 +10358,72 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     )
             finally:
                 await admin_lock.__aexit__(None, None, None)
-            if reserved and not cancelled:
-                await self._drive_pipeline_if_deferred(workspace)
+            try:
+                # The write's commit is behind us and the slot is released;
+                # the version moves before a deferred pipeline run starts, so
+                # that run's length is not added to how long the answers
+                # cached before this edit stay reachable. A cancelled write
+                # gave its mutations up above and moves nothing.
+                if entered_body and not cancelled:
+                    await self._advance_corpus_version(
+                        UPDATED_BY_ADMIN_WRITE,
+                        pipeline_status=pipeline_status,
+                        pipeline_status_lock=(
+                            None if pipeline_status is None else pipeline_status_lock
+                        ),
+                    )
+            finally:
+                if reserved and not cancelled:
+                    await self._drive_pipeline_if_deferred(workspace)
+
+    @asynccontextmanager
+    async def _corpus_version_after_admin_write(self):
+        """Move the corpus version once the wrapped admin write has exited.
+
+        For the gate's two exits that hold no reservation. A write that
+        FAILED may have mutated before it failed, so it moves the version
+        too; a cancelled one does not (nothing reports what it left behind,
+        and the next corpus change moves the version anyway).
+        """
+        try:
+            yield
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            await self._advance_corpus_version(UPDATED_BY_ADMIN_WRITE)
+            raise
+        else:
+            await self._advance_corpus_version(UPDATED_BY_ADMIN_WRITE)
+
+    async def _advance_corpus_version(self, source: str, **history: Any) -> bool:
+        """Move this workspace's corpus version; never raises ``Exception``.
+
+        Called from ``finally`` and ``except`` blocks, where a second error
+        would replace the operation's own. The storage is read with
+        ``getattr`` for that reason: an instance whose storages were never
+        built reports a failed write like any other, instead of raising.
+        A caller that holds no pipeline status gets the workspace's own, so
+        a failed write reaches the history on every path that has one.
+        """
+        if history.get("pipeline_status") is None:
+            try:
+                history = {
+                    "pipeline_status": await get_namespace_data(
+                        "pipeline_status", workspace=self.workspace
+                    ),
+                    "pipeline_status_lock": get_namespace_lock(
+                        "pipeline_status", workspace=self.workspace
+                    ),
+                }
+            except Exception:
+                # Not initialized (or unreachable): the log still reports.
+                history = {}
+        return await advance_corpus_version(
+            getattr(self, "configuration_storage", None),
+            self.workspace,
+            source=source,
+            **history,
+        )
 
     def _discard_uncommitted_graph_mutations(self, operation: str) -> None:
         """Give up graph mutations an interrupted admin write left unpublished.
@@ -9138,6 +10455,42 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 f"Failed to discard uncommitted graph mutations after the "
                 f"interrupted admin write `{operation}`: {e}"
             )
+
+    def _discard_buffered_tracking_writes(self, operation: str) -> None:
+        """Drop chunk-tracking writes a failed admin write left buffered.
+
+        Called on EVERY failure exit of the gate's body -- an exception, a
+        cancellation, the hold ceiling -- while the admin lock and the
+        reservation are still held. A tracking row is a whole row produced by
+        read-modify-write, so one that outlives its operation in a per-process
+        buffer is flushed later over a newer commit and erases that writer's
+        attribution. What is dropped leaves a row too broad or stale, never an
+        object without attribution it had.
+
+        Only a storage declaring ``buffers_writes_per_process`` has anything to
+        drop. Synchronous and never raising, for the reasons given on
+        :meth:`_discard_uncommitted_graph_mutations`.
+        """
+        for name in ("entity_chunks", "relation_chunks"):
+            storage = getattr(self, name, None)
+            if storage is None or not getattr(
+                type(storage), "buffers_writes_per_process", False
+            ):
+                continue
+            try:
+                dropped = storage.discard_buffered_writes()
+            except Exception as e:  # pragma: no cover - defensive
+                logger.error(
+                    f"Failed to discard buffered {name} writes after the failed "
+                    f"admin write `{operation}`: {e}"
+                )
+                continue
+            if dropped:
+                logger.warning(
+                    f"Admin write `{operation}` failed with {dropped} uncommitted "
+                    f"{name} write(s) buffered; they were discarded so they "
+                    "cannot overwrite a later commit."
+                )
 
     async def _drive_pipeline_if_deferred(self, workspace: str) -> None:
         """Start the release-time queue drive when the hold turned a start away.
@@ -9316,7 +10669,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         from lightrag.utils_graph import adelete_by_entity
 
-        async with self._admin_write_gate("adelete_by_entity"):
+        async with self._admin_write_gate(
+            "adelete_by_entity", rewrites_neighbour_edges=True
+        ):
             return await adelete_by_entity(
                 self.chunk_entity_relation_graph,
                 self.entities_vdb,
@@ -9494,7 +10849,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         from lightrag.utils_graph import aedit_entity
 
-        async with self._admin_write_gate("aedit_entity"):
+        async with self._admin_write_gate(
+            "aedit_entity", rewrites_neighbour_edges="entity_name" in updated_data
+        ):
             return await aedit_entity(
                 self.chunk_entity_relation_graph,
                 self.entities_vdb,
@@ -9686,7 +11043,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         from lightrag.utils_graph import amerge_entities
 
-        async with self._admin_write_gate("amerge_entities"):
+        async with self._admin_write_gate(
+            "amerge_entities", rewrites_neighbour_edges=True
+        ):
             return await amerge_entities(
                 self.chunk_entity_relation_graph,
                 self.entities_vdb,

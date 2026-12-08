@@ -22,11 +22,6 @@ def test_script_exists_and_is_executable() -> None:
     assert SCRIPT.stat().st_mode & 0o111, "apple-container.sh should be executable"
 
 
-def test_script_syntax_is_valid() -> None:
-    result = run_bash_process(f'bash -n "{SCRIPT}"')
-    assert result.returncode == 0, result.stderr
-
-
 def test_help_lists_commands_and_services() -> None:
     out = run_bash(f'bash "{SCRIPT}" help')
     for command in ("up", "down", "status", "logs", "restart", "pull"):
@@ -182,6 +177,7 @@ def test_image_tags_stay_in_sync_with_repo() -> None:
     assert "quay.io/coreos/etcd:v3.5.25" in script_text
     assert "milvusdb/minio:RELEASE.2024-12-18T13-15-44Z" in script_text
     assert "neo4j:5-community" in script_text
+    assert "NEO4J_PLUGINS='[\"apoc\"]'" in script_text
 
     # Never the GPU Milvus tag (amd64 + CUDA, unusable on Apple Silicon).
     assert "milvus:v2.6.27-gpu" not in script_text

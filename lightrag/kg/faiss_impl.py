@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from lightrag.exceptions import (
     CommitBookkeepingError,
     CorruptStorageSnapshotError,
+    StorageCapabilityError,
     VectorSpaceMismatchError,
 )
 from lightrag.file_atomic import atomic_write, reap_orphan_tmp_files
@@ -1128,41 +1129,20 @@ class FaissVectorDBStorage(BaseVectorStorage):
         ]
 
         if to_embed:
-            contents = [pdoc.record["content"] for _, pdoc in to_embed]
-            batches = [
-                contents[i : i + self._max_batch_size]
-                for i in range(0, len(contents), self._max_batch_size)
-            ]
-            logger.info(
-                f"[{self.workspace}] {self.namespace} flush: embedding "
-                f"{len(to_embed)} vectors in {len(batches)} batch(es) "
-                f"(batch_num={self._max_batch_size})"
+
+            def _store(batch, vectors) -> None:
+                # Normalize once per batch (faiss.normalize_L2 requires 2D), so
+                # a cached vector is already L2-normalized float32.
+                arr = np.array(vectors, dtype=np.float32)
+                faiss.normalize_L2(arr)
+                for i, (_, pdoc) in enumerate(batch):
+                    pdoc.vector = arr[i].copy()
+
+            await self._embed_pending_batches(
+                to_embed,
+                [pdoc.record["content"] for _, pdoc in to_embed],
+                _store,
             )
-            try:
-                embeddings_list = await asyncio.gather(
-                    *[
-                        self.embedding_func(batch, context="document")
-                        for batch in batches
-                    ]
-                )
-            except Exception as e:
-                logger.error(
-                    f"[{self.workspace}] Error embedding pending vector ops "
-                    f"(upserts={len(to_embed)}): {e}"
-                )
-                raise
-            arr = np.concatenate(embeddings_list, axis=0).astype(np.float32)
-            if len(arr) != len(to_embed):
-                # Explicit raise (not a log): a mismatch would mis-pair vectors
-                # with records. Keep pending intact so the next flush retries.
-                raise RuntimeError(
-                    f"[{self.workspace}] embedding is not 1-1 with pending data, "
-                    f"{len(arr)} != {len(to_embed)}"
-                )
-            # Batch in-place normalize once (faiss.normalize_L2 requires 2D).
-            faiss.normalize_L2(arr)
-            for i, (_, pdoc) in enumerate(to_embed):
-                pdoc.vector = arr[i].copy()
 
         # All pending vectors are now non-None and already-normalized float32.
         # Note which existing fids the re-upserted ids occupy (find-all so
@@ -1973,6 +1953,54 @@ class FaissVectorDBStorage(BaseVectorStorage):
                     result_map[str(cid)] = self._format_record(metadata)
 
         return [result_map.get(str(requested_id)) for requested_id in ids]
+
+    async def get_by_ids_strict(self, ids: list[str]) -> list[dict[str, Any] | None]:
+        """Same as ``get_by_ids``: the data is in this process, so no read can
+        fail into a miss. See ``BaseVectorStorage.get_by_ids_strict``."""
+        return await self.get_by_ids(ids)
+
+    async def get_exact_count(self) -> int:
+        """Count the persisted, addressable rows of this namespace.
+
+        Raises :class:`~lightrag.exceptions.StorageCapabilityError` instead of
+        answering while this process holds writes not yet on disk, or when the
+        index and its metadata disagree (slot count, positions, missing or
+        duplicate ids). It counts the snapshot as loaded: a metadata row past
+        the end of the index is dropped at load, holds no vector and is
+        unreadable by every read, so it is not an addressable record.
+        Read-only: nothing is repaired. See *Maintenance
+        consistency capabilities* in ``docs/design/FileBackedSnapshotContract.md``.
+        """
+        async with self._storage_lock:
+            self._reload_index_from_disk_locked()
+            if (
+                self._pending_upserts
+                or self._pending_deletes
+                or self._unsaved_upserts
+                or self._unsaved_deletes
+                or self._index_dirty
+            ):
+                raise StorageCapabilityError("unflushed_writes")
+            index_total = int(self._index.ntotal)
+            metadata_total = len(self._id_to_meta)
+            valid_positions = all(
+                isinstance(fid, int) and 0 <= fid < index_total
+                for fid in self._id_to_meta
+            )
+            record_ids = [meta.get("__id__") for meta in self._id_to_meta.values()]
+            valid_ids = (
+                all(
+                    record_id is not None and str(record_id).strip()
+                    for record_id in record_ids
+                )
+                and len({str(record_id) for record_id in record_ids}) == metadata_total
+            )
+            if index_total != metadata_total or not valid_positions or not valid_ids:
+                raise StorageCapabilityError(
+                    "index_meta_skew: "
+                    f"index_total={index_total}, metadata_total={metadata_total}"
+                )
+            return metadata_total
 
     async def get_vectors_by_ids(self, ids: list[str]) -> dict[str, list[float]]:
         """Get vectors by their IDs (read-your-writes), returning only ID and vector.

@@ -24,7 +24,7 @@ describe('QuerySettings scope notice', () => {
     cleanup()
   })
 
-  test('renders the scope notice as visible text', () => {
+  test('renders the scope notice beside a touch-sized help control, and keeps the mode focus ring', () => {
     renderWithProviders(<QuerySettings />)
 
     const notice = screen.getByText(strings.parametersScopeNotice)
@@ -32,6 +32,26 @@ describe('QuerySettings scope notice', () => {
     // Kept to a single line whatever the translation's length: the panel is
     // 280px wide and the controls below it must not be pushed down.
     expect(notice.className.includes('truncate')).toBe(true)
+
+    // The icon is 12px; on a touch-only device the button IS the tap path, so
+    // the padding that grows the hit box to 24x24 is load-bearing. Asserted as
+    // a class because happy-dom computes no layout.
+    const help = screen.getByRole('button', { name: strings.parametersScopeHelpLabel })
+    expect(help.className.split(/\s+/)).toContain('p-1.5')
+
+    // The mode trigger's only visible keyboard focus indicator is the Select
+    // primitive's focus ring: it must survive the trigger's own className,
+    // and nothing there may zero it out.
+    const trigger = screen.getByRole('combobox', { name: strings.queryMode })
+    const classes = (trigger.getAttribute('class') ?? '').split(/\s+/)
+    expect(classes).toContain('focus:ring-2')
+    expect(classes).toContain('focus:ring-ring')
+    expect(classes).toContain('focus:ring-offset-2')
+    expect(
+      classes.filter((token) =>
+        ['focus:ring-0', 'focus:ring-offset-0', 'focus:outline-0'].includes(token)
+      )
+    ).toEqual([])
   })
 
   /**
@@ -46,32 +66,11 @@ describe('QuerySettings scope notice', () => {
     fireEvent.click(element)
   }
 
-  test('the help control is a touch-sized target, not just the icon', () => {
-    renderWithProviders(<QuerySettings />)
-
-    // The icon is 12px; on a touch-only device the button IS the tap path, so
-    // the padding that grows the hit box to 24x24 is load-bearing. Asserted as
-    // a class because happy-dom computes no layout.
-    const help = screen.getByRole('button', { name: strings.parametersScopeHelpLabel })
-    expect(help.className.split(/\s+/)).toContain('p-1.5')
-  })
-
-  test('tapping the help control reveals the full explanation', async () => {
+  test('tapping the help control reveals the explanation, and tapping again hides it', async () => {
     renderWithProviders(<QuerySettings />)
 
     // Closed to begin with: Radix only mounts the content while open.
     expect(screen.queryAllByText(strings.parametersScopeTooltip)).toHaveLength(0)
-
-    tap(screen.getByRole('button', { name: strings.parametersScopeHelpLabel }))
-    await act(async () => {})
-
-    await waitFor(() => {
-      expect(screen.getAllByText(strings.parametersScopeTooltip).length).toBeGreaterThan(0)
-    })
-  })
-
-  test('tapping the help control again hides it', async () => {
-    renderWithProviders(<QuerySettings />)
 
     const help = screen.getByRole('button', { name: strings.parametersScopeHelpLabel })
     tap(help)

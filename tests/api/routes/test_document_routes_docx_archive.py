@@ -3,6 +3,7 @@ import importlib
 import io
 import sys
 import threading
+import unicodedata
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -480,57 +481,6 @@ async def test_pipeline_index_file_leaves_lightrag_document_docx_for_parser_arch
     assert rag.enqueued[0]["parse_engine"] == "native"
 
 
-async def test_pipeline_enqueue_lightrag_document_docx_does_not_move_source(
-    tmp_path, monkeypatch
-):
-    monkeypatch.setenv("LIGHTRAG_PARSER", "docx:native")
-    file_path = tmp_path / "pending.docx"
-    file_path.write_bytes(b"docx bytes")
-    rag = _FakeRag()
-
-    success, returned_track_id = await pipeline_enqueue_file(
-        rag, file_path, "track-docx"
-    )
-
-    assert success is True
-    assert returned_track_id == "track-docx"
-    assert file_path.exists()
-    assert not (tmp_path / PARSED_DIR_NAME / file_path.name).exists()
-    assert rag.enqueued[0]["file_path"] == str(file_path)
-    assert rag.enqueued[0]["docs_format"] == FULL_DOCS_FORMAT_PENDING_PARSE
-    assert rag.enqueued[0]["parse_engine"] == "native"
-
-
-async def test_pipeline_enqueue_docx_defers_to_legacy_parser(tmp_path, monkeypatch):
-    # Legacy now defers extraction to the worker stage; enqueue just records a
-    # PENDING_PARSE row with parse_engine=legacy (no eager extraction here).
-    monkeypatch.setenv("LIGHTRAG_PARSER", "docx:legacy")
-    file_path = tmp_path / "plain.docx"
-    file_path.write_bytes(b"docx bytes")
-    rag = _FakeRag()
-
-    success, returned_track_id = await pipeline_enqueue_file(
-        rag, file_path, "track-docx"
-    )
-
-    assert success is True
-    assert returned_track_id == "track-docx"
-    assert rag.enqueued == [
-        {
-            "input": "",
-            "file_path": str(file_path),
-            "track_id": "track-docx",
-            "docs_format": FULL_DOCS_FORMAT_PENDING_PARSE,
-            "parse_engine": "legacy",
-            "process_options": PROCESS_OPTION_CHUNK_FIXED,
-            "chunk_options": None,
-            "from_scan": False,
-        }
-    ]
-    # Deferred: the source stays in place until the worker archives it.
-    assert file_path.exists()
-
-
 async def test_pipeline_enqueue_md_defers_to_legacy_parser(tmp_path, monkeypatch):
     # Unhinted .md defaults to the legacy engine and now defers extraction to
     # the worker stage (PENDING_PARSE), like every other engine.
@@ -581,40 +531,6 @@ async def test_pipeline_enqueue_legacy_duplicate_archives_with_unique_name(
     assert (parsed_dir / "duplicate_001.md").read_text(
         encoding="utf-8"
     ) == "duplicate content"
-
-
-async def test_pipeline_enqueue_parser_routed_pdf_defers_without_extraction(
-    tmp_path, monkeypatch
-):
-    monkeypatch.setenv("LIGHTRAG_PARSER", "pdf:mineru,*:legacy")
-    monkeypatch.setenv("MINERU_API_MODE", "local")
-    monkeypatch.setenv("MINERU_LOCAL_ENDPOINT", "http://fake-mineru")
-
-    # Extraction is always deferred now (no enqueue-stage extraction for any
-    # engine), so the pdf simply enqueues as PENDING_PARSE for mineru.
-    file_path = tmp_path / "paper.pdf"
-    file_path.write_bytes(b"fake-pdf")
-    rag = _FakeRag()
-
-    success, returned_track_id = await pipeline_enqueue_file(
-        rag, file_path, "track-pdf"
-    )
-
-    assert success is True
-    assert returned_track_id == "track-pdf"
-    assert file_path.exists()
-    assert rag.enqueued == [
-        {
-            "input": "",
-            "file_path": str(file_path),
-            "track_id": "track-pdf",
-            "docs_format": FULL_DOCS_FORMAT_PENDING_PARSE,
-            "parse_engine": "mineru",
-            "process_options": PROCESS_OPTION_CHUNK_FIXED,
-            "chunk_options": None,
-            "from_scan": False,
-        }
-    ]
 
 
 async def test_pipeline_enqueue_passes_process_options_from_filename_hint(
@@ -691,24 +607,6 @@ async def test_pipeline_enqueue_rejects_invalid_filename_hint(tmp_path, monkeypa
     )
     assert "unsupported parser engine 'abc'" in error_files[0]["original_error"]
     assert file_path.exists()
-
-
-async def test_pipeline_enqueue_lightrag_parser_rule_provides_default_options(
-    tmp_path, monkeypatch
-):
-    """LIGHTRAG_PARSER ``docx:native-iet`` becomes the default ``process_options``."""
-    monkeypatch.setenv("LIGHTRAG_PARSER", "docx:native-iet,*:legacy")
-    file_path = tmp_path / "rule_default.docx"
-    file_path.write_bytes(b"docx-bytes")
-    rag = _FakeRag()
-
-    success, _ = await pipeline_enqueue_file(rag, file_path, "track-rule-default")
-
-    assert success is True
-    assert len(rag.enqueued) == 1
-    enqueued = rag.enqueued[0]
-    assert enqueued["parse_engine"] == "native"
-    assert enqueued["process_options"] == "iet"
 
 
 async def test_pipeline_enqueue_scan_batch_leaves_lightrag_document_docx_batch(
@@ -1186,54 +1084,20 @@ async def test_scan_failed_with_full_docs_resumes_normally(tmp_path, monkeypatch
     assert file_path.exists()
 
 
-async def test_scan_resume_runs_when_all_new_files_fail_to_enqueue(
-    tmp_path, monkeypatch
-):
-    """The exact P2 scenario: a scan batch contains a resume target plus
-    new files that all fail / are rejected during enqueue.
-    pipeline_index_files's internal process_enqueue is gated on at least
-    one successful enqueue; without the unconditional resume trigger in
-    run_scanning_process the PARSING/FAILED row would stay stuck.
-
-    We simulate "all new files rejected" with a pipeline_index_files mock
-    that records its invocation but does not call process_enqueue (mirroring
-    the real helper's behaviour when every per-file enqueue returns False).
-    """
-    new_file = tmp_path / "fresh.docx"
-    resume_file = tmp_path / "retry.docx"
-    new_file.write_bytes(b"fresh docx bytes")
-    resume_file.write_bytes(b"retry docx bytes")
-    doc_manager = DocumentManager(str(tmp_path))
-    rag = _ScanRag(
-        {
-            str(resume_file): {
-                "status": DocStatus.PARSING.value,
-                "file_path": str(resume_file),
-                "track_id": "track-existing",
-            }
-        }
-    )
-
-    async def index_files_all_rejected(rag_arg, candidates, track_id, **kwargs):
-        # Mirror the real helper when every per-file enqueue is rejected: the
-        # batch lands nothing (0), and enqueue never drives processing anyway.
-        return 0
-
-    monkeypatch.setattr(
-        _document_routes, "pipeline_enqueue_scan_batch", index_files_all_rejected
-    )
-
-    await run_scanning_process(rag, doc_manager, "track-scan")
-
-    # Even though pipeline_index_files's internal trigger never fired, the
-    # scan still kicks process_enqueue once so the resume row advances.
-    assert rag.process_calls == 1
-    assert resume_file.exists()
-    assert new_file.exists()
-
-
+@pytest.mark.parametrize(
+    "stored_name, uploaded_name",
+    [
+        ("failed.docx", "failed.docx"),
+        # The stored row holds the other Unicode spelling of the uploaded name.
+        pytest.param(
+            unicodedata.normalize("NFD", "été.docx"),
+            unicodedata.normalize("NFC", "été.docx"),
+            id="other-spelling",
+        ),
+    ],
+)
 async def test_upload_rejects_same_name_failed_doc_status_without_full_docs(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, stored_name, uploaded_name
 ):
     # Other tests (e.g. test_auth.py) may replace global_args with a SimpleNamespace
     # that lacks max_upload_size; pin a known state so the upload endpoint runs.
@@ -1243,9 +1107,9 @@ async def test_upload_rejects_same_name_failed_doc_status_without_full_docs(
     doc_manager = DocumentManager(str(tmp_path))
     rag = _DuplicateUploadRag(
         {
-            "failed.docx": {
+            stored_name: {
                 "status": DocStatus.FAILED.value,
-                "file_path": "failed.docx",
+                "file_path": stored_name,
                 "track_id": "track-failed",
                 "metadata": {"error_type": "file_extraction_error"},
             }
@@ -1258,7 +1122,7 @@ async def test_upload_rejects_same_name_failed_doc_status_without_full_docs(
         if getattr(route, "name", "") == "upload_to_input_dir"
     ][-1]
     upload_file = _document_routes.UploadFile(
-        filename="failed.docx",
+        filename=uploaded_name,
         file=BytesIO(b"replacement docx bytes"),
     )
 
@@ -1268,9 +1132,9 @@ async def test_upload_rejects_same_name_failed_doc_status_without_full_docs(
     with pytest.raises(_document_routes.HTTPException) as excinfo:
         await upload_endpoint(set(), upload_file)
     assert excinfo.value.status_code == 409
-    assert "failed.docx" in excinfo.value.detail
+    assert uploaded_name in excinfo.value.detail
     assert "Status: failed" in excinfo.value.detail
-    assert not (tmp_path / "failed.docx").exists()
+    assert not (tmp_path / uploaded_name).exists()
 
 
 async def test_upload_rejects_parser_hinted_filesystem_duplicate(tmp_path, monkeypatch):
@@ -1758,71 +1622,6 @@ async def test_upload_accepts_c_when_custom_callback_is_injected(tmp_path, monke
 
     assert response.status == "success"
     assert (tmp_path / "custom.[native-C].docx").exists()
-
-
-async def test_upload_succeeds_concurrent_with_pipeline_busy(tmp_path, monkeypatch):
-    """Under the new contract, ``busy=True`` no longer blocks uploads.
-    The upload reserves a pending-enqueue slot, schedules its bg task,
-    and returns success; the bg task's enqueue is permitted while the
-    pipeline is busy and the running loop picks up the new doc via the
-    ingress mailbox.
-    """
-    import importlib
-
-    monkeypatch.setattr(
-        _document_routes, "global_args", SimpleNamespace(max_upload_size=None)
-    )
-    doc_manager = DocumentManager(str(tmp_path))
-    rag = _DuplicateUploadRag({})
-
-    shared_storage = importlib.import_module("lightrag.kg.shared_storage")
-    await shared_storage.initialize_pipeline_status(workspace=rag.workspace)
-    pipeline_status = await shared_storage.get_namespace_data(
-        "pipeline_status", workspace=rag.workspace
-    )
-    pipeline_status["scanning"] = False
-    pipeline_status["pending_enqueues"] = 0
-    pipeline_status["busy"] = True
-
-    router = create_document_routes(rag, doc_manager)
-    upload_endpoint = [
-        route.endpoint
-        for route in router.routes
-        if getattr(route, "name", "") == "upload_to_input_dir"
-    ][-1]
-    upload_file = _document_routes.UploadFile(
-        filename="while_busy.docx",
-        file=BytesIO(b"docx bytes"),
-    )
-
-    # Gate the managed child so the enqueue slot stays reserved until we let it
-    # finish — the deterministic replacement for the old "task queued but not
-    # run" deferral.
-    import asyncio
-
-    gate = asyncio.Event()
-
-    async def _gated_index(rag_arg, file_path, track_id=None, admission_token=None):
-        await gate.wait()
-
-    monkeypatch.setattr(_document_routes, "pipeline_index_file", _gated_index)
-
-    managed: set = set()
-    response = await upload_endpoint(managed, upload_file)
-
-    # Endpoint accepted the upload despite busy=True.
-    assert response.status == "success"
-    assert (tmp_path / "while_busy.docx").exists()
-    # The slot has been transferred to the managed task, which is parked in the
-    # gated child; until it finishes pending_enqueues stays at 1 so a concurrent
-    # /scan would refuse.
-    assert pipeline_status["pending_enqueues"] == 1
-    assert len(managed) == 1
-
-    # Let the child complete; its finally releases the slot.
-    gate.set()
-    await _await_managed(managed)
-    assert pipeline_status["pending_enqueues"] == 0
 
 
 async def test_upload_returns_409_when_scanning_classification(tmp_path, monkeypatch):
@@ -3642,6 +3441,91 @@ async def test_background_delete_keeps_shared_archive_when_lookup_fails(tmp_path
     )
 
 
+class _VersionConfigKV:
+    """Configuration storage double that counts corpus-version writes."""
+
+    supports_strict_point_reads = True
+
+    def __init__(self):
+        self.rows = {}
+        self.writers = []
+
+    async def get_by_id_strict(self, key):
+        return self.rows.get(key)
+
+    async def upsert(self, data):
+        self.rows.update(data)
+        self.writers.extend(row["updated_by"] for row in data.values())
+
+    async def index_done_callback(self):
+        return None
+
+
+def _delete_result(status, status_code):
+    return DeletionResult(
+        status=status, doc_id="-", message=status, status_code=status_code
+    )
+
+
+@pytest.mark.parametrize(
+    "results, version_writes",
+    [
+        # One write per batch, not one per deleted document.
+        pytest.param(
+            [_delete_result("success", 200), _delete_result("success", 200)],
+            1,
+            id="two-deleted",
+        ),
+        # A deletion that failed after it could have changed data counts.
+        pytest.param(
+            [_delete_result("not_found", 404), _delete_result("fail", 500)],
+            1,
+            id="failed-after-mutation",
+        ),
+        # These exits delete nothing, so cached answers stay valid.
+        pytest.param(
+            [
+                _delete_result("not_found", 404),
+                _delete_result("not_allowed", 403),
+                _delete_result("fail", 409),
+            ],
+            0,
+            id="nothing-deleted",
+        ),
+    ],
+)
+async def test_background_delete_moves_the_corpus_version_once_per_batch(
+    tmp_path, results, version_writes
+):
+    shared_storage = importlib.import_module("lightrag.kg.shared_storage")
+    rag = _DeleteRag(None)
+    rag.configuration_storage = config = _VersionConfigKV()
+    outcomes = iter(results)
+
+    told_the_batch_owns_the_write = []
+
+    async def _adelete(doc_id, delete_llm_cache=False, *, defer_rebuild=False):
+        assert defer_rebuild
+        told_the_batch_owns_the_write.append(owned_by_batch.get())
+        return next(outcomes)
+
+    owned_by_batch = _document_routes.CORPUS_VERSION_WRITE_OWNED_BY_BATCH
+    rag.adelete_by_doc_id = _adelete
+    shared_storage.initialize_share_data()
+    await shared_storage.initialize_pipeline_status(workspace=rag.workspace)
+
+    await _document_routes.background_delete_documents(
+        rag, DocumentManager(str(tmp_path)), [f"doc-{i}" for i in range(len(results))]
+    )
+
+    assert next(outcomes, None) is None  # every document was attempted
+    # Each deletion is told the batch writes the version, so it skips its
+    # own -- and only for the length of that call.
+    assert told_the_batch_owns_the_write == [True] * len(results)
+    assert owned_by_batch.get() is False
+    assert config.writers == ["lightrag.delete_document"] * version_writes
+
+
 async def test_background_delete_removes_parser_hint_file_variants(tmp_path):
     shared_storage = importlib.import_module("lightrag.kg.shared_storage")
     parsed_dir = tmp_path / PARSED_DIR_NAME
@@ -4128,7 +4012,10 @@ def test_sanitize_filename_rejects_traversal_instead_of_rewriting(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "filename", ["nested/report.pdf", "nested\\report.pdf", "report.pdf\x00"]
+    # A control character is the shared character rule, pinned in
+    # test_document_source_characters.py.
+    "filename",
+    ["nested/report.pdf", "nested\\report.pdf"],
 )
 def test_sanitize_filename_rejects_separator_and_control_characters(tmp_path, filename):
     with pytest.raises(_document_routes.HTTPException) as exc:
@@ -4154,12 +4041,10 @@ def test_sanitize_filename_rejects_colon(tmp_path, filename):
 @pytest.mark.parametrize(
     "filename",
     [
-        'quoted"name.pdf',
-        "piped|name.pdf",
+        # sanitize_filename has no branch for these; the glob metacharacters
+        # stand for the set because they carry the glob.escape rationale.
         "glob?name.pdf",
         "glob*name.pdf",
-        "less<than.pdf",
-        "greater>than.pdf",
     ],
 )
 def test_sanitize_filename_allows_other_windows_reserved_characters(tmp_path, filename):

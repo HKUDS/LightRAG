@@ -320,6 +320,7 @@ native 直接解析 OOXML，能识别以下结构并写入对应 sidecar（sidec
 - 嵌入图片导出到 `blocks.jsonl` 同级的 `<base>.blocks.assets/` 目录，支持 `png` `jpeg` `gif` `bmp` `tiff` `webp` `emf` `wmf`。
 - **SVG 图片**：Word 在保存 SVG 时会同时存矢量 `.svg` 与一张 PNG 位图回退，native docx 落盘的是这张 **PNG 回退**（读取 `<a:blip>` 的 `r:embed`，指向 PNG），不导出 SVG 矢量原图。对下游 VLM 消费而言 PNG 通常已足够，无需再做栅格化。（注意这与下文 md 路径「SVG 经 cairosvg 栅格化」是不同实现：docx 直接取 Word 已生成的 PNG。）
 - **VML / OLE 对象**（旧版 Word 图片、Visio 图、公式编辑器预览等）：通过 `v:imagedata` 导出其渲染预览，常见为 EMF/WMF，落入同一 assets 目录；若关系标记为外部链接（`TargetMode="External"`），只记录 URL 不导出字节。**注意：EMF/WMF（及 Visio 等 OLE 对象的预览）目前只能"提取落盘"，无法进入多模态分析**——下游 VLM 图像分析只接受栅格格式 `png` / `jpg` / `jpeg` / `gif` / `webp`，其余格式（EMF/WMF/SVG 等）会被静默跳过（标记 `skipped`，不报错、不影响整篇文档）。例外是**公式**：它以 LaTeX 文本而非图片存储，走文本（EXTRACT）角色分析而非 VLM，因此能被正常处理。
+- **文本框与形状**：形状只有在包含图片时（图片本身，或以图片填充的形状）才产生图片占位符。**文本框或形状内输入的文字不会被抽取**（带文字的形状、用 Word 形状绘制的流程图、艺术字、侧栏），`legacy` 同样跳过：文本框浮于页面之上，其文字在阅读顺序中的位置无法从文档中确定。对于流程图等用文本框排版的内容，请将文档转换为 PDF 后用 `mineru` 解析，它读取的是渲染后的页面。
 
 #### docx 段落溯源（paraId）提示
 
@@ -335,7 +336,7 @@ native docx 会采集 Word 2013+ 写入的 `w14:paraId` 作为段落级溯源锚
 
 `native` 引擎除 `docx` 外还支持 Markdown：
 
-- `md`：按标题（ATX `#`）分块，识别 md 原生竖线表格（含表头）、HTML `<table>`（含 `<thead>`，保留 colspan/rowspan）、段落级公式（以 `$$` 开头并以 `$$` 结束的段落；行内 `$...$` 不识别）、内嵌图片（base64 data URL）。代码围栏（```` ``` ````）内的内容原样保留，不参与识别。与 `docx` 一样，`md` 默认仍走 `legacy`，需用 `LIGHTRAG_PARSER=md:native` 或文件名 `[native]` hint 选择 native。
+- `md`：按标题（ATX `#`）分块，识别 md 原生竖线表格（含表头）、HTML `<table>`（含 `<thead>`，保留 colspan/rowspan）、段落级公式（以 `$$` 开头并以 `$$` 结束的段落；行内 `$...$` 不识别）、内嵌图片（base64 data URL）。代码围栏（```` ``` ````）内的内容原样保留，不参与识别；文件开头的 YAML front matter（`---` 行之间）同样原样保留在 Preface 块开头。与 `docx` 一样，`md` 默认仍走 `legacy`，需用 `LIGHTRAG_PARSER=md:native` 或文件名 `[native]` hint 选择 native。
 - `textpack`：TextBundle 规范的 zip 包（md 正文 + 资源目录，约定为 `assets/`，Bear / Ulysses 等导出格式）。只有 `native` 支持该后缀，因此无需 hint/规则即自动路由到 native。
   - **包内结构要求**（正文按扩展名定位，不要求固定叫 `text.markdown`，方便用任意 zip 工具自行打包）：
     - 正文文件名任意，扩展名为 `.md` 或 `.markdown` 即可。
@@ -345,17 +346,18 @@ native docx 会采集 Word 2013+ 写入的 `w14:paraId` 作为段落级溯源锚
     - 正文所在目录即资源解析的"包根"（`bundle_root`）。
   - 包内以相对路径（文件引用）内嵌的图片按相对包根目录解析，**允许放在包内任意子目录**（不限于 `assets/`），但禁止目录穿越（`..`、绝对路径、越出包根的引用会被记 warning 跳过）；解析出的字节须通过图片 magic bytes 校验，否则跳过。独立 `.md`（非 textpack）中的相对路径图片不解析（记 warning 跳过）。
 - SVG 图片（base64 / textpack 包内文件 / 在线下载）会先经 cairosvg 栅格化为 PNG 再写入 sidecar；cairosvg 不可用或渲染失败时跳过该图（记 warning）。**系统依赖**：`cairosvg` 是对 cairo 的 cffi 绑定——`pip install cairosvg`（随 `api` extra 安装）总能成功，但只有宿主机同时装了原生的 `libcairo` 共享库，栅格化才真正能跑（Debian/Ubuntu 用 `sudo apt-get install libcairo2`，RHEL/Fedora 用 `sudo dnf install cairo`，macOS 用 `brew install cairo`，Windows 需安装内含 `libcairo-2.dll` 的 GTK3 运行时）——`pip`/`uv` 装不了系统库，所以除官方 Docker 镜像外这一步永远不会自动完成。服务器会在启动时探测栅格化能力，缺失时记一条 warning，避免这个缺口一直藏到某篇文档处理时才被发现。
+  - 渲染在带硬性上限的子进程中进行，因为声明的画布尺寸无法反映其背后的渲染工作量（嵌套 `<use>` 引用会成倍放大）：单张 SVG 的 CPU 时间（`NATIVE_MD_IMAGE_SVG_MAX_CPU_SECONDS`，默认 5 秒）、单文档全部 SVG 的 CPU 总时间（`NATIVE_MD_IMAGE_SVG_TOTAL_CPU_SECONDS`，默认 60 秒）以及内存（`NATIVE_MD_IMAGE_SVG_MAX_MEMORY_MB`，默认 1024）。超出上限的 SVG 会被跳过并记录解析告警（`images_svg_budget_exceeded`），文档本身仍然成功。机制与已接受的局限见 [SvgRasterizationBudget.md](design/SvgRasterizationBudget.md)。
 - 外部 URL 图片（`![](http://...)`）**默认下载并内嵌**（`NATIVE_MD_IMAGE_DOWNLOAD_ENABLED` 默认 `true`）；无论下载成功与否都会生成 drawing（成功内嵌资源，失败回退为外链）。下载默认仅允许可全球路由的公网 IP（DNS 解析结果与每一跳重定向目标都校验，且 socket 直连已校验 IP 以防 DNS rebinding，忽略环境 `HTTP(S)_PROXY`），私网 / 环回 / 链路本地 / 保留 / CGNAT（`100.64.0.0/10`）等一律拒绝；如需放行特定内网段，用 `NATIVE_MD_IMAGE_ALLOWED_NON_PUBLIC_CIDRS` 配置 CIDR 白名单。若设为 `false`，外链图片整个丢弃（不生成对应 drawing，故仅含外链图片的文档不会生成 `drawings.json`）。
   - 下载还受**每文档**（而不只是每图片）预算约束：单文档保留的图片总字节数（`NATIVE_MD_IMAGE_MAX_TOTAL_BYTES`）、含重定向跳转在内的远程获取尝试数（`NATIVE_MD_IMAGE_MAX_REQUESTS`）、以及覆盖全部下载的墙钟总预算（`NATIVE_MD_IMAGE_DOWNLOAD_TOTAL_TIMEOUT`）。超预算的远程图片降级为外链并记录解析告警，不会让文档失败；每个请求都有真实的墙钟截止时间（`NATIVE_MD_IMAGE_DOWNLOAD_TIMEOUT`），慢速滴流的对端无法将其无限重置。进行中的下载可被 `POST /documents/cancel_pipeline` 中断。
 
 #### 环境变量
 
-native 的所有 `NATIVE_*` 环境变量与 `.native_raw/` 缓存目录**仅作用于 markdown / textpack 引擎的外链图片下载**；**docx 路径不读取任何 `NATIVE_*` 变量**。最常用的两个：
+native 的所有 `NATIVE_*` 环境变量与 `.native_raw/` 缓存目录**仅作用于 markdown / textpack 引擎的图片处理（下载与 SVG 渲染）**；**docx 路径不读取任何 `NATIVE_*` 变量**。最常用的两个：
 
 - `LIGHTRAG_FORCE_REPARSE_NATIVE`（默认 `false`）：强制丢弃 `.native_raw/` 缓存、重新联网下载外链图片。
 - `NATIVE_MD_IMAGE_DOWNLOAD_ENABLED`（默认 `true`）：外链图片下载总开关，设为 `false` 时丢弃所有外链图片。
 
-其余下载/大小/预算/SSRF 相关变量（`NATIVE_MD_IMAGE_DOWNLOAD_TIMEOUT` / `NATIVE_MD_IMAGE_DOWNLOAD_REQUIRED` / `NATIVE_MD_IMAGE_MAX_BYTES` / `NATIVE_MD_IMAGE_MAX_SVG_PIXELS` / `NATIVE_MD_IMAGE_MAX_TOTAL_BYTES` / `NATIVE_MD_IMAGE_MAX_REQUESTS` / `NATIVE_MD_IMAGE_DOWNLOAD_TOTAL_TIMEOUT` / `NATIVE_MD_IMAGE_ALLOWED_NON_PUBLIC_CIDRS`）含义与默认值见仓库根目录 [env.example](https://github.com/HKUDS/LightRAG/blob/main/env.example)。
+其余下载/大小/预算/SSRF 相关变量（`NATIVE_MD_IMAGE_DOWNLOAD_TIMEOUT` / `NATIVE_MD_IMAGE_DOWNLOAD_REQUIRED` / `NATIVE_MD_IMAGE_MAX_BYTES` / `NATIVE_MD_IMAGE_MAX_SVG_PIXELS` / `NATIVE_MD_IMAGE_SVG_MAX_CPU_SECONDS` / `NATIVE_MD_IMAGE_SVG_TOTAL_CPU_SECONDS` / `NATIVE_MD_IMAGE_SVG_MAX_MEMORY_MB` / `NATIVE_MD_IMAGE_MAX_TOTAL_BYTES` / `NATIVE_MD_IMAGE_MAX_REQUESTS` / `NATIVE_MD_IMAGE_DOWNLOAD_TOTAL_TIMEOUT` / `NATIVE_MD_IMAGE_ALLOWED_NON_PUBLIC_CIDRS`）含义与默认值见仓库根目录 [env.example](https://github.com/HKUDS/LightRAG/blob/main/env.example)。
 
 下载的外链图片缓存到 `<文件>.native_raw/`（与 `.parsed/` 同级，类比 `.mineru_raw`/`.docling_raw`），重新解析同一未改动文件时直接复用、不再联网；源文件内容或上述大小 / SVG 像素 / CIDR 配置变化时缓存自动失效。删除文档（删除弹窗勾选「同时删除文件」）时该缓存目录会与 `.parsed/` 一并清理。
 
@@ -624,6 +626,8 @@ chunker(tokenizer, content, chunk_token_size, **strategy_kwargs)   (分块时按
 
 #### F —— 定长
 
+窗口在原文的字符边界处切分（与嵌入前硬切分使用同一个 `Tokenizer.split_by_token_limit`），因此窗口永远不会切断多字节字符，chunk 内容始终是它所来自的原文。chunk 的 `tokens` 统计的是存储下来的、去掉首尾空白后的内容；由于 BPE 把空格归入其后的词，开头空格被去掉的窗口可能比 `chunk_token_size` 多出一两个 token。
+
 - **`CHUNK_F_SIZE`** —— 未设，int。
   F 自己的 `chunk_token_size`，高于顶层兜底（`CHUNK_SIZE` 与 SDK 路径的 `LightRAG(chunk_token_size=…)`）。未设时 F 沿用顶层解析结果。
 - **`CHUNK_F_OVERLAP_SIZE`** —— 未设，int。
@@ -675,9 +679,9 @@ chunker(tokenizer, content, chunk_token_size, **strategy_kwargs)   (分块时按
 
 上游 `SemanticChunker` 会把**整篇文档**放进一次调用——每个句子滑窗一条，因此单请求条目数 = 全文句数，总 token 约为 `(2 × CHUNK_V_BUFFER_SIZE + 1) × 全文`。没有任何 provider 绑定会在内部切分这个列表，所以由 V 自己收口：
 
-- **单请求条目数**上限为 `EMBEDDING_BATCH_NUM`。设为 `0` 或负数等于主动放弃这个上界。
+- **单请求条目数**上限为 `EMBEDDING_BATCH_NUM`。其值必须不小于 `1`：它同时也是向量库写入的批大小，设为 `0` 或负数会在启动时被拒绝。
 - **同时在途的请求数**上限为 `EMBEDDING_FUNC_MAX_ASYNC`。这个上界的作用域是**单次分块调用**，不是整个部署——跨实例并发仍由既有的 Embedding 限流器负责。任一批失败后不再发起新批。
-- **单条滑窗的 token 长度**按 Embedding 函数声明的 `max_token_size` **尽力**截断。在 API server 路径下，该值优先取 `EMBEDDING_TOKEN_LIMIT`，未设置时则取 binding 自带的默认值——所有内置 binding 都声明了这个值（openai / azure_openai / ollama / jina / bedrock / lollms 为 `8192`，voyageai 为 `32000`，gemini 为 `2048`），因此不设 `EMBEDDING_TOKEN_LIMIT` **并不会**把预算交给 `CHUNK_V_SIZE`。只有当 `EmbeddingFunc` 自身未声明上限（`max_token_size=None` 或 `0`，仅直接调用 SDK 的场景可达）时，才回退到生效的 `CHUNK_V_SIZE`。"尽力"是字面意思：截断用的是 LightRAG 的通用 tokenizer，不保证等于 Embedding 模型的 tokenizer；而 provider 还可能在此之后改写输入（OpenAI 绑定会先拼接 document prefix，再执行自己的截断）。所以 `EMBEDDING_BATCH_NUM × 上限` 只是 LightRAG tokenizer 下的逻辑上界，**不是**对服务端实际收到多少 token 的承诺；provider 自身的原生截断（若有）独立生效。
+- **单条滑窗的 token 长度**按 Embedding 函数声明的 `max_token_size` **尽力**截断。在 API server 路径下，该值优先取 `EMBEDDING_TOKEN_LIMIT`，未设置时则取 binding 自带的默认值——所有内置 binding 都声明了这个值（openai / azure_openai / ollama / jina / bedrock / lollms 为 `8192`，voyageai 为 `32000`，gemini 为 `2048`），因此不设 `EMBEDDING_TOKEN_LIMIT` **并不会**把预算交给 `CHUNK_V_SIZE`。只有当 `EmbeddingFunc` 自身未声明上限（`max_token_size=None` 或 `0`，仅直接调用 SDK 的场景可达）时，才回退到生效的 `CHUNK_V_SIZE`。"尽力"是字面意思：配置了 `EMBEDDING_TOKENIZER` 时截断按该 Embedding 分词器计数（见 [Embedding 分词器](./LightRAG-API-Server-zh.md#embedding-分词器)），否则用通用 tokenizer，不保证等于 Embedding 模型的 tokenizer；而 provider 还可能在此之后改写输入（OpenAI 绑定会先拼接 document prefix，再执行自己的截断）。所以 `EMBEDDING_BATCH_NUM × 上限` 只是 LightRAG tokenizer 下的逻辑上界，**不是**对服务端实际收到多少 token 的承诺；provider 自身的原生截断（若有）独立生效。
 
 这里的截断不会丢失 chunk 内容：V 输出的分块是原文 span，超预算的滑窗只会让它参与的那一处边界距离判定降级。每篇文档最多一条聚合警告，报告有多少滑窗被截断。
 
@@ -777,7 +781,7 @@ selector → 子字典映射：F → `fixed_token`，R → `recursive_character`
 | `source_path` | 入队时提供的原始路径（仅当含目录分隔符或绝对路径时才写入），供 `native` / `mineru` / `docling` 解析器定位真实文件位置。 |
 | `parse_format` | 内容格式：`pending_parse`, `raw`, `lightrag`。 |
 | `content` | `raw` 时保存抽取文本；`pending_parse` 时为空字符串；`lightrag` 时存储以 `{{LRdoc}}` 开头的**完整合并文本**（拼接 `.blocks.jsonl` 中所有 `type=="content"` 行的 body 段），解析阶段的 reuse handler（`ReuseParser`）会剥离前缀后再交给 chunking_func，与 `raw` 走完全相同的代码路径。 |
-| `content_hash` | 内容 MD5，用于跨文件名查重。`parse_format=raw` 取 `sanitize_text_for_encoding` 后文本的 hash；`parse_format=lightrag` 取 `*.blocks.jsonl` 文件 hash；`parse_format=pending_parse` 不写入，待抽取完成后补上。 |
+| `content_hash` | 跨文件名查重使用的内容指纹，计算规则见 §7.1。 |
 | `lightrag_document_path` | `parse_format=lightrag` 时保存结构化 LightRAG Document 的路径；新记录优先保存为相对 `INPUT_DIR` 的路径，例如 `__parsed__/report.docx.parsed/report.blocks.jsonl`。注意路径中的子目录与 blocks 文件名都使用规范化 basename（不含 hint）。 |
 | `parse_engine` | 实际完成抽取的引擎：`legacy`, `native`, `mineru`, `docling`。对于待抽取文件，也可暂存目标引擎。 |
 | `process_options` | 入队时记录的原始处理选项串（不含引擎名和分隔 `-`），例如 `"iet"`、`"R!"`、`"C"`、`""`。下游各阶段以此字段为权威源，决定是否启用图像/表格/公式分析（`i/t/e`）、是否禁止知识图谱构建（`!`）以及分块方式（`F/R/V/P/C`）。空字符串等价于全部默认值。 |
@@ -872,15 +876,21 @@ __parsed__/<base>.docling_raw/
 
 ### 7.1 两条查重规则
 
-**规则一：文件名重复。** 只比对文件名本身（不含目录，也不含 workspace 路径），因此 `/data/a.pdf`、`inputs/a.pdf` 和 `a.pdf` 是同一个名字。比对前会先剥掉能识别的 `[引擎-选项]` hint，所以 `abc.docx`、`abc.[native].docx`、`abc.[native-iet].docx` 互相视为同名；无法识别的 hint 不剥离，`abc.[draft].docx` 仍是另一个名字。只要 `doc_status` 里已有同名记录，**无论它处于 `PENDING`、`PARSING`、`ANALYZING`、`PROCESSING`、`FAILED` 还是 `PROCESSED`**，本次都算重复。
+**规则一：文件名重复。** 只比对文件名本身（不含目录，也不含 workspace 路径），因此 `/data/a.pdf`、`inputs/a.pdf` 和 `a.pdf` 是同一个名字。比对前会先剥掉能识别的 `[引擎-选项]` hint，所以 `abc.docx`、`abc.[native].docx`、`abc.[native-iet].docx` 互相视为同名；无法识别的 hint 不剥离，`abc.[draft].docx` 仍是另一个名字。名字的两种 Unicode 写法，即预组合（NFC）和分解（NFD，macOS 客户端常发送这种）也视为同名：任一写法的 `école.txt` 都与另一种写法存储的记录重复。记录保留到达时的写法，与传入写法完全相同的记录优先匹配；已经存在的、只在写法上不同的两条记录保持原样。只要 `doc_status` 里已有同名记录，**无论它处于 `PENDING`、`PARSING`、`ANALYZING`、`PROCESSING`、`FAILED` 还是 `PROCESSED`**，本次都算重复。
 
-**规则二：内容重复。** 比对的是**抽取之后的正文**，不是原始文件的字节。所以换个文件名、甚至换成另一种格式，只要抽出来的内容一致就算重复。取值口径按内容格式区分：
+**规则二：内容重复。** 比对的是**抽取之后的正文**，不是原始文件的字节；使用 sidecar 的文档还会比对正文引用的本地图片。所以换个文件名、甚至换成另一种格式，只要抽出来的内容一致就算重复。取值口径按内容格式区分：
 
 | `parse_format` | 内容 hash 取自 |
 | --- | --- |
-| `raw` | 编码规范化之后的正文文本 MD5 |
-| `lightrag` | sidecar 中 `*.blocks.jsonl` 文件的 MD5（相对路径按 `INPUT_DIR` 解析） |
+| `raw` | 对清理控制字符和代理码位后的归一化正文计算 MD5，保留 HTML 转义。直接插入文本时还会去除首尾空白。 |
+| `lightrag` | 没有引用本地图片时，取归一化正文的 MD5。有本地图片时，对版本标记、正文摘要和按 drawing ID 顺序排列的 sidecar 图片文件摘要计算 SHA-256。 |
 | `pending_parse` | 暂不计算，等真正解析完成后补上（避免按空内容误判） |
+
+原生 DOCX 解析因字节上限或读取失败而跳过嵌入图片时，流水线记录 `incomplete:<doc_id>`，跳过本次跨文件名内容查重。同名检查仍然生效。
+
+原生 DOCX 表格单元格中的图片不是 sidecar drawing，其字节不参与指纹；表格正文保留的资源路径仍带有文档名。因此这类文档换名后不会被判为重复，副本会再次入库，而不是被拒绝。同理，MinerU 或 Docling 未交付的图片没有本地文件，只以占位文本参与指纹。
+
+历史含图文档在重新解析前仍使用旧的纯正文指纹。因此升级后，以新文件名提交的完全相同的文档可能再次入库一次。
 
 这也决定了内容查重发生在什么时候：`legacy` 在本地抽完文本、入队时就能判；`native` / `mineru` / `docling` 要等解析真正完成才判，此时本次记录会**停在建库之前**——不分块、不抽实体、不写图谱，并删掉本次临时写入的 `full_docs`。
 
@@ -912,7 +922,7 @@ __parsed__/<base>.docling_raw/
 - **想用新内容替换同名文档**：先删除（`POST /documents/delete_document`，或 WebUI 文档列表里的删除对话框），再上传。上传永远不会覆盖已有记录。
 - **想清掉重复记录**：`dup-*` 记录、以及解析后被就地改成 `FAILED` 的那条原记录，都是**惰性记录**——没有正文内容，`/documents/scan` 与 `/documents/reprocess_failed` 都会跳过它们，既不会重跑，也不会再失败一次。要清掉只能显式删除；留着不管也不影响检索。
 - **只是想换引擎或换处理选项重跑同一份文件**：查重不是障碍，被冻结的配置才是——见 [§8.3](#83-出错后如何重试) 与 [§9.3](#93-分支-b已抽取)，这种情况必须删除后重新上传。
-- **`filename_conflict`（一名多记录）**：用 `GET /documents/source_conflicts` 列出冲突，`POST /documents/source_conflicts/repair` 指定要保留的 `primary_doc_id`（默认 dry-run，拿到 `candidate_count` / `fingerprint` 后回填提交；候选集有变动则返回 409），或离线执行 `python -m lightrag.tools.source_conflict_repair`。修好之后再扫描。
+- **`filename_conflict`（一名多记录）**：用 `GET /documents/source_conflicts` 列出冲突，`POST /documents/source_conflicts/repair` 指定要保留的 `primary_doc_id`（默认 dry-run，拿到 `candidate_count` / `fingerprint` 后回填提交；候选集有变动则返回 409），或离线执行 `python -m lightrag.tools.source_conflict_repair`。修好之后再扫描。如果没有记录以传入写法存储这个名字，却有两条记录以它的另外两种写法存储，本次会被拒绝为 `filename_conflict`，但上述工具按存储写法精确匹配，不会列出它们：请直接按 doc id 删除不需要的那条记录。
 
 ### 7.4 目录扫描的特殊处理
 
@@ -948,7 +958,7 @@ __parsed__/<base>.docling_raw/
 
 - **长批次处理期间可以继续上传，不用等。** 这是最常被误解的一点：文档处理本身**不**阻塞上传。新文档写完记录后由运行中的流水线自动接手——可能被并进当前批次，也可能在批次边界被接上，两种都不需要你做任何额外操作。
 - **扫描、删除、清空需要流水线空闲。** 扫描要一边读库一边决定每个磁盘文件的去向（[§7.4](#74-目录扫描的特殊处理)），删除和清空会直接拆掉存储，这两类都不能和并发写入交错。被拒时 `/documents/scan` 返回 HTTP 200 但 `status="scanning_skipped_pipeline_busy"`，删除 / 清空返回 `status="busy"`——都不是报错，等空闲后重试即可。
-- **查询不受流水线准入约束，但清空 / 删除期间不保证结果。** 查询接口不检查流水线状态，所以不会像上传那样被 409 拒绝；但 `/documents/clear` 会用 `asyncio.gather` 并发 drop 文本分块、实体 / 关系 / chunk 向量、知识图谱、`full_docs` 与 `doc_status` 等十余个存储，而查询既不持有一致性快照，也不会等它结束——中途发起的查询可能拿到空结果、部分结果或存储报错。"请求会被受理"和"能返回一致结果"是两回事：破坏性操作期间应当等它跑完再查。
+- **查询不受流水线准入约束，但清空 / 删除期间不保证结果。** 查询接口不检查流水线状态，所以不会像上传那样被 409 拒绝；但 `DELETE /documents` 会用 `asyncio.gather` 并发 drop 文本分块、实体 / 关系 / chunk 向量、知识图谱、`full_docs` 与 `doc_status` 等十余个存储，而查询既不持有一致性快照，也不会等它结束——中途发起的查询可能拿到空结果、部分结果或存储报错。"请求会被受理"和"能返回一致结果"是两回事：破坏性操作期间应当等它跑完再查。
 - **上传被拒时按报错文案定位原因**，三种 409 各自对应一种状态：
   - `Document scan is classifying files. …` —— 扫描正在分类阶段。
   - `Pipeline is clearing or deleting documents. …` —— 正在清空或删除文档。
@@ -1051,7 +1061,7 @@ POST /documents/recovery/force_reset
 |---|---|
 | `manual_drain_blocked` | `POST /documents/recovery/force_reset`，然后 `POST /documents/scan` —— scan 会回滚未完成的操作**并且**自己执行 `FAILED` 重置，无需再单独调重试。 |
 | `manual_drain_stalled` | `POST /documents/recovery/force_reset`，然后排查 `recovery_message` 中列出的文档——它们卡住的原因这个栅栏无法给出。处理完后重新调 `POST /documents/reprocess_failed`。 |
-| `manual_drain_enqueue_stalled` | `POST /documents/recovery/force_reset`，然后重新调 `POST /documents/reprocess_failed`。这一种栅栏下 `force_reset` 会**连同卡住的预约一起清掉**——它们本身就是阻塞源，只清栅栏的话 `/documents/scan` 与 `/documents/clear` 仍被拒，重发的重试也会再次触发栅栏。响应里的 `dropped_enqueue_reservations` 给出清掉的数量，`retained_enqueue_reservations` 给出有意保留的数量——source-conflict 修复的守卫永远不清，该值非零意味着工作区仍对 scan/clear 关闭，直到持有者结束或其进程被重启；`recovery_message` 给出按种类分的阻塞源数量与对应的处置办法，**不含**任何预约 token 与属主进程号（它们不出进程；要重启真正卡死的 worker，进程号在**服务端日志**里）。若阻塞源里有修复守卫，消息会点明并要求先等它结束或重启其属主，而不是立刻重发重试——那只会让排空再卡一轮。若持有者其实活着只是慢，栅栏本身不会作废它——已准入的入队仍允许落盘；但在这次重置**之后**才返回的持有者预约已被清掉，可能在客户端已收到 200 之后被拒：`/upload` 会被下一次 `/documents/scan` 捞回，`/documents/text` 与 `/documents/texts` 必须重发。因此晚一点再 force_reset 不吃亏，还可能保住一份内容。 |
+| `manual_drain_enqueue_stalled` | `POST /documents/recovery/force_reset`，然后重新调 `POST /documents/reprocess_failed`。这一种栅栏下 `force_reset` 会**连同卡住的预约一起清掉**——它们本身就是阻塞源，只清栅栏的话 `/documents/scan` 与 `DELETE /documents` 仍被拒，重发的重试也会再次触发栅栏。响应里的 `dropped_enqueue_reservations` 给出清掉的数量，`retained_enqueue_reservations` 给出有意保留的数量——source-conflict 修复的守卫永远不清，该值非零意味着工作区仍对 scan/clear 关闭，直到持有者结束或其进程被重启；`recovery_message` 给出按种类分的阻塞源数量与对应的处置办法，**不含**任何预约 token 与属主进程号（它们不出进程；要重启真正卡死的 worker，进程号在**服务端日志**里）。若阻塞源里有修复守卫，消息会点明并要求先等它结束或重启其属主，而不是立刻重发重试——那只会让排空再卡一轮。若持有者其实活着只是慢，栅栏本身不会作废它——已准入的入队仍允许落盘；但在这次重置**之后**才返回的持有者预约已被清掉，可能在客户端已收到 200 之后被拒：`/upload` 会被下一次 `/documents/scan` 捞回，`/documents/text` 与 `/documents/texts` 必须重发。因此晚一点再 force_reset 不吃亏，还可能保住一份内容。 |
 | worker 死于 `custom_chunks` / `delete` / `clear` 途中 | 不要直接 `force_reset`——按下面「半提交存储怎么修」处理。 |
 
 **能不能直接重启服务了事？** 判断标准只有一条——**堵塞源在内存里还是在存储里**。重启清掉的只有运行时协调状态（`pipeline_status` 里的栅栏与 owner 记录、ingress 里排队的手动重试请求，都不持久化），写进 `doc_status` / `full_docs` / 存储的东西一样都清不掉。
@@ -1077,7 +1087,7 @@ POST /documents/recovery/force_reset
 
 | 工具 | 真相源与修复对象 | 修不了 | 成本 |
 | --- | --- | --- | --- |
-| `python -m lightrag.tools.kg_integrity_repair` | 沿 graph → chunk `source_id` → `text_chunks` → `full_doc_id` 反查，重建缺失或不可用的 `full_entities` / `full_relations` 锚点行；也能给确实什么都不拥有的文档写空锚点行 | 图↔向量漂移、`doc_status` / `full_docs` 自身、custom-chunk 日志、栅栏本身 | 不调 LLM / embedder，近乎免费 |
+| `python -m lightrag.tools.kg_integrity_repair` | 沿 graph → chunk 归属（`entity_chunks` / `relation_chunks` ∪ 被截断的 `source_id`）→ `text_chunks` → `full_doc_id` 反查，重建缺失或不可用的 `full_entities` / `full_relations` 锚点行；也能给确实什么都不拥有的文档写空锚点行 | 图↔向量漂移、`doc_status` / `full_docs` 自身、custom-chunk 日志、栅栏本身 | 不调 LLM / embedder，近乎免费 |
 | `lightrag-rebuild-vdb` | drop 后按图重建 `entities_vdb` / `relationships_vdb`、按 `text_chunks` 重建 `chunks_vdb`；能清掉反向孤儿（向量里有、图里没有），这是增量修复做不到的 | 锚点行、`doc_status`、图本身的正确性、栅栏本身 | 全量重新嵌入，真金白银 |
 
 两个顺序陷阱，弄反了会把可修复的数据变成不可修复的：
@@ -1145,6 +1155,7 @@ PENDING ─►├─ parse_queues["mineru"]  ─► [mineru 池  × N2] ─┼�
 | `MAX_UPLOAD_SIZE` | `104857600`（100 MB） | `413` —— 单个上传文件过大 |
 | `MAX_REQUEST_BODY_BYTES` | `1048576`（1 MiB） | `413` —— 原始请求体过大。作用于**所有**路由且分档：普通路由取该值，`/documents/text` 与 `/documents/texts` 在**未设置该变量时**取内置 50 MiB，`/documents/upload` 由 `MAX_UPLOAD_SIZE` + 1 MiB 派生。显式配置任意正值（含 1 MiB 默认值）会让它统一作用于所有非上传路由。设为 `0` 则全部关闭 |
 | `MAX_TEXTS_PER_REQUEST` | `0`（关闭） | `413` —— 单次 `/documents/texts` 携带的文本条数过多 |
+| `MAX_DOCUMENT_TEXT_BYTES` | `5242880`（5 MiB） | `/documents/text(s)` 返回 `413`；其他路径（上传、扫描、`ainsert`）在分块前把文档标记为 `FAILED` —— 解析后的文本过大。按文本的 UTF-8 字节数计，而非文件大小。`0` 关闭 |
 | `MAX_PENDING_DOCUMENTS` | `0`（关闭） | `429` —— 处于 PENDING / PARSING / ANALYZING / PROCESSING 的文档已过多 |
 
 它们的完整语义（含 `MAX_UPLOAD_SIZE` 与反向代理自身请求体上限的关系）见 [LightRAG Server](./LightRAG-API-Server-zh.md)。
@@ -1332,6 +1343,6 @@ per-file 个性化的典型场景：管理 UI 单独配置某个文件的 separa
 | 解析缓存 | `LIGHTRAG_FORCE_REPARSE_{NATIVE,MINERU,DOCLING}`、`{MINERU,DOCLING}_ENGINE_VERSION` | §3.7、§6.3 |
 | 目录 | `INPUT_DIR`、`WORKING_DIR`、`SCAN_SPOOL_DIR` | §6、§7.4 |
 | 并发 | `MAX_PARALLEL_*`、`QUEUE_SIZE_*` | §8.6 |
-| 准入与限制 | `MAX_UPLOAD_SIZE`、`MAX_REQUEST_BODY_BYTES`、`MAX_TEXTS_PER_REQUEST`、`MAX_PENDING_DOCUMENTS`、`PIPELINE_*`、`MAX_UNACKED_MANUAL_RETRIES`、`SCAN_ENQUEUE_BATCH_SIZE` | §8.7 |
+| 准入与限制 | `MAX_UPLOAD_SIZE`、`MAX_REQUEST_BODY_BYTES`、`MAX_TEXTS_PER_REQUEST`、`MAX_DOCUMENT_TEXT_BYTES`、`MAX_PENDING_DOCUMENTS`、`PIPELINE_*`、`MAX_UNACKED_MANUAL_RETRIES`、`SCAN_ENQUEUE_BATCH_SIZE` | §8.7 |
 | 查询期（不影响分块） | `ENABLE_CONTENT_HEADINGS` —— 组装回答上下文时为每个分块追加其标题路径；它不改变分块边界，也不改变已存储的分块文本 | [LightRAG Server](./LightRAG-API-Server-zh.md) |
 | 离线 / 分词器 | `TIKTOKEN_CACHE_DIR` | [OfflineDeployment.md](./OfflineDeployment.md) |

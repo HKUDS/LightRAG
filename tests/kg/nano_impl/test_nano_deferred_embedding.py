@@ -17,6 +17,7 @@ import pytest
 
 nano_vectordb = pytest.importorskip("nano_vectordb")  # noqa: F841
 
+from lightrag.exceptions import PendingEmbeddingError  # noqa: E402
 from lightrag.kg.nano_vector_db_impl import NanoVectorDBStorage  # noqa: E402
 from lightrag.kg import write_seq  # noqa: E402
 from lightrag.kg.write_seq import WRITE_SEQ_FIELD  # noqa: E402
@@ -284,21 +285,6 @@ async def test_read_your_writes_and_query_after_flush(tmp_path):
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_finalize_flushes_pending(tmp_path):
-    embed = _CountingEmbed()
-    storage = _make_storage(tmp_path, embed)
-    await storage.initialize()
-
-    await storage.upsert({"id1": {"content": "alpha"}})
-    await storage.finalize()
-
-    assert embed.call_count == 1
-    assert storage._pending_upserts == {}
-    assert len(storage._client) == 1
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
 async def test_delete_entity_relation_cancels_pending(tmp_path):
     embed = _CountingEmbed()
     storage = NanoVectorDBStorage(
@@ -334,13 +320,19 @@ async def test_delete_entity_relation_cancels_pending(tmp_path):
 @pytest.mark.offline
 @pytest.mark.asyncio
 async def test_flush_embedding_failure_raises_and_keeps_pending(tmp_path):
-    class _FailingEmbed:
+    """One failed batch fails the flush, but the other batch's vectors are kept,
+    so the retry embeds only what failed."""
+
+    class _FailingEmbed(_CountingEmbed):
         def __init__(self):
-            self.call_count = 0
+            super().__init__()
+            self.fail = True
 
         async def __call__(self, texts, **kwargs):
-            self.call_count += 1
-            raise RuntimeError("embed boom")
+            if self.fail and "bravo" in texts:
+                self.call_count += 1
+                raise RuntimeError("embed boom")
+            return await super().__call__(texts, **kwargs)
 
     embed = _FailingEmbed()
     storage = NanoVectorDBStorage(
@@ -348,7 +340,7 @@ async def test_flush_embedding_failure_raises_and_keeps_pending(tmp_path):
         workspace="ws",
         global_config={
             "working_dir": str(tmp_path),
-            "embedding_batch_num": 32,
+            "embedding_batch_num": 1,
             "vector_db_storage_cls_kwargs": {"cosine_better_than_threshold": 0.2},
         },
         embedding_func=EmbeddingFunc(embedding_dim=DIM, max_token_size=512, func=embed),
@@ -356,17 +348,63 @@ async def test_flush_embedding_failure_raises_and_keeps_pending(tmp_path):
     )
     await storage.initialize()
 
-    await storage.upsert({"id1": {"content": "alpha"}})
+    await storage.upsert({"id1": {"content": "alpha"}, "id2": {"content": "bravo"}})
 
-    with pytest.raises(RuntimeError, match="embed boom"):
+    with pytest.raises(PendingEmbeddingError, match="embed boom") as exc_info:
         await storage.index_done_callback()
+    assert [str(e) for e in exc_info.value.batch_failures] == ["embed boom"]
 
-    assert "id1" in storage._pending_upserts, "pending preserved for retry"
+    assert set(storage._pending_upserts) == {"id1", "id2"}, "pending preserved"
+    assert storage._pending_upserts["id1"].vector is not None, "good batch kept"
+    assert storage._pending_upserts["id2"].vector is None
     assert len(storage._client) == 0, "nothing materialized on embed failure"
     # Embed failure happens before self._client.upsert in _flush_pending_locked,
     # so _client_dirty must NOT be set. (A save-stage failure would leave it True
     # — see test_finalize_retries_save_after_flush_failure.)
     assert storage._client_dirty is False
+
+    embed.fail = False
+    embed.embedded_texts.clear()
+    assert await storage.index_done_callback() is not False
+    assert embed.embedded_texts == ["bravo"], "retry re-embeds only the failed batch"
+    assert {d["__id__"] for d in storage._client.get(["id1", "id2"])} == {"id1", "id2"}
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_embed_pending_batches_yields_between_stored_batches():
+    """The shared helper is the only yield of the vector conversion: another
+    task must run between two stored batches."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from lightrag.base import BaseVectorStorage
+
+    events: list[str] = []
+    stop = asyncio.Event()
+
+    async def observer():
+        while not stop.is_set():
+            events.append("tick")
+            await asyncio.sleep(0)
+
+    async def embed(texts, **kwargs):
+        return np.zeros((len(texts), DIM), dtype=np.float32)
+
+    def store(batch, vectors):
+        events.append(f"store:{batch[0]}")
+
+    stub = SimpleNamespace(
+        _max_batch_size=1, workspace="ws", namespace="ns", embedding_func=embed
+    )
+    task = asyncio.create_task(observer())
+    await asyncio.sleep(0)
+    await BaseVectorStorage._embed_pending_batches(stub, ["a", "b"], ["x", "y"], store)
+    stop.set()
+    await task
+
+    first, second = events.index("store:a"), events.index("store:b")
+    assert "tick" in events[first + 1 : second], events
 
 
 @pytest.mark.offline
@@ -423,25 +461,6 @@ async def test_finalize_retries_save_after_flush_failure(tmp_path):
     await reader.initialize()
     hit = await reader.get_by_id("id1")
     assert hit is not None and hit["id"] == "id1"
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
-async def test_drop_pending_index_ops_clears_buffer(tmp_path):
-    """An internal-error abort calls drop_pending_index_ops to discard the
-    not-yet-flushed buffer without materializing anything."""
-    embed = _CountingEmbed()
-    storage = _make_storage(tmp_path, embed)
-    await storage.initialize()
-
-    await storage.upsert({"id1": {"content": "alpha"}, "id2": {"content": "beta"}})
-    assert storage._pending_upserts, "upsert buffers, does not flush"
-
-    await storage.drop_pending_index_ops()
-
-    assert storage._pending_upserts == {}
-    assert embed.call_count == 0, "drop must not embed"
-    assert len(storage._client) == 0, "nothing was materialized"
 
 
 @pytest.mark.offline

@@ -417,6 +417,8 @@ def test_redhead_document_structure(monkeypatch) -> None:
 
     Red-header masthead → publisher; the block heading is the plain main title
     (doc-number / publisher ride the composed heading, not the block heading).
+    The same run also pins I1 (no baseline body text is lost) and G12-3 (the
+    audit payload is byte-identical across repeated parses).
     """
     blocks, warnings, metadata = _extract(
         "redhead", _make_llm(_REDHEAD_TITLE), monkeypatch
@@ -433,6 +435,28 @@ def test_redhead_document_structure(monkeypatch) -> None:
     assert sub["parent_headings"] == ["关于加强某某管理的通知", "一、总体要求"]
     assert metadata["first_heading"] == "关于加强某某管理的通知"
     assert metadata["doc_title"] == "关于加强某某管理的通知"
+
+    # I1: every baseline character sequence survives (no TOC in this fixture).
+    from lightrag.parser.docx.smart_heading.guardrails import (
+        canonicalize_paragraph_text,
+    )
+
+    def _canon_all(blocks) -> str:
+        return "".join(
+            canonicalize_paragraph_text(line)
+            for b in blocks
+            for line in b["content"].split("\n")
+        )
+
+    base_blocks, _w, _m = _baseline("redhead")
+    assert len(_canon_all(blocks)) >= len(_canon_all(base_blocks)) * 0.99
+    assert "smart_fallback_baseline" not in warnings
+
+    # G12-3: a second parse produces a byte-identical audit payload.
+    _b2, _w2, metadata2 = _extract("redhead", _make_llm(_REDHEAD_TITLE), monkeypatch)
+    assert json.dumps(
+        metadata["smart_audit"], ensure_ascii=False, sort_keys=True
+    ) == json.dumps(metadata2["smart_audit"], ensure_ascii=False, sort_keys=True)
 
 
 _DEMOTED_PARENT_TITLE = {
@@ -687,53 +711,38 @@ def test_citation_line_does_not_swallow_an_outline_heading(monkeypatch) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_short_document_skips_smart_with_zero_llm_calls(monkeypatch) -> None:
-    """G12-2: below the whole-doc token gate smart never runs."""
+def test_short_document_skips_smart_with_zero_llm_calls(
+    monkeypatch, lightrag_caplog
+) -> None:
+    """G12-2: below the whole-doc token gate smart never runs.
+
+    The skip must also be visible in the server log, not only in the
+    smart_audit.json sidecar: the output is otherwise identical to
+    smart_heading being off, which reads as "the switch does nothing".
+    ``lightrag_caplog``, not bare ``caplog``: the ``lightrag`` logger does not
+    propagate, and pytest < 9.1 would capture nothing (tests/_log_capture.py).
+    """
+    import logging
+
     calls: list = []
-    blocks, warnings, metadata = _extract(
-        "redhead",
-        _make_llm(_REDHEAD_TITLE, counter=calls),
-        monkeypatch,
-        min_tokens=100000,
-    )
+    with lightrag_caplog.at_level(logging.INFO, logger="lightrag"):
+        blocks, warnings, metadata = _extract(
+            "redhead",
+            _make_llm(_REDHEAD_TITLE, counter=calls),
+            monkeypatch,
+            min_tokens=100000,
+        )
+    skipped = [
+        r.getMessage() for r in lightrag_caplog.records if "skipped" in r.getMessage()
+    ]
+    assert len(skipped) == 1
+    assert "DOCX_SMART_MIN_TOKENS=100000" in skipped[0]
     assert warnings.get("smart_skipped_short_document") == 1
     assert calls == []  # zero LLM calls
     # CB4 skip ships baseline output — baseline doc_title semantics with it.
     assert "doc_title" not in metadata
     base_blocks, _w, _m = _baseline("redhead")
     assert _summary(blocks) == _summary(base_blocks)
-
-
-def test_short_document_skip_is_logged(monkeypatch, lightrag_caplog) -> None:
-    """The gate skip must be visible in the server log, not only in the
-    smart_audit.json sidecar: the output is otherwise identical to
-    smart_heading being off, which reads as "the switch does nothing".
-
-    ``lightrag_caplog``, not bare ``caplog``: the ``lightrag`` logger does not
-    propagate, and pytest < 9.1 would capture nothing (tests/_log_capture.py).
-    """
-    import logging
-
-    caplog = lightrag_caplog
-    with caplog.at_level(logging.INFO, logger="lightrag"):
-        _extract(
-            "redhead",
-            _make_llm(_REDHEAD_TITLE, counter=[]),
-            monkeypatch,
-            min_tokens=100000,
-        )
-    skipped = [r.getMessage() for r in caplog.records if "skipped" in r.getMessage()]
-    assert len(skipped) == 1
-    assert "DOCX_SMART_MIN_TOKENS=100000" in skipped[0]
-
-
-def test_audit_artifact_deterministic_across_runs(monkeypatch) -> None:
-    """G12-3: the audit payload is byte-identical across repeated parses."""
-    _b1, _w1, meta1 = _extract("redhead", _make_llm(_REDHEAD_TITLE), monkeypatch)
-    _b2, _w2, meta2 = _extract("redhead", _make_llm(_REDHEAD_TITLE), monkeypatch)
-    dump1 = json.dumps(meta1["smart_audit"], ensure_ascii=False, sort_keys=True)
-    dump2 = json.dumps(meta2["smart_audit"], ensure_ascii=False, sort_keys=True)
-    assert dump1 == dump2
 
 
 def test_oversize_outline_paragraphs_never_crash(monkeypatch) -> None:
@@ -746,30 +755,6 @@ def test_oversize_outline_paragraphs_never_crash(monkeypatch) -> None:
     joined = "\n".join(b["content"] for b in blocks)
     assert "无软回车的超长大纲标题" in joined  # preserved as body (I1)
     assert "余部内容" in joined
-
-
-def test_content_preservation_end_to_end(monkeypatch) -> None:
-    """I1 sanity on a real fixture: nothing from the baseline body is lost."""
-    base_blocks, _w, _m = _baseline("redhead")
-    smart_blocks, warnings, _m2 = _extract(
-        "redhead", _make_llm(_REDHEAD_TITLE), monkeypatch
-    )
-    from lightrag.parser.docx.smart_heading.guardrails import (
-        canonicalize_paragraph_text,
-    )
-
-    def _canon_all(blocks) -> str:
-        return "".join(
-            canonicalize_paragraph_text(line)
-            for b in blocks
-            for line in b["content"].split("\n")
-        )
-
-    base_text = _canon_all(base_blocks)
-    smart_text = _canon_all(smart_blocks)
-    # every baseline character sequence survives (no TOC in this fixture)
-    assert len(smart_text) >= len(base_text) * 0.99
-    assert "smart_fallback_baseline" not in warnings
 
 
 if __name__ == "__main__":
@@ -1185,3 +1170,308 @@ def test_object_only_paragraph_stays_body_at_chain_sz(monkeypatch, tmp_path) -> 
         if r["summary"].lstrip().startswith(("<drawing", "<equation"))
     ]
     assert all(r["is_heading"] is False for r in placeholder_rows)
+
+
+def test_paren_digit_and_letter_lists_keep_their_siblings_level(
+    tmp_path, monkeypatch
+) -> None:
+    """In a 1. a. 1) a) (1) (a) outline, (2) is (1)'s sibling and 2) is 1)'s.
+
+    1) and a) share EnSingleParen, (1) and (a) EnDoubleParen. Grouped as one
+    series, (2) took the level of the (a) before it and 2) dropped below
+    everything (RFC #4863 proposal 1b). Depths are counted over the levels in
+    use: the size band leaves one level unused under a., which is out of
+    scope here.
+    """
+    from docx import Document
+    from docx.oxml import parse_xml
+
+    from lightrag.parser.docx.parse_document import extract_docx_blocks
+
+    w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    doc = Document()
+    levels = "".join(
+        f'<w:lvl w:ilvl="{ilvl}"><w:start w:val="1"/><w:numFmt w:val="{fmt}"/>'
+        f'<w:lvlText w:val="{text}"/></w:lvl>'
+        for ilvl, (fmt, text) in enumerate(
+            [
+                ("decimal", "%1."),
+                ("lowerLetter", "%2."),
+                ("decimal", "%3)"),
+                ("lowerLetter", "%4)"),
+                ("decimal", "(%5)"),
+                ("lowerLetter", "(%6)"),
+            ]
+        )
+    )
+    numbering = doc.part.numbering_part.element
+    numbering.append(
+        parse_xml(
+            f'<w:abstractNum xmlns:w="{w}" w:abstractNumId="91">{levels}</w:abstractNum>'
+        )
+    )
+    numbering.append(
+        parse_xml(
+            f'<w:num xmlns:w="{w}" w:numId="91"><w:abstractNumId w:val="91"/></w:num>'
+        )
+    )
+    outline = [
+        (0, "Overview"),
+        (1, "Background"),
+        (2, "Current state"),
+        (3, "Data collection"),
+        (4, "Survey design"),
+        (5, "Sampling"),
+        (4, "Pilot run"),
+        (3, "Analysis plan"),
+        (2, "Reporting"),
+        (1, "Budget"),
+    ]
+    for ilvl, title in outline:
+        _p(doc, title, bold=True)._p.get_or_add_pPr().append(
+            parse_xml(
+                f'<w:numPr xmlns:w="{w}"><w:ilvl w:val="{ilvl}"/>'
+                '<w:numId w:val="91"/></w:numPr>'
+            )
+        )
+        for _ in range(2):
+            _p(
+                doc,
+                "This paragraph describes the planned work in enough detail to "
+                "read as body text. It names the schedule, the owner and the "
+                "budget line for the item.",
+            )
+    path = tmp_path / "paren_outline.docx"
+    doc.save(str(path))
+
+    monkeypatch.setenv("DOCX_SMART_MIN_TOKENS", "10")
+    blocks = extract_docx_blocks(
+        str(path),
+        parse_warnings={},
+        parse_metadata={},
+        smart_heading_runtime=_Runtime(_make_llm({})),
+    )
+    level = {b["heading"]: b["level"] for b in blocks}
+    in_use = sorted(set(level.values()))
+    assert {heading: in_use.index(lv) + 1 for heading, lv in level.items()} == {
+        "1. Overview": 1,
+        "a. Background": 2,
+        "1) Current state": 3,
+        "a) Data collection": 4,
+        "(1) Survey design": 5,
+        "(a) Sampling": 6,
+        "(2) Pilot run": 5,
+        "b) Analysis plan": 4,
+        "2) Reporting": 3,
+        "b. Budget": 2,
+    }
+
+
+def _numbered_outline_blocks(
+    num_fmt: str, tmp_path, monkeypatch, *, letter_start: int | None = None
+):
+    """Extract a two-level auto-numbered outline rendered in ``num_fmt``."""
+    from docx import Document
+    from docx.oxml import OxmlElement, parse_xml
+    from docx.oxml.ns import qn
+
+    from lightrag.parser.docx.parse_document import extract_docx_blocks
+
+    w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    doc = Document()
+    numbering = doc.part.numbering_part.element
+    parent_fmt = "decimal" if letter_start is not None else num_fmt
+    child_label = "%2." if letter_start is not None else "%1.%2"
+    child_start = 1 if letter_start is None else letter_start
+    numbering.append(
+        parse_xml(
+            f'<w:abstractNum xmlns:w="{w}" w:abstractNumId="90">'
+            f'<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="{parent_fmt}"/>'
+            '<w:lvlText w:val="%1."/></w:lvl>'
+            f'<w:lvl w:ilvl="1"><w:start w:val="{child_start}"/>'
+            f'<w:numFmt w:val="{num_fmt}"/>'
+            f'<w:lvlText w:val="{child_label}"/></w:lvl></w:abstractNum>'
+        )
+    )
+    numbering.append(
+        parse_xml(
+            f'<w:num xmlns:w="{w}" w:numId="90"><w:abstractNumId w:val="90"/></w:num>'
+        )
+    )
+
+    def numbered(text: str, ilvl: int, *, outline: int | None = None) -> None:
+        ppr = _p(doc, text)._p.get_or_add_pPr()
+        ppr.append(
+            parse_xml(
+                f'<w:numPr xmlns:w="{w}"><w:ilvl w:val="{ilvl}"/>'
+                '<w:numId w:val="90"/></w:numPr>'
+            )
+        )
+        if outline is not None:
+            lvl = OxmlElement("w:outlineLvl")
+            lvl.set(qn("w:val"), str(outline))
+            ppr.append(lvl)
+
+    for chapter in ("추진 배경", "추진 계획"):
+        numbered(chapter, 0, outline=0)
+        _body_filler(doc, 3)
+        for section in ("세부 현황", "세부 항목"):
+            numbered(section, 1)
+            _body_filler(doc, 3)
+    path = tmp_path / f"{num_fmt}.docx"
+    doc.save(str(path))
+
+    monkeypatch.setenv("DOCX_SMART_MIN_TOKENS", "10")
+    warnings: dict = {}
+    blocks = extract_docx_blocks(
+        str(path),
+        parse_warnings=warnings,
+        parse_metadata={},
+        smart_heading_runtime=_Runtime(_make_llm({})),
+    )
+    return blocks, warnings
+
+
+def test_shadow_format_outline_matches_decimal_except_for_labels(
+    monkeypatch, tmp_path
+) -> None:
+    """A NumberingResolver.SHADOW_FORMATS outline gets the decimal outline's
+    smart result, with Word's labels in the text.
+
+    Read with its Hangul labels, the smart pass takes "일." for a sentence and
+    demotes the first outline heading to body (strong_body_multi_sentence),
+    and "일.일" is no multi-level number; on the shadow rendering it sees what
+    the decimal outline shows, and the labels are restored afterwards.
+    """
+    decimal, decimal_warnings = _numbered_outline_blocks(
+        "decimal", tmp_path, monkeypatch
+    )
+    korean, korean_warnings = _numbered_outline_blocks(
+        "koreanCounting", tmp_path, monkeypatch
+    )
+
+    assert [b["heading"] for b in korean] == [
+        "일. 추진 배경",
+        "일.일 세부 현황",
+        "일.이 세부 항목",
+        "이. 추진 계획",
+        "이.일 세부 현황",
+        "이.이 세부 항목",
+    ]
+    expected = json.dumps(decimal, ensure_ascii=False)
+    for decimal_line, korean_line in (
+        ("1. 추진 배경", "일. 추진 배경"),
+        ("2. 추진 계획", "이. 추진 계획"),
+        ("1.1 세부 현황", "일.일 세부 현황"),
+        ("1.2 세부 항목", "일.이 세부 항목"),
+        ("2.1 세부 현황", "이.일 세부 현황"),
+        ("2.2 세부 항목", "이.이 세부 항목"),
+    ):
+        assert decimal_line in expected
+        expected = expected.replace(decimal_line, korean_line)
+    assert json.dumps(korean, ensure_ascii=False) == expected
+    assert korean_warnings == decimal_warnings
+
+
+def test_korean_letter_children_keep_word_labels_and_outline_levels(
+    tmp_path, monkeypatch
+) -> None:
+    """Dotted chosung children get the lowerLetter outline's smart result,
+    with Word's labels in the text. Starting at 14 crosses Word's restart:
+    item 15 shows ㄱ. again but reads as o., not as a second item 1.
+    """
+    latin, latin_warnings = _numbered_outline_blocks(
+        "lowerLetter", tmp_path, monkeypatch, letter_start=14
+    )
+    korean, korean_warnings = _numbered_outline_blocks(
+        "chosung", tmp_path, monkeypatch, letter_start=14
+    )
+    assert [(block["heading"], block["level"]) for block in korean] == [
+        ("1. 추진 배경", 1),
+        ("ㅎ. 세부 현황", 2),
+        ("ㄱ. 세부 항목", 2),
+        ("2. 추진 계획", 1),
+        ("ㅎ. 세부 현황", 2),
+        ("ㄱ. 세부 항목", 2),
+    ]
+    expected = json.dumps(latin, ensure_ascii=False)
+    expected = expected.replace("n. 세부 현황", "ㅎ. 세부 현황")
+    expected = expected.replace("o. 세부 항목", "ㄱ. 세부 항목")
+    assert json.dumps(korean, ensure_ascii=False) == expected
+    assert korean_warnings == latin_warnings
+
+
+def _typed_statute_blocks(lang: str, tmp_path, monkeypatch):
+    """Extract a two-chapter statute whose labels are typed at body size."""
+    from docx import Document
+
+    from lightrag.parser.docx.parse_document import extract_docx_blocks
+
+    if lang == "ko":
+        chapters = (
+            (
+                "제1장 총칙",
+                (
+                    "제1조(목적) 이 법은 공공기록물의 관리에 필요한 사항을 정함을 목적으로 한다.",
+                    "제2조(정의) 이 법에서 사용하는 용어의 뜻은 다음과 같다.",
+                ),
+            ),
+            (
+                "제2장 기록물관리기관",
+                (
+                    "제3조(설치) 중앙기록물관리기관을 둔다.",
+                    "제4조(기능) 기관은 다음 각 호의 업무를 수행한다.",
+                ),
+            ),
+        )
+        filler = "본문 내용을 설명하는 문장입니다. 세부 사항은 시행령으로 정한다."
+    else:
+        chapters = (
+            (
+                "第一章 总则",
+                (
+                    "第一条 为了加强公共档案管理，制定本法。",
+                    "第二条 本法所称档案，是指下列材料。",
+                ),
+            ),
+            (
+                "第二章 档案机构",
+                ("第三条 设立中央档案管理机构。", "第四条 机构履行下列职责。"),
+            ),
+        )
+        filler = "正文内容说明句子。具体事项由实施条例规定。"
+    doc = Document()
+    for chapter, articles in chapters:
+        _p(doc, chapter)
+        for article in articles:
+            _p(doc, article)
+            _p(doc, filler)
+            _p(doc, filler)
+    path = tmp_path / f"statute_{lang}.docx"
+    doc.save(str(path))
+
+    monkeypatch.setenv("DOCX_SMART_MIN_TOKENS", "10")
+    warnings: dict = {}
+    blocks = extract_docx_blocks(
+        str(path),
+        parse_warnings=warnings,
+        parse_metadata={},
+        smart_heading_runtime=_Runtime(_make_llm({})),
+    )
+    return blocks, warnings
+
+
+def test_typed_korean_statute_labels_read_like_chinese(monkeypatch, tmp_path) -> None:
+    """제N장 / 제N조 get the decisions 第N章 / 第N条 get.
+
+    With no size, bold or outline evidence the chapter labels are the only
+    heading signal; a pass that cannot read them leaves the whole statute
+    under one preface block.
+    """
+    chinese, chinese_warnings = _typed_statute_blocks("zh", tmp_path, monkeypatch)
+    korean, korean_warnings = _typed_statute_blocks("ko", tmp_path, monkeypatch)
+
+    assert [b["heading"] for b in chinese] == ["第一章 总则", "第二章 档案机构"]
+    assert [b["heading"] for b in korean] == ["제1장 총칙", "제2장 기록물관리기관"]
+    assert [b["level"] for b in korean] == [b["level"] for b in chinese]
+    assert korean_warnings == chinese_warnings

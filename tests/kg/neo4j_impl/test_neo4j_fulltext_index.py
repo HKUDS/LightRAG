@@ -2,22 +2,17 @@
 """
 Test Neo4j full-text index functionality, specifically:
 1. Workspace-specific index naming
-2. Legacy index migration
-3. search_labels functionality with workspace-specific indexes
+2. search_labels functionality with workspace-specific indexes
+
+The CONTAINS fallback is pinned offline in ``test_search_labels_cjk.py``, which
+makes the full-text call fail; here the index answers, so the fallback never runs.
 """
 
 import asyncio
 import os
-import sys
-import pytest
-import numpy as np
 
-# Add the project root directory to the Python path
-sys.path.append(
-    os.path.dirname(
-        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    )
-)
+import numpy as np
+import pytest
 
 from lightrag.kg.shared_storage import initialize_share_data
 
@@ -89,15 +84,6 @@ async def test_fulltext_index_creation(neo4j_storage):
         assert expected_index_name in index_names, (
             f"Expected index '{expected_index_name}' not found. Found indexes: {index_names}"
         )
-
-        # Check if the legacy index doesn't exist (should be migrated if it was there)
-        legacy_index_name = "entity_id_fulltext_idx"
-        if legacy_index_name in index_names:
-            # If legacy index exists, it should be for a different workspace
-            # or it means migration didn't happen
-            print(
-                f"Warning: Legacy index '{legacy_index_name}' still exists alongside '{expected_index_name}'"
-            )
 
 
 @pytest.mark.integration
@@ -256,42 +242,6 @@ async def test_search_labels_chinese_text(neo4j_storage):
 
 @pytest.mark.integration
 @pytest.mark.requires_db
-async def test_search_labels_fallback_to_contains(neo4j_storage):
-    """
-    Test that search_labels falls back to CONTAINS search if the index fails.
-    This can happen with older Neo4j versions or if the index is not yet available.
-    """
-    storage = neo4j_storage
-
-    # Insert test nodes
-    test_nodes = [
-        {
-            "entity_id": "Test Node Alpha",
-            "description": "Test node",
-            "keywords": "test",
-            "entity_type": "Test",
-        },
-        {
-            "entity_id": "Test Node Beta",
-            "description": "Test node",
-            "keywords": "test",
-            "entity_type": "Test",
-        },
-    ]
-
-    for node_data in test_nodes:
-        await storage.upsert_node(node_data["entity_id"], node_data)
-
-    # Even if the full-text index is not available, CONTAINS should work
-    results = await storage.search_labels("Alpha", limit=10)
-
-    # Should find the node using fallback CONTAINS search
-    assert len(results) > 0, "Fallback CONTAINS search should return results"
-    assert "Test Node Alpha" in results, "Should find 'Test Node Alpha'"
-
-
-@pytest.mark.integration
-@pytest.mark.requires_db
 async def test_multiple_workspaces_have_separate_indexes(neo4j_storage):
     """
     Test that different workspaces have their own separate indexes.
@@ -354,8 +304,3 @@ async def test_multiple_workspaces_have_separate_indexes(neo4j_storage):
             pass  # Ignore errors during cleanup
         await storage2.drop()
         await storage2.finalize()
-
-
-if __name__ == "__main__":
-    # Run tests with pytest
-    pytest.main([__file__, "-v", "--run-integration"])

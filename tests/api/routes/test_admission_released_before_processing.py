@@ -151,10 +151,11 @@ def test_texts_releases_its_slot_before_driving_the_loop(tmp_path, capacity):
             seen = _spy_on_processing(rag, pipeline_status, lock, token)
             await _freeze_as_manual_retry(pipeline_status, lock)
 
+            text = "An admission link: https://example.com/?id=1&section=2"
             try:
                 await pipeline_index_texts(
                     rag,
-                    ["a document about admission tokens"],
+                    [text],
                     file_sources=["admission.txt"],
                     track_id="t-texts",
                     admission_token=token,
@@ -170,6 +171,8 @@ def test_texts_releases_its_slot_before_driving_the_loop(tmp_path, capacity):
             # must contain the document this request was admitted for.
             pending = await rag.doc_status.get_docs_by_statuses([DocStatus.PENDING])
             assert len(pending) == 1
+            (doc_id,) = pending
+            assert (await rag.full_docs.get_by_id(doc_id))["content"] == text
         finally:
             await rag.finalize_storages()
 

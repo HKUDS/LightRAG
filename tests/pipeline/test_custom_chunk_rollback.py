@@ -10,6 +10,7 @@ deterministic fake — same harness as test_custom_chunk_patch.py.
 
 from __future__ import annotations
 
+import asyncio
 from uuid import uuid4
 
 import numpy as np
@@ -19,6 +20,7 @@ import lightrag.lightrag as lightrag_module
 import lightrag.operate as operate_module
 from lightrag import LightRAG
 from lightrag.base import DocStatus
+from lightrag.config_store import corpus_version_key
 from lightrag.operate import KGRebuildReport
 from lightrag.utils import (
     LLM_TRUNCATION_METADATA_KEY,
@@ -107,6 +109,16 @@ def _chunk_id(doc_key: str, content: str) -> str:
     return make_custom_chunk_id(doc_key, content)
 
 
+async def _stamp_pre_graph_without_anchors(rag: LightRAG, doc_id: str) -> None:
+    """Make a document look like a ``skip_kg`` base: no anchor rows, and the
+    ``pre_graph`` marker of a document that never wrote the graph."""
+    await rag.full_entities.delete([doc_id])
+    await rag.full_relations.delete([doc_id])
+    row = await rag.doc_status.get_by_id(doc_id)
+    metadata = {**(row.get("metadata") or {}), "kg_write_state": "pre_graph"}
+    await rag.doc_status.upsert({doc_id: {**row, "metadata": metadata}})
+
+
 async def _fail_one_merge(monkeypatch):
     calls = {"n": 0}
     orig_merge = lightrag_module.merge_nodes_and_edges
@@ -135,21 +147,44 @@ async def _fail_after_one_merge(monkeypatch):
     return calls
 
 
-async def _seed_base_then_fail_patch(rag, monkeypatch) -> None:
-    """Base doc with ALICE committed, then a failed BOB patch left journaled."""
+async def _seed_base_then_fail_patch(
+    rag, monkeypatch, *, resubmit_lost_base_chunk: bool = False
+) -> None:
+    """Base doc with ALICE committed, then a failed BOB patch left journaled.
+
+    ``resubmit_lost_base_chunk``: the base chunk's text_chunks row is lost and
+    the patch re-submits its text, so the journal also stages that committed
+    chunk id.
+    """
     _fake_extraction(rag, monkeypatch)
     await rag.ainsert_custom_chunks("base", ["alice is here"], doc_id="doc-1")
+    patch_chunks = ["bob is there"]
+    if resubmit_lost_base_chunk:
+        await rag.text_chunks.delete([_chunk_id("doc-1", "alice is here")])
+        patch_chunks.insert(0, "alice is here")
     await _fail_one_merge(monkeypatch)
     with pytest.raises(RuntimeError, match="merge boom"):
-        await rag.ainsert_custom_chunks("base", ["bob is there"], doc_id="doc-1")
+        await rag.ainsert_custom_chunks("base", patch_chunks, doc_id="doc-1")
+    if resubmit_lost_base_chunk:
+        journal = _journal(await rag.doc_status.get_by_id("doc-1"))
+        assert _chunk_id("doc-1", "alice is here") in journal["chunk_ids"]
 
 
 @pytest.mark.asyncio
-async def test_rollback_restores_exact_pre_patch_state(tmp_path, monkeypatch):
+@pytest.mark.parametrize("resubmit_lost_base_chunk", [False, True])
+async def test_rollback_restores_exact_pre_patch_state(
+    tmp_path, monkeypatch, resubmit_lost_base_chunk
+):
+    """``resubmit_lost_base_chunk`` (issue #4972): the journal stages a chunk
+    committed before the patch; rollback must keep it as base data."""
     rag = await _build_rag(tmp_path)
     try:
-        await _seed_base_then_fail_patch(rag, monkeypatch)
+        await _seed_base_then_fail_patch(
+            rag, monkeypatch, resubmit_lost_base_chunk=resubmit_lost_base_chunk
+        )
         staged_id = _chunk_id("doc-1", "bob is there")
+        version_key = corpus_version_key(rag.workspace)
+        staged_version = await rag.configuration_storage.get_by_id_strict(version_key)
 
         result = await rag.arollback_failed_custom_chunk_patches()
         assert result == {
@@ -158,6 +193,21 @@ async def test_rollback_restores_exact_pre_patch_state(tmp_path, monkeypatch):
             "rolled_back_sample": ["doc-1"],
             "failed_sample": [],
         }
+        # The staged chunk was retrievable until now, so an answer cached
+        # since the failed patch may hold it: the corpus version moves again.
+        rolled_back_version = await rag.configuration_storage.get_by_id_strict(
+            version_key
+        )
+        assert rolled_back_version["value"]["token"] != staged_version["value"]["token"]
+
+        # A sweep that finds no journal changes nothing a query retrieves.
+        assert (await rag.arollback_failed_custom_chunk_patches())[
+            "rolled_back_count"
+        ] == 0
+        assert (
+            await rag.configuration_storage.get_by_id_strict(version_key)
+            == rolled_back_version
+        )
 
         row = await rag.doc_status.get_by_id("doc-1")
         assert _status_text(row) == DocStatus.PROCESSED.value
@@ -169,9 +219,92 @@ async def test_rollback_restores_exact_pre_patch_state(tmp_path, monkeypatch):
         assert await rag.chunk_entity_relation_graph.get_node("BOB") is None
         # ...the base contribution is untouched...
         assert await rag.chunk_entity_relation_graph.get_node("ALICE") is not None
-        # ...and the anchors were pruned back to the base set.
+        # ...and the anchors were pruned back to the base set, except that a
+        # rollback keeping a re-submitted chunk's merge keeps every candidate
+        # (a superset: a deletion skips BOB, which this document no longer
+        # sources).
         anchors = await rag.full_entities.get_by_id("doc-1")
-        assert anchors["entity_names"] == ["ALICE"]
+        assert anchors["entity_names"] == (
+            ["ALICE", "BOB"] if resubmit_lost_base_chunk else ["ALICE"]
+        )
+        full_doc = await rag.full_docs.get_by_id("doc-1")
+        assert full_doc["content"] == "alice is here"
+    finally:
+        await rag.finalize_storages()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("base_anchors", ["present", "missing", "pre_graph"])
+async def test_rollback_keeps_anchors_and_truncation_of_a_retained_merge(
+    tmp_path, monkeypatch, base_anchors
+):
+    """The rollback keeps what a failed attempt merged from a committed chunk
+    it re-submitted. That merge can create an object only the journal
+    anchored (here DAVE: a fresh, truncated extraction of the re-created
+    row), so the rollback must anchor it and keep the truncation record. The
+    exact-state test above cannot take this case: its extraction is fixed and
+    it fails before the merge. The patch re-submits only that chunk, so no
+    purge runs to rebuild DAVE's tracking row, which is dropped as an aborted
+    attempt's discarded buffer would be: anchoring cannot rely on it.
+    ``missing``: the base full_entities row is gone, so the rollback must not
+    rebuild it from the candidates (a partial row would pass the purge
+    proof); deleting the document stays refused. ``pre_graph``: a base that
+    never wrote the graph owns only the candidates, so the rows are created,
+    or a deletion would take the ``pre_graph`` proof and strand DAVE."""
+    rag = await _build_rag(tmp_path)
+    try:
+        if base_anchors == "pre_graph":
+
+            async def _extract_nothing(chunks, *args, **kwargs):
+                return [({}, {}) for _ in chunks]
+
+            monkeypatch.setattr(rag, "_process_extract_entities", _extract_nothing)
+        else:
+            _fake_extraction(rag, monkeypatch)
+        await rag.ainsert_custom_chunks("base", ["alice is here"], doc_id="doc-1")
+        alice_id = _chunk_id("doc-1", "alice is here")
+        await rag.text_chunks.delete([alice_id])
+
+        async def _fresh_extract(chunks, *args, truncation_tally=None, **kwargs):
+            results = []
+            for chunk_id in chunks:
+                truncation_tally.record("initial", chunk_id)
+                results.append(_entity_result("DAVE", chunk_id))
+            return results
+
+        monkeypatch.setattr(rag, "_process_extract_entities", _fresh_extract)
+        await _fail_after_one_merge(monkeypatch)
+        with pytest.raises(RuntimeError, match="post-merge boom"):
+            await rag.ainsert_custom_chunks("base", ["alice is here"], doc_id="doc-1")
+        assert (
+            "DAVE" not in (await rag.full_entities.get_by_id("doc-1"))["entity_names"]
+        ), "setup must fail before the commit anchors DAVE"
+        await rag.entity_chunks.delete(["DAVE"])
+        if base_anchors == "missing":
+            await rag.full_entities.delete(["doc-1"])
+        elif base_anchors == "pre_graph":
+            await _stamp_pre_graph_without_anchors(rag, "doc-1")
+
+        await rag.arollback_failed_custom_chunk_patches()
+
+        row = await rag.doc_status.get_by_id("doc-1")
+        assert row["chunks_list"] == [alice_id]
+        record = (row.get("metadata") or {}).get(LLM_TRUNCATION_METADATA_KEY)
+        assert record is not None and record["samples"] == [alice_id]
+        anchors = await rag.full_entities.get_by_id("doc-1")
+        if base_anchors == "missing":
+            assert anchors is None
+            assert (await rag.adelete_by_doc_id("doc-1")).status_code == 409
+            assert await rag.chunk_entity_relation_graph.get_node("DAVE")
+            return
+        assert anchors["entity_names"] == (
+            ["DAVE"] if base_anchors == "pre_graph" else ["ALICE", "DAVE"]
+        )
+
+        # The anchors are what a deletion purges by: nothing is left behind.
+        await rag.adelete_by_doc_id("doc-1")
+        assert await rag.chunk_entity_relation_graph.get_node("DAVE") is None
+        assert await rag.chunk_entity_relation_graph.get_node("ALICE") is None
     finally:
         await rag.finalize_storages()
 
@@ -418,12 +551,45 @@ async def test_recovery_warning_deduplicates_and_keeps_latest_ten(
 
 
 @pytest.mark.asyncio
-async def test_failed_rollback_keeps_journal_and_retries(tmp_path, monkeypatch):
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_failed_rollback_keeps_journal_and_retries(
+    tmp_path, monkeypatch, cancelled
+):
     """A rollback failure must keep FAILED + journal (never report success),
-    and a later rollback attempt succeeds."""
+    drop the upserts it left buffered on the rows it rewrites (they would
+    land later over another worker's commit) while keeping every buffered
+    delete, and a later rollback attempt succeeds."""
     rag = await _build_rag(tmp_path)
     try:
         await _seed_base_then_fail_patch(rag, monkeypatch)
+        upsert_drops: list[str] = []
+        full_drops: list[str] = []
+        for attr in (
+            "full_docs",
+            "full_entities",
+            "full_relations",
+            "text_chunks",
+            "entity_chunks",
+            "relation_chunks",
+            "llm_response_cache",
+            "entities_vdb",
+            "relationships_vdb",
+            "chunks_vdb",
+            "chunk_entity_relation_graph",
+        ):
+            storage = getattr(rag, attr)
+
+            async def spy_upserts(*, cache_types=None, _attr=attr):
+                assert cache_types is None
+                upsert_drops.append(_attr)
+                return 0
+
+            async def spy_full(_attr=attr):
+                full_drops.append(_attr)
+
+            monkeypatch.setattr(storage, "drop_pending_upserts", spy_upserts)
+            monkeypatch.setattr(storage, "drop_pending_index_ops", spy_full)
+        rewritten = ["full_docs", "full_entities", "full_relations"]
 
         purge_calls = {"n": 0}
         orig_purge = rag._purge_kg_contributions
@@ -431,10 +597,19 @@ async def test_failed_rollback_keeps_journal_and_retries(tmp_path, monkeypatch):
         async def purge_boom(*args, **kwargs):
             purge_calls["n"] += 1
             if purge_calls["n"] == 1:
-                raise RuntimeError("purge boom")
+                raise asyncio.CancelledError() if cancelled else RuntimeError("boom")
             return await orig_purge(*args, **kwargs)
 
         monkeypatch.setattr(rag, "_purge_kg_contributions", purge_boom)
+
+        if cancelled:
+            # A cancellation leaves the same buffers and still propagates.
+            with pytest.raises(asyncio.CancelledError):
+                await rag.arollback_failed_custom_chunk_patches()
+            assert upsert_drops == rewritten
+            assert full_drops == [], "buffered deletes must survive"
+            assert _journal(await rag.doc_status.get_by_id("doc-1")) is not None
+            return
 
         result = await rag.arollback_failed_custom_chunk_patches()
         assert result == {
@@ -446,6 +621,8 @@ async def test_failed_rollback_keeps_journal_and_retries(tmp_path, monkeypatch):
         row = await rag.doc_status.get_by_id("doc-1")
         assert _status_text(row) == DocStatus.FAILED.value
         assert _journal(row) is not None, "journal must survive a failed rollback"
+        assert upsert_drops == rewritten
+        assert full_drops == [], "buffered deletes must survive"
 
         # The next scan's rollback succeeds.
         result = await rag.arollback_failed_custom_chunk_patches()
@@ -458,6 +635,7 @@ async def test_failed_rollback_keeps_journal_and_retries(tmp_path, monkeypatch):
         row = await rag.doc_status.get_by_id("doc-1")
         assert _status_text(row) == DocStatus.PROCESSED.value
         assert _journal(row) is None
+        assert upsert_drops == rewritten, "a successful rollback drops nothing"
     finally:
         await rag.finalize_storages()
 

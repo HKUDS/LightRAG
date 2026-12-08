@@ -12,8 +12,10 @@ from typing import List
 
 from .content_controls import is_hidden_inline_control, iter_blocks, iter_cells
 from .ooxml import is_on
+from .zip_budget import DocxTableExpansionBudget
 from .drawing_image_extractor import (
     DrawingExtractionContext,
+    extract_alternate_content_image_text,
     extract_drawing_placeholder_from_element,
     extract_vml_image_placeholder_from_element,
 )
@@ -88,6 +90,14 @@ def extract_text_from_run_table(
             )
         elif tag in ("pict", "object"):
             text += extract_vml_image_placeholder_from_element(
+                child,
+                context=drawing_context,
+                include_extended_attrs=True,
+            )
+        elif tag == "AlternateContent":
+            # Word's wrapper around a shape, text box or group; only an
+            # image inside it yields a placeholder.
+            text += extract_alternate_content_image_text(
                 child,
                 context=drawing_context,
                 include_extended_attrs=True,
@@ -213,6 +223,9 @@ def _extract_cell_features(tc, qn_func, style_attributes, styles_outline) -> tup
 
 _ROW_TAGS = frozenset({qn("w:tr")})
 _PARAGRAPH_TAGS = frozenset({qn("w:p")})
+_TABLE_TAG = qn("w:tbl")
+# What a cell holds, in document order: paragraphs and nested tables.
+_CELL_BLOCK_TAGS = frozenset({qn("w:p"), _TABLE_TAG})
 
 
 def _grid_count(node, minimum: int) -> int:
@@ -234,6 +247,29 @@ def _grid_before(tr) -> int:
     """Return how many leading grid columns a ``w:tr`` leaves without a cell."""
     tr_pr = tr.find(qn("w:trPr"))
     return _grid_count(tr_pr.find(qn("w:gridBefore")) if tr_pr is not None else None, 0)
+
+
+def _nested_table_lines(
+    tbl,
+    parent: Table,
+    numbering_resolver,
+    drawing_context: DrawingExtractionContext,
+    expansion_budget: DocxTableExpansionBudget,
+) -> list[str]:
+    """Return a table nested in a cell as one line per non-empty grid row,
+    its cells joined by tabs, read with the same rules as the outer table.
+
+    Its end is a table boundary for numbering, as a top-level table's is:
+    a list inside it must not carry on into the paragraphs after it."""
+    rows = TableExtractor.extract_with_metadata(
+        Table(tbl, parent),
+        numbering_resolver=numbering_resolver,
+        drawing_context=drawing_context,
+        expansion_budget=expansion_budget,
+    )["rows"]
+    if numbering_resolver is not None:
+        numbering_resolver.reset_tracking_state()
+    return ["\t".join(row) for row in rows if any(cell.strip() for cell in row)]
 
 
 class TableExtractor:
@@ -280,6 +316,7 @@ class TableExtractor:
         drawing_context: DrawingExtractionContext = None,
         style_attributes=None,
         styles_outline=None,
+        expansion_budget: DocxTableExpansionBudget | None = None,
     ) -> dict:
         """
         Extract table to 2D string array with metadata (paraIds, header info).
@@ -303,6 +340,14 @@ class TableExtractor:
           (nothing in it is extracted, so its images are not exported); a row
           inside one is left out
 
+        Nested tables:
+        - A table inside a cell is part of that cell's text, in document
+          order with its paragraphs: one line per non-empty row, cells
+          joined by tabs. Its paraIds never bound the outer cell, and it is
+          charged to the same ``expansion_budget``
+        - The paragraphs of a nested cell stay on separate lines, so one
+          nested row can span several lines (as in the legacy extractor)
+
         Args:
             table: python-docx Table object
             numbering_resolver: Optional NumberingResolver for extracting numbering
@@ -311,6 +356,9 @@ class TableExtractor:
                 title-block table channel (smart-only; legacy passes None)
             styles_outline: Optional style-id -> outline-level map used for
                 the cell ``has_outline`` feature
+            expansion_budget: The document's ``DocxTableExpansionBudget``,
+                charged for each grid row and each repeated merged text; pass
+                one per document. Without it the table gets its own.
 
         Returns:
             Dict with:
@@ -329,6 +377,8 @@ class TableExtractor:
         """
         tbl = table._tbl
         collect_features = style_attributes is not None
+        if expansion_budget is None:
+            expansion_budget = DocxTableExpansionBudget()
 
         # Get number of columns from tblGrid
         tbl_grid = tbl.find(qn("w:tblGrid"))
@@ -364,6 +414,8 @@ class TableExtractor:
         vmerge_content = {}  # Track vertical merge by column: {col: {'text': str, 'para_id': str, 'para_id_end': str}}
 
         for tr in iter_blocks(tbl, _ROW_TAGS):
+            # The grid row is num_cols wide whatever cells the row has.
+            expansion_budget.spend(num_cols)
             row_data = [""] * num_cols  # Pre-fill with empty strings
             row_para_ids = [None] * num_cols  # Pre-fill with None
             row_para_ids_end = [None] * num_cols  # Pre-fill with None for last paraId
@@ -434,7 +486,18 @@ class TableExtractor:
                     elif numbering_resolver is not None:
                         # Extract text with numbering labels and superscript/subscript markup
                         cell_paragraphs = []
-                        for para_elem in iter_blocks(tc, _PARAGRAPH_TAGS):
+                        for para_elem in iter_blocks(tc, _CELL_BLOCK_TAGS):
+                            if para_elem.tag == _TABLE_TAG:
+                                cell_paragraphs.extend(
+                                    _nested_table_lines(
+                                        para_elem,
+                                        table,
+                                        numbering_resolver,
+                                        drawing_context,
+                                        expansion_budget,
+                                    )
+                                )
+                                continue
                             # Capture paraId from each paragraph
                             para_id_attr = para_elem.get(
                                 "{http://schemas.microsoft.com/office/word/2010/wordml}paraId"
@@ -470,7 +533,18 @@ class TableExtractor:
                         # Fallback to simple text extraction with format preservation
                         # Cannot use cell.text here, must extract from XML
                         para_texts = []
-                        for para_elem in iter_blocks(tc, _PARAGRAPH_TAGS):
+                        for para_elem in iter_blocks(tc, _CELL_BLOCK_TAGS):
+                            if para_elem.tag == _TABLE_TAG:
+                                para_texts.extend(
+                                    _nested_table_lines(
+                                        para_elem,
+                                        table,
+                                        None,
+                                        drawing_context,
+                                        expansion_budget,
+                                    )
+                                )
+                                continue
                             # Capture paraId from each paragraph
                             para_id_attr = para_elem.get(
                                 "{http://schemas.microsoft.com/office/word/2010/wordml}paraId"
@@ -526,6 +600,10 @@ class TableExtractor:
 
                 # Place content at starting grid position only
                 if grid_col < num_cols:
+                    if is_vmerge_continue:
+                        # Charged where the repeated text enters the grid: a
+                        # hidden or off-grid continuation adds none.
+                        expansion_budget.spend(len(cell_text))
                     row_data[grid_col] = cell_text
                     row_para_ids[grid_col] = cell_para_id
                     row_para_ids_end[grid_col] = cell_para_id_end

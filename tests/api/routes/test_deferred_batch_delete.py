@@ -24,6 +24,11 @@ async def test_batch_route_preserves_recovery_and_source_files(
         imports.setattr(sys, "argv", [sys.argv[0]])
         routes = importlib.import_module("lightrag.api.routers.document_routes")
     core = importlib.import_module("lightrag.lightrag")
+    advance_version = AsyncMock()
+    rag.configuration_storage = object()
+    monkeypatch.setattr(routes, "advance_corpus_version", advance_version)
+    monkeypatch.setattr(core, "advance_corpus_version", advance_version)
+    core = importlib.import_module("lightrag.lightrag")
     shared = importlib.import_module("lightrag.kg.shared_storage")
     token = "batch-delete-test"
     status["busy_owner"] = token
@@ -64,6 +69,7 @@ async def test_batch_route_preserves_recovery_and_source_files(
     delete = rag.adelete_by_doc_id
 
     async def delete_doc(doc_id, **kwargs):
+        assert routes.CORPUS_VERSION_WRITE_OWNED_BY_BATCH.get()
         result = await delete(doc_id, **kwargs)
         if failure == "cancel" and doc_id == "d1":
             status["cancellation_requested"] = True
@@ -78,6 +84,9 @@ async def test_batch_route_preserves_recovery_and_source_files(
         token=token,
     )
     assert len(rebuild_calls) == 1
+    # Staging and final cleanup share one version change, including failed or cancelled prefixes.
+    assert advance_version.await_count == 1
+    assert not routes.CORPUS_VERSION_WRITE_OWNED_BY_BATCH.get()
     assert status["busy"] is False
     assert status["destructive_busy"] is False
     if failure == "rebuild":

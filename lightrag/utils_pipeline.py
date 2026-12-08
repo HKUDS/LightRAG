@@ -15,6 +15,7 @@ import os
 import re
 import sys
 import time
+import unicodedata
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, cast
@@ -26,14 +27,18 @@ from lightrag.base import (
     DocStatus,
     DocStatusStorage,
     SourceAbsent,
+    SourceConflict,
     SourceResolution,
+    SourceUnique,
 )
 from lightrag.constants import (
     CUSTOM_CHUNK_PATCH_METADATA_KEY,
+    CUSTOM_CHUNK_SEPARATOR,
     DEFAULT_INPUT_DIR,
     DOC_STATUS_CONTENT_SUMMARY_MAX_LENGTH,
     DUPLICATE_DEMOTION_METADATA_KEYS,
     FILE_EXTRACTION_SUMMARY_PREFIX,
+    FULL_DOCS_FORMAT_CUSTOM_CHUNKS,
     FULL_DOCS_FORMAT_LIGHTRAG,
     KG_PURGE_METADATA_KEY,
     KG_WRITE_STATE_METADATA_KEY,
@@ -41,9 +46,15 @@ from lightrag.constants import (
     PARSED_DIR_NAME,
     PARSER_ENGINE_LEGACY,
     PARSER_ENGINE_NATIVE,
+    PROCESS_OPTION_CHUNK_FIXED,
 )
 from lightrag import pipeline_metrics
-from lightrag.exceptions import StorageCapabilityError, StorageRecordNotFoundError
+from lightrag.exceptions import (
+    PendingEmbeddingError,
+    StorageCapabilityError,
+    StorageRecordNotFoundError,
+)
+from lightrag.llm._error_utils import is_permanent_rate_limit_error
 from lightrag.parser.routing import (
     canonicalize_parser_hinted_basename,
     default_chunker_config,
@@ -144,6 +155,21 @@ def apply_trusted_sentence_split_regex(
     return sanitized
 
 
+def document_text_bytes_over_limit(text: str, limit: int) -> int | None:
+    """Return the UTF-8 size of ``text`` when it exceeds ``limit``, else ``None``.
+
+    A non-positive ``limit`` disables the check. The character count brackets
+    the byte count (one to four bytes per character), so most texts are decided
+    without encoding them.
+    """
+    if limit <= 0 or len(text) * 4 <= limit:
+        return None
+    if len(text) > limit:
+        return len(text.encode("utf-8", "surrogatepass"))
+    size = len(text.encode("utf-8", "surrogatepass"))
+    return size if size > limit else None
+
+
 def build_chunks_dict_from_chunking_result(
     chunking_result: list[dict[str, Any]],
     *,
@@ -194,11 +220,7 @@ def build_chunks_dict_from_chunking_result(
                 if key and key not in seen:
                     seen.add(key)
                     seed_cache_list.append(key)
-        stored_chunk = {
-            k: v
-            for k, v in dp.items()
-            if k not in ("_source_span", "_source_span_unavailable")
-        }
+        stored_chunk = {k: v for k, v in dp.items() if k != "_source_span"}
         chunks[chunk_key] = {
             **stored_chunk,
             "full_doc_id": doc_id,
@@ -266,6 +288,18 @@ def normalize_document_file_path(file_path: Any) -> str:
     if canonical in PLACEHOLDER_DOCUMENT_SOURCES:
         return "unknown_source"
     return canonical or "unknown_source"
+
+
+def document_source_spellings(source_key: str) -> tuple[str, ...]:
+    """``source_key`` followed by its other Unicode spellings, without repeats.
+
+    The other spellings are the NFC and NFD forms. Names are stored in the
+    spelling the client sent, so ``école.txt`` from a macOS client (NFD) and
+    from most other clients (NFC) are two strings for one name. Lookups try the
+    key as received first (see docs/FileProcessingPipeline.md, section 7.1).
+    """
+    nfc = unicodedata.normalize("NFC", source_key)
+    return tuple(dict.fromkeys((source_key, nfc, unicodedata.normalize("NFD", nfc))))
 
 
 # Back-compat alias retained until call sites that import the old name are
@@ -446,6 +480,92 @@ def make_custom_chunk_operation_id(doc_key: str, chunk_ids: list[str]) -> str:
     """
     joined = "|".join(chunk_ids)
     return compute_mdhash_id(f"{len(doc_key)}:{doc_key}:{joined}", prefix="op-")
+
+
+def is_custom_chunk_full_doc(full_doc: Any) -> bool:
+    """Whether a ``full_docs`` row was created by ``ainsert_custom_chunks``.
+
+    Only an explicit ``parse_format == "custom_chunks"`` counts. Rows without
+    the marker (legacy custom-chunk rows, or rows whose backend filled in the
+    column default) are treated as NOT custom-chunk documents: refusing one
+    patch is the safe direction, and provenance is never backfilled.
+    """
+    return (
+        isinstance(full_doc, dict)
+        and full_doc.get("parse_format") == FULL_DOCS_FORMAT_CUSTOM_CHUNKS
+    )
+
+
+def join_custom_chunks(chunk_texts: list[str]) -> str:
+    """Join caller chunks into a custom-chunk document's ``full_docs`` content."""
+    return CUSTOM_CHUNK_SEPARATOR.join(chunk_texts)
+
+
+def custom_chunk_token_size(
+    tokenizer: Any, chunk_texts: list[str], workspace_chunk_token_size: int
+) -> int:
+    """``chunk_token_size`` to store on a custom-chunk ``full_docs`` row.
+
+    The larger of the workspace ``chunk_token_size`` and the longest chunk's
+    token count, as the fixed-token chunker counts it. Replaying the row with
+    ``split_by_character_only=True`` then never raises
+    ``ChunkTokenLimitExceededError`` (caller chunks are bounded by the
+    embedding limit only and may exceed the workspace size), and the stored
+    value never falls below the floor configuration enforces
+    (``MIN_CHUNK_TOKEN_SIZE``). Encodes every chunk, so async callers run it
+    in the chunking executor.
+    """
+    return max(
+        [len(tokenizer.encode(text)) for text in chunk_texts]
+        + [workspace_chunk_token_size]
+    )
+
+
+def build_custom_chunk_full_doc(
+    chunk_texts: list[str],
+    file_path: str,
+    base: dict[str, Any] | None = None,
+    *,
+    chunk_token_size: int,
+) -> dict[str, Any]:
+    """Build the self-describing ``full_docs`` row of a custom-chunk document.
+
+    ``content`` is the caller's chunks joined by the reserved separator, and
+    ``process_options`` / ``chunk_options`` name the built-in fixed-token
+    chunker with ``split_by_character_only=True``, which splits on the
+    separator and applies no token windowing, so the stored row carries what
+    is needed to reproduce the caller's segmentation. ``chunk_token_size``
+    must be at least the longest chunk's token count (see
+    :func:`custom_chunk_token_size`); without it the chunker would fall back
+    to the workspace size and reject longer caller chunks on replay.
+
+    ``base`` is the existing row on a patch: ``full_docs`` upserts replace the
+    whole row, so its other fields are carried over (storage-managed stamps
+    excepted) and only the custom-chunk fields are rewritten.
+    """
+    content = join_custom_chunks(chunk_texts)
+    record: dict[str, Any] = {
+        key: value
+        for key, value in (base or {}).items()
+        if key not in ("_id", "create_time", "update_time")
+    }
+    record.update(
+        {
+            "content": content,
+            "file_path": record.get("file_path") or file_path,
+            "parse_format": FULL_DOCS_FORMAT_CUSTOM_CHUNKS,
+            "content_hash": compute_text_content_hash(content),
+            "process_options": PROCESS_OPTION_CHUNK_FIXED,
+            "chunk_options": {
+                "fixed_token": {
+                    "split_by_character": CUSTOM_CHUNK_SEPARATOR,
+                    "split_by_character_only": True,
+                    "chunk_token_size": chunk_token_size,
+                }
+            },
+        }
+    )
+    return record
 
 
 def doc_status_custom_chunk_patch(status_doc: Any) -> dict[str, Any] | None:
@@ -983,6 +1103,36 @@ def compute_text_content_hash(content: str) -> str:
     return compute_mdhash_id(normalize_merged_text_for_hash(content), prefix="")
 
 
+# ``content_hash`` value of a parse that dropped an embedded image: unique per
+# document, so it never matches another row and content dedup is skipped.
+INCOMPLETE_CONTENT_HASH_PREFIX = "incomplete:"
+
+
+def compute_parsed_content_hash(content: str, drawing_paths: list[str]) -> str:
+    """Fingerprint a sidecar body together with its local drawing assets.
+
+    ``drawing_paths`` must come from the sidecar writer, in drawing-id order,
+    never from paths found in the text. Without drawings the result equals
+    :func:`compute_text_content_hash`, so text-only documents keep their
+    fingerprint. Blocking file I/O: call it off the event loop.
+    """
+    if not drawing_paths:
+        return compute_text_content_hash(content)
+    digest = hashlib.sha256(b"lightrag-drawings-v1\0")
+    # Fixed-width digests keep the fields unambiguous; position binds each
+    # image to its placeholder, so swapped images give another fingerprint.
+    digest.update(
+        hashlib.sha256(normalize_merged_text_for_hash(content).encode("utf-8")).digest()
+    )
+    asset_digests: dict[str, bytes] = {}
+    for path in drawing_paths:
+        if path not in asset_digests:
+            with open(path, "rb") as image:
+                asset_digests[path] = hashlib.file_digest(image, "sha256").digest()
+        digest.update(asset_digests[path])
+    return digest.hexdigest()
+
+
 def compute_file_content_hash(path_str: str) -> str | None:
     """Stream-compute MD5 of a file's bytes; returns None if unreadable.
 
@@ -1030,7 +1180,9 @@ async def resolve_existing_doc_source(
     may pass either the bare canonical name (``abc.docx``) or a hint-bearing
     variant (``abc.[native-iet].docx``); both resolve to the same logical
     document. A name with no usable identity (``unknown_source``) collides with
-    nothing and is reported :class:`SourceAbsent` without querying.
+    nothing and is reported :class:`SourceAbsent` without querying. Other
+    Unicode spellings of the name are matched too
+    (:func:`resolve_source_key_spellings`).
 
     Replaces ``get_doc_by_file_basename`` for the enqueue duplicate check. That
     method is best-effort by contract — several backends swallow transport
@@ -1044,7 +1196,49 @@ async def resolve_existing_doc_source(
     basename = normalize_document_file_path(file_path)
     if basename == "unknown_source":
         return SourceAbsent()
-    return await doc_status.resolve_doc_source_strict(basename)
+    return await resolve_source_key_spellings(doc_status, basename)
+
+
+async def resolve_source_key_spellings(
+    doc_status: DocStatusStorage, source_key: str
+) -> SourceResolution:
+    """Strictly resolve a canonical key, falling back to its other spellings.
+
+    The key is queried as given (it is NOT canonicalized again: that strips one
+    more parser hint), and its answer is returned whenever it finds a row. Only
+    when it finds none are the other spellings from
+    :func:`document_source_spellings` queried; rows found under them are
+    distinct candidates, so one is :class:`SourceUnique` and several are a
+    :class:`SourceConflict`.
+    """
+    resolution = await doc_status.resolve_doc_source_strict(source_key)
+    if not isinstance(resolution, SourceAbsent):
+        return resolution
+    uniques: list[SourceUnique] = []
+    conflicts: list[SourceConflict] = []
+    for spelling in document_source_spellings(source_key)[1:]:
+        other = await doc_status.resolve_doc_source_strict(spelling)
+        if isinstance(other, SourceUnique):
+            uniques.append(other)
+        elif isinstance(other, SourceConflict):
+            conflicts.append(other)
+    if not conflicts:
+        if not uniques:
+            return resolution
+        if len(uniques) == 1:
+            return uniques[0]
+    counts = [conflict.candidate_count for conflict in conflicts]
+    return SourceConflict(
+        candidate_count=(
+            None if None in counts else sum(cast(list[int], counts)) + len(uniques)
+        ),
+        sample_doc_ids=tuple(
+            sorted(
+                {doc_id for c in conflicts for doc_id in c.sample_doc_ids}
+                | {unique.doc_id for unique in uniques}
+            )
+        ),
+    )
 
 
 @asynccontextmanager
@@ -1514,3 +1708,95 @@ def normalize_parser_result_to_content_list(
 # multimodal chunk injects its own entity/relation records while still under
 # its concurrency slot.  The chunk's ``sidecar.type`` (drawing/table/equation)
 # is the dispatch key; see operate.py for the new logic.
+
+
+# Exception class names, matched anywhere in an error's MRO, of requests that
+# got no answer or timed out: OpenAI / Anthropic SDKs, httpx, aiohttp, and
+# LightRAG's own worker queue. Matched by name so this module imports none of
+# those packages.
+_TRANSIENT_ERROR_CLASS_NAMES = frozenset(
+    {
+        "APIConnectionError",
+        "APITimeoutError",
+        "TransportError",
+        "TimeoutException",
+        "ClientConnectionError",
+        "ServerTimeoutError",
+        "WorkerTimeoutError",
+        "HealthCheckTimeoutError",
+    }
+)
+# Statuses a later attempt can succeed at; 429 only when it is a throttle.
+# Together with 5xx this is the OpenAI SDK's own retry set (409 there is a
+# server-side lock timeout). Only embedding-call errors are checked against it:
+# a storage write's 409 (a version conflict) never reaches this classifier.
+_TRANSIENT_STATUS_CODES = frozenset({408, 409, 429})
+_MAX_CAUSE_DEPTH = 8
+
+
+def _error_status_code(error: BaseException) -> int | None:
+    for status in (
+        getattr(error, "status_code", None),
+        getattr(error, "status", None),
+        getattr(getattr(error, "response", None), "status_code", None),
+    ):
+        if isinstance(status, int) and not isinstance(status, bool):
+            return status
+    return None
+
+
+def is_transient_flush_failure(error: BaseException | None) -> bool:
+    """Would re-running this failed index flush plausibly succeed?
+
+    True for a timeout, a connection failure, a throttling 429 (not a spent
+    budget or quota) and a 408 / 409 / 5xx answer, found on ``error`` or on
+    its explicit ``raise ... from`` chain, which is how ``IndexFlushError``
+    carries the backend's error. Anything unrecognized is False, so the caller
+    fails as it would without the retry: never widen this to a provider error
+    an operator has to fix (a bad key, a rejected input, a full disk).
+    """
+    seen = 0
+    while error is not None and seen < _MAX_CAUSE_DEPTH:
+        if isinstance(error, (TimeoutError, ConnectionError)):
+            return True
+        if any(
+            cls.__name__ in _TRANSIENT_ERROR_CLASS_NAMES for cls in type(error).__mro__
+        ):
+            return True
+        status = _error_status_code(error)
+        if status is not None:
+            if status == 429:
+                return not is_permanent_rate_limit_error(error)
+            return status in _TRANSIENT_STATUS_CODES or 500 <= status <= 599
+        error = error.__cause__
+        seen += 1
+    return False
+
+
+def is_replayable_flush_failure(error: BaseException) -> bool:
+    """May a failed flush barrier be re-run without losing a write?
+
+    True only when every failure of the barrier (``error`` and its
+    ``additional_failures``, which ``LightRAG._flush_storages`` attaches) has
+    a ``PendingEmbeddingError`` on its cause chain, every one of whose batch
+    failures ``is_transient_flush_failure`` accepts. That type is the storage's promise
+    that its buffer is intact; a transient-looking error without it (a graph
+    save timeout after which the store reloaded and dropped its mutations) is
+    not replayable, and neither is a barrier where any one storage failed for
+    good, since that storage may already have dropped what it rejected.
+    """
+    failures = (error, *getattr(error, "additional_failures", ()))
+    for failure in failures:
+        pending, seen = failure, 0
+        while pending is not None and not isinstance(pending, PendingEmbeddingError):
+            if seen >= _MAX_CAUSE_DEPTH:
+                return False
+            pending, seen = pending.__cause__, seen + 1
+        if pending is None:
+            return False
+        # Every failed batch, not only the first: one batch rejected for good
+        # makes three re-runs of the flush pointless.
+        causes = pending.batch_failures or (pending.__cause__,)
+        if not all(is_transient_flush_failure(cause) for cause in causes):
+            return False
+    return True

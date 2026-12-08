@@ -288,7 +288,7 @@ async def _async_main(apply: bool, batch_size: int, verbose: bool) -> None:
     import numpy as np
 
     from lightrag import LightRAG
-    from lightrag.utils import EmbeddingFunc
+    from lightrag.utils import EmbeddingFunc, get_env_value
 
     async def _noop_llm(*args, **kwargs) -> str:
         raise RuntimeError("gc_llm_cache never calls the LLM")
@@ -312,7 +312,7 @@ async def _async_main(apply: bool, batch_size: int, verbose: bool) -> None:
         vector_storage="NoopVectorDBStorage",
         llm_model_func=_noop_llm,
         embedding_func=EmbeddingFunc(
-            embedding_dim=int(os.getenv("EMBEDDING_DIM", "1024")),
+            embedding_dim=get_env_value("EMBEDDING_DIM", 1024, int),
             max_token_size=8192,
             func=_noop_embed,
         ),

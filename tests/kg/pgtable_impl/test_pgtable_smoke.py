@@ -1352,6 +1352,27 @@ async def test_batch_read_helpers_round_trip_and_stay_undirected(store):
     assert {tgt for _, tgt in nodes_edges["AI"]} == {"ML", "NLP", "CV"}
     assert {tgt for _, tgt in nodes_edges["DL"]} == {"ML", "NLP", "CV"}
 
+    # 6. get_ranked_edges_batch — the SQL cut keeps exactly what the generic
+    # default keeps, list order included. A self-loop and names that sort
+    # differently by code point and by a linguistic collation are added last so
+    # the degree arithmetic above keeps its plain values.
+    from lightrag.base import BaseGraphStorage
+
+    for name in ("Zeta", "alpha", "中文", "\U0001d518nicode"):
+        await store.upsert_node(name, _node(name))
+        await store.upsert_edge("AI", name, _edge())
+    await store.upsert_edge("DL", "DL", _edge())
+    seeds = ["AI", "DL", "ghost", "AI"]
+    full, total = await BaseGraphStorage.get_ranked_edges_batch(store, seeds, None)
+    assert total == len(full) == 11
+    assert len({rank for *_, rank in full}) > 1
+    limits = (None, 0, 1, 4, total, total + 5)
+    kept = {limit: await store.get_ranked_edges_batch(seeds, limit) for limit in limits}
+    assert kept == {
+        limit: (full if limit is None else full[:limit], total) for limit in limits
+    }
+    assert await store.get_ranked_edges_batch(["ghost"], 3) == ([], 0)
+
 
 @pytest.mark.asyncio
 async def test_batch_upsert_dedup_and_existence_checks(store, monkeypatch):

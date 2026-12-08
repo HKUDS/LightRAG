@@ -52,6 +52,8 @@ import json
 import math
 import os
 import re
+from bisect import bisect_left
+from collections import deque
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Callable
@@ -60,6 +62,7 @@ from lightrag.constants import (
     DEFAULT_P_REFERENCES_HEADINGS,
     DEFAULT_P_REFERENCES_TAIL_N,
 )
+from lightrag.chunker._html_rowspan import build_rowspan_slicer
 from lightrag.exceptions import BlocksSidecarCorruptError
 from lightrag.table_markup import (
     TABLE_TAG_RE as _TABLE_TAG_RE,
@@ -794,6 +797,9 @@ def _split_table_text(
     body_last_min = max(last_min - wrapper_overhead - header_overhead, 1)
     row_chunks: list[list[Any]] | None = None
     serialize: Callable[[list[Any]], str] | None = None
+    # True when serialized slices may hold repeated rowspan cells the row
+    # splitter never measured (see ``lightrag.chunker._html_rowspan``).
+    slices_add_cells = False
     # HeaderRecovery (JSON): when the repeating header prefixes the body, pin it
     # OUT of the rows being split so every emitted slice holds only genuine data
     # rows. The full header is then re-injected into every slice afterwards —
@@ -835,7 +841,21 @@ def _split_table_text(
                 last_min=body_last_min,
             )
 
+            # ``None`` unless a body cell spans rows and the whole table is in
+            # the supported grammar: the rows are then serialized as cut.
+            slicer = build_rowspan_slicer(
+                body, rows_html, table_label=_extract_table_id(attrs) or "<no-id>"
+            )
+            slices_add_cells = slicer is not None
+            # Every chunk is a contiguous run of ``rows_html`` holding the
+            # same tuple objects, so its first row locates it in the table.
+            # A lookup miss raises rather than serializing the wrong rows.
+            row_index = {id(row): i for i, row in enumerate(rows_html)}
+
             def serialize(chunk_rows: list[tuple[str, str]]) -> str:
+                if slicer is not None:
+                    start = row_index[id(chunk_rows[0])]
+                    chunk_rows = slicer.slice(start, start + len(chunk_rows))
                 return (
                     f"<table {attrs}>"
                     f"{_serialize_rows_with_wrappers(chunk_rows)}"
@@ -888,9 +908,9 @@ def _split_table_text(
         return _character_split_text(table_text, tokenizer, target_max=target_max)
 
     pieces: list[str] = []
-    pending: list[list[Any]] = list(row_chunks)
+    pending: deque[list[Any]] = deque(row_chunks)
     while pending:
-        chunk_rows = pending.pop(0)
+        chunk_rows = pending.popleft()
         wrapped = serialize(chunk_rows)
         wrapped_tokens = _count_tokens(tokenizer, wrapped)
         if json_pinned:
@@ -937,6 +957,13 @@ def _split_table_text(
                 target_ideal=sub_ideal,
                 last_min=sub_last_min,
             )
+        if len(sub_chunks) <= 1 and slices_add_cells:
+            # The splitter measures the source rows only, so it can call a
+            # slice that is over the cap through its repeated rowspan cells
+            # already small enough. Halve it instead: each half still makes
+            # progress towards the single-row checks above.
+            middle = len(chunk_rows) // 2
+            sub_chunks = [chunk_rows[:middle], chunk_rows[middle:]]
         if len(sub_chunks) <= 1:
             # The splitter could not reduce further (e.g. one row already
             # dominates the body). Keep it whole only when it needs no injected
@@ -949,7 +976,7 @@ def _split_table_text(
             return _degrade_to_recursive()
         # Process the finer cuts before any remaining peer chunks so the
         # output keeps source order.
-        pending[0:0] = sub_chunks
+        pending.extendleft(reversed(sub_chunks))
 
     # HeaderRecovery: re-inject the repeating header. For a pinned JSON table
     # the header was held out of the split body, so EVERY slice (the first
@@ -1473,17 +1500,56 @@ def _split_long_block(
             )
         return sub_blocks
 
-    # Pick the anchors closest to evenly-spaced ideal positions.
-    pool = list(candidates)
-    selected: list[dict[str, Any]] = []
-    for i in range(1, target_blocks):
-        if not pool:
-            break
+    # Pick the anchors closest to evenly-spaced ideal positions in O(C + K log C)
+    # via binary search over non-decreasing token positions plus path-compressed
+    # pointers to the nearest remaining candidate on each side.
+    n_cand = len(candidates)
+    positions = [c["position"] for c in candidates]
+    parent_left = list(range(n_cand))
+    parent_right = list(range(n_cand))
+
+    def _find_left(idx: int) -> int:
+        root = idx
+        while root >= 0 and parent_left[root] != root:
+            root = parent_left[root]
+        while idx >= 0 and parent_left[idx] != root:
+            nxt = parent_left[idx]
+            parent_left[idx] = root
+            idx = nxt
+        return root
+
+    def _find_right(idx: int) -> int:
+        root = idx
+        while root < n_cand and parent_right[root] != root:
+            root = parent_right[root]
+        while idx < n_cand and parent_right[idx] != root:
+            nxt = parent_right[idx]
+            parent_right[idx] = root
+            idx = nxt
+        return root
+
+    selected_indices: list[int] = []
+    for i in range(1, min(target_blocks, n_cand + 1)):
         ideal_position = i * target_size
-        best = min(pool, key=lambda c: abs(c["position"] - ideal_position))
-        selected.append(best)
-        pool.remove(best)
-    selected.sort(key=lambda c: c["index"])
+        pos = bisect_left(positions, ideal_position)
+        right = _find_right(pos)
+        left = _find_left(pos - 1)
+        if left >= 0:
+            # Preserve min()'s earliest-index tie-break across equal positions.
+            left = _find_right(bisect_left(positions, positions[left]))
+        if left >= 0 and (
+            right >= n_cand
+            or abs(positions[left] - ideal_position)
+            <= abs(positions[right] - ideal_position)
+        ):
+            best_idx = left
+        else:
+            best_idx = right
+        selected_indices.append(best_idx)
+        parent_left[best_idx] = best_idx - 1
+        parent_right[best_idx] = best_idx + 1
+    selected_indices.sort()
+    selected = [candidates[idx] for idx in selected_indices]
 
     sub_blocks: list[dict[str, Any]] = []
     prev_idx = 0
@@ -1869,6 +1935,40 @@ def _merge_small_blocks(
         changed = True
         while changed:
             changed = False
+            # Precompute, once per pass, the maximal run of tail-absorbable
+            # blocks starting at each index: ``tail_end[idx]`` is the exclusive
+            # end of the run and ``tail_tokens[idx]`` its token sum (both 0 for
+            # a block that cannot be part of a run). ``result`` is not mutated
+            # during the pass, so tail absorption reads them in O(1).
+            n_res = len(result)
+            tail_end = [0] * n_res
+            tail_tokens = [0] * n_res
+            for idx in range(n_res - 1, -1, -1):
+                blk = result[idx]
+                if (
+                    blk.get("level", 1) == current_level
+                    # A split-table slice (first/middle/last) is frozen —
+                    # never pull one into a tail-absorption run, which
+                    # would re-merge it and duplicate its header.
+                    and blk.get("table_chunk_role", "none") == "none"
+                    # Pinned title blocks end a tail run the same way.
+                    and not _is_pinned(blk)
+                ):
+                    # Same-level only is not enough — a sibling under a
+                    # different parent would be cross-topic. Stop the run at
+                    # the first block whose parent path diverges (comparing
+                    # neighbours is enough: parent-path equality is
+                    # transitive).
+                    if (
+                        idx + 1 < n_res
+                        and tail_end[idx + 1] > 0
+                        and _same_parent_path(blk, result[idx + 1])
+                    ):
+                        tail_end[idx] = tail_end[idx + 1]
+                        tail_tokens[idx] = blk["tokens"] + tail_tokens[idx + 1]
+                    else:
+                        tail_end[idx] = idx + 1
+                        tail_tokens[idx] = blk["tokens"]
             new_result: list[dict[str, Any]] = []
             i = 0
             while i < len(result):
@@ -1932,40 +2032,22 @@ def _merge_small_blocks(
                         and cur_role == "none"
                         and not _is_pinned(cur)
                     ):
-                        tail_total = 0
-                        end_idx = i + 1
-                        for j in range(i + 1, len(result)):
-                            nxt = result[j]
-                            if nxt.get("level", 1) != current_level:
-                                break
-                            # A split-table slice (first/middle/last) is frozen —
-                            # never pull one into a tail-absorption run, which
-                            # would re-merge it and duplicate its header.
-                            if nxt.get("table_chunk_role", "none") != "none":
-                                break
-                            # Pinned title blocks end a tail run the same way.
-                            if _is_pinned(nxt):
-                                break
-                            # Same-level only is not enough — a sibling under a
-                            # different parent would be cross-topic. Stop the run
-                            # at the first block whose parent path diverges.
-                            if not _same_parent_path(cur, nxt):
-                                break
-                            tail_total += nxt["tokens"]
-                            end_idx = j + 1
+                        end_idx = tail_end[i]
+                        tail_total = tail_tokens[i] - cur_tokens
                         if (
                             tail_total > 0
                             and tail_total < small_tail_threshold
                             and cur_tokens + tail_total <= target_max
                         ):
                             absorbed_paragraphs = list(cur["paragraphs"])
-                            absorbed_content = cur["content"]
                             absorbed_blockids = list(cur.get("blockids") or [])
                             for j in range(i + 1, end_idx):
                                 nxt = result[j]
                                 absorbed_paragraphs.extend(nxt["paragraphs"])
-                                absorbed_content += "\n\n" + nxt["content"]
                                 absorbed_blockids.extend(nxt.get("blockids") or [])
+                            absorbed_content = "\n\n".join(
+                                result[j]["content"] for j in range(i, end_idx)
+                            )
                             # The cheap predicate above sums per-block
                             # tokens, but absorption joins blocks with
                             # ``"\n\n"`` — those separator tokens are

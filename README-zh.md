@@ -46,9 +46,12 @@
 
 </div>
 
-<div align="center" style="margin: 30px 0;">
-  <img src="https://user-images.githubusercontent.com/74038190/212284100-561aa473-3905-4a80-b561-0d28506553ee.gif" width="800">
-</div>
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="assets/stargazers/stargazer-affiliations.png">
+    <img src="assets/stargazers/stargazer-affiliations.gif" width="900" alt="LightRAG 的 GitHub Star 账号自报归属。图中机构选自 2026 年 11 月 23 日识别到的 304 家机构。Star 为个人行为。">
+  </picture>
+</p>
 
 <div align="center" style="margin: 30px 0;">
     <img src="./README.assets/b2aaf634151b4706892693ffb43d9093.png" width="800" alt="LightRAG Diagram">
@@ -155,7 +158,7 @@ uv sync --extra api
 uv sync --extra test --extra offline
 ```
 
-`uv sync` 会在 `.venv/` 中创建虚拟环境，用 `source .venv/bin/activate` 激活（Windows：`.venv\Scripts\activate`）。使用 pip 而非 uv 时：`python -m venv .venv`，激活后执行 `pip install -e ".[api]"`（或 `pip install -e ".[test,offline]"`）。
+`uv sync` 会在 `.venv/` 中创建虚拟环境，用 `source .venv/bin/activate` 激活（Windows：`.venv\Scripts\activate`）。使用 pip 而非 uv 时：`python -m venv .venv`，激活后执行 `pip install -e ./lightrag-cli -e ".[api]"`（或 `pip install -e ./lightrag-cli -e ".[test,offline]"`）。`./lightrag-cli` 从当前检出安装 `lightrag` 命令；省略它时 pip 会到 PyPI 查找固定版本的 `lightrag-cli`。
 
 **第 3 步：构建 WebUI**
 
@@ -308,6 +311,25 @@ LightRAG 服务器不仅提供给了一个供出选择体验LightRAG功能的Web
 
 ![iShot_2025-03-23_12.40.08](./README.assets/iShot_2025-03-23_12.40.08.png)
 
+### LightRAG 客户端命令行
+
+`lightrag` 命令是面向运行中 LightRAG 服务器的 REST 客户端：可以查询、上传并跟踪文档、浏览知识图谱，每条命令输出一个 JSON 文档，便于与 `jq`、脚本、CI 任务和编程智能体组合使用。它随 `lightrag-hku` 一起安装，也以 `lightrag-cli` 单独发布，后者只依赖 `aiohttp`，无需安装服务器依赖。
+
+```bash
+# 仅安装命令行，适用于不运行服务器的机器
+pip install lightrag-cli
+
+# 指向服务器；服务器必须配置了 LIGHTRAG_API_KEY
+export LIGHTRAG_URL="http://127.0.0.1:9621"
+export LIGHTRAG_API_KEY="your-api-key"
+
+lightrag status
+lightrag query "How does LightRAG build the knowledge graph?" --mode mix
+lightrag documents upload ./docs/paper.pdf
+```
+
+全部命令、退出码以及 Python 客户端（`lightrag_cli`）的说明，请参阅 [ClientCLI.md](./docs/ClientCLI.md)。
+
 ## 关键配置说明
 
 ### LLM 模型的选择
@@ -390,7 +412,7 @@ LightRAG 需要使用到 4 种后台存储类型，分别是：
 
 **4 种默认存储全部都是内存数据库**（`JsonKVStorage`、`NanoVectorDBStorage`、`NetworkXStorage`、`JsonDocStatusStorage`）：全部数据常驻服务进程的内存中，`WORKING_DIR` 下的本地文件仅用于持久化，因此容量受可用内存限制。默认存储**仅适合小数据量的测试、效果评估与开发调试，不能用于生产环境部署**。
 
-生产环境**推荐使用 PostgreSQL** —— 它可以独自承担全部 4 种类型的后台存储；MongoDB 与 OpenSearch 是另外两个单一后端方案。也可以单独为向量存储或图存储选择专业化的数据库，例如使用 Milvus 或 Qdrant 作为向量存储，使用 Neo4j 或 Memgraph 作为图存储。
+生产环境**推荐使用 PostgreSQL** —— 它可以独自承担全部 4 种类型的后台存储；MongoDB 是另一个单一后端方案。**不推荐**使用 OpenSearch 存储：它已被标记为废弃，并将在 LightRAG 2.0 中移除，现有的 OpenSearch 部署请在升级到 2.0 之前规划[迁移到 PostgreSQL](docs/LightRAG-API-Server-zh.md#从-opensearch-存储迁出)。也可以单独为向量存储或图存储选择专业化的数据库，例如使用 Milvus 或 Qdrant 作为向量存储，使用 Neo4j 或 Memgraph 作为图存储。
 
 各存储类型的完整可选实现列表，请参考 [支持的存储类型](./docs/LightRAG-API-Server-zh.md#支持的存储类型)。
 
@@ -428,6 +450,7 @@ LightRAG 需要使用到 4 种后台存储类型，分别是：
 - **MAX_ENTITY_TOKENS / MAX_RELATION_TOKENS / MAX_TOTAL_TOKENS**：控制召回内容送给LLM上下文的Token长度。召回内容包含`实体`、`关系`和`文本块`三部分，实体和关系的长度可以单独控制长度，文本块的长度由总长度减去实体和关系的长度来控制。
 - **ENABLE_CONTENT_HEADINGS**：控制是否把文本块所在的章节标题送给LLM；默认开启，可以为LLM提供更加丰富的上下文信息，提高回答质量。
 - **ENABLE_LLM_CACHE**：是否允许缓存查询结果。默认开启，相同的查询问题、查询模式、LLM模型参数将返回相同的结果。
+- **KEYWORD_EXTRACTION_JSON_MODE**：控制查询关键词抽取如何向LLM请求结构化输出。`auto`（默认）请求 `response_format={"type": "json_object"}`，仅当服务端拒绝该字段本身时才去掉它重试一次；`json_object` 始终发送，`none` 从不发送。仅当你明确知道服务端的取向时才设为 `json_object` 或 `none`——LM Studio 这类服务只接受 `json_schema`/`text` 并返回 HTTP 400，此前会导致所有 `hybrid`/`local`/`global` 查询都返回 "No relevant context found"。
 - **USER_PROMPT_PREFIX / USER_PROMPT_PREFIX_FILE**：拼接在每个请求的 `user_prompt` 前面的全局指令（对应回答提示词中的"Additional Instructions"部分），为运维方提供一个统一定制LLM输出的入口。拼接是逐字节的、不会自动插入分隔符，请自行在内容结尾加上 `\n\n`。如果请求的 `user_prompt` 为空，该前缀将单独成为送给 LLM 的指令；只有 API 字段 `disable_user_prompt_prefix` 能禁用它，且请求无法读取或替换它。较长或多段落的内容请使用 `USER_PROMPT_PREFIX_FILE`（`PROMPT_DIR/user_prompt` 目录下的 `.md`/`.txt` 文件名），因为 `.env` 中的值必须写在一行内。
 
 ### WebUI 入口与默认入口
@@ -457,7 +480,7 @@ uv sync
 source .venv/bin/activate  # 激活虚拟环境 (Linux/macOS)
 # Windows 系统: .venv\Scripts\activate
 
-# 或: pip install -e .
+# 或: pip install -e ./lightrag-cli -e .
 ```
 
 * 从PyPI安装
@@ -546,6 +569,8 @@ LightRAG 在农业、计算机科学、法律和混合等领域均显著优于 N
 |---|---|
 | [LightRAG-API-Server-zh.md](./docs/LightRAG-API-Server-zh.md) | 服务器完整指南：启动、配置、认证、REST 接口与 WebUI 使用 |
 | [UserDefinedUI-zh.md](./docs/UserDefinedUI-zh.md) | 按语言替换欢迎页、登录页文字、用户协议、查询空状态、版权行和品牌 Logo（`UI_TEMPLATES_DIR`） |
+| [ClientCLI.md](./docs/ClientCLI.md) | 面向运行中服务器的 `lightrag` 命令和 `lightrag_cli` REST 客户端：安装、命令、JSON 输出与退出码 |
+| [MCPServer.md](./docs/MCPServer.md) | 面向没有 shell 的 MCP 宿主的可选 stdio 适配器 `lightrag-mcp`（`lightrag-cli[mcp]`）：安装、工具、需显式开启的写入工具与配置 |
 
 **文档处理**
 
@@ -595,7 +620,7 @@ LightRAG 在农业、计算机科学、法律和混合等领域均显著优于 N
 
 删除所属文本块已不存在、且没有任何现存文本块仍在引用的 LLM 缓存记录。这些记录无法通过删除文档清除，仍保留抽取提示词及结果。默认仅报告，指定 `--apply` 后才删除，且必须先通过严格读取确认文本块已不存在。
 
-**`migrate_llm_cache.py`** — `python -m lightrag.tools.migrate_llm_cache` — [README_MIGRATE_LLM_CACHE.md](./lightrag/tools/README_MIGRATE_LLM_CACHE.md)
+**`migrate_llm_cache.py`** — `lightrag-migrate-llm-cache` — [README_MIGRATE_LLM_CACHE.md](./lightrag/tools/README_MIGRATE_LLM_CACHE.md)
 
 在不同 KV 存储后端之间迁移 default 模式缓存（抽取、摘要、多模态分析、智能标题判定），并保持 workspace 隔离。
 

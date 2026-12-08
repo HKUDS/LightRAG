@@ -94,13 +94,16 @@ def normalize_addon_params(addon_params: Mapping[str, Any] | None) -> dict[str, 
         from lightrag.parser.routing import normalize_chunker_r_separators
 
         # Copy semantics on purpose: this runs on a caller-supplied mapping
-        # (``LightRAG(addon_params=...)``), which must not be mutated. The
-        # in-place mode belongs to the live config owned by the instance.
-        normalized_chunker, corrected = normalize_chunker_r_separators(
+        # (``LightRAG(addon_params=...)``), which must not be mutated. Detach
+        # both the chunker mapping and its strategy mappings because the runtime
+        # overlay fills defaults into both levels.
+        normalized_chunker, _ = normalize_chunker_r_separators(
             normalized["chunker"], context="addon_params['chunker']"
         )
-        if corrected:
-            normalized["chunker"] = dict(normalized_chunker)
+        normalized["chunker"] = {
+            key: dict(value) if isinstance(value, Mapping) else value
+            for key, value in normalized_chunker.items()
+        }
     return normalized
 
 
@@ -161,6 +164,8 @@ class ObservableAddonParams(dict[str, Any]):
         # entries before a later malformed entry raises. Live configuration and
         # its derived cache must change together or not at all.
         pending = dict(*args, **kwargs)
+        if not pending:
+            return
         super().update(pending)
         self._changed()
 
@@ -170,6 +175,8 @@ class ObservableAddonParams(dict[str, Any]):
         # same partial-application hazard as ``update``. Materialize first for
         # the same reason.
         pending = dict(other)
+        if not pending:
+            return self
         super().__ior__(pending)
         self._changed()
         return self

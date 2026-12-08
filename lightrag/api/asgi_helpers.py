@@ -12,6 +12,10 @@ from __future__ import annotations
 import json
 from typing import Any, Awaitable, Callable, Optional
 
+from fastapi import HTTPException
+
+from lightrag.utils import logger
+
 
 def header_value(scope: dict[str, Any], name: bytes) -> Optional[str]:
     """First value of a raw ASGI header, decoded, or None."""
@@ -30,9 +34,10 @@ def bearer_token(scope: dict[str, Any]) -> Optional[str]:
     if not authorization:
         return None
     scheme, _, param = authorization.partition(" ")
-    if scheme.lower() != "bearer" or not param:
+    token = param.strip()
+    if scheme.lower() != "bearer" or not token:
         return None
-    return param
+    return token
 
 
 async def send_json(
@@ -61,20 +66,38 @@ async def send_json(
     await send({"type": "http.response.body", "body": body})
 
 
-class BodyLimitExceeded(Exception):
+def body_limit_detail(limit: int) -> str:
+    """The 413 detail shared by the Content-Length and mid-stream refusals."""
+    return f"Request body too large. This endpoint accepts at most {limit} bytes."
+
+
+class BodyLimitExceeded(HTTPException):
     """Raised inside the wrapped ``receive`` once the body ceiling is passed.
 
-    Caught by the middleware that installed the wrapper: it must reach neither
-    the route (whose ``except Exception`` would turn it into a 500) nor
-    Starlette's ServerErrorMiddleware. The ASGI app is blocked on ``receive()``
-    when the limit trips, and raising is the only way to unblock it without
-    pretending the body ended — which would hand the route a truncated document.
+    The ASGI app is blocked on ``receive()`` when the limit trips, and raising
+    is the only way to unblock it without pretending the body ended, which would
+    hand the route a truncated document.
+
+    It is an ``HTTPException`` (FastAPI's, so both FastAPI's and Starlette's
+    ``except HTTPException`` match it) because FastAPI turns any other exception
+    raised while it parses the body into a 400. A raw ASGI app lets it propagate
+    to the middleware that installed the wrapper, which answers the same 413.
+
+    Rule for route code: an ``except Exception`` around a body read
+    (``request.json()``, ``request.body()``, ``request.form()``) must be preceded
+    by ``except HTTPException: raise``, or it relabels the 413.
     """
+
+    def __init__(self, total: int, limit: int) -> None:
+        self.total = total
+        super().__init__(status_code=413, detail=body_limit_detail(limit))
 
 
 def limited_receive(
     receive: Callable[[], Awaitable[dict[str, Any]]],
     limit: int,
+    *,
+    path: str,
 ) -> Callable[[], Awaitable[dict[str, Any]]]:
     """Wrap ``receive`` so the body is cut off after ``limit`` bytes.
 
@@ -82,6 +105,9 @@ def limited_receive(
     limit costs O(1) memory and the streaming upload path keeps streaming.
     Content-Length is only an early-rejection hint (a client may omit or
     understate it); this counter is the actual protection.
+
+    The refusal is logged here, once, because FastAPI may answer the 413 itself
+    before the installing middleware sees the exception.
     """
     total = 0
 
@@ -91,7 +117,11 @@ def limited_receive(
         if message.get("type") == "http.request":
             total += len(message.get("body", b"") or b"")
             if total > limit:
-                raise BodyLimitExceeded(total)
+                logger.warning(
+                    f"Rejected {path}: request body exceeded the "
+                    f"{limit}-byte ceiling for this route after {total} bytes"
+                )
+                raise BodyLimitExceeded(total, limit)
         return message
 
     return _receive

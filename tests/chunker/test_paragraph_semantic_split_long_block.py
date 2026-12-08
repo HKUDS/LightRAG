@@ -25,6 +25,20 @@ def _make_tokenizer() -> Tokenizer:
     return Tokenizer(model_name="char", tokenizer=_CharTokenizer())
 
 
+class _AlnumWordTokenizer:
+    """One token per whitespace word containing an alphanumeric character.
+
+    Whitespace-only and punctuation-only paragraphs cost zero tokens, so
+    consecutive anchors can share one cumulative position.
+    """
+
+    def encode(self, text: str) -> list[int]:
+        return [1] * sum(any(ch.isalnum() for ch in w) for w in text.split())
+
+    def decode(self, tokens: list[int]) -> str:
+        return " ".join("w" for _ in tokens)
+
+
 def _write_blocks_jsonl(tmp_path, rows: list[dict]) -> str:
     path = tmp_path / "doc.blocks.jsonl"
     path.write_text(
@@ -176,15 +190,43 @@ def test_split_long_block_character_fallback_keeps_configured_overlap(monkeypatc
 
 
 @pytest.mark.offline
-def test_split_long_block_uses_later_short_anchor():
-    # Sanity check: a short paragraph at idx>0 IS still a valid divider.
-    tokenizer = _make_tokenizer()
-    paragraphs = [
-        {"text": "x" * 1500},  # idx 0 — huge
-        {"text": "Mid anchor."},  # idx 1 — short, eligible
-        {"text": "y" * 1500},  # idx 2 — huge
-    ]
-
+@pytest.mark.parametrize(
+    ("paragraphs", "tokenizer", "target_max", "target_ideal", "expected_heading"),
+    [
+        pytest.param(
+            [
+                {"text": "x" * 1500},  # idx 0 — huge
+                {"text": "Mid anchor."},  # idx 1 — short, eligible
+                {"text": "y" * 1500},  # idx 2 — huge
+            ],
+            _make_tokenizer(),
+            1000,
+            750,
+            "Mid anchor.",
+            id="later-short-anchor",
+        ),
+        pytest.param(
+            [
+                {"text": "a " * 50},
+                {"text": "   "},  # eligible (len>0), 0 alnum tokens -> tied at 50
+                {"text": "..."},  # same cumulative position; earlier anchor must win
+                {"text": "d " * 20},  # also at 50, before ideal (60)
+                {"text": "e"},  # at 70, equidistant on the right (tests <= tie-break)
+                {"text": "bb " * 49},  # not an anchor (>100 chars)
+            ],
+            _AlnumWordTokenizer(),
+            80,
+            60,
+            "   ",
+            id="tied-positions-pick-earliest",
+        ),
+    ],
+)
+def test_split_long_block_uses_later_short_anchor(
+    paragraphs, tokenizer, target_max, target_ideal, expected_heading
+):
+    # Sanity check: a short paragraph at idx>0 is a valid divider, and tied
+    # cumulative positions pick the earliest candidate (matching min()).
     blocks = _split_long_block(
         paragraphs,
         heading="Heading",
@@ -192,13 +234,12 @@ def test_split_long_block_uses_later_short_anchor():
         level=2,
         table_chunk_role="none",
         tokenizer=tokenizer,
-        target_max=1000,
-        target_ideal=750,
+        target_max=target_max,
+        target_ideal=target_ideal,
     )
 
     assert len(blocks) >= 2
-    # Anchor paragraph becomes the heading of the post-split sub-block.
-    assert any(b["heading"] == "Mid anchor." for b in blocks)
+    assert any(b["heading"] == expected_heading for b in blocks)
 
 
 @pytest.mark.offline

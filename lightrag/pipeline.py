@@ -20,6 +20,7 @@ import mimetypes
 import threading
 import time
 import traceback
+import unicodedata
 import uuid
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
@@ -53,6 +54,7 @@ from lightrag.constants import (
 )
 from lightrag.exceptions import (
     ChunkBlockMatchError,
+    DocumentTextTooLargeError,
     MultimodalAnalysisError,
     PipelineCancelledException,
     PipelineRecoveryRequiredError,
@@ -142,6 +144,8 @@ from lightrag.utils_pipeline import (
     archive_source_after_full_docs_sync,
     build_chunks_dict_from_chunking_result,
     chunk_fields_from_status_doc,
+    INCOMPLETE_CONTENT_HASH_PREFIX,
+    compute_parsed_content_hash,
     compute_text_content_hash,
     doc_status_custom_chunk_patch,
     doc_status_field,
@@ -161,6 +165,7 @@ from lightrag.utils_pipeline import (
     resolve_doc_status_parse_engine,
     SIDECAR_LOCATION_UNKNOWN,
     source_candidate_set_lock,
+    document_text_bytes_over_limit,
     strip_lightrag_doc_prefix,
 )
 
@@ -1096,11 +1101,14 @@ class _PipelineMixin:
                     f"{file_path_canonical}-{track_id}-{index}", prefix="doc-"
                 )
 
-            if known_source and file_path_canonical in source_to_doc_id:
+            # NFC-keyed so two Unicode spellings of one name in a batch are
+            # duplicates too, as they are against doc_status.
+            source_key = unicodedata.normalize("NFC", file_path_canonical)
+            if known_source and source_key in source_to_doc_id:
                 duplicate_attempts.append(
                     {
                         "doc_id": doc_id,
-                        "original_doc_id": source_to_doc_id[file_path_canonical],
+                        "original_doc_id": source_to_doc_id[source_key],
                         "file_path": file_path_canonical,
                         "content_length": body_length,
                         "existing_status": "batch_duplicate",
@@ -1125,7 +1133,7 @@ class _PipelineMixin:
                 return
 
             if known_source:
-                source_to_doc_id[file_path_canonical] = doc_id
+                source_to_doc_id[source_key] = doc_id
             if content_hash:
                 content_hash_to_doc_id[content_hash] = doc_id
 
@@ -1154,27 +1162,29 @@ class _PipelineMixin:
 
         # ``ids`` outranks ``docs_format`` by design: explicit ids mark the
         # SDK raw direct-insert path (ainsert), which always enqueues the
-        # sanitized body as RAW. pending_parse (server upload) never passes
-        # ids, so the two never legitimately combine.
-        if ids is not None:
+        # body as RAW. pending_parse (server upload) never passes ids, so the
+        # two never legitimately combine.
+        #
+        # RAW bodies get the upload path's cleanup (control characters and
+        # surrogates removed, outer whitespace trimmed) and are never
+        # ``html.unescape``d: ``&section=2`` in a URL and ``&lt;b&gt;`` in a
+        # code sample are the document's own text. Accepted residue: text
+        # stored by an earlier release had its entities decoded, so the same
+        # text inserted again now hashes differently -- content deduplication
+        # and the content-derived doc id do not match the old row, and a second
+        # copy is created rather than anything being lost. Delete the old
+        # document to drop the copy.
+        if ids is not None or docs_format == FULL_DOCS_FORMAT_RAW:
             for i, doc in enumerate(input):
-                cleaned_content = sanitize_text_for_encoding(doc)
-                _add_content(
-                    i,
-                    cleaned_content,
-                    FULL_DOCS_FORMAT_RAW,
-                )
-        elif docs_format == FULL_DOCS_FORMAT_PENDING_PARSE:
+                cleaned_content = strip_control_characters(doc).strip()
+                _add_content(i, cleaned_content, FULL_DOCS_FORMAT_RAW)
+        else:
             for i, doc in enumerate(input):
                 _add_content(
                     i,
                     doc or "",
                     FULL_DOCS_FORMAT_PENDING_PARSE,
                 )
-        else:
-            for i, doc in enumerate(input):
-                cleaned_content = sanitize_text_for_encoding(doc)
-                _add_content(i, cleaned_content, FULL_DOCS_FORMAT_RAW)
 
         # 2. Generate document initial status (without content)
         def _initial_doc_status(
@@ -1816,6 +1826,11 @@ class _PipelineMixin:
         # one run.
         drain_progress = _ManualDrainProgress()
 
+        # Whether this run handed at least one document to processing. A failed
+        # document may still have written to the graph before it failed, so the
+        # corpus version moves for the run whatever the documents' final status.
+        processed_any_batch = False
+
         try:
             # Resolve the ingress handle BEFORE the reservation: the acquire's
             # busy-refusal arms the auto-rescan flag inside its own critical
@@ -2112,6 +2127,7 @@ class _PipelineMixin:
                 )
                 append_pipeline_history(pipeline_status, log_message)
 
+                processed_any_batch = True
                 await self._run_pipeline_batch(
                     to_process_docs,
                     pipeline_status=pipeline_status,
@@ -2287,6 +2303,29 @@ class _PipelineMixin:
                         append_pipeline_history(status_snapshot, internal_halt)
 
             await run_to_completion(_finalize)
+
+            # Move the corpus version once, at the end of the run, after every
+            # commit of the batches it handed to processing. Doing it after the
+            # release above is deliberate: it is not part of the documents'
+            # durable state and must never keep the pipeline busy. A failure is
+            # reported (log + history) but cannot change their outcome. The
+            # slot may have a new owner by now, so the history line is appended
+            # under the lock and touches no other status field.
+            if processed_any_batch:
+                from lightrag.config_store import (
+                    UPDATED_BY_INSERT,
+                    advance_corpus_version,
+                )
+
+                await run_to_completion(
+                    lambda: advance_corpus_version(
+                        self.configuration_storage,
+                        self.workspace,
+                        source=UPDATED_BY_INSERT,
+                        pipeline_status=pipeline_status,
+                        pipeline_status_lock=pipeline_status_lock,
+                    )
+                )
 
     # ============================================================
     # Pipeline orchestration
@@ -5117,6 +5156,19 @@ class _PipelineMixin:
                     (content_data or {}).get("parse_format"),
                 )
 
+                # Bound one document's memory before anything tokenizes it:
+                # chunking, chunks and extracted entities/relations all grow
+                # with the text and are held at once. Before the stale-
+                # extraction purge, so a refused resume keeps what it had.
+                text_bytes = document_text_bytes_over_limit(
+                    content if isinstance(content, str) else "",
+                    self.max_document_text_bytes,
+                )
+                if text_bytes is not None:
+                    raise DocumentTextTooLargeError(
+                        text_bytes, self.max_document_text_bytes
+                    )
+
                 # Decode per-document processing options once; later stages
                 # (multimodal hook / KG extraction) re-read them from
                 # full_docs as well.
@@ -5677,6 +5729,7 @@ class _PipelineMixin:
                         max_tokens=self.embedding_token_limit,
                         overlap_tokens=self.embedding_chunk_overlap_token_size,
                         source_content=content,
+                        embedding_func=self.embedding_func,
                     )
                     if len(chunking_result) != original_chunk_count:
                         logger.info(
@@ -5873,8 +5926,16 @@ class _PipelineMixin:
                     # upsert, so writing PROCESSED first opens a crash window
                     # where the status is durable but the graph/vector/chunk
                     # data is not — a false PROCESSED that recovery can never
-                    # detect (status is the commit record).
-                    await self._insert_done()
+                    # detect (status is the commit record). A transient
+                    # failure (timeout, throttling 429, 5xx) is re-flushed in
+                    # place first, so a quota window does not abort the batch.
+                    await self._insert_done_retrying_transient(
+                        ctx.pipeline_status, ctx.pipeline_status_lock
+                    )
+                    # A tracking write the flush kept after a transient failure
+                    # would land after busy is released, over a newer commit.
+                    # Re-flushed here, else the batch aborts like a raised flush.
+                    await self._require_tracking_commit_landed()
 
                     # A sibling document's flush error may have aborted the
                     # batch while our flush ran; do not mark PROCESSED during
@@ -6558,6 +6619,12 @@ class _PipelineMixin:
         ``parse_format`` / ``sidecar_location`` / ``parse_engine`` /
         ``update_time``) take precedence, while pre-existing fields are
         preserved.
+
+        Two optional keys are inputs to the fingerprint and are never
+        persisted: ``drawing_paths`` (the sidecar writer's local drawing
+        assets, hashed with the body) and ``incomplete_drawings`` (the parser
+        dropped an image, so this parse gets a document-scoped
+        ``incomplete:<doc_id>`` marker and skips cross-filename content dedup).
         """
         # Strip C0 control/separator chars (incl. \x1c-\x1f FS/GS/RS/US) from the
         # parsed body before it lands in full_docs — this is the single
@@ -6566,9 +6633,12 @@ class _PipelineMixin:
         # chunks; for sidecar engines it is an idempotent backstop (the sidecar
         # writer already cleaned the same text). Done before content_hash so the
         # dedup hash is computed on the sanitized body. No-op for clean input.
+        record = dict(record)
         record_content = record.get("content")
         if isinstance(record_content, str):
-            record = {**record, "content": strip_control_characters(record_content)}
+            record["content"] = strip_control_characters(record_content)
+        drawing_paths = record.pop("drawing_paths", None) or []
+        incomplete_drawings = bool(record.pop("incomplete_drawings", False))
 
         fmt = record.get("parse_format")
         content_hash: str | None = None
@@ -6576,10 +6646,20 @@ class _PipelineMixin:
         # for lightrag-format) so cross-filename dedup fires regardless of
         # whether the same body was ingested as raw text or via a sidecar.
         # ``strip_lightrag_doc_prefix`` is a no-op for non-lightrag formats.
-        if fmt in (FULL_DOCS_FORMAT_RAW, FULL_DOCS_FORMAT_LIGHTRAG):
-            content_hash = compute_text_content_hash(
-                strip_lightrag_doc_prefix(record.get("content") or "", fmt)
-            )
+        # Local drawings join the hash, so equal text with other images is not
+        # a duplicate; a text-only body keeps its MD5.
+        if incomplete_drawings:
+            # Non-empty and unique: it also replaces an older hash on backends
+            # that keep the stored value when an upsert carries none.
+            content_hash = f"{INCOMPLETE_CONTENT_HASH_PREFIX}{doc_id}"
+        elif fmt in (FULL_DOCS_FORMAT_RAW, FULL_DOCS_FORMAT_LIGHTRAG):
+            body = strip_lightrag_doc_prefix(record.get("content") or "", fmt)
+            if drawing_paths:
+                content_hash = await asyncio.to_thread(
+                    compute_parsed_content_hash, body, drawing_paths
+                )
+            else:
+                content_hash = compute_text_content_hash(body)
 
         # Owner-checked like every other write a worker makes (LR2 §7.7 items
         # 3/4/7). This one is reached from inside a parser via ``ctx.rag``, so it
@@ -6665,7 +6745,7 @@ class _PipelineMixin:
         as cheap as before: no keyed lock is acquired for a document that has no
         content twin.
         """
-        if not content_hash:
+        if not content_hash or content_hash.startswith(INCOMPLETE_CONTENT_HASH_PREFIX):
             return False
 
         match = await get_duplicate_doc_by_content_hash(

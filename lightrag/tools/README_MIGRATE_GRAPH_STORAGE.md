@@ -1,8 +1,14 @@
-# Graph Storage Migration (`PGGraphStorage` → `PGTableGraphStorage`)
+# Graph Storage Migration
 
-Offline tool for moving an already-extracted entity-relation graph from the
-Apache AGE backend (`PGGraphStorage`) to the plain-table backend
-(`PGTableGraphStorage`) without re-indexing the source documents.
+Offline tool for moving an already-extracted entity-relation graph from one
+graph storage backend to another without re-indexing the source documents.
+Supported pairs:
+
+| Source | Target | Typical reason |
+| --- | --- | --- |
+| `PGGraphStorage` (Apache AGE) | `PGTableGraphStorage` | `PGGraphStorage` is deprecated |
+| `NetworkXStorage` | `Neo4JStorage` | Moving a file-based setup to a graph database |
+| `Neo4JStorage` | `NetworkXStorage` | The reverse, for example to inspect or archive a graph locally |
 
 Changing `LIGHTRAG_GRAPH_STORAGE` normally means the previously extracted
 graph is simply not visible to the new backend, so the documents have to be
@@ -20,7 +26,7 @@ cache is a separate concern with its own tool (see
 [README_MIGRATE_LLM_CACHE.md](README_MIGRATE_LLM_CACHE.md)).
 
 Re-indexing remains the general guidance for changing storage backends. This
-tool is an advanced path for one specific pair.
+tool is an advanced path for the pairs above.
 
 ## Before you run it
 
@@ -38,7 +44,27 @@ handling exact (see below). A non-empty target is refused before anything is
 written.
 
 Both backends read the usual `POSTGRES_USER`, `POSTGRES_PASSWORD`,
-`POSTGRES_DATABASE`, `POSTGRES_HOST` and `POSTGRES_PORT` variables.
+`POSTGRES_DATABASE`, `POSTGRES_HOST` and `POSTGRES_PORT` variables. The tool
+loads them from `.env` in the **current directory** without overriding
+variables already set in the shell, so run it from the directory the server
+is started from, with the same environment, or it may connect to a different
+database or workspace than the server uses.
+
+In a Docker Compose deployment, run it in a one-off container of the
+`lightrag` service, which gets the server's mounted `.env` and the service's
+`environment:` block:
+
+```bash
+docker compose -f docker-compose.final.yml run --rm --no-deps lightrag \
+  python -m lightrag.tools.migrate_graph_storage
+```
+
+[DockerDeployment.md](../../docs/DockerDeployment.md#migrate-from-pggraphstorage-to-pgtablegraphstorage)
+has the whole Compose procedure, from the backup to the image switch.
+
+The tool only reads its configuration and never writes it: the server keeps
+using whatever `LIGHTRAG_GRAPH_STORAGE` says until you change it yourself —
+see [Switching the server to the new backend](#switching-the-server-to-the-new-backend).
 
 ## Usage
 
@@ -48,20 +74,29 @@ python -m lightrag.tools.migrate_graph_storage
 
 # Perform the migration.
 python -m lightrag.tools.migrate_graph_storage --apply
+
+# NetworkX -> Neo4j (dry run first, then --apply).
+python -m lightrag.tools.migrate_graph_storage \
+  --source-backend NetworkXStorage --target-backend Neo4JStorage
 ```
+
+The backends take their settings the way the server does: `POSTGRES_*` and
+`NEO4J_*` connection variables, and `WORKING_DIR` for the folder that holds a
+NetworkX graph file.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--apply` | off | Perform the migration. Without it no graph data is written (see the schema caveat below). |
-| `--workspace` | `WORKSPACE` env | Workspace to migrate. |
+| `--workspace` | `WORKSPACE` env | Workspace to migrate, on both sides. |
+| `--source-workspace` | `--workspace` | Workspace on the source side. Naming either side lets the two sides differ. |
+| `--target-workspace` | `--workspace` | Workspace on the target side. |
 | `--force-empty-target` | off | **Dangerous.** `drop()` the whole non-empty target graph slice before migrating, instead of refusing. |
 | `--source-backend` | `PGGraphStorage` | Source graph storage class name. |
 | `--target-backend` | `PGTableGraphStorage` | Target graph storage class name. |
 
 `--source-backend` / `--target-backend` are an extension seam, not an open
-door: only allow-listed pairs run, and Phase 1 allow-lists exactly
-`PGGraphStorage` → `PGTableGraphStorage`. Any other pair is rejected before a
-backend is even constructed.
+door: only the allow-listed pairs above run. Any other pair is rejected before
+a backend is even constructed.
 
 The dry run performs the same enumeration and the same refusal checks as the
 real run, so it predicts what `--apply` will do. With `--force-empty-target`
@@ -90,18 +125,67 @@ different scopes are involved:
   and are skipped once the constraints exist, but the run that performs them
   touches rows belonging to workspaces `--workspace` never named.
 
-So a dry run against one workspace can still modify others, on a legacy
+On the other backends a dry run creates less: `Neo4JStorage` creates its
+`entity_id` indexes for the workspace, and `NetworkXStorage` creates the
+workspace folder under `WORKING_DIR` (but no graph file).
+
+So a dry run against one PostgreSQL workspace can still modify others, on a legacy
 schema. What it never does is migrate data or copy anything between backends —
 that is the guarantee, and it is narrower than "writes nothing". Take a backup
 of both tables before the first run against a pre-`namespace` schema.
 
-**`--workspace` is cross-checked, not trusted.** The backends resolve their
-workspace as `POSTGRES_WORKSPACE` env > `config.ini` `[postgres] workspace` >
-the value passed in > `"default"`, so either the environment or a checked-in
-config file can outrank the flag. The tool compares what was requested
+**`--workspace` is cross-checked, not trusted.** The PostgreSQL backends
+resolve their workspace as `POSTGRES_WORKSPACE` env > `config.ini`
+`[postgres] workspace` > the value passed in > `"default"`, and `Neo4JStorage`
+lets a non-blank `NEO4J_WORKSPACE` replace the value passed in, so the
+environment or a checked-in config file can outrank the flag. The tool refuses
+such an override before opening any connection, compares what was requested
 against what the backends actually resolved to, refuses when they differ, and
 reports the resolved workspace — the slice a destructive run acted on is never
-left implicit.
+left implicit. The default workspace has a different name on each backend
+(`""` on NetworkX, `"base"` on Neo4j), and the two count as the same
+workspace.
+
+**Different workspaces on each side.** With `--workspace` alone, the source and
+target must resolve to the same workspace. When the two deployments name it
+differently, name each side instead: `--source-workspace` and
+`--target-workspace` default to `--workspace`, and naming either one lets the
+sides differ. Each side gets the same protection as `--workspace`: an
+environment or `config.ini` override is refused before any connection, and each
+backend must resolve to the workspace named for it. A side left empty (neither
+its own flag nor `--workspace`, whose default is the `WORKSPACE` environment
+variable, names a workspace) means that backend's default workspace (`""` on
+NetworkX, `"base"` on Neo4j, `"default"` on PostgreSQL): with the sides allowed
+to differ, nothing else would stop an environment override from moving it, and
+`--force-empty-target` would then drop a target the run never named. The
+report shows both (`source_workspace` and `workspace`, the target's). For
+example, a NetworkX test graph on the default workspace into an existing Neo4j
+deployment that already runs with `NEO4J_WORKSPACE=prod`:
+
+```bash
+python -m lightrag.tools.migrate_graph_storage \
+  --source-backend NetworkXStorage --target-backend Neo4JStorage \
+  --source-workspace "" --target-workspace prod
+```
+
+Use this only when the **graph's** workspace is named differently, as
+`NEO4J_WORKSPACE` does: it moves the Neo4j graph to another workspace while the
+chunks, vectors and document status stay on `WORKSPACE`. `POSTGRES_WORKSPACE`
+gives no such separation: it moves every PostgreSQL storage (KV, vector,
+document status and graph) at once, so a graph migrated into another PostgreSQL
+workspace is served next to chunks and vectors that are still in the old one
+unless those are moved too. The tool moves the graph alone, so the target
+server must still reach the chunks and vectors the graph was built from.
+Moving a graph into a different project's workspace leaves its entities
+pointing at chunks that workspace does not hold: queries find the entities but
+none of their source text, and the run still reports `verified`, because only
+the graph is compared.
+
+`NEO4J_WORKSPACE`, `POSTGRES_WORKSPACE` and the other per-storage workspace
+variables are deprecated: they exist only to keep legacy data reachable, and
+the server warns at startup while one is in effect. Name the workspace the
+target deployment already serves. Never set, change or clear one of them to
+reach a migrated graph; migrate into the server's own workspace instead.
 
 Exit code is 0 on success and non-zero on any failure.
 
@@ -116,6 +200,7 @@ tools:
     "source_backend": "PGGraphStorage",
     "target_backend": "PGTableGraphStorage",
     "workspace": "default",
+    "source_workspace": "default",
     "nodes": 8123,
     "edges": 41022,
     "verified": False,
@@ -127,6 +212,8 @@ tools:
 }
 ```
 
+`workspace` is the workspace the target resolved to and `source_workspace` the
+source's; they differ only in a run that named the sides separately.
 `mode` is `dry-run` or `apply`. `verified` is true only when the post-write
 comparison passed. The destructive-consequence field is mode-symmetric:
 `would_drop_target_slice` in a dry run, `dropped_target_slice` in an apply run
@@ -137,6 +224,49 @@ will destroy the existing slice.
 run: both modes hold the whole graph in memory (see **It does not stream**
 below), so a dry run against the real source is the cheapest way to gauge how
 much memory the real run will need.
+
+## Switching the server to the new backend
+
+The tool copies the graph; it does not reconfigure anything. It never edits
+`.env`, the shell environment or a compose file, so after a successful run the
+server still selects the source backend and would keep reading and writing the
+old graph. Switch it yourself, with every LightRAG writer still stopped. The
+steps below are written for the PostgreSQL pair; for NetworkX and Neo4j, set
+`LIGHTRAG_GRAPH_STORAGE` to the target backend in step 2, keep the `NEO4J_*`
+variables and `WORKING_DIR` in step 3, and skip the AGE clean-up:
+
+1. Run `--apply` and confirm the run succeeded: exit code 0, `verified: True`
+   and no `error` key in the report. Do not switch after a failed run.
+2. Set `LIGHTRAG_GRAPH_STORAGE=PGTableGraphStorage` wherever the server takes
+   it from: `.env`, and any shell export or compose `environment:` entry,
+   which outrank `.env`. With the setup wizard, choose `PGTableGraphStorage`
+   in `make env-storage` instead of editing by hand.
+3. Leave `WORKSPACE` / `POSTGRES_WORKSPACE` and the `POSTGRES_*` connection
+   variables as they were for the migration, so the server opens the slice
+   that was written (the `workspace` field of the report). After a run with
+   `--target-workspace`, that workspace must be the one the server's graph
+   storage already resolves to, for example through a `NEO4J_WORKSPACE=prod`
+   the deployment already runs with, while its other storages keep the
+   workspace the source used. Do not set or change a workspace override to
+   reach the migrated graph (they are deprecated, see *Different workspaces on
+   each side*): run the migration again into the workspace the server serves.
+   Otherwise the server opens another slice, which is empty or holds a
+   different graph.
+4. Start the server and spot-check the graph, for example in the WebUI graph
+   view or with a `local` query.
+
+The source graph is only read, never modified or deleted, so the AGE data
+stays where it was. Rolling back means setting `LIGHTRAG_GRAPH_STORAGE` back
+to `PGGraphStorage` — but anything written after the switch exists only in
+the new tables, so roll back before the server ingests new documents.
+
+Once you no longer need the AGE graph, remove it yourself, **before** moving
+off the AGE-enabled PostgreSQL image. PostgreSQL still starts on an image
+without AGE while the graph is in the database, but the graph tables use
+AGE's column type, so every later `pg_dump` of the database fails with
+`could not access file "age"`. The commands, and the recovery for an image
+that was already switched, are in
+[DockerDeployment.md](../../docs/DockerDeployment.md#migrate-from-pggraphstorage-to-pgtablegraphstorage).
 
 ## What makes it refuse
 
@@ -150,6 +280,13 @@ rather than migrating a graph it cannot faithfully reproduce:
   vertex created with no properties is legal in AGE and enumerates as
   `{"id": None}`, and NetworkX creates an edge's unknown endpoint as an
   attribute-less node;
+- the source graph has no nodes. An empty source is almost always the wrong
+  one: a `NetworkXStorage` whose GraphML file is not under `WORKING_DIR` (the
+  tool run from another directory, or a mistyped `WORKING_DIR` or
+  `--workspace`) loads an empty graph, and a Neo4j pointed at another database
+  or workspace enumerates nothing. Migrating it has no use, and under
+  `--force-empty-target` it would drop the target, write nothing and still
+  verify. Check `WORKING_DIR`, the workspace and the connection settings;
 - the same node id appears more than once, **whether or not the payloads
   match**. The target keeps one row per id, so two physical source vertices
   become one node and the graph's node count changes;
@@ -165,7 +302,10 @@ rather than migrating a graph it cannot faithfully reproduce:
   and this tool's comparison treats signed zeros as different — so the write
   would succeed and then fail its own verification). The general rule: if the
   target cannot round-trip a value, refuse before the destructive step rather
-  than discover it after the point of no return;
+  than discover it after the point of no return. This check runs for every
+  target, not only PostgreSQL: none of these values survives verification on
+  the other targets either (`NaN` never compares equal), so refusing early is
+  the same outcome without the write and the compensation;
 - more than one directed row *reaches the tool* for the same ordered pair — a
   violation of the invariant that makes the canonical merge lossless. Note the
   limit of this backstop: AGE enumerates edges with `SELECT DISTINCT source,
@@ -211,6 +351,13 @@ relationships directly in the AGE tables before migrating.
 
 ## If a write fails
 
+A target that keeps the graph in memory (`NetworkXStorage`) writes its file
+only on commit, so the tool commits before it verifies. A commit the backend
+declines (another process changed the file) fails the run like any write
+error. The compensation below is committed only when the run's own commit had
+succeeded: after a declined commit nothing of the run is on disk, and the
+reloaded file belongs to the other writer.
+
 The tool removes exactly what the run wrote — the migrated node ids plus every
 edge endpoint, since the target auto-creates missing endpoints without
 reporting them — using `remove_edges` first and then `remove_nodes` to respect
@@ -240,10 +387,11 @@ rows can be removed by hand.
 
 ## What this tool does not do
 
-- **It does not migrate any other pair.** `PRECONDITION_HOOKS` and
-  `COMPENSATION_HOOKS` are named placeholders — declared, but not yet consulted
-  anywhere; the Phase 1 behaviour is hardcoded. Adding a pair means wiring them
-  as well as allow-listing it.
+- **It does not migrate any other pair.** Adding one means allow-listing it,
+  registering the backend's workspace precheck in `PRECONDITION_HOOKS`, and
+  adding a `COMPENSATION_HOOKS` entry if undoing its writes differs from
+  `remove_edges`, `remove_nodes` and a commit (none of the current targets
+  does, so that table is still empty).
 - **It does not merge into a populated target.** Empty-target is a
   precondition, not a convenience.
 - **It does not run in a single transaction.** Two backends, no shared
@@ -267,3 +415,8 @@ rows can be removed by hand.
   distinct workspaces. Check which graph a workspace actually resolves to
   before migrating one whose name contains punctuation.
 - **It does not move vectors, KV data or document status.**
+- **It does not change your configuration.** `LIGHTRAG_GRAPH_STORAGE` must be
+  switched by hand after the run; see
+  [Switching the server to the new backend](#switching-the-server-to-the-new-backend).
+- **It does not delete the source graph.** The AGE graph is left in place
+  after a successful run; removing it is up to you.

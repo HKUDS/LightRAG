@@ -659,6 +659,8 @@ touches a row, and `tests/config_store/test_config_store.py` pins the lists.
 | `storage_identity` | server | startup, rebuild tool, clear tool, migration | startup (bind), migration (into its target) |
 | `json_shard` | server, JSON snapshots only | startup, rebuild tool, clear tool, migration | startup (registration), migration (into a JSON target); never copied out of JSON |
 | `embedding/entities`, `embedding/relationships`, `embedding/chunks` | workspace | startup, rebuild tool, clear tool, migration | startup (claim), rebuild tool (record), `/documents/clear` and clear tool (delete), migration (copy) |
+| `legacy_chunk_ownership` | workspace | purge, shared-chunk repair, migration | purge, shared-chunk repair, both workspace clears, migration |
+| `corpus_version` | workspace | queries, migration | insert pipeline, document deletion, admin graph writes, `ainsert_custom_chunks`, shared-chunk repair, rebuild tool, `/documents/clear` and clear tool (rewrite), migration (copy) |
 
 No key is `sensitive` yet. What that flag must *do* is an open item (*Not
 implemented yet*).
@@ -991,6 +993,81 @@ start the server once, stop it and rerun the tool.
   migration's residue, and that removing the row, or discarding the target
   container, is safe.
 
+## Legacy chunk ownership
+
+`<workspace>/legacy_chunk_ownership` (schema 1) records a completed manifest-ownership check, or the temporary ownership list (`[{"chunk_id": "...", "doc_ids": ["...", "..."]}]`) and retirement set of an interrupted offline repair. Chunk IDs are values so additional chunks do not create OpenSearch mapping fields. A clean online scan and a completed offline repair write `{"phase":"verified"}`. A partial scan never authorizes verification. The offline repair publishes its plan before touching business data, then writes verification after retirement. Both clear paths remove the record after dropping the workspace data; configuration migration copies it with the rest of the workspace. The repair also advances the corpus version after its data changes. The operator procedure and replay rules are in [PurgeRecoveryContract.md](PurgeRecoveryContract.md#upgraded-manifests-that-share-a-chunk).
+
+## Corpus version: the answer cache's invalidation token
+
+`<workspace>/corpus_version` holds `{"token": "<uuid4 hex>"}`. The query-answer
+cache folds the token into its key, so an answer computed against an older
+corpus is unreachable rather than cleared. What that buys, the residues it
+leaves and the operations that do not move it yet are in
+[PurgeRecoveryContract.md](PurgeRecoveryContract.md#query-answer-cache-and-the-corpus-version);
+this section states the record's own rules.
+
+- **The token is random, not a counter.** A KV storage has no atomic
+  increment, and a version only has to differ from every earlier one of the
+  same workspace. Two writers racing both leave a token no earlier answer was
+  cached under, so there is no read-modify-write and no lock. For the same
+  reason `write_corpus_version` reads back *a* token, not *its* token: a
+  concurrent writer's token moved the version just as well, and the writer
+  that lost the race must not report a failure.
+- **An absent row is the empty token**, the version of a workspace that has
+  not changed since the record was introduced. **The row is rewritten, never
+  deleted**: deleting it would return the workspace to the empty token and
+  make every answer cached before the first write reachable again.
+  `delete_workspace_configuration` leaves it alone and both clear callers
+  write a new token instead.
+- **Readers:** `kg_query` / `naive_query`, once per request and before
+  retrieval (`_answer_cache_with_corpus_version`). A read that fails or a row
+  that does not parse bypasses the answer cache for that request and logs a
+  warning; it is never taken for the empty token. A request that does not use
+  the answer cache (`conversation_history`, a context or prompt preview,
+  `enable_llm_cache` off) does not read it. Migration copies the row
+  verbatim.
+- **Writers** all go through `advance_corpus_version`, after their data is
+  committed (for a deletion that means after its final flush, not at the
+  point it decides its result) and once per operation: the insert pipeline at the end of a run
+  that handed at least one document to processing, whatever the documents'
+  final status; a standalone `adelete_by_doc_id`; `background_delete_documents`
+  once per batch (the per-document calls it issues skip theirs, marked by
+  `CORPUS_VERSION_WRITE_OWNED_BY_BATCH`; a direct call that only joined the
+  active batch is not counted by it and writes its own); every
+  admin graph write at the exit of `_admin_write_gate`, on each of its three
+  paths and before a deferred pipeline run is driven; `ainsert_custom_chunks`
+  once it has started writing, after its flush, and the scan's rollback of a
+  failed one (`arollback_failed_custom_chunk_patches`) once per sweep that
+  attempted a rollback, since the staged chunks were retrievable until then;
+  `lightrag-rebuild-vdb` once
+  per rebuild it started, a failed or interrupted one included (its target is
+  dropped before it is re-embedded) and never for a consistency check; and
+  both clear paths, whether or not every drop landed. A deletion or an
+  admin write that **failed** after it could have changed data counts; the
+  exits that delete nothing (not found, not allowed, the recovery-anchor
+  refusal, a refused or cancelled admin write) do not.
+- **The token never passes through a per-process write buffer.**
+  `OpenSearchKVStorage` buffers `upsert` and answers a strict read from that
+  buffer, so a buffered token would be a version one worker sees and no
+  other does, and a delayed, retried or cancelled flush could publish it
+  over a newer one. `write_corpus_version` therefore uses the storage's
+  `upsert_unbuffered` where it exists (a direct, single-row write that
+  returns only once the row is stored and leaves nothing to replay) and
+  `upsert` plus `flush_configuration_storage` everywhere else. Guarding
+  reads, cleaning up cancelled writes and serializing writers around the
+  buffer were tried first and each opened the next gap; do not reintroduce
+  a buffered path for this record.
+- **Failure:** a failed write is logged at ERROR and added to the pipeline
+  history when one exists, naming `DELETE /documents/query_cache` as the
+  remedy. It does not change the operation's own outcome.
+- **Downgrade:** a JSON snapshot that holds this row is refused
+  (`shard_invalid`, an unregistered key) by a version that does not register
+  the key. Remove the row from the workspace's snapshot before starting an
+  older version on it. Database backends ignore a row they do not read.
+  Removing the row returns the workspace to the empty token, under which
+  answers cached before its first corpus change are keyed; clear the query
+  cache (`DELETE /documents/query_cache`) when upgrading again.
+
 ## Embedding baselines: one per vector target
 
 ```
@@ -1293,7 +1370,10 @@ drop every data storage of the workspace
 - The two callers are `/documents/clear` and `lightrag-clear-storage`.
   `/documents/clear` counts its opt-in LLM-cache drop as a data drop.
   `lightrag-clear-storage` never drops the cache.
-- The identity row is never deleted by either caller.
+- The identity row is never deleted by either caller. The corpus version row
+  is also kept: both callers rewrite it to a fresh token instead, because
+  deleting it would make answers cached before the first write reachable
+  again.
 
 ## Enumeration, and what the inventory really costs
 

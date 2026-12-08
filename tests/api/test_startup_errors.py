@@ -18,6 +18,8 @@ from lightrag.exceptions import (
     ConfigurationIdentityError,
     CorruptStorageSnapshotError,
     EmbeddingBaselineMismatchError,
+    GraphEntityIdNotUniqueError,
+    PostgresSchemaProvisioningError,
     VectorSpaceMismatchError,
     VectorStorageEmptyError,
     WorkingDirectoryInUseError,
@@ -430,6 +432,22 @@ async def test_a_baseline_refusal_reports_every_target_with_its_own_values(
                 "LightRAG process."
             ),
             id="working-dir",
+        ),
+        pytest.param(
+            PostgresSchemaProvisioningError(
+                "POSTGRES_AUTO_MIGRATE=false: LIGHTRAG_DOC_FULL: missing column "
+                "chunk_options (expected jsonb). See docs/PostgreSQLNoDDL.md."
+            ),
+            id="postgres-no-ddl",
+        ),
+        pytest.param(
+            GraphEntityIdNotUniqueError(
+                storage="Neo4JStorage",
+                workspace_label="space1",
+                total=12,
+                sample=["Hub", "Leaf"],
+            ),
+            id="graph-duplicate-entity-id",
         ),
     ],
 )

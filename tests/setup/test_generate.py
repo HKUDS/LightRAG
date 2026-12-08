@@ -146,6 +146,44 @@ generate_docker_compose "$REPO_ROOT/docker-compose.generated.yml\"
     assert "- ./.env:/app/.env" in generated_compose
 
 
+@pytest.mark.parametrize(
+    ("tokenizer", "container_dir", "warns"),
+    [
+        ("hf:BAAI/bge-m3", None, False),
+        ("hf:BAAI/bge-m3", "/opt/local-tokenizers", False),
+        ("hf:/models/bge-m3", None, True),
+        ("tiktoken:cl100k_base", None, False),
+    ],
+    ids=["relative-name", "kept-container-dir", "host-path", "tiktoken"],
+)
+def test_generate_docker_compose_seeds_the_tokenizer_root_without_mounting_it(
+    tmp_path: Path, tokenizer: str, container_dir: str | None, warns: bool
+) -> None:
+    """The container TOKENIZER_DIR is seeded (an operator's value kept) and no
+    tokenizer directory is mounted: a mount would hide the files the image
+    ships. Only an absolute hf: host path warns."""
+    compose = ["services:", "  lightrag:", "    image: example/lightrag:test"]
+    if container_dir:
+        compose += ["    environment:", f'      TOKENIZER_DIR: "{container_dir}"']
+    write_text_lines(tmp_path / "docker-compose.yml", compose)
+    stdout = run_bash(f"""
+set -euo pipefail
+source "{REPO_ROOT}/scripts/setup/setup.sh"
+REPO_ROOT="{tmp_path}"
+reset_state
+ENV_VALUES[EMBEDDING_TOKENIZER]={shlex.quote(tokenizer)}
+ENV_VALUES[TOKENIZER_DIR]=./tokenizers
+
+generate_docker_compose "$REPO_ROOT/docker-compose.final.yml"
+""")
+    generated = (tmp_path / "docker-compose.final.yml").read_text(encoding="utf-8")
+    target = container_dir or "/app/data/tokenizers"
+    assert generated.count("TOKENIZER_DIR:") == 1
+    assert f'      TOKENIZER_DIR: "{target}"' in generated
+    assert [line for line in generated.splitlines() if "tokenizers:" in line] == []
+    assert ("container cannot read" in stdout) is warns
+
+
 def test_generate_docker_compose_removes_lightrag_container_name_from_existing_output(
     tmp_path: Path,
 ) -> None:
@@ -489,7 +527,8 @@ generate_docker_compose "$REPO_ROOT/docker-compose.final.yml\"
         "      - ./data/prompts:/app/data/prompts\n"
         "      - ./data/ui_templates:/app/data/ui_templates:ro\n"
         "    environment:\n"
-        '      UI_TEMPLATES_DIR: "/app/data/ui_templates"'
+        '      UI_TEMPLATES_DIR: "/app/data/ui_templates"\n'
+        '      TOKENIZER_DIR: "/app/data/tokenizers"'
         "\n"
         "\n  sidecar:\n" in generated_compose
     )
@@ -1006,7 +1045,8 @@ generate_docker_compose "$REPO_ROOT/docker-compose.final.yml\"
         "      - ./data/prompts:/app/data/prompts\n"
         "      - ./data/ui_templates:/app/data/ui_templates:ro\n"
         "    environment:\n"
-        '      UI_TEMPLATES_DIR: "/app/data/ui_templates"'
+        '      UI_TEMPLATES_DIR: "/app/data/ui_templates"\n'
+        '      TOKENIZER_DIR: "/app/data/tokenizers"'
         "\n\n"
         "networks:\n" in result
     )
@@ -1043,9 +1083,7 @@ generate_docker_compose "$REPO_ROOT/docker-compose.final.yml\"
 """)
     result = (tmp_path / "docker-compose.final.yml").read_text(encoding="utf-8")
     assert "  vllm-embed:" in result
-    assert (
-        '      UI_TEMPLATES_DIR: "/app/data/ui_templates"\n    depends_on:\n' in result
-    )
+    assert '      TOKENIZER_DIR: "/app/data/tokenizers"\n    depends_on:\n' in result
     assert "    restart: unless-stopped\n\nnetworks:\n" in result
 
 
@@ -1836,6 +1874,8 @@ generate_docker_compose "$REPO_ROOT/docker-compose.generated.yml\"
         in generated_compose
     )
     assert 'NEO4J_dbms_default__database: "graph$$DB"' in generated_compose
+    # The template's own environment entry survives the injected overrides.
+    assert "NEO4J_PLUGINS: '[\"apoc\"]'" in generated_compose
     assert 'MINIO_ACCESS_KEY_ID: "${MINIO_ACCESS_KEY_ID:?missing}"' in generated_compose
     assert (
         'MINIO_SECRET_ACCESS_KEY: "${MINIO_SECRET_ACCESS_KEY:?missing}"'

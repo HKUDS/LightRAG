@@ -19,8 +19,10 @@ final hard split before embedding.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Sequence
+from collections import deque
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from itertools import groupby
 from typing import Any
 
 from lightrag.constants import MAX_R_SEPARATOR_CHARS, MAX_R_SEPARATORS
@@ -36,6 +38,7 @@ except ImportError:
 
 
 _SpanPiece = tuple[str, int, int]
+_SizedSpanPiece = tuple[_SpanPiece, int]
 
 
 @dataclass(frozen=True)
@@ -136,25 +139,23 @@ def _split_text_with_regex_spans(
 
 
 def _join_span_pieces(
-    pieces: list[_SpanPiece],
+    pieces: Iterable[_SizedSpanPiece],
     separator: str,
     *,
     strip_whitespace: bool,
 ) -> _SpanPiece | None:
     """Join split pieces exactly as LangChain does and compute the trimmed span."""
-    if not pieces:
-        return None
-
     chars: list[str] = []
     char_offsets: list[int] = []
-    for index, (fragment, start, end) in enumerate(pieces):
-        if index > 0 and separator:
-            previous_end = pieces[index - 1][2]
+    previous_end = None
+    for (fragment, start, end), _ in pieces:
+        if previous_end is not None and separator:
             for sep_index, sep_char in enumerate(separator):
                 chars.append(sep_char)
                 char_offsets.append(previous_end + sep_index)
         chars.extend(fragment)
         char_offsets.extend(range(start, end))
+        previous_end = end
 
     text = "".join(chars)
     if strip_whitespace:
@@ -173,7 +174,7 @@ def _join_span_pieces(
 
 
 def _merge_splits_with_spans(
-    splits: Sequence[_SpanPiece],
+    splits: Iterable[_SizedSpanPiece],
     separator: str,
     *,
     chunk_size: int,
@@ -181,25 +182,27 @@ def _merge_splits_with_spans(
     length_function: Callable[[str], int],
     strip_whitespace: bool,
 ) -> list[_SpanPiece]:
-    """Mirror ``TextSplitter._merge_splits`` while preserving source spans."""
+    """Mirror ``TextSplitter._merge_splits`` while preserving source spans.
+
+    Each split carries its length, which must equal
+    ``length_function(split[0][0])``: the window budget and overlap eviction
+    use the stored value and never re-measure a piece.
+    """
     separator_len = length_function(separator)
     docs: list[_SpanPiece] = []
-    current_doc: list[_SpanPiece] = []
+    current_doc: deque[_SizedSpanPiece] = deque()
     total = 0
 
-    for split in splits:
-        split_len = length_function(split[0])
-        if (
-            total + split_len + (separator_len if len(current_doc) > 0 else 0)
-            > chunk_size
-        ):
+    for sized_split in splits:
+        split_len = sized_split[1]
+        if total + split_len + (separator_len if current_doc else 0) > chunk_size:
             if total > chunk_size:
                 logger.warning(
                     "Created a chunk of size %d, which is longer than the specified %d",
                     total,
                     chunk_size,
                 )
-            if len(current_doc) > 0:
+            if current_doc:
                 doc = _join_span_pieces(
                     current_doc,
                     separator,
@@ -208,16 +211,14 @@ def _merge_splits_with_spans(
                 if doc is not None:
                     docs.append(doc)
                 while total > chunk_overlap or (
-                    total + split_len + (separator_len if len(current_doc) > 0 else 0)
+                    total + split_len + (separator_len if current_doc else 0)
                     > chunk_size
                     and total > 0
                 ):
-                    total -= length_function(current_doc[0][0]) + (
-                        separator_len if len(current_doc) > 1 else 0
-                    )
-                    current_doc = current_doc[1:]
-        current_doc.append(split)
-        total += split_len + (separator_len if len(current_doc) > 1 else 0)
+                    _, removed_len = current_doc.popleft()
+                    total -= removed_len + (separator_len if current_doc else 0)
+        total += split_len + (separator_len if current_doc else 0)
+        current_doc.append(sized_split)
 
     doc = _join_span_pieces(
         current_doc,
@@ -329,6 +330,7 @@ def _split_text_with_spans(
     keep_separator: bool | str,
     is_separator_regex: bool,
     strip_whitespace: bool,
+    known_length: int | None = None,
 ) -> list[_SpanPiece]:
     """Mirror ``RecursiveCharacterTextSplitter._split_text`` with offsets.
 
@@ -343,9 +345,16 @@ def _split_text_with_spans(
     (GHSA-26pm-px5v-8c4w).
 
     The loop below reaches the same state the recursion would, minus the wasted
-    encodes, so the output is unchanged.
+    encodes, so the output is unchanged. That holds only because the skip first
+    checks the piece's length: LangChain sends a piece below ``chunk_size`` to the
+    merge step instead of recursing, so a short text whose first separator is a
+    no-op must stop here rather than fall through to a weaker separator (down to
+    ``""``), which would fragment it. The length is computed at most once per
+    call, and not at all when the caller passes ``known_length`` (the parent has
+    already measured the piece it recurses into).
     """
     remaining: Sequence[str] = separators
+    unsplit_length: int | None = known_length
     while True:
         separator = remaining[-1]
         new_separators: Sequence[str] = []
@@ -369,43 +378,46 @@ def _split_text_with_spans(
             base_offset=base_offset,
         )
 
-        # A no-op split: one piece, identical to the input. Recursing on it would
-        # re-encode the whole text to discover it is still oversized and then land
-        # exactly here with the next separator, so advance in place instead. When
-        # no separators remain the loop exits and the piece is emitted whole, as
-        # the recursion would have.
+        # A no-op split: one piece, identical to the input. If it is oversized,
+        # recursing on it would land exactly here with the next separator, so
+        # advance in place instead. If it fits, LangChain keeps it for the merge
+        # step instead, so stop here. When no separators remain the loop exits and
+        # the piece is emitted whole, as the recursion would have.
         if (
             new_separators
             and len(splits) == 1
             and splits[0][0] == text
             and splits[0][1] == base_offset
         ):
+            if unsplit_length is None:
+                unsplit_length = length_function(text)
+            if unsplit_length < chunk_size:
+                break
             remaining = new_separators
             continue
         break
 
     final_chunks: list[_SpanPiece] = []
-    good_splits: list[_SpanPiece] = []
     merge_separator = "" if keep_separator else separator
-    for split in splits:
-        if length_function(split[0]) < chunk_size:
-            good_splits.append(split)
-        else:
-            if good_splits:
-                final_chunks.extend(
-                    _merge_splits_with_spans(
-                        good_splits,
-                        merge_separator,
-                        chunk_size=chunk_size,
-                        chunk_overlap=chunk_overlap,
-                        length_function=length_function,
-                        strip_whitespace=strip_whitespace,
-                    )
+    # Keep each length with its span through merging and overlap eviction.
+    # An oversized piece ends the current run before recursion starts.
+    sized_splits = ((split, length_function(split[0])) for split in splits)
+    for fits, run in groupby(sized_splits, key=lambda item: item[1] < chunk_size):
+        if fits:
+            final_chunks.extend(
+                _merge_splits_with_spans(
+                    run,
+                    merge_separator,
+                    chunk_size=chunk_size,
+                    chunk_overlap=chunk_overlap,
+                    length_function=length_function,
+                    strip_whitespace=strip_whitespace,
                 )
-                good_splits = []
-            if not new_separators:
-                final_chunks.append(split)
-            else:
+            )
+        elif not new_separators:
+            final_chunks.extend(split for split, _ in run)
+        else:
+            for split, split_length in run:
                 final_chunks.extend(
                     _split_text_with_spans(
                         split[0],
@@ -417,19 +429,9 @@ def _split_text_with_spans(
                         keep_separator=keep_separator,
                         is_separator_regex=is_separator_regex,
                         strip_whitespace=strip_whitespace,
+                        known_length=split_length,
                     )
                 )
-    if good_splits:
-        final_chunks.extend(
-            _merge_splits_with_spans(
-                good_splits,
-                merge_separator,
-                chunk_size=chunk_size,
-                chunk_overlap=chunk_overlap,
-                length_function=length_function,
-                strip_whitespace=strip_whitespace,
-            )
-        )
     return final_chunks
 
 

@@ -17,22 +17,59 @@ if not pm.is_installed("zai-sdk"):
 
 from tenacity import (
     retry,
-    stop_after_attempt,
     wait_exponential,
     retry_if_exception,
 )
 
+from lightrag.exceptions import (
+    ContentPolicyViolationError,
+    EmptyTruncatedResponseError,
+)
+from lightrag.embedding_usage import report_embedding_usage
+from lightrag.llm._rate_limit_retry import (
+    RateLimitAwareRetry,
+    complete_rate_limit_budget,
+    embedding_rate_limit_budget,
+    retry_after_from_headers,
+)
 from lightrag.llm_roles import apply_llm_timeout
 from lightrag.utils import (
     embedding_timeout,
     provider_timeout,
     TruncatedResponse,
+    empty_length_truncated_hint,
+    format_response_diagnostics,
     wrap_embedding_func_with_attrs,
     logger,
 )
 
 import numpy as np
 from typing import Any, Union, List, Optional, Dict
+
+
+class InvalidResponseError(Exception):
+    """A Zhipu completion that carried no usable content.
+
+    Declared per binding, as in ``lightrag.llm.anthropic`` / ``gemini`` /
+    ``ollama``, so importing one binding never drags in another's setup.
+
+    Deliberately absent from the retry predicate below, so a malformed
+    successful response fails after ONE request here, as in anthropic and
+    ollama. The one exception is the ``TransientZhipuResponseError``
+    subclass, which the predicate does match.
+    """
+
+    pass
+
+
+class TransientZhipuResponseError(InvalidResponseError):
+    """A completion Zhipu ended with ``finish_reason="network_error"``.
+
+    Zhipu documents that value as a model inference fault (模型推理异常),
+    not a verdict on the content, so unlike its parent this one IS matched
+    by the retry predicate: a fresh attempt can succeed. Any text it carried
+    is the tail of an interrupted generation and is never returned.
+    """
 
 
 def _build_client(client_cls, api_key: Optional[str]):
@@ -62,12 +99,15 @@ _RETRYABLE_STATUS_CODES = frozenset({408, 409, 429})
 
 
 def _is_retryable_zhipu_error(error: BaseException) -> bool:
-    """tenacity predicate: retry zai-sdk connection errors and transient statuses.
+    """tenacity predicate: retry zai-sdk connection errors, transient statuses
+    and ``network_error`` completions (``TransientZhipuResponseError``).
 
     zai-sdk raises its own exception types, never openai's. ``APITimeoutError``
     subclasses ``APIConnectionError``; ``APIConnectionError`` is exported only
     from ``zai.core._errors``, not from ``zai.core``.
     """
+    if isinstance(error, TransientZhipuResponseError):
+        return True
     try:
         from zai.core._errors import APIConnectionError, APIStatusError
     except ImportError:
@@ -82,9 +122,95 @@ def _is_retryable_zhipu_error(error: BaseException) -> bool:
     return False
 
 
+def _zhipu_error_code(error: BaseException) -> str | None:
+    """The business code of a zai-sdk status error, or None.
+
+    zai-sdk raises its own ``APIStatusError`` (``APIRequestFailedError`` for a
+    400, ``APIReachLimitError`` for a 429) that carries ``.status_code`` and
+    ``.response`` but no ``.body`` / ``.code``, so the provider's code is read
+    from the raw HTTP response body. A body that is absent, non-JSON or not the
+    documented ``{"error": {"code": ...}}`` envelope has no code. ``str(code)``
+    also matches a numeric code an SDK version might hand back.
+    """
+    try:
+        from zai.core._errors import APIStatusError
+    except ImportError:
+        return None
+    if not isinstance(error, APIStatusError):
+        return None
+    response = getattr(error, "response", None)
+    if response is None:
+        return None
+    try:
+        body = response.json()
+    except (AttributeError, ValueError):
+        return None
+    if not isinstance(body, dict):
+        return None
+    error_body = body.get("error")
+    if not isinstance(error_body, dict) or error_body.get("code") is None:
+        return None
+    return str(error_body.get("code"))
+
+
+# Zhipu's content-safety verdict code. A flagged request is answered with
+# HTTP 400 and ``{"error": {"code": "1301", ...}}``; the code is a STRING in
+# the provider's envelope.
+_ZHIPU_CONTENT_SENSITIVE_CODE = "1301"
+
+
+def _is_zhipu_content_policy_error(error: BaseException) -> bool:
+    """Report whether a zai-sdk status error is Zhipu's content-safety verdict."""
+    return _zhipu_error_code(error) == _ZHIPU_CONTENT_SENSITIVE_CODE
+
+
+# Zhipu answers its quota and plan stops with HTTP 429 as well, told apart by
+# the business code (docs.bigmodel.cn/cn/api/api-code, docs.z.ai/api-reference/
+# api-code). Only 1302 (rate limit reached) and 1305 (model overloaded) clear
+# within a provider window. The others -- 1113 (account in arrears), 1308-1321
+# (usage limits that reset in hours or days, expired or restricted plans) --
+# do not, so they keep the transient schedule instead of waiting out the
+# window. A 429 with no Zhipu code (a gateway in front) is a throttle.
+_ZHIPU_THROUGHPUT_429_CODES = frozenset({"1302", "1305"})
+
+
+def _is_zhipu_rate_limit_error(error: BaseException) -> bool:
+    """A throughput 429: retried on the shared 429 schedule."""
+    if getattr(error, "status_code", None) != 429:
+        return False
+    if not _is_retryable_zhipu_error(error):
+        return False
+    code = _zhipu_error_code(error)
+    return code is None or code in _ZHIPU_THROUGHPUT_429_CODES
+
+
+def _zhipu_retry_after(error: BaseException) -> float | None:
+    """The ``Retry-After`` hint of a zai-sdk status error, in seconds."""
+    return retry_after_from_headers(
+        getattr(getattr(error, "response", None), "headers", None)
+    )
+
+
+# A throughput 429 is waited out within the timeout the call's queue was sized
+# from (the shared schedule in lightrag.llm._rate_limit_retry); every other
+# retryable error gets three attempts.
+_COMPLETE_RETRY = RateLimitAwareRetry(
+    wait_exponential(multiplier=1, min=4, max=10),
+    complete_rate_limit_budget,
+    is_rate_limit=_is_zhipu_rate_limit_error,
+    retry_after=_zhipu_retry_after,
+)
+_EMBED_RETRY = RateLimitAwareRetry(
+    wait_exponential(multiplier=1, min=4, max=60),
+    embedding_rate_limit_budget,
+    is_rate_limit=_is_zhipu_rate_limit_error,
+    retry_after=_zhipu_retry_after,
+)
+
+
 @retry(
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=4, max=10),
+    stop=_COMPLETE_RETRY.stop,
+    wait=_COMPLETE_RETRY.wait,
     retry=retry_if_exception(_is_retryable_zhipu_error),
     reraise=True,
 )
@@ -111,8 +237,8 @@ async def zhipu_complete_if_cache(
       `<think>...</think>`.
     - `response_format`: forwarded as Zhipu's OpenAI-compatible structured
       output parameter when supplied by callers.
-    - `token_tracker`: optional token usage tracker, recorded from the
-      response's `usage` field.
+    - `token_tracker`: optional token usage tracker, including any reported
+      cached prompt tokens, recorded from the response's `usage` field.
     - Deprecated `keyword_extraction` and `entity_extraction` booleans are
       compatibility shims; when no explicit `response_format` is supplied,
       they are mapped to `{"type": "json_object"}`.
@@ -183,6 +309,15 @@ async def zhipu_complete_if_cache(
         for k, v in kwargs.items()
         if k not in ["hashing_kv", "keyword_extraction", "entity_extraction"]
     }
+
+    # Streaming is not implemented here, but the query pipeline always passes
+    # `stream`; with stream=True zai-sdk returns a Stream that has no
+    # `.choices`. Drop it and complete without streaming.
+    if kwargs.pop("stream", None):
+        logger.warning(
+            "zhipu_complete_if_cache: streaming is not supported by this "
+            "binding; completing the request without streaming"
+        )
     # `thinking` is an official Zhipu request field. Example:
     # {"type": "enabled"} enables reasoning output on supported models.
     if thinking is not None:
@@ -213,25 +348,70 @@ async def zhipu_complete_if_cache(
             "completes on its own"
         )
         raise
+    except Exception as error:
+        # A moderation verdict arrives as an HTTP 400 body code, not a
+        # finish_reason. Classify it so the non-retryable type reaches
+        # doc_status; every other SDK error keeps its own type and retry
+        # behaviour (the predicate above retries only transient ones).
+        if _is_zhipu_content_policy_error(error):
+            error_message = (
+                "Content policy violation (Zhipu moderation rejected the "
+                f"request, code {_ZHIPU_CONTENT_SENSITIVE_CODE}): {error}"
+            )
+            logger.error(error_message)
+            raise ContentPolicyViolationError(error_message) from error
+        raise
 
     # Record usage before extracting content: the API call is already billed
     # and response.usage is already populated at this point, regardless of
     # whether the response has a usable choice below.
     if token_tracker and getattr(response, "usage", None):
-        token_tracker.add_usage(
-            {
-                "prompt_tokens": getattr(response.usage, "prompt_tokens", 0),
-                "completion_tokens": getattr(response.usage, "completion_tokens", 0),
-                "total_tokens": getattr(response.usage, "total_tokens", 0),
-            }
-        )
+        token_counts = {
+            "prompt_tokens": getattr(response.usage, "prompt_tokens", 0),
+            "completion_tokens": getattr(response.usage, "completion_tokens", 0),
+            "total_tokens": getattr(response.usage, "total_tokens", 0),
+        }
+        details = getattr(response.usage, "prompt_tokens_details", None)
+        cached_tokens = getattr(details, "cached_tokens", None)
+        if cached_tokens is not None:
+            token_counts["cached_prompt_tokens"] = cached_tokens
+        token_tracker.add_usage(token_counts)
 
-    if not response.choices or response.choices[0].message is None:
-        return ""
+    if not response.choices:
+        error_message = (
+            "Invalid response from Zhipu API: the completion carried no choices"
+        )
+        logger.error(error_message)
+        raise InvalidResponseError(error_message)
     choice = response.choices[0]
     message = choice.message
+    if message is None:
+        error_message = (
+            "Invalid response from Zhipu API: the completion carried no message"
+        )
+        logger.error(error_message)
+        raise InvalidResponseError(error_message)
     content = message.content or ""
     reasoning_content = getattr(message, "reasoning_content", "") or ""
+    finish_reason = getattr(choice, "finish_reason", None)
+
+    # Zhipu reports moderation as finish_reason="sensitive" (the streaming
+    # shape carries an empty delta). A policy stop is not truncation: flagged
+    # partial text must never be returned or cached as a complete answer.
+    if finish_reason == "sensitive":
+        error_message = (
+            "Zhipu response stopped by provider content moderation "
+            f"(finish_reason=sensitive, content_len={len(content)})"
+        )
+        logger.error(error_message)
+        raise ContentPolicyViolationError(error_message)
+    if finish_reason == "network_error":
+        error_message = (
+            "Zhipu response interrupted by a model inference fault "
+            f"(finish_reason=network_error, content_len={len(content)}); retrying"
+        )
+        logger.warning(error_message)
+        raise TransientZhipuResponseError(error_message)
 
     if enable_cot and reasoning_content.strip():
         if content:
@@ -239,7 +419,36 @@ async def zhipu_complete_if_cache(
         else:
             content = f"<think>{reasoning_content}</think>"
 
-    if getattr(choice, "finish_reason", None) == "length":
+    if not content.strip():
+        # An empty completion silently loses the chunk's knowledge: the caller
+        # would index no entities, cache "", and still report the document
+        # PROCESSED. The finish reason picks the type, and the type picks the
+        # retry policy: token-limit exhaustion is deterministic for a given
+        # prompt and output budget, so it fails once instead of re-buying the
+        # same full-budget generation.
+        diagnostics = format_response_diagnostics(
+            finish_reason=finish_reason,
+            content_len=len(content),
+            reasoning_content_len=len(reasoning_content.strip()),
+        )
+        if finish_reason == "length":
+            hint = empty_length_truncated_hint(
+                "consider raising max_tokens or disabling thinking mode",
+                reasoning_consumed_budget=bool(reasoning_content.strip()),
+            )
+            error_message = (
+                f"Received empty content from Zhipu API ({diagnostics}): {hint}"
+            )
+            logger.error(error_message)
+            raise EmptyTruncatedResponseError(error_message)
+        error_message = (
+            "Received empty content from Zhipu API "
+            f"({diagnostics}): model produced no output"
+        )
+        logger.error(error_message)
+        raise InvalidResponseError(error_message)
+
+    if finish_reason == "length":
         return TruncatedResponse(content)
     return content
 
@@ -304,8 +513,8 @@ async def zhipu_complete(
     embedding_dim=1024, max_token_size=8192, model_name="embedding-3"
 )
 @retry(
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=4, max=60),
+    stop=_EMBED_RETRY.stop,
+    wait=_EMBED_RETRY.wait,
     retry=retry_if_exception(_is_retryable_zhipu_error),
     reraise=True,
 )
@@ -339,6 +548,7 @@ async def zhipu_embedding(
         # the outer await is cancelled. Stop before sending any remaining texts.
         with _build_client(ZhipuAiClient, api_key) as client:
             embeddings = []
+            prompt_tokens: list[int] = []
             for text in texts:
                 if cancelled.is_set():
                     break
@@ -352,6 +562,11 @@ async def zhipu_embedding(
                         **request_kwargs,
                     )
                     embeddings.append(response.data[0].embedding)
+                    reported = getattr(
+                        getattr(response, "usage", None), "prompt_tokens", None
+                    )
+                    if isinstance(reported, int):
+                        prompt_tokens.append(reported)
                 except Exception as e:
                     # Preserve SDK exception types for the retry decorator.
                     if _is_retryable_zhipu_error(e):
@@ -359,6 +574,14 @@ async def zhipu_embedding(
                     raise Exception(
                         f"Error calling ChatGLM Embedding API: {str(e)}"
                     ) from e
+            # For the embedding token counter check; a no-op unless one is
+            # running. Reported once, and only for a batch whose every text
+            # was embedded with usage: the retry decorator repeats the whole
+            # batch, so a per-text report would also count the texts of an
+            # abandoned attempt. This thread runs in a copy of the caller's
+            # context, so the report reaches its collector.
+            if len(prompt_tokens) == len(texts):
+                report_embedding_usage(sum(prompt_tokens))
             return np.array(embeddings)
 
     try:
