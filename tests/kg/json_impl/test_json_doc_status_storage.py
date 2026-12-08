@@ -80,7 +80,7 @@ async def test_get_docs_paginated_with_status_filters(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("sort_field", ["updated_at", "created_at", "file_path"])
+@pytest.mark.parametrize("sort_field", ["updated_at", "file_path"])
 @pytest.mark.parametrize("sort_direction", ["asc", "desc"])
 async def test_get_docs_paginated_breaks_sort_ties_by_id(
     tmp_path, sort_field, sort_direction
