@@ -1210,7 +1210,8 @@ def test_two_line_centered_title_both_admitted() -> None:
 
 def test_solo_centered_channel_exclusions() -> None:
     """The solo channel's safety exclusions: a centered 成文日期 (every
-    format), a letter-free decoration line, and a caption never enter it."""
+    format), a letter-free decoration line (a numbered display formula is one:
+    its placeholder markup is not text), and a caption never enter it."""
     from lightrag.parser.docx.smart_heading import guardrails
 
     excluded = (
@@ -1223,6 +1224,8 @@ def test_solo_centered_channel_exclusions() -> None:
         "- 1 -",
         "***",
         "——",
+        '<drawing id="_x0000_i1025" name="" />\t（1）',
+        "<equation>{K}_{c}=\\frac{a}{b}</equation>\t（3）",
         "图 1 系统架构",
     )
     records = _body(30)
