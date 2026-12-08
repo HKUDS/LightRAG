@@ -105,6 +105,10 @@ def test_ends_with_sentence_period_spares_abbreviation(monkeypatch) -> None:
         ("第一阶段已经完成。” 下一阶段继续推进", True),
         ("Version 2.0 design overview", False),
         ("项目范围：", False),
+        # a typed Hangul letter label is a label, not a one-word sentence
+        ("나. 해외 주요 사례", False),
+        ("ㄴ. 해외 주요 사례", False),
+        ("나. 접수를 마쳤다. 다음 단계로 넘어간다", True),
     ],
 )
 def test_explicit_internal_sentence_boundary(text: str, expected: bool) -> None:

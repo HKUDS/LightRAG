@@ -169,6 +169,34 @@ def truncate_to_heading_length(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+#: A typed Hangul letter label (가. / ㄱ.), the third level of the Korean
+#: outline 1. > 가. > 1) > 가). ``classify_numbering`` has no pattern for it,
+#: so :func:`strip_leading_numbering` leaves it in the prose, where its dot
+#: reads as a sentence end: the English pipeline, which Korean text is routed
+#: to, splits 나. / 다. / 마. off as a sentence of their own.
+_HANGUL_LETTER_LABEL_RE = re.compile(
+    r"^(?:[가나다라마바사아자차카타파하]|[ㄱ-ㅎ])\.\s*"
+)
+
+
+def _sentence_prose(stripped: str) -> str:
+    """``stripped`` without its leading numbering label, for the sentence
+    checks: the label :func:`strip_leading_numbering` reads, or else a typed
+    Hangul letter label."""
+    prose = strip_leading_numbering(stripped)
+    if prose == stripped:
+        prose = _HANGUL_LETTER_LABEL_RE.sub("", stripped, count=1)
+    return prose
+
+
+def _mostly_hangul(text: str) -> bool:
+    """Whether Hangul syllables are at least half of the letters of ``text``."""
+    letters = [ch for ch in text if ch.isalpha()]
+    return bool(letters) and 2 * sum("가" <= ch <= "힣" for ch in letters) >= len(
+        letters
+    )
+
+
 def has_explicit_internal_sentence_boundary(text: str) -> bool:
     """Whether title prose contains a visible sentence boundary before more text.
 
@@ -178,7 +206,7 @@ def has_explicit_internal_sentence_boundary(text: str) -> bool:
     when later alphanumeric/CJK content exists. Quotes, brackets, whitespace,
     and punctuation may sit between the terminator and that later content.
     """
-    prose = strip_leading_numbering(text.strip())
+    prose = _sentence_prose(text.strip())
     for pos, char in enumerate(prose):
         if char not in _INTERNAL_SENTENCE_END_CHARS:
             continue
@@ -247,7 +275,7 @@ def strong_body_reason(text: str) -> str | None:
     # Known tradeoff: punctuation-less multi-clause prose (e.g. a lead-in ending
     # in “：”) also loses the verdict; accepted as body-vs-heading rarely hinges
     # on it and length / sentence-end rules still cover genuine long prose.
-    prose = strip_leading_numbering(stripped)
+    prose = _sentence_prose(stripped)
     if (
         prose
         and nlp.sentence_count(prose) >= 2
@@ -331,7 +359,13 @@ def numbering_homophone_reason(
         if _DOT_DATE_RE.match(text):
             return "homophone_dot_date"
 
-    label = nlp.leading_entity_label(text)
+    # Korean text is routed to the English pipeline, whose entity labels on
+    # Hangul are noise: of the sibling headings 1 / 2 / 3 / 4 / 5 단계 사업 it
+    # tags only 3 and 4 as QUANTITY, and a veto on part of a series mislevels
+    # the rest. The number shapes Korean does need vetoed (dot dates) have
+    # their own patterns above; a count such as 3명 has no space after the
+    # digits and is not classified as numbering at all.
+    label = None if _mostly_hangul(text) else nlp.leading_entity_label(text)
     if label in nlp.HOMOPHONE_ENTITY_LABELS:
         # spaCy mislabels EnNum dot-ordinals ("4. 制定实施方案"→DATE,
         # "1. 建立…制度"→PERCENT) as homophone number-phrases, revoking a real

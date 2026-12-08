@@ -67,6 +67,9 @@ def test_strong_body_detected(text: str, expected_rule: str) -> None:
         "项目背景与意义",
         "Report to Mr.",  # abbreviation dot, not a sentence end
         "Implementation Overview",
+        # 나. / 다. / 마. are labels the English pipeline splits off
+        "나. 해외 주요 사례",
+        "마. 행정 사항",
     ],
 )
 def test_not_strong_body(text: str) -> None:
@@ -133,6 +136,18 @@ def test_ennum_dot_ordinal_overrides_any_ner_homophone_label(monkeypatch) -> Non
     assert guardrails.numbering_homophone_reason(multi, "1.2.3 项目说明") == (
         "homophone_ner_entity"
     )
+
+    # Hangul text gets no NER veto at all: the English pipeline it is routed
+    # to labels it at random. Text that is mostly Latin keeps the veto.
+    for text, reason in (
+        ("4 성능 요구 사항", None),
+        ("3.2 처리 현황 조회", None),
+        ("3 people 참석", "homophone_ner_entity"),
+    ):
+        assert (
+            guardrails.numbering_homophone_reason(classify_numbering(text), text)
+            == reason
+        ), text
 
 
 @requires_models
