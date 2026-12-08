@@ -1275,10 +1275,11 @@ def _numbered_outline_blocks(
     letter_start: int | None = None,
     parent_fmt: str | None = None,
     chapter_outline: int | None = 0,
+    chapters: int = 2,
 ):
     """Extract a two-level auto-numbered outline rendered in ``num_fmt``
-    (the parent level in ``parent_fmt`` when given), the parents with
-    ``chapter_outline`` as their outline level."""
+    (the parent level in ``parent_fmt`` when given), the first ``chapters``
+    parents of two, with ``chapter_outline`` as their outline level."""
     from docx import Document
     from docx.oxml import OxmlElement, parse_xml
     from docx.oxml.ns import qn
@@ -1321,7 +1322,7 @@ def _numbered_outline_blocks(
             lvl.set(qn("w:val"), str(outline))
             ppr.append(lvl)
 
-    for chapter in ("추진 배경", "추진 계획"):
+    for chapter in ("추진 배경", "추진 계획")[:chapters]:
         numbered(chapter, 0, outline=chapter_outline)
         _body_filler(doc, 3)
         for section in ("세부 현황", "세부 항목"):
@@ -1342,13 +1343,14 @@ def _numbered_outline_blocks(
 
 
 @pytest.mark.parametrize(
-    ("parent_fmt", "child_fmt", "labels", "chapter_outline"),
+    ("parent_fmt", "child_fmt", "labels", "chapter_outline", "levels"),
     [
         pytest.param(
             "koreanCounting",
             "koreanCounting",
             ("일.", "일.일", "일.이", "이.", "이.일", "이.이"),
             0,
+            (1, 2, 2, 1, 2, 2),
             id="korean-counting",
         ),
         # A mixed compound label: a Hangul letter child under a decimal
@@ -1361,12 +1363,24 @@ def _numbered_outline_blocks(
             "ganada",
             ("1.", "1.가", "1.나", "2.", "2.가", "2.나"),
             None,
+            (1, 2, 2, 1, 2, 2),
             id="ganada-child",
+        ),
+        # A document with one outlined parent: its two children are a list
+        # of their own, which nests them under it. Left beside the parent,
+        # the shadow would nest worse than the plain reading and be dropped.
+        pytest.param(
+            "decimal",
+            "ganada",
+            ("1.", "1.가", "1.나"),
+            0,
+            (1, 2, 2),
+            id="ganada-child-lone-parent",
         ),
     ],
 )
 def test_shadow_format_outline_matches_decimal_except_for_labels(
-    parent_fmt, child_fmt, labels, chapter_outline, monkeypatch, tmp_path
+    parent_fmt, child_fmt, labels, chapter_outline, levels, monkeypatch, tmp_path
 ) -> None:
     """An outline whose labels have a decimal shadow gets the decimal
     outline's smart result, with Word's labels in the text.
@@ -1379,7 +1393,11 @@ def test_shadow_format_outline_matches_decimal_except_for_labels(
     are restored afterwards.
     """
     decimal, decimal_warnings = _numbered_outline_blocks(
-        "decimal", tmp_path, monkeypatch, chapter_outline=chapter_outline
+        "decimal",
+        tmp_path,
+        monkeypatch,
+        chapter_outline=chapter_outline,
+        chapters=len(labels) // 3,
     )
     shadowed, shadowed_warnings = _numbered_outline_blocks(
         child_fmt,
@@ -1387,6 +1405,7 @@ def test_shadow_format_outline_matches_decimal_except_for_labels(
         monkeypatch,
         parent_fmt=parent_fmt,
         chapter_outline=chapter_outline,
+        chapters=len(labels) // 3,
     )
 
     titles = (
@@ -1397,8 +1416,9 @@ def test_shadow_format_outline_matches_decimal_except_for_labels(
         "세부 현황",
         "세부 항목",
     )
-    assert [b["heading"] for b in shadowed] == [
-        f"{label} {title}" for label, title in zip(labels, titles)
+    assert [(b["heading"], b["level"]) for b in shadowed] == [
+        (f"{label} {title}", level)
+        for label, title, level in zip(labels, titles, levels)
     ]
     expected = json.dumps(decimal, ensure_ascii=False)
     decimal_labels = ("1.", "1.1", "1.2", "2.", "2.1", "2.2")

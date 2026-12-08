@@ -163,6 +163,39 @@ def _series_pinned(idx, text, level, **kw):
             [2, 1, 2],
             id="single-linked-clause",
         ),
+        # Unless that one clause holds a list of its own: at least two
+        # dotted headings counting from 1. The lone parent may also be an
+        # absorbed ``1.`` the outline anchor flattened.
+        pytest.param(
+            [
+                (_absorbed, "1. 概述", 1, {"outline": 0}),
+                (_d, "1.1 背景", 1, {}),
+                (_d, "1.1.1 细节", 2, {}),
+                (_d, "1.2 目标", 1, {}),
+            ],
+            [1, 2, 3, 2],
+            id="single-clause-holds-a-list",
+        ),
+        # Two that do not count from 1 are no list,
+        pytest.param(
+            [
+                (_d, "第1条 总则", 2, {}),
+                (_d, "1.2 范围", 1, {}),
+                (_d, "1.3 定义", 1, {}),
+            ],
+            [2, 1, 1],
+            id="single-clause-list-not-from-one",
+        ),
+        # nor are two deeper headings from different branches.
+        pytest.param(
+            [
+                (_d, "Article 1 Scope", 2, {}),
+                (_d, "1.1.1 Item", 1, {}),
+                (_d, "1.2.2 Item", 1, {}),
+            ],
+            [2, 1, 1],
+            id="single-clause-list-split-prefix",
+        ),
         # A foreign leading number refutes the whole series.
         pytest.param(
             [

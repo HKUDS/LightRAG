@@ -2815,6 +2815,22 @@ def _shift_subtree_unlocked(
 _DOTTED_PARENT_KEYS = (CN_CLAUSE, EN_CLAUSE)
 
 
+def _counts_from_one(decisions: list[HeadingDecision], family: list[int]) -> bool:
+    """Whether the outermost headings of a dotted ``family`` (positions)
+    are a list of their own: at least two of them, sharing one prefix and
+    counting 1, 2, ... without a gap (1.1, 1.2; not a lone 1.1, nor 1.3
+    and 1.4)."""
+    outer = min(decisions[k].numbering.raw_level or 0 for k in family)
+    keys = [
+        _ordinal_key(decisions[k])
+        for k in family
+        if (decisions[k].numbering.raw_level or 0) == outer
+    ]
+    if len(keys) < 2 or None in keys or len({key[:-1] for key in keys}) != 1:
+        return False
+    return [key[-1] for key in keys] == list(range(1, len(keys) + 1))
+
+
 def nest_dotted_under_clauses(
     decisions: list[HeadingDecision], *, warnings: dict | None = None
 ) -> None:
@@ -2826,10 +2842,13 @@ def nest_dotted_under_clauses(
     that backfill did absorb is flattened onto its children when the outline
     anchor pins it at level 1. The numbering heading is the parent only on
     ordinal evidence: at least two headings of one series whose scope holds
-    dotted headings, every such heading repeating its parent's number. One
-    foreign leading number refutes the whole series; so does a dotted
-    heading outside every scope (in front of the first parent, or after a
-    heading that closed one), and a series whose numbers do not rise.
+    dotted headings, every such heading repeating its parent's number. A
+    single such scope (a document with one ``1.`` or one Article 1) counts
+    only when its outermost dotted headings are a list of their own, at
+    least two counting from 1 (1.1, 1.2). One foreign leading number
+    refutes the whole series; so does a dotted heading outside every scope
+    (in front of the first parent, or after a heading that closed one), and
+    a series whose numbers do not rise.
 
     The parent stays where the earlier passes put it, so its place under a
     chapter or an unnumbered outlined heading is untouched; only the dotted
@@ -2920,7 +2939,12 @@ def nest_dotted_under_clauses(
         # heading that closed its parent. The dotted family is then the
         # outer structure, or another one altogether.
         claimed = {k for _start, family, _end in scopes for k in family}
-        if len(scopes) < 2 or dotted - claimed:
+        if not scopes or dotted - claimed:
+            continue
+        # One scope is one match of a parent's number, which a coincidence
+        # also produces: it counts only when its family is a list in its
+        # own right.
+        if len(scopes) == 1 and not _counts_from_one(decisions, scopes[0][1]):
             continue
         # A pinned heading cannot move, and moving the dotted family past
         # it, in front of it or around it, would re-parent one of the two.
