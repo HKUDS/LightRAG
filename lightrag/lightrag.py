@@ -6738,7 +6738,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
             **Common Failure Cases:**
             - Empty query string
-            - Both high-level and low-level keywords are empty
+            - A graph query has no usable keywords and, in mix mode, no vector hits
             - Query returns empty dataset
             - Missing tokenizer or system configuration errors
 
