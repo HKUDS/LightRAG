@@ -11,6 +11,7 @@ import rehypeSanitize from 'rehype-sanitize'
 import remarkMath from 'remark-math'
 import { remarkFootnotes } from '@/utils/remarkFootnotes'
 import { chatMarkdownSanitizeSchema } from '@/utils/markdownSanitizeSchema'
+import { normalizeMathDelimiters } from '@/utils/mathDelimiters'
 
 
 import { PrismAsyncLight as SyntaxHighlighter } from 'react-syntax-highlighter'
@@ -122,6 +123,16 @@ export const ChatMessage = ({
   const finalDisplayContent = message.role === 'user'
     ? message.content
     : (displayContent !== undefined ? displayContent : (message.content || ''))
+  // Formulas written with LaTeX's own delimiters become the dollar form
+  // remark-math parses. Only the rendered text: copying keeps the original.
+  const thinkingMarkdown = useMemo(
+    () => normalizeMathDelimiters(finalThinkingContent || ''),
+    [finalThinkingContent]
+  )
+  const displayMarkdown = useMemo(
+    () => normalizeMathDelimiters(finalDisplayContent),
+    [finalDisplayContent]
+  )
 
   // Load KaTeX rehype plugin dynamically
   // The KaTeX extensions load here rather than statically at startup so katex
@@ -346,7 +357,7 @@ export const ChatMessage = ({
                 skipHtml={false}
                 components={thinkingMarkdownComponents}
               >
-                {finalThinkingContent}
+                {thinkingMarkdown}
               </ReactMarkdown>
             </div>
           )}
@@ -358,7 +369,7 @@ export const ChatMessage = ({
           answer — it re-renders only when content/theme/latex/role change. */}
       {finalDisplayContent && (
         <MessageMarkdown
-          content={finalDisplayContent}
+          content={displayMarkdown}
           components={mainMarkdownComponents}
           katexPlugin={katexPlugin}
           theme={theme}
