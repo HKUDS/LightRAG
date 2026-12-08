@@ -692,7 +692,7 @@ class ParagraphRecord:
     # (abstractNumId, level) when shadow_label is a Hangul letter label read
     # as lowerLetter (NumberingResolver.last_letter_shadow_source).
     letter_shadow_source: tuple[str, int] | None = None
-    # (abstractNumId, level) of a numbered paragraph's own list level, and
+    # (list, level) of a numbered paragraph's own list level, and
     # whether shadow_label is a compound shadow (NumberingResolver
     # .last_list_level / .last_shadow_is_compound).
     list_level: tuple[str, int] | None = None
@@ -1502,16 +1502,21 @@ def _compound_reading_wins(
     records: list[ParagraphRecord], compound_result, plain_result
 ) -> bool:
     """Whether the compound reading improves on the plain one, judged by
-    the document's own lists (:func:`_list_relation_matches`): it keeps
-    every heading of the plain reading, gives each heading whose list names
-    no parent for it (one in no list, such as a typed Article 1, or a
-    list's root) the parent the plain reading gave it, since no list says
-    what is right for it, unless that parent is in the root's own list,
-    which can only be wrong (2. under 1.b; the sibling relation judges
-    it), breaks no list relation the plain reading
-    kept, and scores strictly higher, counting each kept relation as one
-    and each broken one as minus one: a heading the compound reading adds
-    counts against it when it lands under the wrong parent."""
+    the document's own lists (:func:`_list_relation_matches`). It must:
+
+    - keep every heading of the plain reading;
+    - give each heading whose list names no heading as its parent (one in
+      no list such as a typed Article 1, a list's root, or a child of a
+      body-text list item) the parent the plain reading gave it, since no
+      list says what is right for it, unless that parent is in its own
+      list but no ancestor in it, which can only be wrong (2. under 1.b;
+      the sibling relation judges it), or it nests the heading under its
+      list parent, which it then reads as a heading;
+    - break no list relation the plain reading kept;
+    - score strictly higher, counting each kept relation as one and each
+      broken one as minus one, so a heading it adds under the wrong parent
+      counts against it.
+    """
     if compound_result is None or plain_result is None:
         return False
 
@@ -1521,18 +1526,26 @@ def _compound_reading_wins(
     if not heading_indices(plain_result) <= heading_indices(compound_result):
         return False
     compound_parents = _result_parents(compound_result)
+    plain_parents = _result_parents(plain_result)
     list_parents, _ = _list_links(records)
 
-    def same_list(index: int, other: int | None) -> bool:
+    def wrong_in_own_list(index: int, parent: int | None) -> bool:
         own = records[index].list_level
-        theirs = records[other].list_level if other is not None else None
-        return own is not None and theirs is not None and own[0] == theirs[0]
+        theirs = records[parent].list_level if parent is not None else None
+        if own is None or theirs is None or own[0] != theirs[0]:
+            return False
+        ancestor = list_parents.get(index)
+        while ancestor is not None:
+            if ancestor == parent:
+                return False
+            ancestor = list_parents.get(ancestor)
+        return True
 
     if any(
-        index not in list_parents
-        and not same_list(index, parent)
-        and compound_parents.get(index) != parent
-        for index, parent in _result_parents(plain_result).items()
+        list_parents.get(index) not in plain_parents
+        and not wrong_in_own_list(index, parent)
+        and compound_parents.get(index) not in (parent, list_parents.get(index, parent))
+        for index, parent in plain_parents.items()
     ):
         return False
     compound = _list_relation_matches(records, compound_result)

@@ -1344,6 +1344,7 @@ _LIST_LEVELS = [
     ("M", 2),
     None,
     ("M", 1),  # no sibling: 6 is deeper
+    ("M", 2),
 ]
 # Plain: the parents of 1 and 3 right, roots 0 and 2 level, 3 and 4 not.
 _PLAIN = {0: 1, 1: 2, 2: 1, 3: 2, 4: 3, 5: 1, 6: 1}
@@ -1407,6 +1408,30 @@ _PLAIN = {0: 1, 1: 2, 2: 1, 3: 2, 4: 3, 5: 1, 6: 1}
             True,
             id="moves-a-root-out-of-its-own-list",
         ),
+        # 6's list parent 5 is body text, so no list relation judges 6;
+        # it loses the parent 4 the plain run gave it.
+        pytest.param(
+            {0: 1, 1: 2, 2: 1, 3: 2, 4: 2, 6: 1, 8: 1},
+            {0: 1, 1: 2, 2: 1, 3: 2, 4: 3, 6: 4, 8: 1},
+            False,
+            id="moves-a-child-of-a-body-item",
+        ),
+        # 9's list parent 8 is body text; the plain run put 9 under 5, its
+        # ancestor in list M, which is right and must be kept.
+        pytest.param(
+            {0: 1, 1: 2, 2: 1, 3: 2, 4: 2, 5: 1, 6: 2, 9: 1},
+            {0: 1, 1: 2, 2: 1, 3: 2, 4: 3, 5: 1, 6: 2, 9: 2},
+            False,
+            id="moves-a-heading-off-its-list-ancestor",
+        ),
+        # 9's list parent 8 is body text in the plain run; the compound run
+        # reads 8 as a heading and nests 9 under it, as list M says.
+        pytest.param(
+            {0: 1, 1: 2, 2: 1, 3: 2, 4: 2, 5: 1, 6: 2, 8: 2, 9: 3},
+            {0: 1, 1: 2, 2: 1, 3: 2, 4: 3, 5: 1, 6: 2, 9: 2},
+            True,
+            id="nests-a-heading-under-its-new-list-parent",
+        ),
         # Adds headings 3 and 4: one sibling kept, two parents broken.
         pytest.param(
             {0: 1, 1: 2, 2: 1, 3: 1, 4: 1, 5: 1},
@@ -1423,8 +1448,9 @@ def test_compound_reading_wins_only_by_the_documents_lists(
     """The compound reading is kept only when, judged by each heading's
     parent and sibling in its own list, it scores strictly higher and
     breaks nothing the plain reading got right, and it keeps every
-    heading, each its list names no parent for under the plain reading's
-    parent unless that parent is in its own list."""
+    heading, each its list names no heading parent for under the plain
+    reading's parent unless that parent is in its own list but no ancestor
+    in it."""
     from types import SimpleNamespace
 
     from lightrag.parser.docx.parse_document import (

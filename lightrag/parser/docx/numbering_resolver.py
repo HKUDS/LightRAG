@@ -250,6 +250,11 @@ class NumberingResolver:
         self.counters: Dict[
             str, Dict[int, int]
         ] = {}  # numId -> {ilvl -> current_count}
+        # numId -> the list it numbers in: the first numId of a run of
+        # numIds that continue one another's counters (see the merge in
+        # get_label). Two numIds of one abstractNum that do not continue
+        # each other (a table between them) are two lists.
+        self.list_of_num: Dict[str, str] = {}
         self.start_overrides: Dict[
             str, Dict[int, int]
         ] = {}  # numId -> {ilvl -> start_value}
@@ -275,10 +280,11 @@ class NumberingResolver:
         # shadow rendered, None for any other label: which list level the
         # letter series comes from. Reset with last_label_format.
         self.last_letter_shadow_source: tuple[str, int] | None = None
-        # (abstractNumId, level) of the label's own list level, None when no
-        # label rendered; and whether last_shadow_label is a compound shadow
-        # (all placeholders in decimal). The caller judges compound shadows
-        # per list across the document. Reset with last_label_format.
+        # (list, level) of the label's own list level, the list named as in
+        # list_of_num, None when no label rendered; and whether
+        # last_shadow_label is a compound shadow (all placeholders in
+        # decimal). The caller judges compound shadows by the document's
+        # lists. Reset with last_label_format.
         self.last_list_level: tuple[str, int] | None = None
         self.last_shadow_is_compound = False
         # For a compound shadow, the shadow the label would have without it
@@ -721,6 +727,9 @@ class NumberingResolver:
             ):
                 # Merge: copy previous numId's counter to current numId
                 self.counters[num_id] = self.counters[self.last_numId].copy()
+                self.list_of_num[num_id] = self.list_of_num.get(
+                    self.last_numId, self.last_numId
+                )
 
             # Initialize/update counter
             if num_id not in self.counters:
@@ -907,7 +916,7 @@ class NumberingResolver:
             # An empty render carries no token to attribute a format to.
             self.last_label_format = leading_fmt if result else None
             if result:
-                self.last_list_level = (self.num_to_abstract.get(num_id, num_id), ilvl)
+                self.last_list_level = (self.list_of_num.get(num_id, num_id), ilvl)
             if shadowed and result:
                 self.last_shadow_label = shadow
                 self.last_letter_shadow_source = letter_source

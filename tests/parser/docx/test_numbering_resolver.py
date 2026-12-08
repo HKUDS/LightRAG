@@ -836,7 +836,9 @@ def test_compound_shadow_reports_list_level_and_plain_shadow() -> None:
     flagged and carries the shadow the label has without it, which is what
     the caller falls back to. A label whose plain shadow is already all
     decimal (일.일) is no compound. A paragraph with no label resets all
-    three."""
+    three. A numId that continues another's counters numbers in that one's
+    list; after a break (a table) a numId of the same abstractNum starts a
+    list of its own."""
     levels = {
         0: {"start": 1, "numFmt": "koreanDigital", "lvlText": "%1.", "isLgl": False},
         1: {"start": 1, "numFmt": "ganada", "lvlText": "%1.%2", "isLgl": False},
@@ -858,9 +860,9 @@ def test_compound_shadow_reports_list_level_and_plain_shadow() -> None:
     r.get_label(_para())
 
     assert seen == [
-        ("일.", ("10", 0), "1.", False, None),
-        ("일.가", ("10", 1), "1.1", True, "1.가"),
-        ("일.가.1", ("10", 2), "1.1.1", True, "1.가.1"),
+        ("일.", ("100", 0), "1.", False, None),
+        ("일.가", ("100", 1), "1.1", True, "1.가"),
+        ("일.가.1", ("100", 2), "1.1.1", True, "1.가.1"),
     ]
     assert (
         r.last_list_level,
@@ -891,6 +893,17 @@ def test_compound_shadow_reports_list_level_and_plain_shadow() -> None:
         counting.last_shadow_is_compound,
         counting.last_plain_shadow_label,
     ) == ("일.일", "1.1", False, None)
+
+    r.num_to_abstract.update({"200": "10", "300": "10"})
+    r.reset_tracking_state()
+    lists = []
+    for num_id in ("200", "300"):  # 300 continues 200
+        r.get_label(_para(num_id=num_id, ilvl=0))
+        lists.append(r.last_list_level)
+    r.reset_tracking_state()
+    r.get_label(_para(num_id="100", ilvl=0))
+    lists.append(r.last_list_level)
+    assert lists == [("200", 0), ("200", 0), ("100", 0)]
 
 
 # The counting families all render 一/二/十/十一/… — [MS-DOCX] gives
