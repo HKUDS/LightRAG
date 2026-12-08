@@ -103,23 +103,6 @@ def test_reordered_cases_are_paired_by_question(tmp_path, candidate_has_ids):
     )
 
 
-def test_duplicate_questions_without_case_ids_are_rejected(tmp_path):
-    duplicated = "Repeated question?"
-    baseline = [record(duplicated), record(duplicated)]
-    candidate = [record(duplicated)]
-
-    with pytest.raises(module.EvaluationComparisonError, match="duplicate question"):
-        compare(tmp_path, baseline, candidate)
-
-
-def test_duplicate_case_ids_are_rejected(tmp_path):
-    baseline = [record("First?", case_id="same"), record("Second?", case_id="same")]
-    candidate = [record("First?", case_id="same")]
-
-    with pytest.raises(module.EvaluationComparisonError, match="duplicate case_id"):
-        compare(tmp_path, baseline, candidate)
-
-
 def test_stable_case_ids_disambiguate_duplicate_questions(tmp_path):
     baseline = [
         record("Repeated?", case_id="a", context_recall=0.9),
@@ -275,6 +258,16 @@ def test_failure_increase_fails_the_comparison(tmp_path):
             {"results": [record("A", case_id="a"), record("B")]},
             "mixes case_id and non-case_id results",
             id="mixed-case-ids",
+        ),
+        pytest.param(
+            {"results": [record("Repeated?"), record("Repeated?")]},
+            "duplicate question",
+            id="duplicate-questions",
+        ),
+        pytest.param(
+            {"results": [record("A", case_id="same"), record("B", case_id="same")]},
+            "duplicate case_id",
+            id="duplicate-case-ids",
         ),
     ],
 )
