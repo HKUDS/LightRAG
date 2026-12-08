@@ -16,7 +16,7 @@ pytestmark = pytest.mark.offline
 
 
 def test_load_test_dataset_reads_utf8_with_ascii_default(tmp_path, monkeypatch):
-    expected = [{"question": "LightRAG 如何处理知识图谱？ 🌍"}]
+    expected = [{"question": "LightRAG 如何处理知识图谱？ 🌍", "case_id": "case-007"}]
     dataset_path = tmp_path / "dataset.json"
     dataset_path.write_text(
         json.dumps({"test_cases": expected}, ensure_ascii=False),
@@ -39,23 +39,53 @@ def test_load_test_dataset_reads_utf8_with_ascii_default(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "dataset",
-    [{"test_cases": []}, {"testcases": [{"question": "q"}]}],
-    ids=["empty_list", "misspelled_key"],
+    ("dataset", "message"),
+    [
+        pytest.param({"test_cases": []}, "has no test cases", id="empty_list"),
+        pytest.param(
+            {"testcases": [{"question": "q"}]}, "has no test cases", id="misspelled_key"
+        ),
+        pytest.param(
+            {"test_cases": [{"case_id": 1}]},
+            "test case 1 has an empty or non-string case_id",
+            id="integer_case_id",
+        ),
+        pytest.param(
+            {"test_cases": [{"case_id": " "}]},
+            "test case 1 has an empty or non-string case_id",
+            id="blank_case_id",
+        ),
+        pytest.param(
+            {"test_cases": [{"case_id": "a"}, {"case_id": None}]},
+            "mixes case_id and non-case_id test cases",
+            id="mixed_case_ids",
+        ),
+        pytest.param(
+            {"test_cases": [{"case_id": "a"}, {"case_id": "a"}]},
+            "test case 2 has duplicate case_id",
+            id="duplicate_case_id",
+        ),
+        pytest.param(
+            {"test_cases": {"question": "q"}},
+            "has no test cases",
+            id="test_cases_not_a_list",
+        ),
+        pytest.param(
+            {"test_cases": ["q"]},
+            "test case 1 is not an object",
+            id="test_case_not_an_object",
+        ),
+    ],
 )
-def test_load_test_dataset_rejects_a_dataset_without_test_cases(tmp_path, dataset):
-    """A dataset with no test cases fails at load time, before any run.
-
-    Before, an empty list reached run(), which wrote empty result files and
-    then raised ZeroDivisionError on the "Avg Time/Test" line.
-    """
+def test_load_test_dataset_rejects_invalid_cases(tmp_path, dataset, message):
+    """Reject invalid datasets at load time, before any evaluation."""
     dataset_path = tmp_path / "dataset.json"
     dataset_path.write_text(json.dumps(dataset), encoding="utf-8")
 
     evaluator = object.__new__(RAGEvaluator)
     evaluator.test_dataset_path = dataset_path
 
-    with pytest.raises(ValueError, match="has no test cases"):
+    with pytest.raises(ValueError, match=message):
         evaluator._load_test_dataset()
 
 
@@ -147,7 +177,13 @@ async def fake_generate_rag_response(question, client):
     return {"answer": "an answer", "contexts": ["a context"]}
 
 
-async def _evaluate_one_case(monkeypatch, scores: dict[str, float]) -> dict:
+async def _evaluate_one_case(
+    monkeypatch,
+    scores: dict[str, float],
+    test_case: dict | None = None,
+    *,
+    generate_response=fake_generate_rag_response,
+) -> dict:
     """Run evaluate_single_case with RAGAS stubbed to return ``scores``."""
 
     class _FakeResults:
@@ -159,13 +195,13 @@ async def _evaluate_one_case(monkeypatch, scores: dict[str, float]) -> dict:
     evaluator = object.__new__(RAGEvaluator)
     evaluator.eval_llm = None
     evaluator.eval_embeddings = None
-    evaluator.generate_rag_response = fake_generate_rag_response
+    evaluator.generate_rag_response = generate_response
 
     position_pool = asyncio.Queue()
     position_pool.put_nowait(0)
     return await evaluator.evaluate_single_case(
         1,
-        {"question": "q", "ground_truth": "gt"},
+        test_case or {"question": "q", "ground_truth": "gt"},
         asyncio.Semaphore(1),
         asyncio.Semaphore(1),
         None,
@@ -173,6 +209,24 @@ async def _evaluate_one_case(monkeypatch, scores: dict[str, float]) -> dict:
         position_pool,
         asyncio.Lock(),
     )
+
+
+async def test_generation_error_keeps_the_dataset_case_id(monkeypatch):
+    """A case that fails before scoring keeps its ID, so the export stays pairable."""
+
+    async def fail_generation(question, client):
+        raise RuntimeError("generation failed")
+
+    result = await _evaluate_one_case(
+        monkeypatch,
+        dict.fromkeys(_METRIC_COLUMNS, 0.8),
+        {"question": "q", "ground_truth": "gt", "case_id": "case-007"},
+        generate_response=fail_generation,
+    )
+
+    assert result["case_id"] == "case-007"
+    assert result["error"] == "generation failed"
+    assert result["metrics"] == {}
 
 
 async def test_all_nan_metrics_is_a_failed_case_not_a_zero_score(monkeypatch):
@@ -287,7 +341,9 @@ async def test_run_completes_and_writes_valid_json_when_metrics_are_nan(
     evaluator.eval_llm = None
     evaluator.eval_embeddings = None
     evaluator.results_dir = tmp_path
-    evaluator.test_cases = [{"question": "q", "ground_truth": "gt", "project": "p"}]
+    evaluator.test_cases = [
+        {"question": "q", "ground_truth": "gt", "project": "p", "case_id": "case-007"}
+    ]
     evaluator.generate_rag_response = fake_generate_rag_response
 
     class _FixedClock(datetime):
@@ -310,6 +366,8 @@ async def test_run_completes_and_writes_valid_json_when_metrics_are_nan(
     (json_path,) = tmp_path.glob("results_*.json")
     written = json.loads(json_path.read_text(), parse_constant=reject_constant)
     assert written["results"][0]["metrics"] == written_metrics
+    # Both the scored and the failed (all-NaN) result keep the dataset ID.
+    assert written["results"][0]["case_id"] == "case-007"
 
     # Only the file is rewritten: the returned summary still reports an
     # unscored metric as NaN, which the table, CSV and statistics read.

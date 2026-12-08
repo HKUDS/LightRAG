@@ -19,6 +19,7 @@
 ```
 lightrag/evaluation/
 ├── eval_rag_quality.py      # Main evaluation script
+├── compare_eval_runs.py     # Paired comparison of exported result files
 ├── sample_dataset.json        # 3 test questions about LightRAG
 ├── sample_documents/          # Matching markdown files for testing
 │   ├── 01_lightrag_overview.md
@@ -125,6 +126,46 @@ The two files of one run share a name. Its 8-character suffix is unique per run,
 A metric that RAGAS could not score for a test case shows as `N/A` in the
 summary table, `null` in the JSON file and `nan` in the CSV file. It is left
 out of that metric's average.
+
+### Compare Two Exported Runs
+
+`compare_eval_runs.py` compares two result JSON files without calling an LLM:
+
+```bash
+python -m lightrag.evaluation.compare_eval_runs baseline.json candidate.json
+```
+
+Cases are matched by `case_id` when every result in both runs carries one.
+Otherwise, runs with unique questions can be matched by exact question, even
+when only one run has IDs. The summary omits answers, ground truth, and retrieved
+content, but when matching by question, question text appears as the case key.
+The summary reports per-case and per-metric paired deltas, the paired
+denominator, unscored `null` metrics, excluded baseline-only and candidate-only
+cases, and success/failure transitions. Mismatched case sets are rejected unless
+`--allow-case-mismatch` is passed.
+
+To fail CI on a regression, configure the allowed drop explicitly:
+
+```bash
+python -m lightrag.evaluation.compare_eval_runs baseline.json candidate.json \
+  --max-decline context_recall=0.05 --max-decline faithfulness=0.05 \
+  --max-new-failures 0 --output comparison.json
+```
+
+The command exits `0` when the comparison passes, `1` when a configured
+threshold is violated, and `2` for unreadable or ambiguous inputs. The JSON
+printed to stdout (and written by `--output`) is the machine-readable summary.
+
+The metric decline is rounded to six decimal places before comparing it to
+the threshold; a decline equal to the threshold passes. `--max-new-failures`
+limits the net increase in failures among paired cases, so a recovered case
+offsets a newly failed case.
+
+If the dataset uses `case_id`, every test case must have a unique, non-blank
+string ID. A missing or `null` ID counts as absent. The evaluator validates IDs
+when loading the dataset and includes them in successful and failed JSON
+results. Keep the same ID for the same logical case across runs, since the
+comparator does not cross-check the question when matching by ID.
 
 
 
