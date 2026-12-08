@@ -26,7 +26,8 @@ test('formulas in LaTeX delimiters render in the answer and in the reasoning', a
         // Reasoning-only would hide nothing here: the answer is present, so
         // the reasoning starts collapsed and is opened below.
         thinkingContent: 'Check \\(a_1\\) first.',
-        displayContent: 'Cost is \\(T_{\\text{extract}}\\) tokens.\n\n\\[\nE = mc^2\n\\]',
+        // The lone price dollar must stay text and not pair with the formula.
+        displayContent: 'At $5 each, cost is \\(T_{\\text{extract}}\\) tokens.\n\n\\[\nE = mc^2\n\\]',
         thinkingTime: 1
       }}
     />
@@ -41,6 +42,7 @@ test('formulas in LaTeX delimiters render in the answer and in the reasoning', a
   expect(formulas('.katex')).toEqual(['T_{\\text{extract}}', 'E = mc^2'])
   // The standalone \[ ... \] is a display formula, the \( ... \) is not.
   expect(formulas('.katex-display .katex')).toEqual(['E = mc^2'])
+  expect(container.textContent?.includes('At $5 each, cost is')).toBe(true)
   // No delimiter source is left in the text.
   expect(container.textContent?.includes('(T_{')).toBe(false)
 
