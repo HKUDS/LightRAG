@@ -185,8 +185,10 @@ def test_success_failure_transitions_are_reported(tmp_path):
         record("Stays?"),
     ]
 
-    summary = compare(tmp_path, baseline, candidate)
+    # The recovered case offsets the newly failed one: no net increase.
+    summary = compare(tmp_path, baseline, candidate, max_new_failures=0)
 
+    assert summary["passed"] is True
     transitions = summary["transitions"]
     assert transitions["success_to_failure"] == ["Fails?"]
     assert transitions["failure_to_success"] == ["Recovers?"]

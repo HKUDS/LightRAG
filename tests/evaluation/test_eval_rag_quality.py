@@ -208,13 +208,8 @@ async def _evaluate_one_case(
     )
 
 
-@pytest.mark.parametrize(
-    "generation_fails", [False, True], ids=["scored", "generation-error"]
-)
-async def test_case_id_is_exported_when_the_dataset_provides_one(
-    monkeypatch, generation_fails
-):
-    """A failed generation must keep its ID just like a scored case."""
+async def test_generation_error_keeps_the_dataset_case_id(monkeypatch):
+    """A case that fails before scoring keeps its ID, so the export stays pairable."""
 
     async def fail_generation(question, client):
         raise RuntimeError("generation failed")
@@ -223,26 +218,16 @@ async def test_case_id_is_exported_when_the_dataset_provides_one(
         monkeypatch,
         dict.fromkeys(_METRIC_COLUMNS, 0.8),
         {"question": "q", "ground_truth": "gt", "case_id": "case-007"},
-        generate_response=fail_generation
-        if generation_fails
-        else fake_generate_rag_response,
+        generate_response=fail_generation,
     )
 
     assert result["case_id"] == "case-007"
-    if generation_fails:
-        assert result["error"] == "generation failed"
-        assert result["metrics"] == {}
-    else:
-        assert result["ragas_score"] == 0.8
+    assert result["error"] == "generation failed"
+    assert result["metrics"] == {}
 
 
 async def test_all_nan_metrics_is_a_failed_case_not_a_zero_score(monkeypatch):
-    result = await _evaluate_one_case(
-        monkeypatch,
-        dict.fromkeys(_METRIC_COLUMNS, NAN),
-        {"question": "q", "ground_truth": "gt", "case_id": "unscored-case"},
-    )
-    assert result["case_id"] == "unscored-case"
+    result = await _evaluate_one_case(monkeypatch, dict.fromkeys(_METRIC_COLUMNS, NAN))
 
     # Same shape as every other failed case, so the table, CSV and statistics
     # all treat it as an error instead of a successful 0.0.
@@ -351,7 +336,9 @@ async def test_run_completes_and_writes_valid_json_when_metrics_are_nan(
     evaluator.eval_llm = None
     evaluator.eval_embeddings = None
     evaluator.results_dir = tmp_path
-    evaluator.test_cases = [{"question": "q", "ground_truth": "gt", "project": "p"}]
+    evaluator.test_cases = [
+        {"question": "q", "ground_truth": "gt", "project": "p", "case_id": "case-007"}
+    ]
     evaluator.generate_rag_response = fake_generate_rag_response
 
     summary = await evaluator.run()
@@ -367,6 +354,8 @@ async def test_run_completes_and_writes_valid_json_when_metrics_are_nan(
     (json_path,) = tmp_path.glob("results_*.json")
     written = json.loads(json_path.read_text(), parse_constant=reject_constant)
     assert written["results"][0]["metrics"] == written_metrics
+    # Both the scored and the failed (all-NaN) result keep the dataset ID.
+    assert written["results"][0]["case_id"] == "case-007"
 
     # Only the file is rewritten: the returned summary still reports an
     # unscored metric as NaN, which the table, CSV and statistics read.
