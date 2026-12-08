@@ -139,25 +139,27 @@ def test_ennum_dot_ordinal_overrides_any_ner_homophone_label(monkeypatch) -> Non
 
 
 @pytest.mark.parametrize(
-    ("text", "reason"),
+    ("text", "label", "reason"),
     [
-        # a Hangul word after the number: the English pipeline's label is noise
-        ("4 성능 요구 사항", None),
-        ("3.2 처리 현황 조회", None),
-        # a Latin word or unit after it is text the pipeline can label
-        ("3 people 참석", "homophone_ner_entity"),
-        ("100 kg 하중 제한", "homophone_ner_entity"),
+        # QUANTITY over a Hangul word is the English pipeline guessing a unit
+        ("4 성능 요구 사항", "QUANTITY", None),
+        # top ordinal past the small-MultiLevelNum QUANTITY escape
+        ("120.2 처리 현황 조회", "QUANTITY", None),
+        # a Latin unit after the number is one the pipeline can read
+        ("100 kg 하중 제한", "QUANTITY", "homophone_ner_entity"),
+        # labels judged from the number itself keep their veto
+        ("2026 추진 계획", "DATE", "homophone_ner_entity"),
+        ("12.31.25 회의 기록", "DATE", "homophone_ner_entity"),
     ],
 )
-def test_ner_veto_skips_a_number_followed_by_hangul(
-    monkeypatch, text: str, reason: str | None
+def test_quantity_veto_skips_a_number_followed_by_hangul(
+    monkeypatch, text: str, label: str, reason: str | None
 ) -> None:
     """The label is forced, and the version-token check past the NER is
     stubbed, so the cases run without models."""
     from lightrag.parser.docx.smart_heading import guardrails, nlp
 
-    # DATE, not QUANTITY: a small MultiLevelNum already escapes that one.
-    monkeypatch.setattr(nlp, "leading_entity_label", lambda _t: "DATE")
+    monkeypatch.setattr(nlp, "leading_entity_label", lambda _t: label)
     monkeypatch.setattr(nlp, "token_following_leading_number", lambda _t: None)
     assert guardrails.numbering_homophone_reason(classify_numbering(text), text) == (
         reason

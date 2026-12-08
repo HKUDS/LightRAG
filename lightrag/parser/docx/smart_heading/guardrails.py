@@ -190,8 +190,7 @@ def _sentence_prose(stripped: str) -> str:
 
 
 #: A leading number followed by a Hangul word ("4 성능 요구 사항", "3.2 처리
-#: 현황"): the text the English pipeline, which Korean is routed to, cannot
-#: label. A Latin unit after the number ("100 kg 하중 제한") is not this shape.
+#: 현황"). A Latin unit after the number ("100 kg 하중 제한") is not this shape.
 _NUMBER_THEN_HANGUL_RE = re.compile(r"^\s*\d+(?:\.\d+)*\.?\s*[가-힣]")
 
 
@@ -357,15 +356,7 @@ def numbering_homophone_reason(
         if _DOT_DATE_RE.match(text):
             return "homophone_dot_date"
 
-    # A Hangul word after the number is routed to the English pipeline, whose
-    # entity labels on it are noise: of the sibling headings 1 / 2 / 3 / 4 / 5
-    # 단계 사업 it tags only 3 and 4 as QUANTITY, and a veto on part of a series
-    # mislevels the rest. The number shapes Korean does need vetoed (dot dates)
-    # have their own patterns above; a count such as 3명 has no space after
-    # the digits and is not classified as numbering at all.
-    label = (
-        None if _NUMBER_THEN_HANGUL_RE.match(text) else nlp.leading_entity_label(text)
-    )
+    label = nlp.leading_entity_label(text)
     if label in nlp.HOMOPHONE_ENTITY_LABELS:
         # spaCy mislabels EnNum dot-ordinals ("4. 制定实施方案"→DATE,
         # "1. 建立…制度"→PERCENT) as homophone number-phrases, revoking a real
@@ -391,6 +382,14 @@ def numbering_homophone_reason(
         # structurally indistinguishable from a section number, so only the
         # QUANTITY label (the one that empirically misfires on 公文 headings)
         # is exempted.
+        # A QUANTITY reads the word after the number as a unit, and a Hangul
+        # word is one the English pipeline, which Korean is routed to, cannot
+        # read: it tags about one in eight "N <Hangul noun>" headings this
+        # way (of the siblings 1 / 2 / 3 / 4 / 5 단계 사업, only 3 and 4), and a
+        # veto on part of a series mislevels the rest. The labels judged from
+        # the number itself (DATE for 2026 추진 계획, PERCENT) keep their veto.
+        if label == "QUANTITY" and _NUMBER_THEN_HANGUL_RE.match(text):
+            return None
         if (
             classification.style_key == MULTI_LEVEL_NUM
             and label == "QUANTITY"
