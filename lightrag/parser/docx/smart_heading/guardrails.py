@@ -36,7 +36,7 @@ from .style_key import (
     EN_NUM,
     MULTI_LEVEL_NUM,
     NumberingClassification,
-    classify_numbering,
+    strip_leading_numbering,
 )
 
 # Sentence-terminal characters (P4): CJK terminators plus both semicolons.
@@ -169,28 +169,6 @@ def truncate_to_heading_length(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _strip_leading_numbering(text: str) -> str:
-    """Text with a leading numbering label removed ("3.1.1 X" → "X").
-
-    A numbering label is structural, not prose. Fed to spaCy its dots
-    mis-segment a numbered heading into pseudo-sentences ("3.1.1 桌面…" →
-    "3.1." | "1 桌面…"), so a legitimate numbered heading falsely reads as ≥2
-    sentences. Reuses the numbering machinery (:func:`classify_numbering`) as
-    the single source of what the label is; a no-op when there is none.
-    """
-    cls = classify_numbering(text)
-    if cls is None or not cls.label_text:
-        return text
-    head = text.lstrip()
-    if head.startswith(cls.label_text):
-        # Drop the label plus its trailing separator run (". 、:）" etc.).
-        # \s (not a literal-space whitelist) so NBSP/full-width spaces go too —
-        # a leading \xa0 survives into the prose otherwise, and zh spaCy counts
-        # it as its own "sentence", falsely demoting headings such as 第二章.
-        return re.sub(r"^[\s、.。:：)）]+", "", head[len(cls.label_text) :])
-    return text
-
-
 def has_explicit_internal_sentence_boundary(text: str) -> bool:
     """Whether title prose contains a visible sentence boundary before more text.
 
@@ -200,7 +178,7 @@ def has_explicit_internal_sentence_boundary(text: str) -> bool:
     when later alphanumeric/CJK content exists. Quotes, brackets, whitespace,
     and punctuation may sit between the terminator and that later content.
     """
-    prose = _strip_leading_numbering(text.strip())
+    prose = strip_leading_numbering(text.strip())
     for pos, char in enumerate(prose):
         if char not in _INTERNAL_SENTENCE_END_CHARS:
             continue
@@ -269,7 +247,7 @@ def strong_body_reason(text: str) -> str | None:
     # Known tradeoff: punctuation-less multi-clause prose (e.g. a lead-in ending
     # in “：”) also loses the verdict; accepted as body-vs-heading rarely hinges
     # on it and length / sentence-end rules still cover genuine long prose.
-    prose = _strip_leading_numbering(stripped)
+    prose = strip_leading_numbering(stripped)
     if (
         prose
         and nlp.sentence_count(prose) >= 2
