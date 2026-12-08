@@ -8374,6 +8374,10 @@ class _PipelineMixin:
                     keep = max(min_desc_tokens, len(desc_tokens) - overflow)
                     while True:
                         truncated_desc = self.tokenizer.decode(desc_tokens[:keep])
+                        # A token can end mid-character; decode then leaves a
+                        # trailing U+FFFD that is not in the sidecar. Drop it so
+                        # the kept description is an exact source prefix.
+                        truncated_desc = truncated_desc.rstrip("\ufffd")
                         chunk_content = _compose(truncated_desc)
                         tokens = len(self.tokenizer.encode(chunk_content))
                         if tokens <= max_tokens or keep <= min_desc_tokens:
