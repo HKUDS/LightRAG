@@ -1852,7 +1852,7 @@ class RedisDocStatusStorage(DocStatusStorage):
                                     doc_status = DocProcessingStatus.from_stored(data)
                                     all_docs.append((doc_id, doc_status, sort_key))
 
-                                except (json.JSONDecodeError, KeyError) as e:
+                                except (json.JSONDecodeError, KeyError, TypeError) as e:
                                     logger.error(
                                         f"[{self.workspace}] Error processing document {key}: {e}"
                                     )
