@@ -85,17 +85,31 @@ def _all_content(chunks: list[dict]) -> str:
         ("Bibliography", True),
         ("References [1-50]", True),  # word boundary: next char is non-alnum
         ("参考文献列表", True),  # CJK: plain prefix, no word boundary
-        ("参 考 文 献", True),  # CJK: letter-spaced title, spaces ignored
+        ("参考文献（续）", True),  # CJK: punctuation/bracket may follow
+        ("参考文献格式", False),  # CJK: a section ABOUT references is kept
         ("참고문헌", True),  # Korean
-        ("참 고 문 헌", True),  # Korean letter-spaced title
-        ("참고 문헌 목록", True),
+        ("참 고 문 헌", True),  # letter-spaced title, spaces ignored
+        ("참고 문헌 목록", True),  # list word after a spaced prefix
         ("참고자료", False),  # reference material, not a bibliography
+        ("Ⅶ. 참고문헌", True),  # leading numbering label ignored
         ("Referenced work", False),  # ASCII word boundary excludes this
         ("", False),
     ],
 )
 def test_is_reference_heading(heading, expected):
     assert _is_reference_heading(heading, DEFAULT_P_REFERENCES_HEADINGS) is expected
+
+
+@pytest.mark.parametrize(
+    "prefix,heading,expected",
+    [
+        ("参 考 文 献", "参考文献", True),  # a configured prefix is unspaced too
+        ("Références", "Références bibliographiques", True),
+        ("Références", "Référencesxyz", False),  # non-CJK: word boundary
+    ],
+)
+def test_is_reference_heading_configured_prefix(prefix, heading, expected):
+    assert _is_reference_heading(heading, [prefix]) is expected
 
 
 # --------------------------------------------------------------------------- #

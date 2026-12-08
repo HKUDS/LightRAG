@@ -528,6 +528,27 @@ def classify_numbering(
     return None
 
 
+def strip_leading_numbering(text: str) -> str:
+    """Text with a leading numbering label removed ("3.1.1 X" → "X").
+
+    A numbering label is structural, not prose: callers that read a heading's
+    words (the spaCy sentence checks in ``guardrails``, the reference-heading
+    match of the P chunker) strip it first. :func:`classify_numbering` is the
+    single source of what the label is; a no-op when there is none.
+    """
+    cls = classify_numbering(text)
+    if cls is None or not cls.label_text:
+        return text
+    head = text.lstrip()
+    if head.startswith(cls.label_text):
+        # Drop the label plus its trailing separator run (". 、:）" etc.).
+        # \s (not a literal-space whitelist) so NBSP/full-width spaces go too —
+        # a leading \xa0 survives into the prose otherwise, and zh spaCy counts
+        # it as its own "sentence", falsely demoting headings such as 第二章.
+        return re.sub(r"^[\s、.。:：)）]+", "", head[len(cls.label_text) :])
+    return text
+
+
 _SINGLE_ROMAN_CHARS = frozenset("IVXivx")
 
 

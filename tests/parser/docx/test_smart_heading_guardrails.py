@@ -94,31 +94,6 @@ def test_ends_with_sentence_period_spares_abbreviation(monkeypatch) -> None:
     assert nlp.ends_with_sentence_period(text) is False
 
 
-# ---------------------------------------------------------------------------
-# strong-body: a numbering label must not read as a sentence break (I2 bug)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "text,expected",
-    [
-        ("3.1.1 桌面及办公设备运维服务", "桌面及办公设备运维服务"),
-        ("3.1.1桌面及办公设备运维服务", "桌面及办公设备运维服务"),  # no space
-        ("2.4.5 系统安全与容灾", "系统安全与容灾"),
-        ("1. 概述", "概述"),
-        ("第3章 项目背景", "项目背景"),
-        ("（一）建设目标", "建设目标"),
-        ("没有编号的标题", "没有编号的标题"),  # no numbering → no-op
-        ("第二章 \xa0列入条件和管理措施", "列入条件和管理措施"),  # NBSP separator
-        ("第3章　项目背景", "项目背景"),  # full-width space separator
-    ],
-)
-def test_strip_leading_numbering(text: str, expected: str) -> None:
-    from lightrag.parser.docx.smart_heading.guardrails import _strip_leading_numbering
-
-    assert _strip_leading_numbering(text) == expected
-
-
 @pytest.mark.parametrize(
     "text,expected",
     [
