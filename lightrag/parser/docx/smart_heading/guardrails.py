@@ -407,12 +407,22 @@ def numbering_homophone_reason(
 _CAPTION_OPEN_BRACKETS = ("<", "[", "＜", "［", "〈", "【")
 
 
+#: The number after a caption prefix: Arabic or CJK digits (图1 / 표 2-1), or a
+#: Roman numeral, which Korean reports number chapters with (<표 Ⅲ-2>, Unicode
+#: Ⅰ–Ⅻ) and IEEE-style papers number tables with (TABLE II, ASCII I/V/X). An
+#: ASCII numeral must not run into a word (Table Index, Table X-ray results).
+_CAPTION_NUMBER = re.compile(
+    r"^(?:[0-9０-９一二三四五六七八九十]+|[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩⅪⅫ]+"
+    r"|[IVX]+(?![A-Za-z]|[-.–][A-Za-z]))([-.–][0-9]+)*"
+)
+
+
 def caption_prefix_reason(text: str) -> str | None:
     """Figure/table/equation captions are never headings (P3).
 
-    Requires prefix + a numbering shape (图1 / 表 2-1 / Figure 3 / Fig. 4(a))
-    so a heading that merely starts with the word (图书管理系统) survives. The
-    label may sit in a bracket (<표 1> / [그림 1]).
+    Requires prefix + a numbering shape (图1 / 表 2-1 / Figure 3 / Fig. 4(a) /
+    표 Ⅲ-2 / TABLE II) so a heading that merely starts with the word
+    (图书管理系统) survives. The label may sit in a bracket (<표 1> / [그림 1]).
     """
     stripped = text.lstrip()
     if stripped.startswith(_CAPTION_OPEN_BRACKETS):
@@ -427,7 +437,7 @@ def caption_prefix_reason(text: str) -> str | None:
         if not lowered.startswith(prefix.lower()):
             continue
         after = stripped[len(prefix) :].lstrip()
-        if re.match(r"^[0-9０-９一二三四五六七八九十]+([-.–][0-9]+)*", after):
+        if _CAPTION_NUMBER.match(after):
             return "caption_prefix"
     return None
 
