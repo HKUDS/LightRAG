@@ -486,8 +486,13 @@ async def test_cli_destructive_refusal_in_http_200_exits_1(argv, attr, status):
         (["pipeline", "--interval", "2"], "need --wait"),
         (["pipeline", "--wait-timeout", "2"], "need --wait"),
         (["pipeline", "--wait", "--interval", "0"], "--interval"),
+        (["pipeline", "--wait", "--interval", "inf"], "--interval"),
         (
             ["documents", "status", "t", "--wait", "--wait-timeout", "-1"],
+            "--wait-timeout",
+        ),
+        (
+            ["documents", "status", "t", "--wait", "--wait-timeout", "1e999"],
             "--wait-timeout",
         ),
         (["pipeline", "--history", "0"], "--history"),
@@ -497,6 +502,8 @@ async def test_cli_destructive_refusal_in_http_200_exits_1(argv, attr, status):
 )
 async def test_cli_wait_and_history_flags_are_checked_before_sending(argv, match):
     fake = _RecordingClient()
+    # Stop immediately if a validation regression lets a pipeline poll through.
+    fake.pipeline_states = [_FENCED]
     with pytest.raises(LightRAGValidationError, match=match):
         await dispatch_command(fake, build_parser().parse_args(argv))  # type: ignore[arg-type]
     assert fake.calls == []
