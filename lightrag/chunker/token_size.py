@@ -253,6 +253,11 @@ def chunking_by_token_size(
         for segment in content.split(split_by_character):
             segment_start = cursor
             cursor += len(segment) + len(split_by_character)
+            if not segment.strip():
+                # A leading, trailing or repeated delimiter leaves a blank
+                # segment. Drop it before it takes a chunk_order_index: it
+                # would come out as an empty chunk.
+                continue
             segment_tokens = len(tokenizer.encode(segment))
             if segment_tokens <= chunk_token_size:
                 pieces.append((segment_tokens, segment, segment_start))
