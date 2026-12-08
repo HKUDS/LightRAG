@@ -319,6 +319,17 @@ def test_ennum_blacklist_matches_multichar_unit(monkeypatch) -> None:
         ("【그림 1】 추진 체계도", True),
         ("＜표 1＞ 연도별 예산 현황", True),  # full-width U+FF1C
         ("［그림 1］ 추진 체계도", True),  # full-width U+FF3B
+        # Roman numerals: Korean reports number by chapter (Ⅲ-2), IEEE-style
+        # papers number tables I, II, ...
+        ("<표 Ⅲ-2> 연도별 예산 현황", True),
+        ("표 Ⅳ 사업 개요", True),
+        ("TABLE II Comparison of methods", True),
+        ("Table IV. Results", True),
+        ("Table Index of symbols", False),  # a word starting with I, not a numeral
+        ("Table X-ray results", False),
+        ("Table I/O interfaces", False),
+        ("Table I2C interfaces", False),
+        ("Table VIEW options", False),
     ],
 )
 def test_caption_prefix(text: str, vetoed: bool) -> None:
