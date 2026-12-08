@@ -257,6 +257,73 @@ async def test_enqueue_reservation_defaults_to_the_enqueue_kind():
     )
 
 
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    "flag",
+    ["scanning_exclusive", "destructive_busy", "manual_freeze_requested"],
+)
+async def test_reweight_of_a_registered_token_survives_a_fence_raised_after_it(
+    flag,
+):
+    """LR2 §9.2: re-weighting a reservation taken before a fence appeared is
+    NOT refused by that fence — only a brand-new reservation is.
+
+    ``AGENTS.md`` (Pipeline concurrency contract) and the ``acquire_enqueue_reservation``
+    docstring both single this out: holding a pending-enqueue reservation is
+    itself the protection against every ingress fence, because
+    ``scanning_exclusive``/``destructive_busy`` cannot even be raised while a
+    reservation is held, and ``manual_freeze_requested``'s DRAIN_TO_IDLE is
+    contractually required to wait for ``pending_enqueues`` to reach zero
+    rather than refuse it. A regression that fenced re-weights too would make
+    DRAIN_TO_IDLE's wait pointless: the very call it is waiting on would start
+    failing instead of finishing, dropping an already-admitted request's write
+    (e.g. a ``/texts`` body-parse weight correction, or the enqueue guard
+    narrowing a coarse pre-body reservation to the deduped count).
+    """
+    reject_when = (
+        ("scanning_exclusive", "classifying"),
+        ("destructive_busy", "destructive"),
+        ("manual_freeze_requested", "manual retry draining"),
+    )
+    ps = {
+        "busy": False,
+        "busy_owner": None,
+        "scanning_owner": None,
+        "scanning_exclusive": False,
+        "destructive_busy": False,
+        "manual_freeze_requested": False,
+        "pending_enqueue_tokens": {},
+        "pending_enqueues": 0,
+    }
+    lock = asyncio.Lock()
+
+    # Admitted while every fence is clear.
+    minted = await acquire_enqueue_reservation(
+        ps, lock, token="t1", reject_when=reject_when, weight=1
+    )
+    assert minted.acquired
+
+    # The fence appears AFTER the token is registered (e.g. a manual retry or
+    # a scan/clear starting while this enqueue is still mid-flight).
+    ps[flag] = True
+
+    # A brand-new reservation is refused by it...
+    refused = await acquire_enqueue_reservation(
+        ps, lock, token="other", reject_when=reject_when, weight=1
+    )
+    assert refused.acquired is False
+    assert set(ps["pending_enqueue_tokens"]) == {"t1"}
+
+    # ...but re-weighting the ALREADY-REGISTERED token is not.
+    reweighted = await acquire_enqueue_reservation(
+        ps, lock, token="t1", reject_when=reject_when, weight=4
+    )
+    assert reweighted.acquired is True
+    assert ps["pending_enqueue_tokens"]["t1"]["weight"] == 4
+    assert set(ps["pending_enqueue_tokens"]) == {"t1"}
+    assert ps["pending_enqueues"] == 1
+
+
 async def test_fence_precondition_is_evaluated_inside_the_writing_lock():
     """A fence decided from evidence read under an earlier lock hold must be
     able to re-check that evidence where it writes. Otherwise a workspace that
