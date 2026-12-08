@@ -193,10 +193,12 @@ The evaluation framework supports customization through environment variables:
 | `EVAL_EMBEDDING_BINDING_API_KEY` | falls back to `EVAL_LLM_BINDING_API_KEY` → `OPENAI_API_KEY` | API key for embeddings |
 | `EVAL_EMBEDDING_BINDING_HOST` | falls back to `EVAL_LLM_BINDING_HOST` | Custom OpenAI-compatible endpoint URL for embeddings |
 | **Performance Tuning** | | |
-| `EVAL_MAX_CONCURRENT` | 2 | Number of concurrent test case evaluations (1=serial) |
+| `EVAL_MAX_CONCURRENT` | 2 | Number of concurrent test case evaluations (1=serial; must be at least 1, the run refuses to start otherwise) |
 | `EVAL_QUERY_TOP_K` | 10 | Number of documents to retrieve per query |
 | `EVAL_LLM_MAX_RETRIES` | 5 | Maximum LLM request retries |
 | `EVAL_LLM_TIMEOUT` | 180 | LLM request timeout in seconds |
+
+A numeric setting left blank (`KEY=` in `.env` or Compose) uses its default; a value that is not an integer logs a warning and uses the default.
 
 ### Usage Examples
 
@@ -283,8 +285,8 @@ The evaluation framework includes built-in concurrency control to prevent API ra
 
 **Default Configuration (Conservative):**
 ```bash
-EVAL_MAX_CONCURRENT=2    # Serial evaluation (one test at a time)
-EVAL_QUERY_TOP_K=10      # OP_K query parameter of LightRAG
+EVAL_MAX_CONCURRENT=2    # Two test cases at a time (1 = serial)
+EVAL_QUERY_TOP_K=10      # top_k query parameter of LightRAG
 EVAL_LLM_MAX_RETRIES=5   # Retry failed requests 5 times
 EVAL_LLM_TIMEOUT=180     # 3-minute timeout per request
 ```
