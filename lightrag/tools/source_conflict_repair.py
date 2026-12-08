@@ -760,6 +760,17 @@ async def _async_main(args: argparse.Namespace) -> bool:
             if args.workspace is not None
             else normalize_server_workspace(os.getenv("WORKSPACE", "")) or ""
         ),
+        # The constructor's defaults are file-backed: without the configured
+        # backends the CLI would open an empty local directory and report zero
+        # conflicts against a server deployment. Only doc_status and full_docs
+        # are opened here, so no real vector store is constructed (and
+        # LIGHTRAG_GRAPH_STORAGE is intentionally not forwarded so missing
+        # graph-backend drivers cannot block a doc_status repair).
+        kv_storage=os.getenv("LIGHTRAG_KV_STORAGE", "JsonKVStorage"),
+        doc_status_storage=os.getenv(
+            "LIGHTRAG_DOC_STATUS_STORAGE", "JsonDocStatusStorage"
+        ),
+        vector_storage="NoopVectorDBStorage",
         llm_model_func=_noop_llm,
         embedding_func=EmbeddingFunc(
             embedding_dim=get_env_value("EMBEDDING_DIM", 1024, int),
@@ -798,6 +809,12 @@ async def _async_main(args: argparse.Namespace) -> bool:
             f"Warning: full_docs is unavailable ({full_docs_error}); a commit "
             "would be refused, but this command modifies nothing."
         )
+    # Printed first, so a run against the wrong target is visible.
+    kv_name = type(full_docs).__name__ if full_docs is not None else "unavailable"
+    print(
+        f"Workspace {rag.workspace or '(default)'!r}: "
+        f"doc status {type(doc_status).__name__}, KV {kv_name}"
+    )
     try:
         if args.command == "list":
             _print_conflicts(
