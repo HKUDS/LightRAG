@@ -5255,6 +5255,11 @@ def _rerank_cache_key(
     The same threshold can yield a different ranking, even from the same
     provider. Include the final rendered evidence so a cached citation refers
     to the same source as the reference list returned with it.
+
+    Gotcha: a reranker whose scores are not reproducible (ties broken
+    differently, jittering remote scores) yields a different context, and so a
+    cache miss, whenever its ranking moves. That costs a regeneration, never a
+    wrong citation.
     """
     if not rerank_applied:
         return ()

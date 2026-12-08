@@ -1,4 +1,8 @@
-"""Final filtering must use the same no-results path as an empty search."""
+"""Queries through the real final-evidence stages (rerank filter, token budget).
+
+Final filtering must use the same no-results path as an empty search, and a
+cached answer must cite the reference list returned with it.
+"""
 
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
