@@ -5453,6 +5453,7 @@ async def kg_query(
         response_type=response_type,
         user_prompt=effective_user_prompt.slot,
         context_data=context_result.context,
+        content_data=context_result.context,
     )
 
     user_query = query
@@ -6672,6 +6673,7 @@ def _fit_kg_context_to_total_budget(
         )
         prompt = template.format(
             context_data=context,
+            content_data=context,
             response_type=response_type,
             user_prompt=user_prompt,
         )
@@ -7003,6 +7005,7 @@ async def _build_context_str(
     # number the live path never delivers.
     pre_sys_prompt = sys_prompt_template.format(
         context_data="",  # Empty for overhead calculation
+        content_data="",
         response_type=response_type,
         user_prompt=effective_user_prompt.text,
     )
@@ -8092,6 +8095,7 @@ async def naive_query(
         response_type=response_type,
         user_prompt=effective_user_prompt.slot,
         content_data="",  # Empty for overhead calculation
+        context_data="",
     )
 
     # Calculate available tokens for chunks
@@ -8135,6 +8139,7 @@ async def naive_query(
             response_type=response_type,
             user_prompt=effective_user_prompt.slot,
             content_data=context,
+            context_data=context,
         )
 
     fitted = await run_in_tokenizer_executor(
