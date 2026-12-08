@@ -445,38 +445,23 @@ async def test_complete_retries_transient_statuses(
 
 
 # Both members are pinned on completion above; embed only has to prove that its
-# decorator carries the same predicate.
-@pytest.mark.parametrize("status_code", [408])
-@pytest.mark.asyncio
-async def test_embed_retries_transient_statuses(
-    monkeypatch, no_retry_wait, status_code
-):
-    calls = [0]
-    monkeypatch.setattr(
-        "lightrag.llm.openai.create_openai_async_client",
-        _client_factory(_counting_transport(calls, None, status_code)),
-    )
-
-    with pytest.raises(APIStatusError) as excinfo:
-        await openai_embed(["hello"])
-
-    assert calls[0] == 3
-    assert excinfo.value.status_code == status_code
-
-
-# The 400 a gateway answers when the request body arrived corrupted succeeds on
-# a resend, so embed retries it like completion does (whose handler is pinned
-# in test_openai_retry_transient.py); every other 400 still costs one request.
+# decorator carries the same predicate. The 400 a gateway answers when the
+# request body arrived corrupted succeeds on a resend, so embed retries it like
+# completion does (whose handler is pinned in test_openai_retry_transient.py);
+# every other 400 still costs one request.
 @pytest.mark.parametrize(
-    "message, error_type, requests",
+    "status_code, message, error_type, requests",
     [
+        pytest.param(408, None, APIStatusError, 3, id="408"),
         pytest.param(
+            400,
             "We could not parse the JSON body of your request.",
             TransientBadRequestError,
             3,
-            id="json-parse-400-retried",
+            id="json-parse-400",
         ),
         pytest.param(
+            400,
             "'dimensions' is not supported for this model.",
             BadRequestError,
             1,
@@ -485,19 +470,22 @@ async def test_embed_retries_transient_statuses(
     ],
 )
 @pytest.mark.asyncio
-async def test_embed_retries_only_the_transient_json_parse_400(
-    monkeypatch, no_retry_wait, message, error_type, requests
+async def test_embed_retries_transient_statuses(
+    monkeypatch, no_retry_wait, status_code, message, error_type, requests
 ):
     calls = [0]
+    body = {"message": message} if message else None
     monkeypatch.setattr(
         "lightrag.llm.openai.create_openai_async_client",
-        _client_factory(_counting_transport(calls, {"message": message}, 400)),
+        _client_factory(_counting_transport(calls, body, status_code)),
     )
 
-    with pytest.raises(error_type):
+    with pytest.raises(error_type) as excinfo:
         await openai_embed(["hello"])
 
     assert calls[0] == requests
+    # The retryable wrapper carries the SDK's error as its cause.
+    assert (excinfo.value.__cause__ or excinfo.value).status_code == status_code
 
 
 @pytest.mark.parametrize("status_code", [400, 422])
