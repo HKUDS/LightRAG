@@ -261,11 +261,12 @@ class QueryParam:
     """If True, enables streaming output for real-time responses."""
 
     top_k: int = int(os.getenv("TOP_K", "60"))
-    """Number of top items to retrieve. Represents entities in 'local' mode and relationships in 'global' mode."""
+    """Number of top items to retrieve. Represents entities in 'local' mode and relationships in 'global' mode.
+    Must be at least 1; a query with a smaller value raises ``QueryTopKError`` (a ``ValueError``)."""
 
     chunk_top_k: int = int(os.getenv("CHUNK_TOP_K", "20"))
     """Number of text chunks to retrieve initially from vector search and keep after reranking.
-    If None, defaults to top_k value.
+    If None, defaults to top_k value. Otherwise must be at least 1, like ``top_k``.
     """
 
     max_entity_tokens: int = int(os.getenv("MAX_ENTITY_TOKENS", "6000"))
