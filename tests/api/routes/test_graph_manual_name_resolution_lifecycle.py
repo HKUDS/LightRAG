@@ -103,6 +103,20 @@ async def _delete(client, resource, payload):
 
 
 @pytest.mark.asyncio
+async def test_graphs_route_resolves_a_raw_spelling(rag, client):
+    stored = "Tesla(US)"
+    await _create_entity(client, "Tesla（US）")
+    assert await rag.chunk_entity_relation_graph.has_node(stored)
+
+    response = await client.get(
+        "/graphs", params={"label": "Tesla（US）"}, headers=_HEADERS
+    )
+
+    assert response.status_code == 200, response.text
+    assert [node["id"] for node in response.json()["nodes"]] == [stored]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("raw, stored", _RAW_TO_STORED)
 async def test_raw_spelling_drives_the_whole_lifecycle(rag, client, raw, stored):
     graph = rag.chunk_entity_relation_graph
