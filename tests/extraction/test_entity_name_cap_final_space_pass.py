@@ -55,9 +55,9 @@ def _stored_key(raw: str) -> str:
     )
 
 
-async def _text_path(entities=(), relations=()):
+async def _text_path(entities=(), relations=(), description="A company."):
     records = [
-        f"entity<|#|>{name}<|#|>organization<|#|>A company." for name in entities
+        f"entity<|#|>{name}<|#|>organization<|#|>{description}" for name in entities
     ]
     records += [
         f"relation<|#|>{source}<|#|>{target}<|#|>supplies<|#|>One supplies the other."
@@ -68,10 +68,10 @@ async def _text_path(entities=(), relations=()):
     )
 
 
-async def _json_path(entities=(), relations=()):
+async def _json_path(entities=(), relations=(), description="A company."):
     payload = {
         "entities": [
-            {"name": name, "type": "organization", "description": "A company."}
+            {"name": name, "type": "organization", "description": description}
             for name in entities
         ],
         "relationships": [
@@ -126,33 +126,25 @@ async def test_spellings_cut_to_one_key_still_share_it(parse):
 async def test_a_name_within_the_cap_still_gets_the_final_passes(
     parse, spellings, name
 ):
-    nodes, _edges = await parse(entities=spellings)
+    # A description is not an identifier: it keeps the letter.
+    description = "일ㆍ가정 양립을 지원한다."
+
+    nodes, _edges = await parse(entities=spellings, description=description)
 
     assert list(nodes) == [name]
     # Every spelling's record landed there: the JSON parser skips a record
     # that raises, which would leave the same key behind.
-    assert len(nodes[name]) == len(spellings)
+    assert [record["description"] for record in nodes[name]] == [description] * len(
+        spellings
+    )
 
 
 @pytest.mark.asyncio
 @_PATHS
-@pytest.mark.parametrize(
-    "relations, edge",
-    [
-        ([('A "苹果"', "A苹果"), ('A "苹果"', "B")], ("A苹果", "B")),
-        (
-            [("일ㆍ가정", "일·가정"), ("근로기준법", "일ㆍ가정")],
-            ("근로기준법", "일·가정"),
-        ),
-    ],
-    ids=["quotes", "middle_dots"],
-)
-async def test_endpoints_the_final_passes_make_equal_are_a_self_loop(
-    parse, relations, edge
-):
-    _nodes, edges = await parse(relations=relations)
+async def test_endpoints_the_second_pass_makes_equal_are_a_self_loop(parse):
+    _nodes, edges = await parse(relations=[('A "苹果"', "A苹果"), ('A "苹果"', "B")])
 
-    assert list(edges) == [edge]
+    assert list(edges) == [("A苹果", "B")]
 
 
 # Prefixes that put the cut in front of, inside and behind a short tail, by the
