@@ -1257,21 +1257,18 @@ def extract_docx_blocks(
 
     # --- smart path (pipeline + landing guardrails) ---------------
     from lightrag.parser.docx.smart_heading import guardrails as _guards
-    from lightrag.parser.docx.smart_heading.heading_flow import run_smart_heading
 
     warnings_sink = parse_warnings if parse_warnings is not None else {}
     llm_judge = getattr(smart_heading_runtime, "llm_invoke", None)
 
-    smart_result = run_smart_heading(
-        _smart_heading_view(records), llm_judge=llm_judge, warnings=warnings_sink
-    )
+    smart_result, read_records = _run_smart_heading(records, llm_judge, warnings_sink)
     if smart_result is None:
         # CB4 whole-document gate: too short for smart — baseline output,
         # zero LLM calls, TOC untouched.
         warnings_sink["smart_skipped_short_document"] = 1
         return _assemble_blocks_legacy(records, parse_warnings, parse_metadata)
 
-    _restore_display_labels(records, smart_result)
+    _restore_display_labels(read_records, smart_result)
     smart_blocks = _assemble_blocks_smart(
         records, smart_result, parse_warnings, parse_metadata
     )
@@ -1411,53 +1408,12 @@ def _letter_shadows_allowed(records: list[ParagraphRecord]) -> bool:
     return True
 
 
-def _compound_shadow_lists(records: list[ParagraphRecord]) -> set[str]:
-    """The lists (abstractNumId) whose compound shadows the smart pass takes.
-
-    A compound shadow makes 1.a read as 1.1, which only helps when the whole
-    list then reads as a decimal outline. A list is left as Word renders it
-    when any of its compound-shadowed paragraphs would not read as numbering
-    (:func:`_shadow_text`: 2.1 1단계 would be read as a quantity), or when the
-    document uses a deeper level of it whose own label is not a compound
-    shadow (1.a over i.). Either way part of the list would read in decimal
-    and part not, and the two halves rank apart. A list headed by clauses
-    (Article 1, 第1条) is also left alone when the document uses more than
-    one level of it below the clause, shadowed or already decimal (1.1 over
-    1.1.a): the smart pass nests one dotted tier under a clause, not two.
-    """
-    from .smart_heading.style_key import CN_CLAUSE, EN_CLAUSE, classify_numbering
-
-    levels: dict[str, set[int]] = {}
-    used: dict[str, set[int]] = {}
-    refused: set[str] = set()
-    for rec in records:
-        if rec.list_level is not None:
-            used.setdefault(rec.list_level[0], set()).add(rec.list_level[1])
-        if rec.compound_shadow and rec.list_level is not None:
-            lst, level = rec.list_level
-            levels.setdefault(lst, set()).add(level)
-            if _shadow_text(rec) is None:
-                refused.add(lst)
-    for rec in records:
-        if rec.list_level is None or rec.compound_shadow:
-            continue
-        lst, level = rec.list_level
-        if lst not in levels:
-            continue
-        if level > min(levels[lst]):
-            refused.add(lst)
-        elif level == 0 and len(used[lst] - {0}) > 1:
-            text = _shadow_text(rec) or rec.text
-            cls = classify_numbering(text, numbering_format=rec.numbering_format)
-            if cls is not None and cls.style_key in (CN_CLAUSE, EN_CLAUSE):
-                refused.add(lst)
-    return set(levels) - refused
-
-
-def _effective_shadows(records: list[ParagraphRecord]) -> list[ParagraphRecord]:
-    """records with each compound shadow :func:`_compound_shadow_lists`
-    leaves out replaced by the label's plain shadow (or none)."""
-    compound_lists = _compound_shadow_lists(records)
+def _without_compound_shadows(
+    records: list[ParagraphRecord],
+) -> list[ParagraphRecord]:
+    """records with every compound shadow replaced by the label's plain
+    shadow (or none): the labels as the smart pass reads them without the
+    compound reading."""
     return [
         replace(
             rec,
@@ -1466,10 +1422,118 @@ def _effective_shadows(records: list[ParagraphRecord]) -> list[ParagraphRecord]:
             plain_shadow_label=None,
         )
         if rec.compound_shadow
-        and (rec.list_level is None or rec.list_level[0] not in compound_lists)
         else rec
         for rec in records
     ]
+
+
+def _list_parent_matches(
+    records: list[ParagraphRecord], smart_result
+) -> dict[int, bool]:
+    """For each heading whose list names its parent, whether the smart
+    result gives it that parent.
+
+    A list paragraph's parent is the nearest earlier paragraph of the same
+    list at a shallower level. It is judged only when both are headings;
+    the result's parent is the nearest earlier heading of a lower level.
+    """
+    headings = sorted(
+        (d.record_index, d.level)
+        for d in smart_result.decisions.values()
+        if d.is_heading and d.level is not None
+    )
+    is_heading = {index for index, _ in headings}
+    parent_in_result: dict[int, int | None] = {}
+    stack: list[tuple[int, int]] = []
+    for index, level in headings:
+        while stack and stack[-1][1] >= level:
+            stack.pop()
+        parent_in_result[index] = stack[-1][0] if stack else None
+        stack.append((index, level))
+    matches: dict[int, bool] = {}
+    open_levels: dict[str, list[tuple[int, int]]] = {}
+    for index, rec in enumerate(records):
+        if rec.list_level is None:
+            continue
+        lst, level = rec.list_level
+        chain = open_levels.setdefault(lst, [])
+        while chain and chain[-1][1] >= level:
+            chain.pop()
+        parent = chain[-1][0] if chain else None
+        chain.append((index, level))
+        if parent is not None and index in is_heading and parent in is_heading:
+            matches[index] = parent_in_result[index] == parent
+    return matches
+
+
+def _compound_reading_wins(
+    records: list[ParagraphRecord], compound_result, plain_result
+) -> bool:
+    """Whether the compound reading improves on the plain one, judged by
+    the document's own lists: it keeps every heading of the plain reading,
+    gives no list heading a wrong parent the plain reading got right, and
+    gets strictly more of them right."""
+    if compound_result is None or plain_result is None:
+        return False
+
+    def heading_indices(result) -> set[int]:
+        return {d.record_index for d in result.decisions.values() if d.is_heading}
+
+    if not heading_indices(plain_result) <= heading_indices(compound_result):
+        return False
+    compound = _list_parent_matches(records, compound_result)
+    plain = _list_parent_matches(records, plain_result)
+    if any(ok and not compound.get(index, False) for index, ok in plain.items()):
+        return False
+    return sum(compound.values()) > sum(plain.values())
+
+
+def _run_smart_heading(records: list[ParagraphRecord], llm_judge, warnings: dict):
+    """Run the smart pass; return ``(result, records as it read them)``.
+
+    A compound shadow (1.a read as 1.1) helps only when the level
+    assignment then nests the whole outline as the document's lists do, and
+    whether it does depends on the rest of the document. So a document with
+    compound shadows is run both ways and the compound reading is kept only
+    when :func:`_compound_reading_wins`; otherwise the plain reading is, as
+    if no compound shadow existed. Both runs share one judge that answers a
+    repeated prompt from memory, so a title-block window the two readings
+    render alike costs one LLM call. Only the kept run's warnings are
+    reported.
+    """
+    from lightrag.parser.docx.smart_heading.heading_flow import run_smart_heading
+
+    if not any(rec.compound_shadow for rec in records):
+        return (
+            run_smart_heading(
+                _smart_heading_view(records), llm_judge=llm_judge, warnings=warnings
+            ),
+            records,
+        )
+    judge = llm_judge
+    if llm_judge is not None:
+        answers: dict[tuple[str, str | None], str] = {}
+
+        def judge(prompt: str, *, system_prompt: str | None = None) -> str:
+            key = (prompt, system_prompt)
+            if key not in answers:
+                answers[key] = llm_judge(prompt, system_prompt=system_prompt)
+            return answers[key]
+
+    plain_records = _without_compound_shadows(records)
+    compound_warnings: dict = {}
+    plain_warnings: dict = {}
+    compound_result = run_smart_heading(
+        _smart_heading_view(records), llm_judge=judge, warnings=compound_warnings
+    )
+    plain_result = run_smart_heading(
+        _smart_heading_view(plain_records), llm_judge=judge, warnings=plain_warnings
+    )
+    if _compound_reading_wins(records, compound_result, plain_result):
+        warnings.update(compound_warnings)
+        return compound_result, records
+    warnings.update(plain_warnings)
+    return plain_result, plain_records
 
 
 def _smart_heading_view(records: list[ParagraphRecord]) -> list[ParagraphRecord]:
@@ -1485,21 +1549,18 @@ def _smart_heading_view(records: list[ParagraphRecord]) -> list[ParagraphRecord]
     for assembly, and :func:`_restore_display_labels` puts it back into the
     decision texts. A record whose text does not open with its label (never
     the case for text this module built), or whose shadow label does not
-    read as numbering (:func:`_shadow_text`), is left unshadowed. A compound
-    shadow of a list :func:`_compound_shadow_lists` leaves out gives way to
-    the label's plain shadow (:func:`_effective_shadows`).
+    read as numbering (:func:`_shadow_text`), is left unshadowed.
     """
-    effective = _effective_shadows(records)
-    letter_shadows = _letter_shadows_allowed(effective)
+    letter_shadows = _letter_shadows_allowed(records)
     view: list[ParagraphRecord] = []
-    for original, rec in zip(records, effective):
+    for rec in records:
         letter = rec.letter_shadow_source is not None
         if letter and not letter_shadows:
-            view.append(original)
+            view.append(rec)
             continue
         shadow_text = _shadow_text(rec)
         if shadow_text is None:
-            view.append(original)
+            view.append(rec)
             continue
         view.append(
             replace(
@@ -1527,7 +1588,6 @@ def _restore_display_labels(records: list[ParagraphRecord], smart_result) -> Non
     content-preservation guardrail then rejects the smart output and the
     document falls back to the baseline assembly.
     """
-    records = _effective_shadows(records)
     for decision in smart_result.decisions.values():
         rec = records[decision.record_index]
         if _shadow_text(rec) is not None:

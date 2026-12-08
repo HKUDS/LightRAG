@@ -1438,6 +1438,108 @@ def test_korean_letter_children_keep_word_labels_and_outline_levels(
     assert korean_warnings == latin_warnings
 
 
+@pytest.mark.parametrize(
+    ("lists", "paragraphs", "expected"),
+    [
+        # Outlined 1.a children under Article parents: read as 1.1 the
+        # children cannot nest under the clauses, and the Articles would
+        # sink below them.
+        pytest.param(
+            {"90": [("decimal", "Article %1"), ("lowerLetter", "%1.%2")]},
+            [("90", 0, None), ("90", 1, 1), ("90", 0, None), ("90", 1, 1)],
+            [("Article 1", 1), ("1.a", 2), ("Article 2", 1), ("2.a", 2)],
+            id="outlined-children-under-clauses",
+        ),
+        # A second list whose compound children do nest: reading it as 1.1
+        # makes the first list's 1.a children rank as its parents.
+        pytest.param(
+            {
+                "90": [
+                    ("decimal", "Article %1"),
+                    ("lowerLetter", "%1.%2"),
+                    ("lowerRoman", "%3."),
+                ],
+                "91": [("decimal", "%1."), ("lowerLetter", "%1.%2")],
+            },
+            [("90", 0, None), ("90", 1, None), ("90", 2, None)] * 2
+            + [("91", 0, None), ("91", 1, None)] * 2,
+            [
+                ("Article 1", 1),
+                ("1.a", 2),
+                ("i.", 3),
+                ("Article 2", 1),
+                ("2.a", 2),
+                ("i.", 3),
+            ],
+            id="second-list-shares-the-series",
+        ),
+    ],
+)
+def test_compound_shadows_are_dropped_when_they_break_the_lists_nesting(
+    lists, paragraphs, expected, monkeypatch, tmp_path
+) -> None:
+    """A document whose compound labels (1.a) would nest worse read as 1.1
+    than as Word renders them keeps the plain reading: its first list
+    nests as the list levels say."""
+    from docx import Document
+    from docx.oxml import OxmlElement, parse_xml
+    from docx.oxml.ns import qn
+
+    from lightrag.parser.docx.parse_document import extract_docx_blocks
+
+    w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    doc = Document()
+    numbering = doc.part.numbering_part.element
+    for num_id, list_levels in lists.items():
+        body = "".join(
+            f'<w:lvl w:ilvl="{ilvl}"><w:start w:val="1"/>'
+            f'<w:numFmt w:val="{fmt}"/><w:lvlText w:val="{text}"/></w:lvl>'
+            for ilvl, (fmt, text) in enumerate(list_levels)
+        )
+        numbering.append(
+            parse_xml(
+                f'<w:abstractNum xmlns:w="{w}" w:abstractNumId="{num_id}">'
+                f"{body}</w:abstractNum>"
+            )
+        )
+        numbering.append(
+            parse_xml(
+                f'<w:num xmlns:w="{w}" w:numId="{num_id}">'
+                f'<w:abstractNumId w:val="{num_id}"/></w:num>'
+            )
+        )
+    for k, (num_id, ilvl, outline) in enumerate(paragraphs):
+        ppr = _p(doc, f"Topic {k}", bold=True)._p.get_or_add_pPr()
+        ppr.append(
+            parse_xml(
+                f'<w:numPr xmlns:w="{w}"><w:ilvl w:val="{ilvl}"/>'
+                f'<w:numId w:val="{num_id}"/></w:numPr>'
+            )
+        )
+        if outline is not None:
+            lvl = OxmlElement("w:outlineLvl")
+            lvl.set(qn("w:val"), str(outline))
+            ppr.append(lvl)
+        _body_filler(doc, 3)
+    path = tmp_path / "compound.docx"
+    doc.save(str(path))
+
+    monkeypatch.setenv("DOCX_SMART_MIN_TOKENS", "10")
+    blocks = extract_docx_blocks(
+        str(path),
+        parse_warnings={},
+        parse_metadata={},
+        smart_heading_runtime=_Runtime(_make_llm({})),
+    )
+
+    headings = [
+        (b["heading"].split(" Topic")[0], b["level"])
+        for b in blocks
+        if b.get("heading")
+    ]
+    assert headings[: len(expected)] == expected
+
+
 def _typed_statute_blocks(lang: str, tmp_path, monkeypatch):
     """Extract a two-chapter statute whose labels are typed at body size."""
     from docx import Document

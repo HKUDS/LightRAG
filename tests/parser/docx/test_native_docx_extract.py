@@ -1333,114 +1333,132 @@ def test_smart_heading_view_takes_letter_shadows_from_one_source(
     assert [rec.text for rec in _smart_heading_view(records)] == expected
 
 
-_PARENT = ("1. 추진 배경", "1.", None, None, ("7", 0), False)
-_CHILD_A = ("1.가 현황", "1.가", "1.1", None, ("7", 1), True)
-_CHILD_B = ("1.나 문제", "1.나", "1.2", None, ("7", 1), True)
+# Lists L (paragraphs 0-4) and M (5-6): 1 -> 0, 3 -> 2, 4 -> 2, 6 -> 5.
+_LIST_LEVELS = [
+    ("L", 0),
+    ("L", 1),
+    ("L", 0),
+    ("L", 1),
+    ("L", 1),
+    ("M", 0),
+    ("M", 1),
+    None,
+]
+_PLAIN = {0: 1, 1: 2, 2: 1, 3: 2, 4: 3, 5: 1, 6: 1}  # 1 and 3 right
 
 
 @pytest.mark.offline
 @pytest.mark.parametrize(
-    ("records", "expected"),
+    ("compound", "plain", "wins"),
     [
         pytest.param(
-            [_PARENT, _CHILD_A, _CHILD_B],
-            ["1. 추진 배경", "1.1 현황", "1.2 문제"],
-            id="taken",
+            {0: 1, 1: 2, 2: 1, 3: 2, 4: 2, 5: 1, 6: 2}, _PLAIN, True, id="more-right"
         ),
-        # 2.1 1단계 reads as a date, so the whole list keeps Word's labels;
-        # another list's compound shadows are still taken.
+        pytest.param(_PLAIN, _PLAIN, False, id="tie"),
+        # Right on 3, 4 and 6, but 1 loses the parent the plain run gave it.
         pytest.param(
-            [
-                _PARENT,
-                _CHILD_A,
-                ("2.가 1단계 구축", "2.가", "2.1", None, ("7", 1), True),
-                ("3.가 개요", "3.가", "3.1", None, ("8", 1), True),
-            ],
-            ["1. 추진 배경", "1.가 현황", "2.가 1단계 구축", "3.1 개요"],
-            id="one-not-numbering",
+            {0: 1, 1: 1, 2: 1, 3: 2, 4: 2, 5: 1, 6: 2},
+            _PLAIN,
+            False,
+            id="breaks-a-right-parent",
         ),
+        # Every list parent right, but the unnumbered heading 7 is lost.
         pytest.param(
-            [_PARENT, _CHILD_A, ("i. 세부", "i.", None, None, ("7", 2), False)],
-            ["1. 추진 배경", "1.가 현황", "i. 세부"],
-            id="unshadowed-deeper-level",
+            {0: 1, 1: 2, 2: 1, 3: 2, 4: 2, 5: 1, 6: 2},
+            {**_PLAIN, 7: 1},
+            False,
+            id="drops-a-heading",
         ),
-        pytest.param(
-            [
-                ("Article 1 범위", "Article 1", None, None, ("7", 0), False),
-                _CHILD_A,
-                _CHILD_B,
-            ],
-            ["Article 1 범위", "1.1 현황", "1.2 문제"],
-            id="clause-one-tier",
-        ),
-        # Two compound tiers under a clause (read as Article 1 by its own
-        # shadow): each label falls back to its plain shadow.
-        pytest.param(
-            [
-                ("Article 일 범위", "Article 일", "Article 1", None, ("7", 0), False),
-                ("일.가 현황", "일.가", "1.1", "1.가", ("7", 1), True),
-                ("일.가.ㄱ 세부", "일.가.ㄱ", "1.1.1", "1.가.ㄱ", ("7", 2), True),
-            ],
-            ["Article 1 범위", "1.가 현황", "1.가.ㄱ 세부"],
-            id="clause-two-tiers",
-        ),
-        # A decimal tier counts too: 1.1 over 1.1.a is two tiers.
-        pytest.param(
-            [
-                ("Article 1 범위", "Article 1", None, None, ("7", 0), False),
-                ("1.1 현황", "1.1", None, None, ("7", 1), False),
-                ("1.1.a 세부", "1.1.a", "1.1.1", None, ("7", 2), True),
-            ],
-            ["Article 1 범위", "1.1 현황", "1.1.a 세부"],
-            id="clause-decimal-tier-and-compound-tier",
-        ),
+        pytest.param(None, _PLAIN, False, id="no-compound-result"),
     ],
 )
-def test_smart_heading_view_takes_compound_shadows_per_list(
-    records, expected, monkeypatch: pytest.MonkeyPatch
+def test_compound_reading_wins_only_by_the_documents_lists(
+    compound, plain, wins
 ) -> None:
-    """A list's compound shadows are taken together or not at all, and a
-    label left out reads by its plain shadow; restoring puts Word's labels
-    back either way. test_smart_heading_view_takes_letter_shadows_from_one_source
-    pins the letter-shadow gate, whose records carry no list level."""
+    """The compound reading is kept only when, judged by each heading's
+    parent in its own list, it is strictly better and breaks nothing the
+    plain reading got right, and it keeps every heading."""
     from types import SimpleNamespace
 
     from lightrag.parser.docx.parse_document import (
         ParagraphRecord,
-        _restore_display_labels,
-        _smart_heading_view,
+        _compound_reading_wins,
     )
-    from lightrag.parser.docx.smart_heading import nlp
     from lightrag.parser.docx.smart_heading.heading_flow import HeadingDecision
 
-    monkeypatch.setattr(
-        nlp, "leading_entity_label", lambda text: "DATE" if "1단계" in text else None
-    )
-    monkeypatch.setattr(nlp, "token_following_leading_number", lambda _text: None)
-
-    recs = [
-        ParagraphRecord(
-            kind="para",
-            text=text,
-            label=label,
-            shadow_label=shadow,
-            plain_shadow_label=plain,
-            list_level=level,
-            compound_shadow=compound,
+    def result(levels):
+        if levels is None:
+            return None
+        return SimpleNamespace(
+            decisions={
+                i: HeadingDecision(record_index=i, text="", is_heading=True, level=lv)
+                for i, lv in levels.items()
+            }
         )
-        for text, label, shadow, plain, level, compound in records
-    ]
-    view = _smart_heading_view(recs)
-    assert [rec.text for rec in view] == expected
-    # A label read by no shadow is passed on as the record itself.
-    assert all(v is r for v, r in zip(view, recs) if v.text == r.text)
 
-    result = SimpleNamespace(
-        decisions={
-            i: HeadingDecision(record_index=i, text=rec.text)
-            for i, rec in enumerate(view)
-        },
-        toc_kept_text={},
-    )
-    _restore_display_labels(recs, result)
-    assert [d.text for d in result.decisions.values()] == [r[0] for r in records]
+    records = [
+        ParagraphRecord(kind="para", text=f"p{i}", list_level=level)
+        for i, level in enumerate(_LIST_LEVELS)
+    ]
+    assert _compound_reading_wins(records, result(compound), result(plain)) is wins
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize("compound_wins", [True, False])
+def test_run_smart_heading_runs_both_readings_with_one_judge(
+    compound_wins, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A document with compound shadows is read both ways; a prompt both
+    runs send reaches the LLM once, and only the kept run's result,
+    records and warnings come back. Without compound shadows it runs once."""
+    from types import SimpleNamespace
+
+    from lightrag.parser.docx import parse_document as pd
+    from lightrag.parser.docx.smart_heading import heading_flow
+
+    monkeypatch.setattr(pd, "_compound_reading_wins", lambda *_: compound_wins)
+    runs: list[str] = []
+
+    def fake_run(view, *, llm_judge, warnings):
+        reading = "compound" if view[-1].text.startswith("1.1") else "plain"
+        runs.append(reading)
+        llm_judge("title window", system_prompt="judge")
+        llm_judge(view[-1].text, system_prompt="judge")
+        warnings[reading] = 1
+        return SimpleNamespace(reading=reading)
+
+    monkeypatch.setattr(heading_flow, "run_smart_heading", fake_run)
+    prompts: list[str] = []
+
+    def llm(prompt, *, system_prompt=None):
+        prompts.append(prompt)
+        return "{}"
+
+    records = [
+        pd.ParagraphRecord(
+            kind="para", text="1. 배경", label="1.", list_level=("7", 0)
+        ),
+        pd.ParagraphRecord(
+            kind="para",
+            text="1.가 현황",
+            label="1.가",
+            shadow_label="1.1",
+            list_level=("7", 1),
+            compound_shadow=True,
+        ),
+    ]
+    warnings: dict = {}
+    result, read = pd._run_smart_heading(records, llm, warnings)
+
+    kept = "compound" if compound_wins else "plain"
+    assert runs == ["compound", "plain"]
+    assert sorted(prompts) == ["1.1 현황", "1.가 현황", "title window"]
+    assert result.reading == kept
+    assert warnings == {kept: 1}
+    assert read[1].shadow_label == ("1.1" if compound_wins else None)
+    assert read[0] is records[0]
+
+    runs.clear()
+    plain_only = [records[0]]
+    pd._run_smart_heading(plain_only, llm, {})
+    assert runs == ["plain"]
