@@ -226,7 +226,8 @@ The evaluation framework supports customization through environment variables:
 | Variable | Default | Description |
 | -------- | ------- | ----------- |
 | **LLM Configuration** | | |
-| `EVAL_LLM_MODEL` | `gpt-4o-mini` | LLM model used for RAGAS evaluation |
+| `EVAL_LLM_MODEL` | `gpt-6-luna` | LLM model used for RAGAS evaluation |
+| `EVAL_LLM_REASONING_EFFORT` | `none` for `gpt-6-luna`, not sent otherwise | `reasoning_effort` sent to the evaluation LLM (see the note below) |
 | `EVAL_LLM_BINDING_API_KEY` | falls back to `OPENAI_API_KEY` | API key for LLM evaluation |
 | `EVAL_LLM_BINDING_HOST` | (optional) | Custom OpenAI-compatible endpoint URL for LLM |
 | **Embedding Configuration** | | |
@@ -238,6 +239,10 @@ The evaluation framework supports customization through environment variables:
 | `EVAL_QUERY_TOP_K` | 10 | Number of documents to retrieve per query |
 | `EVAL_LLM_MAX_RETRIES` | 5 | Maximum LLM request retries |
 | `EVAL_LLM_TIMEOUT` | 180 | LLM request timeout in seconds |
+
+RAGAS sets the judge's temperature to 0.01. OpenAI reasoning models such as `gpt-6-luna` and `gpt-6-sol` reject any temperature other than 1 unless reasoning is disabled, so the default model is sent with `reasoning_effort="none"`. If you pick another reasoning model with `EVAL_LLM_MODEL`, set `EVAL_LLM_REASONING_EFFORT=none` as well. Leave it unset for a model or an OpenAI-compatible server that does not accept `reasoning_effort`.
+
+The default judge used to be `gpt-4o-mini`, which OpenAI shuts down on January 14, 2027. A different judge model produces different scores, so do not compare results from runs that used different judges.
 
 A numeric setting left blank (`KEY=` in `.env` or Compose) uses its default; a value that is not an integer logs a warning and uses the default.
 
@@ -253,7 +258,8 @@ Both LLM and embeddings use OpenAI's official API with default models.
 **Example 2: Custom Models on OpenAI**
 ```bash
 export OPENAI_API_KEY=sk-xxx
-export EVAL_LLM_MODEL=gpt-4o-mini
+export EVAL_LLM_MODEL=gpt-6-sol
+export EVAL_LLM_REASONING_EFFORT=none
 export EVAL_EMBEDDING_MODEL=text-embedding-3-large
 python lightrag/evaluation/eval_rag_quality.py
 ```
@@ -273,7 +279,7 @@ Embeddings automatically inherit LLM endpoint configuration.
 ```bash
 # Use OpenAI for LLM (high quality)
 export EVAL_LLM_BINDING_API_KEY=sk-openai-key
-export EVAL_LLM_MODEL=gpt-4o-mini
+export EVAL_LLM_MODEL=gpt-6-luna
 # No EVAL_LLM_BINDING_HOST means use OpenAI official API
 
 # Use local vLLM for embeddings (cost-effective)
