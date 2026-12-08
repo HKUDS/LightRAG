@@ -1345,6 +1345,10 @@ _LIST_LEVELS = [
     None,
     ("M", 1),  # no sibling: 6 is deeper
     ("M", 2),
+    ("N", 0),
+    ("N", 1),
+    ("N", 2),
+    ("N", 1),
 ]
 # Plain: the parents of 1 and 3 right, roots 0 and 2 level, 3 and 4 not.
 _PLAIN = {0: 1, 1: 2, 2: 1, 3: 2, 4: 3, 5: 1, 6: 1}
@@ -1432,6 +1436,22 @@ _PLAIN = {0: 1, 1: 2, 2: 1, 3: 2, 4: 3, 5: 1, 6: 1}
             True,
             id="nests-a-heading-under-its-new-list-parent",
         ),
+        # Siblings 11 and 13 of list N share a level but not a parent: 13
+        # lands under 12, the child of 11.
+        pytest.param(
+            {10: 1, 11: 2, 12: 1, 13: 2},
+            {10: 2, 11: 2, 12: 2, 13: 2},
+            False,
+            id="splits-siblings-across-parents",
+        ),
+        # As more-right, but 12 loses 10, its list ancestor above its list
+        # parent 11, which no run makes its parent.
+        pytest.param(
+            {0: 1, 1: 2, 2: 1, 3: 2, 4: 2, 5: 1, 6: 2, 8: 3, 10: 1, 11: 3, 12: 1},
+            {**_PLAIN, 8: 1, 10: 1, 11: 3, 12: 2},
+            False,
+            id="drops-a-list-ancestor",
+        ),
         # Adds headings 3 and 4: one sibling kept, two parents broken.
         pytest.param(
             {0: 1, 1: 2, 2: 1, 3: 1, 4: 1, 5: 1},
@@ -1446,7 +1466,7 @@ def test_compound_reading_wins_only_by_the_documents_lists(
     compound, plain, wins
 ) -> None:
     """The compound reading is kept only when, judged by each heading's
-    parent and sibling in its own list, it scores strictly higher and
+    parent, ancestors and sibling in its own list, it scores strictly higher and
     breaks nothing the plain reading got right, and it keeps every
     heading, each its list names no heading parent for under the plain
     reading's parent unless that parent is in its own list but no ancestor

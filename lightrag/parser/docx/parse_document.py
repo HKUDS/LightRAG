@@ -1474,12 +1474,17 @@ def _list_links(
 
 def _list_relation_matches(
     records: list[ParagraphRecord], smart_result
-) -> dict[tuple[int, str], bool]:
+) -> dict[tuple[int, str, int], bool]:
     """For each relation :func:`_list_links` states between two headings,
-    whether the smart result keeps it: a parent when it is the heading's
-    parent in the result (:func:`_result_parents`), a sibling when both get
-    the same level. Siblings are what judge a list's roots, which have no
-    parent."""
+    whether the smart result keeps it.
+
+    - parent: the list parent is the heading's parent in the result
+      (:func:`_result_parents`);
+    - ancestor: a heading further up the list chain is among the heading's
+      ancestors in the result;
+    - sibling: both get the same level under the same parent in the result.
+      Siblings are what judge a list's roots, which have no parent.
+    """
     level_in_result = {
         d.record_index: d.level
         for d in smart_result.decisions.values()
@@ -1487,14 +1492,27 @@ def _list_relation_matches(
     }
     parent_in_result = _result_parents(smart_result)
     list_parents, list_siblings = _list_links(records)
-    matches: dict[tuple[int, str], bool] = {}
+    matches: dict[tuple[int, str, int], bool] = {}
     for index, level in level_in_result.items():
         parent = list_parents.get(index)
         if parent in level_in_result:
-            matches[(index, "parent")] = parent_in_result[index] == parent
+            matches[(index, "parent", parent)] = parent_in_result[index] == parent
+        ancestors_in_result = set()
+        above = parent_in_result[index]
+        while above is not None:
+            ancestors_in_result.add(above)
+            above = parent_in_result[above]
+        ancestor = list_parents.get(parent) if parent is not None else None
+        while ancestor is not None:
+            if ancestor in level_in_result:
+                matches[(index, "ancestor", ancestor)] = ancestor in ancestors_in_result
+            ancestor = list_parents.get(ancestor)
         sibling = list_siblings.get(index)
         if sibling in level_in_result:
-            matches[(index, "sibling")] = level == level_in_result[sibling]
+            matches[(index, "sibling", sibling)] = (
+                level == level_in_result[sibling]
+                and parent_in_result[index] == parent_in_result[sibling]
+            )
     return matches
 
 
