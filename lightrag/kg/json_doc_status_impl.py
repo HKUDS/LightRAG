@@ -576,7 +576,7 @@ class JsonDocStatusStorage(DocStatusStorage):
             total_count = len(projections)
 
             reverse_sort = sort_direction.lower() == "desc"
-            projections.sort(key=lambda t: t[0], reverse=reverse_sort)
+            projections.sort(reverse=reverse_sort)
 
             start_idx = (page - 1) * page_size
             end_idx = start_idx + page_size
