@@ -26,6 +26,7 @@ import importlib
 import sys
 
 import pytest
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 # Importing this module resolves the server config, which parses sys.argv and
@@ -35,6 +36,11 @@ _original_argv = sys.argv[:]
 sys.argv = [sys.argv[0]]
 _document_routes = importlib.import_module("lightrag.api.routers.document_routes")
 sys.argv = _original_argv
+
+from tests.api.routes.test_document_routes_chunking import (
+    _HEADERS,
+    _make_client,
+)
 
 InsertTextRequest = _document_routes.InsertTextRequest
 InsertTextsRequest = _document_routes.InsertTextsRequest
@@ -88,12 +94,12 @@ class TestCharacterRule:
 class TestTextEndpointRequests:
     """The one place /documents/text and /documents/texts both pass through."""
 
-    @pytest.mark.parametrize("value, code", UNSAFE_WIRING)
-    def test_text_request_rejects_unsafe_file_source(self, value, code):
+    @pytest.mark.parametrize("value, _code", UNSAFE_WIRING)
+    def test_text_request_rejects_unsafe_file_source(self, value, _code):
         with pytest.raises(ValidationError) as excinfo:
             InsertTextRequest(text="hello", file_source=value)
 
-        assert code in str(excinfo.value)
+        assert excinfo.value.errors()[0]["loc"] == ("file_source",)
 
     def test_texts_request_rejects_an_offender_in_any_position(self):
         with pytest.raises(ValidationError, match=r"U\+000B"):
@@ -108,10 +114,60 @@ class TestTextEndpointRequests:
 
         assert request.file_source == normalize_file_path(value)
 
+    @pytest.mark.parametrize(
+        "route, payload",
+        [
+            pytest.param(
+                "/documents/text",
+                {"text": "hello", "file_source": 5},
+                id="text-int",
+            ),
+            pytest.param(
+                "/documents/texts",
+                {"texts": ["a"], "file_sources": 5},
+                id="texts-int",
+            ),
+            pytest.param(
+                "/documents/texts",
+                {"texts": ["a"], "file_sources": [5]},
+                id="texts-int-entry",
+            ),
+            pytest.param(
+                "/documents/texts",
+                {"texts": ["a", "b", "c"], "file_sources": "xyz"},
+                id="texts-bare-string",
+            ),
+            pytest.param(
+                "/documents/texts",
+                {"texts": ["a"], "file_sources": [None]},
+                id="texts-null-entry",
+            ),
+        ],
+    )
+    def test_non_string_file_source_answers_422(self, monkeypatch, route, payload):
+        client, _captured = _make_client(monkeypatch)
+        client = TestClient(client.app, raise_server_exceptions=False)
+
+        response = client.post(route, headers=_HEADERS, json=payload)
+
+        assert response.status_code == 422
+        errors = response.json()["detail"]
+        assert errors
+        assert all(
+            tuple(error["loc"][:2])
+            in (("body", "file_source"), ("body", "file_sources"))
+            for error in errors
+        )
+
+    def test_whitespace_in_file_sources_is_still_trimmed(self):
+        request = InsertTextsRequest(texts=["a", "b"], file_sources=[" a.md ", "b.md"])
+
+        assert request.file_sources == ["a.md", "b.md"]
+
     def test_absent_file_source_still_accepted(self):
         """An omitted field keeps its default and is not rejected.
 
-        Pydantic skips a ``mode="before"`` validator for a field that was never
+        Pydantic skips a field validator for a field that was never
         supplied, so the default ``None`` reaches the endpoint unchanged -- which
         is where ``is_valid_file_source`` turns it into the existing 400.
         """

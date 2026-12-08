@@ -886,7 +886,7 @@ class InsertTextRequest(BaseModel):
             raise ValueError("text cannot be empty or whitespace-only")
         return stripped
 
-    @field_validator("file_source", mode="before")
+    @field_validator("file_source", mode="after")
     @classmethod
     def normalize_source_before(cls, file_source: Optional[str]) -> str:
         # Reject before normalizing: `normalize_file_path` is also used on read
@@ -943,7 +943,7 @@ class InsertTextsRequest(BaseModel):
             raise ValueError("texts cannot contain empty or whitespace-only entries")
         return stripped
 
-    @field_validator("file_sources", mode="before")
+    @field_validator("file_sources", mode="after")
     @classmethod
     def normalize_sources_before(
         cls, file_sources: Optional[list[str]]
