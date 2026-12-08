@@ -280,8 +280,9 @@ class NumberingResolver:
         # shadow rendered, None for any other label: which list level the
         # letter series comes from. Reset with last_label_format.
         self.last_letter_shadow_source: tuple[str, int] | None = None
-        # (list, level) of the label's own list level, the list named as in
-        # list_of_num, None when no label rendered; and whether
+        # (list, level) of a numbered paragraph's own list level, the list
+        # named as in list_of_num, None for a paragraph in no list (its label
+        # may render empty); and whether
         # last_shadow_label is a compound shadow (all placeholders in
         # decimal). The caller judges compound shadows by the document's
         # lists. Reset with last_label_format.
@@ -776,6 +777,9 @@ class NumberingResolver:
                 if levels[ilvl].get("hidden")
                 else self._format_label(num_id, ilvl, levels)
             )
+            # The list level holds even when the label renders empty (a
+            # hidden level, numFmt none): the paragraph is still in the list.
+            self.last_list_level = (self.list_of_num.get(num_id, num_id), ilvl)
 
             # Update tracking state for next paragraph
             self.last_numId = num_id
@@ -915,8 +919,6 @@ class NumberingResolver:
 
             # An empty render carries no token to attribute a format to.
             self.last_label_format = leading_fmt if result else None
-            if result:
-                self.last_list_level = (self.list_of_num.get(num_id, num_id), ilvl)
             if shadowed and result:
                 self.last_shadow_label = shadow
                 self.last_letter_shadow_source = letter_source

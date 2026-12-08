@@ -832,7 +832,8 @@ def test_letter_shadow_source_names_the_shadowed_list_level() -> None:
 
 
 def test_compound_shadow_reports_list_level_and_plain_shadow() -> None:
-    """Every rendered label names its own list level; a compound shadow is
+    """Every numbered paragraph names its own list level, also when its
+    label renders empty (a hidden level, numFmt none); a compound shadow is
     flagged and carries the shadow the label has without it, which is what
     the caller falls back to. A label whose plain shadow is already all
     decimal (일.일) is no compound. A paragraph with no label resets all
@@ -904,6 +905,23 @@ def test_compound_shadow_reports_list_level_and_plain_shadow() -> None:
     r.get_label(_para(num_id="100", ilvl=0))
     lists.append(r.last_list_level)
     assert lists == [("200", 0), ("200", 0), ("100", 0)]
+
+    blank = _bare_resolver(
+        {
+            0: {
+                "start": 1,
+                "numFmt": "decimal",
+                "lvlText": "%1.",
+                "isLgl": False,
+                "hidden": True,
+            },
+            1: {"start": 1, "numFmt": "none", "lvlText": "", "isLgl": False},
+        }
+    )
+    assert [
+        (blank.get_label(_para(num_id="100", ilvl=ilvl)), blank.last_list_level)
+        for ilvl in (0, 1)
+    ] == [("", ("100", 0)), ("", ("100", 1))]
 
 
 # The counting families all render 一/二/十/十一/… — [MS-DOCX] gives
