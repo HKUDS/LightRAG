@@ -254,15 +254,9 @@ def chunking_by_token_size(
             segment_start = cursor
             cursor += len(segment) + len(split_by_character)
             if not segment.strip():
-                # A leading/trailing or consecutive delimiter (or a
-                # delimiter-only document) splits out a blank-or-whitespace
-                # segment with no token budget behind it; drop it before it
-                # takes a chunk_order_index, rather than let `_make_chunk`
-                # strip it into a content-less chunk. Unlike this literal
-                # str.split path, the hard-size window path below can only
-                # emit an empty chunk from the overlap arithmetic landing on
-                # a stripped separator -- a separately handled residue (see
-                # sidecar backfill) that stays untouched here.
+                # A leading, trailing or repeated delimiter leaves a blank
+                # segment. Drop it before it takes a chunk_order_index: it
+                # would come out as an empty chunk.
                 continue
             segment_tokens = len(tokenizer.encode(segment))
             if segment_tokens <= chunk_token_size:
