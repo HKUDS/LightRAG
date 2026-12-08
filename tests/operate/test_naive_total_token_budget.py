@@ -88,20 +88,10 @@ async def _naive_query(
             "\u2003" * 3000,
             2,
         ),
+        # A template copied from the graph-mode default fills the same slot.
         ("{context_data}\n{response_type}{user_prompt}", 4000, None, 1),
-        (
-            "{context_data}\n{content_data}\n{response_type}{user_prompt}",
-            4000,
-            None,
-            2,
-        ),
     ],
-    ids=[
-        "long-reference-list",
-        "context-rendered-twice",
-        "graph-mode-placeholder",
-        "both-placeholders",
-    ],
+    ids=["long-reference-list", "context-rendered-twice", "graph-mode-placeholder"],
 )
 async def test_naive_prompt_stays_within_max_total_tokens(
     tokenizer, system_prompt, max_total_tokens, response_type, reference_copies

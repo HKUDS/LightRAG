@@ -804,26 +804,28 @@ async def test_a_request_outside_the_answer_cache_does_not_read_the_corpus_versi
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "runner,param", [(_run_naive, _naive_param), (_run_kg, _kg_param)]
-)
 @pytest.mark.parametrize("placeholder", ["context_data", "content_data"])
-async def test_custom_template_renders_context_under_either_placeholder(
-    runner, param, placeholder, stub_query_context
+async def test_kg_custom_template_renders_context_under_either_placeholder(
+    placeholder, stub_query_context
 ):
+    """A template copied from the naive default renders in graph modes too.
+
+    The naive side of the same rule is pinned by the ``graph-mode-placeholder``
+    case of ``test_naive_prompt_stays_within_max_total_tokens``.
+    """
     template = "Ctx[{" + placeholder + "}] Type[{response_type}] Ask[{user_prompt}]"
     cfg = _query_global_config(_RecordingModel())
 
     context = (
-        await runner(
-            param(only_need_context=True),
+        await _run_kg(
+            _kg_param(only_need_context=True),
             cfg,
             _FakeKVStorage(),
             system_prompt=template,
         )
     ).content
-    result = await runner(
-        param(user_prompt=USER_PROMPT, only_need_prompt=True),
+    result = await _run_kg(
+        _kg_param(user_prompt=USER_PROMPT, only_need_prompt=True),
         cfg,
         _FakeKVStorage(),
         system_prompt=template,

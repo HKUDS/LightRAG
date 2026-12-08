@@ -6690,7 +6690,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         Args:
             query (str): The query to be executed.
             param (QueryParam): Configuration parameters for query execution.
-            system_prompt (Optional[str]): Custom prompts for fine-tuned control over the system's behavior. Defaults to None, which uses PROMPTS["rag_response"].
+            system_prompt (Optional[str]): Custom answer template for fine-tuned control over the
+                system's behavior. Defaults to None, which uses PROMPTS["rag_response"]
+                (PROMPTS["naive_rag_response"] in ``naive`` mode). The retrieved context
+                fills either ``{context_data}`` or ``{content_data}`` in every mode.
 
         Returns:
             str | AsyncIterator[str]: The same value :meth:`aquery` returns.
@@ -6730,7 +6733,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         Args:
             query (str): The query to be executed.
             param (QueryParam): Configuration parameters for query execution.
-            system_prompt (Optional[str]): Custom prompts for fine-tuned control over the system's behavior. Defaults to None, which uses PROMPTS["rag_response"].
+            system_prompt (Optional[str]): Custom answer template for fine-tuned control over the
+                system's behavior. Defaults to None, which uses PROMPTS["rag_response"]
+                (PROMPTS["naive_rag_response"] in ``naive`` mode). The retrieved context
+                fills either ``{context_data}`` or ``{content_data}`` in every mode.
 
         Returns:
             str | AsyncIterator[str]: The LLM response content.
