@@ -540,6 +540,17 @@ export function useQuerySession({
                 assistantMessage.thinkingTime = parseFloat(duration.toFixed(2))
               }
 
+              // The stream ended inside an unclosed think block (the model
+              // or a gateway dropped "</think>"). Finalize the block the way
+              // handleStop does, so the reasoning stays visible instead of
+              // the whole message rendering empty.
+              if (finalCotResult.isThinking && assistantMessage.thinkingTime == null) {
+                const duration = thinkingStartTime.current
+                  ? (Date.now() - thinkingStartTime.current) / 1000
+                  : 0
+                assistantMessage.thinkingTime = parseFloat(duration.toFixed(2))
+              }
+
               // Ensure display content is correctly set based on final parsing
               if (finalCotResult.displayContent !== undefined) {
                 assistantMessage.displayContent = finalCotResult.displayContent

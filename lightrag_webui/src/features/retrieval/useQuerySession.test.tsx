@@ -194,5 +194,9 @@ describe('final render', () => {
 
     expect(persistedAssistant().isThinking).toBe(false)
     expect(screen.queryAllByText('Thinking...')).toHaveLength(0)
+    // The unclosed block is finalized, not hidden: the reasoning is shown
+    // expanded, since the message has no other text.
+    expect(typeof persistedAssistant().thinkingTime).toBe('number')
+    expect(screen.queryAllByText('unfinished reasoning')).toHaveLength(1)
   })
 })

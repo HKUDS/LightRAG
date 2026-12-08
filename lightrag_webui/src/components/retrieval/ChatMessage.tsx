@@ -76,10 +76,18 @@ export const ChatMessage = ({
   // it here is what covers /webui and /workspace alike.
   const aiContentNoticeEnabled = useAiContentNoticeStore((state) => state.enabled)
   const [katexPlugin, setKatexPlugin] = useState<((options?: KaTeXOptions) => any) | null>(null)
-  const [isThinkingExpanded, setIsThinkingExpanded] = useState<boolean>(false)
-
   // Directly use props passed from the parent.
   const { thinkingContent, displayContent, thinkingTime, responseTime, firstTokenTime, isThinking } = message
+
+  // A finished message whose only text is its reasoning (the stream ended
+  // before any answer, e.g. "</think>" never arrived): the reasoning is all
+  // there is to read, so it opens expanded. The user can still collapse it.
+  const isReasoningOnly =
+    message.role === 'assistant' &&
+    !isThinking &&
+    !!thinkingContent?.trim() &&
+    !displayContent?.trim()
+  const [isThinkingExpanded, setIsThinkingExpanded] = useState<boolean>(isReasoningOnly)
 
   // Reset expansion state when new thinking starts.
   // Render-time comparison avoids cascading renders from setState-in-useEffect.
@@ -94,6 +102,8 @@ export const ChatMessage = ({
     setPreviousThinkingState({ isThinking, messageId: message.id })
     if (isThinking) {
       setIsThinkingExpanded(false)
+    } else if (isReasoningOnly) {
+      setIsThinkingExpanded(true)
     }
   }
 
