@@ -834,7 +834,9 @@ def test_letter_shadow_source_names_the_shadowed_list_level() -> None:
 def test_compound_shadow_reports_list_level_and_plain_shadow() -> None:
     """Every rendered label names its own list level; a compound shadow is
     flagged and carries the shadow the label has without it, which is what
-    the caller falls back to. A paragraph with no label resets all three."""
+    the caller falls back to. A label whose plain shadow is already all
+    decimal (일.일) is no compound. A paragraph with no label resets all
+    three."""
     levels = {
         0: {"start": 1, "numFmt": "koreanDigital", "lvlText": "%1.", "isLgl": False},
         1: {"start": 1, "numFmt": "ganada", "lvlText": "%1.%2", "isLgl": False},
@@ -865,6 +867,30 @@ def test_compound_shadow_reports_list_level_and_plain_shadow() -> None:
         r.last_shadow_is_compound,
         r.last_plain_shadow_label,
     ) == (None, False, None)
+
+    counting = _bare_resolver(
+        {
+            0: {
+                "start": 1,
+                "numFmt": "koreanDigital",
+                "lvlText": "%1.",
+                "isLgl": False,
+            },
+            1: {
+                "start": 1,
+                "numFmt": "koreanDigital",
+                "lvlText": "%1.%2",
+                "isLgl": False,
+            },
+        }
+    )
+    counting.get_label(_para(num_id="100", ilvl=0))
+    assert (
+        counting.get_label(_para(num_id="100", ilvl=1)),
+        counting.last_shadow_label,
+        counting.last_shadow_is_compound,
+        counting.last_plain_shadow_label,
+    ) == ("일.일", "1.1", False, None)
 
 
 # The counting families all render 一/二/十/十一/… — [MS-DOCX] gives

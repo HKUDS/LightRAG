@@ -896,6 +896,8 @@ class NumberingResolver:
                 and leading_decimal
                 and self._ancestors_read_as_prefixes(levels, ilvl, lvl_text)
                 and _DOTTED_COMPOUND_TEMPLATE.fullmatch(rendered_template)
+                # 일.일 already has 1.1: no second reading to weigh.
+                and not (shadowed and shadow == decimal_shadow)
             ):
                 plain_shadow = shadow if shadowed else None
                 shadowed = True

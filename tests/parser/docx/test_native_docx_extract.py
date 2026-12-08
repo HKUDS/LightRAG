@@ -1384,6 +1384,13 @@ _PLAIN = {0: 1, 1: 2, 2: 1, 3: 2, 4: 3, 5: 1, 6: 1}
             False,
             id="breaks-a-right-sibling",
         ),
+        # As more-right, but heading 7, in no list, moves under 6.
+        pytest.param(
+            {0: 1, 1: 2, 2: 1, 3: 2, 4: 2, 5: 1, 6: 2, 7: 3, 8: 3},
+            {**_PLAIN, 7: 1, 8: 1},
+            False,
+            id="moves-a-heading-outside-lists",
+        ),
         # Adds headings 3 and 4: one sibling kept, two parents broken.
         pytest.param(
             {0: 1, 1: 2, 2: 1, 3: 1, 4: 1, 5: 1},
@@ -1400,7 +1407,7 @@ def test_compound_reading_wins_only_by_the_documents_lists(
     """The compound reading is kept only when, judged by each heading's
     parent and sibling in its own list, it scores strictly higher and
     breaks nothing the plain reading got right, and it keeps every
-    heading."""
+    heading, each outside a list under the plain reading's parent."""
     from types import SimpleNamespace
 
     from lightrag.parser.docx.parse_document import (

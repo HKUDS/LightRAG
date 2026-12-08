@@ -1427,6 +1427,24 @@ def _without_compound_shadows(
     ]
 
 
+def _result_parents(smart_result) -> dict[int, int | None]:
+    """Each heading's parent in a smart result: the nearest earlier heading
+    of a lower level."""
+    headings = sorted(
+        (d.record_index, d.level)
+        for d in smart_result.decisions.values()
+        if d.is_heading and d.level is not None
+    )
+    parents: dict[int, int | None] = {}
+    stack: list[tuple[int, int]] = []
+    for index, level in headings:
+        while stack and stack[-1][1] >= level:
+            stack.pop()
+        parents[index] = stack[-1][0] if stack else None
+        stack.append((index, level))
+    return parents
+
+
 def _list_relation_matches(
     records: list[ParagraphRecord], smart_result
 ) -> dict[tuple[int, str], bool]:
@@ -1435,26 +1453,19 @@ def _list_relation_matches(
 
     A list paragraph's parent is the nearest earlier paragraph of the same
     list at a shallower level, and the result keeps it when that is the
-    nearest earlier heading of a lower level. Its sibling is the nearest
+    heading's parent in the result (:func:`_result_parents`). Its sibling is the nearest
     earlier paragraph of the same list at the same level with no shallower
     one between, and the result keeps it when both get the same level; this
     is what judges a list's roots, which have no parent. A relation is
     judged only when both paragraphs are headings.
     """
-    headings = sorted(
-        (d.record_index, d.level)
+    level_in_result = {
+        d.record_index: d.level
         for d in smart_result.decisions.values()
         if d.is_heading and d.level is not None
-    )
-    is_heading = {index for index, _ in headings}
-    level_in_result = dict(headings)
-    parent_in_result: dict[int, int | None] = {}
-    stack: list[tuple[int, int]] = []
-    for index, level in headings:
-        while stack and stack[-1][1] >= level:
-            stack.pop()
-        parent_in_result[index] = stack[-1][0] if stack else None
-        stack.append((index, level))
+    }
+    is_heading = set(level_in_result)
+    parent_in_result = _result_parents(smart_result)
     matches: dict[tuple[int, str], bool] = {}
     open_levels: dict[str, list[tuple[int, int]]] = {}
     for index, rec in enumerate(records):
@@ -1485,10 +1496,12 @@ def _compound_reading_wins(
 ) -> bool:
     """Whether the compound reading improves on the plain one, judged by
     the document's own lists (:func:`_list_relation_matches`): it keeps
-    every heading of the plain reading, breaks no list relation the plain
-    reading kept, and scores strictly higher, counting each kept relation
-    as one and each broken one as minus one: a heading the compound
-    reading adds counts against it when it lands under the wrong parent."""
+    every heading of the plain reading, gives each heading outside a list
+    (typed Article 1) the parent the plain reading gave it, since no list
+    says what is right for it, breaks no list relation the plain reading
+    kept, and scores strictly higher, counting each kept relation as one
+    and each broken one as minus one: a heading the compound reading adds
+    counts against it when it lands under the wrong parent."""
     if compound_result is None or plain_result is None:
         return False
 
@@ -1496,6 +1509,12 @@ def _compound_reading_wins(
         return {d.record_index for d in result.decisions.values() if d.is_heading}
 
     if not heading_indices(plain_result) <= heading_indices(compound_result):
+        return False
+    compound_parents = _result_parents(compound_result)
+    if any(
+        records[index].list_level is None and compound_parents.get(index) != parent
+        for index, parent in _result_parents(plain_result).items()
+    ):
         return False
     compound = _list_relation_matches(records, compound_result)
     plain = _list_relation_matches(records, plain_result)
