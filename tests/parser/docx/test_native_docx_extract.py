@@ -1414,8 +1414,11 @@ def test_run_smart_heading_runs_both_readings_with_one_judge(
     from types import SimpleNamespace
 
     from lightrag.parser.docx import parse_document as pd
-    from lightrag.parser.docx.smart_heading import heading_flow
+    from lightrag.parser.docx.smart_heading import heading_flow, nlp
 
+    # The numbering veto consults spaCy twice; neither answer vetoes here.
+    monkeypatch.setattr(nlp, "leading_entity_label", lambda _text: None)
+    monkeypatch.setattr(nlp, "token_following_leading_number", lambda _text: None)
     monkeypatch.setattr(pd, "_compound_reading_wins", lambda *_: compound_wins)
     runs: list[str] = []
 
