@@ -30,7 +30,12 @@ function QuerySession({ historyStore, stream = true }: {
       </button>
       <button onClick={session.handleStop}>Stop</button>
       {session.messages.map((message) => (
-        <div key={message.id} role={message.isError ? 'alert' : undefined}>
+        <div
+          key={message.id}
+          role={message.isError ? 'alert' : undefined}
+          data-role={message.role}
+          data-latex={String(message.latexRendered)}
+        >
           <ChatMessage message={message} />
         </div>
       ))}
@@ -147,40 +152,90 @@ describe('query error persistence', () => {
   }
 })
 
+// A stream the test feeds line by line, so a render can be observed between
+// two chunks. `end` closes it; an abort errors it, as fetch does.
+const openStream = () => {
+  let streamController!: ReadableStreamDefaultController<Uint8Array>
+  fetchSpy.mockImplementation((async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        streamController = controller
+        init?.signal?.addEventListener('abort', () => {
+          controller.error(new DOMException('Aborted', 'AbortError'))
+        })
+      }
+    })
+    return new Response(body, { headers: { 'Content-Type': 'application/x-ndjson' } })
+  }) as typeof fetch)
+  const encoder = new TextEncoder()
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 10))
+  return {
+    enqueue: (line: Record<string, string>) =>
+      streamController.enqueue(encoder.encode(JSON.stringify(line) + '\n')),
+    // Feed one line and let React render it.
+    feed: async (line: Record<string, string>) => {
+      await act(async () => {
+        streamController.enqueue(encoder.encode(JSON.stringify(line) + '\n'))
+        await settle()
+      })
+    },
+    end: async () => {
+      await act(async () => {
+        streamController.close()
+        await settle()
+      })
+    },
+    settle
+  }
+}
+
 describe('stop persistence', () => {
   test('stop persists every chunk received before it, even ones React has not rendered yet', async () => {
-    let enqueue: (line: Record<string, string>) => void = () => {}
-    fetchSpy.mockImplementation((async (_input: RequestInfo | URL, init?: RequestInit) => {
-      const encoder = new TextEncoder()
-      const body = new ReadableStream<Uint8Array>({
-        start(controller) {
-          enqueue = (line) => controller.enqueue(encoder.encode(JSON.stringify(line) + '\n'))
-          init?.signal?.addEventListener('abort', () => {
-            controller.error(new DOMException('Aborted', 'AbortError'))
-          })
-        }
-      })
-      return new Response(body, { headers: { 'Content-Type': 'application/x-ndjson' } })
-    }) as typeof fetch)
+    const { enqueue, feed, settle } = openStream()
 
     renderWithProviders(<QuerySession historyStore={createRetrievalHistoryStore(HISTORY_KEY)} />)
     await send()
-    await act(async () => {
-      enqueue({ response: 'First chunk. ' })
-      await new Promise((resolve) => setTimeout(resolve, 10))
-    })
+    await feed({ response: 'First chunk. ' })
 
     // The second chunk reaches the session but the Stop click lands before
     // React re-renders, so the rendered message still lacks it.
     await act(async () => {
-      enqueue({ response: 'Second chunk.' })
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      enqueue({ response: 'Second chunk $x^' })
+      await settle()
       fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
     })
 
     const saved = persistedAssistant()
     expect(saved.isAborted).toBe(true)
-    expect(saved.content).toBe('First chunk. Second chunk.')
+    expect(saved.content).toBe('First chunk. Second chunk $x^')
+    // Stopped inside a formula: the text is final, so formulas earlier in
+    // the answer are not left unrendered waiting for it.
+    expect(saved.latexRendered).toBe(true)
+  })
+})
+
+describe('LaTeX rendering gate', () => {
+  test('follows the text being streamed, and opens once the stream ends', async () => {
+    const latexGate = () =>
+      document.querySelector('[data-role="assistant"]')?.getAttribute('data-latex')
+    const { feed, end } = openStream()
+    renderWithProviders(<QuerySession historyStore={createRetrievalHistoryStore(HISTORY_KEY)} />)
+    await send()
+
+    // A price in the reasoning is one unpaired "$" in the whole message; the
+    // answer's own formula is complete.
+    await feed({ response: '<think>indexing costs $6-7</think>' })
+    await feed({ response: 'Area is $x^2$. ' })
+    expect(latexGate()).toBe('true')
+
+    // A formula still being written in the answer holds rendering back.
+    await feed({ response: 'Volume is $x^' })
+    expect(latexGate()).toBe('false')
+
+    // The stream ends there: nothing more can complete it, so the gate opens.
+    await end()
+    expect(latexGate()).toBe('true')
+    expect(persistedAssistant().latexRendered).toBe(true)
   })
 })
 
