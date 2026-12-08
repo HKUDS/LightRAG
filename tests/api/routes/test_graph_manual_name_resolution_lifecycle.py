@@ -16,6 +16,8 @@ in ``test_graph_entity_name_normalization`` and
 
 import asyncio
 import sys
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import numpy as np
@@ -102,6 +104,12 @@ async def _delete(client, resource, payload):
     )
 
 
+async def _subgraph_node_ids(client, label):
+    response = await client.get("/graphs", params={"label": label}, headers=_HEADERS)
+    assert response.status_code == 200, response.text
+    return sorted(node["id"] for node in response.json()["nodes"])
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("raw, stored", _RAW_TO_STORED)
 async def test_raw_spelling_drives_the_whole_lifecycle(rag, client, raw, stored):
@@ -114,6 +122,9 @@ async def test_raw_spelling_drives_the_whole_lifecycle(rag, client, raw, stored)
         "/graph/entity/exists", params={"name": raw}, headers=_HEADERS
     )
     assert exists.json() == {"exists": True}
+    # The subgraph read resolves the spelling too: the one node, not the
+    # empty graph an unresolved label finds and not the unrelated "SpaceX".
+    assert await _subgraph_node_ids(client, raw) == [stored]
 
     created = await client.post(
         "/graph/relation/create",
@@ -176,6 +187,50 @@ async def test_raw_spelling_drives_the_whole_lifecycle(rag, client, raw, stored)
     deleted = await _delete(client, "entity", {"entity_name": stored})
     assert deleted.status_code == 200, deleted.text
     assert not await graph.has_node(stored)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "label, traversed",
+    [
+        ("  Alpha  ", "Alpha"),  # an ordinary spelling is resolved
+        ("*", "*"),
+        (" * ", " * "),  # whitespace collapse
+        ('"*"', '"*"'),  # matched quotes
+        ("＊", "＊"),  # full-width asterisk
+    ],
+)
+async def test_only_a_literal_asterisk_selects_the_whole_graph(
+    monkeypatch, label, traversed
+):
+    """``*`` is the whole-graph selector, not an entity name, so a label that
+    merely normalizes to it is traversed as the caller sent it.
+
+    Only the label handed to the traversal is at stake, so this runs the route
+    against stubs instead of the real stores the rest of the file needs.
+    """
+    monkeypatch.setattr(sys, "argv", [sys.argv[0]])
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from lightrag.api.routers.graph_routes import create_graph_routes
+
+    traversal = AsyncMock(return_value={"nodes": [], "edges": []})
+    stub = SimpleNamespace(
+        chunk_entity_relation_graph=SimpleNamespace(
+            has_node=AsyncMock(return_value=False)
+        ),
+        get_knowledge_graph=traversal,
+    )
+    app = FastAPI()
+    app.include_router(create_graph_routes(stub, api_key=_API_KEY))
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as http:
+        response = await http.get("/graphs", params={"label": label}, headers=_HEADERS)
+
+    assert response.status_code == 200, response.text
+    assert traversal.await_args.kwargs["node_label"] == traversed
 
 
 @pytest.mark.asyncio

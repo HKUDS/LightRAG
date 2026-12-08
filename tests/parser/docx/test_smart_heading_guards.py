@@ -67,6 +67,9 @@ def test_strong_body_detected(text: str, expected_rule: str) -> None:
         "项目背景与意义",
         "Report to Mr.",  # abbreviation dot, not a sentence end
         "Implementation Overview",
+        # 나. / 다. / 마. are labels the English pipeline splits off
+        "나. 해외 주요 사례",
+        "마. 행정 사항",
     ],
 )
 def test_not_strong_body(text: str) -> None:
@@ -132,6 +135,36 @@ def test_ennum_dot_ordinal_overrides_any_ner_homophone_label(monkeypatch) -> Non
     assert multi is not None and multi.style_key == "MultiLevelNum"
     assert guardrails.numbering_homophone_reason(multi, "1.2.3 项目说明") == (
         "homophone_ner_entity"
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "label", "reason"),
+    [
+        # QUANTITY over a Hangul word is the English pipeline guessing a unit
+        ("4 성능 요구 사항", "QUANTITY", None),
+        # top ordinal past the small-MultiLevelNum QUANTITY escape
+        ("120.2 처리 현황 조회", "QUANTITY", None),
+        # ... and is treated as no label: the checks after the NER still run
+        ("2026.3.15. 기본계획 수립", "QUANTITY", "homophone_dot_date"),
+        # a Latin unit after the number is one the pipeline can read
+        ("100 kg 하중 제한", "QUANTITY", "homophone_ner_entity"),
+        # labels judged from the number itself keep their veto
+        ("2026 추진 계획", "DATE", "homophone_ner_entity"),
+        ("12.31.25 회의 기록", "DATE", "homophone_ner_entity"),
+    ],
+)
+def test_quantity_veto_skips_a_number_followed_by_hangul(
+    monkeypatch, text: str, label: str, reason: str | None
+) -> None:
+    """The label is forced, and the version-token check past the NER is
+    stubbed, so the cases run without models."""
+    from lightrag.parser.docx.smart_heading import guardrails, nlp
+
+    monkeypatch.setattr(nlp, "leading_entity_label", lambda _t: label)
+    monkeypatch.setattr(nlp, "token_following_leading_number", lambda _t: None)
+    assert guardrails.numbering_homophone_reason(classify_numbering(text), text) == (
+        reason
     )
 
 
@@ -510,6 +543,18 @@ def test_is_document_date(text: str, expected: bool) -> None:
         ("", True),  # nothing to judge
         ("完", False),  # a CJK ideograph is a letter
         ("Chapter 1", False),
+        # placeholder markup is not the line's text: a numbered display formula
+        ('<drawing id="_x0000_i1025" name="" />\t（1）', True),
+        ("<equation>{K}_{c}=\\frac{a}{b}</equation>\t\t（3）", True),
+        ('<equation>x</equation><drawing id="a" />（2）<equation>y</equation>', True),
+        ("关于<equation>x</equation>的讨论", False),  # a heading holding a formula
+        ("<equation>x（3）", False),  # unclosed: ordinary text
+        ('<drawing id="a" （3）', False),
+        # a drawing tag ends at its first ">": it cannot swallow what follows
+        ('<drawing id="a"> 标题 <drawing id="b" />', False),
+        # only the tag named drawing is a placeholder
+        ("<drawings/>（1）", False),
+        ('<drawing_x id="a" />（1）', False),
     ],
 )
 def test_is_symbolic_line(text: str, expected: bool) -> None:

@@ -169,6 +169,31 @@ def truncate_to_heading_length(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+#: A typed Hangul letter label (가. / ㄱ.), the third level of the Korean
+#: outline 1. > 가. > 1) > 가). ``classify_numbering`` has no pattern for it,
+#: so :func:`strip_leading_numbering` leaves it in the prose, where its dot
+#: reads as a sentence end: the English pipeline, which Korean text is routed
+#: to, splits 나. / 다. / 마. off as a sentence of their own.
+_HANGUL_LETTER_LABEL_RE = re.compile(
+    r"^(?:[가나다라마바사아자차카타파하]|[ㄱ-ㅎ])\.\s*"
+)
+
+
+def _sentence_prose(stripped: str) -> str:
+    """``stripped`` without its leading numbering label, for the sentence
+    checks: the label :func:`strip_leading_numbering` reads, or else a typed
+    Hangul letter label."""
+    prose = strip_leading_numbering(stripped)
+    if prose == stripped:
+        prose = _HANGUL_LETTER_LABEL_RE.sub("", stripped, count=1)
+    return prose
+
+
+#: A leading number followed by a Hangul word ("4 성능 요구 사항", "3.2 처리
+#: 현황"). A Latin unit after the number ("100 kg 하중 제한") is not this shape.
+_NUMBER_THEN_HANGUL_RE = re.compile(r"^\s*\d+(?:\.\d+)*\.?\s*[가-힣]")
+
+
 def has_explicit_internal_sentence_boundary(text: str) -> bool:
     """Whether title prose contains a visible sentence boundary before more text.
 
@@ -178,7 +203,7 @@ def has_explicit_internal_sentence_boundary(text: str) -> bool:
     when later alphanumeric/CJK content exists. Quotes, brackets, whitespace,
     and punctuation may sit between the terminator and that later content.
     """
-    prose = strip_leading_numbering(text.strip())
+    prose = _sentence_prose(text.strip())
     for pos, char in enumerate(prose):
         if char not in _INTERNAL_SENTENCE_END_CHARS:
             continue
@@ -247,7 +272,7 @@ def strong_body_reason(text: str) -> str | None:
     # Known tradeoff: punctuation-less multi-clause prose (e.g. a lead-in ending
     # in “：”) also loses the verdict; accepted as body-vs-heading rarely hinges
     # on it and length / sentence-end rules still cover genuine long prose.
-    prose = strip_leading_numbering(stripped)
+    prose = _sentence_prose(stripped)
     if (
         prose
         and nlp.sentence_count(prose) >= 2
@@ -332,6 +357,16 @@ def numbering_homophone_reason(
             return "homophone_dot_date"
 
     label = nlp.leading_entity_label(text)
+    # A QUANTITY reads the word after the number as a unit, and a Hangul word
+    # is one the English pipeline, which Korean is routed to, cannot read: it
+    # tags about one in eight "N <Hangul noun>" headings this way (of the
+    # siblings 1 / 2 / 3 / 4 / 5 단계 사업, only 3 and 4), and a veto on part
+    # of a series mislevels the rest. Such a label is treated as no label, so
+    # the line is judged exactly as its untagged siblings are: every check
+    # below still runs. The labels judged from the number itself (DATE for
+    # 2026 추진 계획, PERCENT) are kept.
+    if label == "QUANTITY" and _NUMBER_THEN_HANGUL_RE.match(text):
+        label = None
     if label in nlp.HOMOPHONE_ENTITY_LABELS:
         # spaCy mislabels EnNum dot-ordinals ("4. 制定实施方案"→DATE,
         # "1. 建立…制度"→PERCENT) as homophone number-phrases, revoking a real
@@ -592,6 +627,54 @@ def is_visually_centered(rec: Any) -> bool:
     return rec.leading_pad_em < CENTER_MAX_LEADING_PAD_EM
 
 
+def _without_placeholders(text: str) -> str:
+    """``text`` with every drawing / equation placeholder removed.
+
+    The placeholders are the markup the body extractor writes into paragraph
+    text: ``<drawing id=… />`` (a tag of exactly that name, so it ends at its
+    first ``>``, which ``/`` must precede) and ``<equation>latex</equation>``. An opening literal
+    that is not closed that way is ordinary text and stays. One left-to-right
+    pass with ``str.find``, so the cost stays linear in the paragraph length
+    whatever the text holds.
+    """
+    if "<" not in text:
+        return text
+    drawing = text.find("<drawing")
+    equation = text.find("<equation>")
+    kept: list[str] = []
+    pos = 0
+    while drawing >= 0 or equation >= 0:
+        if equation < 0 or 0 <= drawing < equation:
+            after = text[drawing + len("<drawing") : drawing + len("<drawing") + 1]
+            if after.isalnum() or after == "_":
+                # <drawings/> / <drawingML/>: another name, typed by the author
+                drawing = text.find("<drawing", drawing + 1)
+                continue
+            start, end = drawing, text.find(">", drawing)
+            if end < 0:
+                drawing = -1
+                continue
+            if text[end - 1] != "/":
+                # every "<drawing" before this ">" ends at it too
+                drawing = text.find("<drawing", end)
+                continue
+            end += 1
+        else:
+            start, end = equation, text.find("</equation>", equation)
+            if end < 0:
+                equation = -1
+                continue
+            end += len("</equation>")
+        kept.append(text[pos:start])
+        pos = end
+        if 0 <= drawing < pos:
+            drawing = text.find("<drawing", pos)
+        if 0 <= equation < pos:
+            equation = text.find("<equation>", pos)
+    kept.append(text[pos:])
+    return "".join(kept)
+
+
 def is_symbolic_line(text: str) -> bool:
     """True when the line carries no letter at all — page numbers (``- 1 -``),
     separators (``***`` / ``——``), bare figures. Positive detection: look for
@@ -599,8 +682,12 @@ def is_symbolic_line(text: str) -> bool:
     of stripping a punctuation set, so full-width symbols can never slip
     through an incomplete list. Used by the solo centered-heading channel —
     a centered decoration line must never read as a heading.
+
+    Drawing and equation placeholders are not the line's text: their
+    attribute names and LaTeX hold letters, and a numbered display formula
+    (``<equation>…</equation>\t（3）``) is as letter-free as its number.
     """
-    return not any(ch.isalpha() for ch in text)
+    return not any(ch.isalpha() for ch in _without_placeholders(text))
 
 
 # ---------------------------------------------------------------------------

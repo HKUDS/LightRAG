@@ -962,6 +962,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     # Query configuration
     args.top_k = get_env_value("TOP_K", DEFAULT_TOP_K, int)
     args.chunk_top_k = get_env_value("CHUNK_TOP_K", DEFAULT_CHUNK_TOP_K, int)
+    # These are the defaults of every query that names no size of its own, and
+    # the core refuses a size below 1: refuse to start instead of failing each
+    # query.
+    for env_key, value in (("TOP_K", args.top_k), ("CHUNK_TOP_K", args.chunk_top_k)):
+        if value < 1:
+            raise SystemExit(f"{env_key} must be a positive integer (got {value}).")
     args.max_entity_tokens = get_env_value(
         "MAX_ENTITY_TOKENS", DEFAULT_MAX_ENTITY_TOKENS, int
     )
