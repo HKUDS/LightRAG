@@ -10,7 +10,7 @@ import math
 
 import pytest
 
-from lightrag.evaluation import eval_rag_quality as module
+from lightrag.evaluation import compare_eval_runs as module
 
 pytestmark = pytest.mark.offline
 
@@ -65,14 +65,23 @@ def compare(tmp_path, baseline, candidate, **kwargs):
     )
 
 
-def test_reordered_cases_are_paired_by_question(tmp_path):
+@pytest.mark.parametrize(
+    "candidate_has_ids", [False, True], ids=["legacy", "mixed-versions"]
+)
+def test_reordered_cases_are_paired_by_question(tmp_path, candidate_has_ids):
     baseline = [
         record("First?", context_recall=0.9),
         record("Second?", context_recall=0.6),
     ]
     candidate = [
-        record("Second?", context_recall=0.8),
-        record("First?", context_recall=0.5),
+        record(
+            "Second?",
+            case_id="second" if candidate_has_ids else None,
+            context_recall=0.8,
+        ),
+        record(
+            "First?", case_id="first" if candidate_has_ids else None, context_recall=0.5
+        ),
     ]
 
     summary = compare(tmp_path, baseline, candidate)
@@ -217,8 +226,8 @@ def test_configured_metric_decline_fails_the_comparison(tmp_path):
 
 
 def test_decline_within_the_configured_tolerance_passes(tmp_path):
-    baseline = [record("A", faithfulness=0.9)]
-    candidate = [record("A", faithfulness=0.8)]
+    baseline = [record("A", faithfulness=0.8)]
+    candidate = [record("A", faithfulness=0.7)]
 
     summary = compare(tmp_path, baseline, candidate, max_decline={"faithfulness": 0.1})
 
@@ -274,6 +283,11 @@ def test_summary_does_not_copy_answer_ground_truth_contexts_or_errors(tmp_path):
         pytest.param([], "must be a JSON object", id="list"),
         pytest.param({"results": []}, "has no result cases", id="empty"),
         pytest.param({"results": [1]}, "result 1 is not an object", id="not-object"),
+        pytest.param(
+            {"results": [record("A", case_id="a"), record("B")]},
+            "mixes case_id and non-case_id results",
+            id="mixed-case-ids",
+        ),
     ],
 )
 def test_invalid_result_files_are_rejected(tmp_path, payload, message):
@@ -302,9 +316,20 @@ def test_non_finite_metric_is_unscored(tmp_path):
     assert summary["metrics"]["faithfulness"]["delta"] is None
 
 
-def test_cli_fails_on_a_threshold_violation_and_writes_the_summary(tmp_path, capsys):
-    baseline = write_run(tmp_path, "baseline", [record("A", context_recall=0.9)])
-    candidate = write_run(tmp_path, "candidate", [record("A", context_recall=0.7)])
+@pytest.mark.parametrize(
+    ("candidate_recall", "expected_exit"),
+    [
+        pytest.param(0.69, 1, id="threshold-violation"),
+        pytest.param(None, 2, id="unreadable-input"),
+    ],
+)
+def test_cli_exit_code_and_summary(tmp_path, capsys, candidate_recall, expected_exit):
+    baseline = write_run(tmp_path, "baseline", [record("A", context_recall=0.8)])
+    candidate = tmp_path / "missing.json"
+    if candidate_recall is not None:
+        candidate = write_run(
+            tmp_path, "candidate", [record("A", context_recall=candidate_recall)]
+        )
     output = tmp_path / "comparison.json"
 
     exit_code = module.compare_eval_runs_cli(
@@ -318,7 +343,13 @@ def test_cli_fails_on_a_threshold_violation_and_writes_the_summary(tmp_path, cap
         ]
     )
 
-    assert exit_code == 1
-    written = json.loads(output.read_text(encoding="utf-8"))
-    assert written["passed"] is False
-    assert json.loads(capsys.readouterr().out) == written
+    captured = capsys.readouterr()
+    assert exit_code == expected_exit
+    if expected_exit == 2:
+        assert "cannot read evaluation results" in captured.err
+        assert not output.exists()
+        assert captured.out == ""
+    else:
+        written = json.loads(output.read_text(encoding="utf-8"))
+        assert written["passed"] is False
+        assert json.loads(captured.out) == written

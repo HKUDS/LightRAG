@@ -13,7 +13,7 @@ pytestmark = pytest.mark.offline
 
 
 def test_load_test_dataset_reads_utf8_with_ascii_default(tmp_path, monkeypatch):
-    expected = [{"question": "LightRAG 如何处理知识图谱？ 🌍"}]
+    expected = [{"question": "LightRAG 如何处理知识图谱？ 🌍", "case_id": "case-007"}]
     dataset_path = tmp_path / "dataset.json"
     dataset_path.write_text(
         json.dumps({"test_cases": expected}, ensure_ascii=False),
@@ -36,23 +36,43 @@ def test_load_test_dataset_reads_utf8_with_ascii_default(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "dataset",
-    [{"test_cases": []}, {"testcases": [{"question": "q"}]}],
-    ids=["empty_list", "misspelled_key"],
+    ("dataset", "message"),
+    [
+        pytest.param({"test_cases": []}, "has no test cases", id="empty_list"),
+        pytest.param(
+            {"testcases": [{"question": "q"}]}, "has no test cases", id="misspelled_key"
+        ),
+        pytest.param(
+            {"test_cases": [{"case_id": 1}]},
+            "test case 1 has an empty or non-string case_id",
+            id="integer_case_id",
+        ),
+        pytest.param(
+            {"test_cases": [{"case_id": " "}]},
+            "test case 1 has an empty or non-string case_id",
+            id="blank_case_id",
+        ),
+        pytest.param(
+            {"test_cases": [{"case_id": "a"}, {"case_id": None}]},
+            "mixes case_id and non-case_id test cases",
+            id="mixed_case_ids",
+        ),
+        pytest.param(
+            {"test_cases": [{"case_id": "a"}, {"case_id": "a"}]},
+            "test case 2 has duplicate case_id",
+            id="duplicate_case_id",
+        ),
+    ],
 )
-def test_load_test_dataset_rejects_a_dataset_without_test_cases(tmp_path, dataset):
-    """A dataset with no test cases fails at load time, before any run.
-
-    Before, an empty list reached run(), which wrote empty result files and
-    then raised ZeroDivisionError on the "Avg Time/Test" line.
-    """
+def test_load_test_dataset_rejects_invalid_cases(tmp_path, dataset, message):
+    """Reject invalid datasets at load time, before any evaluation."""
     dataset_path = tmp_path / "dataset.json"
     dataset_path.write_text(json.dumps(dataset), encoding="utf-8")
 
     evaluator = object.__new__(RAGEvaluator)
     evaluator.test_dataset_path = dataset_path
 
-    with pytest.raises(ValueError, match="has no test cases"):
+    with pytest.raises(ValueError, match=message):
         evaluator._load_test_dataset()
 
 
@@ -145,7 +165,11 @@ async def fake_generate_rag_response(question, client):
 
 
 async def _evaluate_one_case(
-    monkeypatch, scores: dict[str, float], test_case: dict | None = None
+    monkeypatch,
+    scores: dict[str, float],
+    test_case: dict | None = None,
+    *,
+    generate_response=fake_generate_rag_response,
 ) -> dict:
     """Run evaluate_single_case with RAGAS stubbed to return ``scores``."""
 
@@ -158,7 +182,7 @@ async def _evaluate_one_case(
     evaluator = object.__new__(RAGEvaluator)
     evaluator.eval_llm = None
     evaluator.eval_embeddings = None
-    evaluator.generate_rag_response = fake_generate_rag_response
+    evaluator.generate_rag_response = generate_response
 
     position_pool = asyncio.Queue()
     position_pool.put_nowait(0)
@@ -174,23 +198,41 @@ async def _evaluate_one_case(
     )
 
 
-async def test_case_id_is_exported_when_the_dataset_provides_one(monkeypatch):
-    """A dataset case_id must survive into the exported result.
+@pytest.mark.parametrize(
+    "generation_fails", [False, True], ids=["scored", "generation-error"]
+)
+async def test_case_id_is_exported_when_the_dataset_provides_one(
+    monkeypatch, generation_fails
+):
+    """A failed generation must keep its ID just like a scored case."""
 
-    Without it, a comparison can only fall back to matching questions, which
-    is ambiguous when the same question appears more than once.
-    """
+    async def fail_generation(question, client):
+        raise RuntimeError("generation failed")
+
     result = await _evaluate_one_case(
         monkeypatch,
         dict.fromkeys(_METRIC_COLUMNS, 0.8),
         {"question": "q", "ground_truth": "gt", "case_id": "case-007"},
+        generate_response=fail_generation
+        if generation_fails
+        else fake_generate_rag_response,
     )
 
     assert result["case_id"] == "case-007"
+    if generation_fails:
+        assert result["error"] == "generation failed"
+        assert result["metrics"] == {}
+    else:
+        assert result["ragas_score"] == 0.8
 
 
 async def test_all_nan_metrics_is_a_failed_case_not_a_zero_score(monkeypatch):
-    result = await _evaluate_one_case(monkeypatch, dict.fromkeys(_METRIC_COLUMNS, NAN))
+    result = await _evaluate_one_case(
+        monkeypatch,
+        dict.fromkeys(_METRIC_COLUMNS, NAN),
+        {"question": "q", "ground_truth": "gt", "case_id": "unscored-case"},
+    )
+    assert result["case_id"] == "unscored-case"
 
     # Same shape as every other failed case, so the table, CSV and statistics
     # all treat it as an error instead of a successful 0.0.

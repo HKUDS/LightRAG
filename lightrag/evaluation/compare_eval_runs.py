@@ -3,8 +3,8 @@
 
 The comparison reads only JSON written by ``eval_rag_quality.py`` (or a file
 with the same shape). It never calls an LLM, the LightRAG API or an embedding
-service, and it copies no prompts, answers or retrieved content into its
-summary.
+service. The summary omits answers, ground truth and retrieved content.
+When cases are paired by question, their question text is used as the case key.
 
 Usage:
     python -m lightrag.evaluation.compare_eval_runs baseline.json candidate.json
@@ -232,8 +232,8 @@ def compare_eval_runs(
     and stay out of both the paired denominator and the averages.
 
     ``max_decline`` maps metric names to the largest allowed drop in their
-    paired mean. ``max_new_failures`` allows that many extra paired failures
-    before the comparison fails. ``allow_case_mismatch`` reports baseline-only
+    paired mean, measured to six decimal places. ``max_new_failures`` limits
+    the net increase in paired failures. ``allow_case_mismatch`` reports baseline-only
     and candidate-only cases as excluded instead of rejecting the files.
     """
     baseline = _load_comparison_run(baseline_path)
@@ -413,7 +413,9 @@ def compare_eval_runs(
                 }
             )
             continue
-        decline = stats["baseline_mean"] - stats["candidate_mean"]
+        # Compare at the report's precision so float noise cannot put an
+        # exactly allowed decline over the threshold.
+        decline = round(-stats["delta"], 6)
         if decline > allowed:
             violations.append(
                 {
@@ -421,7 +423,7 @@ def compare_eval_runs(
                     "metric": metric,
                     "baseline_mean": _rounded_metric(stats["baseline_mean"]),
                     "candidate_mean": _rounded_metric(stats["candidate_mean"]),
-                    "decline": _rounded_metric(decline),
+                    "decline": decline,
                     "allowed_decline": allowed,
                 }
             )
@@ -496,8 +498,8 @@ def compare_eval_runs_cli(argv: Sequence[str] | None = None) -> int:
         default=[],
         metavar="METRIC=VALUE",
         help=(
-            "Fail if METRIC's paired mean drops by more than VALUE; repeatable "
-            "(for example --max-decline context_recall=0.05)"
+            "Fail if METRIC's paired mean drops by more than VALUE (decline "
+            "rounded to six decimal places); repeatable, e.g. context_recall=0.05"
         ),
     )
     parser.add_argument(
@@ -505,7 +507,7 @@ def compare_eval_runs_cli(argv: Sequence[str] | None = None) -> int:
         type=int,
         default=None,
         metavar="N",
-        help="Fail if paired failures increase by more than N",
+        help="Fail if the net increase in paired failures exceeds N",
     )
     parser.add_argument(
         "--allow-case-mismatch",
