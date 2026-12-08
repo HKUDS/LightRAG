@@ -6169,12 +6169,18 @@ async def _perform_kg_search(
             query if kg_chunk_pick_method == "VECTOR" or search_vector_chunks else None
         )
         # Short-query fallback or explicit keywords can send the same text to
-        # several stores. All three use the same embedding context.
-        texts_to_embed = list(
-            dict.fromkeys(
-                text for text in (chunk_query, entity_query, relation_query) if text
-            )
-        )
+        # several stores, and all three use the same embedding context: embed
+        # each distinct nonempty text once, in first-use order, and keep the
+        # retrieval paths that use it for the debug log.
+        purposes_by_text: dict[str, list[str]] = {}
+        for purpose, text in (
+            ("query", chunk_query),
+            ("ll", entity_query),
+            ("hl", relation_query),
+        ):
+            if text:
+                purposes_by_text.setdefault(text, []).append(purpose)
+        texts_to_embed = list(purposes_by_text)
 
         if texts_to_embed:
             try:
@@ -6186,8 +6192,10 @@ async def _perform_kg_search(
                 ll_embedding = by_text.get(entity_query)
                 hl_embedding = by_text.get(relation_query)
                 logger.debug(
-                    "Pre-computed %d distinct query embeddings in a single batch",
+                    "Pre-computed %d distinct query embeddings in a single batch "
+                    "(purposes: %s)",
                     len(texts_to_embed),
+                    ", ".join("+".join(p) for p in purposes_by_text.values()),
                 )
             except Exception as e:
                 logger.warning(f"Failed to batch pre-compute embeddings: {e}")
