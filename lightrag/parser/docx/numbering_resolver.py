@@ -4,6 +4,7 @@ ABOUTME: Resolves automatic numbering labels from DOCX documents
 ABOUTME: Parses numbering.xml and computes rendered number strings
 """
 
+import re
 import zipfile
 from defusedxml import ElementTree as ET
 from typing import Dict
@@ -13,6 +14,9 @@ from lightrag.utils import logger
 from .ooxml import is_on
 
 NSMAP = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+
+#: lvlText of a dotted compound label once its empty placeholders are gone.
+_DOTTED_COMPOUND_TEMPLATE = re.compile(r"\s*%[1-9](?:\.%[1-9])+\.?\s*")
 
 
 def _parse_lvl_restart(lvl, ilvl: int) -> tuple[int | None, bool]:
@@ -246,6 +250,11 @@ class NumberingResolver:
         self.counters: Dict[
             str, Dict[int, int]
         ] = {}  # numId -> {ilvl -> current_count}
+        # numId -> the list it numbers in: the first numId of a run of
+        # numIds that continue one another's counters (see the merge in
+        # get_label). Two numIds of one abstractNum that do not continue
+        # each other (a table between them) are two lists.
+        self.list_of_num: Dict[str, str] = {}
         self.start_overrides: Dict[
             str, Dict[int, int]
         ] = {}  # numId -> {ilvl -> start_value}
@@ -263,13 +272,26 @@ class NumberingResolver:
         self.last_label_format: str | None = None
         # The label as smart heading reads it: SHADOW_DECIMAL_FORMATS
         # placeholders in decimal, a dotted SHADOW_LETTER_FORMATS label in
-        # lowerLetter. None when no placeholder was shadowed. Reset with
-        # last_label_format.
+        # lowerLetter, and a compound label that leads with a number and has
+        # any non-decimal placeholder all in decimal. None when no
+        # placeholder was shadowed. Reset with last_label_format.
         self.last_shadow_label: str | None = None
         # (abstractNumId, level) of the placeholder a SHADOW_LETTER_FORMATS
         # shadow rendered, None for any other label: which list level the
         # letter series comes from. Reset with last_label_format.
         self.last_letter_shadow_source: tuple[str, int] | None = None
+        # (list, level) of a numbered paragraph's own list level, the list
+        # named as in list_of_num, None for a paragraph in no list (its label
+        # may render empty); and whether
+        # last_shadow_label is a compound shadow (all placeholders in
+        # decimal). The caller judges compound shadows by the document's
+        # lists. Reset with last_label_format.
+        self.last_list_level: tuple[str, int] | None = None
+        self.last_shadow_is_compound = False
+        # For a compound shadow, the shadow the label would have without it
+        # (None when no placeholder is shadowed then): what the caller falls
+        # back to when it leaves the compound shadow out.
+        self.last_plain_shadow_label: str | None = None
         # numFmt values this resolver cannot render, collected the first time
         # each is hit. An unknown numFmt is a legitimate OOXML value we simply
         # do not implement (not corruption), so the label still degrades to
@@ -610,6 +632,9 @@ class NumberingResolver:
         self.last_label_format = None
         self.last_shadow_label = None
         self.last_letter_shadow_source = None
+        self.last_list_level = None
+        self.last_shadow_is_compound = False
+        self.last_plain_shadow_label = None
         try:
             pPr = para_element.find(f"{{{NSMAP['w']}}}pPr")
             if pPr is None:
@@ -703,6 +728,9 @@ class NumberingResolver:
             ):
                 # Merge: copy previous numId's counter to current numId
                 self.counters[num_id] = self.counters[self.last_numId].copy()
+                self.list_of_num[num_id] = self.list_of_num.get(
+                    self.last_numId, self.last_numId
+                )
 
             # Initialize/update counter
             if num_id not in self.counters:
@@ -749,6 +777,9 @@ class NumberingResolver:
                 if levels[ilvl].get("hidden")
                 else self._format_label(num_id, ilvl, levels)
             )
+            # The list level holds even when the label renders empty (a
+            # hidden level, numFmt none): the paragraph is still in the list.
+            self.last_list_level = (self.list_of_num.get(num_id, num_id), ilvl)
 
             # Update tracking state for next paragraph
             self.last_numId = num_id
@@ -782,18 +813,30 @@ class NumberingResolver:
             shadow = lvl_text
             shadowed = False
             letter_source: tuple[str, int] | None = None
+            # The all-decimal rendering, for a mixed compound label (below),
+            # and the template less its empty placeholders.
+            decimal_shadow = lvl_text
+            rendered_template = lvl_text
+            rendered = 0
+            non_decimal = False
+            compound = False
+            plain_shadow: str | None = None
             current_is_lgl = levels[ilvl].get("isLgl", False)
             # numFmt of the leftmost placeholder that actually substituted a
             # NON-EMPTY token, by its position in the ORIGINAL template
             # (earlier substitutions shift offsets in `result`).
             leading_fmt: str | None = None
             leading_pos: int | None = None
+            # Whether the smart pass reads that level's own label as a number.
+            leading_decimal = False
 
             for i in range(ilvl + 1):
                 if levels.get(i, {}).get("hidden"):
                     # A level Word hides renders empty in deeper templates.
                     result = result.replace(f"%{i + 1}", "")
                     shadow = shadow.replace(f"%{i + 1}", "")
+                    decimal_shadow = decimal_shadow.replace(f"%{i + 1}", "")
+                    rendered_template = rendered_template.replace(f"%{i + 1}", "")
                 elif i in levels and i in self.counters.get(num_id, {}):
                     num_fmt = levels[i]["numFmt"]
                     if current_is_lgl and i < ilvl:
@@ -815,6 +858,14 @@ class NumberingResolver:
                     ):
                         leading_pos = pos
                         leading_fmt = num_fmt
+                        # By the level's own format: isLgl renders an
+                        # ancestor in decimal here, not in its own label.
+                        own_fmt = levels[i]["numFmt"]
+                        own = self.FORMAT_CONVERTERS.get(own_fmt, str)
+                        leading_decimal = (
+                            own(count) == str(count)
+                            or own_fmt in self.SHADOW_DECIMAL_FORMATS
+                        )
                     if num_fmt in self.SHADOW_DECIMAL_FORMATS and pos != -1:
                         shadowed = True
                         shadow = shadow.replace(placeholder, str(count))
@@ -830,15 +881,93 @@ class NumberingResolver:
                     else:
                         shadow = shadow.replace(placeholder, formatted)
                     result = result.replace(placeholder, formatted)
+                    if formatted and pos != -1:
+                        rendered += 1
+                        non_decimal = non_decimal or formatted != str(count)
+                        decimal_shadow = decimal_shadow.replace(placeholder, str(count))
+                    else:
+                        decimal_shadow = decimal_shadow.replace(placeholder, "")
+                        rendered_template = rendered_template.replace(placeholder, "")
+
+            # A dotted compound label (two or more rendered placeholders
+            # joined by ".") that leads with a numbered level and has any
+            # non-decimal placeholder is shadowed all in decimal: 1.가 / 1.a
+            # / 1.A.b then read as multi-level numbers, like 1.1 under the
+            # same parent, instead of as a label of their own class. A
+            # compound cannot collide with its parent, so decimal is safe
+            # for letters too. A compound that leads with a letter or a
+            # numeral word (A.1, 가.1, I.1, 一.2) stays as it is: its
+            # parent's own label is no number, so a decimal child would
+            # rank above it. So does one whose ancestors' own labels are
+            # not its prefixes (1.a.i or 1.i under a parent labelled a.):
+            # _ancestors_read_as_prefixes. Other joiners stay as they are too: 一、一 or
+            # A 1 in decimal would read as a single number, the parent's
+            # count.
+            if (
+                rendered >= 2
+                and non_decimal
+                and leading_decimal
+                and self._ancestors_read_as_prefixes(levels, ilvl, lvl_text)
+                and _DOTTED_COMPOUND_TEMPLATE.fullmatch(rendered_template)
+                # 일.일 already has 1.1: no second reading to weigh.
+                and not (shadowed and shadow == decimal_shadow)
+            ):
+                plain_shadow = shadow if shadowed else None
+                shadowed = True
+                shadow = decimal_shadow
+                compound = True
 
             # An empty render carries no token to attribute a format to.
             self.last_label_format = leading_fmt if result else None
             if shadowed and result:
                 self.last_shadow_label = shadow
                 self.last_letter_shadow_source = letter_source
+                self.last_shadow_is_compound = compound
+                self.last_plain_shadow_label = plain_shadow
             return result
         except Exception:
             return ""
+
+    @staticmethod
+    def _ancestors_read_as_prefixes(levels: dict, ilvl: int, lvl_text: str) -> bool:
+        """Whether the levels above a compound label read as its prefixes.
+
+        The template must name every level from the first down to its own.
+        The first must label itself as a class smart heading puts above a
+        multi-level number or nests one under (1., Chapter 1, Article 1,
+        not (1) or 1)), and each one in between with the template's prefix
+        up to it. Otherwise some ancestor's own label is not what the
+        decimal shadow nests under.
+        """
+        from .smart_heading.style_key import (
+            CN_CHAPTER,
+            CN_CLAUSE,
+            EN_CHAPTER,
+            EN_CLAUSE,
+            EN_NUM,
+            classify_numbering,
+        )
+
+        template = lvl_text.strip()
+        found = list(re.finditer(r"%([1-9])", template))
+        named = [int(match.group(1)) - 1 for match in found]
+        if named != list(range(ilvl + 1)):
+            return False
+        leading = levels.get(0, {}).get("lvlText", "").replace("%1", "1")
+        cls = classify_numbering(f"{leading} Heading")
+        if cls is None or cls.style_key not in (
+            EN_NUM,
+            CN_CHAPTER,
+            EN_CHAPTER,
+            CN_CLAUSE,
+            EN_CLAUSE,
+        ):
+            return False
+        for match, level in list(zip(found, named))[1:-1]:
+            own = levels.get(level, {}).get("lvlText", "")
+            if own.strip().rstrip(".") != template[: match.end()]:
+                return False
+        return True
 
     @staticmethod
     def _to_alpha(n: int) -> str:
