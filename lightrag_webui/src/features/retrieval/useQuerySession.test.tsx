@@ -15,6 +15,9 @@ const FAILURE = 'LLM service failed: timeout'
 const ANSWER = 'A successful answer'
 const settings: QuerySettings = { mode: 'bypass', stream: true, history_turns: 0 }
 
+// The query the last Send click started; it settles once the answer is final.
+let pendingQuery: Promise<unknown> = Promise.resolve()
+
 function QuerySession({ historyStore, stream = true }: {
   historyStore: RetrievalHistoryStore
   stream?: boolean
@@ -25,13 +28,19 @@ function QuerySession({ historyStore, stream = true }: {
   })
   return (
     <>
-      <button disabled={session.isLoading} onClick={() => void session.submitQuery('My question')}>
+      <button
+        disabled={session.isLoading}
+        onClick={() => { pendingQuery = session.submitQuery('My question') }}
+      >
         Send
       </button>
       <button onClick={session.handleStop}>Stop</button>
-      {session.messages.map((message) => (
+      {session.messages.map((message, index) => (
         <div key={message.id} role={message.isError ? 'alert' : undefined}>
-          <ChatMessage message={message} />
+          <ChatMessage
+            message={message}
+            isQuerying={session.isLoading && index === session.messages.length - 1}
+          />
         </div>
       ))}
     </>
@@ -147,34 +156,63 @@ describe('query error persistence', () => {
   }
 })
 
+// A stream the test feeds line by line, so a render can be observed between
+// two chunks. `end` closes it; an abort errors it, as fetch does.
+//
+// Nothing here waits on a clock. The stream buffers nothing (highWaterMark 0),
+// so `pull` runs only when the session asks for the next chunk, which it does
+// after dispatching every line of the previous one: `consumed` resolves then.
+const openStream = () => {
+  let streamController!: ReadableStreamDefaultController<Uint8Array>
+  let onPull = () => {}
+  const nextPull = () => new Promise<void>((resolve) => { onPull = resolve })
+  let ready = nextPull()
+  fetchSpy.mockImplementation((async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        streamController = controller
+        init?.signal?.addEventListener('abort', () => {
+          controller.error(new DOMException('Aborted', 'AbortError'))
+        })
+      },
+      pull() {
+        onPull()
+      }
+    }, { highWaterMark: 0 })
+    return new Response(body, { headers: { 'Content-Type': 'application/x-ndjson' } })
+  }) as typeof fetch)
+  const encoder = new TextEncoder()
+  // Hand the session one line and resolve once it has dispatched it.
+  const enqueue = async (line: Record<string, string>) => {
+    await ready
+    ready = nextPull()
+    streamController.enqueue(encoder.encode(JSON.stringify(line) + '\n'))
+    await ready
+  }
+  return {
+    enqueue,
+    // Feed one line and let React render it.
+    feed: (line: Record<string, string>) => act(() => enqueue(line)),
+    end: () => act(async () => {
+      await ready
+      streamController.close()
+      await pendingQuery
+    })
+  }
+}
+
 describe('stop persistence', () => {
   test('stop persists every chunk received before it, even ones React has not rendered yet', async () => {
-    let enqueue: (line: Record<string, string>) => void = () => {}
-    fetchSpy.mockImplementation((async (_input: RequestInfo | URL, init?: RequestInit) => {
-      const encoder = new TextEncoder()
-      const body = new ReadableStream<Uint8Array>({
-        start(controller) {
-          enqueue = (line) => controller.enqueue(encoder.encode(JSON.stringify(line) + '\n'))
-          init?.signal?.addEventListener('abort', () => {
-            controller.error(new DOMException('Aborted', 'AbortError'))
-          })
-        }
-      })
-      return new Response(body, { headers: { 'Content-Type': 'application/x-ndjson' } })
-    }) as typeof fetch)
+    const { enqueue, feed } = openStream()
 
     renderWithProviders(<QuerySession historyStore={createRetrievalHistoryStore(HISTORY_KEY)} />)
     await send()
-    await act(async () => {
-      enqueue({ response: 'First chunk. ' })
-      await new Promise((resolve) => setTimeout(resolve, 10))
-    })
+    await feed({ response: 'First chunk. ' })
 
     // The second chunk reaches the session but the Stop click lands before
     // React re-renders, so the rendered message still lacks it.
     await act(async () => {
-      enqueue({ response: 'Second chunk.' })
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await enqueue({ response: 'Second chunk.' })
       fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
     })
 
@@ -185,14 +223,41 @@ describe('stop persistence', () => {
 })
 
 describe('final render', () => {
-  test('finalization reaches the rendered message, not only the saved one', async () => {
-    // A stream that ends inside a think block: only finalization clears the
-    // thinking state, after the last chunk was rendered.
-    streamLines = [{ response: '<think>unfinished reasoning' }]
+  test('reasoning is neither shown as the answer nor expanded before the answer arrives', async () => {
+    const { feed, end } = openStream()
     renderWithProviders(<QuerySession historyStore={createRetrievalHistoryStore(HISTORY_KEY)} />)
     await send()
 
-    expect(persistedAssistant().isThinking).toBe(false)
-    expect(screen.queryAllByText('Thinking...')).toHaveLength(0)
+    // The block has closed and the answer has not started: the same state a
+    // reasoning-only answer ends in, but this query is still in flight.
+    await feed({ response: '<think>the reasoning</think>' })
+    expect(screen.queryAllByText('the reasoning')).toHaveLength(0)
+
+    await feed({ response: ANSWER })
+    await end()
+    expect(screen.queryAllByText(ANSWER)).toHaveLength(1)
+    expect(screen.queryAllByText('the reasoning')).toHaveLength(0)
   })
+
+  // A stream that leaves no answer text: ending inside a think block, or
+  // closing it and stopping there (reasoning used up the token budget).
+  for (const [name, response] of [
+    ['inside an unclosed think block', '<think>unfinished reasoning'],
+    ['after a think block with no answer', '<think>unfinished reasoning</think>']
+  ]) {
+    test(`finalization reaches the rendered message when the stream ends ${name}`, async () => {
+      // Only finalization clears the thinking state or the display text,
+      // after the last chunk was rendered.
+      streamLines = [{ response }]
+      renderWithProviders(<QuerySession historyStore={createRetrievalHistoryStore(HISTORY_KEY)} />)
+      await send()
+
+      expect(persistedAssistant().isThinking).toBe(false)
+      expect(screen.queryAllByText('Thinking...')).toHaveLength(0)
+      // The block is finalized, not hidden: the reasoning is shown expanded,
+      // since the message has no other text.
+      expect(typeof persistedAssistant().thinkingTime).toBe('number')
+      expect(screen.queryAllByText('unfinished reasoning')).toHaveLength(1)
+    })
+  }
 })

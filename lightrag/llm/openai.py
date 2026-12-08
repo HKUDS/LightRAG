@@ -849,12 +849,13 @@ async def openai_complete_if_cache(
                     if enable_cot:
                         if content:
                             # Regular content is present
-                            if not initial_content_seen:
-                                initial_content_seen = True
-                                # If both content and reasoning_content are present initially, don't start COT
-                                if reasoning_content:
-                                    cot_active = False
-                                    cot_started = False
+                            # Once content has appeared no COT block may start
+                            # (the reasoning branch below checks this flag).
+                            # A block already open is closed just below, also
+                            # when this chunk carries reasoning_content too:
+                            # gateways send the last reasoning fragment and
+                            # the first answer fragment in one chunk.
+                            initial_content_seen = True
 
                             # If COT was active, end it
                             if cot_active:
