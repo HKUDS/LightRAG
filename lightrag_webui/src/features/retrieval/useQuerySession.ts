@@ -164,7 +164,10 @@ export function useQuerySession({
             ...msg,
             id: msg.id || `hist-${Date.now()}-${index}`, // Add ID if missing
             mermaidRendered: msg.mermaidRendered ?? true, // Assume historical mermaid is rendered
-            latexRendered: msg.latexRendered ?? true, // Assume historical LaTeX is rendered
+            // Restored text is final, so its gate is open whatever was
+            // saved: answers stored before the gate opened at the end of a
+            // stream may carry `false`.
+            latexRendered: true,
             // Conversations persisted before the flag existed carry no
             // origin; resolve it once here so the renderer only ever sees an
             // explicit boolean.
@@ -408,8 +411,13 @@ export function useQuerySession({
         }
         assistantMessage.mermaidRendered = mermaidRendered
 
-        // Detect if the assistant message contains complete LaTeX formulas
-        assistantMessage.latexRendered = detectLatexCompleteness(assistantMessage.content)
+        // Hold KaTeX back while the text being streamed ends inside a
+        // formula. Only that text is checked, never the whole message: a
+        // lone "$" in the reasoning (a price) must not switch formulas off
+        // in the answer.
+        assistantMessage.latexRendered = detectLatexCompleteness(
+          cotResult.isThinking ? cotResult.thinkingContent : cotResult.displayContent
+        )
 
         publish()
       }
@@ -529,6 +537,12 @@ export function useQuerySession({
 
               // Force set final state - stream ended so thinking must be false
               assistantMessage.isThinking = false
+              // The text is final, so there is no formula left to wait for.
+              // remark-math reads an unpaired "$" as plain text. An unpaired
+              // "$$" line is different: it takes the rest of the answer as
+              // one display formula, which KaTeX then renders. Accepted:
+              // holding the gate shut would leave every formula unrendered.
+              assistantMessage.latexRendered = true
 
               // If we have a complete thinking block but time wasn't calculated, finalize
               if (
@@ -636,6 +650,8 @@ export function useQuerySession({
       }
       draft.isThinking = false
       draft.isAborted = true
+      // Final text, as in the normal end of a stream.
+      draft.latexRendered = true
     }
     const finalizedMessages = messages.map((m) =>
       draft && m.id === draft.id ? { ...draft } : m

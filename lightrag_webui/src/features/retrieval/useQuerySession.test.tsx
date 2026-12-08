@@ -36,7 +36,12 @@ function QuerySession({ historyStore, stream = true }: {
       </button>
       <button onClick={session.handleStop}>Stop</button>
       {session.messages.map((message, index) => (
-        <div key={message.id} role={message.isError ? 'alert' : undefined}>
+        <div
+          key={message.id}
+          role={message.isError ? 'alert' : undefined}
+          data-role={message.role}
+          data-latex={String(message.latexRendered)}
+        >
           <ChatMessage
             message={message}
             isQuerying={session.isLoading && index === session.messages.length - 1}
@@ -212,13 +217,60 @@ describe('stop persistence', () => {
     // The second chunk reaches the session but the Stop click lands before
     // React re-renders, so the rendered message still lacks it.
     await act(async () => {
-      await enqueue({ response: 'Second chunk.' })
+      await enqueue({ response: 'Second chunk $x^' })
       fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
     })
 
     const saved = persistedAssistant()
     expect(saved.isAborted).toBe(true)
-    expect(saved.content).toBe('First chunk. Second chunk.')
+    expect(saved.content).toBe('First chunk. Second chunk $x^')
+    // Stopped inside a formula: the text is final, so formulas earlier in
+    // the answer are not left unrendered waiting for it.
+    expect(saved.latexRendered).toBe(true)
+  })
+})
+
+describe('LaTeX rendering gate', () => {
+  test('follows the text being streamed, and is open for every final text', async () => {
+    // One value per assistant message, in order.
+    const latexGates = () =>
+      Array.from(document.querySelectorAll('[data-role="assistant"]')).map((element) =>
+        element.getAttribute('data-latex')
+      )
+    // An answer saved with the gate closed, as a stream that ended with an
+    // unpaired "$" used to leave it. Restored text is final too.
+    const historyStore = createRetrievalHistoryStore(HISTORY_KEY)
+    historyStore.getState().setHistory([
+      { id: 'saved', role: 'assistant', content: 'Saved $x^2$ at $6', latexRendered: false }
+    ])
+    const { feed, end } = openStream()
+    renderWithProviders(<QuerySession historyStore={historyStore} />)
+    expect(latexGates()).toEqual(['true'])
+    await send()
+
+    // While thinking, the reasoning is the text being streamed: a price
+    // leaves it with an unpaired "$".
+    await feed({ response: '<think>indexing costs $6-7' })
+    expect(latexGates()).toEqual(['true', 'false'])
+
+    // The answer has started. The price is still one unpaired "$" in the
+    // whole message, but the answer's own formula is complete.
+    await feed({ response: '</think>Area is $x^2$. ' })
+    expect(latexGates()).toEqual(['true', 'true'])
+
+    // A formula still being written in the answer holds rendering back.
+    await feed({ response: 'Volume is $x^' })
+    expect(latexGates()).toEqual(['true', 'false'])
+
+    // The stream ends there: nothing more can complete it, so the gate opens.
+    await end()
+    expect(latexGates()).toEqual(['true', 'true'])
+    const saved: MessageWithError[] = JSON.parse(localStorage.getItem(HISTORY_KEY)!).state.history
+    expect(saved.map((message) => [message.role, message.latexRendered])).toEqual([
+      ['assistant', true],
+      ['user', undefined],
+      ['assistant', true]
+    ])
   })
 })
 
