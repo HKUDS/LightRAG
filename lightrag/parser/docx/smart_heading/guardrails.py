@@ -410,10 +410,11 @@ _CAPTION_OPEN_BRACKETS = ("<", "[", "＜", "［", "〈", "【")
 #: The number after a caption prefix: Arabic or CJK digits (图1 / 표 2-1), or a
 #: Roman numeral, which Korean reports number chapters with (<표 Ⅲ-2>, Unicode
 #: Ⅰ–Ⅻ) and IEEE-style papers number tables with (TABLE II, ASCII I/V/X). An
-#: ASCII numeral must not run into a word (Table Index, Table X-ray results).
+#: ASCII numeral must not run into a word (Table Index, Table X-ray results,
+#: Table I/O interfaces).
 _CAPTION_NUMBER = re.compile(
     r"^(?:[0-9０-９一二三四五六七八九十]+|[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩⅪⅫ]+"
-    r"|[IVX]+(?![A-Za-z]|[-.–][A-Za-z]))([-.–][0-9]+)*"
+    r"|[IVX]+(?![A-Za-z/]|[-.–][A-Za-z]))([-.–][0-9]+)*"
 )
 
 
