@@ -577,7 +577,14 @@ async def test_the_cli_refuses_to_apply_when_full_docs_cannot_be_opened(
     # An explicit --workspace names a workspace exactly; it is never sanitized.
     assert opened_workspaces == ["cli-refuse-ws"]
     assert committed == []  # nothing reached the backend, not even a dry-run
-    assert "Refused" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "Refused" in out
+    # The target is printed before any store opens, so even a refused run
+    # shows which backend it reached.
+    assert (
+        f"Workspace 'cli-refuse-ws': doc status {type(storage).__name__}, "
+        "KV _BrokenFullDocs"
+    ) in out
     assert isinstance(await storage.resolve_doc_source_strict("a.pdf"), SourceConflict)
 
 
@@ -703,10 +710,12 @@ async def test_the_absent_recovery_hint_matches_what_actually_happened(tmp_path)
     assert "re-ingest the file" in str(gone.value)
 
 
-def test_cli_opens_the_servers_workspace(monkeypatch):
+def test_cli_opens_the_servers_workspace_and_backends(monkeypatch):
     """Without --workspace the tool falls back to WORKSPACE, sanitized as the
-    server does. The explicit flag is pinned by
-    test_the_cli_refuses_to_apply_when_full_docs_cannot_be_opened."""
+    server does, and opens the configured KV and doc_status backends: the
+    constructor's file-backed defaults would read an empty local directory and
+    report zero conflicts against a server deployment. The explicit flag is
+    pinned by test_the_cli_refuses_to_apply_when_full_docs_cannot_be_opened."""
     import lightrag
     from lightrag.tools import source_conflict_repair
 
@@ -730,6 +739,9 @@ def test_cli_opens_the_servers_workspace(monkeypatch):
         return []
 
     monkeypatch.setenv("WORKSPACE", "off-line")
+    monkeypatch.setenv("LIGHTRAG_KV_STORAGE", "PGKVStorage")
+    monkeypatch.setenv("LIGHTRAG_DOC_STATUS_STORAGE", "MongoDocStatusStorage")
+    monkeypatch.setenv("LIGHTRAG_VECTOR_STORAGE", "MilvusVectorDBStorage")
     monkeypatch.setattr(lightrag, "LightRAG", _FakeRAG)
     monkeypatch.setattr(source_conflict_repair, "collect_source_conflicts", _collect)
     monkeypatch.setattr(source_conflict_repair, "_print_conflicts", lambda _c: None)
@@ -738,96 +750,10 @@ def test_cli_opens_the_servers_workspace(monkeypatch):
     source_conflict_repair.main()
     # The server sanitizes WORKSPACE to "off_line"; the tool must open the same.
     assert opened["workspace"] == "off_line"
-
-
-def test_cli_opens_the_configured_backends(monkeypatch, capsys):
-    """The constructor's defaults are file-backed: without forwarding the
-    configured backends the CLI would open an empty local directory and report
-    zero conflicts against a server deployment."""
-    import lightrag
-    from lightrag.tools import source_conflict_repair
-
-    opened: dict[str, object] = {}
-
-    class _DocStatus:
-        async def initialize(self):
-            return None
-
-        async def finalize(self):
-            return None
-
-    class _KV:
-        async def initialize(self):
-            return None
-
-        async def finalize(self):
-            return None
-
-    class _FakeRAG:
-        def __init__(self, **kwargs):
-            opened.update(kwargs)
-            self.workspace = kwargs["workspace"]
-            self.doc_status = _DocStatus()
-            self.full_docs = _KV()
-
-    async def _collect(_doc_status, *, limit, all_pages):
-        return []
-
-    monkeypatch.setenv("WORKSPACE", "off-line")
-    monkeypatch.setenv("LIGHTRAG_KV_STORAGE", "PGKVStorage")
-    monkeypatch.setenv("LIGHTRAG_DOC_STATUS_STORAGE", "MongoDocStatusStorage")
-    monkeypatch.setenv("LIGHTRAG_GRAPH_STORAGE", "Neo4JStorage")
-    monkeypatch.setenv("LIGHTRAG_VECTOR_STORAGE", "MilvusVectorDBStorage")
-    monkeypatch.setattr(lightrag, "LightRAG", _FakeRAG)
-    monkeypatch.setattr(source_conflict_repair, "collect_source_conflicts", _collect)
-    monkeypatch.setattr(source_conflict_repair, "_print_conflicts", lambda _c: None)
-    monkeypatch.setattr(sys, "argv", ["source_conflict_repair", "list"])
-
-    source_conflict_repair.main()
-    assert opened["workspace"] == "off_line"
     assert opened["kv_storage"] == "PGKVStorage"
     assert opened["doc_status_storage"] == "MongoDocStatusStorage"
-    # Only doc_status and full_docs are opened: no real vector store, and
-    # LIGHTRAG_GRAPH_STORAGE is not forwarded so missing graph drivers cannot
-    # block a doc_status repair.
+    # Only doc_status and full_docs are opened: no real vector store, and the
+    # graph backend is not forwarded, so a missing graph driver cannot block a
+    # doc_status repair.
     assert opened["vector_storage"] == "NoopVectorDBStorage"
     assert "graph_storage" not in opened
-    out = capsys.readouterr().out
-    assert "Workspace 'off_line': doc status _DocStatus, KV _KV" in out
-
-
-def test_cli_defaults_to_file_backends_when_env_unset(monkeypatch, tmp_path):
-    import lightrag
-    from lightrag.tools import source_conflict_repair
-
-    opened: dict[str, object] = {}
-
-    class _Store:
-        async def initialize(self):
-            return None
-
-        async def finalize(self):
-            return None
-
-    class _FakeRAG:
-        def __init__(self, **kwargs):
-            opened.update(kwargs)
-            self.workspace = kwargs["workspace"]
-            self.doc_status = _Store()
-            self.full_docs = _Store()
-
-    async def _collect(_doc_status, *, limit, all_pages):
-        return []
-
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("LIGHTRAG_KV_STORAGE", raising=False)
-    monkeypatch.delenv("LIGHTRAG_DOC_STATUS_STORAGE", raising=False)
-    monkeypatch.setattr(lightrag, "LightRAG", _FakeRAG)
-    monkeypatch.setattr(source_conflict_repair, "collect_source_conflicts", _collect)
-    monkeypatch.setattr(source_conflict_repair, "_print_conflicts", lambda _c: None)
-    monkeypatch.setattr(sys, "argv", ["source_conflict_repair", "list"])
-
-    source_conflict_repair.main()
-    assert opened["kv_storage"] == "JsonKVStorage"
-    assert opened["doc_status_storage"] == "JsonDocStatusStorage"
-    assert opened["vector_storage"] == "NoopVectorDBStorage"

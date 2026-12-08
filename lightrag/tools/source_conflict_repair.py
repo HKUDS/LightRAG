@@ -783,6 +783,13 @@ async def _async_main(args: argparse.Namespace) -> bool:
     # repair refuse a primary that has no content (see
     # refuse_a_contentless_primary).
     doc_status = rag.doc_status
+    # Printed before any store opens, so a run against the wrong target is
+    # visible even when opening it fails or the command is refused.
+    print(
+        f"Workspace {rag.workspace or '(default)'!r}: "
+        f"doc status {type(doc_status).__name__}, "
+        f"KV {type(rag.full_docs).__name__}"
+    )
     await doc_status.initialize()
     full_docs = rag.full_docs
     full_docs_error: Exception | None = None
@@ -809,12 +816,6 @@ async def _async_main(args: argparse.Namespace) -> bool:
             f"Warning: full_docs is unavailable ({full_docs_error}); a commit "
             "would be refused, but this command modifies nothing."
         )
-    # Printed first, so a run against the wrong target is visible.
-    kv_name = type(full_docs).__name__ if full_docs is not None else "unavailable"
-    print(
-        f"Workspace {rag.workspace or '(default)'!r}: "
-        f"doc status {type(doc_status).__name__}, KV {kv_name}"
-    )
     try:
         if args.command == "list":
             _print_conflicts(
