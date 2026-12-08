@@ -1588,7 +1588,8 @@ def _run_smart_heading(records: list[ParagraphRecord], llm_judge, warnings: dict
     if no compound shadow existed. Both runs share one judge that answers a
     repeated prompt from memory, so a title-block window the two readings
     render alike costs one LLM call. Only the kept run's warnings are
-    reported.
+    reported. The plain reading runs first; a document it finds too short
+    for smart is not read a second time.
     """
     from lightrag.parser.docx.smart_heading.heading_flow import run_smart_heading
 
@@ -1612,11 +1613,16 @@ def _run_smart_heading(records: list[ParagraphRecord], llm_judge, warnings: dict
     plain_records = _without_compound_shadows(records)
     compound_warnings: dict = {}
     plain_warnings: dict = {}
-    compound_result = run_smart_heading(
-        _smart_heading_view(records), llm_judge=judge, warnings=compound_warnings
-    )
     plain_result = run_smart_heading(
         _smart_heading_view(plain_records), llm_judge=judge, warnings=plain_warnings
+    )
+    if plain_result is None:
+        # Too short for smart on the plain reading, as on a document without
+        # compound shadows: the compound reading is not run.
+        warnings.update(plain_warnings)
+        return None, plain_records
+    compound_result = run_smart_heading(
+        _smart_heading_view(records), llm_judge=judge, warnings=compound_warnings
     )
     if _compound_reading_wins(records, compound_result, plain_result):
         warnings.update(compound_warnings)

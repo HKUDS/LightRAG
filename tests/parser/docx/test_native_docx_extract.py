@@ -1497,13 +1497,14 @@ def test_compound_reading_wins_only_by_the_documents_lists(
 
 
 @pytest.mark.offline
-@pytest.mark.parametrize("compound_wins", [True, False])
+@pytest.mark.parametrize("outcome", ["compound", "plain", "too-short"])
 def test_run_smart_heading_runs_both_readings_with_one_judge(
-    compound_wins, monkeypatch: pytest.MonkeyPatch
+    outcome, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A document with compound shadows is read both ways; a prompt both
-    runs send reaches the LLM once, and only the kept run's result,
-    records and warnings come back. Without compound shadows it runs once."""
+    """A document with compound shadows is read both ways, plain first; a
+    prompt both runs send reaches the LLM once, and only the kept run's
+    result, records and warnings come back. A document the plain reading
+    finds too short, or one without compound shadows, runs once."""
     from types import SimpleNamespace
 
     from lightrag.parser.docx import parse_document as pd
@@ -1512,15 +1513,18 @@ def test_run_smart_heading_runs_both_readings_with_one_judge(
     # The numbering veto consults spaCy twice; neither answer vetoes here.
     monkeypatch.setattr(nlp, "leading_entity_label", lambda _text: None)
     monkeypatch.setattr(nlp, "token_following_leading_number", lambda _text: None)
+    compound_wins = outcome == "compound"
     monkeypatch.setattr(pd, "_compound_reading_wins", lambda *_: compound_wins)
     runs: list[str] = []
 
     def fake_run(view, *, llm_judge, warnings):
         reading = "compound" if view[-1].text.startswith("1.1") else "plain"
         runs.append(reading)
+        warnings[reading] = 1
+        if outcome == "too-short":
+            return None
         llm_judge("title window", system_prompt="judge")
         llm_judge(view[-1].text, system_prompt="judge")
-        warnings[reading] = 1
         return SimpleNamespace(reading=reading)
 
     monkeypatch.setattr(heading_flow, "run_smart_heading", fake_run)
@@ -1546,13 +1550,16 @@ def test_run_smart_heading_runs_both_readings_with_one_judge(
     warnings: dict = {}
     result, read = pd._run_smart_heading(records, llm, warnings)
 
+    assert read[1].shadow_label == ("1.1" if compound_wins else None)
+    assert read[0] is records[0]
+    if outcome == "too-short":
+        assert (runs, prompts, result, warnings) == (["plain"], [], None, {"plain": 1})
+        return
     kept = "compound" if compound_wins else "plain"
-    assert runs == ["compound", "plain"]
+    assert runs == ["plain", "compound"]
     assert sorted(prompts) == ["1.1 현황", "1.가 현황", "title window"]
     assert result.reading == kept
     assert warnings == {kept: 1}
-    assert read[1].shadow_label == ("1.1" if compound_wins else None)
-    assert read[0] is records[0]
 
     runs.clear()
     plain_only = [records[0]]
