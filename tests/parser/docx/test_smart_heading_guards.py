@@ -137,17 +137,30 @@ def test_ennum_dot_ordinal_overrides_any_ner_homophone_label(monkeypatch) -> Non
         "homophone_ner_entity"
     )
 
-    # Hangul text gets no NER veto at all: the English pipeline it is routed
-    # to labels it at random. Text that is mostly Latin keeps the veto.
-    for text, reason in (
+
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [
+        # a Hangul word after the number: the English pipeline's label is noise
         ("4 성능 요구 사항", None),
         ("3.2 처리 현황 조회", None),
+        # a Latin word or unit after it is text the pipeline can label
         ("3 people 참석", "homophone_ner_entity"),
-    ):
-        assert (
-            guardrails.numbering_homophone_reason(classify_numbering(text), text)
-            == reason
-        ), text
+        ("100 kg 하중 제한", "homophone_ner_entity"),
+    ],
+)
+def test_ner_veto_skips_a_number_followed_by_hangul(
+    monkeypatch, text: str, reason: str | None
+) -> None:
+    """The label is forced, and the version-token check past the NER is
+    stubbed, so the cases run without models."""
+    from lightrag.parser.docx.smart_heading import guardrails, nlp
+
+    monkeypatch.setattr(nlp, "leading_entity_label", lambda _t: "QUANTITY")
+    monkeypatch.setattr(nlp, "token_following_leading_number", lambda _t: None)
+    assert guardrails.numbering_homophone_reason(classify_numbering(text), text) == (
+        reason
+    )
 
 
 @requires_models

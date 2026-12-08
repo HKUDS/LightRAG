@@ -189,12 +189,10 @@ def _sentence_prose(stripped: str) -> str:
     return prose
 
 
-def _mostly_hangul(text: str) -> bool:
-    """Whether Hangul syllables are at least half of the letters of ``text``."""
-    letters = [ch for ch in text if ch.isalpha()]
-    return bool(letters) and 2 * sum("가" <= ch <= "힣" for ch in letters) >= len(
-        letters
-    )
+#: A leading number followed by a Hangul word ("4 성능 요구 사항", "3.2 처리
+#: 현황"): the text the English pipeline, which Korean is routed to, cannot
+#: label. A Latin unit after the number ("100 kg 하중 제한") is not this shape.
+_NUMBER_THEN_HANGUL_RE = re.compile(r"^\s*\d+(?:\.\d+)*\.?\s*[가-힣]")
 
 
 def has_explicit_internal_sentence_boundary(text: str) -> bool:
@@ -359,13 +357,15 @@ def numbering_homophone_reason(
         if _DOT_DATE_RE.match(text):
             return "homophone_dot_date"
 
-    # Korean text is routed to the English pipeline, whose entity labels on
-    # Hangul are noise: of the sibling headings 1 / 2 / 3 / 4 / 5 단계 사업 it
-    # tags only 3 and 4 as QUANTITY, and a veto on part of a series mislevels
-    # the rest. The number shapes Korean does need vetoed (dot dates) have
-    # their own patterns above; a count such as 3명 has no space after the
-    # digits and is not classified as numbering at all.
-    label = None if _mostly_hangul(text) else nlp.leading_entity_label(text)
+    # A Hangul word after the number is routed to the English pipeline, whose
+    # entity labels on it are noise: of the sibling headings 1 / 2 / 3 / 4 / 5
+    # 단계 사업 it tags only 3 and 4 as QUANTITY, and a veto on part of a series
+    # mislevels the rest. The number shapes Korean does need vetoed (dot dates)
+    # have their own patterns above; a count such as 3명 has no space after
+    # the digits and is not classified as numbering at all.
+    label = (
+        None if _NUMBER_THEN_HANGUL_RE.match(text) else nlp.leading_entity_label(text)
+    )
     if label in nlp.HOMOPHONE_ENTITY_LABELS:
         # spaCy mislabels EnNum dot-ordinals ("4. 制定实施方案"→DATE,
         # "1. 建立…制度"→PERCENT) as homophone number-phrases, revoking a real
