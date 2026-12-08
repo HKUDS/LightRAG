@@ -1257,7 +1257,7 @@ class MongoDocStatusStorage(DocStatusStorage):
 
                 doc_status = DocProcessingStatus.from_stored(data)
                 documents.append((doc_id, doc_status))
-            except KeyError as e:
+            except (KeyError, TypeError) as e:
                 logger.error(
                     f"[{self.workspace}] Missing required field for document {doc['_id']}: {e}"
                 )

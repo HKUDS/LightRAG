@@ -8,6 +8,7 @@ parsed doc ids, and "*" / "?" / "[" made SCAN match other workspaces' keys.
 from __future__ import annotations
 
 import json
+import logging
 from unittest.mock import MagicMock
 
 import pytest
@@ -162,6 +163,29 @@ async def test_paginated_docs_break_sort_ties_by_id(fake, monkeypatch, direction
     assert set(first_ids).intersection(second_ids) == set()
     assert first_ids == expected[:10]
     assert second_ids == expected[10:]
+
+
+async def test_paginated_docs_skip_a_row_missing_a_required_field(
+    fake, lightrag_caplog
+):
+    storage = _make(fake, "doc_status", "w")
+    await storage.upsert({"doc-a": _doc_row(), "doc-c": _doc_row()})
+    broken = _doc_row()
+    del broken["content_length"]
+    fake.store[f"{storage.final_namespace}:doc-b"] = json.dumps(broken)
+
+    with lightrag_caplog.at_level(logging.ERROR, logger="lightrag"):
+        docs, total = await storage.get_docs_paginated(
+            page=1, page_size=10, sort_field="id", sort_direction="asc"
+        )
+
+    assert [doc_id for doc_id, _ in docs] == ["doc-a", "doc-c"]
+    assert total == 2
+    assert [r.getMessage() for r in lightrag_caplog.records] == [
+        f"[w] Error processing document {storage.final_namespace}:doc-b: "
+        "DocProcessingStatus.__init__() missing 1 required positional argument: "
+        "'content_length'"
+    ]
 
 
 # Each glob character goes through the shared _scan_match once; each drop()
