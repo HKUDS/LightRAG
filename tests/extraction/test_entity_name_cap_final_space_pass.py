@@ -10,7 +10,8 @@ stored node with only one of its records and dropped the facts of the other.
 The parsers now cap first and run the pass on the capped key.
 
 The interpunct rule (``ㆍ`` to ``·``) makes a name shorter in bytes, so the
-parsers run it after the cap as well, behind the second pass.
+parsers run it after the cap as well, behind the second pass, and the Hangul
+quote rule behind that.
 
 The merge-only rule is in "Entity name normalization changes",
 docs/design/PurgeRecoveryContract.md.
@@ -120,8 +121,9 @@ async def test_spellings_cut_to_one_key_still_share_it(parse):
             ],
             "남녀고용평등과 일·가정 양립 지원에 관한 법률",
         ),
+        (['"삼성"전자', "삼성전자", "“삼성”전자"], "삼성전자"),
     ],
-    ids=["quotes", "middle_dots"],
+    ids=["quotes", "middle_dots", "hangul_quotes"],
 )
 async def test_a_name_within_the_cap_still_gets_the_final_passes(
     parse, spellings, name
@@ -158,7 +160,7 @@ _PREFIXES = [
     ),
     *("苹" * n for n in range(167, 172)),
 ]
-_TAIL_PIECES = ["A", "苹", " ", '"', "“", "ㆍ"]
+_TAIL_PIECES = ["A", "苹", " ", '"', "“", "ㆍ", "가"]
 
 
 def test_the_capped_key_only_merges_names():

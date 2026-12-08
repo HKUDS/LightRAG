@@ -6846,6 +6846,25 @@ def replace_araea_with_middle_dot(text: str) -> str:
     return text.replace("\u318d", "\u00b7")
 
 
+def remove_quotes_next_to_hangul(text: str) -> str:
+    """Remove the straight quotes ``"`` and ``'`` next to a Hangul syllable.
+
+    The quote rule of :func:`normalize_extracted_info` removes the straight
+    quotes next to a Chinese character only, so ``"삼성"전자`` kept its quotes
+    while ``삼성전자`` and ``“삼성”전자`` (curly quotes are always removed) did
+    not: one entity, two names. Korean separates words with spaces, so unlike
+    the Chinese rules no space is removed.
+
+    This is a rule of :func:`normalize_extracted_info`, which runs it itself,
+    last and on the final value, so it is a function of the previous result and
+    can only merge names. It makes a name shorter, so a caller that cuts a name
+    to a length limit runs it on the cut name, after
+    :func:`replace_araea_with_middle_dot`.
+    """
+    text = re.sub(r"['\"]+(?=[\uac00-\ud7a3])", "", text)
+    return re.sub(r"(?<=[\uac00-\ud7a3])['\"]+", "", text)
+
+
 def sanitize_and_normalize_extracted_text(
     input_text: str,
     remove_inner_quotes=False,
@@ -6894,7 +6913,8 @@ def normalize_entity_name(input_text: str, *, final_space_pass: bool = True) -> 
 
     A caller that caps the identifier's length must pass
     ``final_space_pass=False`` and run :func:`remove_spaces_next_to_chinese`,
-    then :func:`replace_araea_with_middle_dot`, on the capped result, as the
+    then :func:`replace_araea_with_middle_dot` and
+    :func:`remove_quotes_next_to_hangul`, on the capped result, as the
     extraction parsers in ``lightrag.operate`` do (see
     :func:`normalize_extracted_info`).
     """
@@ -6942,6 +6962,9 @@ def normalize_extracted_info(
         - After that, in a single-line value: write the Korean interpunct
           ``ㆍ`` as ``·`` (``일ㆍ가정`` gives ``일·가정``); see
           :func:`replace_araea_with_middle_dot`
+        - Then, in a single-line value: remove the English quotation marks
+          next to a Hangul syllable (``"삼성"전자`` gives ``삼성전자``); see
+          :func:`remove_quotes_next_to_hangul`
 
     Args:
         name: Entity name to normalize
@@ -6951,11 +6974,12 @@ def normalize_extracted_info(
             contains no corresponding quote characters.
         multiline: whether the value is free text whose line breaks are
             kept (descriptions) or a single-line value (the default).
-        final_space_pass: ``False`` leaves out the last two rules above (the
-            second run of the space rules and the interpunct rule). A caller
-            that cuts the value to a length limit passes ``False`` and runs
-            :func:`remove_spaces_next_to_chinese`, then
-            :func:`replace_araea_with_middle_dot`, on the cut value: both can
+        final_space_pass: ``False`` leaves out the last three rules above (the
+            second run of the space rules, the interpunct rule and the Hangul
+            quote rule). A caller that cuts the value to a length limit passes
+            ``False`` and runs :func:`remove_spaces_next_to_chinese`, then
+            :func:`replace_araea_with_middle_dot`, then
+            :func:`remove_quotes_next_to_hangul`, on the cut value: each can
             make a value shorter (the interpunct rule in bytes), so running
             them before the cut lets two spellings that used to be cut to the
             same key be cut to different ones.
@@ -7115,6 +7139,8 @@ def normalize_extracted_info(
     # identifier (remove_inner_quotes) gets it.
     if final_space_pass and remove_inner_quotes and not multiline:
         name = replace_araea_with_middle_dot(name)
+        # Same reasoning: it only merges, and it shortens a name.
+        name = remove_quotes_next_to_hangul(name)
 
     return name
 
