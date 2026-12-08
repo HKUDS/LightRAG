@@ -68,6 +68,10 @@ lightrag documents failed --page-size 50
 lightrag documents types
 ```
 
+Set the answer format with `lightrag query --response-type` or the `response_type`
+argument to `LightRAGClient.query()`. The value must contain a non-whitespace
+character and is sent verbatim, including any surrounding whitespace.
+
 ### Compact views and `--full`
 
 `status`, `pipeline`, `documents status` and `documents failed` print a compact view by default and the server's raw response with `--full`:

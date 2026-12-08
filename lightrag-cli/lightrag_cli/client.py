@@ -143,7 +143,7 @@ def _optional_non_empty_str(value: Any, name: str) -> str | None:
         raise LightRAGValidationError(
             f"'{name}' must be a non-empty string when provided"
         )
-    return value.strip()
+    return value
 
 
 def _validate_int(value: Any, name: str) -> int:
@@ -447,12 +447,13 @@ class LightRAGClient:
         ):
             if (val := _optional_int(raw, key)) is not None:
                 payload[key] = val
-        for key, raw in (
-            ("response_type", response_type),
-            ("user_prompt", user_prompt),
-        ):
-            if (val := _optional_non_empty_str(raw, key)) is not None:
-                payload[key] = val
+        # The server uses the exact response type in the answer cache key.
+        response_type = _optional_non_empty_str(response_type, "response_type")
+        if response_type is not None:
+            payload["response_type"] = response_type
+        user_prompt = _optional_non_empty_str(user_prompt, "user_prompt")
+        if user_prompt is not None:
+            payload["user_prompt"] = user_prompt.strip()
         for key, raw in (("hl_keywords", hl_keywords), ("ll_keywords", ll_keywords)):
             if (val := _optional_str_list(raw, key)) is not None:
                 payload[key] = val
