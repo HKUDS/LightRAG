@@ -1341,18 +1341,25 @@ _LIST_LEVELS = [
     ("L", 1),
     ("L", 1),
     ("M", 0),
-    ("M", 1),
+    ("M", 2),
     None,
+    ("M", 1),  # no sibling: 6 is deeper
 ]
-_PLAIN = {0: 1, 1: 2, 2: 1, 3: 2, 4: 3, 5: 1, 6: 1}  # 1 and 3 right
+# Plain: the parents of 1 and 3 right, roots 0 and 2 level, 3 and 4 not.
+_PLAIN = {0: 1, 1: 2, 2: 1, 3: 2, 4: 3, 5: 1, 6: 1}
 
 
 @pytest.mark.offline
 @pytest.mark.parametrize(
     ("compound", "plain", "wins"),
     [
+        # 8 shares a level with 6 only in the plain run, which is no
+        # relation: 8 has no earlier sibling in list M.
         pytest.param(
-            {0: 1, 1: 2, 2: 1, 3: 2, 4: 2, 5: 1, 6: 2}, _PLAIN, True, id="more-right"
+            {0: 1, 1: 2, 2: 1, 3: 2, 4: 2, 5: 1, 6: 2, 8: 3},
+            {**_PLAIN, 8: 1},
+            True,
+            id="more-right",
         ),
         pytest.param(_PLAIN, _PLAIN, False, id="tie"),
         # Right on 3, 4 and 6, but 1 loses the parent the plain run gave it.
@@ -1369,6 +1376,21 @@ _PLAIN = {0: 1, 1: 2, 2: 1, 3: 2, 4: 3, 5: 1, 6: 1}  # 1 and 3 right
             False,
             id="drops-a-heading",
         ),
+        # More parents right, but the list's roots 0 and 2 lose the equal
+        # level the plain run gave them.
+        pytest.param(
+            {0: 2, 1: 3, 2: 1, 3: 2, 4: 2, 5: 1, 6: 2},
+            _PLAIN,
+            False,
+            id="breaks-a-right-sibling",
+        ),
+        # Adds headings 3 and 4: one sibling kept, two parents broken.
+        pytest.param(
+            {0: 1, 1: 2, 2: 1, 3: 1, 4: 1, 5: 1},
+            {0: 1, 1: 2, 2: 1, 5: 1},
+            False,
+            id="adds-wrong-relations",
+        ),
         pytest.param(None, _PLAIN, False, id="no-compound-result"),
     ],
 )
@@ -1376,8 +1398,9 @@ def test_compound_reading_wins_only_by_the_documents_lists(
     compound, plain, wins
 ) -> None:
     """The compound reading is kept only when, judged by each heading's
-    parent in its own list, it is strictly better and breaks nothing the
-    plain reading got right, and it keeps every heading."""
+    parent and sibling in its own list, it scores strictly higher and
+    breaks nothing the plain reading got right, and it keeps every
+    heading."""
     from types import SimpleNamespace
 
     from lightrag.parser.docx.parse_document import (

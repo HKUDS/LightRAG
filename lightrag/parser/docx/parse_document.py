@@ -1427,15 +1427,19 @@ def _without_compound_shadows(
     ]
 
 
-def _list_parent_matches(
+def _list_relation_matches(
     records: list[ParagraphRecord], smart_result
-) -> dict[int, bool]:
-    """For each heading whose list names its parent, whether the smart
-    result gives it that parent.
+) -> dict[tuple[int, str], bool]:
+    """For each relation the document's lists state between two headings,
+    whether the smart result keeps it.
 
     A list paragraph's parent is the nearest earlier paragraph of the same
-    list at a shallower level. It is judged only when both are headings;
-    the result's parent is the nearest earlier heading of a lower level.
+    list at a shallower level, and the result keeps it when that is the
+    nearest earlier heading of a lower level. Its sibling is the nearest
+    earlier paragraph of the same list at the same level with no shallower
+    one between, and the result keeps it when both get the same level; this
+    is what judges a list's roots, which have no parent. A relation is
+    judged only when both paragraphs are headings.
     """
     headings = sorted(
         (d.record_index, d.level)
@@ -1443,6 +1447,7 @@ def _list_parent_matches(
         if d.is_heading and d.level is not None
     )
     is_heading = {index for index, _ in headings}
+    level_in_result = dict(headings)
     parent_in_result: dict[int, int | None] = {}
     stack: list[tuple[int, int]] = []
     for index, level in headings:
@@ -1450,19 +1455,28 @@ def _list_parent_matches(
             stack.pop()
         parent_in_result[index] = stack[-1][0] if stack else None
         stack.append((index, level))
-    matches: dict[int, bool] = {}
+    matches: dict[tuple[int, str], bool] = {}
     open_levels: dict[str, list[tuple[int, int]]] = {}
     for index, rec in enumerate(records):
         if rec.list_level is None:
             continue
         lst, level = rec.list_level
         chain = open_levels.setdefault(lst, [])
+        sibling = None
         while chain and chain[-1][1] >= level:
-            chain.pop()
+            popped, popped_level = chain.pop()
+            if popped_level == level:
+                sibling = popped
         parent = chain[-1][0] if chain else None
         chain.append((index, level))
-        if parent is not None and index in is_heading and parent in is_heading:
-            matches[index] = parent_in_result[index] == parent
+        if index not in is_heading:
+            continue
+        if parent in is_heading:
+            matches[(index, "parent")] = parent_in_result[index] == parent
+        if sibling in is_heading:
+            matches[(index, "sibling")] = (
+                level_in_result[index] == level_in_result[sibling]
+            )
     return matches
 
 
@@ -1470,9 +1484,11 @@ def _compound_reading_wins(
     records: list[ParagraphRecord], compound_result, plain_result
 ) -> bool:
     """Whether the compound reading improves on the plain one, judged by
-    the document's own lists: it keeps every heading of the plain reading,
-    gives no list heading a wrong parent the plain reading got right, and
-    gets strictly more of them right."""
+    the document's own lists (:func:`_list_relation_matches`): it keeps
+    every heading of the plain reading, breaks no list relation the plain
+    reading kept, and scores strictly higher, counting each kept relation
+    as one and each broken one as minus one: a heading the compound
+    reading adds counts against it when it lands under the wrong parent."""
     if compound_result is None or plain_result is None:
         return False
 
@@ -1481,11 +1497,15 @@ def _compound_reading_wins(
 
     if not heading_indices(plain_result) <= heading_indices(compound_result):
         return False
-    compound = _list_parent_matches(records, compound_result)
-    plain = _list_parent_matches(records, plain_result)
-    if any(ok and not compound.get(index, False) for index, ok in plain.items()):
+    compound = _list_relation_matches(records, compound_result)
+    plain = _list_relation_matches(records, plain_result)
+    if any(ok and not compound.get(key, False) for key, ok in plain.items()):
         return False
-    return sum(compound.values()) > sum(plain.values())
+
+    def score(matches: dict) -> int:
+        return sum(1 if ok else -1 for ok in matches.values())
+
+    return score(compound) > score(plain)
 
 
 def _run_smart_heading(records: list[ParagraphRecord], llm_judge, warnings: dict):
