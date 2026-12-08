@@ -82,8 +82,11 @@ export const ChatMessage = ({
   // A finished message whose only text is its reasoning (the stream ended
   // before any answer, e.g. "</think>" never arrived): the reasoning is all
   // there is to read, so it opens expanded. The user can still collapse it.
+  // Never while the query is in flight: between "</think>" and the first
+  // answer chunk a normal answer looks the same, and must stay collapsed.
   const isReasoningOnly =
     message.role === 'assistant' &&
+    !isQuerying &&
     !isThinking &&
     !!thinkingContent?.trim() &&
     !displayContent?.trim()

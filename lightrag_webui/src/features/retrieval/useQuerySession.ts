@@ -386,13 +386,13 @@ export function useQuerySession({
 
         // Update content based on parsing results
         assistantMessage.thinkingContent = cotResult.thinkingContent
-        // Only fallback to full content if not in a thinking state.
-        if (cotResult.isThinking) {
-          assistantMessage.displayContent = ''
-        } else {
-          assistantMessage.displayContent =
-            cotResult.displayContent || assistantMessage.content
-        }
+        // The parser already returns the full content when there is no
+        // think block to strip. An empty result means the block has closed
+        // and no answer has arrived yet: falling back to the raw content
+        // there would show the reasoning as if it were the answer.
+        assistantMessage.displayContent = cotResult.isThinking
+          ? ''
+          : cotResult.displayContent
 
         // Detect if the assistant message contains a complete mermaid code block
         // Simple heuristic: look for ```mermaid ... ```
