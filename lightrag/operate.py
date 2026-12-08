@@ -316,17 +316,21 @@ def _truncate_section_context(
     # form that is still over budget). Prefer a trailing ellipsis when it fits,
     # but re-encode each candidate because custom/BPE tokenizers may tokenize
     # the suffix differently when it is appended to decoded prefix text.
+    # A token prefix can end mid-character, which decodes to a trailing
+    # U+FFFD that is not in the heading: drop it before trimming whitespace.
     tokens = tokenizer.encode(heading_path)
     if len(tokens) > max_tokens:
         ellipsis = "…"
         ellipsis_token_count = len(tokenizer.encode(ellipsis))
         if ellipsis_token_count <= max_tokens:
             for keep in range(max_tokens - ellipsis_token_count, -1, -1):
-                candidate = tokenizer.decode(tokens[:keep]).rstrip() + ellipsis
+                candidate = (
+                    tokenizer.decode(tokens[:keep]).rstrip("\ufffd").rstrip() + ellipsis
+                )
                 if len(tokenizer.encode(candidate)) <= max_tokens:
                     return candidate
         for keep in range(max_tokens, -1, -1):
-            candidate = tokenizer.decode(tokens[:keep]).rstrip()
+            candidate = tokenizer.decode(tokens[:keep]).rstrip("\ufffd").rstrip()
             if len(tokenizer.encode(candidate)) <= max_tokens:
                 return candidate
         return ""
