@@ -1275,6 +1275,8 @@ _EMBED_RETRY = _RateLimitAwareRetry(
         | retry_if_exception_type(JSONDecodeError)
         # Retry transient HTTP 5xx (OpenAI 500 / proxy upstream errors).
         | retry_if_exception_type(InternalServerError)
+        # Retry transient "could not parse JSON body" 400s (see handler below).
+        | retry_if_exception_type(TransientBadRequestError)
     ),
     # Same as openai_complete_if_cache: surface the last attempt's own error,
     # not a tenacity.RetryError.
@@ -1480,6 +1482,18 @@ async def openai_embed(
                 for dp in rows
             ]
         )
+    except BadRequestError as e:
+        # A "could not parse JSON body" 400 is transient (corrupted/truncated
+        # request body in transit) and succeeds on retry, exactly like the
+        # same gateway-level failure on the completion path -- the embeddings
+        # endpoint shares the client, the transport and the request-body
+        # parsing stage, so the same corruption can land here. Genuine 400s
+        # (bad params, an unsupported encoding_format/dimensions value) still
+        # fail fast.
+        if "could not parse" in str(e).lower():
+            logger.warning(f"Transient JSON-parse 400 from OpenAI, will retry: {e}")
+            raise TransientBadRequestError(str(e)) from e
+        raise
     finally:
         await _close_openai_client_if_unowned(
             openai_async_client, caller_supplied_http_client
