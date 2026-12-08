@@ -184,7 +184,6 @@ async def test_hf_model_if_cache_runs_generate_off_the_event_loop_thread(
             padding=True,
             truncation=True,
             add_special_tokens=True,
-            max_length=None,
         ):
             return {
                 "input_ids": FakeTensor([[1, 2, 3]]),
@@ -253,7 +252,6 @@ async def test_hf_model_if_cache_serializes_concurrent_generate_calls(
             padding=True,
             truncation=True,
             add_special_tokens=True,
-            max_length=None,
         ):
             return {
                 "input_ids": FakeTensor([[1, 2, 3]]),
@@ -333,7 +331,6 @@ async def test_hf_model_if_cache_logs_and_repropagates_cancellation(
             padding=True,
             truncation=True,
             add_special_tokens=True,
-            max_length=None,
         ):
             return {
                 "input_ids": FakeTensor([[1, 2, 3]]),

@@ -1,16 +1,15 @@
-"""hf_model_if_cache() must pass an explicit, correctly-resolved max_length
-to the tokenizer so truncation=True actually truncates an oversized prompt
-before it reaches model.generate().
+"""hf_model_if_cache() must not silently truncate an oversized chat prompt.
 
-Same mechanism as issue #2396 (tests/llm/hf_impl/test_hf_embed_truncation.py),
-which fixed this for hf_embed()'s forward pass: truncation=True alone is a
-no-op when the tokenizer's own model_max_length is unset -- transformers
-then falls back to a sentinel value like int(1e30) rather than a real limit,
-so nothing gets truncated. hf_model_if_cache()'s generation path tokenizes
-the rendered chat prompt the same way (truncation=True, no max_length) and
-was never covered by that fix, so a prompt that renders longer than the
-model's real position-embedding limit reaches generate() untruncated and
-crashes inside the model's forward pass instead of being clipped.
+Same resolution mechanism as issue #2396 (tests/llm/hf_impl/test_hf_embed_truncation.py),
+which fixed tokenizer.model_max_length's unreliable "unset" sentinel for
+hf_embed()'s forward pass: transformers falls back to a huge sentinel value
+like int(1e30) rather than a real limit, so naive truncation=True is a no-op.
+hf_model_if_cache()'s generation path shares that same resolution helper
+(_resolve_tokenizer_max_length) but must not use it to truncate -- silently
+dropping part of a chat prompt changes what the model is actually being
+asked, unlike clipping a single vectorized embedding passage. Instead it
+must raise a clear error before generate()'s forward pass would otherwise
+crash on the overflow, while leaving an in-budget prompt untouched.
 
 lightrag/llm/hf.py imports transformers and torch at module level; neither
 is installed in the offline test job, so both are stubbed here following
@@ -68,7 +67,8 @@ class PositionLimitedModel:
     position-embedding overflow a real model raises when fed a prompt
     longer than max_position_embeddings, instead of silently coping with
     it -- mirroring the forward-pass crash from issue #2396, one call
-    deeper (inside generate() rather than a bare forward pass)."""
+    deeper (inside generate() rather than a bare forward pass). The fix
+    must never let the oversized case reach this call at all."""
 
     def __init__(self, max_position_embeddings):
         self.device = FakeDevice("cpu")
@@ -90,15 +90,15 @@ class PositionLimitedModel:
         return FakeTensor([generated], "cpu")
 
 
-class OversizedTokenizer:
-    """A tokenizer whose rendered prompt tokenizes to more tokens (300)
-    than the model's real position-embedding limit (50), and whose
-    model_max_length was never configured (the huge unset sentinel).
-    Records the kwargs it was called with so the test can see whether a
-    max_length was actually passed through."""
+class UnsetLimitTokenizer:
+    """A tokenizer whose rendered prompt tokenizes to a fixed token count
+    and whose model_max_length was never configured (the huge unset
+    sentinel), so the model's own config.max_position_embeddings is the
+    only real limit available. Records the kwargs it was called with so
+    the test can see that truncation is never requested."""
 
-    def __init__(self, raw_token_count=300, model_max_length=UNSET_SENTINEL):
-        self.model_max_length = model_max_length
+    def __init__(self, raw_token_count):
+        self.model_max_length = UNSET_SENTINEL
         self.raw_token_count = raw_token_count
         self.eos_token_id = 0
         self.last_kwargs = None
@@ -111,17 +111,12 @@ class OversizedTokenizer:
         text,
         return_tensors="pt",
         padding=True,
-        truncation=True,
         add_special_tokens=True,
-        max_length=None,
     ):
-        self.last_kwargs = {"truncation": truncation, "max_length": max_length}
-        seq_len = self.raw_token_count
-        if truncation and max_length is not None:
-            seq_len = min(seq_len, max_length)
+        self.last_kwargs = {"padding": padding}
         return {
-            "input_ids": FakeTensor([list(range(seq_len))]),
-            "attention_mask": FakeTensor([[1] * seq_len]),
+            "input_ids": FakeTensor([list(range(self.raw_token_count))]),
+            "attention_mask": FakeTensor([[1] * self.raw_token_count]),
         }
 
     def decode(self, tensor, skip_special_tokens=True):
@@ -154,38 +149,37 @@ def hf_module(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_oversized_prompt_with_unset_tokenizer_limit_is_truncated(
-    hf_module, monkeypatch
+@pytest.mark.parametrize(
+    "raw_token_count, max_new_tokens, should_raise",
+    [
+        # 40 prompt tokens + 20 max_new_tokens = 60 > the model's limit of
+        # 50: must raise before generate() ever sees it, never truncate.
+        (40, 20, True),
+        # 30 prompt tokens + 20 max_new_tokens = 50 == the model's limit:
+        # exactly in budget, must succeed untouched.
+        (30, 20, False),
+    ],
+)
+async def test_oversized_prompt_plus_tokens_raises_instead_of_truncating(
+    hf_module, monkeypatch, raw_token_count, max_new_tokens, should_raise
 ):
-    """A 300-token rendered prompt against a model whose real limit is 50,
-    and a tokenizer whose model_max_length was never configured (the huge
-    unset sentinel). Before the fix this reaches generate() untruncated and
-    crashes inside the model's forward pass; the fix must truncate to 50 so
-    the call succeeds."""
-    tokenizer = OversizedTokenizer(raw_token_count=300, model_max_length=UNSET_SENTINEL)
+    tokenizer = UnsetLimitTokenizer(raw_token_count=raw_token_count)
     model = PositionLimitedModel(max_position_embeddings=50)
     monkeypatch.setattr(
         hf_module, "initialize_hf_model", lambda model_name: (model, tokenizer)
     )
 
-    result = await hf_module.hf_model_if_cache("fake-model", "hello world")
-
-    assert tokenizer.last_kwargs["truncation"] is True
-    assert tokenizer.last_kwargs["max_length"] == 50
-    assert result.startswith("decoded:")
-
-
-@pytest.mark.asyncio
-async def test_prompt_within_limit_is_left_untruncated(hf_module, monkeypatch):
-    """A normal, in-range prompt must not be clipped by the new max_length
-    plumbing -- the resolved limit itself is the cap, not a smaller one."""
-    tokenizer = OversizedTokenizer(raw_token_count=10, model_max_length=UNSET_SENTINEL)
-    model = PositionLimitedModel(max_position_embeddings=50)
-    monkeypatch.setattr(
-        hf_module, "initialize_hf_model", lambda model_name: (model, tokenizer)
-    )
-
-    result = await hf_module.hf_model_if_cache("fake-model", "hello world")
-
-    assert tokenizer.last_kwargs["max_length"] == 50
-    assert result.startswith("decoded:")
+    if should_raise:
+        with pytest.raises(ValueError, match="context limit"):
+            await hf_module.hf_model_if_cache(
+                "fake-model", "hello world", max_new_tokens=max_new_tokens
+            )
+    else:
+        result = await hf_module.hf_model_if_cache(
+            "fake-model", "hello world", max_new_tokens=max_new_tokens
+        )
+        assert result.startswith("decoded:")
+        # The fake's __call__ accepts no truncation/max_length kwarg at
+        # all -- a regression that reintroduced either would TypeError
+        # here before this assertion ever ran.
+        assert tokenizer.last_kwargs == {"padding": True}

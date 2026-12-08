@@ -44,17 +44,18 @@ _UNSET_TOKENIZER_MAX_LENGTH = 10**7
 
 
 def _resolve_tokenizer_max_length(tokenizer, model) -> int | None:
-    """Resolve the real token limit to truncate this model's inputs to.
+    """Resolve the real token limit for this model's forward pass.
 
-    truncation=True alone is a no-op when the tokenizer has no configured
-    max length -- it then reports the huge unset sentinel above instead of
-    raising, so nothing gets truncated and an oversized input crashes later
-    inside the model's forward pass (position embeddings have no room for
-    it). Callers must pass whatever this returns as `max_length` alongside
-    truncation=True rather than relying on truncation=True by itself. Used
-    for both the embedding forward pass (hf_embed) and chat generation
-    (hf_model_if_cache) -- `model` is whichever model actually runs that
-    pass, since both expose the same `config.max_position_embeddings`.
+    `tokenizer.model_max_length` alone is unreliable: when the tokenizer's
+    own config never set one, transformers reports the huge unset sentinel
+    above instead of `None`, so checking it directly would treat an
+    unbounded-looking model as having no limit rather than falling back to
+    the model's own `config.max_position_embeddings`. Used by both
+    `hf_embed` (where truncation=True + this as max_length actually caps an
+    oversized embedding input) and `hf_model_if_cache` (where this is
+    compared against prompt length + max_new_tokens to raise instead of
+    truncating a chat prompt) -- `model` is whichever model actually runs
+    that pass, since both expose the same `config.max_position_embeddings`.
     """
     model_max_length = getattr(tokenizer, "model_max_length", None)
     if (
@@ -219,19 +220,31 @@ async def hf_model_if_cache(
         # A rendered chat template already contains its special tokens (such
         # as BOS); adding them again would duplicate them. Only the raw
         # fallback prompt relies on the tokenizer to add them.
-        #
-        # truncation=True alone only truncates to tokenizer.model_max_length,
-        # which is a huge sentinel (not a real limit) when unset -- so an
-        # explicit max_length is required to actually cap an oversized
-        # prompt before it reaches generate()'s forward pass.
         input_ids = hf_tokenizer(
             input_prompt,
             return_tensors="pt",
             padding=True,
-            truncation=True,
             add_special_tokens=not templated,
-            max_length=_resolve_tokenizer_max_length(hf_tokenizer, hf_model),
         )
+        # No truncation here, unlike hf_embed()'s single vectorized passage:
+        # silently dropping part of a chat prompt changes what the model is
+        # actually answering. Raise instead, before generate()'s forward
+        # pass would otherwise crash on the overflow -- the same "shorten
+        # the input or use a model with a larger context window" guidance
+        # OpenAI/Anthropic/Bedrock already give for a provider-side
+        # context_length_exceeded.
+        prompt_token_count = len(input_ids["input_ids"][0])
+        resolved_max_length = _resolve_tokenizer_max_length(hf_tokenizer, hf_model)
+        if (
+            resolved_max_length is not None
+            and prompt_token_count + max_new_tokens > resolved_max_length
+        ):
+            raise ValueError(
+                f"Prompt ({prompt_token_count} tokens) plus max_new_tokens "
+                f"({max_new_tokens}) exceeds this model's context limit "
+                f"({resolved_max_length} tokens). Shorten the prompt or "
+                f"lower max_new_tokens/max_tokens."
+            )
         # Move to wherever the model actually is, rather than assuming CUDA.
         # hf_model is loaded with device_map="auto" (see initialize_hf_model),
         # so hf_model.device already reflects accelerate's placement.
