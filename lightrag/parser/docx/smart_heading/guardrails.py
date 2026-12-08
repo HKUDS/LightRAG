@@ -527,12 +527,17 @@ _DOCUMENT_DATE_CN = re.compile(
 )
 _DOCUMENT_DATE_AR = re.compile(r"^\d{2,4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日$")
 _DOCUMENT_DATE_SEP = re.compile(r"^\d{4}([./\-])\d{1,2}\1\d{1,2}$")
+#: Korean dates: 2026년 12월 8일, and the dotted form Korean official
+#: documents write (행정업무의 운영 및 혁신에 관한 규정 시행규칙 제2조):
+#: 2026. 12. 8. with a space after each dot and a dot after the day.
+_DOCUMENT_DATE_KO = re.compile(r"^\d{4}\s*년\s*\d{1,2}\s*월\s*\d{1,2}\s*일$")
+_DOCUMENT_DATE_KO_DOTTED = re.compile(r"^\d{4}\.\s*\d{1,2}\.\s*\d{1,2}\.?$")
 
 
 def is_document_date(text: str) -> bool:
     """True when the WHOLE line is a 成文日期 (a bare document date), e.g.
-    ``二○○九年七月六日``, ``2009年7月6日``, ``2026.7.31``, ``2026/7/31`` or
-    ``2026-7-31``.
+    ``二○○九年七月六日``, ``2009年7月6日``, ``2026.7.31``, ``2026/7/31``,
+    ``2026-7-31``, or Korean ``2026년 12월 8일`` / ``2026. 12. 8.``.
 
     A line that merely CONTAINS a date (第十六条…自2009年7月1日起施行。) is NOT a
     document date — the ``^…$`` anchors demand the date be the entire line.
@@ -546,6 +551,8 @@ def is_document_date(text: str) -> bool:
         _DOCUMENT_DATE_CN.match(s)
         or _DOCUMENT_DATE_AR.match(s)
         or _DOCUMENT_DATE_SEP.match(s)
+        or _DOCUMENT_DATE_KO.match(s)
+        or _DOCUMENT_DATE_KO_DOTTED.match(s)
     )
 
 
