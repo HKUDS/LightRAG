@@ -68,6 +68,12 @@ lightrag documents failed --page-size 50
 lightrag documents types
 ```
 
+The query text options `--response-type`, `--user-prompt`, `--hl-keyword` and
+`--ll-keyword` (and the matching `LightRAGClient.query()` / `retrieve()`
+arguments) must contain a non-whitespace character and are sent verbatim,
+including any surrounding whitespace, so a client call hits the same answer
+cache entries as the identical REST request.
+
 ### Compact views and `--full`
 
 `status`, `pipeline`, `documents status` and `documents failed` print a compact view by default and the server's raw response with `--full`:
