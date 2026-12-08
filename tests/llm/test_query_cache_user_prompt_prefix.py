@@ -800,3 +800,37 @@ async def test_a_request_outside_the_answer_cache_does_not_read_the_corpus_versi
 
     assert corpus.reads == []
     assert _answer_cache_keys(cache) == []
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "runner,param", [(_run_naive, _naive_param), (_run_kg, _kg_param)]
+)
+@pytest.mark.parametrize("placeholder", ["context_data", "content_data"])
+async def test_custom_template_renders_context_under_either_placeholder(
+    runner, param, placeholder, stub_query_context
+):
+    template = "Ctx[{" + placeholder + "}] Type[{response_type}] Ask[{user_prompt}]"
+    cfg = _query_global_config(_RecordingModel())
+
+    context = (
+        await runner(
+            param(only_need_context=True),
+            cfg,
+            _FakeKVStorage(),
+            system_prompt=template,
+        )
+    ).content
+    result = await runner(
+        param(user_prompt=USER_PROMPT, only_need_prompt=True),
+        cfg,
+        _FakeKVStorage(),
+        system_prompt=template,
+    )
+
+    assert context
+    assert result.content == (
+        f"Ctx[{context}] Type[Multiple Paragraphs] Ask[\n\n{USER_PROMPT}]"
+        f"\n\n---User Query---\n\n{QUERY}"
+    )
