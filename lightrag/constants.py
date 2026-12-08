@@ -176,12 +176,15 @@ MIN_CHUNK_TOKEN_SIZE = 64
 # blocks for reference headings; a positive value restricts detection to the
 # last N content blocks as a safety window.
 # DEFAULT_P_REFERENCES_HEADINGS: heading prefixes that mark a reference
-# section — English words matched case-insensitively at a word boundary,
-# the Chinese "参考文献" matched as a plain prefix.  Both are tunable via env
-# (CHUNK_P_REFERENCES_TAIL_N / CHUNK_P_REFERENCES_HEADINGS, the latter
-# pipe-separated) read live by the chunker at run time.
+# section, matched after any leading numbering label ("7.", "第七章").  The
+# rules are in paragraph_semantic._is_reference_heading: English words match
+# case-insensitively at a word boundary; the CJK "参考文献" / "참고문헌" match
+# ignoring spaces (titles are often letter-spaced: "참 고 문 헌") and may only
+# be followed by punctuation or a list word ("参考文献列表"), so a section
+# about references ("参考文献格式") is kept.  Both are tunable via env (CHUNK_P_REFERENCES_TAIL_N / CHUNK_P_REFERENCES_HEADINGS, the
+# latter pipe-separated) read live by the chunker at run time.
 DEFAULT_P_REFERENCES_TAIL_N = 0
-DEFAULT_P_REFERENCES_HEADINGS = ("References", "Bibliography", "参考文献")
+DEFAULT_P_REFERENCES_HEADINGS = ("References", "Bibliography", "参考文献", "참고문헌")
 
 # Decompression budget for the native DOCX engine. A .docx is a ZIP, so the
 # bytes it costs to parse are its UNCOMPRESSED size, which no other control on

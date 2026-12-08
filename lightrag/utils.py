@@ -6830,6 +6830,22 @@ def remove_spaces_next_to_chinese(text: str, *, multiline: bool = False) -> str:
     )
 
 
+def replace_araea_with_middle_dot(text: str) -> str:
+    """Write the Korean interpunct ``ㆍ`` (U+318D) as ``·`` (U+00B7).
+
+    Korean statutes and official documents separate the words of a name with
+    the letter ``ㆍ`` (HANGUL LETTER ARAEA) instead of the middle dot
+    (``남녀고용평등과 일ㆍ가정 양립 지원에 관한 법률``). An LLM copies it in
+    some chunks and writes ``·`` in others, which gave one entity two names.
+
+    This is a rule of :func:`normalize_extracted_info`, which runs it itself.
+    It makes a name shorter in bytes (3 to 2), so a caller that cuts a name to
+    a byte limit runs it on the cut name, after
+    :func:`remove_spaces_next_to_chinese`.
+    """
+    return text.replace("\u318d", "\u00b7")
+
+
 def sanitize_and_normalize_extracted_text(
     input_text: str,
     remove_inner_quotes=False,
@@ -6877,9 +6893,10 @@ def normalize_entity_name(input_text: str, *, final_space_pass: bool = True) -> 
     """Normalize an entity identifier using the extraction naming contract.
 
     A caller that caps the identifier's length must pass
-    ``final_space_pass=False`` and run :func:`remove_spaces_next_to_chinese`
-    on the capped result, as the extraction parsers in ``lightrag.operate`` do
-    (see :func:`normalize_extracted_info`).
+    ``final_space_pass=False`` and run :func:`remove_spaces_next_to_chinese`,
+    then :func:`replace_araea_with_middle_dot`, on the capped result, as the
+    extraction parsers in ``lightrag.operate`` do (see
+    :func:`normalize_extracted_info`).
     """
     return sanitize_and_normalize_extracted_text(
         input_text, remove_inner_quotes=True, final_space_pass=final_space_pass
@@ -6922,6 +6939,9 @@ def normalize_extracted_info(
         - Last, in a single-line value: remove the spaces this leaves between
           Chinese characters and between Chinese and Latin text
           (``Apple "苹果"`` gives ``Apple苹果``, as ``Apple 苹果`` does)
+        - After that, in a single-line value: write the Korean interpunct
+          ``ㆍ`` as ``·`` (``일ㆍ가정`` gives ``일·가정``); see
+          :func:`replace_araea_with_middle_dot`
 
     Args:
         name: Entity name to normalize
@@ -6931,12 +6951,14 @@ def normalize_extracted_info(
             contains no corresponding quote characters.
         multiline: whether the value is free text whose line breaks are
             kept (descriptions) or a single-line value (the default).
-        final_space_pass: ``False`` leaves out the last rule above (the
-            second run of the space rules). A caller that cuts the value to a
-            length limit passes ``False`` and runs
-            :func:`remove_spaces_next_to_chinese` on the cut value: the pass
-            shortens a value, so running it before the cut lets two spellings
-            that used to be cut to the same key be cut to different ones.
+        final_space_pass: ``False`` leaves out the last two rules above (the
+            second run of the space rules and the interpunct rule). A caller
+            that cuts the value to a length limit passes ``False`` and runs
+            :func:`remove_spaces_next_to_chinese`, then
+            :func:`replace_araea_with_middle_dot`, on the cut value: both can
+            make a value shorter (the interpunct rule in bytes), so running
+            them before the cut lets two spellings that used to be cut to the
+            same key be cut to different ones.
 
     Returns:
         Normalized entity name
@@ -7084,6 +7106,15 @@ def normalize_extracted_info(
     # (final_space_pass=False), so the merge-only rule holds for the cut key.
     if final_space_pass and removed_inner_quotes and not multiline:
         name = remove_spaces_next_to_chinese(name)
+
+    # The interpunct rule runs last for the same reason: it is a function of
+    # the previous result, so it only merges names. It makes a name shorter in
+    # bytes, so a caller that cuts the value to a byte limit runs it after the
+    # cut instead (final_space_pass=False). Unlike the pass above it does not
+    # wait for a removed quote: the letter comes from the source text, so every
+    # identifier (remove_inner_quotes) gets it.
+    if final_space_pass and remove_inner_quotes and not multiline:
+        name = replace_araea_with_middle_dot(name)
 
     return name
 

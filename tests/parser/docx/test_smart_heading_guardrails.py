@@ -94,31 +94,6 @@ def test_ends_with_sentence_period_spares_abbreviation(monkeypatch) -> None:
     assert nlp.ends_with_sentence_period(text) is False
 
 
-# ---------------------------------------------------------------------------
-# strong-body: a numbering label must not read as a sentence break (I2 bug)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "text,expected",
-    [
-        ("3.1.1 桌面及办公设备运维服务", "桌面及办公设备运维服务"),
-        ("3.1.1桌面及办公设备运维服务", "桌面及办公设备运维服务"),  # no space
-        ("2.4.5 系统安全与容灾", "系统安全与容灾"),
-        ("1. 概述", "概述"),
-        ("第3章 项目背景", "项目背景"),
-        ("（一）建设目标", "建设目标"),
-        ("没有编号的标题", "没有编号的标题"),  # no numbering → no-op
-        ("第二章 \xa0列入条件和管理措施", "列入条件和管理措施"),  # NBSP separator
-        ("第3章　项目背景", "项目背景"),  # full-width space separator
-    ],
-)
-def test_strip_leading_numbering(text: str, expected: str) -> None:
-    from lightrag.parser.docx.smart_heading.guardrails import _strip_leading_numbering
-
-    assert _strip_leading_numbering(text) == expected
-
-
 @pytest.mark.parametrize(
     "text,expected",
     [
@@ -130,6 +105,10 @@ def test_strip_leading_numbering(text: str, expected: str) -> None:
         ("第一阶段已经完成。” 下一阶段继续推进", True),
         ("Version 2.0 design overview", False),
         ("项目范围：", False),
+        # a typed Hangul letter label is a label, not a one-word sentence
+        ("나. 해외 주요 사례", False),
+        ("ㄴ. 해외 주요 사례", False),
+        ("나. 접수를 마쳤다. 다음 단계로 넘어간다", True),
     ],
 )
 def test_explicit_internal_sentence_boundary(text: str, expected: bool) -> None:
@@ -342,11 +321,13 @@ def _p(text: str, size: float = 10.5) -> ParagraphRecord:
     return ParagraphRecord(kind="para", text=text, font_size_pt=size)
 
 
-def test_toc_third_channel_detects_plain_numbered_run() -> None:
+@pytest.mark.parametrize("title", ["目  次", "목  차", "차  례"])
+def test_toc_third_channel_detects_plain_numbered_run(title: str) -> None:
     """Fix-proof (GB/T shape): a leaderless numbered run under 目次, every entry
-    duplicated later in the body, is removed; the 目次 title itself stays."""
+    duplicated later in the body, is removed; the 目次 title itself stays.
+    The Korean titles 목차 and 차례 anchor the run the same way."""
     records = [
-        _p("目  次", 16.0),
+        _p(title, 16.0),
         _p("1 范围"),
         _p("2 规范性引用文件"),
         _p("3 术语和定义"),

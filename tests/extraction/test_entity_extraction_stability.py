@@ -1624,20 +1624,46 @@ def test_truncate_section_context_keeps_first_and_last_when_over_budget():
     assert len(tok.encode(out)) <= budget
 
 
+def _char_tokenizer():
+    return Tokenizer("dummy", DummyTokenizer())
+
+
+def _o200k_tokenizer():
+    from lightrag.utils import TiktokenTokenizer
+
+    return TiktokenTokenizer(model_name="gpt-4o-mini")
+
+
 @pytest.mark.offline
-def test_truncate_section_context_hard_caps_dense_short_path():
+@pytest.mark.parametrize(
+    ("make_tokenizer", "level", "budget", "expected"),
+    [
+        (_char_tokenizer, "A" * 50, 10, "A" * 9 + "…"),
+        # The 13-token prefix ends inside the compass emoji; the partial
+        # character must be dropped, not decoded to U+FFFD.
+        (
+            _o200k_tokenizer,
+            "汤温为 80°C，温度曲线以 🧭 标出拐点。",
+            14,
+            "汤温为 80°C，温度曲线以…",
+        ),
+    ],
+    ids=["char", "byte-level-bpe"],
+)
+def test_truncate_section_context_hard_caps_dense_short_path(
+    make_tokenizer, level, budget, expected
+):
     """A 1-/2-level path that is itself over budget must still be capped
-    (not bypassed) — guards token-dense / byte-level tokenizers."""
+    (not bypassed) — guards token-dense / byte-level tokenizers — and the
+    capped text stays on a character boundary."""
     from lightrag.chunk_schema import HEADING_BREADCRUMB_SEP
     from lightrag.operate import _truncate_section_context
 
-    tok = Tokenizer("dummy", DummyTokenizer())
-    path = HEADING_BREADCRUMB_SEP.join(["A" * 50, "B" * 50])  # 103 chars/tokens
-    budget = 10
+    tok = make_tokenizer()
+    path = HEADING_BREADCRUMB_SEP.join([level, "B" * 50])
 
     out = _truncate_section_context(path, tok, budget)
-    assert out != path
-    assert out.endswith("…")
+    assert out == expected
     assert len(tok.encode(out)) <= budget
 
 

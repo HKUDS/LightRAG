@@ -70,6 +70,14 @@ SAFE = [
 # rule, so it keeps two wiring cases: a control character, and the surrogate
 # that surrogateescape decoding produces.
 UNSAFE_WIRING = [p for p in UNSAFE if p.id in ("nul", "lone-surrogate")]
+# The text models validate ``file_source`` after pydantic's own ``str`` check,
+# and that check already refuses a lone surrogate (``string_unicode``), so only
+# the control character reaches the shared rule there. The upload path has no
+# such check and keeps both cases.
+TEXT_WIRING = [
+    pytest.param("a\x00b.txt", "U+0000", id="nul"),
+    pytest.param("a\ud800b.txt", "string_unicode", id="lone-surrogate"),
+]
 SAFE_WIRING = ["报告 2026.docx"]
 
 
@@ -88,12 +96,13 @@ class TestCharacterRule:
 class TestTextEndpointRequests:
     """The one place /documents/text and /documents/texts both pass through."""
 
-    @pytest.mark.parametrize("value, code", UNSAFE_WIRING)
-    def test_text_request_rejects_unsafe_file_source(self, value, code):
+    @pytest.mark.parametrize("value, marker", TEXT_WIRING)
+    def test_text_request_rejects_unsafe_file_source(self, value, marker):
         with pytest.raises(ValidationError) as excinfo:
             InsertTextRequest(text="hello", file_source=value)
 
-        assert code in str(excinfo.value)
+        assert excinfo.value.errors()[0]["loc"] == ("file_source",)
+        assert marker in str(excinfo.value)
 
     def test_texts_request_rejects_an_offender_in_any_position(self):
         with pytest.raises(ValidationError, match=r"U\+000B"):
@@ -108,10 +117,59 @@ class TestTextEndpointRequests:
 
         assert request.file_source == normalize_file_path(value)
 
+    @pytest.mark.parametrize(
+        "model, payload",
+        [
+            pytest.param(
+                InsertTextRequest,
+                {"text": "hello", "file_source": 5},
+                id="text-int",
+            ),
+            pytest.param(
+                InsertTextsRequest,
+                {"texts": ["a"], "file_sources": 5},
+                id="texts-int",
+            ),
+            pytest.param(
+                InsertTextsRequest,
+                {"texts": ["a"], "file_sources": [5]},
+                id="texts-int-entry",
+            ),
+            pytest.param(
+                InsertTextsRequest,
+                {"texts": ["a", "b", "c"], "file_sources": "xyz"},
+                id="texts-bare-string",
+            ),
+            pytest.param(
+                InsertTextsRequest,
+                {"texts": ["a"], "file_sources": [None]},
+                id="texts-null-entry",
+            ),
+        ],
+    )
+    def test_non_string_file_source_is_a_validation_error(self, model, payload):
+        """A wrong type must fail validation (HTTP 422), not reach the checks.
+
+        A ``TypeError`` from the source checks would surface as a 500, and a
+        bare string or a ``None`` entry would be accepted outright.
+        """
+        with pytest.raises(ValidationError) as excinfo:
+            model.model_validate(payload)
+
+        assert {error["loc"][0] for error in excinfo.value.errors()} <= {
+            "file_source",
+            "file_sources",
+        }
+
+    def test_whitespace_in_file_sources_is_still_trimmed(self):
+        request = InsertTextsRequest(texts=["a", "b"], file_sources=[" a.md ", "b.md"])
+
+        assert request.file_sources == ["a.md", "b.md"]
+
     def test_absent_file_source_still_accepted(self):
         """An omitted field keeps its default and is not rejected.
 
-        Pydantic skips a ``mode="before"`` validator for a field that was never
+        Pydantic skips a field validator for a field that was never
         supplied, so the default ``None`` reaches the endpoint unchanged -- which
         is where ``is_valid_file_source`` turns it into the existing 400.
         """

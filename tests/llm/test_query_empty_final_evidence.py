@@ -1,4 +1,8 @@
-"""Final filtering must use the same no-results path as an empty search."""
+"""Queries through the real final-evidence stages (rerank filter, token budget).
+
+Final filtering must use the same no-results path as an empty search, and a
+cached answer must cite the reference list returned with it.
+"""
 
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -167,3 +171,41 @@ async def test_retained_chunks_still_generate_answers(query_setup, mode):
     assert len(result["data"]["chunks"]) == 1
     assert result["llm_response"]["llm_generated"] is True
     model.assert_awaited_once()
+
+
+@pytest.mark.parametrize("mode", ["naive", "mix"])
+async def test_cached_answer_matches_reranked_evidence(query_setup, mode):
+    # test_retained_chunks_still_generate_answers covers a fresh answer.
+    # Repeated queries here exercise cache hits against the current references.
+    rag, search, model, cache, reranker = query_setup
+    second = {
+        "id": "chunk-2",
+        "chunk_id": "chunk-2",
+        "content": "Different evidence.",
+        "file_path": "second.md",
+    }
+    search["vector_chunks"].append(second)
+    search["chunk_tracking"]["chunk-2"] = {"source": "C", "frequency": 1, "order": 2}
+    rag.chunks_vdb.query.return_value = search["vector_chunks"]
+    rows = {}
+    cache.get_by_id.side_effect = rows.get
+    cache.upsert.side_effect = rows.update
+    model.side_effect = ["Original finding [1].", "Different finding [1]."]
+
+    for order, first_source, answer in [
+        ((0, 1), "source.md", "Original finding [1]."),
+        ((1, 0), "second.md", "Different finding [1]."),
+        ((1, 0), "second.md", "Different finding [1]."),
+    ]:
+        reranker.return_value = [
+            {"index": index, "relevance_score": score}
+            for index, score in zip(order, (0.9, 0.8))
+        ]
+        result = await _query(rag, mode, enable_rerank=True, max_total_tokens=4096)
+        assert result["data"]["references"][0] == {
+            "reference_id": "1",
+            "file_path": first_source,
+        }
+        assert result["llm_response"]["content"] == answer
+
+    assert model.await_count == 2

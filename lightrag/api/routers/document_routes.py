@@ -886,9 +886,9 @@ class InsertTextRequest(BaseModel):
             raise ValueError("text cannot be empty or whitespace-only")
         return stripped
 
-    @field_validator("file_source", mode="before")
+    @field_validator("file_source", mode="after")
     @classmethod
-    def normalize_source_before(cls, file_source: Optional[str]) -> str:
+    def normalize_source_after(cls, file_source: Optional[str]) -> str:
         # Reject before normalizing: `normalize_file_path` is also used on read
         # paths (building document listings from stored values), so it must stay
         # non-raising -- a document already holding a bad source has to remain
@@ -943,15 +943,15 @@ class InsertTextsRequest(BaseModel):
             raise ValueError("texts cannot contain empty or whitespace-only entries")
         return stripped
 
-    @field_validator("file_sources", mode="before")
+    @field_validator("file_sources", mode="after")
     @classmethod
-    def normalize_sources_before(
+    def normalize_sources_after(
         cls, file_sources: Optional[list[str]]
     ) -> Optional[list[str]]:
         if file_sources is None:
             return None
 
-        # See TextRequest.normalize_source_before for why the rejection is here
+        # See InsertTextRequest.normalize_source_after for why the rejection is here
         # and not inside normalize_file_path.
         for file_source in file_sources:
             reject_unsafe_document_source(file_source)

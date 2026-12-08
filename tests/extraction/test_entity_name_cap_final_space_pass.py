@@ -9,6 +9,9 @@ with ``p = "A" * 255``, ``p + " B"`` and ``p + ' "苹果"'`` were both stored as
 stored node with only one of its records and dropped the facts of the other.
 The parsers now cap first and run the pass on the capped key.
 
+The interpunct rule (``ㆍ`` to ``·``) makes a name shorter in bytes, so the
+parsers run it after the cap as well, behind the second pass.
+
 The merge-only rule is in "Entity name normalization changes",
 docs/design/PurgeRecoveryContract.md.
 """
@@ -52,9 +55,9 @@ def _stored_key(raw: str) -> str:
     )
 
 
-async def _text_path(entities=(), relations=()):
+async def _text_path(entities=(), relations=(), description="A company."):
     records = [
-        f"entity<|#|>{name}<|#|>organization<|#|>A company." for name in entities
+        f"entity<|#|>{name}<|#|>organization<|#|>{description}" for name in entities
     ]
     records += [
         f"relation<|#|>{source}<|#|>{target}<|#|>supplies<|#|>One supplies the other."
@@ -65,10 +68,10 @@ async def _text_path(entities=(), relations=()):
     )
 
 
-async def _json_path(entities=(), relations=()):
+async def _json_path(entities=(), relations=(), description="A company."):
     payload = {
         "entities": [
-            {"name": name, "type": "organization", "description": "A company."}
+            {"name": name, "type": "organization", "description": description}
             for name in entities
         ],
         "relationships": [
@@ -106,10 +109,34 @@ async def test_spellings_cut_to_one_key_still_share_it(parse):
 
 @pytest.mark.asyncio
 @_PATHS
-async def test_a_name_within_the_cap_still_gets_the_second_pass(parse):
-    nodes, _edges = await parse(entities=['Apple "苹果"', "Apple 苹果"])
+@pytest.mark.parametrize(
+    "spellings, name",
+    [
+        (['Apple "苹果"', "Apple 苹果"], "Apple苹果"),
+        (
+            [
+                "남녀고용평등과 일ㆍ가정 양립 지원에 관한 법률",
+                "남녀고용평등과 일·가정 양립 지원에 관한 법률",
+            ],
+            "남녀고용평등과 일·가정 양립 지원에 관한 법률",
+        ),
+    ],
+    ids=["quotes", "middle_dots"],
+)
+async def test_a_name_within_the_cap_still_gets_the_final_passes(
+    parse, spellings, name
+):
+    # A description is not an identifier: it keeps the letter.
+    description = "일ㆍ가정 양립을 지원한다."
 
-    assert list(nodes) == ["Apple苹果"]
+    nodes, _edges = await parse(entities=spellings, description=description)
+
+    assert list(nodes) == [name]
+    # Every spelling's record landed there: the JSON parser skips a record
+    # that raises, which would leave the same key behind.
+    assert [record["description"] for record in nodes[name]] == [description] * len(
+        spellings
+    )
 
 
 @pytest.mark.asyncio
@@ -131,7 +158,7 @@ _PREFIXES = [
     ),
     *("苹" * n for n in range(167, 172)),
 ]
-_TAIL_PIECES = ["A", "苹", " ", '"', "“"]
+_TAIL_PIECES = ["A", "苹", " ", '"', "“", "ㆍ"]
 
 
 def test_the_capped_key_only_merges_names():

@@ -80,7 +80,13 @@ def test_cli_version_matches_core_version():
     from lightrag._version import __version__ as core_version
 
     assert lightrag_cli.__version__ == core_version
-    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    checkout = Path(__file__).resolve().parents[2]
+    # The tests must exercise this checkout's lightrag_cli, not the one an
+    # editable install in a shared venv points at (pytest `pythonpath`).
+    assert (
+        Path(lightrag_cli.__file__).resolve().is_relative_to(checkout / "lightrag-cli")
+    )
+    pyproject = checkout / "pyproject.toml"
     dependencies = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"][
         "dependencies"
     ]

@@ -397,13 +397,16 @@ async def test_blank_numeric_settings_fall_back_to_their_defaults(
     blank one raised ValueError: three of them while the evaluator was built,
     EVAL_MAX_CONCURRENT when the run started. The tests above bypass
     ``__init__`` and stub ``generate_rag_response``, so only this one reads
-    all four.
+    all four. A blank judge model selects the default judge, sent with the
+    reasoning_effort it needs to accept RAGAS's temperature.
     """
     for key in (
         "EVAL_LLM_MAX_RETRIES",
         "EVAL_LLM_TIMEOUT",
         "EVAL_QUERY_TOP_K",
         "EVAL_MAX_CONCURRENT",
+        "EVAL_LLM_MODEL",
+        "EVAL_LLM_REASONING_EFFORT",
     ):
         monkeypatch.setenv(key, "")
     monkeypatch.setenv("EVAL_LLM_BINDING_API_KEY", "test-key")
@@ -454,8 +457,55 @@ async def test_blank_numeric_settings_fall_back_to_their_defaults(
     summary = await evaluator.run()
 
     assert (llm_kwargs["max_retries"], llm_kwargs["request_timeout"]) == (5, 180)
+    assert (llm_kwargs["model"], llm_kwargs["reasoning_effort"]) == (
+        "gpt-6-luna",
+        "none",
+    )
     assert [payload["top_k"] for payload in query_payloads] == [10]
     assert summary["benchmark_stats"]["successful_tests"] == 1
+
+
+@pytest.mark.parametrize(
+    ("model", "effort", "expected"),
+    [
+        # Another model may not accept reasoning_effort: nothing is sent.
+        ("gpt-6-sol", None, ("gpt-6-sol", None)),
+        ("gpt-6-sol", "none", ("gpt-6-sol", "none")),
+        # An explicit effort replaces the default model's "none".
+        (None, "low", ("gpt-6-luna", "low")),
+    ],
+)
+def test_judge_reasoning_effort_follows_the_selected_model(
+    tmp_path, monkeypatch, model, effort, expected
+):
+    for key, value in (
+        ("EVAL_LLM_MODEL", model),
+        ("EVAL_LLM_REASONING_EFFORT", effort),
+    ):
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, value)
+    monkeypatch.setenv("EVAL_LLM_BINDING_API_KEY", "test-key")
+    llm_kwargs = {}
+    monkeypatch.setattr(module, "RAGAS_AVAILABLE", True)
+    monkeypatch.setattr(
+        module, "ChatOpenAI", lambda **kwargs: llm_kwargs.update(kwargs), raising=False
+    )
+    monkeypatch.setattr(
+        module, "OpenAIEmbeddings", lambda **kwargs: None, raising=False
+    )
+    monkeypatch.setattr(module, "LangchainLLMWrapper", lambda **kwargs: None)
+    monkeypatch.setattr(module, "__file__", str(tmp_path / "eval_rag_quality.py"))
+    dataset_path = tmp_path / "dataset.json"
+    dataset_path.write_text(
+        json.dumps({"test_cases": [{"question": "q", "ground_truth": "gt"}]}),
+        encoding="utf-8",
+    )
+
+    RAGEvaluator(test_dataset_path=dataset_path, rag_api_url="http://lightrag.test")
+
+    assert (llm_kwargs["model"], llm_kwargs.get("reasoning_effort")) == expected
 
 
 async def test_run_rejects_a_non_positive_eval_max_concurrent(monkeypatch):

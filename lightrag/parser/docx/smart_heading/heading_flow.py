@@ -2815,6 +2815,22 @@ def _shift_subtree_unlocked(
 _DOTTED_PARENT_KEYS = (CN_CLAUSE, EN_CLAUSE)
 
 
+def _counts_from_one(decisions: list[HeadingDecision], family: list[int]) -> bool:
+    """Whether the outermost headings of a dotted ``family`` (positions)
+    are a list of their own: at least two of them, sharing one prefix and
+    counting 1, 2, ... without a gap (1.1, 1.2; not a lone 1.1, nor 1.3
+    and 1.4)."""
+    outer = min(decisions[k].numbering.raw_level or 0 for k in family)
+    keys = [
+        _ordinal_key(decisions[k])
+        for k in family
+        if (decisions[k].numbering.raw_level or 0) == outer
+    ]
+    if len(keys) < 2 or None in keys or len({key[:-1] for key in keys}) != 1:
+        return False
+    return [key[-1] for key in keys] == list(range(1, len(keys) + 1))
+
+
 def nest_dotted_under_clauses(
     decisions: list[HeadingDecision], *, warnings: dict | None = None
 ) -> None:
@@ -2826,10 +2842,13 @@ def nest_dotted_under_clauses(
     that backfill did absorb is flattened onto its children when the outline
     anchor pins it at level 1. The numbering heading is the parent only on
     ordinal evidence: at least two headings of one series whose scope holds
-    dotted headings, every such heading repeating its parent's number. One
-    foreign leading number refutes the whole series; so does a dotted
-    heading outside every scope (in front of the first parent, or after a
-    heading that closed one), and a series whose numbers do not rise.
+    dotted headings, every such heading repeating its parent's number. A
+    single such scope (a document with one ``1.`` or one Article 1) counts
+    only when its outermost dotted headings are a list of their own, at
+    least two counting from 1 (1.1, 1.2). One foreign leading number
+    refutes the whole series; so does a dotted heading outside every scope
+    (in front of the first parent, or after a heading that closed one), and
+    a series whose numbers do not rise.
 
     The parent stays where the earlier passes put it, so its place under a
     chapter or an unnumbered outlined heading is untouched; only the dotted
@@ -2920,7 +2939,12 @@ def nest_dotted_under_clauses(
         # heading that closed its parent. The dotted family is then the
         # outer structure, or another one altogether.
         claimed = {k for _start, family, _end in scopes for k in family}
-        if len(scopes) < 2 or dotted - claimed:
+        if not scopes or dotted - claimed:
+            continue
+        # One scope is one match of a parent's number, which a coincidence
+        # also produces: it counts only when its family is a list in its
+        # own right.
+        if len(scopes) == 1 and not _counts_from_one(decisions, scopes[0][1]):
             continue
         # A pinned heading cannot move, and moving the dotted family past
         # it, in front of it or around it, would re-parent one of the two.
@@ -3086,6 +3110,95 @@ def nest_numbered_under_parent(
             continue
         _shift_subtree_unlocked(decisions, i, d.level, parent.level + 1 - d.level)
         d.note("nest_under_parent")
+
+
+def nest_family_under_outlined_parent(
+    decisions: list[HeadingDecision], *, warnings: dict | None = None
+) -> None:
+    """Move a numbered family below the unnumbered outlined heading that
+    encloses it, in place.
+
+    An unnumbered heading never enters the numbering skeleton, so the size
+    bands can put a same-size numbered family beside it. The heading's scope
+    ends at the next heading whose PHYSICAL outline is as shallow or shallower
+    (a deeper outline is nested inside it), and the family is the contiguous
+    run of numbered headings directly after it. The run must reach the scope
+    end: an unnumbered heading in between makes the enclosure ambiguous and
+    leaves the family where it is.
+
+    The whole run moves by one delta so its shallowest member lands at
+    ``parent.level + 1``, preserving the run's internal relative levels. The
+    move is declined outright when any member is set in a larger font than
+    the heading (size evidence against the enclosure), when any member is
+    outline-pinned (its own physical outline or its series' anchor, which
+    cannot follow the shift), and when it would push a heading past level 9
+    into the clamp demotion.
+
+    Runs after the clause/numbered nesting passes so the family they shaped
+    moves as one; no later hierarchy pass reacts to the change (only the
+    level-9 clamp follows, guarded above).
+    """
+    for p, parent in enumerate(decisions):
+        if (
+            not parent.is_heading
+            or parent.is_title_block
+            or parent.level is None
+            or parent.numbering is not None
+            or parent.outline_level is None
+        ):
+            continue
+
+        end = len(decisions)
+        for k in range(p + 1, len(decisions)):
+            d = decisions[k]
+            if not d.is_heading or d.is_title_block:
+                continue
+            if d.outline_level is not None and d.outline_level <= parent.outline_level:
+                end = k
+                break
+
+        family: list[int] = []
+        stop = end
+        for k in range(p + 1, end):
+            d = decisions[k]
+            if not d.is_heading or d.is_title_block:
+                continue
+            if d.numbering is None:
+                stop = k
+                break
+            family.append(k)
+        # An unnumbered heading before the scope closes interrupts the run:
+        # whether the family belongs to it is not decidable here.
+        if not family or stop != end:
+            continue
+
+        levels = [decisions[k].level for k in family]
+        if any(level is None for level in levels):
+            continue
+        delta = parent.level + 1 - min(levels)
+        if delta <= 0:
+            continue
+        parent_size = parent.font_size_pt
+        if any(
+            decisions[k].outline_level is not None
+            or decisions[k].outline_anchored
+            or (decisions[k].level or 0) + delta > 9
+            or (
+                parent_size is not None
+                and decisions[k].font_size_pt is not None
+                and decisions[k].font_size_pt > parent_size
+            )
+            for k in family
+        ):
+            continue
+
+        for k in family:
+            decisions[k].level += delta
+            decisions[k].note("nest_under_outlined_parent")
+        if warnings is not None:
+            warnings["smart_nest_under_outlined_parent"] = warnings.get(
+                "smart_nest_under_outlined_parent", 0
+            ) + len(family)
 
 
 def close_unnumbered_level_gaps(
@@ -3794,6 +3907,7 @@ def run_smart_heading(
         # before clamp.
         nest_dotted_under_clauses(ds, warnings=warnings)
         nest_numbered_under_parent(ds, warnings=warnings)
+        nest_family_under_outlined_parent(ds, warnings=warnings)
         clamp_deep_levels(ds, warnings=warnings)
 
         sub_audit["headings"] = sum(1 for d in ds if d.is_heading)

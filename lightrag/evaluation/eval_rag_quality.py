@@ -73,6 +73,13 @@ warnings.filterwarnings(
     category=UserWarning,
 )
 
+# Default RAGAS judge model on OpenAI's API. RAGAS sets the judge's temperature
+# to 0.01, which gpt-6-luna accepts only with reasoning disabled, so the default
+# model is sent with reasoning_effort="none" unless EVAL_LLM_REASONING_EFFORT
+# names another effort.
+DEFAULT_EVAL_LLM_MODEL = "gpt-6-luna"
+DEFAULT_EVAL_LLM_REASONING_EFFORT = "none"
+
 # Add parent directory to path
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
@@ -168,8 +175,10 @@ class RAGEvaluator:
                         If None, will try to read from environment or use default
 
         Environment Variables:
-            EVAL_LLM_MODEL: LLM model for evaluation (default: gpt-4o-mini)
-            EVAL_EMBEDDING_MODEL: Embedding model for evaluation (default: text-embedding-3-small)
+            EVAL_LLM_MODEL: LLM model for evaluation (default: gpt-6-luna)
+            EVAL_LLM_REASONING_EFFORT: reasoning_effort sent to the evaluation LLM
+                (default: "none" for gpt-6-luna, not sent for other models)
+            EVAL_EMBEDDING_MODEL: Embedding model for evaluation (default: text-embedding-3-large)
             EVAL_LLM_BINDING_API_KEY: API key for LLM (fallback to OPENAI_API_KEY)
             EVAL_LLM_BINDING_HOST: Custom endpoint URL for LLM (optional)
             EVAL_EMBEDDING_BINDING_API_KEY: API key for embeddings (fallback: EVAL_LLM_BINDING_API_KEY -> OPENAI_API_KEY)
@@ -205,7 +214,12 @@ class RAGEvaluator:
                 "or ensure OPENAI_API_KEY is set."
             )
 
-        eval_model = os.getenv("EVAL_LLM_MODEL", "gpt-4o-mini")
+        eval_model = os.getenv("EVAL_LLM_MODEL") or DEFAULT_EVAL_LLM_MODEL
+        eval_reasoning_effort = os.getenv("EVAL_LLM_REASONING_EFFORT") or (
+            DEFAULT_EVAL_LLM_REASONING_EFFORT
+            if eval_model == DEFAULT_EVAL_LLM_MODEL
+            else None
+        )
         eval_llm_base_url = os.getenv("EVAL_LLM_BINDING_HOST")
 
         # Configure evaluation embeddings (for RAGAS scoring)
@@ -234,6 +248,9 @@ class RAGEvaluator:
             "model": eval_embedding_model,
             "api_key": eval_embedding_api_key,
         }
+
+        if eval_reasoning_effort:
+            llm_kwargs["reasoning_effort"] = eval_reasoning_effort
 
         if eval_llm_base_url:
             llm_kwargs["base_url"] = eval_llm_base_url
@@ -271,6 +288,7 @@ class RAGEvaluator:
 
         # Store configuration values for display
         self.eval_model = eval_model
+        self.eval_reasoning_effort = eval_reasoning_effort
         self.eval_embedding_model = eval_embedding_model
         self.eval_llm_base_url = eval_llm_base_url
         self.eval_embedding_base_url = eval_embedding_base_url
@@ -284,6 +302,8 @@ class RAGEvaluator:
         """Display all evaluation configuration settings"""
         logger.info("Evaluation Models:")
         logger.info("  • LLM Model:            %s", self.eval_model)
+        if self.eval_reasoning_effort:
+            logger.info("  • Reasoning Effort:     %s", self.eval_reasoning_effort)
         logger.info("  • Embedding Model:      %s", self.eval_embedding_model)
 
         # Display LLM endpoint
