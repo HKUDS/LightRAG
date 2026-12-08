@@ -156,7 +156,8 @@ def test_ner_veto_skips_a_number_followed_by_hangul(
     stubbed, so the cases run without models."""
     from lightrag.parser.docx.smart_heading import guardrails, nlp
 
-    monkeypatch.setattr(nlp, "leading_entity_label", lambda _t: "QUANTITY")
+    # DATE, not QUANTITY: a small MultiLevelNum already escapes that one.
+    monkeypatch.setattr(nlp, "leading_entity_label", lambda _t: "DATE")
     monkeypatch.setattr(nlp, "token_following_leading_number", lambda _t: None)
     assert guardrails.numbering_homophone_reason(classify_numbering(text), text) == (
         reason
