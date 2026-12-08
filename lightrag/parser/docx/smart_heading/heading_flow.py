@@ -3088,6 +3088,95 @@ def nest_numbered_under_parent(
         d.note("nest_under_parent")
 
 
+def nest_family_under_outlined_parent(
+    decisions: list[HeadingDecision], *, warnings: dict | None = None
+) -> None:
+    """Move a numbered family below the unnumbered outlined heading that
+    encloses it, in place.
+
+    An unnumbered heading never enters the numbering skeleton, so the size
+    bands can put a same-size numbered family beside it. The heading's scope
+    ends at the next heading whose PHYSICAL outline is as shallow or shallower
+    (a deeper outline is nested inside it), and the family is the contiguous
+    run of numbered headings directly after it. The run must reach the scope
+    end: an unnumbered heading in between makes the enclosure ambiguous and
+    leaves the family where it is.
+
+    The whole run moves by one delta so its shallowest member lands at
+    ``parent.level + 1``, preserving the run's internal relative levels. The
+    move is declined outright when any member is set in a larger font than
+    the heading (size evidence against the enclosure), when any member is
+    outline-pinned (its own physical outline or its series' anchor, which
+    cannot follow the shift), and when it would push a heading past level 9
+    into the clamp demotion.
+
+    Runs after the clause/numbered nesting passes so the family they shaped
+    moves as one; no later hierarchy pass reacts to the change (only the
+    level-9 clamp follows, guarded above).
+    """
+    for p, parent in enumerate(decisions):
+        if (
+            not parent.is_heading
+            or parent.is_title_block
+            or parent.level is None
+            or parent.numbering is not None
+            or parent.outline_level is None
+        ):
+            continue
+
+        end = len(decisions)
+        for k in range(p + 1, len(decisions)):
+            d = decisions[k]
+            if not d.is_heading or d.is_title_block:
+                continue
+            if d.outline_level is not None and d.outline_level <= parent.outline_level:
+                end = k
+                break
+
+        family: list[int] = []
+        stop = end
+        for k in range(p + 1, end):
+            d = decisions[k]
+            if not d.is_heading or d.is_title_block:
+                continue
+            if d.numbering is None:
+                stop = k
+                break
+            family.append(k)
+        # An unnumbered heading before the scope closes interrupts the run:
+        # whether the family belongs to it is not decidable here.
+        if not family or stop != end:
+            continue
+
+        levels = [decisions[k].level for k in family]
+        if any(level is None for level in levels):
+            continue
+        delta = parent.level + 1 - min(levels)
+        if delta <= 0:
+            continue
+        parent_size = parent.font_size_pt
+        if any(
+            decisions[k].outline_level is not None
+            or decisions[k].outline_anchored
+            or (decisions[k].level or 0) + delta > 9
+            or (
+                parent_size is not None
+                and decisions[k].font_size_pt is not None
+                and decisions[k].font_size_pt > parent_size
+            )
+            for k in family
+        ):
+            continue
+
+        for k in family:
+            decisions[k].level += delta
+            decisions[k].note("nest_under_outlined_parent")
+        if warnings is not None:
+            warnings["smart_nest_under_outlined_parent"] = warnings.get(
+                "smart_nest_under_outlined_parent", 0
+            ) + len(family)
+
+
 def close_unnumbered_level_gaps(
     decisions: list[HeadingDecision], *, warnings: dict | None = None
 ) -> None:
@@ -3794,6 +3883,7 @@ def run_smart_heading(
         # before clamp.
         nest_dotted_under_clauses(ds, warnings=warnings)
         nest_numbered_under_parent(ds, warnings=warnings)
+        nest_family_under_outlined_parent(ds, warnings=warnings)
         clamp_deep_levels(ds, warnings=warnings)
 
         sub_audit["headings"] = sum(1 for d in ds if d.is_heading)
