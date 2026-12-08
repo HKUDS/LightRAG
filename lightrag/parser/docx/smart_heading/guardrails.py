@@ -518,21 +518,34 @@ def imprint_closer_reason(text: str) -> str | None:
 
 
 #: A whole-line 成文日期 (document date): CJK-numeral (二○○九年七月六日),
-#: Arabic (2009年7月6日), or separator-style (2026.7.31 / 2026/7/31 /
-#: 2026-7-31; the separator must be consistent within one date). Zero is
-#: written 〇 / ○ (circle) / 零 in practice.
+#: Arabic (2009年7月6日), separator-style (2026.7.31 / 2026/7/31 /
+#: 2026-7-31; the separator must be consistent within one date), or Korean
+#: (2026년 12월 8일 / 2026. 12. 8., optionally followed by the weekday).
+#: Zero is written 〇 / ○ (circle) / 零 in practice.
 _CN_DATE_DIGIT = "〇○零一二三四五六七八九十两廿"
 _DOCUMENT_DATE_CN = re.compile(
     rf"^[{_CN_DATE_DIGIT}]{{2,4}}年[{_CN_DATE_DIGIT}]{{1,3}}月[{_CN_DATE_DIGIT}]{{1,3}}日$"
 )
 _DOCUMENT_DATE_AR = re.compile(r"^\d{2,4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日$")
 _DOCUMENT_DATE_SEP = re.compile(r"^\d{4}([./\-])\d{1,2}\1\d{1,2}$")
+#: Korean dates: 2026년 12월 8일, and the dotted form Korean official
+#: documents write (행정업무의 운영 및 혁신에 관한 규정 시행규칙 제2조):
+#: 2026. 12. 8. with a space after each dot and a dot after the day. Either
+#: may end with the weekday, (화) or 화요일, as Korean date lines often do.
+_KO_WEEKDAY = r"(?:\s*\([월화수목금토일]\)|\s*[월화수목금토일]요일)?"
+_DOCUMENT_DATE_KO = re.compile(
+    rf"^\d{{4}}\s*년\s*\d{{1,2}}\s*월\s*\d{{1,2}}\s*일{_KO_WEEKDAY}$"
+)
+_DOCUMENT_DATE_KO_DOTTED = re.compile(
+    rf"^\d{{4}}\.\s*\d{{1,2}}\.\s*\d{{1,2}}\.?{_KO_WEEKDAY}$"
+)
 
 
 def is_document_date(text: str) -> bool:
     """True when the WHOLE line is a 成文日期 (a bare document date), e.g.
-    ``二○○九年七月六日``, ``2009年7月6日``, ``2026.7.31``, ``2026/7/31`` or
-    ``2026-7-31``.
+    ``二○○九年七月六日``, ``2009年7月6日``, ``2026.7.31``, ``2026/7/31``,
+    ``2026-7-31``, or Korean ``2026년 12월 8일`` / ``2026. 12. 8.`` (also with
+    the weekday: ``2026. 12. 8.(화)``).
 
     A line that merely CONTAINS a date (第十六条…自2009年7月1日起施行。) is NOT a
     document date — the ``^…$`` anchors demand the date be the entire line.
@@ -546,6 +559,8 @@ def is_document_date(text: str) -> bool:
         _DOCUMENT_DATE_CN.match(s)
         or _DOCUMENT_DATE_AR.match(s)
         or _DOCUMENT_DATE_SEP.match(s)
+        or _DOCUMENT_DATE_KO.match(s)
+        or _DOCUMENT_DATE_KO_DOTTED.match(s)
     )
 
 
