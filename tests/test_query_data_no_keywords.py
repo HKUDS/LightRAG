@@ -1,8 +1,9 @@
 """Empty graph keywords can still leave vector evidence in mix mode.
 
 When keyword extraction yields neither high- nor low-level keywords for a
-query of 50+ characters with no chunk store to search, ``kg_query`` returns
-the canned ``fail_response`` without ``raw_data``. ``aquery_data`` answers with
+query of 50+ characters, ``kg_query`` returns the canned ``fail_response``
+without ``raw_data`` unless the mode is ``mix`` and a chunk store is there to
+search. ``aquery_data`` answers with
 ``{"status": "failure", "message": ..., "data": {}}``; ``/query/data`` builds
 ``QueryDataResponse(**result)`` from that dict, so an empty dict turns the
 no-result case into an HTTP 500 (first described in #3727). ``aquery_llm``
@@ -74,6 +75,10 @@ async def test_aquery_data_reports_failure_when_no_keywords_are_extracted(
 ):
     assert len(_VAGUE_QUERY) >= 50
     rag, search = _rag(monkeypatch, keyword_reply)
+    if mode != "mix":
+        # Only mix searches the chunk store; elsewhere one must not open the
+        # search. Mix keeps chunks_vdb=None, the store-less exit.
+        rag.chunks_vdb = SimpleNamespace(query=AsyncMock())
 
     result = await LightRAG.aquery_data(rag, _VAGUE_QUERY, param=QueryParam(mode=mode))
 
@@ -121,7 +126,7 @@ async def test_mix_without_keywords_searches_available_chunks(monkeypatch, has_h
     config["role_llm_funcs"]["query"].assert_not_awaited()
 
 
-# With no chunk store, the data test covers both replies across graph modes.
+# The data test covers both replies across graph modes.
 # Keep the streaming failure shape covered at the LLM entry point too.
 @pytest.mark.parametrize(
     ("mode", "keyword_reply", "stream"), [("mix", _KEYWORD_REPLIES[1], True)]
