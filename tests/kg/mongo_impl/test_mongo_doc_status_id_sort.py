@@ -209,13 +209,15 @@ async def test_paginated_docs_skip_a_row_missing_a_required_field(
     ]
 
     with lightrag_caplog.at_level(logging.ERROR, logger="lightrag"):
-        documents, _ = await storage.get_docs_paginated(
+        documents, total = await storage.get_docs_paginated(
             page_size=50, sort_field="id", sort_direction="asc"
         )
 
     assert [doc_id for doc_id, _ in documents] == [
         f"doc-{index:02}" for index in range(13)
     ]
+    # The total comes from count_documents and still counts the skipped row.
+    assert total == 14
     assert [r.getMessage() for r in lightrag_caplog.records] == [
         "[test] Missing required field for document doc-broken: "
         "DocProcessingStatus.__init__() missing 1 required positional argument: "
