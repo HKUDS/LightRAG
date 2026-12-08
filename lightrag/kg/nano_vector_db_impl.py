@@ -970,6 +970,11 @@ class NanoVectorDBStorage(BaseVectorStorage):
         ``get_vectors_by_ids``, which consult both buffers) or flush first.
         Matches the contract documented for the other buffering backends.
         """
+        # nano-vectordb selects with ``np.argsort(...)[-top_k:]``; for top_k=0
+        # that slice is the whole array, so guard here like the other backends.
+        if top_k <= 0:
+            return []
+
         # Use provided embedding or compute it
         if query_embedding is not None:
             embedding = query_embedding
