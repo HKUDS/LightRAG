@@ -5397,7 +5397,8 @@ async def kg_query(
         if len(query) < 50:
             logger.warning(f"Forced low_level_keywords to origin query: {query}")
             ll_keywords = [query]
-        else:
+        # Mix can still search the chunk store with the original question.
+        elif query_param.mode != "mix" or not chunks_vdb:
             return QueryResult(content=PROMPTS["fail_response"], llm_generated=False)
 
     ll_keywords_str = ", ".join(ll_keywords) if ll_keywords else ""

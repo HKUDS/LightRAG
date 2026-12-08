@@ -1,9 +1,9 @@
-"""aquery_data and aquery_llm must answer "no keywords" with the failure shape.
+"""Empty graph keywords can still leave vector evidence in mix mode.
 
 When keyword extraction yields neither high- nor low-level keywords for a
 query of 50+ characters, ``kg_query`` returns the canned ``fail_response``
-without ``raw_data``. ``aquery_data`` documents "Both high-level and low-level
-keywords are empty" as a failure case answered with
+without ``raw_data`` unless the mode is ``mix`` and a chunk store is there to
+search. ``aquery_data`` answers with
 ``{"status": "failure", "message": ..., "data": {}}``; ``/query/data`` builds
 ``QueryDataResponse(**result)`` from that dict, so an empty dict turns the
 no-result case into an HTTP 500 (first described in #3727). ``aquery_llm``
@@ -19,7 +19,9 @@ import pytest
 
 from lightrag import LightRAG
 from lightrag.base import QueryParam
+from lightrag.operate import _perform_kg_search
 from lightrag.prompt import PROMPTS
+from lightrag.utils import Tokenizer
 
 # query_routes parses the server's command line on import.
 _original_argv = sys.argv[:]
@@ -43,7 +45,7 @@ _KEYWORD_REPLIES = [
 
 
 def _rag(monkeypatch, keyword_reply):
-    search = AsyncMock()
+    search = AsyncMock(wraps=_perform_kg_search)
     monkeypatch.setattr("lightrag.operate._perform_kg_search", search)
     config = {
         "role_llm_funcs": {
@@ -73,6 +75,10 @@ async def test_aquery_data_reports_failure_when_no_keywords_are_extracted(
 ):
     assert len(_VAGUE_QUERY) >= 50
     rag, search = _rag(monkeypatch, keyword_reply)
+    if mode != "mix":
+        # Only mix searches the chunk store; elsewhere one must not open the
+        # search. Mix keeps chunks_vdb=None, the store-less exit.
+        rag.chunks_vdb = SimpleNamespace(query=AsyncMock())
 
     result = await LightRAG.aquery_data(rag, _VAGUE_QUERY, param=QueryParam(mode=mode))
 
@@ -84,9 +90,44 @@ async def test_aquery_data_reports_failure_when_no_keywords_are_extracted(
     _query_routes.QueryDataResponse(**result)
 
 
-# Every graph mode and both replies take the same no-keywords exit, which
-# test_aquery_data_reports_failure_when_no_keywords_are_extracted sweeps; the
-# LLM entry point keeps the streamed case, its own regression.
+@pytest.mark.parametrize("has_hit", [False, True])
+async def test_mix_without_keywords_searches_available_chunks(monkeypatch, has_hit):
+    # test_aquery_data_reports_failure_when_no_keywords_are_extracted has no
+    # chunk store. Here a skipped vector query must differ from a genuine miss.
+    query = "Which temperature does the manual recommend for storing the samples?"
+    rag, _ = _rag(monkeypatch, _KEYWORD_REPLIES[0])
+    config = rag._build_global_config()
+    config["tokenizer"] = Tokenizer(
+        "utf8",
+        SimpleNamespace(encode=str.encode, decode=lambda ids: bytes(ids).decode()),
+    )
+    rag.text_chunks = SimpleNamespace(global_config=config, embedding_func=None)
+    hit = {"id": "chunk-1", "content": "Store at 4 C.", "file_path": "manual.md"}
+    rag.chunks_vdb = SimpleNamespace(
+        cosine_better_than_threshold=0.2,
+        query=AsyncMock(return_value=[hit] if has_hit else []),
+    )
+
+    result = await LightRAG.aquery_data(
+        rag, query, param=QueryParam(mode="mix", chunk_top_k=1, enable_rerank=False)
+    )
+
+    rag.chunks_vdb.query.assert_awaited_once_with(query, top_k=1, query_embedding=None)
+    if has_hit:
+        assert result["status"] == "success"
+        assert result["data"]["chunks"][0]["content"] == hit["content"]
+        assert result["data"]["references"] == [
+            {"reference_id": "1", "file_path": "manual.md"}
+        ]
+        assert result["data"]["entities"] == result["data"]["relationships"] == []
+    else:
+        assert result["status"] == "failure"
+        assert result["metadata"]["failure_reason"] == "no_results"
+    config["role_llm_funcs"]["query"].assert_not_awaited()
+
+
+# The data test covers both replies across graph modes.
+# Keep the streaming failure shape covered at the LLM entry point too.
 @pytest.mark.parametrize(
     ("mode", "keyword_reply", "stream"), [("mix", _KEYWORD_REPLIES[1], True)]
 )
