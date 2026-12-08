@@ -6184,45 +6184,38 @@ async def _perform_kg_search(
     entity_query, relation_query = _resolve_kg_search_queries(
         mode, ll_keywords, hl_keywords
     )
-    need_ll = bool(entity_query)
-    need_hl = bool(relation_query)
-
     if actual_embedding_func:
-        texts_to_embed: list[str] = []
-        text_purposes: list[str] = []
-
-        if query and (kg_chunk_pick_method == "VECTOR" or search_vector_chunks):
-            texts_to_embed.append(query)
-            text_purposes.append("query")
-
-        if need_ll:
-            texts_to_embed.append(entity_query)
-            text_purposes.append("ll")
-
-        # A fallback can route one keyword string to both stores; embed it once.
-        share_keyword_embedding = need_ll and relation_query == entity_query
-        if need_hl and not share_keyword_embedding:
-            texts_to_embed.append(relation_query)
-            text_purposes.append("hl")
+        chunk_query = (
+            query if kg_chunk_pick_method == "VECTOR" or search_vector_chunks else None
+        )
+        # Short-query fallback or explicit keywords can send the same text to
+        # several stores, and all three use the same embedding context: embed
+        # each distinct nonempty text once, in first-use order, and keep the
+        # retrieval paths that use it for the debug log.
+        purposes_by_text: dict[str, list[str]] = {}
+        for purpose, text in (
+            ("query", chunk_query),
+            ("ll", entity_query),
+            ("hl", relation_query),
+        ):
+            if text:
+                purposes_by_text.setdefault(text, []).append(purpose)
+        texts_to_embed = list(purposes_by_text)
 
         if texts_to_embed:
             try:
                 all_embeddings = await actual_embedding_func(
                     texts_to_embed, context="query", _priority=DEFAULT_QUERY_PRIORITY
                 )
-                for i, purpose in enumerate(text_purposes):
-                    if purpose == "query":
-                        query_embedding = all_embeddings[i]
-                    elif purpose == "ll":
-                        ll_embedding = all_embeddings[i]
-                    elif purpose == "hl":
-                        hl_embedding = all_embeddings[i]
-                if share_keyword_embedding:
-                    hl_embedding = ll_embedding
+                by_text = dict(zip(texts_to_embed, all_embeddings, strict=True))
+                query_embedding = by_text.get(chunk_query)
+                ll_embedding = by_text.get(entity_query)
+                hl_embedding = by_text.get(relation_query)
                 logger.debug(
-                    "Pre-computed %d embeddings in single batch (purposes: %s)",
+                    "Pre-computed %d distinct query embeddings in a single batch "
+                    "(purposes: %s)",
                     len(texts_to_embed),
-                    ", ".join(text_purposes),
+                    ", ".join("+".join(p) for p in purposes_by_text.values()),
                 )
             except Exception as e:
                 logger.warning(f"Failed to batch pre-compute embeddings: {e}")
