@@ -5252,7 +5252,9 @@ async def _answer_cache_with_corpus_version(
         return None, CORPUS_VERSION_EMPTY
 
 
-def _rerank_cache_key(rerank_applied: bool, config: dict[str, Any]) -> tuple:
+def _rerank_cache_key(
+    rerank_applied: bool, config: dict[str, Any], context: str
+) -> tuple:
     """Answer-cache key components for chunk reranking; empty when none was used.
 
     A reranker reorders the chunks and drops those under ``min_rerank_score``,
@@ -5268,14 +5270,18 @@ def _rerank_cache_key(rerank_applied: bool, config: dict[str, Any]) -> tuple:
     - ``config`` must be the dict ``process_chunks_unified`` read.
     - Without a reranker the key is unchanged, so existing entries keep hitting.
 
-    Accepted residue: the reranker's identity is not keyed (the function has no
-    stable identity), so swapping one reranker model for another at the same
-    threshold keeps serving answers built from the old ranking. Clear the
-    query cache after such a swap.
+    The same threshold can yield a different ranking, even from the same
+    provider. Include the final rendered evidence so a cached citation refers
+    to the same source as the reference list returned with it.
+
+    Gotcha: a reranker whose scores are not reproducible (ties broken
+    differently, jittering remote scores) yields a different context, and so a
+    cache miss, whenever its ranking moves. That costs a regeneration, never a
+    wrong citation.
     """
     if not rerank_applied:
         return ()
-    return ("\n<rerank>\n", config.get("min_rerank_score", 0.5))
+    return ("\n<rerank>\n", config.get("min_rerank_score", 0.5), context)
 
 
 def _drop_reasoning_only_cache_hit(
@@ -5556,6 +5562,7 @@ async def kg_query(
             .get("processing_info", {})
             .get("rerank_applied", False),
             retrieval_config,
+            context_result.context,
         ),
         # The corpus version, so an answer computed against an older corpus is
         # never looked up again. Keywords stay unversioned: they depend on the
@@ -8226,7 +8233,7 @@ async def naive_query(
         # bump.
         *(("\n<naive_total_budget>\n",) if budget_dropped_chunks else ()),
         *(("\n<system_prompt>\n", system_prompt) if system_prompt else ()),
-        *_rerank_cache_key(rerank_applied, global_config),
+        *_rerank_cache_key(rerank_applied, global_config, context_content),
         # The corpus version -- see kg_query. Only the answer cache carries it.
         "\n<corpus_version>\n",
         corpus_version,
