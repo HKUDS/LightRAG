@@ -43,15 +43,18 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 _UNSET_TOKENIZER_MAX_LENGTH = 10**7
 
 
-def _resolve_embedding_max_length(tokenizer, embed_model) -> int | None:
-    """Resolve the real token limit to truncate embedding inputs to.
+def _resolve_tokenizer_max_length(tokenizer, model) -> int | None:
+    """Resolve the real token limit to truncate this model's inputs to.
 
     truncation=True alone is a no-op when the tokenizer has no configured
     max length -- it then reports the huge unset sentinel above instead of
     raising, so nothing gets truncated and an oversized input crashes later
     inside the model's forward pass (position embeddings have no room for
     it). Callers must pass whatever this returns as `max_length` alongside
-    truncation=True rather than relying on truncation=True by itself.
+    truncation=True rather than relying on truncation=True by itself. Used
+    for both the embedding forward pass (hf_embed) and chat generation
+    (hf_model_if_cache) -- `model` is whichever model actually runs that
+    pass, since both expose the same `config.max_position_embeddings`.
     """
     model_max_length = getattr(tokenizer, "model_max_length", None)
     if (
@@ -60,7 +63,7 @@ def _resolve_embedding_max_length(tokenizer, embed_model) -> int | None:
     ):
         return model_max_length
 
-    config = getattr(embed_model, "config", None)
+    config = getattr(model, "config", None)
     max_position_embeddings = getattr(config, "max_position_embeddings", None)
     if isinstance(max_position_embeddings, int) and max_position_embeddings > 0:
         return max_position_embeddings
@@ -216,12 +219,18 @@ async def hf_model_if_cache(
         # A rendered chat template already contains its special tokens (such
         # as BOS); adding them again would duplicate them. Only the raw
         # fallback prompt relies on the tokenizer to add them.
+        #
+        # truncation=True alone only truncates to tokenizer.model_max_length,
+        # which is a huge sentinel (not a real limit) when unset -- so an
+        # explicit max_length is required to actually cap an oversized
+        # prompt before it reaches generate()'s forward pass.
         input_ids = hf_tokenizer(
             input_prompt,
             return_tensors="pt",
             padding=True,
             truncation=True,
             add_special_tokens=not templated,
+            max_length=_resolve_tokenizer_max_length(hf_tokenizer, hf_model),
         )
         # Move to wherever the model actually is, rather than assuming CUDA.
         # hf_model is loaded with device_map="auto" (see initialize_hf_model),
@@ -374,7 +383,7 @@ async def hf_embed(
     # which is a huge sentinel (not a real limit) when unset -- so an
     # explicit max_length is required to actually cap oversized inputs
     # before they reach the model's position embeddings.
-    max_length = _resolve_embedding_max_length(tokenizer, embed_model)
+    max_length = _resolve_tokenizer_max_length(tokenizer, embed_model)
     encoded_texts = tokenizer(
         texts,
         return_tensors="pt",

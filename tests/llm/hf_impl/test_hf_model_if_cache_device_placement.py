@@ -122,6 +122,7 @@ class FakeTokenizer:
         padding=True,
         truncation=True,
         add_special_tokens=True,
+        max_length=None,
     ):
         # A real HF tokenizer call with no `.to(...)` chained returns
         # tensors on CPU by default -- so does this fake.
