@@ -16,6 +16,8 @@ in ``test_graph_entity_name_normalization`` and
 
 import asyncio
 import sys
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import numpy as np
@@ -189,21 +191,46 @@ async def test_raw_spelling_drives_the_whole_lifecycle(rag, client, raw, stored)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "label, expected",
+    "label, traversed",
     [
-        ("*", ["Alpha", "Beta"]),
-        (" * ", []),  # whitespace collapse
-        ('"*"', []),  # matched quotes
-        ("＊", []),  # full-width asterisk
+        ("  Alpha  ", "Alpha"),  # an ordinary spelling is resolved
+        ("*", "*"),
+        (" * ", " * "),  # whitespace collapse
+        ('"*"', '"*"'),  # matched quotes
+        ("＊", "＊"),  # full-width asterisk
     ],
 )
-async def test_only_a_literal_asterisk_selects_the_whole_graph(client, label, expected):
+async def test_only_a_literal_asterisk_selects_the_whole_graph(
+    monkeypatch, label, traversed
+):
     """``*`` is the whole-graph selector, not an entity name, so a label that
-    merely normalizes to it must stay a lookup that finds nothing."""
-    await _create_entity(client, "Alpha")
-    await _create_entity(client, "Beta")
+    merely normalizes to it is traversed as the caller sent it.
 
-    assert await _subgraph_node_ids(client, label) == expected
+    Only the label handed to the traversal is at stake, so this runs the route
+    against stubs instead of the real stores the rest of the file needs.
+    """
+    monkeypatch.setattr(sys, "argv", [sys.argv[0]])
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from lightrag.api.routers.graph_routes import create_graph_routes
+
+    traversal = AsyncMock(return_value={"nodes": [], "edges": []})
+    stub = SimpleNamespace(
+        chunk_entity_relation_graph=SimpleNamespace(
+            has_node=AsyncMock(return_value=False)
+        ),
+        get_knowledge_graph=traversal,
+    )
+    app = FastAPI()
+    app.include_router(create_graph_routes(stub, api_key=_API_KEY))
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as http:
+        response = await http.get("/graphs", params={"label": label}, headers=_HEADERS)
+
+    assert response.status_code == 200, response.text
+    assert traversal.await_args.kwargs["node_label"] == traversed
 
 
 @pytest.mark.asyncio
