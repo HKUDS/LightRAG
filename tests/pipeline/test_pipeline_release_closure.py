@@ -3398,10 +3398,16 @@ def test_mm_chunks_sanitize_vlm_control_characters(tmp_path):
 
 @pytest.mark.offline
 @pytest.mark.parametrize(
-    "room,minimum,fits", [(12, 9, True), (12, 10, False), (0, 1, False)]
+    "room,minimum,footnote,fits",
+    [
+        (13, 10, "°C", True),
+        (13, 11, "°C", False),
+        (0, 1, "°C", False),
+        (13, 10, "", False),
+    ],
 )
 def test_mm_chunk_description_budget_preserves_source_text(
-    tmp_path, monkeypatch, room, minimum, fits
+    tmp_path, monkeypatch, room, minimum, footnote, fits
 ):
     from types import SimpleNamespace
 
@@ -3417,9 +3423,9 @@ def test_mm_chunk_description_budget_preserves_source_text(
             decode=lambda ids: bytes(ids).decode("utf-8", errors="replace"),
         ),
     )
-    prefix = "路标�"  # nine bytes, including a genuine replacement character
+    prefix = "路标� "  # ten bytes, including a genuine replacement character
     item = {
-        "footnotes": ["°C"],
+        "footnotes": [footnote],
         "llm_analyze_result": {
             "status": "success",
             "name": "T",
@@ -3429,7 +3435,8 @@ def test_mm_chunk_description_budget_preserves_source_text(
     blocks = tmp_path / "demo.blocks.jsonl"
     blocks.touch()
     (tmp_path / "demo.tables.json").write_text(json.dumps({"tables": {"t1": item}}))
-    before, after = "[Table Name]T\n\n", "\n\n[Table Footnotes]°C"
+    before = "[Table Name]T\n\n"
+    after = f"\n\n[Table Footnotes]{footnote}" if footnote else ""
     limit = len(tokenizer.encode(before + after)) + room
     monkeypatch.setattr(constants, "DEFAULT_MAX_EXTRACT_INPUT_TOKENS", limit)
     monkeypatch.setattr(constants, "DEFAULT_MM_CHUNK_DESCRIPTION_MIN_TOKENS", minimum)

@@ -8332,17 +8332,20 @@ class _PipelineMixin:
                         )
                     except TokenBudgetError:
                         span = None
+                    retained = description[: span.end] if span is not None else ""
+                    if not footnotes_joined:
+                        # The renderer strips trailing whitespace from its last section.
+                        retained = retained.rstrip()
                     if (
                         span is None
-                        or len(self.tokenizer.encode(description[: span.end]))
-                        < min_desc_tokens
+                        or len(self.tokenizer.encode(retained)) < min_desc_tokens
                     ):
                         raise MultimodalAnalysisError(
                             f"{root_key}/{item_id}: multimodal chunk exceeds "
                             f"{max_tokens} tokens even after truncating description "
                             f"to {min_desc_tokens} tokens"
                         )
-                    chunk_content = _compose(description[: span.end])
+                    chunk_content = _compose(retained)
                     tokens = span.token_count
 
                 if not chunk_content:
