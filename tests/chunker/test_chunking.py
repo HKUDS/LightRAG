@@ -447,7 +447,10 @@ def test_negative_overlap_raises_with_split_by_character(split_by_character_only
 
 @pytest.mark.offline
 def test_empty_content():
-    """Test chunking with empty content."""
+    """Empty content must yield no chunks, matching the no-delimiter path
+    (``"".split(...)`` is ``[""]``, a single blank segment the split path
+    must drop like any other blank segment -- see
+    ``test_delimiter_produced_blank_segments_are_dropped``)."""
     tokenizer = make_tokenizer()
 
     chunks = chunking_by_token_size(
@@ -458,9 +461,7 @@ def test_empty_content():
         chunk_token_size=10,
     )
 
-    assert len(chunks) == 1
-    assert chunks[0]["content"] == ""
-    assert chunks[0]["tokens"] == 0
+    assert chunks == []
 
 
 # ============================================================================
@@ -691,10 +692,42 @@ def test_consecutive_delimiters():
         chunk_token_size=20,
     )
 
-    # Should split on delimiter and include empty chunks
+    # The empty segment between the two consecutive delimiters must not
+    # surface as a chunk of its own.
     assert len(chunks) >= 2
+    assert all(c["content"] for c in chunks)
     assert "alpha" in [c["content"] for c in chunks]
     assert "beta" in [c["content"] for c in chunks]
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize("split_by_character_only", [False, True])
+def test_delimiter_produced_blank_segments_are_dropped(split_by_character_only):
+    """A trailing delimiter, a run of delimiters, and a whitespace-only
+    segment between delimiters must never surface as a chunk.
+
+    Regression: ``chunking_by_token_size`` appended every ``str.split``
+    segment straight to ``pieces`` with no non-empty guarantee, unlike the
+    token-window path and every other chunker in this package (R, V, P all
+    skip a chunk whose content is empty). A document ending in the
+    delimiter, or carrying "\\n\\n   \\n\\n" (delimiter, blank line,
+    delimiter), produced a ``{"content": "", "tokens": 0}`` chunk.
+    """
+    tokenizer = make_tokenizer()
+    content = "alpha\n\n   \n\nbeta\n\n"
+
+    chunks = chunking_by_token_size(
+        tokenizer,
+        content,
+        split_by_character="\n\n",
+        split_by_character_only=split_by_character_only,
+        chunk_token_size=20,
+    )
+
+    assert [c["content"] for c in chunks] == ["alpha", "beta"]
+    assert all(c["content"] and c["tokens"] > 0 for c in chunks)
+    # chunk_order_index must stay contiguous once blank segments are dropped.
+    assert [c["chunk_order_index"] for c in chunks] == list(range(len(chunks)))
 
 
 # ============================================================================
