@@ -139,11 +139,12 @@ def test_stable_case_ids_disambiguate_duplicate_questions(tmp_path):
     assert by_case["b"]["metrics"]["context_recall"]["delta"] == pytest.approx(0.2)
 
 
-def test_null_metric_stays_unscored_instead_of_becoming_zero(tmp_path):
-    baseline = [record("q", faithfulness=None, context_recall=0.9)]
+@pytest.mark.parametrize("unscored", [None, math.nan], ids=["null", "nan"])
+def test_unscored_metric_stays_out_of_the_paired_mean(tmp_path, unscored):
+    baseline = [record("q", faithfulness=unscored, context_recall=0.9)]
     candidate = [record("q", faithfulness=0.7, context_recall=0.8)]
 
-    summary = compare(tmp_path, baseline, candidate)
+    summary = compare(tmp_path, baseline, candidate, max_decline={"faithfulness": 0.1})
 
     faithfulness = summary["metrics"]["faithfulness"]
     assert faithfulness["paired_cases"] == 0
@@ -158,6 +159,9 @@ def test_null_metric_stays_unscored_instead_of_becoming_zero(tmp_path):
         "candidate": 0.7,
         "delta": None,
     }
+    # A configured metric with nothing paired cannot be judged, so it fails.
+    assert summary["passed"] is False
+    assert [v["kind"] for v in summary["violations"]] == ["insufficient_paired_data"]
 
 
 def test_mismatched_case_sets_are_rejected_by_default_and_reportable(tmp_path):
@@ -237,18 +241,6 @@ def test_decline_within_the_configured_tolerance_passes(tmp_path):
     assert summary["violations"] == []
 
 
-def test_configured_metric_without_paired_scores_fails(tmp_path):
-    baseline = [record("A", context_recall=None)]
-    candidate = [record("A", context_recall=0.8)]
-
-    summary = compare(
-        tmp_path, baseline, candidate, max_decline={"context_recall": 0.1}
-    )
-
-    assert summary["passed"] is False
-    assert summary["violations"][0]["kind"] == "insufficient_paired_data"
-
-
 def test_failure_increase_fails_the_comparison(tmp_path):
     baseline = [record("A"), record("B")]
     candidate = [record("A", failed=True), record("B")]
@@ -306,16 +298,6 @@ def test_disjoint_case_sets_are_rejected_even_when_mismatch_is_allowed(tmp_path)
 
     with pytest.raises(module.EvaluationComparisonError, match="no cases in common"):
         compare(tmp_path, baseline, candidate, allow_case_mismatch=True)
-
-
-def test_non_finite_metric_is_unscored(tmp_path):
-    baseline = [record("A", faithfulness=math.nan)]
-    candidate = [record("A", faithfulness=0.8)]
-
-    summary = compare(tmp_path, baseline, candidate)
-
-    assert summary["metrics"]["faithfulness"]["paired_cases"] == 0
-    assert summary["metrics"]["faithfulness"]["delta"] is None
 
 
 @pytest.mark.parametrize(
