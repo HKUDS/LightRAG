@@ -80,6 +80,53 @@ async def test_get_docs_paginated_with_status_filters(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sort_field", ["updated_at", "file_path"])
+@pytest.mark.parametrize("sort_direction", ["asc", "desc"])
+async def test_get_docs_paginated_breaks_sort_ties_by_id(
+    tmp_path, sort_field, sort_direction
+):
+    storage = JsonDocStatusStorage(
+        namespace="doc_status",
+        global_config={"working_dir": str(tmp_path)},
+        embedding_func=_DummyEmbeddingFunc(),
+        workspace="test",
+    )
+    await storage.initialize()
+
+    ascending_ids = [f"doc-{i:02d}" for i in range(25)]
+    insertion_order = ascending_ids[7::2] + ascending_ids[:7:2] + ascending_ids[8::2]
+    insertion_order += [i for i in ascending_ids if i not in insertion_order]
+    rows = {}
+    for doc_id in insertion_order:
+        row = _doc("processed", "same.pdf")
+        if int(doc_id[-2:]) % 3 == 0:
+            row["created_at"] = row["updated_at"] = "2023-06-01T00:00:00+00:00"
+            row["file_path"] = "a.pdf"
+        rows[doc_id] = row
+    async with storage._storage_lock:
+        storage._data.update(rows)
+
+    paged_ids: list[str] = []
+    for page in (1, 2, 3):
+        docs, total = await storage.get_docs_paginated(
+            page=page,
+            page_size=10,
+            sort_field=sort_field,
+            sort_direction=sort_direction,
+        )
+        assert total == 25
+        paged_ids.extend(doc_id for doc_id, _ in docs)
+
+    expected = sorted(
+        rows,
+        key=lambda doc_id: (rows[doc_id][sort_field], doc_id),
+        reverse=sort_direction == "desc",
+    )
+    assert len(paged_ids) == len(set(paged_ids)) == 25
+    assert paged_ids == expected
+
+
+@pytest.mark.asyncio
 async def test_doc_status_upsert_preserves_caller_file_path(tmp_path):
     storage = JsonDocStatusStorage(
         namespace=NameSpace.DOC_STATUS,
