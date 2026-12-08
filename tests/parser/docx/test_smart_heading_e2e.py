@@ -1172,14 +1172,23 @@ def test_object_only_paragraph_stays_body_at_chain_sz(monkeypatch, tmp_path) -> 
     assert all(r["is_heading"] is False for r in placeholder_rows)
 
 
+@pytest.mark.parametrize(
+    ("letter_fmt", "first", "second"),
+    [
+        pytest.param("lowerLetter", "a", "b", id="latin"),
+        pytest.param("ganada", "가", "나", id="ganada"),
+    ],
+)
 def test_paren_digit_and_letter_lists_keep_their_siblings_level(
-    tmp_path, monkeypatch
+    letter_fmt, first, second, tmp_path, monkeypatch
 ) -> None:
     """In a 1. a. 1) a) (1) (a) outline, (2) is (1)'s sibling and 2) is 1)'s.
 
     1) and a) share EnSingleParen, (1) and (a) EnDoubleParen. Grouped as one
     series, (2) took the level of the (a) before it and 2) dropped below
-    everything (RFC #4863 proposal 1b). Depths are counted over the levels in
+    everything (RFC #4863 proposal 1b). The Korean outline 1. 가. 1) 가) (1)
+    (가) reads the same through its letter shadows, three letter series from
+    three list levels (proposal 1). Depths are counted over the levels in
     use: the size band leaves one level unused under a., which is out of
     scope here.
     """
@@ -1196,11 +1205,11 @@ def test_paren_digit_and_letter_lists_keep_their_siblings_level(
         for ilvl, (fmt, text) in enumerate(
             [
                 ("decimal", "%1."),
-                ("lowerLetter", "%2."),
+                (letter_fmt, "%2."),
                 ("decimal", "%3)"),
-                ("lowerLetter", "%4)"),
+                (letter_fmt, "%4)"),
                 ("decimal", "(%5)"),
-                ("lowerLetter", "(%6)"),
+                (letter_fmt, "(%6)"),
             ]
         )
     )
@@ -1255,15 +1264,15 @@ def test_paren_digit_and_letter_lists_keep_their_siblings_level(
     in_use = sorted(set(level.values()))
     assert {heading: in_use.index(lv) + 1 for heading, lv in level.items()} == {
         "1. Overview": 1,
-        "a. Background": 2,
+        f"{first}. Background": 2,
         "1) Current state": 3,
-        "a) Data collection": 4,
+        f"{first}) Data collection": 4,
         "(1) Survey design": 5,
-        "(a) Sampling": 6,
+        f"({first}) Sampling": 6,
         "(2) Pilot run": 5,
-        "b) Analysis plan": 4,
+        f"{second}) Analysis plan": 4,
         "2) Reporting": 3,
-        "b. Budget": 2,
+        f"{second}. Budget": 2,
     }
 
 
