@@ -328,6 +328,7 @@ def test_ennum_blacklist_matches_multichar_unit(monkeypatch) -> None:
         ("Table Index of symbols", False),  # a word starting with I, not a numeral
         ("Table X-ray results", False),
         ("Table I/O interfaces", False),
+        ("Table I2C interfaces", False),
         ("Table VIEW options", False),
     ],
 )
