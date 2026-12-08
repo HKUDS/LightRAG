@@ -9,6 +9,9 @@ with ``p = "A" * 255``, ``p + " B"`` and ``p + ' "苹果"'`` were both stored as
 stored node with only one of its records and dropped the facts of the other.
 The parsers now cap first and run the pass on the capped key.
 
+The interpunct rule (``ㆍ`` to ``·``) makes a name shorter in bytes, so the
+parsers run it after the cap as well, behind the second pass.
+
 The merge-only rule is in "Entity name normalization changes",
 docs/design/PurgeRecoveryContract.md.
 """
@@ -106,18 +109,50 @@ async def test_spellings_cut_to_one_key_still_share_it(parse):
 
 @pytest.mark.asyncio
 @_PATHS
-async def test_a_name_within_the_cap_still_gets_the_second_pass(parse):
-    nodes, _edges = await parse(entities=['Apple "苹果"', "Apple 苹果"])
+@pytest.mark.parametrize(
+    "spellings, name",
+    [
+        (['Apple "苹果"', "Apple 苹果"], "Apple苹果"),
+        (
+            [
+                "남녀고용평등과 일ㆍ가정 양립 지원에 관한 법률",
+                "남녀고용평등과 일·가정 양립 지원에 관한 법률",
+            ],
+            "남녀고용평등과 일·가정 양립 지원에 관한 법률",
+        ),
+    ],
+    ids=["quotes", "middle_dots"],
+)
+async def test_a_name_within_the_cap_still_gets_the_final_passes(
+    parse, spellings, name
+):
+    nodes, _edges = await parse(entities=spellings)
 
-    assert list(nodes) == ["Apple苹果"]
+    assert list(nodes) == [name]
+    # Every spelling's record landed there: the JSON parser skips a record
+    # that raises, which would leave the same key behind.
+    assert len(nodes[name]) == len(spellings)
 
 
 @pytest.mark.asyncio
 @_PATHS
-async def test_endpoints_the_second_pass_makes_equal_are_a_self_loop(parse):
-    _nodes, edges = await parse(relations=[('A "苹果"', "A苹果"), ('A "苹果"', "B")])
+@pytest.mark.parametrize(
+    "relations, edge",
+    [
+        ([('A "苹果"', "A苹果"), ('A "苹果"', "B")], ("A苹果", "B")),
+        (
+            [("일ㆍ가정", "일·가정"), ("근로기준법", "일ㆍ가정")],
+            ("근로기준법", "일·가정"),
+        ),
+    ],
+    ids=["quotes", "middle_dots"],
+)
+async def test_endpoints_the_final_passes_make_equal_are_a_self_loop(
+    parse, relations, edge
+):
+    _nodes, edges = await parse(relations=relations)
 
-    assert list(edges) == [("A苹果", "B")]
+    assert list(edges) == [edge]
 
 
 # Prefixes that put the cut in front of, inside and behind a short tail, by the
@@ -131,7 +166,7 @@ _PREFIXES = [
     ),
     *("苹" * n for n in range(167, 172)),
 ]
-_TAIL_PIECES = ["A", "苹", " ", '"', "“"]
+_TAIL_PIECES = ["A", "苹", " ", '"', "“", "ㆍ"]
 
 
 def test_the_capped_key_only_merges_names():

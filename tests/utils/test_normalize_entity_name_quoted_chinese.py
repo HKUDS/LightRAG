@@ -7,6 +7,10 @@ matched it: the quoted spelling became ``Apple 苹果`` and the unquoted one
 ``Apple苹果``, two names for one entity. The space rules now run once more on
 the final single-line result.
 
+Korean statutes write the interpunct as the letter ``ㆍ`` (U+318D), and an LLM
+writes ``·`` (U+00B7) in some chunks, so ``일ㆍ가정`` and ``일·가정`` were two
+names for one entity. A rule after the second pass now writes ``ㆍ`` as ``·``.
+
 A change to what a name normalizes to may only merge names that used to
 differ, never split names that used to be equal (see "Entity name normalization
 changes" in docs/design/PurgeRecoveryContract.md).
@@ -40,6 +44,11 @@ pytestmark = pytest.mark.offline
         ('"苹果" 公司', "苹果公司"),
         ('苹果 "公司"', "苹果公司"),
         ("‘苹果’ 公司", "苹果公司"),
+        # The Korean interpunct ㆍ (U+318D) is written · (U+00B7), every one.
+        (
+            "장애인ㆍ노인ㆍ임산부 등의 편의증진 보장에 관한 법률",
+            "장애인·노인·임산부 등의 편의증진 보장에 관한 법률",
+        ),
     ],
 )
 def test_a_quoted_spelling_lands_on_the_unquoted_name(spelling, expected):
