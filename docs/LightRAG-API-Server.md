@@ -247,7 +247,7 @@ Then set `EMBEDDING_TOKENIZER=hf:mixedbread-ai/mxbai-embed-large-v1`.
 
 Vectors are embedded when a document is committed, not while it is extracted: one commit embeds the document's chunks, entities and relations together, plus whatever other in-flight documents (`MAX_PARALLEL_INSERT`) have merged by then. If that commit hits the provider's rate limit, LightRAG keeps the batches that succeeded and waits:
 
-- the `openai`, `azure_openai`, `jina` and `zhipu` bindings wait out each throttled (429) request for up to `EMBEDDING_TIMEOUT` seconds, honoring `Retry-After`. A request whose `Retry-After` asks for more than the time it has left fails at once instead;
+- the `openai`, `azure_openai`, `jina`, `zhipu`, `gemini` and `voyageai` bindings wait out each throttled (429) request for up to `EMBEDDING_TIMEOUT` seconds, honoring `Retry-After` (on `gemini`, the `RetryInfo` delay). A request whose `Retry-After` asks for more than the time it has left fails at once instead;
 - the pipeline then re-runs a commit that is still throttled after 15 s, 30 s and 60 s, embedding only what is missing.
 
 So one commit has a window **W** to get its embeddings through:
@@ -1071,7 +1071,9 @@ Each storage type offers multiple implementations. By default, LightRAG Server u
 
 > **Deprecated:** `RedisKVStorage`, `RedisDocStatusStorage` and `PGGraphStorage` are deprecated and will be removed in a future release. They still work, but startup logs a warning and the server splash screen marks them. Migrate to `PGKVStorage` / `PGDocStatusStorage` / `PGTableGraphStorage` (PostgreSQL). For the graph, see *Graph Migration Between Graph Storage Backends* below.
 
-For production deployments, PostgreSQL (recommended), MongoDB, or OpenSearch can provide all four storage types through a single backend. You can also select a specialized database for each storage type, such as Milvus or Qdrant for vector storage and Neo4j or Memgraph for graph storage.
+> **Deprecated — OpenSearch storages will be removed in LightRAG 2.0:** `OpenSearchKVStorage`, `OpenSearchVectorDBStorage`, `OpenSearchGraphStorage` and `OpenSearchDocStatusStorage` are deprecated and are planned to be removed in LightRAG 2.0. Do not choose them for a new deployment. OpenSearch is not a strongly consistent database: writes become visible to searches only after an index refresh, so LightRAG needs backend-specific machinery to keep its pipeline and admin flows correct on it (refresh bookkeeping, per-process write buffers for chunk tracking, and a workspace-wide gate around every admin graph write), and that machinery is costly to maintain. Existing OpenSearch deployments keep working on 1.x releases, but must move to PostgreSQL before upgrading to 2.0; see *Migrating Off OpenSearch Storage* below.
+
+For production deployments, PostgreSQL (recommended) or MongoDB can provide all four storage types through a single backend (OpenSearch can too, but it is deprecated and will be removed in 2.0, see above). You can also select a specialized database for each storage type, such as Milvus or Qdrant for vector storage and Neo4j or Memgraph for graph storage.
 
 **Configuration Storage — a fifth category, selected separately.** Besides the four storage types above, the server keeps a small **configuration storage**: one namespace holding each workspace's embedding baselines, the record that lets a start refuse a changed embedding model *before* it writes vectors the existing ones cannot be compared with. It is chosen with `LIGHTRAG_CONFIG_STORAGE` and admits four implementations:
 
@@ -1134,6 +1136,7 @@ LIGHTRAG_DOC_STATUS_STORAGE=PGDocStatusStorage
 You cannot change storage implementation selection after adding documents to LightRAG. Data migration from one storage implementation to another is not supported yet, except for:
 - the graph moving from `PGGraphStorage` to `PGTableGraphStorage`, or between `NetworkXStorage` and `Neo4JStorage` (see *Graph Migration Between Graph Storage Backends* below);
 - the LLM cache (see *LLM Cache Migration Between Storage Types* below);
+- the KV and doc-status data of one workspace from `JsonKVStorage` / `JsonDocStatusStorage` to `PGKVStorage` / `PGDocStatusStorage` (see [README_MIGRATE_KV_STORAGE.md](../lightrag/tools/README_MIGRATE_KV_STORAGE.md));
 - the configuration storage (see *Configuration Storage Migration Between Backend Types* below). For further information, please read the sample `env.example` file.
 
 > The [dev-lancedb](https://github.com/HKUDS/LightRAG/tree/dev-lancedb) development branch provides community-contributed LanceDB storage implementations for all four storage types: key-value (KV), vector, graph, and document status. The [dev-nebula-graph](https://github.com/HKUDS/LightRAG/tree/dev-nebula-graph) development branch provides a community-contributed Nebula graph storage implementation. Developers who need these storage options are welcome to try them and help improve them.
@@ -1177,6 +1180,20 @@ Only the graph moves; vector and KV data are untouched and stay valid, because t
 In a Docker Compose deployment, run the tool in a one-off container of the `lightrag` service and follow [Migrate from PGGraphStorage to PGTableGraphStorage](DockerDeployment.md#migrate-from-pggraphstorage-to-pgtablegraphstorage), which also removes the AGE graph before the PostgreSQL image is switched.
 
 The same tool also moves a graph between `NetworkXStorage` and `Neo4JStorage`, in either direction, with the same checks and the same dry-run default. Name the pair, for example `--source-backend NetworkXStorage --target-backend Neo4JStorage`, and run it with the server's `NEO4J_*` variables and `WORKING_DIR`.
+
+### Migrating Off OpenSearch Storage
+
+The OpenSearch storages are deprecated and are planned to be removed in LightRAG 2.0 (see the note under *Storage Types Supported* above). New deployments should start on PostgreSQL. Existing deployments must move before upgrading to 2.0, which will no longer read OpenSearch data.
+
+There is no tool that copies the documents, chunks, vectors and graph out of OpenSearch, so the move means re-indexing the documents into the new backend. Two tools keep it cheap and keep the server's records intact:
+
+1. **Stop every server, SDK process and maintenance tool** that uses the OpenSearch data and this `WORKING_DIR`, and keep the original files (or `INPUT_DIR`) at hand for re-uploading.
+2. **Carry the LLM cache over** to `PGKVStorage` with the LLM cache migration tool (see *LLM Cache Migration Between Storage Types* above). Re-indexing then reuses the cached extraction, summary and analysis results instead of calling the LLM again for unchanged chunks.
+3. **Move the configuration storage** when it is on OpenSearch (it is when `LIGHTRAG_CONFIG_STORAGE` is unset and `LIGHTRAG_KV_STORAGE=OpenSearchKVStorage`): run `lightrag-migrate-config --target-backend PGKVStorage` (see *Configuration Storage Migration Between Backend Types* above), then set `LIGHTRAG_CONFIG_STORAGE=PGKVStorage` or leave it unset once the KV storage is PostgreSQL too. Without this step the next start is refused, because the deployment is bound to the OpenSearch configuration container.
+4. **Switch the four storages** to `PGKVStorage`, `PGVectorStorage`, `PGTableGraphStorage` and `PGDocStatusStorage`, keep the same embedding model, start the server and upload the documents again.
+5. **Check the result** (document counts, a few queries) before you retire the OpenSearch indices.
+
+If you deployed with the setup wizard, run `make env-storage` again and choose PostgreSQL for the four storages; the wizard then writes the PostgreSQL settings into `.env` and generates the PostgreSQL service.
 
 ### LightRAG API Server Command Line Options
 
@@ -1436,7 +1453,7 @@ memo.[native-R!].docx
 notes.[-R].md
 ```
 
-The `/documents/upload` and `/documents/scan` paths honor filename hints and `LIGHTRAG_PARSER`. The `/documents/text` and `/documents/texts` endpoints insert already-provided text and currently use fixed chunking on the server path.
+The `/documents/upload` and `/documents/scan` paths honor filename hints and `LIGHTRAG_PARSER`. The `/documents/text` and `/documents/texts` endpoints insert text supplied by the caller. They use fixed-token chunking by default. To choose a strategy or set its parameters, pass `chunking` in the request body. See the request schemas in the server's Swagger UI (`/docs`).
 
 ### Processing Options
 

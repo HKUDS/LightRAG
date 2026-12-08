@@ -41,6 +41,7 @@ from lightrag.utils import (
     has_chunk_tracking_row,
     logger,
     make_relation_chunk_key,
+    normalize_server_workspace,
     setup_logger,
 )
 
@@ -1055,7 +1056,8 @@ async def _build_rag():
 
     return LightRAG(
         working_dir=os.getenv("WORKING_DIR", DEFAULT_WORKING_DIR),
-        workspace=os.getenv("WORKSPACE", ""),
+        # The server sanitizes WORKSPACE; a raw name would open another namespace.
+        workspace=normalize_server_workspace(os.getenv("WORKSPACE", "")) or "",
         kv_storage=os.getenv("LIGHTRAG_KV_STORAGE", "JsonKVStorage"),
         graph_storage=os.getenv("LIGHTRAG_GRAPH_STORAGE", "NetworkXStorage"),
         doc_status_storage=os.getenv(

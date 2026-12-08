@@ -389,7 +389,7 @@ def test_no_op_skip_sends_a_piece_below_chunk_size_to_the_merge_step(chunk_size)
 
 def test_a_separator_that_really_splits_is_unaffected():
     """The skip must only trigger on a genuine no-op."""
-    tokenizer, _ = _tok()
+    tokenizer, underlying = _tok()
     text = "alpha|beta|gamma|delta " * 50
 
     chunks = chunking_by_recursive_character(
@@ -398,6 +398,9 @@ def test_a_separator_that_really_splits_is_unaffected():
 
     assert len(chunks) > 1
     assert "".join(c["content"] for c in chunks).replace(" ", "").count("alpha") == 50
+    # One encode per piece, one for the merge separator, and one per output chunk.
+    pieces = text.count("|") + 1
+    assert underlying.encodes <= pieces + 1 + len(chunks)
 
 
 def test_default_cascade_output_is_unchanged_by_the_skip():

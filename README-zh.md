@@ -311,6 +311,25 @@ LightRAG 服务器不仅提供给了一个供出选择体验LightRAG功能的Web
 
 ![iShot_2025-03-23_12.40.08](./README.assets/iShot_2025-03-23_12.40.08.png)
 
+### LightRAG 客户端命令行
+
+`lightrag` 命令是面向运行中 LightRAG 服务器的 REST 客户端：可以查询、上传并跟踪文档、浏览知识图谱，每条命令输出一个 JSON 文档，便于与 `jq`、脚本、CI 任务和编程智能体组合使用。它随 `lightrag-hku` 一起安装，也以 `lightrag-cli` 单独发布，后者只依赖 `aiohttp`，无需安装服务器依赖。
+
+```bash
+# 仅安装命令行，适用于不运行服务器的机器
+pip install lightrag-cli
+
+# 指向服务器；服务器必须配置了 LIGHTRAG_API_KEY
+export LIGHTRAG_URL="http://127.0.0.1:9621"
+export LIGHTRAG_API_KEY="your-api-key"
+
+lightrag status
+lightrag query "How does LightRAG build the knowledge graph?" --mode mix
+lightrag documents upload ./docs/paper.pdf
+```
+
+全部命令、退出码以及 Python 客户端（`lightrag_cli`）的说明，请参阅 [ClientCLI.md](./docs/ClientCLI.md)。
+
 ## 关键配置说明
 
 ### LLM 模型的选择
@@ -393,7 +412,7 @@ LightRAG 需要使用到 4 种后台存储类型，分别是：
 
 **4 种默认存储全部都是内存数据库**（`JsonKVStorage`、`NanoVectorDBStorage`、`NetworkXStorage`、`JsonDocStatusStorage`）：全部数据常驻服务进程的内存中，`WORKING_DIR` 下的本地文件仅用于持久化，因此容量受可用内存限制。默认存储**仅适合小数据量的测试、效果评估与开发调试，不能用于生产环境部署**。
 
-生产环境**推荐使用 PostgreSQL** —— 它可以独自承担全部 4 种类型的后台存储；MongoDB 与 OpenSearch 是另外两个单一后端方案。也可以单独为向量存储或图存储选择专业化的数据库，例如使用 Milvus 或 Qdrant 作为向量存储，使用 Neo4j 或 Memgraph 作为图存储。
+生产环境**推荐使用 PostgreSQL** —— 它可以独自承担全部 4 种类型的后台存储；MongoDB 是另一个单一后端方案。**不推荐**使用 OpenSearch 存储：它已被标记为废弃，并将在 LightRAG 2.0 中移除，现有的 OpenSearch 部署请在升级到 2.0 之前规划[迁移到 PostgreSQL](docs/LightRAG-API-Server-zh.md#从-opensearch-存储迁出)。也可以单独为向量存储或图存储选择专业化的数据库，例如使用 Milvus 或 Qdrant 作为向量存储，使用 Neo4j 或 Memgraph 作为图存储。
 
 各存储类型的完整可选实现列表，请参考 [支持的存储类型](./docs/LightRAG-API-Server-zh.md#支持的存储类型)。
 
@@ -550,6 +569,8 @@ LightRAG 在农业、计算机科学、法律和混合等领域均显著优于 N
 |---|---|
 | [LightRAG-API-Server-zh.md](./docs/LightRAG-API-Server-zh.md) | 服务器完整指南：启动、配置、认证、REST 接口与 WebUI 使用 |
 | [UserDefinedUI-zh.md](./docs/UserDefinedUI-zh.md) | 按语言替换欢迎页、登录页文字、用户协议、查询空状态、版权行和品牌 Logo（`UI_TEMPLATES_DIR`） |
+| [ClientCLI.md](./docs/ClientCLI.md) | 面向运行中服务器的 `lightrag` 命令和 `lightrag_cli` REST 客户端：安装、命令、JSON 输出与退出码 |
+| [MCPServer.md](./docs/MCPServer.md) | 面向没有 shell 的 MCP 宿主的可选 stdio 适配器 `lightrag-mcp`（`lightrag-cli[mcp]`）：安装、工具、需显式开启的写入工具与配置 |
 
 **文档处理**
 

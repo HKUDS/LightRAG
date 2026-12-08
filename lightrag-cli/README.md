@@ -13,4 +13,4 @@ lightrag query "How does LightRAG build the knowledge graph?" --mode mix
 
 Every command prints one JSON document on stdout. `lightrag-hku` depends on this package, so a server installation already has the `lightrag` command. Both are released together with the same version number.
 
-Full documentation: [docs/ClientCLI.md](https://github.com/HKUDS/LightRAG/blob/main/docs/ClientCLI.md).
+Full documentation: [docs/ClientCLI.md](https://github.com/HKUDS/LightRAG/blob/main/docs/ClientCLI.md). For shell-less MCP hosts (such as Claude Desktop), install the optional stdio adapter with `pip install 'lightrag-cli[mcp]'` (see [docs/MCPServer.md](https://github.com/HKUDS/LightRAG/blob/main/docs/MCPServer.md)).

@@ -122,23 +122,101 @@ def extract_thead_html(html: str) -> str | None:
 
     The raw markup is kept so merged-cell semantics (``rowspan`` / ``colspan``)
     survive into ``tables.json`` and, later, into every repeated header chunk
-    of a split table. Returns ``None`` when the table has no ``<thead>`` or the
-    ``<thead>`` carries no visible text (a blank spacer row, which would
-    otherwise emit empty ``<th>`` headers).
+    of a split table. Returns ``None`` when the table has no top-level
+    ``<thead>`` or the ``<thead>`` carries no visible text (a blank spacer row,
+    which would otherwise emit empty ``<th>`` headers). A ``<thead>`` of a
+    nested table is never the outer table's header, nor does its
+    ``</thead>`` end it.
     """
     stripped = (html or "").strip()
-    lower = stripped.translate(_ASCII_LOWER)
-    start = find_html_tag(lower, "thead")
-    if start < 0:
+    finder = _TopLevelTheadFinder()
+    try:
+        finder.feed(stripped)
+        finder.close()
+    except _TheadScanDone:
+        pass
+    except Exception as exc:  # pragma: no cover - HTMLParser is forgiving.
+        logger.debug("[html_table] failed to scan table HTML for <thead>: %s", exc)
         return None
-    close = lower.find("</thead>", start)
-    if close < 0:
+    if finder.start is None or finder.end is None:
         return None
-    thead = stripped[start : close + len("</thead>")]
+    start = _pos_to_index(stripped, finder.start)
+    close_gt = stripped.find(">", _pos_to_index(stripped, finder.end))
+    if close_gt < 0:
+        return None
+    thead = stripped[start : close_gt + 1]
     # Blank check: drop a header whose cells hold no non-whitespace text.
     if not unescape(re.sub(r"<[^>]+>", "", thead)).strip():
         return None
     return thead
+
+
+class _TheadScanDone(Exception):
+    """Stops :class:`_TopLevelTheadFinder` once the answer is known."""
+
+
+class _TopLevelTheadFinder(HTMLParser):
+    """Record where the first top-level ``<thead>`` starts and ends.
+
+    Tokenization (quoted attributes, comments, raw-text elements) is left to
+    the standard library, as in the markdown extractor's
+    ``_HTMLTableBoundaryFinder``; this class only tracks ``<table>`` depth.
+    The top level is the depth of the first table or table-section tag, so an
+    unwrapped fragment (``<thead>…`` with no ``<table>``) works too.
+    """
+
+    # As in ``_HTMLTableBoundaryFinder``: HTMLParser's raw-text list omits the
+    # RCDATA elements, so a literal ``<table>`` inside them would count.
+    CDATA_CONTENT_ELEMENTS = HTMLParser.CDATA_CONTENT_ELEMENTS + (
+        "textarea",
+        "title",
+    )
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self._depth = 0
+        self._top_depth: int | None = None
+        # ``getpos()`` (line, column) of the ``<thead`` / ``</thead`` tokens.
+        self.start: tuple[int, int] | None = None
+        self.end: tuple[int, int] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "table":
+            if self._top_depth is None:
+                self._top_depth = self._depth + 1
+            self._depth += 1
+        elif tag in {"thead", "tbody", "tfoot", "tr"}:
+            if self._top_depth is None:
+                self._top_depth = self._depth
+            if tag == "thead" and self.start is None and self._at_top():
+                self.start = self.getpos()
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "table":
+            self._depth = max(0, self._depth - 1)
+            if (
+                self.start is not None
+                and self._top_depth is not None
+                and self._depth < self._top_depth
+            ):
+                # The outer table ended inside its own, never closed, header.
+                raise _TheadScanDone
+        elif tag == "thead" and self.start is not None and self._at_top():
+            self.end = self.getpos()
+            raise _TheadScanDone
+
+    def _at_top(self) -> bool:
+        return self._depth == self._top_depth
+
+
+def _pos_to_index(text: str, pos: tuple[int, int]) -> int:
+    """Convert an ``HTMLParser.getpos()`` (1-based line, column) into an
+    index of ``text``; HTMLParser counts lines by ``\\n`` only."""
+    line, column = pos
+    index = 0
+    for _ in range(line - 1):
+        index = text.index("\n", index) + 1
+    return index + column
 
 
 def looks_like_html_table_payload(body: str) -> bool:

@@ -19,13 +19,18 @@ from typing import Any
 import numpy as np
 from tenacity import (
     retry,
-    stop_after_attempt,
     wait_exponential,
     retry_if_exception,
     retry_if_exception_type,
 )
 
 from lightrag.embedding_usage import report_embedding_usage
+from lightrag.llm._rate_limit_retry import (
+    RateLimitAwareRetry,
+    complete_rate_limit_budget,
+    embedding_rate_limit_budget,
+    retry_after_from_headers,
+)
 from lightrag.exceptions import ContentPolicyViolationError, EmptyTruncatedResponseError
 from lightrag.llm_roles import apply_llm_timeout
 from lightrag.utils import (
@@ -79,6 +84,80 @@ def _is_retryable_gemini_client_error(exc: BaseException) -> bool:
         isinstance(exc, google_genai_errors.ClientError)
         and getattr(exc, "code", None) == 429
     )
+
+
+def _gemini_error_details(exc: BaseException) -> list[dict[str, Any]]:
+    """The ``google.rpc`` detail objects of a Gemini error body, if any.
+
+    ``APIError.details`` is the parsed response body, ``{"error": {...}}``;
+    the unwrapped inner object is accepted too.
+    """
+    body = getattr(exc, "details", None)
+    if isinstance(body, dict) and isinstance(body.get("error"), dict):
+        body = body["error"]
+    items = body.get("details") if isinstance(body, dict) else None
+    if not isinstance(items, list):
+        return []
+    return [item for item in items if isinstance(item, dict)]
+
+
+def _is_gemini_rate_limit_error(exc: BaseException) -> bool:
+    """A throughput 429: retried on the shared 429 schedule.
+
+    Gemini reports a per-minute throttle and an exhausted per-day quota alike
+    as 429 ``RESOURCE_EXHAUSTED``, told apart by the ``QuotaFailure``
+    violations (``quotaId`` ``...PerMinute...`` vs ``...PerDay...``). A 429
+    that names any per-day quota keeps the transient schedule: that quota
+    does not refill within the call's timeout, even when per-minute quotas
+    are listed beside it (a free-tier ``limit: 0`` names both), and its
+    ``RetryInfo`` delay is that of the minute window. A 429 without
+    violations (Vertex AI, a gateway) is a throttle.
+    """
+    if not _is_retryable_gemini_client_error(exc):
+        return False
+    return not any(
+        "PerDay" in str(violation.get("quotaId", ""))
+        for detail in _gemini_error_details(exc)
+        if str(detail.get("@type", "")).endswith("google.rpc.QuotaFailure")
+        for violation in detail.get("violations") or []
+        if isinstance(violation, dict)
+    )
+
+
+def _gemini_retry_after(exc: BaseException) -> float | None:
+    """Gemini's retry hint in seconds: the body's ``RetryInfo.retryDelay``
+    (a protobuf duration such as ``"37s"``), else a ``Retry-After`` header."""
+    for detail in _gemini_error_details(exc):
+        if not str(detail.get("@type", "")).endswith("google.rpc.RetryInfo"):
+            continue
+        delay = detail.get("retryDelay")
+        if isinstance(delay, str) and delay.endswith("s"):
+            try:
+                seconds = float(delay[:-1])
+            except ValueError:
+                continue
+            if math.isfinite(seconds):
+                return seconds
+    return retry_after_from_headers(
+        getattr(getattr(exc, "response", None), "headers", None)
+    )
+
+
+# A throughput 429 is waited out within the timeout the call's queue was sized
+# from (the shared schedule in lightrag.llm._rate_limit_retry); every other
+# retryable error gets three attempts.
+_COMPLETE_RETRY = RateLimitAwareRetry(
+    wait_exponential(multiplier=1, min=4, max=60),
+    complete_rate_limit_budget,
+    is_rate_limit=_is_gemini_rate_limit_error,
+    retry_after=_gemini_retry_after,
+)
+_EMBED_RETRY = RateLimitAwareRetry(
+    wait_exponential(multiplier=1, min=4, max=60),
+    embedding_rate_limit_budget,
+    is_rate_limit=_is_gemini_rate_limit_error,
+    retry_after=_gemini_retry_after,
+)
 
 
 _DEFAULT_GEMINI_BASE_URLS = {
@@ -442,8 +521,8 @@ def _content_policy_reason(payload: Any) -> str | None:
 # deterministic for a given prompt, so retrying re-buys the same rejection at
 # full price. A caller that wants another attempt must change the input.
 @retry(
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=4, max=60),
+    stop=_COMPLETE_RETRY.stop,
+    wait=_COMPLETE_RETRY.wait,
     retry=(
         retry_if_exception_type(google_api_exceptions.InternalServerError)
         | retry_if_exception_type(google_api_exceptions.ServiceUnavailable)
@@ -542,9 +621,10 @@ async def gemini_complete_if_cache(
             (``prompt_feedback.block_reason``) or stopped generation with a
             safety-family ``finish_reason``, with or without partial text,
             streaming or not. Not retried; flagged text is never returned.
-        google.genai.errors.APIError: When the SDK call fails. 5xx and 429
-            responses are retried up to three attempts first; the last
-            attempt's exception is raised as-is, never wrapped in
+        google.genai.errors.APIError: When the SDK call fails. 5xx responses
+            are retried up to three attempts first; a 429 is retried with
+            backoff (honoring ``RetryInfo``) within the call's timeout. The
+            last attempt's exception is raised as-is, never wrapped in
             ``tenacity.RetryError``.
         With ``stream=True``, a failure before the first chunk is retried the
         same way and raised by the await; a later failure comes from the
@@ -906,8 +986,8 @@ async def gemini_model_complete(
     send_dimensions=True,
 )
 @retry(
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=4, max=60),
+    stop=_EMBED_RETRY.stop,
+    wait=_EMBED_RETRY.wait,
     retry=(
         retry_if_exception_type(google_api_exceptions.InternalServerError)
         | retry_if_exception_type(google_api_exceptions.ServiceUnavailable)
@@ -979,9 +1059,10 @@ async def gemini_embed(
     Raises:
         ValueError: If API key is not provided or configured.
         RuntimeError: If the response from Gemini is invalid or empty.
-        google.genai.errors.APIError: When the SDK call fails. 5xx and 429
-            responses are retried up to three attempts first; the last
-            attempt's exception is raised as-is, never wrapped in
+        google.genai.errors.APIError: When the SDK call fails. 5xx responses
+            are retried up to three attempts first; a 429 is retried with
+            backoff (honoring ``RetryInfo``) within the call's timeout. The
+            last attempt's exception is raised as-is, never wrapped in
             ``tenacity.RetryError``.
 
     Note:

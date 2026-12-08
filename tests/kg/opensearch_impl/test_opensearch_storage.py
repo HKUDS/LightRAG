@@ -683,14 +683,38 @@ class TestKVStorage:
             mock_client.count.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("reported", ["request", "item", "item_shard_error"])
     async def test_read_missing_index_demotes_readiness(
-        self, global_config, embed_func, mock_client
+        self, global_config, embed_func, mock_client, reported
     ):
-        mock_client.mget = AsyncMock(side_effect=_missing_index_error())
+        """``item``: an index another worker dropped is reported per mget item
+        (HTTP 200), not as a request error; it must take the same branch, or
+        every read on this worker raises until it restarts.
+        ``item_shard_error``: only the structured type counts; a shard error
+        whose reason merely mentions the string still raises."""
+        if reported == "request":
+            mock_client.mget = AsyncMock(side_effect=_missing_index_error())
+        else:
+            error = (
+                {"type": "index_not_found_exception", "reason": "no such index [kv]"}
+                if reported == "item"
+                else {
+                    "type": "no_shard_available_action_exception",
+                    "reason": "[kv_index_not_found_exception_archive][0] no shard",
+                }
+            )
+            mock_client.mget = AsyncMock(
+                return_value={"docs": [{"_index": "kv", "_id": "doc1", "error": error}]}
+            )
         with patch.object(ClientManager, "get_client", return_value=mock_client):
             s = self._make(global_config, embed_func)
             await s.initialize()
 
+            if reported == "item_shard_error":
+                with pytest.raises(RuntimeError, match="mget item error"):
+                    await s.get_by_id("doc1")
+                assert s._index_ready is True
+                return
             assert await s.get_by_id("doc1") is None
             assert await s.get_by_id("doc1") is None
             assert s._index_ready is False

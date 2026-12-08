@@ -319,6 +319,17 @@ def test_ennum_blacklist_matches_multichar_unit(monkeypatch) -> None:
         ("【그림 1】 추진 체계도", True),
         ("＜표 1＞ 연도별 예산 현황", True),  # full-width U+FF1C
         ("［그림 1］ 추진 체계도", True),  # full-width U+FF3B
+        # Roman numerals: Korean reports number by chapter (Ⅲ-2), IEEE-style
+        # papers number tables I, II, ...
+        ("<표 Ⅲ-2> 연도별 예산 현황", True),
+        ("표 Ⅳ 사업 개요", True),
+        ("TABLE II Comparison of methods", True),
+        ("Table IV. Results", True),
+        ("Table Index of symbols", False),  # a word starting with I, not a numeral
+        ("Table X-ray results", False),
+        ("Table I/O interfaces", False),
+        ("Table I2C interfaces", False),
+        ("Table VIEW options", False),
     ],
 )
 def test_caption_prefix(text: str, vetoed: bool) -> None:
@@ -466,7 +477,17 @@ def test_imprint_closer_env_override(monkeypatch) -> None:
         ("2026.7.31", True),  # separator-style: dots
         ("2026/7/31", True),  # slashes
         ("2026-12-31", True),  # hyphens
+        ("2026년 12월 8일", True),  # Korean
+        ("2026년12월8일", True),
+        ("2026. 12. 8.", True),  # Korean official documents: dot after each part
+        ("2026.12.8.", True),
+        ("2026. 12. 8", True),
+        ("2026. 12. 8.(화)", True),  # Korean: weekday after the date
+        ("2026년 12월 8일 화요일", True),
+        ("2026. 12. 8.(화) 오후 2시", False),  # date and time: not bare
         ("2026.7/31", False),  # mixed separators are not a date
+        ("시행일 2026. 12. 8.", False),  # CONTAINS a date, not bare
+        ("2026년", False),  # no month/day
         ("35.240.20", False),  # an ICS code is not a date (2-digit "year")
         ("会议纪要 2026.7.31", False),  # CONTAINS a date, not bare
         ("第十六条 本规程自2009年7月1日起施行。", False),  # CONTAINS a date, not bare

@@ -27,6 +27,7 @@ from lightrag.utils import (
     TokenBudgetError,
     normalize_entity_name,
     remove_spaces_next_to_chinese,
+    replace_araea_with_middle_dot,
     sanitize_and_normalize_extracted_text,
     sanitize_text_for_encoding,
     repair_vlm_json_escape_damage_nested,
@@ -270,19 +271,21 @@ def _truncate_entity_identifier(
 def _finalize_extracted_identifier(
     identifier: str, chunk_key: str, identifier_role: str
 ) -> str:
-    """Cap an extracted entity identifier, then run the final space pass.
+    """Cap an extracted entity identifier, then run the final passes.
 
     ``identifier`` must come from ``normalize_entity_name(...,
-    final_space_pass=False)``. The pass runs after the cap, never before it:
-    the pass shortens a name, so cutting its output can give two spellings
-    different keys where the cut of the previous rules gave them one, which
-    breaks the merge-only rule of :func:`normalize_extracted_info`. Running it
-    on the capped key keeps the new key a function of the stored one.
+    final_space_pass=False)``. The passes (the second space pass and the
+    interpunct rule) run after the cap, never before it: each can make a name
+    shorter (the interpunct rule in bytes), so cutting its output can give two
+    spellings different keys where the cut of the previous rules gave them one,
+    which breaks the merge-only rule of :func:`normalize_extracted_info`.
+    Running them on the capped key keeps the new key a function of the stored
+    one.
     """
     capped = _truncate_entity_identifier(
         identifier, DEFAULT_ENTITY_NAME_MAX_LENGTH, chunk_key, identifier_role
     )
-    return remove_spaces_next_to_chinese(capped)
+    return replace_araea_with_middle_dot(remove_spaces_next_to_chinese(capped))
 
 
 def _truncate_section_context(
@@ -316,17 +319,21 @@ def _truncate_section_context(
     # form that is still over budget). Prefer a trailing ellipsis when it fits,
     # but re-encode each candidate because custom/BPE tokenizers may tokenize
     # the suffix differently when it is appended to decoded prefix text.
+    # A token prefix can end mid-character, which decodes to a trailing
+    # U+FFFD that is not in the heading: drop it before trimming whitespace.
     tokens = tokenizer.encode(heading_path)
     if len(tokens) > max_tokens:
         ellipsis = "…"
         ellipsis_token_count = len(tokenizer.encode(ellipsis))
         if ellipsis_token_count <= max_tokens:
             for keep in range(max_tokens - ellipsis_token_count, -1, -1):
-                candidate = tokenizer.decode(tokens[:keep]).rstrip() + ellipsis
+                candidate = (
+                    tokenizer.decode(tokens[:keep]).rstrip("\ufffd").rstrip() + ellipsis
+                )
                 if len(tokenizer.encode(candidate)) <= max_tokens:
                     return candidate
         for keep in range(max_tokens, -1, -1):
-            candidate = tokenizer.decode(tokens[:keep]).rstrip()
+            candidate = tokenizer.decode(tokens[:keep]).rstrip("\ufffd").rstrip()
             if len(tokenizer.encode(candidate)) <= max_tokens:
                 return candidate
         return ""
@@ -946,11 +953,32 @@ def _handle_single_relationship_extraction(
         return None
 
 
+def _starts_with_record_keyword(record: str) -> bool:
+    """Whether a text-mode record opens with its type keyword, in any case.
+
+    Only the opening keyword is case-insensitive. The inline splitters in
+    ``_process_extraction_result`` stay lowercase-only: a whole field reading
+    ``Entity`` or ``Relation`` is an entity name as often as a keyword, so
+    capitalized records that a model also put on one line are not recovered.
+    """
+    return record.lower().startswith(("entity", "relation"))
+
+
 def _normalize_text_extraction_record_attributes(
     record_attributes: list[str], chunk_key: str
 ) -> list[str]:
-    """Recover the known text-mode failure where relation rows use the entity prefix."""
+    """Normalize the record-type field of one text-mode record.
 
+    The opening type keyword is matched case-insensitively, so it is
+    lowercased here for the entity and relation handlers. Also recovers the
+    known failure where relation rows use the entity prefix.
+    """
+
+    if record_attributes:
+        record_attributes = [
+            record_attributes[0].lower(),
+            *record_attributes[1:],
+        ]
     if len(record_attributes) != 5:
         return record_attributes
 
@@ -1221,7 +1249,7 @@ async def _process_json_extraction_result(
                 chunk_key,
                 "Relation entity",
             )
-            # The cap and the final space pass can make the endpoints equal.
+            # The cap and the final passes can make the endpoints equal.
             if truncated_source == truncated_target:
                 logger.debug(
                     f"{chunk_key}: Source and target are the same: '{truncated_source}'"
@@ -2016,9 +2044,7 @@ async def _process_extraction_result(
         for idx, entity_record in enumerate(entity_records):
             if idx > 0 or first_piece_split:
                 entity_record = f"entity{tuple_delimiter}{entity_record}"
-            elif not entity_record.startswith(
-                "entity"
-            ) and not entity_record.startswith("relation"):
+            elif not _starts_with_record_keyword(entity_record):
                 entity_record = f"entity<|{entity_record}"
             entity_relation_records = split_string_by_multi_markers(
                 # treat "relationship" and "relation" interchangeable
@@ -2031,9 +2057,8 @@ async def _process_extraction_result(
             # entity_record now starts with a record keyword, never with a
             # marker, so exactly the pieces after the first lost one.
             for rel_idx, entity_relation_record in enumerate(entity_relation_records):
-                if rel_idx > 0 or (
-                    not entity_relation_record.startswith("entity")
-                    and not entity_relation_record.startswith("relation")
+                if rel_idx > 0 or not _starts_with_record_keyword(
+                    entity_relation_record
                 ):
                     entity_relation_record = (
                         f"relation{tuple_delimiter}{entity_relation_record}"
@@ -2096,7 +2121,7 @@ async def _process_extraction_result(
                 chunk_key,
                 "Relation entity",
             )
-            # The cap and the final space pass can make the endpoints equal.
+            # The cap and the final passes can make the endpoints equal.
             if truncated_source == truncated_target:
                 logger.debug(
                     f"Relationship source and target are the same in: {record_attributes}"
@@ -5234,7 +5259,9 @@ async def _answer_cache_with_corpus_version(
         return None, CORPUS_VERSION_EMPTY
 
 
-def _rerank_cache_key(rerank_applied: bool, config: dict[str, Any]) -> tuple:
+def _rerank_cache_key(
+    rerank_applied: bool, config: dict[str, Any], context: str
+) -> tuple:
     """Answer-cache key components for chunk reranking; empty when none was used.
 
     A reranker reorders the chunks and drops those under ``min_rerank_score``,
@@ -5250,14 +5277,18 @@ def _rerank_cache_key(rerank_applied: bool, config: dict[str, Any]) -> tuple:
     - ``config`` must be the dict ``process_chunks_unified`` read.
     - Without a reranker the key is unchanged, so existing entries keep hitting.
 
-    Accepted residue: the reranker's identity is not keyed (the function has no
-    stable identity), so swapping one reranker model for another at the same
-    threshold keeps serving answers built from the old ranking. Clear the
-    query cache after such a swap.
+    The same threshold can yield a different ranking, even from the same
+    provider. Include the final rendered evidence so a cached citation refers
+    to the same source as the reference list returned with it.
+
+    Gotcha: a reranker whose scores are not reproducible (ties broken
+    differently, jittering remote scores) yields a different context, and so a
+    cache miss, whenever its ranking moves. That costs a regeneration, never a
+    wrong citation.
     """
     if not rerank_applied:
         return ()
-    return ("\n<rerank>\n", config.get("min_rerank_score", 0.5))
+    return ("\n<rerank>\n", config.get("min_rerank_score", 0.5), context)
 
 
 def _drop_reasoning_only_cache_hit(
@@ -5379,7 +5410,8 @@ async def kg_query(
         if len(query) < 50:
             logger.warning(f"Forced low_level_keywords to origin query: {query}")
             ll_keywords = [query]
-        else:
+        # Mix can still search the chunk store with the original question.
+        elif query_param.mode != "mix" or not chunks_vdb:
             return QueryResult(content=PROMPTS["fail_response"], llm_generated=False)
 
     ll_keywords_str = ", ".join(ll_keywords) if ll_keywords else ""
@@ -5435,6 +5467,7 @@ async def kg_query(
         response_type=response_type,
         user_prompt=effective_user_prompt.slot,
         context_data=context_result.context,
+        content_data=context_result.context,
     )
 
     user_query = query
@@ -5536,6 +5569,7 @@ async def kg_query(
             .get("processing_info", {})
             .get("rerank_applied", False),
             retrieval_config,
+            context_result.context,
         ),
         # The corpus version, so an answer computed against an older corpus is
         # never looked up again. Keywords stay unversioned: they depend on the
@@ -6164,45 +6198,38 @@ async def _perform_kg_search(
     entity_query, relation_query = _resolve_kg_search_queries(
         mode, ll_keywords, hl_keywords
     )
-    need_ll = bool(entity_query)
-    need_hl = bool(relation_query)
-
     if actual_embedding_func:
-        texts_to_embed: list[str] = []
-        text_purposes: list[str] = []
-
-        if query and (kg_chunk_pick_method == "VECTOR" or search_vector_chunks):
-            texts_to_embed.append(query)
-            text_purposes.append("query")
-
-        if need_ll:
-            texts_to_embed.append(entity_query)
-            text_purposes.append("ll")
-
-        # A fallback can route one keyword string to both stores; embed it once.
-        share_keyword_embedding = need_ll and relation_query == entity_query
-        if need_hl and not share_keyword_embedding:
-            texts_to_embed.append(relation_query)
-            text_purposes.append("hl")
+        chunk_query = (
+            query if kg_chunk_pick_method == "VECTOR" or search_vector_chunks else None
+        )
+        # Short-query fallback or explicit keywords can send the same text to
+        # several stores, and all three use the same embedding context: embed
+        # each distinct nonempty text once, in first-use order, and keep the
+        # retrieval paths that use it for the debug log.
+        purposes_by_text: dict[str, list[str]] = {}
+        for purpose, text in (
+            ("query", chunk_query),
+            ("ll", entity_query),
+            ("hl", relation_query),
+        ):
+            if text:
+                purposes_by_text.setdefault(text, []).append(purpose)
+        texts_to_embed = list(purposes_by_text)
 
         if texts_to_embed:
             try:
                 all_embeddings = await actual_embedding_func(
                     texts_to_embed, context="query", _priority=DEFAULT_QUERY_PRIORITY
                 )
-                for i, purpose in enumerate(text_purposes):
-                    if purpose == "query":
-                        query_embedding = all_embeddings[i]
-                    elif purpose == "ll":
-                        ll_embedding = all_embeddings[i]
-                    elif purpose == "hl":
-                        hl_embedding = all_embeddings[i]
-                if share_keyword_embedding:
-                    hl_embedding = ll_embedding
+                by_text = dict(zip(texts_to_embed, all_embeddings, strict=True))
+                query_embedding = by_text.get(chunk_query)
+                ll_embedding = by_text.get(entity_query)
+                hl_embedding = by_text.get(relation_query)
                 logger.debug(
-                    "Pre-computed %d embeddings in single batch (purposes: %s)",
+                    "Pre-computed %d distinct query embeddings in a single batch "
+                    "(purposes: %s)",
                     len(texts_to_embed),
-                    ", ".join(text_purposes),
+                    ", ".join("+".join(p) for p in purposes_by_text.values()),
                 )
             except Exception as e:
                 logger.warning(f"Failed to batch pre-compute embeddings: {e}")
@@ -6654,6 +6681,7 @@ def _fit_kg_context_to_total_budget(
         )
         prompt = template.format(
             context_data=context,
+            content_data=context,
             response_type=response_type,
             user_prompt=user_prompt,
         )
@@ -6985,6 +7013,7 @@ async def _build_context_str(
     # number the live path never delivers.
     pre_sys_prompt = sys_prompt_template.format(
         context_data="",  # Empty for overhead calculation
+        content_data="",
         response_type=response_type,
         user_prompt=effective_user_prompt.text,
     )
@@ -8074,6 +8103,7 @@ async def naive_query(
         response_type=response_type,
         user_prompt=effective_user_prompt.slot,
         content_data="",  # Empty for overhead calculation
+        context_data="",
     )
 
     # Calculate available tokens for chunks
@@ -8117,6 +8147,7 @@ async def naive_query(
             response_type=response_type,
             user_prompt=effective_user_prompt.slot,
             content_data=context,
+            context_data=context,
         )
 
     fitted = await run_in_tokenizer_executor(
@@ -8209,7 +8240,7 @@ async def naive_query(
         # bump.
         *(("\n<naive_total_budget>\n",) if budget_dropped_chunks else ()),
         *(("\n<system_prompt>\n", system_prompt) if system_prompt else ()),
-        *_rerank_cache_key(rerank_applied, global_config),
+        *_rerank_cache_key(rerank_applied, global_config, context_content),
         # The corpus version -- see kg_query. Only the answer cache carries it.
         "\n<corpus_version>\n",
         corpus_version,

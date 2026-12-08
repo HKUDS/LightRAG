@@ -3397,6 +3397,65 @@ def test_mm_chunks_sanitize_vlm_control_characters(tmp_path):
 
 
 @pytest.mark.offline
+@pytest.mark.parametrize(
+    "room,minimum,footnote,fits",
+    [
+        (13, 10, "°C", True),
+        (13, 11, "°C", False),
+        (0, 1, "°C", False),
+        (13, 10, "", False),
+    ],
+)
+def test_mm_chunk_description_budget_preserves_source_text(
+    tmp_path, monkeypatch, room, minimum, footnote, fits
+):
+    from types import SimpleNamespace
+
+    from lightrag import constants
+    from lightrag.exceptions import MultimodalAnalysisError
+    from lightrag.pipeline import _PipelineMixin
+
+    # A byte tokenizer makes the boundary deterministic without downloading a vocabulary.
+    tokenizer = Tokenizer(
+        model_name="utf8",
+        tokenizer=SimpleNamespace(
+            encode=lambda text: list(text.encode("utf-8")),
+            decode=lambda ids: bytes(ids).decode("utf-8", errors="replace"),
+        ),
+    )
+    prefix = "路标� "  # ten bytes, including a genuine replacement character
+    item = {
+        "footnotes": [footnote],
+        "llm_analyze_result": {
+            "status": "success",
+            "name": "T",
+            "description": prefix + "🧭 readings",
+        },
+    }
+    blocks = tmp_path / "demo.blocks.jsonl"
+    blocks.touch()
+    (tmp_path / "demo.tables.json").write_text(json.dumps({"tables": {"t1": item}}))
+    before = "[Table Name]T\n\n"
+    after = f"\n\n[Table Footnotes]{footnote}" if footnote else ""
+    limit = len(tokenizer.encode(before + after)) + room
+    monkeypatch.setattr(constants, "DEFAULT_MAX_EXTRACT_INPUT_TOKENS", limit)
+    monkeypatch.setattr(constants, "DEFAULT_MM_CHUNK_DESCRIPTION_MIN_TOKENS", minimum)
+
+    def build():
+        return _PipelineMixin._build_mm_chunks_from_sidecars(
+            SimpleNamespace(tokenizer=tokenizer), "doc", "demo.pdf", str(blocks), 0
+        )
+
+    if not fits:
+        with pytest.raises(MultimodalAnalysisError, match="tables/t1"):
+            build()
+    else:
+        (chunk,) = build()
+        assert chunk["content"] == before + prefix + after
+        assert chunk["tokens"] == len(tokenizer.encode(chunk["content"])) <= limit
+
+
+@pytest.mark.offline
 def test_parse_mm_display_name_matches_chunk_format():
     """Pin the builder/consumer contract: the chunk content emitted by
     ``_build_mm_chunks_from_sidecars`` must parse cleanly via
