@@ -15,6 +15,9 @@ const FAILURE = 'LLM service failed: timeout'
 const ANSWER = 'A successful answer'
 const settings: QuerySettings = { mode: 'bypass', stream: true, history_turns: 0 }
 
+// The query the last Send click started; it settles once the answer is final.
+let pendingQuery: Promise<unknown> = Promise.resolve()
+
 function QuerySession({ historyStore, stream = true }: {
   historyStore: RetrievalHistoryStore
   stream?: boolean
@@ -25,7 +28,10 @@ function QuerySession({ historyStore, stream = true }: {
   })
   return (
     <>
-      <button disabled={session.isLoading} onClick={() => void session.submitQuery('My question')}>
+      <button
+        disabled={session.isLoading}
+        onClick={() => { pendingQuery = session.submitQuery('My question') }}
+      >
         Send
       </button>
       <button onClick={session.handleStop}>Stop</button>
@@ -152,8 +158,15 @@ describe('query error persistence', () => {
 
 // A stream the test feeds line by line, so a render can be observed between
 // two chunks. `end` closes it; an abort errors it, as fetch does.
+//
+// Nothing here waits on a clock. The stream buffers nothing (highWaterMark 0),
+// so `pull` runs only when the session asks for the next chunk, which it does
+// after dispatching every line of the previous one: `consumed` resolves then.
 const openStream = () => {
   let streamController!: ReadableStreamDefaultController<Uint8Array>
+  let onPull = () => {}
+  const nextPull = () => new Promise<void>((resolve) => { onPull = resolve })
+  let ready = nextPull()
   fetchSpy.mockImplementation((async (_input: RequestInfo | URL, init?: RequestInit) => {
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -161,35 +174,36 @@ const openStream = () => {
         init?.signal?.addEventListener('abort', () => {
           controller.error(new DOMException('Aborted', 'AbortError'))
         })
+      },
+      pull() {
+        onPull()
       }
-    })
+    }, { highWaterMark: 0 })
     return new Response(body, { headers: { 'Content-Type': 'application/x-ndjson' } })
   }) as typeof fetch)
   const encoder = new TextEncoder()
-  const settle = () => new Promise((resolve) => setTimeout(resolve, 10))
+  // Hand the session one line and resolve once it has dispatched it.
+  const enqueue = async (line: Record<string, string>) => {
+    await ready
+    ready = nextPull()
+    streamController.enqueue(encoder.encode(JSON.stringify(line) + '\n'))
+    await ready
+  }
   return {
-    enqueue: (line: Record<string, string>) =>
-      streamController.enqueue(encoder.encode(JSON.stringify(line) + '\n')),
+    enqueue,
     // Feed one line and let React render it.
-    feed: async (line: Record<string, string>) => {
-      await act(async () => {
-        streamController.enqueue(encoder.encode(JSON.stringify(line) + '\n'))
-        await settle()
-      })
-    },
-    end: async () => {
-      await act(async () => {
-        streamController.close()
-        await settle()
-      })
-    },
-    settle
+    feed: (line: Record<string, string>) => act(() => enqueue(line)),
+    end: () => act(async () => {
+      await ready
+      streamController.close()
+      await pendingQuery
+    })
   }
 }
 
 describe('stop persistence', () => {
   test('stop persists every chunk received before it, even ones React has not rendered yet', async () => {
-    const { enqueue, feed, settle } = openStream()
+    const { enqueue, feed } = openStream()
 
     renderWithProviders(<QuerySession historyStore={createRetrievalHistoryStore(HISTORY_KEY)} />)
     await send()
@@ -198,8 +212,7 @@ describe('stop persistence', () => {
     // The second chunk reaches the session but the Stop click lands before
     // React re-renders, so the rendered message still lacks it.
     await act(async () => {
-      enqueue({ response: 'Second chunk.' })
-      await settle()
+      await enqueue({ response: 'Second chunk.' })
       fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
     })
 
