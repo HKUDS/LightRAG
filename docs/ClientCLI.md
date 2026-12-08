@@ -68,9 +68,11 @@ lightrag documents failed --page-size 50
 lightrag documents types
 ```
 
-Set the answer format with `lightrag query --response-type` or the `response_type`
-argument to `LightRAGClient.query()`. The value must contain a non-whitespace
-character and is sent verbatim, including any surrounding whitespace.
+The query text options `--response-type`, `--user-prompt`, `--hl-keyword` and
+`--ll-keyword` (and the matching `LightRAGClient.query()` / `retrieve()`
+arguments) must contain a non-whitespace character and are sent verbatim,
+including any surrounding whitespace, so a client call hits the same answer
+cache entries as the identical REST request.
 
 ### Compact views and `--full`
 
