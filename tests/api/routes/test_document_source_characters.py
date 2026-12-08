@@ -26,7 +26,6 @@ import importlib
 import sys
 
 import pytest
-from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 # Importing this module resolves the server config, which parses sys.argv and
@@ -36,11 +35,6 @@ _original_argv = sys.argv[:]
 sys.argv = [sys.argv[0]]
 _document_routes = importlib.import_module("lightrag.api.routers.document_routes")
 sys.argv = _original_argv
-
-from tests.api.routes.test_document_routes_chunking import (
-    _HEADERS,
-    _make_client,
-)
 
 InsertTextRequest = _document_routes.InsertTextRequest
 InsertTextsRequest = _document_routes.InsertTextsRequest
@@ -76,6 +70,14 @@ SAFE = [
 # rule, so it keeps two wiring cases: a control character, and the surrogate
 # that surrogateescape decoding produces.
 UNSAFE_WIRING = [p for p in UNSAFE if p.id in ("nul", "lone-surrogate")]
+# The text models validate ``file_source`` after pydantic's own ``str`` check,
+# and that check already refuses a lone surrogate (``string_unicode``), so only
+# the control character reaches the shared rule there. The upload path has no
+# such check and keeps both cases.
+TEXT_WIRING = [
+    pytest.param("a\x00b.txt", "U+0000", id="nul"),
+    pytest.param("a\ud800b.txt", "string_unicode", id="lone-surrogate"),
+]
 SAFE_WIRING = ["报告 2026.docx"]
 
 
@@ -94,12 +96,13 @@ class TestCharacterRule:
 class TestTextEndpointRequests:
     """The one place /documents/text and /documents/texts both pass through."""
 
-    @pytest.mark.parametrize("value, _code", UNSAFE_WIRING)
-    def test_text_request_rejects_unsafe_file_source(self, value, _code):
+    @pytest.mark.parametrize("value, marker", TEXT_WIRING)
+    def test_text_request_rejects_unsafe_file_source(self, value, marker):
         with pytest.raises(ValidationError) as excinfo:
             InsertTextRequest(text="hello", file_source=value)
 
         assert excinfo.value.errors()[0]["loc"] == ("file_source",)
+        assert marker in str(excinfo.value)
 
     def test_texts_request_rejects_an_offender_in_any_position(self):
         with pytest.raises(ValidationError, match=r"U\+000B"):
@@ -115,49 +118,48 @@ class TestTextEndpointRequests:
         assert request.file_source == normalize_file_path(value)
 
     @pytest.mark.parametrize(
-        "route, payload",
+        "model, payload",
         [
             pytest.param(
-                "/documents/text",
+                InsertTextRequest,
                 {"text": "hello", "file_source": 5},
                 id="text-int",
             ),
             pytest.param(
-                "/documents/texts",
+                InsertTextsRequest,
                 {"texts": ["a"], "file_sources": 5},
                 id="texts-int",
             ),
             pytest.param(
-                "/documents/texts",
+                InsertTextsRequest,
                 {"texts": ["a"], "file_sources": [5]},
                 id="texts-int-entry",
             ),
             pytest.param(
-                "/documents/texts",
+                InsertTextsRequest,
                 {"texts": ["a", "b", "c"], "file_sources": "xyz"},
                 id="texts-bare-string",
             ),
             pytest.param(
-                "/documents/texts",
+                InsertTextsRequest,
                 {"texts": ["a"], "file_sources": [None]},
                 id="texts-null-entry",
             ),
         ],
     )
-    def test_non_string_file_source_answers_422(self, monkeypatch, route, payload):
-        client, _captured = _make_client(monkeypatch)
-        client = TestClient(client.app, raise_server_exceptions=False)
+    def test_non_string_file_source_is_a_validation_error(self, model, payload):
+        """A wrong type must fail validation (HTTP 422), not reach the checks.
 
-        response = client.post(route, headers=_HEADERS, json=payload)
+        A ``TypeError`` from the source checks would surface as a 500, and a
+        bare string or a ``None`` entry would be accepted outright.
+        """
+        with pytest.raises(ValidationError) as excinfo:
+            model.model_validate(payload)
 
-        assert response.status_code == 422
-        errors = response.json()["detail"]
-        assert errors
-        assert all(
-            tuple(error["loc"][:2])
-            in (("body", "file_source"), ("body", "file_sources"))
-            for error in errors
-        )
+        assert {error["loc"][0] for error in excinfo.value.errors()} <= {
+            "file_source",
+            "file_sources",
+        }
 
     def test_whitespace_in_file_sources_is_still_trimmed(self):
         request = InsertTextsRequest(texts=["a", "b"], file_sources=[" a.md ", "b.md"])
