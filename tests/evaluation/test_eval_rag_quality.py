@@ -62,6 +62,16 @@ def test_load_test_dataset_reads_utf8_with_ascii_default(tmp_path, monkeypatch):
             "test case 2 has duplicate case_id",
             id="duplicate_case_id",
         ),
+        pytest.param(
+            {"test_cases": {"question": "q"}},
+            "has no test cases",
+            id="test_cases_not_a_list",
+        ),
+        pytest.param(
+            {"test_cases": ["q"]},
+            "test case 1 is not an object",
+            id="test_case_not_an_object",
+        ),
     ],
 )
 def test_load_test_dataset_rejects_invalid_cases(tmp_path, dataset, message):
