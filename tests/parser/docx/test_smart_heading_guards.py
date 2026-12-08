@@ -145,6 +145,8 @@ def test_ennum_dot_ordinal_overrides_any_ner_homophone_label(monkeypatch) -> Non
         ("4 성능 요구 사항", "QUANTITY", None),
         # top ordinal past the small-MultiLevelNum QUANTITY escape
         ("120.2 처리 현황 조회", "QUANTITY", None),
+        # ... and is treated as no label: the checks after the NER still run
+        ("2026.3.15. 기본계획 수립", "QUANTITY", "homophone_dot_date"),
         # a Latin unit after the number is one the pipeline can read
         ("100 kg 하중 제한", "QUANTITY", "homophone_ner_entity"),
         # labels judged from the number itself keep their veto

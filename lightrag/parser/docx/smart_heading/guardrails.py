@@ -357,6 +357,16 @@ def numbering_homophone_reason(
             return "homophone_dot_date"
 
     label = nlp.leading_entity_label(text)
+    # A QUANTITY reads the word after the number as a unit, and a Hangul word
+    # is one the English pipeline, which Korean is routed to, cannot read: it
+    # tags about one in eight "N <Hangul noun>" headings this way (of the
+    # siblings 1 / 2 / 3 / 4 / 5 단계 사업, only 3 and 4), and a veto on part
+    # of a series mislevels the rest. Such a label is treated as no label, so
+    # the line is judged exactly as its untagged siblings are: every check
+    # below still runs. The labels judged from the number itself (DATE for
+    # 2026 추진 계획, PERCENT) are kept.
+    if label == "QUANTITY" and _NUMBER_THEN_HANGUL_RE.match(text):
+        label = None
     if label in nlp.HOMOPHONE_ENTITY_LABELS:
         # spaCy mislabels EnNum dot-ordinals ("4. 制定实施方案"→DATE,
         # "1. 建立…制度"→PERCENT) as homophone number-phrases, revoking a real
@@ -382,14 +392,6 @@ def numbering_homophone_reason(
         # structurally indistinguishable from a section number, so only the
         # QUANTITY label (the one that empirically misfires on 公文 headings)
         # is exempted.
-        # A QUANTITY reads the word after the number as a unit, and a Hangul
-        # word is one the English pipeline, which Korean is routed to, cannot
-        # read: it tags about one in eight "N <Hangul noun>" headings this
-        # way (of the siblings 1 / 2 / 3 / 4 / 5 단계 사업, only 3 and 4), and a
-        # veto on part of a series mislevels the rest. The labels judged from
-        # the number itself (DATE for 2026 추진 계획, PERCENT) keep their veto.
-        if label == "QUANTITY" and _NUMBER_THEN_HANGUL_RE.match(text):
-            return None
         if (
             classification.style_key == MULTI_LEVEL_NUM
             and label == "QUANTITY"
