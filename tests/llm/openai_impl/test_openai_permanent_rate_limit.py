@@ -25,6 +25,7 @@ import pytest
 from openai import (
     APIConnectionError,
     APIStatusError,
+    BadRequestError,
     InternalServerError,
     RateLimitError,
 )
@@ -32,6 +33,7 @@ from tenacity import RetryCallState, wait_none
 
 from lightrag.llm._error_utils import is_permanent_rate_limit_error
 from lightrag.llm.openai import (
+    TransientBadRequestError,
     _RateLimitAwareRetry,
     _retry_after_seconds,
     openai_complete_if_cache,
@@ -460,6 +462,42 @@ async def test_embed_retries_transient_statuses(
 
     assert calls[0] == 3
     assert excinfo.value.status_code == status_code
+
+
+# The 400 a gateway answers when the request body arrived corrupted succeeds on
+# a resend, so embed retries it like completion does (whose handler is pinned
+# in test_openai_retry_transient.py); every other 400 still costs one request.
+@pytest.mark.parametrize(
+    "message, error_type, requests",
+    [
+        pytest.param(
+            "We could not parse the JSON body of your request.",
+            TransientBadRequestError,
+            3,
+            id="json-parse-400-retried",
+        ),
+        pytest.param(
+            "'dimensions' is not supported for this model.",
+            BadRequestError,
+            1,
+            id="genuine-400-fails-fast",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_embed_retries_only_the_transient_json_parse_400(
+    monkeypatch, no_retry_wait, message, error_type, requests
+):
+    calls = [0]
+    monkeypatch.setattr(
+        "lightrag.llm.openai.create_openai_async_client",
+        _client_factory(_counting_transport(calls, {"message": message}, 400)),
+    )
+
+    with pytest.raises(error_type):
+        await openai_embed(["hello"])
+
+    assert calls[0] == requests
 
 
 @pytest.mark.parametrize("status_code", [400, 422])
