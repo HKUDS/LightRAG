@@ -631,8 +631,8 @@ def _without_placeholders(text: str) -> str:
     """``text`` with every drawing / equation placeholder removed.
 
     The placeholders are the markup the body extractor writes into paragraph
-    text: ``<drawing id=… />`` (a tag, so it ends at its first ``>``, which
-    ``/`` must precede) and ``<equation>latex</equation>``. An opening literal
+    text: ``<drawing id=… />`` (a tag of exactly that name, so it ends at its
+    first ``>``, which ``/`` must precede) and ``<equation>latex</equation>``. An opening literal
     that is not closed that way is ordinary text and stays. One left-to-right
     pass with ``str.find``, so the cost stays linear in the paragraph length
     whatever the text holds.
@@ -645,6 +645,11 @@ def _without_placeholders(text: str) -> str:
     pos = 0
     while drawing >= 0 or equation >= 0:
         if equation < 0 or 0 <= drawing < equation:
+            after = text[drawing + len("<drawing") : drawing + len("<drawing") + 1]
+            if after.isalnum() or after == "_":
+                # <drawings/> / <drawingML/>: another name, typed by the author
+                drawing = text.find("<drawing", drawing + 1)
+                continue
             start, end = drawing, text.find(">", drawing)
             if end < 0:
                 drawing = -1

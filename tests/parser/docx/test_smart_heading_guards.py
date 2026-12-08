@@ -552,6 +552,9 @@ def test_is_document_date(text: str, expected: bool) -> None:
         ('<drawing id="a" （3）', False),
         # a drawing tag ends at its first ">": it cannot swallow what follows
         ('<drawing id="a"> 标题 <drawing id="b" />', False),
+        # only the tag named drawing is a placeholder
+        ("<drawings/>（1）", False),
+        ('<drawing_x id="a" />（1）', False),
     ],
 )
 def test_is_symbolic_line(text: str, expected: bool) -> None:
