@@ -320,6 +320,11 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
             resolved_label = await resolve_entity_name_for_lookup(
                 rag.chunk_entity_relation_graph, label
             )
+            # "*" selects the whole graph and is not an entity name: only the
+            # caller's own "*" may select it, never a spelling that merely
+            # normalizes to it (" * ", '"*"', a full-width asterisk).
+            if resolved_label == "*" and label != "*":
+                resolved_label = label
             return await rag.get_knowledge_graph(
                 node_label=resolved_label,
                 max_depth=max_depth,

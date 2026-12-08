@@ -102,18 +102,10 @@ async def _delete(client, resource, payload):
     )
 
 
-@pytest.mark.asyncio
-async def test_graphs_route_resolves_a_raw_spelling(rag, client):
-    stored = "Tesla(US)"
-    await _create_entity(client, "Tesla（US）")
-    assert await rag.chunk_entity_relation_graph.has_node(stored)
-
-    response = await client.get(
-        "/graphs", params={"label": "Tesla（US）"}, headers=_HEADERS
-    )
-
+async def _subgraph_node_ids(client, label):
+    response = await client.get("/graphs", params={"label": label}, headers=_HEADERS)
     assert response.status_code == 200, response.text
-    assert [node["id"] for node in response.json()["nodes"]] == [stored]
+    return sorted(node["id"] for node in response.json()["nodes"])
 
 
 @pytest.mark.asyncio
@@ -128,6 +120,9 @@ async def test_raw_spelling_drives_the_whole_lifecycle(rag, client, raw, stored)
         "/graph/entity/exists", params={"name": raw}, headers=_HEADERS
     )
     assert exists.json() == {"exists": True}
+    # The subgraph read resolves the spelling too: the one node, not the
+    # empty graph an unresolved label finds and not the unrelated "SpaceX".
+    assert await _subgraph_node_ids(client, raw) == [stored]
 
     created = await client.post(
         "/graph/relation/create",
@@ -190,6 +185,25 @@ async def test_raw_spelling_drives_the_whole_lifecycle(rag, client, raw, stored)
     deleted = await _delete(client, "entity", {"entity_name": stored})
     assert deleted.status_code == 200, deleted.text
     assert not await graph.has_node(stored)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "label, expected",
+    [
+        ("*", ["Alpha", "Beta"]),
+        (" * ", []),  # whitespace collapse
+        ('"*"', []),  # matched quotes
+        ("＊", []),  # full-width asterisk
+    ],
+)
+async def test_only_a_literal_asterisk_selects_the_whole_graph(client, label, expected):
+    """``*`` is the whole-graph selector, not an entity name, so a label that
+    merely normalizes to it must stay a lookup that finds nothing."""
+    await _create_entity(client, "Alpha")
+    await _create_entity(client, "Beta")
+
+    assert await _subgraph_node_ids(client, label) == expected
 
 
 @pytest.mark.asyncio

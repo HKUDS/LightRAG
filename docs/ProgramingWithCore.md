@@ -1603,8 +1603,9 @@ endpoints of every relationship before writing any custom KG data.
 name first, otherwise the normalized name. The target may be an existing
 entity or a new normalized name created by the merge.
 `create_relation`, `edit_relation` and `delete_by_relation` resolve both
-endpoints the same way, and `get_entity_info`, `get_relation_info` and
-`GET /graph/entity/exists` resolve their names the same way too. A spelling
+endpoints the same way, and `get_entity_info`, `get_relation_info`,
+`GET /graph/entity/exists` and the `label` of `GET /graphs` resolve their names
+the same way too (only a literal `*` selects the whole graph there). A spelling
 `create_entity` accepted therefore addresses that entity, even though the
 stored name differs. Two spellings that resolve to one entity form a
 self-loop, which `create_relation` and `edit_relation` refuse.
