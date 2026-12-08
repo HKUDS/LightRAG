@@ -1382,30 +1382,42 @@ def _shadow_text(rec: ParagraphRecord) -> str | None:
     return shadow_text
 
 
-def _letter_shadows_allowed(records: list[ParagraphRecord]) -> bool:
-    """True when the document's letter shadows can form one EnAlpha series.
+def _allowed_letter_shadows(records: list[ParagraphRecord]) -> set[int]:
+    """Indexes of the letter-shadowed records whose shadow the smart pass
+    may take.
 
-    The smart pass groups EnAlpha labels by style key alone, so a letter
-    shadow is taken only when every letter-shadowed record comes from one list
-    level and no other record reads as EnAlpha (a Latin a., or a typed one);
-    see :attr:`NumberingResolver.SHADOW_LETTER_FORMATS`.
+    A letter shadow reads as a. / a) / (a) whatever list level it came from,
+    and the smart pass groups labels by ``series_key``, so a letter series
+    (dotted, single-paren or double-paren) is taken only when every
+    letter-shadowed record in it comes from one list level and no other
+    record reads in it (a Latin a., or a typed one); see
+    :attr:`NumberingResolver.SHADOW_LETTER_FORMATS`.
     """
-    sources = {
-        rec.letter_shadow_source
-        for rec in records
-        if rec.shadow_label and rec.letter_shadow_source is not None
-    }
-    if len(sources) != 1:
-        return False
-    from .smart_heading.style_key import EN_ALPHA, classify_numbering
+    from .smart_heading.style_key import classify_numbering
 
+    members: dict[tuple, list[int]] = {}
+    sources: dict[tuple, set[tuple[str, int]]] = {}
+    for index, rec in enumerate(records):
+        if not rec.shadow_label or rec.letter_shadow_source is None:
+            continue
+        shadow_text = _swap_leading_label(rec.text, rec.label, rec.shadow_label)
+        if shadow_text is None:
+            continue
+        cls = classify_numbering(shadow_text, numbering_format="lowerLetter")
+        if cls is None:
+            continue
+        members.setdefault(cls.series_key(), []).append(index)
+        sources.setdefault(cls.series_key(), set()).add(rec.letter_shadow_source)
+    allowed = {key for key, found in sources.items() if len(found) == 1}
     for rec in records:
+        if not allowed:
+            break
         if not rec.text or rec.letter_shadow_source is not None:
             continue
         cls = classify_numbering(rec.text, numbering_format=rec.numbering_format)
-        if cls is not None and cls.style_key == EN_ALPHA:
-            return False
-    return True
+        if cls is not None:
+            allowed.discard(cls.series_key())
+    return {index for key in allowed for index in members[key]}
 
 
 def _without_compound_shadows(
@@ -1638,7 +1650,7 @@ def _smart_heading_view(records: list[ParagraphRecord]) -> list[ParagraphRecord]
     with that rendering in place of the label in ``text`` and
     ``full_text_raw``; every other record is the same object. A letter
     shadow (``letter_shadow_source``) is taken only when
-    :func:`_letter_shadows_allowed`, and its copy also carries
+    :func:`_allowed_letter_shadows` names it, and its copy also carries
     ``numbering_format`` lowerLetter, so it reads as letters, never as Roman
     numerals. The smart pass never writes to a record, so the originals keep Word's label
     for assembly, and :func:`_restore_display_labels` puts it back into the
@@ -1646,11 +1658,11 @@ def _smart_heading_view(records: list[ParagraphRecord]) -> list[ParagraphRecord]
     the case for text this module built), or whose shadow label does not
     read as numbering (:func:`_shadow_text`), is left unshadowed.
     """
-    letter_shadows = _letter_shadows_allowed(records)
+    letter_shadows = _allowed_letter_shadows(records)
     view: list[ParagraphRecord] = []
-    for rec in records:
+    for index, rec in enumerate(records):
         letter = rec.letter_shadow_source is not None
-        if letter and not letter_shadows:
+        if letter and index not in letter_shadows:
             view.append(rec)
             continue
         shadow_text = _shadow_text(rec)

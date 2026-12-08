@@ -1299,14 +1299,30 @@ def test_smart_heading_view_swaps_shadow_labels_and_restore_puts_them_back(
             ["j. 세부", "i. 세부 현황"],
             id="one-list-level",
         ),
+        # 가) is a series of its own, beside the dotted one.
+        pytest.param(
+            [("가) 세부", "가)", "a)", "ganada", ("10", 2))],
+            ["a) 세부", "i. 세부 현황"],
+            id="paren-series",
+        ),
+        # A Latin a) blocks the single-paren letters only.
+        pytest.param(
+            [
+                ("a) 기타", "", None, "lowerLetter", None),
+                ("나) 세부", "나)", "b)", "ganada", ("10", 2)),
+            ],
+            ["a) 기타", "나) 세부", "i. 세부 현황"],
+            id="latin-paren-series",
+        ),
     ],
 )
 def test_smart_heading_view_takes_letter_shadows_from_one_source(
     beside, expected, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Every letter shadow reads as EnAlpha, one series: the view takes them
-    only when they all come from one list level and no other label reads as
-    EnAlpha; otherwise the Hangul labels stay as they are."""
+    """A letter shadow reads as a. / a) / (a), one series per form: the view
+    takes a series' shadows only when they all come from one list level and
+    no other label reads in that series; otherwise its Hangul labels stay as
+    they are."""
     from lightrag.parser.docx.parse_document import (
         ParagraphRecord,
         _smart_heading_view,

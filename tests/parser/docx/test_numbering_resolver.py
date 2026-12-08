@@ -755,9 +755,35 @@ def test_provenance_is_none_when_nothing_renders() -> None:
             ("EnAlpha", 3),
             id="letter-dotted",
         ),
-        # Parenthesized Hangul letters would share 1)'s style key: unshadowed.
+        # Parenthesized Hangul letters read as Latin ones; series grouping
+        # keeps them apart from 1) and (1).
         pytest.param(
-            ("decimal", "ganada"), (1, 1), "%2)", "가)", None, None, id="letter-paren"
+            ("decimal", "ganada"),
+            (1, 1),
+            "%2)",
+            "가)",
+            "a)",
+            ("EnSingleParen", 1),
+            id="letter-paren",
+        ),
+        pytest.param(
+            ("decimal", "chosung"),
+            (1, 2),
+            "(%2)",
+            "(ㄴ)",
+            "(b)",
+            ("EnDoubleParen", 2),
+            id="letter-double-paren",
+        ),
+        # Any other form keeps Word's label: 가、 is no Korean outline form.
+        pytest.param(
+            ("decimal", "ganada"),
+            (1, 1),
+            "%2、",
+            "가、",
+            None,
+            None,
+            id="letter-other-form",
         ),
         # Past lowerLetter's 78 the shadow would degrade to decimal "79.".
         pytest.param(
@@ -776,8 +802,8 @@ def test_shadow_label_classifies_like_the_decimal_fallback(
 ) -> None:
     """Shadowed placeholders render Word's label for the text and the
     smart pass's rendering beside it: decimal for SHADOW_DECIMAL_FORMATS
-    across every template shape, lowerLetter for a dotted
-    SHADOW_LETTER_FORMATS label only, and decimal for every placeholder of a
+    across every template shape, lowerLetter for a SHADOW_LETTER_FORMATS
+    label of the forms %N. / %N) / (%N) only, and decimal for every placeholder of a
     compound label that leads with a numbered level and has any non-decimal
     one. The carried numFmt stays the label's own, as it was when these
     rendered decimal. A "lgl:" prefix marks the level as w:isLgl; a tuple

@@ -192,13 +192,14 @@ class NumberingResolver:
     )
 
     #: numFmts smart heading detection reads as lowerLetter, and only in a
-    #: dotted single-placeholder label (lvlText "%N.": 가. reads as a.,
-    #: ㄱ. as a.). The rules a change must keep:
+    #: single-placeholder label of one of the three forms Korean outlines use
+    #: (lvlText "%N.", "%N)" or "(%N)": 가. reads as a., 가) as a), (가) as
+    #: (a), ㄱ. as a.). The rules a change must keep:
     #:
-    #: - Dotted only. 가) / (가) would share EnSingleParen / EnDoubleParen with
-    #:   1) / (1). Series grouping keeps digit and letter markers apart
-    #:   (``NumberingClassification.series_key``), which reading those forms
-    #:   needs, but they are not read yet.
+    #: - These three forms only. 가) and (가) share EnSingleParen /
+    #:   EnDoubleParen with 1) and (1); series grouping keeps their letter
+    #:   and digit markers apart (``NumberingClassification.series_key``),
+    #:   which is what lets them be read at all.
     #: - The shadow follows the counter, not Word's 14-letter cycle: item 15
     #:   shows 가. in Word and reads as o., so it is not taken for item 1.
     #: - The shadow stops at lowerLetter's 78: past it :meth:`_to_alpha`
@@ -207,21 +208,19 @@ class NumberingResolver:
     #: - The smart pass must also read the record's format as lowerLetter
     #:   (``parse_document._smart_heading_view``); otherwise i. / v. / x. are
     #:   promoted to Roman numerals beside a Roman heading such as Ⅰ.
-    #: - One source per document. The smart pass groups EnAlpha labels by
-    #:   style key alone, so every EnAlpha label is one series: a.-parents over
-    #:   가.-children, 가. over ㄱ., or 가. at two list levels would collapse
-    #:   into one level. A letter shadow is therefore taken only when every
-    #:   letter-shadowed label comes from one list level
-    #:   (:attr:`last_letter_shadow_source`) and no other label reads as
-    #:   EnAlpha (``parse_document._letter_shadows_allowed``); otherwise the
-    #:   Hangul labels stay unread, as before they had a shadow.
+    #: - One source per letter series. A letter shadow reads as a. / a) / (a)
+    #:   whatever it came from, so a.-parents over 가.-children, 가. over ㄱ.,
+    #:   or 가) at two list levels would collapse into one series and one
+    #:   level. A letter shadow is therefore taken only when every
+    #:   letter-shadowed label of its series (the shadow's ``series_key``:
+    #:   the dotted, the single-paren and the double-paren letters are three)
+    #:   comes from one list level (:attr:`last_letter_shadow_source`) and
+    #:   no other label reads in that series
+    #:   (``parse_document._allowed_letter_shadows``); otherwise that
+    #:   series' Hangul labels stay unread, as before they had a shadow.
     #:
-    #: Accepted residue: 가) / (가) stay mis-levelled as before, and a 가.
-    #: that now holds its own level moves every deeper level down by one, so
-    #: in a six-level mixed outline such a label can pass level 9 and fall to
-    #: body (``heading_flow.clamp_deep_levels``, counted in
-    #: ``smart_clamp_demotions``). It heals when the parenthesized forms are
-    #: read.
+    #: Accepted residue: where a series falls back, its labels stay
+    #: mis-levelled as before they had a shadow.
     SHADOW_LETTER_FORMATS = frozenset({"ganada", "chosung"})
 
     #: numFmts whose converter renders from 1 upward and degrades to the decimal
@@ -271,7 +270,7 @@ class NumberingResolver:
         # get_label call, so a reader never sees an earlier paragraph's value.
         self.last_label_format: str | None = None
         # The label as smart heading reads it: SHADOW_DECIMAL_FORMATS
-        # placeholders in decimal, a dotted SHADOW_LETTER_FORMATS label in
+        # placeholders in decimal, a SHADOW_LETTER_FORMATS label in
         # lowerLetter, and a compound label that leads with a number and has
         # any non-decimal placeholder all in decimal. None when no
         # placeholder was shadowed. Reset with last_label_format.
@@ -871,7 +870,8 @@ class NumberingResolver:
                         shadow = shadow.replace(placeholder, str(count))
                     elif (
                         num_fmt in self.SHADOW_LETTER_FORMATS
-                        and lvl_text.strip() == f"{placeholder}."
+                        and lvl_text.strip()
+                        in (f"{placeholder}.", f"{placeholder})", f"({placeholder})")
                         and 1 <= count <= self.LIMITED_DOMAIN_FORMATS["lowerLetter"]
                     ):
                         # Rules and bounds: SHADOW_LETTER_FORMATS.
