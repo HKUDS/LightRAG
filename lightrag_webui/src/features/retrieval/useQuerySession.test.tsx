@@ -185,18 +185,25 @@ describe('stop persistence', () => {
 })
 
 describe('final render', () => {
-  test('finalization reaches the rendered message, not only the saved one', async () => {
-    // A stream that ends inside a think block: only finalization clears the
-    // thinking state, after the last chunk was rendered.
-    streamLines = [{ response: '<think>unfinished reasoning' }]
-    renderWithProviders(<QuerySession historyStore={createRetrievalHistoryStore(HISTORY_KEY)} />)
-    await send()
+  // A stream that leaves no answer text: ending inside a think block, or
+  // closing it and stopping there (reasoning used up the token budget).
+  for (const [name, response] of [
+    ['inside an unclosed think block', '<think>unfinished reasoning'],
+    ['after a think block with no answer', '<think>unfinished reasoning</think>']
+  ]) {
+    test(`finalization reaches the rendered message when the stream ends ${name}`, async () => {
+      // Only finalization clears the thinking state or the display text,
+      // after the last chunk was rendered.
+      streamLines = [{ response }]
+      renderWithProviders(<QuerySession historyStore={createRetrievalHistoryStore(HISTORY_KEY)} />)
+      await send()
 
-    expect(persistedAssistant().isThinking).toBe(false)
-    expect(screen.queryAllByText('Thinking...')).toHaveLength(0)
-    // The unclosed block is finalized, not hidden: the reasoning is shown
-    // expanded, since the message has no other text.
-    expect(typeof persistedAssistant().thinkingTime).toBe('number')
-    expect(screen.queryAllByText('unfinished reasoning')).toHaveLength(1)
-  })
+      expect(persistedAssistant().isThinking).toBe(false)
+      expect(screen.queryAllByText('Thinking...')).toHaveLength(0)
+      // The block is finalized, not hidden: the reasoning is shown expanded,
+      // since the message has no other text.
+      expect(typeof persistedAssistant().thinkingTime).toBe('number')
+      expect(screen.queryAllByText('unfinished reasoning')).toHaveLength(1)
+    })
+  }
 })

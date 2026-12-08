@@ -89,17 +89,22 @@ export const ChatMessage = ({
     !displayContent?.trim()
   const [isThinkingExpanded, setIsThinkingExpanded] = useState<boolean>(isReasoningOnly)
 
-  // Reset expansion state when new thinking starts.
+  // Reset expansion state when new thinking starts, and open it when the
+  // message becomes reasoning-only. That can happen with no change in
+  // isThinking: a block that closed but was followed by no answer only loses
+  // its display text at finalization.
   // Render-time comparison avoids cascading renders from setState-in-useEffect.
   const [previousThinkingState, setPreviousThinkingState] = useState({
     isThinking,
+    isReasoningOnly,
     messageId: message.id
   })
   if (
     previousThinkingState.isThinking !== isThinking ||
+    previousThinkingState.isReasoningOnly !== isReasoningOnly ||
     previousThinkingState.messageId !== message.id
   ) {
-    setPreviousThinkingState({ isThinking, messageId: message.id })
+    setPreviousThinkingState({ isThinking, isReasoningOnly, messageId: message.id })
     if (isThinking) {
       setIsThinkingExpanded(false)
     } else if (isReasoningOnly) {
