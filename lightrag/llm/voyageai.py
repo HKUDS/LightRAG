@@ -18,11 +18,15 @@ from voyageai.error import (
 
 from tenacity import (
     retry,
-    stop_after_attempt,
     wait_exponential,
     retry_if_exception_type,
 )
 from lightrag.embedding_usage import report_embedding_usage
+from lightrag.llm._rate_limit_retry import (
+    RateLimitAwareRetry,
+    embedding_rate_limit_budget,
+    retry_after_from_headers,
+)
 from lightrag.utils import embedding_timeout, wrap_embedding_func_with_attrs, logger
 
 
@@ -43,6 +47,18 @@ def _normalize_voyageai_base_url(base_url: str | None) -> str | None:
     return normalized
 
 
+# A throughput 429 (the SDK's RateLimitError) is waited out within the call's
+# embedding timeout, never sooner than its Retry-After (the shared schedule in
+# lightrag.llm._rate_limit_retry); every other retryable error gets three
+# attempts. The SDK keeps the response headers on the error.
+_EMBED_RETRY = RateLimitAwareRetry(
+    wait_exponential(multiplier=1, min=4, max=60),
+    embedding_rate_limit_budget,
+    is_rate_limit=lambda error: isinstance(error, RateLimitError),
+    retry_after=lambda error: retry_after_from_headers(getattr(error, "headers", None)),
+)
+
+
 @wrap_embedding_func_with_attrs(
     embedding_dim=1024,
     max_token_size=32000,
@@ -50,8 +66,8 @@ def _normalize_voyageai_base_url(base_url: str | None) -> str | None:
     model_name="voyage-3",
 )
 @retry(
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=4, max=60),
+    stop=_EMBED_RETRY.stop,
+    wait=_EMBED_RETRY.wait,
     retry=retry_if_exception_type(
         (
             APIConnectionError,
