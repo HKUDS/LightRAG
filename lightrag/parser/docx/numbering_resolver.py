@@ -275,6 +275,16 @@ class NumberingResolver:
         # shadow rendered, None for any other label: which list level the
         # letter series comes from. Reset with last_label_format.
         self.last_letter_shadow_source: tuple[str, int] | None = None
+        # (abstractNumId, level) of the label's own list level, None when no
+        # label rendered; and whether last_shadow_label is a compound shadow
+        # (all placeholders in decimal). The caller judges compound shadows
+        # per list across the document. Reset with last_label_format.
+        self.last_list_level: tuple[str, int] | None = None
+        self.last_shadow_is_compound = False
+        # For a compound shadow, the shadow the label would have without it
+        # (None when no placeholder is shadowed then): what the caller falls
+        # back to when it leaves the compound shadow out.
+        self.last_plain_shadow_label: str | None = None
         # numFmt values this resolver cannot render, collected the first time
         # each is hit. An unknown numFmt is a legitimate OOXML value we simply
         # do not implement (not corruption), so the label still degrades to
@@ -615,6 +625,9 @@ class NumberingResolver:
         self.last_label_format = None
         self.last_shadow_label = None
         self.last_letter_shadow_source = None
+        self.last_list_level = None
+        self.last_shadow_is_compound = False
+        self.last_plain_shadow_label = None
         try:
             pPr = para_element.find(f"{{{NSMAP['w']}}}pPr")
             if pPr is None:
@@ -793,6 +806,8 @@ class NumberingResolver:
             rendered_template = lvl_text
             rendered = 0
             non_decimal = False
+            compound = False
+            plain_shadow: str | None = None
             current_is_lgl = levels[ilvl].get("isLgl", False)
             # numFmt of the leftmost placeholder that actually substituted a
             # NON-EMPTY token, by its position in the ORIGINAL template
@@ -882,14 +897,20 @@ class NumberingResolver:
                 and self._ancestors_read_as_prefixes(levels, ilvl, lvl_text)
                 and _DOTTED_COMPOUND_TEMPLATE.fullmatch(rendered_template)
             ):
+                plain_shadow = shadow if shadowed else None
                 shadowed = True
                 shadow = decimal_shadow
+                compound = True
 
             # An empty render carries no token to attribute a format to.
             self.last_label_format = leading_fmt if result else None
+            if result:
+                self.last_list_level = (self.num_to_abstract.get(num_id, num_id), ilvl)
             if shadowed and result:
                 self.last_shadow_label = shadow
                 self.last_letter_shadow_source = letter_source
+                self.last_shadow_is_compound = compound
+                self.last_plain_shadow_label = plain_shadow
             return result
         except Exception:
             return ""

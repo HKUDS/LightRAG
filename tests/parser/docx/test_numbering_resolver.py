@@ -831,6 +831,42 @@ def test_letter_shadow_source_names_the_shadowed_list_level() -> None:
     assert r.last_letter_shadow_source is None
 
 
+def test_compound_shadow_reports_list_level_and_plain_shadow() -> None:
+    """Every rendered label names its own list level; a compound shadow is
+    flagged and carries the shadow the label has without it, which is what
+    the caller falls back to. A paragraph with no label resets all three."""
+    levels = {
+        0: {"start": 1, "numFmt": "koreanDigital", "lvlText": "%1.", "isLgl": False},
+        1: {"start": 1, "numFmt": "ganada", "lvlText": "%1.%2", "isLgl": False},
+        2: {"start": 1, "numFmt": "decimal", "lvlText": "%1.%2.%3", "isLgl": False},
+    }
+    r = _bare_resolver(levels)
+    seen = []
+    for ilvl in (0, 1, 2):
+        label = r.get_label(_para(num_id="100", ilvl=ilvl))
+        seen.append(
+            (
+                label,
+                r.last_list_level,
+                r.last_shadow_label,
+                r.last_shadow_is_compound,
+                r.last_plain_shadow_label,
+            )
+        )
+    r.get_label(_para())
+
+    assert seen == [
+        ("일.", ("10", 0), "1.", False, None),
+        ("일.가", ("10", 1), "1.1", True, "1.가"),
+        ("일.가.1", ("10", 2), "1.1.1", True, "1.가.1"),
+    ]
+    assert (
+        r.last_list_level,
+        r.last_shadow_is_compound,
+        r.last_plain_shadow_label,
+    ) == (None, False, None)
+
+
 # The counting families all render 一/二/十/十一/… — [MS-DOCX] gives
 # japaneseCounting as 一,二,三 and chineseCounting / taiwaneseCounting as
 # 一 (1) / 十 (10). Chinese-locale Word writes 一二三 auto-numbering as

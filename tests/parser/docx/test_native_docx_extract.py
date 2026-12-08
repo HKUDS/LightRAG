@@ -1331,3 +1331,106 @@ def test_smart_heading_view_takes_letter_shadows_from_one_source(
         ]
     ]
     assert [rec.text for rec in _smart_heading_view(records)] == expected
+
+
+_PARENT = ("1. 추진 배경", "1.", None, None, ("7", 0), False)
+_CHILD_A = ("1.가 현황", "1.가", "1.1", None, ("7", 1), True)
+_CHILD_B = ("1.나 문제", "1.나", "1.2", None, ("7", 1), True)
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("records", "expected"),
+    [
+        pytest.param(
+            [_PARENT, _CHILD_A, _CHILD_B],
+            ["1. 추진 배경", "1.1 현황", "1.2 문제"],
+            id="taken",
+        ),
+        # 2.1 1단계 reads as a date, so the whole list keeps Word's labels;
+        # another list's compound shadows are still taken.
+        pytest.param(
+            [
+                _PARENT,
+                _CHILD_A,
+                ("2.가 1단계 구축", "2.가", "2.1", None, ("7", 1), True),
+                ("3.가 개요", "3.가", "3.1", None, ("8", 1), True),
+            ],
+            ["1. 추진 배경", "1.가 현황", "2.가 1단계 구축", "3.1 개요"],
+            id="one-not-numbering",
+        ),
+        pytest.param(
+            [_PARENT, _CHILD_A, ("i. 세부", "i.", None, None, ("7", 2), False)],
+            ["1. 추진 배경", "1.가 현황", "i. 세부"],
+            id="unshadowed-deeper-level",
+        ),
+        pytest.param(
+            [
+                ("Article 1 범위", "Article 1", None, None, ("7", 0), False),
+                _CHILD_A,
+                _CHILD_B,
+            ],
+            ["Article 1 범위", "1.1 현황", "1.2 문제"],
+            id="clause-one-tier",
+        ),
+        # Two compound tiers under a clause (read as Article 1 by its own
+        # shadow): each label falls back to its plain shadow.
+        pytest.param(
+            [
+                ("Article 일 범위", "Article 일", "Article 1", None, ("7", 0), False),
+                ("일.가 현황", "일.가", "1.1", "1.가", ("7", 1), True),
+                ("일.가.ㄱ 세부", "일.가.ㄱ", "1.1.1", "1.가.ㄱ", ("7", 2), True),
+            ],
+            ["Article 1 범위", "1.가 현황", "1.가.ㄱ 세부"],
+            id="clause-two-tiers",
+        ),
+    ],
+)
+def test_smart_heading_view_takes_compound_shadows_per_list(
+    records, expected, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A list's compound shadows are taken together or not at all, and a
+    label left out reads by its plain shadow; restoring puts Word's labels
+    back either way. test_smart_heading_view_takes_letter_shadows_from_one_source
+    pins the letter-shadow gate, whose records carry no list level."""
+    from types import SimpleNamespace
+
+    from lightrag.parser.docx.parse_document import (
+        ParagraphRecord,
+        _restore_display_labels,
+        _smart_heading_view,
+    )
+    from lightrag.parser.docx.smart_heading import nlp
+    from lightrag.parser.docx.smart_heading.heading_flow import HeadingDecision
+
+    monkeypatch.setattr(
+        nlp, "leading_entity_label", lambda text: "DATE" if "1단계" in text else None
+    )
+    monkeypatch.setattr(nlp, "token_following_leading_number", lambda _text: None)
+
+    recs = [
+        ParagraphRecord(
+            kind="para",
+            text=text,
+            label=label,
+            shadow_label=shadow,
+            plain_shadow_label=plain,
+            list_level=level,
+            compound_shadow=compound,
+        )
+        for text, label, shadow, plain, level, compound in records
+    ]
+    view = _smart_heading_view(recs)
+    assert [rec.text for rec in view] == expected
+    # A label read by no shadow is passed on as the record itself.
+    assert all(v is r for v, r in zip(view, recs) if v.text == r.text)
+
+    result = SimpleNamespace(
+        decisions={
+            i: HeadingDecision(record_index=i, text=rec.text)
+            for i, rec in enumerate(view)
+        },
+        toc_kept_text={},
+    )
+    _restore_display_labels(recs, result)
+    assert [d.text for d in result.decisions.values()] == [r[0] for r in records]
