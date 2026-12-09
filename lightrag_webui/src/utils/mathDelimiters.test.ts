@@ -49,6 +49,7 @@ describe('normalizeMathDelimiters', () => {
     ],
     ['a comparison on a quoted continuation line', '> Let \\(x\n> > 0\\) hold.', ['inlineMath: x > 0']],
     ['wrapped in a quote inside a list item', '- > Let \\(x\n  > +y\\) hold.', ['inlineMath: x +y']],
+    ['formulas with nothing between', '\\(a\\)\\(b\\)\\[c\\]', ['inlineMath: a', 'inlineMath: b', 'inlineMath: c']],
     // Touching a dollar formula: that one survives, the pair is left as is.
     ['touching a dollar formula', '\\(a\\)$b$ and $c$\\(d\\)', ['inlineMath: b', 'inlineMath: c']],
     // What is protected must not stop the formula after it.
@@ -76,7 +77,10 @@ describe('normalizeMathDelimiters', () => {
     ['reference image and its definition', '![f_\\(x\\)]\n\n[f_\\(x\\)]: https://example.com/f.png'],
     ['bare URL', 'see https://example.com/f_\\(x\\) there'],
     ['escaped backslash before the bracket', 'a \\\\(b\\\\) c'],
-    ['escaped citation marker', 'see \\[1\\] and \\[2, 3\\]'],
+    ['escaped citation and footnote markers', 'see \\[1\\], \\[2, 3\\], \\[^4\\] and \\[^source\\]'],
+    ['a wrapped formula holding a TeX comment', 'so \\(x % note\n+y\\) and \\[a % b\nc\\] ok'],
+    ['image destination', '![F](https://example.com/f_\\(x\\).png)'],
+    ['inline dollar formula holding a nested delimiter', 'a $\\text{if \\(x\\)}$ b'],
     ['empty delimiter pairs', 'a \\( \\) b\n\\[ \\]\n\\[\n\\]'],
     ['a dollar inside the formula', 'pay \\($5\\) now'],
     ['dollar formulas', 'a $x$ and $$y$$']

@@ -41,8 +41,9 @@ const FORMULA = new RegExp(
   'g'
 )
 
-// "\[1\]" or "\[1, 2\]" is an escaped citation marker, not a formula.
-const CITATION = /^\s*\^?\d+(?:\s*,\s*\d+)*\s*$/
+// "\[1\]", "\[1, 2\]" or "\[^note\]" is an escaped citation or footnote
+// marker, not a formula.
+const CITATION = /^\s*(?:\^[^\s\]]+|\d+(?:\s*,\s*\d+)*)\s*$/
 
 type Range = [start: number, end: number]
 
@@ -64,8 +65,10 @@ const readStructure = (content: string): { protectedRanges: Range[]; quotes: Ran
   return { protectedRanges, quotes }
 }
 
-const rewriteProse = (content: string, from: number, to: number, quotes: Range[]): string =>
-  content.slice(from, to).replace(FORMULA, (match, ...args) => {
+const rewriteProse = (content: string, from: number, to: number, quotes: Range[]): string => {
+  // Where the last formula written inline ended, in the source.
+  let inlineEnd = -1
+  return content.slice(from, to).replace(FORMULA, (match, ...args) => {
     const offset: number = from + args[args.length - 3]
     const groups: Record<string, string | undefined> = args[args.length - 1]
 
@@ -88,7 +91,18 @@ const rewriteProse = (content: string, from: number, to: number, quotes: Range[]
     // A formula written over several lines, as one line. The continuation
     // lines of a block quote carry its markers, which are not the formula's:
     // as many as the quote is deep, and a ">" after those is a comparison.
-    const oneLine = body.trim().replace(new RegExp(`\\s*\\n(?:[ \\t]*>){0,${depth}}\\s*`, 'g'), ' ')
+    const inlineForm = (): string => {
+      const text = body.trim()
+      // A "%" comment runs to the end of its line: joined to the next line
+      // it would take that line with it. Such a formula is left as written.
+      if (text.includes('\n') && /(?<!\\)%/.test(text)) return match
+      const oneLine = text.replace(new RegExp(`\\s*\\n(?:[ \\t]*>){0,${depth}}\\s*`, 'g'), ' ')
+      // Two formulas with nothing between them: keep their fences apart, or
+      // the four dollars read as one run.
+      const gap = offset === inlineEnd ? ' ' : ''
+      inlineEnd = after
+      return `${gap}$$${oneLine}$$`
+    }
 
     // Inline formulas take two dollars as well: remark-math reads "$$" as
     // inline math when it shares a line with the whole body, and as the
@@ -96,7 +110,7 @@ const rewriteProse = (content: string, from: number, to: number, quotes: Range[]
     // hence the single line. A single dollar would pair with a lone "$"
     // already in the text (a price) and turn the prose between them into a
     // formula.
-    if (groups.inline !== undefined) return `$$${oneLine}$$`
+    if (groups.inline !== undefined) return inlineForm()
 
     if (CITATION.test(body)) return match
     // remark-math renders "$$" as a display formula only when the fences sit
@@ -105,7 +119,7 @@ const rewriteProse = (content: string, from: number, to: number, quotes: Range[]
     // line break would split the block, so it stays inline there.
     const lineEnd = content.indexOf('\n', after)
     const rest = content.slice(after, lineEnd === -1 ? content.length : lineEnd)
-    if (!/^[ \t>]*$/.test(prefix) || rest.trim() !== '') return `$$${oneLine}$$`
+    if (!/^[ \t>]*$/.test(prefix) || rest.trim() !== '') return inlineForm()
 
     // The body's own lines keep the indent and quote markers they have in
     // the source; only the fence lines, and a body that starts on the opening
@@ -118,6 +132,7 @@ const rewriteProse = (content: string, from: number, to: number, quotes: Range[]
     else lines[last] = lines[last].trimEnd()
     return `$$\n${lines.join('\n')}\n${prefix}$$`
   })
+}
 
 /**
  * Rewrite LaTeX `\( ... \)` and `\[ ... \]` formulas to the `$$ ... $$` form
