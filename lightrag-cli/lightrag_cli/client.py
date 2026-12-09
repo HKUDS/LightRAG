@@ -198,8 +198,9 @@ def _optional_str_list(
 ) -> list[str] | None:
     """Validate a list of non-blank strings.
 
-    Pass ``strip=False`` for values the server keeps verbatim (query
-    keywords), so the client sends what a direct REST call would.
+    Pass ``strip=False`` to send the entries as given (query keywords, which
+    the server trims itself), so the client sends what a direct REST call
+    would.
     """
     if value is None:
         return None

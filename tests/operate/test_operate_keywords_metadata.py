@@ -42,7 +42,7 @@ class _Characters:
         ),
     ],
 )
-async def test_keyword_containing_a_comma_is_reported_whole(
+async def test_keyword_lists_are_searched_and_reported_whole(
     monkeypatch, provided_high, provided_low, extract
 ):
     high_level = ["Treaty negotiations, 1871"]
