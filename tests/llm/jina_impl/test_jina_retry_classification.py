@@ -69,6 +69,19 @@ async def _attempts_for(monkeypatch, outcome, timeout=None) -> tuple[int, Except
     return session.post.call_count, excinfo.value
 
 
+async def test_html_error_page_is_cleaned_case_insensitively(monkeypatch):
+    response = _status_response(502)
+    response.text = AsyncMock(
+        return_value="<!DocType HTML><html><body>Bad Gateway</body></html>"
+    )
+
+    _, error = await _attempts_for(monkeypatch, response)
+
+    message = str(error)
+    assert "Bad Gateway (502)" in message
+    assert "<html" not in message.lower()
+
+
 @pytest.mark.parametrize(
     ("outcome", "timeout", "expected_sleeps"),
     [

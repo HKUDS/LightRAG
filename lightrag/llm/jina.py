@@ -42,7 +42,7 @@ async def fetch_data(url, headers, data, timeout=None):
                 # Check if the error response is HTML (common for 502, 503, etc.)
                 content_type = response.headers.get("content-type", "").lower()
                 is_html_error = (
-                    error_text.strip().startswith("<!DOCTYPE html>")
+                    error_text.strip().lower().startswith("<!doctype html>")
                     or "text/html" in content_type
                 )
 
