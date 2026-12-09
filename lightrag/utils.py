@@ -8128,6 +8128,12 @@ async def _rerank_documents(
     as a legacy document, wherever it appears: a legacy document whose own
     metadata uses both keys is therefore dropped, and when every row looks like
     that the original order is kept.
+
+    A reranker sees only the chunk texts, so a legacy document whose ``content``
+    equals exactly one of them takes that chunk's other fields (``chunk_id``,
+    ``file_path``, ...), with the reranker's own fields winning. A text shared
+    by several chunks, a rewritten text, or a ``chunk_id`` / ``file_path`` that
+    disagrees with the chunk leaves the document as the reranker returned it.
     """
     if not enable_rerank or not retrieved_docs:
         return retrieved_docs, False

@@ -147,12 +147,21 @@ async def test_legacy_documents_keep_their_order_with_index_metadata(
         unique,
         {"content": "ranked second", "file_path": "b.md"},
         {"content": "attributed", "chunk_id": "chunk-source", "file_path": "source.md"},
+        {
+            "content": "relabelled",
+            "chunk_id": "chunk-source-2",
+            "file_path": "same.md",
+            "content_headings": "Dropped",
+        },
     ]
     legacy_results = [
-        {"content": "ranked first"},
+        # A field the provider supplies wins over the recovered chunk's.
+        {"content": "ranked first", "content_headings": "Provider"},
         {"content": "ranked second"},
         {"content": "rewritten text"},
+        # Either identifier disagreeing with the chunk keeps the row as sent.
         {"content": "attributed", "file_path": "provider.md"},
+        {"content": "relabelled", "chunk_id": "chunk-provider", "file_path": "same.md"},
     ]
     legacy_results[metadata_at]["index"] = "source-index"
 
