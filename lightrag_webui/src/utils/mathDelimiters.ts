@@ -96,15 +96,13 @@ const rewriteProse = (content: string, from: number, to: number, structure: Stru
     // undo the formula that dollar belongs to.
     const after = offset + match.length
     if (content[offset - 1] === '$' || content[after] === '$') return match
-    // An inline formula ends in the text block it opens in. One that would
-    // run into the next list item, table cell or heading has an unclosed
-    // opener: that opener stays, and what follows it is read afresh.
-    if (
-      groups.inline !== undefined &&
-      !textBlocks.some(([start, end]) => start <= offset && after <= end)
-    ) {
-      return match.slice(0, 2) + rewriteProse(content, offset + 2, after, structure)
-    }
+    // A formula written inline ends in the text block it opens in. One that
+    // would run into the next list item, table cell or heading has an
+    // unclosed opener: that opener stays, and what follows it is read afresh.
+    const crossesBlocks = !textBlocks.some(([start, end]) => start <= offset && after <= end)
+    const keepOpener = (): string =>
+      match.slice(0, 2) + rewriteProse(content, offset + 2, after, structure)
+    if (groups.inline !== undefined && crossesBlocks) return keepOpener()
 
     // The line the formula opens on, up to the formula: its indent, and the
     // ">" markers when it sits in a block quote.
@@ -144,7 +142,9 @@ const rewriteProse = (content: string, from: number, to: number, structure: Stru
     // line break would split the block, so it stays inline there.
     const lineEnd = content.indexOf('\n', after)
     const rest = content.slice(after, lineEnd === -1 ? content.length : lineEnd)
-    if (!/^[ \t>]*$/.test(prefix) || rest.trim() !== '') return inlineForm()
+    if (!/^[ \t>]*$/.test(prefix) || rest.trim() !== '') {
+      return crossesBlocks ? keepOpener() : inlineForm()
+    }
 
     // The body's own lines keep the indent and quote markers they have in
     // the source; only the fence lines, and a body that starts on the opening

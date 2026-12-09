@@ -57,6 +57,7 @@ describe('normalizeMathDelimiters', () => {
     ['a ">" of the formula before the closing delimiter', '\\[\n|x\n>\\]\n\n> \\[\n> |y\n> >\\]', ['math: |x\n>', 'math: |y\n>']],
     // An unclosed opener must not reach into the next block for its closer.
     ['an unclosed opener in the list item before', '- Open \\(x\n- Next \\(y\\).', ['inlineMath: y']],
+    ['an unclosed display opener in the list item before', '- Open \\[x\n- Next \\[y\\].', ['inlineMath: y']],
     ['an unclosed opener in the table cell before', '| a | b |\n|---|---|\n| \\(x | \\(y\\) |', ['inlineMath: y']],
     ['a display formula whose lines read as a list', '\\[\na = b\n+ c\n\\]', ['math: a = b\n+ c']],
     ['a trailing TeX control space', 'so \\(x\\ \\) and\n\\[y\\ \\]', ['inlineMath: x\\ ', 'math: y\\ ']],
