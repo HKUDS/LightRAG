@@ -136,9 +136,23 @@ _MALFORMED_INDEXED_ROW = {
 async def test_legacy_documents_keep_their_order_with_index_metadata(
     leading, metadata_at, trailing
 ):
+    unique = {
+        "content": "ranked first",
+        "file_path": "manual.md",
+        "chunk_id": "chunk-manual",
+        "content_headings": "Storage",
+    }
+    documents = [
+        {"content": "ranked second", "file_path": "a.md"},
+        unique,
+        {"content": "ranked second", "file_path": "b.md"},
+        {"content": "attributed", "chunk_id": "chunk-source", "file_path": "source.md"},
+    ]
     legacy_results = [
         {"content": "ranked first"},
         {"content": "ranked second"},
+        {"content": "rewritten text"},
+        {"content": "attributed", "file_path": "provider.md"},
     ]
     legacy_results[metadata_at]["index"] = "source-index"
 
@@ -147,11 +161,12 @@ async def test_legacy_documents_keep_their_order_with_index_metadata(
 
     result = await apply_rerank_if_enabled(
         query="query",
-        retrieved_docs=[{"content": "original"}],
+        retrieved_docs=documents,
         global_config={"rerank_model_func": rerank_func},
     )
 
-    assert result == legacy_results
+    # Only the first row has an unambiguous, consistent original source.
+    assert result == [{**unique, **legacy_results[0]}, *legacy_results[1:]]
 
 
 @pytest.mark.asyncio

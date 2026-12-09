@@ -8239,6 +8239,22 @@ async def _rerank_documents(
                     and isinstance(result.get("content"), str)
                     and not ("index" in result and "relevance_score" in result)
                 ]
+                # Text-only adapters only saw document_texts. Recover the
+                # original chunk when the echoed text identifies exactly one.
+                source_by_text: dict[str, dict | None] = {}
+                for text, source in zip(document_texts, retrieved_docs):
+                    if isinstance(text, str):
+                        source_by_text[text] = (
+                            None if text in source_by_text else source
+                        )
+                for pos, row in enumerate(reranked_docs):
+                    source = source_by_text.get(row["content"])
+                    if source is not None and all(
+                        key not in row or row[key] == source.get(key)
+                        for key in ("chunk_id", "file_path")
+                    ):
+                        reranked_docs[pos] = {**source, **row}
+
                 logger.info(f"Using legacy rerank format: {len(reranked_docs)} chunks")
                 return (reranked_docs[:top_n] if top_n else reranked_docs), True
         else:
