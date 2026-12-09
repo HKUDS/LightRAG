@@ -49,6 +49,13 @@ pytestmark = pytest.mark.offline
             "장애인ㆍ노인ㆍ임산부 등의 편의증진 보장에 관한 법률",
             "장애인·노인·임산부 등의 편의증진 보장에 관한 법률",
         ),
+        # Straight quotes next to a Hangul syllable go, as next to Chinese,
+        # but the space stays: Korean separates words with spaces.
+        ('"삼성"전자', "삼성전자"),
+        ("'삼성'전자", "삼성전자"),
+        ('Apple "사과"', "Apple 사과"),
+        ('"사과" Apple', "사과 Apple"),
+        ('"카카오" 뱅크', "카카오 뱅크"),
     ],
 )
 def test_a_quoted_spelling_lands_on_the_unquoted_name(spelling, expected):
@@ -149,6 +156,9 @@ _PIECES = ["A", "1", "苹", " ", "(", ".", "<br>", "\n", *"\"'“”‘’《》
 # space, U+202F only after a non-digit, U+3000 before the first pass.
 _WHITESPACE_PIECES = ["A", "1", "苹", " ", "\t", "\u00a0", "\u202f", "\u3000", '"', "“"]
 
+# Hangul next to every quote the Hangul rule removes and every one it leaves.
+_HANGUL_PIECES = ["A", "가", "苹", " ", "ㆍ", *"\"'“”"]
+
 
 def _generated_names(pieces):
     for length in range(1, 5):
@@ -157,7 +167,9 @@ def _generated_names(pieces):
 
 
 @pytest.mark.parametrize(
-    "pieces", [_PIECES, _WHITESPACE_PIECES], ids=["quotes", "whitespace"]
+    "pieces",
+    [_PIECES, _WHITESPACE_PIECES, _HANGUL_PIECES],
+    ids=["quotes", "whitespace", "hangul"],
 )
 def test_the_second_pass_only_merges_names(pieces):
     new_name_by_old_name: dict[str, str] = {}
