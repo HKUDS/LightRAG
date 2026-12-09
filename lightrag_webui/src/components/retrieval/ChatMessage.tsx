@@ -8,10 +8,12 @@ import remarkGfm from 'remark-gfm'
 import rehypeReact from 'rehype-react'
 import rehypeRaw from 'rehype-raw'
 import rehypeSanitize from 'rehype-sanitize'
-import remarkMath from 'remark-math'
+// remark-math plus the LaTeX delimiters \( ... \) and \[ ... \], which many
+// models write instead of dollars. The formulas are read by the parser itself,
+// so code, link addresses and an unclosed delimiter stay as they are.
+import remarkMath from 'remark-math-extended'
 import { remarkFootnotes } from '@/utils/remarkFootnotes'
 import { chatMarkdownSanitizeSchema } from '@/utils/markdownSanitizeSchema'
-import { normalizeMathDelimiters } from '@/utils/mathDelimiters'
 
 
 import { PrismAsyncLight as SyntaxHighlighter } from 'react-syntax-highlighter'
@@ -123,16 +125,6 @@ export const ChatMessage = ({
   const finalDisplayContent = message.role === 'user'
     ? message.content
     : (displayContent !== undefined ? displayContent : (message.content || ''))
-  // Formulas written with LaTeX's own delimiters become the dollar form
-  // remark-math parses. Only the rendered text: copying keeps the original.
-  const thinkingMarkdown = useMemo(
-    () => normalizeMathDelimiters(finalThinkingContent || ''),
-    [finalThinkingContent]
-  )
-  const displayMarkdown = useMemo(
-    () => normalizeMathDelimiters(finalDisplayContent),
-    [finalDisplayContent]
-  )
 
   // Load KaTeX rehype plugin dynamically
   // The KaTeX extensions load here rather than statically at startup so katex
@@ -357,7 +349,7 @@ export const ChatMessage = ({
                 skipHtml={false}
                 components={thinkingMarkdownComponents}
               >
-                {thinkingMarkdown}
+                {finalThinkingContent}
               </ReactMarkdown>
             </div>
           )}
@@ -369,7 +361,7 @@ export const ChatMessage = ({
           answer — it re-renders only when content/theme/latex/role change. */}
       {finalDisplayContent && (
         <MessageMarkdown
-          content={displayMarkdown}
+          content={finalDisplayContent}
           components={mainMarkdownComponents}
           katexPlugin={katexPlugin}
           theme={theme}
