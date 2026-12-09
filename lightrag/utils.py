@@ -6846,6 +6846,25 @@ def replace_araea_with_middle_dot(text: str) -> str:
     return text.replace("\u318d", "\u00b7")
 
 
+def remove_quotes_next_to_hangul(text: str) -> str:
+    """Remove the straight quotes ``"`` and ``'`` next to a Hangul syllable.
+
+    The quote rule of :func:`normalize_extracted_info` removes the straight
+    quotes next to a Chinese character only, so ``"삼성"전자`` kept its quotes
+    while ``삼성전자`` and ``“삼성”전자`` (curly quotes are always removed) did
+    not: one entity, two names. Korean separates words with spaces, so unlike
+    the Chinese rules no space is removed.
+
+    This is a rule of :func:`normalize_extracted_info`, which runs it itself,
+    last and on the final value, so it is a function of the previous result and
+    can only merge names. It makes a name shorter, so a caller that cuts a name
+    to a length limit runs it on the cut name, after
+    :func:`replace_araea_with_middle_dot`.
+    """
+    text = re.sub(r"['\"]+(?=[\uac00-\ud7a3])", "", text)
+    return re.sub(r"(?<=[\uac00-\ud7a3])['\"]+", "", text)
+
+
 def sanitize_and_normalize_extracted_text(
     input_text: str,
     remove_inner_quotes=False,
@@ -6894,7 +6913,8 @@ def normalize_entity_name(input_text: str, *, final_space_pass: bool = True) -> 
 
     A caller that caps the identifier's length must pass
     ``final_space_pass=False`` and run :func:`remove_spaces_next_to_chinese`,
-    then :func:`replace_araea_with_middle_dot`, on the capped result, as the
+    then :func:`replace_araea_with_middle_dot` and
+    :func:`remove_quotes_next_to_hangul`, on the capped result, as the
     extraction parsers in ``lightrag.operate`` do (see
     :func:`normalize_extracted_info`).
     """
@@ -6942,6 +6962,9 @@ def normalize_extracted_info(
         - After that, in a single-line value: write the Korean interpunct
           ``ㆍ`` as ``·`` (``일ㆍ가정`` gives ``일·가정``); see
           :func:`replace_araea_with_middle_dot`
+        - Then, in a single-line value: remove the English quotation marks
+          next to a Hangul syllable (``"삼성"전자`` gives ``삼성전자``); see
+          :func:`remove_quotes_next_to_hangul`
 
     Args:
         name: Entity name to normalize
@@ -6951,11 +6974,12 @@ def normalize_extracted_info(
             contains no corresponding quote characters.
         multiline: whether the value is free text whose line breaks are
             kept (descriptions) or a single-line value (the default).
-        final_space_pass: ``False`` leaves out the last two rules above (the
-            second run of the space rules and the interpunct rule). A caller
-            that cuts the value to a length limit passes ``False`` and runs
-            :func:`remove_spaces_next_to_chinese`, then
-            :func:`replace_araea_with_middle_dot`, on the cut value: both can
+        final_space_pass: ``False`` leaves out the last three rules above (the
+            second run of the space rules, the interpunct rule and the Hangul
+            quote rule). A caller that cuts the value to a length limit passes
+            ``False`` and runs :func:`remove_spaces_next_to_chinese`, then
+            :func:`replace_araea_with_middle_dot`, then
+            :func:`remove_quotes_next_to_hangul`, on the cut value: each can
             make a value shorter (the interpunct rule in bytes), so running
             them before the cut lets two spellings that used to be cut to the
             same key be cut to different ones.
@@ -7115,6 +7139,8 @@ def normalize_extracted_info(
     # identifier (remove_inner_quotes) gets it.
     if final_space_pass and remove_inner_quotes and not multiline:
         name = replace_araea_with_middle_dot(name)
+        # Same reasoning: it only merges, and it shortens a name.
+        name = remove_quotes_next_to_hangul(name)
 
     return name
 
@@ -8159,6 +8185,12 @@ async def _rerank_documents(
     as a legacy document, wherever it appears: a legacy document whose own
     metadata uses both keys is therefore dropped, and when every row looks like
     that the original order is kept.
+
+    A reranker sees only the chunk texts, so a legacy document whose ``content``
+    equals exactly one of them takes that chunk's other fields (``chunk_id``,
+    ``file_path``, ...), with the reranker's own fields winning. A text shared
+    by several chunks, a rewritten text, or a ``chunk_id`` / ``file_path`` that
+    disagrees with the chunk leaves the document as the reranker returned it.
     """
     if not enable_rerank or not retrieved_docs:
         return retrieved_docs, False
@@ -8188,6 +8220,14 @@ async def _rerank_documents(
         # legacy-format slice below would treat a negative top_n as "drop N".
         if top_n is not None and top_n < 0:
             raise ValueError(f"top_n must be non-negative, got {top_n}")
+
+        # Which chunk each text came from, None when several share it. Built
+        # before the call: the reranker receives document_texts itself and may
+        # reorder it in place.
+        source_by_text: dict[str, dict | None] = {}
+        for text, source in zip(document_texts, retrieved_docs):
+            if isinstance(text, str):
+                source_by_text[text] = None if text in source_by_text else source
 
         # Call the new rerank function that returns index-based results
         rerank_results = await rerank_func(
@@ -8270,6 +8310,16 @@ async def _rerank_documents(
                     and isinstance(result.get("content"), str)
                     and not ("index" in result and "relevance_score" in result)
                 ]
+                # Text-only adapters only saw document_texts. Recover the
+                # original chunk when the echoed text identifies exactly one.
+                for pos, row in enumerate(reranked_docs):
+                    source = source_by_text.get(row["content"])
+                    if source is not None and all(
+                        key not in row or row[key] == source.get(key)
+                        for key in ("chunk_id", "file_path")
+                    ):
+                        reranked_docs[pos] = {**source, **row}
+
                 logger.info(f"Using legacy rerank format: {len(reranked_docs)} chunks")
                 return (reranked_docs[:top_n] if top_n else reranked_docs), True
         else:

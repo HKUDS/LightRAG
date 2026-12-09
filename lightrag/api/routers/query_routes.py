@@ -105,13 +105,13 @@ class QueryRequest(BaseModel):
     hl_keywords: list[str] = Field(
         default_factory=list,
         max_length=MAX_KEYWORDS_PER_LIST,
-        description="List of high-level keywords to prioritize in retrieval. Leave empty to use the LLM to generate the keywords.",
+        description="List of high-level keywords to prioritize in retrieval. Each keyword is trimmed and blank ones are ignored. Leave both keyword lists empty to use the LLM to generate the keywords.",
     )
 
     ll_keywords: list[str] = Field(
         default_factory=list,
         max_length=MAX_KEYWORDS_PER_LIST,
-        description="List of low-level keywords to refine retrieval focus. Leave empty to use the LLM to generate the keywords.",
+        description="List of low-level keywords to refine retrieval focus. Each keyword is trimmed and blank ones are ignored. Leave both keyword lists empty to use the LLM to generate the keywords.",
     )
 
     conversation_history: Optional[List[Dict[str, Any]]] = Field(

@@ -142,10 +142,17 @@ class QueryParam:
     """Maximum total tokens budget for the entire query context (entities + relations + chunks + system prompt)."""
 
     hl_keywords: list[str] = field(default_factory=list)
-    """List of high-level keywords to prioritize in retrieval."""
+    """List of high-level keywords to prioritize in retrieval.
+
+    Each keyword is trimmed and blank ones are ignored; when neither list
+    holds a usable keyword, both are extracted from the query by the LLM.
+    """
 
     ll_keywords: list[str] = field(default_factory=list)
-    """List of low-level keywords to refine retrieval focus."""
+    """List of low-level keywords to refine retrieval focus.
+
+    Trimmed and filtered like ``hl_keywords``.
+    """
 
     # History messages are only sent to LLM for context, not used for retrieval
     conversation_history: list[dict[str, str]] = field(default_factory=list)

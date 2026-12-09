@@ -5875,6 +5875,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         newline and carriage return raises ``ValueError`` and nothing is
         written. A chunk's path never reaches the graph, but the same source
         is stamped on the entities and relations taken from it.
+        A chunk whose content is empty after control characters and surrounding
+        whitespace are removed also raises ``ValueError`` before any write.
         A relationship weight is bounded below by its number of distinct real
         evidence sources. Explicit weights may boost that baseline; omit the
         relationship ``source_id`` to use a fractional source-less weight.
@@ -6034,10 +6036,15 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     pipeline busy flag, so leaving the loop here would let it encode
                     concurrently with a document being chunked.
                     """
-                    for chunk_data in custom_chunks:
+                    for index, chunk_data in enumerate(custom_chunks):
                         chunk_content = strip_control_characters(
                             chunk_data["content"]
                         ).strip()
+                        if not chunk_content:
+                            raise ValueError(
+                                f"Custom KG chunks[{index}].content must contain text "
+                                "after normalization"
+                            )
                         source_id = chunk_data["source_id"]
                         file_path = normalize_document_file_path(
                             chunk_data.get("file_path", "custom_kg")

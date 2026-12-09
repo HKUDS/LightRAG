@@ -30,7 +30,21 @@ class _Characters:
         return "".join(map(chr, tokens))
 
 
-async def test_keyword_containing_a_comma_is_reported_whole(monkeypatch):
+@pytest.mark.parametrize(
+    "provided_high,provided_low,extract",
+    [
+        ([], [], True),
+        (["  "], ["\t"], True),
+        (
+            [" Treaty negotiations, 1871 ", ""],
+            [" ", "Washington, D.C.", "Hamilton Fish"],
+            False,
+        ),
+    ],
+)
+async def test_keyword_lists_are_searched_and_reported_whole(
+    monkeypatch, provided_high, provided_low, extract
+):
     high_level = ["Treaty negotiations, 1871"]
     low_level = ["Washington, D.C.", "Hamilton Fish"]
     keyword_model = AsyncMock(
@@ -56,7 +70,8 @@ async def test_keyword_containing_a_comma_is_reported_whole(monkeypatch):
         "chunk_tracking": {},
         "query_embedding": None,
     }
-    monkeypatch.setattr(operate, "_perform_kg_search", AsyncMock(return_value=search))
+    search_store = AsyncMock(return_value=search)
+    monkeypatch.setattr(operate, "_perform_kg_search", search_store)
     monkeypatch.setattr(operate, "_merge_all_chunks", AsyncMock(return_value=[]))
 
     result = await operate.kg_query(
@@ -65,10 +80,21 @@ async def test_keyword_containing_a_comma_is_reported_whole(monkeypatch):
         None,
         None,
         SimpleNamespace(global_config=config),
-        QueryParam(mode="hybrid", only_need_context=True, enable_rerank=False),
+        QueryParam(
+            mode="hybrid",
+            only_need_context=True,
+            enable_rerank=False,
+            hl_keywords=provided_high,
+            ll_keywords=provided_low,
+        ),
         config,
     )
 
+    assert keyword_model.await_count == int(extract)
+    assert search_store.await_args.args[1:3] == (
+        ", ".join(low_level),
+        ", ".join(high_level),
+    )
     assert result.raw_data["metadata"]["keywords"] == {
         "high_level": high_level,
         "low_level": low_level,
