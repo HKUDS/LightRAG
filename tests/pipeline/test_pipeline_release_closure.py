@@ -3645,13 +3645,21 @@ def test_parse_mineru_empty_service_result_raises_without_fallback(
 
 
 @pytest.mark.offline
-def test_build_chunks_dict_preserves_existing_llm_cache_list():
+@pytest.mark.parametrize("reserve_suffix", [False, True], ids=["free", "occupied"])
+def test_build_chunks_dict_keeps_cache_lists_and_colliding_chunks(reserve_suffix):
     """Regression: build_chunks_dict_from_chunking_result must not overwrite
     a chunk's pre-existing llm_cache_list — multimodal chunks arrive with
     analysis cache ids already attached so document deletion can clean
-    them up via the per-chunk llm_cache_list."""
+    them up via the per-chunk llm_cache_list.
+
+    It must not drop a chunk either: three entries sharing order index and
+    text each keep their own key and cache list, also when an explicit
+    chunk ID already holds the first suffixed key."""
     from lightrag.utils_pipeline import build_chunks_dict_from_chunking_result
 
+    # With doc_id="chunk" an explicit chunk ID can occupy a hash-based key.
+    fallback_key = compute_mdhash_id("chunk:0:first chunk", prefix="chunk-")
+    mm_key = f"{fallback_key}-3" if reserve_suffix else "chunk-mm-drawing-000"
     chunking_result = [
         {
             "chunk_order_index": 0,
@@ -3659,7 +3667,7 @@ def test_build_chunks_dict_preserves_existing_llm_cache_list():
             "tokens": 4,
         },
         {
-            "chunk_id": "doc-1-mm-drawing-000",
+            "chunk_id": mm_key,
             "chunk_order_index": 1,
             "content": "second chunk",
             "tokens": 6,
@@ -3670,23 +3678,26 @@ def test_build_chunks_dict_preserves_existing_llm_cache_list():
             ],
         },
     ]
+    chunking_result.extend(
+        {**chunking_result[0], "llm_cache_list": [cache_id]}
+        for cache_id in ("second", "third")
+    )
 
     chunks = build_chunks_dict_from_chunking_result(
-        chunking_result, doc_id="doc-1", file_path="demo.pdf"
+        chunking_result, doc_id="chunk", file_path="demo.pdf"
     )
-    # Order is chunking_result order; locate by chunk_id.
-    mm_chunk = next(
-        v for v in chunks.values() if v.get("chunk_id") == "doc-1-mm-drawing-000"
-    )
-    text_chunk = next(
-        v for v in chunks.values() if v.get("chunk_id") != "doc-1-mm-drawing-000"
-    )
-    assert mm_chunk["llm_cache_list"] == [
-        "default:analysis:abc",
-        "default:analysis:def",
+    assert chunks[mm_key]["chunk_id"] == mm_key
+    last_key = f"{fallback_key}-4" if reserve_suffix else f"{fallback_key}-3"
+    assert [(key, row["llm_cache_list"]) for key, row in chunks.items()] == [
+        ("chunk-chunk-000", []),
+        (mm_key, ["default:analysis:abc", "default:analysis:def"]),
+        (fallback_key, ["second"]),
+        (last_key, ["third"]),
     ]
-    # Plain text chunks still start with an empty list (no pre-existing ids).
-    assert text_chunk["llm_cache_list"] == []
+    replay = build_chunks_dict_from_chunking_result(
+        chunking_result, doc_id="chunk", file_path="demo.pdf"
+    )
+    assert list(replay.items()) == list(chunks.items())
 
 
 @pytest.mark.offline
