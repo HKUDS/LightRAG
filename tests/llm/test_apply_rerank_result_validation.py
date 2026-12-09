@@ -165,7 +165,9 @@ async def test_legacy_documents_keep_their_order_with_index_metadata(
     ]
     legacy_results[metadata_at]["index"] = "source-index"
 
-    async def rerank_func(**_kwargs):
+    async def rerank_func(**kwargs):
+        # Sorting the received list in place must not shift the provenance.
+        kwargs["documents"].reverse()
         return [leading, *legacy_results, trailing]
 
     result = await apply_rerank_if_enabled(

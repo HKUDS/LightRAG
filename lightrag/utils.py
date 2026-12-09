@@ -8164,6 +8164,14 @@ async def _rerank_documents(
         if top_n is not None and top_n < 0:
             raise ValueError(f"top_n must be non-negative, got {top_n}")
 
+        # Which chunk each text came from, None when several share it. Built
+        # before the call: the reranker receives document_texts itself and may
+        # reorder it in place.
+        source_by_text: dict[str, dict | None] = {}
+        for text, source in zip(document_texts, retrieved_docs):
+            if isinstance(text, str):
+                source_by_text[text] = None if text in source_by_text else source
+
         # Call the new rerank function that returns index-based results
         rerank_results = await rerank_func(
             query=query,
@@ -8247,12 +8255,6 @@ async def _rerank_documents(
                 ]
                 # Text-only adapters only saw document_texts. Recover the
                 # original chunk when the echoed text identifies exactly one.
-                source_by_text: dict[str, dict | None] = {}
-                for text, source in zip(document_texts, retrieved_docs):
-                    if isinstance(text, str):
-                        source_by_text[text] = (
-                            None if text in source_by_text else source
-                        )
                 for pos, row in enumerate(reranked_docs):
                     source = source_by_text.get(row["content"])
                     if source is not None and all(
