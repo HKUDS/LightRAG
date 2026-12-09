@@ -158,3 +158,57 @@ async def test_transport_retry_follows_the_shared_classification(make_exc, attem
         await _rerank(session)
 
     assert session.post.call_count == attempts
+
+
+@pytest.mark.parametrize(
+    "doctype",
+    [
+        pytest.param("<!DOCTYPE html>", id="uppercase"),
+        pytest.param("<!doctype html>", id="lowercase"),
+        pytest.param("<!DocType HTML>", id="mixed-case"),
+    ],
+)
+async def test_html_error_body_detected_regardless_of_doctype_case(doctype):
+    """A non-200 response whose body is an HTML error page must be reported
+    with the clean provider-status message, not the raw HTML dumped into the
+    exception -- regardless of the doctype's letter case, and even when the
+    Content-Type header does not say text/html (so detection cannot fall
+    back to it and must sniff the body).
+
+    HTML's own doctype declaration is case-insensitive; before this fix the
+    sniff checked only the uppercase spelling, so a reverse proxy emitting
+    any other case leaked its whole HTML body into the raised exception's
+    message and the "Rerank API error" log line instead of the intended
+    one-line summary.
+    """
+    html_body = f"{doctype}<html><body>Bad Gateway</body></html>"
+
+    def _html_response(status: int) -> Mock:
+        response = Mock()
+        response.status = status
+        # No text/html in Content-Type: detection must sniff the body.
+        response.headers = CIMultiDictProxy(
+            CIMultiDict({"content-type": "application/json"})
+        )
+        response.request_info = aiohttp.RequestInfo(
+            url=_URL, method="POST", headers={}, real_url=_URL
+        )
+        response.history = ()
+        response.text = AsyncMock(return_value=html_body)
+        response.json = AsyncMock(return_value=None)
+        response.__aenter__ = AsyncMock(return_value=response)
+        response.__aexit__ = AsyncMock(return_value=None)
+        return response
+
+    # 502 is in the >=500 transient bucket: 3 attempts, 4s apart.
+    session = _session(*[_html_response(502) for _ in range(3)])
+
+    with pytest.raises(aiohttp.ClientResponseError) as excinfo:
+        await _rerank(session)
+
+    assert session.post.call_count == 3
+    assert "<html>" not in excinfo.value.message
+    assert excinfo.value.message == (
+        "Rerank API error: Bad Gateway (502) - Rerank service temporarily "
+        "unavailable. Please try again in a few minutes."
+    )
