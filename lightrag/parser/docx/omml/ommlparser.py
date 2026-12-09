@@ -1,4 +1,3 @@
-import re
 import unicodedata
 from xml.etree.cElementTree import Element
 
@@ -59,10 +58,10 @@ FIXED_SIZE_DELIMITER_MAP = {
 # parenthesis rather than reaching the output.
 _FOLDABLE_SEPARATORS = frozenset("|,;:./")
 
-# A control word (\rangle, \lfloor, ...) at the end of LaTeX already written. TeX
-# reads the ASCII letters after one as part of its name, so a following piece
-# that starts with a letter needs a space in between. The lookbehind skips "\\".
-_TRAILING_CONTROL_WORD = re.compile(r"(?<!\\)(?:\\\\)*\\[A-Za-z]+$")
+# How far back _append looks for the backslash of a control word. The longest
+# one this module writes has 14 letters (\\leftrightarrow); a longer run of
+# letters is equation text, not a command name.
+_CONTROL_WORD_WINDOW = 32
 
 
 def _normalize_delimiter(char: str | None) -> str | None:
@@ -78,6 +77,27 @@ def _normalize_delimiter(char: str | None) -> str | None:
     if not char:
         return char
     return unicodedata.normalize("NFKC", char)
+
+
+def _append(text: str, piece: str) -> str:
+    """Append ``piece`` to LaTeX already written, keeping a control word whole.
+
+    TeX reads the ASCII letters after a control word (``\\rangle``,
+    ``\\triangleq``) as part of its name, so a piece that starts with a letter
+    gets a space in front when ``text`` ends in one; everything else is joined
+    unchanged. Join sibling pieces through this, never with ``+``.
+
+    Only the last _CONTROL_WORD_WINDOW characters are read. The check runs once
+    per piece, so one that grows with ``text`` is quadratic in the length of an
+    equation, and that length comes from an uploaded document.
+    """
+    head = piece[:1]
+    if head.isascii() and head.isalpha():
+        tail = text[-_CONTROL_WORD_WINDOW:]
+        name = tail[tail.rfind("\\") + 1 :]
+        if len(name) < len(tail) and name.isascii() and name.isalpha():
+            return text + " " + piece
+    return text + piece
 
 
 def _normalize_separator(char: str | None) -> str | None:
@@ -141,12 +161,7 @@ class OMMLParser:
                 return self.parse_t(root)
             for child in root:
                 if child.tag in self.parsers:
-                    piece = self.parsers[child.tag](self, child)
-                    if re.match(r"[A-Za-z]", piece) and _TRAILING_CONTROL_WORD.search(
-                        text
-                    ):
-                        text += " "
-                    text += piece
+                    text = _append(text, self.parsers[child.tag](self, child))
         except AttributeError:
             # In case of missing attributes on OMML tags,
             # we return an empty string (ref:issue_14)
@@ -161,7 +176,7 @@ class OMMLParser:
         #    For now, we just parse the text content of m:r
         text = ""
         for child in root:
-            text += self.parse(child)
+            text = _append(text, self.parse(child))
         return text
 
     def parse_t(self, root: Element):
@@ -355,7 +370,7 @@ class OMMLParser:
             if child.tag == qn("m:e"):
                 if text:
                     text += seperator
-                text += self.parse(child)
+                text = _append(text, self.parse(child))
         start = ""
         end = ""
         if start_bracket:

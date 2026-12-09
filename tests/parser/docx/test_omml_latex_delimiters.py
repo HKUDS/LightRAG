@@ -28,8 +28,8 @@ def _chr(tag: str, val: str | None) -> str:
     return f"<m:{tag}/>" if val is None else f'<m:{tag} m:val="{val}"/>'
 
 
-def _delimited(beg: str | None, end: str | None, after: str = "") -> ET.Element:
-    """Build an ``m:oMath`` holding a single delimited ``x``, then ``after``.
+def _delimited(beg: str | None, end: str | None) -> ET.Element:
+    """Build an ``m:oMath`` holding a single delimited ``x``.
 
     Word writes the element with an empty value for a one-sided delimiter, so
     both are always emitted here; omitting them selects the ``(`` / ``)`` default.
@@ -37,8 +37,7 @@ def _delimited(beg: str | None, end: str | None, after: str = "") -> ET.Element:
     return ET.fromstring(
         f"<m:oMath {MATH_NS}><m:d>"
         f"<m:dPr>{_chr('begChr', beg)}{_chr('endChr', end)}</m:dPr>"
-        "<m:e><m:r><m:t>x</m:t></m:r></m:e></m:d>"
-        f"{after}</m:oMath>"
+        "<m:e><m:r><m:t>x</m:t></m:r></m:e></m:d></m:oMath>"
     )
 
 
@@ -326,21 +325,38 @@ def test_delimiter_map_keys_are_nfkc_normalized():
     assert [k for k in keys if unicodedata.normalize("NFKC", k) != k] == []
 
 
+_ANGLED_X = (
+    '<m:d><m:dPr><m:begChr m:val="⟨"/><m:endChr m:val="⟩"/></m:dPr>'
+    "<m:e><m:r><m:t>x</m:t></m:r></m:e></m:d>"
+)
+
+
 @pytest.mark.parametrize(
-    ("beg", "end", "expected"),
+    ("body", "expected"),
     [
-        ("⟨", "⟩", r"\left\langle x \right\rangle y"),
-        ("⌊", "⌋", r"\left\lfloor x \right\rfloor y"),
-        ("⌈", "⌉", r"\left\lceil x \right\rceil y"),
-        ("(", ")", r"\left( x \right)y"),
+        # \rangle is a control word: a letter written right after it extends
+        # its name, and "\right\rangley" is an undefined command.
+        (_ANGLED_X + "<m:r><m:t>y</m:t></m:r>", r"\left\langle x \right\rangle y"),
+        # Only a letter does that, so every other follower stays as it was.
+        (_ANGLED_X + "<m:r><m:t>2</m:t></m:r>", r"\left\langle x \right\rangle2"),
+        # ... and so does a letter after a delimiter that is not a control word.
+        (
+            "<m:d><m:e><m:r><m:t>x</m:t></m:r></m:e></m:d><m:r><m:t>y</m:t></m:r>",
+            r"\left( x \right)y",
+        ),
+        # The elements of a delimiter with an empty separator are joined too.
+        (
+            '<m:d><m:dPr><m:sepChr m:val=""/></m:dPr>'
+            f"<m:e>{_ANGLED_X}</m:e><m:e><m:r><m:t>y</m:t></m:r></m:e></m:d>",
+            r"\left( \left\langle x \right\rangle y \right)",
+        ),
+        # ... and the texts of one run, where the control word comes from m:t.
+        ("<m:r><m:t>≜</m:t><m:t>y</m:t></m:r>", r"\triangleq y"),
     ],
+    ids=["letter", "digit", "after-parenthesis", "empty-separator", "same-run"],
 )
 @pytest.mark.offline
-def test_closing_command_delimiter_is_separated_from_a_following_variable(
-    beg, end, expected
-):
-    # \rangle, \rfloor and \rceil are control words: a letter written right
-    # after one extends its name, so "\right\rangley" is an undefined command.
+def test_control_word_is_separated_from_a_following_letter(body, expected):
     # test_other_delimiters_are_unchanged has nothing after the delimiter.
-    after = "<m:r><m:t>y</m:t></m:r>"
-    assert convert_omml_to_latex(_delimited(beg, end, after)) == expected
+    math = ET.fromstring(f"<m:oMath {MATH_NS}>{body}</m:oMath>")
+    assert convert_omml_to_latex(math) == expected
