@@ -48,6 +48,7 @@ describe('normalizeMathDelimiters', () => {
       ['inlineMath: a + b', 'math: x^2', 'math: x\n= y']
     ],
     ['a comparison on a quoted continuation line', '> Let \\(x\n> > 0\\) hold.', ['inlineMath: x > 0']],
+    ['wrapped in a quote inside a list item', '- > Let \\(x\n  > +y\\) hold.', ['inlineMath: x +y']],
     // Touching a dollar formula: that one survives, the pair is left as is.
     ['touching a dollar formula', '\\(a\\)$b$ and $c$\\(d\\)', ['inlineMath: b', 'inlineMath: c']],
     // What is protected must not stop the formula after it.
@@ -72,6 +73,7 @@ describe('normalizeMathDelimiters', () => {
     ['code span holding a shorter backtick run', '`` ` \\(a\\) ` ``'],
     ['link destination and title', '[F](https://en.wikipedia.org/wiki/Function_\\(mathematics\\) "a \\(b\\)")'],
     ['reference link and its definition', 'see [f_\\(x\\)]\n\n[f_\\(x\\)]: https://example.com/f_\\(x\\)'],
+    ['reference image and its definition', '![f_\\(x\\)]\n\n[f_\\(x\\)]: https://example.com/f.png'],
     ['bare URL', 'see https://example.com/f_\\(x\\) there'],
     ['escaped backslash before the bracket', 'a \\\\(b\\\\) c'],
     ['escaped citation marker', 'see \\[1\\] and \\[2, 3\\]'],

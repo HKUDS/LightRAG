@@ -44,21 +44,27 @@ const FORMULA = new RegExp(
 // "\[1\]" or "\[1, 2\]" is an escaped citation marker, not a formula.
 const CITATION = /^\s*\^?\d+(?:\s*,\s*\d+)*\s*$/
 
-// The [start, end) offsets of every protected node, in document order.
-const protectedRanges = (content: string): [number, number][] => {
-  const ranges: [number, number][] = []
+type Range = [start: number, end: number]
+
+// The [start, end) offsets of every protected node, in document order, and
+// of every block quote, nested ones included.
+const readStructure = (content: string): { protectedRanges: Range[]; quotes: Range[] } => {
+  const protectedRanges: Range[] = []
+  const quotes: Range[] = []
   visit(parser.parse(content), (node) => {
     const start = node.position?.start.offset
     const end = node.position?.end.offset
-    if (PROTECTED.includes(node.type) && start !== undefined && end !== undefined) {
-      ranges.push([start, end])
+    if (start === undefined || end === undefined) return
+    if (node.type === 'blockquote') quotes.push([start, end])
+    if (PROTECTED.includes(node.type)) {
+      protectedRanges.push([start, end])
       return 'skip'
     }
   })
-  return ranges
+  return { protectedRanges, quotes }
 }
 
-const rewriteProse = (content: string, from: number, to: number): string =>
+const rewriteProse = (content: string, from: number, to: number, quotes: Range[]): string =>
   content.slice(from, to).replace(FORMULA, (match, ...args) => {
     const offset: number = from + args[args.length - 3]
     const groups: Record<string, string | undefined> = args[args.length - 1]
@@ -76,7 +82,9 @@ const rewriteProse = (content: string, from: number, to: number): string =>
     // ">" markers when it sits in a block quote.
     const lineStart = content.lastIndexOf('\n', offset - 1) + 1
     const prefix = content.slice(lineStart, offset)
-    const depth = (/^(?:[ \t]*>)*/.exec(prefix)?.[0].match(/>/g) ?? []).length
+    // How many block quotes the formula is in, by the parser's own count, so
+    // a quote inside a list item is counted like any other.
+    const depth = quotes.filter(([start, end]) => start <= offset && offset < end).length
     // A formula written over several lines, as one line. The continuation
     // lines of a block quote carry its markers, which are not the formula's:
     // as many as the quote is deep, and a ">" after those is a comparison.
@@ -123,9 +131,10 @@ export const normalizeMathDelimiters = (content: string): string => {
 
   let result = ''
   let position = 0
-  for (const [start, end] of protectedRanges(content)) {
-    result += rewriteProse(content, position, start) + content.slice(start, end)
+  const { protectedRanges, quotes } = readStructure(content)
+  for (const [start, end] of protectedRanges) {
+    result += rewriteProse(content, position, start, quotes) + content.slice(start, end)
     position = end
   }
-  return result + rewriteProse(content, position, content.length)
+  return result + rewriteProse(content, position, content.length, quotes)
 }
