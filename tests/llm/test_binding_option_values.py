@@ -115,12 +115,39 @@ def test_cli_bool_option_rejects_typo(monkeypatch, capsys):
     assert "OLLAMA_LLM_LOW_VRAM" in capsys.readouterr().err
 
 
-def test_env_bool_option_typo_keeps_binding_default(monkeypatch, lightrag_log_records):
-    monkeypatch.setenv("OLLAMA_LLM_LOW_VRAM", "ture")
+@pytest.mark.parametrize(
+    ("env_name", "raw", "dest", "warns"),
+    [
+        ("OLLAMA_LLM_LOW_VRAM", "ture", "ollama_llm_low_vram", True),
+        (
+            "OPENAI_LLM_MAX_COMPLETION_TOKENS",
+            "500.0",
+            "openai_llm_max_completion_tokens",
+            True,
+        ),
+        ("OPENAI_LLM_TEMPERATURE", "0.7x", "openai_llm_temperature", True),
+        # A non-finite float used to reach the provider request as-is.
+        ("OPENAI_LLM_TOP_P", "nan", "openai_llm_top_p", True),
+        # ``KEY=`` is the .env/Compose idiom for unset: no warning. argparse
+        # used to convert the raw "" itself and exit, so the server did not
+        # start.
+        ("OPENAI_LLM_TEMPERATURE", "", "openai_llm_temperature", False),
+        ("OLLAMA_LLM_NUM_CTX", "  ", "ollama_llm_num_ctx", False),
+    ],
+    ids=["bool", "int", "float", "float-nan", "float-blank", "int-blank"],
+)
+def test_env_option_that_does_not_parse_keeps_binding_default(
+    monkeypatch, lightrag_log_records, env_name, raw, dest, warns
+):
+    monkeypatch.setenv(env_name, raw)
     parser = ArgumentParser()
     OllamaLLMOptions.add_args(parser)
+    OpenAILLMOptions.add_args(parser)
 
     args = parser.parse_args([])
 
-    assert not hasattr(args, "ollama_llm_low_vram")
-    assert any("OLLAMA_LLM_LOW_VRAM" in r.getMessage() for r in lightrag_log_records)
+    assert not hasattr(args, dest)
+    warnings = [m for r in lightrag_log_records if env_name in (m := r.getMessage())]
+    assert bool(warnings) is warns
+    # The fallback is named readably, not as argparse's "==SUPPRESS==" sentinel.
+    assert not [m for m in warnings if "SUPPRESS" in m]
