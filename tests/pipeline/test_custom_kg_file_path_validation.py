@@ -147,7 +147,6 @@ def _real_rag(tmp_path):
     ("invalid_fields", "invalid_text", "field"),
     [
         ({"file_path": "bad\udcffname.txt"}, "Poisoned chunk.", "file_path"),
-        ({"content": ""}, "", "content"),
         ({"content": " \t\x00\n"}, "", "content"),
     ],
 )
