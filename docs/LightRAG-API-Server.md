@@ -1343,9 +1343,10 @@ The `include_chunk_content` parameter (default: `false`) controls whether the ac
     "retrieval_diagnostics": {
       "retrieved": [{"chunk_id": "chunk-1", "source": "C", "order": 1}],
       "stages": {
-        "merged": ["chunk-1", "chunk-2"],
+        "merged": ["chunk-1", "chunk-2", "chunk-3"],
+        "after_rerank_top_n": ["chunk-1", "chunk-2"],
         "after_rerank": ["chunk-1", "chunk-2"],
-        "after_top_k": ["chunk-1"],
+        "after_top_k": ["chunk-1", "chunk-2"],
         "after_token_truncation": ["chunk-1"],
         "final_context": ["chunk-1"]
       }
@@ -1355,9 +1356,12 @@ The `include_chunk_content` parameter (default: `false`) controls whether the ac
 ```
 
 **Notes**:
-- `retrieved` holds the chunks found by vector search (`C`), entity lookup (`E`) or relation lookup (`R`), with their source tag and order, before merging.
-- A stage that is missing from `stages` was not reached. An empty list means the stage ran and kept nothing.
-- `after_rerank` is the merged list when no reranker ran. The `chunk_top_k` cut is applied after it, so a chunk present in `after_rerank` and absent from `after_top_k` was cut by `chunk_top_k`.
+- `retrieved` holds the chunks found by vector search (`C`), entity lookup (`E`) or relation lookup (`R`), with their source tag and order, before merging. Chunks are keyed by ID, so a chunk found by more than one source keeps the `source` and `order` of the last one written (`C`, then `E`, then `R`).
+- A stage that is missing from `stages` was not reached. An empty list means the stage ran and kept nothing. A query that returns no result at all (for example when no chunk survives the token budget) returns the usual `failure` response without `retrieval_diagnostics`.
+- `after_rerank_top_n` is recorded only when a reranker ran and its order was used. The reranker is called with `top_n=chunk_top_k`, so the `chunk_top_k` cut happens inside it. `after_rerank` is the list after the `min_rerank_score` filter, or the merged list when no reranker ran.
+- With a reranker: a chunk in `merged` but not in `after_rerank_top_n` was cut by `chunk_top_k`; a chunk in `after_rerank_top_n` but not in `after_rerank` was removed by `min_rerank_score`.
+- Without a reranker: a chunk in `after_rerank` but not in `after_top_k` was cut by `chunk_top_k`.
+- Only `/query/data` returns the diagnostics. `/query` and `/query/stream` accept the field but do not return them.
 - In `naive` mode and for the vector part of `mix`, vector search itself returns at most `chunk_top_k` chunks, so chunks ranked below that limit never appear in any stage.
 
 ### .env Examples

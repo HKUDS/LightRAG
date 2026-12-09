@@ -8378,6 +8378,10 @@ async def process_chunks_unified(
         )
         if rerank_outcome is not None:
             rerank_outcome["applied"] = reranked
+        if reranked:
+            # The reranker applies top_n=chunk_top_k itself, so its output
+            # already carries that cut; the score filter below comes after.
+            record_chunk_stage(diagnostics, "after_rerank_top_n", unique_chunks)
 
     # 2. Filter by minimum rerank score after a successful rerank
     if reranked and unique_chunks:

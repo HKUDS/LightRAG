@@ -199,10 +199,10 @@ class QueryParam:
     """Record the chunk IDs that survive each retrieval stage of this query.
 
     When True, ``raw_data["metadata"]["retrieval_diagnostics"]`` lists chunk IDs
-    after retrieval, rerank, ``chunk_top_k`` and token truncation, and in the
-    final context. The IDs come from the query being answered, with no extra
-    retrieval or LLM call. Default False: nothing is recorded and behaviour is
-    unchanged.
+    after retrieval, merge, rerank, ``chunk_top_k`` and token truncation, and in
+    the final context. The IDs come from the query being answered, with no extra
+    retrieval or LLM call. Only ``/query/data`` returns them. Default False:
+    nothing is recorded and behaviour is unchanged.
     """
 
 

@@ -116,3 +116,43 @@ async def test_aquery_data_forwards_the_flag(monkeypatch):
         param=QueryParam(mode="mix", include_retrieval_diagnostics=True),
     )
     assert seen["param"].include_retrieval_diagnostics is True
+
+
+async def test_naive_query_records_its_stages():
+    """``naive_query`` has its own recording path: retrieved, stages, final_context."""
+    from lightrag.operate import naive_query
+
+    hits = [
+        {"id": f"c{i}", "content": f"text {i}", "file_path": f"f{i}.md"}
+        for i in range(1, 5)
+    ]
+    chunks_vdb = SimpleNamespace(
+        cosine_better_than_threshold=0.2, query=AsyncMock(return_value=hits)
+    )
+    config = {
+        "tokenizer": Tokenizer("char", _CharTokenizer()),
+        "role_llm_funcs": {"query": AsyncMock(return_value="answer")},
+    }
+    result = await naive_query(
+        "q",
+        chunks_vdb,
+        QueryParam(
+            mode="naive",
+            enable_rerank=False,
+            chunk_top_k=3,
+            max_total_tokens=30000,
+            only_need_context=True,
+            include_retrieval_diagnostics=True,
+        ),
+        config,
+    )
+    diag = result.raw_data["metadata"]["retrieval_diagnostics"]
+    assert diag["retrieved"] == [
+        {"chunk_id": f"c{i}", "source": "C", "order": i} for i in range(1, 5)
+    ]
+    assert diag["stages"]["merged"] == ["c1", "c2", "c3", "c4"]
+    assert diag["stages"]["after_top_k"] == ["c1", "c2", "c3"]
+    assert diag["stages"]["final_context"] == ["c1", "c2", "c3"]
+    assert [c["chunk_id"] for c in result.raw_data["data"]["chunks"]] == diag["stages"][
+        "final_context"
+    ]
