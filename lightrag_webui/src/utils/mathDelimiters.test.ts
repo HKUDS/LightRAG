@@ -50,6 +50,12 @@ describe('normalizeMathDelimiters', () => {
     ['a comparison on a quoted continuation line', '> Let \\(x\n> > 0\\) hold.', ['inlineMath: x > 0']],
     ['wrapped in a quote inside a list item', '- > Let \\(x\n  > +y\\) hold.', ['inlineMath: x +y']],
     ['formulas with nothing between', '\\(a\\)\\(b\\)\\[c\\]', ['inlineMath: a', 'inlineMath: b', 'inlineMath: c']],
+    ['a trailing TeX control space', 'so \\(x\\ \\) and\n\\[y\\ \\]', ['inlineMath: x\\ ', 'math: y\\ ']],
+    [
+      'CRLF line endings',
+      'Unclosed \\(x\r\n\r\nNext \\(a +\r\nb\\).\r\n\\[\r\nc\r\n\\]',
+      ['inlineMath: a + b', 'math: c']
+    ],
     // Touching a dollar formula: that one survives, the pair is left as is.
     ['touching a dollar formula', '\\(a\\)$b$ and $c$\\(d\\)', ['inlineMath: b', 'inlineMath: c']],
     // What is protected must not stop the formula after it.

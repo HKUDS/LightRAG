@@ -45,6 +45,11 @@ const FORMULA = new RegExp(
 // marker, not a formula.
 const CITATION = /^\s*(?:\^[^\s\]]+|\d+(?:\s*,\s*\d+)*)\s*$/
 
+// The body without the padding inside its delimiters. A backslash followed by
+// a space is the TeX control space, a command: that space stays.
+const trimFormula = (body: string): string =>
+  body.trim() + (/(?<!\\)(?:\\\\)*\\[ \t]+$/.test(body) ? ' ' : '')
+
 type Range = [start: number, end: number]
 
 // The [start, end) offsets of every protected node, in document order, and
@@ -92,7 +97,7 @@ const rewriteProse = (content: string, from: number, to: number, quotes: Range[]
     // lines of a block quote carry its markers, which are not the formula's:
     // as many as the quote is deep, and a ">" after those is a comparison.
     const inlineForm = (): string => {
-      const text = body.trim()
+      const text = trimFormula(body)
       // A "%" comment runs to the end of its line: joined to the next line
       // it would take that line with it. Such a formula is left as written.
       if (text.includes('\n') && /(?<!\\)%/.test(text)) return match
@@ -125,11 +130,9 @@ const rewriteProse = (content: string, from: number, to: number, quotes: Range[]
     // the source; only the fence lines, and a body that starts on the opening
     // line, need the prefix added.
     const lines = body.split('\n')
-    const first = lines.shift()!.trim()
+    const first = trimFormula(lines.shift()!)
     if (first !== '') lines.unshift(prefix + first)
-    const last = lines.length - 1
-    if (lines.length > 1 && /^[ \t>]*$/.test(lines[last])) lines.pop()
-    else lines[last] = lines[last].trimEnd()
+    if (lines.length > 1 && /^[ \t>]*$/.test(lines[lines.length - 1])) lines.pop()
     return `$$\n${lines.join('\n')}\n${prefix}$$`
   })
 }
@@ -140,9 +143,11 @@ const rewriteProse = (content: string, from: number, to: number, quotes: Range[]
  * still being streamed stays plain text until it closes. A formula inside a
  * link's text is not rewritten: the whole link is protected for its address.
  */
-export const normalizeMathDelimiters = (content: string): string => {
+export const normalizeMathDelimiters = (source: string): string => {
   // No LaTeX delimiter at all, the common case: skip the extra parse.
-  if (!content.includes('\\(') && !content.includes('\\[')) return content
+  if (!source.includes('\\(') && !source.includes('\\[')) return source
+  // Markdown reads every line ending alike; the rules below only know "\n".
+  const content = source.replace(/\r\n?/g, '\n')
 
   let result = ''
   let position = 0
