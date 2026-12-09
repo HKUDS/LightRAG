@@ -1,0 +1,37 @@
+"""Text runs (``m:t``) of Word equations reach LaTeX as valid math text."""
+
+from __future__ import annotations
+
+from xml.etree import ElementTree as ET
+
+import pytest
+
+from lightrag.parser.docx.omml import convert_omml_to_latex
+
+pytestmark = pytest.mark.offline
+
+MATH_NS = 'xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"'
+
+
+def _fraction(num: str, den: str) -> ET.Element:
+    return ET.fromstring(
+        f"<m:oMath {MATH_NS}><m:f>"
+        f"<m:num><m:r><m:t>{num}</m:t></m:r></m:num>"
+        f"<m:den><m:r><m:t>{den}</m:t></m:r></m:den>"
+        "</m:f></m:oMath>"
+    )
+
+
+@pytest.mark.parametrize(
+    ("num", "den", "expected"),
+    [
+        # An unescaped % comments out "}{100}" and unbalances the braces.
+        ("50%", "100", r"\frac{50\%}{100}"),
+        ("$5", "n", r"\frac{\$5}{n}"),
+        ("#items", "n", r"\frac{\#items}{n}"),
+        # Already escaped text is not escaped twice.
+        (r"50\%", "100", r"\frac{50\%}{100}"),
+    ],
+)
+def test_latex_special_characters_in_text_are_escaped(num, den, expected):
+    assert convert_omml_to_latex(_fraction(num, den)) == expected

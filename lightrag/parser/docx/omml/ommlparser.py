@@ -1,3 +1,4 @@
+import re
 import unicodedata
 from xml.etree.cElementTree import Element
 
@@ -179,6 +180,11 @@ class OMMLParser:
         for key, value in replacements.items():
             for i, t in enumerate(text):
                 text[i] = t.replace(key, value)
+        # Word stores %, # and $ as plain text ("50%", "$5"), but in LaTeX %
+        # comments out the rest of the equation, # is a parameter character
+        # and $ ends math mode.
+        for i, t in enumerate(text):
+            text[i] = re.sub(r"(?<!\\)([%#$])", r"\\\1", t)
         return " ".join(text)
 
     def parse_acc(self, root: Element) -> str:
