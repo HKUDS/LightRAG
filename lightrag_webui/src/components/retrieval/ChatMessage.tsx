@@ -8,7 +8,10 @@ import remarkGfm from 'remark-gfm'
 import rehypeReact from 'rehype-react'
 import rehypeRaw from 'rehype-raw'
 import rehypeSanitize from 'rehype-sanitize'
-import remarkMath from 'remark-math'
+// remark-math plus the LaTeX delimiters \( ... \) and \[ ... \], which many
+// models write instead of dollars. The formulas are read by the parser itself,
+// so code, link addresses and an unclosed delimiter stay as they are.
+import remarkMath from 'remark-math-extended'
 import { remarkFootnotes } from '@/utils/remarkFootnotes'
 import { chatMarkdownSanitizeSchema } from '@/utils/markdownSanitizeSchema'
 
