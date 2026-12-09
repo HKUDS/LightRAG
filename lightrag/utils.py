@@ -8185,6 +8185,12 @@ async def _rerank_documents(
     as a legacy document, wherever it appears: a legacy document whose own
     metadata uses both keys is therefore dropped, and when every row looks like
     that the original order is kept.
+
+    A reranker sees only the chunk texts, so a legacy document whose ``content``
+    equals exactly one of them takes that chunk's other fields (``chunk_id``,
+    ``file_path``, ...), with the reranker's own fields winning. A text shared
+    by several chunks, a rewritten text, or a ``chunk_id`` / ``file_path`` that
+    disagrees with the chunk leaves the document as the reranker returned it.
     """
     if not enable_rerank or not retrieved_docs:
         return retrieved_docs, False
@@ -8214,6 +8220,14 @@ async def _rerank_documents(
         # legacy-format slice below would treat a negative top_n as "drop N".
         if top_n is not None and top_n < 0:
             raise ValueError(f"top_n must be non-negative, got {top_n}")
+
+        # Which chunk each text came from, None when several share it. Built
+        # before the call: the reranker receives document_texts itself and may
+        # reorder it in place.
+        source_by_text: dict[str, dict | None] = {}
+        for text, source in zip(document_texts, retrieved_docs):
+            if isinstance(text, str):
+                source_by_text[text] = None if text in source_by_text else source
 
         # Call the new rerank function that returns index-based results
         rerank_results = await rerank_func(
@@ -8296,6 +8310,16 @@ async def _rerank_documents(
                     and isinstance(result.get("content"), str)
                     and not ("index" in result and "relevance_score" in result)
                 ]
+                # Text-only adapters only saw document_texts. Recover the
+                # original chunk when the echoed text identifies exactly one.
+                for pos, row in enumerate(reranked_docs):
+                    source = source_by_text.get(row["content"])
+                    if source is not None and all(
+                        key not in row or row[key] == source.get(key)
+                        for key in ("chunk_id", "file_path")
+                    ):
+                        reranked_docs[pos] = {**source, **row}
+
                 logger.info(f"Using legacy rerank format: {len(reranked_docs)} chunks")
                 return (reranked_docs[:top_n] if top_n else reranked_docs), True
         else:

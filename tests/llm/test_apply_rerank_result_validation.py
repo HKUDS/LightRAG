@@ -136,22 +136,48 @@ _MALFORMED_INDEXED_ROW = {
 async def test_legacy_documents_keep_their_order_with_index_metadata(
     leading, metadata_at, trailing
 ):
+    unique = {
+        "content": "ranked first",
+        "file_path": "manual.md",
+        "chunk_id": "chunk-manual",
+        "content_headings": "Storage",
+    }
+    documents = [
+        {"content": "ranked second", "file_path": "a.md"},
+        unique,
+        {"content": "ranked second", "file_path": "b.md"},
+        {"content": "attributed", "chunk_id": "chunk-source", "file_path": "source.md"},
+        {
+            "content": "relabelled",
+            "chunk_id": "chunk-source-2",
+            "file_path": "same.md",
+            "content_headings": "Dropped",
+        },
+    ]
     legacy_results = [
-        {"content": "ranked first"},
+        # A field the provider supplies wins over the recovered chunk's.
+        {"content": "ranked first", "content_headings": "Provider"},
         {"content": "ranked second"},
+        {"content": "rewritten text"},
+        # Either identifier disagreeing with the chunk keeps the row as sent.
+        {"content": "attributed", "file_path": "provider.md"},
+        {"content": "relabelled", "chunk_id": "chunk-provider", "file_path": "same.md"},
     ]
     legacy_results[metadata_at]["index"] = "source-index"
 
-    async def rerank_func(**_kwargs):
+    async def rerank_func(**kwargs):
+        # Sorting the received list in place must not shift the provenance.
+        kwargs["documents"].reverse()
         return [leading, *legacy_results, trailing]
 
     result = await apply_rerank_if_enabled(
         query="query",
-        retrieved_docs=[{"content": "original"}],
+        retrieved_docs=documents,
         global_config={"rerank_model_func": rerank_func},
     )
 
-    assert result == legacy_results
+    # Only the first row has an unambiguous, consistent original source.
+    assert result == [{**unique, **legacy_results[0]}, *legacy_results[1:]]
 
 
 @pytest.mark.asyncio
