@@ -16,7 +16,13 @@ pytestmark = pytest.mark.offline
 
 
 def test_load_test_dataset_reads_utf8_with_ascii_default(tmp_path, monkeypatch):
-    expected = [{"question": "LightRAG 如何处理知识图谱？ 🌍", "case_id": "case-007"}]
+    expected = [
+        {
+            "question": "LightRAG 如何处理知识图谱？ 🌍",
+            "ground_truth": " 使用检索增强生成。",
+            "case_id": "case-007",
+        }
+    ]
     dataset_path = tmp_path / "dataset.json"
     dataset_path.write_text(
         json.dumps({"test_cases": expected}, ensure_ascii=False),
@@ -38,30 +44,42 @@ def test_load_test_dataset_reads_utf8_with_ascii_default(tmp_path, monkeypatch):
     assert evaluator._load_test_dataset() == expected
 
 
+_VALID_DATASET_CASE = {
+    "question": "What is LightRAG?",
+    "ground_truth": "A RAG framework",
+}
+
+
 @pytest.mark.parametrize(
     ("dataset", "message"),
     [
+        pytest.param([], "expected a JSON object", id="array_at_root"),
         pytest.param({"test_cases": []}, "has no test cases", id="empty_list"),
         pytest.param(
             {"testcases": [{"question": "q"}]}, "has no test cases", id="misspelled_key"
         ),
         pytest.param(
-            {"test_cases": [{"case_id": 1}]},
+            {"test_cases": [{**_VALID_DATASET_CASE, "case_id": 1}]},
             "test case 1 has an empty or non-string case_id",
             id="integer_case_id",
         ),
         pytest.param(
-            {"test_cases": [{"case_id": " "}]},
+            {"test_cases": [{**_VALID_DATASET_CASE, "case_id": " "}]},
             "test case 1 has an empty or non-string case_id",
             id="blank_case_id",
         ),
         pytest.param(
-            {"test_cases": [{"case_id": "a"}, {"case_id": None}]},
+            {
+                "test_cases": [
+                    {**_VALID_DATASET_CASE, "case_id": "a"},
+                    {**_VALID_DATASET_CASE, "case_id": None},
+                ]
+            },
             "mixes case_id and non-case_id test cases",
             id="mixed_case_ids",
         ),
         pytest.param(
-            {"test_cases": [{"case_id": "a"}, {"case_id": "a"}]},
+            {"test_cases": [{**_VALID_DATASET_CASE, "case_id": "a"}] * 2},
             "test case 2 has duplicate case_id",
             id="duplicate_case_id",
         ),
@@ -74,6 +92,21 @@ def test_load_test_dataset_reads_utf8_with_ascii_default(tmp_path, monkeypatch):
             {"test_cases": ["q"]},
             "test case 1 is not an object",
             id="test_case_not_an_object",
+        ),
+        pytest.param(
+            {"test_cases": [{"ground_truth": "An answer"}]},
+            "test case 1 must provide a non-blank string for 'question'",
+            id="missing_question",
+        ),
+        pytest.param(
+            {"test_cases": [{**_VALID_DATASET_CASE, "question": "  "}]},
+            "test case 1 must provide a non-blank string for 'question'",
+            id="blank_question",
+        ),
+        pytest.param(
+            {"test_cases": [_VALID_DATASET_CASE, {"question": "A second question?"}]},
+            "test case 2 must provide a string for 'ground_truth'",
+            id="missing_ground_truth_in_second_case",
         ),
     ],
 )
