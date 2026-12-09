@@ -389,7 +389,9 @@ def test_extract_text_pptx_preserves_grouped_text_and_order(group_depth):
     slide = presentation.slides.add_slide(presentation.slide_layouts[6])
 
     def add_text(shapes, text):
-        shapes.add_textbox(0, 0, Inches(2), Inches(1)).text = text
+        shape = shapes.add_textbox(0, 0, Inches(2), Inches(1))
+        shape.text = text
+        return shape
 
     add_text(slide.shapes, "Before")
     shapes = slide.shapes
@@ -400,6 +402,14 @@ def test_extract_text_pptx_preserves_grouped_text_and_order(group_depth):
     shapes.add_group_shape()  # Empty groups must not add spurious newlines.
     add_text(shapes, "")  # Keep the existing empty-textbox newline behavior.
     add_text(shapes, "Group sibling")
+    # A text shape that is neither a text box nor has a geometry: python-pptx
+    # cannot classify it, but its text must still be extracted. If the guard
+    # below stops raising, this shape no longer pins that.
+    unclassified = add_text(shapes, "Unclassified shape")
+    del unclassified.element.xpath("./p:nvSpPr/p:cNvSpPr")[0].attrib["txBox"]
+    unclassified.element.spPr.remove(unclassified.element.spPr.prstGeom)
+    with pytest.raises(NotImplementedError):
+        unclassified.shape_type
     add_text(slide.shapes, "After")
     next_slide = presentation.slides.add_slide(presentation.slide_layouts[6])
     add_text(next_slide.shapes, "Next slide")
@@ -409,7 +419,7 @@ def test_extract_text_pptx_preserves_grouped_text_and_order(group_depth):
     # The soft break comes out as "\n": the pipeline's sanitizer deletes "\v".
     assert extract_text(file_bytes.getvalue(), "pptx") == (
         "Before\nGrouped paragraph\nSecond paragraph\nSoft break\n\n"
-        "Group sibling\nAfter\nNext slide\n"
+        "Group sibling\nUnclassified shape\nAfter\nNext slide\n"
     )
 
 
