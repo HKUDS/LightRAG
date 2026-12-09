@@ -1,53 +1,56 @@
+import remarkGfm from 'remark-gfm'
+import remarkMath from 'remark-math'
+import remarkParse from 'remark-parse'
+import { unified } from 'unified'
+import { visit } from 'unist-util-visit'
+
 // remark-math only reads dollar delimiters, while many models write formulas
 // with the LaTeX ones: \( ... \) inline and \[ ... \] for display. Markdown
 // takes "\(" as an escaped parenthesis, so such a formula shows as its source
 // between plain brackets. Rewrite them to dollars before the text is parsed.
+//
+// Only prose may be rewritten: in code and in a link address "\(" is literal
+// text. Which parts are prose is not guessed here. The text is parsed once
+// with the plugins the renderer uses, and the rewrite runs only between the
+// nodes below, each stretch on its own, so a formula never reaches into or
+// across one of them.
+const PROTECTED = 'code, inlineCode, html, link, image, definition, math, inlineMath'.split(', ')
 
-// One pass over the text. Whatever Markdown does not read as prose is matched
-// first and returned untouched: code, and the places a URL is written, where
-// "\(" is an escaped parenthesis of the address. A delimiter preceded by a
-// backslash is the LaTeX line break "\\[2pt]" or an escaped backslash, not a
-// delimiter.
-const PATTERN = new RegExp(
+const parser = unified().use(remarkParse).use(remarkGfm).use(remarkMath)
+
+// A delimiter preceded by a backslash is the LaTeX line break "\\[2pt]" or an
+// escaped backslash, not a delimiter.
+const FORMULA = new RegExp(
   [
-    '(?<skip>',
-    // Fenced code block. Only a fence line closes it (the same marker on a
-    // line of its own), not the marker inside the code; an unclosed block
-    // runs to the end (still streaming).
-    '^[ \\t]*(?<fence>`{3,}|~{3,})[^\\n]*(?:\\n[\\s\\S]*?)??(?:\\n[ \\t]*\\k<fence>[`~]*[ \\t]*$|(?![\\s\\S]))',
-    // Code span: closed by a backtick run of the same length.
-    '|(?<!`)(?<ticks>`+)(?!`)[\\s\\S]*?(?<!`)\\k<ticks>(?!`)',
-    // Link or image destination, with an optional title.
-    '|\\]\\((?:[^()\\\\\\s]|\\\\.|\\((?:[^()\\\\\\s]|\\\\.)*\\))*(?:[ \\t]+"[^"\\n]*")?\\)',
-    // Link reference definition.
-    '|^ {0,3}\\[[^\\]\\n]+\\]:[^\\n]*',
-    // Bare or angle-bracketed URL.
-    '|https?://[^\\s<>]+',
-    ')',
     // \[ ... \]
-    '|(?<!\\\\)\\\\\\[(?<display>[\\s\\S]+?)(?<!\\\\)\\\\\\]',
+    '(?<!\\\\)\\\\\\[(?<display>[\\s\\S]+?)(?<!\\\\)\\\\\\]',
     // \( ... \), never across a blank line: a formula does not span paragraphs.
     '|(?<!\\\\)\\\\\\((?<inline>(?:[^\\n]|\\n(?![ \\t]*\\n))+?)(?<!\\\\)\\\\\\)'
   ].join(''),
-  'gm'
+  'g'
 )
 
 // "\[1\]" or "\[1, 2\]" is an escaped citation marker, not a formula.
 const CITATION = /^\s*\^?\d+(?:\s*,\s*\d+)*\s*$/
 
-/**
- * Rewrite LaTeX `\( ... \)` and `\[ ... \]` formulas to the `$$ ... $$` form
- * remark-math parses. An unclosed delimiter is left as it is, so a formula
- * still being streamed stays plain text until it closes.
- */
-export const normalizeMathDelimiters = (content: string): string => {
-  // Cheap exit for the common case: no LaTeX delimiter at all.
-  if (!content.includes('\\(') && !content.includes('\\[')) return content
+// The [start, end) offsets of every protected node, in document order.
+const protectedRanges = (content: string): [number, number][] => {
+  const ranges: [number, number][] = []
+  visit(parser.parse(content), (node) => {
+    const start = node.position?.start.offset
+    const end = node.position?.end.offset
+    if (PROTECTED.includes(node.type) && start !== undefined && end !== undefined) {
+      ranges.push([start, end])
+      return 'skip'
+    }
+  })
+  return ranges
+}
 
-  return content.replace(PATTERN, (match, ...args) => {
-    const offset: number = args[args.length - 3]
+const rewriteProse = (content: string, from: number, to: number): string =>
+  content.slice(from, to).replace(FORMULA, (match, ...args) => {
+    const offset: number = from + args[args.length - 3]
     const groups: Record<string, string | undefined> = args[args.length - 1]
-    if (groups.skip !== undefined) return match
 
     const body = groups.display ?? groups.inline ?? ''
     // A dollar inside would end the rewritten formula early.
@@ -74,4 +77,22 @@ export const normalizeMathDelimiters = (content: string): string => {
     }
     return `$$${body.trim()}$$`
   })
+
+/**
+ * Rewrite LaTeX `\( ... \)` and `\[ ... \]` formulas to the `$$ ... $$` form
+ * remark-math parses. An unclosed delimiter is left as it is, so a formula
+ * still being streamed stays plain text until it closes. A formula inside a
+ * link's text is not rewritten: the whole link is protected for its address.
+ */
+export const normalizeMathDelimiters = (content: string): string => {
+  // No LaTeX delimiter at all, the common case: skip the extra parse.
+  if (!content.includes('\\(') && !content.includes('\\[')) return content
+
+  let result = ''
+  let position = 0
+  for (const [start, end] of protectedRanges(content)) {
+    result += rewriteProse(content, position, start) + content.slice(start, end)
+    position = end
+  }
+  return result + rewriteProse(content, position, content.length)
 }
