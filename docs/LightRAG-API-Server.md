@@ -1325,6 +1325,41 @@ The `include_chunk_content` parameter (default: `false`) controls whether the ac
 - This parameter only works when `include_references=true`. Setting `include_chunk_content=true` without including references has no effect.
 - **Breaking Change**: Prior versions returned `content` as a single concatenated string. Now it returns an array of strings to preserve individual chunk boundaries. If you need a single string, join the array elements with your preferred separator (e.g., `"\n\n".join(content)`).
 
+### Retrieval Stage Diagnostics
+
+`POST /query/data` accepts an optional `include_retrieval_diagnostics` flag (default: `false`). When it is `true`, `metadata.retrieval_diagnostics` lists the chunk IDs that survive each retrieval stage of that same query. It is meant for finding where a needed chunk was lost. It adds no retrieval and no LLM call, and the query result is unchanged.
+
+```json
+{
+  "query": "your question",
+  "mode": "mix",
+  "include_retrieval_diagnostics": true
+}
+```
+
+```json
+{
+  "metadata": {
+    "retrieval_diagnostics": {
+      "retrieved": [{"chunk_id": "chunk-1", "source": "C", "order": 1}],
+      "stages": {
+        "merged": ["chunk-1", "chunk-2"],
+        "after_rerank": ["chunk-1", "chunk-2"],
+        "after_top_k": ["chunk-1"],
+        "after_token_truncation": ["chunk-1"],
+        "final_context": ["chunk-1"]
+      }
+    }
+  }
+}
+```
+
+**Notes**:
+- `retrieved` holds the chunks found by vector search (`C`), entity lookup (`E`) or relation lookup (`R`), with their source tag and order, before merging.
+- A stage that is missing from `stages` was not reached. An empty list means the stage ran and kept nothing.
+- `after_rerank` is the merged list when no reranker ran. The `chunk_top_k` cut is applied after it, so a chunk present in `after_rerank` and absent from `after_top_k` was cut by `chunk_top_k`.
+- In `naive` mode and for the vector part of `mix`, vector search itself returns at most `chunk_top_k` chunks, so chunks ranked below that limit never appear in any stage.
+
 ### .env Examples
 
 The examples below are reference snippets for tuning existing deployments. For a first run, follow [Progressive Setup Recipes](#progressive-setup-recipes) instead of copying the entire `env.example` file by hand.

@@ -8313,6 +8313,17 @@ def normalize_rerank_result(
     return {"index": index, "relevance_score": score}, None
 
 
+def record_chunk_stage(
+    diagnostics: dict | None, stage: str, chunks: list[dict]
+) -> None:
+    """Append the chunk IDs surviving ``stage``; no-op when diagnostics is None."""
+    if diagnostics is None:
+        return
+    diagnostics.setdefault("stages", {})[stage] = [
+        c.get("chunk_id") or c.get("id") for c in chunks
+    ]
+
+
 async def process_chunks_unified(
     query: str,
     unique_chunks: list[dict],
@@ -8322,6 +8333,7 @@ async def process_chunks_unified(
     chunk_token_limit: int = None,  # Add parameter for dynamic token limit
     progress_callback=None,
     rerank_outcome: dict | None = None,
+    diagnostics: dict | None = None,
 ) -> list[dict]:
     """
     Unified processing for text chunks: deduplication, chunk_top_k limiting, reranking, and token truncation.
@@ -8349,6 +8361,7 @@ async def process_chunks_unified(
         return []
 
     origin_count = len(unique_chunks)
+    record_chunk_stage(diagnostics, "merged", unique_chunks)
 
     # 1. Apply reranking if enabled and query is provided
     reranked = False
@@ -8389,7 +8402,10 @@ async def process_chunks_unified(
                     f"Rerank filtering: {len(unique_chunks)} chunks remained (min rerank score: {min_rerank_score})"
                 )
             if not unique_chunks:
+                record_chunk_stage(diagnostics, "after_rerank", [])
                 return []
+
+    record_chunk_stage(diagnostics, "after_rerank", unique_chunks)
 
     # 3. Apply chunk_top_k limiting if specified
     if query_param.chunk_top_k is not None and query_param.chunk_top_k > 0:
@@ -8398,6 +8414,8 @@ async def process_chunks_unified(
         logger.debug(
             f"Kept chunk_top-k: {len(unique_chunks)} chunks (deduplicated original: {origin_count})"
         )
+
+    record_chunk_stage(diagnostics, "after_top_k", unique_chunks)
 
     # 4. Token-based final truncation
     tokenizer = global_config.get("tokenizer")
@@ -8438,6 +8456,8 @@ async def process_chunks_unified(
                 f"chunks (available for chunks: {chunk_token_limit} tokens, "
                 f"source: {source_type}); {hint}"
             )
+
+    record_chunk_stage(diagnostics, "after_token_truncation", unique_chunks)
 
     # 5. add id field to each chunk
     final_chunks = []
