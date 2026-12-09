@@ -487,8 +487,16 @@ async def anthropic_complete(
     system_prompt: str | None = None,
     history_messages: list[dict[str, Any]] | None = None,
     enable_cot: bool = False,
+    cache_system_prompt: bool = False,
     **kwargs: Any,
 ) -> Union[str, AsyncIterator[str]]:
+    """Prompt-first Anthropic completion, usable as ``llm_model_func``.
+
+    ``cache_system_prompt`` is a named parameter, not left to ``**kwargs``,
+    because the ``{ROLE}_LLM_CACHE_SYSTEM_PROMPT`` env seed is applied only to
+    a function that declares it; :func:`anthropic_complete_if_cache` documents
+    what the flag does.
+    """
     apply_llm_timeout(kwargs)
     if history_messages is None:
         history_messages = []
@@ -499,6 +507,7 @@ async def anthropic_complete(
         system_prompt=system_prompt,
         history_messages=history_messages,
         enable_cot=enable_cot,
+        cache_system_prompt=cache_system_prompt,
         **kwargs,
     )
 

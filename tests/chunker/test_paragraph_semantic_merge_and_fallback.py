@@ -149,19 +149,31 @@ def test_tail_absorption_preserves_blockids():
 
 
 @pytest.mark.offline
-def test_tail_absorption_unions_multi_block_run_and_dedups():
+@pytest.mark.parametrize(
+    ("stopper_kwargs", "expect_count"),
+    [
+        pytest.param(None, 1, id="run-to-end"),
+        pytest.param({"level": 2}, 2, id="deeper-level-ends-run"),
+    ],
+)
+def test_tail_absorption_unions_multi_block_run_and_dedups(
+    stopper_kwargs, expect_count
+):
     # A run of more than one absorbed block, where the absorber and the first
     # tail block share a blockid -- exactly what AnchorSplit produces when it
     # slices one blocks.jsonl row into fragments and the last sliver is then
-    # tail-absorbed. Exercises the absorption loop across >1 iteration AND the
-    # _dedup_preserving_order call; a plain concatenation would emit blk-1
-    # twice and a per-block overwrite would keep only the last id.
+    # tail-absorbed. Exercises the absorption loop across >1 iteration, the
+    # _dedup_preserving_order call, and suffix-run boundaries.
     tokenizer = _make_tokenizer()
     blocks = [
         _make_block("x" * 80, tokenizer=tokenizer, blockids=["blk-1"]),
         _make_block("y" * 1, tokenizer=tokenizer, blockids=["blk-1"]),
         _make_block("z" * 1, tokenizer=tokenizer, blockids=["blk-2"]),
     ]
+    if stopper_kwargs is not None:
+        stopper = _make_block("s" * 80, tokenizer=tokenizer, blockids=["blk-3"])
+        stopper.update(stopper_kwargs)
+        blocks.append(stopper)
 
     merged = _merge_small_blocks(
         blocks,
@@ -171,7 +183,7 @@ def test_tail_absorption_unions_multi_block_run_and_dedups():
         small_tail_threshold=12,
     )
 
-    assert len(merged) == 1
+    assert len(merged) == expect_count
     assert merged[0]["content"] == "x" * 80 + "\n\n" + "y" + "\n\n" + "z"
     assert merged[0]["blockids"] == ["blk-1", "blk-2"]
 

@@ -48,17 +48,19 @@ def _make_mock_graph():
 @pytest.mark.offline
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "mode,pick_method,expected_texts",
+    "mode,pick_method,ll_keywords,hl_keywords,expected_texts",
     [
-        ("hybrid", "VECTOR", ["test query", "entity keywords", "theme keywords"]),
-        ("local", "WEIGHT", ["entity keywords"]),
-        ("global", "WEIGHT", ["theme keywords"]),
-        ("hybrid", "WEIGHT", ["entity keywords", "theme keywords"]),
-        ("mix", "WEIGHT", ["test query", "entity keywords", "theme keywords"]),
+        ("hybrid", "VECTOR", "entity", "theme", ["question", "entity", "theme"]),
+        ("local", "WEIGHT", "entity", "theme", ["entity"]),
+        ("global", "WEIGHT", "entity", "theme", ["theme"]),
+        ("hybrid", "WEIGHT", "entity", "theme", ["entity", "theme"]),
+        ("mix", "WEIGHT", "entity", "theme", ["question", "entity", "theme"]),
+        ("mix", "WEIGHT", "question", "question", ["question"]),
+        ("hybrid", "VECTOR", "entity", "question", ["question", "entity"]),
     ],
 )
 async def test_batch_embeddings_cover_only_active_retrieval_paths(
-    mode, pick_method, expected_texts
+    mode, pick_method, ll_keywords, hl_keywords, expected_texts
 ):
     from lightrag.operate import _perform_kg_search
 
@@ -71,9 +73,9 @@ async def test_batch_embeddings_cover_only_active_retrieval_paths(
     chunks_vdb = _make_mock_vdb()
 
     result = await _perform_kg_search(
-        query="test query",
-        ll_keywords="entity keywords",
-        hl_keywords="theme keywords",
+        query="question",
+        ll_keywords=ll_keywords,
+        hl_keywords=hl_keywords,
         knowledge_graph_inst=_make_mock_graph(),
         entities_vdb=entities_vdb,
         relationships_vdb=relationships_vdb,
@@ -85,9 +87,9 @@ async def test_batch_embeddings_cover_only_active_retrieval_paths(
     assert embed_func.await_count == 1
     assert embed_func.await_args.args[0] == expected_texts
     for store, text, active in (
-        (entities_vdb, "entity keywords", mode != "global"),
-        (relationships_vdb, "theme keywords", mode != "local"),
-        (chunks_vdb, "test query", mode == "mix"),
+        (entities_vdb, ll_keywords, mode != "global"),
+        (relationships_vdb, hl_keywords, mode != "local"),
+        (chunks_vdb, "question", mode == "mix"),
     ):
         if active:
             assert store.query.await_count == 1

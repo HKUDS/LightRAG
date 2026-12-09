@@ -118,11 +118,12 @@ class QueryParam:
     """If True, enables streaming output for real-time responses."""
 
     top_k: int = get_env_value("TOP_K", DEFAULT_TOP_K, int)
-    """Number of top items to retrieve. Represents entities in 'local' mode and relationships in 'global' mode."""
+    """Number of top items to retrieve. Represents entities in 'local' mode and relationships in 'global' mode.
+    Must be at least 1; a query with a smaller value raises ``QueryTopKError`` (a ``ValueError``)."""
 
     chunk_top_k: int = get_env_value("CHUNK_TOP_K", DEFAULT_CHUNK_TOP_K, int)
     """Number of text chunks to retrieve initially from vector search and keep after reranking.
-    If None, defaults to top_k value.
+    If None, defaults to top_k value. Otherwise must be at least 1, like ``top_k``.
     """
 
     max_entity_tokens: int = get_env_value(

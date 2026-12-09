@@ -60,6 +60,7 @@ def _search(entities, relations, chunks=None):
 def _prompt_tokens(context, param, config, template=TEMPLATE, response_type=None):
     prompt = template.format(
         context_data=context,
+        content_data=context,
         response_type=param.response_type if response_type is None else response_type,
         user_prompt=resolve_user_prompt(
             param.user_prompt,
@@ -348,10 +349,14 @@ async def test_real_tokenizer_default_prompt_and_user_instructions(monkeypatch):
     assert len(result.raw_data["data"]["entities"]) == 1
 
 
-async def test_repeated_context_placeholder_counts_rendered_chunks():
+@pytest.mark.parametrize(
+    "template",
+    ["{context_data}{context_data}", "{content_data}{content_data}"],
+    ids=["context-data", "content-data"],
+)
+async def test_repeated_context_placeholder_counts_rendered_chunks(template):
     config = _config()
     param = QueryParam(mode="mix", max_total_tokens=2300, enable_rerank=False)
-    template = "{context_data}{context_data}"
     chunks = [
         {"chunk_id": str(i), "content": str(i) * 500, "file_path": f"{i}.txt"}
         for i in range(2)

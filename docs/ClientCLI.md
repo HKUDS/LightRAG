@@ -7,6 +7,7 @@
 - **One server per workspace:** Per [ServerInstanceContract.md](design/ServerInstanceContract.md), each `lightrag-server` instance serves a single workspace. Target a specific workspace by pointing `--url` (or `LIGHTRAG_URL`) at the corresponding server instance.
 - **Authentication:** Pass the server's API key via `--api-key` or `LIGHTRAG_API_KEY` (sent as `X-API-Key`). Static JWTs expire after `TOKEN_EXPIRE_HOURS` and are intentionally not used as long-lived client credentials. Note that `lightrag-server` accepts `X-API-Key` only when `LIGHTRAG_API_KEY` is configured on the server; an instance protected solely by `AUTH_ACCOUNTS` cannot be used from the CLI until `LIGHTRAG_API_KEY` is also set (a client-side login flow is not planned).
 - **Client-only isolation:** `lightrag_cli` depends only on the Python standard library and `aiohttp` and never imports the `lightrag` package or FastAPI. It is published on its own as `lightrag-cli` (source: `lightrag-cli/` in this repository), so the CLI installs without the server stack. `lightrag-hku` depends on the `lightrag-cli` release with its own version number, so a server installation also has the `lightrag` command (see RFC [#4947](https://github.com/HKUDS/LightRAG/issues/4947)).
+- **MCP hosts without a shell** (such as Claude Desktop) use the optional stdio adapter `lightrag-mcp` from the `lightrag-cli[mcp]` extra, a thin layer over this client: see [MCPServer.md](MCPServer.md).
 - **Composable JSON output and exit codes:** Every command writes one JSON document to `stdout` and errors to `stderr`, making it easy to pipe into `jq`, scripts, CI jobs, or shell-capable coding agents. The destructive commands `documents delete` and `documents clear` require `--yes` (see [Deleting documents](#deleting-documents)).
   - `0` — Success.
   - `1` — Upstream API or connection error, or partial failure during multi-file `documents upload` (for multi-file uploads, every file's outcome—including `track_id`s of succeeded uploads and `error` messages of failed ones—is printed to `stdout` so callers know which files to retry).
@@ -67,6 +68,12 @@ lightrag documents failed --page-size 50
 lightrag documents types
 ```
 
+The query text options `--response-type`, `--user-prompt`, `--hl-keyword` and
+`--ll-keyword` (and the matching `LightRAGClient.query()` / `retrieve()`
+arguments) must contain a non-whitespace character and are sent verbatim,
+including any surrounding whitespace, so a client call hits the same answer
+cache entries as the identical REST request.
+
 ### Compact views and `--full`
 
 `status`, `pipeline`, `documents status` and `documents failed` print a compact view by default and the server's raw response with `--full`:
@@ -80,7 +87,7 @@ lightrag documents types
 
 ### Waiting with `--wait`
 
-`documents status --wait` and `pipeline --wait` poll every `--interval` seconds (default 5) and print a progress line per poll on `stderr`; `stdout` gets only the final state. `--wait-timeout` bounds the whole wait, a request still in flight at the deadline included (default: no limit); the global `--timeout` is the per-request HTTP timeout. When the wait times out, `stdout` gets the last state observed, or `null` if no poll answered in time. `--interval` and `--wait-timeout` without `--wait` are rejected with exit 2.
+`documents status --wait` and `pipeline --wait` poll every `--interval` seconds (default 5) and print a progress line per poll on `stderr`; `stdout` gets only the final state. `--wait-timeout` bounds the whole wait, a request still in flight at the deadline included (default: no limit); the global `--timeout` is the per-request HTTP timeout. When the wait times out, `stdout` gets the last state observed, or `null` if no poll answered in time. `--interval` and `--wait-timeout` require `--wait` and accept only finite positive seconds. Invalid use exits with code 2.
 
 - `documents status --wait` returns when the track has documents and none is `pending`, `parsing`, `analyzing` or `processing`. A track with no documents yet counts as unfinished, because an upload is enqueued in the background after the request returns.
 - `pipeline --wait` returns when it sees the pipeline idle (not `busy`, not `scanning`, not `destructive_busy`, no `pending_enqueues`) on two consecutive polls, so the short idle gap between an enqueue and the start of processing does not end it. The confirming poll comes 2 seconds after the first idle one (or after `--interval`, if shorter), so an idle pipeline answers in about 2 seconds. It returns at once with exit 1 when the server reports a recovery fence, which needs an operator.

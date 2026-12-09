@@ -126,7 +126,7 @@ so it is shown rather than left to be inferred from the document counts.
 
 ## What is deleted, and what is not
 
-Deleted, as `/documents/clear` deletes them:
+Deleted, as `DELETE /documents` deletes them:
 
 | Storage | Content |
 |---|---|

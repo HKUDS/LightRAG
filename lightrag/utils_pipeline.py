@@ -181,11 +181,11 @@ def build_chunks_dict_from_chunking_result(
     Resolves a stable ``chunk_key`` for each entry — preferring an explicit
     ``chunk_id`` (auto-prefixed with ``doc_id-`` if not already), falling back
     to a positional ``chunk-NNN`` derived from ``chunk_order_index``, and
-    finally hashing on collision so two entries inside one document never
-    overwrite each other.
+    hashing on collision. If the hash is occupied too, try numeric suffixes
+    starting at the input index until the key is free.
     """
     chunks: dict[str, dict[str, Any]] = {}
-    for dp in chunking_result:
+    for input_index, dp in enumerate(chunking_result):
         chunk_content = dp.get("content", "")
         if not chunk_content:
             continue
@@ -202,12 +202,18 @@ def build_chunks_dict_from_chunking_result(
         else:
             chunk_key = compute_mdhash_id(f"{doc_id}:{chunk_content}", prefix="chunk-")
 
-        # Hard collision guard (same chunk_id inside one document).
+        # Collision guard: two entries of one document must never share a
+        # key, or the later one silently overwrites the earlier.
         if chunk_key in chunks:
-            chunk_key = compute_mdhash_id(
+            fallback_key = compute_mdhash_id(
                 f"{doc_id}:{order}:{chunk_content}",
                 prefix="chunk-",
             )
+            chunk_key = fallback_key
+            suffix = input_index
+            while chunk_key in chunks:
+                chunk_key = f"{fallback_key}-{suffix}"
+                suffix += 1
         # Preserve any pre-populated cache ids on dp (multimodal chunks
         # arrive with analysis cache ids already attached so document
         # deletion can find them via the per-chunk llm_cache_list).

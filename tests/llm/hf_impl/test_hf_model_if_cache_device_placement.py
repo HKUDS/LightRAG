@@ -84,8 +84,14 @@ class FakeTensor:
 
 
 class FakeModel:
-    def __init__(self, device):
+    def __init__(self, device, max_position_embeddings=None):
         self.device = FakeDevice(device)
+        if max_position_embeddings is not None:
+            # The only context limit these fakes expose: FakeTokenizer has no
+            # model_max_length, so the model's config decides.
+            self.config = types.SimpleNamespace(
+                max_position_embeddings=max_position_embeddings
+            )
         self.received_kwargs = None
         self.generated_ids = [901, 902]
         self.generation_config = types.SimpleNamespace(eos_token_id=0)
@@ -115,12 +121,13 @@ class FakeTokenizer:
     def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
         return "<rendered-prompt>"
 
+    # No `truncation` / `max_length` parameter on purpose: a chat prompt must
+    # never be truncated, so passing either one fails every test in this file.
     def __call__(
         self,
         text,
         return_tensors="pt",
         padding=True,
-        truncation=True,
         add_special_tokens=True,
     ):
         # A real HF tokenizer call with no `.to(...)` chained returns
@@ -157,13 +164,18 @@ def install_fake_transformers_and_torch(monkeypatch, host_has_cuda):
 
 
 def make_hf_module(
-    monkeypatch, *, model_device, host_has_cuda, prompt_ids=(11, 12, 13)
+    monkeypatch,
+    *,
+    model_device,
+    host_has_cuda,
+    prompt_ids=(11, 12, 13),
+    max_position_embeddings=None,
 ):
     install_fake_transformers_and_torch(monkeypatch, host_has_cuda)
     sys.modules.pop("lightrag.llm.hf", None)
     hf_module = importlib.import_module("lightrag.llm.hf")
 
-    fake_model = FakeModel(model_device)
+    fake_model = FakeModel(model_device, max_position_embeddings)
     fake_tokenizer = FakeTokenizer(prompt_ids, host_has_cuda)
     monkeypatch.setattr(
         hf_module,
@@ -245,26 +257,52 @@ async def test_prompt_length_slicing_excludes_prompt_tokens(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("generation_kwargs", "expected_max_new_tokens"),
+    ("generation_kwargs", "context_limit", "expected_max_new_tokens", "truncated"),
     [
         # The no-options default is asserted by the CPU generation test.
-        ({"max_tokens": 37}, 37),
-        ({"max_tokens": 37, "max_new_tokens": 41}, 41),
+        ({"max_tokens": 37}, None, 37, False),
+        ({"max_tokens": 37, "max_new_tokens": 41}, None, 41, False),
+        # The prompt is 3 tokens. A request that exactly fills the context is
+        # passed through; a larger one is cut to the room that is left, and
+        # the 2 generated tokens that fill that room are reported truncated.
+        ({"max_new_tokens": 20}, 23, 20, False),
+        ({"max_new_tokens": 20}, 4, 1, True),
     ],
 )
 async def test_generation_token_limit_precedence(
-    monkeypatch, generation_kwargs, expected_max_new_tokens
+    monkeypatch, generation_kwargs, context_limit, expected_max_new_tokens, truncated
 ):
     """The HF-native setting wins over LightRAG's generic alias, while
-    preserving the existing 512-token default when neither is supplied."""
+    preserving the existing 512-token default when neither is supplied; the
+    model's context limit caps whichever one applies."""
     hf_module, fake_model, _ = make_hf_module(
-        monkeypatch, model_device="cpu", host_has_cuda=False
+        monkeypatch,
+        model_device="cpu",
+        host_has_cuda=False,
+        max_position_embeddings=context_limit,
     )
 
-    await hf_module.hf_model_if_cache("fake-model", "hello world", **generation_kwargs)
+    result = await hf_module.hf_model_if_cache(
+        "fake-model", "hello world", **generation_kwargs
+    )
 
     assert fake_model.received_kwargs["max_new_tokens"] == expected_max_new_tokens
     assert "max_tokens" not in fake_model.received_kwargs
+    assert isinstance(result, hf_module.TruncatedResponse) is truncated
+
+
+@pytest.mark.asyncio
+async def test_prompt_filling_the_context_is_refused_not_truncated(monkeypatch):
+    """A 3-token prompt in a 3-token context leaves nothing to generate into:
+    the call fails before generate() rather than answering a cut prompt."""
+    hf_module, fake_model, _ = make_hf_module(
+        monkeypatch, model_device="cpu", host_has_cuda=False, max_position_embeddings=3
+    )
+
+    with pytest.raises(ValueError, match="3 tokens.*no room.*3 tokens"):
+        await hf_module.hf_model_if_cache("fake-model", "hello world")
+
+    assert fake_model.received_kwargs is None
 
 
 @pytest.mark.asyncio

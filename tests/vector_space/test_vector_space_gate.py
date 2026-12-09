@@ -28,11 +28,13 @@ from lightrag.exceptions import (
 from lightrag.utils import compute_mdhash_id, make_relation_vdb_ids
 from lightrag.vector_space_gate import (
     ADOPT_COSINE,
+    DEFAULT_PROBE_TIMEOUT,
     PROBE_ROWS,
     REFUSE_COSINE,
     SAMPLE_SIZE,
     _cosine,
     _probe_same_embedding_space,
+    _probe_timeout,
     _sample_chunk_ids,
     check_vector_space_at_startup,
 )
@@ -1230,6 +1232,11 @@ class TestAdoptionProbe:
         await _run(FakeGraph(labels=["Alice"]), vdb, embedding)
 
         assert vdb.adopted == 0
+
+    @pytest.mark.parametrize("raw", ["inf", "nan", "0", "not-a-number"])
+    def test_an_invalid_probe_timeout_falls_back(self, monkeypatch, raw):
+        monkeypatch.setenv("LIGHTRAG_VECTOR_SPACE_PROBE_TIMEOUT", raw)
+        assert _probe_timeout() == DEFAULT_PROBE_TIMEOUT
 
     async def test_a_hanging_provider_is_bounded_and_inconclusive(self, monkeypatch):
         """Providers retry with exponential backoff, so an unreachable endpoint

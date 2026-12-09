@@ -412,7 +412,7 @@ LightRAG は4種類のバックエンドストレージを必要とします:
 
 **4種類のデフォルトストレージはすべてインメモリデータベースです**（`JsonKVStorage`、`NanoVectorDBStorage`、`NetworkXStorage`、`JsonDocStatusStorage`）：データ全体がサーバープロセスのメモリ上に常駐し、`WORKING_DIR` 配下のローカルファイルは永続化のためだけに使われるため、容量は利用可能な RAM に制限されます。したがってデフォルトストレージは**小規模データでのテスト・評価・開発デバッグ専用であり、本番環境には適していません**。
 
-本番環境では **PostgreSQL を推奨します** — 単独で4種類すべてのストレージを担えます。MongoDB と OpenSearch も単一バックエンドの選択肢です。あるいは、ベクトルストレージに Milvus や Qdrant、グラフストレージに Neo4j や Memgraph を使用するなど、ベクトルやグラフのストレージに専用データベースを選択することもできます。
+本番環境では **PostgreSQL を推奨します** — 単独で4種類すべてのストレージを担えます。MongoDB も単一バックエンドの選択肢です。OpenSearch ストレージは**推奨しません**：すでに非推奨（deprecated）で、LightRAG 2.0 で削除される予定です。既存の OpenSearch 環境は 2.0 へのアップグレード前に [PostgreSQL への移行](docs/LightRAG-API-Server.md#migrating-off-opensearch-storage)を計画してください。あるいは、ベクトルストレージに Milvus や Qdrant、グラフストレージに Neo4j や Memgraph を使用するなど、ベクトルやグラフのストレージに専用データベースを選択することもできます。
 
 ストレージ種別ごとの実装一覧は [Storage Types Supported](./docs/LightRAG-API-Server.md#storage-types-supported) を参照してください。
 
@@ -570,6 +570,7 @@ LightRAG は、農業、コンピュータサイエンス、法律、混合ド�
 | [LightRAG-API-Server.md](./docs/LightRAG-API-Server.md) [🇨🇳](./docs/LightRAG-API-Server-zh.md) | サーバー完全ガイド：起動、設定、認証、REST エンドポイント、WebUI の使い方 |
 | [UserDefinedUI.md](./docs/UserDefinedUI.md) [🇨🇳](./docs/UserDefinedUI-zh.md) | ウェルカムページ、ログイン画面のテキスト、利用規約、クエリの空状態、著作権表示、ブランドロゴを言語ごとに置き換える（`UI_TEMPLATES_DIR`） |
 | [ClientCLI.md](./docs/ClientCLI.md) | 稼働中のサーバー向けの `lightrag` コマンドと `lightrag_cli` REST クライアント：インストール、コマンド、JSON 出力、終了コード |
+| [MCPServer.md](./docs/MCPServer.md) | シェルを持たない MCP ホスト向けのオプションの stdio アダプター `lightrag-mcp`（`lightrag-cli[mcp]`）：インストール、ツール、明示的に有効化する書き込みツール、設定 |
 
 **ドキュメント処理**
 

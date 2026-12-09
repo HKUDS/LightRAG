@@ -412,7 +412,7 @@ LightRAG membutuhkan empat jenis backend storage:
 
 **Keempat storage default adalah database in-memory** (`JsonKVStorage`, `NanoVectorDBStorage`, `NetworkXStorage`, `JsonDocStatusStorage`): seluruh dataset berada di memori proses server dan file lokal di bawah `WORKING_DIR` hanya berfungsi sebagai persistensi, sehingga kapasitasnya dibatasi oleh RAM yang tersedia. Karena itu, storage default **hanya ditujukan untuk pengujian, evaluasi, dan debugging skala kecil, dan tidak cocok untuk production**.
 
-Untuk production, **PostgreSQL adalah backend yang direkomendasikan** — PostgreSQL dapat melayani keempat jenis storage sendirian; MongoDB dan OpenSearch adalah opsi single-backend lainnya. Sebagai alternatif, Anda dapat memilih database khusus untuk vector atau graph storage, misalnya Milvus atau Qdrant untuk vector storage, serta Neo4j atau Memgraph untuk graph storage.
+Untuk production, **PostgreSQL adalah backend yang direkomendasikan** — PostgreSQL dapat melayani keempat jenis storage sendirian; MongoDB adalah opsi single-backend lainnya. Storage OpenSearch **tidak direkomendasikan**: storage ini sudah deprecated dan akan dihapus di LightRAG 2.0, sehingga deployment OpenSearch yang sudah ada perlu merencanakan [migrasi ke PostgreSQL](docs/LightRAG-API-Server.md#migrating-off-opensearch-storage). Sebagai alternatif, Anda dapat memilih database khusus untuk vector atau graph storage, misalnya Milvus atau Qdrant untuk vector storage, serta Neo4j atau Memgraph untuk graph storage.
 
 Untuk daftar lengkap implementasi yang tersedia per jenis storage, lihat [Storage Types Supported](./docs/LightRAG-API-Server.md#storage-types-supported).
 
@@ -570,6 +570,7 @@ Entri yang ditandai 🇨🇳 juga menyediakan terjemahan bahasa Mandarin sebagai
 | [LightRAG-API-Server.md](./docs/LightRAG-API-Server.md) [🇨🇳](./docs/LightRAG-API-Server-zh.md) | Panduan server lengkap: startup, konfigurasi, autentikasi, REST endpoint, dan penggunaan WebUI |
 | [UserDefinedUI.md](./docs/UserDefinedUI.md) [🇨🇳](./docs/UserDefinedUI-zh.md) | Mengganti welcome page, teks login page, user agreement, query empty state, copyright line, dan brand logo per bahasa (`UI_TEMPLATES_DIR`) |
 | [ClientCLI.md](./docs/ClientCLI.md) | Perintah `lightrag` dan REST client `lightrag_cli` untuk server yang sedang berjalan: instalasi, perintah, output JSON, dan exit code |
+| [MCPServer.md](./docs/MCPServer.md) | Adapter stdio opsional `lightrag-mcp` (`lightrag-cli[mcp]`) untuk host MCP tanpa shell: instalasi, tool, tool tulis yang harus diaktifkan secara eksplisit, dan konfigurasi |
 
 **Pemrosesan Dokumen**
 

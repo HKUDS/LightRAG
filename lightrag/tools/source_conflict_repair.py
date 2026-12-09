@@ -739,7 +739,11 @@ async def _async_main(args: argparse.Namespace) -> bool:
 
     from lightrag import LightRAG
     from lightrag.kg.shared_storage import initialize_share_data
-    from lightrag.utils import EmbeddingFunc, get_env_value
+    from lightrag.utils import (
+        EmbeddingFunc,
+        get_env_value,
+        normalize_server_workspace,
+    )
 
     async def _noop_llm(*_args, **_kwargs) -> str:
         raise RuntimeError("source_conflict_repair never calls the LLM")
@@ -750,7 +754,23 @@ async def _async_main(args: argparse.Namespace) -> bool:
     initialize_share_data(workers=1)
     rag = LightRAG(
         working_dir=os.getenv("WORKING_DIR", DEFAULT_WORKING_DIR),
-        workspace=args.workspace,
+        # Sanitize WORKSPACE as the server does; an explicit --workspace is exact.
+        workspace=(
+            args.workspace
+            if args.workspace is not None
+            else normalize_server_workspace(os.getenv("WORKSPACE", "")) or ""
+        ),
+        # The constructor's defaults are file-backed: without the configured
+        # backends the CLI would open an empty local directory and report zero
+        # conflicts against a server deployment. Only doc_status and full_docs
+        # are opened here, so no real vector store is constructed (and
+        # LIGHTRAG_GRAPH_STORAGE is intentionally not forwarded so missing
+        # graph-backend drivers cannot block a doc_status repair).
+        kv_storage=os.getenv("LIGHTRAG_KV_STORAGE", "JsonKVStorage"),
+        doc_status_storage=os.getenv(
+            "LIGHTRAG_DOC_STATUS_STORAGE", "JsonDocStatusStorage"
+        ),
+        vector_storage="NoopVectorDBStorage",
         llm_model_func=_noop_llm,
         embedding_func=EmbeddingFunc(
             embedding_dim=get_env_value("EMBEDDING_DIM", 1024, int),
@@ -763,6 +783,13 @@ async def _async_main(args: argparse.Namespace) -> bool:
     # repair refuse a primary that has no content (see
     # refuse_a_contentless_primary).
     doc_status = rag.doc_status
+    # Printed before any store opens, so a run against the wrong target is
+    # visible even when opening it fails or the command is refused.
+    print(
+        f"Workspace {rag.workspace or '(default)'!r}: "
+        f"doc status {type(doc_status).__name__}, "
+        f"KV {type(rag.full_docs).__name__}"
+    )
     await doc_status.initialize()
     full_docs = rag.full_docs
     full_docs_error: Exception | None = None
@@ -841,8 +868,11 @@ def main() -> None:
     )
     parser.add_argument(
         "--workspace",
-        default=os.getenv("WORKSPACE", ""),
-        help="Workspace to operate on (default: WORKSPACE env / the default one)",
+        default=None,
+        help=(
+            "Workspace to operate on, used as given (default: the WORKSPACE env "
+            "var, sanitized as the server does, or the default workspace)"
+        ),
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 

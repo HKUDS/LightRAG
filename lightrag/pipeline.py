@@ -129,7 +129,9 @@ from lightrag.utils import (
     strip_control_characters,
     LLM_TRUNCATION_METADATA_KEY,
     merge_truncation_metadata,
+    TokenBudgetError,
     TokenLimitTruncationTally,
+    Tokenizer,
     cancel_and_drain_tasks,
     tolerant_load_json_dict,
     validate_file_path_security,
@@ -8368,23 +8370,31 @@ class _PipelineMixin:
                 chunk_content = _compose(description)
                 tokens = len(self.tokenizer.encode(chunk_content))
                 if tokens > max_tokens:
-                    # Truncate only the description, never name/type/equation.
-                    desc_tokens = self.tokenizer.encode(description)
-                    overflow = tokens - max_tokens
-                    keep = max(min_desc_tokens, len(desc_tokens) - overflow)
-                    while True:
-                        truncated_desc = self.tokenizer.decode(desc_tokens[:keep])
-                        chunk_content = _compose(truncated_desc)
-                        tokens = len(self.tokenizer.encode(chunk_content))
-                        if tokens <= max_tokens or keep <= min_desc_tokens:
-                            break
-                        keep = max(min_desc_tokens, keep - (tokens - max_tokens))
-                    if tokens > max_tokens:
+                    # Only the description can shrink. Count each source prefix
+                    # in its rendered chunk so boundary merges are accounted for.
+                    try:
+                        span = Tokenizer._truncate_by_token_count(
+                            description,
+                            max_tokens,
+                            lambda prefix: len(self.tokenizer.encode(_compose(prefix))),
+                        )
+                    except TokenBudgetError:
+                        span = None
+                    retained = description[: span.end] if span is not None else ""
+                    if not footnotes_joined:
+                        # The renderer strips trailing whitespace from its last section.
+                        retained = retained.rstrip()
+                    if (
+                        span is None
+                        or len(self.tokenizer.encode(retained)) < min_desc_tokens
+                    ):
                         raise MultimodalAnalysisError(
                             f"{root_key}/{item_id}: multimodal chunk exceeds "
                             f"{max_tokens} tokens even after truncating description "
                             f"to {min_desc_tokens} tokens"
                         )
+                    chunk_content = _compose(retained)
+                    tokens = span.token_count
 
                 if not chunk_content:
                     continue

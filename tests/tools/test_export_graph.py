@@ -171,6 +171,17 @@ async def test_graphml_reads_back_and_reports_replaced_chars(tmp_path):
     nodes = dict(_NODES)
     nodes["ctrl"] = {"entity_id": "ctrl", "description": "bell\x07here"}
     edges = [{"source": s, "target": t, **p} for s, t, p in _EDGES]
+    # Weights a double-typed key cannot carry move to extra.
+    bad_weights = {
+        ("alice", "isolated"): True,  # a bool is an int to float()
+        ("isolated", "ctrl"): float("nan"),
+        ("ctrl", "alice"): float("-inf"),
+        ("한국", "isolated"): "nan",  # parses, but is not finite
+        ("한국", "ctrl"): 10**400,  # float() overflows
+    }
+    edges += [
+        {"source": s, "target": t, "weight": w} for (s, t), w in bad_weights.items()
+    ]
     fake = FakeGraph(list(nodes), nodes, edges)
     fake.workspace = "ws\ufffe"  # accepted by validate_workspace, not by XML
     out = tmp_path / "out"
@@ -183,6 +194,19 @@ async def test_graphml_reads_back_and_reports_replaced_chars(tmp_path):
     assert json.loads(graph.nodes["alice"]["extra"]) == {"rank_hint": "7"}
     assert graph.nodes["ctrl"]["description"] == "bell\ufffdhere"
     assert graph.edges["한국", "alice"]["weight"] == 1.5
+    assert "extra" not in graph.edges["한국", "alice"]
+    moved = {pair: graph.edges[pair] for pair in bad_weights}
+    assert {pair: "weight" in attrs for pair, attrs in moved.items()} == dict.fromkeys(
+        bad_weights, False
+    )
+    assert {pair: json.loads(attrs["extra"]) for pair, attrs in moved.items()} == {
+        ("alice", "isolated"): {"weight": True},
+        ("isolated", "ctrl"): {"weight": "NaN"},
+        ("ctrl", "alice"): {"weight": "-Infinity"},
+        ("한국", "isolated"): {"weight": "nan"},
+        ("한국", "ctrl"): {"weight": 10**400},
+    }
+    assert report.non_finite_floats == 2  # the two floats, not the "nan" text
     assert report.replaced_xml_chars == 2  # the description and the header
 
 

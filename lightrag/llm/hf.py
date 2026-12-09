@@ -43,15 +43,19 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 _UNSET_TOKENIZER_MAX_LENGTH = 10**7
 
 
-def _resolve_embedding_max_length(tokenizer, embed_model) -> int | None:
-    """Resolve the real token limit to truncate embedding inputs to.
+def _resolve_tokenizer_max_length(tokenizer, model) -> int | None:
+    """Resolve the real token limit for this model's forward pass.
 
-    truncation=True alone is a no-op when the tokenizer has no configured
-    max length -- it then reports the huge unset sentinel above instead of
-    raising, so nothing gets truncated and an oversized input crashes later
-    inside the model's forward pass (position embeddings have no room for
-    it). Callers must pass whatever this returns as `max_length` alongside
-    truncation=True rather than relying on truncation=True by itself.
+    `tokenizer.model_max_length` alone is unreliable: when the tokenizer's
+    own config never set one, transformers reports the huge unset sentinel
+    above instead of `None`, so checking it directly would treat an
+    unbounded-looking model as having no limit rather than falling back to
+    the model's own `config.max_position_embeddings`. `hf_embed` passes the
+    result as `max_length` so truncation=True really caps an embedding
+    input; `hf_model_if_cache` never truncates a chat prompt and uses it to
+    refuse a prompt that fills the context and to bound max_new_tokens.
+    `model` is whichever model runs that pass. Returns None when neither
+    source gives a limit; callers then apply none.
     """
     model_max_length = getattr(tokenizer, "model_max_length", None)
     if (
@@ -60,7 +64,7 @@ def _resolve_embedding_max_length(tokenizer, embed_model) -> int | None:
     ):
         return model_max_length
 
-    config = getattr(embed_model, "config", None)
+    config = getattr(model, "config", None)
     max_position_embeddings = getattr(config, "max_position_embeddings", None)
     if isinstance(max_position_embeddings, int) and max_position_embeddings > 0:
         return max_position_embeddings
@@ -220,16 +224,43 @@ async def hf_model_if_cache(
             input_prompt,
             return_tensors="pt",
             padding=True,
-            truncation=True,
             add_special_tokens=not templated,
         )
+        # Never truncate a chat prompt: truncation drops its tail, which is
+        # the user's question and the generation prompt, and the model then
+        # answers something else without any error. A prompt that leaves no
+        # room to generate is refused instead; one that fits keeps as much of
+        # max_new_tokens as the context still has room for, so a model with
+        # absolute position embeddings cannot overflow them mid-generation.
+        # An output cut short by that smaller budget is still reported as a
+        # TruncatedResponse below.
+        prompt_token_count = len(input_ids["input_ids"][0])
+        context_limit = _resolve_tokenizer_max_length(hf_tokenizer, hf_model)
+        generation_budget = max_new_tokens
+        if context_limit is not None:
+            room = context_limit - prompt_token_count
+            if room <= 0:
+                raise ValueError(
+                    f"Prompt ({prompt_token_count} tokens) leaves no room to "
+                    f"generate within this model's context limit "
+                    f"({context_limit} tokens). Shorten the prompt or use a "
+                    f"model with a larger context window."
+                )
+            if generation_budget is not None and generation_budget > room:
+                logger.debug(
+                    f"hf_model_if_cache: max_new_tokens {generation_budget} "
+                    f"reduced to {room}, the room left after a "
+                    f"{prompt_token_count}-token prompt in a "
+                    f"{context_limit}-token context"
+                )
+                generation_budget = room
         # Move to wherever the model actually is, rather than assuming CUDA.
         # hf_model is loaded with device_map="auto" (see initialize_hf_model),
         # so hf_model.device already reflects accelerate's placement.
         inputs = {k: v.to(hf_model.device) for k, v in input_ids.items()}
         output = hf_model.generate(
             **inputs,
-            max_new_tokens=max_new_tokens,
+            max_new_tokens=generation_budget,
             num_return_sequences=1,
             early_stopping=True,
         )
@@ -250,8 +281,8 @@ async def hf_model_if_cache(
         )
         last_token_id = generated_ids[-1].item() if len(generated_ids) else None
         if (
-            max_new_tokens is not None
-            and len(generated_ids) >= max_new_tokens
+            generation_budget is not None
+            and len(generated_ids) >= generation_budget
             and last_token_id not in eos_token_ids
         ):
             response_text = TruncatedResponse(response_text)
@@ -374,7 +405,7 @@ async def hf_embed(
     # which is a huge sentinel (not a real limit) when unset -- so an
     # explicit max_length is required to actually cap oversized inputs
     # before they reach the model's position embeddings.
-    max_length = _resolve_embedding_max_length(tokenizer, embed_model)
+    max_length = _resolve_tokenizer_max_length(tokenizer, embed_model)
     encoded_texts = tokenizer(
         texts,
         return_tensors="pt",

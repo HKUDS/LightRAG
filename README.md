@@ -412,7 +412,7 @@ LightRAG requires four types of backend storage:
 
 **All four default storages are in-memory databases** (`JsonKVStorage`, `NanoVectorDBStorage`, `NetworkXStorage`, `JsonDocStatusStorage`): the whole dataset resides in the server process's memory and local files under `WORKING_DIR` serve only as persistence, so capacity is bounded by available RAM. The defaults are therefore intended **only for small-scale testing, evaluation, and debugging, and are not suitable for production**.
 
-For production, **PostgreSQL is the recommended backend** — it can serve all four storage types on its own; MongoDB and OpenSearch are the other single-backend options. Alternatively, you can select specialized databases for vector or graph storage, such as using Milvus or Qdrant for vector storage, and Neo4j or Memgraph for graph storage.
+For production, **PostgreSQL is the recommended backend** — it can serve all four storage types on its own; MongoDB is the other single-backend option. OpenSearch storage is **not recommended**: it is deprecated and will be removed in LightRAG 2.0, so existing OpenSearch deployments should plan, before upgrading to 2.0, a [move to PostgreSQL](docs/LightRAG-API-Server.md#migrating-off-opensearch-storage). Alternatively, you can select specialized databases for vector or graph storage, such as using Milvus or Qdrant for vector storage, and Neo4j or Memgraph for graph storage.
 
 For the complete list of available implementations per storage type, see [Storage Types Supported](./docs/LightRAG-API-Server.md#storage-types-supported).
 
@@ -570,6 +570,7 @@ Entries marked 🇨🇳 also ship a Chinese translation as `*-zh.md` in the same
 | [LightRAG-API-Server.md](./docs/LightRAG-API-Server.md) [🇨🇳](./docs/LightRAG-API-Server-zh.md) | The complete server guide: startup, configuration, authentication, REST endpoints, and WebUI usage |
 | [UserDefinedUI.md](./docs/UserDefinedUI.md) [🇨🇳](./docs/UserDefinedUI-zh.md) | Replacing the welcome page, login-page text, user agreement, query empty state, copyright line and brand logo per language (`UI_TEMPLATES_DIR`) |
 | [ClientCLI.md](./docs/ClientCLI.md) | The `lightrag` command and the `lightrag_cli` REST client for a running server: installation, commands, JSON output and exit codes |
+| [MCPServer.md](./docs/MCPServer.md) | The optional `lightrag-mcp` stdio adapter (`lightrag-cli[mcp]`) for MCP hosts without a shell: installation, tools, opt-in write tools and configuration |
 
 **Document Processing**
 
