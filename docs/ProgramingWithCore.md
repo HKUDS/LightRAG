@@ -297,6 +297,11 @@ class QueryParam:
     """Enable reranking for retrieved text chunks. If True but no rerank model is configured, a warning will be issued.
     Default is True to enable reranking when rerank model is available.
     """
+
+    doc_ids: list[str] | None = None
+    """Answer from these documents only. None (default) searches all.
+    See "Querying selected documents" below.
+    """
 ```
 
 > The default value of `top_k` can be changed by the environment variable `TOP_K`.
@@ -339,6 +344,65 @@ dropped, and the reference list is rebuilt from the chunks that are kept, until
 the rendered system prompt and the user query fit. If not even the first chunk
 fits, the query returns no result without calling the answer model and a "Token
 budget left no room" warning is logged.
+
+#### Querying selected documents
+
+`doc_ids` restricts a query to the listed documents, in every mode except
+`bypass` (which retrieves nothing and is refused):
+
+```python
+result = await rag.aquery(
+    "Who created Go?",
+    param=QueryParam(mode="mix", doc_ids=["doc-1532fadbee4db4517c19521cbb72f10b"]),
+)
+```
+
+- **What is guaranteed:** every chunk sent to the model, and so every
+  reference, comes from the listed documents. Entities and relations are kept
+  only when one of their source chunks belongs to them, and their `file_path`
+  names only those documents' files.
+- **What is not:** an entity or relation shared with other documents keeps its
+  merged description, which can carry facts from them. Its vector is built from
+  that description, so its rank can differ from a store holding only the listed
+  documents.
+- **Ids** are the document ids `doc_status` holds (`/documents` on the server).
+  An empty list, an unknown id, or a document that is not `PROCESSED` raises
+  `QueryDocFilterError` (a `ValueError`) before anything is retrieved, as does
+  a document processed before chunk lists were recorded (re-process it). Answers
+  are cached separately per selection.
+- **How it searches:** the selected chunks, and the entities and relations the
+  documents recorded when they were indexed (`full_entities` /
+  `full_relations`), are ranked exactly, their vectors read by id. A search of
+  the whole store is added only when one of those names no longer exists (a
+  rename, merge or deletion since indexing) or a document has no such record,
+  and replaces the ranking when no names were recorded at all. The records
+  are not rewritten by a rename, so once one names a missing object, every
+  query on that document pays for the search until the document is
+  re-processed. The graph is read in pages until `top_k` objects of the
+  selection are found.
+- **Cost:** it grows with the selection, mostly from reading the selected
+  vectors out of the store by id, in batches of 256 with up to four in flight.
+  Measured per search with 10,000 selected items, in a store of 30,000 chunks
+  and 60,000 entities (synthetic 384-dimension vectors, one machine): about
+  0.1 s on Faiss, 0.2 s on PostgreSQL, 0.3 s on MongoDB, 0.4 s on Milvus and
+  Qdrant, 0.7 s on OpenSearch and 1.8 to 3.7 s on NanoVectorDB; a `mix` query
+  runs up to three searches. Entities reach the limit first, since each chunk
+  yields many.
+  Past 10,000 chunks, entities or relations, a search for five times the
+  requested count is filtered instead, and can return fewer results than
+  requested when the selection is a small share of the store.
+- **Known gap:** if an entity is renamed and a new entity is later created
+  under the old name, the old name exists again, so no search runs and the
+  renamed entity can be missed. The cost is a missing result, never one from
+  another document.
+- **Known gap:** an entity or relation's `source_id` keeps at most
+  `MAX_SOURCE_IDS_PER_ENTITY` / `MAX_SOURCE_IDS_PER_RELATION` chunks (200 by
+  default; with `SOURCE_IDS_LIMIT_METHOD=KEEP`, the first ones). A selected
+  document whose chunks are not among them does not count as a source, so the
+  object is left out of its filtered queries, although `entity_chunks` /
+  `relation_chunks` still list those chunks. This affects the most connected
+  objects of documents indexed after the cap was reached; again a missing
+  result, never one from another document.
 
 
 ### Streaming queries

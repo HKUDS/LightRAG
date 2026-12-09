@@ -9,18 +9,21 @@ import json
 import logging
 import re
 import json_repair
-from typing import Any, AsyncIterator, overload, Literal, Callable, Awaitable
+import numpy as np
+from typing import Any, AsyncIterator, overload, Literal, Callable, Awaitable, Iterable
 from collections import Counter, defaultdict
 
 from lightrag.config_store import CORPUS_VERSION_EMPTY, read_corpus_version
 from lightrag.exceptions import (
     EmptySummaryResponseError,
+    QueryDocFilterError,
     IndexFlushError,
     PipelineCancelledException,
 )
 from lightrag.utils import (
     logger,
     compute_mdhash_id,
+    make_relation_vdb_ids,
     parse_cache_key,
     Tokenizer,
     EmbeddingFunc,
@@ -76,6 +79,7 @@ from lightrag.base import (
     BaseGraphStorage,
     BaseKVStorage,
     BaseVectorStorage,
+    DocStatus,
     TextChunkSchema,
     QueryParam,
     QueryResult,
@@ -5218,6 +5222,162 @@ def _answer_cache_kv(
     return hashing_kv
 
 
+@dataclass(frozen=True)
+class QueryDocFilter:
+    """The chunks and files a ``QueryParam.doc_ids`` query may draw from.
+
+    ``chunk_ids`` is the union of the documents' ``doc_status.chunks_list``:
+    the same list deletion removes, so it names exactly the document's chunks
+    whatever their id scheme. ``chunk_files`` maps each of them to its
+    document's file, the provenance shown on entities and relations.
+
+    ``entity_names`` / ``relation_pairs`` come from the documents'
+    ``full_entities`` / ``full_relations`` anchors. They are search candidates
+    only, never proof of membership: an anchor is a superset written before
+    the graph, and a rename or merge leaves it naming old objects. Membership
+    is always decided by the graph record's ``source_id``. The
+    ``*_anchored`` flags say whether every document had an anchor row; a
+    document without one has objects the names cannot reach.
+    """
+
+    doc_ids: tuple[str, ...]
+    chunk_ids: frozenset[str]
+    chunk_files: dict[str, str] = field(compare=False)
+    entity_names: frozenset[str] = field(default=frozenset(), compare=False)
+    relation_pairs: frozenset[tuple[str, str]] = field(
+        default=frozenset(), compare=False
+    )
+    entities_anchored: bool = field(default=False, compare=False)
+    relations_anchored: bool = field(default=False, compare=False)
+
+    def cache_key(self) -> tuple:
+        return ("\n<doc_ids>\n", *self.doc_ids)
+
+
+async def resolve_query_doc_filter(
+    doc_status: Any,
+    doc_ids: list[str] | None,
+    full_entities: Any = None,
+    full_relations: Any = None,
+) -> QueryDocFilter | None:
+    """Turn ``doc_ids`` into a :class:`QueryDocFilter`; ``None`` when unset.
+
+    Raises :class:`QueryDocFilterError` for an empty list, an unknown id, or a document that
+    is not PROCESSED or has no chunk list (processed before lists were
+    recorded), so a typo can never be answered from nothing. ``full_entities`` / ``full_relations``
+    are optional: without them, or for a document with no anchor row, an
+    ordinary search finds the objects the anchors do not name.
+    """
+    if doc_ids is None:
+        return None
+    if isinstance(doc_ids, str) or not isinstance(doc_ids, (list, tuple)):
+        raise QueryDocFilterError("doc_ids must be a list of document ids")
+    wanted = tuple(sorted({str(d).strip() for d in doc_ids if str(d).strip()}))
+    if not wanted:
+        raise QueryDocFilterError("doc_ids is empty; omit it to search every document")
+    rows = await doc_status.get_by_ids(list(wanted))
+    # PostgreSQL returns [] when no id matches, not one None per id.
+    rows = list(rows) or [None] * len(wanted)
+    if len(rows) != len(wanted):  # any other count would misalign the ids
+        raise RuntimeError(
+            f"doc_status.get_by_ids returned {len(rows)} rows for {len(wanted)} ids"
+        )
+    unknown, unready = [], []
+    chunk_files: dict[str, str] = {}
+    for doc_id, row in zip(wanted, rows):
+        if not row:
+            unknown.append(doc_id)
+            continue
+        status = row.get("status")
+        status = getattr(status, "value", status)
+        chunks = row.get("chunks_list")
+        if status != DocStatus.PROCESSED.value:
+            unready.append(f"{doc_id} ({status})")
+            continue
+        if not isinstance(chunks, list) or (
+            not chunks and row.get("chunks_count") != 0
+        ):
+            # Processed before chunk lists were recorded: the list is missing,
+            # or the migrations defaulted it to [], which would answer from
+            # nothing. Only a recorded count of 0 proves there are no chunks.
+            unready.append(f"{doc_id} (no chunk list; reprocess it)")
+            continue
+        for chunk_id in chunks:
+            chunk_files[chunk_id] = row.get("file_path") or "unknown_source"
+    if unknown or unready:
+        parts = []
+        if unknown:
+            parts.append(f"unknown: {unknown[:10]}")
+        if unready:
+            parts.append(f"not processed: {unready[:10]}")
+        raise QueryDocFilterError("doc_ids cannot be used; " + "; ".join(parts))
+
+    async def _anchor_rows(storage):
+        if storage is None:
+            return []
+        return [row for row in await storage.get_by_ids(list(wanted)) if row]
+
+    entity_rows, relation_rows = await asyncio.gather(
+        _anchor_rows(full_entities), _anchor_rows(full_relations)
+    )
+    entity_names = {
+        name
+        for row in entity_rows
+        for name in row.get("entity_names") or []
+        if isinstance(name, str) and name
+    }
+    relation_pairs = {
+        (str(pair[0]), str(pair[1]))
+        for row in relation_rows
+        for pair in row.get("relation_pairs") or []
+        if isinstance(pair, (list, tuple)) and len(pair) == 2
+    }
+    return QueryDocFilter(
+        wanted,
+        frozenset(chunk_files),
+        chunk_files,
+        frozenset(entity_names),
+        frozenset(relation_pairs),
+        entities_anchored=len(entity_rows) == len(wanted),
+        relations_anchored=len(relation_rows) == len(wanted),
+    )
+
+
+def _restrict_to_doc_filter(
+    records: list[dict], doc_filter: QueryDocFilter | None
+) -> list[dict]:
+    """Keep the entities or relations with a source chunk in the filter.
+
+    Each kept record is a copy whose ``source_id`` lists only allowed chunks,
+    so the chunk pickers never see another document's chunk, and whose
+    ``file_path`` is rebuilt from those chunks' documents (the stored list can
+    be incomplete, and would name excluded files). The description is left as
+    stored: it is merged across documents (the accepted limit).
+    """
+    if doc_filter is None:
+        return records
+    kept = []
+    for record in records:
+        chunks = [
+            c
+            for c in split_string_by_multi_markers(
+                record.get("source_id") or "", [GRAPH_FIELD_SEP]
+            )
+            if c in doc_filter.chunk_ids
+        ]
+        if not chunks:
+            continue
+        files = dict.fromkeys(doc_filter.chunk_files[c] for c in chunks)
+        kept.append(
+            {
+                **record,
+                "source_id": GRAPH_FIELD_SEP.join(chunks),
+                "file_path": GRAPH_FIELD_SEP.join(files),
+            }
+        )
+    return kept
+
+
 async def _answer_cache_with_corpus_version(
     query_param: QueryParam,
     hashing_kv: BaseKVStorage | None,
@@ -5342,6 +5502,7 @@ async def kg_query(
     system_prompt: str | None = None,
     chunks_vdb: BaseVectorStorage = None,
     progress_callback: ProgressCallback | None = None,
+    doc_filter: QueryDocFilter | None = None,
 ) -> QueryResult | None:
     """
     Execute knowledge graph query and return unified QueryResult object.
@@ -5437,6 +5598,7 @@ async def kg_query(
         # will actually render below, not the default one.
         system_prompt=system_prompt,
         user_prompt_prefix=global_config.get("user_prompt_prefix", ""),
+        doc_filter=doc_filter,
     )
 
     if context_result is None:
@@ -5575,6 +5737,8 @@ async def kg_query(
             retrieval_config,
             context_result.context,
         ),
+        # Present only with a doc_ids filter, so unfiltered entries keep hitting.
+        *(doc_filter.cache_key() if doc_filter else ()),
         # The corpus version, so an answer computed against an older corpus is
         # never looked up again. Keywords stay unversioned: they depend on the
         # query text alone.
@@ -6047,11 +6211,247 @@ async def extract_keywords_only(
     return hl_keywords, ll_keywords
 
 
+# A doc_ids search ranks its candidates exactly -- their vectors fetched by id
+# (batches of DOC_FILTER_FETCH_BATCH, DOC_FILTER_FETCH_CONCURRENCY at once)
+# and scored against the query -- while
+# there are at most this many of them.
+# Candidates are the selection's chunks (chunks_list), and for entities and
+# relations the documents' anchors (plus a search's hits when they are stale).
+# Past the limit, or without anchors, a search for DOC_FILTER_OVERFETCH times
+# the requested count is filtered instead, which can return fewer than
+# requested when the selection is a small share of a large corpus.
+DOC_FILTER_EXACT_LIMIT = 10000
+DOC_FILTER_OVERFETCH = 5
+DOC_FILTER_FETCH_BATCH = 256
+DOC_FILTER_FETCH_CONCURRENCY = 4
+
+
+def _cosine_scores(
+    query_embedding: list[float], vectors: dict[str, list[float]]
+) -> dict[str, float]:
+    """Cosine similarity of each vector to the query, in one matrix product;
+    zero or non-finite vectors score 0, as ``lightrag.utils.cosine_similarity``."""
+    if not vectors:
+        return {}
+    ids = list(vectors)
+    matrix = np.asarray([vectors[i] for i in ids], dtype=np.float64)
+    query_vec = np.asarray(query_embedding, dtype=np.float64)
+    with np.errstate(all="ignore"):
+        dots = matrix @ query_vec
+        denoms = np.linalg.norm(matrix, axis=1) * np.linalg.norm(query_vec)
+        scores = np.where(
+            (denoms == 0) | ~np.isfinite(denoms) | ~np.isfinite(dots),
+            0.0,
+            dots / denoms,
+        )
+    return dict(zip(ids, scores.tolist()))
+
+
+def _rank_scores(
+    scores: dict[str, float], threshold: float, top_k: int
+) -> list[tuple[float, str]]:
+    """``(score, id)`` best first, at or above ``threshold``, at most ``top_k``."""
+    ranked = sorted(((score, i) for i, score in scores.items()), reverse=True)
+    return [(score, i) for score, i in ranked if score >= threshold][:top_k]
+
+
+async def _score_vdb_ids(
+    vdb: BaseVectorStorage, ids: Iterable[str], query_embedding: list[float]
+) -> dict[str, float]:
+    """The cosine score of each of ``ids`` the store holds; absent ids are left
+    out. Uses only ``get_vectors_by_ids``, which every backend keys by the id
+    it was given.
+
+    Vectors are fetched in batches of ``DOC_FILTER_FETCH_BATCH``, at most
+    ``DOC_FILTER_FETCH_CONCURRENCY`` at once, and dropped once scored: as
+    Python lists, 2,000 vectors of 3,072 dimensions take about 200 MB, and a
+    server store spends most of a fetch waiting, which the batches overlap.
+    Each batch yields before giving up its place, so a store whose read
+    never waits (an in-process one) lets other requests run after every
+    ``DOC_FILTER_FETCH_CONCURRENCY`` batches. One failed batch cancels the
+    rest and its error is raised unchanged.
+    """
+    ids = sorted(ids)
+    scores: dict[str, float] = {}
+    semaphore = asyncio.Semaphore(DOC_FILTER_FETCH_CONCURRENCY)
+
+    async def _score_batch(batch: list[str]) -> None:
+        async with semaphore:
+            vectors = await vdb.get_vectors_by_ids(batch)
+            scores.update(_cosine_scores(query_embedding, vectors))
+            await asyncio.sleep(0)
+
+    tasks = [
+        asyncio.ensure_future(_score_batch(ids[start : start + DOC_FILTER_FETCH_BATCH]))
+        for start in range(0, len(ids), DOC_FILTER_FETCH_BATCH)
+    ]
+    try:
+        await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    return scores
+
+
+async def _rank_vdb_ids(
+    query: str,
+    vdb: BaseVectorStorage,
+    ids: set[str] | frozenset[str],
+    top_k: int,
+    query_embedding: list[float] | None,
+) -> list[tuple[float, str]]:
+    """``(score, id)`` for the ``ids`` the store holds, best first, at or
+    above its threshold."""
+    if not ids:
+        return []
+    if query_embedding is None:
+        query_embedding = (
+            await vdb.embedding_func(
+                [query], context="query", _priority=DEFAULT_QUERY_PRIORITY
+            )
+        )[0]
+    scores = await _score_vdb_ids(vdb, ids, query_embedding)
+    return _rank_scores(scores, vdb.cosine_better_than_threshold, top_k)
+
+
+async def _query_allowed_chunks(
+    query: str,
+    chunks_vdb: BaseVectorStorage,
+    search_top_k: int,
+    query_embedding: list[float] | None,
+    doc_filter: QueryDocFilter,
+) -> list[dict]:
+    """Vector search restricted to ``doc_filter.chunk_ids``; result rows in
+    the shape ``chunks_vdb.query`` returns (``id``, ``content``, ...)."""
+    allowed = doc_filter.chunk_ids
+    if len(allowed) > DOC_FILTER_EXACT_LIMIT:
+        results = await chunks_vdb.query(
+            query,
+            top_k=search_top_k * DOC_FILTER_OVERFETCH,
+            query_embedding=query_embedding,
+        )
+        return [r for r in results if r.get("id") in allowed][:search_top_k]
+    top = await _rank_vdb_ids(query, chunks_vdb, allowed, search_top_k, query_embedding)
+    if not top:
+        return []
+    # get_by_ids keeps the caller's order; a row's own id field is not relied
+    # on, since its name and presence differ between backends.
+    rows = await chunks_vdb.get_by_ids([i for _, i in top])
+    return [
+        {**row, "id": i, "distance": score} for (score, i), row in zip(top, rows) if row
+    ]
+
+
+async def _query_doc_filter_candidates(
+    query: str,
+    vdb: BaseVectorStorage,
+    top_k: int,
+    query_embedding: list[float] | None,
+    anchored: dict[str, dict],
+    hit_ids: Callable[[dict], list[str]],
+    complete: bool,
+) -> list[dict]:
+    """Entity or relation candidates for a doc_ids query, best first, before
+    the graph check (:func:`_first_allowed_records`).
+
+    ``anchored`` maps vector ids built from the documents' anchors to the
+    result row each stands for; ``hit_ids`` gives a search hit's vector ids;
+    ``complete`` is false when some document has no anchor row. Ids are
+    computed from names, never read from a hit or a stored row: backends
+    differ in whether and under which field they return them.
+
+    The anchors are ranked exactly: a search over the whole store can miss
+    most of a small selection in a large corpus. Nothing else is searched
+    while every anchored object has a vector. When one has none, the anchors
+    are stale (a rename, a merge or a deletion since the document was
+    indexed), and the object they no longer name is reachable only by
+    search, so the hits of a ``top_k * DOC_FILTER_OVERFETCH`` search join the
+    candidates; likewise when ``complete`` is false. A stale anchor that still
+    names an object (renamed away, then created again) hides the rename: the
+    accepted residue, a missed object, never a leak. Without anchors, or past
+    the limit, the over-fetched hits are returned as they are. The caller
+    still drops records outside the selection.
+    """
+    # One anchored row can stand for several ids (a relation's two endpoint
+    # orders): the limit counts rows, and a row is missing only when none of
+    # its ids has a vector.
+    anchored_ids: dict[int, list[str]] = {}
+    for vdb_id, row in anchored.items():
+        anchored_ids.setdefault(id(row), []).append(vdb_id)
+    if not anchored or len(anchored_ids) > DOC_FILTER_EXACT_LIMIT:
+        return await vdb.query(
+            query,
+            top_k=top_k * DOC_FILTER_OVERFETCH,
+            query_embedding=query_embedding,
+        )
+    if query_embedding is None:
+        query_embedding = (
+            await vdb.embedding_func(
+                [query], context="query", _priority=DEFAULT_QUERY_PRIORITY
+            )
+        )[0]
+    candidates = dict(anchored)
+    scores = await _score_vdb_ids(vdb, candidates, query_embedding)
+    stale = any(not any(i in scores for i in ids) for ids in anchored_ids.values())
+    if stale or not complete:
+        logger.debug(
+            "doc_ids: %s; searching for the objects the anchors do not name",
+            "stale anchors" if stale else "a document without anchors",
+        )
+        hits = await vdb.query(
+            query,
+            top_k=top_k * DOC_FILTER_OVERFETCH,
+            query_embedding=query_embedding,
+        )
+        fetched = set(candidates)
+        for hit in hits:  # a hit's own row (and orientation) wins
+            for vdb_id in hit_ids(hit):
+                candidates[vdb_id] = hit
+        scores.update(
+            await _score_vdb_ids(vdb, set(candidates) - fetched, query_embedding)
+        )
+    ranked = _rank_scores(scores, vdb.cosine_better_than_threshold, len(candidates))
+    # A relation stored under both endpoint orders (legacy custom KG) can
+    # appear twice; _get_edge_data keeps its best.
+    return [{**candidates[vdb_id], "distance": score} for score, vdb_id in ranked]
+
+
+async def _first_allowed_records(
+    results: list[dict],
+    fetch: Callable[[list[dict]], Awaitable[list[dict]]],
+    doc_filter: QueryDocFilter | None,
+    top_k: int,
+) -> list[dict]:
+    """With ``doc_filter``, the first ``top_k`` graph records ``fetch`` builds
+    from ``results`` that pass :func:`_restrict_to_doc_filter`, in order.
+
+    Without a filter, ``fetch`` sees all ``results`` at once and its output
+    is returned as is, as before the filter existed. With one, the
+    candidates can number thousands, so they are fetched in pages that
+    start at ``top_k`` and double, until ``top_k`` records are kept: the
+    graph reads stay near ``top_k`` when the best candidates belong to the
+    selection, and the number of rounds stays logarithmic when they do not.
+    """
+    if doc_filter is None:
+        return await fetch(results)
+    kept: list[dict] = []
+    start, page = 0, max(top_k, 1)
+    while start < len(results) and len(kept) < top_k:
+        kept += _restrict_to_doc_filter(
+            await fetch(results[start : start + page]), doc_filter
+        )
+        start, page = start + page, page * 2
+    return kept[:top_k]
+
+
 async def _get_vector_context(
     query: str,
     chunks_vdb: BaseVectorStorage,
     query_param: QueryParam,
     query_embedding: list[float] = None,
+    doc_filter: QueryDocFilter | None = None,
 ) -> list[dict]:
     """
     Retrieve text chunks from the vector database without reranking or truncation.
@@ -6077,9 +6477,14 @@ async def _get_vector_context(
     search_top_k = query_param.chunk_top_k or query_param.top_k
     cosine_threshold = chunks_vdb.cosine_better_than_threshold
 
-    results = await chunks_vdb.query(
-        query, top_k=search_top_k, query_embedding=query_embedding
-    )
+    if doc_filter is not None:
+        results = await _query_allowed_chunks(
+            query, chunks_vdb, search_top_k, query_embedding, doc_filter
+        )
+    else:
+        results = await chunks_vdb.query(
+            query, top_k=search_top_k, query_embedding=query_embedding
+        )
     if not results:
         logger.info(
             f"Naive query: 0 chunks (chunk_top_k:{search_top_k} cosine:{cosine_threshold})"
@@ -6170,6 +6575,7 @@ async def _perform_kg_search(
     query_param: QueryParam,
     chunks_vdb: BaseVectorStorage = None,
     progress_callback: ProgressCallback | None = None,
+    doc_filter: QueryDocFilter | None = None,
 ) -> dict[str, Any]:
     """
     Pure search logic that retrieves raw entities, relations, and vector chunks.
@@ -6256,6 +6662,7 @@ async def _perform_kg_search(
             entities_vdb,
             query_param,
             query_embedding=ll_embedding,
+            doc_filter=doc_filter,
         )
 
     if relation_query:
@@ -6267,6 +6674,7 @@ async def _perform_kg_search(
             relationships_vdb,
             query_param,
             query_embedding=hl_embedding,
+            doc_filter=doc_filter,
         )
 
     # Get vector chunks for mix mode
@@ -6278,6 +6686,7 @@ async def _perform_kg_search(
             chunks_vdb,
             query_param,
             query_embedding,
+            doc_filter=doc_filter,
         )
         # Track vector chunks with source metadata
         for i, chunk in enumerate(vector_chunks):
@@ -6806,9 +7215,14 @@ async def _merge_all_chunks(
     chunks_vdb: BaseVectorStorage = None,
     chunk_tracking: dict = None,
     query_embedding: list[float] = None,
+    doc_filter: QueryDocFilter | None = None,
 ) -> list[dict]:
     """
     Merge chunks from different sources: vector_chunks + entity_chunks + relation_chunks.
+
+    With ``doc_filter``, every returned chunk is one of its ``chunk_ids``: the
+    search stage already restricts each source, and the check before the
+    return drops (and logs) anything that slipped through.
     """
     if chunk_tracking is None:
         chunk_tracking = {}
@@ -6893,6 +7307,20 @@ async def _merge_all_chunks(
     logger.info(
         f"Round-robin merged chunks: {origin_len} -> {len(merged_chunks)} (deduplicated {origin_len - len(merged_chunks)})"
     )
+    if doc_filter is not None:
+        outside = [
+            c["chunk_id"]
+            for c in merged_chunks
+            if c["chunk_id"] not in doc_filter.chunk_ids
+        ]
+        if outside:
+            logger.error(
+                f"doc_ids filter: dropped {len(outside)} chunk(s) from outside "
+                f"the selected documents, e.g. {outside[:3]}"
+            )
+            merged_chunks = [
+                c for c in merged_chunks if c["chunk_id"] in doc_filter.chunk_ids
+            ]
 
     # Backfill heading path before token truncation so it counts toward the budget
     if text_chunks_db and text_chunks_db.global_config.get(
@@ -7180,6 +7608,7 @@ async def _build_query_context(
     progress_callback: ProgressCallback | None = None,
     system_prompt: str | None = None,
     user_prompt_prefix: str | None = None,
+    doc_filter: QueryDocFilter | None = None,
 ) -> QueryContextResult | None:
     """
     Main query context building function using the new 4-stage architecture:
@@ -7204,6 +7633,7 @@ async def _build_query_context(
         query_param,
         chunks_vdb,
         progress_callback=progress_callback,
+        doc_filter=doc_filter,
     )
 
     if not search_result["final_entities"] and not search_result["final_relations"]:
@@ -7249,6 +7679,7 @@ async def _build_query_context(
         chunks_vdb=chunks_vdb,
         chunk_tracking=search_result["chunk_tracking"],
         query_embedding=search_result["query_embedding"],
+        doc_filter=doc_filter,
     )
 
     if (
@@ -7316,50 +7747,71 @@ async def _get_node_data(
     entities_vdb: BaseVectorStorage,
     query_param: QueryParam,
     query_embedding=None,
+    doc_filter: QueryDocFilter | None = None,
 ):
     logger.info(
         f"Query nodes: {query} (top_k:{query_param.top_k}, cosine:{entities_vdb.cosine_better_than_threshold})"
     )
 
-    results = await entities_vdb.query(
-        query, top_k=query_param.top_k, query_embedding=query_embedding
-    )
+    if doc_filter is None:
+        results = await entities_vdb.query(
+            query, top_k=query_param.top_k, query_embedding=query_embedding
+        )
+    else:
+        results = await _query_doc_filter_candidates(
+            query,
+            entities_vdb,
+            query_param.top_k,
+            query_embedding,
+            {
+                compute_mdhash_id(n, prefix="ent-"): {"entity_name": n}
+                for n in doc_filter.entity_names
+            },
+            lambda hit: [compute_mdhash_id(hit["entity_name"], prefix="ent-")],
+            doc_filter.entities_anchored,
+        )
 
     if not len(results):
         return [], []
 
-    # Extract all entity IDs from your results list
-    node_ids = [r["entity_name"] for r in results]
+    async def _fetch_nodes(batch: list[dict]) -> list[dict]:
+        # Extract all entity IDs from your results list
+        node_ids = [r["entity_name"] for r in batch]
 
-    # Call the batch node retrieval and degree functions concurrently.
-    nodes_dict, degrees_dict = await asyncio.gather(
-        knowledge_graph_inst.get_nodes_batch(node_ids),
-        knowledge_graph_inst.node_degrees_batch(node_ids),
+        # Call the batch node retrieval and degree functions concurrently.
+        nodes_dict, degrees_dict = await asyncio.gather(
+            knowledge_graph_inst.get_nodes_batch(node_ids),
+            knowledge_graph_inst.node_degrees_batch(node_ids),
+        )
+
+        # Now, if you need the node data and degree in order:
+        node_datas = [nodes_dict.get(nid) for nid in node_ids]
+        node_degrees = [degrees_dict.get(nid, 0) for nid in node_ids]
+
+        if not all([n is not None for n in node_datas]):
+            logger.warning("Some nodes are missing, maybe the storage is damaged")
+
+        return [
+            {
+                **n,
+                "entity_name": k["entity_name"],
+                "rank": d,
+                "created_at": k.get("created_at"),
+            }
+            for k, n, d in zip(batch, node_datas, node_degrees)
+            if n is not None
+        ]
+
+    node_datas = await _first_allowed_records(
+        results, _fetch_nodes, doc_filter, query_param.top_k
     )
-
-    # Now, if you need the node data and degree in order:
-    node_datas = [nodes_dict.get(nid) for nid in node_ids]
-    node_degrees = [degrees_dict.get(nid, 0) for nid in node_ids]
-
-    if not all([n is not None for n in node_datas]):
-        logger.warning("Some nodes are missing, maybe the storage is damaged")
-
-    node_datas = [
-        {
-            **n,
-            "entity_name": k["entity_name"],
-            "rank": d,
-            "created_at": k.get("created_at"),
-        }
-        for k, n, d in zip(results, node_datas, node_degrees)
-        if n is not None
-    ]
 
     use_relations = await _find_most_related_edges_from_entities(
         node_datas,
         query_param,
         knowledge_graph_inst,
     )
+    use_relations = _restrict_to_doc_filter(use_relations, doc_filter)
 
     logger.info(
         f"Local query: {len(node_datas)} entities, {len(use_relations)} relations"
@@ -7658,44 +8110,76 @@ async def _get_edge_data(
     relationships_vdb: BaseVectorStorage,
     query_param: QueryParam,
     query_embedding=None,
+    doc_filter: QueryDocFilter | None = None,
 ):
     logger.info(
         f"Query edges: {keywords} (top_k:{query_param.top_k}, cosine:{relationships_vdb.cosine_better_than_threshold})"
     )
 
-    results = await relationships_vdb.query(
-        keywords, top_k=query_param.top_k, query_embedding=query_embedding
-    )
+    if doc_filter is None:
+        results = await relationships_vdb.query(
+            keywords, top_k=query_param.top_k, query_embedding=query_embedding
+        )
+    else:
+        results = await _query_doc_filter_candidates(
+            keywords,
+            relationships_vdb,
+            query_param.top_k,
+            query_embedding,
+            {
+                vdb_id: row
+                for src, tgt in doc_filter.relation_pairs
+                for row in [{"src_id": src, "tgt_id": tgt}]
+                for vdb_id in make_relation_vdb_ids(src, tgt)
+            },
+            lambda hit: make_relation_vdb_ids(hit["src_id"], hit["tgt_id"]),
+            doc_filter.relations_anchored,
+        )
+        # A relation stored under both endpoint orders (legacy custom KG) is
+        # ranked twice; keep its best so a copy cannot take a top_k place.
+        seen_pairs: set[tuple[str, str]] = set()
+        unique = []
+        for r in results:
+            pair = tuple(sorted((r["src_id"], r["tgt_id"])))
+            if pair not in seen_pairs:
+                seen_pairs.add(pair)
+                unique.append(r)
+        results = unique
 
     if not len(results):
         return [], []
 
-    # Prepare edge pairs in two forms:
-    # For the batch edge properties function, use dicts.
-    edge_pairs_dicts = [{"src": r["src_id"], "tgt": r["tgt_id"]} for r in results]
-    edge_data_dict = await knowledge_graph_inst.get_edges_batch(edge_pairs_dicts)
+    async def _fetch_edges(batch: list[dict]) -> list[dict]:
+        # Prepare edge pairs in two forms:
+        # For the batch edge properties function, use dicts.
+        edge_pairs_dicts = [{"src": r["src_id"], "tgt": r["tgt_id"]} for r in batch]
+        edge_data_dict = await knowledge_graph_inst.get_edges_batch(edge_pairs_dicts)
 
-    # Reconstruct edge_datas list in the same order as results.
-    edge_datas = []
-    for k in results:
-        pair = (k["src_id"], k["tgt_id"])
-        edge_props = edge_data_dict.get(pair)
-        if edge_props is not None:
-            if "weight" not in edge_props:
-                logger.warning(
-                    f"Edge {pair} missing 'weight' attribute, using default value 1.0"
-                )
-                edge_props["weight"] = 1.0
+        # Reconstruct edge_datas list in the same order as results.
+        edge_datas = []
+        for k in batch:
+            pair = (k["src_id"], k["tgt_id"])
+            edge_props = edge_data_dict.get(pair)
+            if edge_props is not None:
+                if "weight" not in edge_props:
+                    logger.warning(
+                        f"Edge {pair} missing 'weight' attribute, using default value 1.0"
+                    )
+                    edge_props["weight"] = 1.0
 
-            # Keep edge data without rank, maintain vector search order
-            combined = {
-                "src_id": k["src_id"],
-                "tgt_id": k["tgt_id"],
-                "created_at": k.get("created_at", None),
-                **edge_props,
-            }
-            edge_datas.append(combined)
+                # Keep edge data without rank, maintain vector search order
+                combined = {
+                    "src_id": k["src_id"],
+                    "tgt_id": k["tgt_id"],
+                    "created_at": k.get("created_at", None),
+                    **edge_props,
+                }
+                edge_datas.append(combined)
+        return edge_datas
 
+    edge_datas = await _first_allowed_records(
+        results, _fetch_edges, doc_filter, query_param.top_k
+    )
     # Relations maintain vector search order (sorted by similarity)
 
     use_entities = await _find_most_related_entities_from_relationships(
@@ -7703,6 +8187,7 @@ async def _get_edge_data(
         query_param,
         knowledge_graph_inst,
     )
+    use_entities = _restrict_to_doc_filter(use_entities, doc_filter)
 
     logger.info(
         f"Global query: {len(use_entities)} entities, {len(edge_datas)} relations"
@@ -8031,6 +8516,7 @@ async def naive_query(
     system_prompt: str | None = None,
     text_chunks_db: BaseKVStorage | None = None,
     progress_callback: ProgressCallback | None = None,
+    doc_filter: QueryDocFilter | None = None,
 ) -> QueryResult | None:
     """
     Execute naive query and return unified QueryResult object.
@@ -8074,7 +8560,9 @@ async def naive_query(
 
     if progress_callback:
         await progress_callback(QueryProgress.RETRIEVING_CHUNKS)
-    chunks = await _get_vector_context(query, chunks_vdb, query_param, None)
+    chunks = await _get_vector_context(
+        query, chunks_vdb, query_param, None, doc_filter=doc_filter
+    )
 
     if chunks is None or len(chunks) == 0:
         logger.info(
@@ -8252,6 +8740,7 @@ async def naive_query(
         *(("\n<naive_total_budget>\n",) if budget_dropped_chunks else ()),
         *(("\n<system_prompt>\n", system_prompt) if system_prompt else ()),
         *_rerank_cache_key(rerank_applied, global_config, context_content),
+        *(doc_filter.cache_key() if doc_filter else ()),
         # The corpus version -- see kg_query. Only the answer cache carries it.
         "\n<corpus_version>\n",
         corpus_version,

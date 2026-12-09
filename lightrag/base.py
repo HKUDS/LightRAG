@@ -202,6 +202,18 @@ class QueryParam:
     instructions. Set this to True to take full control of the final text.
     """
 
+    # Declared last for the same reason as ``disable_user_prompt_prefix``.
+    doc_ids: list[str] | None = None
+    """Answer from these documents only. ``None`` (default) searches all.
+
+    Every chunk sent to the LLM, and so every reference, comes from the listed
+    documents, in every mode. Entities and relations are kept when at least one
+    of their source chunks does, but their descriptions are merged across all
+    documents and may still carry facts from others. Every id must name a
+    PROCESSED document; an unknown or unprocessed id fails the query. Not
+    allowed with ``mode="bypass"``, which retrieves nothing.
+    """
+
 
 @dataclass
 class StorageNameSpace(ABC):
