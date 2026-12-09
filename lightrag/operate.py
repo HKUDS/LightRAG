@@ -5681,9 +5681,16 @@ async def get_keywords_from_query(
     Returns:
         A tuple containing (high_level_keywords, low_level_keywords)
     """
-    # Check if pre-defined keywords are already provided
-    if query_param.hl_keywords or query_param.ll_keywords:
-        return query_param.hl_keywords, query_param.ll_keywords
+    # Only usable overrides should skip extraction. Strip each item on its
+    # own so a supplied phrase such as "Washington, D.C." stays intact.
+    hl_keywords = [
+        word for word in map(str.strip, query_param.hl_keywords or ()) if word
+    ]
+    ll_keywords = [
+        word for word in map(str.strip, query_param.ll_keywords or ()) if word
+    ]
+    if hl_keywords or ll_keywords:
+        return hl_keywords, ll_keywords
 
     # Extract keywords directly from the current query text.
     hl_keywords, ll_keywords = await extract_keywords_only(
