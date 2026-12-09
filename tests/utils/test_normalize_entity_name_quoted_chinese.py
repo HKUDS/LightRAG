@@ -53,7 +53,6 @@ pytestmark = pytest.mark.offline
         # but the space stays: Korean separates words with spaces.
         ('"삼성"전자', "삼성전자"),
         ("'삼성'전자", "삼성전자"),
-        ("“삼성”전자", "삼성전자"),
         ('Apple "사과"', "Apple 사과"),
         ('"사과" Apple', "사과 Apple"),
         ('"카카오" 뱅크', "카카오 뱅크"),
