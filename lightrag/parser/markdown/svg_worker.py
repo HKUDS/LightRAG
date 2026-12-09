@@ -13,6 +13,10 @@ Rules:
   request that runs out of CPU is answered with a refusal and the child keeps
   serving; the process-wide limits set in :func:`_apply_rlimits` are the
   backstop for what the per-request timer cannot interrupt.
+* Arm and disarm the per-request timer only through :func:`_start_cpu_timer`
+  and :func:`_stop_cpu_timer`. The timer repeats on purpose: Python discards
+  an exception raised inside a destructor callback, so a single expiry can be
+  lost and the render would run on unbounded.
 
 Protocol, limits and the reasons for them: docs/design/SvgRasterizationBudget.md.
 """
@@ -39,8 +43,39 @@ class _CpuBudgetExceeded(BaseException):
     """
 
 
+# CPU seconds between expiries once a request is over its allowance. Python
+# discards an exception raised while a destructor callback runs (cairocffi
+# frees cairo objects through ``ffi.gc``), so one expiry may never reach
+# CairoSVG's frames; the next one does.
+_CPU_TIMER_RETRY_SECONDS = 0.05
+
+# True only while a render is under its timer. An expiry that arrives after
+# the render ended (a repeat, or a signal already pending when the timer was
+# stopped) must not raise into the protocol loop.
+_cpu_timer_armed = False
+
+
 def _on_cpu_timer(signum: int, frame: Any) -> None:
-    raise _CpuBudgetExceeded()
+    if _cpu_timer_armed:
+        raise _CpuBudgetExceeded()
+
+
+def _start_cpu_timer(cpu_seconds: float) -> None:
+    global _cpu_timer_armed
+    _cpu_timer_armed = True
+    signal.setitimer(signal.ITIMER_PROF, cpu_seconds, _CPU_TIMER_RETRY_SECONDS)
+
+
+def _stop_cpu_timer() -> None:
+    """Disarm the timer; safe to call again, and against a late expiry."""
+    global _cpu_timer_armed
+    while True:
+        try:
+            _cpu_timer_armed = False
+            signal.setitimer(signal.ITIMER_PROF, 0)
+            return
+        except _CpuBudgetExceeded:
+            continue
 
 
 def _apply_rlimits(cpu_seconds: float, memory_bytes: int) -> None:
@@ -92,13 +127,13 @@ def render(data: bytes, cpu_seconds: float) -> tuple[dict[str, Any], bytes]:
     try:
         import cairosvg
 
-        if timer:
-            signal.setitimer(signal.ITIMER_PROF, cpu_seconds)
         try:
+            if timer:
+                _start_cpu_timer(cpu_seconds)
             png = cairosvg.svg2png(bytestring=data)
         finally:
             if timer:
-                signal.setitimer(signal.ITIMER_PROF, 0)
+                _stop_cpu_timer()
         status: dict[str, Any] = {"kind": KIND_OK}
     except _CpuBudgetExceeded:
         status = {
@@ -109,6 +144,9 @@ def render(data: bytes, cpu_seconds: float) -> tuple[dict[str, Any], bytes]:
         status = {"kind": KIND_BUDGET, "message": "rendering ran out of memory"}
     except Exception as exc:
         status = {"kind": KIND_ERROR, "message": f"{type(exc).__name__}: {exc}"}
+    if timer:
+        # Again, for an expiry that interrupted the ``finally`` above.
+        _stop_cpu_timer()
     status["message"] = str(status.get("message", ""))[:500]
     status["cpu"] = time.process_time() - started
     return status, png or b""
