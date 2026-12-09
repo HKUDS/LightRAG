@@ -28,8 +28,8 @@ def _chr(tag: str, val: str | None) -> str:
     return f"<m:{tag}/>" if val is None else f'<m:{tag} m:val="{val}"/>'
 
 
-def _delimited(beg: str | None, end: str | None) -> ET.Element:
-    """Build an ``m:oMath`` holding a single delimited ``x``.
+def _delimited(beg: str | None, end: str | None, after: str = "") -> ET.Element:
+    """Build an ``m:oMath`` holding a single delimited ``x``, then ``after``.
 
     Word writes the element with an empty value for a one-sided delimiter, so
     both are always emitted here; omitting them selects the ``(`` / ``)`` default.
@@ -37,7 +37,8 @@ def _delimited(beg: str | None, end: str | None) -> ET.Element:
     return ET.fromstring(
         f"<m:oMath {MATH_NS}><m:d>"
         f"<m:dPr>{_chr('begChr', beg)}{_chr('endChr', end)}</m:dPr>"
-        "<m:e><m:r><m:t>x</m:t></m:r></m:e></m:d></m:oMath>"
+        "<m:e><m:r><m:t>x</m:t></m:r></m:e></m:d>"
+        f"{after}</m:oMath>"
     )
 
 
@@ -323,3 +324,23 @@ def test_delimiter_map_keys_are_nfkc_normalized():
     # dead code. This guards every future entry, not just that one.
     keys = [*DELIMITER_MAP, *FIXED_SIZE_DELIMITER_MAP]
     assert [k for k in keys if unicodedata.normalize("NFKC", k) != k] == []
+
+
+@pytest.mark.parametrize(
+    ("beg", "end", "expected"),
+    [
+        ("⟨", "⟩", r"\left\langle x \right\rangle y"),
+        ("⌊", "⌋", r"\left\lfloor x \right\rfloor y"),
+        ("⌈", "⌉", r"\left\lceil x \right\rceil y"),
+        ("(", ")", r"\left( x \right)y"),
+    ],
+)
+@pytest.mark.offline
+def test_closing_command_delimiter_is_separated_from_a_following_variable(
+    beg, end, expected
+):
+    # \rangle, \rfloor and \rceil are control words: a letter written right
+    # after one extends its name, so "\right\rangley" is an undefined command.
+    # test_other_delimiters_are_unchanged has nothing after the delimiter.
+    after = "<m:r><m:t>y</m:t></m:r>"
+    assert convert_omml_to_latex(_delimited(beg, end, after)) == expected

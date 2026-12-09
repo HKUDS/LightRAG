@@ -1,3 +1,4 @@
+import re
 import unicodedata
 from xml.etree.cElementTree import Element
 
@@ -57,6 +58,11 @@ FIXED_SIZE_DELIMITER_MAP = {
 # character is only ever a lookup key, and an unmapped one falls back to the
 # parenthesis rather than reaching the output.
 _FOLDABLE_SEPARATORS = frozenset("|,;:./")
+
+# A control word (\rangle, \lfloor, ...) at the end of LaTeX already written. TeX
+# reads the ASCII letters after one as part of its name, so a following piece
+# that starts with a letter needs a space in between. The lookbehind skips "\\".
+_TRAILING_CONTROL_WORD = re.compile(r"(?<!\\)(?:\\\\)*\\[A-Za-z]+$")
 
 
 def _normalize_delimiter(char: str | None) -> str | None:
@@ -135,7 +141,12 @@ class OMMLParser:
                 return self.parse_t(root)
             for child in root:
                 if child.tag in self.parsers:
-                    text += self.parsers[child.tag](self, child)
+                    piece = self.parsers[child.tag](self, child)
+                    if re.match(r"[A-Za-z]", piece) and _TRAILING_CONTROL_WORD.search(
+                        text
+                    ):
+                        text += " "
+                    text += piece
         except AttributeError:
             # In case of missing attributes on OMML tags,
             # we return an empty string (ref:issue_14)
