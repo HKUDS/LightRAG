@@ -132,7 +132,11 @@ const rewriteProse = (content: string, from: number, to: number, quotes: Range[]
     const lines = body.split('\n')
     const first = trimFormula(lines.shift()!)
     if (first !== '') lines.unshift(prefix + first)
-    if (lines.length > 1 && /^[ \t>]*$/.test(lines[lines.length - 1])) lines.pop()
+    // The closing delimiter's line, when all it holds before the delimiter is
+    // the quote's markers. One ">" more than the quote is deep is the
+    // formula's own, as in "|x>".
+    const closingLine = new RegExp(`^(?:[ \\t]*>){0,${depth}}[ \\t]*$`)
+    if (lines.length > 1 && closingLine.test(lines[lines.length - 1])) lines.pop()
     return `$$\n${lines.join('\n')}\n${prefix}$$`
   })
 }

@@ -50,6 +50,7 @@ describe('normalizeMathDelimiters', () => {
     ['a comparison on a quoted continuation line', '> Let \\(x\n> > 0\\) hold.', ['inlineMath: x > 0']],
     ['wrapped in a quote inside a list item', '- > Let \\(x\n  > +y\\) hold.', ['inlineMath: x +y']],
     ['formulas with nothing between', '\\(a\\)\\(b\\)\\[c\\]', ['inlineMath: a', 'inlineMath: b', 'inlineMath: c']],
+    ['a ">" of the formula before the closing delimiter', '\\[\n|x\n>\\]\n\n> \\[\n> |y\n> >\\]', ['math: |x\n>', 'math: |y\n>']],
     ['a trailing TeX control space', 'so \\(x\\ \\) and\n\\[y\\ \\]', ['inlineMath: x\\ ', 'math: y\\ ']],
     [
       'CRLF line endings',
