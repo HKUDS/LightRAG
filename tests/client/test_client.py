@@ -32,6 +32,8 @@ pytestmark = pytest.mark.offline
         ({"base_url": "http://"}, "host"),
         ({"base_url": "http://user:pass@localhost:9621"}, "credentials"),
         ({"base_url": "http://localhost:9621?a=1"}, "query string"),
+        ({"base_url": "http://localhost:9621/api?"}, "query string"),
+        ({"base_url": "http://localhost:9621/api#"}, "fragment"),
         ({"base_url": "http://localhost:9621/has space"}, "whitespace"),
         ({"base_url": "http://[::1"}, "not a valid URL"),
         ({"base_url": "http://localhost:99999"}, "not a valid URL"),
@@ -49,11 +51,11 @@ def test_client_config_rejects_invalid_values(kwargs: dict[str, Any], match: str
 
 def test_client_config_normalizes_and_hides_api_key():
     cfg = LightRAGClientConfig(
-        base_url="http://127.0.0.1:9621/prefix/",
+        base_url="http://127.0.0.1:9621/prefix%3F%23/",
         api_key="  secret-key-xyz  ",
         timeout_seconds=45,
     )
-    assert cfg.base_url == "http://127.0.0.1:9621/prefix"
+    assert cfg.base_url == "http://127.0.0.1:9621/prefix%3F%23"
     assert cfg.api_key == "secret-key-xyz"
     assert cfg.timeout_seconds == 45.0
     assert "secret-key-xyz" not in repr(cfg)
