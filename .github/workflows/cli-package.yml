@@ -65,6 +65,12 @@ jobs:
           cli-only/bin/python -I -m lightrag_cli --version
           cli-only/bin/python -I - <<'PY'
           import importlib.util
-          present = [m for m in ("lightrag", "numpy", "fastapi") if importlib.util.find_spec(m)]
+          present = [m for m in ("lightrag", "numpy", "fastapi", "mcp") if importlib.util.find_spec(m)]
           assert not present, f"installed without being asked for: {present}"
           PY
+          set +e
+          msg=$(cli-only/bin/lightrag-mcp 2>&1)
+          status=$?
+          set -e
+          test "$status" -eq 2
+          echo "$msg" | grep -q "lightrag-cli\[mcp\]"

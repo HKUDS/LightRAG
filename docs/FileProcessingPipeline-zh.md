@@ -253,7 +253,7 @@ Server 部署可以通过 `CUSTOM_CHUNKER=<注册名>`（或 `--custom-chunker`�
 
 `doc_status.metadata.custom_chunker` 独立记录最近一次尝试的注册名/版本及 `authoritative: false`，不改变 `chunk_method` 与 `chunk_opts`。该观察值跨重试/重置保留，仅供诊断，不是执行指令；只有真正调用回调的尝试才写它，显式 F/R/V/P 的尝试保留原观察值而不清空。持久化文档在配置身份变化或移除后重处理，每次尝试告警一次并按**当前配置**继续；无 selector 文档与 `C` 文档同样适用，因为两者都调用回调。已有的逐次 fallback 告警独立保留；作者提供的版本号无法检测同名同版本背后的实现变化。
 
-> `drop_references` 检测调参 `CHUNK_P_REFERENCES_TAIL_N`（默认 `0`：扫描全部内容块；正数表示只扫描文末最后 N 块）/ `CHUNK_P_REFERENCES_HEADINGS`（竖线分隔，默认 `References\|Bibliography\|参考文献`）仅经环境变量、运行时实时读取。drop_references可以通过环境变量 `CHUNK_P_DROP_REFERENCES` 设置为全局默认值。解析器标记为 `session_type="references"` 的块无论标题和位置都会被丢弃；目前只有 native DOCX 引擎会这样标记 Word 参考文献控件（“引用”选项卡插入的书目）。
+> `drop_references` 检测调参 `CHUNK_P_REFERENCES_TAIL_N`（默认 `0`：扫描全部内容块；正数表示只扫描文末最后 N 块）/ `CHUNK_P_REFERENCES_HEADINGS`（竖线分隔，默认 `References\|Bibliography\|参考文献\|참고문헌`；先忽略 `7.`、`第七章` 等前导编号；英文按单词边界、大小写不敏感匹配；CJK 前缀忽略空格，其后只能是标点或 `列表` / `목록` 等列表词，因此 `参考文献格式` 不会被丢弃）仅经环境变量、运行时实时读取。drop_references可以通过环境变量 `CHUNK_P_DROP_REFERENCES` 设置为全局默认值。解析器标记为 `session_type="references"` 的块无论标题和位置都会被丢弃；目前只有 native DOCX 引擎会这样标记 Word 参考文献控件（“引用”选项卡插入的书目）。
 
 ### 2.7 校验、优先级与回退
 
@@ -958,7 +958,7 @@ __parsed__/<base>.docling_raw/
 
 - **长批次处理期间可以继续上传，不用等。** 这是最常被误解的一点：文档处理本身**不**阻塞上传。新文档写完记录后由运行中的流水线自动接手——可能被并进当前批次，也可能在批次边界被接上，两种都不需要你做任何额外操作。
 - **扫描、删除、清空需要流水线空闲。** 扫描要一边读库一边决定每个磁盘文件的去向（[§7.4](#74-目录扫描的特殊处理)），删除和清空会直接拆掉存储，这两类都不能和并发写入交错。被拒时 `/documents/scan` 返回 HTTP 200 但 `status="scanning_skipped_pipeline_busy"`，删除 / 清空返回 `status="busy"`——都不是报错，等空闲后重试即可。
-- **查询不受流水线准入约束，但清空 / 删除期间不保证结果。** 查询接口不检查流水线状态，所以不会像上传那样被 409 拒绝；但 `/documents/clear` 会用 `asyncio.gather` 并发 drop 文本分块、实体 / 关系 / chunk 向量、知识图谱、`full_docs` 与 `doc_status` 等十余个存储，而查询既不持有一致性快照，也不会等它结束——中途发起的查询可能拿到空结果、部分结果或存储报错。"请求会被受理"和"能返回一致结果"是两回事：破坏性操作期间应当等它跑完再查。
+- **查询不受流水线准入约束，但清空 / 删除期间不保证结果。** 查询接口不检查流水线状态，所以不会像上传那样被 409 拒绝；但 `DELETE /documents` 会用 `asyncio.gather` 并发 drop 文本分块、实体 / 关系 / chunk 向量、知识图谱、`full_docs` 与 `doc_status` 等十余个存储，而查询既不持有一致性快照，也不会等它结束——中途发起的查询可能拿到空结果、部分结果或存储报错。"请求会被受理"和"能返回一致结果"是两回事：破坏性操作期间应当等它跑完再查。
 - **上传被拒时按报错文案定位原因**，三种 409 各自对应一种状态：
   - `Document scan is classifying files. …` —— 扫描正在分类阶段。
   - `Pipeline is clearing or deleting documents. …` —— 正在清空或删除文档。
@@ -1061,7 +1061,7 @@ POST /documents/recovery/force_reset
 |---|---|
 | `manual_drain_blocked` | `POST /documents/recovery/force_reset`，然后 `POST /documents/scan` —— scan 会回滚未完成的操作**并且**自己执行 `FAILED` 重置，无需再单独调重试。 |
 | `manual_drain_stalled` | `POST /documents/recovery/force_reset`，然后排查 `recovery_message` 中列出的文档——它们卡住的原因这个栅栏无法给出。处理完后重新调 `POST /documents/reprocess_failed`。 |
-| `manual_drain_enqueue_stalled` | `POST /documents/recovery/force_reset`，然后重新调 `POST /documents/reprocess_failed`。这一种栅栏下 `force_reset` 会**连同卡住的预约一起清掉**——它们本身就是阻塞源，只清栅栏的话 `/documents/scan` 与 `/documents/clear` 仍被拒，重发的重试也会再次触发栅栏。响应里的 `dropped_enqueue_reservations` 给出清掉的数量，`retained_enqueue_reservations` 给出有意保留的数量——source-conflict 修复的守卫永远不清，该值非零意味着工作区仍对 scan/clear 关闭，直到持有者结束或其进程被重启；`recovery_message` 给出按种类分的阻塞源数量与对应的处置办法，**不含**任何预约 token 与属主进程号（它们不出进程；要重启真正卡死的 worker，进程号在**服务端日志**里）。若阻塞源里有修复守卫，消息会点明并要求先等它结束或重启其属主，而不是立刻重发重试——那只会让排空再卡一轮。若持有者其实活着只是慢，栅栏本身不会作废它——已准入的入队仍允许落盘；但在这次重置**之后**才返回的持有者预约已被清掉，可能在客户端已收到 200 之后被拒：`/upload` 会被下一次 `/documents/scan` 捞回，`/documents/text` 与 `/documents/texts` 必须重发。因此晚一点再 force_reset 不吃亏，还可能保住一份内容。 |
+| `manual_drain_enqueue_stalled` | `POST /documents/recovery/force_reset`，然后重新调 `POST /documents/reprocess_failed`。这一种栅栏下 `force_reset` 会**连同卡住的预约一起清掉**——它们本身就是阻塞源，只清栅栏的话 `/documents/scan` 与 `DELETE /documents` 仍被拒，重发的重试也会再次触发栅栏。响应里的 `dropped_enqueue_reservations` 给出清掉的数量，`retained_enqueue_reservations` 给出有意保留的数量——source-conflict 修复的守卫永远不清，该值非零意味着工作区仍对 scan/clear 关闭，直到持有者结束或其进程被重启；`recovery_message` 给出按种类分的阻塞源数量与对应的处置办法，**不含**任何预约 token 与属主进程号（它们不出进程；要重启真正卡死的 worker，进程号在**服务端日志**里）。若阻塞源里有修复守卫，消息会点明并要求先等它结束或重启其属主，而不是立刻重发重试——那只会让排空再卡一轮。若持有者其实活着只是慢，栅栏本身不会作废它——已准入的入队仍允许落盘；但在这次重置**之后**才返回的持有者预约已被清掉，可能在客户端已收到 200 之后被拒：`/upload` 会被下一次 `/documents/scan` 捞回，`/documents/text` 与 `/documents/texts` 必须重发。因此晚一点再 force_reset 不吃亏，还可能保住一份内容。 |
 | worker 死于 `custom_chunks` / `delete` / `clear` 途中 | 不要直接 `force_reset`——按下面「半提交存储怎么修」处理。 |
 
 **能不能直接重启服务了事？** 判断标准只有一条——**堵塞源在内存里还是在存储里**。重启清掉的只有运行时协调状态（`pipeline_status` 里的栅栏与 owner 记录、ingress 里排队的手动重试请求，都不持久化），写进 `doc_status` / `full_docs` / 存储的东西一样都清不掉。

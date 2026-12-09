@@ -1257,7 +1257,11 @@ class MongoDocStatusStorage(DocStatusStorage):
 
                 doc_status = DocProcessingStatus.from_stored(data)
                 documents.append((doc_id, doc_status))
-            except KeyError as e:
+            except (KeyError, TypeError) as e:
+                # Accepted residue: total_count comes from count_documents and
+                # still counts a skipped row, so the listing can report one
+                # more document than its pages hold. The count only errs high,
+                # and it is correct again once the row is repaired or deleted.
                 logger.error(
                     f"[{self.workspace}] Missing required field for document {doc['_id']}: {e}"
                 )

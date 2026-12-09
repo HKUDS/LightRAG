@@ -1030,7 +1030,12 @@ def _interpret_mget_item(
       cleared) → return the item;
     * ``found is False`` → return ``None`` (CONFIRMED absent);
     * an item-level ``error``, an id mismatch, or any other malformed shape →
-      raise, because none of those mean "confirmed absent".
+      raise, because none of those mean "confirmed absent". An item error
+      saying the INDEX is missing raises ``NotFoundError`` instead of
+      ``RuntimeError``, so the caller's missing-index branch handles it
+      exactly as the whole-request answer: OpenSearch reports a missing index
+      per item when the index was dropped by another process, whose drop
+      this process never saw.
 
     ``require_source=False`` is for existence-only callers (``filter_keys``
     issues ``_source=False`` mget, so a found item legitimately has no
@@ -1040,7 +1045,15 @@ def _interpret_mget_item(
         raise RuntimeError(
             f"OpenSearch mget returned a non-object entry for id '{doc_id}': {item!r}"
         )
-    if item.get("error") is not None:
+    item_error = item.get("error")
+    if item_error is not None:
+        # The structured type, never the serialized text: a reason or an index
+        # name can mention the string while the failure is a shard error.
+        if (
+            isinstance(item_error, dict)
+            and item_error.get("type") == "index_not_found_exception"
+        ):
+            raise NotFoundError(404, "index_not_found_exception", item_error)
         raise RuntimeError(
             f"OpenSearch mget item error for id '{doc_id}': {item['error']}"
         )

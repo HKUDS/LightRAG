@@ -6,9 +6,9 @@ minute, so a throttled call failed long before its window refilled. A 429 is
 instead retried with backoff that doubles from 4 s up to 60 s, never sooner
 than the server's retry hint, for as long as the call's time budget
 (``rate_limit_budget``) allows. A budget too short for that schedule never
-gives a 429 less than the transient schedule did: three attempts, 4 s apart.
-Every other retryable error keeps its three attempts and its decorator's own
-wait.
+gives a 429 less than the transient schedule did: the decorator's attempts
+(three by default) on its own wait. Every other retryable error keeps that
+transient schedule.
 
 A binding supplies what differs per SDK: which errors are throughput 429s and
 where the retry hint is read from. A 429 that will not clear within the window
@@ -140,13 +140,14 @@ class RateLimitAwareRetry:
     """tenacity ``wait`` and ``stop`` callables for one binding's decorator.
 
     ``transient_wait`` is the decorator's wait for every error but a
-    throughput 429; ``budget`` maps the retry state to the seconds of 429
-    retrying the call may take (``complete_rate_limit_budget`` and its
-    siblings). ``is_rate_limit`` tells a throughput 429 from every other
-    error the decorator's ``retry`` predicate lets through, which keeps the
-    transient schedule; it must return False for a 429 that will not clear
-    within the window. ``retry_after`` returns the server's hint for a
-    throughput 429 in seconds, or None.
+    throughput 429, and ``transient_attempts`` its attempt count; ``budget``
+    maps the retry state to the seconds of 429 retrying the call may take
+    (``complete_rate_limit_budget`` and its siblings). ``is_rate_limit`` tells
+    a throughput 429 from every other error the decorator's ``retry``
+    predicate lets through, which keeps the transient schedule; it must
+    return False for a 429 that will not clear within the window.
+    ``retry_after`` returns the server's hint for a throughput 429 in
+    seconds, or None.
     """
 
     def __init__(
@@ -156,11 +157,13 @@ class RateLimitAwareRetry:
         *,
         is_rate_limit: Callable[[BaseException], bool],
         retry_after: Callable[[BaseException], float | None],
+        transient_attempts: int = TRANSIENT_MAX_ATTEMPTS,
     ) -> None:
         self._transient_wait = transient_wait
         self._budget = budget
         self._is_rate_limit = is_rate_limit
         self._retry_after = retry_after
+        self._transient_attempts = transient_attempts
 
     def _rate_limit_error(self, retry_state: RetryCallState) -> BaseException | None:
         outcome = retry_state.outcome
@@ -192,11 +195,12 @@ class RateLimitAwareRetry:
         if spent + needed <= self._budget(retry_state):
             return rate_limit_wait(attempt, retry_after)
         # Out of budget. A 429 still gets what any transient error gets --
-        # three attempts, 4 s apart -- unless the server asked for longer.
-        if attempt < TRANSIENT_MAX_ATTEMPTS and (
-            retry_after is None or retry_after <= RATE_LIMIT_FIRST_WAIT
-        ):
-            return RATE_LIMIT_FIRST_WAIT
+        # the decorator's attempts on its own wait (three, 4 s apart, for
+        # wait_exponential(min=4)) -- unless the server asked for longer.
+        if attempt < self._transient_attempts:
+            floor = self._transient_wait(retry_state)
+            if retry_after is None or retry_after <= floor:
+                return floor
         return None
 
     def wait(self, retry_state: RetryCallState) -> float:
@@ -208,5 +212,5 @@ class RateLimitAwareRetry:
     def stop(self, retry_state: RetryCallState) -> bool:
         error = self._rate_limit_error(retry_state)
         if error is None:
-            return retry_state.attempt_number >= TRANSIENT_MAX_ATTEMPTS
+            return retry_state.attempt_number >= self._transient_attempts
         return self._rate_limit_plan(retry_state, error) is None

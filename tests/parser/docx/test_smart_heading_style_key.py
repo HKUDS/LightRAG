@@ -8,6 +8,7 @@ import re
 import pytest
 
 from lightrag.parser.docx.smart_heading.style_key import (
+    strip_leading_numbering,
     _MATCH_ORDER,
     _MATCH_ORDER_ROMAN_PAREN,
     _P_MULTI_LEVEL,
@@ -638,3 +639,26 @@ def test_fs_base_low_confidence_below_threshold() -> None:
 def test_fs_base_empty_input() -> None:
     fs = compute_fs_base([])
     assert fs.size_pt is None and fs.confidence_high is False
+
+
+# ---------------------------------------------------------------------------
+# strong-body: a numbering label must not read as a sentence break (I2 bug)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("3.1.1 桌面及办公设备运维服务", "桌面及办公设备运维服务"),
+        ("3.1.1桌面及办公设备运维服务", "桌面及办公设备运维服务"),  # no space
+        ("2.4.5 系统安全与容灾", "系统安全与容灾"),
+        ("1. 概述", "概述"),
+        ("第3章 项目背景", "项目背景"),
+        ("（一）建设目标", "建设目标"),
+        ("没有编号的标题", "没有编号的标题"),  # no numbering → no-op
+        ("第二章 \xa0列入条件和管理措施", "列入条件和管理措施"),  # NBSP separator
+        ("第3章　项目背景", "项目背景"),  # full-width space separator
+    ],
+)
+def test_strip_leading_numbering(text: str, expected: str) -> None:
+    assert strip_leading_numbering(text) == expected

@@ -19,6 +19,7 @@
 ```
 lightrag/evaluation/
 ├── eval_rag_quality.py      # Main evaluation script
+├── compare_eval_runs.py     # Paired comparison of exported result files
 ├── sample_dataset.json        # 3 test questions about LightRAG
 ├── sample_documents/          # Matching markdown files for testing
 │   ├── 01_lightrag_overview.md
@@ -29,8 +30,8 @@ lightrag/evaluation/
 │   └── README.md
 ├── __init__.py              # Package init
 ├── results/                 # Output directory
-│   ├── results_YYYYMMDD_HHMMSS.json    # Raw metrics in JSON
-│   └── results_YYYYMMDD_HHMMSS.csv     # Metrics in CSV format
+│   ├── results_YYYYMMDD_HHMMSS_<id>.json    # Raw metrics in JSON
+│   └── results_YYYYMMDD_HHMMSS_<id>.csv     # Metrics in CSV format
 └── README.md                # This file
 ```
 
@@ -110,9 +111,11 @@ Results are saved automatically in `lightrag/evaluation/results/`:
 
 ```
 results/
-├── results_20241023_143022.json     ← Raw metrics in JSON format
-└── results_20241023_143022.csv      ← Metrics in CSV format (for spreadsheets)
+├── results_20241023_143022_9f1c2a7b.json     ← Raw metrics in JSON format
+└── results_20241023_143022_9f1c2a7b.csv      ← Metrics in CSV format (for spreadsheets)
 ```
+
+The two files of one run share a name. Its 8-character suffix is unique per run, so runs that finish in the same second do not overwrite each other.
 
 **Results include:**
 - ✅ Overall RAGAS score
@@ -123,6 +126,46 @@ results/
 A metric that RAGAS could not score for a test case shows as `N/A` in the
 summary table, `null` in the JSON file and `nan` in the CSV file. It is left
 out of that metric's average.
+
+### Compare Two Exported Runs
+
+`compare_eval_runs.py` compares two result JSON files without calling an LLM:
+
+```bash
+python -m lightrag.evaluation.compare_eval_runs baseline.json candidate.json
+```
+
+Cases are matched by `case_id` when every result in both runs carries one.
+Otherwise, runs with unique questions can be matched by exact question, even
+when only one run has IDs. The summary omits answers, ground truth, and retrieved
+content, but when matching by question, question text appears as the case key.
+The summary reports per-case and per-metric paired deltas, the paired
+denominator, unscored `null` metrics, excluded baseline-only and candidate-only
+cases, and success/failure transitions. Mismatched case sets are rejected unless
+`--allow-case-mismatch` is passed.
+
+To fail CI on a regression, configure the allowed drop explicitly:
+
+```bash
+python -m lightrag.evaluation.compare_eval_runs baseline.json candidate.json \
+  --max-decline context_recall=0.05 --max-decline faithfulness=0.05 \
+  --max-new-failures 0 --output comparison.json
+```
+
+The command exits `0` when the comparison passes, `1` when a configured
+threshold is violated, and `2` for unreadable or ambiguous inputs. The JSON
+printed to stdout (and written by `--output`) is the machine-readable summary.
+
+The metric decline is rounded to six decimal places before comparing it to
+the threshold; a decline equal to the threshold passes. `--max-new-failures`
+limits the net increase in failures among paired cases, so a recovered case
+offsets a newly failed case.
+
+If the dataset uses `case_id`, every test case must have a unique, non-blank
+string ID. A missing or `null` ID counts as absent. The evaluator validates IDs
+when loading the dataset and includes them in successful and failed JSON
+results. Keep the same ID for the same logical case across runs, since the
+comparator does not cross-check the question when matching by ID.
 
 
 
@@ -183,7 +226,8 @@ The evaluation framework supports customization through environment variables:
 | Variable | Default | Description |
 | -------- | ------- | ----------- |
 | **LLM Configuration** | | |
-| `EVAL_LLM_MODEL` | `gpt-4o-mini` | LLM model used for RAGAS evaluation |
+| `EVAL_LLM_MODEL` | `gpt-6-luna` | LLM model used for RAGAS evaluation |
+| `EVAL_LLM_REASONING_EFFORT` | `none` for `gpt-6-luna`, not sent otherwise | `reasoning_effort` sent to the evaluation LLM (see the note below) |
 | `EVAL_LLM_BINDING_API_KEY` | falls back to `OPENAI_API_KEY` | API key for LLM evaluation |
 | `EVAL_LLM_BINDING_HOST` | (optional) | Custom OpenAI-compatible endpoint URL for LLM |
 | **Embedding Configuration** | | |
@@ -191,10 +235,16 @@ The evaluation framework supports customization through environment variables:
 | `EVAL_EMBEDDING_BINDING_API_KEY` | falls back to `EVAL_LLM_BINDING_API_KEY` → `OPENAI_API_KEY` | API key for embeddings |
 | `EVAL_EMBEDDING_BINDING_HOST` | falls back to `EVAL_LLM_BINDING_HOST` | Custom OpenAI-compatible endpoint URL for embeddings |
 | **Performance Tuning** | | |
-| `EVAL_MAX_CONCURRENT` | 2 | Number of concurrent test case evaluations (1=serial) |
+| `EVAL_MAX_CONCURRENT` | 2 | Number of concurrent test case evaluations (1=serial; must be at least 1, the run refuses to start otherwise) |
 | `EVAL_QUERY_TOP_K` | 10 | Number of documents to retrieve per query |
 | `EVAL_LLM_MAX_RETRIES` | 5 | Maximum LLM request retries |
 | `EVAL_LLM_TIMEOUT` | 180 | LLM request timeout in seconds |
+
+RAGAS sets the judge's temperature to 0.01. OpenAI reasoning models such as `gpt-6-luna` and `gpt-6-sol` reject any temperature other than 1 unless reasoning is disabled, so the default model is sent with `reasoning_effort="none"`. If you pick another reasoning model with `EVAL_LLM_MODEL`, set `EVAL_LLM_REASONING_EFFORT=none` as well. Leave it unset for a model or an OpenAI-compatible server that does not accept `reasoning_effort`.
+
+The default judge used to be `gpt-4o-mini`, which OpenAI shuts down on January 14, 2027. A different judge model produces different scores, so do not compare results from runs that used different judges.
+
+A numeric setting left blank (`KEY=` in `.env` or Compose) uses its default; a value that is not an integer logs a warning and uses the default.
 
 ### Usage Examples
 
@@ -208,7 +258,8 @@ Both LLM and embeddings use OpenAI's official API with default models.
 **Example 2: Custom Models on OpenAI**
 ```bash
 export OPENAI_API_KEY=sk-xxx
-export EVAL_LLM_MODEL=gpt-4o-mini
+export EVAL_LLM_MODEL=gpt-6-sol
+export EVAL_LLM_REASONING_EFFORT=none
 export EVAL_EMBEDDING_MODEL=text-embedding-3-large
 python lightrag/evaluation/eval_rag_quality.py
 ```
@@ -228,7 +279,7 @@ Embeddings automatically inherit LLM endpoint configuration.
 ```bash
 # Use OpenAI for LLM (high quality)
 export EVAL_LLM_BINDING_API_KEY=sk-openai-key
-export EVAL_LLM_MODEL=gpt-4o-mini
+export EVAL_LLM_MODEL=gpt-6-luna
 # No EVAL_LLM_BINDING_HOST means use OpenAI official API
 
 # Use local vLLM for embeddings (cost-effective)
@@ -281,8 +332,8 @@ The evaluation framework includes built-in concurrency control to prevent API ra
 
 **Default Configuration (Conservative):**
 ```bash
-EVAL_MAX_CONCURRENT=2    # Serial evaluation (one test at a time)
-EVAL_QUERY_TOP_K=10      # OP_K query parameter of LightRAG
+EVAL_MAX_CONCURRENT=2    # Two test cases at a time (1 = serial)
+EVAL_QUERY_TOP_K=10      # top_k query parameter of LightRAG
 EVAL_LLM_MAX_RETRIES=5   # Retry failed requests 5 times
 EVAL_LLM_TIMEOUT=180     # 3-minute timeout per request
 ```
@@ -329,7 +380,7 @@ per-document coverage from the grouped references:
     {
       "question": "Which two components are required?",
       "ground_truth": "The two components are ...",
-      "expected_sources": ["docs/A.md", "docs/B.md"],
+      "expected_sources": ["A.md", "B.md"],
       "source_judgments_exhaustive": true
     }
   ]
@@ -342,17 +393,22 @@ per-document coverage from the grouped references:
   retrieved.
 - `document_precision` is reported only when `source_judgments_exhaustive` is
   true, because it is meaningful only when the expected list names every
-  relevant document.
+  relevant document. If no document was retrieved, precision is `null` and
+  excluded from the average.
 - A missing `expected_sources` field means no judgment: the case keeps its
   legacy output and contributes nothing to coverage averages. An explicitly
   empty list means no document is required; recall is `null` (undefined) and
   `all_required_documents_hit` is true.
-- Relative and absolute paths are compared after separator/`.` normalization.
-  The check uses only the supplied judgments and never infers relevance from
-  filenames or asks an LLM to label documents.
+- Use the exact case-sensitive `file_path` returned by the API (usually a
+  basename). Backslashes and forward slashes are treated as equivalent
+  separators; no other path components change. References without a
+  `file_path` are ignored. The check does not infer relevance from filenames
+  or ask an LLM to label documents.
+- When present, `expected_sources` must be a list of non-empty strings.
+  A case whose RAGAS evaluation fails has no coverage block.
 
 Coverage fields are written to the JSON results; the CSV gets the three
-coverage columns only when at least one case has judgments.
+coverage columns only when at least one result has coverage.
 
 ---
 

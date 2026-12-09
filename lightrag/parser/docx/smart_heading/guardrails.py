@@ -36,7 +36,7 @@ from .style_key import (
     EN_NUM,
     MULTI_LEVEL_NUM,
     NumberingClassification,
-    classify_numbering,
+    strip_leading_numbering,
 )
 
 # Sentence-terminal characters (P4): CJK terminators plus both semicolons.
@@ -169,26 +169,29 @@ def truncate_to_heading_length(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _strip_leading_numbering(text: str) -> str:
-    """Text with a leading numbering label removed ("3.1.1 X" → "X").
+#: A typed Hangul letter label (가. / ㄱ.), the third level of the Korean
+#: outline 1. > 가. > 1) > 가). ``classify_numbering`` has no pattern for it,
+#: so :func:`strip_leading_numbering` leaves it in the prose, where its dot
+#: reads as a sentence end: the English pipeline, which Korean text is routed
+#: to, splits 나. / 다. / 마. off as a sentence of their own.
+_HANGUL_LETTER_LABEL_RE = re.compile(
+    r"^(?:[가나다라마바사아자차카타파하]|[ㄱ-ㅎ])\.\s*"
+)
 
-    A numbering label is structural, not prose. Fed to spaCy its dots
-    mis-segment a numbered heading into pseudo-sentences ("3.1.1 桌面…" →
-    "3.1." | "1 桌面…"), so a legitimate numbered heading falsely reads as ≥2
-    sentences. Reuses the numbering machinery (:func:`classify_numbering`) as
-    the single source of what the label is; a no-op when there is none.
-    """
-    cls = classify_numbering(text)
-    if cls is None or not cls.label_text:
-        return text
-    head = text.lstrip()
-    if head.startswith(cls.label_text):
-        # Drop the label plus its trailing separator run (". 、:）" etc.).
-        # \s (not a literal-space whitelist) so NBSP/full-width spaces go too —
-        # a leading \xa0 survives into the prose otherwise, and zh spaCy counts
-        # it as its own "sentence", falsely demoting headings such as 第二章.
-        return re.sub(r"^[\s、.。:：)）]+", "", head[len(cls.label_text) :])
-    return text
+
+def _sentence_prose(stripped: str) -> str:
+    """``stripped`` without its leading numbering label, for the sentence
+    checks: the label :func:`strip_leading_numbering` reads, or else a typed
+    Hangul letter label."""
+    prose = strip_leading_numbering(stripped)
+    if prose == stripped:
+        prose = _HANGUL_LETTER_LABEL_RE.sub("", stripped, count=1)
+    return prose
+
+
+#: A leading number followed by a Hangul word ("4 성능 요구 사항", "3.2 처리
+#: 현황"). A Latin unit after the number ("100 kg 하중 제한") is not this shape.
+_NUMBER_THEN_HANGUL_RE = re.compile(r"^\s*\d+(?:\.\d+)*\.?\s*[가-힣]")
 
 
 def has_explicit_internal_sentence_boundary(text: str) -> bool:
@@ -200,7 +203,7 @@ def has_explicit_internal_sentence_boundary(text: str) -> bool:
     when later alphanumeric/CJK content exists. Quotes, brackets, whitespace,
     and punctuation may sit between the terminator and that later content.
     """
-    prose = _strip_leading_numbering(text.strip())
+    prose = _sentence_prose(text.strip())
     for pos, char in enumerate(prose):
         if char not in _INTERNAL_SENTENCE_END_CHARS:
             continue
@@ -269,7 +272,7 @@ def strong_body_reason(text: str) -> str | None:
     # Known tradeoff: punctuation-less multi-clause prose (e.g. a lead-in ending
     # in “：”) also loses the verdict; accepted as body-vs-heading rarely hinges
     # on it and length / sentence-end rules still cover genuine long prose.
-    prose = _strip_leading_numbering(stripped)
+    prose = _sentence_prose(stripped)
     if (
         prose
         and nlp.sentence_count(prose) >= 2
@@ -354,6 +357,16 @@ def numbering_homophone_reason(
             return "homophone_dot_date"
 
     label = nlp.leading_entity_label(text)
+    # A QUANTITY reads the word after the number as a unit, and a Hangul word
+    # is one the English pipeline, which Korean is routed to, cannot read: it
+    # tags about one in eight "N <Hangul noun>" headings this way (of the
+    # siblings 1 / 2 / 3 / 4 / 5 단계 사업, only 3 and 4), and a veto on part
+    # of a series mislevels the rest. Such a label is treated as no label, so
+    # the line is judged exactly as its untagged siblings are: every check
+    # below still runs. The labels judged from the number itself (DATE for
+    # 2026 추진 계획, PERCENT) are kept.
+    if label == "QUANTITY" and _NUMBER_THEN_HANGUL_RE.match(text):
+        label = None
     if label in nlp.HOMOPHONE_ENTITY_LABELS:
         # spaCy mislabels EnNum dot-ordinals ("4. 制定实施方案"→DATE,
         # "1. 建立…制度"→PERCENT) as homophone number-phrases, revoking a real
@@ -407,12 +420,23 @@ def numbering_homophone_reason(
 _CAPTION_OPEN_BRACKETS = ("<", "[", "＜", "［", "〈", "【")
 
 
+#: The number after a caption prefix: Arabic or CJK digits (图1 / 표 2-1), or a
+#: Roman numeral, which Korean reports number chapters with (<표 Ⅲ-2>, Unicode
+#: Ⅰ–Ⅻ) and IEEE-style papers number tables with (TABLE II, ASCII I/V/X). An
+#: ASCII numeral must not run into a word or identifier (Table Index, Table
+#: X-ray results, Table I/O interfaces, Table I2C bus).
+_CAPTION_NUMBER = re.compile(
+    r"^(?:[0-9０-９一二三四五六七八九十]+|[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩⅪⅫ]+"
+    r"|[IVX]+(?![A-Za-z0-9_/]|[-.–][A-Za-z]))([-.–][0-9]+)*"
+)
+
+
 def caption_prefix_reason(text: str) -> str | None:
     """Figure/table/equation captions are never headings (P3).
 
-    Requires prefix + a numbering shape (图1 / 表 2-1 / Figure 3 / Fig. 4(a))
-    so a heading that merely starts with the word (图书管理系统) survives. The
-    label may sit in a bracket (<표 1> / [그림 1]).
+    Requires prefix + a numbering shape (图1 / 表 2-1 / Figure 3 / Fig. 4(a) /
+    표 Ⅲ-2 / TABLE II) so a heading that merely starts with the word
+    (图书管理系统) survives. The label may sit in a bracket (<표 1> / [그림 1]).
     """
     stripped = text.lstrip()
     if stripped.startswith(_CAPTION_OPEN_BRACKETS):
@@ -427,7 +451,7 @@ def caption_prefix_reason(text: str) -> str | None:
         if not lowered.startswith(prefix.lower()):
             continue
         after = stripped[len(prefix) :].lstrip()
-        if re.match(r"^[0-9０-９一二三四五六七八九十]+([-.–][0-9]+)*", after):
+        if _CAPTION_NUMBER.match(after):
             return "caption_prefix"
     return None
 
@@ -518,21 +542,34 @@ def imprint_closer_reason(text: str) -> str | None:
 
 
 #: A whole-line 成文日期 (document date): CJK-numeral (二○○九年七月六日),
-#: Arabic (2009年7月6日), or separator-style (2026.7.31 / 2026/7/31 /
-#: 2026-7-31; the separator must be consistent within one date). Zero is
-#: written 〇 / ○ (circle) / 零 in practice.
+#: Arabic (2009年7月6日), separator-style (2026.7.31 / 2026/7/31 /
+#: 2026-7-31; the separator must be consistent within one date), or Korean
+#: (2026년 12월 8일 / 2026. 12. 8., optionally followed by the weekday).
+#: Zero is written 〇 / ○ (circle) / 零 in practice.
 _CN_DATE_DIGIT = "〇○零一二三四五六七八九十两廿"
 _DOCUMENT_DATE_CN = re.compile(
     rf"^[{_CN_DATE_DIGIT}]{{2,4}}年[{_CN_DATE_DIGIT}]{{1,3}}月[{_CN_DATE_DIGIT}]{{1,3}}日$"
 )
 _DOCUMENT_DATE_AR = re.compile(r"^\d{2,4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日$")
 _DOCUMENT_DATE_SEP = re.compile(r"^\d{4}([./\-])\d{1,2}\1\d{1,2}$")
+#: Korean dates: 2026년 12월 8일, and the dotted form Korean official
+#: documents write (행정업무의 운영 및 혁신에 관한 규정 시행규칙 제2조):
+#: 2026. 12. 8. with a space after each dot and a dot after the day. Either
+#: may end with the weekday, (화) or 화요일, as Korean date lines often do.
+_KO_WEEKDAY = r"(?:\s*\([월화수목금토일]\)|\s*[월화수목금토일]요일)?"
+_DOCUMENT_DATE_KO = re.compile(
+    rf"^\d{{4}}\s*년\s*\d{{1,2}}\s*월\s*\d{{1,2}}\s*일{_KO_WEEKDAY}$"
+)
+_DOCUMENT_DATE_KO_DOTTED = re.compile(
+    rf"^\d{{4}}\.\s*\d{{1,2}}\.\s*\d{{1,2}}\.?{_KO_WEEKDAY}$"
+)
 
 
 def is_document_date(text: str) -> bool:
     """True when the WHOLE line is a 成文日期 (a bare document date), e.g.
-    ``二○○九年七月六日``, ``2009年7月6日``, ``2026.7.31``, ``2026/7/31`` or
-    ``2026-7-31``.
+    ``二○○九年七月六日``, ``2009年7月6日``, ``2026.7.31``, ``2026/7/31``,
+    ``2026-7-31``, or Korean ``2026년 12월 8일`` / ``2026. 12. 8.`` (also with
+    the weekday: ``2026. 12. 8.(화)``).
 
     A line that merely CONTAINS a date (第十六条…自2009年7月1日起施行。) is NOT a
     document date — the ``^…$`` anchors demand the date be the entire line.
@@ -546,6 +583,8 @@ def is_document_date(text: str) -> bool:
         _DOCUMENT_DATE_CN.match(s)
         or _DOCUMENT_DATE_AR.match(s)
         or _DOCUMENT_DATE_SEP.match(s)
+        or _DOCUMENT_DATE_KO.match(s)
+        or _DOCUMENT_DATE_KO_DOTTED.match(s)
     )
 
 
@@ -588,6 +627,54 @@ def is_visually_centered(rec: Any) -> bool:
     return rec.leading_pad_em < CENTER_MAX_LEADING_PAD_EM
 
 
+def _without_placeholders(text: str) -> str:
+    """``text`` with every drawing / equation placeholder removed.
+
+    The placeholders are the markup the body extractor writes into paragraph
+    text: ``<drawing id=… />`` (a tag of exactly that name, so it ends at its
+    first ``>``, which ``/`` must precede) and ``<equation>latex</equation>``. An opening literal
+    that is not closed that way is ordinary text and stays. One left-to-right
+    pass with ``str.find``, so the cost stays linear in the paragraph length
+    whatever the text holds.
+    """
+    if "<" not in text:
+        return text
+    drawing = text.find("<drawing")
+    equation = text.find("<equation>")
+    kept: list[str] = []
+    pos = 0
+    while drawing >= 0 or equation >= 0:
+        if equation < 0 or 0 <= drawing < equation:
+            after = text[drawing + len("<drawing") : drawing + len("<drawing") + 1]
+            if after.isalnum() or after == "_":
+                # <drawings/> / <drawingML/>: another name, typed by the author
+                drawing = text.find("<drawing", drawing + 1)
+                continue
+            start, end = drawing, text.find(">", drawing)
+            if end < 0:
+                drawing = -1
+                continue
+            if text[end - 1] != "/":
+                # every "<drawing" before this ">" ends at it too
+                drawing = text.find("<drawing", end)
+                continue
+            end += 1
+        else:
+            start, end = equation, text.find("</equation>", equation)
+            if end < 0:
+                equation = -1
+                continue
+            end += len("</equation>")
+        kept.append(text[pos:start])
+        pos = end
+        if 0 <= drawing < pos:
+            drawing = text.find("<drawing", pos)
+        if 0 <= equation < pos:
+            equation = text.find("<equation>", pos)
+    kept.append(text[pos:])
+    return "".join(kept)
+
+
 def is_symbolic_line(text: str) -> bool:
     """True when the line carries no letter at all — page numbers (``- 1 -``),
     separators (``***`` / ``——``), bare figures. Positive detection: look for
@@ -595,8 +682,12 @@ def is_symbolic_line(text: str) -> bool:
     of stripping a punctuation set, so full-width symbols can never slip
     through an incomplete list. Used by the solo centered-heading channel —
     a centered decoration line must never read as a heading.
+
+    Drawing and equation placeholders are not the line's text: their
+    attribute names and LaTeX hold letters, and a numbered display formula
+    (``<equation>…</equation>\t（3）``) is as letter-free as its number.
     """
-    return not any(ch.isalpha() for ch in text)
+    return not any(ch.isalpha() for ch in _without_placeholders(text))
 
 
 # ---------------------------------------------------------------------------
@@ -617,9 +708,11 @@ _TOC_DOT_CHARS = frozenset(".·")
 _TOC_LEADER_LINE_MAX_CHARS = 512
 
 # --- TOC third channel: a plain (leaderless) numbered run under a 目次 title ---
-# A standalone 目次 / 目录 / (Table of) Contents line anchors the channel.
+# A standalone 目次 / 目录 / 목차 / 차례 / (Table of) Contents line anchors the
+# channel.
 _TOC_TITLE_RE = re.compile(
-    r"^\s*(?:目\s*次|目\s*录|(?:table\s+of\s+)?contents)\s*$", re.IGNORECASE
+    r"^\s*(?:目\s*次|目\s*录|목\s*차|차\s*례|(?:table\s+of\s+)?contents)\s*$",
+    re.IGNORECASE,
 )
 # Trailing page number after ≥1 space/tab/ideographic-space, stripped before the
 # duplicate-line comparison (a TOC entry "1 范围　3" matches body "1 范围").
@@ -701,12 +794,12 @@ def _detect_plain_numbered_toc(
     records: Sequence[Any], min_lines: int
 ) -> tuple[set[int], list[dict]]:
     """Third TOC channel: a leaderless run of short numbered lines under a
-    standalone 目次 / 目录 / (Table of) Contents title, confirmed by every line
-    having a duplicate later in the body (a GB/T-style TOC typed as plain text
-    with no dot leaders). See the four safety constraints below — this channel
-    deletes real content (``toc_indices`` is the I1 whitelist), so it errs
-    toward false negatives (a short/unusual TOC is left as candidates, which
-    CB1 handles) rather than deleting body.
+    standalone 目次 / 目录 / 목차 / 차례 / (Table of) Contents title, confirmed
+    by every line having a duplicate later in the body (a GB/T-style TOC typed
+    as plain text with no dot leaders). See the four safety constraints below —
+    this channel deletes real content (``toc_indices`` is the I1 whitelist), so
+    it errs toward false negatives (a short/unusual TOC is left as candidates,
+    which CB1 handles) rather than deleting body.
     """
     # Line-level inverted index: canon(line).casefold() -> record indices where
     # it appears. Line-level (not paragraph-level) so soft-broken TOCs match,
@@ -824,8 +917,8 @@ def detect_toc_records(records: Sequence[Any]) -> tuple[set[int], list[dict]]:
        paragraph, so a TOC typed as a single multi-line paragraph is caught
        too. An isolated single line is never evidence.
     3. Plain numbered run: a leaderless run of short numbered lines under a
-       目次 / 目录 / (Table of) Contents title, every line duplicated later in
-       the body (see :func:`_detect_plain_numbered_toc`).
+       目次 / 目录 / 목차 / 차례 / (Table of) Contents title, every line
+       duplicated later in the body (see :func:`_detect_plain_numbered_toc`).
 
     Detection only — the ``smart_toc_removed_paragraphs`` warning is a
     content claim, so the caller records it once the smart output (which

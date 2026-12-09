@@ -1299,14 +1299,30 @@ def test_smart_heading_view_swaps_shadow_labels_and_restore_puts_them_back(
             ["j. 세부", "i. 세부 현황"],
             id="one-list-level",
         ),
+        # 가) is a series of its own, beside the dotted one.
+        pytest.param(
+            [("가) 세부", "가)", "a)", "ganada", ("10", 2))],
+            ["a) 세부", "i. 세부 현황"],
+            id="paren-series",
+        ),
+        # A Latin a) blocks the single-paren letters only.
+        pytest.param(
+            [
+                ("a) 기타", "", None, "lowerLetter", None),
+                ("나) 세부", "나)", "b)", "ganada", ("10", 2)),
+            ],
+            ["a) 기타", "나) 세부", "i. 세부 현황"],
+            id="latin-paren-series",
+        ),
     ],
 )
 def test_smart_heading_view_takes_letter_shadows_from_one_source(
     beside, expected, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Every letter shadow reads as EnAlpha, one series: the view takes them
-    only when they all come from one list level and no other label reads as
-    EnAlpha; otherwise the Hangul labels stay as they are."""
+    """A letter shadow reads as a. / a) / (a), one series per form: the view
+    takes a series' shadows only when they all come from one list level and
+    no other label reads in that series; otherwise its Hangul labels stay as
+    they are."""
     from lightrag.parser.docx.parse_document import (
         ParagraphRecord,
         _smart_heading_view,
@@ -1331,3 +1347,237 @@ def test_smart_heading_view_takes_letter_shadows_from_one_source(
         ]
     ]
     assert [rec.text for rec in _smart_heading_view(records)] == expected
+
+
+# Lists L (paragraphs 0-4) and M (5-6): 1 -> 0, 3 -> 2, 4 -> 2, 6 -> 5.
+_LIST_LEVELS = [
+    ("L", 0),
+    ("L", 1),
+    ("L", 0),
+    ("L", 1),
+    ("L", 1),
+    ("M", 0),
+    ("M", 2),
+    None,
+    ("M", 1),  # no sibling: 6 is deeper
+    ("M", 2),
+    ("N", 0),
+    ("N", 1),
+    ("N", 2),
+    ("N", 1),
+]
+# Plain: the parents of 1 and 3 right, roots 0 and 2 level, 3 and 4 not.
+_PLAIN = {0: 1, 1: 2, 2: 1, 3: 2, 4: 3, 5: 1, 6: 1}
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("compound", "plain", "wins"),
+    [
+        # 8 shares a level with 6 only in the plain run, which is no
+        # relation: 8 has no earlier sibling in list M.
+        pytest.param(
+            {0: 1, 1: 2, 2: 1, 3: 2, 4: 2, 5: 1, 6: 2, 8: 3},
+            {**_PLAIN, 8: 1},
+            True,
+            id="more-right",
+        ),
+        pytest.param(_PLAIN, _PLAIN, False, id="tie"),
+        # Right on 3, 4 and 6, but 1 loses the parent the plain run gave it.
+        pytest.param(
+            {0: 1, 1: 1, 2: 1, 3: 2, 4: 2, 5: 1, 6: 2},
+            _PLAIN,
+            False,
+            id="breaks-a-right-parent",
+        ),
+        # Every list parent right, but the unnumbered heading 7 is lost.
+        pytest.param(
+            {0: 1, 1: 2, 2: 1, 3: 2, 4: 2, 5: 1, 6: 2},
+            {**_PLAIN, 7: 1},
+            False,
+            id="drops-a-heading",
+        ),
+        # More parents right, but the list's roots 0 and 2 lose the equal
+        # level the plain run gave them.
+        pytest.param(
+            {0: 2, 1: 3, 2: 1, 3: 2, 4: 2, 5: 1, 6: 2},
+            _PLAIN,
+            False,
+            id="breaks-a-right-sibling",
+        ),
+        # As more-right, but heading 7, in no list, moves under 6.
+        pytest.param(
+            {0: 1, 1: 2, 2: 1, 3: 2, 4: 2, 5: 1, 6: 2, 7: 3, 8: 3},
+            {**_PLAIN, 7: 1, 8: 1},
+            False,
+            id="moves-a-heading-outside-lists",
+        ),
+        # As more-right, but the root 5 of list M, which the plain run put
+        # under 2 of list L, loses that parent.
+        pytest.param(
+            {0: 1, 1: 2, 2: 1, 3: 2, 4: 2, 5: 1, 6: 2, 8: 3},
+            {**_PLAIN, 5: 2, 8: 1},
+            False,
+            id="moves-a-list-root",
+        ),
+        # The root 2 of list L, which the plain run wrongly nests under 1
+        # of its own list, may move: its sibling 0 judges it.
+        pytest.param(
+            {0: 1, 1: 2, 2: 1, 3: 2, 4: 2, 5: 1, 6: 2, 8: 3},
+            {**_PLAIN, 2: 3, 8: 1},
+            True,
+            id="moves-a-root-out-of-its-own-list",
+        ),
+        # 6's list parent 5 is body text, so no list relation judges 6;
+        # it loses the parent 4 the plain run gave it.
+        pytest.param(
+            {0: 1, 1: 2, 2: 1, 3: 2, 4: 2, 6: 1, 8: 1},
+            {0: 1, 1: 2, 2: 1, 3: 2, 4: 3, 6: 4, 8: 1},
+            False,
+            id="moves-a-child-of-a-body-item",
+        ),
+        # 9's list parent 8 is body text; the plain run put 9 under 5, its
+        # ancestor in list M, which is right and must be kept.
+        pytest.param(
+            {0: 1, 1: 2, 2: 1, 3: 2, 4: 2, 5: 1, 6: 2, 9: 1},
+            {0: 1, 1: 2, 2: 1, 3: 2, 4: 3, 5: 1, 6: 2, 9: 2},
+            False,
+            id="moves-a-heading-off-its-list-ancestor",
+        ),
+        # 9's list parent 8 is body text in the plain run; the compound run
+        # reads 8 as a heading and nests 9 under it, as list M says.
+        pytest.param(
+            {0: 1, 1: 2, 2: 1, 3: 2, 4: 2, 5: 1, 6: 2, 8: 2, 9: 3},
+            {0: 1, 1: 2, 2: 1, 3: 2, 4: 3, 5: 1, 6: 2, 9: 2},
+            True,
+            id="nests-a-heading-under-its-new-list-parent",
+        ),
+        # Siblings 11 and 13 of list N share a level but not a parent: 13
+        # lands under 12, the child of 11.
+        pytest.param(
+            {10: 1, 11: 2, 12: 1, 13: 2},
+            {10: 2, 11: 2, 12: 2, 13: 2},
+            False,
+            id="splits-siblings-across-parents",
+        ),
+        # As more-right, but 12 loses 10, its list ancestor above its list
+        # parent 11, which no run makes its parent.
+        pytest.param(
+            {0: 1, 1: 2, 2: 1, 3: 2, 4: 2, 5: 1, 6: 2, 8: 3, 10: 1, 11: 3, 12: 1},
+            {**_PLAIN, 8: 1, 10: 1, 11: 3, 12: 2},
+            False,
+            id="drops-a-list-ancestor",
+        ),
+        # Adds headings 3 and 4: one sibling kept, two parents broken.
+        pytest.param(
+            {0: 1, 1: 2, 2: 1, 3: 1, 4: 1, 5: 1},
+            {0: 1, 1: 2, 2: 1, 5: 1},
+            False,
+            id="adds-wrong-relations",
+        ),
+        pytest.param(None, _PLAIN, False, id="no-compound-result"),
+    ],
+)
+def test_compound_reading_wins_only_by_the_documents_lists(
+    compound, plain, wins
+) -> None:
+    """The compound reading is kept only when, judged by each heading's
+    parent, ancestors and sibling in its own list, it scores strictly higher and
+    breaks nothing the plain reading got right, and it keeps every
+    heading, each its list names no heading parent for under the plain
+    reading's parent unless that parent is in its own list but no ancestor
+    in it."""
+    from types import SimpleNamespace
+
+    from lightrag.parser.docx.parse_document import (
+        ParagraphRecord,
+        _compound_reading_wins,
+    )
+    from lightrag.parser.docx.smart_heading.heading_flow import HeadingDecision
+
+    def result(levels):
+        if levels is None:
+            return None
+        return SimpleNamespace(
+            decisions={
+                i: HeadingDecision(record_index=i, text="", is_heading=True, level=lv)
+                for i, lv in levels.items()
+            }
+        )
+
+    records = [
+        ParagraphRecord(kind="para", text=f"p{i}", list_level=level)
+        for i, level in enumerate(_LIST_LEVELS)
+    ]
+    assert _compound_reading_wins(records, result(compound), result(plain)) is wins
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize("outcome", ["compound", "plain", "too-short"])
+def test_run_smart_heading_runs_both_readings_with_one_judge(
+    outcome, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A document with compound shadows is read both ways, plain first; a
+    prompt both runs send reaches the LLM once, and only the kept run's
+    result, records and warnings come back. A document the plain reading
+    finds too short, or one without compound shadows, runs once."""
+    from types import SimpleNamespace
+
+    from lightrag.parser.docx import parse_document as pd
+    from lightrag.parser.docx.smart_heading import heading_flow, nlp
+
+    # The numbering veto consults spaCy twice; neither answer vetoes here.
+    monkeypatch.setattr(nlp, "leading_entity_label", lambda _text: None)
+    monkeypatch.setattr(nlp, "token_following_leading_number", lambda _text: None)
+    compound_wins = outcome == "compound"
+    monkeypatch.setattr(pd, "_compound_reading_wins", lambda *_: compound_wins)
+    runs: list[str] = []
+
+    def fake_run(view, *, llm_judge, warnings):
+        reading = "compound" if view[-1].text.startswith("1.1") else "plain"
+        runs.append(reading)
+        warnings[reading] = 1
+        if outcome == "too-short":
+            return None
+        llm_judge("title window", system_prompt="judge")
+        llm_judge(view[-1].text, system_prompt="judge")
+        return SimpleNamespace(reading=reading)
+
+    monkeypatch.setattr(heading_flow, "run_smart_heading", fake_run)
+    prompts: list[str] = []
+
+    def llm(prompt, *, system_prompt=None):
+        prompts.append(prompt)
+        return "{}"
+
+    records = [
+        pd.ParagraphRecord(
+            kind="para", text="1. 배경", label="1.", list_level=("7", 0)
+        ),
+        pd.ParagraphRecord(
+            kind="para",
+            text="1.가 현황",
+            label="1.가",
+            shadow_label="1.1",
+            list_level=("7", 1),
+            compound_shadow=True,
+        ),
+    ]
+    warnings: dict = {}
+    result, read = pd._run_smart_heading(records, llm, warnings)
+
+    assert read[1].shadow_label == ("1.1" if compound_wins else None)
+    assert read[0] is records[0]
+    if outcome == "too-short":
+        assert (runs, prompts, result, warnings) == (["plain"], [], None, {"plain": 1})
+        return
+    kept = "compound" if compound_wins else "plain"
+    assert runs == ["plain", "compound"]
+    assert sorted(prompts) == ["1.1 현황", "1.가 현황", "title window"]
+    assert result.reading == kept
+    assert warnings == {kept: 1}
+
+    runs.clear()
+    plain_only = [records[0]]
+    pd._run_smart_heading(plain_only, llm, {})
+    assert runs == ["plain"]

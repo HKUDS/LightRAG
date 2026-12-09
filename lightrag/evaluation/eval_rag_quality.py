@@ -27,8 +27,9 @@ Usage:
     python lightrag/evaluation/eval_rag_quality.py --help
 
 Results are saved to: lightrag/evaluation/results/
-    - results_YYYYMMDD_HHMMSS.csv   (CSV export for analysis)
-    - results_YYYYMMDD_HHMMSS.json  (Full results with details)
+    - results_YYYYMMDD_HHMMSS_<8 hex>.csv   (CSV export for analysis)
+    - results_YYYYMMDD_HHMMSS_<8 hex>.json  (Full results with details)
+    Both files of one run share the same name; the suffix keeps runs apart.
 
 Technical Notes:
     - Uses stable RAGAS API (LangchainLLMWrapper) for maximum compatibility
@@ -43,9 +44,9 @@ import csv
 import json
 import math
 import os
-import posixpath
 import sys
 import time
+import uuid
 import warnings
 from datetime import datetime
 from pathlib import Path
@@ -53,7 +54,7 @@ from typing import Any, Dict, List
 
 import httpx
 from dotenv import load_dotenv
-from lightrag.utils import logger
+from lightrag.utils import get_env_value, logger
 
 # Suppress LangchainLLMWrapper deprecation warning
 # We use LangchainLLMWrapper for stability and compatibility with all RAGAS versions
@@ -72,6 +73,13 @@ warnings.filterwarnings(
     category=UserWarning,
 )
 
+# Default RAGAS judge model on OpenAI's API. RAGAS sets the judge's temperature
+# to 0.01, which gpt-6-luna accepts only with reasoning disabled, so the default
+# model is sent with reasoning_effort="none" unless EVAL_LLM_REASONING_EFFORT
+# names another effort.
+DEFAULT_EVAL_LLM_MODEL = "gpt-6-luna"
+DEFAULT_EVAL_LLM_REASONING_EFFORT = "none"
+
 # Add parent directory to path
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
@@ -86,11 +94,11 @@ load_dotenv(dotenv_path=".env", override=False)
 _RAGAS_IMPORT_ERROR: ImportError | None = None
 try:
     from datasets import Dataset
-    from ragas import evaluate
+    from ragas import aevaluate
 
     # ragas 0.4 deprecates these top-level exports in favour of
     # ragas.metrics.collections, but the collections metrics are not accepted
-    # by ragas.evaluate() and reject LangchainLLMWrapper, so they are not a
+    # by ragas.aevaluate() and reject LangchainLLMWrapper, so they are not a
     # drop-in replacement. Silence only this import's notice, scoped locally.
     with warnings.catch_warnings():
         warnings.filterwarnings(
@@ -114,7 +122,7 @@ except ImportError as exc:
     RAGAS_AVAILABLE = False
     _RAGAS_IMPORT_ERROR = exc
     Dataset = None
-    evaluate = None
+    aevaluate = None
     LangchainLLMWrapper = None
 
 
@@ -144,33 +152,8 @@ def _nan_to_null(value: Any) -> Any:
 
 
 def _normalize_source_key(value: Any) -> str:
-    """Return a stable document key for a reference file path.
-
-    Reference paths may be absolute on one side and relative on the other,
-    and Windows clients may send backslashes. Normalization only makes those
-    spellings comparable; it never infers that a document is relevant.
-    """
-    if not isinstance(value, str):
-        return ""
-    normalized = value.strip().replace("\\", "/")
-    if not normalized:
-        return ""
-    normalized = posixpath.normpath(normalized)
-    if normalized in ("", "."):
-        return ""
-    return normalized.lstrip("/")
-
-
-def _source_key_matches(expected: str, actual: str) -> bool:
-    """Return True when ``actual`` names the expected source document.
-
-    An expected key that is a path suffix of the reference (a relative path
-    against an absolute one) matches on a component boundary, so a sibling
-    with a similar name does not.
-    """
-    if not expected or not actual:
-        return False
-    return expected == actual or actual.endswith("/" + expected)
+    """Normalize separators without changing the API's case-sensitive key."""
+    return value.replace("\\", "/") if isinstance(value, str) else ""
 
 
 #: Metric names averaged in benchmark stats, shared so the all-failed and
@@ -197,8 +180,10 @@ class RAGEvaluator:
                         If None, will try to read from environment or use default
 
         Environment Variables:
-            EVAL_LLM_MODEL: LLM model for evaluation (default: gpt-4o-mini)
-            EVAL_EMBEDDING_MODEL: Embedding model for evaluation (default: text-embedding-3-small)
+            EVAL_LLM_MODEL: LLM model for evaluation (default: gpt-6-luna)
+            EVAL_LLM_REASONING_EFFORT: reasoning_effort sent to the evaluation LLM
+                (default: "none" for gpt-6-luna, not sent for other models)
+            EVAL_EMBEDDING_MODEL: Embedding model for evaluation (default: text-embedding-3-large)
             EVAL_LLM_BINDING_API_KEY: API key for LLM (fallback to OPENAI_API_KEY)
             EVAL_LLM_BINDING_HOST: Custom endpoint URL for LLM (optional)
             EVAL_EMBEDDING_BINDING_API_KEY: API key for embeddings (fallback: EVAL_LLM_BINDING_API_KEY -> OPENAI_API_KEY)
@@ -218,6 +203,11 @@ class RAGEvaluator:
                 'pip install "lightrag-hku[evaluation]"'
             ) from _RAGAS_IMPORT_ERROR
 
+        if test_dataset_path is None:
+            test_dataset_path = Path(__file__).parent / "sample_dataset.json"
+        self.test_dataset_path = Path(test_dataset_path)
+        self.test_cases = self._load_test_dataset()
+
         # Configure evaluation LLM (for RAGAS scoring)
         eval_llm_api_key = os.getenv("EVAL_LLM_BINDING_API_KEY") or os.getenv(
             "OPENAI_API_KEY"
@@ -229,7 +219,12 @@ class RAGEvaluator:
                 "or ensure OPENAI_API_KEY is set."
             )
 
-        eval_model = os.getenv("EVAL_LLM_MODEL", "gpt-4o-mini")
+        eval_model = os.getenv("EVAL_LLM_MODEL") or DEFAULT_EVAL_LLM_MODEL
+        eval_reasoning_effort = os.getenv("EVAL_LLM_REASONING_EFFORT") or (
+            DEFAULT_EVAL_LLM_REASONING_EFFORT
+            if eval_model == DEFAULT_EVAL_LLM_MODEL
+            else None
+        )
         eval_llm_base_url = os.getenv("EVAL_LLM_BINDING_HOST")
 
         # Configure evaluation embeddings (for RAGAS scoring)
@@ -251,13 +246,16 @@ class RAGEvaluator:
         llm_kwargs = {
             "model": eval_model,
             "api_key": eval_llm_api_key,
-            "max_retries": int(os.getenv("EVAL_LLM_MAX_RETRIES", "5")),
-            "request_timeout": int(os.getenv("EVAL_LLM_TIMEOUT", "180")),
+            "max_retries": get_env_value("EVAL_LLM_MAX_RETRIES", 5, int),
+            "request_timeout": get_env_value("EVAL_LLM_TIMEOUT", 180, int),
         }
         embedding_kwargs = {
             "model": eval_embedding_model,
             "api_key": eval_embedding_api_key,
         }
+
+        if eval_reasoning_effort:
+            llm_kwargs["reasoning_effort"] = eval_reasoning_effort
 
         if eval_llm_base_url:
             llm_kwargs["base_url"] = eval_llm_base_url
@@ -286,22 +284,16 @@ class RAGEvaluator:
             )
             self.eval_llm = base_llm
 
-        if test_dataset_path is None:
-            test_dataset_path = Path(__file__).parent / "sample_dataset.json"
-
         if rag_api_url is None:
             rag_api_url = os.getenv("LIGHTRAG_API_URL", "http://localhost:9621")
 
-        self.test_dataset_path = Path(test_dataset_path)
         self.rag_api_url = rag_api_url.rstrip("/")
         self.results_dir = Path(__file__).parent / "results"
         self.results_dir.mkdir(exist_ok=True)
 
-        # Load test dataset
-        self.test_cases = self._load_test_dataset()
-
         # Store configuration values for display
         self.eval_model = eval_model
+        self.eval_reasoning_effort = eval_reasoning_effort
         self.eval_embedding_model = eval_embedding_model
         self.eval_llm_base_url = eval_llm_base_url
         self.eval_embedding_base_url = eval_embedding_base_url
@@ -315,6 +307,8 @@ class RAGEvaluator:
         """Display all evaluation configuration settings"""
         logger.info("Evaluation Models:")
         logger.info("  • LLM Model:            %s", self.eval_model)
+        if self.eval_reasoning_effort:
+            logger.info("  • Reasoning Effort:     %s", self.eval_reasoning_effort)
         logger.info("  • Embedding Model:      %s", self.eval_embedding_model)
 
         # Display LLM endpoint
@@ -341,7 +335,7 @@ class RAGEvaluator:
             logger.info("  • Embedding Endpoint:   OpenAI Official API")
 
         logger.info("Concurrency & Rate Limiting:")
-        query_top_k = int(os.getenv("EVAL_QUERY_TOP_K", "10"))
+        query_top_k = get_env_value("EVAL_QUERY_TOP_K", 10, int)
         logger.info("  • Query Top-K:          %s Entities/Relations", query_top_k)
         logger.info("  • LLM Max Retries:      %s", self.eval_max_retries)
         logger.info("  • LLM Timeout:          %s seconds", self.eval_timeout)
@@ -352,8 +346,8 @@ class RAGEvaluator:
         logger.info("  • LightRAG API:         %s", self.rag_api_url)
         logger.info("  • Results Directory:    %s", self.results_dir.name)
 
-    def _load_test_dataset(self) -> List[Dict[str, str]]:
-        """Load test cases from JSON file"""
+    def _load_test_dataset(self) -> List[Dict[str, Any]]:
+        """Load test cases and validate comparison IDs and source judgments."""
         if not self.test_dataset_path.exists():
             raise FileNotFoundError(f"Test dataset not found: {self.test_dataset_path}")
 
@@ -361,7 +355,7 @@ class RAGEvaluator:
             data = json.load(f)
 
         test_cases = data.get("test_cases")
-        if not test_cases:
+        if not isinstance(test_cases, list) or not test_cases:
             # An empty or missing (e.g. misspelled) "test_cases" list is a
             # misconfigured dataset: fail here rather than report a run with
             # zero tests as a completed evaluation.
@@ -369,6 +363,43 @@ class RAGEvaluator:
                 f"Test dataset {self.test_dataset_path} has no test cases: "
                 'expected a non-empty "test_cases" list'
             )
+        case_ids: set[str] = set()
+        first_case_without_id = None
+        for index, test_case in enumerate(test_cases, 1):
+            if not isinstance(test_case, dict):
+                raise ValueError(
+                    f"{self.test_dataset_path}: test case {index} is not an object"
+                )
+            if "expected_sources" in test_case:
+                sources = test_case["expected_sources"]
+                if not isinstance(sources, list) or any(
+                    not isinstance(source, str) or not source.strip()
+                    for source in sources
+                ):
+                    raise ValueError(
+                        f"{self.test_dataset_path}: test case {index} expected_sources "
+                        "must be a list of non-empty strings"
+                    )
+            case_id = test_case.get("case_id")
+            if case_id is None:
+                if first_case_without_id is None:
+                    first_case_without_id = index
+                continue
+            if not isinstance(case_id, str) or not case_id.strip():
+                raise ValueError(
+                    f"{self.test_dataset_path}: test case {index} has an empty or non-string case_id"
+                )
+            if case_id in case_ids:
+                raise ValueError(
+                    f"{self.test_dataset_path}: test case {index} has duplicate case_id {case_id!r}"
+                )
+            case_ids.add(case_id)
+        if case_ids and first_case_without_id is not None:
+            raise ValueError(
+                f"{self.test_dataset_path}: mixes case_id and non-case_id test cases "
+                f"(test case {first_case_without_id} has no case_id)"
+            )
+
         return test_cases
 
     async def generate_rag_response(
@@ -384,8 +415,7 @@ class RAGEvaluator:
             client: Shared httpx AsyncClient for connection pooling.
 
         Returns:
-            Dictionary with 'answer' and 'contexts' keys.
-            'contexts' is a list of strings (one per retrieved document).
+            The answer, flattened chunk contexts, and groups of chunks by reference.
 
         Raises:
             Exception: If LightRAG API is unavailable.
@@ -397,7 +427,7 @@ class RAGEvaluator:
                 "include_references": True,
                 "include_chunk_content": True,  # NEW: Request chunk content in references
                 "response_type": "Multiple Paragraphs",
-                "top_k": int(os.getenv("EVAL_QUERY_TOP_K", "10")),
+                "top_k": get_env_value("EVAL_QUERY_TOP_K", 10, int),
             }
 
             # Get API key from environment for authentication
@@ -457,8 +487,6 @@ class RAGEvaluator:
                     {
                         "reference_id": ref.get("reference_id"),
                         "file_path": ref.get("file_path"),
-                        "source": _normalize_source_key(ref.get("file_path"))
-                        or _normalize_source_key(ref.get("reference_id")),
                         "content": chunks,
                     }
                 )
@@ -496,71 +524,39 @@ class RAGEvaluator:
     ) -> Dict[str, Any] | None:
         """Compare retrieved reference documents with explicit judgments.
 
-        A case opts in with ``expected_sources`` (or ``expected_documents``),
-        a list of stable document keys such as reference file paths. A missing
-        key means the case has no judgment and produces no coverage block; an
-        explicitly empty list is a judgment that no document is required.
-        ``source_judgments_exhaustive`` additionally requests precision, which
-        is only meaningful when the expected list names every relevant file.
+        Missing judgments produce no block. An empty judgment requires no documents.
+        Precision is measured only for declared exhaustive judgments.
         """
-        if "expected_sources" in test_case:
-            expected_raw = test_case["expected_sources"]
-        elif "expected_documents" in test_case:
-            expected_raw = test_case["expected_documents"]
-        else:
+        if "expected_sources" not in test_case:
             return None
 
-        if not isinstance(expected_raw, list):
-            raise ValueError(
-                "A test case's expected sources must be a list of document keys"
+        expected_sources = list(
+            dict.fromkeys(
+                _normalize_source_key(key) for key in test_case["expected_sources"]
             )
-
-        expected_sources: List[str] = []
-        for item in expected_raw:
-            key = _normalize_source_key(item)
-            if key and key not in expected_sources:
-                expected_sources.append(key)
-
-        retrieved_sources: List[str] = []
-        for reference in references:
-            key = _normalize_source_key(reference.get("source"))
-            if key and key not in retrieved_sources:
-                retrieved_sources.append(key)
-
-        matched_expected = [
-            expected
-            for expected in expected_sources
-            if any(
-                _source_key_matches(expected, actual) for actual in retrieved_sources
+        )
+        retrieved_sources = list(
+            dict.fromkeys(
+                key
+                for reference in references
+                if (key := _normalize_source_key(reference.get("file_path")))
             )
-        ]
+        )
+        matched_count = len(set(expected_sources).intersection(retrieved_sources))
         coverage: Dict[str, Any] = {
             "expected_sources": expected_sources,
             "retrieved_sources": retrieved_sources,
             # Recall is undefined without required documents, but "all
             # required documents were hit" is vacuously true.
             "document_recall": (
-                len(matched_expected) / len(expected_sources)
-                if expected_sources
-                else None
+                matched_count / len(expected_sources) if expected_sources else None
             ),
-            "all_required_documents_hit": len(matched_expected)
-            == len(expected_sources),
+            "all_required_documents_hit": matched_count == len(expected_sources),
         }
 
         if bool(test_case.get("source_judgments_exhaustive", False)):
-            matched_retrieved = [
-                actual
-                for actual in retrieved_sources
-                if any(
-                    _source_key_matches(expected, actual)
-                    for expected in expected_sources
-                )
-            ]
             coverage["document_precision"] = (
-                len(matched_retrieved) / len(retrieved_sources)
-                if retrieved_sources
-                else 1.0
+                matched_count / len(retrieved_sources) if retrieved_sources else None
             )
 
         return coverage
@@ -585,7 +581,7 @@ class RAGEvaluator:
         precisions = [
             coverage["document_precision"]
             for coverage in coverages
-            if "document_precision" in coverage
+            if coverage.get("document_precision") is not None
         ]
         stats: Dict[str, Any] = {
             "judged_tests": len(coverages),
@@ -611,7 +607,7 @@ class RAGEvaluator:
     async def evaluate_single_case(
         self,
         idx: int,
-        test_case: Dict[str, str],
+        test_case: Dict[str, Any],
         rag_semaphore: asyncio.Semaphore,
         eval_semaphore: asyncio.Semaphore,
         client: httpx.AsyncClient,
@@ -640,6 +636,7 @@ class RAGEvaluator:
         async with rag_semaphore:
             question = test_case["question"]
             ground_truth = test_case["ground_truth"]
+            case_id = test_case.get("case_id")
 
             # Stage 1: Generate RAG response
             try:
@@ -649,7 +646,7 @@ class RAGEvaluator:
             except Exception as e:
                 logger.error("Error generating response for test %s: %s", idx, str(e))
                 progress_counter["completed"] += 1
-                return {
+                result = {
                     "test_number": idx,
                     "question": question,
                     "error": str(e),
@@ -657,6 +654,9 @@ class RAGEvaluator:
                     "ragas_score": 0,
                     "timestamp": datetime.now().isoformat(),
                 }
+                if case_id is not None:
+                    result["case_id"] = case_id
+                return result
 
             # *** CRITICAL FIX: Use actual retrieved contexts, NOT ground_truth ***
             retrieved_contexts = rag_response["contexts"]
@@ -699,7 +699,11 @@ class RAGEvaluator:
                         # Give tqdm time to initialize and claim its screen position
                         await asyncio.sleep(0.05)
 
-                    eval_results = evaluate(
+                    # aevaluate, never the sync evaluate(): called inside a
+                    # running loop, evaluate() patches it with nest_asyncio,
+                    # which breaks anyio cancel scopes on Python 3.14 (every
+                    # metric comes back NaN, or the run spins without end).
+                    eval_results = await aevaluate(
                         dataset=eval_dataset,
                         metrics=[
                             Faithfulness(),
@@ -763,12 +767,14 @@ class RAGEvaluator:
                     # Update progress counter
                     progress_counter["completed"] += 1
 
+                    if case_id is not None:
+                        result["case_id"] = case_id
                     return result
 
                 except Exception as e:
                     logger.error("Error evaluating test %s: %s", idx, str(e))
                     progress_counter["completed"] += 1
-                    return {
+                    result = {
                         "test_number": idx,
                         "question": question,
                         "error": str(e),
@@ -776,6 +782,9 @@ class RAGEvaluator:
                         "ragas_score": 0,
                         "timestamp": datetime.now().isoformat(),
                     }
+                    if case_id is not None:
+                        result["case_id"] = case_id
+                    return result
                 finally:
                     # Force close progress bar to ensure completion
                     if pbar is not None:
@@ -792,7 +801,16 @@ class RAGEvaluator:
             List of evaluation results with metrics
         """
         # Get evaluation concurrency from environment (default to 2 for parallel evaluation)
-        max_async = int(os.getenv("EVAL_MAX_CONCURRENT", "2"))
+        max_async = get_env_value("EVAL_MAX_CONCURRENT", 2, int)
+        if max_async < 1:
+            # The semaphores below are sized from this value: 0 never admits a
+            # test case, so the run would hang without an error, and a negative
+            # value raises one that does not name the setting. Fail fast.
+            raise ValueError(
+                "EVAL_MAX_CONCURRENT must be >= 1 (a non-positive limit lets "
+                "no test case start, so the evaluation would never finish); "
+                f"got {max_async}"
+            )
 
         logger.info("%s", "=" * 70)
         logger.info("🚀 Starting RAGAS Evaluation of LightRAG System")
@@ -851,12 +869,18 @@ class RAGEvaluator:
 
         return list(results)
 
-    def _export_to_csv(self, results: List[Dict[str, Any]]) -> Path:
+    @staticmethod
+    def _new_run_id() -> str:
+        """Timestamp for readability, UUID suffix so two runs cannot collide."""
+        return f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
+
+    def _export_to_csv(self, results: List[Dict[str, Any]], run_id: str) -> Path:
         """
         Export evaluation results to CSV file
 
         Args:
             results: List of evaluation results
+            run_id: The run's id from _new_run_id(), shared with the JSON export
 
         Returns:
             Path to the CSV file
@@ -871,9 +895,7 @@ class RAGEvaluator:
             - ragas_score: Overall RAGAS score (0-1)
             - timestamp: When evaluation was run
         """
-        csv_path = (
-            self.results_dir / f"results_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
-        )
+        csv_path = self.results_dir / f"results_{run_id}.csv"
 
         with open(csv_path, "w", newline="", encoding="utf-8") as f:
             fieldnames = [
@@ -1180,18 +1202,19 @@ class RAGEvaluator:
         # Display results table
         self._display_results_table(results)
 
+        # One run id for both artifacts: a second boundary between the two
+        # writes used to produce mismatched stems.
+        run_id = self._new_run_id()
+
         # Save JSON results
-        json_path = (
-            self.results_dir
-            / f"results_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
-        )
+        json_path = self.results_dir / f"results_{run_id}.json"
         # A metric RAGAS could not score is a NaN. It is written as null so
         # the file stays valid JSON; the returned summary keeps the NaN.
         with open(json_path, "w") as f:
             json.dump(_nan_to_null(summary), f, indent=2)
 
         # Export to CSV
-        csv_path = self._export_to_csv(results)
+        csv_path = self._export_to_csv(results, run_id)
 
         # Print summary
         logger.info("")

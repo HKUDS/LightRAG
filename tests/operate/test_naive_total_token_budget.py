@@ -75,10 +75,10 @@ async def _naive_query(
 
 
 @pytest.mark.parametrize(
-    "system_prompt,max_total_tokens,response_type",
+    "system_prompt,max_total_tokens,response_type,reference_copies",
     [
         # Default template: the reference list outgrows the fixed reserve.
-        (None, 4000, None),
+        (None, 4000, None, 1),
         # The chunk limit counts the context once; this template sends it twice.
         # 3,000 em spaces exhaust the 3,000-token preliminary budget if charged
         # raw, pinning both the overhead estimate and Unicode whitespace fallback.
@@ -86,12 +86,15 @@ async def _naive_query(
             "{content_data}\n{content_data}\n{response_type}{user_prompt}",
             3000,
             "\u2003" * 3000,
+            2,
         ),
+        # A template copied from the graph-mode default fills the same slot.
+        ("{context_data}\n{response_type}{user_prompt}", 4000, None, 1),
     ],
-    ids=["long-reference-list", "context-rendered-twice"],
+    ids=["long-reference-list", "context-rendered-twice", "graph-mode-placeholder"],
 )
 async def test_naive_prompt_stays_within_max_total_tokens(
-    tokenizer, system_prompt, max_total_tokens, response_type
+    tokenizer, system_prompt, max_total_tokens, response_type, reference_copies
 ):
     chunk_count = 20
     chunks = _chunks(chunk_count)
@@ -113,10 +116,8 @@ async def test_naive_prompt_stays_within_max_total_tokens(
         tokenizer.encode(QUERY)
     )
     assert sent_tokens <= max_total_tokens
-    # The caller's template is what is sent: it carries the context twice.
-    assert sent_system_prompt.count(chunks[0]["file_path"]) == (
-        2 if system_prompt else 1
-    )
+    # The caller's template is what is sent, with the context once per slot.
+    assert sent_system_prompt.count(chunks[0]["file_path"]) == reference_copies
     # The reference list is rebuilt from the chunks that are kept.
     data = result.raw_data["data"]
     assert 0 < len(data["chunks"]) < chunk_count

@@ -17,20 +17,16 @@ WORKING_DIR = "./rag_storage"
 if not os.path.exists(WORKING_DIR):
     os.mkdir(WORKING_DIR)
 
-async def initialize_rag():
-    rag = LightRAG(
-        working_dir=WORKING_DIR,
-        embedding_func=openai_embed,
-        llm_model_func=gpt_4o_mini_complete,
-    )
-    # IMPORTANT: Both initialization calls are required!
-    await rag.initialize_storages()  # Initialize storage backends
-    return rag
-
 async def main():
+    rag = None
     try:
-        # Initialize RAG instance
-        rag = await initialize_rag()
+        rag = LightRAG(
+            working_dir=WORKING_DIR,
+            embedding_func=openai_embed,
+            llm_model_func=gpt_4o_mini_complete,
+        )
+        # REQUIRED: initialize the storage backends before any other call
+        await rag.initialize_storages()
         await rag.ainsert("Your text")
 
         # Perform hybrid search
@@ -45,7 +41,7 @@ async def main():
     except Exception as e:
         print(f"An error occurred: {e}")
     finally:
-        if rag:
+        if rag is not None:
             await rag.finalize_storages()
 
 if __name__ == "__main__":
@@ -265,11 +261,12 @@ class QueryParam:
     """If True, enables streaming output for real-time responses."""
 
     top_k: int = int(os.getenv("TOP_K", "60"))
-    """Number of top items to retrieve. Represents entities in 'local' mode and relationships in 'global' mode."""
+    """Number of top items to retrieve. Represents entities in 'local' mode and relationships in 'global' mode.
+    Must be at least 1; a query with a smaller value raises ``QueryTopKError`` (a ``ValueError``)."""
 
     chunk_top_k: int = int(os.getenv("CHUNK_TOP_K", "20"))
     """Number of text chunks to retrieve initially from vector search and keep after reranking.
-    If None, defaults to top_k value.
+    If None, defaults to top_k value. Otherwise must be at least 1, like ``top_k``.
     """
 
     max_entity_tokens: int = int(os.getenv("MAX_ENTITY_TOKENS", "6000"))
@@ -1061,7 +1058,7 @@ JsonKVStorage        JsonFile (default)
 PGKVStorage          Postgres
 RedisKVStorage       Redis
 MongoKVStorage       MongoDB
-OpenSearchKVStorage  OpenSearch
+OpenSearchKVStorage  OpenSearch (deprecated, removed in 2.0)
 ```
 
 **GRAPH_STORAGE**
@@ -1071,7 +1068,7 @@ Neo4JStorage             Neo4J
 PGGraphStorage           PostgreSQL with AGE plugin (deprecated)
 PGTableGraphStorage      PostgreSQL, plain tables (no AGE, no extensions)
 MemgraphStorage          Memgraph
-OpenSearchGraphStorage   OpenSearch
+OpenSearchGraphStorage   OpenSearch (deprecated, removed in 2.0)
 ```
 
 > Testing has shown that Neo4J delivers superior performance in production environments compared to PostgreSQL with AGE plugin.
@@ -1093,7 +1090,7 @@ MilvusVectorDBStorage       Milvus
 FaissVectorDBStorage        Faiss
 QdrantVectorDBStorage       Qdrant
 MongoVectorDBStorage        MongoDB
-OpenSearchVectorDBStorage   OpenSearch
+OpenSearchVectorDBStorage   OpenSearch (deprecated, removed in 2.0)
 ```
 
 #### Graph-only ingestion
@@ -1174,7 +1171,7 @@ details.
 JsonDocStatusStorage        JsonFile (default)
 PGDocStatusStorage          Postgres
 MongoDocStatusStorage       MongoDB
-OpenSearchDocStatusStorage  OpenSearch
+OpenSearchDocStatusStorage  OpenSearch (deprecated, removed in 2.0)
 ```
 
 Example connection configurations for each storage type can be found in the repository's `env.example` file. The database instance in the connection string must be created beforehand — LightRAG only creates tables within the instance, not the instance itself.
@@ -1349,6 +1346,8 @@ maxclients 500
 When the interactive setup manages a local Redis container, it stages a user-editable config at `./data/config/redis.conf` and mounts it into the container. Setup preserves that file on reruns so local Redis tuning can be adjusted without losing manual edits.
 
 #### Using OpenSearch Storage
+
+> **Not recommended for new deployments.** The OpenSearch storages are deprecated and will be removed in LightRAG 2.0. OpenSearch is not a strongly consistent database, and keeping LightRAG correct on it needs backend-specific machinery that is costly to maintain. Use PostgreSQL instead; an existing OpenSearch deployment must move before upgrading to 2.0, as described in [Migrating Off OpenSearch Storage](./LightRAG-API-Server.md#migrating-off-opensearch-storage).
 
 OpenSearch provides a unified storage solution for all four LightRAG storage types (KV, Vector, Graph, DocStatus). It offers native k-NN vector search, full-text search, and horizontal scalability without cloud-only restrictions.
 
@@ -1605,8 +1604,9 @@ endpoints of every relationship before writing any custom KG data.
 name first, otherwise the normalized name. The target may be an existing
 entity or a new normalized name created by the merge.
 `create_relation`, `edit_relation` and `delete_by_relation` resolve both
-endpoints the same way, and `get_entity_info`, `get_relation_info` and
-`GET /graph/entity/exists` resolve their names the same way too. A spelling
+endpoints the same way, and `get_entity_info`, `get_relation_info`,
+`GET /graph/entity/exists` and the `label` of `GET /graphs` resolve their names
+the same way too (only a literal `*` selects the whole graph there). A spelling
 `create_entity` accepted therefore addresses that entity, even though the
 stored name differs. Two spellings that resolve to one entity form a
 self-loop, which `create_relation` and `edit_relation` refuse.

@@ -1,8 +1,12 @@
 import asyncio
 import builtins
+import csv
+import functools
 import importlib.util
 import json
+from datetime import datetime
 
+import httpx
 import pandas as pd
 import pytest
 
@@ -13,7 +17,13 @@ pytestmark = pytest.mark.offline
 
 
 def test_load_test_dataset_reads_utf8_with_ascii_default(tmp_path, monkeypatch):
-    expected = [{"question": "LightRAG 如何处理知识图谱？ 🌍"}]
+    expected = [
+        {
+            "question": "LightRAG 如何处理知识图谱？ 🌍",
+            "case_id": "case-007",
+            "expected_sources": [],
+        }
+    ]
     dataset_path = tmp_path / "dataset.json"
     dataset_path.write_text(
         json.dumps({"test_cases": expected}, ensure_ascii=False),
@@ -36,23 +46,83 @@ def test_load_test_dataset_reads_utf8_with_ascii_default(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "dataset",
-    [{"test_cases": []}, {"testcases": [{"question": "q"}]}],
-    ids=["empty_list", "misspelled_key"],
+    ("dataset", "message"),
+    [
+        pytest.param({"test_cases": []}, "has no test cases", id="empty_list"),
+        pytest.param(
+            {"testcases": [{"question": "q"}]}, "has no test cases", id="misspelled_key"
+        ),
+        pytest.param(
+            {"test_cases": [{"case_id": 1}]},
+            "test case 1 has an empty or non-string case_id",
+            id="integer_case_id",
+        ),
+        pytest.param(
+            {"test_cases": [{"case_id": " "}]},
+            "test case 1 has an empty or non-string case_id",
+            id="blank_case_id",
+        ),
+        pytest.param(
+            {"test_cases": [{"case_id": "a"}, {"case_id": None}]},
+            "mixes case_id and non-case_id test cases",
+            id="mixed_case_ids",
+        ),
+        pytest.param(
+            {"test_cases": [{"case_id": "a"}, {"case_id": "a"}]},
+            "test case 2 has duplicate case_id",
+            id="duplicate_case_id",
+        ),
+        pytest.param(
+            {"test_cases": {"question": "q"}},
+            "has no test cases",
+            id="test_cases_not_a_list",
+        ),
+        pytest.param(
+            {"test_cases": ["q"]},
+            "test case 1 is not an object",
+            id="test_case_not_an_object",
+        ),
+        pytest.param(
+            {
+                "test_cases": [
+                    {"case_id": "a"},
+                    {"case_id": "b", "expected_sources": "A.md"},
+                ]
+            },
+            "test case 2 expected_sources must be a list of non-empty strings",
+            id="source_judgments_string",
+        ),
+        pytest.param(
+            {"test_cases": [{"expected_sources": None}]},
+            "test case 1 expected_sources must be a list of non-empty strings",
+            id="source_judgments_null",
+        ),
+        pytest.param(
+            {"test_cases": [{"expected_sources": [1, None]}]},
+            "test case 1 expected_sources must be a list of non-empty strings",
+            id="source_key_not_a_string",
+        ),
+        pytest.param(
+            {"test_cases": [{"expected_sources": ["A.md", ""]}]},
+            "test case 1 expected_sources must be a list of non-empty strings",
+            id="source_key_empty",
+        ),
+        pytest.param(
+            {"test_cases": [{"expected_sources": [" "]}]},
+            "test case 1 expected_sources must be a list of non-empty strings",
+            id="source_key_blank",
+        ),
+    ],
 )
-def test_load_test_dataset_rejects_a_dataset_without_test_cases(tmp_path, dataset):
-    """A dataset with no test cases fails at load time, before any run.
-
-    Before, an empty list reached run(), which wrote empty result files and
-    then raised ZeroDivisionError on the "Avg Time/Test" line.
-    """
+def test_load_test_dataset_rejects_invalid_cases(tmp_path, dataset, message):
+    """Reject invalid datasets at load time, before any evaluation."""
     dataset_path = tmp_path / "dataset.json"
     dataset_path.write_text(json.dumps(dataset), encoding="utf-8")
 
     evaluator = object.__new__(RAGEvaluator)
     evaluator.test_dataset_path = dataset_path
 
-    with pytest.raises(ValueError, match="has no test cases"):
+    with pytest.raises(ValueError, match=message):
         evaluator._load_test_dataset()
 
 
@@ -99,14 +169,16 @@ _METRIC_COLUMNS = (
 )
 
 
-def _patch_ragas_stack(monkeypatch, fake_evaluate):
+def _patch_ragas_stack(monkeypatch, results):
     """Patch every name the optional `ragas`/`tqdm` imports leave undefined.
 
+    ``results`` is what the stubbed RAGAS run returns.
+
     Without the `evaluation` extra installed (the main offline CI job and
-    most local envs), the module-level try/except only sets Dataset/evaluate/LangchainLLMWrapper
+    most local envs), the module-level try/except only sets Dataset/aevaluate/LangchainLLMWrapper
     to None on ImportError — tqdm and the four metric classes stay
     undefined names, so evaluate_single_case raises NameError before ever
-    reaching the logic under test. Patching only Dataset/evaluate is not
+    reaching the logic under test. Patching only Dataset/aevaluate is not
     enough to make these tests independent of the optional dependency.
     """
 
@@ -127,12 +199,19 @@ def _patch_ragas_stack(monkeypatch, fake_evaluate):
         def close(self):
             pass
 
-    # Dataset/evaluate always exist (the except branch sets them to None),
+    # Dataset/aevaluate always exist (the except branch sets them to None),
     # but tqdm and the four metric classes are never assigned at all when
     # RAGAS_AVAILABLE is False — plain setattr would itself raise
     # AttributeError, so those need raising=False.
     monkeypatch.setattr(module, "Dataset", _FakeDataset)
-    monkeypatch.setattr(module, "evaluate", fake_evaluate)
+
+    async def fake_aevaluate(**kwargs):
+        # A coroutine, as ragas.aevaluate is: the evaluator awaits RAGAS on
+        # its own loop. The sync ragas.evaluate() patches a running loop with
+        # nest_asyncio, which fails every metric on Python 3.14.
+        return results
+
+    monkeypatch.setattr(module, "aevaluate", fake_aevaluate)
     monkeypatch.setattr(module, "tqdm", _FakeTqdm, raising=False)
     monkeypatch.setattr(module, "Faithfulness", _FakeMetric, raising=False)
     monkeypatch.setattr(module, "AnswerRelevancy", _FakeMetric, raising=False)
@@ -144,37 +223,69 @@ async def fake_generate_rag_response(question, client):
     return {"answer": "an answer", "contexts": ["a context"]}
 
 
-async def _evaluate_one_case(monkeypatch, scores: dict[str, float]) -> dict:
+async def _evaluate_one_case(
+    monkeypatch,
+    scores: dict[str, float],
+    test_case: dict | None = None,
+    *,
+    generate_response=fake_generate_rag_response,
+    client=None,
+) -> dict:
     """Run evaluate_single_case with RAGAS stubbed to return ``scores``."""
 
     class _FakeResults:
         def to_pandas(self):
             return pd.DataFrame([{name: scores[name] for name in _METRIC_COLUMNS}])
 
-    _patch_ragas_stack(monkeypatch, lambda **kwargs: _FakeResults())
+    _patch_ragas_stack(monkeypatch, _FakeResults())
 
     evaluator = object.__new__(RAGEvaluator)
     evaluator.eval_llm = None
     evaluator.eval_embeddings = None
-    evaluator.generate_rag_response = fake_generate_rag_response
+    if generate_response is not None:
+        evaluator.generate_rag_response = generate_response
+    evaluator.rag_api_url = "http://lightrag.test"
 
     position_pool = asyncio.Queue()
     position_pool.put_nowait(0)
     return await evaluator.evaluate_single_case(
         1,
-        {"question": "q", "ground_truth": "gt"},
+        test_case or {"question": "q", "ground_truth": "gt"},
         asyncio.Semaphore(1),
         asyncio.Semaphore(1),
-        None,
+        client,
         {"completed": 0},
         position_pool,
         asyncio.Lock(),
     )
 
 
-async def test_all_nan_metrics_is_a_failed_case_not_a_zero_score(monkeypatch):
-    result = await _evaluate_one_case(monkeypatch, dict.fromkeys(_METRIC_COLUMNS, NAN))
+async def test_generation_error_keeps_the_dataset_case_id(monkeypatch):
+    """A case that fails before scoring keeps its ID, so the export stays pairable."""
 
+    async def fail_generation(question, client):
+        raise RuntimeError("generation failed")
+
+    result = await _evaluate_one_case(
+        monkeypatch,
+        dict.fromkeys(_METRIC_COLUMNS, 0.8),
+        {"question": "q", "ground_truth": "gt", "case_id": "case-007"},
+        generate_response=fail_generation,
+    )
+
+    assert result["case_id"] == "case-007"
+    assert result["error"] == "generation failed"
+    assert result["metrics"] == {}
+
+
+async def test_all_nan_metrics_is_a_failed_case_not_a_zero_score(monkeypatch):
+    result = await _evaluate_one_case(
+        monkeypatch,
+        dict.fromkeys(_METRIC_COLUMNS, NAN),
+        {"question": "q", "ground_truth": "gt", "expected_sources": ["A.md"]},
+    )
+
+    assert "source_coverage" not in result
     # Same shape as every other failed case, so the table, CSV and statistics
     # all treat it as an error instead of a successful 0.0.
     assert result["metrics"] == {}
@@ -269,21 +380,32 @@ async def test_run_completes_and_writes_valid_json_when_metrics_are_nan(
     its NaN metric, which json.dump wrote as the bare token NaN. JSON.parse
     and other strict parsers reject a file holding it, so the file carries
     null instead.
+
+    Both cases: the JSON and CSV exports share one run id, unique per run.
     """
 
     class _Results:
         def to_pandas(self):
             return pd.DataFrame([scores])
 
-    _patch_ragas_stack(monkeypatch, lambda **kwargs: _Results())
+    _patch_ragas_stack(monkeypatch, _Results())
     monkeypatch.setenv("EVAL_MAX_CONCURRENT", "1")
 
     evaluator = object.__new__(RAGEvaluator)
     evaluator.eval_llm = None
     evaluator.eval_embeddings = None
     evaluator.results_dir = tmp_path
-    evaluator.test_cases = [{"question": "q", "ground_truth": "gt", "project": "p"}]
+    evaluator.test_cases = [
+        {"question": "q", "ground_truth": "gt", "project": "p", "case_id": "case-007"}
+    ]
     evaluator.generate_rag_response = fake_generate_rag_response
+
+    class _FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 7, 16, 25, 0)
+
+    monkeypatch.setattr(module, "datetime", _FixedClock)
 
     summary = await evaluator.run()
 
@@ -298,6 +420,8 @@ async def test_run_completes_and_writes_valid_json_when_metrics_are_nan(
     (json_path,) = tmp_path.glob("results_*.json")
     written = json.loads(json_path.read_text(), parse_constant=reject_constant)
     assert written["results"][0]["metrics"] == written_metrics
+    # Both the scored and the failed (all-NaN) result keep the dataset ID.
+    assert written["results"][0]["case_id"] == "case-007"
 
     # Only the file is rewritten: the returned summary still reports an
     # unscored metric as NaN, which the table, CSV and statistics read.
@@ -305,6 +429,152 @@ async def test_run_completes_and_writes_valid_json_when_metrics_are_nan(
     assert [
         name for name, value in returned_metrics.items() if module._is_nan(value)
     ] == [name for name, value in written_metrics.items() if value is None]
+
+    # One run id names both artifacts of a run, and a second run finishing
+    # in the same second gets its own pair instead of overwriting the first.
+    await evaluator.run()
+    names = sorted(path.name for path in tmp_path.glob("results_*"))
+    stems = sorted({name.rsplit(".", 1)[0] for name in names})
+    assert len(stems) == 2
+    assert all(stem.startswith("results_20261207_162500_") for stem in stems)
+    assert names == sorted(
+        f"{stem}{ext}" for stem in stems for ext in (".csv", ".json")
+    )
+
+
+async def test_blank_numeric_settings_fall_back_to_their_defaults(
+    tmp_path, monkeypatch
+):
+    """A setting left present but empty (``KEY=`` in .env/Compose) is unset.
+
+    The four numeric settings were read with ``int(os.getenv(...))``, so a
+    blank one raised ValueError: three of them while the evaluator was built,
+    EVAL_MAX_CONCURRENT when the run started. The tests above bypass
+    ``__init__`` and stub ``generate_rag_response``, so only this one reads
+    all four. A blank judge model selects the default judge, sent with the
+    reasoning_effort it needs to accept RAGAS's temperature.
+    """
+    for key in (
+        "EVAL_LLM_MAX_RETRIES",
+        "EVAL_LLM_TIMEOUT",
+        "EVAL_QUERY_TOP_K",
+        "EVAL_MAX_CONCURRENT",
+        "EVAL_LLM_MODEL",
+        "EVAL_LLM_REASONING_EFFORT",
+    ):
+        monkeypatch.setenv(key, "")
+    monkeypatch.setenv("EVAL_LLM_BINDING_API_KEY", "test-key")
+
+    llm_kwargs = {}
+    query_payloads = []
+
+    def fake_chat_openai(**kwargs):
+        llm_kwargs.update(kwargs)
+
+    def lightrag_api(request):
+        query_payloads.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={"response": "an answer", "references": [{"content": ["a context"]}]},
+        )
+
+    class _Results:
+        def to_pandas(self):
+            return pd.DataFrame([dict.fromkeys(_METRIC_COLUMNS, 0.5)])
+
+    _patch_ragas_stack(monkeypatch, _Results())
+    monkeypatch.setattr(module, "RAGAS_AVAILABLE", True)
+    monkeypatch.setattr(module, "ChatOpenAI", fake_chat_openai, raising=False)
+    monkeypatch.setattr(
+        module, "OpenAIEmbeddings", lambda **kwargs: None, raising=False
+    )
+    monkeypatch.setattr(module, "LangchainLLMWrapper", lambda **kwargs: None)
+    # run() builds its own HTTP client: answer its requests in process.
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        functools.partial(
+            httpx.AsyncClient, transport=httpx.MockTransport(lightrag_api)
+        ),
+    )
+    # __init__ creates results/ next to the module: keep it out of the source tree.
+    monkeypatch.setattr(module, "__file__", str(tmp_path / "eval_rag_quality.py"))
+    dataset_path = tmp_path / "dataset.json"
+    dataset_path.write_text(
+        json.dumps({"test_cases": [{"question": "q", "ground_truth": "gt"}]}),
+        encoding="utf-8",
+    )
+
+    evaluator = RAGEvaluator(
+        test_dataset_path=dataset_path, rag_api_url="http://lightrag.test"
+    )
+    summary = await evaluator.run()
+
+    assert (llm_kwargs["max_retries"], llm_kwargs["request_timeout"]) == (5, 180)
+    assert (llm_kwargs["model"], llm_kwargs["reasoning_effort"]) == (
+        "gpt-6-luna",
+        "none",
+    )
+    assert [payload["top_k"] for payload in query_payloads] == [10]
+    assert summary["benchmark_stats"]["successful_tests"] == 1
+
+
+@pytest.mark.parametrize(
+    ("model", "effort", "expected"),
+    [
+        # Another model may not accept reasoning_effort: nothing is sent.
+        ("gpt-6-sol", None, ("gpt-6-sol", None)),
+        ("gpt-6-sol", "none", ("gpt-6-sol", "none")),
+        # An explicit effort replaces the default model's "none".
+        (None, "low", ("gpt-6-luna", "low")),
+    ],
+)
+def test_judge_reasoning_effort_follows_the_selected_model(
+    tmp_path, monkeypatch, model, effort, expected
+):
+    for key, value in (
+        ("EVAL_LLM_MODEL", model),
+        ("EVAL_LLM_REASONING_EFFORT", effort),
+    ):
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, value)
+    monkeypatch.setenv("EVAL_LLM_BINDING_API_KEY", "test-key")
+    llm_kwargs = {}
+    monkeypatch.setattr(module, "RAGAS_AVAILABLE", True)
+    monkeypatch.setattr(
+        module, "ChatOpenAI", lambda **kwargs: llm_kwargs.update(kwargs), raising=False
+    )
+    monkeypatch.setattr(
+        module, "OpenAIEmbeddings", lambda **kwargs: None, raising=False
+    )
+    monkeypatch.setattr(module, "LangchainLLMWrapper", lambda **kwargs: None)
+    monkeypatch.setattr(module, "__file__", str(tmp_path / "eval_rag_quality.py"))
+    dataset_path = tmp_path / "dataset.json"
+    dataset_path.write_text(
+        json.dumps({"test_cases": [{"question": "q", "ground_truth": "gt"}]}),
+        encoding="utf-8",
+    )
+
+    RAGEvaluator(test_dataset_path=dataset_path, rag_api_url="http://lightrag.test")
+
+    assert (llm_kwargs["model"], llm_kwargs.get("reasoning_effort")) == expected
+
+
+async def test_run_rejects_a_non_positive_eval_max_concurrent(monkeypatch):
+    """EVAL_MAX_CONCURRENT=0 must fail fast, not hang.
+
+    The value sizes the semaphores every test case waits on, so with 0 none
+    of them could start and run() never returned. The short ``wait_for`` is
+    what distinguishes "raised" from "hung".
+    """
+    monkeypatch.setenv("EVAL_MAX_CONCURRENT", "0")
+    evaluator = object.__new__(RAGEvaluator)
+    evaluator.test_cases = [{"question": "q", "ground_truth": "gt"}]
+
+    with pytest.raises(ValueError, match="EVAL_MAX_CONCURRENT must be >= 1"):
+        await asyncio.wait_for(evaluator.run(), timeout=5)
 
 
 # --- Optional source-document coverage -------------------------------------
@@ -318,182 +588,174 @@ def _reference(file_path, *chunks, reference_id="1"):
     }
 
 
-def _api_payload(*references, answer="an answer"):
-    return {"response": answer, "references": list(references)}
-
-
-class _FakeApiResponse:
-    def __init__(self, payload):
-        self._payload = payload
-
-    def raise_for_status(self):
-        pass
-
-    def json(self):
-        return self._payload
-
-
-class _FakeApiClient:
-    def __init__(self, payload):
-        self.payload = payload
-        self.requests = []
-
-    async def post(self, url, json=None, headers=None):
-        self.requests.append({"url": url, "json": json, "headers": headers})
-        return _FakeApiResponse(self.payload)
-
-
-async def _evaluate_with_api(monkeypatch, test_case, payload, scores=None):
-    """Run one case through the real API-response handling in the module."""
-
-    scores = scores or dict.fromkeys(_METRIC_COLUMNS, 0.8)
-
-    class _FakeResults:
-        def to_pandas(self):
-            return pd.DataFrame([{name: scores[name] for name in _METRIC_COLUMNS}])
-
-    _patch_ragas_stack(monkeypatch, lambda **kwargs: _FakeResults())
-
-    evaluator = object.__new__(RAGEvaluator)
-    evaluator.eval_llm = None
-    evaluator.eval_embeddings = None
-    evaluator.rag_api_url = "http://lightrag.test"
-    client = _FakeApiClient(payload)
-
-    position_pool = asyncio.Queue()
-    position_pool.put_nowait(0)
-    result = await evaluator.evaluate_single_case(
-        1,
-        test_case,
-        asyncio.Semaphore(1),
-        asyncio.Semaphore(1),
-        client,
-        {"completed": 0},
-        position_pool,
-        asyncio.Lock(),
+def _mock_api(payload):
+    return httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
     )
-    return result, client
-
-
-async def test_generate_rag_response_preserves_reference_identities_and_contexts():
-    evaluator = object.__new__(RAGEvaluator)
-    evaluator.rag_api_url = "http://lightrag.test"
-    payload = _api_payload(
-        _reference("docs/A.md", "a1", "a2", reference_id="1"),
-        _reference("docs/C.md", "c1", reference_id="2"),
-    )
-
-    response = await evaluator.generate_rag_response("q", _FakeApiClient(payload))
-
-    assert response["contexts"] == ["a1", "a2", "c1"]
-    assert [
-        (reference["source"], reference["reference_id"], reference["content"])
-        for reference in response["references"]
-    ] == [
-        ("docs/A.md", "1", ["a1", "a2"]),
-        ("docs/C.md", "2", ["c1"]),
-    ]
 
 
 @pytest.mark.parametrize(
-    ("references", "expected_sources", "retrieved_sources", "recall", "all_hit"),
+    ("payload", "contexts", "references"),
     [
         pytest.param(
-            [_reference("A", "a1", "a2"), _reference("C", "c1")],
-            ["A", "B"],
-            ["A", "C"],
+            {
+                "response": "an answer",
+                "references": [
+                    _reference("A.md", "a1", "a2"),
+                    _reference("C.md", "c1", reference_id="2"),
+                ],
+            },
+            ["a1", "a2", "c1"],
+            [
+                _reference("A.md", "a1", "a2"),
+                _reference("C.md", "c1", reference_id="2"),
+            ],
+            id="grouped_chunk_contexts",
+        ),
+        pytest.param({"response": "an answer"}, [], [], id="no_references_field"),
+    ],
+)
+async def test_generate_rag_response_preserves_reference_identities_and_contexts(
+    payload, contexts, references
+):
+    evaluator = object.__new__(RAGEvaluator)
+    evaluator.rag_api_url = "http://lightrag.test"
+
+    async with _mock_api(payload) as client:
+        response = await evaluator.generate_rag_response("q", client)
+
+    assert response == {
+        "answer": "an answer",
+        "contexts": contexts,
+        "references": references,
+    }
+
+
+@pytest.mark.parametrize(
+    ("files", "expected_sources", "judged_keys", "retrieved_keys", "recall", "all_hit"),
+    [
+        pytest.param(
+            ["A.md", "C.md"],
+            ["A.md", "B.md"],
+            ["A.md", "B.md"],
+            ["A.md", "C.md"],
             0.5,
             False,
-            id="missing_one_required_document",
+            id="one_required_document_missing",
         ),
         pytest.param(
-            [_reference("A", "a1"), _reference("B", "b1")],
-            ["A", "B"],
-            ["A", "B"],
+            ["A.md", "B.md"],
+            ["A.md", "B.md"],
+            ["A.md", "B.md"],
+            ["A.md", "B.md"],
             1.0,
             True,
             id="all_required_documents_present",
         ),
         pytest.param(
+            ["A.md", "A.md"],
+            ["A.md", "A.md"],
+            ["A.md"],
+            ["A.md"],
+            1.0,
+            True,
+            id="deduplicate_judgments_and_references",
+        ),
+        pytest.param(
+            ["A.md"],
             [],
-            ["A", "B"],
+            [],
+            ["A.md"],
+            None,
+            True,
+            id="empty_judgment",
+        ),
+        pytest.param(
+            [],
+            ["A.md"],
+            ["A.md"],
             [],
             0.0,
             False,
             id="no_references",
         ),
+        pytest.param(
+            ["folder/A.md", "folder\\B.md"],
+            ["folder\\A.md", "folder/B.md"],
+            ["folder/A.md", "folder/B.md"],
+            ["folder/A.md", "folder/B.md"],
+            1.0,
+            True,
+            id="normalize_only_separators_on_both_sides",
+        ),
+        pytest.param(
+            ["A.md"],
+            ["docs/A.md"],
+            ["docs/A.md"],
+            ["A.md"],
+            0.0,
+            False,
+            id="expected_directory_does_not_match_api_basename",
+        ),
+        pytest.param(
+            ["docs/A.md"],
+            ["/docs/A.md", "./docs/A.md", "A.md", "docs/a.md"],
+            ["/docs/A.md", "./docs/A.md", "A.md", "docs/a.md"],
+            ["docs/A.md"],
+            0.0,
+            False,
+            id="keep_case_and_path_components",
+        ),
+        pytest.param(
+            [None],
+            ["1"],
+            ["1"],
+            [],
+            0.0,
+            False,
+            id="reference_id_is_not_a_document_key",
+        ),
     ],
 )
 async def test_source_coverage_counts_distinct_documents(
-    monkeypatch,
-    references,
-    expected_sources,
-    retrieved_sources,
-    recall,
-    all_hit,
+    monkeypatch, files, expected_sources, judged_keys, retrieved_keys, recall, all_hit
 ):
-    result, _ = await _evaluate_with_api(
-        monkeypatch,
-        {
-            "question": "q",
-            "ground_truth": "gt",
-            "expected_sources": expected_sources,
-        },
-        _api_payload(*references),
-    )
+    payload = {
+        "response": "an answer",
+        "references": [
+            _reference(file, f"chunk {idx}", reference_id=str(idx))
+            for idx, file in enumerate(files, 1)
+        ],
+    }
+    async with _mock_api(payload) as client:
+        result = await _evaluate_one_case(
+            monkeypatch,
+            dict.fromkeys(_METRIC_COLUMNS, 0.8),
+            {
+                "question": "q",
+                "ground_truth": "gt",
+                "expected_sources": expected_sources,
+            },
+            generate_response=None,
+            client=client,
+        )
 
-    coverage = result["source_coverage"]
-    assert coverage["expected_sources"] == expected_sources
-    assert coverage["retrieved_sources"] == retrieved_sources
-    assert coverage["document_recall"] == recall
-    assert coverage["all_required_documents_hit"] is all_hit
-
-
-async def test_source_coverage_deduplicates_repeated_references(monkeypatch):
-    result, _ = await _evaluate_with_api(
-        monkeypatch,
-        {"question": "q", "ground_truth": "gt", "expected_sources": ["A"]},
-        _api_payload(
-            _reference("A", "a1", reference_id="1"),
-            _reference("A", "a2", reference_id="1"),
-            _reference("A", "a3", reference_id="2"),
-        ),
-    )
-
-    coverage = result["source_coverage"]
-    assert coverage["retrieved_sources"] == ["A"]
-    assert coverage["document_recall"] == 1.0
-    assert coverage["all_required_documents_hit"] is True
+    assert result["source_coverage"] == {
+        "expected_sources": judged_keys,
+        "retrieved_sources": retrieved_keys,
+        "document_recall": recall,
+        "all_required_documents_hit": all_hit,
+    }
 
 
-async def test_source_coverage_normalizes_reference_paths(monkeypatch):
-    result, _ = await _evaluate_with_api(
-        monkeypatch,
-        {
-            "question": "q",
-            "ground_truth": "gt",
-            "expected_sources": ["./docs/A.md", "docs\\B.md"],
-        },
-        _api_payload(
-            _reference("/root/docs/A.md", "a1"),
-            _reference("docs\\B.md", "b1"),
-        ),
-    )
-
-    coverage = result["source_coverage"]
-    assert coverage["expected_sources"] == ["docs/A.md", "docs/B.md"]
-    assert coverage["retrieved_sources"] == ["root/docs/A.md", "docs/B.md"]
-    assert coverage["document_recall"] == 1.0
-    assert coverage["all_required_documents_hit"] is True
-
-
+@pytest.mark.parametrize("extra_fields", [{}, {"expected_documents": ["A.md"]}])
 async def test_source_coverage_absent_judgments_leave_legacy_results_unchanged(
-    monkeypatch,
+    monkeypatch, extra_fields
 ):
-    result, _ = await _evaluate_with_api(
+    result = await _evaluate_one_case(
         monkeypatch,
-        {"question": "q", "ground_truth": "gt"},
-        _api_payload(_reference("A", "a1")),
+        dict.fromkeys(_METRIC_COLUMNS, 0.8),
+        {"question": "q", "ground_truth": "gt", **extra_fields},
     )
 
     assert "source_coverage" not in result
@@ -505,91 +767,115 @@ async def test_source_coverage_absent_judgments_leave_legacy_results_unchanged(
     }
 
 
-async def test_source_coverage_distinguishes_explicit_empty_judgments(monkeypatch):
-    test_case = {"question": "q", "ground_truth": "gt", "expected_sources": []}
-
-    result, _ = await _evaluate_with_api(
-        monkeypatch, test_case, _api_payload(_reference("A", "a1"))
-    )
-
-    coverage = result["source_coverage"]
-    assert coverage["expected_sources"] == []
-    assert coverage["retrieved_sources"] == ["A"]
-    assert coverage["document_recall"] is None
-    assert coverage["all_required_documents_hit"] is True
-
-
 @pytest.mark.parametrize(
-    ("exhaustive", "expected_precision"),
+    ("exhaustive", "file_paths", "expected_precision"),
     [
-        pytest.param(True, 0.5, id="exhaustive_judgments"),
-        pytest.param(False, None, id="non_exhaustive_judgments"),
+        pytest.param(True, ["A.md", "C.md"], 0.5, id="exhaustive_judgments"),
+        pytest.param(False, ["A.md", "C.md"], None, id="non_exhaustive_judgments"),
+        pytest.param(True, [], None, id="undefined_when_nothing_is_retrieved"),
+        pytest.param(
+            True, ["x/A.md", "y/A.md"], 0.0, id="same_basename_is_not_a_match"
+        ),
     ],
 )
-async def test_source_coverage_reports_precision_only_with_exhaustive_judgments(
-    monkeypatch, exhaustive, expected_precision
+def test_source_coverage_reports_precision_only_with_exhaustive_judgments(
+    exhaustive, file_paths, expected_precision
 ):
-    result, _ = await _evaluate_with_api(
-        monkeypatch,
+    evaluator = object.__new__(RAGEvaluator)
+    coverage = evaluator._calculate_source_coverage(
         {
-            "question": "q",
-            "ground_truth": "gt",
-            "expected_sources": ["A", "B"],
+            "expected_sources": ["A.md", "B.md"],
             "source_judgments_exhaustive": exhaustive,
         },
-        _api_payload(
-            _reference("A", "a1", "a2"),
-            _reference("C", "c1"),
-        ),
+        [_reference(path) for path in file_paths],
     )
 
-    coverage = result["source_coverage"]
-    if expected_precision is None:
-        assert "document_precision" not in coverage
-    else:
-        assert coverage["document_precision"] == expected_precision
+    assert ("document_precision" in coverage) is exhaustive
+    assert coverage.get("document_precision") == expected_precision
 
 
 def test_benchmark_stats_aggregate_source_coverage_only_for_judged_cases():
     evaluator = object.__new__(RAGEvaluator)
-    metrics = {
-        "faithfulness": 0.8,
-        "answer_relevance": 0.8,
-        "context_recall": 0.8,
-        "context_precision": 0.8,
-    }
-    judged = {
-        "metrics": metrics,
-        "ragas_score": 0.8,
-        "source_coverage": {
-            "expected_sources": ["A", "B"],
-            "retrieved_sources": ["A", "C"],
-            "document_recall": 0.5,
-            "all_required_documents_hit": False,
-        },
-    }
-    unjudged = {
-        "metrics": metrics,
-        "ragas_score": 0.8,
-    }
+    unjudged = {"metrics": {"faithfulness": 0.8}, "ragas_score": 0.8}
+    judged = [
+        {
+            **unjudged,
+            "source_coverage": {
+                "document_recall": recall,
+                "all_required_documents_hit": all_hit,
+                "document_precision": precision,
+            },
+        }
+        for recall, all_hit, precision in [
+            (1.0, True, 0.5),
+            (0.0, False, 0.0),
+            (0.0, False, None),
+        ]
+    ]
 
-    stats = evaluator._calculate_benchmark_stats([judged, unjudged])
+    stats = evaluator._calculate_benchmark_stats([*judged, unjudged])
 
     assert stats["source_coverage"] == {
-        "judged_tests": 1,
-        "average_document_recall": 0.5,
-        "all_required_documents_hit_rate": 0.0,
+        "judged_tests": 3,
+        "average_document_recall": 0.3333,
+        "all_required_documents_hit_rate": 0.3333,
+        "average_document_precision": 0.25,
     }
     assert "source_coverage" not in evaluator._calculate_benchmark_stats([unjudged])
 
 
-async def test_generate_rag_response_handles_missing_references_field():
+@pytest.mark.parametrize("with_coverage", [False, True], ids=["legacy", "judged"])
+def test_export_csv_writes_coverage_columns_only_for_judged_results(
+    tmp_path, with_coverage
+):
     evaluator = object.__new__(RAGEvaluator)
-    evaluator.rag_api_url = "http://lightrag.test"
+    evaluator.results_dir = tmp_path
+    results = [{"question": "Unjudged"}]
+    if with_coverage:
+        results.extend(
+            [
+                {
+                    "question": "Judged and hit",
+                    "source_coverage": {
+                        "document_recall": 1.0,
+                        "all_required_documents_hit": True,
+                        "document_precision": 0.5,
+                    },
+                },
+                {
+                    "question": "Judged and missed",
+                    "source_coverage": {
+                        "document_recall": 0.0,
+                        "all_required_documents_hit": False,
+                        "document_precision": None,
+                    },
+                },
+            ]
+        )
 
-    response = await evaluator.generate_rag_response(
-        "q", _FakeApiClient({"response": "an answer"})
+    path = evaluator._export_to_csv(results, "sample")
+    with path.open(newline="", encoding="utf-8") as file:
+        header, *rows = csv.reader(file)
+
+    assert header[:10] == [
+        "test_number",
+        "question",
+        "project",
+        "faithfulness",
+        "answer_relevance",
+        "context_recall",
+        "context_precision",
+        "ragas_score",
+        "status",
+        "timestamp",
+    ]
+    assert header[10:] == (
+        ["document_recall", "all_required_documents_hit", "document_precision"]
+        if with_coverage
+        else []
     )
-
-    assert response["contexts"] == []
-    assert response["references"] == []
+    assert [row[10:] for row in rows] == (
+        [["", "", ""], ["1.0000", "true", "0.5000"], ["0.0000", "false", ""]]
+        if with_coverage
+        else [[]]
+    )

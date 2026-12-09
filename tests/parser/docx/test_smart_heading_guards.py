@@ -67,6 +67,9 @@ def test_strong_body_detected(text: str, expected_rule: str) -> None:
         "项目背景与意义",
         "Report to Mr.",  # abbreviation dot, not a sentence end
         "Implementation Overview",
+        # 나. / 다. / 마. are labels the English pipeline splits off
+        "나. 해외 주요 사례",
+        "마. 행정 사항",
     ],
 )
 def test_not_strong_body(text: str) -> None:
@@ -132,6 +135,36 @@ def test_ennum_dot_ordinal_overrides_any_ner_homophone_label(monkeypatch) -> Non
     assert multi is not None and multi.style_key == "MultiLevelNum"
     assert guardrails.numbering_homophone_reason(multi, "1.2.3 项目说明") == (
         "homophone_ner_entity"
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "label", "reason"),
+    [
+        # QUANTITY over a Hangul word is the English pipeline guessing a unit
+        ("4 성능 요구 사항", "QUANTITY", None),
+        # top ordinal past the small-MultiLevelNum QUANTITY escape
+        ("120.2 처리 현황 조회", "QUANTITY", None),
+        # ... and is treated as no label: the checks after the NER still run
+        ("2026.3.15. 기본계획 수립", "QUANTITY", "homophone_dot_date"),
+        # a Latin unit after the number is one the pipeline can read
+        ("100 kg 하중 제한", "QUANTITY", "homophone_ner_entity"),
+        # labels judged from the number itself keep their veto
+        ("2026 추진 계획", "DATE", "homophone_ner_entity"),
+        ("12.31.25 회의 기록", "DATE", "homophone_ner_entity"),
+    ],
+)
+def test_quantity_veto_skips_a_number_followed_by_hangul(
+    monkeypatch, text: str, label: str, reason: str | None
+) -> None:
+    """The label is forced, and the version-token check past the NER is
+    stubbed, so the cases run without models."""
+    from lightrag.parser.docx.smart_heading import guardrails, nlp
+
+    monkeypatch.setattr(nlp, "leading_entity_label", lambda _t: label)
+    monkeypatch.setattr(nlp, "token_following_leading_number", lambda _t: None)
+    assert guardrails.numbering_homophone_reason(classify_numbering(text), text) == (
+        reason
     )
 
 
@@ -319,6 +352,17 @@ def test_ennum_blacklist_matches_multichar_unit(monkeypatch) -> None:
         ("【그림 1】 추진 체계도", True),
         ("＜표 1＞ 연도별 예산 현황", True),  # full-width U+FF1C
         ("［그림 1］ 추진 체계도", True),  # full-width U+FF3B
+        # Roman numerals: Korean reports number by chapter (Ⅲ-2), IEEE-style
+        # papers number tables I, II, ...
+        ("<표 Ⅲ-2> 연도별 예산 현황", True),
+        ("표 Ⅳ 사업 개요", True),
+        ("TABLE II Comparison of methods", True),
+        ("Table IV. Results", True),
+        ("Table Index of symbols", False),  # a word starting with I, not a numeral
+        ("Table X-ray results", False),
+        ("Table I/O interfaces", False),
+        ("Table I2C interfaces", False),
+        ("Table VIEW options", False),
     ],
 )
 def test_caption_prefix(text: str, vetoed: bool) -> None:
@@ -466,7 +510,17 @@ def test_imprint_closer_env_override(monkeypatch) -> None:
         ("2026.7.31", True),  # separator-style: dots
         ("2026/7/31", True),  # slashes
         ("2026-12-31", True),  # hyphens
+        ("2026년 12월 8일", True),  # Korean
+        ("2026년12월8일", True),
+        ("2026. 12. 8.", True),  # Korean official documents: dot after each part
+        ("2026.12.8.", True),
+        ("2026. 12. 8", True),
+        ("2026. 12. 8.(화)", True),  # Korean: weekday after the date
+        ("2026년 12월 8일 화요일", True),
+        ("2026. 12. 8.(화) 오후 2시", False),  # date and time: not bare
         ("2026.7/31", False),  # mixed separators are not a date
+        ("시행일 2026. 12. 8.", False),  # CONTAINS a date, not bare
+        ("2026년", False),  # no month/day
         ("35.240.20", False),  # an ICS code is not a date (2-digit "year")
         ("会议纪要 2026.7.31", False),  # CONTAINS a date, not bare
         ("第十六条 本规程自2009年7月1日起施行。", False),  # CONTAINS a date, not bare
@@ -489,6 +543,18 @@ def test_is_document_date(text: str, expected: bool) -> None:
         ("", True),  # nothing to judge
         ("完", False),  # a CJK ideograph is a letter
         ("Chapter 1", False),
+        # placeholder markup is not the line's text: a numbered display formula
+        ('<drawing id="_x0000_i1025" name="" />\t（1）', True),
+        ("<equation>{K}_{c}=\\frac{a}{b}</equation>\t\t（3）", True),
+        ('<equation>x</equation><drawing id="a" />（2）<equation>y</equation>', True),
+        ("关于<equation>x</equation>的讨论", False),  # a heading holding a formula
+        ("<equation>x（3）", False),  # unclosed: ordinary text
+        ('<drawing id="a" （3）', False),
+        # a drawing tag ends at its first ">": it cannot swallow what follows
+        ('<drawing id="a"> 标题 <drawing id="b" />', False),
+        # only the tag named drawing is a placeholder
+        ("<drawings/>（1）", False),
+        ('<drawing_x id="a" />（1）', False),
     ],
 )
 def test_is_symbolic_line(text: str, expected: bool) -> None:
