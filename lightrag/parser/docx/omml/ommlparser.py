@@ -90,6 +90,20 @@ def _normalize_separator(char: str | None) -> str | None:
     return char
 
 
+def escape_text_specials(latex: str) -> str:
+    """Escape the %, # and $ that Word equation text carried into ``latex``.
+
+    Word stores them as plain text ("50%", "$5"), but in LaTeX % comments out
+    the rest of the equation, # is a parameter character and $ ends math mode.
+    The parser emits none of them itself, so every occurrence comes from text.
+    One preceded by an odd number of backslashes is already escaped; after an
+    even number (a line break followed by the character) it is not. Run on the
+    finished string, never per text run: Word may split "50\\%" between two
+    runs, and the backslash must still count.
+    """
+    return re.sub(r"(?<!\\)((?:\\\\)*)([%#$])", r"\1\\\2", latex)
+
+
 class OMMLParser:
     """
     Parser class for reading OMML and converting it into LaTeX.
@@ -180,13 +194,6 @@ class OMMLParser:
         for key, value in replacements.items():
             for i, t in enumerate(text):
                 text[i] = t.replace(key, value)
-        # Word stores %, # and $ as plain text ("50%", "$5"), but in LaTeX %
-        # comments out the rest of the equation, # is a parameter character
-        # and $ ends math mode. One preceded by an odd number of backslashes
-        # is already escaped; after an even number (a line break
-        # followed by the character) it is not.
-        for i, t in enumerate(text):
-            text[i] = re.sub(r"(?<!\\)((?:\\\\)*)([%#$])", r"\1\\\2", t)
         return " ".join(text)
 
     def parse_acc(self, root: Element) -> str:
