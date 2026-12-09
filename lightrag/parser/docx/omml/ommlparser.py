@@ -58,8 +58,8 @@ FIXED_SIZE_DELIMITER_MAP = {
 # parenthesis rather than reaching the output.
 _FOLDABLE_SEPARATORS = frozenset("|,;:./")
 
-# How far back _append looks for the backslash of a control word. The longest
-# one this module writes has 14 letters (\\leftrightarrow); a longer run of
+# How far back _gap looks for the backslash of a control word. The longest
+# one this module writes has 14 letters (\leftrightarrow); a longer run of
 # letters is equation text, not a command name.
 _CONTROL_WORD_WINDOW = 32
 
@@ -79,25 +79,26 @@ def _normalize_delimiter(char: str | None) -> str | None:
     return unicodedata.normalize("NFKC", char)
 
 
-def _append(text: str, piece: str) -> str:
-    """Append ``piece`` to LaTeX already written, keeping a control word whole.
+def _gap(text: str, piece: str) -> str:
+    """Return what must stand between LaTeX already written and ``piece``.
 
     TeX reads the ASCII letters after a control word (``\\rangle``,
     ``\\triangleq``) as part of its name, so a piece that starts with a letter
-    gets a space in front when ``text`` ends in one; everything else is joined
-    unchanged. Join sibling pieces through this, never with ``+``.
+    needs a space when ``text`` ends in one; everything else is joined as it
+    is. Join sibling pieces as ``text += _gap(text, piece) + piece``.
 
-    Only the last _CONTROL_WORD_WINDOW characters are read. The check runs once
-    per piece, so one that grows with ``text`` is quadratic in the length of an
-    equation, and that length comes from an uploaded document.
+    Both halves of that are a rule, because the join runs once per piece and
+    the number of pieces comes from an uploaded document: only the last
+    _CONTROL_WORD_WINDOW characters are read here, and the caller appends in
+    place rather than building ``text + piece``, which copies ``text``.
     """
     head = piece[:1]
     if head.isascii() and head.isalpha():
         tail = text[-_CONTROL_WORD_WINDOW:]
         name = tail[tail.rfind("\\") + 1 :]
         if len(name) < len(tail) and name.isascii() and name.isalpha():
-            return text + " " + piece
-    return text + piece
+            return " "
+    return ""
 
 
 def _normalize_separator(char: str | None) -> str | None:
@@ -161,7 +162,8 @@ class OMMLParser:
                 return self.parse_t(root)
             for child in root:
                 if child.tag in self.parsers:
-                    text = _append(text, self.parsers[child.tag](self, child))
+                    piece = self.parsers[child.tag](self, child)
+                    text += _gap(text, piece) + piece
         except AttributeError:
             # In case of missing attributes on OMML tags,
             # we return an empty string (ref:issue_14)
@@ -176,7 +178,8 @@ class OMMLParser:
         #    For now, we just parse the text content of m:r
         text = ""
         for child in root:
-            text = _append(text, self.parse(child))
+            piece = self.parse(child)
+            text += _gap(text, piece) + piece
         return text
 
     def parse_t(self, root: Element):
@@ -370,7 +373,8 @@ class OMMLParser:
             if child.tag == qn("m:e"):
                 if text:
                     text += seperator
-                text = _append(text, self.parse(child))
+                piece = self.parse(child)
+                text += _gap(text, piece) + piece
         start = ""
         end = ""
         if start_bracket:
