@@ -126,13 +126,15 @@ def test_cli_bool_option_rejects_typo(monkeypatch, capsys):
             True,
         ),
         ("OPENAI_LLM_TEMPERATURE", "0.7x", "openai_llm_temperature", True),
+        # A non-finite float used to reach the provider request as-is.
+        ("OPENAI_LLM_TOP_P", "nan", "openai_llm_top_p", True),
         # ``KEY=`` is the .env/Compose idiom for unset: no warning. argparse
         # used to convert the raw "" itself and exit, so the server did not
         # start.
         ("OPENAI_LLM_TEMPERATURE", "", "openai_llm_temperature", False),
         ("OLLAMA_LLM_NUM_CTX", "  ", "ollama_llm_num_ctx", False),
     ],
-    ids=["bool", "int", "float", "float-blank", "int-blank"],
+    ids=["bool", "int", "float", "float-nan", "float-blank", "int-blank"],
 )
 def test_env_option_that_does_not_parse_keeps_binding_default(
     monkeypatch, lightrag_log_records, env_name, raw, dest, warns
@@ -145,5 +147,7 @@ def test_env_option_that_does_not_parse_keeps_binding_default(
     args = parser.parse_args([])
 
     assert not hasattr(args, dest)
-    warned = any(env_name in r.getMessage() for r in lightrag_log_records)
-    assert warned is warns
+    warnings = [m for r in lightrag_log_records if env_name in (m := r.getMessage())]
+    assert bool(warnings) is warns
+    # The fallback is named readably, not as argparse's "==SUPPRESS==" sentinel.
+    assert not [m for m in warnings if "SUPPRESS" in m]
