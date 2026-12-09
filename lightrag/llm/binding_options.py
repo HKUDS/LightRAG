@@ -321,10 +321,18 @@ class BindingOptions:
                 if resolved_type is not None:
                     resolved_type = _resolve_optional_type(resolved_type)
 
+                # Convert numbers here rather than leave the raw string for
+                # argparse: argparse converts a string default with `type` and
+                # exits on failure, so a blank OPENAI_LLM_TEMPERATURE= stopped
+                # the server. get_env_value keeps the binding default instead,
+                # quietly for a blank value and with a warning for a typo.
+                env_type = resolved_type if resolved_type in (int, float) else str
                 group.add_argument(
                     f"--{arg_item['argname']}",
                     type=resolved_type,
-                    default=get_env_value(f"{arg_item['env_name']}", argparse.SUPPRESS),
+                    default=get_env_value(
+                        f"{arg_item['env_name']}", argparse.SUPPRESS, env_type
+                    ),
                     help=arg_item["help"],
                 )
 
