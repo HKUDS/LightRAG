@@ -132,14 +132,16 @@ _METRIC_COLUMNS = (
 )
 
 
-def _patch_ragas_stack(monkeypatch, fake_evaluate):
+def _patch_ragas_stack(monkeypatch, results):
     """Patch every name the optional `ragas`/`tqdm` imports leave undefined.
 
+    ``results`` is what the stubbed RAGAS run returns.
+
     Without the `evaluation` extra installed (the main offline CI job and
-    most local envs), the module-level try/except only sets Dataset/evaluate/LangchainLLMWrapper
+    most local envs), the module-level try/except only sets Dataset/aevaluate/LangchainLLMWrapper
     to None on ImportError — tqdm and the four metric classes stay
     undefined names, so evaluate_single_case raises NameError before ever
-    reaching the logic under test. Patching only Dataset/evaluate is not
+    reaching the logic under test. Patching only Dataset/aevaluate is not
     enough to make these tests independent of the optional dependency.
     """
 
@@ -160,12 +162,19 @@ def _patch_ragas_stack(monkeypatch, fake_evaluate):
         def close(self):
             pass
 
-    # Dataset/evaluate always exist (the except branch sets them to None),
+    # Dataset/aevaluate always exist (the except branch sets them to None),
     # but tqdm and the four metric classes are never assigned at all when
     # RAGAS_AVAILABLE is False — plain setattr would itself raise
     # AttributeError, so those need raising=False.
     monkeypatch.setattr(module, "Dataset", _FakeDataset)
-    monkeypatch.setattr(module, "evaluate", fake_evaluate)
+
+    async def fake_aevaluate(**kwargs):
+        # A coroutine, as ragas.aevaluate is: the evaluator awaits RAGAS on
+        # its own loop. The sync ragas.evaluate() patches a running loop with
+        # nest_asyncio, which fails every metric on Python 3.14.
+        return results
+
+    monkeypatch.setattr(module, "aevaluate", fake_aevaluate)
     monkeypatch.setattr(module, "tqdm", _FakeTqdm, raising=False)
     monkeypatch.setattr(module, "Faithfulness", _FakeMetric, raising=False)
     monkeypatch.setattr(module, "AnswerRelevancy", _FakeMetric, raising=False)
@@ -190,7 +199,7 @@ async def _evaluate_one_case(
         def to_pandas(self):
             return pd.DataFrame([{name: scores[name] for name in _METRIC_COLUMNS}])
 
-    _patch_ragas_stack(monkeypatch, lambda **kwargs: _FakeResults())
+    _patch_ragas_stack(monkeypatch, _FakeResults())
 
     evaluator = object.__new__(RAGEvaluator)
     evaluator.eval_llm = None
@@ -334,7 +343,7 @@ async def test_run_completes_and_writes_valid_json_when_metrics_are_nan(
         def to_pandas(self):
             return pd.DataFrame([scores])
 
-    _patch_ragas_stack(monkeypatch, lambda **kwargs: _Results())
+    _patch_ragas_stack(monkeypatch, _Results())
     monkeypatch.setenv("EVAL_MAX_CONCURRENT", "1")
 
     evaluator = object.__new__(RAGEvaluator)
@@ -428,7 +437,7 @@ async def test_blank_numeric_settings_fall_back_to_their_defaults(
         def to_pandas(self):
             return pd.DataFrame([dict.fromkeys(_METRIC_COLUMNS, 0.5)])
 
-    _patch_ragas_stack(monkeypatch, lambda **kwargs: _Results())
+    _patch_ragas_stack(monkeypatch, _Results())
     monkeypatch.setattr(module, "RAGAS_AVAILABLE", True)
     monkeypatch.setattr(module, "ChatOpenAI", fake_chat_openai, raising=False)
     monkeypatch.setattr(

@@ -94,11 +94,11 @@ load_dotenv(dotenv_path=".env", override=False)
 _RAGAS_IMPORT_ERROR: ImportError | None = None
 try:
     from datasets import Dataset
-    from ragas import evaluate
+    from ragas import aevaluate
 
     # ragas 0.4 deprecates these top-level exports in favour of
     # ragas.metrics.collections, but the collections metrics are not accepted
-    # by ragas.evaluate() and reject LangchainLLMWrapper, so they are not a
+    # by ragas.aevaluate() and reject LangchainLLMWrapper, so they are not a
     # drop-in replacement. Silence only this import's notice, scoped locally.
     with warnings.catch_warnings():
         warnings.filterwarnings(
@@ -122,7 +122,7 @@ except ImportError as exc:
     RAGAS_AVAILABLE = False
     _RAGAS_IMPORT_ERROR = exc
     Dataset = None
-    evaluate = None
+    aevaluate = None
     LangchainLLMWrapper = None
 
 
@@ -580,7 +580,11 @@ class RAGEvaluator:
                         # Give tqdm time to initialize and claim its screen position
                         await asyncio.sleep(0.05)
 
-                    eval_results = evaluate(
+                    # aevaluate, never the sync evaluate(): called inside a
+                    # running loop, evaluate() patches it with nest_asyncio,
+                    # which breaks anyio cancel scopes on Python 3.14 (every
+                    # metric comes back NaN, or the run spins without end).
+                    eval_results = await aevaluate(
                         dataset=eval_dataset,
                         metrics=[
                             Faithfulness(),
