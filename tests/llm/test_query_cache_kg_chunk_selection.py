@@ -1,7 +1,7 @@
 import pytest
 
 from lightrag.base import QueryContextResult, QueryParam
-from lightrag.operate import kg_query, naive_query
+from lightrag.operate import QueryDocFilter, kg_query, naive_query
 from lightrag.utils import Tokenizer
 
 
@@ -45,6 +45,16 @@ class _ChunksVDB:
     async def query(self, *_args, **_kwargs):
         return [{"id": "chunk-1", "content": "topic chunk", "file_path": "a.md"}]
 
+    # The doc_ids exact-ranking path: a selection's vectors fetched by id.
+    async def embedding_func(self, texts, **_kwargs):
+        return [[1.0] for _ in texts]
+
+    async def get_vectors_by_ids(self, ids):
+        return {i: [1.0] for i in ids}
+
+    async def get_by_ids(self, ids):
+        return [{"id": i, "content": "topic chunk", "file_path": "a.md"} for i in ids]
+
 
 async def _rerank(query, documents, top_n=None):
     return [{"index": i, "relevance_score": 0.9} for i in range(len(documents))]
@@ -56,6 +66,8 @@ async def _failing_rerank(query, documents, top_n=None):
 
 
 _failing_rerank.calls = 0
+
+_DOC_FILTER = QueryDocFilter(("doc-a",), frozenset({"chunk-1"}), {"chunk-1": "a.md"})
 
 
 def _config(model):
@@ -72,6 +84,9 @@ def _config(model):
 
 
 async def _run(config, cache, mode="local"):
+    # Not a global_config key: the resolved doc_ids filter is a call argument;
+    # the cases below set it through config only to reuse the sweep.
+    doc_filter = config.get("_doc_filter")
     if mode == "naive":
         return await naive_query(
             "query",
@@ -79,6 +94,7 @@ async def _run(config, cache, mode="local"):
             QueryParam(mode="naive", enable_rerank=True),
             config,
             hashing_kv=cache,
+            doc_filter=doc_filter,
         )
     return await kg_query(
         "query",
@@ -89,6 +105,7 @@ async def _run(config, cache, mode="local"):
         QueryParam(mode=mode, enable_rerank=True, ll_keywords=["topic"]),
         config,
         hashing_kv=cache,
+        doc_filter=doc_filter,
     )
 
 
@@ -158,6 +175,10 @@ def stub_query_context(monkeypatch):
             _rerank,
             id="naive-recovers",
         ),
+        # A doc_ids answer cites only the selection, so it must never be
+        # served to an unfiltered request, nor the other way round.
+        pytest.param("local", {}, "_doc_filter", None, _DOC_FILTER, id="kg-doc-ids"),
+        pytest.param("naive", {}, "_doc_filter", None, _DOC_FILTER, id="naive-doc-ids"),
     ],
 )
 async def test_retrieval_settings_partition_answer_cache(

@@ -1262,6 +1262,23 @@ RERANK_BY_DEFAULT=False
 - 此参数仅用于配合 `include_references=true` 参数工作. 如果没有包含引用参数，`include_chunk_content=true` 设置是不会生效的.
 - **破坏性变化**: 之前版本返回的 `content` 是一个链接在一起的字符串。现在返回的是一个字符串数组，每个字符串代表一个分块的内容。这是为了保留分块边界，避免在合并时丢失信息。如果需要将所有分块合并为一个字符串，可使用 `"\n\n".join(content)` 等方法。
 
+### 查询指定文档
+
+`/query`、`/query/stream` 和 `/query/data` 接受 `doc_ids` 参数，即 `/documents` 返回的文档 ID 列表。此时答案只基于这些文档生成：在除 `bypass` 以外的所有查询模式下，召回的每个文本块和每条引用都来自这些文档。
+
+```json
+{
+  "query": "Who created Go?",
+  "mode": "mix",
+  "doc_ids": ["doc-1532fadbee4db4517c19521cbb72f10b"]
+}
+```
+
+**说明**:
+- 空列表、未知 ID 或尚未处理完成的文档会在召回之前以 HTTP 400 拒绝（`/query/data` 使用其通常的 `"status": "failure"` 响应体）；`doc_ids` 与 `bypass` 模式同时使用时也会被拒绝。在启用进度事件的 `/query/stream` 中，拒绝信息以一行 `error` 返回。每个请求最多 1000 个 ID。
+- 与其他文档共享的实体和关系保留合并后的描述，其中可能包含来自其他文档的内容。
+- 开销随所选文本块数量增长。所选文本块、实体或关系超过 10,000 个时，返回的结果可能少于请求数量；详见 [Querying selected documents](ProgramingWithCore.md#querying-selected-documents)。
+
 ### .env 文件示例
 
 下面示例适合作为已有部署的调优参考。首次运行建议优先阅读[渐进式配置示例](#渐进式配置示例)，而不是直接手动复制完整 `env.example`。

@@ -1325,6 +1325,23 @@ The `include_chunk_content` parameter (default: `false`) controls whether the ac
 - This parameter only works when `include_references=true`. Setting `include_chunk_content=true` without including references has no effect.
 - **Breaking Change**: Prior versions returned `content` as a single concatenated string. Now it returns an array of strings to preserve individual chunk boundaries. If you need a single string, join the array elements with your preferred separator (e.g., `"\n\n".join(content)`).
 
+### Query Selected Documents
+
+`/query`, `/query/stream` and `/query/data` accept `doc_ids`, a list of document ids as `/documents` returns them. The answer is then built only from those documents: every retrieved chunk and every reference comes from them, in every query mode except `bypass`.
+
+```json
+{
+  "query": "Who created Go?",
+  "mode": "mix",
+  "doc_ids": ["doc-1532fadbee4db4517c19521cbb72f10b"]
+}
+```
+
+**Notes**:
+- An empty list, an unknown id, or a document that is not processed yet is refused with HTTP 400 (on `/query/data`, in its usual `"status": "failure"` body) before anything is retrieved, as is `doc_ids` with `mode` `bypass`. On `/query/stream` with progress events enabled, the refusal arrives as an `error` line instead. At most 1000 ids per request.
+- Entities and relations shared with other documents keep their merged descriptions, which may include facts from those documents.
+- The cost grows with the number of selected chunks. Above 10,000 selected chunks, entities or relations, results can be fewer than requested; see [Querying selected documents](ProgramingWithCore.md#querying-selected-documents).
+
 ### .env Examples
 
 The examples below are reference snippets for tuning existing deployments. For a first run, follow [Progressive Setup Recipes](#progressive-setup-recipes) instead of copying the entire `env.example` file by hand.

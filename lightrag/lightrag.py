@@ -167,6 +167,7 @@ from lightrag.operate import (
     kg_query,
     merge_nodes_and_edges,
     naive_query,
+    resolve_query_doc_filter,
     normalize_keyword_extraction_json_mode,
     normalize_kg_chunk_pick_method,
     rebuild_knowledge_from_chunks,
@@ -220,6 +221,7 @@ from lightrag.config_store import (
 )
 from lightrag.config_shards import validate_deployment_workspace
 from lightrag.exceptions import (
+    QueryDocFilterError,
     ADMIN_WRITE_LOCK_BUSY_PREFIX,
     ADMIN_WRITE_PIPELINE_BUSY_PREFIX,
     AdminWriteGateRefusedError,
@@ -870,6 +872,25 @@ def _merge_custom_kg_file_paths(
         else:
             paths = paths[:max_file_paths] + [f"...{placeholder}...(KEEP Old)"]
     return GRAPH_FIELD_SEP.join(paths)
+
+
+async def _resolve_doc_filter(rag: Any, param: QueryParam):
+    """The ``QueryParam.doc_ids`` filter for one query, or ``None``.
+
+    Raises ``QueryDocFilterError`` before any retrieval when the ids cannot be
+    used (see ``resolve_query_doc_filter``) or when the mode retrieves nothing.
+    Reads ``rag.doc_status`` only when ``doc_ids`` is set.
+    """
+    if param.doc_ids is None:
+        return None
+    if param.mode == "bypass":
+        raise QueryDocFilterError("doc_ids cannot be used with mode='bypass'")
+    return await resolve_query_doc_filter(
+        rag.doc_status,
+        param.doc_ids,
+        getattr(rag, "full_entities", None),
+        getattr(rag, "full_relations", None),
+    )
 
 
 @final
@@ -6913,6 +6934,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             validate_query_top_k(param.top_k, param.chunk_top_k)
 
         global_config = self._build_global_config()
+        doc_filter = await _resolve_doc_filter(self, param)
 
         # Create a copy of param to avoid modifying the original
         data_param = QueryParam(
@@ -6932,6 +6954,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             user_prompt=param.user_prompt,
             disable_user_prompt_prefix=param.disable_user_prompt_prefix,
             enable_rerank=param.enable_rerank,
+            doc_ids=param.doc_ids,
         )
 
         query_result = None
@@ -6949,6 +6972,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 hashing_kv=self.llm_response_cache,
                 system_prompt=None,
                 chunks_vdb=self.chunks_vdb,
+                doc_filter=doc_filter,
             )
         elif data_param.mode == "naive":
             logger.debug(f"[aquery_data] Using naive_query for mode: {data_param.mode}")
@@ -6960,6 +6984,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 hashing_kv=self.llm_response_cache,
                 system_prompt=None,
                 text_chunks_db=self.text_chunks,
+                doc_filter=doc_filter,
             )
         elif data_param.mode == "bypass":
             logger.debug("[aquery_data] Using bypass mode")
@@ -7052,6 +7077,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         logger.debug(f"[aquery_llm] Query param: {param}")
 
         global_config = self._build_global_config()
+        doc_filter = await _resolve_doc_filter(self, param)
 
         query_result = None
 
@@ -7068,6 +7094,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 system_prompt=system_prompt,
                 chunks_vdb=self.chunks_vdb,
                 progress_callback=progress_callback,
+                doc_filter=doc_filter,
             )
         elif param.mode == "naive":
             query_result = await naive_query(
@@ -7079,6 +7106,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 system_prompt=system_prompt,
                 text_chunks_db=self.text_chunks,
                 progress_callback=progress_callback,
+                doc_filter=doc_filter,
             )
         elif param.mode == "bypass":
             # Bypass mode: directly use LLM without knowledge retrieval.

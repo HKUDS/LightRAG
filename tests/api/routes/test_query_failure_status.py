@@ -68,6 +68,12 @@ def _open_auth(monkeypatch):
     monkeypatch.setattr(_utils_api, "auth_configured", False)
 
 
+_DOC_STATUS = {
+    "doc-1": {"status": "processed", "chunks_list": ["chunk-1"]},
+    "doc-2": {"status": "processed", "chunks_list": ["chunk-2"]},
+}
+
+
 @pytest.fixture
 def failing_rag(monkeypatch):
     """Retrieval finds a chunk; the answering LLM then times out."""
@@ -121,9 +127,26 @@ def failing_rag(monkeypatch):
         role_llm_funcs=config["role_llm_funcs"],
         role_llm_kwargs={"query": None},
         llm_model_kwargs={},
+        # Read only by a doc_ids request: "doc-1" holds the retrieved chunk,
+        # "doc-2" another one the stubbed search never returns.
+        doc_status=SimpleNamespace(
+            get_by_ids=AsyncMock(
+                side_effect=lambda ids: [_DOC_STATUS.get(i) for i in ids]
+            )
+        ),
+        # Only "doc-1" has an entity anchor; no relation anchors at all.
+        full_entities=SimpleNamespace(
+            get_by_ids=AsyncMock(
+                side_effect=lambda ids: [
+                    {"entity_names": ["Evidence"]} if i == "doc-1" else None
+                    for i in ids
+                ]
+            )
+        ),
     )
     rag.aquery_llm = partial(LightRAG.aquery_llm, rag)
     rag.aquery = partial(LightRAG.aquery, rag)
+    rag.aquery_data = partial(LightRAG.aquery_data, rag)
     return rag, answering_llm
 
 
@@ -199,6 +222,74 @@ def test_query_stream_with_progress_reports_the_failure_as_an_error_line(
     assert _SAFE_MESSAGE.match(lines[-1]["error"])
     assert not any("response" in line for line in lines)
     answering_llm.assert_awaited_once()
+
+
+# --------------------------------------------------------------------------- #
+# doc_ids: a caller's mistake is a 400 before retrieval; a valid one is handed
+# to retrieval as the resolved filter
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "path, body, expected",
+    [
+        pytest.param("/query", {"doc_ids": ["doc-x"]}, 400, id="query-unknown"),
+        pytest.param("/query/stream", {"doc_ids": ["doc-x"]}, 400, id="stream-unknown"),
+        pytest.param("/query/data", {"doc_ids": ["doc-x"]}, 400, id="data-unknown"),
+        pytest.param(
+            "/query", {"doc_ids": ["doc-1"], "mode": "bypass"}, 400, id="bypass"
+        ),
+        pytest.param(
+            "/query/stream",
+            {"doc_ids": ["doc-x"], "include_progress": True},
+            200,
+            id="stream-progress-unknown",
+        ),
+        pytest.param("/query/data", {"doc_ids": ["doc-1"]}, 200, id="data-valid"),
+        # The stubbed search ignores the filter and returns chunk-1, a leak
+        # only the last check before reranking can stop.
+        pytest.param(
+            "/query/data", {"doc_ids": ["doc-2"]}, 200, id="data-leak-dropped"
+        ),
+        # The answering LLM still times out; the hand-over happens before it.
+        pytest.param("/query", {"doc_ids": ["doc-1"]}, 500, id="query-valid"),
+    ],
+)
+def test_query_doc_ids_are_checked_before_retrieval(failing_rag, path, body, expected):
+    rag, answering_llm = failing_rag
+    search = sys.modules["lightrag.operate"]._perform_kg_search
+
+    response = _query_client(rag).post(
+        path, json={"query": "Find evidence", "mode": "mix", **body}
+    )
+
+    assert response.status_code == expected
+    known = [d for d in body["doc_ids"] if d in _DOC_STATUS]
+    if known and body.get("mode") != "bypass":
+        doc_filter = search.call_args.kwargs["doc_filter"]
+        assert doc_filter.chunk_ids == set(_DOC_STATUS[known[0]]["chunks_list"])
+        assert doc_filter.entity_names == (
+            {"Evidence"} if known == ["doc-1"] else set()
+        )
+        if path == "/query/data":
+            assert ("Retrieved evidence" in response.text) == (known == ["doc-1"])
+        return
+    search.assert_not_awaited()
+    answering_llm.assert_not_awaited()
+    if expected == 400 and path == "/query/data":  # this endpoint's own shape
+        message = response.json()["message"]
+        assert "unknown: ['doc-x']" in message
+        assert response.json() == {
+            "status": "failure",
+            "message": message,
+            "data": {},
+            "metadata": {},
+        }
+    elif expected == 400:
+        assert "doc_ids" in response.json()["detail"]
+    else:  # progress lines opened the stream: the reason arrives inline
+        last = json.loads(response.text.splitlines()[-1])
+        assert "unknown: ['doc-x']" in last["error"]
 
 
 # --------------------------------------------------------------------------- #
