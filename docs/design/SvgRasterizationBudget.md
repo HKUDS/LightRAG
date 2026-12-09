@@ -59,7 +59,16 @@ device so a library that prints cannot corrupt a response.
 - **Per image.** Before each render the child arms `ITIMER_PROF` with the
   request's allowance. The signal handler raises a `BaseException` subclass,
   so no `except Exception` inside CairoSVG can swallow it; the render unwinds
-  and the child answers `budget` and keeps serving.
+  and the child answers `budget` and keeps serving. The timer repeats every
+  0.05 CPU seconds after the first expiry, until the render has ended: Python
+  discards an exception raised while a destructor callback runs ("Exception
+  ignored in ..."), and cairocffi frees cairo objects through such callbacks
+  (`ffi.gc`). With a one-shot timer about 2% of over-budget renders lost
+  their only expiry that way (measured on CPython 3.12 with the nested-`<use>`
+  SVG of the tests) and ran on to CairoSVG's own reference cap or the
+  backstops below, reported as a rendering failure instead of a refusal. The
+  handler raises only while a render is under its timer, so a repeat that
+  arrives after the render ended cannot break the protocol loop.
 - **Per document.** The parent adds up the CPU each response reports and
   sends each request at most what the document has left. Once the budget is
   spent, the remaining SVGs are refused without a request.
