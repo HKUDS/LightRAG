@@ -72,6 +72,7 @@ describe('normalizeMathDelimiters', () => {
     ['bare URL', 'see https://example.com/f_\\(x\\) there'],
     ['escaped backslash before the bracket', 'a \\\\(b\\\\) c'],
     ['escaped citation marker', 'see \\[1\\] and \\[2, 3\\]'],
+    ['empty delimiter pairs', 'a \\( \\) b\n\\[ \\]\n\\[\n\\]'],
     ['a dollar inside the formula', 'pay \\($5\\) now'],
     ['dollar formulas', 'a $x$ and $$y$$']
   ])('leaves %s alone', (_name, input) => {

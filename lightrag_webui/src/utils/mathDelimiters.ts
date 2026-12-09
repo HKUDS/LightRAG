@@ -64,8 +64,9 @@ const rewriteProse = (content: string, from: number, to: number): string =>
     const groups: Record<string, string | undefined> = args[args.length - 1]
 
     const body = groups.display ?? groups.inline ?? ''
-    // A dollar inside would end the rewritten formula early.
-    if (body.includes('$')) return match
+    // Nothing to render in an empty pair. A dollar inside would end the
+    // rewritten formula early.
+    if (body.trim() === '' || body.includes('$')) return match
 
     // The line the formula opens on, up to the formula: its indent, and the
     // ">" markers when it sits in a block quote.
