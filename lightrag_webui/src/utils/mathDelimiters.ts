@@ -14,7 +14,18 @@ import { visit } from 'unist-util-visit'
 // with the plugins the renderer uses, and the rewrite runs only between the
 // nodes below, each stretch on its own, so a formula never reaches into or
 // across one of them.
-const PROTECTED = 'code, inlineCode, html, link, image, definition, math, inlineMath'.split(', ')
+const PROTECTED = [
+  'code',
+  'inlineCode',
+  'html',
+  'link',
+  'image',
+  'linkReference',
+  'imageReference',
+  'definition',
+  'math',
+  'inlineMath'
+]
 
 const parser = unified().use(remarkParse).use(remarkGfm).use(remarkMath)
 
@@ -56,26 +67,43 @@ const rewriteProse = (content: string, from: number, to: number): string =>
     // A dollar inside would end the rewritten formula early.
     if (body.includes('$')) return match
 
+    // The line the formula opens on, up to the formula: its indent, and the
+    // ">" markers when it sits in a block quote.
+    const lineStart = content.lastIndexOf('\n', offset - 1) + 1
+    const prefix = content.slice(lineStart, offset)
+    const quoted = /^[ \t]*>/.test(prefix)
+    // A formula written over several lines, as one line. The continuation
+    // lines of a block quote carry its markers, which are not the formula's.
+    const oneLine = body.trim().replace(quoted ? /\s*\n[ \t>]*/g : /\s*\n\s*/g, ' ')
+
     // Inline formulas take two dollars as well: remark-math reads "$$" as
-    // inline math when it shares a line with the body. A single dollar would
-    // pair with a lone "$" already in the text (a price) and turn the prose
-    // between them into a formula.
-    if (groups.inline !== undefined) return `$$${body.trim()}$$`
+    // inline math when it shares a line with the whole body, and as the
+    // fence of a display formula when the line ends before the closing one,
+    // hence the single line. A single dollar would pair with a lone "$"
+    // already in the text (a price) and turn the prose between them into a
+    // formula.
+    if (groups.inline !== undefined) return `$$${oneLine}$$`
 
     if (CITATION.test(body)) return match
     // remark-math renders "$$" as a display formula only when the fences sit
     // on lines of their own. Give them those lines when the formula already
     // stands alone; inside a sentence, a list item's text or a table cell a
     // line break would split the block, so it stays inline there.
-    const lineStart = content.lastIndexOf('\n', offset - 1) + 1
-    const indent = content.slice(lineStart, offset)
     const end = offset + match.length
     const lineEnd = content.indexOf('\n', end)
     const rest = content.slice(end, lineEnd === -1 ? content.length : lineEnd)
-    if (indent.trim() === '' && rest.trim() === '') {
-      return `$$\n${indent}${body.trim()}\n${indent}$$`
-    }
-    return `$$${body.trim()}$$`
+    if (!/^[ \t>]*$/.test(prefix) || rest.trim() !== '') return `$$${oneLine}$$`
+
+    // The body's own lines keep the indent and quote markers they have in
+    // the source; only the fence lines, and a body that starts on the opening
+    // line, need the prefix added.
+    const lines = body.split('\n')
+    const first = lines.shift()!.trim()
+    if (first !== '') lines.unshift(prefix + first)
+    const last = lines.length - 1
+    if (lines.length > 1 && /^[ \t>]*$/.test(lines[last])) lines.pop()
+    else lines[last] = lines[last].trimEnd()
+    return `$$\n${lines.join('\n')}\n${prefix}$$`
   })
 
 /**

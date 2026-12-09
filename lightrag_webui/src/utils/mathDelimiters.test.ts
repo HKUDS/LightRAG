@@ -1,22 +1,58 @@
 import { describe, expect, test } from 'bun:test'
+import remarkGfm from 'remark-gfm'
+import remarkMath from 'remark-math'
+import remarkParse from 'remark-parse'
+import { unified } from 'unified'
+import { visit } from 'unist-util-visit'
 import { normalizeMathDelimiters } from './mathDelimiters'
 
+// The formulas the renderer's parser finds in a text: "math" is a display
+// formula, "inlineMath" an inline one.
+const parser = unified().use(remarkParse).use(remarkGfm).use(remarkMath)
+const formulasOf = (markdown: string): string[] => {
+  const found: string[] = []
+  visit(parser.parse(markdown), (node) => {
+    if (node.type === 'math' || node.type === 'inlineMath') found.push(`${node.type}: ${node.value}`)
+  })
+  return found
+}
+
+const INLINE = '\\(a_1 + b\\)'
+const DISPLAY = '\\[x^2\\]'
+const WRAPPED = '\\(a +\nb\\)'
+const MULTILINE = '\\[\nx\n= y\n\\]'
+
 describe('normalizeMathDelimiters', () => {
+  // What matters is what the parser makes of the rewritten text, wherever
+  // the formula stands: one formula each, of the right kind, the body whole.
   test.each([
-    ['inline formula', 'cost \\(T_{\\text{extract}}\\) tokens', 'cost $$T_{\\text{extract}}$$ tokens'],
-    ['inline padding is dropped', 'a \\( x \\) b', 'a $$x$$ b'],
-    ['two formulas on a line stay separate', '\\(a\\) and \\(b\\)', '$$a$$ and $$b$$'],
-    ['a formula may wrap over one line break', '\\(a +\nb\\)', '$$a +\nb$$'],
-    ['standalone display formula gets fence lines', 'So:\n\\[ E = mc^2 \\]\nDone', 'So:\n$$\nE = mc^2\n$$\nDone'],
-    ['multi-line display formula', '\\[\na \\\\[2pt]\nb\n\\]', '$$\na \\\\[2pt]\nb\n$$'],
-    ['an indented display formula keeps its indent', '- item\n  \\[x\\]', '- item\n  $$\n  x\n  $$'],
-    ['display formula inside a sentence stays on its line', '| a | \\[x^2\\] |', '| a | $$x^2$$ |'],
-    // What is skipped must not stop the formula after it.
-    ['after a code span', '`\\(a\\)` then \\(b\\)', '`\\(a\\)` then $$b$$'],
-    ['after a closed fence', '```\n\\(a\\)\n```\n\\(b\\)', '```\n\\(a\\)\n```\n$$b$$'],
-    ['after a link', '[a](https://x.y/f_\\(1\\)) is \\(b\\)', '[a](https://x.y/f_\\(1\\)) is $$b$$']
+    ['inline at a line start', `${INLINE} is it`, ['inlineMath: a_1 + b']],
+    ['inline formula alone', INLINE, ['inlineMath: a_1 + b']],
+    ['wrapped inline at a line start', `${WRAPPED}\n\nnext paragraph`, ['inlineMath: a + b']],
+    ['wrapped inline in a sentence', `so ${WRAPPED} ok`, ['inlineMath: a + b']],
+    ['two formulas on a line', `${INLINE} and ${INLINE}`, ['inlineMath: a_1 + b', 'inlineMath: a_1 + b']],
+    ['next to a price', `At $5 each, ${INLINE}`, ['inlineMath: a_1 + b']],
+    ['CJK sentence', `成本为${INLINE}个令牌，${DISPLAY}。`, ['inlineMath: a_1 + b', 'inlineMath: x^2']],
+    ['heading', `## About ${INLINE}`, ['inlineMath: a_1 + b']],
+    ['bold', `**${INLINE}**`, ['inlineMath: a_1 + b']],
+    ['table cells', `| a | b |\n|---|---|\n| ${INLINE} | ${DISPLAY} |`, ['inlineMath: a_1 + b', 'inlineMath: x^2']],
+    ['list item text', `- ${DISPLAY}\n- text ${DISPLAY} more`, ['inlineMath: x^2', 'inlineMath: x^2']],
+    ['standalone display', `So:\n${DISPLAY}\nDone`, ['math: x^2']],
+    ['standalone multi-line display', `Text\n${MULTILINE}\nafter`, ['math: x\n= y']],
+    ['multi-line display in a sentence', `so ${MULTILINE} ok`, ['inlineMath: x = y']],
+    ['display with a LaTeX line break', '\\[\na \\\\[2pt]\nb\n\\]', ['math: a \\\\[2pt]\nb']],
+    ['display under a list item', `1. step\n   ${DISPLAY}\n   then ${INLINE}`, ['math: x^2', 'inlineMath: a_1 + b']],
+    [
+      'block quote',
+      `> ${WRAPPED.replace('\n', '\n> ')}\n> ${DISPLAY}\n>\n> ${MULTILINE.replace(/\n/g, '\n> ')}`,
+      ['inlineMath: a + b', 'math: x^2', 'math: x\n= y']
+    ],
+    // What is protected must not stop the formula after it.
+    ['after a code span', `\`${INLINE}\` then ${INLINE}`, ['inlineMath: a_1 + b']],
+    ['after a closed fence', `\`\`\`\n${INLINE}\n\`\`\`\n${INLINE}`, ['inlineMath: a_1 + b']],
+    ['after a link', `[a](https://x.y/f_\\(1\\)) is ${INLINE}`, ['inlineMath: a_1 + b']]
   ])('%s', (_name, input, expected) => {
-    expect(normalizeMathDelimiters(input)).toBe(expected)
+    expect(formulasOf(normalizeMathDelimiters(input))).toEqual(expected)
   })
 
   test.each([
@@ -29,10 +65,10 @@ describe('normalizeMathDelimiters', () => {
     ['indented code block', 'Code:\n\n    f = r"\\(x\\)"\n\nend'],
     ['HTML block', '<pre>\nf = r"\\(x\\)"\n</pre>'],
     ['dollar formula holding a nested delimiter', '$$\n\\text{if \\(a\\)}\n$$'],
-    ['code span','write `\\(a\\)` or ``\\[b\\]``'],
+    ['code span', 'write `\\(a\\)` or ``\\[b\\]``'],
     ['code span holding a shorter backtick run', '`` ` \\(a\\) ` ``'],
     ['link destination and title', '[F](https://en.wikipedia.org/wiki/Function_\\(mathematics\\) "a \\(b\\)")'],
-    ['link reference definition', '[fn]: https://example.com/f_\\(x\\)'],
+    ['reference link and its definition', 'see [f_\\(x\\)]\n\n[f_\\(x\\)]: https://example.com/f_\\(x\\)'],
     ['bare URL', 'see https://example.com/f_\\(x\\) there'],
     ['escaped backslash before the bracket', 'a \\\\(b\\\\) c'],
     ['escaped citation marker', 'see \\[1\\] and \\[2, 3\\]'],
@@ -40,5 +76,11 @@ describe('normalizeMathDelimiters', () => {
     ['dollar formulas', 'a $x$ and $$y$$']
   ])('leaves %s alone', (_name, input) => {
     expect(normalizeMathDelimiters(input)).toBe(input)
+  })
+
+  test('only the delimiters change: indent, quote markers and the rest of the text stay', () => {
+    expect(normalizeMathDelimiters(`- item\n  ${DISPLAY}\n\n> \\[\n> x\n> \\]\n\ncost \\( x \\) now`)).toBe(
+      '- item\n  $$\n  x^2\n  $$\n\n> $$\n> x\n> $$\n\ncost $$x$$ now'
+    )
   })
 })
