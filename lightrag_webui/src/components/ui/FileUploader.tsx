@@ -296,8 +296,7 @@ function FileUploader(props: FileUploaderProps) {
           if (!file.name) {
             return {
               code: 'invalid-file-name',
-              message: t('documentPanel.uploadDocuments.fileUploader.invalidFileName',
-                { fallback: 'Invalid file name' })
+              message: t('documentPanel.uploadDocuments.fileUploader.invalidFileName')
             };
           }
 
