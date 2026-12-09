@@ -47,10 +47,18 @@ describe('normalizeMathDelimiters', () => {
       `> ${WRAPPED.replace('\n', '\n> ')}\n> ${DISPLAY}\n>\n> ${MULTILINE.replace(/\n/g, '\n> ')}`,
       ['inlineMath: a + b', 'math: x^2', 'math: x\n= y']
     ],
-    ['a comparison on a quoted continuation line', '> Let \\(x\n> > 0\\) hold.', ['inlineMath: x > 0']],
+    // Markdown reads "> > 0" as a nested quote, a block of its own, so the
+    // opener before it is unclosed. Two markers of a two-deep quote are not.
+    ['a continuation line Markdown reads as a nested quote', '> Let \\(x\n> > 0\\) hold.', []],
+    ['a wrapped formula in a nested quote', '> > Let \\(x\n> > > 0\\) hold.', []],
+    ['a comparison on a lazy continuation line', '> Let \\(x\n< 0\\) hold.', ['inlineMath: x < 0']],
     ['wrapped in a quote inside a list item', '- > Let \\(x\n  > +y\\) hold.', ['inlineMath: x +y']],
     ['formulas with nothing between', '\\(a\\)\\(b\\)\\[c\\]', ['inlineMath: a', 'inlineMath: b', 'inlineMath: c']],
     ['a ">" of the formula before the closing delimiter', '\\[\n|x\n>\\]\n\n> \\[\n> |y\n> >\\]', ['math: |x\n>', 'math: |y\n>']],
+    // An unclosed opener must not reach into the next block for its closer.
+    ['an unclosed opener in the list item before', '- Open \\(x\n- Next \\(y\\).', ['inlineMath: y']],
+    ['an unclosed opener in the table cell before', '| a | b |\n|---|---|\n| \\(x | \\(y\\) |', ['inlineMath: y']],
+    ['a display formula whose lines read as a list', '\\[\na = b\n+ c\n\\]', ['math: a = b\n+ c']],
     ['a trailing TeX control space', 'so \\(x\\ \\) and\n\\[y\\ \\]', ['inlineMath: x\\ ', 'math: y\\ ']],
     [
       'CRLF line endings',

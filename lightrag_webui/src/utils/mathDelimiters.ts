@@ -52,25 +52,36 @@ const trimFormula = (body: string): string =>
 
 type Range = [start: number, end: number]
 
-// The [start, end) offsets of every protected node, in document order, and
-// of every block quote, nested ones included.
-const readStructure = (content: string): { protectedRanges: Range[]; quotes: Range[] } => {
-  const protectedRanges: Range[] = []
-  const quotes: Range[] = []
+// The nodes that hold a run of inline text. An inline formula lives in one.
+const TEXT_BLOCKS = ['paragraph', 'heading', 'tableCell']
+
+interface Structure {
+  // The [start, end) offsets of every protected node, in document order.
+  protectedRanges: Range[]
+  // Of every block quote, nested ones included.
+  quotes: Range[]
+  // Of every text block.
+  textBlocks: Range[]
+}
+
+const readStructure = (content: string): Structure => {
+  const structure: Structure = { protectedRanges: [], quotes: [], textBlocks: [] }
   visit(parser.parse(content), (node) => {
     const start = node.position?.start.offset
     const end = node.position?.end.offset
     if (start === undefined || end === undefined) return
-    if (node.type === 'blockquote') quotes.push([start, end])
+    if (node.type === 'blockquote') structure.quotes.push([start, end])
+    if (TEXT_BLOCKS.includes(node.type)) structure.textBlocks.push([start, end])
     if (PROTECTED.includes(node.type)) {
-      protectedRanges.push([start, end])
+      structure.protectedRanges.push([start, end])
       return 'skip'
     }
   })
-  return { protectedRanges, quotes }
+  return structure
 }
 
-const rewriteProse = (content: string, from: number, to: number, quotes: Range[]): string => {
+const rewriteProse = (content: string, from: number, to: number, structure: Structure): string => {
+  const { quotes, textBlocks } = structure
   // Where the last formula written inline ended, in the source.
   let inlineEnd = -1
   return content.slice(from, to).replace(FORMULA, (match, ...args) => {
@@ -85,6 +96,15 @@ const rewriteProse = (content: string, from: number, to: number, quotes: Range[]
     // undo the formula that dollar belongs to.
     const after = offset + match.length
     if (content[offset - 1] === '$' || content[after] === '$') return match
+    // An inline formula ends in the text block it opens in. One that would
+    // run into the next list item, table cell or heading has an unclosed
+    // opener: that opener stays, and what follows it is read afresh.
+    if (
+      groups.inline !== undefined &&
+      !textBlocks.some(([start, end]) => start <= offset && after <= end)
+    ) {
+      return match.slice(0, 2) + rewriteProse(content, offset + 2, after, structure)
+    }
 
     // The line the formula opens on, up to the formula: its indent, and the
     // ">" markers when it sits in a block quote.
@@ -155,10 +175,10 @@ export const normalizeMathDelimiters = (source: string): string => {
 
   let result = ''
   let position = 0
-  const { protectedRanges, quotes } = readStructure(content)
-  for (const [start, end] of protectedRanges) {
-    result += rewriteProse(content, position, start, quotes) + content.slice(start, end)
+  const structure = readStructure(content)
+  for (const [start, end] of structure.protectedRanges) {
+    result += rewriteProse(content, position, start, structure) + content.slice(start, end)
     position = end
   }
-  return result + rewriteProse(content, position, content.length, quotes)
+  return result + rewriteProse(content, position, content.length, structure)
 }
