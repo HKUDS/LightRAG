@@ -1,0 +1,44 @@
+"""Text runs (``m:t``) of Word equations reach LaTeX as valid math text."""
+
+from __future__ import annotations
+
+from xml.etree import ElementTree as ET
+
+import pytest
+
+from lightrag.parser.docx.omml import convert_omml_to_latex
+
+pytestmark = pytest.mark.offline
+
+MATH_NS = 'xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"'
+
+
+def _fraction(num: str | tuple[str, ...], den: str) -> ET.Element:
+    """A fraction; a tuple ``num`` puts each part in a text run of its own."""
+    parts = (num,) if isinstance(num, str) else num
+    runs = "".join(f"<m:r><m:t>{part}</m:t></m:r>" for part in parts)
+    return ET.fromstring(
+        f"<m:oMath {MATH_NS}><m:f>"
+        f"<m:num>{runs}</m:num>"
+        f"<m:den><m:r><m:t>{den}</m:t></m:r></m:den>"
+        "</m:f></m:oMath>"
+    )
+
+
+@pytest.mark.parametrize(
+    ("num", "den", "expected"),
+    [
+        # An unescaped % comments out "}{100}" and unbalances the braces.
+        ("50%", "100", r"\frac{50\%}{100}"),
+        ("$5", "n", r"\frac{\$5}{n}"),
+        ("#items", "n", r"\frac{\#items}{n}"),
+        # Already escaped text is not escaped twice.
+        (r"50\%", "100", r"\frac{50\%}{100}"),
+        # ... also when Word split the backslash and the character into two runs.
+        (("50\\", "%"), "100", r"\frac{50\%}{100}"),
+        # An even run of backslashes escapes itself, not the character.
+        (r"a\\%", "100", r"\frac{a\\\%}{100}"),
+    ],
+)
+def test_latex_special_characters_in_text_are_escaped(num, den, expected):
+    assert convert_omml_to_latex(_fraction(num, den)) == expected
