@@ -3646,11 +3646,15 @@ def test_parse_mineru_empty_service_result_raises_without_fallback(
 
 @pytest.mark.offline
 @pytest.mark.parametrize("reserve_suffix", [False, True], ids=["free", "occupied"])
-def test_build_chunks_dict_preserves_existing_llm_cache_list(reserve_suffix):
+def test_build_chunks_dict_keeps_cache_lists_and_colliding_chunks(reserve_suffix):
     """Regression: build_chunks_dict_from_chunking_result must not overwrite
     a chunk's pre-existing llm_cache_list — multimodal chunks arrive with
     analysis cache ids already attached so document deletion can clean
-    them up via the per-chunk llm_cache_list."""
+    them up via the per-chunk llm_cache_list.
+
+    It must not drop a chunk either: three entries sharing order index and
+    text each keep their own key and cache list, also when an explicit
+    chunk ID already holds the first suffixed key."""
     from lightrag.utils_pipeline import build_chunks_dict_from_chunking_result
 
     # With doc_id="chunk" an explicit chunk ID can occupy a hash-based key.

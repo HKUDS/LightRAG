@@ -202,6 +202,8 @@ def build_chunks_dict_from_chunking_result(
         else:
             chunk_key = compute_mdhash_id(f"{doc_id}:{chunk_content}", prefix="chunk-")
 
+        # Collision guard: two entries of one document must never share a
+        # key, or the later one silently overwrites the earlier.
         if chunk_key in chunks:
             fallback_key = compute_mdhash_id(
                 f"{doc_id}:{order}:{chunk_content}",
