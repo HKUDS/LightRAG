@@ -31,6 +31,8 @@ def _fraction(num: str, den: str) -> ET.Element:
         ("#items", "n", r"\frac{\#items}{n}"),
         # Already escaped text is not escaped twice.
         (r"50\%", "100", r"\frac{50\%}{100}"),
+        # An even run of backslashes escapes itself, not the character.
+        (r"a\\%", "100", r"\frac{a\\\%}{100}"),
     ],
 )
 def test_latex_special_characters_in_text_are_escaped(num, den, expected):

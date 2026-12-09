@@ -182,9 +182,11 @@ class OMMLParser:
                 text[i] = t.replace(key, value)
         # Word stores %, # and $ as plain text ("50%", "$5"), but in LaTeX %
         # comments out the rest of the equation, # is a parameter character
-        # and $ ends math mode.
+        # and $ ends math mode. One preceded by an odd number of backslashes
+        # is already escaped; after an even number (a line break
+        # followed by the character) it is not.
         for i, t in enumerate(text):
-            text[i] = re.sub(r"(?<!\\)([%#$])", r"\\\1", t)
+            text[i] = re.sub(r"(?<!\\)((?:\\\\)*)([%#$])", r"\1\\\2", t)
         return " ".join(text)
 
     def parse_acc(self, root: Element) -> str:
