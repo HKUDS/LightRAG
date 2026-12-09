@@ -47,6 +47,9 @@ describe('normalizeMathDelimiters', () => {
       `> ${WRAPPED.replace('\n', '\n> ')}\n> ${DISPLAY}\n>\n> ${MULTILINE.replace(/\n/g, '\n> ')}`,
       ['inlineMath: a + b', 'math: x^2', 'math: x\n= y']
     ],
+    ['a comparison on a quoted continuation line', '> Let \\(x\n> > 0\\) hold.', ['inlineMath: x > 0']],
+    // Touching a dollar formula: that one survives, the pair is left as is.
+    ['touching a dollar formula', '\\(a\\)$b$ and $c$\\(d\\)', ['inlineMath: b', 'inlineMath: c']],
     // What is protected must not stop the formula after it.
     ['after a code span', `\`${INLINE}\` then ${INLINE}`, ['inlineMath: a_1 + b']],
     ['after a closed fence', `\`\`\`\n${INLINE}\n\`\`\`\n${INLINE}`, ['inlineMath: a_1 + b']],

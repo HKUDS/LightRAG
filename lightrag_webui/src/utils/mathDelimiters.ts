@@ -67,15 +67,20 @@ const rewriteProse = (content: string, from: number, to: number): string =>
     // Nothing to render in an empty pair. A dollar inside would end the
     // rewritten formula early.
     if (body.trim() === '' || body.includes('$')) return match
+    // Next to a dollar the new fence would join it into a longer run and
+    // undo the formula that dollar belongs to.
+    const after = offset + match.length
+    if (content[offset - 1] === '$' || content[after] === '$') return match
 
     // The line the formula opens on, up to the formula: its indent, and the
     // ">" markers when it sits in a block quote.
     const lineStart = content.lastIndexOf('\n', offset - 1) + 1
     const prefix = content.slice(lineStart, offset)
-    const quoted = /^[ \t]*>/.test(prefix)
+    const depth = (/^(?:[ \t]*>)*/.exec(prefix)?.[0].match(/>/g) ?? []).length
     // A formula written over several lines, as one line. The continuation
-    // lines of a block quote carry its markers, which are not the formula's.
-    const oneLine = body.trim().replace(quoted ? /\s*\n[ \t>]*/g : /\s*\n\s*/g, ' ')
+    // lines of a block quote carry its markers, which are not the formula's:
+    // as many as the quote is deep, and a ">" after those is a comparison.
+    const oneLine = body.trim().replace(new RegExp(`\\s*\\n(?:[ \\t]*>){0,${depth}}\\s*`, 'g'), ' ')
 
     // Inline formulas take two dollars as well: remark-math reads "$$" as
     // inline math when it shares a line with the whole body, and as the
@@ -90,9 +95,8 @@ const rewriteProse = (content: string, from: number, to: number): string =>
     // on lines of their own. Give them those lines when the formula already
     // stands alone; inside a sentence, a list item's text or a table cell a
     // line break would split the block, so it stays inline there.
-    const end = offset + match.length
-    const lineEnd = content.indexOf('\n', end)
-    const rest = content.slice(end, lineEnd === -1 ? content.length : lineEnd)
+    const lineEnd = content.indexOf('\n', after)
+    const rest = content.slice(after, lineEnd === -1 ? content.length : lineEnd)
     if (!/^[ \t>]*$/.test(prefix) || rest.trim() !== '') return `$$${oneLine}$$`
 
     // The body's own lines keep the indent and quote markers they have in
