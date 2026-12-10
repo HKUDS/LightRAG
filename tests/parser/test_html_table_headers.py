@@ -9,10 +9,10 @@ from lightrag.parser.markdown.ir_builder import NativeMarkdownIRBuilder
 pytestmark = pytest.mark.offline
 
 
-# Character references inside a visible header decode to text, so the header is
-# kept; the ordinary header is
+# Character references decode to text, and a bare ``<`` that opens no tag is
+# text too, so each of these headers is kept; the ordinary header is
 # tests/parser/markdown/test_ir_builder.py::test_html_table_becomes_html_irtable_with_thead_and_dims.
-@pytest.mark.parametrize("text", ["&lt;ID&gt;"])
+@pytest.mark.parametrize("text", ["&lt;ID&gt;", "&amp;", "< 5"])
 def test_visible_headers_keep_their_original_markup(text: str) -> None:
     header = f"<thead><tr><th colspan='2'>{text}</th></tr></thead>"
 
