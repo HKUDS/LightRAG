@@ -22,9 +22,7 @@ pytestmark = pytest.mark.offline
         (rb"\ude00\ud83d", ""),
         # An escaped backslash stays an escaped backslash: the \uXXXX after
         # it is literal text, not an escape.
-        (rb"\\u0041", r"\\u0041"),
-        (rb"a\\u0041b", r"a\\u0041b"),
-        (rb"\\u4f60", r"\\u4f60"),
+        (rb"a\\u4f60b", r"a\\u4f60b"),
         (rb"\\\\u0041", r"\\\\u0041"),
         # An odd backslash run: the last backslash starts a genuine escape.
         (rb"\\\u0041", r"\\A"),
@@ -70,6 +68,9 @@ def test_streaming_decoder_holds_back_an_open_escape(chunks, expected_outputs):
         # its pair, or the text after it is rewritten as an escape.
         r"a\\u0041b",
         r"\\\u0041\\u0042",
+        # An escaped backslash before a surrogate escape: the held high
+        # surrogate must not start on the pair's second backslash.
+        r"\\ud83d\ude00",
     ],
 )
 def test_streaming_decoder_matches_whole_text_decode_for_every_split(text):

@@ -5389,12 +5389,11 @@ _UNICODE_ESCAPE_TOKEN_PATTERN = re.compile(r"\\\\|(?:\\u[0-9a-fA-F]{4})+")
 _LONE_SURROGATE_PATTERN = re.compile("[\ud800-\udfff]")
 # The longest suffix the next streamed chunk could still extend into another
 # decoding: a high-surrogate escape awaiting its low half, and/or an escape
-# cut before its fourth hex digit (down to a bare backslash). The trailing
-# backslash run is held whole: a backslash held alone can be the second half
-# of an escaped backslash, and decoding it apart from its pair rewrites the
-# text that follows it.
+# cut before its fourth hex digit (down to a bare backslash). The match may
+# begin inside a backslash run, on the second half of an escaped backslash:
+# ``StreamingUnicodeDecoder.feed`` widens it to the start of that run.
 _OPEN_ESCAPE_SUFFIX_PATTERN = re.compile(
-    r"(?:\\u[dD][89abAB][0-9a-fA-F]{2})?(?:\\+(?:u[0-9a-fA-F]{0,3})?)?\Z"
+    r"(?:\\u[dD][89abAB][0-9a-fA-F]{2})?(?:\\(?:u[0-9a-fA-F]{0,3})?)?\Z"
 )
 
 
@@ -5443,10 +5442,15 @@ class StreamingUnicodeDecoder:
             self._pending = ""
         if "\\" not in text:
             return text
-        match = _OPEN_ESCAPE_SUFFIX_PATTERN.search(text)
-        if match.start() < len(text):
-            self._pending = text[match.start() :]
-            text = text[: match.start()]
+        start = _OPEN_ESCAPE_SUFFIX_PATTERN.search(text).start()
+        # Hold the whole backslash run the suffix begins in. Cut inside it,
+        # an escaped backslash loses its second half to the held text, which
+        # then decodes as an escape the whole text does not contain.
+        while start and text[start - 1] == "\\":
+            start -= 1
+        if start < len(text):
+            self._pending = text[start:]
+            text = text[:start]
         if r"\u" in text:
             text = safe_unicode_decode(text.encode("utf-8"))
         return text
