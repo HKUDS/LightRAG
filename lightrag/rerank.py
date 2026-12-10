@@ -416,11 +416,11 @@ async def generic_rerank_api(
             if response.status != 200:
                 error_text = await response.text()
                 content_type = response.headers.get("content-type", "").lower()
-                # HTML's doctype declaration is case-insensitive, so a reverse
-                # proxy emitting the lowercase spelling must still be sniffed
-                # when its Content-Type header does not say text/html either.
+                # The doctype is case-insensitive in HTML, and a legacy one
+                # (<!DOCTYPE HTML PUBLIC ...>) continues after "html", so the
+                # prefix is compared lowercased and without the closing ">".
                 is_html_error = (
-                    error_text.strip().lower().startswith("<!doctype html>")
+                    error_text.strip().lower().startswith("<!doctype html")
                     or "text/html" in content_type
                 )
                 if is_html_error:
