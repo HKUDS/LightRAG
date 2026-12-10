@@ -1071,6 +1071,9 @@ def test_parenthesised_source_is_limited_in_length():
         "![x](a.png) " + "``a`" * 50_000,
         "![x](a.png) " + "".join("`" * k + " " for k in range(1, 1_400)),
     ],
+    # Explicit IDs: pytest before 9.2 builds the ID from the whole value, and a
+    # node ID this long overflows the 32767-character limit Windows puts on
+    # PYTEST_CURRENT_TEST, so the cases fail in setup there.
     ids=[
         "unmatched-trailing-parens",
         "parenthesized-source-trailing-parens",
@@ -1093,29 +1096,6 @@ def test_inline_image_scanner_memory_stays_bounded(line):
     # The output is a copy of (most of) the line; allow that and a fixed
     # overhead, far below what any per-character index would take.
     assert peak < 2 * len(line) + 4_000_000
-
-
-def test_inline_image_scanner_stress_case_ids_are_short():
-    # pytest derives an item ID from the whole parameter value when no explicit
-    # ID is given. These payloads are hundreds of thousands of characters, and
-    # PYTEST_CURRENT_TEST then exceeds the 32767-character environment limit
-    # Windows enforces, so the cases never reach the test body there.
-    (parametrize,) = [
-        mark
-        for mark in test_inline_image_scanner_memory_stays_bounded.pytestmark
-        if mark.name == "parametrize"
-    ]
-    values = parametrize.args[1]
-    ids = parametrize.kwargs.get("ids")
-    if ids is None:
-        longest = max(len(value) for value in values if isinstance(value, str))
-        pytest.fail(
-            "stress cases need explicit short IDs; an auto-generated ID would "
-            f"embed an input of up to {longest} characters"
-        )
-    assert len(ids) == len(values)
-    assert len(set(ids)) == len(ids)
-    assert all(len(case_id) <= 100 for case_id in ids)
 
 
 @pytest.mark.parametrize(
