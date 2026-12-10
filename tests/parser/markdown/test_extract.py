@@ -1071,6 +1071,20 @@ def test_parenthesised_source_is_limited_in_length():
         "![x](a.png) " + "``a`" * 50_000,
         "![x](a.png) " + "".join("`" * k + " " for k in range(1, 1_400)),
     ],
+    # Explicit IDs: pytest before 9.2 builds the ID from the whole value, and a
+    # node ID this long overflows the 32767-character limit Windows puts on
+    # PYTEST_CURRENT_TEST, so the cases fail in setup there.
+    ids=[
+        "unmatched-trailing-parens",
+        "parenthesized-source-trailing-parens",
+        "unclosed-paren-index",
+        "balanced-nested-parens",
+        "repeated-png-suffix",
+        "repeated-spaced-png-suffix",
+        "closed-backtick-runs",
+        "open-backtick-runs",
+        "growing-backtick-runs",
+    ],
 )
 def test_inline_image_scanner_memory_stays_bounded(line):
     tracemalloc.start()
