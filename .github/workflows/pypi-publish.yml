@@ -16,6 +16,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0  # Fetch all history for tags
+          persist-credentials: false
 
       # Build frontend WebUI
       - name: Setup Bun
