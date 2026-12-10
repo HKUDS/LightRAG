@@ -820,13 +820,7 @@ async def test_get_doc_by_content_hash_propagates_query_failure():
 
 
 @pytest.mark.asyncio
-async def test_get_doc_by_content_hash_excludes_rows_pointing_at_the_excluded_id():
-    """Second half of ``exclude_doc_id`` (base contract): a ``$nor`` clause drops
-    rows marked ``is_duplicate`` that name the excluded id as their original —
-    such a row records that the content belongs to the asking document, so
-    returning it would close an is_duplicate cycle and leave their shared source
-    with no primary. In-query, so the sort+limit still yield the earliest
-    surviving holder rather than a post-filtered single row."""
+async def test_dedup_filters_duplicate_markers_before_limiting():
     data = _FakeCollection(find_docs=[{"_id": "doc-3", "content_hash": "h"}])
     s = _storage(data=data)
 
@@ -840,7 +834,10 @@ async def test_get_doc_by_content_hash_excludes_rows_pointing_at_the_excluded_id
             "$nor": [
                 {
                     "metadata.is_duplicate": True,
-                    "metadata.original_doc_id": "doc-1",
+                    "$or": [
+                        {"metadata.duplicate_kind": "content_hash"},
+                        {"metadata.original_doc_id": "doc-1"},
+                    ],
                 }
             ],
         }
@@ -848,6 +845,6 @@ async def test_get_doc_by_content_hash_excludes_rows_pointing_at_the_excluded_id
     assert data.find_cursors[0].sort_spec == [("created_at", 1), ("_id", 1)]
     assert data.find_cursors[0].limit_value == 1
 
-    # No exclusion → no $nor clause either.
+    # An ordinary lookup still includes duplicate markers.
     await s.get_doc_by_content_hash("h")
-    assert "$nor" not in data.find_queries[-1]
+    assert data.find_queries[-1] == {"content_hash": "h"}
