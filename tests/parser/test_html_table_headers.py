@@ -98,6 +98,12 @@ _INNER = "<table><thead><tr><th>Inner</th></tr></thead></table>"
             "<thead><tr><th>H<textarea><table></textarea></th></tr></thead>",
             id="table-tag-inside-rcdata-element-is-text",
         ),
+        pytest.param(
+            "<table><thead><tr><th><textarea><!--</textarea></th><th>Price</th></tr>"
+            "</thead></table>",
+            "<thead><tr><th><textarea><!--</textarea></th><th>Price</th></tr></thead>",
+            id="comment-opener-inside-rcdata-element-hides-no-cell",
+        ),
     ],
 )
 def test_extract_thead_returns_only_the_top_level_header(html, expected) -> None:

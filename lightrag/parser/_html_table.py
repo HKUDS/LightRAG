@@ -154,6 +154,13 @@ def extract_thead_html(html: str) -> str | None:
 class _VisibleTextParser(HTMLParser):
     """Collect rendered text, resolving character references."""
 
+    # As in ``_TopLevelTheadFinder``: without the RCDATA elements a literal
+    # ``<!--`` inside them would open a comment and swallow the cells after it.
+    CDATA_CONTENT_ELEMENTS = HTMLParser.CDATA_CONTENT_ELEMENTS + (
+        "textarea",
+        "title",
+    )
+
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
