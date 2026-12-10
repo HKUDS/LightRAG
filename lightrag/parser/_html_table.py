@@ -13,6 +13,7 @@ Leaf module with no parser-layer imports — safe for any engine to import.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from html import unescape
 from html.parser import HTMLParser
 from string import ascii_lowercase, ascii_uppercase
 
@@ -152,7 +153,12 @@ def extract_thead_html(html: str) -> str | None:
 
 
 class _VisibleTextParser(HTMLParser):
-    """Collect rendered text, resolving character references."""
+    """Collect the text of a fragment with its character references intact.
+
+    References are left undecoded here and decoded once by the caller:
+    HTMLParser never decodes them inside a raw-text element, so decoding in
+    the parser would treat ``<textarea>&nbsp;</textarea>`` as visible text.
+    """
 
     # As in ``_TopLevelTheadFinder``: without the RCDATA elements a literal
     # ``<!--`` inside them would open a comment and swallow the cells after it.
@@ -162,11 +168,17 @@ class _VisibleTextParser(HTMLParser):
     )
 
     def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
+        super().__init__(convert_charrefs=False)
         self.parts: list[str] = []
 
     def handle_data(self, data: str) -> None:
         self.parts.append(data)
+
+    def handle_entityref(self, name: str) -> None:
+        self.parts.append(f"&{name};")
+
+    def handle_charref(self, name: str) -> None:
+        self.parts.append(f"&#{name};")
 
 
 def _has_visible_text(markup: str) -> bool:
@@ -177,7 +189,7 @@ def _has_visible_text(markup: str) -> bool:
     except Exception as exc:  # pragma: no cover - HTMLParser is forgiving.
         logger.debug("[html_table] failed to read header text: %s", exc)
         return False
-    return bool("".join(parser.parts).strip())
+    return bool(unescape("".join(parser.parts)).strip())
 
 
 class _TheadScanDone(Exception):
