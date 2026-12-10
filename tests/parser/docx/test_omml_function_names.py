@@ -66,8 +66,8 @@ def _raw_function_xml(fname: str | None) -> str:
         # A name wrapped in any structure the parser knows is read through it.
         ("<m:box><m:e><m:r><m:t>cos</m:t></m:r></m:e></m:box>", r"\cos_{}^{}{x}"),
         (
-            "<m:limUpp><m:e><m:r><m:t>lim</m:t></m:r></m:e></m:limUpp>",
-            r"{\lim\limits^{}}^{}_{}{x}",
+            "<m:limUpp><m:e><m:r><m:t>min</m:t></m:r></m:e></m:limUpp>",
+            r"{\min\limits^{}}^{}_{}{x}",
         ),
         # A name that yields no text is never replaced by an invented "sin".
         ("<m:r><m:t/></m:r>", r"{}^{}_{}{x}"),
@@ -112,12 +112,15 @@ def test_split_function_name_survives_docx_extraction(tmp_path, parts):
     ("body", "expected"),
     [
         # Word's limit template outside m:func: the name and its label were
-        # both dropped, leaving only the expression after them.
+        # both dropped, leaving only the expression after them. With the "min"
+        # case above, this names each operator that takes \limits.
         (
             "<m:limLow><m:e><m:r><m:t>lim</m:t></m:r></m:e>"
             "<m:lim><m:r><m:t>n→∞</m:t></m:r></m:lim></m:limLow>"
+            "<m:limUpp><m:e><m:r><m:t>max</m:t></m:r></m:e>"
+            "<m:lim><m:r><m:t>k</m:t></m:r></m:lim></m:limUpp>"
             "<m:r><m:t>a</m:t></m:r>",
-            r"\lim\limits_{n→\infty }a",
+            r"\lim\limits_{n→\infty }\max\limits^{k}a",
         ),
         # A label under or over any other base.
         (
