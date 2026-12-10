@@ -404,14 +404,14 @@ class OMMLParser:
                 end = " " + "\\right" + DELIMITER_MAP.get(end_bracket, ")")
         # If there is no end bracket and this tag contains an m:eqArr tag as a
         # child, we assume that the eqArr should be translated to a cases environment
-        # instead of an eqnarray* environment.
+        # instead of an aligned environment.
         else:
             for child in root:
                 if child.tag == qn("m:e"):
                     for child2 in child:
                         if child2.tag == qn("m:eqArr"):
-                            text = text.replace("\\begin{eqnarray*}", "")
-                            text = text.replace("\\end{eqnarray*}", "")
+                            text = text.replace("\\begin{aligned}", "")
+                            text = text.replace("\\end{aligned}", "")
                             return "\\begin{cases} " + text + " \\end{cases}"
         # \left and \right must come in pairs; "." is the empty delimiter
         # used when Word only specifies one side (e.g. a single opening brace).
@@ -442,12 +442,10 @@ class OMMLParser:
         return start + text + end
 
     def parse_eq_arr(self, root: Element) -> str:
-        text = "\\begin{eqnarray*}"
-        for child in root:
-            if child.tag == qn("m:e"):
-                text += self.parse(child) + " \\\\"
-        text += "\\end{eqnarray*}"
-        return text
+        # aligned, not eqnarray*: KaTeX (the WebUI's renderer) has no
+        # eqnarray* and rejects the whole formula; MathJax and amsmath take both.
+        rows = [self.parse(child) for child in root if child.tag == qn("m:e")]
+        return "\\begin{aligned}" + " \\\\ ".join(rows) + "\\end{aligned}"
 
     def parse_f(self, root: Element) -> str:
         text = "\\frac{"
