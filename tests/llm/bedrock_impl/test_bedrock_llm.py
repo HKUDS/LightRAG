@@ -207,6 +207,60 @@ async def test_bedrock_keyword_extraction_does_not_inject_system_prompt(monkeypa
 @pytest.mark.offline
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("cache_system_prompt", "expected_system"),
+    [
+        pytest.param(
+            False,
+            [{"text": "rules"}, {"text": "client persona"}],
+            id="plain",
+        ),
+        pytest.param(
+            True,
+            [
+                {"text": "rules"},
+                {"cachePoint": {"type": "default"}},
+                {"text": "client persona"},
+            ],
+            id="cache-point-after-system-prompt",
+        ),
+    ],
+)
+async def test_bedrock_history_system_turn_goes_to_system(
+    monkeypatch, cache_system_prompt, expected_system
+):
+    """Converse rejects a system role in ``messages``. An OpenAI-style chat
+    client (the Ollama-compatible /api/chat) sends its system prompt as the
+    first history turn, so it must reach the ``system`` field instead."""
+    monkeypatch.delenv("AWS_REGION", raising=False)
+    captured_calls: list[dict] = []
+
+    with patch(
+        "lightrag.llm.bedrock.aioboto3.Session",
+        return_value=_FakeSession(captured_calls, []),
+    ):
+        await bedrock_complete_if_cache(
+            model="bedrock-model",
+            prompt="hello",
+            system_prompt="rules",
+            cache_system_prompt=cache_system_prompt,
+            history_messages=[
+                {"role": "system", "content": "client persona"},
+                {"role": "user", "content": "earlier question"},
+                {"role": "assistant", "content": "earlier answer"},
+            ],
+        )
+
+    assert captured_calls[0]["system"] == expected_system
+    assert captured_calls[0]["messages"] == [
+        {"role": "user", "content": [{"text": "earlier question"}]},
+        {"role": "assistant", "content": [{"text": "earlier answer"}]},
+        {"role": "user", "content": [{"text": "hello"}]},
+    ]
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "endpoint_url",
     [
         pytest.param("DEFAULT_BEDROCK_ENDPOINT", id="sentinel"),
