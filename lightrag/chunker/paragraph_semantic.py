@@ -64,6 +64,7 @@ from lightrag.constants import (
 )
 from lightrag.chunker._html_rowspan import build_rowspan_slicer
 from lightrag.exceptions import BlocksSidecarCorruptError
+from lightrag.parser.docx.smart_heading.style_key import strip_leading_numbering
 from lightrag.table_markup import (
     TABLE_TAG_RE as _TABLE_TAG_RE,
     detect_table_format as _detect_table_format,
@@ -308,29 +309,67 @@ def _format_dropped_headings(
     return rendered
 
 
+# Han, kana and Hangul: scripts whose titles are often letter-spaced
+# ("参 考 文 献", "참 고 문 헌") and whose words carry no boundary a prefix match
+# could check.
+_CJK_CHAR_RE = re.compile(
+    "[\u1100-\u11ff\u3040-\u30ff\u3130-\u318f\u3400-\u4dbf"
+    "\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]"
+)
+
+# The only words a CJK reference prefix may be followed by ("参考文献列表",
+# "참고문헌 목록"). Anything else ("参考文献格式", "참고문헌 작성법") names a
+# body section ABOUT references, which must not be dropped.
+_CJK_REFERENCE_LIST_SUFFIXES = ("列表", "目录", "目錄", "一览", "一覽", "一覧", "목록")
+
+
+def _ends_at_boundary(rest: str) -> bool:
+    """Whether the text after a matched prefix starts no new word."""
+    return not rest or not rest[0].isalnum()
+
+
 def _is_reference_heading(heading: str, prefixes: Sequence[str]) -> bool:
     """Whether ``heading`` marks a reference section per ``prefixes``.
 
-    ASCII prefixes (``References``/``Bibliography``) match case-insensitively at
-    a word boundary, so ``Referenced work`` does NOT match.  Non-ASCII prefixes
-    (the Chinese ``参考文献``) match as a plain prefix — CJK has no word boundary,
-    so ``参考文献列表`` still matches.
+    A leading numbering label (``7.``, ``Ⅶ.``, ``第七章``, ``제7장``) is
+    ignored, as :func:`strip_leading_numbering` reads it. Then:
+
+    - A prefix containing Han, kana or Hangul (``参考文献``, ``참고문헌``)
+      matches with whitespace ignored on both sides, so a letter-spaced title
+      (``参 考 文 献``) matches. What follows it may only be punctuation or a
+      bracket (``参考文献（续）``), optionally after one list word from
+      ``_CJK_REFERENCE_LIST_SUFFIXES`` (``参考文献列表``): ``参考文献格式`` is a
+      section about references and is kept.
+    - Any other prefix (``References``) matches case-insensitively at a word
+      boundary, so ``Referenced work`` does NOT match while
+      ``References and Notes`` does.
+
+    A miss only keeps a reference list in the index; a false match drops body
+    text, so a new rule must err towards a miss.
     """
-    low = (heading or "").strip().casefold()
+    text = strip_leading_numbering((heading or "").strip())
+    low = text.casefold()
     if not low:
         return False
+    unspaced = "".join(low.split())
     for prefix in prefixes:
-        pref = (prefix or "").strip()
-        if not pref:
+        pl = (prefix or "").strip().casefold()
+        if not pl:
             continue
-        pl = pref.casefold()
-        if not low.startswith(pl):
+        if _CJK_CHAR_RE.search(pl):
+            key = "".join(pl.split())
+            if not unspaced.startswith(key):
+                continue
+            rest = unspaced[len(key) :]
+            for suffix in _CJK_REFERENCE_LIST_SUFFIXES:
+                if rest.startswith(suffix):
+                    rest = rest[len(suffix) :]
+                    break
+            if _ends_at_boundary(rest):
+                return True
             continue
-        if pref.isascii():
-            rest = low[len(pl) :]
-            if rest and rest[0].isalnum():
-                continue  # e.g. "Referenced" — not a standalone word
-        return True
+        if low.startswith(pl) and _ends_at_boundary(low[len(pl) :]):
+            return True
     return False
 
 

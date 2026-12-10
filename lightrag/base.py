@@ -118,11 +118,12 @@ class QueryParam:
     """If True, enables streaming output for real-time responses."""
 
     top_k: int = get_env_value("TOP_K", DEFAULT_TOP_K, int)
-    """Number of top items to retrieve. Represents entities in 'local' mode and relationships in 'global' mode."""
+    """Number of top items to retrieve. Represents entities in 'local' mode and relationships in 'global' mode.
+    Must be at least 1; a query with a smaller value raises ``QueryTopKError`` (a ``ValueError``)."""
 
     chunk_top_k: int = get_env_value("CHUNK_TOP_K", DEFAULT_CHUNK_TOP_K, int)
     """Number of text chunks to retrieve initially from vector search and keep after reranking.
-    If None, defaults to top_k value.
+    If None, defaults to top_k value. Otherwise must be at least 1, like ``top_k``.
     """
 
     max_entity_tokens: int = get_env_value(
@@ -141,10 +142,17 @@ class QueryParam:
     """Maximum total tokens budget for the entire query context (entities + relations + chunks + system prompt)."""
 
     hl_keywords: list[str] = field(default_factory=list)
-    """List of high-level keywords to prioritize in retrieval."""
+    """List of high-level keywords to prioritize in retrieval.
+
+    Each keyword is trimmed and blank ones are ignored; when neither list
+    holds a usable keyword, both are extracted from the query by the LLM.
+    """
 
     ll_keywords: list[str] = field(default_factory=list)
-    """List of low-level keywords to refine retrieval focus."""
+    """List of low-level keywords to refine retrieval focus.
+
+    Trimmed and filtered like ``hl_keywords``.
+    """
 
     # History messages are only sent to LLM for context, not used for retrieval
     conversation_history: list[dict[str, str]] = field(default_factory=list)
@@ -192,6 +200,16 @@ class QueryParam:
     can never read or replace it. Default ``False``, i.e. the prefix applies --
     including when ``user_prompt`` is empty, where the prefix alone becomes the
     instructions. Set this to True to take full control of the final text.
+    """
+
+    include_retrieval_diagnostics: bool = False
+    """Record the chunk IDs that survive each retrieval stage of this query.
+
+    When True, ``raw_data["metadata"]["retrieval_diagnostics"]`` lists chunk IDs
+    after retrieval, merge, rerank, ``chunk_top_k`` and token truncation, and in
+    the final context. The IDs come from the query being answered, with no extra
+    retrieval or LLM call. Only ``/query/data`` returns them. Default False:
+    nothing is recorded and behaviour is unchanged.
     """
 
 

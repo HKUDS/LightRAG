@@ -447,7 +447,8 @@ def test_negative_overlap_raises_with_split_by_character(split_by_character_only
 
 @pytest.mark.offline
 def test_empty_content():
-    """Test chunking with empty content."""
+    """Empty content yields no chunks: ``"".split(...)`` is ``[""]``, one
+    blank segment, dropped like any other."""
     tokenizer = make_tokenizer()
 
     chunks = chunking_by_token_size(
@@ -458,9 +459,7 @@ def test_empty_content():
         chunk_token_size=10,
     )
 
-    assert len(chunks) == 1
-    assert chunks[0]["content"] == ""
-    assert chunks[0]["tokens"] == 0
+    assert chunks == []
 
 
 # ============================================================================
@@ -678,10 +677,16 @@ def test_whitespace_handling():
 
 
 @pytest.mark.offline
-def test_consecutive_delimiters():
-    """Test handling of consecutive delimiters."""
+def test_blank_delimiter_segments_are_dropped():
+    """A blank ``split_by_character`` segment never becomes a chunk.
+
+    The input has every shape of blank segment: a leading delimiter, a run
+    of delimiters (empty segment), a whitespace-only segment and a trailing
+    delimiter. Each used to surface as ``{"content": "", "tokens": 0}`` and
+    take a ``chunk_order_index``.
+    """
     tokenizer = make_tokenizer()
-    content = "alpha\n\n\n\nbeta"
+    content = "\n\nalpha\n\n\n\n   \n\nbeta\n\n"
 
     chunks = chunking_by_token_size(
         tokenizer,
@@ -691,10 +696,11 @@ def test_consecutive_delimiters():
         chunk_token_size=20,
     )
 
-    # Should split on delimiter and include empty chunks
-    assert len(chunks) >= 2
-    assert "alpha" in [c["content"] for c in chunks]
-    assert "beta" in [c["content"] for c in chunks]
+    assert [(c["chunk_order_index"], c["content"]) for c in chunks] == [
+        (0, "alpha"),
+        (1, "beta"),
+    ]
+    assert all(c["tokens"] > 0 for c in chunks)
 
 
 # ============================================================================

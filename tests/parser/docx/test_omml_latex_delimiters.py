@@ -323,3 +323,40 @@ def test_delimiter_map_keys_are_nfkc_normalized():
     # dead code. This guards every future entry, not just that one.
     keys = [*DELIMITER_MAP, *FIXED_SIZE_DELIMITER_MAP]
     assert [k for k in keys if unicodedata.normalize("NFKC", k) != k] == []
+
+
+_ANGLED_X = (
+    '<m:d><m:dPr><m:begChr m:val="⟨"/><m:endChr m:val="⟩"/></m:dPr>'
+    "<m:e><m:r><m:t>x</m:t></m:r></m:e></m:d>"
+)
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        # \rangle is a control word: a letter written right after it extends
+        # its name, and "\right\rangley" is an undefined command.
+        (_ANGLED_X + "<m:r><m:t>y</m:t></m:r>", r"\left\langle x \right\rangle y"),
+        # Only a letter does that, so every other follower stays as it was.
+        (_ANGLED_X + "<m:r><m:t>2</m:t></m:r>", r"\left\langle x \right\rangle2"),
+        # ... and so does a letter after a delimiter that is not a control word.
+        (
+            "<m:d><m:e><m:r><m:t>x</m:t></m:r></m:e></m:d><m:r><m:t>y</m:t></m:r>",
+            r"\left( x \right)y",
+        ),
+        # The elements of a delimiter with an empty separator are joined too.
+        (
+            '<m:d><m:dPr><m:sepChr m:val=""/></m:dPr>'
+            f"<m:e>{_ANGLED_X}</m:e><m:e><m:r><m:t>y</m:t></m:r></m:e></m:d>",
+            r"\left( \left\langle x \right\rangle y \right)",
+        ),
+        # ... and the texts of one run, where the control word comes from m:t.
+        ("<m:r><m:t>≜</m:t><m:t>y</m:t></m:r>", r"\triangleq y"),
+    ],
+    ids=["letter", "digit", "after-parenthesis", "empty-separator", "same-run"],
+)
+@pytest.mark.offline
+def test_control_word_is_separated_from_a_following_letter(body, expected):
+    # test_other_delimiters_are_unchanged has nothing after the delimiter.
+    math = ET.fromstring(f"<m:oMath {MATH_NS}>{body}</m:oMath>")
+    assert convert_omml_to_latex(math) == expected

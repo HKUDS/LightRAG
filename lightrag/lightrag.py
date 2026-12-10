@@ -153,7 +153,11 @@ from lightrag.base import (
     QueryResult,
 )
 from lightrag.namespace import NameSpace
-from lightrag.query_validation import validate_query_not_empty, validate_rag_query
+from lightrag.query_validation import (
+    validate_query_not_empty,
+    validate_query_top_k,
+    validate_rag_query,
+)
 from lightrag.chunker import chunking_by_token_size
 from lightrag.operate import (
     KGRebuildReport,
@@ -5871,6 +5875,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         newline and carriage return raises ``ValueError`` and nothing is
         written. A chunk's path never reaches the graph, but the same source
         is stamped on the entities and relations taken from it.
+        A chunk whose content is empty after control characters and surrounding
+        whitespace are removed also raises ``ValueError`` before any write.
         A relationship weight is bounded below by its number of distinct real
         evidence sources. Explicit weights may boost that baseline; omit the
         relationship ``source_id`` to use a fractional source-less weight.
@@ -6030,10 +6036,15 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     pipeline busy flag, so leaving the loop here would let it encode
                     concurrently with a document being chunked.
                     """
-                    for chunk_data in custom_chunks:
+                    for index, chunk_data in enumerate(custom_chunks):
                         chunk_content = strip_control_characters(
                             chunk_data["content"]
                         ).strip()
+                        if not chunk_content:
+                            raise ValueError(
+                                f"Custom KG chunks[{index}].content must contain text "
+                                "after normalization"
+                            )
                         source_id = chunk_data["source_id"]
                         file_path = normalize_document_file_path(
                             chunk_data.get("file_path", "custom_kg")
@@ -6690,7 +6701,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         Args:
             query (str): The query to be executed.
             param (QueryParam): Configuration parameters for query execution.
-            system_prompt (Optional[str]): Custom prompts for fine-tuned control over the system's behavior. Defaults to None, which uses PROMPTS["rag_response"].
+            system_prompt (Optional[str]): Custom answer template for fine-tuned control over the
+                system's behavior. Defaults to None, which uses PROMPTS["rag_response"]
+                (PROMPTS["naive_rag_response"] in ``naive`` mode). The retrieved context
+                fills either ``{context_data}`` or ``{content_data}`` in every mode.
 
         Returns:
             str | AsyncIterator[str]: The same value :meth:`aquery` returns.
@@ -6730,7 +6744,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         Args:
             query (str): The query to be executed.
             param (QueryParam): Configuration parameters for query execution.
-            system_prompt (Optional[str]): Custom prompts for fine-tuned control over the system's behavior. Defaults to None, which uses PROMPTS["rag_response"].
+            system_prompt (Optional[str]): Custom answer template for fine-tuned control over the
+                system's behavior. Defaults to None, which uses PROMPTS["rag_response"]
+                (PROMPTS["naive_rag_response"] in ``naive`` mode). The retrieved context
+                fills either ``{context_data}`` or ``{content_data}`` in every mode.
 
         Returns:
             str | AsyncIterator[str]: The LLM response content.
@@ -6879,7 +6896,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
             **Common Failure Cases:**
             - Empty query string
-            - Both high-level and low-level keywords are empty
+            - A graph query has no usable keywords and, in mix mode, no vector hits
             - Query returns empty dataset
             - Missing tokenizer or system configuration errors
 
@@ -6893,6 +6910,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         query = validate_query_not_empty(query)
         if param.mode != "bypass":
             query = validate_rag_query(query)
+            validate_query_top_k(param.top_k, param.chunk_top_k)
 
         global_config = self._build_global_config()
 
@@ -6914,6 +6932,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             user_prompt=param.user_prompt,
             disable_user_prompt_prefix=param.disable_user_prompt_prefix,
             enable_rerank=param.enable_rerank,
+            include_retrieval_diagnostics=param.include_retrieval_diagnostics,
         )
 
         query_result = None
@@ -7029,6 +7048,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         query = validate_query_not_empty(query)
         if param.mode != "bypass":
             query = validate_rag_query(query)
+            validate_query_top_k(param.top_k, param.chunk_top_k)
 
         logger.debug(f"[aquery_llm] Query param: {param}")
 

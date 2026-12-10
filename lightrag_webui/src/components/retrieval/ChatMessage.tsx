@@ -8,7 +8,10 @@ import remarkGfm from 'remark-gfm'
 import rehypeReact from 'rehype-react'
 import rehypeRaw from 'rehype-raw'
 import rehypeSanitize from 'rehype-sanitize'
-import remarkMath from 'remark-math'
+// remark-math plus the LaTeX delimiters \( ... \) and \[ ... \], which many
+// models write instead of dollars. The formulas are read by the parser itself,
+// so code, link addresses and an unclosed delimiter stay as they are.
+import remarkMath from 'remark-math-extended'
 import { remarkFootnotes } from '@/utils/remarkFootnotes'
 import { chatMarkdownSanitizeSchema } from '@/utils/markdownSanitizeSchema'
 
@@ -76,24 +79,42 @@ export const ChatMessage = ({
   // it here is what covers /webui and /workspace alike.
   const aiContentNoticeEnabled = useAiContentNoticeStore((state) => state.enabled)
   const [katexPlugin, setKatexPlugin] = useState<((options?: KaTeXOptions) => any) | null>(null)
-  const [isThinkingExpanded, setIsThinkingExpanded] = useState<boolean>(false)
-
   // Directly use props passed from the parent.
   const { thinkingContent, displayContent, thinkingTime, responseTime, firstTokenTime, isThinking } = message
 
-  // Reset expansion state when new thinking starts.
+  // A finished message whose only text is its reasoning (the stream ended
+  // before any answer, e.g. "</think>" never arrived): the reasoning is all
+  // there is to read, so it opens expanded. The user can still collapse it.
+  // Never while the query is in flight: between "</think>" and the first
+  // answer chunk a normal answer looks the same, and must stay collapsed.
+  const isReasoningOnly =
+    message.role === 'assistant' &&
+    !isQuerying &&
+    !isThinking &&
+    !!thinkingContent?.trim() &&
+    !displayContent?.trim()
+  const [isThinkingExpanded, setIsThinkingExpanded] = useState<boolean>(isReasoningOnly)
+
+  // Reset expansion state when new thinking starts, and open it when the
+  // message becomes reasoning-only. That can happen with no change in
+  // isThinking: a block that closed but was followed by no answer only loses
+  // its display text at finalization.
   // Render-time comparison avoids cascading renders from setState-in-useEffect.
   const [previousThinkingState, setPreviousThinkingState] = useState({
     isThinking,
+    isReasoningOnly,
     messageId: message.id
   })
   if (
     previousThinkingState.isThinking !== isThinking ||
+    previousThinkingState.isReasoningOnly !== isReasoningOnly ||
     previousThinkingState.messageId !== message.id
   ) {
-    setPreviousThinkingState({ isThinking, messageId: message.id })
+    setPreviousThinkingState({ isThinking, isReasoningOnly, messageId: message.id })
     if (isThinking) {
       setIsThinkingExpanded(false)
+    } else if (isReasoningOnly) {
+      setIsThinkingExpanded(true)
     }
   }
 

@@ -52,6 +52,14 @@ describe('QuerySettings scope notice', () => {
         ['focus:ring-0', 'focus:ring-offset-0', 'focus:outline-0'].includes(token)
       )
     ).toEqual([])
+
+    // A placeholder whose key no bundle defines is rendered as the key itself:
+    // every input in the panel must show translated text.
+    const placeholders = Array.from(document.querySelectorAll('[placeholder]')).map(
+      (input) => input.getAttribute('placeholder') ?? ''
+    )
+    expect(placeholders).toContain(strings.maxTotalTokensPlaceholder)
+    expect(placeholders.filter((text) => /^[A-Za-z]+(\.[A-Za-z]+)+$/.test(text))).toEqual([])
   })
 
   /**
@@ -104,7 +112,7 @@ describe('QuerySettings scope notice', () => {
     })
   })
 
-  test('every interface language ships the notice, its explanation and the help label', () => {
+  test('every interface language ships the notice, its explanation, the help label and the token-limit placeholders', () => {
     const localesDir = join(import.meta.dir, '..', '..', 'locales')
     const files = readdirSync(localesDir).filter((name) => name.endsWith('.json'))
     expect(files.length).toBeGreaterThan(1)
@@ -112,7 +120,10 @@ describe('QuerySettings scope notice', () => {
     const keys = [
       'parametersScopeNotice',
       'parametersScopeTooltip',
-      'parametersScopeHelpLabel'
+      'parametersScopeHelpLabel',
+      'maxEntityTokensPlaceholder',
+      'maxRelationTokensPlaceholder',
+      'maxTotalTokensPlaceholder'
     ] as const
 
     const missing = files.flatMap((name) => {

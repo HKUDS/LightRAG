@@ -14,7 +14,7 @@ import math
 import mimetypes
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, BinaryIO, Sequence
 from urllib.parse import quote, urlparse
 
 import aiohttp
@@ -95,7 +95,8 @@ def _validate_base_url(url: str) -> str:
         raise LightRAGConfigError(
             "base_url must not embed credentials; pass api_key instead"
         )
-    if parsed.query or parsed.fragment:
+    # urlparse does not distinguish empty components from absent ones.
+    if "?" in cleaned or "#" in cleaned:
         raise LightRAGConfigError(
             "base_url must not include a query string or fragment"
         )
@@ -143,7 +144,7 @@ def _optional_non_empty_str(value: Any, name: str) -> str | None:
         raise LightRAGValidationError(
             f"'{name}' must be a non-empty string when provided"
         )
-    return value.strip()
+    return value
 
 
 def _validate_int(value: Any, name: str) -> int:
@@ -175,6 +176,14 @@ def validate_upload_path(file_path: str | Path) -> Path:
     return path
 
 
+def open_upload_file(path: Path) -> BinaryIO:
+    """Open a validated path for upload, reporting open failures as input errors."""
+    try:
+        return path.open("rb")
+    except OSError as exc:
+        raise LightRAGValidationError(f"Cannot open file {path}: {exc}") from exc
+
+
 def _optional_bool(value: Any, name: str) -> bool | None:
     if value is None:
         return None
@@ -194,7 +203,14 @@ def _optional_str_list(
     name: str,
     *,
     choices: tuple[str, ...] | None = None,
+    strip: bool = True,
 ) -> list[str] | None:
+    """Validate a list of non-blank strings.
+
+    Pass ``strip=False`` to send the entries as given (query keywords, which
+    the server trims itself), so the client sends what a direct REST call
+    would.
+    """
     if value is None:
         return None
     if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
@@ -203,7 +219,7 @@ def _optional_str_list(
     for entry in value:
         if not isinstance(entry, str) or not entry.strip():
             raise LightRAGValidationError(f"'{name}' entries must be non-empty strings")
-        cleaned = entry.strip()
+        cleaned = entry.strip() if strip else entry
         if choices is not None and cleaned not in choices:
             raise LightRAGValidationError(
                 f"'{name}' entries must be in: {', '.join(choices)}"
@@ -447,6 +463,9 @@ class LightRAGClient:
         ):
             if (val := _optional_int(raw, key)) is not None:
                 payload[key] = val
+        # Sent verbatim: the server keeps these strings as given and uses them
+        # in the answer cache key, so stripping here would make a client call
+        # miss the entries of the same REST request.
         for key, raw in (
             ("response_type", response_type),
             ("user_prompt", user_prompt),
@@ -454,7 +473,7 @@ class LightRAGClient:
             if (val := _optional_non_empty_str(raw, key)) is not None:
                 payload[key] = val
         for key, raw in (("hl_keywords", hl_keywords), ("ll_keywords", ll_keywords)):
-            if (val := _optional_str_list(raw, key)) is not None:
+            if (val := _optional_str_list(raw, key, strip=False)) is not None:
                 payload[key] = val
         for key, raw in (
             ("enable_rerank", enable_rerank),
@@ -493,7 +512,7 @@ class LightRAGClient:
             if (val := _optional_int(raw, key)) is not None:
                 payload[key] = val
         for key, raw in (("hl_keywords", hl_keywords), ("ll_keywords", ll_keywords)):
-            if (val := _optional_str_list(raw, key)) is not None:
+            if (val := _optional_str_list(raw, key, strip=False)) is not None:
                 payload[key] = val
         if (rerank := _optional_bool(enable_rerank, "enable_rerank")) is not None:
             payload["enable_rerank"] = rerank
@@ -566,12 +585,7 @@ class LightRAGClient:
         path = validate_upload_path(file_path)
 
         content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-        try:
-            fh = path.open("rb")
-        except OSError as exc:
-            # Nothing has been sent yet, so this is a local input error.
-            raise LightRAGValidationError(f"Cannot open file {path}: {exc}") from exc
-        with fh:
+        with open_upload_file(path) as fh:
             # quote_fields=False sends the basename as is: the server does not
             # percent-decode it, so quoting would break non-ASCII names and the
             # parser hints carried in the filename.

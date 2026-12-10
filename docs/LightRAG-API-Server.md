@@ -247,7 +247,7 @@ Then set `EMBEDDING_TOKENIZER=hf:mixedbread-ai/mxbai-embed-large-v1`.
 
 Vectors are embedded when a document is committed, not while it is extracted: one commit embeds the document's chunks, entities and relations together, plus whatever other in-flight documents (`MAX_PARALLEL_INSERT`) have merged by then. If that commit hits the provider's rate limit, LightRAG keeps the batches that succeeded and waits:
 
-- the `openai`, `azure_openai`, `jina`, `zhipu` and `gemini` bindings wait out each throttled (429) request for up to `EMBEDDING_TIMEOUT` seconds, honoring `Retry-After` (on `gemini`, the `RetryInfo` delay). A request whose `Retry-After` asks for more than the time it has left fails at once instead;
+- the `openai`, `azure_openai`, `jina`, `zhipu`, `gemini`, `voyageai` and `bedrock` bindings wait out each throttled (429) request for up to `EMBEDDING_TIMEOUT` seconds, honoring `Retry-After` (on `gemini`, the `RetryInfo` delay). A request whose `Retry-After` asks for more than the time it has left fails at once instead;
 - the pipeline then re-runs a commit that is still throttled after 15 s, 30 s and 60 s, embedding only what is missing.
 
 So one commit has a window **W** to get its embeddings through:
@@ -1324,6 +1324,45 @@ The `include_chunk_content` parameter (default: `false`) controls whether the ac
 **Notes**:
 - This parameter only works when `include_references=true`. Setting `include_chunk_content=true` without including references has no effect.
 - **Breaking Change**: Prior versions returned `content` as a single concatenated string. Now it returns an array of strings to preserve individual chunk boundaries. If you need a single string, join the array elements with your preferred separator (e.g., `"\n\n".join(content)`).
+
+### Retrieval Stage Diagnostics
+
+`POST /query/data` accepts an optional `include_retrieval_diagnostics` flag (default: `false`). When it is `true`, `metadata.retrieval_diagnostics` lists the chunk IDs that survive each retrieval stage of that same query. It is meant for finding where a needed chunk was lost. It adds no retrieval and no LLM call, and the query result is unchanged.
+
+```json
+{
+  "query": "your question",
+  "mode": "mix",
+  "include_retrieval_diagnostics": true
+}
+```
+
+```json
+{
+  "metadata": {
+    "retrieval_diagnostics": {
+      "retrieved": [{"chunk_id": "chunk-1", "source": "C", "order": 1}],
+      "stages": {
+        "merged": ["chunk-1", "chunk-2", "chunk-3"],
+        "after_rerank_top_n": ["chunk-1", "chunk-2"],
+        "after_rerank": ["chunk-1", "chunk-2"],
+        "after_top_k": ["chunk-1", "chunk-2"],
+        "after_token_truncation": ["chunk-1"],
+        "final_context": ["chunk-1"]
+      }
+    }
+  }
+}
+```
+
+**Notes**:
+- `retrieved` holds the chunks found by vector search (`C`), entity lookup (`E`) or relation lookup (`R`), with their source tag and order, before merging. Chunks are keyed by ID, so a chunk found by more than one source keeps the `source` and `order` of the last one written (`C`, then `E`, then `R`).
+- A stage that is missing from `stages` was not reached. An empty list means the stage ran and kept nothing. A query that returns no result at all (for example when no chunk survives the token budget) returns the usual `failure` response without `retrieval_diagnostics`.
+- `after_rerank_top_n` is recorded only when a reranker ran and its order was used. The reranker is called with `top_n=chunk_top_k`, so the `chunk_top_k` cut happens inside it. `after_rerank` is the list after the `min_rerank_score` filter, or the merged list when no reranker ran.
+- With a reranker: a chunk in `merged` but not in `after_rerank_top_n` was cut by `chunk_top_k`; a chunk in `after_rerank_top_n` but not in `after_rerank` was removed by `min_rerank_score`.
+- Without a reranker: a chunk in `after_rerank` but not in `after_top_k` was cut by `chunk_top_k`.
+- Only `/query/data` returns the diagnostics. `/query` and `/query/stream` accept the field but do not return them.
+- In `naive` mode and for the vector part of `mix`, vector search itself returns at most `chunk_top_k` chunks, so chunks ranked below that limit never appear in any stage.
 
 ### .env Examples
 

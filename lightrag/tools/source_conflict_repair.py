@@ -760,6 +760,17 @@ async def _async_main(args: argparse.Namespace) -> bool:
             if args.workspace is not None
             else normalize_server_workspace(os.getenv("WORKSPACE", "")) or ""
         ),
+        # The constructor's defaults are file-backed: without the configured
+        # backends the CLI would open an empty local directory and report zero
+        # conflicts against a server deployment. Only doc_status and full_docs
+        # are opened here, so no real vector store is constructed (and
+        # LIGHTRAG_GRAPH_STORAGE is intentionally not forwarded so missing
+        # graph-backend drivers cannot block a doc_status repair).
+        kv_storage=os.getenv("LIGHTRAG_KV_STORAGE", "JsonKVStorage"),
+        doc_status_storage=os.getenv(
+            "LIGHTRAG_DOC_STATUS_STORAGE", "JsonDocStatusStorage"
+        ),
+        vector_storage="NoopVectorDBStorage",
         llm_model_func=_noop_llm,
         embedding_func=EmbeddingFunc(
             embedding_dim=get_env_value("EMBEDDING_DIM", 1024, int),
@@ -772,6 +783,13 @@ async def _async_main(args: argparse.Namespace) -> bool:
     # repair refuse a primary that has no content (see
     # refuse_a_contentless_primary).
     doc_status = rag.doc_status
+    # Printed before any store opens, so a run against the wrong target is
+    # visible even when opening it fails or the command is refused.
+    print(
+        f"Workspace {rag.workspace or '(default)'!r}: "
+        f"doc status {type(doc_status).__name__}, "
+        f"KV {type(rag.full_docs).__name__}"
+    )
     await doc_status.initialize()
     full_docs = rag.full_docs
     full_docs_error: Exception | None = None

@@ -970,6 +970,12 @@ class NanoVectorDBStorage(BaseVectorStorage):
         ``get_vectors_by_ids``, which consult both buffers) or flush first.
         Matches the contract documented for the other buffering backends.
         """
+        # nano-vectordb selects with ``np.argsort(...)[-top_k:]``: for top_k=0
+        # that slice is the whole array and a negative value drops only the
+        # best rows, so a non-positive k would return rows nobody asked for.
+        if top_k < 1:
+            raise ValueError(f"top_k must be a positive integer (got {top_k!r}).")
+
         # Use provided embedding or compute it
         if query_embedding is not None:
             embedding = query_embedding

@@ -105,13 +105,13 @@ class QueryRequest(BaseModel):
     hl_keywords: list[str] = Field(
         default_factory=list,
         max_length=MAX_KEYWORDS_PER_LIST,
-        description="List of high-level keywords to prioritize in retrieval. Leave empty to use the LLM to generate the keywords.",
+        description="List of high-level keywords to prioritize in retrieval. Each keyword is trimmed and blank ones are ignored. Leave both keyword lists empty to use the LLM to generate the keywords.",
     )
 
     ll_keywords: list[str] = Field(
         default_factory=list,
         max_length=MAX_KEYWORDS_PER_LIST,
-        description="List of low-level keywords to refine retrieval focus. Leave empty to use the LLM to generate the keywords.",
+        description="List of low-level keywords to refine retrieval focus. Each keyword is trimmed and blank ones are ignored. Leave both keyword lists empty to use the LLM to generate the keywords.",
     )
 
     conversation_history: Optional[List[Dict[str, Any]]] = Field(
@@ -157,6 +157,11 @@ class QueryRequest(BaseModel):
     include_chunk_content: Optional[bool] = Field(
         default=False,
         description="If True, includes actual chunk text content in references. Only applies when include_references=True. Useful for evaluation and debugging.",
+    )
+
+    include_retrieval_diagnostics: Optional[bool] = Field(
+        default=False,
+        description="If True, /query/data adds metadata.retrieval_diagnostics: the chunk IDs that survive each retrieval stage of this same query (merged, after_rerank_top_n, after_rerank, after_top_k, after_token_truncation, final_context). A stage missing from the object was not reached; an empty list means it ran and kept nothing. Only /query/data returns it; /query and /query/stream accept the field but never return the diagnostics. Costs no extra retrieval or LLM call.",
     )
 
     include_progress: Optional[bool] = Field(

@@ -60,6 +60,7 @@ def _search(entities, relations, chunks=None):
 def _prompt_tokens(context, param, config, template=TEMPLATE, response_type=None):
     prompt = template.format(
         context_data=context,
+        content_data=context,
         response_type=param.response_type if response_type is None else response_type,
         user_prompt=resolve_user_prompt(
             param.user_prompt,
@@ -289,11 +290,22 @@ async def test_long_reference_paths_are_charged_and_reference_ids_rebuilt():
         {"chunk_id": "first", "content": "first evidence", "file_path": "a.md"},
         {"chunk_id": "last", "content": "last evidence", "file_path": "z" * 2000},
     ]
+    diagnostics: dict = {}
     context, raw = await operate._build_context_str(
-        [], [], chunks, QUERY, param, config, system_prompt=TEMPLATE
+        [],
+        [],
+        chunks,
+        QUERY,
+        param,
+        config,
+        system_prompt=TEMPLATE,
+        diagnostics=diagnostics,
     )
     assert _prompt_tokens(context, param, config) <= param.max_total_tokens
     assert [chunk["chunk_id"] for chunk in raw["data"]["chunks"]] == ["first"]
+    # Diagnostics report the fitted context, not the list the fit started from.
+    assert diagnostics["stages"]["after_token_truncation"] == ["first", "last"]
+    assert diagnostics["stages"]["final_context"] == ["first"]
     assert raw["data"]["references"] == [{"reference_id": "1", "file_path": "a.md"}]
     assert '"reference_id": "1"' in context
     assert "last evidence" not in context
@@ -348,10 +360,14 @@ async def test_real_tokenizer_default_prompt_and_user_instructions(monkeypatch):
     assert len(result.raw_data["data"]["entities"]) == 1
 
 
-async def test_repeated_context_placeholder_counts_rendered_chunks():
+@pytest.mark.parametrize(
+    "template",
+    ["{context_data}{context_data}", "{content_data}{content_data}"],
+    ids=["context-data", "content-data"],
+)
+async def test_repeated_context_placeholder_counts_rendered_chunks(template):
     config = _config()
     param = QueryParam(mode="mix", max_total_tokens=2300, enable_rerank=False)
-    template = "{context_data}{context_data}"
     chunks = [
         {"chunk_id": str(i), "content": str(i) * 500, "file_path": f"{i}.txt"}
         for i in range(2)

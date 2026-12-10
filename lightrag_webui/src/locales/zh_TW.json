@@ -77,6 +77,7 @@
       "confirmPrompt": "請輸入 yes 確認操作",
       "confirmPlaceholder": "輸入 yes 以確認",
       "confirmButton": "確定",
+      "deleting": "刪除中...",
       "deleteFileOption": "同時刪除上傳檔案",
       "deleteFileTooltip": "選取此選項將同時刪除伺服器上對應的上傳檔案",
       "deleteLLMCacheOption": "同時刪除實體關係擷取 LLM 快取",
@@ -114,6 +115,7 @@
         "maxFilesLimit": "最多只能上傳 {{count}} 個檔案",
         "fileRejected": "檔案 {{name}} 被拒絕",
         "unsupportedType": "不支援的檔案類型",
+        "invalidFileName": "檔案名稱無效",
         "fileTooLarge": "檔案過大，最大允許 {{maxSize}}",
         "dropHere": "將檔案拖放至此處",
         "dragAndDrop": "拖放檔案至此處，或點擊選擇檔案",
@@ -208,6 +210,7 @@
       "cancelConfirmButton": "確認中斷",
       "cancelInProgress": "取消請求進行中...",
       "pipelineNotRunning": "流水線未運行",
+      "noActiveJob": "流水線未運行",
       "cancelSuccess": "流水線中斷請求已發送",
       "cancelFailed": "中斷流水線失敗\n{{error}}",
       "cancelNotBusy": "流水線未運行，無需中斷",
@@ -495,10 +498,13 @@
       "enableRerankTooltip": "為檢索到的文本塊啟用重排。如果為True但未配置重排模型，將發出警告。默認為True。",
       "maxEntityTokens": "實體詞元數上限",
       "maxEntityTokensTooltip": "統一詞元控制系統中分配給實體上下文的最大詞元數",
+      "maxEntityTokensPlaceholder": "輸入 max_entity_tokens 值",
       "maxRelationTokens": "關係詞元數上限",
       "maxRelationTokensTooltip": "統一詞元控制系統中分配給關係上下文的最大詞元數",
+      "maxRelationTokensPlaceholder": "輸入 max_relation_tokens 值",
       "maxTotalTokens": "總詞元數上限",
-      "maxTotalTokensTooltip": "整個查詢上下文的最大總詞元預算（實體+關係+文檔塊+系統提示）"
+      "maxTotalTokensTooltip": "整個查詢上下文的最大總詞元預算（實體+關係+文檔塊+系統提示）",
+      "maxTotalTokensPlaceholder": "輸入 max_total_tokens 值"
     }
   },
   "pagination": {

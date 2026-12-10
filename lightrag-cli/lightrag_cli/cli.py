@@ -13,6 +13,7 @@ import asyncio
 import codecs
 from dataclasses import dataclass
 import json
+import math
 import os
 import sys
 import time
@@ -33,6 +34,7 @@ from lightrag_cli.client import (
     LightRAGConfigError,
     LightRAGConnectionError,
     LightRAGValidationError,
+    open_upload_file,
     validate_upload_path,
 )
 from lightrag_cli import views
@@ -400,11 +402,12 @@ def _wait_plan(args: argparse.Namespace, clock: Clock) -> _WaitPlan | None:
             raise LightRAGValidationError("--interval and --wait-timeout need --wait")
         return None
     interval = DEFAULT_WAIT_INTERVAL_SECONDS if args.interval is None else args.interval
-    if not interval > 0:
-        raise LightRAGValidationError("--interval must be > 0")
-    if args.wait_timeout is not None and not args.wait_timeout > 0:
-        raise LightRAGValidationError("--wait-timeout must be > 0")
-    deadline = None if args.wait_timeout is None else clock() + args.wait_timeout
+    if not math.isfinite(interval) or interval <= 0:
+        raise LightRAGValidationError("--interval must be a finite positive number")
+    timeout = args.wait_timeout
+    if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
+        raise LightRAGValidationError("--wait-timeout must be a finite positive number")
+    deadline = None if timeout is None else clock() + timeout
     return _WaitPlan(interval=interval, deadline=deadline)
 
 
@@ -644,10 +647,12 @@ async def dispatch_command(
                 await client.insert_text(text, file_source=args.file_source)
             )
         if sub == "upload":
-            # Validate every local file before sending the first request.
             paths = [validate_upload_path(p) for p in args.files]
             if len(paths) == 1:
                 return DispatchOutcome(await client.upload_file(paths[0]))
+            # Check readability before any request without keeping the batch open.
+            for path in paths:
+                open_upload_file(path).close()
             results: list[dict[str, Any]] = []
             had_error = False
             for raw_path, path in zip(args.files, paths):

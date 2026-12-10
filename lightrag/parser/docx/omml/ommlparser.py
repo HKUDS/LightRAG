@@ -1,3 +1,4 @@
+import re
 import unicodedata
 from xml.etree.cElementTree import Element
 
@@ -58,6 +59,11 @@ FIXED_SIZE_DELIMITER_MAP = {
 # parenthesis rather than reaching the output.
 _FOLDABLE_SEPARATORS = frozenset("|,;:./")
 
+# How far back _gap looks for the backslash of a control word. The longest
+# one this module writes has 14 letters (\leftrightarrow); a longer run of
+# letters is equation text, not a command name.
+_CONTROL_WORD_WINDOW = 32
+
 
 def _normalize_delimiter(char: str | None) -> str | None:
     """Fold a Word delimiter character to the form the delimiter maps key on.
@@ -74,6 +80,28 @@ def _normalize_delimiter(char: str | None) -> str | None:
     return unicodedata.normalize("NFKC", char)
 
 
+def _gap(text: str, piece: str) -> str:
+    """Return what must stand between LaTeX already written and ``piece``.
+
+    TeX reads the ASCII letters after a control word (``\\rangle``,
+    ``\\triangleq``) as part of its name, so a piece that starts with a letter
+    needs a space when ``text`` ends in one; everything else is joined as it
+    is. Join sibling pieces as ``text += _gap(text, piece) + piece``.
+
+    Both halves of that are a rule, because the join runs once per piece and
+    the number of pieces comes from an uploaded document: only the last
+    _CONTROL_WORD_WINDOW characters are read here, and the caller appends in
+    place rather than building ``text + piece``, which copies ``text``.
+    """
+    head = piece[:1]
+    if head.isascii() and head.isalpha():
+        tail = text[-_CONTROL_WORD_WINDOW:]
+        name = tail[tail.rfind("\\") + 1 :]
+        if len(name) < len(tail) and name.isascii() and name.isalpha():
+            return " "
+    return ""
+
+
 def _normalize_separator(char: str | None) -> str | None:
     """Fold a Word ``m:sepChr`` character only onto a plain printing mark.
 
@@ -87,6 +115,20 @@ def _normalize_separator(char: str | None) -> str | None:
     if normalized in _FOLDABLE_SEPARATORS:
         return normalized
     return char
+
+
+def escape_text_specials(latex: str) -> str:
+    """Escape the %, # and $ that Word equation text carried into ``latex``.
+
+    Word stores them as plain text ("50%", "$5"), but in LaTeX % comments out
+    the rest of the equation, # is a parameter character and $ ends math mode.
+    The parser emits none of them itself, so every occurrence comes from text.
+    One preceded by an odd number of backslashes is already escaped; after an
+    even number (a line break followed by the character) it is not. Run on the
+    finished string, never per text run: Word may split "50\\%" between two
+    runs, and the backslash must still count.
+    """
+    return re.sub(r"(?<!\\)((?:\\\\)*)([%#$])", r"\1\\\2", latex)
 
 
 class OMMLParser:
@@ -135,7 +177,8 @@ class OMMLParser:
                 return self.parse_t(root)
             for child in root:
                 if child.tag in self.parsers:
-                    text += self.parsers[child.tag](self, child)
+                    piece = self.parsers[child.tag](self, child)
+                    text += _gap(text, piece) + piece
         except AttributeError:
             # In case of missing attributes on OMML tags,
             # we return an empty string (ref:issue_14)
@@ -150,7 +193,8 @@ class OMMLParser:
         #    For now, we just parse the text content of m:r
         text = ""
         for child in root:
-            text += self.parse(child)
+            piece = self.parse(child)
+            text += _gap(text, piece) + piece
         return text
 
     def parse_t(self, root: Element):
@@ -344,7 +388,8 @@ class OMMLParser:
             if child.tag == qn("m:e"):
                 if text:
                     text += seperator
-                text += self.parse(child)
+                piece = self.parse(child)
+                text += _gap(text, piece) + piece
         start = ""
         end = ""
         if start_bracket:

@@ -27,6 +27,8 @@ from lightrag.utils import (
     TokenBudgetError,
     normalize_entity_name,
     remove_spaces_next_to_chinese,
+    remove_quotes_next_to_hangul,
+    replace_araea_with_middle_dot,
     sanitize_and_normalize_extracted_text,
     sanitize_text_for_encoding,
     repair_vlm_json_escape_damage_nested,
@@ -55,6 +57,7 @@ from lightrag.utils import (
     pick_by_weighted_polling,
     pick_by_vector_similarity,
     process_chunks_unified,
+    record_chunk_stage,
     safe_vdb_operation_with_exception,
     create_prefixed_exception,
     fix_tuple_delimiter_corruption,
@@ -270,19 +273,24 @@ def _truncate_entity_identifier(
 def _finalize_extracted_identifier(
     identifier: str, chunk_key: str, identifier_role: str
 ) -> str:
-    """Cap an extracted entity identifier, then run the final space pass.
+    """Cap an extracted entity identifier, then run the final passes.
 
     ``identifier`` must come from ``normalize_entity_name(...,
-    final_space_pass=False)``. The pass runs after the cap, never before it:
-    the pass shortens a name, so cutting its output can give two spellings
-    different keys where the cut of the previous rules gave them one, which
-    breaks the merge-only rule of :func:`normalize_extracted_info`. Running it
-    on the capped key keeps the new key a function of the stored one.
+    final_space_pass=False)``. The passes (the second space pass, the
+    interpunct rule and the Hangul quote rule) run after the cap, never before
+    it: each can make a name shorter (the interpunct rule in bytes), so cutting
+    its output can give two spellings different keys where the cut of the
+    previous rules gave them one, which breaks the merge-only rule of
+    :func:`normalize_extracted_info`.
+    Running them on the capped key keeps the new key a function of the stored
+    one.
     """
     capped = _truncate_entity_identifier(
         identifier, DEFAULT_ENTITY_NAME_MAX_LENGTH, chunk_key, identifier_role
     )
-    return remove_spaces_next_to_chinese(capped)
+    return remove_quotes_next_to_hangul(
+        replace_araea_with_middle_dot(remove_spaces_next_to_chinese(capped))
+    )
 
 
 def _truncate_section_context(
@@ -316,17 +324,21 @@ def _truncate_section_context(
     # form that is still over budget). Prefer a trailing ellipsis when it fits,
     # but re-encode each candidate because custom/BPE tokenizers may tokenize
     # the suffix differently when it is appended to decoded prefix text.
+    # A token prefix can end mid-character, which decodes to a trailing
+    # U+FFFD that is not in the heading: drop it before trimming whitespace.
     tokens = tokenizer.encode(heading_path)
     if len(tokens) > max_tokens:
         ellipsis = "…"
         ellipsis_token_count = len(tokenizer.encode(ellipsis))
         if ellipsis_token_count <= max_tokens:
             for keep in range(max_tokens - ellipsis_token_count, -1, -1):
-                candidate = tokenizer.decode(tokens[:keep]).rstrip() + ellipsis
+                candidate = (
+                    tokenizer.decode(tokens[:keep]).rstrip("\ufffd").rstrip() + ellipsis
+                )
                 if len(tokenizer.encode(candidate)) <= max_tokens:
                     return candidate
         for keep in range(max_tokens, -1, -1):
-            candidate = tokenizer.decode(tokens[:keep]).rstrip()
+            candidate = tokenizer.decode(tokens[:keep]).rstrip("\ufffd").rstrip()
             if len(tokenizer.encode(candidate)) <= max_tokens:
                 return candidate
         return ""
@@ -1242,7 +1254,7 @@ async def _process_json_extraction_result(
                 chunk_key,
                 "Relation entity",
             )
-            # The cap and the final space pass can make the endpoints equal.
+            # The cap and the final passes can make the endpoints equal.
             if truncated_source == truncated_target:
                 logger.debug(
                     f"{chunk_key}: Source and target are the same: '{truncated_source}'"
@@ -2114,7 +2126,7 @@ async def _process_extraction_result(
                 chunk_key,
                 "Relation entity",
             )
-            # The cap and the final space pass can make the endpoints equal.
+            # The cap and the final passes can make the endpoints equal.
             if truncated_source == truncated_target:
                 logger.debug(
                     f"Relationship source and target are the same in: {record_attributes}"
@@ -5252,7 +5264,9 @@ async def _answer_cache_with_corpus_version(
         return None, CORPUS_VERSION_EMPTY
 
 
-def _rerank_cache_key(rerank_applied: bool, config: dict[str, Any]) -> tuple:
+def _rerank_cache_key(
+    rerank_applied: bool, config: dict[str, Any], context: str
+) -> tuple:
     """Answer-cache key components for chunk reranking; empty when none was used.
 
     A reranker reorders the chunks and drops those under ``min_rerank_score``,
@@ -5268,14 +5282,18 @@ def _rerank_cache_key(rerank_applied: bool, config: dict[str, Any]) -> tuple:
     - ``config`` must be the dict ``process_chunks_unified`` read.
     - Without a reranker the key is unchanged, so existing entries keep hitting.
 
-    Accepted residue: the reranker's identity is not keyed (the function has no
-    stable identity), so swapping one reranker model for another at the same
-    threshold keeps serving answers built from the old ranking. Clear the
-    query cache after such a swap.
+    The same threshold can yield a different ranking, even from the same
+    provider. Include the final rendered evidence so a cached citation refers
+    to the same source as the reference list returned with it.
+
+    Gotcha: a reranker whose scores are not reproducible (ties broken
+    differently, jittering remote scores) yields a different context, and so a
+    cache miss, whenever its ranking moves. That costs a regeneration, never a
+    wrong citation.
     """
     if not rerank_applied:
         return ()
-    return ("\n<rerank>\n", config.get("min_rerank_score", 0.5))
+    return ("\n<rerank>\n", config.get("min_rerank_score", 0.5), context)
 
 
 def _drop_reasoning_only_cache_hit(
@@ -5397,7 +5415,8 @@ async def kg_query(
         if len(query) < 50:
             logger.warning(f"Forced low_level_keywords to origin query: {query}")
             ll_keywords = [query]
-        else:
+        # Mix can still search the chunk store with the original question.
+        elif query_param.mode != "mix" or not chunks_vdb:
             return QueryResult(content=PROMPTS["fail_response"], llm_generated=False)
 
     ll_keywords_str = ", ".join(ll_keywords) if ll_keywords else ""
@@ -5453,6 +5472,7 @@ async def kg_query(
         response_type=response_type,
         user_prompt=effective_user_prompt.slot,
         context_data=context_result.context,
+        content_data=context_result.context,
     )
 
     user_query = query
@@ -5554,6 +5574,7 @@ async def kg_query(
             .get("processing_info", {})
             .get("rerank_applied", False),
             retrieval_config,
+            context_result.context,
         ),
         # The corpus version, so an answer computed against an older corpus is
         # never looked up again. Keywords stay unversioned: they depend on the
@@ -5661,9 +5682,16 @@ async def get_keywords_from_query(
     Returns:
         A tuple containing (high_level_keywords, low_level_keywords)
     """
-    # Check if pre-defined keywords are already provided
-    if query_param.hl_keywords or query_param.ll_keywords:
-        return query_param.hl_keywords, query_param.ll_keywords
+    # Only usable overrides should skip extraction. Strip each item on its
+    # own so a supplied phrase such as "Washington, D.C." stays intact.
+    hl_keywords = [
+        word for word in map(str.strip, query_param.hl_keywords or ()) if word
+    ]
+    ll_keywords = [
+        word for word in map(str.strip, query_param.ll_keywords or ()) if word
+    ]
+    if hl_keywords or ll_keywords:
+        return hl_keywords, ll_keywords
 
     # Extract keywords directly from the current query text.
     hl_keywords, ll_keywords = await extract_keywords_only(
@@ -6182,45 +6210,38 @@ async def _perform_kg_search(
     entity_query, relation_query = _resolve_kg_search_queries(
         mode, ll_keywords, hl_keywords
     )
-    need_ll = bool(entity_query)
-    need_hl = bool(relation_query)
-
     if actual_embedding_func:
-        texts_to_embed: list[str] = []
-        text_purposes: list[str] = []
-
-        if query and (kg_chunk_pick_method == "VECTOR" or search_vector_chunks):
-            texts_to_embed.append(query)
-            text_purposes.append("query")
-
-        if need_ll:
-            texts_to_embed.append(entity_query)
-            text_purposes.append("ll")
-
-        # A fallback can route one keyword string to both stores; embed it once.
-        share_keyword_embedding = need_ll and relation_query == entity_query
-        if need_hl and not share_keyword_embedding:
-            texts_to_embed.append(relation_query)
-            text_purposes.append("hl")
+        chunk_query = (
+            query if kg_chunk_pick_method == "VECTOR" or search_vector_chunks else None
+        )
+        # Short-query fallback or explicit keywords can send the same text to
+        # several stores, and all three use the same embedding context: embed
+        # each distinct nonempty text once, in first-use order, and keep the
+        # retrieval paths that use it for the debug log.
+        purposes_by_text: dict[str, list[str]] = {}
+        for purpose, text in (
+            ("query", chunk_query),
+            ("ll", entity_query),
+            ("hl", relation_query),
+        ):
+            if text:
+                purposes_by_text.setdefault(text, []).append(purpose)
+        texts_to_embed = list(purposes_by_text)
 
         if texts_to_embed:
             try:
                 all_embeddings = await actual_embedding_func(
                     texts_to_embed, context="query", _priority=DEFAULT_QUERY_PRIORITY
                 )
-                for i, purpose in enumerate(text_purposes):
-                    if purpose == "query":
-                        query_embedding = all_embeddings[i]
-                    elif purpose == "ll":
-                        ll_embedding = all_embeddings[i]
-                    elif purpose == "hl":
-                        hl_embedding = all_embeddings[i]
-                if share_keyword_embedding:
-                    hl_embedding = ll_embedding
+                by_text = dict(zip(texts_to_embed, all_embeddings, strict=True))
+                query_embedding = by_text.get(chunk_query)
+                ll_embedding = by_text.get(entity_query)
+                hl_embedding = by_text.get(relation_query)
                 logger.debug(
-                    "Pre-computed %d embeddings in single batch (purposes: %s)",
+                    "Pre-computed %d distinct query embeddings in a single batch "
+                    "(purposes: %s)",
                     len(texts_to_embed),
-                    ", ".join(text_purposes),
+                    ", ".join("+".join(p) for p in purposes_by_text.values()),
                 )
             except Exception as e:
                 logger.warning(f"Failed to batch pre-compute embeddings: {e}")
@@ -6672,6 +6693,7 @@ def _fit_kg_context_to_total_budget(
         )
         prompt = template.format(
             context_data=context,
+            content_data=context,
             response_type=response_type,
             user_prompt=user_prompt,
         )
@@ -6895,6 +6917,7 @@ async def _build_context_str(
     progress_callback: ProgressCallback | None = None,
     system_prompt: str | None = None,
     token_memo: dict[str, int] | None = None,
+    diagnostics: dict | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """
     Build the final LLM context string with token processing.
@@ -7003,6 +7026,7 @@ async def _build_context_str(
     # number the live path never delivers.
     pre_sys_prompt = sys_prompt_template.format(
         context_data="",  # Empty for overhead calculation
+        content_data="",
         response_type=response_type,
         user_prompt=effective_user_prompt.text,
     )
@@ -7043,6 +7067,7 @@ async def _build_context_str(
         chunk_token_limit=available_chunk_tokens,  # Pass dynamic limit
         progress_callback=progress_callback,
         rerank_outcome=rerank_outcome,
+        diagnostics=diagnostics,
     )
 
     # The reference paths and repeated template slots are part of the total
@@ -7083,6 +7108,7 @@ async def _build_context_str(
     ):
         return budget_failure()
     truncated_chunks = retained_chunks
+    record_chunk_stage(diagnostics, "final_context", truncated_chunks)
 
     logger.info(
         f"Final context: {len(entities_context)} entities, {len(relations_context)} relations, {len(truncated_chunks)} chunks"
@@ -7236,6 +7262,16 @@ async def _build_query_context(
     ):
         return None
 
+    diagnostics: dict | None = (
+        {"stages": {}} if query_param.include_retrieval_diagnostics else None
+    )
+    if diagnostics is not None:
+        # Retrieved: vector hits plus entity/relation chunk picks, before the merge and rerank.
+        diagnostics["retrieved"] = [
+            {"chunk_id": cid, "source": t["source"], "order": t["order"]}
+            for cid, t in search_result["chunk_tracking"].items()
+        ]
+
     # Stage 4: Build final LLM context with dynamic token processing
     # _build_context_str now always returns tuple[str, dict]
     context, raw_data = await _build_context_str(
@@ -7251,6 +7287,7 @@ async def _build_query_context(
         progress_callback=progress_callback,
         system_prompt=system_prompt,
         token_memo=token_memo,
+        diagnostics=diagnostics,
     )
 
     # A budget failure also returns an empty context, so this covers both.
@@ -7261,6 +7298,9 @@ async def _build_query_context(
     # query_mode). kg_query fills in metadata["keywords"]: it holds the lists.
     if "metadata" not in raw_data:
         raw_data["metadata"] = {}
+
+    if diagnostics is not None:
+        raw_data["metadata"]["retrieval_diagnostics"] = diagnostics
 
     # update, not assign: _build_context_str already set "rerank_applied".
     raw_data["metadata"].setdefault("processing_info", {}).update(
@@ -8092,6 +8132,7 @@ async def naive_query(
         response_type=response_type,
         user_prompt=effective_user_prompt.slot,
         content_data="",  # Empty for overhead calculation
+        context_data="",
     )
 
     # Calculate available tokens for chunks
@@ -8108,6 +8149,14 @@ async def naive_query(
 
     # Process chunks using unified processing with dynamic token limit
     rerank_outcome: dict[str, bool] = {}
+    diagnostics: dict | None = (
+        {"stages": {}} if query_param.include_retrieval_diagnostics else None
+    )
+    if diagnostics is not None:
+        diagnostics["retrieved"] = [
+            {"chunk_id": c.get("chunk_id"), "source": "C", "order": i + 1}
+            for i, c in enumerate(chunks)
+        ]
     processed_chunks = await process_chunks_unified(
         query=query,
         unique_chunks=chunks,
@@ -8117,6 +8166,7 @@ async def naive_query(
         chunk_token_limit=available_chunk_tokens,  # Pass dynamic limit
         progress_callback=progress_callback,
         rerank_outcome=rerank_outcome,
+        diagnostics=diagnostics,
     )
     rerank_applied = rerank_outcome.get("applied", False)
 
@@ -8135,6 +8185,7 @@ async def naive_query(
             response_type=response_type,
             user_prompt=effective_user_prompt.slot,
             content_data=context,
+            context_data=context,
         )
 
     fitted = await run_in_tokenizer_executor(
@@ -8155,6 +8206,7 @@ async def naive_query(
         return None
     reference_list, processed_chunks_with_ref_ids, context_content, sys_prompt = fitted
     budget_dropped_chunks = len(processed_chunks_with_ref_ids) < len(processed_chunks)
+    record_chunk_stage(diagnostics, "final_context", processed_chunks_with_ref_ids)
 
     logger.info(f"Final context: {len(processed_chunks_with_ref_ids)} chunks")
 
@@ -8179,6 +8231,8 @@ async def naive_query(
         "final_chunks_count": len(processed_chunks_with_ref_ids),
         "rerank_applied": rerank_applied,
     }
+    if diagnostics is not None:
+        raw_data["metadata"]["retrieval_diagnostics"] = diagnostics
 
     if query_param.only_need_context and not query_param.only_need_prompt:
         return QueryResult(
@@ -8227,7 +8281,7 @@ async def naive_query(
         # bump.
         *(("\n<naive_total_budget>\n",) if budget_dropped_chunks else ()),
         *(("\n<system_prompt>\n", system_prompt) if system_prompt else ()),
-        *_rerank_cache_key(rerank_applied, global_config),
+        *_rerank_cache_key(rerank_applied, global_config, context_content),
         # The corpus version -- see kg_query. Only the answer cache carries it.
         "\n<corpus_version>\n",
         corpus_version,

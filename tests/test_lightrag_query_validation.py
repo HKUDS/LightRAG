@@ -4,7 +4,11 @@ import pytest
 
 from lightrag import LightRAG
 from lightrag.base import QueryParam
-from lightrag.query_validation import EmptyQueryError, RAGQueryTooShortError
+from lightrag.query_validation import (
+    EmptyQueryError,
+    QueryTopKError,
+    RAGQueryTooShortError,
+)
 
 
 pytestmark = pytest.mark.offline
@@ -43,4 +47,21 @@ async def test_core_query_entry_points_reject_empty_queries_in_every_mode(
             rag,
             "   ",
             param=QueryParam(mode="bypass"),
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method_name", ["aquery_llm", "aquery_data"])
+async def test_core_rag_query_entry_points_reject_a_non_positive_top_k_before_storage_access(
+    method_name,
+):
+    """The bare namespace has no storages: reaching one raises AttributeError
+    instead of the refusal."""
+    rag = SimpleNamespace()
+
+    with pytest.raises(QueryTopKError, match="top_k"):
+        await getattr(LightRAG, method_name)(
+            rag,
+            "a long enough query",
+            param=QueryParam(mode="mix", top_k=0),
         )

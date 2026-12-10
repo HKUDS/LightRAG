@@ -32,6 +32,8 @@ pytestmark = pytest.mark.offline
         ({"base_url": "http://"}, "host"),
         ({"base_url": "http://user:pass@localhost:9621"}, "credentials"),
         ({"base_url": "http://localhost:9621?a=1"}, "query string"),
+        ({"base_url": "http://localhost:9621/api?"}, "query string"),
+        ({"base_url": "http://localhost:9621/api#"}, "fragment"),
         ({"base_url": "http://localhost:9621/has space"}, "whitespace"),
         ({"base_url": "http://[::1"}, "not a valid URL"),
         ({"base_url": "http://localhost:99999"}, "not a valid URL"),
@@ -49,11 +51,11 @@ def test_client_config_rejects_invalid_values(kwargs: dict[str, Any], match: str
 
 def test_client_config_normalizes_and_hides_api_key():
     cfg = LightRAGClientConfig(
-        base_url="http://127.0.0.1:9621/prefix/",
+        base_url="http://127.0.0.1:9621/prefix%3F%23/",
         api_key="  secret-key-xyz  ",
         timeout_seconds=45,
     )
-    assert cfg.base_url == "http://127.0.0.1:9621/prefix"
+    assert cfg.base_url == "http://127.0.0.1:9621/prefix%3F%23"
     assert cfg.api_key == "secret-key-xyz"
     assert cfg.timeout_seconds == 45.0
     assert "secret-key-xyz" not in repr(cfg)
@@ -78,10 +80,10 @@ def test_client_config_normalizes_and_hides_api_key():
                 "mode": "local",
                 "top_k": 17,
                 "chunk_top_k": 9,
-                "response_type": "Bullet Points",
-                "hl_keywords": ["indexing"],
-                "ll_keywords": ["LightRAG"],
-                "user_prompt": "Be concise",
+                "response_type": "  Bullet Points\n",
+                "hl_keywords": [" indexing"],
+                "ll_keywords": ["LightRAG\t"],
+                "user_prompt": "  Be concise  ",
                 "enable_rerank": False,
                 "include_references": False,
                 "include_chunk_content": True,
@@ -95,10 +97,10 @@ def test_client_config_normalizes_and_hides_api_key():
                 "mode": "local",
                 "top_k": 17,
                 "chunk_top_k": 9,
-                "response_type": "Bullet Points",
-                "hl_keywords": ["indexing"],
-                "ll_keywords": ["LightRAG"],
-                "user_prompt": "Be concise",
+                "response_type": "  Bullet Points\n",
+                "hl_keywords": [" indexing"],
+                "ll_keywords": ["LightRAG\t"],
+                "user_prompt": "  Be concise  ",
                 "enable_rerank": False,
                 "include_references": False,
                 "include_chunk_content": True,
@@ -121,7 +123,7 @@ def test_client_config_normalizes_and_hides_api_key():
                 "mode": "hybrid",
                 "top_k": 13,
                 "chunk_top_k": 7,
-                "hl_keywords": ["RAG"],
+                "hl_keywords": ["RAG "],
                 "ll_keywords": ["Neo4j"],
                 "enable_rerank": True,
                 "max_entity_tokens": 1200,
@@ -136,7 +138,7 @@ def test_client_config_normalizes_and_hides_api_key():
                 "mode": "hybrid",
                 "top_k": 13,
                 "chunk_top_k": 7,
-                "hl_keywords": ["RAG"],
+                "hl_keywords": ["RAG "],
                 "ll_keywords": ["Neo4j"],
                 "enable_rerank": True,
                 "max_entity_tokens": 1200,
@@ -424,6 +426,7 @@ async def test_client_upload_file_track_status_and_status_aggregation(tmp_path: 
         ("query", ("   ",), {}, "'query'"),
         ("query", ("hi",), {"mode": "bogus"}, "'mode'"),
         ("query", ("hi",), {"top_k": True}, "'top_k'"),
+        ("query", ("Explain indexing",), {"response_type": " \t\n"}, "'response_type'"),
         ("retrieve", ("hi",), {"mode": "bypass"}, "'mode'"),
         ("search_graph_labels", ("a",), {"limit": "20"}, "'limit'"),
         ("get_knowledge_graph", ("a",), {"max_depth": False}, "'max_depth'"),

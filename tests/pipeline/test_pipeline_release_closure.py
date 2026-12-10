@@ -3397,6 +3397,65 @@ def test_mm_chunks_sanitize_vlm_control_characters(tmp_path):
 
 
 @pytest.mark.offline
+@pytest.mark.parametrize(
+    "room,minimum,footnote,fits",
+    [
+        (13, 10, "°C", True),
+        (13, 11, "°C", False),
+        (0, 1, "°C", False),
+        (13, 10, "", False),
+    ],
+)
+def test_mm_chunk_description_budget_preserves_source_text(
+    tmp_path, monkeypatch, room, minimum, footnote, fits
+):
+    from types import SimpleNamespace
+
+    from lightrag import constants
+    from lightrag.exceptions import MultimodalAnalysisError
+    from lightrag.pipeline import _PipelineMixin
+
+    # A byte tokenizer makes the boundary deterministic without downloading a vocabulary.
+    tokenizer = Tokenizer(
+        model_name="utf8",
+        tokenizer=SimpleNamespace(
+            encode=lambda text: list(text.encode("utf-8")),
+            decode=lambda ids: bytes(ids).decode("utf-8", errors="replace"),
+        ),
+    )
+    prefix = "路标� "  # ten bytes, including a genuine replacement character
+    item = {
+        "footnotes": [footnote],
+        "llm_analyze_result": {
+            "status": "success",
+            "name": "T",
+            "description": prefix + "🧭 readings",
+        },
+    }
+    blocks = tmp_path / "demo.blocks.jsonl"
+    blocks.touch()
+    (tmp_path / "demo.tables.json").write_text(json.dumps({"tables": {"t1": item}}))
+    before = "[Table Name]T\n\n"
+    after = f"\n\n[Table Footnotes]{footnote}" if footnote else ""
+    limit = len(tokenizer.encode(before + after)) + room
+    monkeypatch.setattr(constants, "DEFAULT_MAX_EXTRACT_INPUT_TOKENS", limit)
+    monkeypatch.setattr(constants, "DEFAULT_MM_CHUNK_DESCRIPTION_MIN_TOKENS", minimum)
+
+    def build():
+        return _PipelineMixin._build_mm_chunks_from_sidecars(
+            SimpleNamespace(tokenizer=tokenizer), "doc", "demo.pdf", str(blocks), 0
+        )
+
+    if not fits:
+        with pytest.raises(MultimodalAnalysisError, match="tables/t1"):
+            build()
+    else:
+        (chunk,) = build()
+        assert chunk["content"] == before + prefix + after
+        assert chunk["tokens"] == len(tokenizer.encode(chunk["content"])) <= limit
+
+
+@pytest.mark.offline
 def test_parse_mm_display_name_matches_chunk_format():
     """Pin the builder/consumer contract: the chunk content emitted by
     ``_build_mm_chunks_from_sidecars`` must parse cleanly via
@@ -3586,13 +3645,21 @@ def test_parse_mineru_empty_service_result_raises_without_fallback(
 
 
 @pytest.mark.offline
-def test_build_chunks_dict_preserves_existing_llm_cache_list():
+@pytest.mark.parametrize("reserve_suffix", [False, True], ids=["free", "occupied"])
+def test_build_chunks_dict_keeps_cache_lists_and_colliding_chunks(reserve_suffix):
     """Regression: build_chunks_dict_from_chunking_result must not overwrite
     a chunk's pre-existing llm_cache_list — multimodal chunks arrive with
     analysis cache ids already attached so document deletion can clean
-    them up via the per-chunk llm_cache_list."""
+    them up via the per-chunk llm_cache_list.
+
+    It must not drop a chunk either: three entries sharing order index and
+    text each keep their own key and cache list, also when an explicit
+    chunk ID already holds the first suffixed key."""
     from lightrag.utils_pipeline import build_chunks_dict_from_chunking_result
 
+    # With doc_id="chunk" an explicit chunk ID can occupy a hash-based key.
+    fallback_key = compute_mdhash_id("chunk:0:first chunk", prefix="chunk-")
+    mm_key = f"{fallback_key}-3" if reserve_suffix else "chunk-mm-drawing-000"
     chunking_result = [
         {
             "chunk_order_index": 0,
@@ -3600,7 +3667,7 @@ def test_build_chunks_dict_preserves_existing_llm_cache_list():
             "tokens": 4,
         },
         {
-            "chunk_id": "doc-1-mm-drawing-000",
+            "chunk_id": mm_key,
             "chunk_order_index": 1,
             "content": "second chunk",
             "tokens": 6,
@@ -3611,23 +3678,26 @@ def test_build_chunks_dict_preserves_existing_llm_cache_list():
             ],
         },
     ]
+    chunking_result.extend(
+        {**chunking_result[0], "llm_cache_list": [cache_id]}
+        for cache_id in ("second", "third")
+    )
 
     chunks = build_chunks_dict_from_chunking_result(
-        chunking_result, doc_id="doc-1", file_path="demo.pdf"
+        chunking_result, doc_id="chunk", file_path="demo.pdf"
     )
-    # Order is chunking_result order; locate by chunk_id.
-    mm_chunk = next(
-        v for v in chunks.values() if v.get("chunk_id") == "doc-1-mm-drawing-000"
-    )
-    text_chunk = next(
-        v for v in chunks.values() if v.get("chunk_id") != "doc-1-mm-drawing-000"
-    )
-    assert mm_chunk["llm_cache_list"] == [
-        "default:analysis:abc",
-        "default:analysis:def",
+    assert chunks[mm_key]["chunk_id"] == mm_key
+    last_key = f"{fallback_key}-4" if reserve_suffix else f"{fallback_key}-3"
+    assert [(key, row["llm_cache_list"]) for key, row in chunks.items()] == [
+        ("chunk-chunk-000", []),
+        (mm_key, ["default:analysis:abc", "default:analysis:def"]),
+        (fallback_key, ["second"]),
+        (last_key, ["third"]),
     ]
-    # Plain text chunks still start with an empty list (no pre-existing ids).
-    assert text_chunk["llm_cache_list"] == []
+    replay = build_chunks_dict_from_chunking_result(
+        chunking_result, doc_id="chunk", file_path="demo.pdf"
+    )
+    assert list(replay.items()) == list(chunks.items())
 
 
 @pytest.mark.offline
