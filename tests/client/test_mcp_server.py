@@ -199,6 +199,14 @@ async def test_write_tools_disabled_by_default_and_never_exposes_destructive_too
         ),
         (
             "lightrag_pipeline",
+            {"history": 0},
+            "get_pipeline_status",
+            (),
+            {},
+            pipeline_view(_PIPELINE_RAW),
+        ),
+        (
+            "lightrag_pipeline",
             {"full": True},
             "get_pipeline_status",
             (),
@@ -429,6 +437,16 @@ async def test_client_errors_surface_as_mcp_tool_errors(
         result = await session.call_tool("lightrag_query", {"query": "hello"})
         assert result.is_error is True
         assert expected_text in result.content[0].text
+
+
+async def test_pipeline_tool_rejects_negative_history_without_request():
+    fake = _RecordingClient()
+    server = create_mcp_server(LightRAGClientConfig(), client=fake)
+    async with Client(server) as session:
+        result = await session.call_tool("lightrag_pipeline", {"history": -1})
+        assert result.is_error is True
+        assert "history must be non-negative" in result.content[0].text
+    assert fake.calls == []
 
 
 def test_resolve_mcp_settings():
