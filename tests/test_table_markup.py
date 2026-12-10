@@ -19,7 +19,6 @@ from lightrag.table_markup import (
     escape_json_table_body,
     extract_table_id,
     parse_table_tag,
-    serialize_html_rows,
     split_html_rows,
 )
 
@@ -191,26 +190,63 @@ def test_split_html_rows_no_tr_returns_none() -> None:
     assert split_html_rows("") is None
 
 
-@pytest.mark.parametrize(
-    "body",
-    [
-        # The final end tag is omitted at the end of its parent row group.
-        "<tbody><tr><td>A</td></tr><tr><td>B</td></tr>"
-        "<tr><td>Final total: 42</td></tbody>",
-        # The row-group and body-end whitespace may follow the omitted tag.
-        "<tbody><tr><td>A</td></tr><tr><td>B</td></tr>"
-        "<tr><td>Final total: 42</td>\n</tbody>\n",
-        # A bare body has no row-group wrapper to imply where the row ends.
-        "<tr><td>A</td></tr><tr><td>B</td></tr><tr><td>Final total: 42</td>",
-    ],
-    ids=["omitted-last-in-tbody", "omitted-before-newline", "omitted-at-body-end"],
-)
-def test_split_html_rows_keeps_a_row_with_an_omitted_end_tag(body: str) -> None:
-    rows = split_html_rows(body)
+_CLOSED = "<tr><td>A</td></tr>"
 
-    assert rows is not None
-    assert len(rows) == 3
-    assert "Final total: 42" in serialize_html_rows(rows)
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        pytest.param(
+            f"<tbody>{_CLOSED}<tr><td>T</td></tbody>",
+            [("tbody", _CLOSED), ("tbody", "<tr><td>T</td>")],
+            id="before-group-end",
+        ),
+        pytest.param(
+            # Trailing whitespace belongs to neither the row nor the group.
+            f"<TBODY>{_CLOSED}<TR><td>T</td> \n</TBODY >\n",
+            [("tbody", _CLOSED), ("tbody", "<TR><td>T</td>")],
+            id="whitespace-and-case",
+        ),
+        pytest.param(
+            f"{_CLOSED}<tr><td>T</td>\n",
+            [("", _CLOSED), ("", "<tr><td>T</td>")],
+            id="at-body-end",
+        ),
+        pytest.param(
+            # Each row keeps the group it sits in; a comment after the group
+            # end is outside the rows and dropped like any other such text.
+            f"<tbody>{_CLOSED}<tr><td>B</td></tbody><!-- c -->"
+            "<tfoot><tr><td>F</td></tfoot>",
+            [
+                ("tbody", _CLOSED),
+                ("tbody", "<tr><td>B</td>"),
+                ("tfoot", "<tr><td>F</td>"),
+            ],
+            id="one-per-group",
+        ),
+        pytest.param(
+            # A row start ends the row before it, as it does in HTML.
+            "<tbody><tr><td>A<tr><td>B<tr><td>C</tbody>",
+            [("tbody", "<tr><td>A"), ("tbody", "<tr><td>B"), ("tbody", "<tr><td>C")],
+            id="no-end-tag-at-all",
+        ),
+        pytest.param(
+            f"{_CLOSED}<tr><td>B</td><td>half ce",
+            [("", _CLOSED), ("", "<tr><td>B</td><td>half ce")],
+            id="markup-cut-short",
+        ),
+        pytest.param(
+            # Not recovered: an end tag omitted before a later ``</tr>``.
+            f"<thead><tr><th>H</thead><tbody>{_CLOSED}</tbody>",
+            [("thead", f"<tr><th>H</thead><tbody>{_CLOSED}")],
+            id="omitted-before-a-later-end-tag",
+        ),
+    ],
+)
+def test_split_html_rows_keeps_rows_after_the_last_end_tag(
+    body: str, expected: list[tuple[str, str]]
+) -> None:
+    assert split_html_rows(body) == expected
 
 
 def test_extract_table_id_variants() -> None:

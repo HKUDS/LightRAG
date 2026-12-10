@@ -63,17 +63,11 @@ HTML_ROW_PARTS_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 
-# ``split_html_rows`` accepts a row whose optional ``</tr>`` is omitted at the
-# end of its parent row group, as HTML permits. The fallback branch only fires
-# when that row-group closer (or the body end) is all that follows, so a
-# ``</tbody>`` that merely appears inside a cell's text still ends the row at
-# its real ``</tr>``. ``HTML_ROW_PARTS_RE`` above stays strict: the rowspan
-# grammar in ``chunker._html_rowspan`` treats an omitted end tag as unsupported.
-HTML_ROW_PARTS_OPTIONAL_END_RE = re.compile(
-    r"(?P<wrap></?(?:thead|tbody|tfoot)\b[^>]*>)"
-    r"|(?P<tr><tr\b[^>]*>(?:.*?</tr>"
-    r"|.*?(?=</(?:thead|tbody|tfoot)\s*>\s*$|\s*$)))",
-    re.DOTALL | re.IGNORECASE,
+# Scanner for what follows the last complete row: a ``<tr>`` start tag or a
+# row-group tag. ``[^<>]*`` keeps a failed attempt from running to the end of
+# the body, so the scan stays linear on any input.
+_HTML_TAIL_TAG_RE = re.compile(
+    r"<(?:(?P<tr>tr)|/?(?:thead|tbody|tfoot))\b[^<>]*>", re.IGNORECASE
 )
 HTML_WRAPPER_TAG_RE = re.compile(
     r"<(?P<slash>/?)(?P<name>thead|tbody|tfoot)\b", re.IGNORECASE
@@ -179,6 +173,17 @@ def parse_table_tag(text: str) -> tuple[str, list[Any]] | None:
     return match.group("attrs"), rows
 
 
+def _wrapper_after(current: str, tag_text: str) -> str:
+    """Return the open row-group name once ``tag_text`` has been read."""
+    tag = HTML_WRAPPER_TAG_RE.match(tag_text)
+    if tag is None:
+        return current
+    name = tag.group("name").lower()
+    if tag.group("slash") != "/":
+        return name
+    return "" if current == name else current
+
+
 def split_html_rows(body: str) -> list[tuple[str, str]] | None:
     """Extract ``<tr>...</tr>`` rows tagged with their wrapper context.
 
@@ -186,9 +191,14 @@ def split_html_rows(body: str) -> list[tuple[str, str]] | None:
     ``wrapper_name`` is ``"thead"`` / ``"tbody"`` / ``"tfoot"`` (lower-
     cased) for rows that sit inside the corresponding wrapper, or ``""``
     for rows outside any of those wrappers.  ``None`` signals "no row
-    found" so the caller falls through to character splitting.  A final row
-    may omit its optional ``</tr>`` before its row-group closer or the body
-    end, as the HTML standard permits.
+    found" so the caller falls through to character splitting.
+
+    A row normally ends at its ``</tr>``.  Rows after the last ``</tr>`` of
+    the body (a table whose final end tag is omitted, or whose markup was
+    cut short) are kept too: each ends at the next ``<tr>``, at a row-group
+    tag or at the end of the body, and its ``tr_str`` has no ``</tr>``.  An
+    end tag omitted *before* a later ``</tr>`` is not recovered: those rows
+    come back as one.
 
     Whitespace, captions, comments, ``<colgroup>`` and any other text
     outside the recognised row-wrappers is dropped — this is a regex
@@ -196,23 +206,35 @@ def split_html_rows(body: str) -> list[tuple[str, str]] | None:
     ``<thead class="…">``) are also dropped on re-emission; chunked
     output uses bare wrapper tags.
     """
+    body = body or ""
     rows: list[tuple[str, str]] = []
     current_wrapper = ""
-    for match in HTML_ROW_PARTS_OPTIONAL_END_RE.finditer(body or ""):
+    # Where the last complete row ended, and the row group open at that point.
+    tail_start = 0
+    tail_wrapper = ""
+    for match in HTML_ROW_PARTS_RE.finditer(body):
         wrap = match.group("wrap")
-        tr = match.group("tr")
         if wrap is not None:
-            tag = HTML_WRAPPER_TAG_RE.match(wrap)
-            if tag:
-                slash = tag.group("slash")
-                name = tag.group("name").lower()
-                if slash == "/":
-                    if current_wrapper == name:
-                        current_wrapper = ""
-                else:
-                    current_wrapper = name
-        elif tr is not None:
-            rows.append((current_wrapper, tr))
+            current_wrapper = _wrapper_after(current_wrapper, wrap)
+        else:
+            rows.append((current_wrapper, match.group("tr")))
+            tail_start = match.end()
+            tail_wrapper = current_wrapper
+
+    # No ``<tr>`` start tag in the tail is followed by a ``</tr>``, or the
+    # scan above would have taken it as a complete row.
+    current_wrapper = tail_wrapper
+    open_row: int | None = None
+    for match in _HTML_TAIL_TAG_RE.finditer(body, tail_start):
+        if open_row is not None:
+            rows.append((current_wrapper, body[open_row : match.start()].rstrip()))
+            open_row = None
+        if match.group("tr") is not None:
+            open_row = match.start()
+        else:
+            current_wrapper = _wrapper_after(current_wrapper, match.group())
+    if open_row is not None:
+        rows.append((current_wrapper, body[open_row:].rstrip()))
     if not rows:
         return None
     return rows
