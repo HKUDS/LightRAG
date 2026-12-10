@@ -25,12 +25,12 @@ jobs:
 
         steps:
             - name: Checkout code
-              uses: actions/checkout@v7
+              uses: actions/checkout@v7.0.1
               with:
                 persist-credentials: false
 
             - name: Set up Python
-              uses: actions/setup-python@v7
+              uses: actions/setup-python@v7.1.0
               with:
                 python-version: '3.x'
 
@@ -80,7 +80,7 @@ jobs:
 
             - name: Comment on PR with fix instructions
               if: failure() && steps.pre-commit.outcome == 'failure' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
-              uses: actions/github-script@v9
+              uses: actions/github-script@v9.0.0
               with:
                 script: |
                   const body = `## ❌ Linting / Formatting checks failed

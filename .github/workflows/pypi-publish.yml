@@ -13,14 +13,14 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0  # Fetch all history for tags
           persist-credentials: false
 
       # Build frontend WebUI
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@v2.2.0
         with:
           bun-version: latest
 
@@ -41,7 +41,7 @@ jobs:
           echo "Frontend files:"
           ls -lh lightrag/api/webui/ | head -10
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.x"
 
@@ -87,7 +87,7 @@ jobs:
           unzip -l dist/cli/*.whl | grep -q 'lightrag_cli/cli.py'
 
       - name: Upload distributions
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: release-dists
           path: dist/
@@ -104,7 +104,7 @@ jobs:
 
     steps:
       - name: Retrieve release distributions
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@v8.0.2
         with:
           name: release-dists
           path: dist/
@@ -112,11 +112,11 @@ jobs:
       # lightrag-cli goes first: lightrag-hku pins it exactly, so an
       # lightrag-hku release without its lightrag-cli would not install.
       - name: Publish lightrag-cli to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@v1.14.3
         with:
           packages-dir: dist/cli/
 
       - name: Publish lightrag-hku to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@v1.14.3
         with:
           packages-dir: dist/hku/

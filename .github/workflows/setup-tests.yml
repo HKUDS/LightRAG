@@ -64,18 +64,18 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@v7.0.1
       with:
         persist-credentials: false
 
     - name: Set up Python
-      uses: actions/setup-python@v7
+      uses: actions/setup-python@v7.1.0
       with:
         # Bash-driven flows; one interpreter version is enough.
         python-version: '3.12'
 
     - name: Install uv
-      uses: astral-sh/setup-uv@v7  # no floating major tag exists past v7
+      uses: astral-sh/setup-uv@v7.6.0
       with:
         version: "0.13.7"  # keep in step with tests.yml; see the note there
         enable-cache: true

@@ -33,12 +33,12 @@ jobs:
         working-directory: lightrag_webui
 
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@v7.0.1
       with:
         persist-credentials: false
 
     - name: Set up Bun
-      uses: oven-sh/setup-bun@v2
+      uses: oven-sh/setup-bun@v2.2.0
       with:
         # Matches the frontend-builder stage in the Dockerfile.
         bun-version: latest
