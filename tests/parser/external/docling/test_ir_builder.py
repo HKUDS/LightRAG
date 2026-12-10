@@ -526,7 +526,8 @@ def test_docling_adapter_table_grid_and_header(tmp_path: Path) -> None:
 
 
 def test_docling_adapter_empty_table_dropped(tmp_path: Path) -> None:
-    """Table items with no usable body MUST NOT enter the IR.
+    """Table items with no usable body MUST NOT enter the IR, but their
+    caption and footnote stay in the reading flow as ordinary text.
 
     Docling never populates ``IRTable.html``, so a body-less table would
     land in the sidecar as ``content=""`` and trip the analyze worker's
@@ -537,12 +538,15 @@ def test_docling_adapter_empty_table_dropped(tmp_path: Path) -> None:
     tables = [
         # 1) ``data`` missing entirely.
         {"self_ref": "#/tables/0", "label": "table", "content_layer": "body"},
-        # 2) Empty grid.
+        # 2) Empty grid, with a caption and a footnote of its own.
         {
             "self_ref": "#/tables/1",
             "label": "table",
             "content_layer": "body",
             "data": {"num_rows": 0, "num_cols": 0, "grid": []},
+            "children": [{"$ref": "#/texts/1"}, {"$ref": "#/texts/2"}],
+            "captions": [{"$ref": "#/texts/1"}],
+            "footnotes": [{"$ref": "#/texts/2"}],
         },
         # 3) Grid with only blank cell text.
         {
@@ -575,7 +579,11 @@ def test_docling_adapter_empty_table_dropped(tmp_path: Path) -> None:
             },
         },
     ]
-    texts = [_text_item(label="text", text="kept", self_ref="#/texts/0")]
+    texts = [
+        _text_item(label="text", text="kept", self_ref="#/texts/0"),
+        _text_item(label="caption", text="Table 3: Revenue", self_ref="#/texts/1"),
+        _text_item(label="footnote", text="Unaudited", self_ref="#/texts/2"),
+    ]
     raw_dir = _write_doc(
         tmp_path,
         _doc(
@@ -595,6 +603,7 @@ def test_docling_adapter_empty_table_dropped(tmp_path: Path) -> None:
     assert table_count == 0
     joined = "\n".join(b.content_template for b in ir.blocks)
     assert "TBL:" not in joined
+    assert "Table 3: Revenue\nUnaudited" in joined
     assert "kept" in joined
 
 

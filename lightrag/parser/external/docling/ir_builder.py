@@ -30,6 +30,9 @@ Conversion rules:
   picture's children (OCR text, captions, footnotes) are visited in its
   place as ordinary reading flow, so text reachable only through it is
   not lost.
+- ``tables[*]`` without any cell text are skipped the same way: their
+  captions and footnotes are visited in their place as ordinary reading
+  flow.
 - ``IRPosition`` writes ``origin="LEFTTOP"`` only when the source
   ``prov.bbox.coord_origin == "TOPLEFT"``. ``BOTTOMLEFT`` inherits the
   doc-level meta (``{"origin":"LEFTBOTTOM"}`` by default). Coordinates
@@ -441,8 +444,9 @@ class DoclingIRBuilder:
             table = _build_ir_table(item, ref_index)
             if table is None:
                 # Empty body — _build_ir_table already logged the drop.
-                # Skip placeholder allocation and position recording so the
-                # body-less table item leaves no trace in the IR.
+                # No placeholder or position for the table itself, but its
+                # caption and footnotes are still document text.
+                _visit_children(item)
                 return
             placeholder = _next_key("tb")
             table.placeholder_key = placeholder
@@ -560,7 +564,8 @@ def _precompute_consumed_refs(doc: dict, raw_dir: Path) -> tuple[set[str], set[s
     background items are ignored so they do not block legitimate body text
     that might be reachable through ``body.children``:
 
-    - body ``tables[*].captions`` and ``tables[*].footnotes``
+    - body ``tables[*].captions`` and ``tables[*].footnotes`` only when the
+      table has cell text and will be emitted
     - body ``pictures[*].captions`` and ``pictures[*].footnotes`` only when
       the picture has a usable image reference and will be emitted
     - body ``tables[*].children`` / ``pictures[*].children`` that resolve
@@ -588,6 +593,8 @@ def _precompute_consumed_refs(doc: dict, raw_dir: Path) -> tuple[set[str], set[s
         if not isinstance(table, dict):
             continue
         if _content_layer(table) != "body":
+            continue
+        if not _table_rows_have_content(_table_rows(table)):
             continue
         for ref in _iter_refs(table.get("captions")):
             consumed.add(ref)
@@ -696,9 +703,7 @@ def _build_ir_table(
 ) -> IRTable | None:
     data = item.get("data") or {}
     grid = data.get("grid") if isinstance(data, dict) else None
-    rows = _rows_from_grid(grid)
-    if not rows and isinstance(data, dict) and data.get("table_cells"):
-        rows = _rows_from_table_cells(data)
+    rows = _table_rows(item)
 
     # Docling never populates IRTable.html, so a table without visible row
     # content would land in the sidecar as ``content=""`` and trip the
@@ -750,6 +755,17 @@ def _build_ir_table(
         table_header=table_header,
         self_ref=str(item.get("self_ref") or ""),
     )
+
+
+def _table_rows(item: dict) -> list[list[str]]:
+    """Cell text from ``data.grid``, falling back to ``data.table_cells``."""
+    data = item.get("data") or {}
+    if not isinstance(data, dict):
+        return []
+    rows = _rows_from_grid(data.get("grid"))
+    if not rows and data.get("table_cells"):
+        rows = _rows_from_table_cells(data)
+    return rows
 
 
 def _table_rows_have_content(rows: list[list[str]]) -> bool:

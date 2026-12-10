@@ -405,8 +405,16 @@ class MinerUIRBuilder:
                 table = self._build_ir_table(item)
                 if table is None:
                     # Empty body — _build_ir_table already logged the drop.
-                    # Skip placeholder allocation and position recording so
-                    # the misidentified item leaves no trace in the IR.
+                    # No placeholder for the table itself, but a caption or
+                    # footnote it carries is still document text.
+                    leftover = [
+                        *_as_str_list(item.get("caption") or item.get("table_caption")),
+                        *_as_str_list(
+                            item.get("table_footnote") or item.get("footnotes")
+                        ),
+                    ]
+                    if _append_text("\n".join(leftover)):
+                        _record_position(item)
                     continue
                 placeholder = _next_key("tb")
                 table.placeholder_key = placeholder

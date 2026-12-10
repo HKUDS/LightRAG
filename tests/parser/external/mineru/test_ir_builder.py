@@ -601,7 +601,8 @@ def test_adapter_empty_equation_dropped(tmp_path: Path) -> None:
 
 @pytest.mark.offline
 def test_adapter_empty_table_dropped(tmp_path: Path) -> None:
-    """Table items with no usable body MUST NOT enter the IR.
+    """Table items with no usable body MUST NOT enter the IR, but their
+    caption and footnote stay in the reading flow as ordinary text.
 
     MinerU sometimes misidentifies a page-number / blank region as a table
     and emits a body-less ``table`` item (missing ``table_body``/``rows``,
@@ -614,8 +615,14 @@ def test_adapter_empty_table_dropped(tmp_path: Path) -> None:
         [
             # 1) Body field completely absent.
             {"type": "table", "num_rows": 0, "num_cols": 0},
-            # 2) Empty string body (matches the real m012-manual.pdf bug).
-            {"type": "table", "table_body": ""},
+            # 2) Empty string body (matches the real m012-manual.pdf bug),
+            #    here with a caption and a footnote.
+            {
+                "type": "table",
+                "table_body": "",
+                "table_caption": ["Table 3", "Revenue"],
+                "table_footnote": ["Unaudited"],
+            },
             # 3) Empty list body.
             {"type": "table", "rows": []},
             # 4) Grid with only blank cells.
@@ -630,6 +637,7 @@ def test_adapter_empty_table_dropped(tmp_path: Path) -> None:
     # No table placeholder should leak into the rendered content either.
     joined = "\n".join(b.content_template for b in ir.blocks)
     assert "TBL:" not in joined
+    assert "Table 3\nRevenue\nUnaudited" in joined
     assert "kept" in joined
 
 
