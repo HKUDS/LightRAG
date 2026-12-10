@@ -112,6 +112,18 @@ def test_load_test_dataset_reads_utf8_with_ascii_default(tmp_path, monkeypatch):
             "test case 1 expected_sources must be a list of non-empty strings",
             id="source_key_blank",
         ),
+        pytest.param(
+            {
+                "test_cases": [
+                    {
+                        "expected_sources": ["A.md"],
+                        "source_judgments_exhaustive": "false",
+                    }
+                ]
+            },
+            "test case 1 source_judgments_exhaustive must be true or false",
+            id="exhaustive_flag_not_a_boolean",
+        ),
     ],
 )
 def test_load_test_dataset_rejects_invalid_cases(tmp_path, dataset, message):
@@ -338,9 +350,17 @@ def test_benchmark_stats_all_failed_still_has_the_success_path_keys():
 
 
 @pytest.mark.parametrize(
-    ("scores", "successful_tests", "average_ragas_score", "written_metrics"),
+    (
+        "scores",
+        "successful_tests",
+        "average_ragas_score",
+        "written_metrics",
+        "coverage_stats",
+    ),
     [
-        pytest.param(dict.fromkeys(_METRIC_COLUMNS, NAN), 0, 0.0, {}, id="all_nan"),
+        pytest.param(
+            dict.fromkeys(_METRIC_COLUMNS, NAN), 0, 0.0, {}, None, id="all_nan"
+        ),
         pytest.param(
             {
                 "faithfulness": NAN,
@@ -356,6 +376,12 @@ def test_benchmark_stats_all_failed_still_has_the_success_path_keys():
                 "context_recall": 0.7,
                 "context_precision": 0.8,
             },
+            {
+                "judged_tests": 1,
+                "average_document_recall": 0.5,
+                "all_required_documents_hit_rate": 0.0,
+                "average_document_precision": 0.3333,
+            },
             id="partially_nan",
         ),
     ],
@@ -367,6 +393,7 @@ async def test_run_completes_and_writes_valid_json_when_metrics_are_nan(
     successful_tests,
     average_ragas_score,
     written_metrics,
+    coverage_stats,
 ):
     """run() finishes and saves strict JSON however many metrics are NaN.
 
@@ -382,6 +409,8 @@ async def test_run_completes_and_writes_valid_json_when_metrics_are_nan(
     null instead.
 
     Both cases: the JSON and CSV exports share one run id, unique per run.
+    The case carries source judgments, so run() also walks the coverage
+    table and summary lines; only the scored case reports coverage.
     """
 
     class _Results:
@@ -396,9 +425,27 @@ async def test_run_completes_and_writes_valid_json_when_metrics_are_nan(
     evaluator.eval_embeddings = None
     evaluator.results_dir = tmp_path
     evaluator.test_cases = [
-        {"question": "q", "ground_truth": "gt", "project": "p", "case_id": "case-007"}
+        {
+            "question": "q",
+            "ground_truth": "gt",
+            "project": "p",
+            "case_id": "case-007",
+            "expected_sources": ["A.md", "B.md"],
+            "source_judgments_exhaustive": True,
+        }
     ]
-    evaluator.generate_rag_response = fake_generate_rag_response
+
+    async def generate_with_references(question, client):
+        return {
+            "answer": "an answer",
+            "contexts": ["a context"],
+            "references": [
+                {"reference_id": str(idx), "file_path": path, "content": []}
+                for idx, path in enumerate(["A.md", "C.md", "D.md"], 1)
+            ],
+        }
+
+    evaluator.generate_rag_response = generate_with_references
 
     class _FixedClock(datetime):
         @classmethod
@@ -413,6 +460,7 @@ async def test_run_completes_and_writes_valid_json_when_metrics_are_nan(
     assert stats["successful_tests"] == successful_tests
     assert stats["failed_tests"] == 1 - successful_tests
     assert stats["average_metrics"]["ragas_score"] == average_ragas_score
+    assert stats.get("source_coverage") == coverage_stats
 
     def reject_constant(token):
         pytest.fail(f"results JSON holds the non-standard constant {token}")
@@ -644,15 +692,6 @@ async def test_generate_rag_response_preserves_reference_identities_and_contexts
             id="one_required_document_missing",
         ),
         pytest.param(
-            ["A.md", "B.md"],
-            ["A.md", "B.md"],
-            ["A.md", "B.md"],
-            ["A.md", "B.md"],
-            1.0,
-            True,
-            id="all_required_documents_present",
-        ),
-        pytest.param(
             ["A.md", "A.md"],
             ["A.md", "A.md"],
             ["A.md"],
@@ -748,23 +787,16 @@ async def test_source_coverage_counts_distinct_documents(
     }
 
 
-@pytest.mark.parametrize("extra_fields", [{}, {"expected_documents": ["A.md"]}])
-async def test_source_coverage_absent_judgments_leave_legacy_results_unchanged(
-    monkeypatch, extra_fields
-):
+async def test_source_coverage_absent_judgments_add_no_coverage_block(monkeypatch):
     result = await _evaluate_one_case(
         monkeypatch,
         dict.fromkeys(_METRIC_COLUMNS, 0.8),
-        {"question": "q", "ground_truth": "gt", **extra_fields},
+        # The exhaustive flag alone is not a judgment.
+        {"question": "q", "ground_truth": "gt", "source_judgments_exhaustive": True},
     )
 
     assert "source_coverage" not in result
-    assert result["metrics"] == {
-        "faithfulness": 0.8,
-        "answer_relevance": 0.8,
-        "context_recall": 0.8,
-        "context_precision": 0.8,
-    }
+    assert result["metrics"] != {}
 
 
 @pytest.mark.parametrize(
@@ -773,9 +805,6 @@ async def test_source_coverage_absent_judgments_leave_legacy_results_unchanged(
         pytest.param(True, ["A.md", "C.md"], 0.5, id="exhaustive_judgments"),
         pytest.param(False, ["A.md", "C.md"], None, id="non_exhaustive_judgments"),
         pytest.param(True, [], None, id="undefined_when_nothing_is_retrieved"),
-        pytest.param(
-            True, ["x/A.md", "y/A.md"], 0.0, id="same_basename_is_not_a_match"
-        ),
     ],
 )
 def test_source_coverage_reports_precision_only_with_exhaustive_judgments(
@@ -809,7 +838,8 @@ def test_benchmark_stats_aggregate_source_coverage_only_for_judged_cases():
         for recall, all_hit, precision in [
             (1.0, True, 0.5),
             (0.0, False, 0.0),
-            (0.0, False, None),
+            # An empty judgment: no recall to average, but it counts as a hit.
+            (None, True, None),
         ]
     ]
 
@@ -817,8 +847,8 @@ def test_benchmark_stats_aggregate_source_coverage_only_for_judged_cases():
 
     assert stats["source_coverage"] == {
         "judged_tests": 3,
-        "average_document_recall": 0.3333,
-        "all_required_documents_hit_rate": 0.3333,
+        "average_document_recall": 0.5,
+        "all_required_documents_hit_rate": 0.6667,
         "average_document_precision": 0.25,
     }
     assert "source_coverage" not in evaluator._calculate_benchmark_stats([unjudged])

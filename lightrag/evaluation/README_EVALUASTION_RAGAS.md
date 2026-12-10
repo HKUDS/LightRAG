@@ -404,8 +404,11 @@ per-document coverage from the grouped references:
   separators; no other path components change. References without a
   `file_path` are ignored. The check does not infer relevance from filenames
   or ask an LLM to label documents.
-- When present, `expected_sources` must be a list of non-empty strings.
-  A case whose RAGAS evaluation fails has no coverage block.
+- When present, `expected_sources` must be a list of non-empty strings and
+  `source_judgments_exhaustive` must be `true` or `false`; anything else is
+  rejected when the dataset is loaded. `source_judgments_exhaustive` has no
+  effect on a case without `expected_sources`.
+- A case whose RAGAS evaluation fails has no coverage block.
 
 Coverage fields are written to the JSON results; the CSV gets the three
 coverage columns only when at least one result has coverage.

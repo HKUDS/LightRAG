@@ -380,6 +380,13 @@ class RAGEvaluator:
                         f"{self.test_dataset_path}: test case {index} expected_sources "
                         "must be a list of non-empty strings"
                     )
+            if not isinstance(
+                test_case.get("source_judgments_exhaustive", False), bool
+            ):
+                raise ValueError(
+                    f"{self.test_dataset_path}: test case {index} "
+                    "source_judgments_exhaustive must be true or false"
+                )
             case_id = test_case.get("case_id")
             if case_id is None:
                 if first_case_without_id is None:
@@ -554,7 +561,7 @@ class RAGEvaluator:
             "all_required_documents_hit": matched_count == len(expected_sources),
         }
 
-        if bool(test_case.get("source_judgments_exhaustive", False)):
+        if test_case.get("source_judgments_exhaustive", False):
             coverage["document_precision"] = (
                 matched_count / len(retrieved_sources) if retrieved_sources else None
             )
