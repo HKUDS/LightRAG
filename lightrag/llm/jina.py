@@ -40,11 +40,12 @@ async def fetch_data(url, headers, data, timeout=None):
                 error_text = await response.text()
 
                 # Check if the error response is HTML (common for 502, 503, etc.).
-                # The doctype declaration is case-insensitive in HTML itself, so
-                # a proxy emitting any other case must still be sniffed here.
+                # The doctype is case-insensitive in HTML, and a legacy one
+                # (<!DOCTYPE HTML PUBLIC ...>) continues after "html", so the
+                # prefix is compared lowercased and without the closing ">".
                 content_type = response.headers.get("content-type", "").lower()
                 is_html_error = (
-                    error_text.strip().lower().startswith("<!doctype html>")
+                    error_text.strip().lower().startswith("<!doctype html")
                     or "text/html" in content_type
                 )
 

@@ -116,17 +116,18 @@ async def test_retry_follows_the_shared_classification(
 
 @pytest.mark.parametrize(
     "doctype",
-    ["<!DOCTYPE html>", "<!doctype html>", "<!DocType HTML>"],
-    ids=["uppercase", "lowercase", "mixed-case"],
+    ["<!DocType HTML>", '<!DOCTYPE HTML PUBLIC "-//IETF//DTD HTML 2.0//EN">'],
+    ids=["mixed-case", "legacy-public-id"],
 )
-async def test_html_error_body_cleaned_regardless_of_doctype_case(
+async def test_html_error_body_cleaned_whatever_the_doctype_form(
     monkeypatch, recorded_sleeps, doctype
 ):
     """A reverse proxy's HTML error page must be replaced with a clean
-    message whatever letter case its doctype declaration uses -- HTML's own
-    doctype is case-insensitive, so the sniff must be too. Content-Type is
-    kept as application/json (not text/html) so detection can't fall back
-    to the header and must sniff the body itself."""
+    message whatever form its doctype takes: any letter case (HTML's doctype
+    is case-insensitive) and a legacy doctype carrying a public identifier
+    (Apache's default error pages). Content-Type is kept as application/json
+    (not text/html) so detection can't fall back to the header and must
+    sniff the body itself."""
     response = _status_response(502)
     response.text = AsyncMock(
         return_value=f"{doctype}<html><body>Bad Gateway</body></html>"
