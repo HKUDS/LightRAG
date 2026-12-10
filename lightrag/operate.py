@@ -57,6 +57,7 @@ from lightrag.utils import (
     pick_by_weighted_polling,
     pick_by_vector_similarity,
     process_chunks_unified,
+    record_chunk_stage,
     safe_vdb_operation_with_exception,
     create_prefixed_exception,
     fix_tuple_delimiter_corruption,
@@ -5520,6 +5521,16 @@ async def kg_query(
     keyword_fallback = _kg_keyword_fallback(
         query_param.mode, ll_keywords_str, hl_keywords_str
     )
+    # Each store filters its search by its own threshold; storage kwargs can
+    # override the top-level one. chunks_vdb is optional, hence the default.
+    cosine_thresholds = {
+        name: getattr(vdb, "cosine_better_than_threshold", None)
+        for name, vdb in (
+            ("entities", entities_vdb),
+            ("relationships", relationships_vdb),
+            ("chunks", chunks_vdb),
+        )
+    }
     args_hash = compute_args_hash(
         _ANSWER_CACHE_POLICY_VERSION,
         query_param.mode,
@@ -5561,6 +5572,12 @@ async def kg_query(
         # changes context only when its own check drops chunks, and marks the
         # key then (see naive_query).
         "\n<kg_total_budget>\n",
+        # Unconditional, like the naive key's: a KG answer cached before the
+        # key carried the thresholds was retrieved under unknown ones, so it
+        # misses once. All three stores are listed whatever the mode searches;
+        # they are configured together, so that splits no cache in practice.
+        "\n<cosine_threshold>\n",
+        *cosine_thresholds.values(),
         *(("\n<system_prompt>\n", system_prompt) if system_prompt else ()),
         # Present only when the search swaps keyword lists between stores. An
         # answer cached before that routing existed was written from another
@@ -5634,6 +5651,7 @@ async def kg_query(
                 ),
                 "related_chunk_number": related_chunk_number,
                 "kg_chunk_pick_method": kg_chunk_pick_method,
+                "cosine_better_than_threshold": cosine_thresholds,
             }
             await save_to_cache(
                 answer_cache_kv,
@@ -6916,6 +6934,7 @@ async def _build_context_str(
     progress_callback: ProgressCallback | None = None,
     system_prompt: str | None = None,
     token_memo: dict[str, int] | None = None,
+    diagnostics: dict | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """
     Build the final LLM context string with token processing.
@@ -7065,6 +7084,7 @@ async def _build_context_str(
         chunk_token_limit=available_chunk_tokens,  # Pass dynamic limit
         progress_callback=progress_callback,
         rerank_outcome=rerank_outcome,
+        diagnostics=diagnostics,
     )
 
     # The reference paths and repeated template slots are part of the total
@@ -7105,6 +7125,7 @@ async def _build_context_str(
     ):
         return budget_failure()
     truncated_chunks = retained_chunks
+    record_chunk_stage(diagnostics, "final_context", truncated_chunks)
 
     logger.info(
         f"Final context: {len(entities_context)} entities, {len(relations_context)} relations, {len(truncated_chunks)} chunks"
@@ -7258,6 +7279,16 @@ async def _build_query_context(
     ):
         return None
 
+    diagnostics: dict | None = (
+        {"stages": {}} if query_param.include_retrieval_diagnostics else None
+    )
+    if diagnostics is not None:
+        # Retrieved: vector hits plus entity/relation chunk picks, before the merge and rerank.
+        diagnostics["retrieved"] = [
+            {"chunk_id": cid, "source": t["source"], "order": t["order"]}
+            for cid, t in search_result["chunk_tracking"].items()
+        ]
+
     # Stage 4: Build final LLM context with dynamic token processing
     # _build_context_str now always returns tuple[str, dict]
     context, raw_data = await _build_context_str(
@@ -7273,6 +7304,7 @@ async def _build_query_context(
         progress_callback=progress_callback,
         system_prompt=system_prompt,
         token_memo=token_memo,
+        diagnostics=diagnostics,
     )
 
     # A budget failure also returns an empty context, so this covers both.
@@ -7283,6 +7315,9 @@ async def _build_query_context(
     # query_mode). kg_query fills in metadata["keywords"]: it holds the lists.
     if "metadata" not in raw_data:
         raw_data["metadata"] = {}
+
+    if diagnostics is not None:
+        raw_data["metadata"]["retrieval_diagnostics"] = diagnostics
 
     # update, not assign: _build_context_str already set "rerank_applied".
     raw_data["metadata"].setdefault("processing_info", {}).update(
@@ -8074,6 +8109,8 @@ async def naive_query(
 
     if progress_callback:
         await progress_callback(QueryProgress.RETRIEVING_CHUNKS)
+    # Storage kwargs can override the top-level threshold.
+    cosine_threshold = chunks_vdb.cosine_better_than_threshold
     chunks = await _get_vector_context(query, chunks_vdb, query_param, None)
 
     if chunks is None or len(chunks) == 0:
@@ -8131,6 +8168,14 @@ async def naive_query(
 
     # Process chunks using unified processing with dynamic token limit
     rerank_outcome: dict[str, bool] = {}
+    diagnostics: dict | None = (
+        {"stages": {}} if query_param.include_retrieval_diagnostics else None
+    )
+    if diagnostics is not None:
+        diagnostics["retrieved"] = [
+            {"chunk_id": c.get("chunk_id"), "source": "C", "order": i + 1}
+            for i, c in enumerate(chunks)
+        ]
     processed_chunks = await process_chunks_unified(
         query=query,
         unique_chunks=chunks,
@@ -8140,6 +8185,7 @@ async def naive_query(
         chunk_token_limit=available_chunk_tokens,  # Pass dynamic limit
         progress_callback=progress_callback,
         rerank_outcome=rerank_outcome,
+        diagnostics=diagnostics,
     )
     rerank_applied = rerank_outcome.get("applied", False)
 
@@ -8179,6 +8225,7 @@ async def naive_query(
         return None
     reference_list, processed_chunks_with_ref_ids, context_content, sys_prompt = fitted
     budget_dropped_chunks = len(processed_chunks_with_ref_ids) < len(processed_chunks)
+    record_chunk_stage(diagnostics, "final_context", processed_chunks_with_ref_ids)
 
     logger.info(f"Final context: {len(processed_chunks_with_ref_ids)} chunks")
 
@@ -8203,6 +8250,8 @@ async def naive_query(
         "final_chunks_count": len(processed_chunks_with_ref_ids),
         "rerank_applied": rerank_applied,
     }
+    if diagnostics is not None:
+        raw_data["metadata"]["retrieval_diagnostics"] = diagnostics
 
     if query_param.only_need_context and not query_param.only_need_prompt:
         return QueryResult(
@@ -8225,7 +8274,7 @@ async def naive_query(
         # The defaulted value the prompt renders, so a blank response_type
         # shares the default's entries and no longer serves answers cached
         # while the sent prompt carried the raw blank value. A non-blank value
-        # is unchanged, so existing entries keep hitting.
+        # leaves this component unchanged.
         response_type,
         query_param.top_k,
         query_param.chunk_top_k,
@@ -8235,20 +8284,26 @@ async def naive_query(
         # The COMPOSED instructions, so changing the server-side prefix
         # invalidates entries generated under the old one. With no prefix
         # configured this is byte-identical to the previous
-        # `query_param.user_prompt or ""`, so existing entries keep hitting --
-        # which is why _ANSWER_CACHE_POLICY_VERSION does not need a bump.
+        # `query_param.user_prompt or ""`, so this component leaves the key
+        # unchanged -- which is why _ANSWER_CACHE_POLICY_VERSION does not need
+        # a bump.
         # `disable_user_prompt_prefix` is deliberately NOT a separate key
         # component: it only ever acts through this value, and adding it would
         # split the cache between two requests that build identical prompts.
         effective_user_prompt.text,
         query_param.enable_rerank,
         global_config.get("enable_content_headings", False),
+        # Unconditional, so even the default misses every naive answer cached
+        # before the key carried it: the threshold that answer was retrieved
+        # under is unknown. Each is regenerated once, on its first lookup.
+        "\n<cosine_threshold>\n",
+        cosine_threshold,
         # Present only when the rendered-prompt check dropped chunks. Before
         # that check existed the same request sent every chunk, so an answer
         # cached then cites references the rebuilt list no longer has and must
-        # miss. A request that fits builds the same context as before and keeps
-        # hitting, which is why _ANSWER_CACHE_POLICY_VERSION does not need a
-        # bump.
+        # miss. A request that fits builds the same context as before, so its
+        # key carries no marker, which is why _ANSWER_CACHE_POLICY_VERSION does
+        # not need a bump.
         *(("\n<naive_total_budget>\n",) if budget_dropped_chunks else ()),
         *(("\n<system_prompt>\n", system_prompt) if system_prompt else ()),
         *_rerank_cache_key(rerank_applied, global_config, context_content),
@@ -8289,6 +8344,7 @@ async def naive_query(
             queryparam_dict = {
                 "answer_cache_version": _ANSWER_CACHE_POLICY_VERSION,
                 "corpus_version": corpus_version,
+                "cosine_better_than_threshold": cosine_threshold,
                 "mode": query_param.mode,
                 "response_type": query_param.response_type,
                 "top_k": query_param.top_k,

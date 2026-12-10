@@ -1303,15 +1303,9 @@ async def get_existing_doc_by_content_hash(
 ) -> tuple[str, Any] | None:
     """Find an existing doc_status record by content hash.
 
-    ``candidate_doc_id`` is the id the caller is about to create — the enqueue
-    dedup check runs before that row exists, so excluding it removes nothing by
-    id; what it buys is the other half of ``exclude_doc_id`` (see the base
-    contract): a row that merely POINTS at that id is not a holder of the
-    content, it is a record that the content belongs to the document being
-    created. Without it, a document whose primary row was deleted can never be
-    re-ingested — its doc id is derived from the file name, so a re-upload asks
-    about the very id the leftover pointer names, and the pointer keeps
-    answering for it.
+    Pass the candidate id at enqueue to apply the content-hash dedup exclusions.
+    With no candidate id the lookup includes historical duplicate markers.
+    See ``docs/design/ContentHashHolderSelection.md``.
     """
     if not content_hash:
         return None
@@ -1329,15 +1323,12 @@ async def get_duplicate_doc_by_content_hash(
     post-parse duplicate check runs, the current doc's own content_hash is
     already persisted to its doc_status row, so an ``exclude_doc_id``-less
     lookup would return the doc itself. Passing ``exclude_doc_id`` gets the
-    earliest OTHER holder of the hash in one bounded/indexed query — replacing
+    earliest OTHER holder of the hash through the storage lookup — replacing
     the previous ``get_docs_by_statuses(list(DocStatus))`` full-store scan
     fallback, which materialized the entire doc_status store (every status,
     including the whole PROCESSED corpus with chunks_list) once per document.
 
-    The same exclusion also drops a row that points at ``current_doc_id`` as its
-    own original while the search continues past it, so this can neither close an
-    ``is_duplicate`` cycle nor hide a genuine third holder behind one (see the
-    base contract for both halves).
+    Content-hash duplicate markers are skipped even after their original is deleted.
     """
     if not content_hash:
         return None

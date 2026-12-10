@@ -20,6 +20,12 @@ pytestmark = pytest.mark.offline
         (rb"prefix \udc00 suffix", "prefix  suffix"),
         (rb"\ud83d\ud83d\ude00", "😀"),
         (rb"\ude00\ud83d", ""),
+        # An escaped backslash stays an escaped backslash: the \uXXXX after
+        # it is literal text, not an escape.
+        (rb"a\\u4f60b", r"a\\u4f60b"),
+        (rb"\\\\u0041", r"\\\\u0041"),
+        # An odd backslash run: the last backslash starts a genuine escape.
+        (rb"\\\u0041", r"\\A"),
     ],
 )
 def test_safe_unicode_decode_keeps_utf8_text(content: bytes, expected: str):
@@ -58,6 +64,13 @@ def test_streaming_decoder_holds_back_an_open_escape(chunks, expected_outputs):
         r"x\ud83d\ude00y\u4f60\uD834\uDD1E",
         r"\ud83d\ud83d\ude00\\u\u00zz\ude00",
         r"tail \ud83d\u00",
+        # Escaped backslashes: a split must never separate a backslash from
+        # its pair, or the text after it is rewritten as an escape.
+        r"a\\u0041b",
+        r"\\\u0041\\u0042",
+        # An escaped backslash before a surrogate escape: the held high
+        # surrogate must not start on the pair's second backslash.
+        r"\\ud83d\ude00",
     ],
 )
 def test_streaming_decoder_matches_whole_text_decode_for_every_split(text):

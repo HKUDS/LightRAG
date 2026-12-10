@@ -12,7 +12,7 @@
   - `0` — Success.
   - `1` — Upstream API or connection error, or partial failure during multi-file `documents upload` (for multi-file uploads, every file's outcome—including `track_id`s of succeeded uploads and `error` messages of failed ones—is printed to `stdout` so callers know which files to retry).
   - `1` is also returned when the server answers HTTP 200 but refuses or only partly performs a deletion (`documents delete` / `documents clear`, see below), and when a `--wait` ends on a failure: `documents status --wait` when any tracked document failed, `pipeline --wait` when the pipeline reports a recovery fence (`recovery.required`).
-  - `2` — Local configuration or input validation error rejected before any request is sent (for multi-file uploads, all paths are validated locally before the first upload begins).
+  - `2` — Local configuration or input validation error rejected before any request is sent (for multi-file uploads, each path must be a regular file that can be opened for reading before the first upload begins).
   - `3` — A `--wait` gave up at `--wait-timeout`. The last state is still printed on `stdout`, so a caller can tell how far it got.
 
 ## Installation
@@ -137,6 +137,9 @@ asyncio.run(main())
 ## Configuration
 
 CLI flags override environment variables.
+
+The base URL can include a path prefix. Omit query and fragment delimiters
+(`?` and `#`), even when the component is empty.
 
 | CLI Flag | Environment Variable | Default | Description |
 |---|---|---|---|

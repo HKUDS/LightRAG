@@ -109,7 +109,14 @@ async def test_mix_without_keywords_searches_available_chunks(monkeypatch, has_h
     )
 
     result = await LightRAG.aquery_data(
-        rag, query, param=QueryParam(mode="mix", chunk_top_k=1, enable_rerank=False)
+        rag,
+        query,
+        param=QueryParam(
+            mode="mix",
+            chunk_top_k=1,
+            enable_rerank=False,
+            include_retrieval_diagnostics=True,
+        ),
     )
 
     rag.chunks_vdb.query.assert_awaited_once_with(query, top_k=1, query_embedding=None)
@@ -120,6 +127,9 @@ async def test_mix_without_keywords_searches_available_chunks(monkeypatch, has_h
             {"reference_id": "1", "file_path": "manual.md"}
         ]
         assert result["data"]["entities"] == result["data"]["relationships"] == []
+        # aquery_data copies QueryParam field by field: the flag must survive it.
+        diagnostics = result["metadata"]["retrieval_diagnostics"]
+        assert diagnostics["stages"]["final_context"] == ["chunk-1"]
     else:
         assert result["status"] == "failure"
         assert result["metadata"]["failure_reason"] == "no_results"

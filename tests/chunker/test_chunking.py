@@ -677,29 +677,58 @@ def test_whitespace_handling():
 
 
 @pytest.mark.offline
-def test_blank_delimiter_segments_are_dropped():
-    """A blank ``split_by_character`` segment never becomes a chunk.
+@pytest.mark.parametrize(
+    "content,split_by_character,chunk_size,expected",
+    [
+        pytest.param(
+            "\n\nalpha\n\n\n\n   \n\nbeta\n\n",
+            "\n\n",
+            20,
+            ["alpha", "beta"],
+            id="delimiter-segments",
+        ),
+        pytest.param(
+            "alpha" + " " * 10 + "omega",
+            None,
+            5,
+            ["alpha", "omega"],
+            id="window-inside-blank-run",
+        ),
+        pytest.param("   ", None, 5, [], id="whitespace-only-document"),
+        pytest.param(
+            "alpha" + " " * 10 + "omega",
+            "\n\n",
+            5,
+            ["alpha", "omega"],
+            id="window-of-oversized-segment",
+        ),
+    ],
+)
+def test_blank_segments_and_windows_are_dropped(
+    content, split_by_character, chunk_size, expected
+):
+    """A blank segment or token window never becomes a chunk.
 
-    The input has every shape of blank segment: a leading delimiter, a run
-    of delimiters (empty segment), a whitespace-only segment and a trailing
-    delimiter. Each used to surface as ``{"content": "", "tokens": 0}`` and
-    take a ``chunk_order_index``.
+    Covers every shape of blank ``split_by_character`` segment (leading
+    delimiter, run of delimiters, whitespace-only segment, trailing
+    delimiter) and token windows that fall wholly inside a whitespace run.
+    Each used to surface as ``{"content": "", "tokens": 0}`` and take a
+    ``chunk_order_index``, so the kept chunks must also be numbered without
+    gaps.
     """
     tokenizer = make_tokenizer()
-    content = "\n\nalpha\n\n\n\n   \n\nbeta\n\n"
 
     chunks = chunking_by_token_size(
         tokenizer,
         content,
-        split_by_character="\n\n",
-        split_by_character_only=True,
-        chunk_token_size=20,
+        split_by_character=split_by_character,
+        chunk_overlap_token_size=0,
+        chunk_token_size=chunk_size,
     )
 
-    assert [(c["chunk_order_index"], c["content"]) for c in chunks] == [
-        (0, "alpha"),
-        (1, "beta"),
-    ]
+    assert [(c["chunk_order_index"], c["content"]) for c in chunks] == list(
+        enumerate(expected)
+    )
     assert all(c["tokens"] > 0 for c in chunks)
 
 

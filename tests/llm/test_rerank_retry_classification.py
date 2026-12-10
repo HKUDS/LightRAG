@@ -158,3 +158,35 @@ async def test_transport_retry_follows_the_shared_classification(make_exc, attem
         await _rerank(session)
 
     assert session.post.call_count == attempts
+
+
+@pytest.mark.parametrize(
+    "doctype",
+    ["<!DocType HTML>", '<!DOCTYPE HTML PUBLIC "-//IETF//DTD HTML 2.0//EN">'],
+    ids=["mixed-case", "legacy-public-id"],
+)
+async def test_html_error_body_cleaned_whatever_the_doctype_form(doctype):
+    """A reverse proxy's HTML error page must be replaced with a clean
+    message whatever form its doctype takes: any letter case (HTML's doctype
+    is case-insensitive) and a legacy doctype carrying a public identifier
+    (Apache's default error pages). ``_response`` keeps Content-Type as
+    application/json, so detection can't fall back to the header and must
+    sniff the body itself."""
+
+    def html_response() -> Mock:
+        response = _response(502)
+        response.text = AsyncMock(
+            return_value=f"{doctype}<html><body>Bad Gateway</body></html>"
+        )
+        return response
+
+    # 502 is transient: every attempt gets its own response.
+    session = _session(*[html_response() for _ in range(3)])
+
+    with pytest.raises(aiohttp.ClientResponseError) as excinfo:
+        await _rerank(session)
+
+    assert excinfo.value.message == (
+        "Rerank API error: Bad Gateway (502) - Rerank service temporarily "
+        "unavailable. Please try again in a few minutes."
+    )

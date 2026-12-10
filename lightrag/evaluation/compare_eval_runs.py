@@ -517,7 +517,7 @@ def compare_eval_runs_cli(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--output",
         "-o",
-        help="Also write the machine-readable comparison summary to this path",
+        help="Also write the comparison JSON to a file separate from the inputs",
     )
     args = parser.parse_args(argv)
 
@@ -553,8 +553,18 @@ def compare_eval_runs_cli(argv: Sequence[str] | None = None) -> int:
 
     text = json.dumps(summary, indent=2, sort_keys=True, allow_nan=False)
     if args.output:
+        output = Path(args.output)
         try:
-            Path(args.output).write_text(text + "\n", encoding="utf-8")
+            if output.exists() and any(
+                output.samefile(source) for source in (args.baseline, args.candidate)
+            ):
+                print(
+                    "Evaluation comparison failed: output path points to an "
+                    f"evaluation input file: {output}",
+                    file=sys.stderr,
+                )
+                return 2
+            output.write_text(text + "\n", encoding="utf-8")
         except OSError as exc:
             print(
                 f"Evaluation comparison failed: cannot write {args.output}: {exc}",

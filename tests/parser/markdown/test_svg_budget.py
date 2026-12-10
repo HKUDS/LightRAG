@@ -6,14 +6,17 @@ per image and per document. See ``lightrag/parser/markdown/svg_budget.py``.
 
 from __future__ import annotations
 
+import signal
 import sys
 import threading
+import time
+import types
 
 import pytest
 
 from lightrag.parser import child_slots
 from lightrag.parser.markdown import parser as md_parser
-from lightrag.parser.markdown import svg_budget
+from lightrag.parser.markdown import svg_budget, svg_worker
 from lightrag.parser.markdown.svg_budget import SvgRasterizer
 
 pytestmark = pytest.mark.offline
@@ -83,6 +86,41 @@ def test_image_over_its_cpu_budget_is_refused_and_the_child_keeps_serving(
     assert png is not None and png.startswith(b"\x89PNG")
     assert len(spawned) == 1
     assert spawned[0].poll() is not None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs the profiling timer")
+def test_cpu_timer_fires_again_after_a_discarded_expiry(monkeypatch):
+    """Python discards an exception raised inside a destructor callback, as
+    cairocffi's ``ffi.gc`` ones: the first expiry can be lost that way."""
+    discarded: list[str] = []
+
+    def spin(deadline: float) -> None:
+        while time.process_time() < deadline:
+            pass
+
+    def svg2png(bytestring: bytes) -> bytes:
+        # Bounded, so a regression fails the assertions instead of hanging.
+        deadline = time.process_time() + 3
+        try:
+            spin(deadline)
+        except svg_worker._CpuBudgetExceeded:
+            discarded.append("first expiry")
+        spin(deadline)
+        return b"rendered past the budget"
+
+    monkeypatch.setitem(sys.modules, "cairosvg", types.SimpleNamespace(svg2png=svg2png))
+    previous = signal.signal(signal.SIGPROF, svg_worker._on_cpu_timer)
+    try:
+        status, png = svg_worker.render(b"<svg/>", 0.05)
+        # Disarmed: a later expiry would raise into the next request's parsing.
+        assert signal.getitimer(signal.ITIMER_PROF) == (0.0, 0.0)
+        spin(time.process_time() + 0.1)
+    finally:
+        signal.setitimer(signal.ITIMER_PROF, 0)
+        signal.signal(signal.SIGPROF, previous)
+    assert discarded == ["first expiry"]
+    assert (status["kind"], png) == (svg_worker.KIND_BUDGET, b"")
+    assert 0.05 <= status["cpu"] < 1
 
 
 def test_document_budget_caps_each_request_and_then_refuses_without_rendering():

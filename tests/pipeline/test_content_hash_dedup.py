@@ -218,38 +218,6 @@ def test_a_row_demoted_in_favour_of_this_doc_is_not_its_duplicate(tmp_path):
     asyncio.run(_run())
 
 
-def test_a_pointer_row_does_not_block_re_ingesting_its_missing_original(tmp_path):
-    """Enqueue side of the same rule: a duplicate row naming a doc id that no
-    longer exists must not answer for it, or content whose primary row was deleted
-    could never be re-uploaded — a doc id is derived deterministically from the
-    file name, so the re-upload asks about the very id the pointer names."""
-
-    async def _run():
-        storage = await _storage(
-            tmp_path,
-            {"doc-pointer": _demoted_row("dup", "2026-01-01T00:00:00", "doc-gone")},
-        )
-        # Without the candidate id, the lookup is unchanged: SOME row holds the hash.
-        match = await get_existing_doc_by_content_hash(storage, "dup")
-        assert match is not None and match[0] == "doc-pointer"
-        # Re-uploading the same bytes derives doc-gone again → admitted.
-        assert (
-            await get_existing_doc_by_content_hash(
-                storage, "dup", candidate_doc_id="doc-gone"
-            )
-            is None
-        )
-        # A different new document IS a genuine duplicate of that content.
-        assert (
-            await get_existing_doc_by_content_hash(
-                storage, "dup", candidate_doc_id="doc-other"
-            )
-            is not None
-        )
-
-    asyncio.run(_run())
-
-
 def test_a_pointer_row_does_not_hide_a_genuine_third_holder(tmp_path):
     """Skipping the pointer must not STOP the search.
 
@@ -287,25 +255,6 @@ def test_a_pointer_row_does_not_hide_a_genuine_third_holder(tmp_path):
     asyncio.run(_run())
 
 
-def test_a_duplicate_pointing_at_a_third_document_is_still_a_duplicate(tmp_path):
-    """The guard is narrow on purpose. When the matched row points somewhere ELSE,
-    the content really does exist under another document, and dropping the match
-    would fail open — re-admitting a genuine content duplicate."""
-
-    async def _run():
-        storage = await _storage(
-            tmp_path,
-            {
-                "doc-pointer": _demoted_row("dup", "2026-01-01T00:00:00", "doc-orig"),
-                "doc-orig": _row("dup", "2026-01-02T00:00:00"),
-            },
-        )
-        match = await get_duplicate_doc_by_content_hash(storage, "dup", "doc-new")
-        assert match is not None and match[0] == "doc-pointer"
-
-    asyncio.run(_run())
-
-
 def test_enqueue_re_admits_a_document_whose_pointer_row_outlived_it(tmp_path):
     """The enqueue leg, end to end through ``apipeline_enqueue_documents``.
 
@@ -336,6 +285,54 @@ def test_enqueue_re_admits_a_document_whose_pointer_row_outlived_it(tmp_path):
             assert revived is not None, "b.txt was not enqueued at all"
             assert revived["status"] == DocStatus.PENDING.value
             assert not (revived.get("metadata") or {}).get("is_duplicate")
+        finally:
+            await rag.finalize_storages()
+
+    asyncio.run(_run())
+
+
+def test_enqueue_after_deleting_the_original_of_a_post_parse_duplicate(
+    tmp_path, monkeypatch
+):
+    """A post-parse marker keeps the hash but not the body, so once its original
+    is deleted the same content must be admitted under a new file name."""
+
+    async def _run():
+        rag = await _build_rag(tmp_path)
+        try:
+            monkeypatch.setenv("INPUT_DIR", str(tmp_path))
+            directory = tmp_path / rag.workspace
+            directory.mkdir()
+            body = "the shared body"
+            original_id = compute_mdhash_id("original.txt", prefix="doc-")
+            copy_id = compute_mdhash_id("copy.txt", prefix="doc-")
+            await rag.ainsert(body, file_paths="original.txt")
+            (directory / "copy.txt").write_text(body)
+            await rag.apipeline_enqueue_documents(
+                "",
+                file_paths="copy.txt",
+                docs_format="pending_parse",
+                parse_engine="legacy",
+            )
+            await rag.apipeline_process_enqueue_documents()
+            copy = await rag.doc_status.get_by_id(copy_id)
+            assert copy["metadata"]["duplicate_kind"] == "content_hash"
+            assert copy["metadata"]["original_doc_id"] == original_id
+            await rag.adelete_by_doc_id(original_id)
+            assert await rag.doc_status.get_by_id(original_id) is None
+            assert await rag.full_docs.get_by_id(copy_id) is None
+            unfiltered = await rag.doc_status.get_doc_by_content_hash(
+                copy["content_hash"]
+            )
+            assert unfiltered is not None and unfiltered[0] == copy_id
+
+            await rag.apipeline_enqueue_documents(
+                input=body, file_paths="replacement.txt"
+            )
+            revived = await rag.doc_status.get_by_id(
+                compute_mdhash_id("replacement.txt", prefix="doc-")
+            )
+            assert revived is not None and revived["status"] == DocStatus.PENDING
         finally:
             await rag.finalize_storages()
 

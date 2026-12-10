@@ -73,11 +73,13 @@ To check your own corpus instead, pass `--dataset`, `--oracle` and `--docs-dir`
 CJK text are both tokenized; CJK runs are indexed as overlapping character
 bigrams, after NFKC normalization (so full-width `ＲＡＧ` matches `RAG`).
 
-Each question in the oracle must be unique after trimming leading and trailing
-whitespace. To mark multiple documents as relevant to one question, list them
-together in that entry's `expected_documents` array. Duplicate questions are
-reported as input errors with the duplicate entry's one-based position, and the
-check exits with code `2` without printing evaluation results.
+The oracle JSON object contains an `oracle` array. Each entry requires a non-blank
+`question` string and a non-empty `expected_documents` array of non-blank document
+names. List all relevant documents for the same question in one entry. Questions
+must be unique after trimming leading and trailing whitespace. Invalid or duplicate
+entries are reported with their one-based position. The dataset JSON object
+contains a `test_cases` array of objects. A malformed oracle or dataset exits with
+code `2` before the check prints retrieval scores.
 
 **Basic usage (uses defaults):**
 ```bash
@@ -153,8 +155,10 @@ python -m lightrag.evaluation.compare_eval_runs baseline.json candidate.json \
 ```
 
 The command exits `0` when the comparison passes, `1` when a configured
-threshold is violated, and `2` for unreadable or ambiguous inputs. The JSON
+threshold is violated, and `2` for file errors or ambiguous inputs. The JSON
 printed to stdout (and written by `--output`) is the machine-readable summary.
+Use a separate file for `--output`. Passing either input file or a link to one
+as the output returns `2` and preserves both inputs.
 
 The metric decline is rounded to six decimal places before comparing it to
 the threshold; a decline equal to the threshold passes. `--max-new-failures`
@@ -353,6 +357,10 @@ EVAL_LLM_TIMEOUT=180     # 3-minute timeout per request
 
 `sample_dataset.json` contains 3 generic questions about LightRAG. Replace with questions matching YOUR indexed documents.
 
+Each test case needs a non-blank string for both `question` and `ground_truth`.
+The evaluator checks the whole dataset before sending any queries and identifies
+the invalid case by its position in the list.
+
 **Custom Test Cases:**
 
 ```json
@@ -366,6 +374,52 @@ EVAL_LLM_TIMEOUT=180     # 3-minute timeout per request
   ]
 }
 ```
+
+**Optional source-document coverage:**
+
+When a question has known supporting documents, add `expected_sources` with
+the reference file paths used by the API (`references[].file_path`). The
+evaluator keeps the existing flattened `contexts` for RAGAS and also reports
+per-document coverage from the grouped references:
+
+```json
+{
+  "test_cases": [
+    {
+      "question": "Which two components are required?",
+      "ground_truth": "The two components are ...",
+      "expected_sources": ["A.md", "B.md"],
+      "source_judgments_exhaustive": true
+    }
+  ]
+}
+```
+
+- `document_recall` is the fraction of distinct expected documents that were
+  retrieved. Repeated chunks or references from the same document count once.
+- `all_required_documents_hit` is true only when every expected document was
+  retrieved.
+- `document_precision` is reported only when `source_judgments_exhaustive` is
+  true, because it is meaningful only when the expected list names every
+  relevant document. If no document was retrieved, precision is `null` and
+  excluded from the average.
+- A missing `expected_sources` field means no judgment: the case keeps its
+  legacy output and contributes nothing to coverage averages. An explicitly
+  empty list means no document is required; recall is `null` (undefined) and
+  `all_required_documents_hit` is true.
+- Use the exact case-sensitive `file_path` returned by the API (usually a
+  basename). Backslashes and forward slashes are treated as equivalent
+  separators; no other path components change. References without a
+  `file_path` are ignored. The check does not infer relevance from filenames
+  or ask an LLM to label documents.
+- When present, `expected_sources` must be a list of non-empty strings and
+  `source_judgments_exhaustive` must be `true` or `false`; anything else is
+  rejected when the dataset is loaded. `source_judgments_exhaustive` has no
+  effect on a case without `expected_sources`.
+- A case whose RAGAS evaluation fails has no coverage block.
+
+Coverage fields are written to the JSON results; the CSV gets the three
+coverage columns only when at least one result has coverage.
 
 ---
 

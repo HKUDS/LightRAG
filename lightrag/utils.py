@@ -5381,11 +5381,17 @@ async def save_to_cache(hashing_kv, cache_data: CacheData):
     await hashing_kv.upsert({flattened_key: cache_entry})
 
 
-_UNICODE_ESCAPE_RUN_PATTERN = re.compile(r"(?:\\u[0-9a-fA-F]{4})+")
+# Tokens ``safe_unicode_decode`` recognises, in scan order: an escaped
+# backslash (``\\``) passes through untouched, so a ``\uXXXX`` that follows
+# one is literal text rather than an escape; a run of ``\uXXXX`` escapes is
+# decoded together so valid UTF-16 surrogate pairs combine.
+_UNICODE_ESCAPE_TOKEN_PATTERN = re.compile(r"\\\\|(?:\\u[0-9a-fA-F]{4})+")
 _LONE_SURROGATE_PATTERN = re.compile("[\ud800-\udfff]")
 # The longest suffix the next streamed chunk could still extend into another
 # decoding: a high-surrogate escape awaiting its low half, and/or an escape
-# cut before its fourth hex digit (down to a bare backslash).
+# cut before its fourth hex digit (down to a bare backslash). The match may
+# begin inside a backslash run, on the second half of an escaped backslash:
+# ``StreamingUnicodeDecoder.feed`` widens it to the start of that run.
 _OPEN_ESCAPE_SUFFIX_PATTERN = re.compile(
     r"(?:\\u[dD][89abAB][0-9a-fA-F]{2})?(?:\\(?:u[0-9a-fA-F]{0,3})?)?\Z"
 )
@@ -5395,17 +5401,22 @@ def safe_unicode_decode(content: bytes) -> str:
     r"""Decode complete \uXXXX runs, combining valid UTF-16 surrogate pairs.
 
     Other escape sequences and already-decoded UTF-8 text are preserved. An
-    escaped surrogate with no partner in its run is dropped, as
-    ``sanitize_text_for_encoding`` drops surrogates: it cannot be encoded.
-    A streamed response must go through ``StreamingUnicodeDecoder`` instead,
-    or a pair split across two chunks is dropped as two lone halves.
+    escaped backslash (``\\``) stays an escaped backslash: the ``\uXXXX``
+    after it is literal text, not an escape. An escaped surrogate with no
+    partner in its run is dropped, as ``sanitize_text_for_encoding`` drops
+    surrogates: it cannot be encoded. A streamed response must go through
+    ``StreamingUnicodeDecoder`` instead, or a pair split across two chunks
+    is dropped as two lone halves.
     """
 
     def replace_unicode_escape(match: re.Match[str]) -> str:
-        decoded = json.loads(f'"{match.group(0)}"')
+        token = match.group(0)
+        if token == "\\\\":
+            return token
+        decoded = json.loads(f'"{token}"')
         return _LONE_SURROGATE_PATTERN.sub("", decoded)
 
-    return _UNICODE_ESCAPE_RUN_PATTERN.sub(
+    return _UNICODE_ESCAPE_TOKEN_PATTERN.sub(
         replace_unicode_escape, content.decode("utf-8")
     )
 
@@ -5431,10 +5442,15 @@ class StreamingUnicodeDecoder:
             self._pending = ""
         if "\\" not in text:
             return text
-        match = _OPEN_ESCAPE_SUFFIX_PATTERN.search(text)
-        if match.start() < len(text):
-            self._pending = text[match.start() :]
-            text = text[: match.start()]
+        start = _OPEN_ESCAPE_SUFFIX_PATTERN.search(text).start()
+        # Hold the whole backslash run the suffix begins in. Cut inside it,
+        # an escaped backslash loses its second half to the held text, which
+        # then decodes as an escape the whole text does not contain.
+        while start and text[start - 1] == "\\":
+            start -= 1
+        if start < len(text):
+            self._pending = text[start:]
+            text = text[:start]
         if r"\u" in text:
             text = safe_unicode_decode(text.encode("utf-8"))
         return text
@@ -8363,6 +8379,17 @@ def normalize_rerank_result(
     return {"index": index, "relevance_score": score}, None
 
 
+def record_chunk_stage(
+    diagnostics: dict | None, stage: str, chunks: list[dict]
+) -> None:
+    """Append the chunk IDs surviving ``stage``; no-op when diagnostics is None."""
+    if diagnostics is None:
+        return
+    diagnostics.setdefault("stages", {})[stage] = [
+        c.get("chunk_id") or c.get("id") for c in chunks
+    ]
+
+
 async def process_chunks_unified(
     query: str,
     unique_chunks: list[dict],
@@ -8372,6 +8399,7 @@ async def process_chunks_unified(
     chunk_token_limit: int = None,  # Add parameter for dynamic token limit
     progress_callback=None,
     rerank_outcome: dict | None = None,
+    diagnostics: dict | None = None,
 ) -> list[dict]:
     """
     Unified processing for text chunks: deduplication, chunk_top_k limiting, reranking, and token truncation.
@@ -8399,6 +8427,7 @@ async def process_chunks_unified(
         return []
 
     origin_count = len(unique_chunks)
+    record_chunk_stage(diagnostics, "merged", unique_chunks)
 
     # 1. Apply reranking if enabled and query is provided
     reranked = False
@@ -8415,6 +8444,10 @@ async def process_chunks_unified(
         )
         if rerank_outcome is not None:
             rerank_outcome["applied"] = reranked
+        if reranked:
+            # The reranker applies top_n=chunk_top_k itself, so its output
+            # already carries that cut; the score filter below comes after.
+            record_chunk_stage(diagnostics, "after_rerank_top_n", unique_chunks)
 
     # 2. Filter by minimum rerank score after a successful rerank
     if reranked and unique_chunks:
@@ -8439,7 +8472,10 @@ async def process_chunks_unified(
                     f"Rerank filtering: {len(unique_chunks)} chunks remained (min rerank score: {min_rerank_score})"
                 )
             if not unique_chunks:
+                record_chunk_stage(diagnostics, "after_rerank", [])
                 return []
+
+    record_chunk_stage(diagnostics, "after_rerank", unique_chunks)
 
     # 3. Apply chunk_top_k limiting if specified
     if query_param.chunk_top_k is not None and query_param.chunk_top_k > 0:
@@ -8448,6 +8484,8 @@ async def process_chunks_unified(
         logger.debug(
             f"Kept chunk_top-k: {len(unique_chunks)} chunks (deduplicated original: {origin_count})"
         )
+
+    record_chunk_stage(diagnostics, "after_top_k", unique_chunks)
 
     # 4. Token-based final truncation
     tokenizer = global_config.get("tokenizer")
@@ -8488,6 +8526,8 @@ async def process_chunks_unified(
                 f"chunks (available for chunks: {chunk_token_limit} tokens, "
                 f"source: {source_type}); {hint}"
             )
+
+    record_chunk_stage(diagnostics, "after_token_truncation", unique_chunks)
 
     # 5. add id field to each chunk
     final_chunks = []

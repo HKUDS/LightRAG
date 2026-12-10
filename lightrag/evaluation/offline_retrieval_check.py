@@ -123,29 +123,56 @@ def tokenize(text: str) -> list[str]:
 
 def load_cases(dataset_path: Path) -> list[dict[str, Any]]:
     payload = json.loads(dataset_path.read_text(encoding="utf-8"))
-    cases = payload.get("test_cases")
+    cases = payload.get("test_cases") if isinstance(payload, dict) else None
     if not isinstance(cases, list):
         raise ValueError(f"{dataset_path} must contain a test_cases list")
+    for case_index, case in enumerate(cases, start=1):
+        if not isinstance(case, dict):
+            raise ValueError(
+                f"{dataset_path}: test case {case_index} must be an object"
+            )
     return cases
 
 
 def load_oracle(oracle_path: Path) -> dict[str, list[str]]:
     payload = json.loads(oracle_path.read_text(encoding="utf-8"))
-    entries = payload.get("oracle")
+    entries = payload.get("oracle") if isinstance(payload, dict) else None
     if not isinstance(entries, list):
         raise ValueError(f"{oracle_path} must contain an oracle list")
 
     oracle: dict[str, list[str]] = {}
     for entry_index, entry in enumerate(entries, start=1):
-        question = str(entry.get("question", "")).strip()
+        if not isinstance(entry, dict):
+            raise ValueError(
+                f"{oracle_path}: oracle entry {entry_index} must be an object"
+            )
+
+        question = entry.get("question")
+        if not isinstance(question, str) or not question.strip():
+            raise ValueError(
+                f"{oracle_path}: oracle entry {entry_index} needs a non-empty question string"
+            )
+        question = question.strip()
+
         expected = entry.get("expected_documents")
-        if not question or not isinstance(expected, list) or not expected:
-            raise ValueError("Each oracle entry needs question and expected_documents")
+        if (
+            not isinstance(expected, list)
+            or not expected
+            or any(
+                not isinstance(document, str) or not document.strip()
+                for document in expected
+            )
+        ):
+            raise ValueError(
+                f"{oracle_path}: oracle entry {entry_index} needs a non-empty list "
+                "of non-empty strings in expected_documents"
+            )
         if question in oracle:
             raise ValueError(
-                f"Duplicate oracle question at entry {entry_index}: {question!r}"
+                f"{oracle_path}: oracle entry {entry_index} repeats question "
+                f"{question!r}"
             )
-        oracle[question] = [str(document) for document in expected]
+        oracle[question] = expected
     return oracle
 
 

@@ -14,7 +14,7 @@ import math
 import mimetypes
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, BinaryIO, Sequence
 from urllib.parse import quote, urlparse
 
 import aiohttp
@@ -95,7 +95,8 @@ def _validate_base_url(url: str) -> str:
         raise LightRAGConfigError(
             "base_url must not embed credentials; pass api_key instead"
         )
-    if parsed.query or parsed.fragment:
+    # urlparse does not distinguish empty components from absent ones.
+    if "?" in cleaned or "#" in cleaned:
         raise LightRAGConfigError(
             "base_url must not include a query string or fragment"
         )
@@ -173,6 +174,14 @@ def validate_upload_path(file_path: str | Path) -> Path:
     if not is_file:
         raise LightRAGValidationError(f"Path is not a regular file: {path}")
     return path
+
+
+def open_upload_file(path: Path) -> BinaryIO:
+    """Open a validated path for upload, reporting open failures as input errors."""
+    try:
+        return path.open("rb")
+    except OSError as exc:
+        raise LightRAGValidationError(f"Cannot open file {path}: {exc}") from exc
 
 
 def _optional_bool(value: Any, name: str) -> bool | None:
@@ -576,12 +585,7 @@ class LightRAGClient:
         path = validate_upload_path(file_path)
 
         content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-        try:
-            fh = path.open("rb")
-        except OSError as exc:
-            # Nothing has been sent yet, so this is a local input error.
-            raise LightRAGValidationError(f"Cannot open file {path}: {exc}") from exc
-        with fh:
+        with open_upload_file(path) as fh:
             # quote_fields=False sends the basename as is: the server does not
             # percent-decode it, so quoting would break non-ASCII names and the
             # parser hints carried in the filename.

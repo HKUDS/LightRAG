@@ -1182,12 +1182,16 @@ async def test_get_doc_by_content_hash_exclude_doc_id_must_not_ids():
     assert body["query"]["bool"]["must"] == [{"term": {"content_hash": "h"}}]
     assert body["query"]["bool"]["must_not"] == [{"ids": {"values": ["doc-1"]}}]
 
+    s.client.create_pit.assert_not_awaited()
+
     # No exclusion → plain term query.
     s.client.search.reset_mock()
     s.client.search.return_value = {"hits": {"hits": []}}
     await s.get_doc_by_content_hash("h")
     body = s.client.search.call_args.kwargs["body"]
     assert body["query"] == {"term": {"content_hash": "h"}}
+    # Nothing is skipped without an id, so one hit answers the lookup.
+    assert body["size"] == 1
 
 
 def _content_hash_storage() -> OpenSearchDocStatusStorage:
@@ -1200,28 +1204,61 @@ def _content_hash_storage() -> OpenSearchDocStatusStorage:
 
 
 @pytest.mark.asyncio
-async def test_content_hash_lookup_sorts_for_the_earliest_holder():
-    """The base contract promises the EARLIEST other holder: that id is
-    persisted as a duplicate's original_doc_id, so an unsorted size=1 query
-    would make the attribution vary between runs over identical data."""
+@pytest.mark.parametrize("holder", ["before_cursor", "after_markers", None])
+async def test_content_hash_lookup_sorts_for_the_earliest_holder(holder):
+    """A newly parsed holder may sort before the live probe's last marker."""
     s = _content_hash_storage()
-    s.client.search = AsyncMock(
-        return_value={
-            "hits": {"hits": [{"_id": "doc-2", "_source": {"content_hash": "h"}}]}
-        }
-    )
-
-    await s.get_doc_by_content_hash("h", exclude_doc_id="doc-1")
-
-    body = s.client.search.call_args.kwargs["body"]
-    assert body["sort"] == [
-        {"created_at": {"order": "asc", "missing": "_first"}},
-        {"__mirrored_id": {"order": "asc"}},
+    marker = {"metadata": {"is_duplicate": True, "duplicate_kind": "content_hash"}}
+    repaired = {"metadata": {"is_duplicate": True, "original_doc_id": "other"}}
+    markers = [
+        {"_id": str(i), "sort": [i, str(i)], "_source": marker} for i in range(1, 1001)
     ]
-    # Ordered window (see test_content_hash_skips_pointer_rows_over_a_bounded_window):
-    # every hit past the first is only reached when it has to skip a pointer row,
-    # and the FIRST surviving hit is still the earliest holder.
-    assert body["size"] == s._CONTENT_HASH_POINTER_WINDOW
+    # In the race case there is a holder throughout: the older document
+    # acquires the hash and the later one is marked duplicate before PIT open.
+    late = {"_id": "late", "sort": [1002, "late"], "_source": {}}
+    live = [*markers, late] if holder == "before_cursor" else markers
+    snapshot = list(markers)
+    if holder == "before_cursor":
+        snapshot.append({**late, "_source": marker})
+    if holder is not None:
+        pos = 0 if holder == "before_cursor" else 1001
+        snapshot.insert(
+            0 if pos == 0 else len(snapshot),
+            {
+                "_id": "retained",
+                "sort": [pos, "retained"],
+                "_source": repaired,
+            },
+        )
+
+    s.client.create_pit.return_value = {"pit_id": "snapshot"}
+
+    async def search(*, body, index=None, allow_partial_search_results):
+        # A partial page would be read as a confirmed absence.
+        assert allow_partial_search_results is False
+        assert body["sort"] == [
+            {"created_at": {"order": "asc", "missing": "_first"}},
+            {"__mirrored_id": {"order": "asc"}},
+        ]
+        if "pit" in body:
+            assert index is None and body["pit"]["id"] == "snapshot"
+            rows = snapshot
+        else:
+            assert index == "idx" and "search_after" not in body
+            rows = live
+        after = body.get("search_after", [])
+        page = [row for row in rows if row["sort"] > after][: body["size"]]
+        return {"hits": {"hits": page}}
+
+    s.client.search.side_effect = search
+    result = await s.get_doc_by_content_hash("h", exclude_doc_id="doc-1")
+    assert result == (("retained", repaired) if holder else None)
+    assert s.client.search.await_count <= 5
+    assert (
+        s.client.create_pit.await_args.kwargs["params"]["allow_partial_pit_creation"]
+        == "false"
+    )
+    s.client.delete_pit.assert_awaited_once_with(body={"pit_id": ["snapshot"]})
 
 
 @pytest.mark.asyncio
@@ -1252,81 +1289,27 @@ async def test_content_hash_lookup_is_fail_closed():
     with pytest.raises(TransportError):
         await s.get_doc_by_content_hash("h", exclude_doc_id="doc-1")
 
+    marker = {
+        "_id": "marker",
+        "_source": {
+            "metadata": {
+                "is_duplicate": True,
+                "duplicate_kind": "content_hash",
+            }
+        },
+    }
+    s.client.create_pit.return_value = {"pit_id": "snapshot"}
+    s.client.search = AsyncMock(
+        side_effect=[
+            {"hits": {"hits": [marker] * s._CONTENT_HASH_PROBE_SIZE}},
+            {"pit_id": "refreshed", "timed_out": True, "hits": {"hits": []}},
+        ]
+    )
+    with pytest.raises(StorageControlPlaneError, match="timed out"):
+        await s.get_doc_by_content_hash("h", exclude_doc_id="doc-1")
+    s.client.delete_pit.assert_awaited_once_with(body={"pit_id": ["refreshed"]})
+
     # A completed query with no hits IS a confirmed absence.
     s = _content_hash_storage()
     s.client.search = AsyncMock(return_value={"hits": {"hits": []}})
     assert await s.get_doc_by_content_hash("h", exclude_doc_id="doc-1") is None
-
-
-@pytest.mark.asyncio
-async def test_content_hash_skips_pointer_rows_over_a_bounded_window():
-    """Second half of ``exclude_doc_id`` (base contract): a row marked
-    ``is_duplicate`` naming the excluded id as its original records that the
-    content belongs to the asking document, so returning it would close an
-    is_duplicate cycle and leave their shared source with no primary.
-
-    OpenSearch applies it to ``_source`` over a bounded ordered window rather
-    than as a term query: ``metadata`` lives under ``dynamic: true`` with no
-    declared mapping for ``original_doc_id``, so a term query on the bare path
-    depends on whatever dynamic mapping produced (a string becomes ``text`` plus
-    a ``.keyword`` subfield) and would silently match nothing — failing OPEN
-    exactly where the pointer has to be excluded. The window must not truncate
-    the search: the third holder below is returned, not swallowed.
-    """
-    s = _content_hash_storage()
-    s.client.search = AsyncMock(
-        return_value={
-            "hits": {
-                "hits": [
-                    {
-                        "_id": "doc-pointer",
-                        "_source": {
-                            "content_hash": "h",
-                            "metadata": {
-                                "is_duplicate": True,
-                                "original_doc_id": "doc-1",
-                            },
-                        },
-                    },
-                    {"_id": "doc-3", "_source": {"content_hash": "h"}},
-                ]
-            }
-        }
-    )
-
-    result = await s.get_doc_by_content_hash("h", exclude_doc_id="doc-1")
-
-    assert result is not None and result[0] == "doc-3"
-    body = s.client.search.call_args.kwargs["body"]
-    assert body["size"] == s._CONTENT_HASH_POINTER_WINDOW
-    assert body["sort"][0] == {"created_at": {"order": "asc", "missing": "_first"}}
-    # Without an id to point AT there is nothing to skip, so one hit still suffices.
-    s.client.search.return_value = {"hits": {"hits": []}}
-    await s.get_doc_by_content_hash("h")
-    assert s.client.search.call_args.kwargs["body"]["size"] == 1
-
-
-@pytest.mark.asyncio
-async def test_a_window_of_nothing_but_pointers_raises_instead_of_reporting_absence():
-    """``None`` means CONFIRMED no other holder and the dedup callers act on it
-    destructively, so a window that cannot answer must raise, not report absence."""
-    s = _content_hash_storage()
-    pointer = {
-        "content_hash": "h",
-        "metadata": {"is_duplicate": True, "original_doc_id": "doc-1"},
-    }
-    s.client.search = AsyncMock(
-        return_value={
-            "hits": {
-                "hits": [
-                    {"_id": f"doc-p{i}", "_source": pointer}
-                    for i in range(
-                        OpenSearchDocStatusStorage._CONTENT_HASH_POINTER_WINDOW
-                    )
-                ]
-            }
-        }
-    )
-
-    with pytest.raises(StorageControlPlaneError, match="bounded window"):
-        await s.get_doc_by_content_hash("h", exclude_doc_id="doc-1")
