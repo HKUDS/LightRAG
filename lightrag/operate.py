@@ -8257,7 +8257,7 @@ async def naive_query(
         # The defaulted value the prompt renders, so a blank response_type
         # shares the default's entries and no longer serves answers cached
         # while the sent prompt carried the raw blank value. A non-blank value
-        # is unchanged, so existing entries keep hitting.
+        # leaves this component unchanged.
         response_type,
         query_param.top_k,
         query_param.chunk_top_k,
@@ -8267,23 +8267,26 @@ async def naive_query(
         # The COMPOSED instructions, so changing the server-side prefix
         # invalidates entries generated under the old one. With no prefix
         # configured this is byte-identical to the previous
-        # `query_param.user_prompt or ""`, so existing entries keep hitting --
-        # which is why _ANSWER_CACHE_POLICY_VERSION does not need a bump.
+        # `query_param.user_prompt or ""`, so this component leaves the key
+        # unchanged -- which is why _ANSWER_CACHE_POLICY_VERSION does not need
+        # a bump.
         # `disable_user_prompt_prefix` is deliberately NOT a separate key
         # component: it only ever acts through this value, and adding it would
         # split the cache between two requests that build identical prompts.
         effective_user_prompt.text,
         query_param.enable_rerank,
         global_config.get("enable_content_headings", False),
-        # Even the default must miss legacy answers: their threshold is unknown.
+        # Unconditional, so even the default misses every naive answer cached
+        # before the key carried it: the threshold that answer was retrieved
+        # under is unknown. Each is regenerated once, on its first lookup.
         "\n<cosine_threshold>\n",
         cosine_threshold,
         # Present only when the rendered-prompt check dropped chunks. Before
         # that check existed the same request sent every chunk, so an answer
         # cached then cites references the rebuilt list no longer has and must
-        # miss. A request that fits builds the same context as before and keeps
-        # hitting, which is why _ANSWER_CACHE_POLICY_VERSION does not need a
-        # bump.
+        # miss. A request that fits builds the same context as before, so its
+        # key carries no marker, which is why _ANSWER_CACHE_POLICY_VERSION does
+        # not need a bump.
         *(("\n<naive_total_budget>\n",) if budget_dropped_chunks else ()),
         *(("\n<system_prompt>\n", system_prompt) if system_prompt else ()),
         *_rerank_cache_key(rerank_applied, global_config, context_content),
