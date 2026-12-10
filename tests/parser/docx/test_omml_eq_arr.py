@@ -22,12 +22,17 @@ def _omath(body: str) -> ET.Element:
     ("body", "expected"),
     [
         # KaTeX, which the WebUI renders formulas with, has no eqnarray*.
-        (f"<m:eqArr>{ROWS}</m:eqArr>", r"\begin{aligned}a=1 \\ b=2\end{aligned}"),
+        pytest.param(
+            f"<m:eqArr>{ROWS}</m:eqArr>",
+            r"\begin{aligned}a=1 \\ b=2\end{aligned}",
+            id="bare-array",
+        ),
         # An opening brace with no closing one around the array becomes cases.
-        (
+        pytest.param(
             '<m:d><m:dPr><m:begChr m:val="{"/><m:endChr m:val=""/></m:dPr>'
             f"<m:e><m:eqArr>{ROWS}</m:eqArr></m:e></m:d>",
             r"\begin{cases} a=1 \\ b=2 \end{cases}",
+            id="brace-to-cases",
         ),
     ],
 )
