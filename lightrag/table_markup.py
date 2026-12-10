@@ -62,6 +62,19 @@ HTML_ROW_PARTS_RE = re.compile(
     r"(?P<wrap></?(?:thead|tbody|tfoot)\b[^>]*>)" r"|(?P<tr><tr\b[^>]*>.*?</tr>)",
     re.DOTALL | re.IGNORECASE,
 )
+
+# ``split_html_rows`` accepts a row whose optional ``</tr>`` is omitted at the
+# end of its parent row group, as HTML permits. The fallback branch only fires
+# when that row-group closer (or the body end) is all that follows, so a
+# ``</tbody>`` that merely appears inside a cell's text still ends the row at
+# its real ``</tr>``. ``HTML_ROW_PARTS_RE`` above stays strict: the rowspan
+# grammar in ``chunker._html_rowspan`` treats an omitted end tag as unsupported.
+HTML_ROW_PARTS_OPTIONAL_END_RE = re.compile(
+    r"(?P<wrap></?(?:thead|tbody|tfoot)\b[^>]*>)"
+    r"|(?P<tr><tr\b[^>]*>(?:.*?</tr>"
+    r"|.*?(?=</(?:thead|tbody|tfoot)\s*>\s*$|\s*$)))",
+    re.DOTALL | re.IGNORECASE,
+)
 HTML_WRAPPER_TAG_RE = re.compile(
     r"<(?P<slash>/?)(?P<name>thead|tbody|tfoot)\b", re.IGNORECASE
 )
@@ -173,7 +186,9 @@ def split_html_rows(body: str) -> list[tuple[str, str]] | None:
     ``wrapper_name`` is ``"thead"`` / ``"tbody"`` / ``"tfoot"`` (lower-
     cased) for rows that sit inside the corresponding wrapper, or ``""``
     for rows outside any of those wrappers.  ``None`` signals "no row
-    found" so the caller falls through to character splitting.
+    found" so the caller falls through to character splitting.  A final row
+    may omit its optional ``</tr>`` before its row-group closer or the body
+    end, as the HTML standard permits.
 
     Whitespace, captions, comments, ``<colgroup>`` and any other text
     outside the recognised row-wrappers is dropped — this is a regex
@@ -183,7 +198,7 @@ def split_html_rows(body: str) -> list[tuple[str, str]] | None:
     """
     rows: list[tuple[str, str]] = []
     current_wrapper = ""
-    for match in HTML_ROW_PARTS_RE.finditer(body or ""):
+    for match in HTML_ROW_PARTS_OPTIONAL_END_RE.finditer(body or ""):
         wrap = match.group("wrap")
         tr = match.group("tr")
         if wrap is not None:

@@ -19,6 +19,7 @@ from lightrag.table_markup import (
     escape_json_table_body,
     extract_table_id,
     parse_table_tag,
+    serialize_html_rows,
     split_html_rows,
 )
 
@@ -188,6 +189,28 @@ def test_split_html_rows_extracts_tr_elements() -> None:
 def test_split_html_rows_no_tr_returns_none() -> None:
     assert split_html_rows("just text, no rows") is None
     assert split_html_rows("") is None
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # The final end tag is omitted at the end of its parent row group.
+        "<tbody><tr><td>A</td></tr><tr><td>B</td></tr>"
+        "<tr><td>Final total: 42</td></tbody>",
+        # The row-group and body-end whitespace may follow the omitted tag.
+        "<tbody><tr><td>A</td></tr><tr><td>B</td></tr>"
+        "<tr><td>Final total: 42</td>\n</tbody>\n",
+        # A bare body has no row-group wrapper to imply where the row ends.
+        "<tr><td>A</td></tr><tr><td>B</td></tr><tr><td>Final total: 42</td>",
+    ],
+    ids=["omitted-last-in-tbody", "omitted-before-newline", "omitted-at-body-end"],
+)
+def test_split_html_rows_keeps_a_row_with_an_omitted_end_tag(body: str) -> None:
+    rows = split_html_rows(body)
+
+    assert rows is not None
+    assert len(rows) == 3
+    assert "Final total: 42" in serialize_html_rows(rows)
 
 
 def test_extract_table_id_variants() -> None:
