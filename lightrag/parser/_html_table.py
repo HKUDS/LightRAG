@@ -24,6 +24,10 @@ from lightrag.utils import logger
 _ASCII_LOWER = str.maketrans(ascii_uppercase, ascii_lowercase)
 
 
+_ROW_GROUP_TAGS = frozenset({"thead", "tbody", "tfoot"})
+_RCDATA_ELEMENTS = ("textarea", "title")
+
+
 @dataclass
 class HTMLTableInfo:
     num_rows: int = 0
@@ -31,28 +35,66 @@ class HTMLTableInfo:
 
 
 class _HTMLTableInfoParser(HTMLParser):
-    """Count ``<tr>`` rows and their (colspan-aware) column widths.
+    """Count ``<tr>`` rows and their width, accounting for ``rowspan``.
 
     Cell and row end tags may be omitted; nested table rows do not contribute
     to the containing table's dimensions.
+
+    A row may declare no cells of its own because every position is already
+    occupied by a ``rowspan`` from a row above. Such a row still counts: the
+    markup declares it, and its width comes from the cells carried into it.
+    A ``<tr>`` with no cells and nothing carried into it is a stray empty row
+    and is ignored, so it cannot inflate the dimensions.
+
+    The contents of a ``<template>`` are inert, not part of the table, so no
+    tag inside one opens, widens or ends a row.
+
+    As in HTML, a ``rowspan`` ends with its row group (``<thead>`` /
+    ``<tbody>`` / ``<tfoot>``) and with its table, however large its value.
 
     Used only to recover ``num_rows`` / ``num_cols`` when the engine did not
     supply them; the ``<thead>`` header itself is preserved verbatim by
     :func:`extract_thead_html`, not reconstructed here.
     """
 
+    # As in ``_TopLevelTheadFinder``: HTMLParser's raw-text list omits the
+    # RCDATA elements, so a literal ``<tbody>`` inside them would end the row.
+    CDATA_CONTENT_ELEMENTS = HTMLParser.CDATA_CONTENT_ELEMENTS + _RCDATA_ELEMENTS
+
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        # ``col_count`` (sum of colspans) for each completed top-level ``<tr>``.
+        # Width (cells owned or carried into it) for each counted top-level
+        # ``<tr>``.
         self.row_col_counts: list[int] = []
         self._table_depth = 0
+        self._template_depth = 0
         self._row_table_depth: int | None = None
         self._row_col_count = 0
+        # Rows opened so far; the open row is the last.
+        self._row_index = 0
+        # Width that cells of earlier rows carry into the next one, and the
+        # width that stops being carried at each row index. Kept as totals:
+        # the cost must grow neither with a ``rowspan`` value nor with the
+        # number of cells that span at once.
+        self._carry_width = 0
+        self._carry_ends: dict[int, int] = {}
+        self._row_carry = 0
+        # ``(rowspan, colspan)`` of the open row's own spanning cells.
+        self._row_spans: list[tuple[int, int]] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag = tag.lower()
+        if tag == "template":
+            self._template_depth += 1
+            return
+        if self._template_depth:
+            return
         if tag == "table":
             self._table_depth += 1
+            return
+        if tag in _ROW_GROUP_TAGS:
+            # The end tag of the previous group may have been omitted.
+            self._end_row_group()
             return
         if tag == "tr":
             if (
@@ -62,31 +104,70 @@ class _HTMLTableInfoParser(HTMLParser):
                 return
             self._finish_row()
             self._row_table_depth = self._table_depth
+            self._row_index += 1
+            self._carry_width -= self._carry_ends.pop(self._row_index, 0)
+            self._row_carry = self._carry_width
             return
         if tag in {"td", "th"} and self._row_table_depth == self._table_depth:
             # HTML permits cell end tags to be omitted before the next cell.
-            self._row_col_count += _cell_span(attrs, "colspan")
+            colspan = _cell_span(attrs, "colspan")
+            self._row_col_count += colspan
+            rowspan = _cell_span(attrs, "rowspan")
+            if rowspan > 1:
+                self._row_spans.append((rowspan, colspan))
 
     def handle_endtag(self, tag: str) -> None:
         tag = tag.lower()
+        if tag == "template":
+            self._template_depth = max(0, self._template_depth - 1)
+            return
+        if self._template_depth:
+            return
         if tag == "table":
             if self._row_table_depth == self._table_depth:
                 self._finish_row()
+            if self._row_table_depth is None:
+                self._drop_spans()
             self._table_depth = max(0, self._table_depth - 1)
-        elif (
-            tag in {"tr", "thead", "tbody", "tfoot"}
-            and self._row_table_depth == self._table_depth
-        ):
+        elif tag in _ROW_GROUP_TAGS:
+            self._end_row_group()
+        elif tag == "tr" and self._row_table_depth == self._table_depth:
             self._finish_row()
 
     def close(self) -> None:
         super().close()
         self._finish_row()
 
+    def _end_row_group(self) -> None:
+        """Close the open row and drop every span: none outlives its group.
+
+        A row group tag of a nested table, met while a row of the containing
+        table is open, ends nothing here.
+        """
+        if self._row_table_depth is None:
+            self._drop_spans()
+        elif self._row_table_depth == self._table_depth:
+            self._finish_row()
+            self._drop_spans()
+
+    def _drop_spans(self) -> None:
+        self._carry_width = 0
+        self._carry_ends.clear()
+
     def _finish_row(self) -> None:
-        if self._row_col_count > 0:
-            self.row_col_counts.append(self._row_col_count)
+        if self._row_table_depth is None:
+            return
+        width = self._row_col_count + self._row_carry
+        if width > 0:
+            self.row_col_counts.append(width)
+        for rowspan, colspan in self._row_spans:
+            # Covers this row and the next ``rowspan - 1``.
+            self._carry_width += colspan
+            end = self._row_index + rowspan
+            self._carry_ends[end] = self._carry_ends.get(end, 0) + colspan
         self._row_col_count = 0
+        self._row_carry = 0
+        self._row_spans = []
         self._row_table_depth = None
 
 
@@ -160,9 +241,6 @@ def extract_thead_html(html: str) -> str | None:
     if not _has_visible_text(thead):
         return None
     return thead
-
-
-_RCDATA_ELEMENTS = ("textarea", "title")
 
 
 class _VisibleTextParser(HTMLParser):
