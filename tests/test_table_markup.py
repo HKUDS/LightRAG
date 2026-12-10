@@ -205,11 +205,6 @@ _CLOSED = "<tr><td>A</td></tr>"
             id="whitespace-and-case",
         ),
         pytest.param(
-            f"{_CLOSED}<tr><td>T</td>\n",
-            [("", _CLOSED), ("", "<tr><td>T</td>")],
-            id="at-body-end",
-        ),
-        pytest.param(
             # Each row keeps the group it sits in; the tags between two rows
             # belong to neither.
             f"<tbody>{_CLOSED}<tr><td>B</td></tbody>\n<tfoot><tr><td>F</td></tfoot>",
@@ -227,7 +222,8 @@ _CLOSED = "<tr><td>A</td></tr>"
             id="no-end-tag-at-all",
         ),
         pytest.param(
-            f"{_CLOSED}<tr><td>B</td><td>half ce",
+            # The body ends inside a cell; its trailing whitespace is not kept.
+            f"{_CLOSED}<tr><td>B</td><td>half ce\n",
             [("", _CLOSED), ("", "<tr><td>B</td><td>half ce")],
             id="markup-cut-short",
         ),
