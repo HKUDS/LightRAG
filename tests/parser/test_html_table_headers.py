@@ -3,31 +3,43 @@
 import pytest
 
 from lightrag.parser._html_table import extract_thead_html
-from lightrag.parser.markdown.extract import table_marker
+from lightrag.parser.markdown.extract import extract_markdown
 from lightrag.parser.markdown.ir_builder import NativeMarkdownIRBuilder
 
 pytestmark = pytest.mark.offline
 
 
-# Tag removal happens before entity decoding; the ordinary header is
+# Character references decode to text, exactly once (``&amp;nbsp;`` renders as
+# the visible text ``&nbsp;``) and by the HTML rules (``&Tab`` without its
+# semicolon is no reference), and a bare ``<`` that opens no tag is text too,
+# so each of these headers is kept; the ordinary header is
 # tests/parser/markdown/test_ir_builder.py::test_html_table_becomes_html_irtable_with_thead_and_dims.
-@pytest.mark.parametrize("text", ["&lt;ID&gt;"])
+@pytest.mark.parametrize("text", ["&lt;ID&gt;", "&amp;", "&amp;nbsp;", "&Tab", "< 5"])
 def test_visible_headers_keep_their_original_markup(text: str) -> None:
     header = f"<thead><tr><th colspan='2'>{text}</th></tr></thead>"
 
     assert extract_thead_html(f"<table>{header}</table>") == header
 
 
-def test_markdown_ir_keeps_the_table_but_not_a_blank_header() -> None:
+@pytest.mark.parametrize(
+    ("cell", "attr"),
+    [
+        pytest.param("&nbsp;", "", id="nbsp-no-attribute"),
+        pytest.param(" ", ' data-rule="1 > 0"', id="space-quoted-gt-in-attribute"),
+        pytest.param("<textarea>&nbsp;</textarea>", "", id="nbsp-in-rcdata-element"),
+    ],
+)
+def test_markdown_ir_keeps_the_table_but_not_a_blank_header(cell, attr) -> None:
     html = (
-        "<table><thead><tr><th>&nbsp;</th></tr></thead>"
+        f"<table><thead><tr><th{attr}>{cell}</th></tr></thead>"
         "<tbody><tr><td>42</td></tr></tbody></table>"
     )
+    extraction = extract_markdown(html, image_resolver=None)
     ir = NativeMarkdownIRBuilder().normalize(
-        [{"content": table_marker("t1")}],
+        extraction.blocks,
         document_name="table.md",
         asset_dir_name="table.blocks.assets",
-        parse_metadata={"md_tables": {"t1": {"kind": "html", "html": html}}},
+        parse_metadata={"md_tables": extraction.tables},
     )
     (table,) = ir.blocks[0].tables
 
@@ -94,6 +106,12 @@ _OMITTED_INNER = (
             "<table><thead><tr><th>H<textarea><table></textarea></th></tr></thead></table>",
             "<thead><tr><th>H<textarea><table></textarea></th></tr></thead>",
             id="table-tag-inside-rcdata-element-is-text",
+        ),
+        pytest.param(
+            "<table><thead><tr><th><textarea><!--</textarea></th><th>Price</th></tr>"
+            "</thead></table>",
+            "<thead><tr><th><textarea><!--</textarea></th><th>Price</th></tr></thead>",
+            id="comment-opener-inside-rcdata-element-hides-no-cell",
         ),
         pytest.param(
             "<table><thead><tr><th>Year</th></tr><tbody><tr><td>2026</td></tr></tbody></table>",
