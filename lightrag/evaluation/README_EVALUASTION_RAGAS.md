@@ -155,8 +155,10 @@ python -m lightrag.evaluation.compare_eval_runs baseline.json candidate.json \
 ```
 
 The command exits `0` when the comparison passes, `1` when a configured
-threshold is violated, and `2` for unreadable or ambiguous inputs. The JSON
+threshold is violated, and `2` for file errors or ambiguous inputs. The JSON
 printed to stdout (and written by `--output`) is the machine-readable summary.
+Use a separate file for `--output`. Passing either input file or a link to one
+as the output returns `2` and preserves both inputs.
 
 The metric decline is rounded to six decimal places before comparing it to
 the threshold; a decline equal to the threshold passes. `--max-new-failures`
