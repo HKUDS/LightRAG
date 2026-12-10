@@ -222,4 +222,4 @@ API 上传时显式传 `parse_engine="myengine"` 则直接固定该引擎(存入
 
 | 引擎 | 安装 | 格式 | 说明 |
 |---|---|---|---|
-| `opendockit` | `pip install "opendockit[lightrag]"`([文档](https://github.com/hyeonsang010716/OpenDocKit/blob/main/docs/integrations.md#lightrag)) | `hwp`、`hwpx`、`doc`、`ppt`、`xls`、`pdf`、`docx`、`pptx`、`xlsx`、`odt`、`ods`、`odp`、`rtf`、`epub`、`html`、`eml`、`csv` | 基于规则的本地转换,输出 Markdown:不使用模型,不调用外部服务,也没有 OCR,因此扫描件会被标记为 FAILED。纯文本引擎(路径 A),共用 `native` 并发池。针对内置本地引擎无法读取的格式的规则:`LIGHTRAG_PARSER="hwp:opendockit,hwpx:opendockit,doc:opendockit,ppt:opendockit,xls:opendockit"` |
+| `opendockit` | `pip install "opendockit[lightrag]"`([文档](https://github.com/hyeonsang010716/OpenDocKit/blob/main/docs/integrations.md#lightrag)) | `hwp`、`hwpx`、`doc`、`ppt`、`xls`、`pdf`、`docx`、`pptx`、`xlsx`、`odt`、`ods`、`odp`、`rtf`、`epub`、`html`、`eml`、`csv` | 基于规则的本地转换,输出 Markdown:不使用模型,不调用外部服务,也没有 OCR,因此扫描件会被标记为 FAILED。纯文本引擎(路径 A),共用 `native` 并发池。针对内置本地引擎无法读取的格式的规则:`LIGHTRAG_PARSER="hwp:opendockit,hwpx:opendockit,doc:opendockit,ppt:opendockit,xls:opendockit,odt:opendockit,epub:opendockit"` |
