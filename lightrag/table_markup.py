@@ -64,7 +64,7 @@ HTML_ROW_PARTS_RE = re.compile(
 )
 
 # Where a tag may start in what follows the last complete row: a ``<tr>``
-# start tag, a row-group tag or a comment. Only the opening is matched here;
+# start tag or a row-group tag, or a comment that hides such tags. Only the opening is matched here;
 # ``_tail_tags`` finds each closing ``>`` with ``str.find``.
 _HTML_TAIL_TAG_OPEN_RE = re.compile(
     r"<(?:(?P<tr>tr)\b|/?(?:thead|tbody|tfoot)\b|(?P<comment>!--))", re.IGNORECASE
@@ -188,9 +188,9 @@ def _tail_tags(body: str, start: int):
     """Yield ``(kind, start, end)`` for each tag of ``body[start:]``, in order.
 
     ``kind`` is ``"tr"`` for a row start tag and ``"wrap"`` for a row-group
-    tag, each ending at the first ``>`` as in ``HTML_ROW_PARTS_RE``, or
-    ``"comment"`` for a whole ``<!-- ... -->``. A comment with no end is
-    text. Linear: a search that finds no closer is never repeated.
+    tag, each ending at the first ``>`` as in ``HTML_ROW_PARTS_RE``. No tag is
+    read inside a whole ``<!-- ... -->``; a comment with no end is text.
+    Linear: a search that finds no closer is never repeated.
     """
     pos = start
     comments_end = True
@@ -201,7 +201,6 @@ def _tail_tags(body: str, start: int):
                 comments_end = False
                 pos = match.end()
                 continue
-            yield "comment", match.start(), end + 3
             pos = end + 3
             continue
         end = body.find(">", match.end())
@@ -223,9 +222,9 @@ def split_html_rows(body: str) -> list[tuple[str, str]] | None:
     A row normally ends at its ``</tr>``.  Rows after the last ``</tr>`` of
     the body (a table whose final end tag is omitted, or whose markup was
     cut short) are kept too, without a ``</tr>`` in ``tr_str``: each runs to
-    the next ``<tr>`` or to the end of the body, less the row-group tags,
-    comments and whitespace it ends with.  Nothing else is cut from such a
-    row, so text after a row-group tag stays in it with that tag.  An end
+    the next ``<tr>`` outside a comment or to the end of the body, less the
+    row-group tags and whitespace it ends with.  Nothing else is cut from
+    such a row, so a comment, or text after a row-group tag, stays in it.  An end
     tag omitted *before* a later ``</tr>`` is not recovered: those rows
     come back as one.
 
@@ -254,8 +253,10 @@ def split_html_rows(body: str) -> list[tuple[str, str]] | None:
     # scan above would have taken it as a complete row.
     current_wrapper = tail_wrapper
     open_row: int | None = None
-    # The tags the open row may end with: where that run starts and ends, and
-    # its row-group tags. Text after the run puts it back inside the row.
+    # The row-group tags the open row may end with: where that run starts and
+    # ends. Text after the run puts it back inside the row. Only such a run
+    # and whitespace are ever cut from a row, so no cut can remove cell text,
+    # however a tag or a comment was misread.
     run_start: int | None = None
     run_end = 0
     run_wraps: list[str] = []
@@ -276,15 +277,13 @@ def split_html_rows(body: str) -> list[tuple[str, str]] | None:
             open_row = start
             run_start = None
         elif open_row is None:
-            if kind == "wrap":
-                current_wrapper = _wrapper_after(current_wrapper, body[start:end])
+            current_wrapper = _wrapper_after(current_wrapper, body[start:end])
         else:
             if run_start is None or body[run_end:start].strip():
                 run_start = start
                 run_wraps = []
             run_end = end
-            if kind == "wrap":
-                run_wraps.append(body[start:end])
+            run_wraps.append(body[start:end])
     if open_row is not None:
         close_row(len(body))
     if not rows:

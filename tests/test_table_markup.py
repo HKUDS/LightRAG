@@ -210,10 +210,9 @@ _CLOSED = "<tr><td>A</td></tr>"
             id="at-body-end",
         ),
         pytest.param(
-            # Each row keeps the group it sits in; the tags and the comment
-            # between two rows belong to neither.
-            f"<tbody>{_CLOSED}<tr><td>B</td></tbody><!-- c -->"
-            "<tfoot><tr><td>F</td></tfoot>",
+            # Each row keeps the group it sits in; the tags between two rows
+            # belong to neither.
+            f"<tbody>{_CLOSED}<tr><td>B</td></tbody>\n<tfoot><tr><td>F</td></tfoot>",
             [
                 ("tbody", _CLOSED),
                 ("tbody", "<tr><td>B</td>"),
@@ -245,10 +244,15 @@ _CLOSED = "<tr><td>A</td></tr>"
             id="group-tag-inside-the-row",
         ),
         pytest.param(
-            # A row start tag ends at the first ``>``, as in a closed row; a
-            # whole comment is skipped, whatever markup it holds.
-            "<tr title='1 < 2'><td>A<!-- <tr><td>old --><tr><td>B<!-- <tr> -->",
-            [("", "<tr title='1 < 2'><td>A"), ("", "<tr><td>B")],
+            # A row start tag ends at the first ``>``, as in a closed row. A
+            # comment starts no row and is never cut: what looks like one may
+            # be an attribute value with cell text after it.
+            "<tbody><tr title='1 < 2'><td>A<!-- <tr><td>old -->"
+            "<tr><td title='<!--'>B</td></tbody><!-- c -->",
+            [
+                ("tbody", "<tr title='1 < 2'><td>A<!-- <tr><td>old -->"),
+                ("tbody", "<tr><td title='<!--'>B</td></tbody><!-- c -->"),
+            ],
             id="angle-bracket-in-tag-and-comment",
         ),
         pytest.param(
