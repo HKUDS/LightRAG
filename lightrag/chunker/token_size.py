@@ -282,6 +282,9 @@ def chunking_by_token_size(
             tokenizer, content, chunk_token_size, chunk_overlap_token_size
         ):
             pieces.append((count, content[start:end], start))
+    # A token window that falls wholly inside a whitespace run is blank too.
+    # Drop it before it takes a chunk_order_index, as for blank segments.
+    pieces = [piece for piece in pieces if piece[1].strip()]
     return [
         _make_chunk(
             tokenizer=tokenizer,

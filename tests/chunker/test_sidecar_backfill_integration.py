@@ -94,10 +94,11 @@ def test_real_overlap_on_stripped_separator_does_not_strand_chunks(
     tmp_path: Path,
 ) -> None:
     # Harder end-to-end case: b1="a", b2="abab", chunk_size=2, overlap=1 ->
-    # ["a", "", "a", "ab", "ba", "ab"]. The token overlap repeatedly lands on the
-    # stripped separator, so consecutive non-empty chunks can share a normalized start
-    # and only the end advances. The empty chunk is skipped; every other tail chunk
-    # must resolve into b2 without raising ChunkBlockMatchError.
+    # ["a", "a", "ab", "ba", "ab"]. The token overlap repeatedly lands on the
+    # stripped separator, so consecutive chunks can share a normalized start and
+    # only the end advances (the window holding only the separator is dropped by
+    # the chunker). Every tail chunk must resolve into b2 without raising
+    # ChunkBlockMatchError.
     blocks_path, merged = _write_blocks(tmp_path, [("b1", "a"), ("b2", "abab")])
     tok = _tokenizer()
 
@@ -108,14 +109,12 @@ def test_real_overlap_on_stripped_separator_does_not_strand_chunks(
         chunk_overlap_token_size=1,
         _emit_source_span=True,
     )
-    assert [c["content"] for c in chunks] == ["a", "", "a", "ab", "ba", "ab"]
+    assert [c["content"] for c in chunks] == ["a", "a", "ab", "ba", "ab"]
 
     backfill_chunk_sidecars(chunks, blocks_path)
 
     assert [r["id"] for r in chunks[0]["sidecar"]["refs"]] == ["b1"]
-    # The empty chunk is skipped (no sidecar); all remaining chunks belong to b2.
-    assert "sidecar" not in chunks[1]
-    for ch in chunks[2:]:
+    for ch in chunks[1:]:
         assert [r["id"] for r in ch["sidecar"]["refs"]] == ["b2"]
 
 
@@ -124,7 +123,7 @@ def test_real_identical_adjacent_blocks_no_cross_block_artifact(
     tmp_path: Path,
 ) -> None:
     # End-to-end: identical adjacent blocks b1="aa", b2="aa", chunk_size=2, overlap=0
-    # -> ["aa", "", "aa"]. Stripping glues them to "aaaa", where "aa" also matches at
+    # -> ["aa", "aa"]. Stripping glues them to "aaaa", where "aa" also matches at
     # offset 1 across the (removed) separator. The final chunk must reference only b2,
     # not spuriously span both blocks.
     blocks_path, merged = _write_blocks(tmp_path, [("b1", "aa"), ("b2", "aa")])
@@ -137,16 +136,15 @@ def test_real_identical_adjacent_blocks_no_cross_block_artifact(
         chunk_overlap_token_size=0,
         _emit_source_span=True,
     )
-    assert [c["content"] for c in chunks] == ["aa", "", "aa"]
+    assert [c["content"] for c in chunks] == ["aa", "aa"]
 
     backfill_chunk_sidecars(chunks, blocks_path)
 
     assert chunks[0]["_source_span"] == {"start": 0, "end": 2}
-    assert chunks[2]["_source_span"] == {"start": 4, "end": 6}
+    assert chunks[1]["_source_span"] == {"start": 4, "end": 6}
 
     assert [r["id"] for r in chunks[0]["sidecar"]["refs"]] == ["b1"]
-    assert "sidecar" not in chunks[1]
-    assert [r["id"] for r in chunks[2]["sidecar"]["refs"]] == ["b2"]
+    assert [r["id"] for r in chunks[1]["sidecar"]["refs"]] == ["b2"]
 
 
 @pytest.mark.offline
