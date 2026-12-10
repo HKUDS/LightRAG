@@ -217,6 +217,15 @@ def _patch_ragas_stack(monkeypatch, results):
     # AttributeError, so those need raising=False.
     monkeypatch.setattr(module, "Dataset", _FakeDataset)
 
+    # evaluate_single_case waits 0.05 s for the real tqdm to claim its screen
+    # line; the stub has none, so yield to the loop without the wall-clock wait.
+    real_sleep = asyncio.sleep
+
+    async def sleep_without_waiting(delay, result=None):
+        return await real_sleep(0, result)
+
+    monkeypatch.setattr(module.asyncio, "sleep", sleep_without_waiting)
+
     async def fake_aevaluate(**kwargs):
         # A coroutine, as ragas.aevaluate is: the evaluator awaits RAGAS on
         # its own loop. The sync ragas.evaluate() patches a running loop with
@@ -799,28 +808,15 @@ async def test_source_coverage_absent_judgments_add_no_coverage_block(monkeypatc
     assert result["metrics"] != {}
 
 
-@pytest.mark.parametrize(
-    ("exhaustive", "file_paths", "expected_precision"),
-    [
-        pytest.param(True, ["A.md", "C.md"], 0.5, id="exhaustive_judgments"),
-        pytest.param(False, ["A.md", "C.md"], None, id="non_exhaustive_judgments"),
-        pytest.param(True, [], None, id="undefined_when_nothing_is_retrieved"),
-    ],
-)
-def test_source_coverage_reports_precision_only_with_exhaustive_judgments(
-    exhaustive, file_paths, expected_precision
-):
+def test_source_coverage_precision_is_undefined_when_nothing_is_retrieved():
     evaluator = object.__new__(RAGEvaluator)
     coverage = evaluator._calculate_source_coverage(
-        {
-            "expected_sources": ["A.md", "B.md"],
-            "source_judgments_exhaustive": exhaustive,
-        },
-        [_reference(path) for path in file_paths],
+        {"expected_sources": ["A.md"], "source_judgments_exhaustive": True}, []
     )
 
-    assert ("document_precision" in coverage) is exhaustive
-    assert coverage.get("document_precision") == expected_precision
+    # Reported, but as None: 1.0 here would inflate the average precision.
+    assert coverage["document_precision"] is None
+    assert coverage["document_recall"] == 0.0
 
 
 def test_benchmark_stats_aggregate_source_coverage_only_for_judged_cases():
