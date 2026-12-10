@@ -509,7 +509,9 @@ async def test_cli_wait_and_history_flags_are_checked_before_sending(argv, match
     assert fake.calls == []
 
 
-async def test_cli_insert_text_stdin_and_multi_file_upload(tmp_path: Path):
+async def test_cli_insert_text_stdin_and_multi_file_upload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     parser = build_parser()
     fake = _RecordingClient()
 
@@ -547,12 +549,28 @@ async def test_cli_insert_text_stdin_and_multi_file_upload(tmp_path: Path):
         await dispatch_command(fake, missing_args)  # type: ignore[arg-type]
     assert fake.calls == []
 
+    multi_args = parser.parse_args(["documents", "upload", str(file_a), str(file_b)])
+    original_open = Path.open
+    denied_paths = []
+
+    def deny_second_file(path, *args, **kwargs):
+        if path == file_b:
+            denied_paths.append(path)
+            raise PermissionError("Permission denied")
+        return original_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", deny_second_file)
+        with pytest.raises(LightRAGValidationError, match=r"Cannot open file .*b\.md"):
+            await dispatch_command(fake, multi_args)  # type: ignore[arg-type]
+    assert denied_paths == [file_b]
+    assert fake.calls == []
+
     single_args = parser.parse_args(["documents", "upload", str(file_a)])
     single_outcome = await dispatch_command(fake, single_args)  # type: ignore[arg-type]
     assert single_outcome.exit_code == 0
     assert single_outcome.payload == {"status": "success", "track_id": "up-a.pdf"}
 
-    multi_args = parser.parse_args(["documents", "upload", str(file_a), str(file_b)])
     multi_outcome = await dispatch_command(fake, multi_args)  # type: ignore[arg-type]
     assert multi_outcome.exit_code == 0
     assert multi_outcome.payload == {
