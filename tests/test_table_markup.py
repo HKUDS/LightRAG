@@ -171,23 +171,109 @@ def test_detect_table_format_sniff_when_attrs_silent() -> None:
     assert detect_table_format("", "plain text rows") is None
 
 
-def test_split_html_rows_extracts_tr_elements() -> None:
-    body = (
-        "<thead><tr><th>h</th></tr></thead>"
-        "<tbody><tr><td>a</td></tr><tr><td>b</td></tr></tbody>"
-    )
-    rows = split_html_rows(body)
-    assert rows is not None
-    assert len(rows) == 3
-    # Each row carries its parent wrapper so the chunk serialiser can
-    # rebuild <thead>/<tbody> instead of dropping them silently.
-    assert [w for w, _ in rows] == ["thead", "tbody", "tbody"]
-    assert all(tr.startswith("<tr") and tr.endswith("</tr>") for _, tr in rows)
-
-
 def test_split_html_rows_no_tr_returns_none() -> None:
     assert split_html_rows("just text, no rows") is None
     assert split_html_rows("") is None
+
+
+_CLOSED = "<tr><td>A</td></tr>"
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        pytest.param(
+            # Each row carries its parent wrapper so the chunk serialiser can
+            # rebuild <thead>/<tbody> instead of dropping them silently.
+            f"<thead><tr><th>h</th></tr></thead><tbody>{_CLOSED}<tr><td>b</td></tr></tbody>",
+            [
+                ("thead", "<tr><th>h</th></tr>"),
+                ("tbody", _CLOSED),
+                ("tbody", "<tr><td>b</td></tr>"),
+            ],
+            id="every-row-closed",
+        ),
+        pytest.param(
+            f"<tbody>{_CLOSED}<tr><td>T</td></tbody>",
+            [("tbody", _CLOSED), ("tbody", "<tr><td>T</td>")],
+            id="before-group-end",
+        ),
+        pytest.param(
+            # Trailing whitespace belongs to neither the row nor the group.
+            f"<TBODY>{_CLOSED}<TR><td>T</td> \n</TBODY >\n",
+            [("tbody", _CLOSED), ("tbody", "<TR><td>T</td>")],
+            id="whitespace-and-case",
+        ),
+        pytest.param(
+            # Each row keeps the group it sits in; the tags between two rows
+            # belong to neither.
+            f"<tbody>{_CLOSED}<tr><td>B</td></tbody>\n<tfoot><tr><td>F</td></tfoot>",
+            [
+                ("tbody", _CLOSED),
+                ("tbody", "<tr><td>B</td>"),
+                ("tfoot", "<tr><td>F</td>"),
+            ],
+            id="one-per-group",
+        ),
+        pytest.param(
+            # A row start ends the row before it, as it does in HTML.
+            "<tbody><tr><td>A<tr><td>B<tr><td>C</tbody>",
+            [("tbody", "<tr><td>A"), ("tbody", "<tr><td>B"), ("tbody", "<tr><td>C")],
+            id="no-end-tag-at-all",
+        ),
+        pytest.param(
+            # The body ends inside a cell; its trailing whitespace is not kept.
+            f"{_CLOSED}<tr><td>B</td><td>half ce\n",
+            [("", _CLOSED), ("", "<tr><td>B</td><td>half ce")],
+            id="markup-cut-short",
+        ),
+        pytest.param(
+            # Only a trailing run of tags is cut: a tag followed by text may
+            # be an attribute value, and the text after it must not be lost.
+            f"<tbody>{_CLOSED}<tr><td title='</tbody>'>T</td></tbody>"
+            "<tfoot><tr><td title='</tfoot>'>U</td>",
+            [
+                ("tbody", _CLOSED),
+                ("tbody", "<tr><td title='</tbody>'>T</td>"),
+                ("tfoot", "<tr><td title='</tfoot>'>U</td>"),
+            ],
+            id="group-tag-inside-the-row",
+        ),
+        pytest.param(
+            # A row start tag ends at the first ``>``, as in a closed row. A
+            # comment starts no row and is never cut: what looks like one may
+            # be an attribute value with cell text after it.
+            "<tbody><tr title='1 < 2'><td>A<!-- <tr><td>old -->"
+            "<tr><td title='<!--'>B</td></tbody><!-- c -->",
+            [
+                ("tbody", "<tr title='1 < 2'><td>A<!-- <tr><td>old -->"),
+                ("tbody", "<tr><td title='<!--'>B</td></tbody><!-- c -->"),
+            ],
+            id="angle-bracket-in-tag-and-comment",
+        ),
+        pytest.param(
+            # Group tags that a comment keeps inside the row still switch
+            # the group for the rows after it.
+            "<thead><tr><th>H</thead><tbody><!-- rows --><tr><td>A<tr><td>B</tbody>",
+            [
+                ("thead", "<tr><th>H</thead><tbody><!-- rows -->"),
+                ("tbody", "<tr><td>A"),
+                ("tbody", "<tr><td>B"),
+            ],
+            id="comment-between-groups",
+        ),
+        pytest.param(
+            # Not recovered: an end tag omitted before a later ``</tr>``.
+            f"<thead><tr><th>H</thead><tbody>{_CLOSED}</tbody>",
+            [("thead", f"<tr><th>H</thead><tbody>{_CLOSED}")],
+            id="omitted-before-a-later-end-tag",
+        ),
+    ],
+)
+def test_split_html_rows_returns_each_row_with_its_wrapper(
+    body: str, expected: list[tuple[str, str]]
+) -> None:
+    assert split_html_rows(body) == expected
 
 
 def test_extract_table_id_variants() -> None:
