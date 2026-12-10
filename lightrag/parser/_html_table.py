@@ -25,6 +25,7 @@ _ASCII_LOWER = str.maketrans(ascii_uppercase, ascii_lowercase)
 
 
 _ROW_GROUP_TAGS = frozenset({"thead", "tbody", "tfoot"})
+_RCDATA_ELEMENTS = ("textarea", "title")
 
 
 @dataclass
@@ -53,6 +54,10 @@ class _HTMLTableInfoParser(HTMLParser):
     :func:`extract_thead_html`, not reconstructed here.
     """
 
+    # As in ``_TopLevelTheadFinder``: HTMLParser's raw-text list omits the
+    # RCDATA elements, so a literal ``<tbody>`` inside them would end the row.
+    CDATA_CONTENT_ELEMENTS = HTMLParser.CDATA_CONTENT_ELEMENTS + _RCDATA_ELEMENTS
+
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         # Width (cells owned or carried into it) for each counted top-level
@@ -61,12 +66,16 @@ class _HTMLTableInfoParser(HTMLParser):
         self._table_depth = 0
         self._row_table_depth: int | None = None
         self._row_col_count = 0
-        # Cells of earlier rows that still reach into later ones, each as
-        # ``[rows still to cover, colspan]``. Kept per cell, never expanded per
-        # row: the cost must not grow with the ``rowspan`` value.
-        self._spans: list[list[int]] = []
+        # Rows opened so far; the open row is the last.
+        self._row_index = 0
+        # Width that cells of earlier rows carry into the next one, and the
+        # width that stops being carried at each row index. Kept as totals:
+        # the cost must grow neither with a ``rowspan`` value nor with the
+        # number of cells that span at once.
+        self._carry_width = 0
+        self._carry_ends: dict[int, int] = {}
         self._row_carry = 0
-        # ``(rows still to cover, colspan)`` of the open row's own cells.
+        # ``(rowspan, colspan)`` of the open row's own spanning cells.
         self._row_spans: list[tuple[int, int]] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -86,10 +95,9 @@ class _HTMLTableInfoParser(HTMLParser):
                 return
             self._finish_row()
             self._row_table_depth = self._table_depth
-            self._row_carry = sum(colspan for _, colspan in self._spans)
-            for span in self._spans:
-                span[0] -= 1
-            self._spans = [span for span in self._spans if span[0] > 0]
+            self._row_index += 1
+            self._carry_width -= self._carry_ends.pop(self._row_index, 0)
+            self._row_carry = self._carry_width
             return
         if tag in {"td", "th"} and self._row_table_depth == self._table_depth:
             # HTML permits cell end tags to be omitted before the next cell.
@@ -97,7 +105,7 @@ class _HTMLTableInfoParser(HTMLParser):
             self._row_col_count += colspan
             rowspan = _cell_span(attrs, "rowspan")
             if rowspan > 1:
-                self._row_spans.append((rowspan - 1, colspan))
+                self._row_spans.append((rowspan, colspan))
 
     def handle_endtag(self, tag: str) -> None:
         tag = tag.lower()
@@ -105,7 +113,7 @@ class _HTMLTableInfoParser(HTMLParser):
             if self._row_table_depth == self._table_depth:
                 self._finish_row()
             if self._row_table_depth is None:
-                self._spans = []
+                self._drop_spans()
             self._table_depth = max(0, self._table_depth - 1)
         elif tag in _ROW_GROUP_TAGS:
             self._end_row_group()
@@ -123,10 +131,14 @@ class _HTMLTableInfoParser(HTMLParser):
         table is open, ends nothing here.
         """
         if self._row_table_depth is None:
-            self._spans = []
+            self._drop_spans()
         elif self._row_table_depth == self._table_depth:
             self._finish_row()
-            self._spans = []
+            self._drop_spans()
+
+    def _drop_spans(self) -> None:
+        self._carry_width = 0
+        self._carry_ends.clear()
 
     def _finish_row(self) -> None:
         if self._row_table_depth is None:
@@ -134,7 +146,11 @@ class _HTMLTableInfoParser(HTMLParser):
         width = self._row_col_count + self._row_carry
         if width > 0:
             self.row_col_counts.append(width)
-        self._spans.extend([rows, colspan] for rows, colspan in self._row_spans)
+        for rowspan, colspan in self._row_spans:
+            # Covers this row and the next ``rowspan - 1``.
+            self._carry_width += colspan
+            end = self._row_index + rowspan
+            self._carry_ends[end] = self._carry_ends.get(end, 0) + colspan
         self._row_col_count = 0
         self._row_carry = 0
         self._row_spans = []
@@ -211,9 +227,6 @@ def extract_thead_html(html: str) -> str | None:
     if not _has_visible_text(thead):
         return None
     return thead
-
-
-_RCDATA_ELEMENTS = ("textarea", "title")
 
 
 class _VisibleTextParser(HTMLParser):

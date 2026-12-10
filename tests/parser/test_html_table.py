@@ -73,8 +73,8 @@ pytestmark = pytest.mark.offline
         # revives no stray empty row.
         (
             '<table><thead><tr><th rowspan="3">H</th></tr></thead>'
-            "<tbody><tr></tr><tr><td>a</td></tr></tbody></table>",
-            (2, 1),
+            "<tbody><tr></tr><tr><td>a</td></tr><tr><td>b</td></tr></tbody></table>",
+            (3, 1),
         ),
         (
             '<table><thead><tr><th rowspan="2">H<tbody><tr><td>a</td></tr></table>',
@@ -90,6 +90,11 @@ pytestmark = pytest.mark.offline
             '<table><tr><td rowspan="2">a</td><td><table><tbody><tr><td>n</td></tr>'
             "</tbody></table></td></tr><tr><td>b</td></tr></table>",
             (2, 2),
+        ),
+        # A row group tag written as text in an RCDATA element ends no row.
+        (
+            "<table><tr><td><textarea><tbody></textarea></td><td>b</td></tr></table>",
+            (1, 2),
         ),
         # The cost must not grow with the rowspan value: expanding it per row
         # would take minutes and gigabytes here instead of failing.
