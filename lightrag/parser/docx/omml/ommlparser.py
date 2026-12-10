@@ -530,6 +530,27 @@ class OMMLParser:
             + f"_{{{subscript}}}^{{{superscript}}}{{{text}}}"
         )
 
+    def _parse_limit(self, root: Element, script: str, stack: str) -> str:
+        # A label written under (m:limLow) or over (m:limUpp) a base: "lim"
+        # with "n→∞" below, an arrow or brace with text on it. Inside m:func
+        # the name is handled by parse_func; elsewhere it reaches this.
+        base = ""
+        label = ""
+        for child in root:
+            if child.tag == qn("m:e"):
+                base = self._normalize_func_name(self.parse(child))
+            if child.tag == qn("m:lim"):
+                label = self.parse(child)
+        if base in ("\\lim", "\\max", "\\min"):
+            return f"{base}\\limits{script}{{{label}}}"
+        return f"\\{stack}{{{label}}}{{{base}}}"
+
+    def parse_lim_low(self, root: Element) -> str:
+        return self._parse_limit(root, "_", "underset")
+
+    def parse_lim_upp(self, root: Element) -> str:
+        return self._parse_limit(root, "^", "overset")
+
     def parse_s_sup(self, root: Element) -> str:
         content = ""
         exp_content = ""
@@ -655,6 +676,8 @@ class OMMLParser:
         qn("m:nary"): parse_nary,
         qn("m:eqArr"): parse_eq_arr,
         qn("m:func"): parse_func,
+        qn("m:limLow"): parse_lim_low,
+        qn("m:limUpp"): parse_lim_upp,
         qn("m:m"): parse_m,
         qn("m:mr"): parse_mr,
     }
