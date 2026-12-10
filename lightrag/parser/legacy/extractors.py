@@ -1,6 +1,6 @@
 """Legacy text extractors (moved from the API layer).
 
-``extract_text`` dispatches on file suffix: binary office/pdf formats use the
+``extract_text`` dispatches on file suffix: office/pdf/notebook formats use the
 dedicated ``_extract_*`` helpers; everything else is decoded as text (UTF-8,
 or UTF-16 / UTF-32 with a byte order mark; see
 :mod:`lightrag.parser.text_decoding`) with the same validation (empty /
@@ -11,6 +11,7 @@ instead of silently yielding an empty document.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from contextlib import ExitStack
 from io import BytesIO
@@ -445,12 +446,95 @@ def _extract_xlsx(file_bytes: bytes) -> str:
     return "\n".join(content_parts)
 
 
-# Suffixes (without dot) routed to dedicated binary extractors.
+def _ipynb_cell_source(cell: object) -> str:
+    """One notebook cell's ``source`` as text; "" when the cell has none.
+
+    nbformat stores a cell source either as a single string or as a list of
+    lines (the split a producer wrote before saving); both normalize to one
+    string here. A missing, empty or non-text source yields "" so the caller
+    skips the cell instead of writing a placeholder for it.
+    """
+    if not isinstance(cell, dict):
+        return ""
+    source = cell.get("source")
+    if isinstance(source, str):
+        return source
+    if isinstance(source, list):
+        return "".join(line for line in source if isinstance(line, str))
+    return ""
+
+
+def _ipynb_code_language(notebook: dict) -> str:
+    """Language to name on code-cell fences, read from the kernelspec.
+
+    Falls back to ``python``: every tool that matters reads a notebook
+    without a usable ``metadata.kernelspec.language`` as Python, and a
+    guessed language only ever mislabels the fence — an unnamed one loses
+    the highlighter's context entirely.
+    """
+    metadata = notebook.get("metadata")
+    if isinstance(metadata, dict):
+        kernelspec = metadata.get("kernelspec")
+        if isinstance(kernelspec, dict):
+            language = kernelspec.get("language")
+            if isinstance(language, str) and language.strip():
+                return language.strip()
+    return "python"
+
+
+def _extract_ipynb(file_bytes: bytes) -> str:
+    """Extract Jupyter notebook content as plain text (suffix ``ipynb``).
+
+    Only the cell SOURCES are kept — that is the text the notebook's author
+    wrote. Markdown and raw cells are emitted verbatim; code cells are wrapped
+    in a fenced code block naming the kernelspec language, so the entity
+    extractor sees the code as code and the prose as prose. Cell OUTPUTS are
+    dropped whole: execution counts, stream prints, displayed results, error
+    tracebacks and base64 image data are run-state noise that repeats or
+    contradicts the sources (a stale output, a traceback of a since-fixed
+    cell), and keeping them would make the same notebook extract differently
+    depending on when it was last run.
+
+    Malformed input (invalid JSON, a non-object root, a missing ``cells``
+    list) raises :class:`LegacyExtractionError` so the document fails at the
+    parse stage. A notebook whose cells all carry no source extracts to ""
+    and the caller's empty-text guard fails it, like any other empty file.
+    """
+    try:
+        notebook = json.loads(file_bytes)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise LegacyExtractionError(f"invalid Jupyter notebook JSON: {exc}") from exc
+
+    if not isinstance(notebook, dict):
+        raise LegacyExtractionError(
+            "Jupyter notebook must be a JSON object at the top level"
+        )
+
+    cells = notebook.get("cells")
+    if not isinstance(cells, list):
+        raise LegacyExtractionError("Jupyter notebook has no 'cells' list")
+
+    language = _ipynb_code_language(notebook)
+    parts: list[str] = []
+    for cell in cells:
+        source = _ipynb_cell_source(cell)
+        if not source:
+            continue
+        if isinstance(cell, dict) and cell.get("cell_type") == "code":
+            parts.append(f"```{language}\n{source}\n```")
+        else:
+            parts.append(source)
+    return "\n\n".join(parts)
+
+
+# Suffixes (without dot) routed to a dedicated extractor instead of the
+# plain-text decoder.
 _BINARY_EXTRACTORS = {
     "pdf": _extract_pdf_pypdf,
     "docx": _extract_docx,
     "pptx": _extract_pptx,
     "xlsx": _extract_xlsx,
+    "ipynb": _extract_ipynb,
 }
 
 # OPC/OOXML formats — all ZIP archives, all parsed locally by a library that

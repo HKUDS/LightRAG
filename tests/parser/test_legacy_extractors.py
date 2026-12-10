@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from io import BytesIO
 from zipfile import ZIP_DEFLATED, ZipFile
 from xml.etree import ElementTree as ET
@@ -16,7 +17,7 @@ from pptx import Presentation
 from pptx.enum.shapes import MSO_CONNECTOR
 from pptx.util import Inches
 
-from lightrag.parser.legacy.extractors import extract_text
+from lightrag.parser.legacy.extractors import LegacyExtractionError, extract_text
 
 
 _NS_URI = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -923,3 +924,165 @@ def test_extract_text_pdf_rejects_wrong_password():
 
     with pytest.raises(Exception, match="no password provided"):
         extract_text(file_bytes, "pdf")
+
+
+def _notebook_bytes(cells: list, *, metadata: dict | None = None) -> bytes:
+    """Serialize a minimal nbformat-4 notebook document around ``cells``."""
+    notebook = {
+        "cells": cells,
+        "metadata": metadata if metadata is not None else {},
+        "nbformat": 4,
+        "nbformat_minor": 5,
+    }
+    return json.dumps(notebook).encode("utf-8")
+
+
+@pytest.mark.offline
+def test_extract_text_ipynb_formats_cell_sources():
+    # Markdown and raw cells are emitted verbatim; the code cell is fenced
+    # with its language; cells are separated by blank lines. Exact equality
+    # also pins that the execution_count key contributes nothing.
+    file_bytes = _notebook_bytes(
+        [
+            {"cell_type": "markdown", "metadata": {}, "source": "# Study notes"},
+            {
+                "cell_type": "code",
+                "execution_count": 3,
+                "metadata": {},
+                "source": "fit = train(model)",
+            },
+            {"cell_type": "raw", "metadata": {}, "source": "draft remark"},
+        ]
+    )
+
+    assert extract_text(file_bytes, "ipynb") == (
+        "# Study notes\n\n```python\nfit = train(model)\n```\n\ndraft remark"
+    )
+
+
+@pytest.mark.offline
+def test_extract_text_ipynb_drops_cell_outputs():
+    # Outputs are run-state noise: stream prints, execute_result text and
+    # base64 image data, and error tracebacks must all stay out of the text,
+    # so a notebook extracts the same regardless of when it was last run.
+    file_bytes = _notebook_bytes(
+        [
+            {
+                "cell_type": "code",
+                "execution_count": 7,
+                "metadata": {},
+                "source": "print(summary)",
+                "outputs": [
+                    {
+                        "output_type": "stream",
+                        "name": "stdout",
+                        "text": ["STREAM-ONLY-TOKEN\n"],
+                    },
+                    {
+                        "output_type": "execute_result",
+                        "execution_count": 7,
+                        "metadata": {},
+                        "data": {
+                            "text/plain": ["RESULT-ONLY-TOKEN"],
+                            "image/png": "aW1hZ2Utb25seS10b2tlbg==",
+                        },
+                    },
+                    {
+                        "output_type": "error",
+                        "ename": "KeyError",
+                        "evalue": "'TRACE-ONLY-TOKEN'",
+                        "traceback": ["Traceback", "TRACE-ONLY-TOKEN"],
+                    },
+                ],
+            }
+        ]
+    )
+
+    assert extract_text(file_bytes, "ipynb") == "```python\nprint(summary)\n```"
+
+
+@pytest.mark.offline
+def test_extract_text_ipynb_joins_list_sources():
+    # nbformat stores a cell source either as one string or as a list of
+    # lines; both forms must extract to the same cell text.
+    file_bytes = _notebook_bytes(
+        [
+            {
+                "cell_type": "code",
+                "execution_count": None,
+                "metadata": {},
+                "source": ["x = 1\n", "y = 2"],
+            }
+        ]
+    )
+
+    assert extract_text(file_bytes, "ipynb") == "```python\nx = 1\ny = 2\n```"
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    "metadata,expected_fence",
+    [
+        pytest.param(
+            {"kernelspec": {"name": "julia-1.10", "language": "julia"}},
+            "```julia",
+            id="kernelspec-language",
+        ),
+        pytest.param({}, "```python", id="no-kernelspec-defaults-to-python"),
+        pytest.param(
+            {"kernelspec": {"name": "x", "language": "   "}},
+            "```python",
+            id="blank-language-defaults-to-python",
+        ),
+    ],
+)
+def test_extract_text_ipynb_fence_language(metadata, expected_fence):
+    file_bytes = _notebook_bytes(
+        [{"cell_type": "code", "metadata": {}, "source": "pass", "outputs": []}],
+        metadata=metadata,
+    )
+
+    assert extract_text(file_bytes, "ipynb") == f"{expected_fence}\npass\n```"
+
+
+@pytest.mark.offline
+def test_extract_text_ipynb_skips_cells_without_source():
+    # Empty, missing and non-dict cells contribute nothing; the remaining
+    # source still extracts (so this is not just the empty-text guard).
+    file_bytes = _notebook_bytes(
+        [
+            {"cell_type": "code", "metadata": {}, "source": "", "outputs": []},
+            {"cell_type": "markdown", "metadata": {}},
+            {"cell_type": "code", "metadata": {}, "source": [""]},
+            "not-a-dict",
+            {"cell_type": "code", "metadata": {}, "source": "keep = True"},
+        ]
+    )
+
+    assert extract_text(file_bytes, "ipynb") == "```python\nkeep = True\n```"
+
+
+@pytest.mark.offline
+def test_extract_text_ipynb_without_any_source_extracts_nothing():
+    # The parser-level "no usable text" guard (test_legacy_parser.py) turns
+    # this into a failed document; the extractor itself returns "".
+    file_bytes = _notebook_bytes(
+        [{"cell_type": "code", "metadata": {}, "source": "", "outputs": []}]
+    )
+
+    assert extract_text(file_bytes, "ipynb") == ""
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    "file_bytes,match",
+    [
+        pytest.param(b"{not json", "invalid Jupyter notebook JSON", id="invalid-json"),
+        pytest.param(b"[1, 2, 3]", "JSON object", id="non-object-root"),
+        pytest.param(b'{"metadata": {}}', "no 'cells' list", id="missing-cells"),
+        pytest.param(b'{"cells": {"a": 1}}', "no 'cells' list", id="cells-not-a-list"),
+    ],
+)
+def test_extract_text_ipynb_rejects_malformed(file_bytes, match):
+    with pytest.raises(LegacyExtractionError, match=match):
+        extract_text(file_bytes, "ipynb")
