@@ -8092,6 +8092,8 @@ async def naive_query(
 
     if progress_callback:
         await progress_callback(QueryProgress.RETRIEVING_CHUNKS)
+    # Storage kwargs can override the top-level threshold.
+    cosine_threshold = chunks_vdb.cosine_better_than_threshold
     chunks = await _get_vector_context(query, chunks_vdb, query_param, None)
 
     if chunks is None or len(chunks) == 0:
@@ -8273,6 +8275,9 @@ async def naive_query(
         effective_user_prompt.text,
         query_param.enable_rerank,
         global_config.get("enable_content_headings", False),
+        # Even the default must miss legacy answers: their threshold is unknown.
+        "\n<cosine_threshold>\n",
+        cosine_threshold,
         # Present only when the rendered-prompt check dropped chunks. Before
         # that check existed the same request sent every chunk, so an answer
         # cached then cites references the rebuilt list no longer has and must
@@ -8319,6 +8324,7 @@ async def naive_query(
             queryparam_dict = {
                 "answer_cache_version": _ANSWER_CACHE_POLICY_VERSION,
                 "corpus_version": corpus_version,
+                "cosine_better_than_threshold": cosine_threshold,
                 "mode": query_param.mode,
                 "response_type": query_param.response_type,
                 "top_k": query_param.top_k,

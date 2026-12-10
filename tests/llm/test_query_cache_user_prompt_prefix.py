@@ -8,8 +8,8 @@ being served answers written under the old one.
 The key component was changed in place -- ``query_param.user_prompt or ""``
 became the COMPOSED text -- rather than appended as a new component. That is
 what keeps ``_ANSWER_CACHE_POLICY_VERSION`` at v2: with no prefix configured
-the composed text is byte-identical to the old value, so every entry written
-before this feature existed still hits. These tests pin both halves.
+the composed text is byte-identical to the old value, so an entry with
+compatible retrieval settings still hits. These tests pin both halves.
 
 ``disable_user_prompt_prefix`` is deliberately NOT a key component of its own:
 it acts only through the composed text, so a disabled request with a prefix
@@ -55,7 +55,7 @@ class _FakeKVStorage:
 
 
 class _FakeChunksVDB:
-    cosine_better_than_threshold = 0.0
+    cosine_better_than_threshold = 0.2
 
     async def query(self, *_args, **_kwargs):
         return [
@@ -109,6 +109,7 @@ def _preprefix_answer_cache_key(
     *,
     keywords: tuple[str, str] | None = None,
     kg_total_budget: bool = True,
+    naive_threshold: float | None = 0.2,
 ) -> str:
     """Frozen snapshot of the answer-cache key as composed BEFORE this feature.
 
@@ -141,6 +142,9 @@ def _preprefix_answer_cache_key(
     token is what a workspace that has never moved uses, and the test config
     has no configuration storage, so this snapshot carries the same empty
     component the production code uses here.
+
+    Naive keys now carry the store's cosine threshold. Pass None for a
+    legacy key, or the fixture's threshold to isolate prefix or budget.
     """
     args = [
         "query-answer-cache-v2",
@@ -172,6 +176,8 @@ def _preprefix_answer_cache_key(
         )
         if kg_total_budget:
             args.append("\n<kg_total_budget>\n")
+    elif naive_threshold is not None:
+        args.extend(["\n<cosine_threshold>\n", naive_threshold])
     args.extend(
         [
             "\n<corpus_version>\n",
@@ -410,11 +416,22 @@ async def test_disabled_prefix_is_kept_out_and_shares_the_unprefixed_entry(
 @pytest.mark.offline
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "runner,param,keywords",
-    [(_run_naive, _naive_param, None), (_run_kg, _kg_param, ("", "Tesla"))],
+    "runner,param,keywords,stored_threshold,expected_answer,expected_calls",
+    [
+        (_run_naive, _naive_param, None, None, "answer-1", 1),
+        (_run_naive, _naive_param, None, 0.2, "PRE-PREFIX-ANSWER", 0),
+        (_run_kg, _kg_param, ("", "Tesla"), None, "PRE-PREFIX-ANSWER", 0),
+    ],
+    ids=["naive-legacy", "naive-matching-threshold", "kg"],
 )
-async def test_entry_written_before_the_prefix_feature_still_hits(
-    runner, param, keywords, stub_query_context
+async def test_unprefixed_answer_cache_compatibility(
+    runner,
+    param,
+    keywords,
+    stored_threshold,
+    expected_answer,
+    expected_calls,
+    stub_query_context,
 ):
     cache = _FakeKVStorage()
     model = _RecordingModel()
@@ -423,14 +440,19 @@ async def test_entry_written_before_the_prefix_feature_still_hits(
     # warm entries keep hitting.
     p = param(user_prompt=USER_PROMPT, response_type="  Bullet Points  ")
 
-    cache._store[_preprefix_answer_cache_key(p, cfg, keywords=keywords)] = {
+    # Even at the default threshold, the old naive row could have been
+    # generated at a different setting. KG entries still use their old key.
+    key = _preprefix_answer_cache_key(
+        p, cfg, keywords=keywords, naive_threshold=stored_threshold
+    )
+    cache._store[key] = {
         "return": "PRE-PREFIX-ANSWER",
         "create_time": 1,
     }
 
     result = await runner(p, cfg, cache)
-    assert result.content == "PRE-PREFIX-ANSWER"
-    assert model.calls == 0
+    assert result.content == expected_answer
+    assert model.calls == expected_calls
 
 
 @pytest.mark.offline
@@ -440,8 +462,7 @@ async def test_kg_entry_written_before_the_total_budget_cap_misses(
 ):
     """A KG answer cached before max_total_tokens capped the graph context was
     written from a context the same request may no longer build, so it must not
-    be served. (The naive case above still hits: a naive request that fits
-    builds the same context as before.)
+    be served.
     """
     cache = _FakeKVStorage()
     model = _RecordingModel()
@@ -464,9 +485,8 @@ async def test_naive_entry_written_before_the_rendered_budget_check_misses():
     """A naive answer cached before max_total_tokens was checked against the
     rendered prompt was written from every chunk the chunk limit admitted. When
     that check now drops a chunk, the reference list is rebuilt, so the old
-    entry's citations no longer match it and it must not be served. (A request
-    that drops nothing builds the same context as before and still hits: the
-    naive case of the pre-prefix test above.)
+    entry's citations no longer match it and it must not be served. Include
+    the current threshold in the seeded key to isolate the budget check.
     """
     cache = _FakeKVStorage()
     model = _RecordingModel()

@@ -53,10 +53,12 @@ def query_setup(monkeypatch):
         "min_rerank_score": 0.5,
         "rerank_model_func": reranker,
     }
+    rows = {}
     cache = SimpleNamespace(
+        rows=rows,
         global_config={"enable_llm_cache": True},
-        get_by_id=AsyncMock(return_value=None),
-        upsert=AsyncMock(),
+        get_by_id=AsyncMock(side_effect=rows.get),
+        upsert=AsyncMock(side_effect=rows.update),
     )
     rag = SimpleNamespace(
         _build_global_config=lambda: config,
@@ -177,7 +179,7 @@ async def test_retained_chunks_still_generate_answers(query_setup, mode):
 async def test_cached_answer_matches_reranked_evidence(query_setup, mode):
     # test_retained_chunks_still_generate_answers covers a fresh answer.
     # Repeated queries here exercise cache hits against the current references.
-    rag, search, model, cache, reranker = query_setup
+    rag, search, model, _, reranker = query_setup
     second = {
         "id": "chunk-2",
         "chunk_id": "chunk-2",
@@ -187,9 +189,6 @@ async def test_cached_answer_matches_reranked_evidence(query_setup, mode):
     search["vector_chunks"].append(second)
     search["chunk_tracking"]["chunk-2"] = {"source": "C", "frequency": 1, "order": 2}
     rag.chunks_vdb.query.return_value = search["vector_chunks"]
-    rows = {}
-    cache.get_by_id.side_effect = rows.get
-    cache.upsert.side_effect = rows.update
     model.side_effect = ["Original finding [1].", "Different finding [1]."]
 
     for order, first_source, answer in [
@@ -209,3 +208,38 @@ async def test_cached_answer_matches_reranked_evidence(query_setup, mode):
         assert result["llm_response"]["content"] == answer
 
     assert model.await_count == 2
+
+
+async def test_naive_cached_answer_matches_cosine_threshold(query_setup):
+    rag, _, model, cache, _ = query_setup
+    first = rag.chunks_vdb.query.return_value[0]
+    second = {"id": "chunk-2", "content": "Other evidence.", "file_path": "second.md"}
+
+    def search(*args, **kwargs):
+        if rag.chunks_vdb.cosine_better_than_threshold > 0.6:
+            return [first]
+        return [first, second]
+
+    def answer(query, *, system_prompt, **kwargs):
+        return ", ".join(
+            path for path in ("source.md", "second.md") if path in system_prompt
+        )
+
+    rag.chunks_vdb.query.side_effect = search
+    model.side_effect = answer
+    for threshold, paths, calls in [
+        (0.2, ["source.md", "second.md"], 1),
+        (0.9, ["source.md"], 2),
+        (0.9, ["source.md"], 2),
+        (0.2, ["source.md", "second.md"], 2),
+    ]:
+        rag.chunks_vdb.cosine_better_than_threshold = threshold
+        result = await _query(rag, "naive", enable_rerank=False)
+        assert [ref["file_path"] for ref in result["data"]["references"]] == paths
+        assert result["llm_response"]["content"] == ", ".join(paths)
+        assert model.await_count == calls
+
+    thresholds = sorted(
+        row["queryparam"]["cosine_better_than_threshold"] for row in cache.rows.values()
+    )
+    assert thresholds == [0.2, 0.9]
