@@ -10,10 +10,11 @@ pytestmark = pytest.mark.offline
 
 
 # Character references decode to text, exactly once (``&amp;nbsp;`` renders as
-# the visible text ``&nbsp;``), and a bare ``<`` that opens no tag is text too,
+# the visible text ``&nbsp;``) and by the HTML rules (``&Tab`` without its
+# semicolon is no reference), and a bare ``<`` that opens no tag is text too,
 # so each of these headers is kept; the ordinary header is
 # tests/parser/markdown/test_ir_builder.py::test_html_table_becomes_html_irtable_with_thead_and_dims.
-@pytest.mark.parametrize("text", ["&lt;ID&gt;", "&amp;", "&#38;", "&amp;nbsp;", "< 5"])
+@pytest.mark.parametrize("text", ["&lt;ID&gt;", "&amp;", "&amp;nbsp;", "&Tab", "< 5"])
 def test_visible_headers_keep_their_original_markup(text: str) -> None:
     header = f"<thead><tr><th colspan='2'>{text}</th></tr></thead>"
 

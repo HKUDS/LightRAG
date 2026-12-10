@@ -152,33 +152,33 @@ def extract_thead_html(html: str) -> str | None:
     return thead
 
 
-class _VisibleTextParser(HTMLParser):
-    """Collect the text of a fragment with its character references intact.
+_RCDATA_ELEMENTS = ("textarea", "title")
 
-    References are left undecoded here and decoded once by the caller:
-    HTMLParser never decodes them inside a raw-text element, so decoding in
-    the parser would treat ``<textarea>&nbsp;</textarea>`` as visible text.
+
+class _VisibleTextParser(HTMLParser):
+    """Collect rendered text, resolving character references.
+
+    HTMLParser resolves the references of ordinary text but never those of a
+    raw-text element, so the text of an RCDATA element is resolved here.
     """
 
     # As in ``_TopLevelTheadFinder``: without the RCDATA elements a literal
     # ``<!--`` inside them would open a comment and swallow the cells after it.
-    CDATA_CONTENT_ELEMENTS = HTMLParser.CDATA_CONTENT_ELEMENTS + (
-        "textarea",
-        "title",
-    )
+    CDATA_CONTENT_ELEMENTS = HTMLParser.CDATA_CONTENT_ELEMENTS + _RCDATA_ELEMENTS
 
     def __init__(self) -> None:
-        super().__init__(convert_charrefs=False)
+        super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
+        self._in_rcdata = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._in_rcdata = tag in _RCDATA_ELEMENTS
+
+    def handle_endtag(self, tag: str) -> None:
+        self._in_rcdata = False
 
     def handle_data(self, data: str) -> None:
-        self.parts.append(data)
-
-    def handle_entityref(self, name: str) -> None:
-        self.parts.append(f"&{name};")
-
-    def handle_charref(self, name: str) -> None:
-        self.parts.append(f"&#{name};")
+        self.parts.append(unescape(data) if self._in_rcdata else data)
 
 
 def _has_visible_text(markup: str) -> bool:
@@ -189,7 +189,7 @@ def _has_visible_text(markup: str) -> bool:
     except Exception as exc:  # pragma: no cover - HTMLParser is forgiving.
         logger.debug("[html_table] failed to read header text: %s", exc)
         return False
-    return bool(unescape("".join(parser.parts)).strip())
+    return bool("".join(parser.parts).strip())
 
 
 class _TheadScanDone(Exception):
