@@ -310,7 +310,7 @@ native 直接解析 OOXML，能识别以下结构并写入对应 sidecar（sidec
 | 元素 | 抽取行为 | 落盘 |
 | --- | --- | --- |
 | 标题层级 | Heading 1–9（`pPr/outlineLvl` 或样式继承链推断），供 `P` 分块策略按标题切分 | `blocks.jsonl` |
-| 段落 | 含超链接文本、列表自动编号；修订追踪只保留最终文本（去掉删除部分） | `blocks.jsonl` |
+| 段落 | 含超链接文本、列表自动编号；修订追踪只保留最终文本（去掉删除部分）；加了拼音指南（ruby，如拼音、日文振假名）的文字只保留文字本身，不保留标在上方的注音 | `blocks.jsonl` |
 | 表格 | 2D 结构，自动展开合并单元格（colspan/rowspan）、提取跨页重复表头 | `tables.json` |
 | 图片 / drawing | 嵌入图片导出到资源目录，正文留占位符 | `drawings.json` + `<base>.blocks.assets/` |
 | 公式 | OMML → LaTeX，区分块级与行内 | `equations.json` |

@@ -67,6 +67,15 @@ _SKIP_REVISION_SUBTREES = frozenset(
     )
 )
 
+#: The reading Word prints in small type above a word with a phonetic guide
+#: (``w:ruby``). ``parse_document.extract_text_from_run`` reads only the word
+#: (``w:rubyBase``), so both scans below skip the reading and reach the word's
+#: runs by ordinary descent. Measured, the reading's size and characters would
+#: count toward the paragraph's: a 16pt word under a 5pt reading read as 5pt.
+#: The descent reaches the word after the text of the run holding the ruby;
+#: Word and LibreOffice give every ruby a run of its own, with no other text.
+_RUBY_READING = _w("rt")
+
 M_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
 
 #: OMML equation roots. Read ONLY by :func:`leading_nontext_content` — never
@@ -408,7 +417,8 @@ def _run_visible_text(run) -> str:
     characters ``parse_document.extract_text_from_run`` emits for the same
     elements: the soft-break heading split partitions THAT text at its first
     ``"\\n"``, and :func:`first_line_size_half_points` must clip these runs at
-    the same break.
+    the same break. A ``w:ruby`` child adds nothing here: the walk reaches the
+    runs of its word by descending, and skips its reading (``_RUBY_READING``).
 
     Counts only source OOXML text — numbering labels, ``<sup>`` wrappers and
     placeholder tokens the extractor synthesizes never appear here
@@ -521,7 +531,8 @@ def _visible_first_line(para_element) -> tuple[bool, str]:
     - ``_SKIP_REVISION_SUBTREES`` (``w:del`` / ``w:moveFrom`` / comment markers)
       are skipped whole. Content the author deleted is not on the page, so it can
       neither supply padding nor mask the real leading content. A content
-      control still showing its placeholder is skipped the same way.
+      control still showing its placeholder is skipped the same way, and so is
+      the reading of a phonetic guide (``_RUBY_READING``).
     - a drawing / picture / OLE object / OMML equation reached before the first
       visible character sets the flag (see :func:`leading_pad_em`);
     - ``w:t`` text, ``w:tab`` / ``w:ptab`` and ``w:noBreakHyphen`` build the
@@ -543,7 +554,11 @@ def _visible_first_line(para_element) -> tuple[bool, str]:
     def visit(node) -> None:
         nonlocal nontext_leads, line_done
         tag = node.tag
-        if tag in _SKIP_REVISION_SUBTREES or is_hidden_inline_control(node):
+        if (
+            tag in _SKIP_REVISION_SUBTREES
+            or tag == _RUBY_READING
+            or is_hidden_inline_control(node)
+        ):
             return
         if tag in _PRUNE_SUBTREE_TAGS or tag in _OMML_TAGS:
             if not _has_visible_char("".join(parts)):
@@ -757,7 +772,11 @@ def extract_paragraph_physical_features(
         nonlocal has_page_break_run, has_leading_page_break_run
         nonlocal has_nonleading_page_break_run, text_seen
         tag = node.tag
-        if tag in _PRUNE_SUBTREE_TAGS or is_hidden_inline_control(node):
+        if (
+            tag in _PRUNE_SUBTREE_TAGS
+            or tag == _RUBY_READING
+            or is_hidden_inline_control(node)
+        ):
             return
         if tag == _w("r"):
             # Skip the paragraph-mark rPr context: w:pPr/w:rPr is not a run.
