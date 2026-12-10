@@ -288,14 +288,18 @@ def test_disjoint_case_sets_are_rejected_even_when_mismatch_is_allowed(tmp_path)
 
 
 @pytest.mark.parametrize(
-    ("candidate_input", "expected_exit"),
+    ("candidate_input", "output_alias", "expected_exit"),
     [
-        pytest.param(0.69, 1, id="threshold-violation"),
-        pytest.param(None, 2, id="missing-input"),
-        pytest.param(b"\xff\xfe not utf-8", 2, id="undecodable-input"),
+        pytest.param(0.69, None, 1, id="threshold-violation"),
+        pytest.param(None, None, 2, id="missing-input"),
+        pytest.param(b"\xff\xfe not utf-8", None, 2, id="undecodable-input"),
+        pytest.param(0.8, "baseline", 2, id="output-is-baseline"),
+        pytest.param(0.8, "candidate-hardlink", 2, id="output-links-to-candidate"),
     ],
 )
-def test_cli_exit_code_and_summary(tmp_path, capsys, candidate_input, expected_exit):
+def test_cli_exit_code_and_summary(
+    tmp_path, capsys, candidate_input, output_alias, expected_exit
+):
     baseline = write_run(tmp_path, "baseline", [record("A", context_recall=0.8)])
     candidate = tmp_path / "candidate.json"
     if isinstance(candidate_input, bytes):
@@ -305,6 +309,14 @@ def test_cli_exit_code_and_summary(tmp_path, capsys, candidate_input, expected_e
             tmp_path, "candidate", [record("A", context_recall=candidate_input)]
         )
     output = tmp_path / "comparison.json"
+    if output_alias == "baseline":
+        output = baseline
+    elif output_alias == "candidate-hardlink":
+        output.hardlink_to(candidate)
+
+    if output_alias is not None:
+        baseline_bytes = baseline.read_bytes()
+        candidate_bytes = candidate.read_bytes()
 
     exit_code = module.compare_eval_runs_cli(
         [
@@ -319,7 +331,12 @@ def test_cli_exit_code_and_summary(tmp_path, capsys, candidate_input, expected_e
 
     captured = capsys.readouterr()
     assert exit_code == expected_exit
-    if expected_exit == 2:
+    if output_alias is not None:
+        assert "output path points to an evaluation input file" in captured.err
+        assert captured.out == ""
+        assert baseline.read_bytes() == baseline_bytes
+        assert candidate.read_bytes() == candidate_bytes
+    elif expected_exit == 2:
         assert "cannot read evaluation results" in captured.err
         assert not output.exists()
         assert captured.out == ""
