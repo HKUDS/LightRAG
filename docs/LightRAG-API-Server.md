@@ -1066,7 +1066,7 @@ Each storage type offers multiple implementations. By default, LightRAG Server u
 |---|---|
 | KV_STORAGE | `JsonKVStorage`, `RedisKVStorage`, `PGKVStorage`, `MongoKVStorage`, `OpenSearchKVStorage` |
 | VECTOR_STORAGE | `NanoVectorDBStorage`, `MilvusVectorDBStorage`, `PGVectorStorage`, `FaissVectorDBStorage`, `QdrantVectorDBStorage`, `MongoVectorDBStorage`, `OpenSearchVectorDBStorage` |
-| GRAPH_STORAGE | `NetworkXStorage`, `Neo4JStorage`, `PGTableGraphStorage`, `PGGraphStorage`, `MongoGraphStorage`, `MemgraphStorage`, `OpenSearchGraphStorage` |
+| GRAPH_STORAGE | `NetworkXStorage`, `Neo4JStorage`, `PGTableGraphStorage`, `PGGraphStorage`, `MongoGraphStorage`, `MemgraphStorage`, `OpenSearchGraphStorage`, `HydraDBGraphStorage` |
 | DOC_STATUS_STORAGE | `JsonDocStatusStorage`, `RedisDocStatusStorage`, `PGDocStatusStorage`, `MongoDocStatusStorage`, `OpenSearchDocStatusStorage` |
 
 > **Deprecated:** `RedisKVStorage`, `RedisDocStatusStorage` and `PGGraphStorage` are deprecated and will be removed in a future release. They still work, but startup logs a warning and the server splash screen marks them. Migrate to `PGKVStorage` / `PGDocStatusStorage` / `PGTableGraphStorage` (PostgreSQL). For the graph, see *Graph Migration Between Graph Storage Backends* below.
@@ -1111,6 +1111,7 @@ The environment variables required at startup for each storage implementation ar
 | `MilvusVectorDBStorage` | `MILVUS_URI`, `MILVUS_DB_NAME` |
 | `QdrantVectorDBStorage` | `QDRANT_URL` (`QDRANT_API_KEY` is optional) |
 | `MemgraphStorage` | `MEMGRAPH_URI` |
+| `HydraDBGraphStorage` (experimental) | `HYDRADB_URL` (`HYDRADB_AUTH_TOKEN`, `HYDRADB_NAMESPACE`, `HYDRADB_GRAPH_ID` and `HYDRADB_CELL_ID` are optional; see [design/HydraDBGraphStorage.md](./design/HydraDBGraphStorage.md)) |
 | `OpenSearchKVStorage` / `OpenSearchVectorDBStorage` / `OpenSearchGraphStorage` / `OpenSearchDocStatusStorage` | `OPENSEARCH_HOSTS` |
 
 By default the PostgreSQL storages create and migrate their tables at startup, so the configured role needs DDL privileges. For a schema provisioned by an administrator and a runtime role limited to `SELECT`, `INSERT`, `UPDATE` and `DELETE`, set `POSTGRES_AUTO_MIGRATE=false` (not supported by `PGGraphStorage`); provisioning, upgrades and startup refusals are described in [PostgreSQLNoDDL.md](./PostgreSQLNoDDL.md).

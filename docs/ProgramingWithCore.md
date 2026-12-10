@@ -1068,6 +1068,7 @@ Neo4JStorage             Neo4J
 PGGraphStorage           PostgreSQL with AGE plugin (deprecated)
 PGTableGraphStorage      PostgreSQL, plain tables (no AGE, no extensions)
 MemgraphStorage          Memgraph
+HydraDBGraphStorage      HydraDB (experimental)
 OpenSearchGraphStorage   OpenSearch (deprecated, removed in 2.0)
 ```
 
@@ -1294,6 +1295,27 @@ async def initialize_rag():
 ```
 
 **One vertex per `entity_id`.** As with Neo4j above, LightRAG creates a uniqueness constraint on `entity_id` for the workspace label at startup (`CREATE CONSTRAINT ON (n:<label>) ASSERT n.entity_id IS UNIQUE`), next to the index it already created. A workspace that already holds several vertices with one `entity_id` **refuses to start** (`GraphEntityIdNotUniqueError`) and is left as it was; the query shown for Neo4j lists them, and the way out is the same. Without the constraint, two writers adding one new entity at the same moment could each create it.
+
+#### Using HydraDB for Storage
+
+HydraDB is a graph database that keeps its durable state in an object store. `HydraDBGraphStorage` is an experimental graph backend that uses HydraDB's HTTP query API and needs no extra package. Entity names are mapped to numeric HydraDB vertex ids by a deterministic hash, with collisions detected rather than overwritten. The mapping, the supported operations and the limitations are described in [docs/design/HydraDBGraphStorage.md](./design/HydraDBGraphStorage.md).
+
+```bash
+export HYDRADB_URL="http://localhost:8443"
+export HYDRADB_AUTH_TOKEN="your-token"
+export HYDRADB_NAMESPACE="default"
+```
+
+```python
+async def initialize_rag():
+    rag = LightRAG(
+        working_dir=WORKING_DIR,
+        llm_model_func=gpt_4o_mini_complete,
+        graph_storage="HydraDBGraphStorage",
+    )
+    await rag.initialize_storages()
+    return rag
+```
 
 #### Using Milvus for Vector Storage
 
