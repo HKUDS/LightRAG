@@ -176,8 +176,10 @@ def create_mcp_server(
         name="lightrag_pipeline",
         title="Get Indexing Pipeline Status",
         description=(
-            "Return the indexing pipeline state. Pass a positive history "
-            "count for trailing messages, or full=true for the raw response."
+            "Return the indexing pipeline state (busy flags, batch progress). "
+            "Pass a positive history count for the last N history messages "
+            "(0 or omitted leaves them out, a negative count is rejected), "
+            "or full=true for the raw response."
         ),
         annotations=read_only,
     )
