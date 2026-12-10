@@ -123,9 +123,14 @@ def tokenize(text: str) -> list[str]:
 
 def load_cases(dataset_path: Path) -> list[dict[str, Any]]:
     payload = json.loads(dataset_path.read_text(encoding="utf-8"))
-    cases = payload.get("test_cases")
+    cases = payload.get("test_cases") if isinstance(payload, dict) else None
     if not isinstance(cases, list):
         raise ValueError(f"{dataset_path} must contain a test_cases list")
+    for case_index, case in enumerate(cases, start=1):
+        if not isinstance(case, dict):
+            raise ValueError(
+                f"{dataset_path}: test case {case_index} must be an object"
+            )
     return cases
 
 
@@ -164,7 +169,8 @@ def load_oracle(oracle_path: Path) -> dict[str, list[str]]:
             )
         if question in oracle:
             raise ValueError(
-                f"Duplicate oracle question at entry {entry_index}: {question!r}"
+                f"{oracle_path}: oracle entry {entry_index} repeats question "
+                f"{question!r}"
             )
         oracle[question] = expected
     return oracle

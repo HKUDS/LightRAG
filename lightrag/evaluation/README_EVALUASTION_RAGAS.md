@@ -77,7 +77,8 @@ The oracle JSON object contains an `oracle` array. Each entry requires a non-bla
 `question` string and a non-empty `expected_documents` array of non-blank document
 names. List all relevant documents for the same question in one entry. Questions
 must be unique after trimming leading and trailing whitespace. Invalid or duplicate
-entries are reported with their one-based position. A malformed oracle exits with
+entries are reported with their one-based position. The dataset JSON object
+contains a `test_cases` array of objects. A malformed oracle or dataset exits with
 code `2` before the check prints retrieval scores.
 
 **Basic usage (uses defaults):**
