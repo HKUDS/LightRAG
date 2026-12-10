@@ -12,7 +12,6 @@ Leaf module with no parser-layer imports — safe for any engine to import.
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from html import unescape
 from html.parser import HTMLParser
@@ -160,7 +159,9 @@ def extract_thead_html(html: str) -> str | None:
     ``<thead>`` or the ``<thead>`` carries no visible text (a blank spacer row,
     which would otherwise emit empty ``<th>`` headers). A ``<thead>`` of a
     nested table is never the outer table's header, nor does its
-    ``</thead>`` end it.
+    ``</thead>`` end it. As the HTML standard permits, a ``</thead>`` omitted
+    immediately before a sibling ``<tbody>`` / ``<tfoot>`` is implied; the
+    returned fragment then gets its closing tag restored.
     """
     stripped = (html or "").strip()
     finder = _TopLevelTheadFinder()
@@ -175,14 +176,64 @@ def extract_thead_html(html: str) -> str | None:
     if finder.start is None or finder.end is None:
         return None
     start = _pos_to_index(stripped, finder.start)
-    close_gt = stripped.find(">", _pos_to_index(stripped, finder.end))
-    if close_gt < 0:
-        return None
-    thead = stripped[start : close_gt + 1]
+    end = _pos_to_index(stripped, finder.end)
+    if finder.end_implied:
+        # The HTML standard lets a ``<thead>`` omit its end tag when a
+        # sibling ``<tbody>`` / ``<tfoot>`` immediately follows. ``end``
+        # is that sibling's start, so the header ends just before it; the
+        # closing tag is restored to keep the stored fragment well formed.
+        thead = stripped[start:end].rstrip() + "</thead>"
+    else:
+        close_gt = stripped.find(">", end)
+        if close_gt < 0:
+            return None
+        thead = stripped[start : close_gt + 1]
     # Blank check: drop a header whose cells hold no non-whitespace text.
-    if not unescape(re.sub(r"<[^>]+>", "", thead)).strip():
+    # Use the tokenizer rather than a ``<[^>]+>`` regex so a quoted ``>`` in an
+    # attribute does not end the tag early and leak attribute text.
+    if not _has_visible_text(thead):
         return None
     return thead
+
+
+_RCDATA_ELEMENTS = ("textarea", "title")
+
+
+class _VisibleTextParser(HTMLParser):
+    """Collect rendered text, resolving character references.
+
+    HTMLParser resolves the references of ordinary text but never those of a
+    raw-text element, so the text of an RCDATA element is resolved here.
+    """
+
+    # As in ``_TopLevelTheadFinder``: without the RCDATA elements a literal
+    # ``<!--`` inside them would open a comment and swallow the cells after it.
+    CDATA_CONTENT_ELEMENTS = HTMLParser.CDATA_CONTENT_ELEMENTS + _RCDATA_ELEMENTS
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self._in_rcdata = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._in_rcdata = tag in _RCDATA_ELEMENTS
+
+    def handle_endtag(self, tag: str) -> None:
+        self._in_rcdata = False
+
+    def handle_data(self, data: str) -> None:
+        self.parts.append(unescape(data) if self._in_rcdata else data)
+
+
+def _has_visible_text(markup: str) -> bool:
+    parser = _VisibleTextParser()
+    try:
+        parser.feed(markup)
+        parser.close()
+    except Exception as exc:  # pragma: no cover - HTMLParser is forgiving.
+        logger.debug("[html_table] failed to read header text: %s", exc)
+        return False
+    return bool("".join(parser.parts).strip())
 
 
 class _TheadScanDone(Exception):
@@ -196,7 +247,9 @@ class _TopLevelTheadFinder(HTMLParser):
     the standard library, as in the markdown extractor's
     ``_HTMLTableBoundaryFinder``; this class only tracks ``<table>`` depth.
     The top level is the depth of the first table or table-section tag, so an
-    unwrapped fragment (``<thead>…`` with no ``<table>``) works too.
+    unwrapped fragment (``<thead>…`` with no ``<table>``) works too. The
+    contents of a ``<template>`` are inert, not part of the table, so no tag
+    inside one starts or ends anything.
     """
 
     # As in ``_HTMLTableBoundaryFinder``: HTMLParser's raw-text list omits the
@@ -210,12 +263,20 @@ class _TopLevelTheadFinder(HTMLParser):
         super().__init__(convert_charrefs=False)
         self._depth = 0
         self._top_depth: int | None = None
+        self._template_depth = 0
         # ``getpos()`` (line, column) of the ``<thead`` / ``</thead`` tokens.
         self.start: tuple[int, int] | None = None
         self.end: tuple[int, int] | None = None
+        # True when ``end`` is the start of the sibling that implies the
+        # ``</thead>`` (no literal closing tag was present).
+        self.end_implied = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag == "table":
+        if tag == "template":
+            self._template_depth += 1
+        elif self._template_depth:
+            return
+        elif tag == "table":
             if self._top_depth is None:
                 self._top_depth = self._depth + 1
             self._depth += 1
@@ -224,9 +285,23 @@ class _TopLevelTheadFinder(HTMLParser):
                 self._top_depth = self._depth
             if tag == "thead" and self.start is None and self._at_top():
                 self.start = self.getpos()
+            elif (
+                tag in {"tbody", "tfoot"}
+                and self.start is not None
+                and self.end is None
+                and self._at_top()
+            ):
+                # A thead end tag may be omitted before a sibling tbody/tfoot.
+                self.end = self.getpos()
+                self.end_implied = True
+                raise _TheadScanDone
 
     def handle_endtag(self, tag: str) -> None:
-        if tag == "table":
+        if tag == "template":
+            self._template_depth = max(0, self._template_depth - 1)
+        elif self._template_depth:
+            return
+        elif tag == "table":
             self._depth = max(0, self._depth - 1)
             if (
                 self.start is not None

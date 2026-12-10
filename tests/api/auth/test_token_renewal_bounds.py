@@ -308,10 +308,32 @@ class TestConfiguredAccountsRespectTheSameBound:
 
         assert set(handler.accounts) == {"admin", "alice"}
 
-    def test_malformed_entry_still_reports_the_original_error(self, monkeypatch):
-        """The pre-existing format check keeps priority over the new one."""
-        with pytest.raises(ValueError, match="user:password pairs"):
-            _handler_with_accounts(monkeypatch, "no-colon-here")
+    @pytest.mark.parametrize(
+        ("accounts", "secret", "positions"),
+        [
+            pytest.param("no-colon-here", "no-colon-here", "[1]", id="no-colon"),
+            pytest.param(
+                "admin:Sup3r,S3cret-tail,bob:pw", "S3cret-tail", "[2]", id="comma"
+            ),
+            pytest.param("alice:pw,:hunter2-pw", "hunter2-pw", "[2]", id="no-user"),
+            pytest.param("alice:,bob:pw, carol-pw", "carol-pw", "[1, 3]", id="several"),
+        ],
+    )
+    def test_malformed_entry_is_reported_by_position_only(
+        self, monkeypatch, caplog, lightrag_caplog, accounts, secret, positions
+    ):
+        """The format check keeps its error and priority, and logs no entry text.
+
+        A malformed entry is often password material: the tail of a password
+        containing a comma, an entry without a username, a missing colon.
+        """
+        with caplog.at_level(logging.ERROR, logger="lightrag"):
+            with pytest.raises(ValueError, match="user:password pairs"):
+                _handler_with_accounts(monkeypatch, accounts)
+
+        logged = "\n".join(record.getMessage() for record in caplog.records)
+        assert secret not in logged
+        assert f"position(s) {positions}" in logged
 
 
 @pytest.mark.offline

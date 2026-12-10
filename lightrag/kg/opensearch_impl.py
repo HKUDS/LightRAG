@@ -2304,11 +2304,11 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
     # source-conflict listing/repair APIs — never materialize the whole set.
     _CONFLICT_SAMPLE_CAP: ClassVar[int] = 32
 
-    # How many of the earliest content_hash holders one dedup lookup may read
-    # while skipping duplicate markers that point at the excluded document (see
-    # ``get_doc_by_content_hash``). Every hit past the first is a pointer row, so
-    # this bounds a pathological chain rather than a normal lookup.
-    _CONTENT_HASH_POINTER_WINDOW: ClassVar[int] = 8
+    # ``get_doc_by_content_hash`` with an excluded id: how many of the earliest
+    # holders the first live search reads, and the page size of the
+    # point-in-time scan that follows when all of them are skipped rows.
+    _CONTENT_HASH_PROBE_SIZE: ClassVar[int] = 8
+    _CONTENT_HASH_PAGE_SIZE: ClassVar[int] = 256
 
     # Fields the lightweight scheduling projection needs from ``_source`` —
     # never ``chunks_list`` (see ``get_docs_by_ids``).
@@ -3221,24 +3221,13 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
         Uses the content_hash keyword mapping created by
         ``_create_index_if_not_exists`` / ``_ensure_content_hash_mapping``.
         Empty values short-circuit so legacy rows without the field cannot
-        accidentally match via type coercion. ``exclude_doc_id`` adds a
-        ``must_not`` ids clause so the duplicate check excludes the doc being
-        processed in-query (see base contract), still served by the keyword
-        term.
-
-        Its second half — dropping a row that merely POINTS at that id
-        (``is_duplicate`` naming it as ``original_doc_id``) — is applied to
-        ``_source`` over a bounded ordered window instead of as a term query.
-        ``metadata`` is under ``dynamic: true`` with no declared mapping for
-        ``original_doc_id``, so its field type is whatever dynamic mapping made
-        it (a string becomes ``text`` plus a ``.keyword`` subfield): a term
-        query on the bare path would silently match nothing, which fails OPEN
-        exactly where the pointer must be excluded. ``_source`` carries the
-        value whatever the mapping says. The window keeps the read bounded and
-        the search intact — the first surviving hit is still the earliest holder
-        — and a window filled entirely with pointers to the same document
-        RAISES rather than reporting "no holder", since ``None`` here drives
-        destructive action.
+        accidentally match via type coercion. Read duplicate metadata from
+        ``_source``, never through a term query: its string fields are
+        dynamically mapped (``text`` plus ``.keyword``), so a term on the bare
+        path can match nothing and fail open. Page through matching hits in a
+        single point-in-time view if the initial probe contains only markers
+        and cannot establish absence
+        (``docs/design/ContentHashHolderSelection.md``).
 
         Fail-closed, three-state (the distinction the dedup callers need):
         a match → the row; a completed query with no hits → ``None`` (CONFIRMED
@@ -3260,6 +3249,7 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
                 f"not ready; cannot confirm whether content_hash "
                 f"'{content_hash}' has another holder"
             )
+        pit_id = None
         try:
             if exclude_doc_id is not None:
                 query: dict[str, Any] = {
@@ -3276,29 +3266,45 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
                     {"created_at": {"order": "asc", "missing": "_first"}},
                     {"__mirrored_id": {"order": "asc"}},
                 ],
-                # One hit is enough unless pointer rows have to be skipped; the
-                # window is only wider when there is an id to point AT.
-                "size": (
-                    self._CONTENT_HASH_POINTER_WINDOW
-                    if exclude_doc_id is not None
-                    else 1
-                ),
+                "size": self._CONTENT_HASH_PROBE_SIZE
+                if exclude_doc_id is not None
+                else 1,
             }
-            response = await self.client.search(index=self._index_name, body=body)
-            hits = response["hits"]["hits"]
-            if not hits:
-                return None
-            for hit in hits:
-                doc = hit["_source"]
-                if self._row_points_at_as_duplicate(doc, exclude_doc_id):
-                    continue
-                return hit["_id"], doc
-            raise StorageControlPlaneError(
-                f"[{self.workspace}] every one of the {len(hits)} earliest "
-                f"holders of content_hash '{content_hash}' is a duplicate marker "
-                f"pointing at {exclude_doc_id}; cannot confirm whether a further "
-                f"holder exists beyond the bounded window"
-            )
+            while True:
+                response = await self.client.search(
+                    index=None if pit_id else self._index_name,
+                    body=body,
+                    allow_partial_search_results=False,
+                )
+                if pit_id:
+                    pit_id = response.get("pit_id", pit_id)
+                if response.get("timed_out"):
+                    raise StorageControlPlaneError(
+                        f"[{self.workspace}] search for content_hash "
+                        f"'{content_hash}' timed out; cannot confirm whether it "
+                        f"has another holder"
+                    )
+                hits = response["hits"]["hits"]
+                for hit in hits:
+                    if not self._skip_hash_marker(hit["_source"], exclude_doc_id):
+                        return hit["_id"], hit["_source"]
+                if len(hits) < body["size"]:
+                    return None
+                if pit_id is None:
+                    # Restart at the beginning of the snapshot. A holder may
+                    # have acquired this hash before the live probe's cursor.
+                    pit = await self.client.create_pit(
+                        index=self._index_name,
+                        params={
+                            "keep_alive": "1m",
+                            "allow_partial_pit_creation": "false",
+                        },
+                    )
+                    pit_id = pit["pit_id"]
+                    body = {**body, "size": self._CONTENT_HASH_PAGE_SIZE}
+                else:
+                    body = {**body, "search_after": hits[-1]["sort"]}
+                body["pit"] = {"id": pit_id, "keep_alive": "1m"}
         except OpenSearchException as e:
             if _is_missing_index_error(e):
                 self._mark_index_missing()
@@ -3309,6 +3315,14 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
                 ) from e
             logger.error(f"[{self.workspace}] Error getting doc by content_hash: {e}")
             raise
+        finally:
+            if pit_id:
+                try:
+                    await self.client.delete_pit(body={"pit_id": [pit_id]})
+                except OpenSearchException as e:
+                    logger.warning(
+                        f"[{self.workspace}] Could not close content hash PIT: {e}"
+                    )
 
     # ------------------------------------------------------------------
     # Memory-bounding scheduling API (Phase 1)

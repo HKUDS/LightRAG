@@ -25,16 +25,19 @@ def test_suffix_capabilities_lookup():
         {"docx", "md", "textpack"}
     )
     assert registry.suffix_capabilities("unknown-engine") == frozenset()
+    # ODF and EPUB are ZIP containers the legacy engine has no extractor for:
+    # advertising them only turned every upload into a UTF-8 decode failure.
+    assert {"odt", "epub"}.isdisjoint(registry.suffix_capabilities("legacy"))
 
 
 def test_docling_additional_suffixes_are_routable():
     env = os.environ.copy()
     env["DOCLING_ENDPOINT"] = "http://docling.test"
-    env["DOCLING_ADDITIONAL_SUFFIXES"] = "doc, .PPT, csv"
+    env["DOCLING_ADDITIONAL_SUFFIXES"] = "doc, .PPT, csv, odt, epub"
     code = (
         "from lightrag.parser import registry; "
         "from lightrag.parser.routing import validate_parser_routing_config; "
-        "expected = {'doc', 'ppt', 'csv'}; "
+        "expected = {'doc', 'ppt', 'csv', 'odt', 'epub'}; "
         "assert expected <= registry.suffix_capabilities('docling'); "
         "assert expected <= registry.available_engine_suffixes(); "
         "[validate_parser_routing_config(f'{suffix}:docling') "
