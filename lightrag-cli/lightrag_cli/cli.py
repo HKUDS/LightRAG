@@ -698,12 +698,16 @@ async def dispatch_command(
     raise LightRAGValidationError(f"Unsupported command: {cmd}")
 
 
-def _read_stdin_text(stream: TextIO) -> str:
+def _read_stdin_text(stream: TextIO | None) -> str:
     """Read piped text as UTF-8, whatever the locale's stdin encoding.
 
     A leading BOM is dropped. Invalid UTF-8 is rejected before anything is
     sent rather than indexed as mojibake.
     """
+    if stream is None:
+        raise LightRAGValidationError(
+            "stdin is unavailable for documents insert-text -"
+        )
     raw = getattr(stream, "buffer", None)
     if raw is None:  # an in-memory text stream: already decoded
         return stream.read()

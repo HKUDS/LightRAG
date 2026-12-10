@@ -535,6 +535,13 @@ async def test_cli_insert_text_stdin_and_multi_file_upload(
         await dispatch_command(fake, stdin_args, stdin=bad_stdin)  # type: ignore[arg-type]
     assert fake.calls == []
 
+    # Python leaves sys.stdin unset when the invoking shell closes fd 0.
+    with monkeypatch.context() as stdin_context:
+        stdin_context.setattr("sys.stdin", None)
+        with pytest.raises(LightRAGValidationError, match="stdin is unavailable"):
+            await dispatch_command(fake, stdin_args)  # type: ignore[arg-type]
+    assert fake.calls == []
+
     file_a = tmp_path / "a.pdf"
     file_b = tmp_path / "b.md"
     file_a.write_bytes(b"alpha")
