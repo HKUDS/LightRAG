@@ -95,7 +95,8 @@ def _validate_base_url(url: str) -> str:
         raise LightRAGConfigError(
             "base_url must not embed credentials; pass api_key instead"
         )
-    if parsed.query or parsed.fragment:
+    # urlparse does not distinguish empty components from absent ones.
+    if "?" in cleaned or "#" in cleaned:
         raise LightRAGConfigError(
             "base_url must not include a query string or fragment"
         )

@@ -138,6 +138,9 @@ asyncio.run(main())
 
 CLI flags override environment variables.
 
+The base URL can include a path prefix. Omit query and fragment delimiters
+(`?` and `#`), even when the component is empty.
+
 | CLI Flag | Environment Variable | Default | Description |
 |---|---|---|---|
 | `--url` | `LIGHTRAG_URL` | `http://127.0.0.1:9621` | Base URL of `lightrag-server` (supports `API_PREFIX`) |
