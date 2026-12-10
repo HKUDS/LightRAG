@@ -129,6 +129,21 @@ def test_html_table_becomes_html_irtable_with_thead_and_dims(html, thead):
     assert (table.num_rows, table.num_cols) == (2, 2)
 
 
+def test_html_table_with_omitted_thead_end_keeps_header_and_body():
+    html = (
+        "<table><thead><tr><th>Year</th></tr>"
+        "<tbody><tr><td>2026</td></tr></tbody></table>"
+    )
+    ir = _normalize(
+        [{"content": table_marker("t1")}],
+        {"md_tables": {"t1": {"kind": "html", "html": html}}},
+    )
+    (table,) = ir.blocks[0].tables
+    assert table.table_header == "<thead><tr><th>Year</th></tr></thead>"
+    assert table.body_override and "<td>2026</td>" in table.body_override
+    assert (table.num_rows, table.num_cols) == (2, 1)
+
+
 def test_equation_is_block_level():
     blocks = [
         {

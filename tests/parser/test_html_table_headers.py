@@ -89,6 +89,16 @@ _INNER = "<table><thead><tr><th>Inner</th></tr></thead></table>"
             "<thead><tr><th>H<textarea><table></textarea></th></tr></thead>",
             id="table-tag-inside-rcdata-element-is-text",
         ),
+        pytest.param(
+            "<table><thead><tr><th>Year</th></tr><tbody><tr><td>2026</td></tr></tbody></table>",
+            "<thead><tr><th>Year</th></tr></thead>",
+            id="thead-end-tag-omitted-before-tbody",
+        ),
+        pytest.param(
+            "<table><thead><tr><th>Year</th></tr>\n<tfoot><tr><td>n</td></tr></tfoot></table>",
+            "<thead><tr><th>Year</th></tr></thead>",
+            id="thead-end-tag-omitted-before-tfoot",
+        ),
     ],
 )
 def test_extract_thead_returns_only_the_top_level_header(html, expected) -> None:
