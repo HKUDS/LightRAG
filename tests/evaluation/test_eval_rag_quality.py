@@ -20,6 +20,7 @@ def test_load_test_dataset_reads_utf8_with_ascii_default(tmp_path, monkeypatch):
     expected = [
         {
             "question": "LightRAG 如何处理知识图谱？ 🌍",
+            "ground_truth": " 使用检索增强生成。",
             "case_id": "case-007",
             "expected_sources": [],
         }
@@ -45,30 +46,42 @@ def test_load_test_dataset_reads_utf8_with_ascii_default(tmp_path, monkeypatch):
     assert evaluator._load_test_dataset() == expected
 
 
+_VALID_DATASET_CASE = {
+    "question": "What is LightRAG?",
+    "ground_truth": "A RAG framework",
+}
+
+
 @pytest.mark.parametrize(
     ("dataset", "message"),
     [
+        pytest.param([], "expected a JSON object at the root", id="array_at_root"),
         pytest.param({"test_cases": []}, "has no test cases", id="empty_list"),
         pytest.param(
             {"testcases": [{"question": "q"}]}, "has no test cases", id="misspelled_key"
         ),
         pytest.param(
-            {"test_cases": [{"case_id": 1}]},
+            {"test_cases": [{**_VALID_DATASET_CASE, "case_id": 1}]},
             "test case 1 has an empty or non-string case_id",
             id="integer_case_id",
         ),
         pytest.param(
-            {"test_cases": [{"case_id": " "}]},
+            {"test_cases": [{**_VALID_DATASET_CASE, "case_id": " "}]},
             "test case 1 has an empty or non-string case_id",
             id="blank_case_id",
         ),
         pytest.param(
-            {"test_cases": [{"case_id": "a"}, {"case_id": None}]},
+            {
+                "test_cases": [
+                    {**_VALID_DATASET_CASE, "case_id": "a"},
+                    {**_VALID_DATASET_CASE, "case_id": None},
+                ]
+            },
             "mixes case_id and non-case_id test cases",
             id="mixed_case_ids",
         ),
         pytest.param(
-            {"test_cases": [{"case_id": "a"}, {"case_id": "a"}]},
+            {"test_cases": [{**_VALID_DATASET_CASE, "case_id": "a"}] * 2},
             "test case 2 has duplicate case_id",
             id="duplicate_case_id",
         ),
@@ -83,39 +96,59 @@ def test_load_test_dataset_reads_utf8_with_ascii_default(tmp_path, monkeypatch):
             id="test_case_not_an_object",
         ),
         pytest.param(
+            {"test_cases": [{"ground_truth": "An answer"}]},
+            "test case 1 must provide a non-blank string for 'question'",
+            id="missing_question",
+        ),
+        pytest.param(
             {
                 "test_cases": [
-                    {"case_id": "a"},
-                    {"case_id": "b", "expected_sources": "A.md"},
+                    {**_VALID_DATASET_CASE, "case_id": "a"},
+                    {
+                        **_VALID_DATASET_CASE,
+                        "case_id": "b",
+                        "expected_sources": "A.md",
+                    },
                 ]
             },
             "test case 2 expected_sources must be a list of non-empty strings",
             id="source_judgments_string",
         ),
         pytest.param(
-            {"test_cases": [{"expected_sources": None}]},
+            {"test_cases": [{**_VALID_DATASET_CASE, "expected_sources": None}]},
             "test case 1 expected_sources must be a list of non-empty strings",
             id="source_judgments_null",
         ),
         pytest.param(
-            {"test_cases": [{"expected_sources": [1, None]}]},
+            {"test_cases": [{**_VALID_DATASET_CASE, "expected_sources": [1, None]}]},
             "test case 1 expected_sources must be a list of non-empty strings",
             id="source_key_not_a_string",
         ),
         pytest.param(
-            {"test_cases": [{"expected_sources": ["A.md", ""]}]},
+            {"test_cases": [{**_VALID_DATASET_CASE, "expected_sources": ["A.md", ""]}]},
             "test case 1 expected_sources must be a list of non-empty strings",
             id="source_key_empty",
         ),
         pytest.param(
-            {"test_cases": [{"expected_sources": [" "]}]},
+            {"test_cases": [{**_VALID_DATASET_CASE, "expected_sources": [" "]}]},
             "test case 1 expected_sources must be a list of non-empty strings",
             id="source_key_blank",
         ),
         pytest.param(
             {
                 "test_cases": [
+                    _VALID_DATASET_CASE,
+                    {"question": "A second question?", "ground_truth": "  "},
+                ]
+            },
+            "test case 2 must provide a non-blank string for 'ground_truth'",
+            id="blank_ground_truth_in_second_case",
+        ),
+        pytest.param(
+            {
+                "test_cases": [
                     {
+                        **_VALID_DATASET_CASE,
                         "expected_sources": ["A.md"],
                         "source_judgments_exhaustive": "false",
                     }

@@ -353,6 +353,10 @@ EVAL_LLM_TIMEOUT=180     # 3-minute timeout per request
 
 `sample_dataset.json` contains 3 generic questions about LightRAG. Replace with questions matching YOUR indexed documents.
 
+Each test case needs a non-blank string for both `question` and `ground_truth`.
+The evaluator checks the whole dataset before sending any queries and identifies
+the invalid case by its position in the list.
+
 **Custom Test Cases:**
 
 ```json

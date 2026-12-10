@@ -347,12 +347,21 @@ class RAGEvaluator:
         logger.info("  • Results Directory:    %s", self.results_dir.name)
 
     def _load_test_dataset(self) -> List[Dict[str, Any]]:
-        """Load test cases and validate comparison IDs and source judgments."""
+        """Load test cases, validating them before any evaluation request.
+
+        Rejects a case without a usable ``question`` or ``ground_truth``, case
+        IDs that would make comparison ambiguous, and malformed source judgments.
+        """
         if not self.test_dataset_path.exists():
             raise FileNotFoundError(f"Test dataset not found: {self.test_dataset_path}")
 
         with open(self.test_dataset_path, encoding="utf-8") as f:
             data = json.load(f)
+
+        if not isinstance(data, dict):
+            raise ValueError(
+                f"{self.test_dataset_path}: expected a JSON object at the root"
+            )
 
         test_cases = data.get("test_cases")
         if not isinstance(test_cases, list) or not test_cases:
@@ -370,6 +379,13 @@ class RAGEvaluator:
                 raise ValueError(
                     f"{self.test_dataset_path}: test case {index} is not an object"
                 )
+            for field in ("question", "ground_truth"):
+                value = test_case.get(field)
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError(
+                        f"{self.test_dataset_path}: test case {index} must provide "
+                        f"a non-blank string for {field!r}"
+                    )
             if "expected_sources" in test_case:
                 sources = test_case["expected_sources"]
                 if not isinstance(sources, list) or any(
