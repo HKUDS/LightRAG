@@ -198,48 +198,91 @@ class OfflineRetrievalCheckTests(unittest.TestCase):
         self.assertEqual(summary["average_recall_at_k"], 1.0)
 
 
+_VECTOR_SEARCH = {
+    "question": "Which file explains vector search?",
+    "expected_documents": ["alpha.md"],
+}
+_ORACLE_PREFIX = [
+    _VECTOR_SEARCH,
+    {"question": "Where is deployment?", "expected_documents": ["beta.md"]},
+]
+
+
 @pytest.mark.parametrize(
-    "duplicate_question",
+    ("payload", "diagnostic"),
     [
-        "Which file explains vector search?",
-        " \tWhich file explains vector search?\n",
-    ],
-    ids=["identical", "surrounding-whitespace"],
-)
-def test_main_rejects_duplicate_oracle_questions(tmp_path, capsys, duplicate_question):
-    question = "Which file explains vector search?"
-    dataset = tmp_path / "dataset.json"
-    dataset.write_text(
-        json.dumps({"test_cases": [{"question": question}]}), encoding="utf-8"
-    )
-    oracle = tmp_path / "oracle.json"
-    oracle.write_text(
-        json.dumps(
+        pytest.param([], "must contain an oracle list", id="array-root"),
+        pytest.param(
+            {"oracle": [None]}, "oracle entry 1 must be an object", id="null-entry"
+        ),
+        pytest.param(
+            {"oracle": [_VECTOR_SEARCH | {"question": 42}]},
+            "oracle entry 1 needs a non-empty question string",
+            id="numeric-question",
+        ),
+        pytest.param(
+            {"oracle": [_VECTOR_SEARCH | {"expected_documents": ["alpha.md", None]}]},
+            "oracle entry 1 needs a non-empty list of non-empty strings in expected_documents",
+            id="null-document",
+        ),
+        pytest.param(
+            {"oracle": [_VECTOR_SEARCH | {"expected_documents": [" "]}]},
+            "oracle entry 1 needs a non-empty list of non-empty strings in expected_documents",
+            id="blank-document",
+        ),
+        pytest.param(
             {
                 "oracle": [
-                    {"question": question, "expected_documents": ["beta.md"]},
+                    *_ORACLE_PREFIX,
+                    _VECTOR_SEARCH | {"expected_documents": ["beta.md"]},
+                ]
+            },
+            "Duplicate oracle question at entry 3: 'Which file explains vector search?'",
+            id="duplicate",
+        ),
+        pytest.param(
+            {
+                "oracle": [
+                    *_ORACLE_PREFIX,
                     {
-                        "question": "Where is deployment?",
+                        "question": " \tWhich file explains vector search?\n",
                         "expected_documents": ["beta.md"],
                     },
-                    {
-                        "question": duplicate_question,
-                        "expected_documents": ["alpha.md"],
-                    },
                 ]
-            }
+            },
+            "Duplicate oracle question at entry 3: 'Which file explains vector search?'",
+            id="duplicate-surrounding-whitespace",
         ),
+    ],
+)
+def test_main_rejects_invalid_oracles(tmp_path, capsys, payload, diagnostic):
+    dataset = tmp_path / "dataset.json"
+    dataset.write_text(
+        json.dumps({"test_cases": [{"question": _VECTOR_SEARCH["question"]}]}),
         encoding="utf-8",
     )
+    oracle = tmp_path / "oracle.json"
+    oracle.write_text(json.dumps(payload), encoding="utf-8")
+    (tmp_path / "alpha.md").write_text(
+        "Vector search compares embeddings.", encoding="utf-8"
+    )
 
-    exit_code = main(["--dataset", str(dataset), "--oracle", str(oracle)])
+    exit_code = main(
+        [
+            "--strict",
+            "--dataset",
+            str(dataset),
+            "--oracle",
+            str(oracle),
+            "--docs-dir",
+            str(tmp_path),
+        ]
+    )
 
     captured = capsys.readouterr()
     assert exit_code == 2
-    assert captured.err == (
-        "Sample retrieval check failed: "
-        f"Duplicate oracle question at entry 3: {question!r}\n"
-    )
+    assert captured.err.startswith("Sample retrieval check failed: ")
+    assert captured.err.endswith(f"{diagnostic}\n")
     assert captured.out == ""
 
 
