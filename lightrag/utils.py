@@ -5381,11 +5381,17 @@ async def save_to_cache(hashing_kv, cache_data: CacheData):
     await hashing_kv.upsert({flattened_key: cache_entry})
 
 
-_UNICODE_ESCAPE_RUN_PATTERN = re.compile(r"(?:\\u[0-9a-fA-F]{4})+")
+# Tokens ``safe_unicode_decode`` recognises, in scan order: an escaped
+# backslash (``\\``) passes through untouched, so a ``\uXXXX`` that follows
+# one is literal text rather than an escape; a run of ``\uXXXX`` escapes is
+# decoded together so valid UTF-16 surrogate pairs combine.
+_UNICODE_ESCAPE_TOKEN_PATTERN = re.compile(r"\\\\|(?:\\u[0-9a-fA-F]{4})+")
 _LONE_SURROGATE_PATTERN = re.compile("[\ud800-\udfff]")
 # The longest suffix the next streamed chunk could still extend into another
 # decoding: a high-surrogate escape awaiting its low half, and/or an escape
-# cut before its fourth hex digit (down to a bare backslash).
+# cut before its fourth hex digit (down to a bare backslash). The match may
+# begin inside a backslash run, on the second half of an escaped backslash:
+# ``StreamingUnicodeDecoder.feed`` widens it to the start of that run.
 _OPEN_ESCAPE_SUFFIX_PATTERN = re.compile(
     r"(?:\\u[dD][89abAB][0-9a-fA-F]{2})?(?:\\(?:u[0-9a-fA-F]{0,3})?)?\Z"
 )
@@ -5395,17 +5401,22 @@ def safe_unicode_decode(content: bytes) -> str:
     r"""Decode complete \uXXXX runs, combining valid UTF-16 surrogate pairs.
 
     Other escape sequences and already-decoded UTF-8 text are preserved. An
-    escaped surrogate with no partner in its run is dropped, as
-    ``sanitize_text_for_encoding`` drops surrogates: it cannot be encoded.
-    A streamed response must go through ``StreamingUnicodeDecoder`` instead,
-    or a pair split across two chunks is dropped as two lone halves.
+    escaped backslash (``\\``) stays an escaped backslash: the ``\uXXXX``
+    after it is literal text, not an escape. An escaped surrogate with no
+    partner in its run is dropped, as ``sanitize_text_for_encoding`` drops
+    surrogates: it cannot be encoded. A streamed response must go through
+    ``StreamingUnicodeDecoder`` instead, or a pair split across two chunks
+    is dropped as two lone halves.
     """
 
     def replace_unicode_escape(match: re.Match[str]) -> str:
-        decoded = json.loads(f'"{match.group(0)}"')
+        token = match.group(0)
+        if token == "\\\\":
+            return token
+        decoded = json.loads(f'"{token}"')
         return _LONE_SURROGATE_PATTERN.sub("", decoded)
 
-    return _UNICODE_ESCAPE_RUN_PATTERN.sub(
+    return _UNICODE_ESCAPE_TOKEN_PATTERN.sub(
         replace_unicode_escape, content.decode("utf-8")
     )
 
@@ -5431,10 +5442,15 @@ class StreamingUnicodeDecoder:
             self._pending = ""
         if "\\" not in text:
             return text
-        match = _OPEN_ESCAPE_SUFFIX_PATTERN.search(text)
-        if match.start() < len(text):
-            self._pending = text[match.start() :]
-            text = text[: match.start()]
+        start = _OPEN_ESCAPE_SUFFIX_PATTERN.search(text).start()
+        # Hold the whole backslash run the suffix begins in. Cut inside it,
+        # an escaped backslash loses its second half to the held text, which
+        # then decodes as an escape the whole text does not contain.
+        while start and text[start - 1] == "\\":
+            start -= 1
+        if start < len(text):
+            self._pending = text[start:]
+            text = text[:start]
         if r"\u" in text:
             text = safe_unicode_decode(text.encode("utf-8"))
         return text
