@@ -172,7 +172,9 @@ class _TopLevelTheadFinder(HTMLParser):
     the standard library, as in the markdown extractor's
     ``_HTMLTableBoundaryFinder``; this class only tracks ``<table>`` depth.
     The top level is the depth of the first table or table-section tag, so an
-    unwrapped fragment (``<thead>…`` with no ``<table>``) works too.
+    unwrapped fragment (``<thead>…`` with no ``<table>``) works too. The
+    contents of a ``<template>`` are inert, not part of the table, so no tag
+    inside one starts or ends anything.
     """
 
     # As in ``_HTMLTableBoundaryFinder``: HTMLParser's raw-text list omits the
@@ -186,6 +188,7 @@ class _TopLevelTheadFinder(HTMLParser):
         super().__init__(convert_charrefs=False)
         self._depth = 0
         self._top_depth: int | None = None
+        self._template_depth = 0
         # ``getpos()`` (line, column) of the ``<thead`` / ``</thead`` tokens.
         self.start: tuple[int, int] | None = None
         self.end: tuple[int, int] | None = None
@@ -194,7 +197,11 @@ class _TopLevelTheadFinder(HTMLParser):
         self.end_implied = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag == "table":
+        if tag == "template":
+            self._template_depth += 1
+        elif self._template_depth:
+            return
+        elif tag == "table":
             if self._top_depth is None:
                 self._top_depth = self._depth + 1
             self._depth += 1
@@ -215,7 +222,11 @@ class _TopLevelTheadFinder(HTMLParser):
                 raise _TheadScanDone
 
     def handle_endtag(self, tag: str) -> None:
-        if tag == "table":
+        if tag == "template":
+            self._template_depth = max(0, self._template_depth - 1)
+        elif self._template_depth:
+            return
+        elif tag == "table":
             self._depth = max(0, self._depth - 1)
             if (
                 self.start is not None

@@ -40,6 +40,9 @@ def test_markdown_ir_keeps_the_table_but_not_a_blank_header() -> None:
 # Multi-line, so the line/column to index conversion is exercised.
 _OUTER = "<thead>\n<tr><th>Outer</th></tr>\n</thead>"
 _INNER = "<table><thead><tr><th>Inner</th></tr></thead></table>"
+_TEMPLATE_HEAD = (
+    "<thead><template><tbody></tbody></thead></template><tr><th>Year</th></tr></thead>"
+)
 _OMITTED_INNER = (
     "<table><thead><tr><th>In</th></tr><tbody><tr><td>i</td></tr></tbody></table>"
 )
@@ -107,6 +110,12 @@ _OMITTED_INNER = (
             f"<table><thead><tr><th>{_OMITTED_INNER}</th></tr><tbody></tbody></table>",
             f"<thead><tr><th>{_OMITTED_INNER}</th></tr></thead>",
             id="nested-tbody-does-not-imply-the-outer-thead-end",
+        ),
+        pytest.param(
+            # Template contents are inert: neither tag in it ends the header.
+            f"<table>{_TEMPLATE_HEAD}<tbody><tr><td>1</td></tr></tbody></table>",
+            _TEMPLATE_HEAD,
+            id="section-tags-inside-a-template-do-not-end-the-header",
         ),
     ],
 )
