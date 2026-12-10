@@ -252,6 +252,17 @@ _CLOSED = "<tr><td>A</td></tr>"
             id="angle-bracket-in-tag-and-comment",
         ),
         pytest.param(
+            # Group tags that a comment keeps inside the row still switch
+            # the group for the rows after it.
+            "<thead><tr><th>H</thead><tbody><!-- rows --><tr><td>A<tr><td>B</tbody>",
+            [
+                ("thead", "<tr><th>H</thead><tbody><!-- rows -->"),
+                ("tbody", "<tr><td>A"),
+                ("tbody", "<tr><td>B"),
+            ],
+            id="comment-between-groups",
+        ),
+        pytest.param(
             # Not recovered: an end tag omitted before a later ``</tr>``.
             f"<thead><tr><th>H</thead><tbody>{_CLOSED}</tbody>",
             [("thead", f"<tr><th>H</thead><tbody>{_CLOSED}")],

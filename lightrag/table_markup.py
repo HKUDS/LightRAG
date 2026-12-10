@@ -64,7 +64,7 @@ HTML_ROW_PARTS_RE = re.compile(
 )
 
 # Where a tag may start in what follows the last complete row: a ``<tr>``
-# start tag or a row-group tag, or a comment that hides such tags. Only the opening is matched here;
+# start tag, a row-group tag or a comment. Only the opening is matched here;
 # ``_tail_tags`` finds each closing ``>`` with ``str.find``.
 _HTML_TAIL_TAG_OPEN_RE = re.compile(
     r"<(?:(?P<tr>tr)\b|/?(?:thead|tbody|tfoot)\b|(?P<comment>!--))", re.IGNORECASE
@@ -188,8 +188,9 @@ def _tail_tags(body: str, start: int):
     """Yield ``(kind, start, end)`` for each tag of ``body[start:]``, in order.
 
     ``kind`` is ``"tr"`` for a row start tag and ``"wrap"`` for a row-group
-    tag, each ending at the first ``>`` as in ``HTML_ROW_PARTS_RE``. No tag is
-    read inside a whole ``<!-- ... -->``; a comment with no end is text.
+    tag, each ending at the first ``>`` as in ``HTML_ROW_PARTS_RE``, or
+    ``"comment"`` for a whole ``<!-- ... -->``, inside which no tag is read.
+    A comment with no end is text.
     Linear: a search that finds no closer is never repeated.
     """
     pos = start
@@ -201,6 +202,7 @@ def _tail_tags(body: str, start: int):
                 comments_end = False
                 pos = match.end()
                 continue
+            yield "comment", match.start(), end + 3
             pos = end + 3
             continue
         end = body.find(">", match.end())
@@ -224,7 +226,9 @@ def split_html_rows(body: str) -> list[tuple[str, str]] | None:
     cut short) are kept too, without a ``</tr>`` in ``tr_str``: each runs to
     the next ``<tr>`` outside a comment or to the end of the body, less the
     row-group tags and whitespace it ends with.  Nothing else is cut from
-    such a row, so a comment, or text after a row-group tag, stays in it.  An end
+    such a row, so a comment, or text after a row-group tag, stays in it;
+    row-group tags followed only by comments still open or close the group
+    for the rows after them.  An end
     tag omitted *before* a later ``</tr>`` is not recovered: those rows
     come back as one.
 
@@ -253,37 +257,45 @@ def split_html_rows(body: str) -> list[tuple[str, str]] | None:
     # scan above would have taken it as a complete row.
     current_wrapper = tail_wrapper
     open_row: int | None = None
-    # The row-group tags the open row may end with: where that run starts and
-    # ends. Text after the run puts it back inside the row. Only such a run
-    # and whitespace are ever cut from a row, so no cut can remove cell text,
-    # however a tag or a comment was misread.
-    run_start: int | None = None
-    run_end = 0
-    run_wraps: list[str] = []
+    # Two runs the open row may end with, each put back inside the row by
+    # text after it. ``cut``: row-group tags and whitespace, removed from the
+    # row. Nothing else is ever removed, so no cut can take cell text, however
+    # a tag or a comment was misread. ``trail``: the same plus comments; its
+    # row-group tags set the wrapper of the rows that follow.
+    cut_start: int | None = None
+    cut_end = 0
+    trail_start: int | None = None
+    trail_end = 0
+    trail_wraps: list[str] = []
 
     def close_row(end: int) -> None:
         nonlocal current_wrapper
-        if run_start is not None and not body[run_end:end].strip():
-            rows.append((current_wrapper, body[open_row:run_start].rstrip()))
-            for wrap in run_wraps:
+        cut = cut_start is not None and not body[cut_end:end].strip()
+        row_end = cut_start if cut else end
+        rows.append((current_wrapper, body[open_row:row_end].rstrip()))
+        if trail_start is not None and not body[trail_end:end].strip():
+            for wrap in trail_wraps:
                 current_wrapper = _wrapper_after(current_wrapper, wrap)
-        else:
-            rows.append((current_wrapper, body[open_row:end].rstrip()))
 
     for kind, start, end in _tail_tags(body, tail_start):
         if kind == "tr":
             if open_row is not None:
                 close_row(start)
             open_row = start
-            run_start = None
+            cut_start = trail_start = None
         elif open_row is None:
-            current_wrapper = _wrapper_after(current_wrapper, body[start:end])
+            if kind == "wrap":
+                current_wrapper = _wrapper_after(current_wrapper, body[start:end])
         else:
-            if run_start is None or body[run_end:start].strip():
-                run_start = start
-                run_wraps = []
-            run_end = end
-            run_wraps.append(body[start:end])
+            if trail_start is None or body[trail_end:start].strip():
+                trail_start = start
+                trail_wraps = []
+            trail_end = end
+            if kind == "wrap":
+                trail_wraps.append(body[start:end])
+                if cut_start is None or body[cut_end:start].strip():
+                    cut_start = start
+                cut_end = end
     if open_row is not None:
         close_row(len(body))
     if not rows:
