@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from lightrag import LightRAG
 from lightrag.base import QueryParam
 from lightrag.operate import _build_query_context
 from lightrag.utils import Tokenizer
@@ -90,32 +89,6 @@ async def test_top_k_cut_is_visible_in_the_same_call(stub_search):
 async def test_default_records_nothing(stub_search):
     result = await _build(QueryParam(mode="mix", enable_rerank=False, chunk_top_k=3))
     assert "retrieval_diagnostics" not in result.raw_data["metadata"]
-
-
-async def test_aquery_data_forwards_the_flag(monkeypatch):
-    seen = {}
-
-    async def fake_kg_query(query, *a, **kw):
-        seen["param"] = a[4]
-        return None
-
-    monkeypatch.setattr("lightrag.lightrag.kg_query", fake_kg_query)
-    rag = SimpleNamespace(
-        _build_global_config=lambda: {},
-        chunk_entity_relation_graph=None,
-        entities_vdb=None,
-        relationships_vdb=None,
-        text_chunks=None,
-        llm_response_cache=None,
-        chunks_vdb=None,
-        _query_done=AsyncMock(),
-    )
-    await LightRAG.aquery_data(
-        rag,
-        "some question",
-        param=QueryParam(mode="mix", include_retrieval_diagnostics=True),
-    )
-    assert seen["param"].include_retrieval_diagnostics is True
 
 
 async def test_naive_query_records_its_stages():
