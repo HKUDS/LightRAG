@@ -16,6 +16,8 @@ from lightrag.chunker.paragraph_semantic import (
 )
 from lightrag.utils import Tokenizer, TokenizerInterface
 
+from .test_fixed_token_char_windows import _ByteTokenizer
+
 
 class _CharTokenizer(TokenizerInterface):
     """1:1 character-to-token mapping — keeps math obvious in assertions."""
@@ -280,6 +282,50 @@ def test_bridge_single_side_budget_capped_at_half_target_max():
     # half-cap is the binding constraint and each side gets exactly `half`.
     assert left_z == half, left_z
     assert right_z == half, right_z
+
+
+@pytest.mark.offline
+def test_bridge_copies_are_cut_on_character_boundaries():
+    # One token per byte makes each Hangul syllable three tokens, so both
+    # 100-token side budgets end inside a syllable. A syllable cut in two is
+    # left out of that copy, not written as U+FFFD. The bridge's own U+FFFD
+    # at either end is not at a cut and stays.
+    tokenizer = Tokenizer(model_name="bytes", tokenizer=_ByteTokenizer())
+    bridge = "\ufffd" + "가나다라마바사아자차카타파하" * 8 + "가나다라마바\ufffd"
+    block = {
+        "heading": "Section",
+        "parent_headings": [],
+        "level": 2,
+        "paragraphs": [
+            {
+                "text": _build_oversized_table_text(num_rows=4, row_payload_size=200),
+                "is_table": True,
+            },
+            {"text": bridge, "is_table": False},
+            {
+                "text": _build_oversized_table_text(num_rows=4, row_payload_size=200),
+                "is_table": True,
+            },
+        ],
+    }
+
+    out = _expand_block_with_table_splits(
+        block,
+        tokenizer=tokenizer,
+        table_max=400,
+        table_ideal=300,
+        table_min_last=128,
+        target_max=800,
+        chunk_overlap_token_size=100,
+    )
+
+    copies = [p["text"] for b in out for p in b["paragraphs"] if not p["is_table"]]
+    # A part of the bridge went left and a part went right, and the middle
+    # block carries all of it.
+    assert any(bridge.startswith(c) and c != bridge for c in copies), copies
+    assert any(bridge.endswith(c) and c != bridge for c in copies), copies
+    assert bridge in copies, copies
+    assert all(c in bridge for c in copies), copies
 
 
 @pytest.mark.offline

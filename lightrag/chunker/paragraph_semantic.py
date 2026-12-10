@@ -1218,11 +1218,20 @@ def _expand_block_with_table_splits(
             middle_start = prefix_len
             middle_end = max(middle_start, bridge_len - suffix_len)
 
+            # Byte-level BPE can spread one character over several tokens, and a
+            # cut between them decodes that character to U+FFFD: drop it at the
+            # end of the prefix and the start of the suffix (a U+FFFD of the
+            # source's own there goes with it). Where the two copies meet without
+            # overlapping, a character split there is in neither copy.
             prefix_text = (
-                tokenizer.decode(bridge_tokens[:prefix_len]) if prefix_len else ""
+                tokenizer.decode(bridge_tokens[:prefix_len]).rstrip("\ufffd")
+                if prefix_len
+                else ""
             )
             suffix_text = (
-                tokenizer.decode(bridge_tokens[bridge_len - suffix_len :])
+                tokenizer.decode(bridge_tokens[bridge_len - suffix_len :]).lstrip(
+                    "\ufffd"
+                )
                 if suffix_len
                 else ""
             )
