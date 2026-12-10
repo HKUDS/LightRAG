@@ -34,6 +34,7 @@ from lightrag_cli.client import (
     LightRAGConfigError,
     LightRAGConnectionError,
     LightRAGValidationError,
+    open_upload_file,
     validate_upload_path,
 )
 from lightrag_cli import views
@@ -646,10 +647,12 @@ async def dispatch_command(
                 await client.insert_text(text, file_source=args.file_source)
             )
         if sub == "upload":
-            # Validate every local file before sending the first request.
             paths = [validate_upload_path(p) for p in args.files]
             if len(paths) == 1:
                 return DispatchOutcome(await client.upload_file(paths[0]))
+            # Check readability before any request without keeping the batch open.
+            for path in paths:
+                open_upload_file(path).close()
             results: list[dict[str, Any]] = []
             had_error = False
             for raw_path, path in zip(args.files, paths):

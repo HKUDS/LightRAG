@@ -371,6 +371,52 @@ the invalid case by its position in the list.
 }
 ```
 
+**Optional source-document coverage:**
+
+When a question has known supporting documents, add `expected_sources` with
+the reference file paths used by the API (`references[].file_path`). The
+evaluator keeps the existing flattened `contexts` for RAGAS and also reports
+per-document coverage from the grouped references:
+
+```json
+{
+  "test_cases": [
+    {
+      "question": "Which two components are required?",
+      "ground_truth": "The two components are ...",
+      "expected_sources": ["A.md", "B.md"],
+      "source_judgments_exhaustive": true
+    }
+  ]
+}
+```
+
+- `document_recall` is the fraction of distinct expected documents that were
+  retrieved. Repeated chunks or references from the same document count once.
+- `all_required_documents_hit` is true only when every expected document was
+  retrieved.
+- `document_precision` is reported only when `source_judgments_exhaustive` is
+  true, because it is meaningful only when the expected list names every
+  relevant document. If no document was retrieved, precision is `null` and
+  excluded from the average.
+- A missing `expected_sources` field means no judgment: the case keeps its
+  legacy output and contributes nothing to coverage averages. An explicitly
+  empty list means no document is required; recall is `null` (undefined) and
+  `all_required_documents_hit` is true.
+- Use the exact case-sensitive `file_path` returned by the API (usually a
+  basename). Backslashes and forward slashes are treated as equivalent
+  separators; no other path components change. References without a
+  `file_path` are ignored. The check does not infer relevance from filenames
+  or ask an LLM to label documents.
+- When present, `expected_sources` must be a list of non-empty strings and
+  `source_judgments_exhaustive` must be `true` or `false`; anything else is
+  rejected when the dataset is loaded. `source_judgments_exhaustive` has no
+  effect on a case without `expected_sources`.
+- A case whose RAGAS evaluation fails has no coverage block.
+
+Coverage fields are written to the JSON results; the CSV gets the three
+coverage columns only when at least one result has coverage.
+
 ---
 
 ## 📊 Interpreting Results
