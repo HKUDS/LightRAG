@@ -342,7 +342,11 @@ class RAGEvaluator:
         logger.info("  • Results Directory:    %s", self.results_dir.name)
 
     def _load_test_dataset(self) -> List[Dict[str, str]]:
-        """Validate the dataset before starting any evaluation requests."""
+        """Load test cases, validating them before any evaluation request.
+
+        Rejects a case without a usable ``question`` or ``ground_truth``, and
+        case IDs that would make comparison ambiguous.
+        """
         if not self.test_dataset_path.exists():
             raise FileNotFoundError(f"Test dataset not found: {self.test_dataset_path}")
 
@@ -351,7 +355,7 @@ class RAGEvaluator:
 
         if not isinstance(data, dict):
             raise ValueError(
-                f"Test dataset {self.test_dataset_path}: expected a JSON object"
+                f"{self.test_dataset_path}: expected a JSON object at the root"
             )
 
         test_cases = data.get("test_cases")
@@ -370,17 +374,13 @@ class RAGEvaluator:
                 raise ValueError(
                     f"{self.test_dataset_path}: test case {index} is not an object"
                 )
-            question = test_case.get("question")
-            if not isinstance(question, str) or not question.strip():
-                raise ValueError(
-                    f"{self.test_dataset_path}: test case {index} must provide "
-                    "a non-blank string for 'question'"
-                )
-            if not isinstance(test_case.get("ground_truth"), str):
-                raise ValueError(
-                    f"{self.test_dataset_path}: test case {index} must provide "
-                    "a string for 'ground_truth'"
-                )
+            for field in ("question", "ground_truth"):
+                value = test_case.get(field)
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError(
+                        f"{self.test_dataset_path}: test case {index} must provide "
+                        f"a non-blank string for {field!r}"
+                    )
             case_id = test_case.get("case_id")
             if case_id is None:
                 if first_case_without_id is None:

@@ -53,7 +53,7 @@ _VALID_DATASET_CASE = {
 @pytest.mark.parametrize(
     ("dataset", "message"),
     [
-        pytest.param([], "expected a JSON object", id="array_at_root"),
+        pytest.param([], "expected a JSON object at the root", id="array_at_root"),
         pytest.param({"test_cases": []}, "has no test cases", id="empty_list"),
         pytest.param(
             {"testcases": [{"question": "q"}]}, "has no test cases", id="misspelled_key"
@@ -99,14 +99,14 @@ _VALID_DATASET_CASE = {
             id="missing_question",
         ),
         pytest.param(
-            {"test_cases": [{**_VALID_DATASET_CASE, "question": "  "}]},
-            "test case 1 must provide a non-blank string for 'question'",
-            id="blank_question",
-        ),
-        pytest.param(
-            {"test_cases": [_VALID_DATASET_CASE, {"question": "A second question?"}]},
-            "test case 2 must provide a string for 'ground_truth'",
-            id="missing_ground_truth_in_second_case",
+            {
+                "test_cases": [
+                    _VALID_DATASET_CASE,
+                    {"question": "A second question?", "ground_truth": "  "},
+                ]
+            },
+            "test case 2 must provide a non-blank string for 'ground_truth'",
+            id="blank_ground_truth_in_second_case",
         ),
     ],
 )
