@@ -371,6 +371,10 @@ comes back as an async iterator that cannot be read with a plain `for` loop.
 There is no synchronous stream: for synchronous scripts that need a string,
 use `QueryParam(stream=False)`.
 
+The Ollama binding applies its chat retry policy while opening a stream, up to
+the first response chunk. Errors after that chunk are raised during iteration,
+so a partial answer is never replayed by the binding.
+
 
 ## LLM and Embedding Injection
 

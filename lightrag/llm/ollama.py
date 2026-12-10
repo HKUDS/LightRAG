@@ -1,4 +1,5 @@
 from collections.abc import AsyncIterator, Mapping
+from contextvars import copy_context
 import os
 import re
 import warnings
@@ -331,6 +332,10 @@ async def _ollama_model_if_cache(
     if enable_cot:
         logger.debug("enable_cot=True is not supported for ollama and will be ignored.")
     stream = True if kwargs.get("stream") else False
+    retry_inputs = {
+        "timeout": kwargs.get("timeout"),
+        "hashing_kv": kwargs.get("hashing_kv"),
+    }
 
     max_tokens = kwargs.pop("max_tokens", None)
     if max_tokens is not None:
@@ -418,12 +423,35 @@ async def _ollama_model_if_cache(
 
         response = await ollama_client.chat(model=model, messages=messages, **kwargs)
         if stream:
-            """cannot cache stream response and process reasoning"""
+            # The SDK opens the HTTP stream on its first iteration. Reuse the
+            # chat retry policy there, with the role timeout from this call
+            # rather than the context of the task consuming the iterator.
+            call_context = copy_context()
+            chat_retry = _ollama_model_if_cache.retry
+            stream_retry = chat_retry.copy(
+                wait=lambda state: call_context.run(chat_retry.wait, state),
+                stop=lambda state: call_context.run(chat_retry.stop, state),
+            )
+
+            async def read_first_chunk(**_retry_inputs):
+                nonlocal response
+                # Do not reuse an iterator after its request has failed.
+                current_response, response = response, None
+                if current_response is None:
+                    current_response = await ollama_client.chat(
+                        model=model, messages=messages, **kwargs
+                    )
+                iterator = aiter(current_response)
+                first_chunk = await anext(iterator, None)
+                response = iterator
+                return first_chunk
 
             async def inner():
                 usage_counts = None
                 try:
-                    async for chunk in response:
+                    chunk = await stream_retry(read_first_chunk, **retry_inputs)
+                    # Once a chunk arrives, another request could repeat output.
+                    while chunk is not None:
                         if token_tracker:
                             # The terminal chunk (done=true) is the one carrying
                             # the counters; earlier chunks have none. Keep the
@@ -434,6 +462,7 @@ async def _ollama_model_if_cache(
                             if chunk_usage is not None:
                                 usage_counts = chunk_usage
                         yield chunk["message"]["content"]
+                        chunk = await anext(response, None)
                     # After the loop, inside the try: a consumer that
                     # disconnects mid-stream (GeneratorExit) is not billed,
                     # matching the OpenAI binding. The Gemini binding accounts
