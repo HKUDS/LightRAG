@@ -63,13 +63,11 @@ HTML_ROW_PARTS_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 
-# Scanner for what follows the last complete row: a ``<tr>`` start tag, a
-# row-group tag or a comment. ``[^<>]*`` keeps a failed attempt from running
-# to the end of the body, so the scan stays linear on any input; a comment
-# holding ``<`` or ``>`` is therefore read as text.
-_HTML_TAIL_TAG_RE = re.compile(
-    r"<(?:(?P<tr>tr)\b[^<>]*>|/?(?:thead|tbody|tfoot)\b[^<>]*>|!--[^<>]*-->)",
-    re.IGNORECASE,
+# Where a tag may start in what follows the last complete row: a ``<tr>``
+# start tag, a row-group tag or a comment. Only the opening is matched here;
+# ``_tail_tags`` finds each closing ``>`` with ``str.find``.
+_HTML_TAIL_TAG_OPEN_RE = re.compile(
+    r"<(?:(?P<tr>tr)\b|/?(?:thead|tbody|tfoot)\b|(?P<comment>!--))", re.IGNORECASE
 )
 HTML_WRAPPER_TAG_RE = re.compile(
     r"<(?P<slash>/?)(?P<name>thead|tbody|tfoot)\b", re.IGNORECASE
@@ -186,6 +184,33 @@ def _wrapper_after(current: str, tag_text: str) -> str:
     return "" if current == name else current
 
 
+def _tail_tags(body: str, start: int):
+    """Yield ``(kind, start, end)`` for each tag of ``body[start:]``, in order.
+
+    ``kind`` is ``"tr"`` for a row start tag and ``"wrap"`` for a row-group
+    tag, each ending at the first ``>`` as in ``HTML_ROW_PARTS_RE``, or
+    ``"comment"`` for a whole ``<!-- ... -->``. A comment with no end is
+    text. Linear: a search that finds no closer is never repeated.
+    """
+    pos = start
+    comments_end = True
+    while (match := _HTML_TAIL_TAG_OPEN_RE.search(body, pos)) is not None:
+        if match.group("comment") is not None:
+            end = body.find("-->", match.end()) if comments_end else -1
+            if end < 0:
+                comments_end = False
+                pos = match.end()
+                continue
+            yield "comment", match.start(), end + 3
+            pos = end + 3
+            continue
+        end = body.find(">", match.end())
+        if end < 0:
+            return
+        yield ("tr" if match.group("tr") else "wrap"), match.start(), end + 1
+        pos = end + 1
+
+
 def split_html_rows(body: str) -> list[tuple[str, str]] | None:
     """Extract ``<tr>...</tr>`` rows tagged with their wrapper context.
 
@@ -244,21 +269,22 @@ def split_html_rows(body: str) -> list[tuple[str, str]] | None:
         else:
             rows.append((current_wrapper, body[open_row:end].rstrip()))
 
-    for match in _HTML_TAIL_TAG_RE.finditer(body, tail_start):
-        text = match.group()
-        if match.group("tr") is not None:
+    for kind, start, end in _tail_tags(body, tail_start):
+        if kind == "tr":
             if open_row is not None:
-                close_row(match.start())
-            open_row = match.start()
+                close_row(start)
+            open_row = start
             run_start = None
         elif open_row is None:
-            current_wrapper = _wrapper_after(current_wrapper, text)
+            if kind == "wrap":
+                current_wrapper = _wrapper_after(current_wrapper, body[start:end])
         else:
-            if run_start is None or body[run_end : match.start()].strip():
-                run_start = match.start()
+            if run_start is None or body[run_end:start].strip():
+                run_start = start
                 run_wraps = []
-            run_end = match.end()
-            run_wraps.append(text)
+            run_end = end
+            if kind == "wrap":
+                run_wraps.append(body[start:end])
     if open_row is not None:
         close_row(len(body))
     if not rows:

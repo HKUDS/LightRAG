@@ -185,8 +185,12 @@ _CLOSED = "<tr><td>A</td></tr>"
         pytest.param(
             # Each row carries its parent wrapper so the chunk serialiser can
             # rebuild <thead>/<tbody> instead of dropping them silently.
-            f"<thead><tr><th>h</th></tr></thead><tbody>{_CLOSED}{_CLOSED}</tbody>",
-            [("thead", "<tr><th>h</th></tr>"), ("tbody", _CLOSED), ("tbody", _CLOSED)],
+            f"<thead><tr><th>h</th></tr></thead><tbody>{_CLOSED}<tr><td>b</td></tr></tbody>",
+            [
+                ("thead", "<tr><th>h</th></tr>"),
+                ("tbody", _CLOSED),
+                ("tbody", "<tr><td>b</td></tr>"),
+            ],
             id="every-row-closed",
         ),
         pytest.param(
@@ -239,6 +243,13 @@ _CLOSED = "<tr><td>A</td></tr>"
                 ("tfoot", "<tr><td title='</tfoot>'>U</td>"),
             ],
             id="group-tag-inside-the-row",
+        ),
+        pytest.param(
+            # A row start tag ends at the first ``>``, as in a closed row; a
+            # whole comment is skipped, whatever markup it holds.
+            "<tr title='1 < 2'><td>A<!-- <tr><td>old --><tr><td>B<!-- <tr> -->",
+            [("", "<tr title='1 < 2'><td>A"), ("", "<tr><td>B")],
+            id="angle-bracket-in-tag-and-comment",
         ),
         pytest.param(
             # Not recovered: an end tag omitted before a later ``</tr>``.
