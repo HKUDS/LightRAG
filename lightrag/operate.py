@@ -5521,6 +5521,16 @@ async def kg_query(
     keyword_fallback = _kg_keyword_fallback(
         query_param.mode, ll_keywords_str, hl_keywords_str
     )
+    # Each store filters its search by its own threshold; storage kwargs can
+    # override the top-level one. chunks_vdb is optional, hence the default.
+    cosine_thresholds = {
+        name: getattr(vdb, "cosine_better_than_threshold", None)
+        for name, vdb in (
+            ("entities", entities_vdb),
+            ("relationships", relationships_vdb),
+            ("chunks", chunks_vdb),
+        )
+    }
     args_hash = compute_args_hash(
         _ANSWER_CACHE_POLICY_VERSION,
         query_param.mode,
@@ -5562,6 +5572,12 @@ async def kg_query(
         # changes context only when its own check drops chunks, and marks the
         # key then (see naive_query).
         "\n<kg_total_budget>\n",
+        # Unconditional, like the naive key's: a KG answer cached before the
+        # key carried the thresholds was retrieved under unknown ones, so it
+        # misses once. All three stores are listed whatever the mode searches;
+        # they are configured together, so that splits no cache in practice.
+        "\n<cosine_threshold>\n",
+        *cosine_thresholds.values(),
         *(("\n<system_prompt>\n", system_prompt) if system_prompt else ()),
         # Present only when the search swaps keyword lists between stores. An
         # answer cached before that routing existed was written from another
@@ -5635,6 +5651,7 @@ async def kg_query(
                 ),
                 "related_chunk_number": related_chunk_number,
                 "kg_chunk_pick_method": kg_chunk_pick_method,
+                "cosine_better_than_threshold": cosine_thresholds,
             }
             await save_to_cache(
                 answer_cache_kv,
@@ -8092,6 +8109,8 @@ async def naive_query(
 
     if progress_callback:
         await progress_callback(QueryProgress.RETRIEVING_CHUNKS)
+    # Storage kwargs can override the top-level threshold.
+    cosine_threshold = chunks_vdb.cosine_better_than_threshold
     chunks = await _get_vector_context(query, chunks_vdb, query_param, None)
 
     if chunks is None or len(chunks) == 0:
@@ -8255,7 +8274,7 @@ async def naive_query(
         # The defaulted value the prompt renders, so a blank response_type
         # shares the default's entries and no longer serves answers cached
         # while the sent prompt carried the raw blank value. A non-blank value
-        # is unchanged, so existing entries keep hitting.
+        # leaves this component unchanged.
         response_type,
         query_param.top_k,
         query_param.chunk_top_k,
@@ -8265,20 +8284,26 @@ async def naive_query(
         # The COMPOSED instructions, so changing the server-side prefix
         # invalidates entries generated under the old one. With no prefix
         # configured this is byte-identical to the previous
-        # `query_param.user_prompt or ""`, so existing entries keep hitting --
-        # which is why _ANSWER_CACHE_POLICY_VERSION does not need a bump.
+        # `query_param.user_prompt or ""`, so this component leaves the key
+        # unchanged -- which is why _ANSWER_CACHE_POLICY_VERSION does not need
+        # a bump.
         # `disable_user_prompt_prefix` is deliberately NOT a separate key
         # component: it only ever acts through this value, and adding it would
         # split the cache between two requests that build identical prompts.
         effective_user_prompt.text,
         query_param.enable_rerank,
         global_config.get("enable_content_headings", False),
+        # Unconditional, so even the default misses every naive answer cached
+        # before the key carried it: the threshold that answer was retrieved
+        # under is unknown. Each is regenerated once, on its first lookup.
+        "\n<cosine_threshold>\n",
+        cosine_threshold,
         # Present only when the rendered-prompt check dropped chunks. Before
         # that check existed the same request sent every chunk, so an answer
         # cached then cites references the rebuilt list no longer has and must
-        # miss. A request that fits builds the same context as before and keeps
-        # hitting, which is why _ANSWER_CACHE_POLICY_VERSION does not need a
-        # bump.
+        # miss. A request that fits builds the same context as before, so its
+        # key carries no marker, which is why _ANSWER_CACHE_POLICY_VERSION does
+        # not need a bump.
         *(("\n<naive_total_budget>\n",) if budget_dropped_chunks else ()),
         *(("\n<system_prompt>\n", system_prompt) if system_prompt else ()),
         *_rerank_cache_key(rerank_applied, global_config, context_content),
@@ -8319,6 +8344,7 @@ async def naive_query(
             queryparam_dict = {
                 "answer_cache_version": _ANSWER_CACHE_POLICY_VERSION,
                 "corpus_version": corpus_version,
+                "cosine_better_than_threshold": cosine_threshold,
                 "mode": query_param.mode,
                 "response_type": query_param.response_type,
                 "top_k": query_param.top_k,
