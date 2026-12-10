@@ -40,6 +40,9 @@ def test_markdown_ir_keeps_the_table_but_not_a_blank_header() -> None:
 # Multi-line, so the line/column to index conversion is exercised.
 _OUTER = "<thead>\n<tr><th>Outer</th></tr>\n</thead>"
 _INNER = "<table><thead><tr><th>Inner</th></tr></thead></table>"
+_OMITTED_INNER = (
+    "<table><thead><tr><th>In</th></tr><tbody><tr><td>i</td></tr></tbody></table>"
+)
 
 
 @pytest.mark.parametrize(
@@ -98,6 +101,12 @@ _INNER = "<table><thead><tr><th>Inner</th></tr></thead></table>"
             "<table><thead><tr><th>Year</th></tr>\n<tfoot><tr><td>n</td></tr></tfoot></table>",
             "<thead><tr><th>Year</th></tr></thead>",
             id="thead-end-tag-omitted-before-tfoot",
+        ),
+        pytest.param(
+            # The nested <tbody> sits deeper, so it does not end the outer header.
+            f"<table><thead><tr><th>{_OMITTED_INNER}</th></tr><tbody></tbody></table>",
+            f"<thead><tr><th>{_OMITTED_INNER}</th></tr></thead>",
+            id="nested-tbody-does-not-imply-the-outer-thead-end",
         ),
     ],
 )
