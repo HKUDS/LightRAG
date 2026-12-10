@@ -32,10 +32,16 @@ class HTMLTableInfo:
 
 
 class _HTMLTableInfoParser(HTMLParser):
-    """Count ``<tr>`` rows and their (colspan-aware) column widths.
+    """Count ``<tr>`` rows and their width, accounting for ``rowspan``.
 
     Cell and row end tags may be omitted; nested table rows do not contribute
     to the containing table's dimensions.
+
+    A row may declare no cells of its own because every position is already
+    occupied by a ``rowspan`` from a row above. Such a row still counts: the
+    markup declares it, and its width comes from the cells carried into it.
+    A ``<tr>`` with no cells and nothing carried into it is a stray empty row
+    and is ignored, so it cannot inflate the dimensions.
 
     Used only to recover ``num_rows`` / ``num_cols`` when the engine did not
     supply them; the ``<thead>`` header itself is preserved verbatim by
@@ -44,11 +50,18 @@ class _HTMLTableInfoParser(HTMLParser):
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        # ``col_count`` (sum of colspans) for each completed top-level ``<tr>``.
+        # Width (cells owned or carried into it) for each counted top-level
+        # ``<tr>``.
         self.row_col_counts: list[int] = []
         self._table_depth = 0
         self._row_table_depth: int | None = None
         self._row_col_count = 0
+        self._row_seen = False
+        # Columns each upcoming row inherits from a ``rowspan``; index 0 is the
+        # row after the one currently open.
+        self._carry: list[int] = []
+        self._row_carry = 0
+        self._row_spans: list[tuple[int, int]] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag = tag.lower()
@@ -63,10 +76,18 @@ class _HTMLTableInfoParser(HTMLParser):
                 return
             self._finish_row()
             self._row_table_depth = self._table_depth
+            self._row_seen = True
+            self._row_col_count = 0
+            self._row_carry = self._carry.pop(0) if self._carry else 0
+            self._row_spans = []
             return
         if tag in {"td", "th"} and self._row_table_depth == self._table_depth:
             # HTML permits cell end tags to be omitted before the next cell.
-            self._row_col_count += _cell_span(attrs, "colspan")
+            colspan = _cell_span(attrs, "colspan")
+            self._row_col_count += colspan
+            rowspan = _cell_span(attrs, "rowspan")
+            if rowspan > 1:
+                self._row_spans.append((colspan, rowspan))
 
     def handle_endtag(self, tag: str) -> None:
         tag = tag.lower()
@@ -85,9 +106,22 @@ class _HTMLTableInfoParser(HTMLParser):
         self._finish_row()
 
     def _finish_row(self) -> None:
-        if self._row_col_count > 0:
-            self.row_col_counts.append(self._row_col_count)
+        if not self._row_seen:
+            return
+        width = self._row_col_count + self._row_carry
+        if width > 0:
+            self.row_col_counts.append(width)
+        # A ``rowspan`` covers this row and the next ``rowspan - 1`` rows; the
+        # cell keeps its full ``colspan`` width in every one of them.
+        for colspan, rowspan in self._row_spans:
+            for offset in range(rowspan - 1):
+                while len(self._carry) <= offset:
+                    self._carry.append(0)
+                self._carry[offset] += colspan
         self._row_col_count = 0
+        self._row_carry = 0
+        self._row_spans = []
+        self._row_seen = False
         self._row_table_depth = None
 
 

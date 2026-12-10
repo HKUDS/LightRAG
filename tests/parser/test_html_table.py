@@ -45,6 +45,21 @@ pytestmark = pytest.mark.offline
             (1, 2),
         ),
         ("<table><tr></tr><tr><td>a</td></tr></table>", (1, 1)),
+        (
+            '<table><tbody><tr><td rowspan="2">North</td>'
+            '<td rowspan="2">42</td></tr><tr></tr></tbody></table>',
+            (2, 2),
+        ),
+        (
+            '<table><tr><th rowspan="2">Metric</th><th>Score</th></tr>'
+            "<tr><td>90</td></tr></table>",
+            (2, 2),
+        ),
+        (
+            '<table><tr><td colspan="2" rowspan="3">North</td></tr>'
+            "<tr></tr><tr></tr></table>",
+            (3, 2),
+        ),
     ],
 )
 def test_table_dimensions_with_optional_end_tags(html, expected):

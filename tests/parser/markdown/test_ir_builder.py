@@ -7,6 +7,7 @@ import pytest
 from lightrag.parser.markdown.extract import (
     drawing_marker,
     equation_marker,
+    extract_markdown,
     table_marker,
 )
 from lightrag.parser.markdown.ir_builder import NativeMarkdownIRBuilder
@@ -126,6 +127,17 @@ def test_html_table_becomes_html_irtable_with_thead_and_dims(html, thead):
     assert table.html == html
     assert table.table_header == thead
     assert table.body_override and thead in table.body_override
+    assert (table.num_rows, table.num_cols) == (2, 2)
+
+
+def test_html_row_occupied_entirely_by_rowspans_counts_as_a_row():
+    html = (
+        '<table><tbody><tr><td rowspan="2">North</td>'
+        '<td rowspan="2">42</td></tr><tr></tr></tbody></table>'
+    )
+    extracted = extract_markdown(html, image_resolver=None)
+    ir = _normalize(extracted.blocks, {"md_tables": extracted.tables})
+    (table,) = ir.blocks[0].tables
     assert (table.num_rows, table.num_cols) == (2, 2)
 
 
