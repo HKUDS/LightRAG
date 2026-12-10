@@ -297,6 +297,9 @@ class QueryParam:
     """Enable reranking for retrieved text chunks. If True but no rerank model is configured, a warning will be issued.
     Default is True to enable reranking when rerank model is available.
     """
+
+    doc_ids: list[str] | None = None
+    """Restrict retrieval to these documents. Supported in mode='naive' only; see below."""
 ```
 
 > The default value of `top_k` can be changed by the environment variable `TOP_K`.
@@ -339,6 +342,41 @@ dropped, and the reference list is rebuilt from the chunks that are kept, until
 the rendered system prompt and the user query fit. If not even the first chunk
 fits, the query returns no result without calling the answer model and a "Token
 budget left no room" warning is logged.
+
+#### Restricting a query to documents (`doc_ids`)
+
+`QueryParam(mode="naive", doc_ids=["doc-...", ...])` searches only the chunks
+of the listed documents. The chunk vector storage applies the filter inside its
+search, so the query gets the selection's own `chunk_top_k` nearest chunks, not
+the share of a store-wide top-k that happens to belong to it.
+
+Before any retrieval, `aquery`, `aquery_data` and `aquery_llm` raise
+`QueryDocFilterError` (a `ValueError`; HTTP 400 on the REST API) when:
+
+- `doc_ids` is empty, or is not a list of ids;
+- the mode is not `naive`. The graph modes need a per-chunk index of entities
+  and relations that does not exist yet, and `bypass` retrieves nothing;
+- an id names no document, or a document that is not `processed`;
+- the chunk vector storage cannot filter by document.
+
+The filter is a relevance setting, not access control: it narrows what one
+query reads and is not a security boundary between documents. Answers are
+cached per selection, so the same question over different documents is never
+served from another selection's cache entry.
+
+| Vector storage | `doc_ids` |
+|---|---|
+| `NanoVectorDBStorage`, `FaissVectorDBStorage` | exact search over the selection's chunks |
+| `PGVectorStorage` | `full_doc_id` filter, served by a `(workspace, full_doc_id)` index created at startup ([details](design/PgVectorFilteredSearch.md#filtering-chunks-by-document-doc_ids)) |
+| `QdrantVectorDBStorage` | `full_doc_id` filter, served by a keyword payload index created at startup |
+| `MilvusVectorDBStorage` | `full_doc_id` filter, served by the existing INVERTED index |
+| `MongoVectorDBStorage`, `OpenSearchVectorDBStorage` | refused: existing indexes may lack a usable `full_doc_id` filter field |
+
+A custom vector storage refuses `doc_ids` until it opts in: override
+`doc_filter_unavailable()` to return `None`, and make `query(..., doc_ids=...)`
+return only rows whose `full_doc_id` is in the set, each row carrying
+`full_doc_id`. LightRAG drops, and logs as an error, any returned row outside
+the selection.
 
 
 ### Streaming queries

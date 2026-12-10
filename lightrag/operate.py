@@ -17,6 +17,7 @@ from lightrag.exceptions import (
     EmptySummaryResponseError,
     IndexFlushError,
     PipelineCancelledException,
+    QueryDocFilterError,
 )
 from lightrag.utils import (
     logger,
@@ -74,6 +75,8 @@ from lightrag.utils import (
     performance_timing_log,
 )
 from lightrag.base import (
+    DocStatusStorage,
+    DocStatus,
     BaseGraphStorage,
     BaseKVStorage,
     BaseVectorStorage,
@@ -5373,7 +5376,16 @@ async def kg_query(
         - default: content contains LLM response text, raw_data contains complete data
 
         Returns None when no relevant context could be constructed for the query.
+
+    Raises:
+        QueryDocFilterError: ``query_param.doc_ids`` is set; the
+            knowledge-graph modes cannot honour it, and must not answer
+            unfiltered.
     """
+    if query_param.doc_ids is not None:
+        raise QueryDocFilterError(
+            f"doc_ids is supported in mode='naive' only, not mode='{query_param.mode}'"
+        )
     if not query:
         return QueryResult(content=PROMPTS["fail_response"], llm_generated=False)
 
@@ -6065,11 +6077,78 @@ async def extract_keywords_only(
     return hl_keywords, ll_keywords
 
 
+def normalize_query_doc_ids(doc_ids: Any) -> tuple[str, ...] | None:
+    """``QueryParam.doc_ids`` stripped, deduplicated and sorted; ``None`` if unset.
+
+    Raises :class:`QueryDocFilterError` for a value that is not a list of ids
+    or holds no id, so a typo can never be answered from every document.
+    """
+    if doc_ids is None:
+        return None
+    if isinstance(doc_ids, str) or not isinstance(
+        doc_ids, (list, tuple, set, frozenset)
+    ):
+        raise QueryDocFilterError("doc_ids must be a list of document ids")
+    wanted = tuple(sorted({str(d).strip() for d in doc_ids if str(d).strip()}))
+    if not wanted:
+        raise QueryDocFilterError("doc_ids is empty; omit it to search every document")
+    return wanted
+
+
+async def validate_query_doc_ids(
+    query_param: QueryParam,
+    doc_status: DocStatusStorage,
+    chunks_vdb: BaseVectorStorage,
+) -> tuple[str, ...] | None:
+    """Check ``query_param.doc_ids`` before any retrieval; return it normalized.
+
+    Raises :class:`QueryDocFilterError` when the mode does not support it
+    (only ``naive`` does), the chunk vector storage cannot filter by document,
+    or an id does not name a PROCESSED document. Reads ``doc_status`` only when
+    ``doc_ids`` is set; returns ``None`` when it is not.
+    """
+    wanted = normalize_query_doc_ids(query_param.doc_ids)
+    if wanted is None:
+        return None
+    if query_param.mode != "naive":
+        raise QueryDocFilterError(
+            f"doc_ids is supported in mode='naive' only, not mode='{query_param.mode}'"
+        )
+    reason = chunks_vdb.doc_filter_unavailable()
+    if reason is not None:
+        raise QueryDocFilterError(f"doc_ids cannot be used: {reason}")
+    rows = await doc_status.get_by_ids(list(wanted))
+    # PostgreSQL returns [] when no id matches, not one None per id.
+    rows = list(rows) or [None] * len(wanted)
+    if len(rows) != len(wanted):  # any other count would misalign the ids
+        raise RuntimeError(
+            f"doc_status.get_by_ids returned {len(rows)} rows for {len(wanted)} ids"
+        )
+    unknown, unready = [], []
+    for doc_id, row in zip(wanted, rows):
+        if not row:
+            unknown.append(doc_id)
+            continue
+        status = row.get("status")
+        status = getattr(status, "value", status)
+        if status != DocStatus.PROCESSED.value:
+            unready.append(f"{doc_id} ({status})")
+    if unknown or unready:
+        parts = []
+        if unknown:
+            parts.append(f"unknown: {unknown[:10]}")
+        if unready:
+            parts.append(f"not processed: {unready[:10]}")
+        raise QueryDocFilterError("doc_ids cannot be used; " + "; ".join(parts))
+    return wanted
+
+
 async def _get_vector_context(
     query: str,
     chunks_vdb: BaseVectorStorage,
     query_param: QueryParam,
     query_embedding: list[float] = None,
+    doc_ids: tuple[str, ...] | None = None,
 ) -> list[dict]:
     """
     Retrieve text chunks from the vector database without reranking or truncation.
@@ -6082,6 +6161,9 @@ async def _get_vector_context(
         chunks_vdb: Vector database containing document chunks
         query_param: Query parameters including chunk_top_k and ids
         query_embedding: Optional pre-computed query embedding to avoid redundant embedding calls
+        doc_ids: Search only the chunks of these documents (normalized, see
+            ``normalize_query_doc_ids``). Each returned row's ``full_doc_id``
+            is checked again, and a row outside them is dropped and logged.
 
     Returns:
         List of text chunks with metadata
@@ -6095,9 +6177,27 @@ async def _get_vector_context(
     search_top_k = query_param.chunk_top_k or query_param.top_k
     cosine_threshold = chunks_vdb.cosine_better_than_threshold
 
-    results = await chunks_vdb.query(
-        query, top_k=search_top_k, query_embedding=query_embedding
-    )
+    if doc_ids is None:
+        results = await chunks_vdb.query(
+            query, top_k=search_top_k, query_embedding=query_embedding
+        )
+    else:
+        results = await chunks_vdb.query(
+            query,
+            top_k=search_top_k,
+            query_embedding=query_embedding,
+            doc_ids=doc_ids,
+        )
+        allowed = set(doc_ids)
+        outside = [r.get("id") for r in results if r.get("full_doc_id") not in allowed]
+        if outside:
+            # The storage contract says this cannot happen; never let it
+            # reach the answer.
+            logger.error(
+                f"{type(chunks_vdb).__name__} returned {len(outside)} chunk(s) "
+                f"outside doc_ids, dropped: {outside[:5]}"
+            )
+            results = [r for r in results if r.get("full_doc_id") in allowed]
     if not results:
         logger.info(
             f"Naive query: 0 chunks (chunk_top_k:{search_top_k} cosine:{cosine_threshold})"
@@ -8111,7 +8211,10 @@ async def naive_query(
         await progress_callback(QueryProgress.RETRIEVING_CHUNKS)
     # Storage kwargs can override the top-level threshold.
     cosine_threshold = chunks_vdb.cosine_better_than_threshold
-    chunks = await _get_vector_context(query, chunks_vdb, query_param, None)
+    doc_ids = normalize_query_doc_ids(query_param.doc_ids)
+    chunks = await _get_vector_context(
+        query, chunks_vdb, query_param, None, doc_ids=doc_ids
+    )
 
     if chunks is None or len(chunks) == 0:
         logger.info(
@@ -8307,6 +8410,8 @@ async def naive_query(
         *(("\n<naive_total_budget>\n",) if budget_dropped_chunks else ()),
         *(("\n<system_prompt>\n", system_prompt) if system_prompt else ()),
         *_rerank_cache_key(rerank_applied, global_config, context_content),
+        # Present only with doc_ids, so every other key is unchanged.
+        *(("\n<doc_ids>\n", *doc_ids) if doc_ids else ()),
         # The corpus version -- see kg_query. Only the answer cache carries it.
         "\n<corpus_version>\n",
         corpus_version,

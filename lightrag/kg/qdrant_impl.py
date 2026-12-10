@@ -21,6 +21,7 @@ from ..exceptions import (
     VectorSpaceMismatchError,
 )
 from ..kg.shared_storage import get_data_init_lock, get_namespace_lock
+from ..namespace import NameSpace
 from ..utils import (
     _bounded_submit_impl,
     _cooperative_yield,
@@ -190,6 +191,36 @@ def _normalize_qdrant_point_id(point_id: Any) -> str:
         return str(point_id)
 
 
+def _ensure_payload_indexes(
+    client: QdrantClient, collection_name: str, namespace: str
+) -> None:
+    """Index ``workspace_id`` as the tenant and, on chunk collections,
+    ``full_doc_id`` for ``doc_ids`` searches.
+
+    Without the ``full_doc_id`` index a ``doc_ids`` search was measured to
+    lose recall and, for one selection, to return a full page of rows none of
+    which were the selection's nearest; with it, recall was 97-100%.
+    ``create_payload_index`` returns without error when the index exists, so
+    existing collections get it on their next start.
+    """
+    client.create_payload_index(
+        collection_name=collection_name,
+        field_name=WORKSPACE_ID_FIELD,
+        field_schema=models.KeywordIndexParams(
+            type=models.KeywordIndexType.KEYWORD,
+            is_tenant=True,
+        ),
+    )
+    if namespace == NameSpace.VECTOR_STORE_CHUNKS:
+        client.create_payload_index(
+            collection_name=collection_name,
+            field_name="full_doc_id",
+            field_schema=models.KeywordIndexParams(
+                type=models.KeywordIndexType.KEYWORD
+            ),
+        )
+
+
 def workspace_filter_condition(workspace: str) -> models.FieldCondition:
     """
     Create a workspace filter condition for Qdrant queries.
@@ -342,15 +373,7 @@ class QdrantVectorDBStorage(BaseVectorStorage):
         if (new_collection_exists and not legacy_collection) or (
             collection_name == legacy_collection
         ):
-            # create_payload_index return without error if index already exists
-            client.create_payload_index(
-                collection_name=collection_name,
-                field_name=WORKSPACE_ID_FIELD,
-                field_schema=models.KeywordIndexParams(
-                    type=models.KeywordIndexType.KEYWORD,
-                    is_tenant=True,
-                ),
-            )
+            _ensure_payload_indexes(client, collection_name, namespace)
             new_workspace_count = client.count(
                 collection_name=collection_name,
                 count_filter=workspace_count_filter,
@@ -438,15 +461,7 @@ class QdrantVectorDBStorage(BaseVectorStorage):
                     "Qdrant: Ensure this new collection creation is caused by new workspace setup and not an unexpected embedding model change."
                 )
 
-        # create_payload_index return without error if index already exists
-        client.create_payload_index(
-            collection_name=collection_name,
-            field_name=WORKSPACE_ID_FIELD,
-            field_schema=models.KeywordIndexParams(
-                type=models.KeywordIndexType.KEYWORD,
-                is_tenant=True,
-            ),
-        )
+        _ensure_payload_indexes(client, collection_name, namespace)
 
         # Case 2: Legacy collection exist
         if legacy_collection:
@@ -908,8 +923,16 @@ class QdrantVectorDBStorage(BaseVectorStorage):
                 self._pending_vector_deletes.discard(doc_id)
                 self._pending_vector_docs[doc_id] = pdoc
 
+    def doc_filter_unavailable(self) -> str | None:
+        return self._chunk_doc_filter_unavailable()
+
     async def query(
-        self, query: str, top_k: int, query_embedding: list[float] = None
+        self,
+        query: str,
+        top_k: int,
+        query_embedding: list[float] = None,
+        *,
+        doc_ids: Collection[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Query the vector database via Qdrant ``query_points``.
 
@@ -920,6 +943,16 @@ class QdrantVectorDBStorage(BaseVectorStorage):
         or flush first. Matches the deferred-embedding contract used by the
         other lazy-embedding backends (Mongo / OpenSearch / FAISS / Nano).
         """
+        allowed = self._doc_filter_ids(doc_ids)
+        if allowed is not None and not allowed:
+            return []
+        conditions = [workspace_filter_condition(self.effective_workspace)]
+        if allowed is not None:
+            conditions.append(
+                models.FieldCondition(
+                    key="full_doc_id", match=models.MatchAny(any=allowed)
+                )
+            )
         if query_embedding is not None:
             embedding = query_embedding
         else:
@@ -935,9 +968,7 @@ class QdrantVectorDBStorage(BaseVectorStorage):
             limit=top_k,
             with_payload=True,
             score_threshold=self.cosine_better_than_threshold,
-            query_filter=models.Filter(
-                must=[workspace_filter_condition(self.effective_workspace)]
-            ),
+            query_filter=models.Filter(must=conditions),
         )
         results = response.points
 

@@ -186,6 +186,64 @@ for an ANN index. The helper column is removed before rows reach callers.
 * Materialising the workspace first (`WITH scoped AS MATERIALIZED ...`): exact,
   but linear in the workspace size on every query.
 
+## Filtering chunks by document (`doc_ids`)
+
+`QueryParam.doc_ids` adds `AND full_doc_id = ANY($5::varchar[])` to the
+`chunks` query. A selection is usually far smaller than a workspace, so it is
+the defect above at its worst: the iterative scan walks the global index and
+stops at its budget long before it has met a few documents' rows.
+
+`PGVectorStorage.setup_table` therefore ensures a btree on
+`(workspace, full_doc_id)` for every chunk table, new or existing
+(`_ensure_doc_filter_index`, built `CONCURRENTLY`; an `INVALID` index left by
+an interrupted build is dropped and rebuilt). With it the planner chooses per
+query: an exact scan of the selection's rows when they are few, the vector
+index when they are many.
+
+Servers sharing the database take turns through a session advisory lock
+(`pg_try_advisory_lock`, keyed on the index name). A build in progress is
+`INVALID` too, so without the lock a second server starting during it read
+another server's build as a leftover and tried to drop it, and two servers
+starting together deadlocked; both were reproduced. Now a server that finds
+the lock held skips the step, and the holder's build completes. A leftover
+from a build that really was interrupted has no holder, so the next start
+rebuilds it (also reproduced, by timing a build out).
+
+The build reads the table once. On 1,000,000 chunks x 384 dimensions with
+~1 KB of text each (a 2 GB table, 20,000 documents) it took 0.7 s with the
+table in the operating system's cache, while a writer kept inserting (slowest
+insert 6 ms); a cold, slow disk adds the time to read the table once. Every
+later start costs one catalog lookup.
+
+Measured on pgvector 1.0.0 / PostgreSQL 16, 200,000 chunks x 384 dimensions in
+2,000 documents, HNSW `m=16, ef_construction=64`, `top_k=20`, 10 queries per
+size; recall is against an exact search of the selection:
+
+| Selected documents (rows) | no btree, threshold 0.2 | no btree, no threshold | btree, no threshold |
+|---|---|---|---|
+| 1 (100) | 100% (0 rows qualify) | 55% | 100%, 1 ms |
+| 10 (1,000) | 98% | 18% | 100%, 2 ms |
+| 100 (10,000) | 84% | 82% | 100%, 8 ms |
+| 1,000 (100,000) | 76% | 80% | 100%, 75 ms |
+| 2,000 (all) | 98% | 76% | 100%, 127 ms |
+
+What remains:
+
+* Between the two plans (a selection too large for the exact scan to be
+  chosen, too small for the index to find its rows quickly) recall is that of
+  the iterative scan; a live check at 30 of 300 documents gave 91%. It is
+  bounded by the same settings as *What remains* above.
+* No-DDL mode (`POSTGRES_AUTO_MIGRATE=false`) creates no index; the filter
+  still works, at the recall of the "no btree" columns. `docs/PostgreSQLNoDDL.md`
+  lists the index for administrators.
+* A failed index build is logged as a warning and leaves the same state, as
+  does a start that skips because another server holds the lock, until that
+  server's build completes.
+* The same live check passed with `IVFFLAT` (through the re-sort wrapper) and
+  `HNSW_HALFVEC`: no row outside the selection, distance order kept. At 30 of
+  300 documents recall was 79% with `IVFFLAT` (its probes bound it, as for an
+  unfiltered search) and 92% with `HNSW_HALFVEC`. `VCHORDRQ` is unexamined.
+
 ## Index choice for multi-workspace deployments
 
 When many workspaces share one vector table, prefer **`HNSW` or

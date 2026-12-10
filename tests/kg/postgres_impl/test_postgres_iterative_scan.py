@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from tests._pg_lock_pool import AdvisoryLockPool
 from lightrag.kg.postgres_impl import (
     SQL_TEMPLATES,
     PGVectorStorage,
@@ -266,7 +267,9 @@ async def test_version_probe_ignores_uncovered_index() -> None:
 def test_resort_wrapper_restores_distance_order(namespace, vector_cast) -> None:
     """relaxed_order rows come out unsorted and the planner adds no sort, so the
     scan is materialised and re-sorted; ``+ 0`` defeats sort elimination."""
-    raw = SQL_TEMPLATES[namespace].format(table_name="t", vector_cast=vector_cast)
+    raw = SQL_TEMPLATES[namespace].format(
+        table_name="t", vector_cast=vector_cast, doc_filter=""
+    )
 
     wrapped = _with_distance_resort(raw, vector_cast)
 
@@ -326,3 +329,104 @@ async def test_query_skips_resort_when_iterative_scan_unsupported() -> None:
     await storage.query("q", top_k=5, query_embedding=[0.1])
 
     assert not storage.db.query.await_args.args[0].startswith("WITH relaxed")
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("doc_ids", "clause", "params"),
+    [
+        pytest.param(None, False, 4, id="unfiltered"),
+        pytest.param(["doc-b", "doc-a", "doc-b"], True, 5, id="filtered"),
+    ],
+)
+async def test_chunk_query_filters_by_document_in_sql(doc_ids, clause, params) -> None:
+    storage = _storage("HNSW")
+    storage.meta_fields = {"full_doc_id", "content", "file_path"}
+
+    await storage.query("q", top_k=5, query_embedding=[0.1], doc_ids=doc_ids)
+
+    call = storage.db.query.await_args
+    sql, values = call.args[0], call.kwargs["params"]
+    assert "full_doc_id,\n" in sql  # every row carries it for the caller's check
+    assert ("AND full_doc_id = ANY($5::varchar[])" in sql) is clause
+    assert len(values) == params
+    if clause:
+        assert values[4] == ["doc-a", "doc-b"]
+    assert call.kwargs["iterative_scan"] is True
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_an_empty_selection_answers_without_a_query() -> None:
+    storage = _storage("HNSW")
+    storage.meta_fields = {"full_doc_id", "content", "file_path"}
+
+    assert await storage.query("q", top_k=5, query_embedding=[0.1], doc_ids=[]) == []
+    storage.db.query.assert_not_awaited()
+
+
+def _index_db(valid, *, lock_free=True):
+    db = _db("HNSW")
+    answers = valid if isinstance(valid, list) else [valid] * 2
+    db.query = AsyncMock(
+        side_effect=[None if v is None else {"valid": v} for v in answers]
+    )
+    db.execute = AsyncMock()
+    db.pool = AdvisoryLockPool(lock_free)
+    return db
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("base_table", "valid", "lock_free", "statements"),
+    [
+        pytest.param("LIGHTRAG_VDB_CHUNKS", None, True, ["CREATE"], id="missing"),
+        pytest.param("LIGHTRAG_VDB_CHUNKS", True, True, [], id="present"),
+        pytest.param(
+            "LIGHTRAG_VDB_CHUNKS", False, True, ["DROP", "CREATE"], id="invalid"
+        ),
+        # Another server holds the lock: its build in progress is INVALID too,
+        # and must be left alone, not dropped as a leftover.
+        pytest.param("LIGHTRAG_VDB_CHUNKS", False, False, [], id="being-built"),
+        # Missing at first, built by the last lock holder by the time we hold it.
+        pytest.param(
+            "LIGHTRAG_VDB_CHUNKS", [None, True], True, [], id="built-meanwhile"
+        ),
+        pytest.param("LIGHTRAG_VDB_ENTITY", None, True, [], id="not-chunks"),
+    ],
+)
+async def test_chunk_tables_get_a_document_index(
+    base_table, valid, lock_free, statements
+) -> None:
+    db = _index_db(valid, lock_free=lock_free)
+
+    await PGVectorStorage._ensure_doc_filter_index(db, "t_model_384d", base_table)
+
+    sqls = [c.args[0] for c in db.execute.await_args_list]
+    assert [s.split()[0] for s in sqls] == statements
+    assert all("CONCURRENTLY" in s for s in sqls)
+    if "CREATE" in statements:
+        assert sqls[-1].endswith("ON t_model_384d (workspace, full_doc_id)")
+    # The lock is released whenever it was taken.
+    taken = db.pool.conn.fetchval.await_count == 1
+    assert db.pool.unlocked() is (taken and lock_free)
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_a_failed_document_index_build_is_logged_not_fatal(
+    lightrag_log_records,
+) -> None:
+    db = _index_db(None)
+    db.execute.side_effect = RuntimeError("permission denied")
+
+    await PGVectorStorage._ensure_doc_filter_index(db, "t", "LIGHTRAG_VDB_CHUNKS")
+
+    db.execute.assert_awaited_once()
+    assert db.pool.unlocked()  # released though the build failed
+    assert any(
+        r.levelname == "WARNING" and "permission denied" in r.getMessage()
+        for r in lightrag_log_records
+    )

@@ -13,6 +13,9 @@ other coroutine in the process. These tests pin three things:
 * concurrent calls are capped at ``QDRANT_SUBMIT_LIMIT`` however many the
   caller issues at once, and the loop stays responsive meanwhile.
 
+The query tests also pin its ``doc_ids`` request: a server-side ``MatchAny``
+on ``full_doc_id``, refused outside the chunk namespace.
+
 Mocks only -- no running Qdrant instance required.
 """
 
@@ -30,7 +33,10 @@ pytest.importorskip(
     reason="qdrant-client is required for Qdrant storage tests",
 )
 
+from qdrant_client import models  # noqa: E402
+
 from lightrag.constants import QDRANT_SUBMIT_LIMIT  # noqa: E402
+from lightrag.exceptions import QueryDocFilterError  # noqa: E402
 from lightrag.kg import qdrant_impl  # noqa: E402
 from lightrag.kg.qdrant_impl import (  # noqa: E402
     QdrantVectorDBStorage,
@@ -490,3 +496,55 @@ async def test_flush_point_ids_are_unchanged():
     ]
     selector = s._client.delete.call_args.kwargs["points_selector"]
     assert selector.points == [compute_mdhash_id_for_qdrant("b", prefix="test_ws")]
+
+
+# ---------------------------------------------------------------------------
+# doc_ids: the query's server-side document filter
+# ---------------------------------------------------------------------------
+
+
+def _chunks_storage():
+    s = _make_storage(namespace="chunks")
+    s.meta_fields = {"full_doc_id", "content", "file_path"}
+    point = SimpleNamespace(payload={"id": "c1", "full_doc_id": "doc-a"}, score=0.9)
+    s._client.query_points = MagicMock(return_value=SimpleNamespace(points=[point]))
+    return s
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "doc_ids, conditions",
+    [
+        pytest.param(None, ["workspace_id"], id="unfiltered"),
+        pytest.param(
+            ["doc-b", "doc-a", "doc-a"], ["workspace_id", "full_doc_id"], id="filtered"
+        ),
+    ],
+)
+async def test_query_filters_the_selection_in_qdrant(doc_ids, conditions):
+    s = _chunks_storage()
+
+    rows = await s.query("q", top_k=3, query_embedding=[0.1] * 4, doc_ids=doc_ids)
+
+    must = s._client.query_points.call_args.kwargs["query_filter"].must
+    assert [c.key for c in must] == conditions
+    if doc_ids:
+        assert must[1].match == models.MatchAny(any=["doc-a", "doc-b"])
+    assert rows[0]["full_doc_id"] == "doc-a"
+
+
+@pytest.mark.asyncio
+async def test_query_with_an_empty_selection_sends_no_request():
+    s = _chunks_storage()
+
+    assert await s.query("q", top_k=3, query_embedding=[0.1] * 4, doc_ids=[]) == []
+    s._client.query_points.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_entity_query_refuses_doc_ids_before_any_request():
+    s = _make_storage(namespace="entities")
+
+    with pytest.raises(QueryDocFilterError, match="stores no full_doc_id"):
+        await s.query("q", top_k=3, query_embedding=[0.1] * 4, doc_ids=["doc-a"])
+    s._client.query_points.assert_not_called()
