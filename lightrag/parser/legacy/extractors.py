@@ -294,7 +294,7 @@ def _extract_pptx(file_bytes: bytes) -> str:
     row count rather than with the XML, and no budget bounds it here.
     """
     from pptx import Presentation  # type: ignore
-    from pptx.enum.shapes import MSO_SHAPE_TYPE
+    from pptx.shapes.group import GroupShape
     from pptx.shapes.shapetree import GroupShapes, SlideShapes
 
     pptx_file = BytesIO(file_bytes)
@@ -303,7 +303,10 @@ def _extract_pptx(file_bytes: bytes) -> str:
     def iter_text(shapes: SlideShapes | GroupShapes) -> Iterator[str]:
         for shape in shapes:
             # Groups have no text of their own; their children can include groups.
-            if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+            # Test the class, not ``shape_type``: python-pptx raises
+            # NotImplementedError from that property for a shape it cannot
+            # classify, such as a text shape that declares no geometry.
+            if isinstance(shape, GroupShape):
                 yield from iter_text(shape.shapes)
             elif getattr(shape, "has_table", False):
                 for row in shape.table.rows:
