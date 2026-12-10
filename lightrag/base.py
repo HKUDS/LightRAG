@@ -2156,6 +2156,8 @@ class DocStatusStorage(BaseKVStorage, ABC):
                 repair retains the demoted document's content, so it remains
                 a holder for other callers. Apply these exclusions before
                 selecting the earliest match. With no id, include all rows.
+                The reason for each exclusion and the per-backend mechanism
+                are in ``docs/design/ContentHashHolderSelection.md``.
 
                 This keyword was added to an already-abstract method, so a
                 subclass carrying the older ``(self, content_hash)`` signature
@@ -2172,7 +2174,11 @@ class DocStatusStorage(BaseKVStorage, ABC):
 
     @staticmethod
     def _skip_hash_marker(row: dict[str, Any], exclude_doc_id: str | None) -> bool:
-        """Whether this duplicate record must be skipped by the dedup lookup."""
+        """Whether this duplicate record must be skipped by the dedup lookup.
+
+        A source-conflict repair writes no ``duplicate_kind``, so the rows it
+        demotes stay holders for every caller but the primary they point at.
+        """
         metadata = row.get("metadata")
         return (
             exclude_doc_id is not None

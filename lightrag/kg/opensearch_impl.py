@@ -2303,6 +2303,10 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
     # Bounded upper limit on the sample of conflicting doc IDs surfaced by the
     # source-conflict listing/repair APIs — never materialize the whole set.
     _CONFLICT_SAMPLE_CAP: ClassVar[int] = 32
+
+    # ``get_doc_by_content_hash`` with an excluded id: how many of the earliest
+    # holders the first live search reads, and the page size of the
+    # point-in-time scan that follows when all of them are skipped rows.
     _CONTENT_HASH_PROBE_SIZE: ClassVar[int] = 8
     _CONTENT_HASH_PAGE_SIZE: ClassVar[int] = 256
 
@@ -3218,9 +3222,12 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
         ``_create_index_if_not_exists`` / ``_ensure_content_hash_mapping``.
         Empty values short-circuit so legacy rows without the field cannot
         accidentally match via type coercion. Read duplicate metadata from
-        ``_source`` because its string fields are dynamically mapped. Page
-        through matching hits in a single point-in-time view if the initial
-        probe contains only markers and cannot establish absence.
+        ``_source``, never through a term query: its string fields are
+        dynamically mapped (``text`` plus ``.keyword``), so a term on the bare
+        path can match nothing and fail open. Page through matching hits in a
+        single point-in-time view if the initial probe contains only markers
+        and cannot establish absence
+        (``docs/design/ContentHashHolderSelection.md``).
 
         Fail-closed, three-state (the distinction the dedup callers need):
         a match → the row; a completed query with no hits → ``None`` (CONFIRMED
@@ -3272,7 +3279,11 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
                 if pit_id:
                     pit_id = response.get("pit_id", pit_id)
                 if response.get("timed_out"):
-                    raise StorageControlPlaneError("Content hash search timed out")
+                    raise StorageControlPlaneError(
+                        f"[{self.workspace}] search for content_hash "
+                        f"'{content_hash}' timed out; cannot confirm whether it "
+                        f"has another holder"
+                    )
                 hits = response["hits"]["hits"]
                 for hit in hits:
                     if not self._skip_hash_marker(hit["_source"], exclude_doc_id):

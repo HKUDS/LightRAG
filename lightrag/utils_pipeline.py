@@ -1305,6 +1305,7 @@ async def get_existing_doc_by_content_hash(
 
     Pass the candidate id at enqueue to apply the content-hash dedup exclusions.
     With no candidate id the lookup includes historical duplicate markers.
+    See ``docs/design/ContentHashHolderSelection.md``.
     """
     if not content_hash:
         return None

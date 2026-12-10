@@ -6688,10 +6688,17 @@ class PGDocStatusStorage(DocStatusStorage):
         exclude_clause = ""
         if exclude_doc_id is not None:
             params.append(exclude_doc_id)
+            # Same ``::boolean`` reading of the flag as ``_PRIMARY_PREDICATE``:
+            # a non-boolean value raises instead of silently deciding. Both
+            # compared fields are COALESCEd because a NULL would make the whole
+            # NOT (...) NULL, and a WHERE that is NULL drops the row: a
+            # repair-demoted holder (no ``duplicate_kind``) would be excluded.
+            exclude_param = f"${len(params)}"
             exclude_clause = (
-                " AND id <> $3 AND NOT (COALESCE((metadata->>'is_duplicate')::boolean, false)"
+                f" AND id <> {exclude_param}"
+                " AND NOT (COALESCE((metadata->>'is_duplicate')::boolean, false)"
                 " AND (COALESCE(metadata->>'duplicate_kind', '') = 'content_hash'"
-                " OR COALESCE(metadata->>'original_doc_id', '') = $3))"
+                f" OR COALESCE(metadata->>'original_doc_id', '') = {exclude_param}))"
             )
         sql = (
             "SELECT * FROM LIGHTRAG_DOC_STATUS "

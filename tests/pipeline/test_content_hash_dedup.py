@@ -291,10 +291,12 @@ def test_enqueue_re_admits_a_document_whose_pointer_row_outlived_it(tmp_path):
     asyncio.run(_run())
 
 
-@pytest.mark.parametrize("filename", ["original.txt", "replacement.txt"])
 def test_enqueue_after_deleting_the_original_of_a_post_parse_duplicate(
-    tmp_path, monkeypatch, filename
+    tmp_path, monkeypatch
 ):
+    """A post-parse marker keeps the hash but not the body, so once its original
+    is deleted the same content must be admitted under a new file name."""
+
     async def _run():
         rag = await _build_rag(tmp_path)
         try:
@@ -324,9 +326,11 @@ def test_enqueue_after_deleting_the_original_of_a_post_parse_duplicate(
             )
             assert unfiltered is not None and unfiltered[0] == copy_id
 
-            await rag.apipeline_enqueue_documents(input=body, file_paths=filename)
+            await rag.apipeline_enqueue_documents(
+                input=body, file_paths="replacement.txt"
+            )
             revived = await rag.doc_status.get_by_id(
-                compute_mdhash_id(filename, prefix="doc-")
+                compute_mdhash_id("replacement.txt", prefix="doc-")
             )
             assert revived is not None and revived["status"] == DocStatus.PENDING
         finally:

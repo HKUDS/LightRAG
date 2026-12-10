@@ -1190,6 +1190,8 @@ async def test_get_doc_by_content_hash_exclude_doc_id_must_not_ids():
     await s.get_doc_by_content_hash("h")
     body = s.client.search.call_args.kwargs["body"]
     assert body["query"] == {"term": {"content_hash": "h"}}
+    # Nothing is skipped without an id, so one hit answers the lookup.
+    assert body["size"] == 1
 
 
 def _content_hash_storage() -> OpenSearchDocStatusStorage:
@@ -1231,7 +1233,9 @@ async def test_content_hash_lookup_sorts_for_the_earliest_holder(holder):
 
     s.client.create_pit.return_value = {"pit_id": "snapshot"}
 
-    async def search(*, body, index=None, **kwargs):
+    async def search(*, body, index=None, allow_partial_search_results):
+        # A partial page would be read as a confirmed absence.
+        assert allow_partial_search_results is False
         assert body["sort"] == [
             {"created_at": {"order": "asc", "missing": "_first"}},
             {"__mirrored_id": {"order": "asc"}},

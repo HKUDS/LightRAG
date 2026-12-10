@@ -6812,6 +6812,9 @@ class _PipelineMixin:
             await self.full_docs.delete([doc_id])
             await self.full_docs.index_done_callback()
         except Exception as e:
+            # Accepted residue: a marker that keeps its body can be retried
+            # into a holder the dedup lookup skips
+            # (docs/design/ContentHashHolderSelection.md).
             logger.warning(f"Failed to remove duplicate full_docs entry {doc_id}: {e}")
 
         source_path = _call_source_file_resolver(
