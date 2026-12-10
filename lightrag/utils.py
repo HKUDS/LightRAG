@@ -5381,13 +5381,20 @@ async def save_to_cache(hashing_kv, cache_data: CacheData):
     await hashing_kv.upsert({flattened_key: cache_entry})
 
 
-_UNICODE_ESCAPE_RUN_PATTERN = re.compile(r"(?:\\u[0-9a-fA-F]{4})+")
+# Tokens ``safe_unicode_decode`` recognises, in scan order: an escaped
+# backslash (``\\``) passes through untouched, so a ``\uXXXX`` that follows
+# one is literal text rather than an escape; a run of ``\uXXXX`` escapes is
+# decoded together so valid UTF-16 surrogate pairs combine.
+_UNICODE_ESCAPE_TOKEN_PATTERN = re.compile(r"\\\\|(?:\\u[0-9a-fA-F]{4})+")
 _LONE_SURROGATE_PATTERN = re.compile("[\ud800-\udfff]")
 # The longest suffix the next streamed chunk could still extend into another
 # decoding: a high-surrogate escape awaiting its low half, and/or an escape
-# cut before its fourth hex digit (down to a bare backslash).
+# cut before its fourth hex digit (down to a bare backslash). The trailing
+# backslash run is held whole: a backslash held alone can be the second half
+# of an escaped backslash, and decoding it apart from its pair rewrites the
+# text that follows it.
 _OPEN_ESCAPE_SUFFIX_PATTERN = re.compile(
-    r"(?:\\u[dD][89abAB][0-9a-fA-F]{2})?(?:\\(?:u[0-9a-fA-F]{0,3})?)?\Z"
+    r"(?:\\u[dD][89abAB][0-9a-fA-F]{2})?(?:\\+(?:u[0-9a-fA-F]{0,3})?)?\Z"
 )
 
 
@@ -5395,17 +5402,22 @@ def safe_unicode_decode(content: bytes) -> str:
     r"""Decode complete \uXXXX runs, combining valid UTF-16 surrogate pairs.
 
     Other escape sequences and already-decoded UTF-8 text are preserved. An
-    escaped surrogate with no partner in its run is dropped, as
-    ``sanitize_text_for_encoding`` drops surrogates: it cannot be encoded.
-    A streamed response must go through ``StreamingUnicodeDecoder`` instead,
-    or a pair split across two chunks is dropped as two lone halves.
+    escaped backslash (``\\``) stays an escaped backslash: the ``\uXXXX``
+    after it is literal text, not an escape. An escaped surrogate with no
+    partner in its run is dropped, as ``sanitize_text_for_encoding`` drops
+    surrogates: it cannot be encoded. A streamed response must go through
+    ``StreamingUnicodeDecoder`` instead, or a pair split across two chunks
+    is dropped as two lone halves.
     """
 
     def replace_unicode_escape(match: re.Match[str]) -> str:
-        decoded = json.loads(f'"{match.group(0)}"')
+        token = match.group(0)
+        if token == "\\\\":
+            return token
+        decoded = json.loads(f'"{token}"')
         return _LONE_SURROGATE_PATTERN.sub("", decoded)
 
-    return _UNICODE_ESCAPE_RUN_PATTERN.sub(
+    return _UNICODE_ESCAPE_TOKEN_PATTERN.sub(
         replace_unicode_escape, content.decode("utf-8")
     )
 
