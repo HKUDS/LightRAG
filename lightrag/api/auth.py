@@ -80,10 +80,10 @@ class AuthHandler:
         self.expire_hours = global_args.token_expire_hours
         self.guest_expire_hours = global_args.guest_token_expire_hours
         self.accounts = {}
-        invalid_accounts = []
+        invalid_positions = []
         oversized_username_lengths = []
         if auth_accounts:
-            for account in auth_accounts.split(","):
+            for position, account in enumerate(auth_accounts.split(","), start=1):
                 try:
                     username, password = account.split(":", 1)
                     # Whitespace around the username is list padding; the
@@ -92,7 +92,7 @@ class AuthHandler:
                     if not username or not password:
                         raise ValueError
                 except ValueError:
-                    invalid_accounts.append(account)
+                    invalid_positions.append(position)
                     continue
                 if len(username) > MAX_TOKEN_SUBJECT_LENGTH:
                     # Rejected at configuration time, not at login. create_token
@@ -104,9 +104,15 @@ class AuthHandler:
                     oversized_username_lengths.append(len(username))
                     continue
                 self.accounts[username] = password
-        if invalid_accounts:
-            invalid_entries = ", ".join(invalid_accounts)
-            logger.error(f"Invalid account format in AUTH_ACCOUNTS: {invalid_entries}")
+        if invalid_positions:
+            # Only the 1-based positions are logged: a malformed entry is often
+            # a password, whole or in part (the tail of one containing a comma,
+            # an entry with no username, a missing colon).
+            logger.error(
+                "Invalid account format in AUTH_ACCOUNTS at comma-separated "
+                f"position(s) {invalid_positions}: each entry must be "
+                "user:password, and a password cannot contain a comma"
+            )
             raise ValueError(
                 "AUTH_ACCOUNTS must use comma-separated user:password pairs."
             )
