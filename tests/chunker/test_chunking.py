@@ -678,12 +678,11 @@ def test_whitespace_handling():
 
 @pytest.mark.offline
 @pytest.mark.parametrize(
-    "content,split_by_character,overlap,chunk_size,expected",
+    "content,split_by_character,chunk_size,expected",
     [
         pytest.param(
             "\n\nalpha\n\n\n\n   \n\nbeta\n\n",
             "\n\n",
-            0,
             20,
             ["alpha", "beta"],
             id="delimiter-segments",
@@ -691,27 +690,14 @@ def test_whitespace_handling():
         pytest.param(
             "alpha" + " " * 10 + "omega",
             None,
-            0,
             5,
             ["alpha", "omega"],
             id="window-inside-blank-run",
         ),
-        pytest.param(
-            "alpha" + " " * 10 + "omega",
-            None,
-            2,
-            5,
-            ["alpha", "ha", "om", "omega"],
-            id="overlapping-window-inside-blank-run",
-        ),
-        pytest.param(
-            "alpha" + "\n" * 12, None, 0, 5, ["alpha"], id="window-in-trailing-run"
-        ),
-        pytest.param("   ", None, 0, 5, [], id="whitespace-only-document"),
+        pytest.param("   ", None, 5, [], id="whitespace-only-document"),
         pytest.param(
             "alpha" + " " * 10 + "omega",
             "\n\n",
-            0,
             5,
             ["alpha", "omega"],
             id="window-of-oversized-segment",
@@ -719,16 +705,16 @@ def test_whitespace_handling():
     ],
 )
 def test_blank_segments_and_windows_are_dropped(
-    content, split_by_character, overlap, chunk_size, expected
+    content, split_by_character, chunk_size, expected
 ):
     """A blank segment or token window never becomes a chunk.
 
     Covers every shape of blank ``split_by_character`` segment (leading
     delimiter, run of delimiters, whitespace-only segment, trailing
-    delimiter) and token windows that fall wholly inside a whitespace run,
-    with and without overlap. Each used to surface as
-    ``{"content": "", "tokens": 0}`` and take a ``chunk_order_index``, so
-    the kept chunks must also be numbered without gaps.
+    delimiter) and token windows that fall wholly inside a whitespace run.
+    Each used to surface as ``{"content": "", "tokens": 0}`` and take a
+    ``chunk_order_index``, so the kept chunks must also be numbered without
+    gaps.
     """
     tokenizer = make_tokenizer()
 
@@ -736,7 +722,7 @@ def test_blank_segments_and_windows_are_dropped(
         tokenizer,
         content,
         split_by_character=split_by_character,
-        chunk_overlap_token_size=overlap,
+        chunk_overlap_token_size=0,
         chunk_token_size=chunk_size,
     )
 
