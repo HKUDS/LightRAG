@@ -509,7 +509,9 @@ async def test_cli_wait_and_history_flags_are_checked_before_sending(argv, match
     assert fake.calls == []
 
 
-async def test_cli_insert_text_stdin_and_multi_file_upload(tmp_path: Path):
+async def test_cli_insert_text_stdin_and_multi_file_upload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     parser = build_parser()
     fake = _RecordingClient()
 
@@ -531,6 +533,13 @@ async def test_cli_insert_text_stdin_and_multi_file_upload(tmp_path: Path):
     bad_stdin = io.TextIOWrapper(io.BytesIO(b"\xff\xfe"), encoding="cp1252")
     with pytest.raises(LightRAGValidationError, match="not valid UTF-8"):
         await dispatch_command(fake, stdin_args, stdin=bad_stdin)  # type: ignore[arg-type]
+    assert fake.calls == []
+
+    # Python leaves sys.stdin unset when the invoking shell closes fd 0.
+    with monkeypatch.context() as stdin_context:
+        stdin_context.setattr("sys.stdin", None)
+        with pytest.raises(LightRAGValidationError, match="stdin is unavailable"):
+            await dispatch_command(fake, stdin_args)  # type: ignore[arg-type]
     assert fake.calls == []
 
     file_a = tmp_path / "a.pdf"
