@@ -1025,22 +1025,45 @@ def test_docling_adapter_picture_children_dropped(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_docling_adapter_picture_missing_image_skipped(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("body_children", "picture_children", "expected_blocks"),
+    [
+        pytest.param(["#/pictures/0"], [], [], id="empty-picture"),
+        pytest.param(
+            ["#/texts/0", "#/pictures/0"],
+            ["#/texts/1"],
+            ["Intro\nLimit 35 kg"],
+            id="picture-only-ocr",
+        ),
+    ],
+)
+def test_docling_adapter_picture_missing_image_skipped(
+    tmp_path: Path,
+    body_children: list[str],
+    picture_children: list[str],
+    expected_blocks: list[str],
+) -> None:
+    texts = [
+        _text_item(label="text", text="Intro", self_ref="#/texts/0"),
+        _text_item(label="text", text="Limit 35 kg", self_ref="#/texts/1"),
+    ]
     pictures = [
         {
             "self_ref": "#/pictures/0",
             "label": "picture",
             "content_layer": "body",
             "image": None,
+            "children": [{"$ref": ref} for ref in picture_children],
             "prov": [],
         }
     ]
     raw_dir = _write_doc(
         tmp_path,
-        _doc(body_children=["#/pictures/0"], pictures=pictures),
+        _doc(body_children=body_children, texts=texts, pictures=pictures),
     )
     ir = DoclingIRBuilder().normalize_from_workdir(raw_dir, document_name="demo.pdf")
-    assert ir.blocks == []
+    assert [block.content_template for block in ir.blocks] == expected_blocks
+    assert all(not block.drawings for block in ir.blocks)
     assert ir.assets == []
 
 

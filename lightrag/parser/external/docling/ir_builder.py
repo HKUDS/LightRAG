@@ -456,6 +456,7 @@ class DoclingIRBuilder:
                 seen_asset_refs=seen_asset_refs,
             )
             if built is None:
+                _visit_children(item)
                 return
             drawing, asset = built
             placeholder = _next_key("im")
