@@ -77,13 +77,13 @@ helm upgrade --install lightrag $SCRIPT_DIR/lightrag \
   --set-string env.EMBEDDING_BINDING=openai \
   --set-string env.EMBEDDING_MODEL=text-embedding-ada-002 \
   --set-string env.EMBEDDING_DIM=1536 \
-  --set-string env.EMBEDDING_BINDING_API_KEY=$OPENAI_API_KEY
+  --set-string env.EMBEDDING_BINDING_API_KEY=$OPENAI_API_KEY || exit $?
 #  --set-string env.REDIS_URI="redis://default:${REDIS_PASSWORD}@redis-cluster-redis-redis:6379"
 
-# Wait for LightRAG pod to be ready
+# Wait for the Deployment rollout so an old Ready pod cannot satisfy the check.
 echo ""
-echo "Waiting for lightrag pod to be ready..."
-kubectl wait --for=condition=ready pod -l app.kubernetes.io/instance=lightrag --timeout=300s -n rag
+echo "Waiting for lightrag Deployment rollout..."
+kubectl rollout status deployment/lightrag --timeout=300s -n "$NAMESPACE" || exit $?
 echo "lightrag pod is ready"
 echo ""
 echo "Running Port-Forward:"

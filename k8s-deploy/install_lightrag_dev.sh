@@ -64,12 +64,12 @@ helm upgrade --install lightrag-dev $SCRIPT_DIR/lightrag \
   --set-string env.EMBEDDING_BINDING=openai \
   --set-string env.EMBEDDING_MODEL=text-embedding-ada-002 \
   --set-string env.EMBEDDING_DIM=1536 \
-  --set-string env.EMBEDDING_BINDING_API_KEY=$OPENAI_API_KEY
+  --set-string env.EMBEDDING_BINDING_API_KEY=$OPENAI_API_KEY || exit $?
 
-# Wait for LightRAG pod to be ready
+# Wait for the Deployment rollout so an old Ready pod cannot satisfy the check.
 echo ""
-echo "Waiting for lightrag-dev pod to be ready..."
-kubectl wait --for=condition=ready pod -l app.kubernetes.io/instance=lightrag-dev --timeout=300s -n rag
+echo "Waiting for lightrag-dev Deployment rollout..."
+kubectl rollout status deployment/lightrag-dev --timeout=300s -n "$NAMESPACE" || exit $?
 echo "lightrag-dev pod is ready"
 echo ""
 echo "Running Port-Forward:"
