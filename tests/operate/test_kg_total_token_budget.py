@@ -290,11 +290,22 @@ async def test_long_reference_paths_are_charged_and_reference_ids_rebuilt():
         {"chunk_id": "first", "content": "first evidence", "file_path": "a.md"},
         {"chunk_id": "last", "content": "last evidence", "file_path": "z" * 2000},
     ]
+    diagnostics: dict = {}
     context, raw = await operate._build_context_str(
-        [], [], chunks, QUERY, param, config, system_prompt=TEMPLATE
+        [],
+        [],
+        chunks,
+        QUERY,
+        param,
+        config,
+        system_prompt=TEMPLATE,
+        diagnostics=diagnostics,
     )
     assert _prompt_tokens(context, param, config) <= param.max_total_tokens
     assert [chunk["chunk_id"] for chunk in raw["data"]["chunks"]] == ["first"]
+    # Diagnostics report the fitted context, not the list the fit started from.
+    assert diagnostics["stages"]["after_token_truncation"] == ["first", "last"]
+    assert diagnostics["stages"]["final_context"] == ["first"]
     assert raw["data"]["references"] == [{"reference_id": "1", "file_path": "a.md"}]
     assert '"reference_id": "1"' in context
     assert "last evidence" not in context
