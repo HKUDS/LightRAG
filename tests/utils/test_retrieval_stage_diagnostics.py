@@ -69,7 +69,10 @@ async def _run(
 
 ALL = ["c1", "c2", "c3", "c4", "c5", "c6"]
 TOP3 = ["c1", "c2", "c3"]
-HIGH = [0.9, 0.8, 0.7, 0.6, 0.55, 0.51]
+# The reranker's picks are deliberately not a prefix of the merged order, so a
+# snapshot taken before reranking cannot pass for one taken after it.
+HIGH = [0.51, 0.8, 0.55, 0.9, 0.6, 0.7]
+RERANKED_TOP3 = ["c4", "c2", "c6"]
 
 CASES = {
     # Without a reranker the chunk_top_k cut is its own step after after_rerank.
@@ -98,22 +101,22 @@ CASES = {
         {"scores": HIGH},
         {
             "merged": ALL,
-            "after_rerank_top_n": TOP3,
-            "after_rerank": TOP3,
-            "after_top_k": TOP3,
-            "after_token_truncation": TOP3,
+            "after_rerank_top_n": RERANKED_TOP3,
+            "after_rerank": RERANKED_TOP3,
+            "after_top_k": RERANKED_TOP3,
+            "after_token_truncation": RERANKED_TOP3,
         },
     ),
     # c3 is inside top_n but below min_rerank_score: only the score filter
     # removes it, so it is in after_rerank_top_n and not in after_rerank.
     "score_filter_after_reranker": (
-        {"scores": [0.9, 0.8, 0.2, 0.1, 0.1, 0.1], "min_rerank_score": 0.5},
+        {"scores": [0.1, 0.8, 0.2, 0.1, 0.9, 0.1], "min_rerank_score": 0.5},
         {
             "merged": ALL,
-            "after_rerank_top_n": TOP3,
-            "after_rerank": ["c1", "c2"],
-            "after_top_k": ["c1", "c2"],
-            "after_token_truncation": ["c1", "c2"],
+            "after_rerank_top_n": ["c5", "c2", "c3"],
+            "after_rerank": ["c5", "c2"],
+            "after_top_k": ["c5", "c2"],
+            "after_token_truncation": ["c5", "c2"],
         },
     ),
     # The score filter empties the list: later stages are not reached.
@@ -131,9 +134,5 @@ async def test_each_stage_records_its_own_survivors(kwargs, expected):
     assert diagnostics["stages"] == expected
     last = list(expected.values())[-1]
     assert [c["chunk_id"] for c in result] == last
-
-
-async def test_recording_does_not_change_the_result():
-    plain = await _run(None, scores=HIGH)
-    recorded = await _run({}, scores=HIGH)
-    assert recorded == plain
+    # Recording must not change what the call returns.
+    assert result == await _run(None, **kwargs)
