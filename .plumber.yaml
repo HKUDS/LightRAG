@@ -1,0 +1,11 @@
+# Plumber checks the workflows in .github/workflows with its default rules.
+# Only the changes to those defaults are written here.
+extends: plumber:default
+
+github:
+  controls:
+    # Release tags are not covered by a tag ruleset yet. That is a repository
+    # setting (Settings, Rules, a ruleset targeting the release tags), not
+    # something a pull request can change. Delete these lines once it exists.
+    tagMustBeProtected:
+      enabled: false
