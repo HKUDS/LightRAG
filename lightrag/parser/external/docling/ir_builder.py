@@ -26,7 +26,10 @@ Conversion rules:
 - ``pictures[*]`` without a usable image reference are skipped instead of
   emitting empty-path drawings. ``pictures[*].children`` references that
   are NOT caption/footnote are treated as inner-OCR text and excluded from
-  the reading stream only for pictures that are emitted.
+  the reading stream only for pictures that are emitted. A skipped
+  picture's children (OCR text, captions, footnotes) are visited in its
+  place as ordinary reading flow, so text reachable only through it is
+  not lost.
 - ``IRPosition`` writes ``origin="LEFTTOP"`` only when the source
   ``prov.bbox.coord_origin == "TOPLEFT"``. ``BOTTOMLEFT`` inherits the
   doc-level meta (``{"origin":"LEFTBOTTOM"}`` by default). Coordinates
@@ -456,6 +459,7 @@ class DoclingIRBuilder:
                 seen_asset_refs=seen_asset_refs,
             )
             if built is None:
+                _visit_children(item)
                 return
             drawing, asset = built
             placeholder = _next_key("im")
