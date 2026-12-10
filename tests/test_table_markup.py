@@ -171,20 +171,6 @@ def test_detect_table_format_sniff_when_attrs_silent() -> None:
     assert detect_table_format("", "plain text rows") is None
 
 
-def test_split_html_rows_extracts_tr_elements() -> None:
-    body = (
-        "<thead><tr><th>h</th></tr></thead>"
-        "<tbody><tr><td>a</td></tr><tr><td>b</td></tr></tbody>"
-    )
-    rows = split_html_rows(body)
-    assert rows is not None
-    assert len(rows) == 3
-    # Each row carries its parent wrapper so the chunk serialiser can
-    # rebuild <thead>/<tbody> instead of dropping them silently.
-    assert [w for w, _ in rows] == ["thead", "tbody", "tbody"]
-    assert all(tr.startswith("<tr") and tr.endswith("</tr>") for _, tr in rows)
-
-
 def test_split_html_rows_no_tr_returns_none() -> None:
     assert split_html_rows("just text, no rows") is None
     assert split_html_rows("") is None
@@ -196,6 +182,13 @@ _CLOSED = "<tr><td>A</td></tr>"
 @pytest.mark.parametrize(
     ("body", "expected"),
     [
+        pytest.param(
+            # Each row carries its parent wrapper so the chunk serialiser can
+            # rebuild <thead>/<tbody> instead of dropping them silently.
+            f"<thead><tr><th>h</th></tr></thead><tbody>{_CLOSED}{_CLOSED}</tbody>",
+            [("thead", "<tr><th>h</th></tr>"), ("tbody", _CLOSED), ("tbody", _CLOSED)],
+            id="every-row-closed",
+        ),
         pytest.param(
             f"<tbody>{_CLOSED}<tr><td>T</td></tbody>",
             [("tbody", _CLOSED), ("tbody", "<tr><td>T</td>")],
@@ -213,8 +206,8 @@ _CLOSED = "<tr><td>A</td></tr>"
             id="at-body-end",
         ),
         pytest.param(
-            # Each row keeps the group it sits in; a comment after the group
-            # end is outside the rows and dropped like any other such text.
+            # Each row keeps the group it sits in; the tags and the comment
+            # between two rows belong to neither.
             f"<tbody>{_CLOSED}<tr><td>B</td></tbody><!-- c -->"
             "<tfoot><tr><td>F</td></tfoot>",
             [
@@ -236,6 +229,18 @@ _CLOSED = "<tr><td>A</td></tr>"
             id="markup-cut-short",
         ),
         pytest.param(
+            # Only a trailing run of tags is cut: a tag followed by text may
+            # be an attribute value, and the text after it must not be lost.
+            f"<tbody>{_CLOSED}<tr><td title='</tbody>'>T</td></tbody>"
+            "<tfoot><tr><td title='</tfoot>'>U</td>",
+            [
+                ("tbody", _CLOSED),
+                ("tbody", "<tr><td title='</tbody>'>T</td>"),
+                ("tfoot", "<tr><td title='</tfoot>'>U</td>"),
+            ],
+            id="group-tag-inside-the-row",
+        ),
+        pytest.param(
             # Not recovered: an end tag omitted before a later ``</tr>``.
             f"<thead><tr><th>H</thead><tbody>{_CLOSED}</tbody>",
             [("thead", f"<tr><th>H</thead><tbody>{_CLOSED}")],
@@ -243,7 +248,7 @@ _CLOSED = "<tr><td>A</td></tr>"
         ),
     ],
 )
-def test_split_html_rows_keeps_rows_after_the_last_end_tag(
+def test_split_html_rows_returns_each_row_with_its_wrapper(
     body: str, expected: list[tuple[str, str]]
 ) -> None:
     assert split_html_rows(body) == expected

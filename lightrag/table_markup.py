@@ -63,11 +63,13 @@ HTML_ROW_PARTS_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 
-# Scanner for what follows the last complete row: a ``<tr>`` start tag or a
-# row-group tag. ``[^<>]*`` keeps a failed attempt from running to the end of
-# the body, so the scan stays linear on any input.
+# Scanner for what follows the last complete row: a ``<tr>`` start tag, a
+# row-group tag or a comment. ``[^<>]*`` keeps a failed attempt from running
+# to the end of the body, so the scan stays linear on any input; a comment
+# holding ``<`` or ``>`` is therefore read as text.
 _HTML_TAIL_TAG_RE = re.compile(
-    r"<(?:(?P<tr>tr)|/?(?:thead|tbody|tfoot))\b[^<>]*>", re.IGNORECASE
+    r"<(?:(?P<tr>tr)\b[^<>]*>|/?(?:thead|tbody|tfoot)\b[^<>]*>|!--[^<>]*-->)",
+    re.IGNORECASE,
 )
 HTML_WRAPPER_TAG_RE = re.compile(
     r"<(?P<slash>/?)(?P<name>thead|tbody|tfoot)\b", re.IGNORECASE
@@ -195,9 +197,11 @@ def split_html_rows(body: str) -> list[tuple[str, str]] | None:
 
     A row normally ends at its ``</tr>``.  Rows after the last ``</tr>`` of
     the body (a table whose final end tag is omitted, or whose markup was
-    cut short) are kept too: each ends at the next ``<tr>``, at a row-group
-    tag or at the end of the body, and its ``tr_str`` has no ``</tr>``.  An
-    end tag omitted *before* a later ``</tr>`` is not recovered: those rows
+    cut short) are kept too, without a ``</tr>`` in ``tr_str``: each runs to
+    the next ``<tr>`` or to the end of the body, less the row-group tags,
+    comments and whitespace it ends with.  Nothing else is cut from such a
+    row, so text after a row-group tag stays in it with that tag.  An end
+    tag omitted *before* a later ``</tr>`` is not recovered: those rows
     come back as one.
 
     Whitespace, captions, comments, ``<colgroup>`` and any other text
@@ -225,16 +229,38 @@ def split_html_rows(body: str) -> list[tuple[str, str]] | None:
     # scan above would have taken it as a complete row.
     current_wrapper = tail_wrapper
     open_row: int | None = None
-    for match in _HTML_TAIL_TAG_RE.finditer(body, tail_start):
-        if open_row is not None:
-            rows.append((current_wrapper, body[open_row : match.start()].rstrip()))
-            open_row = None
-        if match.group("tr") is not None:
-            open_row = match.start()
+    # The tags the open row may end with: where that run starts and ends, and
+    # its row-group tags. Text after the run puts it back inside the row.
+    run_start: int | None = None
+    run_end = 0
+    run_wraps: list[str] = []
+
+    def close_row(end: int) -> None:
+        nonlocal current_wrapper
+        if run_start is not None and not body[run_end:end].strip():
+            rows.append((current_wrapper, body[open_row:run_start].rstrip()))
+            for wrap in run_wraps:
+                current_wrapper = _wrapper_after(current_wrapper, wrap)
         else:
-            current_wrapper = _wrapper_after(current_wrapper, match.group())
+            rows.append((current_wrapper, body[open_row:end].rstrip()))
+
+    for match in _HTML_TAIL_TAG_RE.finditer(body, tail_start):
+        text = match.group()
+        if match.group("tr") is not None:
+            if open_row is not None:
+                close_row(match.start())
+            open_row = match.start()
+            run_start = None
+        elif open_row is None:
+            current_wrapper = _wrapper_after(current_wrapper, text)
+        else:
+            if run_start is None or body[run_end : match.start()].strip():
+                run_start = match.start()
+                run_wraps = []
+            run_end = match.end()
+            run_wraps.append(text)
     if open_row is not None:
-        rows.append((current_wrapper, body[open_row:].rstrip()))
+        close_row(len(body))
     if not rows:
         return None
     return rows
