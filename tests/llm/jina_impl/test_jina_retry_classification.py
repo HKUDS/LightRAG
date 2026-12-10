@@ -112,3 +112,28 @@ async def test_retry_follows_the_shared_classification(
     else:
         assert isinstance(raised, aiohttp.ClientResponseError)
         assert raised.status == outcome.status
+
+
+@pytest.mark.parametrize(
+    "doctype",
+    ["<!DocType HTML>", '<!DOCTYPE HTML PUBLIC "-//IETF//DTD HTML 2.0//EN">'],
+    ids=["mixed-case", "legacy-public-id"],
+)
+async def test_html_error_body_cleaned_whatever_the_doctype_form(
+    monkeypatch, recorded_sleeps, doctype
+):
+    """A reverse proxy's HTML error page must be replaced with a clean
+    message whatever form its doctype takes: any letter case (HTML's doctype
+    is case-insensitive) and a legacy doctype carrying a public identifier
+    (Apache's default error pages). Content-Type is kept as application/json
+    (not text/html) so detection can't fall back to the header and must
+    sniff the body itself."""
+    response = _status_response(502)
+    response.text = AsyncMock(
+        return_value=f"{doctype}<html><body>Bad Gateway</body></html>"
+    )
+
+    _, raised = await _attempts_for(monkeypatch, response)
+
+    assert "<html>" not in raised.message
+    assert "Bad Gateway (502)" in raised.message
