@@ -50,15 +50,52 @@ pytestmark = pytest.mark.offline
             '<td rowspan="2">42</td></tr><tr></tr></tbody></table>',
             (2, 2),
         ),
+        # A row's width is its own cells plus those carried into it, each
+        # carried cell with its full colspan; a span that has run out carries
+        # into no further row.
         (
-            '<table><tr><th rowspan="2">Metric</th><th>Score</th></tr>'
-            "<tr><td>90</td></tr></table>",
-            (2, 2),
+            '<table><tr><td rowspan="2">A</td></tr>'
+            "<tr><td>b</td><td>c</td></tr><tr></tr></table>",
+            (2, 3),
+        ),
+        (
+            '<table><tr><td colspan="2" rowspan="2">A</td></tr>'
+            "<tr><td>b</td><td>c</td></tr></table>",
+            (2, 4),
         ),
         (
             '<table><tr><td colspan="2" rowspan="3">North</td></tr>'
             "<tr></tr><tr></tr></table>",
             (3, 2),
+        ),
+        # A rowspan ends with its row group, whether or not the group's end
+        # tag is written, and with its table: it widens no later row and
+        # revives no stray empty row.
+        (
+            '<table><thead><tr><th rowspan="3">H</th></tr></thead>'
+            "<tbody><tr></tr><tr><td>a</td></tr></tbody></table>",
+            (2, 1),
+        ),
+        (
+            '<table><thead><tr><th rowspan="2">H<tbody><tr><td>a</td></tr></table>',
+            (2, 1),
+        ),
+        (
+            '<table><tr><td rowspan="3">a</td></tr></table>'
+            "<table><tr></tr><tr><td>b</td></tr></table>",
+            (2, 1),
+        ),
+        # A nested table's row groups end nothing in the containing table.
+        (
+            '<table><tr><td rowspan="2">a</td><td><table><tbody><tr><td>n</td></tr>'
+            "</tbody></table></td></tr><tr><td>b</td></tr></table>",
+            (2, 2),
+        ),
+        # The cost must not grow with the rowspan value: expanding it per row
+        # would take minutes and gigabytes here instead of failing.
+        (
+            '<table><tr><td rowspan="100000000">a</td></tr><tr><td>b</td></tr></table>',
+            (2, 2),
         ),
     ],
 )
