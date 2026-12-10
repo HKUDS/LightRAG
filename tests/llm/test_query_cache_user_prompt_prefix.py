@@ -16,6 +16,7 @@ it acts only through the composed text, so a disabled request with a prefix
 configured must share an entry with a request that never had one.
 """
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -109,7 +110,7 @@ def _preprefix_answer_cache_key(
     *,
     keywords: tuple[str, str] | None = None,
     kg_total_budget: bool = True,
-    naive_threshold: float | None = 0.2,
+    cosine_threshold: bool = True,
 ) -> str:
     """Frozen snapshot of the answer-cache key as composed BEFORE this feature.
 
@@ -143,8 +144,13 @@ def _preprefix_answer_cache_key(
     has no configuration storage, so this snapshot carries the same empty
     component the production code uses here.
 
-    Naive keys now carry the store's cosine threshold. Pass None for a
-    legacy key, or the fixture's threshold to isolate prefix or budget.
+    Refreshed a fourth time, deliberately: every key now carries the cosine
+    threshold of the vector stores it searched (naive: the chunk store; KG:
+    entity, relationship and chunk stores), because raising one drops evidence
+    a cached answer still cites. The threshold an older entry was retrieved
+    under is unknown, so every entry written before must miss; pass
+    ``cosine_threshold=False`` to get the key the code before that change
+    wrote. The values are literals for the same reason as the defaults above.
     """
     args = [
         "query-answer-cache-v2",
@@ -176,8 +182,10 @@ def _preprefix_answer_cache_key(
         )
         if kg_total_budget:
             args.append("\n<kg_total_budget>\n")
-    elif naive_threshold is not None:
-        args.extend(["\n<cosine_threshold>\n", naive_threshold])
+        if cosine_threshold:
+            args.extend(["\n<cosine_threshold>\n", 0.3, 0.4, 0.2])
+    elif cosine_threshold:
+        args.extend(["\n<cosine_threshold>\n", 0.2])
     args.extend(
         [
             "\n<corpus_version>\n",
@@ -223,16 +231,18 @@ async def _run_naive(param, cfg, cache, system_prompt=None):
 
 
 async def _run_kg(param, cfg, cache, system_prompt=None):
+    # Unequal thresholds, so a key that swaps or drops a store goes red.
     return await kg_query(
         QUERY,
         None,
-        None,
-        None,
+        SimpleNamespace(cosine_better_than_threshold=0.3),
+        SimpleNamespace(cosine_better_than_threshold=0.4),
         None,
         param,
         cfg,
         hashing_kv=cache,
         system_prompt=system_prompt,
+        chunks_vdb=_FakeChunksVDB(),
     )
 
 
@@ -418,11 +428,17 @@ async def test_disabled_prefix_is_kept_out_and_shares_the_unprefixed_entry(
 @pytest.mark.parametrize(
     "runner,param,keywords,stored_threshold,expected_answer,expected_calls",
     [
-        (_run_naive, _naive_param, None, None, "answer-1", 1),
-        (_run_naive, _naive_param, None, 0.2, "PRE-PREFIX-ANSWER", 0),
-        (_run_kg, _kg_param, ("", "Tesla"), None, "PRE-PREFIX-ANSWER", 0),
+        (_run_naive, _naive_param, None, False, "answer-1", 1),
+        (_run_naive, _naive_param, None, True, "PRE-PREFIX-ANSWER", 0),
+        (_run_kg, _kg_param, ("", "Tesla"), False, "answer-1", 1),
+        (_run_kg, _kg_param, ("", "Tesla"), True, "PRE-PREFIX-ANSWER", 0),
     ],
-    ids=["naive-legacy", "naive-matching-threshold", "kg"],
+    ids=[
+        "naive-legacy",
+        "naive-matching-threshold",
+        "kg-legacy",
+        "kg-matching-thresholds",
+    ],
 )
 async def test_unprefixed_answer_cache_compatibility(
     runner,
@@ -440,10 +456,10 @@ async def test_unprefixed_answer_cache_compatibility(
     # warm entries keep hitting.
     p = param(user_prompt=USER_PROMPT, response_type="  Bullet Points  ")
 
-    # Even at the default threshold, the old naive row could have been
-    # generated at a different setting. KG entries still use their old key.
+    # Even at the default threshold, a row written before the key carried it
+    # could have been generated at a different setting.
     key = _preprefix_answer_cache_key(
-        p, cfg, keywords=keywords, naive_threshold=stored_threshold
+        p, cfg, keywords=keywords, cosine_threshold=stored_threshold
     )
     cache._store[key] = {
         "return": "PRE-PREFIX-ANSWER",

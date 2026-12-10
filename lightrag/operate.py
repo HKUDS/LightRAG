@@ -5521,6 +5521,16 @@ async def kg_query(
     keyword_fallback = _kg_keyword_fallback(
         query_param.mode, ll_keywords_str, hl_keywords_str
     )
+    # Each store filters its search by its own threshold; storage kwargs can
+    # override the top-level one. chunks_vdb is optional, hence the default.
+    cosine_thresholds = {
+        name: getattr(vdb, "cosine_better_than_threshold", None)
+        for name, vdb in (
+            ("entities", entities_vdb),
+            ("relationships", relationships_vdb),
+            ("chunks", chunks_vdb),
+        )
+    }
     args_hash = compute_args_hash(
         _ANSWER_CACHE_POLICY_VERSION,
         query_param.mode,
@@ -5562,6 +5572,12 @@ async def kg_query(
         # changes context only when its own check drops chunks, and marks the
         # key then (see naive_query).
         "\n<kg_total_budget>\n",
+        # Unconditional, like the naive key's: a KG answer cached before the
+        # key carried the thresholds was retrieved under unknown ones, so it
+        # misses once. All three stores are listed whatever the mode searches;
+        # they are configured together, so that splits no cache in practice.
+        "\n<cosine_threshold>\n",
+        *cosine_thresholds.values(),
         *(("\n<system_prompt>\n", system_prompt) if system_prompt else ()),
         # Present only when the search swaps keyword lists between stores. An
         # answer cached before that routing existed was written from another
@@ -5635,6 +5651,7 @@ async def kg_query(
                 ),
                 "related_chunk_number": related_chunk_number,
                 "kg_chunk_pick_method": kg_chunk_pick_method,
+                "cosine_better_than_threshold": cosine_thresholds,
             }
             await save_to_cache(
                 answer_cache_kv,

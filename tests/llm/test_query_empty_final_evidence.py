@@ -210,12 +210,19 @@ async def test_cached_answer_matches_reranked_evidence(query_setup, mode):
     assert model.await_count == 2
 
 
-async def test_naive_cached_answer_matches_cosine_threshold(query_setup):
-    rag, _, model, cache, _ = query_setup
-    first = rag.chunks_vdb.query.return_value[0]
-    second = {"id": "chunk-2", "content": "Other evidence.", "file_path": "second.md"}
+@pytest.mark.parametrize("mode", ["naive", "mix"])
+async def test_cached_answer_matches_cosine_threshold(query_setup, mode):
+    rag, search, model, cache, _ = query_setup
+    first = search["vector_chunks"][0]
+    second = {
+        "id": "chunk-2",
+        "chunk_id": "chunk-2",
+        "content": "Other evidence.",
+        "file_path": "second.md",
+    }
 
-    def search(*args, **kwargs):
+    def retrieve(*args, **kwargs):
+        # The store's filter: the second chunk scores under the raised threshold.
         if rag.chunks_vdb.cosine_better_than_threshold > 0.6:
             return [first]
         return [first, second]
@@ -225,7 +232,7 @@ async def test_naive_cached_answer_matches_cosine_threshold(query_setup):
             path for path in ("source.md", "second.md") if path in system_prompt
         )
 
-    rag.chunks_vdb.query.side_effect = search
+    rag.chunks_vdb.query.side_effect = retrieve
     model.side_effect = answer
     for threshold, paths, calls in [
         (0.2, ["source.md", "second.md"], 1),
@@ -234,12 +241,25 @@ async def test_naive_cached_answer_matches_cosine_threshold(query_setup):
         (0.2, ["source.md", "second.md"], 2),
     ]:
         rag.chunks_vdb.cosine_better_than_threshold = threshold
-        result = await _query(rag, "naive", enable_rerank=False)
+        # mix reads its chunks from the stubbed KG search, not the store.
+        search["vector_chunks"] = retrieve()
+        search["chunk_tracking"] = {
+            chunk["chunk_id"]: {"source": "C", "frequency": 1, "order": order}
+            for order, chunk in enumerate(search["vector_chunks"], 1)
+        }
+        result = await _query(rag, mode, enable_rerank=False)
         assert [ref["file_path"] for ref in result["data"]["references"]] == paths
         assert result["llm_response"]["content"] == ", ".join(paths)
         assert model.await_count == calls
 
-    thresholds = sorted(
+    stored = [
         row["queryparam"]["cosine_better_than_threshold"] for row in cache.rows.values()
-    )
-    assert thresholds == [0.2, 0.9]
+    ]
+    if mode == "mix":
+        # The fixture has no entity or relationship store.
+        assert all(
+            row.items() >= {"entities": None, "relationships": None}.items()
+            for row in stored
+        )
+        stored = [row["chunks"] for row in stored]
+    assert sorted(stored) == [0.2, 0.9]
