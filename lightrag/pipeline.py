@@ -1341,10 +1341,6 @@ class _PipelineMixin:
                 hash_match = await get_existing_doc_by_content_hash(
                     self.doc_status,
                     content_hash,
-                    # This id does not exist yet (filter_keys removed the ones
-                    # that do); passing it lets the lookup ignore a pointer row
-                    # that names it as ITS original, which is what makes content
-                    # whose primary row was deleted re-ingestible.
                     candidate_doc_id=doc_id,
                 )
                 if hash_match:
@@ -6763,8 +6759,7 @@ class _PipelineMixin:
             if not match:
                 logger.info(
                     f"Duplicate marking for {doc_id} ({file_path}) stood down: the "
-                    "content's other holder is gone or now points at this document "
-                    "(a source-conflict repair kept it as the primary)"
+                    "content no longer has another eligible holder"
                 )
                 return False
 
@@ -6817,6 +6812,9 @@ class _PipelineMixin:
             await self.full_docs.delete([doc_id])
             await self.full_docs.index_done_callback()
         except Exception as e:
+            # Accepted residue: a marker that keeps its body can be retried
+            # into a holder the dedup lookup skips
+            # (docs/design/ContentHashHolderSelection.md).
             logger.warning(f"Failed to remove duplicate full_docs entry {doc_id}: {e}")
 
         source_path = _call_source_file_resolver(

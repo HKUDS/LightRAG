@@ -404,14 +404,14 @@ class OMMLParser:
                 end = " " + "\\right" + DELIMITER_MAP.get(end_bracket, ")")
         # If there is no end bracket and this tag contains an m:eqArr tag as a
         # child, we assume that the eqArr should be translated to a cases environment
-        # instead of an eqnarray* environment.
+        # instead of an aligned environment.
         else:
             for child in root:
                 if child.tag == qn("m:e"):
                     for child2 in child:
                         if child2.tag == qn("m:eqArr"):
-                            text = text.replace("\\begin{eqnarray*}", "")
-                            text = text.replace("\\end{eqnarray*}", "")
+                            text = text.replace("\\begin{aligned}", "")
+                            text = text.replace("\\end{aligned}", "")
                             return "\\begin{cases} " + text + " \\end{cases}"
         # \left and \right must come in pairs; "." is the empty delimiter
         # used when Word only specifies one side (e.g. a single opening brace).
@@ -442,12 +442,10 @@ class OMMLParser:
         return start + text + end
 
     def parse_eq_arr(self, root: Element) -> str:
-        text = "\\begin{eqnarray*}"
-        for child in root:
-            if child.tag == qn("m:e"):
-                text += self.parse(child) + " \\\\"
-        text += "\\end{eqnarray*}"
-        return text
+        # aligned, not eqnarray*: KaTeX (the WebUI's renderer) has no
+        # eqnarray* and rejects the whole formula; MathJax and amsmath take both.
+        rows = [self.parse(child) for child in root if child.tag == qn("m:e")]
+        return "\\begin{aligned}" + " \\\\ ".join(rows) + "\\end{aligned}"
 
     def parse_f(self, root: Element) -> str:
         text = "\\frac{"
@@ -529,6 +527,27 @@ class OMMLParser:
             self.FUNCTION_MAP[func_name]
             + f"_{{{subscript}}}^{{{superscript}}}{{{text}}}"
         )
+
+    def _parse_limit(self, root: Element, script: str, stack: str) -> str:
+        # A label written under (m:limLow) or over (m:limUpp) a base: "lim"
+        # with "n→∞" below, an arrow or brace with text on it. Inside m:func
+        # the name is handled by parse_func; elsewhere it reaches this.
+        base = ""
+        label = ""
+        for child in root:
+            if child.tag == qn("m:e"):
+                base = self._normalize_func_name(self.parse(child))
+            if child.tag == qn("m:lim"):
+                label = self.parse(child)
+        if base in ("\\lim", "\\max", "\\min"):
+            return f"{base}\\limits{script}{{{label}}}"
+        return f"\\{stack}{{{label}}}{{{base}}}"
+
+    def parse_lim_low(self, root: Element) -> str:
+        return self._parse_limit(root, "_", "underset")
+
+    def parse_lim_upp(self, root: Element) -> str:
+        return self._parse_limit(root, "^", "overset")
 
     def parse_s_sup(self, root: Element) -> str:
         content = ""
@@ -655,6 +674,8 @@ class OMMLParser:
         qn("m:nary"): parse_nary,
         qn("m:eqArr"): parse_eq_arr,
         qn("m:func"): parse_func,
+        qn("m:limLow"): parse_lim_low,
+        qn("m:limUpp"): parse_lim_upp,
         qn("m:m"): parse_m,
         qn("m:mr"): parse_mr,
     }

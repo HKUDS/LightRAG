@@ -40,7 +40,7 @@ All tools delegate directly to `lightrag_cli.LightRAGClient` and mirror the CLI 
 | Tool | Write? | Purpose |
 |---|---|---|
 | `lightrag_status` | No | Server health, document status counts, and pipeline summary (`full=true` for raw output) |
-| `lightrag_pipeline` | No | Indexing pipeline state and optional trailing history messages |
+| `lightrag_pipeline` | No | Indexing pipeline state. Set `history` to a positive integer for the last N messages. Omit it or pass `0` to leave history out of the compact view. Use `full=true` for the raw response. |
 | `lightrag_query` | No | Synthesized answer with references (`mix`, `local`, `global`, `hybrid`, `naive`, `bypass`) |
 | `lightrag_retrieve` | No | Raw entities, relationships, chunks, and references via `/query/data` |
 | `lightrag_graph_search` | No | Fuzzy-search canonical entity labels |
