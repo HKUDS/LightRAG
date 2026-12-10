@@ -1262,6 +1262,45 @@ RERANK_BY_DEFAULT=False
 - 此参数仅用于配合 `include_references=true` 参数工作. 如果没有包含引用参数，`include_chunk_content=true` 设置是不会生效的.
 - **破坏性变化**: 之前版本返回的 `content` 是一个链接在一起的字符串。现在返回的是一个字符串数组，每个字符串代表一个分块的内容。这是为了保留分块边界，避免在合并时丢失信息。如果需要将所有分块合并为一个字符串，可使用 `"\n\n".join(content)` 等方法。
 
+### 检索阶段诊断
+
+`POST /query/data` 接受可选参数 `include_retrieval_diagnostics`（默认 `false`）。设为 `true` 时，`metadata.retrieval_diagnostics` 会列出同一次查询在各检索阶段保留下来的 chunk ID，用于定位所需 chunk 在哪一步丢失。该参数不增加检索和 LLM 调用，也不改变查询结果。
+
+```json
+{
+  "query": "your question",
+  "mode": "mix",
+  "include_retrieval_diagnostics": true
+}
+```
+
+```json
+{
+  "metadata": {
+    "retrieval_diagnostics": {
+      "retrieved": [{"chunk_id": "chunk-1", "source": "C", "order": 1}],
+      "stages": {
+        "merged": ["chunk-1", "chunk-2", "chunk-3"],
+        "after_rerank_top_n": ["chunk-1", "chunk-2"],
+        "after_rerank": ["chunk-1", "chunk-2"],
+        "after_top_k": ["chunk-1", "chunk-2"],
+        "after_token_truncation": ["chunk-1"],
+        "final_context": ["chunk-1"]
+      }
+    }
+  }
+}
+```
+
+**说明**:
+- `retrieved` 是合并前由向量检索（`C`）、实体查找（`E`）或关系查找（`R`）得到的 chunk，附带来源标记和顺序。chunk 以 ID 为键，被多个来源找到的 chunk 保留最后写入的来源和顺序（`C`，然后 `E`，然后 `R`）。
+- `stages` 中缺少某个阶段表示该阶段没有执行，空列表表示该阶段执行了但没有保留任何 chunk。查询完全没有结果时（例如没有 chunk 通过 token 预算），返回通常的 `failure` 响应，其中不含 `retrieval_diagnostics`。
+- `after_rerank_top_n` 只在运行了重排序器且采用了它的排序时记录。重排序器以 `top_n=chunk_top_k` 调用，所以 `chunk_top_k` 的截断发生在其内部。`after_rerank` 是经过 `min_rerank_score` 过滤之后的列表，没有运行重排序器时与合并结果相同。
+- 有重排序器时：出现在 `merged` 而不在 `after_rerank_top_n` 的 chunk 被 `chunk_top_k` 截掉；出现在 `after_rerank_top_n` 而不在 `after_rerank` 的 chunk 被 `min_rerank_score` 过滤掉。
+- 没有重排序器时：出现在 `after_rerank` 而不在 `after_top_k` 的 chunk 被 `chunk_top_k` 截掉。
+- 只有 `/query/data` 会返回诊断信息。`/query` 和 `/query/stream` 接受该字段，但不返回。
+- 在 `naive` 模式以及 `mix` 的向量部分，向量检索本身最多返回 `chunk_top_k` 个 chunk，排在该上限之外的 chunk 不会出现在任何阶段中。
+
 ### .env 文件示例
 
 下面示例适合作为已有部署的调优参考。首次运行建议优先阅读[渐进式配置示例](#渐进式配置示例)，而不是直接手动复制完整 `env.example`。

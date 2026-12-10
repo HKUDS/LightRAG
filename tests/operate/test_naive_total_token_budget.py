@@ -107,6 +107,7 @@ async def test_naive_prompt_stays_within_max_total_tokens(
         max_total_tokens,
         system_prompt,
         response_type=response_type,
+        include_retrieval_diagnostics=True,
     )
 
     assert result.content == "answer"
@@ -126,6 +127,16 @@ async def test_naive_prompt_stays_within_max_total_tokens(
     ]
     first_dropped = chunks[len(data["chunks"])]
     assert first_dropped["file_path"] not in sent_system_prompt
+    # Diagnostics report the fitted context, not the list the fit started from.
+    diagnostics = result.raw_data["metadata"]["retrieval_diagnostics"]
+    assert diagnostics["retrieved"] == [
+        {"chunk_id": f"chunk-{index}", "source": "C", "order": index + 1}
+        for index in range(chunk_count)
+    ]
+    stages = diagnostics["stages"]
+    assert stages["merged"] == [f"chunk-{index}" for index in range(chunk_count)]
+    assert stages["final_context"] == [chunk["chunk_id"] for chunk in data["chunks"]]
+    assert len(stages["final_context"]) < len(stages["after_token_truncation"])
 
 
 async def test_naive_returns_no_result_when_no_rendered_chunk_fits(

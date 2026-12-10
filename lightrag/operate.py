@@ -57,6 +57,7 @@ from lightrag.utils import (
     pick_by_weighted_polling,
     pick_by_vector_similarity,
     process_chunks_unified,
+    record_chunk_stage,
     safe_vdb_operation_with_exception,
     create_prefixed_exception,
     fix_tuple_delimiter_corruption,
@@ -6916,6 +6917,7 @@ async def _build_context_str(
     progress_callback: ProgressCallback | None = None,
     system_prompt: str | None = None,
     token_memo: dict[str, int] | None = None,
+    diagnostics: dict | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """
     Build the final LLM context string with token processing.
@@ -7065,6 +7067,7 @@ async def _build_context_str(
         chunk_token_limit=available_chunk_tokens,  # Pass dynamic limit
         progress_callback=progress_callback,
         rerank_outcome=rerank_outcome,
+        diagnostics=diagnostics,
     )
 
     # The reference paths and repeated template slots are part of the total
@@ -7105,6 +7108,7 @@ async def _build_context_str(
     ):
         return budget_failure()
     truncated_chunks = retained_chunks
+    record_chunk_stage(diagnostics, "final_context", truncated_chunks)
 
     logger.info(
         f"Final context: {len(entities_context)} entities, {len(relations_context)} relations, {len(truncated_chunks)} chunks"
@@ -7258,6 +7262,16 @@ async def _build_query_context(
     ):
         return None
 
+    diagnostics: dict | None = (
+        {"stages": {}} if query_param.include_retrieval_diagnostics else None
+    )
+    if diagnostics is not None:
+        # Retrieved: vector hits plus entity/relation chunk picks, before the merge and rerank.
+        diagnostics["retrieved"] = [
+            {"chunk_id": cid, "source": t["source"], "order": t["order"]}
+            for cid, t in search_result["chunk_tracking"].items()
+        ]
+
     # Stage 4: Build final LLM context with dynamic token processing
     # _build_context_str now always returns tuple[str, dict]
     context, raw_data = await _build_context_str(
@@ -7273,6 +7287,7 @@ async def _build_query_context(
         progress_callback=progress_callback,
         system_prompt=system_prompt,
         token_memo=token_memo,
+        diagnostics=diagnostics,
     )
 
     # A budget failure also returns an empty context, so this covers both.
@@ -7283,6 +7298,9 @@ async def _build_query_context(
     # query_mode). kg_query fills in metadata["keywords"]: it holds the lists.
     if "metadata" not in raw_data:
         raw_data["metadata"] = {}
+
+    if diagnostics is not None:
+        raw_data["metadata"]["retrieval_diagnostics"] = diagnostics
 
     # update, not assign: _build_context_str already set "rerank_applied".
     raw_data["metadata"].setdefault("processing_info", {}).update(
@@ -8131,6 +8149,14 @@ async def naive_query(
 
     # Process chunks using unified processing with dynamic token limit
     rerank_outcome: dict[str, bool] = {}
+    diagnostics: dict | None = (
+        {"stages": {}} if query_param.include_retrieval_diagnostics else None
+    )
+    if diagnostics is not None:
+        diagnostics["retrieved"] = [
+            {"chunk_id": c.get("chunk_id"), "source": "C", "order": i + 1}
+            for i, c in enumerate(chunks)
+        ]
     processed_chunks = await process_chunks_unified(
         query=query,
         unique_chunks=chunks,
@@ -8140,6 +8166,7 @@ async def naive_query(
         chunk_token_limit=available_chunk_tokens,  # Pass dynamic limit
         progress_callback=progress_callback,
         rerank_outcome=rerank_outcome,
+        diagnostics=diagnostics,
     )
     rerank_applied = rerank_outcome.get("applied", False)
 
@@ -8179,6 +8206,7 @@ async def naive_query(
         return None
     reference_list, processed_chunks_with_ref_ids, context_content, sys_prompt = fitted
     budget_dropped_chunks = len(processed_chunks_with_ref_ids) < len(processed_chunks)
+    record_chunk_stage(diagnostics, "final_context", processed_chunks_with_ref_ids)
 
     logger.info(f"Final context: {len(processed_chunks_with_ref_ids)} chunks")
 
@@ -8203,6 +8231,8 @@ async def naive_query(
         "final_chunks_count": len(processed_chunks_with_ref_ids),
         "rerank_applied": rerank_applied,
     }
+    if diagnostics is not None:
+        raw_data["metadata"]["retrieval_diagnostics"] = diagnostics
 
     if query_param.only_need_context and not query_param.only_need_prompt:
         return QueryResult(
