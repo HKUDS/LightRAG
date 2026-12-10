@@ -96,6 +96,12 @@ pytestmark = pytest.mark.offline
             "<table><tr><td><textarea><tbody></textarea></td><td>b</td></tr></table>",
             (1, 2),
         ),
+        # Nor does any tag inside an inert <template>.
+        (
+            "<table><tr><td><template><tbody><tr><td>x</td><td>y</td><td>z</td></tr>"
+            "</tbody></template></td><td>b</td></tr></table>",
+            (1, 2),
+        ),
         # The cost must not grow with the rowspan value: expanding it per row
         # would take minutes and gigabytes here instead of failing.
         (

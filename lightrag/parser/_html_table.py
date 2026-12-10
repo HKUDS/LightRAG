@@ -46,6 +46,9 @@ class _HTMLTableInfoParser(HTMLParser):
     A ``<tr>`` with no cells and nothing carried into it is a stray empty row
     and is ignored, so it cannot inflate the dimensions.
 
+    The contents of a ``<template>`` are inert, not part of the table, so no
+    tag inside one opens, widens or ends a row.
+
     As in HTML, a ``rowspan`` ends with its row group (``<thead>`` /
     ``<tbody>`` / ``<tfoot>``) and with its table, however large its value.
 
@@ -64,6 +67,7 @@ class _HTMLTableInfoParser(HTMLParser):
         # ``<tr>``.
         self.row_col_counts: list[int] = []
         self._table_depth = 0
+        self._template_depth = 0
         self._row_table_depth: int | None = None
         self._row_col_count = 0
         # Rows opened so far; the open row is the last.
@@ -80,6 +84,11 @@ class _HTMLTableInfoParser(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag = tag.lower()
+        if tag == "template":
+            self._template_depth += 1
+            return
+        if self._template_depth:
+            return
         if tag == "table":
             self._table_depth += 1
             return
@@ -109,6 +118,11 @@ class _HTMLTableInfoParser(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         tag = tag.lower()
+        if tag == "template":
+            self._template_depth = max(0, self._template_depth - 1)
+            return
+        if self._template_depth:
+            return
         if tag == "table":
             if self._row_table_depth == self._table_depth:
                 self._finish_row()
