@@ -128,7 +128,13 @@ async def test_naive_prompt_stays_within_max_total_tokens(
     first_dropped = chunks[len(data["chunks"])]
     assert first_dropped["file_path"] not in sent_system_prompt
     # Diagnostics report the fitted context, not the list the fit started from.
-    stages = result.raw_data["metadata"]["retrieval_diagnostics"]["stages"]
+    diagnostics = result.raw_data["metadata"]["retrieval_diagnostics"]
+    assert diagnostics["retrieved"] == [
+        {"chunk_id": f"chunk-{index}", "source": "C", "order": index + 1}
+        for index in range(chunk_count)
+    ]
+    stages = diagnostics["stages"]
+    assert stages["merged"] == [f"chunk-{index}" for index in range(chunk_count)]
     assert stages["final_context"] == [chunk["chunk_id"] for chunk in data["chunks"]]
     assert len(stages["final_context"]) < len(stages["after_token_truncation"])
 
