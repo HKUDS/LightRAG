@@ -35,6 +35,16 @@ class _Stream:
             raise StopAsyncIteration from exc
 
 
+# What an OpenAI-style chat client (the Ollama-compatible /api/chat) forwards
+# as history: its own system prompt first, then the earlier turns. The blank
+# system turn must be dropped, not sent as an empty text block.
+_HISTORY = [
+    {"role": "system", "content": "client persona"},
+    {"role": "system", "content": "  "},
+    {"role": "user", "content": "earlier question"},
+    {"role": "assistant", "content": "earlier answer"},
+]
+
 _CACHED_SYSTEM = [
     {"type": "text", "text": "rules", "cache_control": {"type": "ephemeral"}}
 ]
@@ -48,6 +58,7 @@ _CACHED_SYSTEM = [
         "cache_counts",
         "cache_system_prompt",
         "system_prompt",
+        "history",
         "expected_system",
     ),
     [
@@ -58,6 +69,7 @@ _CACHED_SYSTEM = [
             {"cached_prompt_tokens": 2, "cache_creation_tokens": 3},
             True,
             "rules",
+            [],
             _CACHED_SYSTEM,
             id="cache-counts-reported-breakpoint-on-system",
         ),
@@ -68,6 +80,7 @@ _CACHED_SYSTEM = [
             {"cached_prompt_tokens": 0, "cache_creation_tokens": 0},
             False,
             "rules",
+            [],
             "rules",
             id="reported-zero-is-kept-plain-system",
         ),
@@ -78,8 +91,34 @@ _CACHED_SYSTEM = [
             {},
             True,
             None,
+            [],
             None,
             id="not-reported-is-left-out-no-system",
+        ),
+        pytest.param(
+            0,
+            0,
+            10,
+            {"cached_prompt_tokens": 0, "cache_creation_tokens": 0},
+            True,
+            "rules",
+            _HISTORY,
+            _CACHED_SYSTEM + [{"type": "text", "text": "client persona"}],
+            id="history-system-turn-moves-to-system-after-breakpoint",
+        ),
+        pytest.param(
+            0,
+            0,
+            10,
+            {"cached_prompt_tokens": 0, "cache_creation_tokens": 0},
+            False,
+            "rules",
+            _HISTORY,
+            [
+                {"type": "text", "text": "rules"},
+                {"type": "text", "text": "client persona"},
+            ],
+            id="history-system-turn-joins-plain-system",
         ),
     ],
 )
@@ -90,6 +129,7 @@ async def test_non_streaming_usage_is_tracked_without_reaching_sdk(
     cache_counts,
     cache_system_prompt,
     system_prompt,
+    history,
     expected_system,
 ):
     tracker = TokenTracker()
@@ -118,6 +158,7 @@ async def test_non_streaming_usage_is_tracked_without_reaching_sdk(
             model="claude-test",
             prompt="hello",
             system_prompt=system_prompt,
+            history_messages=history,
             api_key="test-key",
             token_tracker=tracker,
             cache_system_prompt=cache_system_prompt,
@@ -140,8 +181,12 @@ async def test_non_streaming_usage_is_tracked_without_reaching_sdk(
     sent = create.await_args.kwargs
     assert sent.get("system") == expected_system
     # The breakpoint goes on the system prompt only: the per-chunk user
-    # message is sent unmarked.
-    assert sent["messages"] == [{"role": "user", "content": "hello"}]
+    # message is sent unmarked. The Messages API rejects a system turn in
+    # ``messages``, so only the user and assistant history turns stay there.
+    assert sent["messages"] == [
+        *(turn for turn in history if turn["role"] != "system"),
+        {"role": "user", "content": "hello"},
+    ]
     assert "token_tracker" not in sent
     assert "cache_system_prompt" not in sent
 
