@@ -525,7 +525,22 @@ class FaissVectorDBStorage(BaseVectorStorage):
         pending data before a flush.
 
         Returns top_k results with their metadata + similarity distance.
+
+        A non-positive ``top_k`` is answered here, before the embedding call
+        or the index: ``faiss``'s own ``index.search`` asserts ``k > 0`` in
+        its Python wrapper (``class_wrappers.py``) and raises a bare,
+        message-less ``AssertionError`` for ``top_k`` 0 or negative, on an
+        empty index as much as a populated one. Every other query-capable
+        backend answers "no rows" for a non-positive k (Nano's own guard
+        documents this same contract, the SQL ``LIMIT`` the Postgres backend
+        issues, Milvus/Qdrant's own top-k parameter); this guard gives Faiss
+        the same contract instead of letting a misconfigured ``TOP_K=0``
+        (or a negative override) crash the query with an unhandled,
+        unexplained exception.
         """
+        if top_k <= 0:
+            return []
+
         if query_embedding is not None:
             embedding = np.array([query_embedding], dtype=np.float32)
         else:
