@@ -226,10 +226,6 @@ class OMMLParser:
             "≞": "\\stackrel{\\tiny m}{=}",
         }
         replacements = {
-            "&lt;": "\\lt ",
-            "&gt;": "\\gt ",
-            "&le;": "\\leq ",
-            "&ge;": "\\geq ",
             "∞": "\\infty ",
             "<": "\\lt ",
             ">": "\\gt ",
