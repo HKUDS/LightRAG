@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from lightrag.base import QueryParam
+from lightrag.base import DocStatus, QueryParam
 from lightrag.exceptions import QueryDocFilterError
 from lightrag.operate import (
     kg_query,
@@ -21,17 +21,21 @@ from lightrag.operate import (
 pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
 
 _STATUS = {
-    "doc-a": {"status": "processed"},
-    "doc-b": {"status": "processed"},
-    "doc-p": {"status": "pending"},
-    "doc-f": {"status": "failed"},
+    "doc-a": DocStatus.PROCESSED,
+    "doc-b": DocStatus.PROCESSED,
+    "doc-p": DocStatus.PENDING,
+    "doc-f": DocStatus.FAILED,
 }
 
 
-def _doc_status(rows=None):
-    rows = _STATUS if rows is None else rows
+def _doc_status():
+    # get_docs_by_ids: a mapping of the ids confirmed to exist.
     return SimpleNamespace(
-        get_by_ids=AsyncMock(side_effect=lambda ids: [rows.get(i) for i in ids])
+        get_docs_by_ids=AsyncMock(
+            side_effect=lambda ids, strict: {
+                i: SimpleNamespace(status=_STATUS[i]) for i in ids if i in _STATUS
+            }
+        )
     )
 
 
@@ -75,42 +79,30 @@ async def test_valid_doc_ids_are_returned_normalized():
     )
 
     assert got == ("doc-a", "doc-b")
-    doc_status.get_by_ids.assert_awaited_once_with(["doc-a", "doc-b"])
+    doc_status.get_docs_by_ids.assert_awaited_once_with(["doc-a", "doc-b"], strict=True)
 
 
 @pytest.mark.parametrize(
-    "mode, doc_ids, rows, reason, message",
+    "mode, doc_ids, reason, message",
     [
-        pytest.param("mix", ["doc-a"], None, None, "mode='naive' only", id="kg-mode"),
-        pytest.param("bypass", ["doc-a"], None, None, "mode='bypass'", id="bypass"),
+        pytest.param("mix", ["doc-a"], None, "mode='naive' only", id="kg-mode"),
+        pytest.param("bypass", ["doc-a"], None, "mode='bypass'", id="bypass"),
         pytest.param(
-            "naive", ["doc-a"], None, "X cannot filter", "X cannot filter", id="storage"
+            "naive", ["doc-a"], "X cannot filter", "X cannot filter", id="storage"
         ),
         pytest.param(
             "naive",
             ["doc-a", "doc-x", "doc-p", "doc-f"],
             None,
-            None,
             "unknown: ['doc-x']; not processed: ['doc-f (failed)', 'doc-p (pending)']",
             id="unknown-and-unready",
-        ),
-        # PostgreSQL answers [] when no id matches.
-        pytest.param(
-            "naive",
-            ["doc-x", "doc-y"],
-            {},
-            None,
-            "unknown: ['doc-x', 'doc-y']",
-            id="pg-empty",
         ),
     ],
 )
 async def test_doc_ids_that_cannot_be_answered_are_refused_before_retrieval(
-    mode, doc_ids, rows, reason, message
+    mode, doc_ids, reason, message
 ):
-    doc_status = _doc_status(rows)
-    if rows == {}:
-        doc_status.get_by_ids = AsyncMock(return_value=[])
+    doc_status = _doc_status()
 
     with pytest.raises(QueryDocFilterError) as info:
         await validate_query_doc_ids(
@@ -119,15 +111,17 @@ async def test_doc_ids_that_cannot_be_answered_are_refused_before_retrieval(
 
     assert message in str(info.value)
     # The mode and the storage are refused without reading doc_status.
-    assert doc_status.get_by_ids.await_count == (0 if mode != "naive" or reason else 1)
-
-
-async def test_a_short_doc_status_answer_is_an_error_not_a_refusal():
-    doc_status = SimpleNamespace(
-        get_by_ids=AsyncMock(return_value=[{"status": "processed"}])
+    assert doc_status.get_docs_by_ids.await_count == (
+        0 if mode != "naive" or reason else 1
     )
 
-    with pytest.raises(RuntimeError, match="returned 1 rows for 2 ids"):
+
+async def test_a_failed_doc_status_read_is_raised_not_reported_as_unknown_ids():
+    doc_status = SimpleNamespace(
+        get_docs_by_ids=AsyncMock(side_effect=ConnectionError("doc_status down"))
+    )
+
+    with pytest.raises(ConnectionError, match="doc_status down"):
         await validate_query_doc_ids(
             QueryParam(mode="naive", doc_ids=["doc-a", "doc-b"]),
             doc_status,
@@ -141,7 +135,7 @@ async def test_unset_doc_ids_read_nothing():
     assert (
         await validate_query_doc_ids(QueryParam(mode="mix"), doc_status, None) is None
     )
-    doc_status.get_by_ids.assert_not_awaited()
+    doc_status.get_docs_by_ids.assert_not_awaited()
 
 
 async def test_kg_query_refuses_doc_ids_before_touching_anything():

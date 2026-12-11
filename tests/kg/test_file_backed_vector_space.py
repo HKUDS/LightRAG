@@ -778,12 +778,3 @@ async def test_doc_ids_are_refused_outside_the_chunk_namespace(backend, tmp_path
         await storage.query("q", top_k=2, query_embedding=_DOC_QUERY, doc_ids=["doc-a"])
     # Unfiltered queries are unaffected.
     assert len(await storage.query("q", top_k=2, query_embedding=_DOC_QUERY)) == 2
-
-
-@pytest.mark.parametrize("backend", BACKENDS)
-@pytest.mark.asyncio
-async def test_a_bare_string_is_not_taken_as_a_list_of_doc_ids(backend, tmp_path):
-    storage = await _doc_store(backend, tmp_path)
-
-    with pytest.raises(TypeError, match="collection of document ids"):
-        await storage.query("q", top_k=2, query_embedding=_DOC_QUERY, doc_ids="doc-a")

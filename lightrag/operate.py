@@ -6105,7 +6105,8 @@ async def validate_query_doc_ids(
     Raises :class:`QueryDocFilterError` when the mode does not support it
     (only ``naive`` does), the chunk vector storage cannot filter by document,
     or an id does not name a PROCESSED document. Reads ``doc_status`` only when
-    ``doc_ids`` is set; returns ``None`` when it is not.
+    ``doc_ids`` is set, strictly: a failed read raises its own error and is
+    never reported as an unknown id. Returns ``None`` when ``doc_ids`` is unset.
     """
     wanted = normalize_query_doc_ids(query_param.doc_ids)
     if wanted is None:
@@ -6117,20 +6118,15 @@ async def validate_query_doc_ids(
     reason = chunks_vdb.doc_filter_unavailable()
     if reason is not None:
         raise QueryDocFilterError(f"doc_ids cannot be used: {reason}")
-    rows = await doc_status.get_by_ids(list(wanted))
-    # PostgreSQL returns [] when no id matches, not one None per id.
-    rows = list(rows) or [None] * len(wanted)
-    if len(rows) != len(wanted):  # any other count would misalign the ids
-        raise RuntimeError(
-            f"doc_status.get_by_ids returned {len(rows)} rows for {len(wanted)} ids"
-        )
+    # Strict: a failed read raises instead of passing for an unknown id.
+    records = await doc_status.get_docs_by_ids(list(wanted), strict=True)
     unknown, unready = [], []
-    for doc_id, row in zip(wanted, rows):
-        if not row:
+    for doc_id in wanted:
+        record = records.get(doc_id)
+        if record is None:
             unknown.append(doc_id)
             continue
-        status = row.get("status")
-        status = getattr(status, "value", status)
+        status = getattr(record.status, "value", record.status)
         if status != DocStatus.PROCESSED.value:
             unready.append(f"{doc_id} ({status})")
     if unknown or unready:

@@ -514,6 +514,14 @@ class FaissVectorDBStorage(BaseVectorStorage):
                 self._pending_upserts[doc_id] = _PendingFaissDoc(record=record)
 
     def doc_filter_unavailable(self) -> str | None:
+        # The filtered search needs faiss.SearchParameters, which the older
+        # faiss-cpu releases the declared floor admits do not have.
+        if not hasattr(faiss, "SearchParameters"):
+            return (
+                f"{type(self).__name__} cannot filter a vector search by document: "
+                f"faiss {getattr(faiss, '__version__', '?')} has no "
+                f"SearchParameters; upgrade faiss-cpu"
+            )
         return self._chunk_doc_filter_unavailable()
 
     async def query(
