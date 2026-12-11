@@ -31,6 +31,8 @@ LightRAG有两种推荐的部署方法：
 
 您可以使用提供的便捷脚本或直接使用Helm命令部署LightRAG。两种方法都配置了`lightrag/values.yaml`文件中定义的相同环境变量。
 
+两个便捷脚本都会等待 LightRAG 工作负载（Deployment；设置 `workload.kind: StatefulSet` 时为 StatefulSet，此时须使用默认的 `RollingUpdate` 策略，因为 `kubectl rollout status` 无法跟踪 `OnDelete`）部署就绪，然后显示访问地址并启动端口转发。如果 Helm 或部署失败，脚本会返回失败命令的退出状态。运行脚本的 Kubernetes 身份需要在该发行版的命名空间内具备对 Deployment 和 StatefulSet 的 `get`、`list` 和 `watch` 权限。
+
 ### 使用便捷脚本（推荐）：
 
 ```bash
