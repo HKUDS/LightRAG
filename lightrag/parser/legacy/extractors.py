@@ -12,6 +12,7 @@ instead of silently yielding an empty document.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterator
 from contextlib import ExitStack
 from io import BytesIO
@@ -465,21 +466,37 @@ def _ipynb_cell_source(cell: object) -> str:
 
 
 def _ipynb_code_language(notebook: dict) -> str:
-    """Language to name on code-cell fences, read from the kernelspec.
+    """Language to name on code-cell fences.
 
-    Falls back to ``python``: every tool that matters reads a notebook
-    without a usable ``metadata.kernelspec.language`` as Python, and a
-    guessed language only ever mislabels the fence — an unnamed one loses
-    the highlighter's context entirely.
+    Read from ``metadata.kernelspec.language``, then
+    ``metadata.language_info.name`` (written by the kernel on save, so it is
+    present on notebooks whose kernelspec was stripped), and only then
+    defaulted to ``python``, the language a notebook carrying neither is
+    almost always in.
     """
     metadata = notebook.get("metadata")
     if isinstance(metadata, dict):
-        kernelspec = metadata.get("kernelspec")
-        if isinstance(kernelspec, dict):
-            language = kernelspec.get("language")
-            if isinstance(language, str) and language.strip():
-                return language.strip()
+        for section, key in (("kernelspec", "language"), ("language_info", "name")):
+            entry = metadata.get(section)
+            if isinstance(entry, dict):
+                language = entry.get(key)
+                if isinstance(language, str) and language.strip():
+                    return language.strip()
     return "python"
+
+
+_BACKTICK_RUN = re.compile(r"`+")
+
+
+def _ipynb_code_fence(source: str) -> str:
+    """A backtick fence longer than any backtick run inside ``source``.
+
+    Code that itself holds a fence (a prompt template quoting a ```json
+    block) would otherwise close a three-backtick fence early and turn the
+    rest of the cell into prose.
+    """
+    longest = max((len(run) for run in _BACKTICK_RUN.findall(source)), default=0)
+    return "`" * max(3, longest + 1)
 
 
 def _extract_ipynb(file_bytes: bytes) -> str:
@@ -487,7 +504,7 @@ def _extract_ipynb(file_bytes: bytes) -> str:
 
     Only the cell SOURCES are kept — that is the text the notebook's author
     wrote. Markdown and raw cells are emitted verbatim; code cells are wrapped
-    in a fenced code block naming the kernelspec language, so the entity
+    in a fenced code block naming the notebook's language, so the entity
     extractor sees the code as code and the prose as prose. Cell OUTPUTS are
     dropped whole: execution counts, stream prints, displayed results, error
     tracebacks and base64 image data are run-state noise that repeats or
@@ -521,7 +538,8 @@ def _extract_ipynb(file_bytes: bytes) -> str:
         if not source:
             continue
         if isinstance(cell, dict) and cell.get("cell_type") == "code":
-            parts.append(f"```{language}\n{source}\n```")
+            fence = _ipynb_code_fence(source)
+            parts.append(f"{fence}{language}\n{source}\n{fence}")
         else:
             parts.append(source)
     return "\n\n".join(parts)

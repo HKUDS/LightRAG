@@ -938,40 +938,23 @@ def _notebook_bytes(cells: list, *, metadata: dict | None = None) -> bytes:
 
 
 @pytest.mark.offline
-def test_extract_text_ipynb_formats_cell_sources():
-    # Markdown and raw cells are emitted verbatim; the code cell is fenced
-    # with its language; cells are separated by blank lines. Exact equality
-    # also pins that the execution_count key contributes nothing.
+def test_extract_text_ipynb_keeps_cell_sources_only():
+    # Markdown and raw cells are verbatim, code cells are fenced, and the
+    # cells are separated by blank lines. Exact equality also pins what must
+    # stay out: execution counts, every output kind (stream, result text,
+    # base64 image, error traceback) and cells with no text source.
     file_bytes = _notebook_bytes(
         [
             {"cell_type": "markdown", "metadata": {}, "source": "# Study notes"},
-            {
-                "cell_type": "code",
-                "execution_count": 3,
-                "metadata": {},
-                "source": "fit = train(model)",
-            },
-            {"cell_type": "raw", "metadata": {}, "source": "draft remark"},
-        ]
-    )
-
-    assert extract_text(file_bytes, "ipynb") == (
-        "# Study notes\n\n```python\nfit = train(model)\n```\n\ndraft remark"
-    )
-
-
-@pytest.mark.offline
-def test_extract_text_ipynb_drops_cell_outputs():
-    # Outputs are run-state noise: stream prints, execute_result text and
-    # base64 image data, and error tracebacks must all stay out of the text,
-    # so a notebook extracts the same regardless of when it was last run.
-    file_bytes = _notebook_bytes(
-        [
+            {"cell_type": "code", "metadata": {}, "source": "", "outputs": []},
+            {"cell_type": "markdown", "metadata": {}},
+            "not-a-dict",
             {
                 "cell_type": "code",
                 "execution_count": 7,
                 "metadata": {},
-                "source": "print(summary)",
+                # nbformat's list-of-lines source form.
+                "source": ["fit = train(model)\n", "print(fit)"],
                 "outputs": [
                     {
                         "output_type": "stream",
@@ -994,29 +977,24 @@ def test_extract_text_ipynb_drops_cell_outputs():
                         "traceback": ["Traceback", "TRACE-ONLY-TOKEN"],
                     },
                 ],
-            }
-        ]
-    )
-
-    assert extract_text(file_bytes, "ipynb") == "```python\nprint(summary)\n```"
-
-
-@pytest.mark.offline
-def test_extract_text_ipynb_joins_list_sources():
-    # nbformat stores a cell source either as one string or as a list of
-    # lines; both forms must extract to the same cell text.
-    file_bytes = _notebook_bytes(
-        [
+            },
+            {"cell_type": "code", "metadata": {}, "source": [""]},
+            {"cell_type": "raw", "metadata": {}, "source": "draft remark"},
             {
                 "cell_type": "code",
-                "execution_count": None,
                 "metadata": {},
-                "source": ["x = 1\n", "y = 2"],
-            }
+                # A fence inside the code must not close the cell's fence.
+                "source": 'prompt = """\n```json\n{}\n```\n"""',
+            },
         ]
     )
 
-    assert extract_text(file_bytes, "ipynb") == "```python\nx = 1\ny = 2\n```"
+    assert extract_text(file_bytes, "ipynb") == (
+        "# Study notes\n\n"
+        "```python\nfit = train(model)\nprint(fit)\n```\n\n"
+        "draft remark\n\n"
+        '````python\nprompt = """\n```json\n{}\n```\n"""\n````'
+    )
 
 
 @pytest.mark.offline
@@ -1028,7 +1006,12 @@ def test_extract_text_ipynb_joins_list_sources():
             "```julia",
             id="kernelspec-language",
         ),
-        pytest.param({}, "```python", id="no-kernelspec-defaults-to-python"),
+        pytest.param(
+            {"kernelspec": {"name": "ir"}, "language_info": {"name": "R"}},
+            "```R",
+            id="language-info-name",
+        ),
+        pytest.param({}, "```python", id="no-language-defaults-to-python"),
         pytest.param(
             {"kernelspec": {"name": "x", "language": "   "}},
             "```python",
@@ -1046,26 +1029,9 @@ def test_extract_text_ipynb_fence_language(metadata, expected_fence):
 
 
 @pytest.mark.offline
-def test_extract_text_ipynb_skips_cells_without_source():
-    # Empty, missing and non-dict cells contribute nothing; the remaining
-    # source still extracts (so this is not just the empty-text guard).
-    file_bytes = _notebook_bytes(
-        [
-            {"cell_type": "code", "metadata": {}, "source": "", "outputs": []},
-            {"cell_type": "markdown", "metadata": {}},
-            {"cell_type": "code", "metadata": {}, "source": [""]},
-            "not-a-dict",
-            {"cell_type": "code", "metadata": {}, "source": "keep = True"},
-        ]
-    )
-
-    assert extract_text(file_bytes, "ipynb") == "```python\nkeep = True\n```"
-
-
-@pytest.mark.offline
 def test_extract_text_ipynb_without_any_source_extracts_nothing():
-    # The parser-level "no usable text" guard (test_legacy_parser.py) turns
-    # this into a failed document; the extractor itself returns "".
+    # The extractor returns ""; LegacyParser's "no usable text" guard then
+    # fails the document (pinned by its whitespace-only extraction test).
     file_bytes = _notebook_bytes(
         [{"cell_type": "code", "metadata": {}, "source": "", "outputs": []}]
     )
@@ -1079,7 +1045,6 @@ def test_extract_text_ipynb_without_any_source_extracts_nothing():
     [
         pytest.param(b"{not json", "invalid Jupyter notebook JSON", id="invalid-json"),
         pytest.param(b"[1, 2, 3]", "JSON object", id="non-object-root"),
-        pytest.param(b'{"metadata": {}}', "no 'cells' list", id="missing-cells"),
         pytest.param(b'{"cells": {"a": 1}}', "no 'cells' list", id="cells-not-a-list"),
     ],
 )

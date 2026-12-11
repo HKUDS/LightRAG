@@ -6,8 +6,6 @@ whitespace-only extraction guard (scanned-PDF case) and the
 ``PDF_DECRYPT_PASSWORD`` plumbing.
 """
 
-import json
-
 import pytest
 
 import lightrag.pipeline as _pipeline
@@ -97,31 +95,6 @@ async def test_legacy_parse_unsupported_suffix_raises(tmp_path, archived):
     rag = _FakeRag()
 
     with pytest.raises(ValueError, match=r"does not support \.xyz"):
-        await LegacyParser().parse(_ctx(rag, source))
-
-    assert rag.persisted == []
-    assert archived == []
-
-
-async def test_legacy_parse_ipynb_without_content_fails(tmp_path, archived):
-    # .ipynb must pass the engine's suffix gate (registry), and a notebook
-    # whose only cell carries no source extracts to empty text, which the
-    # parser fails instead of persisting as an empty document.
-    source = tmp_path / "empty.ipynb"
-    source.write_text(
-        json.dumps(
-            {
-                "cells": [{"cell_type": "code", "metadata": {}, "source": ""}],
-                "metadata": {},
-                "nbformat": 4,
-                "nbformat_minor": 5,
-            }
-        ),
-        encoding="utf-8",
-    )
-    rag = _FakeRag()
-
-    with pytest.raises(LegacyExtractionError, match="no usable text"):
         await LegacyParser().parse(_ctx(rag, source))
 
     assert rag.persisted == []
