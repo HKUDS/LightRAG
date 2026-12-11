@@ -32,9 +32,11 @@ def test_missing_langfuse_client_warns_when_keys_are_configured(
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-test")
     monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-lf-test")
-    # A None entry makes every ``import langfuse...`` raise ImportError, whether
-    # or not the package is installed.
+    # None entries make the import raise ImportError whether or not the
+    # package is installed. The submodule needs its own entry: an import
+    # finds a cached ``langfuse.openai`` without consulting its parent.
     monkeypatch.setitem(sys.modules, "langfuse", None)
+    monkeypatch.setitem(sys.modules, "langfuse.openai", None)
 
     # A sibling name keeps the module's relative imports resolvable.
     name = "lightrag.llm._openai_langfuse_fallback_probe"
