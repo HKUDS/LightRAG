@@ -721,7 +721,12 @@ def _as_str_list(value: Any) -> list[str]:
 
 
 def _join_captions(captions: list) -> str:
-    """MinerU emits one list entry per caption line; keep all of them."""
+    """Join every non-blank caption entry with `` / ``.
+
+    MinerU emits one list entry per caption block (not per wrapped line),
+    so each entry is a whole caption; keep all of them, as the Docling
+    builder does.
+    """
     return " / ".join(_as_str_list(captions))
 
 
