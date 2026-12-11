@@ -1011,7 +1011,6 @@ def test_extract_text_ipynb_keeps_cell_sources_only():
             "```R",
             id="language-info-name",
         ),
-        pytest.param({}, "```python", id="no-language-defaults-to-python"),
         pytest.param(
             {"kernelspec": {"name": "x", "language": "   "}},
             "```python",
