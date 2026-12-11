@@ -283,12 +283,18 @@ async def test_stream_retries_only_before_the_first_chunk(
 
     monkeypatch.setattr(ollama, "AsyncClient", client_factory)
     # The role context has ended when the caller starts consuming the stream.
-    # The shorter explicit HTTP timeout must not replace its retry budget.
+    # Three 429s need a 28 s budget: the role's 30 s, not the global default
+    # (20 s) or the request timeout (1 s) a later read would fall back to.
     token = _ROLE_LLM_TIMEOUT.set(30)
     try:
         stream = await ollama_model_complete(
             "hello",
-            hashing_kv=SimpleNamespace(global_config={"llm_model_name": "test-model"}),
+            hashing_kv=SimpleNamespace(
+                global_config={
+                    "llm_model_name": "test-model",
+                    "default_llm_timeout": 20,
+                }
+            ),
             timeout=1,
             stream=True,
         )
