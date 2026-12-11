@@ -16,7 +16,7 @@ from pptx import Presentation
 from pptx.enum.shapes import MSO_CONNECTOR
 from pptx.util import Inches
 
-from lightrag.parser.legacy.extractors import extract_text
+from lightrag.parser.legacy.extractors import LegacyExtractionError, extract_text
 
 
 _NS_URI = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -923,3 +923,106 @@ def test_extract_text_pdf_rejects_wrong_password():
 
     with pytest.raises(Exception, match="no password provided"):
         extract_text(file_bytes, "pdf")
+
+
+_TEXTEDIT_RTF = rb"""{\rtf1\ansi\ansicpg1252\cocoartf2761
+\cocoatextscaling0\cocoaplatform0{\fonttbl\f0\fswiss\fcharset0 Helvetica;}
+{\colortbl;\red255\green255\blue255;}
+{\*\expandedcolortbl;;}
+\paperw11900\paperh16840\margl1440\margr1440\vieww11520\viewh8400\viewkind0
+\pard\tx720\pardirnatural\partightenfactor0
+
+\f0\fs24 \cf0 Name: \uc0\u24352 \u20255 \
+Stadt: M\'fcnchen\
+\pard\intbl\itap1\pardeftab720\partightenfactor0
+\cf0 Alice\cell
+\pard\intbl\itap1\pardeftab720\partightenfactor0
+\cf0 Bob\cell \lastrow\row
+}"""
+
+_WORD_RTF = (
+    rb"{\rtf1\ansi\ansicpg1252\deff0{\fonttbl{\f0\fnil\fcharset0 Calibri;}}"
+    rb"\viewkind4\uc1\pard\f0\fs22 Caf\'e9 \u8364?uro, \u-10179?\u-8704?!\par}"
+)
+
+_RTF_CASES = {
+    # TextEdit: \uc0 Unicode, \'fc under ansicpg1252, a table, a font table first.
+    "textedit": (_TEXTEDIT_RTF, "Name: 张伟\nStadt: München\nAlice\tBob"),
+    # Word: \uc1 fallback "?" skipped, a surrogate pair split over two \u.
+    "word_unicode": (_WORD_RTF, "Café €uro, \U0001f600!"),
+    "uc_scope": (
+        rb"{\rtf1{\uc2\u8364ab}\u8364?X}",
+        "€€X",
+    ),
+    "uc_counts_control_words": (
+        rb"{\rtf1\u8364\'80X}",
+        "€X",
+    ),
+    "gbk_in_fcharset134_font": (
+        rb"{\rtf1\ansi\ansicpg1252\deff0{\fonttbl{\f0\froman\fcharset0 Times;}"
+        rb"{\f1\fnil\fcharset134 SimSun;}}\f1\'d5\'c5\'ce\'b0\f0  ok\par}",
+        "张伟 ok",
+    ),
+    "ansicpg1251": (
+        rb"{\rtf1\ansi\ansicpg1251\'cf\'f0\'e8\'e2\'e5\'f2}",
+        "Привет",
+    ),
+    "destinations_skipped": (
+        rb"{\rtf1\ansi{\fonttbl{\f0 Arial;}}{\colortbl;\red0\green0\blue0;}"
+        rb"{\stylesheet{\s0 Normal;}}{\*\generator Msftedit 5.41}"
+        rb"{\info{\title Secret}}{\header Page header}{\pict\wmetafile8 0102}"
+        rb"{\*\unknown{\b nested}}Body{\footer Page footer}}",
+        "Body",
+    ),
+    "field_result_kept": (
+        rb"{\rtf1{\field{\*\fldinst HYPERLINK \"http://x\"}{\fldrslt link}}}",
+        "link",
+    ),
+    "whitespace_controls": (
+        rb"{\rtf1 a\par b\line c\tab d\page e\cell f\row g}",
+        "a\nb\nc\td\ne\tf\ng",
+    ),
+    "nested_groups": (rb"{\rtf1 a {\b b {\i c}} d}", "a b c d"),
+    "escaped_specials": (rb"{\rtf1 \{x\} \\ end}", r"{x} \ end"),
+    "unknown_controls_ignored": (rb"{\rtf1 \foo123 \bar-5 \zz text}", "text"),
+    "unknown_ansicpg_falls_back": (rb"{\rtf1\ansicpg99999 M\'fcnchen}", "München"),
+    "table_rows": (
+        rb"{\rtf1 \intbl a\cell b\cell \row \intbl c\cell d\cell \row}",
+        "a\tb\nc\td",
+    ),
+    "deff_font_charset": (
+        rb"{\rtf1\deff1{\fonttbl{\f0 Times;}{\f1\fcharset134 SimSun;}}\'d5\'c5}",
+        "张",
+    ),
+    "brace_ends_unicode_fallback": (rb"{\rtf1 \u8364{}X}", "€X"),
+    "unbalanced_open": (rb"{\rtf1 {a {b", "a b"),
+    "unbalanced_close": (rb"{\rtf1 a}}} b", "a b"),
+    "bin_data_is_skipped": (rb"{\rtf1 a{\*\foo\bin3 }}}hidden}b}", "ab"),
+    "deep_nesting_is_iterative": (b"{\\rtf1" + b"{" * 200_000 + b"x", "x"),
+}
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("file_bytes", "expected"), _RTF_CASES.values(), ids=_RTF_CASES.keys()
+)
+def test_extract_text_rtf_decodes_text_instead_of_indexing_the_source(
+    file_bytes, expected
+):
+    # No test of an rtf file existed: it was decoded as text, source and all.
+    assert extract_text(file_bytes, "rtf") == expected
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("file_bytes", "message"),
+    [
+        (b"", "not an RTF document"),
+        (b"plain text, not rtf", "not an RTF document"),
+        (b"{\\rtf1\\ansi{\\fonttbl{\\f0 Arial;}}}", "no content"),
+        (b"{\\rtf1 \\par  \\tab }", "no content"),
+    ],
+)
+def test_extract_text_rtf_rejects_input_without_text(file_bytes, message):
+    with pytest.raises(LegacyExtractionError, match=message):
+        extract_text(file_bytes, "rtf")
