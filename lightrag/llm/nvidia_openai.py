@@ -1,5 +1,6 @@
 import base64
 import sys
+from typing import Any
 
 if sys.version_info < (3, 9):
     pass
@@ -73,6 +74,7 @@ async def nvidia_openai_embed(
     encode: str = "float",  # float or base64
     context: str | None = None,
     timeout: float | None = None,
+    token_tracker: Any | None = None,
 ) -> np.ndarray:
     """Generate embeddings with an NVIDIA NIM embedding model.
 
@@ -86,6 +88,11 @@ async def nvidia_openai_embed(
     ``timeout`` (seconds) defaults to LightRAG's ``default_embedding_timeout``
     inside a LightRAG embedding call; 0 or a negative value, or None outside
     one, keeps the OpenAI SDK default.
+
+    ``token_tracker`` matches the OpenAI binding's contract: ``prompt_tokens``
+    and ``total_tokens`` are recorded from the response's ``usage``, mirroring
+    ``openai_embed``. An embed call has no generation, so ``completion_tokens``
+    stays at the tracker's default of 0.
     """
     if input_type is None:
         input_type = "query" if context == "query" else "passage"
@@ -114,10 +121,16 @@ async def nvidia_openai_embed(
             encoding_format=encode,
             extra_body={"input_type": input_type, "truncate": trunc},
         )
+        usage = getattr(response, "usage", None)
+        if token_tracker and usage is not None:
+            token_tracker.add_usage(
+                {
+                    "prompt_tokens": getattr(usage, "prompt_tokens", 0),
+                    "total_tokens": getattr(usage, "total_tokens", 0),
+                }
+            )
         # For the embedding token counter check; a no-op unless one is running.
-        report_embedding_usage(
-            getattr(getattr(response, "usage", None), "prompt_tokens", None)
-        )
+        report_embedding_usage(getattr(usage, "prompt_tokens", None))
         rows = response.data
         # NIM labels every row with its input position; vector stores consume
         # rows positionally. An endpoint that omits indices entirely keeps its

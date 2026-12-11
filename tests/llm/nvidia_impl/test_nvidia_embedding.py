@@ -16,6 +16,7 @@ from openai import AsyncOpenAI
 from lightrag.embedding_usage import EmbeddingUsageMonitor
 from lightrag.llm import nvidia_openai
 from lightrag.llm.nvidia_openai import nvidia_openai_embed
+from lightrag.utils import TokenTracker
 
 pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
 
@@ -159,3 +160,20 @@ async def test_input_type_follows_lightrag_context(
 
     assert requests[0]["input_type"] == expected_input_type
     assert requests[0]["truncate"] == "END"
+
+
+async def test_token_tracker_records_response_usage(monkeypatch):
+    """``token_tracker`` matches ``openai_embed``'s contract (not implemented
+    here before): the response's ``usage.prompt_tokens`` / ``total_tokens``
+    are recorded, with no invented ``completion_tokens``."""
+    tracker = TokenTracker()
+    _mock_sdk(monkeypatch, [_row(0, [0.0] * 2048)])
+
+    await nvidia_openai_embed(["text"], token_tracker=tracker)
+
+    assert tracker.get_usage() == {
+        "prompt_tokens": 7,
+        "completion_tokens": 0,
+        "total_tokens": 9,
+        "call_count": 1,
+    }, "embed usage was not recorded, or invented completion tokens"
