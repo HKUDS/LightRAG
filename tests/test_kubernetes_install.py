@@ -52,10 +52,6 @@ case "$*" in
     cluster-info|"get namespace rag"|wait\\ *pg-cluster*|exec\\ *) exit 0 ;;
     get\\ pods\\ *pg-cluster*) echo pod/pg-primary ;;
     get\\ secrets\\ *) printf '%s' ZmFrZS1wYXNzd29yZA== ;;
-    "wait --for=condition=ready pod -l app.kubernetes.io/instance=$RELEASE "*)
-        # An old Ready pod can still match the label while the rollout fails.
-        echo check-ready >> "$TRACE"
-        exit 0 ;;
     "rollout status deployment/$RELEASE --timeout=300s -n rag")
         echo check-ready >> "$TRACE"
         exit "$ROLLOUT_EXIT" ;;
