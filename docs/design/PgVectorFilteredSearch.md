@@ -207,7 +207,10 @@ another server's build as a leftover and tried to drop it, and two servers
 starting together deadlocked; both were reproduced. Now a server that finds
 the lock held skips the step, and the holder's build completes. A leftover
 from a build that really was interrupted has no holder, so the next start
-rebuilds it (also reproduced, by timing a build out).
+rebuilds it (also reproduced, by timing a build out). The re-read of the
+catalog and the DDL run on the connection that holds the lock, never through
+another pooled connection: with `POSTGRES_MAX_CONNECTIONS=1` a second acquire
+would wait forever for the one the lock holds.
 
 The build reads the table once. On 1,000,000 chunks x 384 dimensions with
 ~1 KB of text each (a 2 GB table, 20,000 documents) it took 0.7 s with the
