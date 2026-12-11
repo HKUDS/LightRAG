@@ -134,7 +134,12 @@ def test_adapter_merges_mixed_payloads_under_heading(tmp_path: Path) -> None:
             },
             {"type": "image", "img_path": "images/fig1.png"},
             {"type": "equation", "text": "$$E = mc^2$$"},
-            {"type": "code", "code_body": "print('ok')"},
+            {
+                "type": "code",
+                "code_body": "print('ok')",
+                "code_caption": ["Listing 1", "Smoke test"],
+                "code_footnote": ["Python 3.12"],
+            },
         ],
     )
     ir = MinerUIRBuilder().normalize_from_workdir(raw, document_name="m.pdf")
@@ -152,7 +157,10 @@ def test_adapter_merges_mixed_payloads_under_heading(tmp_path: Path) -> None:
         f"{{{{TBL:{block.tables[0].placeholder_key}}}}}",
         f"{{{{IMG:{block.drawings[0].placeholder_key}}}}}",
         f"{{{{EQ:{block.equations[0].placeholder_key}}}}}",
+        "Listing 1",
+        "Smoke test",
         "print('ok')",
+        "Python 3.12",
     ]
     assert block.content_template == "\n".join(expected_lines)
 
@@ -167,13 +175,13 @@ def test_adapter_table_and_drawing_and_equation(tmp_path: Path) -> None:
                 "table_body": [["a", "b"], ["1", "2"]],
                 "num_rows": 2,
                 "num_cols": 2,
-                "table_caption": ["Tbl"],
+                "table_caption": ["Tbl", "Totals by group"],
                 "header": [["a", "b"]],
             },
             {
                 "type": "image",
                 "img_path": "images/img_001.jpg",
-                "image_caption": ["Fig 1"],
+                "image_caption": ["Fig 1", " ", "(a) before treatment"],
                 "page_idx": 1,
                 "bbox": [10, 20, 30, 40],
             },
@@ -188,14 +196,14 @@ def test_adapter_table_and_drawing_and_equation(tmp_path: Path) -> None:
     table = table_block.tables[0]
     assert table.rows == [["a", "b"], ["1", "2"]]
     assert table.num_rows == 2 and table.num_cols == 2
-    assert table.caption == "Tbl"
+    assert table.caption == "Tbl / Totals by group"
     assert table.table_header == [["a", "b"]]
     assert table.self_ref == "content_list.json#/0"
 
     drawing_block = next(b for b in ir.blocks if b.drawings)
     drawing = drawing_block.drawings[0]
     assert drawing.fmt == "jpg"
-    assert drawing.caption == "Fig 1"
+    assert drawing.caption == "Fig 1 / (a) before treatment"
     assert drawing.self_ref == "content_list.json#/1"
     # Position carried through. The bbox-bearing item produces exactly one
     # fine-grained position (anchor + range) and is NOT also rolled into the
