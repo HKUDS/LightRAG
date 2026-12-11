@@ -252,7 +252,12 @@ def _extract_error_detail(payload: Any, fallback_text: str) -> str:
 
 
 class LightRAGClient:
-    """Async REST client wrapping ``lightrag-server`` public endpoints."""
+    """Async REST client wrapping ``lightrag-server`` public endpoints.
+
+    When aiohttp returns an HTTP error response, the client raises
+    ``LightRAGAPIError`` with the response detail. Requests override the
+    built-in ``raise_for_status=True`` check and honor custom callbacks.
+    """
 
     def __init__(
         self,
@@ -309,6 +314,7 @@ class LightRAGClient:
         """Send one request; ``timeout_seconds=None`` means no time limit."""
         url = f"{self.config.base_url}{path}"
         session = self._ensure_session()
+        uses_builtin_status_check = getattr(session, "raise_for_status", None) is True
         limit = (
             self.config.timeout_seconds
             if timeout_seconds is _CONFIG_TIMEOUT
@@ -323,6 +329,7 @@ class LightRAGClient:
                 json=json_body,
                 data=data,
                 timeout=aiohttp.ClientTimeout(total=limit),
+                raise_for_status=False if uses_builtin_status_check else None,
             ) as resp:
                 raw_text = await resp.text()
                 try:

@@ -522,8 +522,27 @@ async def test_client_maps_http_and_timeout_errors_and_respects_external_session
             with pytest.raises(LightRAGAPIError, match="body.query: Field required"):
                 await client.query("hello")
 
-            with pytest.raises(LightRAGAPIError, match="expected JSON"):
-                await client.get_status_counts()
+        async with aiohttp.ClientSession(raise_for_status=True) as external_session:
+            async with LightRAGClient(cfg, session=external_session) as client:
+                with pytest.raises(LightRAGAPIError) as exc_422:
+                    await client.query("hello")
+                assert exc_422.value.status == 422
+                assert exc_422.value.path == "/query"
+                assert exc_422.value.detail == "body.query: Field required"
+            assert not external_session.closed
+            with pytest.raises(aiohttp.ClientResponseError, match="401"):
+                await external_session.get(server.make_url("/health"))
+
+        checked_statuses: list[int] = []
+
+        async def record_status(response: aiohttp.ClientResponse) -> None:
+            checked_statuses.append(response.status)
+
+        async with aiohttp.ClientSession(raise_for_status=record_status) as session:
+            async with LightRAGClient(cfg, session=session) as client:
+                with pytest.raises(LightRAGAPIError, match="expected JSON"):
+                    await client.get_status_counts()
+            assert checked_statuses == [200]
 
     limits: list[float | None] = []
 
@@ -550,8 +569,3 @@ async def test_client_maps_http_and_timeout_errors_and_respects_external_session
     with pytest.raises(LightRAGConnectionError, match="after 30s"):
         await timeout_client.clear_documents(timeout_seconds=30)
     assert limits == [7.0, 7.0, None, 30]
-
-    async with aiohttp.ClientSession() as external_session:
-        client = LightRAGClient(LightRAGClientConfig(), session=external_session)
-        await client.close()
-        assert not external_session.closed
