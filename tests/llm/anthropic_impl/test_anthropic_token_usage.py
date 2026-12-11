@@ -36,9 +36,11 @@ class _Stream:
 
 
 # What an OpenAI-style chat client (the Ollama-compatible /api/chat) forwards
-# as history: its own system prompt first, then the earlier turns.
+# as history: its own system prompt first, then the earlier turns. The blank
+# system turn must be dropped, not sent as an empty text block.
 _HISTORY = [
     {"role": "system", "content": "client persona"},
+    {"role": "system", "content": "  "},
     {"role": "user", "content": "earlier question"},
     {"role": "assistant", "content": "earlier answer"},
 ]

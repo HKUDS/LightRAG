@@ -470,12 +470,14 @@ async def bedrock_complete_if_cache(
     ]:
         kwargs.pop(k, None)
     # Fix message history format. Converse accepts only user and assistant
-    # turns in ``messages``; a system turn in the history goes to ``system``.
+    # turns in ``messages``; a system turn in the history goes to ``system``,
+    # and a blank one is dropped (Converse rejects an empty text block).
     messages = []
     history_system_texts: list[str] = []
     for history_message in history_messages:
         if history_message.get("role") == "system":
-            history_system_texts.append(history_message["content"])
+            if history_message["content"].strip():
+                history_system_texts.append(history_message["content"])
             continue
         message = copy.copy(history_message)
         message["content"] = [{"text": message["content"]}]

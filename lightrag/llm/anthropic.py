@@ -232,11 +232,13 @@ async def anthropic_complete_if_cache(
     # The Messages API accepts only user and assistant turns in ``messages``;
     # a system turn in the history (an OpenAI-style chat client sends its
     # system prompt that way) goes to the top-level ``system`` field instead.
+    # A blank one is dropped: the API rejects an empty text block.
     messages: list[dict[str, Any]] = []
     history_system_texts: list[str] = []
     for message in history_messages:
         if message.get("role") == "system":
-            history_system_texts.append(message["content"])
+            if message["content"].strip():
+                history_system_texts.append(message["content"])
         else:
             messages.append(message)
     if image_inputs:
