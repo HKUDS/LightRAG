@@ -4674,19 +4674,21 @@ class PGVectorStorage(BaseVectorStorage):
         if base_table != "LIGHTRAG_VDB_CHUNKS":
             return
         index_name = _safe_index_name(table_name, "workspace_full_doc_id")
+        # Scoped to the table: index names repeat across schemas.
         valid_sql = (
             "SELECT i.indisvalid AS valid FROM pg_index i "
-            "JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = $1"
+            "JOIN pg_class c ON c.oid = i.indexrelid "
+            "WHERE c.relname = $1 AND i.indrelid = to_regclass($2)"
         )
         try:
-            row = await db.query(valid_sql, [index_name])
+            row = await db.query(valid_sql, [index_name, table_name])
             if row and row.get("valid"):
                 return
             async with db.pool.acquire() as conn:
                 async with conn.transaction():
                     await conn.execute(_DOC_FILTER_INDEX_LOCK_SQL, index_name)
                     # Re-read under the lock: the last holder may have built it.
-                    row = await conn.fetchrow(valid_sql, index_name)
+                    row = await conn.fetchrow(valid_sql, index_name, table_name)
                     if row and row["valid"]:
                         return
                     if row:

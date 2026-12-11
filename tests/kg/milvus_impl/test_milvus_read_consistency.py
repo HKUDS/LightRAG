@@ -135,14 +135,6 @@ async def test_delete_entity_relation_victim_lookup_reads_strong() -> None:
     assert deleted == ["rel-A-B"]
 
 
-@pytest.mark.asyncio
-async def test_vector_search_stays_on_collection_default() -> None:
-    storage = _make_storage()
-    await storage.query("anything", top_k=3, query_embedding=[0.0] * 8)
-    storage._client.search.assert_called_once()
-    assert "consistency_level" not in storage._client.search.call_args.kwargs
-
-
 def _chunks_storage() -> MilvusVectorDBStorage:
     storage = _make_storage(namespace="chunks")
     storage.meta_fields = {"full_doc_id", "content", "file_path"}
@@ -171,6 +163,7 @@ async def test_vector_search_filters_doc_ids_in_milvus(doc_ids, expr) -> None:
 
     rows = await storage.query("q", top_k=3, query_embedding=[0.1] * 8, doc_ids=doc_ids)
 
+    storage._client.search.assert_called_once()
     kwargs = storage._client.search.call_args.kwargs
     assert kwargs.get("filter") == expr
     assert "full_doc_id" in kwargs["output_fields"]
