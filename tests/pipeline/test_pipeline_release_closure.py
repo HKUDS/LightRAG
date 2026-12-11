@@ -3,6 +3,7 @@ import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 import numpy as np
 import pytest
@@ -1995,32 +1996,74 @@ def test_enqueue_dedupes_by_filename_and_content_hash(tmp_path):
             assert second_doc.get("content_hash")
             assert first_doc["content_hash"] != second_doc["content_hash"]
 
-            # Same filename basename with new content is rejected (filename dedup).
+            # A rejected name cannot claim the revised body. Only the admitted
+            # handbook owns it when the training copy arrives in the same batch.
             await rag.apipeline_enqueue_documents(
-                "changed content",
-                file_paths="/tmp/first.txt",
+                ["changed content"] * 3,
+                file_paths=["/tmp/first.txt", "handbook.txt", "training.txt"],
                 track_id="track-b",
             )
-            first_doc = await rag.full_docs.get_by_id(first_id)
-            assert first_doc["content"] == "alpha body"
+            rows = await rag.aget_docs_by_track_id("track-b")
+            by_name = {row.file_path: (doc_id, row) for doc_id, row in rows.items()}
+            handbook_id, handbook = by_name["handbook.txt"]
+            assert handbook.status == DocStatus.PENDING
+            assert (await rag.full_docs.get_by_id(handbook_id))[
+                "content"
+            ] == "changed content"
+            assert (await rag.full_docs.get_by_id(first_id))["content"] == "alpha body"
+            _, first = by_name["first.txt"]
+            assert first.status == DocStatus.FAILED
+            assert first.metadata["duplicate_kind"] == "filename"
+            assert first.metadata["original_doc_id"] == first_id
+            _, training = by_name["training.txt"]
+            assert training.status == DocStatus.FAILED
+            assert training.metadata["duplicate_kind"] == "content_hash"
+            assert training.metadata["original_doc_id"] == handbook_id
 
-            # New filename but same content as an existing doc is rejected
-            # (content_hash dedup).
+            # A stored content match leaves the filename free for its next revision.
             await rag.apipeline_enqueue_documents(
-                "alpha body",
-                file_paths="third.txt",
-                track_id="track-c",
+                ["alpha body", "fresh body"],
+                file_paths=["revision.txt"] * 2,
+                track_id="revisions",
             )
-            third_id = compute_mdhash_id("third.txt", prefix="doc-")
-            assert await rag.full_docs.get_by_id(third_id) is None
+            revisions = await rag.aget_docs_by_track_id("revisions")
+            revision_id = compute_mdhash_id("revision.txt", prefix="doc-")
+            assert revisions.pop(revision_id).status == DocStatus.PENDING
+            (rejected_revision,) = revisions.values()
+            assert rejected_revision.status == DocStatus.FAILED
+            assert rejected_revision.metadata["duplicate_kind"] == "content_hash"
+            assert rejected_revision.metadata["original_doc_id"] == first_id
+            assert (await rag.full_docs.get_by_id(revision_id))[
+                "content"
+            ] == "fresh body"
 
-            failed_docs = await rag.doc_status.get_docs_by_statuses([DocStatus.FAILED])
-            kinds = {
-                getattr(doc, "metadata", {}).get("duplicate_kind")
-                for doc in failed_docs.values()
-                if getattr(doc, "metadata", {}).get("is_duplicate")
-            }
-            assert {"filename", "content_hash"}.issubset(kinds)
+            # Each rejected copy gets a tracking row, but the identical
+            # candidates share the one lookup of the stored original.
+            with patch.object(
+                rag.doc_status,
+                "get_doc_by_content_hash",
+                new_callable=AsyncMock,
+                wraps=rag.doc_status.get_doc_by_content_hash,
+            ) as lookup:
+                await rag.apipeline_enqueue_documents(
+                    ["alpha body"] * 3,
+                    track_id="track-c",
+                )
+            lookup.assert_awaited_once()
+            rejected = await rag.aget_docs_by_track_id("track-c")
+            assert len(rejected) == 3
+            assert all(
+                row.status == DocStatus.FAILED
+                and row.metadata["duplicate_kind"] == "content_hash"
+                and row.metadata["original_doc_id"] == first_id
+                for row in rejected.values()
+            )
+            assert (
+                await rag.full_docs.get_by_id(
+                    compute_mdhash_id("alpha body", prefix="doc-")
+                )
+                is None
+            )
         finally:
             await rag.finalize_storages()
 
@@ -2028,38 +2071,61 @@ def test_enqueue_dedupes_by_filename_and_content_hash(tmp_path):
 
 
 @pytest.mark.offline
-def test_enqueue_dedupes_parser_hinted_filename_variants(tmp_path):
+@pytest.mark.parametrize(
+    ("original", "retry", "canonical", "doc_format", "retry_ids"),
+    [
+        ("abc.docx", "/tmp/abc.[native].docx", "abc.docx", "raw", None),
+        (
+            "name.[native].[mineru].pdf",
+            "name.[native].[mineru].pdf",
+            "name.[native].pdf",
+            FULL_DOCS_FORMAT_PENDING_PARSE,
+            None,
+        ),
+        (
+            "name.[native].[mineru].pdf",
+            "name.[native].[mineru].pdf",
+            "name.[native].pdf",
+            "raw",
+            ["new-id"],
+        ),
+    ],
+)
+def test_enqueue_dedupes_parser_hinted_filename_variants(
+    tmp_path, original, retry, canonical, doc_format, retry_ids
+):
     async def _run():
         rag = _new_rag(tmp_path)
         await rag.initialize_storages()
         try:
             await rag.apipeline_enqueue_documents(
                 "alpha body",
-                file_paths="abc.docx",
+                file_paths=original,
+                docs_format=doc_format,
                 track_id="track-a",
             )
-            first_id = compute_mdhash_id("abc.docx", prefix="doc-")
+            first_id = compute_mdhash_id(canonical, prefix="doc-")
             first_doc = await rag.full_docs.get_by_id(first_id)
             assert first_doc is not None
             # ``file_path`` is the canonical (hint-stripped) basename and
             # serves as the dedup key — no separate ``canonical_basename``
             # field is written.
-            assert first_doc["file_path"] == "abc.docx"
+            assert first_doc["file_path"] == canonical
             assert "canonical_basename" not in first_doc
 
             await rag.apipeline_enqueue_documents(
                 "changed body",
-                file_paths="/tmp/abc.[native].docx",
+                ids=retry_ids,
+                file_paths=retry,
+                docs_format=doc_format,
                 track_id="track-b",
             )
             assert (await rag.full_docs.get_by_id(first_id))["content"] == "alpha body"
 
             failed_docs = await rag.doc_status.get_docs_by_statuses([DocStatus.FAILED])
-            # The duplicate record stores the canonical basename — hint is
-            # not preserved anywhere in the new schema.
             assert any(
                 getattr(doc, "metadata", {}).get("duplicate_kind") == "filename"
-                and getattr(doc, "file_path", "") == "abc.docx"
+                and getattr(doc, "file_path", "") == canonical
                 for doc in failed_docs.values()
             )
         finally:
@@ -2126,6 +2192,48 @@ def test_enqueue_without_file_paths_uses_content_ids(tmp_path):
                 and getattr(doc, "metadata", {}).get("is_duplicate")
             ]
             assert duplicate_failures == []
+
+            # The anonymous body and the named document's path seed the same ID.
+            await rag.apipeline_enqueue_documents(
+                ["instructions", "guide.txt"],
+                file_paths=["guide.txt", ""],
+                track_id="mixed",
+            )
+            named_id = compute_mdhash_id("guide.txt", prefix="doc-")
+            mixed = await rag.aget_docs_by_track_id("mixed")
+            assert mixed.pop(named_id).status == DocStatus.PENDING
+            (collision,) = mixed.values()
+            assert collision.status == DocStatus.FAILED
+            assert collision.metadata["duplicate_kind"] == "id_conflict"
+            assert collision.metadata["original_doc_id"] == named_id
+            assert "explicit IDs" in collision.error_msg
+            assert (await rag.full_docs.get_by_id(named_id))[
+                "content"
+            ] == "instructions"
+
+            with patch.object(
+                rag.doc_status,
+                "get_by_id",
+                wraps=rag.doc_status.get_by_id,
+            ) as read:
+                await rag.apipeline_enqueue_documents(
+                    ["revised instructions", "guide.txt"],
+                    file_paths=["guide.txt", ""],
+                    track_id="retry",
+                )
+            read.assert_awaited_once_with(named_id)
+            retried = await rag.aget_docs_by_track_id("retry")
+            assert {
+                row.file_path: row.metadata["duplicate_kind"]
+                for row in retried.values()
+            } == {
+                "guide.txt": "filename",
+                "unknown_source": "id_conflict",
+            }
+            await rag.apipeline_enqueue_documents("guide.txt", ids=["manual-id"])
+            assert (await rag.full_docs.get_by_id("manual-id"))[
+                "content"
+            ] == "guide.txt"
         finally:
             await rag.finalize_storages()
 
