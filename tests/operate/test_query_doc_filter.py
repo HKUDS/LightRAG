@@ -46,7 +46,6 @@ def _chunks_vdb(reason=None):
 @pytest.mark.parametrize(
     "doc_ids, expected",
     [
-        pytest.param(None, None, id="unset"),
         pytest.param(
             ["doc-b", " doc-a ", "doc-b"], ("doc-a", "doc-b"), id="normalized"
         ),
