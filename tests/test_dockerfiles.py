@@ -84,3 +84,20 @@ def test_final_stage_stores_the_venv_once(recipe: str) -> None:
     assert recursive_chowns == []
     venv_copies = [i for i in final if i.startswith("COPY ") and "/app/.venv" in i]
     assert venv_copies and all("--chown=lightrag:lightrag" in i for i in venv_copies)
+
+
+@pytest.mark.parametrize("recipe", RECIPES)
+def test_builder_installs_the_observability_extra(recipe: str) -> None:
+    """The published images must ship the optional Langfuse client.
+
+    Langfuse is enabled only when both keys are set and its client is
+    importable, so an image without the extra silently leaves tracing off.
+    Every builder ``uv sync`` must install it, or the second sync drops it.
+    """
+    stages = _stages(recipe)
+    builder = next(s for s in stages if re.search(r"\bAS builder\b", s[0]))
+
+    syncs = [i for i in builder if "uv sync" in i]
+    assert syncs, "builder stage runs no uv sync; the recipe changed shape"
+    for instruction in syncs:
+        assert "--extra observability" in instruction, instruction
