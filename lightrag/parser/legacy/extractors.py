@@ -535,7 +535,9 @@ def _extract_ipynb(file_bytes: bytes) -> str:
     parts: list[str] = []
     for cell in cells:
         source = _ipynb_cell_source(cell)
-        if not source:
+        # A whitespace-only cell is skipped too: fenced, it would read as
+        # text and slip a blank notebook past the parser's empty-text guard.
+        if not source.strip():
             continue
         if isinstance(cell, dict) and cell.get("cell_type") == "code":
             fence = _ipynb_code_fence(source)

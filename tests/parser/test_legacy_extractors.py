@@ -1032,8 +1032,12 @@ def test_extract_text_ipynb_fence_language(metadata, expected_fence):
 def test_extract_text_ipynb_without_any_source_extracts_nothing():
     # The extractor returns ""; LegacyParser's "no usable text" guard then
     # fails the document (pinned by its whitespace-only extraction test).
+    # A whitespace-only code cell must not be fenced into "text" either.
     file_bytes = _notebook_bytes(
-        [{"cell_type": "code", "metadata": {}, "source": "", "outputs": []}]
+        [
+            {"cell_type": "code", "metadata": {}, "source": "", "outputs": []},
+            {"cell_type": "code", "metadata": {}, "source": [" \n", "\t"]},
+        ]
     )
 
     assert extract_text(file_bytes, "ipynb") == ""
