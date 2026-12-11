@@ -613,15 +613,17 @@ def test_adapter_empty_table_dropped(tmp_path: Path) -> None:
     raw = _write_bundle(
         tmp_path,
         [
-            # 1) Body field completely absent.
-            {"type": "table", "num_rows": 0, "num_cols": 0},
+            # 1) Body field completely absent. Its page must not leak into
+            #    the block: nothing of it is written.
+            {"type": "table", "num_rows": 0, "num_cols": 0, "page_idx": 6},
             # 2) Empty string body (matches the real m012-manual.pdf bug),
-            #    here with a caption and a footnote.
+            #    here with a caption and a footnote, whose page is kept.
             {
                 "type": "table",
                 "table_body": "",
                 "table_caption": ["Table 3", "Revenue"],
                 "table_footnote": ["Unaudited"],
+                "page_idx": 1,
             },
             # 3) Empty list body.
             {"type": "table", "rows": []},
@@ -639,6 +641,8 @@ def test_adapter_empty_table_dropped(tmp_path: Path) -> None:
     assert "TBL:" not in joined
     assert "Table 3\nRevenue\nUnaudited" in joined
     assert "kept" in joined
+    anchors = {p.anchor for b in ir.blocks for p in b.positions}
+    assert anchors == {"2"}
 
 
 @pytest.mark.offline
