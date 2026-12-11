@@ -195,28 +195,48 @@ stops at its budget long before it has met a few documents' rows.
 
 `PGVectorStorage.setup_table` therefore ensures a btree on
 `(workspace, full_doc_id)` for every chunk table, new or existing
-(`_ensure_doc_filter_index`, built `CONCURRENTLY`; an `INVALID` index left by
-an interrupted build is dropped and rebuilt). With it the planner chooses per
-query: an exact scan of the selection's rows when they are few, the vector
-index when they are many.
+(`_ensure_doc_filter_index`). With it the planner chooses per query: an exact
+scan of the selection's rows when they are few, the vector index when they are
+many.
 
-Servers sharing the database take turns through a session advisory lock
-(`pg_try_advisory_lock`, keyed on the index name). A build in progress is
-`INVALID` too, so without the lock a second server starting during it read
-another server's build as a leftover and tried to drop it, and two servers
-starting together deadlocked; both were reproduced. Now a server that finds
-the lock held skips the step, and the holder's build completes. A leftover
-from a build that really was interrupted has no holder, so the next start
-rebuilds it (also reproduced, by timing a build out). The re-read of the
-catalog and the DDL run on the connection that holds the lock, never through
-another pooled connection: with `POSTGRES_MAX_CONNECTIONS=1` a second acquire
-would wait forever for the one the lock holds.
+The build is a plain `CREATE INDEX IF NOT EXISTS` in one transaction that
+first takes `pg_advisory_xact_lock` on the index name and re-reads the
+catalog, all on one pooled connection:
 
-The build reads the table once. On 1,000,000 chunks x 384 dimensions with
-~1 KB of text each (a 2 GB table, 20,000 documents) it took 0.7 s with the
-table in the operating system's cache, while a writer kept inserting (slowest
-insert 6 ms); a cold, slow disk adds the time to read the table once. Every
-later start costs one catalog lookup.
+* **Servers starting together take turns.** The later ones wait for the lock,
+  find the index valid and stop.
+* **It holds behind a transaction-pooling proxy** (PgBouncer / Supavisor in
+  transaction mode, see the iterative-scan section above): the proxy keeps a
+  transaction on one backend, so the lock, the re-read and the build cannot
+  land on different backends. A session-level lock would not survive it, for
+  the reason `PostgresLegacyVectorMigration.md` gives.
+* **A failed build leaves nothing behind.** It rolls back, and the next start
+  tries again.
+* **One connection, never a second.** Nothing after the acquire goes through
+  `db.query` / `db.execute`: with `POSTGRES_MAX_CONNECTIONS=1` a second acquire
+  would wait forever for the one already held.
+
+Rejected:
+
+* **`CREATE INDEX CONCURRENTLY`**, which keeps writes going during the build.
+  It cannot run inside a transaction, so its coordination has to be a session
+  lock, which a transaction-pooling proxy breaks. Without coordination, three
+  servers running `CREATE INDEX CONCURRENTLY IF NOT EXISTS` on one table
+  together deadlocked in 3 of 3 runs (PostgreSQL 18, 2,000,000 rows): the
+  server that was building was the deadlock victim and left an `INVALID`
+  index, which the others had skipped as existing.
+* **Dropping an `INVALID` index.** None is left by this method now, so one
+  comes from a `CONCURRENTLY` run outside LightRAG, which may still be in
+  progress. It is reported with the command to drop it, never dropped.
+
+Accepted residue: writes to the chunk table wait for the build, once, at the
+first start after the upgrade; reads do not. Measured with the method itself,
+three servers starting together, each with a pool of one connection, a writer
+inserting throughout (PostgreSQL 18, 2,000,000 rows, a 1.1 GB table): the
+index was built once and valid, and the slowest insert waited 2.0-2.4 s with
+the table in the operating system's cache. Right after the bulk load the first
+read of the table also set its hint bits, and the build took 12 s. The wait
+grows with the table. Every later start costs one catalog lookup.
 
 Measured on pgvector 1.0.0 / PostgreSQL 16, 200,000 chunks x 384 dimensions in
 2,000 documents, HNSW `m=16, ef_construction=64`, `top_k=20`, 10 queries per

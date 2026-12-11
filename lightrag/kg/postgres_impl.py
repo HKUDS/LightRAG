@@ -362,14 +362,12 @@ _PGVECTOR_MAX_EF_SEARCH = 1000
 _DISTANCE_COLUMN = "_distance"
 
 
-# Session advisory lock under which one server at a time ensures a chunk
-# table's doc_ids index ($1 = index name). The pool's reset releases it if
-# its holder's connection is returned without unlocking.
-_DOC_FILTER_INDEX_TRY_LOCK_SQL = (
-    "SELECT pg_try_advisory_lock(hashtextextended($1::text, 0))"
-)
-_DOC_FILTER_INDEX_UNLOCK_SQL = (
-    "SELECT pg_advisory_unlock(hashtextextended($1::text, 0))"
+# Transaction-scoped advisory lock under which one server at a time ensures
+# a chunk table's doc_ids index ($1 = index name). Transaction-scoped so that
+# a transaction-pooling proxy keeps the lock, the check and the build on one
+# backend; it is released by the COMMIT or ROLLBACK that ends the build.
+_DOC_FILTER_INDEX_LOCK_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))"
 )
 
 
@@ -4654,15 +4652,24 @@ class PGVectorStorage(BaseVectorStorage):
 
         Without it a ``doc_ids`` search reaches its rows only through the
         vector index's bounded iterative scan, which returns few or none of a
-        small selection's rows (docs/design/PgVectorFilteredSearch.md). Built
-        CONCURRENTLY so an existing table keeps taking writes; an INVALID index
-        left by an interrupted build is dropped and rebuilt.
+        small selection's rows (docs/design/PgVectorFilteredSearch.md).
 
-        Servers sharing the database take turns through a session advisory
-        lock: one that finds it held skips, because the holder is building the
-        index, whose in-progress state is also INVALID and must not be taken
-        for a leftover. A failure is logged and the filter still works, at the
-        lower recall.
+        Rules:
+
+        * The build is a plain ``CREATE INDEX`` in one transaction that first
+          takes a transaction-scoped advisory lock, all on one connection:
+          servers starting together take turns and the later ones find the
+          index; a transaction-pooling proxy keeps the transaction on one
+          backend; a failed build rolls back and leaves no INVALID index.
+        * Never ``CONCURRENTLY`` (it cannot run in a transaction, and two
+          concurrent builds deadlock and leave an INVALID index), and never
+          through ``db.query`` / ``db.execute`` once the connection is held
+          (a pool of one would wait forever).
+        * Writes to the table wait for the build: once, at the first start
+          after the upgrade. Reads do not.
+        * An INVALID index can only come from outside this method; it is
+          reported, never dropped. A failure is logged and the filter still
+          works, at the lower recall.
         """
         if base_table != "LIGHTRAG_VDB_CHUNKS":
             return
@@ -4675,40 +4682,29 @@ class PGVectorStorage(BaseVectorStorage):
             row = await db.query(valid_sql, [index_name])
             if row and row.get("valid"):
                 return
-            async with db.pool.acquire() as lock_conn:
-                if not await lock_conn.fetchval(
-                    _DOC_FILTER_INDEX_TRY_LOCK_SQL, index_name
-                ):
-                    logger.info(
-                        f"PostgreSQL, index {index_name} is being built by another "
-                        f"instance; skipped"
-                    )
-                    return
-                # Everything under the lock runs on lock_conn: going through
-                # db.query/db.execute would take a second pooled connection
-                # and wait forever on a pool of one (POSTGRES_MAX_CONNECTIONS=1).
-                try:
+            async with db.pool.acquire() as conn:
+                async with conn.transaction():
+                    await conn.execute(_DOC_FILTER_INDEX_LOCK_SQL, index_name)
                     # Re-read under the lock: the last holder may have built it.
-                    row = await lock_conn.fetchrow(valid_sql, index_name)
+                    row = await conn.fetchrow(valid_sql, index_name)
                     if row and row["valid"]:
                         return
                     if row:
                         logger.warning(
-                            f"PostgreSQL, rebuilding invalid index {index_name} "
-                            f"on {table_name}"
+                            f"PostgreSQL, index {index_name} on {table_name} is "
+                            f"INVALID (an interrupted CREATE INDEX CONCURRENTLY run "
+                            f"outside LightRAG?); left as it is. Run "
+                            f"'DROP INDEX {index_name}' and restart to rebuild it"
                         )
-                        await lock_conn.execute(
-                            f"DROP INDEX CONCURRENTLY IF EXISTS {index_name}"
-                        )
+                        return
                     logger.info(
-                        f"PostgreSQL, Creating index {index_name} on {table_name}"
+                        f"PostgreSQL, Creating index {index_name} on {table_name}; "
+                        f"writes to it wait for the build"
                     )
-                    await lock_conn.execute(
-                        f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {index_name} "
+                    await conn.execute(
+                        f"CREATE INDEX IF NOT EXISTS {index_name} "
                         f"ON {table_name} (workspace, full_doc_id)"
                     )
-                finally:
-                    await lock_conn.execute(_DOC_FILTER_INDEX_UNLOCK_SQL, index_name)
         except Exception as e:
             logger.warning(
                 f"PostgreSQL, Failed to create index {index_name} on {table_name} "

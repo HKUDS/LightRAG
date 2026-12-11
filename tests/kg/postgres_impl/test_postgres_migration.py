@@ -47,7 +47,7 @@ def mock_pg_db():
     db.query = AsyncMock(side_effect=mock_query)
     db.execute = AsyncMock(side_effect=mock_execute)
 
-    db.pool = AdvisoryLockPool()  # the doc_ids index lock, free
+    db.pool = AdvisoryLockPool()  # the doc_ids index build's connection
 
     return db
 
@@ -82,9 +82,8 @@ def mock_embedding_func():
 
 def _assert_doc_filter_index_created(db, table_name):
     """Every path of setup_table ensures the chunk table's doc_ids index."""
-    created = [s for s in db.pool.ddl() if "CREATE INDEX CONCURRENTLY" in s]
-    assert created == [
-        f"CREATE INDEX CONCURRENTLY IF NOT EXISTS "
+    assert db.pool.ddl() == [
+        f"CREATE INDEX IF NOT EXISTS "
         f"{_safe_index_name(table_name, 'workspace_full_doc_id')} "
         f"ON {table_name} (workspace, full_doc_id)"
     ]

@@ -366,55 +366,59 @@ async def test_an_empty_selection_answers_without_a_query() -> None:
     storage.db.query.assert_not_awaited()
 
 
-def _index_db(valid, *, lock_free=True):
+def _index_db(valid):
     # valid: the catalog answer before the lock and, re-read under it, after.
     before, after = valid if isinstance(valid, list) else [valid] * 2
     db = _db("HNSW")
     db.query = AsyncMock(return_value=None if before is None else {"valid": before})
     db.execute = AsyncMock()
-    db.pool = AdvisoryLockPool(lock_free, valid=after)
+    db.pool = AdvisoryLockPool(valid=after)
     return db
 
 
 @pytest.mark.offline
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("base_table", "valid", "lock_free", "statements"),
+    ("base_table", "valid", "statements"),
     [
-        pytest.param("LIGHTRAG_VDB_CHUNKS", None, True, ["CREATE"], id="missing"),
-        pytest.param("LIGHTRAG_VDB_CHUNKS", True, True, [], id="present"),
-        pytest.param(
-            "LIGHTRAG_VDB_CHUNKS", False, True, ["DROP", "CREATE"], id="invalid"
-        ),
-        # Another server holds the lock: its build in progress is INVALID too,
-        # and must be left alone, not dropped as a leftover.
-        pytest.param("LIGHTRAG_VDB_CHUNKS", False, False, [], id="being-built"),
+        pytest.param("LIGHTRAG_VDB_CHUNKS", None, ["CREATE"], id="missing"),
+        pytest.param("LIGHTRAG_VDB_CHUNKS", True, [], id="present"),
+        # Only a CONCURRENTLY run outside LightRAG leaves one: reported, and
+        # never dropped, as that run may still be in progress.
+        pytest.param("LIGHTRAG_VDB_CHUNKS", False, [], id="invalid"),
         # Missing at first, built by the last lock holder by the time we hold it.
-        pytest.param(
-            "LIGHTRAG_VDB_CHUNKS", [None, True], True, [], id="built-meanwhile"
-        ),
-        pytest.param("LIGHTRAG_VDB_ENTITY", None, True, [], id="not-chunks"),
+        pytest.param("LIGHTRAG_VDB_CHUNKS", [None, True], [], id="built-meanwhile"),
+        pytest.param("LIGHTRAG_VDB_ENTITY", None, [], id="not-chunks"),
     ],
 )
 async def test_chunk_tables_get_a_document_index(
-    base_table, valid, lock_free, statements
+    base_table, valid, statements, lightrag_log_records
 ) -> None:
-    db = _index_db(valid, lock_free=lock_free)
+    db = _index_db(valid)
 
     await PGVectorStorage._ensure_doc_filter_index(db, "t_model_384d", base_table)
 
     sqls = db.pool.ddl()
     assert [s.split()[0] for s in sqls] == statements
-    # Nothing but the first catalog read goes through the pool: the lock's
+    # Nothing but the first catalog read goes through the pool: the build's
     # connection is held, and a pool of one would wait forever for another.
     assert db.query.await_count == (1 if base_table == "LIGHTRAG_VDB_CHUNKS" else 0)
     db.execute.assert_not_awaited()
-    assert all("CONCURRENTLY" in s for s in sqls)
+    locked = base_table == "LIGHTRAG_VDB_CHUNKS" and valid is not True
+    # The lock, the re-read and the build share one transaction, which a
+    # transaction-pooling proxy keeps on one backend.
+    assert ("pg_advisory_xact_lock" in "".join(db.pool.statements()[:1])) is locked
+    assert db.pool.in_transaction()
     if "CREATE" in statements:
-        assert sqls[-1].endswith("ON t_model_384d (workspace, full_doc_id)")
-    # The lock is released whenever it was taken.
-    taken = db.pool.conn.fetchval.await_count == 1
-    assert db.pool.unlocked() is (taken and lock_free)
+        assert sqls[-1] == (
+            "CREATE INDEX IF NOT EXISTS idx_t_model_384d_workspace_full_doc_id "
+            "ON t_model_384d (workspace, full_doc_id)"
+        )
+    warned = any(
+        r.levelname == "WARNING" and "INVALID" in r.getMessage()
+        for r in lightrag_log_records
+    )
+    assert warned is (valid is False)
 
 
 @pytest.mark.offline
@@ -433,7 +437,6 @@ async def test_a_failed_document_index_build_is_logged_not_fatal(
     await PGVectorStorage._ensure_doc_filter_index(db, "t", "LIGHTRAG_VDB_CHUNKS")
 
     assert [s.split()[0] for s in db.pool.ddl()] == ["CREATE"]
-    assert db.pool.unlocked()  # released though the build failed
     assert any(
         r.levelname == "WARNING" and "permission denied" in r.getMessage()
         for r in lightrag_log_records

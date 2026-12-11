@@ -93,7 +93,7 @@ class TestNoModelSuffixSafety:
         Bug: Without fix, Case 1 would delete the only table.
         """
         db = AsyncMock()
-        db.pool = AdvisoryLockPool()  # the doc_ids index lock, free
+        db.pool = AdvisoryLockPool()  # the doc_ids index build's connection
         # Real default; an auto-created mock breaks _check_vector_index_dimension.
         db.vector_index_type = None
 
@@ -189,7 +189,7 @@ class TestNoModelSuffixSafety:
         This ensures our fix doesn't break the normal Case 1 scenario.
         """
         db = AsyncMock()
-        db.pool = AdvisoryLockPool()  # the doc_ids index lock, free
+        db.pool = AdvisoryLockPool()  # the doc_ids index build's connection
         # Real default; an auto-created mock breaks _check_vector_index_dimension.
         db.vector_index_type = None
 

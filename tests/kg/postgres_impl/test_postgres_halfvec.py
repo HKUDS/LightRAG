@@ -36,7 +36,7 @@ def mock_pg_db():
 
     db.query = AsyncMock(side_effect=mock_query)
     db.execute = AsyncMock(side_effect=mock_execute)
-    db.pool = AdvisoryLockPool()  # the doc_ids index lock, free
+    db.pool = AdvisoryLockPool()  # the doc_ids index build's connection
 
     return db
 
