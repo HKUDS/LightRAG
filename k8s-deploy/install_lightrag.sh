@@ -80,10 +80,16 @@ helm upgrade --install lightrag $SCRIPT_DIR/lightrag \
   --set-string env.EMBEDDING_BINDING_API_KEY=$OPENAI_API_KEY || exit $?
 #  --set-string env.REDIS_URI="redis://default:${REDIS_PASSWORD}@redis-cluster-redis-redis:6379"
 
-# Wait for the Deployment rollout so an old Ready pod cannot satisfy the check.
+# Wait for the workload rollout so an old Ready pod cannot satisfy the check.
+# The chart renders a Deployment or, with workload.kind StatefulSet, a StatefulSet.
+MANIFEST=$(helm get manifest lightrag --namespace "$NAMESPACE") || exit $?
+WORKLOAD=deployment
+if grep -q '^kind: StatefulSet$' <<< "$MANIFEST"; then
+  WORKLOAD=statefulset
+fi
 echo ""
-echo "Waiting for lightrag Deployment rollout..."
-kubectl rollout status deployment/lightrag --timeout=300s -n "$NAMESPACE" || exit $?
+echo "Waiting for lightrag $WORKLOAD rollout..."
+kubectl rollout status "$WORKLOAD/lightrag" --timeout=300s -n "$NAMESPACE" || exit $?
 echo "lightrag pod is ready"
 echo ""
 echo "Running Port-Forward:"

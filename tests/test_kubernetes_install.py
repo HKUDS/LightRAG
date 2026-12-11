@@ -25,23 +25,55 @@ def _stub_command(directory: Path, name: str, body: str) -> None:
     [("install_lightrag.sh", "lightrag"), ("install_lightrag_dev.sh", "lightrag-dev")],
 )
 @pytest.mark.parametrize(
-    ("helm_exit", "rollout_exit", "expected_exit", "expected_steps"),
+    ("kind", "helm_exit", "rollout_exit", "expected_exit", "expected_steps"),
     [
-        pytest.param(17, 0, 17, ["helm"], id="helm-failed"),
-        pytest.param(0, 23, 23, ["helm", "check-ready"], id="rollout-failed"),
-        pytest.param(0, 0, 0, ["helm", "check-ready", "port-forward"], id="ready"),
+        pytest.param("Deployment", 17, 0, 17, ["helm"], id="helm-failed"),
+        pytest.param("Unreadable", 0, 0, 19, ["helm"], id="manifest-failed"),
+        pytest.param(
+            "Deployment", 0, 23, 23, ["helm", "check-ready"], id="rollout-failed"
+        ),
+        pytest.param(
+            "Deployment",
+            0,
+            0,
+            0,
+            ["helm", "check-ready", "port-forward"],
+            id="ready",
+        ),
+        # workload.kind StatefulSet renders no Deployment to watch.
+        pytest.param(
+            "StatefulSet",
+            0,
+            0,
+            0,
+            ["helm", "check-ready", "port-forward"],
+            id="statefulset-ready",
+        ),
     ],
 )
 def test_installer_only_forwards_ready_release(
     tmp_path: Path,
     script: str,
     release: str,
+    kind: str,
     helm_exit: int,
     rollout_exit: int,
     expected_exit: int,
     expected_steps: list[str],
 ) -> None:
-    _stub_command(tmp_path, "helm", 'echo helm >> "$TRACE"\nexit "$HELM_EXIT"\n')
+    _stub_command(
+        tmp_path,
+        "helm",
+        """
+case "$*" in
+    upgrade\\ *) echo helm >> "$TRACE"; exit "$HELM_EXIT" ;;
+    "get manifest $RELEASE --namespace rag")
+        printf 'kind: Service\\n---\\nkind: %s\\n' "$KIND"
+        exit "$MANIFEST_EXIT" ;;
+    *) echo "Unexpected helm arguments: $*" >&2; exit 98 ;;
+esac
+""",
+    )
     # Production provisions databases first. Leave that separate flow offline.
     _stub_command(tmp_path, "bash", "exit 0\n")
     _stub_command(
@@ -52,7 +84,7 @@ case "$*" in
     cluster-info|"get namespace rag"|wait\\ *pg-cluster*|exec\\ *) exit 0 ;;
     get\\ pods\\ *pg-cluster*) echo pod/pg-primary ;;
     get\\ secrets\\ *) printf '%s' ZmFrZS1wYXNzd29yZA== ;;
-    "rollout status deployment/$RELEASE --timeout=300s -n rag")
+    "rollout status $EXPECTED_WORKLOAD/$RELEASE --timeout=300s -n rag")
         echo check-ready >> "$TRACE"
         exit "$ROLLOUT_EXIT" ;;
     "--namespace rag port-forward svc/$RELEASE 9621:9621")
@@ -69,6 +101,9 @@ esac
             "OPENAI_API_BASE": "https://example.invalid",
             "OPENAI_API_KEY": "fake-key",
             "RELEASE": release,
+            "KIND": kind,
+            "MANIFEST_EXIT": "19" if kind == "Unreadable" else "0",
+            "EXPECTED_WORKLOAD": kind.lower(),
             "HELM_EXIT": str(helm_exit),
             "ROLLOUT_EXIT": str(rollout_exit),
             "TRACE": str(trace),
