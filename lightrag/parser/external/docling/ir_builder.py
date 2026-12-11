@@ -27,9 +27,8 @@ Conversion rules:
   emitting empty-path drawings. ``pictures[*].children`` references that
   are NOT caption/footnote are treated as inner-OCR text and excluded from
   the reading stream only for pictures that are emitted. A skipped
-  picture's children (OCR text, captions, footnotes) are visited in its
-  place as ordinary reading flow, so text reachable only through it is
-  not lost.
+  picture's children (OCR text, captions, footnotes) are recovered in its
+  place when they have no other position in the body reading order.
 - ``IRPosition`` writes ``origin="LEFTTOP"`` only when the source
   ``prov.bbox.coord_origin == "TOPLEFT"``. ``BOTTOMLEFT`` inherits the
   doc-level meta (``{"origin":"LEFTBOTTOM"}`` by default). Coordinates
@@ -48,6 +47,7 @@ import base64
 import json
 import os
 import re
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -157,6 +157,8 @@ class DoclingIRBuilder:
         cb_level = 0
         cb_parents: list[str] = []
 
+        body = doc.get("body") or {}
+        excluded_refs = consumed_refs
         visited: set[str] = set()
         kv_count = len(doc.get("key_value_items") or [])
         form_count = len(doc.get("form_items") or [])
@@ -260,8 +262,37 @@ class DoclingIRBuilder:
 
         # --- main traversal -------------------------------------------
 
+        @cache
+        def _picture_recovery_exclusions() -> set[str]:
+            """Reserve ordinary reading-order refs before recovering picture-only children."""
+            reserved = consumed_refs.copy()
+            inline_texts: set[str] = set()
+            pending = list(_iter_refs(body.get("children")))
+            while pending:
+                ref = pending.pop()
+                if ref in reserved:
+                    continue
+                reserved.add(ref)
+                item = ref_index.get(ref)
+                if item is None or _content_layer(item) != "body":
+                    continue
+                kind = _ref_kind(ref)
+                children = _iter_refs(item.get("children"))
+                if kind == "groups":
+                    if str(item.get("label") or "").lower() == "inline":
+                        # Inline text is read directly, without expanding its children.
+                        inline_texts.update(
+                            r for r in children if _ref_kind(r) == "texts"
+                        )
+                    else:
+                        pending.extend(children)
+                elif kind == "texts" and _text_visits_children(item):
+                    pending.extend(children)
+                # Pictures and tables own their attachments outside the reading flow.
+            return reserved | inline_texts
+
         def _visit_ref(ref: str) -> None:
-            if not ref or ref in consumed_refs or ref in visited:
+            if not ref or ref in excluded_refs or ref in visited:
                 return
             visited.add(ref)
             item = ref_index.get(ref)
@@ -276,6 +307,8 @@ class DoclingIRBuilder:
                 return
             if kind == "texts":
                 _handle_text(item)
+                if _text_visits_children(item):
+                    _visit_children(item)
                 return
             if kind == "tables":
                 _handle_table(item)
@@ -323,7 +356,7 @@ class DoclingIRBuilder:
             pages_recorded = False
             for child_ref in group.get("children") or []:
                 ref = _ref_str(child_ref)
-                if ref in consumed_refs:
+                if ref in excluded_refs:
                     continue
                 child = ref_index.get(ref)
                 if not isinstance(child, dict):
@@ -370,7 +403,6 @@ class DoclingIRBuilder:
                 _record_positions(item)
                 if not doc_title and heading_level == 1:
                     doc_title = clean_heading
-                _visit_children(item)
                 return
 
             # Formula — Docling's label is the structural signal. For DOCX,
@@ -378,7 +410,6 @@ class DoclingIRBuilder:
             # as an enrichment-off heuristic.
             if label == "formula":
                 _handle_formula(item)
-                _visit_children(item)
                 return
 
             # list_item: keep the marker if Docling captured one
@@ -387,7 +418,6 @@ class DoclingIRBuilder:
                 line = f"{marker} {text}".strip() if marker else text
                 if line and _append_text(line):
                     _record_positions(item)
-                _visit_children(item)
                 return
 
             # Caption/footnote not consumed by any table/picture → keep in
@@ -395,7 +425,6 @@ class DoclingIRBuilder:
             if label in {"caption", "footnote", "text", "code"}:
                 if _append_text(text):
                     _record_positions(item)
-                _visit_children(item)
                 return
 
             # page_header / page_footer should have been filtered by
@@ -411,7 +440,6 @@ class DoclingIRBuilder:
                 )
                 if _append_text(text):
                     _record_positions(item)
-                _visit_children(item)
 
         def _handle_formula(item: dict) -> None:
             placeholder = _make_equation_placeholder(item, is_block=True)
@@ -451,6 +479,7 @@ class DoclingIRBuilder:
             _record_positions(item)
 
         def _handle_picture(item: dict) -> None:
+            nonlocal excluded_refs
             built = _build_ir_drawing(
                 item,
                 ref_index=ref_index,
@@ -459,7 +488,13 @@ class DoclingIRBuilder:
                 seen_asset_refs=seen_asset_refs,
             )
             if built is None:
-                _visit_children(item)
+                if item.get("children"):
+                    previous = excluded_refs
+                    excluded_refs = _picture_recovery_exclusions()
+                    try:
+                        _visit_children(item)
+                    finally:
+                        excluded_refs = previous
                 return
             drawing, asset = built
             placeholder = _next_key("im")
@@ -471,7 +506,6 @@ class DoclingIRBuilder:
             _record_positions(item)
 
         # Kick off traversal from body.children
-        body = doc.get("body") or {}
         for child_ref in body.get("children") or []:
             _visit_ref(_ref_str(child_ref))
 
@@ -645,6 +679,22 @@ def _text_of(item: dict) -> str:
         if isinstance(v, str) and v.strip():
             return v
     return ""
+
+
+def _text_visits_children(item: dict) -> bool:
+    if not item.get("children"):
+        return False
+    label = str(item.get("label") or "").lower()
+    if label in {"page_header", "page_footer"}:
+        return False
+    return label in {
+        "formula",
+        "list_item",
+        "caption",
+        "footnote",
+        "text",
+        "code",
+    } or bool(_text_of(item).strip())
 
 
 def _docling_heading_level(label: str, item: dict) -> int:

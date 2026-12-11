@@ -1035,6 +1035,18 @@ def test_docling_adapter_picture_children_dropped(tmp_path: Path) -> None:
             ["Intro\nLimit 35 kg"],
             id="picture-only-ocr",
         ),
+        pytest.param(
+            ["#/pictures/0", "#/texts/2", "#/texts/1"],
+            ["#/texts/1"],
+            ["## Limits\nLimit 35 kg"],
+            id="ocr-in-section",
+        ),
+        pytest.param(
+            ["#/pictures/0", "#/texts/2", "#/groups/0"],
+            ["#/texts/1"],
+            ["## Limits\nLimit 35 kg"],
+            id="ocr-in-inline-group",
+        ),
     ],
 )
 def test_docling_adapter_picture_missing_image_skipped(
@@ -1046,7 +1058,9 @@ def test_docling_adapter_picture_missing_image_skipped(
     texts = [
         _text_item(label="text", text="Intro", self_ref="#/texts/0"),
         _text_item(label="text", text="Limit 35 kg", self_ref="#/texts/1"),
+        _text_item(label="section_header", text="Limits", self_ref="#/texts/2"),
     ]
+    groups = [{"label": "inline", "children": [{"$ref": "#/texts/1"}]}]
     pictures = [
         {
             "self_ref": "#/pictures/0",
@@ -1059,7 +1073,9 @@ def test_docling_adapter_picture_missing_image_skipped(
     ]
     raw_dir = _write_doc(
         tmp_path,
-        _doc(body_children=body_children, texts=texts, pictures=pictures),
+        _doc(
+            body_children=body_children, texts=texts, pictures=pictures, groups=groups
+        ),
     )
     ir = DoclingIRBuilder().normalize_from_workdir(raw_dir, document_name="demo.pdf")
     assert [block.content_template for block in ir.blocks] == expected_blocks
