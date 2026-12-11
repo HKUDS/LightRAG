@@ -15,6 +15,11 @@ pin the four rules that keep the final image at one copy of the venv:
    the venv again.
 4. The final stage hands ``/app`` to ``lightrag`` with ``COPY --chown``, never
    with a recursive ``chown``, which also stores every file again.
+
+They also pin one content rule: every builder ``uv sync`` installs the
+``observability`` extra, so the published images ship the Langfuse client.
+Without it, configured ``LANGFUSE_*`` keys leave tracing off, and a second
+sync without the extra removes what the first one installed.
 """
 
 from __future__ import annotations
@@ -65,6 +70,7 @@ def test_final_stage_stores_the_venv_once(recipe: str) -> None:
     assert syncs, "builder stage runs no uv sync; the recipe changed shape"
     for instruction in syncs:
         assert "--mount=type=cache,target=/root/.cache/uv" in instruction, instruction
+        assert "--extra observability" in instruction, instruction
 
     uv_runs = [i for s in stages for i in s if re.search(r"\buv run\b", i)]
     for instruction in uv_runs:
@@ -84,20 +90,3 @@ def test_final_stage_stores_the_venv_once(recipe: str) -> None:
     assert recursive_chowns == []
     venv_copies = [i for i in final if i.startswith("COPY ") and "/app/.venv" in i]
     assert venv_copies and all("--chown=lightrag:lightrag" in i for i in venv_copies)
-
-
-@pytest.mark.parametrize("recipe", RECIPES)
-def test_builder_installs_the_observability_extra(recipe: str) -> None:
-    """The published images must ship the optional Langfuse client.
-
-    Langfuse is enabled only when both keys are set and its client is
-    importable, so an image without the extra silently leaves tracing off.
-    Every builder ``uv sync`` must install it, or the second sync drops it.
-    """
-    stages = _stages(recipe)
-    builder = next(s for s in stages if re.search(r"\bAS builder\b", s[0]))
-
-    syncs = [i for i in builder if "uv sync" in i]
-    assert syncs, "builder stage runs no uv sync; the recipe changed shape"
-    for instruction in syncs:
-        assert "--extra observability" in instruction, instruction

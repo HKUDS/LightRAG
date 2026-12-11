@@ -3,51 +3,52 @@
 The OpenAI binding imports the Langfuse client only when both keys are set.
 When the import fails it falls back to the standard client, which is correct,
 but the user needs to see that tracing is off; a DEBUG line is invisible at
-the default INFO level. The fallback is import-time behavior, so this runs in
-a fresh interpreter where a stub ``langfuse`` package refuses the import.
+the default INFO level. The fallback runs at import time, so the test loads a
+fresh copy of the module under a private name, leaving the shared
+``lightrag.llm.openai`` that other tests patch untouched.
 """
 
 from __future__ import annotations
 
-import os
-import subprocess
+import importlib.util
+import logging
 import sys
 from pathlib import Path
 
 import pytest
 
+import lightrag.llm.openai as shared_openai
+
 pytestmark = pytest.mark.offline
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
 
+def test_missing_langfuse_client_warns_when_keys_are_configured(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    lightrag_log_records: list[logging.LogRecord],
+) -> None:
+    # The module calls load_dotenv(".env") at import: keep a developer's .env
+    # out of os.environ by importing from an empty directory.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-test")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-lf-test")
+    # A None entry makes every ``import langfuse...`` raise ImportError, whether
+    # or not the package is installed.
+    monkeypatch.setitem(sys.modules, "langfuse", None)
 
-def test_missing_langfuse_client_warns_when_keys_are_configured(tmp_path: Path) -> None:
-    stub = tmp_path / "langfuse"
-    stub.mkdir()
-    (stub / "__init__.py").write_text(
-        "raise ImportError('simulated missing langfuse')\n", encoding="utf-8"
-    )
+    # A sibling name keeps the module's relative imports resolvable.
+    name = "lightrag.llm._openai_langfuse_fallback_probe"
+    spec = importlib.util.spec_from_file_location(name, shared_openai.__file__)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
+    spec.loader.exec_module(module)
 
-    env = os.environ.copy()
-    env["LANGFUSE_PUBLIC_KEY"] = "pk-lf-test"
-    env["LANGFUSE_SECRET_KEY"] = "sk-lf-test"
-    env["PYTHONPATH"] = os.pathsep.join(
-        [str(tmp_path), str(REPO_ROOT), env.get("PYTHONPATH", "")]
-    )
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "from lightrag.llm import openai; print(openai.LANGFUSE_ENABLED)",
-        ],
-        cwd=REPO_ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "False"
-    assert "Langfuse keys are configured" in result.stderr
-    assert "standard OpenAI client" in result.stderr
+    assert module.LANGFUSE_ENABLED is False
+    warnings = [
+        r.getMessage()
+        for r in lightrag_log_records
+        if r.levelno >= logging.WARNING and "Langfuse" in r.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert "tracing is off" in warnings[0]
+    assert "lightrag-hku[observability]" in warnings[0]
