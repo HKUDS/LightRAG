@@ -14,6 +14,7 @@ member of them is pinned once, on the chat side. The embed side pins that its
 decorator carries the tuple, the predicate and ``reraise=True``.
 """
 
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -22,7 +23,12 @@ import numpy as np
 import ollama
 import pytest
 
-from lightrag.llm.ollama import _ollama_model_if_cache, ollama_embed
+from lightrag.llm.ollama import (
+    _ollama_model_if_cache,
+    ollama_embed,
+    ollama_model_complete,
+)
+from lightrag.llm_roles import _ROLE_LLM_TIMEOUT
 from lightrag.utils import bind_embedding_timeout
 
 pytestmark = pytest.mark.offline
@@ -239,3 +245,71 @@ async def test_client_error_response_is_not_retried(entry, status_code):
 
     assert excinfo.value.status_code == status_code
     assert calls["count"] == 1
+
+
+@pytest.mark.parametrize(
+    "interrupted", [False, True], ids=["startup-429", "mid-stream"]
+)
+async def test_stream_retries_only_before_the_first_chunk(
+    monkeypatch, recorded_sleeps, interrupted
+):
+    class InterruptedStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"message":{"role":"assistant","content":"first"},"done":false}\n'
+            raise httpx.ReadError("stream interrupted")
+
+    requests = []
+    clients = []
+    create = ollama.AsyncClient
+
+    def handle(request):
+        requests.append((request.url.path, json.loads(request.content)["stream"]))
+        if interrupted:
+            return httpx.Response(200, stream=InterruptedStream())
+        if len(requests) <= 3:
+            return httpx.Response(429, json={"error": "too many requests"})
+        return httpx.Response(
+            200,
+            content=(
+                b'{"message":{"role":"assistant","content":"first"},"done":false}\n'
+                b'{"message":{"role":"assistant","content":" second"},"done":true}\n'
+            ),
+        )
+
+    def client_factory(**kwargs):
+        client = create(transport=httpx.MockTransport(handle), **kwargs)
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(ollama, "AsyncClient", client_factory)
+    # The role context has ended when the caller starts consuming the stream.
+    # Three 429s need a 28 s budget: the role's 30 s, not the global default
+    # (20 s) or the request timeout (1 s) a later read would fall back to.
+    token = _ROLE_LLM_TIMEOUT.set(30)
+    try:
+        stream = await ollama_model_complete(
+            "hello",
+            hashing_kv=SimpleNamespace(
+                global_config={
+                    "llm_model_name": "test-model",
+                    "default_llm_timeout": 20,
+                }
+            ),
+            timeout=1,
+            stream=True,
+        )
+    finally:
+        _ROLE_LLM_TIMEOUT.reset(token)
+    assert requests == []
+    if interrupted:
+        assert await anext(stream) == "first"
+        with pytest.raises(httpx.ReadError, match="stream interrupted"):
+            await anext(stream)
+        assert requests == [("/api/chat", True)]
+        assert recorded_sleeps == []
+    else:
+        assert [part async for part in stream] == ["first", " second"]
+        assert requests == [("/api/chat", True)] * 4
+        assert recorded_sleeps == [4, 8, 16]
+    assert len(clients) == 1
+    assert clients[0]._client.is_closed
