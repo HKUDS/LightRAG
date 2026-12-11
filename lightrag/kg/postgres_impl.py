@@ -4684,23 +4684,26 @@ class PGVectorStorage(BaseVectorStorage):
                         f"instance; skipped"
                     )
                     return
+                # Everything under the lock runs on lock_conn: going through
+                # db.query/db.execute would take a second pooled connection
+                # and wait forever on a pool of one (POSTGRES_MAX_CONNECTIONS=1).
                 try:
                     # Re-read under the lock: the last holder may have built it.
-                    row = await db.query(valid_sql, [index_name])
-                    if row and row.get("valid"):
+                    row = await lock_conn.fetchrow(valid_sql, index_name)
+                    if row and row["valid"]:
                         return
                     if row:
                         logger.warning(
                             f"PostgreSQL, rebuilding invalid index {index_name} "
                             f"on {table_name}"
                         )
-                        await db.execute(
+                        await lock_conn.execute(
                             f"DROP INDEX CONCURRENTLY IF EXISTS {index_name}"
                         )
                     logger.info(
                         f"PostgreSQL, Creating index {index_name} on {table_name}"
                     )
-                    await db.execute(
+                    await lock_conn.execute(
                         f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {index_name} "
                         f"ON {table_name} (workspace, full_doc_id)"
                     )

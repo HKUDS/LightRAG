@@ -82,11 +82,7 @@ def mock_embedding_func():
 
 def _assert_doc_filter_index_created(db, table_name):
     """Every path of setup_table ensures the chunk table's doc_ids index."""
-    created = [
-        c.args[0]
-        for c in db.execute.await_args_list
-        if "CREATE INDEX CONCURRENTLY" in c.args[0]
-    ]
+    created = [s for s in db.pool.ddl() if "CREATE INDEX CONCURRENTLY" in s]
     assert created == [
         f"CREATE INDEX CONCURRENTLY IF NOT EXISTS "
         f"{_safe_index_name(table_name, 'workspace_full_doc_id')} "

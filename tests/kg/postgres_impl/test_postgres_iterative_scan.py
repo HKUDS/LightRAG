@@ -367,13 +367,12 @@ async def test_an_empty_selection_answers_without_a_query() -> None:
 
 
 def _index_db(valid, *, lock_free=True):
+    # valid: the catalog answer before the lock and, re-read under it, after.
+    before, after = valid if isinstance(valid, list) else [valid] * 2
     db = _db("HNSW")
-    answers = valid if isinstance(valid, list) else [valid] * 2
-    db.query = AsyncMock(
-        side_effect=[None if v is None else {"valid": v} for v in answers]
-    )
+    db.query = AsyncMock(return_value=None if before is None else {"valid": before})
     db.execute = AsyncMock()
-    db.pool = AdvisoryLockPool(lock_free)
+    db.pool = AdvisoryLockPool(lock_free, valid=after)
     return db
 
 
@@ -404,8 +403,12 @@ async def test_chunk_tables_get_a_document_index(
 
     await PGVectorStorage._ensure_doc_filter_index(db, "t_model_384d", base_table)
 
-    sqls = [c.args[0] for c in db.execute.await_args_list]
+    sqls = db.pool.ddl()
     assert [s.split()[0] for s in sqls] == statements
+    # Nothing but the first catalog read goes through the pool: the lock's
+    # connection is held, and a pool of one would wait forever for another.
+    assert db.query.await_count == (1 if base_table == "LIGHTRAG_VDB_CHUNKS" else 0)
+    db.execute.assert_not_awaited()
     assert all("CONCURRENTLY" in s for s in sqls)
     if "CREATE" in statements:
         assert sqls[-1].endswith("ON t_model_384d (workspace, full_doc_id)")
@@ -420,11 +423,16 @@ async def test_a_failed_document_index_build_is_logged_not_fatal(
     lightrag_log_records,
 ) -> None:
     db = _index_db(None)
-    db.execute.side_effect = RuntimeError("permission denied")
+
+    def fail_create(sql, *args):
+        if sql.startswith("CREATE"):
+            raise RuntimeError("permission denied")
+
+    db.pool.conn.execute.side_effect = fail_create
 
     await PGVectorStorage._ensure_doc_filter_index(db, "t", "LIGHTRAG_VDB_CHUNKS")
 
-    db.execute.assert_awaited_once()
+    assert [s.split()[0] for s in db.pool.ddl()] == ["CREATE"]
     assert db.pool.unlocked()  # released though the build failed
     assert any(
         r.levelname == "WARNING" and "permission denied" in r.getMessage()
