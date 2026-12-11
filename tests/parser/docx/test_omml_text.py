@@ -32,10 +32,14 @@ def _fraction(num: str | tuple[str, ...], den: str) -> ET.Element:
         ("50%", "100", r"\frac{50\%}{100}"),
         ("$5", "n", r"\frac{\$5}{n}"),
         ("#items", "n", r"\frac{\#items}{n}"),
+        # A literal ampersand is an alignment tab in LaTeX: outside a matrix it
+        # is a hard error, inside one it reads as the column separator.
+        ("R&amp;D", "n", r"\frac{R\&D}{n}"),
         # Already escaped text is not escaped twice.
         (r"50\%", "100", r"\frac{50\%}{100}"),
         # ... also when Word split the backslash and the character into two runs.
         (("50\\", "%"), "100", r"\frac{50\%}{100}"),
+        (("a\\", "&amp;b"), "n", r"\frac{a\&b}{n}"),
         # An even run of backslashes escapes itself, not the character.
         (r"a\\%", "100", r"\frac{a\\\%}{100}"),
     ],

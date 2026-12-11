@@ -118,17 +118,32 @@ def _normalize_separator(char: str | None) -> str | None:
 
 
 def escape_text_specials(latex: str) -> str:
-    """Escape the %, # and $ that Word equation text carried into ``latex``.
+    """Escape the %, #, $ and & that Word equation text carried into ``latex``.
 
     Word stores them as plain text ("50%", "$5"), but in LaTeX % comments out
-    the rest of the equation, # is a parameter character and $ ends math mode.
-    The parser emits none of them itself, so every occurrence comes from text.
+    the rest of the equation, # is a parameter character, $ ends math mode and
+    & is an alignment tab. The parser emits none of them itself, so every
+    occurrence comes from text: the matrix cell separator is the sentinel
+    ``_MATRIX_CELL_SEPARATOR`` until ``restore_matrix_cell_separators`` runs.
     One preceded by an odd number of backslashes is already escaped; after an
     even number (a line break followed by the character) it is not. Run on the
     finished string, never per text run: Word may split "50\\%" between two
     runs, and the backslash must still count.
     """
-    return re.sub(r"(?<!\\)((?:\\\\)*)([%#$])", r"\1\\\2", latex)
+    return re.sub(r"(?<!\\)((?:\\\\)*)([%#$&])", r"\1\\\2", latex)
+
+
+# Emitted between matrix cells and restored once the finished string has been
+# escaped. A separator must survive as a sentinel until then: on the finished
+# string a text ``&`` and a cell separator are indistinguishable, and escaping
+# per text run would count a backslash Word split into an earlier run wrongly.
+# XML text cannot contain NUL, so the sentinel cannot collide with content.
+_MATRIX_CELL_SEPARATOR = "\x00"
+
+
+def restore_matrix_cell_separators(latex: str) -> str:
+    """Turn the sentinel ``parse_mr`` emits back into the cell separator."""
+    return latex.replace(_MATRIX_CELL_SEPARATOR, "&")
 
 
 class OMMLParser:
@@ -479,8 +494,8 @@ class OMMLParser:
         text = ""
         for child in root:
             if child.tag == qn("m:e"):
-                text += self.parse(child) + " & "
-        return text[:-2] + "\\\\ "  # Remove the last ' & '
+                text += self.parse(child) + f" {_MATRIX_CELL_SEPARATOR} "
+        return text[:-2] + "\\\\ "  # Drop the trailing cell separator
 
     def parse_func(self, root: Element) -> str:
         subscript = ""

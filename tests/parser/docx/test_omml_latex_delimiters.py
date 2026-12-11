@@ -169,6 +169,20 @@ def test_both_angle_bracket_spellings_reach_the_map(beg, end):
     )
 
 
+@pytest.mark.offline
+def test_a_text_ampersand_does_not_split_a_matrix_cell() -> None:
+    # The row separator is " & ", so a literal & in a cell used to be emitted
+    # verbatim and a two-cell row holding R&D rendered as three cells.
+    matrix = ET.fromstring(
+        f"<m:oMath {MATH_NS}><m:m><m:mr>"
+        "<m:e><m:r><m:t>R&amp;D</m:t></m:r></m:e>"
+        "<m:e><m:r><m:t>b</m:t></m:r></m:e>"
+        "</m:mr></m:m></m:oMath>"
+    )
+
+    assert convert_omml_to_latex(matrix) == r"\begin{matrix} R\&D & b \end{matrix}"
+
+
 @pytest.mark.parametrize(
     ("beg", "end", "expected"),
     [
