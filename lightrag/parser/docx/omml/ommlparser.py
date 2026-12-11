@@ -181,11 +181,18 @@ class OMMLParser:
         return mapped if mapped else content
 
     def parse(self, root: Element) -> str:
+        """Convert an ``m:oMath`` element into a LaTeX string.
+
+        This is the only entry point whose result is valid LaTeX: the recursive
+        step, :meth:`_parse_element`, leaves text specials unescaped and emits
+        matrix cell separators as the internal sentinel.
         """
-        Parses an m:oMath OMML tag into LaTeX.
-        :param root: An m:oMath OMML tag
-        :return: The LaTeX representation of the OMML input
-        """
+        return restore_matrix_cell_separators(
+            escape_text_specials(self._parse_element(root))
+        )
+
+    def _parse_element(self, root: Element) -> str:
+        """Recursive step behind :meth:`parse`; not valid LaTeX on its own."""
         text = ""
         try:
             if root.tag == qn("m:t"):
@@ -201,14 +208,14 @@ class OMMLParser:
         return text
 
     def parse_e(self, root: Element) -> str:
-        return self.parse(root)
+        return self._parse_element(root)
 
     def parse_r(self, root: Element) -> str:
         # TODO: Add support for m:rPr and m:scr to support different character styles
         #    For now, we just parse the text content of m:r
         text = ""
         for child in root:
-            piece = self.parse(child)
+            piece = self._parse_element(child)
             text += _gap(text, piece) + piece
         return text
 
@@ -278,7 +285,7 @@ class OMMLParser:
         text += accent_cmd + "{"
         for child in root:
             if child.tag == qn("m:e"):
-                text += self.parse(child)
+                text += self._parse_element(child)
         text += "}"
         if accent == 831:
             text += "}"
@@ -297,7 +304,7 @@ class OMMLParser:
 
         for child in root:
             if child.tag == qn("m:e"):
-                text += self.parse(child)
+                text += self._parse_element(child)
         text += "}"
         return text
 
@@ -305,14 +312,14 @@ class OMMLParser:
         text = "\\boxed{"
         for child in root:
             if child.tag == qn("m:e"):
-                text += self.parse(child)
+                text += self._parse_element(child)
         text += "}"
         return text
 
     def parse_box(self, root: Element) -> str:
         text = ""
         for child in root:
-            text += self.parse(child)
+            text += self._parse_element(child)
         return text
 
     def parse_group_chr(self, root: Element) -> str:
@@ -345,7 +352,7 @@ class OMMLParser:
         content = ""
         for child in root:
             if child.tag == qn("m:e"):
-                content = self.parse(child)
+                content = self._parse_element(child)
         if text == "\\underbrace{":
             if bottom:
                 text = "\\overbrace{" + content + "}"
@@ -403,7 +410,7 @@ class OMMLParser:
             if child.tag == qn("m:e"):
                 if text:
                     text += seperator
-                piece = self.parse(child)
+                piece = self._parse_element(child)
                 text += _gap(text, piece) + piece
         start = ""
         end = ""
@@ -459,7 +466,7 @@ class OMMLParser:
     def parse_eq_arr(self, root: Element) -> str:
         # aligned, not eqnarray*: KaTeX (the WebUI's renderer) has no
         # eqnarray* and rejects the whole formula; MathJax and amsmath take both.
-        rows = [self.parse(child) for child in root if child.tag == qn("m:e")]
+        rows = [self._parse_element(child) for child in root if child.tag == qn("m:e")]
         return "\\begin{aligned}" + " \\\\ ".join(rows) + "\\end{aligned}"
 
     def parse_f(self, root: Element) -> str:
@@ -476,9 +483,9 @@ class OMMLParser:
                     ):
                         is_binom = True
             if child.tag == qn("m:num"):
-                num = self.parse(child)
+                num = self._parse_element(child)
             if child.tag == qn("m:den"):
-                den = self.parse(child)
+                den = self._parse_element(child)
         if is_binom:
             text = "\\genfrac{}{}{0pt}{}{"
         text += num + "}{" + den + "}"
@@ -486,7 +493,7 @@ class OMMLParser:
 
     def parse_m(self, root: Element) -> str:
         text = "\\begin{matrix} "
-        text += self.parse(root)[:-3]  # Remove the last ' \\'
+        text += self._parse_element(root)[:-3]  # Remove the last ' \\'
         text += "\\end{matrix}"
         return text
 
@@ -494,7 +501,7 @@ class OMMLParser:
         text = ""
         for child in root:
             if child.tag == qn("m:e"):
-                text += self.parse(child) + f" {_MATRIX_CELL_SEPARATOR} "
+                text += self._parse_element(child) + f" {_MATRIX_CELL_SEPARATOR} "
         return text[:-2] + "\\\\ "  # Drop the trailing cell separator
 
     def parse_func(self, root: Element) -> str:
@@ -513,22 +520,22 @@ class OMMLParser:
                     ]:
                         for child3 in child2:
                             if child3.tag == qn("m:sub"):
-                                subscript = self.parse(child3)
+                                subscript = self._parse_element(child3)
                             if child3.tag == qn("m:sup"):
-                                superscript = self.parse(child3)
+                                superscript = self._parse_element(child3)
                             if child3.tag == qn("m:t") or child3.tag == qn("m:e"):
-                                func_name += self.parse(child3)
+                                func_name += self._parse_element(child3)
                     elif child2.tag == qn("m:limLow"):
                         for child3 in child2:
                             if child3.tag == qn("m:lim"):
-                                subscript += self.parse(child3)
+                                subscript += self._parse_element(child3)
                             if child3.tag == qn("m:e"):
-                                func_name += self.parse(child3)
+                                func_name += self._parse_element(child3)
                     elif child2.tag in self.parsers:
                         func_name += self.parsers[child2.tag](self, child2)
 
             if child.tag == qn("m:e"):
-                text += self.parse(child)
+                text += self._parse_element(child)
         # parse_t turns a whitespace-only run into " ", which would otherwise
         # keep an accumulated name such as "cos " out of FUNCTION_MAP. A name
         # that yields no text stays empty: substituting a default one (such as
@@ -551,9 +558,9 @@ class OMMLParser:
         label = ""
         for child in root:
             if child.tag == qn("m:e"):
-                base = self._normalize_func_name(self.parse(child))
+                base = self._normalize_func_name(self._parse_element(child))
             if child.tag == qn("m:lim"):
-                label = self.parse(child)
+                label = self._parse_element(child)
         if base in ("\\lim", "\\max", "\\min"):
             return f"{base}\\limits{script}{{{label}}}"
         return f"\\{stack}{{{label}}}{{{base}}}"
@@ -569,9 +576,9 @@ class OMMLParser:
         exp_content = ""
         for child in root:
             if child.tag == qn("m:e"):
-                content = self.parse(child)
+                content = self._parse_element(child)
             if child.tag == qn("m:sup"):
-                exp_content = self.parse(child)
+                exp_content = self._parse_element(child)
         content = self._normalize_func_name(content)
         return f"{{{content}}}^{{{exp_content}}}"
 
@@ -580,9 +587,9 @@ class OMMLParser:
         sub_content = ""
         for child in root:
             if child.tag == qn("m:e"):
-                content = self.parse(child)
+                content = self._parse_element(child)
             if child.tag == qn("m:sub"):
-                sub_content = self.parse(child)
+                sub_content = self._parse_element(child)
         content = self._normalize_func_name(content)
         return f"{{{content}}}_{{{sub_content}}}"
 
@@ -592,11 +599,11 @@ class OMMLParser:
         exp_content = ""
         for child in root:
             if child.tag == qn("m:e"):
-                content = self.parse(child)
+                content = self._parse_element(child)
             if child.tag == qn("m:sub"):
-                sub_content = self.parse(child)
+                sub_content = self._parse_element(child)
             if child.tag == qn("m:sup"):
-                exp_content = self.parse(child)
+                exp_content = self._parse_element(child)
         content = self._normalize_func_name(content)
         return f"{{{content}}}_{{{sub_content}}}^{{{exp_content}}}"
 
@@ -606,11 +613,11 @@ class OMMLParser:
         exp_content = ""
         for child in root:
             if child.tag == qn("m:e"):
-                content = self.parse(child)
+                content = self._parse_element(child)
             if child.tag == qn("m:sub"):
-                sub_content = self.parse(child)
+                sub_content = self._parse_element(child)
             if child.tag == qn("m:sup"):
-                exp_content = self.parse(child)
+                exp_content = self._parse_element(child)
         return "{}^{" + exp_content + "}_{" + sub_content + "}{" + content + "}"
 
     def parse_rad(self, root: Element) -> str:
@@ -618,9 +625,9 @@ class OMMLParser:
         order = ""
         for child in root:
             if child.tag == qn("m:deg"):
-                order = self.parse(child)
+                order = self._parse_element(child)
             if child.tag == qn("m:e"):
-                content += self.parse(child)
+                content += self._parse_element(child)
         if order:
             return f"\\sqrt[{order}]{{{content}}}"
         return f"\\sqrt{{{content}}}"
@@ -658,11 +665,11 @@ class OMMLParser:
         content = ""
         for child in root:
             if child.tag == qn("m:sub"):
-                sub = self.parse(child)
+                sub = self._parse_element(child)
             if child.tag == qn("m:sup"):
-                sup = self.parse(child)
+                sup = self._parse_element(child)
             if child.tag == qn("m:e"):
-                content = self.parse(child)
+                content = self._parse_element(child)
         if sub:
             text += f"_{{{sub}}}"
         if sup:
