@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from io import BytesIO
 from zipfile import ZIP_DEFLATED, ZipFile
 from xml.etree import ElementTree as ET
@@ -16,7 +17,7 @@ from pptx import Presentation
 from pptx.enum.shapes import MSO_CONNECTOR
 from pptx.util import Inches
 
-from lightrag.parser.legacy.extractors import extract_text
+from lightrag.parser.legacy.extractors import LegacyExtractionError, extract_text
 
 
 _NS_URI = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -923,3 +924,133 @@ def test_extract_text_pdf_rejects_wrong_password():
 
     with pytest.raises(Exception, match="no password provided"):
         extract_text(file_bytes, "pdf")
+
+
+def _notebook_bytes(cells: list, *, metadata: dict | None = None) -> bytes:
+    """Serialize a minimal nbformat-4 notebook document around ``cells``."""
+    notebook = {
+        "cells": cells,
+        "metadata": metadata if metadata is not None else {},
+        "nbformat": 4,
+        "nbformat_minor": 5,
+    }
+    return json.dumps(notebook).encode("utf-8")
+
+
+@pytest.mark.offline
+def test_extract_text_ipynb_keeps_cell_sources_only():
+    # Markdown and raw cells are verbatim, code cells are fenced, and the
+    # cells are separated by blank lines. Exact equality also pins what must
+    # stay out: execution counts, every output kind (stream, result text,
+    # base64 image, error traceback) and cells with no text source.
+    file_bytes = _notebook_bytes(
+        [
+            {"cell_type": "markdown", "metadata": {}, "source": "# Study notes"},
+            {"cell_type": "code", "metadata": {}, "source": "", "outputs": []},
+            {"cell_type": "markdown", "metadata": {}},
+            "not-a-dict",
+            {
+                "cell_type": "code",
+                "execution_count": 7,
+                "metadata": {},
+                # nbformat's list-of-lines source form.
+                "source": ["fit = train(model)\n", "print(fit)"],
+                "outputs": [
+                    {
+                        "output_type": "stream",
+                        "name": "stdout",
+                        "text": ["STREAM-ONLY-TOKEN\n"],
+                    },
+                    {
+                        "output_type": "execute_result",
+                        "execution_count": 7,
+                        "metadata": {},
+                        "data": {
+                            "text/plain": ["RESULT-ONLY-TOKEN"],
+                            "image/png": "aW1hZ2Utb25seS10b2tlbg==",
+                        },
+                    },
+                    {
+                        "output_type": "error",
+                        "ename": "KeyError",
+                        "evalue": "'TRACE-ONLY-TOKEN'",
+                        "traceback": ["Traceback", "TRACE-ONLY-TOKEN"],
+                    },
+                ],
+            },
+            {"cell_type": "code", "metadata": {}, "source": [""]},
+            {"cell_type": "raw", "metadata": {}, "source": "draft remark"},
+            {
+                "cell_type": "code",
+                "metadata": {},
+                # A fence inside the code must not close the cell's fence.
+                "source": 'prompt = """\n```json\n{}\n```\n"""',
+            },
+        ]
+    )
+
+    assert extract_text(file_bytes, "ipynb") == (
+        "# Study notes\n\n"
+        "```python\nfit = train(model)\nprint(fit)\n```\n\n"
+        "draft remark\n\n"
+        '````python\nprompt = """\n```json\n{}\n```\n"""\n````'
+    )
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    "metadata,expected_fence",
+    [
+        pytest.param(
+            {"kernelspec": {"name": "julia-1.10", "language": "julia"}},
+            "```julia",
+            id="kernelspec-language",
+        ),
+        pytest.param(
+            {"kernelspec": {"name": "ir"}, "language_info": {"name": "R"}},
+            "```R",
+            id="language-info-name",
+        ),
+        pytest.param(
+            {"kernelspec": {"name": "x", "language": "   "}},
+            "```python",
+            id="blank-language-defaults-to-python",
+        ),
+    ],
+)
+def test_extract_text_ipynb_fence_language(metadata, expected_fence):
+    file_bytes = _notebook_bytes(
+        [{"cell_type": "code", "metadata": {}, "source": "pass", "outputs": []}],
+        metadata=metadata,
+    )
+
+    assert extract_text(file_bytes, "ipynb") == f"{expected_fence}\npass\n```"
+
+
+@pytest.mark.offline
+def test_extract_text_ipynb_without_any_source_extracts_nothing():
+    # The extractor returns ""; LegacyParser's "no usable text" guard then
+    # fails the document (pinned by its whitespace-only extraction test).
+    # A whitespace-only code cell must not be fenced into "text" either.
+    file_bytes = _notebook_bytes(
+        [
+            {"cell_type": "code", "metadata": {}, "source": "", "outputs": []},
+            {"cell_type": "code", "metadata": {}, "source": [" \n", "\t"]},
+        ]
+    )
+
+    assert extract_text(file_bytes, "ipynb") == ""
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    "file_bytes,match",
+    [
+        pytest.param(b"{not json", "invalid Jupyter notebook JSON", id="invalid-json"),
+        pytest.param(b"[1, 2, 3]", "JSON object", id="non-object-root"),
+        pytest.param(b'{"cells": {"a": 1}}', "no 'cells' list", id="cells-not-a-list"),
+    ],
+)
+def test_extract_text_ipynb_rejects_malformed(file_bytes, match):
+    with pytest.raises(LegacyExtractionError, match=match):
+        extract_text(file_bytes, "ipynb")
