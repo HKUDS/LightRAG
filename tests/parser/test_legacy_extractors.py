@@ -768,14 +768,17 @@ def test_extract_text_docx_reads_rows_and_cells_inside_content_controls():
     def cell(text: str) -> str:
         return f"<w:tc><w:p>{_run(text)}</w:p></w:tc>"
 
-    # Row 2 is a repeating section; row 1's second cell is custom XML.
+    # The repeating section includes a tracked deletion and an insertion.
     table = (
         f"<w:tbl {_W_DECL}><w:tblPr/>"
         "<w:tblGrid><w:gridCol/><w:gridCol/></w:tblGrid>"
         f'<w:tr>{cell("Item")}<w:customXml w:element="qty">{cell("Qty")}'
         "</w:customXml></w:tr>"
         f"<w:sdt><w:sdtPr/><w:sdtContent><w:tr>{cell('Apples')}{cell('3')}</w:tr>"
-        f"<w:tr>{cell('Pears')}{cell('5')}</w:tr></w:sdtContent></w:sdt>"
+        '<w:tr><w:trPr><w:del w:id="1" w:author="a"/></w:trPr>'
+        f"{cell('Pears')}{cell('9')}</w:tr>"
+        '<w:tr><w:trPr><w:ins w:id="2" w:author="a"/></w:trPr>'
+        f"{cell('Pears')}{cell('5')}</w:tr></w:sdtContent></w:sdt>"
         "</w:tbl>"
     )
 
