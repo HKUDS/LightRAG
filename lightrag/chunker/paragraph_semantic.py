@@ -1815,7 +1815,8 @@ def _glue_heading_only_blocks(
 
     For a block that :func:`_is_heading_only` recognises whose NEXT block is
     STRICTLY DEEPER and whose ``table_chunk_role`` is ``none`` or ``first``,
-    the pair merges with ``keep="left"`` — preserving the shallower parent's
+    any recorded parent path must also agree with the current heading.
+    The pair merges with ``keep="left"`` — preserving the shallower parent's
     identity (``heading`` / ``level`` / ``parent_headings``) while appending the
     child's content. The merge is re-evaluated in place, so a chain of bare
     ancestors (``# 2`` → ``## 2.4`` → ``### 2.4.1``) collapses into one block
@@ -1928,6 +1929,19 @@ def _glue_heading_only_blocks(
         else:
             out.append(block)
 
+    def _matches_parent_path(parent: dict[str, Any], child: dict[str, Any]) -> bool:
+        # Filtering can leave a deeper block next to an unrelated heading.
+        # Older sidecars without a path still rely on depth alone.
+        ancestors = child.get("parent_headings")
+        if not ancestors:
+            return True
+        # Compare the heading verbatim, NOT via _is_descendant: a heading-only
+        # row is never split, so ``heading`` carries no generated "[part n]"
+        # suffix, and stripping one would break a heading that literally ends
+        # in "[part 2]".
+        path = list(parent.get("parent_headings") or []) + [parent["heading"]]
+        return ancestors[: len(path)] == path
+
     cur = blocks[0]
     cur_glued = False
     for nxt in blocks[1:]:
@@ -1941,6 +1955,7 @@ def _glue_heading_only_blocks(
             and not _is_pinned(nxt)
             and nxt.get("level", 1) > cur.get("level", 1)
             and nxt_role in ("none", "first")
+            and _matches_parent_path(cur, nxt)
         ):
             cur = _merged_pair(cur, nxt, keep="left", tokenizer=tokenizer)
             # Preserve a "first" table-slice role so the bonded block still
