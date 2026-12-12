@@ -484,11 +484,16 @@ class OMMLParser:
             for child in row:
                 if child.tag in self.parsers:
                     piece = self.parsers[child.tag](self, child)
+                    gap = _gap(text, piece)
                     if child.tag == qn("m:r"):
+                        # Count the backslashes Word left at the end of an
+                        # earlier run too, as escape_text_specials will.
+                        joined = text + gap
+                        lead = "\\" * (len(joined) - len(joined.rstrip("\\")))
                         piece = _UNESCAPED_AMPERSAND.sub(
-                            lambda m: m.group(1) + _ALIGNMENT_TAB, piece
-                        )
-                    text += _gap(text, piece) + piece
+                            lambda m: m.group(1) + _ALIGNMENT_TAB, lead + piece
+                        )[len(lead) :]
+                    text += gap + piece
         except AttributeError:
             # Same fallback as _parse_element for an OMML tag missing attributes.
             return ""

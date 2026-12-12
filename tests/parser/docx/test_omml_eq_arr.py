@@ -42,6 +42,13 @@ def _omath(body: str) -> ET.Element:
             r"\begin{aligned}x&=1 \\ y&=2\end{aligned}",
             id="alignment-point",
         ),
+        # A backslash pair Word split across runs still escapes only itself.
+        pytest.param(
+            "<m:eqArr><m:e><m:r><m:t>x\\</m:t></m:r><m:r><m:t>\\&amp;=1</m:t></m:r>"
+            "</m:e></m:eqArr>",
+            r"\begin{aligned}x\\&=1\end{aligned}",
+            id="alignment-point-after-split-backslashes",
+        ),
         # ... while an "&" nested inside a row's fraction is text.
         pytest.param(
             "<m:eqArr><m:e><m:f><m:num><m:r><m:t>R&amp;D</m:t></m:r></m:num>"
