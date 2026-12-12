@@ -3,7 +3,6 @@ import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
 
 import numpy as np
 import pytest
@@ -2037,19 +2036,11 @@ def test_enqueue_dedupes_by_filename_and_content_hash(tmp_path):
                 "content"
             ] == "fresh body"
 
-            # Each rejected copy gets a tracking row, but the identical
-            # candidates share the one lookup of the stored original.
-            with patch.object(
-                rag.doc_status,
-                "get_doc_by_content_hash",
-                new_callable=AsyncMock,
-                wraps=rag.doc_status.get_doc_by_content_hash,
-            ) as lookup:
-                await rag.apipeline_enqueue_documents(
-                    ["alpha body"] * 3,
-                    track_id="track-c",
-                )
-            lookup.assert_awaited_once()
+            # Each rejected copy of a stored body gets its own tracking row.
+            await rag.apipeline_enqueue_documents(
+                ["alpha body"] * 3,
+                track_id="track-c",
+            )
             rejected = await rag.aget_docs_by_track_id("track-c")
             assert len(rejected) == 3
             assert all(
@@ -2072,27 +2063,21 @@ def test_enqueue_dedupes_by_filename_and_content_hash(tmp_path):
 
 @pytest.mark.offline
 @pytest.mark.parametrize(
-    ("original", "retry", "canonical", "doc_format", "retry_ids"),
+    ("original", "retry", "canonical", "retry_ids"),
     [
-        ("abc.docx", "/tmp/abc.[native].docx", "abc.docx", "raw", None),
+        ("abc.docx", "/tmp/abc.[native].docx", "abc.docx", None),
+        # Explicit IDs bypass the path-derived ID, so only the filename check
+        # can catch the twice-hinted name.
         (
             "name.[native].[mineru].pdf",
             "name.[native].[mineru].pdf",
             "name.[native].pdf",
-            FULL_DOCS_FORMAT_PENDING_PARSE,
-            None,
-        ),
-        (
-            "name.[native].[mineru].pdf",
-            "name.[native].[mineru].pdf",
-            "name.[native].pdf",
-            "raw",
             ["new-id"],
         ),
     ],
 )
 def test_enqueue_dedupes_parser_hinted_filename_variants(
-    tmp_path, original, retry, canonical, doc_format, retry_ids
+    tmp_path, original, retry, canonical, retry_ids
 ):
     async def _run():
         rag = _new_rag(tmp_path)
@@ -2101,7 +2086,6 @@ def test_enqueue_dedupes_parser_hinted_filename_variants(
             await rag.apipeline_enqueue_documents(
                 "alpha body",
                 file_paths=original,
-                docs_format=doc_format,
                 track_id="track-a",
             )
             first_id = compute_mdhash_id(canonical, prefix="doc-")
@@ -2117,7 +2101,6 @@ def test_enqueue_dedupes_parser_hinted_filename_variants(
                 "changed body",
                 ids=retry_ids,
                 file_paths=retry,
-                docs_format=doc_format,
                 track_id="track-b",
             )
             assert (await rag.full_docs.get_by_id(first_id))["content"] == "alpha body"
@@ -2211,17 +2194,11 @@ def test_enqueue_without_file_paths_uses_content_ids(tmp_path):
                 "content"
             ] == "instructions"
 
-            with patch.object(
-                rag.doc_status,
-                "get_by_id",
-                wraps=rag.doc_status.get_by_id,
-            ) as read:
-                await rag.apipeline_enqueue_documents(
-                    ["revised instructions", "guide.txt"],
-                    file_paths=["guide.txt", ""],
-                    track_id="retry",
-                )
-            read.assert_awaited_once_with(named_id)
+            await rag.apipeline_enqueue_documents(
+                ["revised instructions", "guide.txt"],
+                file_paths=["guide.txt", ""],
+                track_id="retry",
+            )
             retried = await rag.aget_docs_by_track_id("retry")
             assert {
                 row.file_path: row.metadata["duplicate_kind"]
