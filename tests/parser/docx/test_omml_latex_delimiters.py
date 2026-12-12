@@ -316,6 +316,29 @@ def test_delimiter_of_a_latex_special_character_never_reaches_the_output():
     assert convert_omml_to_latex(_delimited("＆", "％")) == r"\left( x \right)"
 
 
+@pytest.mark.parametrize(
+    ("phant_pr", "expected"),
+    [
+        # Without m:show, or with it on, the base is shown (Word's \smash).
+        ("", r"a+x"),
+        ('<m:phantPr><m:show m:val="1"/><m:zeroAsc m:val="1"/></m:phantPr>', r"a+x"),
+        ("<m:phantPr><m:show/></m:phantPr>", r"a+x"),
+        # m:show off hides it but keeps its space (Word's \phantom).
+        ('<m:phantPr><m:show m:val="0"/></m:phantPr>', r"a+\phantom{x}"),
+        ('<m:phantPr><m:show m:val="off"/></m:phantPr>', r"a+\phantom{x}"),
+    ],
+    ids=["no-show", "smash", "show-without-val", "hidden", "hidden-off"],
+)
+@pytest.mark.offline
+def test_phantom_keeps_its_base(phant_pr, expected):
+    # No existing test covers m:phant; the tests above build m:d.
+    math = ET.fromstring(
+        f"<m:oMath {MATH_NS}><m:r><m:t>a+</m:t></m:r>"
+        f"<m:phant>{phant_pr}<m:e><m:r><m:t>x</m:t></m:r></m:e></m:phant></m:oMath>"
+    )
+    assert convert_omml_to_latex(math) == expected
+
+
 @pytest.mark.offline
 def test_delimiter_map_keys_are_nfkc_normalized():
     # Lookups are handed an NFKC-normalized character, so a key that is not in

@@ -598,6 +598,22 @@ class OMMLParser:
                 exp_content = self.parse(child)
         return "{}^{" + exp_content + "}_{" + sub_content + "}{" + content + "}"
 
+    def parse_phant(self, root: Element) -> str:
+        # A phantom shows its base unless m:show is off; Word writes one for
+        # \smash (base shown, height ignored) as well as \phantom (base hidden
+        # but its space kept). Both had their whole base dropped.
+        hidden = False
+        content = ""
+        for child in root:
+            if child.tag == qn("m:phantPr"):
+                for child2 in child:
+                    if child2.tag == qn("m:show"):
+                        val = child2.attrib.get(qn("m:val"), "on")
+                        hidden = val.strip().lower() in ("0", "off", "false")
+            if child.tag == qn("m:e"):
+                content = self.parse(child)
+        return f"\\phantom{{{content}}}" if hidden else content
+
     def parse_rad(self, root: Element) -> str:
         content = ""
         order = ""
@@ -671,6 +687,7 @@ class OMMLParser:
         qn("m:sPre"): parse_s_pre,
         qn("m:t"): parse_t,
         qn("m:rad"): parse_rad,
+        qn("m:phant"): parse_phant,
         qn("m:nary"): parse_nary,
         qn("m:eqArr"): parse_eq_arr,
         qn("m:func"): parse_func,
