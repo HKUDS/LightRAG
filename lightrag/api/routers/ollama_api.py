@@ -1,7 +1,7 @@
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field, ValidationError, model_validator
 from typing import List, Dict, Any, Optional, Type
-from lightrag.utils import logger
+from lightrag.utils import is_truncated_response, logger
 import threading
 import time
 import json
@@ -314,6 +314,10 @@ async def aestimate_tokens(text: str) -> int:
     return await acount_tokens(_estimate_tokenizer(), text)
 
 
+def _done_reason(response: object) -> str:
+    return "length" if is_truncated_response(response) else "stop"
+
+
 def parse_query_mode(query: str) -> tuple[str, SearchMode, bool, Optional[str]]:
     """Parse query prefix to determine search mode
     Returns tuple of (cleaned_query, search_mode, only_need_context, user_prompt)
@@ -495,6 +499,7 @@ class OllamaAPI:
                         first_chunk_time = None
                         last_chunk_time = time.time_ns()
                         total_response = ""
+                        done_reason = _done_reason(response)
 
                         # Ensure response is an async generator
                         if isinstance(response, str):
@@ -521,7 +526,7 @@ class OllamaAPI:
                                 "created_at": self.ollama_server_infos.LIGHTRAG_CREATED_AT,
                                 "response": "",
                                 "done": True,
-                                "done_reason": "stop",
+                                "done_reason": done_reason,
                                 "context": [],
                                 "total_duration": total_time,
                                 "load_duration": 0,
@@ -534,6 +539,8 @@ class OllamaAPI:
                         else:
                             try:
                                 async for chunk in response:
+                                    if is_truncated_response(chunk):
+                                        done_reason = "length"
                                     if chunk:
                                         if first_chunk_time is None:
                                             first_chunk_time = time.time_ns()
@@ -588,7 +595,7 @@ class OllamaAPI:
                                 "created_at": self.ollama_server_infos.LIGHTRAG_CREATED_AT,
                                 "response": "",
                                 "done": True,
-                                "done_reason": "stop",
+                                "done_reason": done_reason,
                                 "context": [],
                                 "total_duration": total_time,
                                 "load_duration": 0,
@@ -633,7 +640,7 @@ class OllamaAPI:
                         "created_at": self.ollama_server_infos.LIGHTRAG_CREATED_AT,
                         "response": str(response_text),
                         "done": True,
-                        "done_reason": "stop",
+                        "done_reason": _done_reason(response_text),
                         "context": [],
                         "total_duration": total_time,
                         "load_duration": 0,
@@ -735,6 +742,7 @@ class OllamaAPI:
                         first_chunk_time = None
                         last_chunk_time = time.time_ns()
                         total_response = ""
+                        done_reason = _done_reason(response)
 
                         # Ensure response is an async generator
                         if isinstance(response, str):
@@ -768,7 +776,7 @@ class OllamaAPI:
                                     "content": "",
                                     "images": None,
                                 },
-                                "done_reason": "stop",
+                                "done_reason": done_reason,
                                 "done": True,
                                 "total_duration": total_time,
                                 "load_duration": 0,
@@ -781,6 +789,8 @@ class OllamaAPI:
                         else:
                             try:
                                 async for chunk in response:
+                                    if is_truncated_response(chunk):
+                                        done_reason = "length"
                                     if chunk:
                                         if first_chunk_time is None:
                                             first_chunk_time = time.time_ns()
@@ -851,7 +861,7 @@ class OllamaAPI:
                                     "content": "",
                                     "images": None,
                                 },
-                                "done_reason": "stop",
+                                "done_reason": done_reason,
                                 "done": True,
                                 "total_duration": total_time,
                                 "load_duration": 0,
@@ -919,7 +929,7 @@ class OllamaAPI:
                             "content": str(response_text),
                             "images": None,
                         },
-                        "done_reason": "stop",
+                        "done_reason": _done_reason(response_text),
                         "done": True,
                         "total_duration": total_time,
                         "load_duration": 0,

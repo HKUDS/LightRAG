@@ -1,12 +1,16 @@
-"""Offline regression tests: the Ollama-compatible API routes use query-role kwargs."""
+"""Offline regression tests for the Ollama-compatible routes' query role."""
 
 import importlib
+import json
 import sys
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+
+from lightrag.utils import TruncatedResponse
 
 
 pytestmark = pytest.mark.offline
@@ -53,6 +57,9 @@ def _make_client(monkeypatch) -> tuple[TestClient, _FakeRag]:
     ]:
         sys.modules.pop(module_name, None)
     ollama_api_module = importlib.import_module("lightrag.api.routers.ollama_api")
+    monkeypatch.setattr(
+        ollama_api_module, "aestimate_tokens", AsyncMock(return_value=1)
+    )
     OllamaAPI = ollama_api_module.OllamaAPI
     rag = _FakeRag()
     api = OllamaAPI(rag, top_k=20, api_key=None)
@@ -110,3 +117,49 @@ def test_chat_bypass_stream_uses_query_role_kwargs_without_mutating_base(monkeyp
     ]
     assert "system_prompt" not in rag.llm_model_kwargs
     assert "system_prompt" not in rag.role_llm_kwargs["query"]
+
+
+@pytest.mark.parametrize("endpoint", ["generate", "chat"])
+@pytest.mark.parametrize(
+    "stream, chunked",
+    [(False, False), (True, True), (True, False)],
+    ids=["json", "stream", "stream-string"],
+)
+@pytest.mark.parametrize(
+    "result_type, reason", [(TruncatedResponse, "length"), (str, "stop")]
+)
+def test_ollama_done_reason(
+    monkeypatch, endpoint, stream, chunked, result_type, reason
+):
+    async def chunks():
+        yield "Steps one and"
+        # Only the empty terminal chunk carries the marker.
+        yield result_type("")
+
+    async def query(prompt, *, stream, **_kwargs):
+        # A binding that cannot stream (zhipu) returns a string even when
+        # streaming was requested.
+        return chunks() if chunked else result_type("Steps one and")
+
+    client, rag = _make_client(monkeypatch)
+    rag.role_llm_funcs["query"] = query
+    payload = {"model": "lightrag:latest", "stream": stream}
+    if endpoint == "generate":
+        payload["prompt"] = "List steps"
+    else:
+        payload["messages"] = [{"role": "user", "content": "/bypass List steps"}]
+
+    response = client.post(f"/api/{endpoint}", json=payload)
+    assert response.status_code == 200
+    rows = (
+        [json.loads(line) for line in response.iter_lines()]
+        if stream
+        else [response.json()]
+    )
+    assert [row["done"] for row in rows] == ([False, True] if stream else [True])
+    assert rows[-1]["done_reason"] == reason
+    if endpoint == "generate":
+        texts = [row["response"] for row in rows]
+    else:
+        texts = [row["message"]["content"] for row in rows]
+    assert texts == (["Steps one and", ""] if stream else ["Steps one and"])
