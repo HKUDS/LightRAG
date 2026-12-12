@@ -247,25 +247,44 @@ class _VisibleTextParser(HTMLParser):
     """Collect rendered text, resolving character references.
 
     HTMLParser resolves the references of ordinary text but never those of a
-    raw-text element, so the text of an RCDATA element is resolved here.
+    raw-text element, so the text of an RCDATA element is resolved here. The
+    contents of an inert element (``<template>``, ``<script>``, ``<style>``)
+    are never rendered, so they are not visible text either.
     """
 
     # As in ``_TopLevelTheadFinder``: without the RCDATA elements a literal
     # ``<!--`` inside them would open a comment and swallow the cells after it.
     CDATA_CONTENT_ELEMENTS = HTMLParser.CDATA_CONTENT_ELEMENTS + _RCDATA_ELEMENTS
 
+    # Not painted by the browser: template contents are inert, a script is code
+    # and a stylesheet is CSS.
+    _INERT_ELEMENTS = frozenset({"script", "style", "template"})
+
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
         self._in_rcdata = False
+        self._inert_depth = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in self._INERT_ELEMENTS:
+            self._inert_depth += 1
+            return
+        if self._inert_depth:
+            return
         self._in_rcdata = tag in _RCDATA_ELEMENTS
 
     def handle_endtag(self, tag: str) -> None:
+        if tag in self._INERT_ELEMENTS:
+            self._inert_depth = max(0, self._inert_depth - 1)
+            return
+        if self._inert_depth:
+            return
         self._in_rcdata = False
 
     def handle_data(self, data: str) -> None:
+        if self._inert_depth:
+            return
         self.parts.append(unescape(data) if self._in_rcdata else data)
 
 
