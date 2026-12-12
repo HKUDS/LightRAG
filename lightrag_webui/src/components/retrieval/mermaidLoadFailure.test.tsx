@@ -324,6 +324,24 @@ describe('mermaid follows the resolved color scheme', () => {
     })
     expect(container().innerHTML).toContain('data-theme="dark"')
   })
+  test('a diagram sits on the bubble, not on the dark prose <pre>', async () => {
+    // The prose plugin paints <pre> gray-800 even in light mode, so a light
+    // diagram inside it lost its #333 edges. Code blocks keep their <pre>.
+    renderWithProviders(
+      <ChatMessage
+        message={{
+          ...diagramMessage(),
+          content: '```mermaid\n' + DIAGRAM + '\n```\n\n```js\nconst a = 1\n```'
+        }}
+      />
+    )
+    await fireDebounce()
+
+    expect(container().innerHTML).toContain('data-theme="default"')
+    expect(container().closest('pre') !== null).toBe(false)
+    expect(document.querySelectorAll('.prose pre').length).toBe(1)
+    expect(document.querySelector('.prose pre')?.textContent ?? '').toContain('const a = 1')
+  })
 })
 
 describe('mermaid failure branches (source-level)', () => {
