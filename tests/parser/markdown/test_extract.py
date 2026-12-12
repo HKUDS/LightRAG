@@ -658,6 +658,30 @@ def test_html_table_ignores_quotes_inside_comments():
     assert ex.blocks[0]["content"].endswith(" tail")
 
 
+def test_html_table_ignores_inert_template_closing_tag():
+    # A </table> inside an inert <template> closes no table: the outer one
+    # still ends at its own closing tag and keeps the template verbatim.
+    ex = _extract("<table><tr><td><template></table></template></td></tr></table> tail")
+
+    (table,) = ex.tables.values()
+    assert table["html"] == (
+        "<table><tr><td><template></table></template></td></tr></table>"
+    )
+    assert ex.blocks[0]["content"].endswith(" tail")
+
+
+def test_html_table_ignores_inert_template_opening_tag():
+    # A <table> inside an inert <template> opens no nested table, so the
+    # outer one closes at its own </table> instead of staying open forever.
+    ex = _extract("<table><tr><td><template><table></template></td></tr></table> tail")
+
+    (table,) = ex.tables.values()
+    assert table["html"] == (
+        "<table><tr><td><template><table></template></td></tr></table>"
+    )
+    assert ex.blocks[0]["content"].endswith(" tail")
+
+
 def test_html_table_processes_inline_image_in_trailing_text():
     resolver = _StubResolver()
     ex = extract_markdown(
