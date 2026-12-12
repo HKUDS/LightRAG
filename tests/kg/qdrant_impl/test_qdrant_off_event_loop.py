@@ -112,19 +112,6 @@ class _ThreadRecorder:
 
 
 @pytest.mark.asyncio
-async def test_query_runs_in_the_qdrant_pool():
-    s = _make_storage()
-    rec = _ThreadRecorder()
-    point = SimpleNamespace(payload={"id": "a", "created_at": 1}, score=0.9)
-    s._client.query_points = rec(SimpleNamespace(points=[point]))
-
-    result = await s.query("q", top_k=3, query_embedding=[0.1] * 4)
-
-    assert result == [{"id": "a", "created_at": 1, "distance": 0.9}]
-    rec.assert_all_in_pool(1)
-
-
-@pytest.mark.asyncio
 async def test_flush_runs_upsert_and_delete_in_the_qdrant_pool():
     s = _make_storage()
     rec = _ThreadRecorder()
@@ -503,11 +490,17 @@ async def test_flush_point_ids_are_unchanged():
 # ---------------------------------------------------------------------------
 
 
-def _chunks_storage():
+def _chunks_storage(recorder=None):
     s = _make_storage(namespace="chunks")
     s.meta_fields = {"full_doc_id", "content", "file_path"}
-    point = SimpleNamespace(payload={"id": "c1", "full_doc_id": "doc-a"}, score=0.9)
-    s._client.query_points = MagicMock(return_value=SimpleNamespace(points=[point]))
+    point = SimpleNamespace(
+        payload={"id": "c1", "full_doc_id": "doc-a", "created_at": 1},
+        score=0.9,
+    )
+    response = SimpleNamespace(points=[point])
+    s._client.query_points = (
+        recorder(response) if recorder else MagicMock(return_value=response)
+    )
     return s
 
 
@@ -521,16 +514,22 @@ def _chunks_storage():
         ),
     ],
 )
-async def test_query_filters_the_selection_in_qdrant(doc_ids, conditions):
-    s = _chunks_storage()
+async def test_query_runs_in_the_qdrant_pool_and_filters_the_selection(
+    doc_ids, conditions
+):
+    rec = _ThreadRecorder()
+    s = _chunks_storage(rec)
 
     rows = await s.query("q", top_k=3, query_embedding=[0.1] * 4, doc_ids=doc_ids)
 
+    rec.assert_all_in_pool(1)
     must = s._client.query_points.call_args.kwargs["query_filter"].must
     assert [c.key for c in must] == conditions
     if doc_ids:
         assert must[1].match == models.MatchAny(any=["doc-a", "doc-b"])
-    assert rows[0]["full_doc_id"] == "doc-a"
+    assert rows == [
+        {"id": "c1", "full_doc_id": "doc-a", "created_at": 1, "distance": 0.9}
+    ]
 
 
 @pytest.mark.asyncio

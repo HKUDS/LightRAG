@@ -312,8 +312,12 @@ async def test_query_resorts_only_for_ivfflat(index_type, wrapped) -> None:
     rows = await storage.query("q", top_k=5, query_embedding=[0.1, 0.2])
 
     call = storage.db.query.await_args
-    assert call.args[0].startswith("WITH relaxed AS MATERIALIZED") is wrapped
+    sql = call.args[0]
+    assert sql.startswith("WITH relaxed AS MATERIALIZED") is wrapped
     assert call.kwargs["iterative_scan"] is True
+    assert "full_doc_id,\n" in sql  # every row carries it for the caller's check
+    assert "full_doc_id = ANY" not in sql  # no doc_ids, no document predicate
+    assert len(call.kwargs["params"]) == 4
     if wrapped:
         # the helper column never reaches callers
         assert rows == [{"id": "a", "content": "x"}]
@@ -333,26 +337,21 @@ async def test_query_skips_resort_when_iterative_scan_unsupported() -> None:
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("doc_ids", "clause", "params"),
-    [
-        pytest.param(None, False, 4, id="unfiltered"),
-        pytest.param(["doc-b", "doc-a", "doc-b"], True, 5, id="filtered"),
-    ],
-)
-async def test_chunk_query_filters_by_document_in_sql(doc_ids, clause, params) -> None:
+async def test_chunk_query_filters_by_document_in_sql() -> None:
+    # The unfiltered SQL is pinned by test_query_resorts_only_for_ivfflat.
     storage = _storage("HNSW")
     storage.meta_fields = {"full_doc_id", "content", "file_path"}
 
-    await storage.query("q", top_k=5, query_embedding=[0.1], doc_ids=doc_ids)
+    await storage.query(
+        "q", top_k=5, query_embedding=[0.1], doc_ids=["doc-b", "doc-a", "doc-b"]
+    )
 
     call = storage.db.query.await_args
     sql, values = call.args[0], call.kwargs["params"]
     assert "full_doc_id,\n" in sql  # every row carries it for the caller's check
-    assert ("AND full_doc_id = ANY($5::varchar[])" in sql) is clause
-    assert len(values) == params
-    if clause:
-        assert values[4] == ["doc-a", "doc-b"]
+    assert "AND full_doc_id = ANY($5::varchar[])" in sql
+    assert len(values) == 5
+    assert values[4] == ["doc-a", "doc-b"]
     assert call.kwargs["iterative_scan"] is True
 
 
