@@ -506,6 +506,47 @@ def test_grid_before_row_keeps_cells_in_their_columns() -> None:
 
 
 @pytest.mark.offline
+@pytest.mark.parametrize(
+    ("grid", "widest_row"),
+    [
+        # Apache POI's createTable() writes no w:tblGrid at all.
+        pytest.param("missing", "gridSpan", id="no-grid"),
+        # pandoc before 2.14 writes <w:tblGrid/> when no column has a width.
+        pytest.param("empty", "gridBefore", id="empty-grid"),
+    ],
+)
+def test_table_without_grid_columns_is_as_wide_as_its_widest_row(
+    grid: str, widest_row: str
+) -> None:
+    """A table without grid columns is as wide as its widest row; reading no
+    columns from the missing grid dropped the whole table."""
+    document = Document()
+    table = _filled_table(document, 2, 3)
+    if widest_row == "gridSpan":
+        # Every row is two cells wide but three grid columns wide; the last
+        # cell, in a content control, counts like a direct one.
+        for row in range(2):
+            table.cell(row, 0).merge(table.cell(row, 1)).text = f"r{row}c0-1"
+        for tr in table._tbl.tr_lst:
+            _wrap(tr.tc_lst[-1], "sdt")
+        expected = [["r0c0-1", "", "r0c2"], ["r1c0-1", "", "r1c2"]]
+    else:
+        # The widest row starts late and sits in custom XML markup.
+        _skip_grid_columns(table.rows[0], after=1)
+        _skip_grid_columns(table.rows[1], before=1)
+        _wrap(table.rows[1]._tr, "customXml")
+        expected = [["r0c0", "r0c1", ""], ["", "r1c1", "r1c2"]]
+    tbl_grid = table._tbl.find(qn("w:tblGrid"))
+    if grid == "missing":
+        table._tbl.remove(tbl_grid)
+    else:
+        for grid_col in list(tbl_grid):
+            tbl_grid.remove(grid_col)
+
+    assert _saved_table_metadata(document)["rows"] == expected
+
+
+@pytest.mark.offline
 def test_vertical_merge_below_grid_before_row() -> None:
     document = Document()
     table = _filled_table(document, 2, 3)

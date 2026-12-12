@@ -978,6 +978,16 @@ _OVER_BUDGET = 16 * 1024 * 1024 + 1
             _table(f"<w:tr><w:tc>{_merged_table(100_000, 99) * 2}<w:p/></w:tc></w:tr>"),
             id="native-nested",
         ),
+        # Without grid columns the native grid is as wide as its widest row.
+        pytest.param(
+            _extract_native,
+            _table(
+                f"<w:tr><w:tc><w:tcPr><w:gridSpan w:val='{_OVER_BUDGET}'/></w:tcPr>"
+                "<w:p/></w:tc></w:tr>",
+                columns=0,
+            ),
+            id="native-gridSpan-without-grid",
+        ),
     ],
 )
 def test_table_expansion_over_budget_is_refused(tmp_path, extract, body_xml):
