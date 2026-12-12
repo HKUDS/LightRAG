@@ -404,65 +404,66 @@ def unwrap_html_table(payload: str) -> str:
     sometimes emits, returning the outermost ``<table…>…</table>`` span. Keeps
     a single clean ``<table>`` so the writer does not nest tables and the
     non-greedy ``TABLE_TAG_RE`` is not truncated at an inner ``</table>``.
-    Tags inside an HTML comment are inert and are not boundaries: a decoy
-    table there must not become the start, and a ``</table>`` there must not
-    end the slice.
+    Bounds come from the HTML tokenizer, so a ``<table`` inside an HTML
+    comment, an attribute value or script text is never a boundary.
 
     Falls back to the stripped payload when no ``<table>`` element exists."""
     stripped = (payload or "").strip()
-    lower = stripped.translate(_ASCII_LOWER)
-    start = _find_table_open(lower)
-    if start < 0:
+    bounds = _table_bounds(stripped)
+    if bounds is None:
         return stripped
-    close = _rfind_table_close(lower)
-    if close < start:
-        return stripped
-    return stripped[start : close + len("</table>")]
+    start, _, end = bounds
+    return stripped[start:end]
 
 
-def _find_table_open(lower: str) -> int:
-    """First index of a real ``<table`` start tag (not e.g. ``<tablefoo``),
-    skipping any tag inside an HTML comment. Returns -1 when none is present."""
-    comments = _html_comment_spans(lower)
-    idx = 0
-    while True:
-        idx = find_html_tag(lower, "table", idx)
-        if idx < 0:
-            return -1
-        span = _comment_at(comments, idx)
-        if span is None:
-            return idx
-        idx = span[1]
+class _TableTagParser(HTMLParser):
+    """The first ``<table`` start and the last ``</table>`` end of a payload.
 
-
-class _CommentSpanParser(HTMLParser):
-    """Record the ``<!-- … -->`` spans of a payload by tokenizing it.
-
-    A string search for ``<!--`` also matches one inside a quoted attribute
-    value (``<table data-note="<!--">``), where it starts no comment; the
-    tokenizer tells the two apart. An unterminated comment still runs to the
-    end, because the parser hands its remaining content to ``handle_comment``
-    on close.
+    Tokenizing tells a tag from the same characters inside a comment, an
+    attribute value or script text, and gives each event's position.
     """
 
     def __init__(self, text: str) -> None:
         super().__init__(convert_charrefs=False)
         self._text = text
-        self.spans: list[tuple[int, int]] = []
+        self.first_start: int | None = None
+        self.last_end: int | None = None
 
-    def handle_comment(self, data: str) -> None:
-        line, offset = self.getpos()
-        start = _position_to_index(self._text, line, offset)
-        end = start + len("<!--") + len(data) + len("-->")
-        self.spans.append((start, min(end, len(self._text))))
+    def handle_starttag(self, tag: str, attrs) -> None:
+        if tag == "table" and self.first_start is None:
+            line, offset = self.getpos()
+            self.first_start = _position_to_index(self._text, line, offset)
+
+    def handle_startendtag(self, tag: str, attrs) -> None:
+        # A self-closing table has no content; as a slice start it is still
+        # the tag a character search would have found.
+        self.handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "table":
+            line, offset = self.getpos()
+            self.last_end = _position_to_index(self._text, line, offset)
 
 
-def _html_comment_spans(text: str) -> list[tuple[int, int]]:
-    """Half-open ``[start, end)`` spans of the HTML comments in ``text``."""
-    parser = _CommentSpanParser(text)
+def _table_bounds(text: str) -> tuple[int, int, int] | None:
+    """``(start, close_start, end)`` of the outermost table in ``text``.
+
+    ``start`` is the ``<`` of the first ``<table`` start tag, ``close_start``
+    the ``<`` of the last ``</table>`` end tag, and ``end`` the index just past
+    that tag's ``>``. ``None`` when either tag is missing or they are out of
+    order.
+    """
+    parser = _TableTagParser(text)
     parser.feed(text)
     parser.close()
-    return parser.spans
+    if parser.first_start is None or parser.last_end is None:
+        return None
+    if parser.last_end < parser.first_start:
+        return None
+    close_end = text.find(">", parser.last_end)
+    if close_end < 0:
+        return None
+    return parser.first_start, parser.last_end, close_end + 1
 
 
 def _position_to_index(text: str, line: int, offset: int) -> int:
@@ -476,28 +477,6 @@ def _position_to_index(text: str, line: int, offset: int) -> int:
             return len(text)
         idx = newline + 1
     return min(idx + offset, len(text))
-
-
-def _comment_at(spans: list[tuple[int, int]], idx: int) -> tuple[int, int] | None:
-    """The comment span holding ``idx``, if any."""
-    for start, end in spans:
-        if start <= idx < end:
-            return (start, end)
-    return None
-
-
-def _rfind_table_close(lower: str) -> int:
-    """Last ``</table>`` outside an HTML comment, or -1 when none is present."""
-    comments = _html_comment_spans(lower)
-    end = len(lower)
-    while True:
-        hit = lower.rfind("</table>", 0, end)
-        if hit < 0:
-            return -1
-        span = _comment_at(comments, hit)
-        if span is None:
-            return hit
-        end = span[0]
 
 
 def find_html_tag(lower: str, tag: str, start: int = 0) -> int:
@@ -533,10 +512,10 @@ def html_table_inner_body(html: str) -> str:
     if not starts_with_html_tag(lower, "table"):
         return stripped
     open_end = _open_tag_end(stripped)
-    close_start = _rfind_table_close(lower)
-    if open_end < 0 or close_start <= open_end:
+    bounds = _table_bounds(stripped)
+    if open_end < 0 or bounds is None or bounds[1] <= open_end:
         return stripped
-    return stripped[open_end + 1 : close_start].strip()
+    return stripped[open_end + 1 : bounds[1]].strip()
 
 
 def _open_tag_end(html: str) -> int:

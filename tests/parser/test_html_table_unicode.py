@@ -25,8 +25,10 @@ def test_unwrap_preserves_unicode_and_complete_closing_tag(prefix, tag):
         "<!-- <table>decoy</table> --><table><tr><td>real</td></tr></table>",
         # A comment after the table that still holds a closing tag.
         "<table><tr><td>real</td></tr></table><!-- </table> -->",
+        # An abrupt empty comment ends at its '>', with no '-->' to find.
+        "<!---><table><tr><td>real</td></tr></table>",
     ],
-    ids=["comment-before", "comment-after"],
+    ids=["comment-before", "comment-after", "abrupt-empty-comment"],
 )
 def test_unwrap_ignores_tags_inside_comments(payload):
     table = "<table><tr><td>real</td></tr></table>"
