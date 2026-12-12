@@ -113,31 +113,134 @@ def test_svg_coerce_skips_when_rasterized_png_too_large(monkeypatch):
     )
 
 
-def test_svg_dimensions_parsed_from_width_height_and_viewbox():
-    assert md_parser._svg_pixel_dimensions(_SVG_BYTES) == (4, 4)
-    # Unit conversion: 1in = 96px, 2in = 192px.
-    svg_in = b'<svg xmlns="http://www.w3.org/2000/svg" width="1in" height="2in"/>'
-    assert md_parser._svg_pixel_dimensions(svg_in) == (96, 192)
-    # Decimal lengths, with and without an integer part: 1.5in, .5in.
-    svg_dec = b'<svg xmlns="http://www.w3.org/2000/svg" width="1.5in" height=".5in"/>'
-    assert md_parser._svg_pixel_dimensions(svg_dec) == (144, 48)
-    # width/height missing or relative (%) -> fall back to viewBox w/h.
-    svg_vb = (
-        b'<svg xmlns="http://www.w3.org/2000/svg" width="100%" viewBox="0 0 30 20"/>'
-    )
-    assert md_parser._svg_pixel_dimensions(svg_vb) == (30, 20)
-    # Neither resolvable -> None (skipped by the rasterizer).
-    svg_none = b'<svg xmlns="http://www.w3.org/2000/svg"/>'
-    assert md_parser._svg_pixel_dimensions(svg_none) is None
+@pytest.mark.parametrize(
+    ("svg", "expected"),
+    [
+        pytest.param(_SVG_BYTES, (4, 4), id="unitless-width-height"),
+        pytest.param(
+            b'<svg xmlns="http://www.w3.org/2000/svg" width="1in" height="2in"/>',
+            (96, 192),
+            id="absolute-units-in",
+        ),
+        pytest.param(
+            b'<svg xmlns="http://www.w3.org/2000/svg" width="1.5in" height=".5in"/>',
+            (144, 48),
+            id="decimal-lengths",
+        ),
+        pytest.param(
+            b'<svg xmlns="http://www.w3.org/2000/svg" width="1.e2" height="5E1px"/>',
+            (100, 50),
+            id="scientific-notation-and-trailing-dot",
+        ),
+        pytest.param(
+            b'<svg xmlns="http://www.w3.org/2000/svg" width="2em" height="3ex"/>',
+            (32, 24),
+            id="font-relative-em-ex",
+        ),
+        pytest.param(
+            b'<svg xmlns="http://www.w3.org/2000/svg" width="100%" viewBox="-10 -5 30 20"/>',
+            (30, 20),
+            id="percentage-and-negative-origin-viewbox",
+        ),
+        pytest.param(
+            b'<svg xmlns="http://www.w3.org/2000/svg" width="100" viewBox="0 0 30 20"/>',
+            (100, 20),
+            id="single-axis-width-with-viewbox",
+        ),
+        pytest.param(
+            b'<svg xmlns="http://www.w3.org/2000/svg" height="80" viewBox="0 0 30 20"/>',
+            (30, 80),
+            id="single-axis-height-with-viewbox",
+        ),
+        pytest.param(
+            b'<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4" '
+            b'style="width:120px !important; width:8px; height:60px"/>',
+            (120, 60),
+            id="inline-style-override-with-important",
+        ),
+        pytest.param(
+            b'<svg xmlns="http://www.w3.org/2000/svg"/>',
+            None,
+            id="missing-dimensions",
+        ),
+        pytest.param(
+            b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="inf 0 10 10"/>',
+            None,
+            id="non-finite-viewbox-origin",
+        ),
+        pytest.param(
+            b'<svg xmlns="http://www.w3.org/2000/svg" width="1q" viewBox="0 0 30 20"/>',
+            None,
+            id="unsupported-unit-q-rejected",
+        ),
+        pytest.param(
+            b'<svg xmlns="http://www.w3.org/2000/svg" width="1PX" viewBox="0 0 30 20"/>',
+            None,
+            id="uppercase-unit-rejected",
+        ),
+        pytest.param(
+            b'<svg xmlns="http://www.w3.org/2000/svg" width="5_000" height="4000" viewBox="0 0 1 1"/>',
+            None,
+            id="nonstandard-numeric-rejected",
+        ),
+        pytest.param(
+            b'<svg xmlns="http://www.w3.org/2000/svg" width="'
+            + b"9" * 310
+            + b'" viewBox="0 0 10 10"/>',
+            None,
+            id="overflow-digits-with-small-viewbox",
+        ),
+    ],
+)
+def test_svg_dimensions_parsed_from_width_height_and_viewbox(svg, expected):
+    assert md_parser._svg_pixel_dimensions(svg) == expected
 
 
-def test_svg_oversized_canvas_rejected_before_render(monkeypatch):
-    # A tiny SVG declaring a huge canvas is rejected on the pre-render pixel
-    # budget, in the server: no rendering process may be started for it.
+@pytest.mark.parametrize(
+    "svg",
+    [
+        pytest.param(
+            b'<svg xmlns="http://www.w3.org/2000/svg" width="100000" height="100000"/>',
+            id="explicit-both",
+        ),
+        pytest.param(
+            b'<svg xmlns="http://www.w3.org/2000/svg" width="10000000" viewBox="0 0 10 10"/>',
+            id="single-axis-width-with-viewbox",
+        ),
+        pytest.param(
+            b'<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="10000000" viewBox="0 0 10 10"/>',
+            id="single-axis-height-with-pct-width",
+        ),
+        pytest.param(
+            b'<svg xmlns="http://www.w3.org/2000/svg" width="1e7" viewBox="0 0 10 10"/>',
+            id="scientific-notation-with-viewbox",
+        ),
+        pytest.param(
+            b'<svg xmlns="http://www.w3.org/2000/svg" width="1q" viewBox="0 0 5000 4000"/>',
+            id="unsupported-unit-q-with-large-viewbox",
+        ),
+        pytest.param(
+            b'<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4" '
+            b'style="width:5000px;height:4000px"/>',
+            id="inline-style-override",
+        ),
+        pytest.param(
+            b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 inf 100"/>',
+            id="non-finite-viewbox-inf",
+        ),
+        pytest.param(
+            b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 nan 100"/>',
+            id="non-finite-viewbox-nan",
+        ),
+    ],
+)
+def test_svg_oversized_canvas_rejected_before_render(monkeypatch, svg):
+    # A tiny SVG declaring a huge, non-finite, or unresolvable canvas is
+    # rejected on the pre-render check, in the server: no rendering process may
+    # be started for it.
     spawn = Mock(side_effect=AssertionError("SVG rendering process started"))
     monkeypatch.setattr(svg_budget.subprocess, "Popen", spawn)
-    big = b'<svg xmlns="http://www.w3.org/2000/svg" width="100000" height="100000"/>'
-    assert md_parser._rasterize_svg(big, max_pixels=16_000_000) is None
+    assert md_parser._rasterize_svg(svg, max_pixels=16_000_000) is None
     spawn.assert_not_called()
 
 
