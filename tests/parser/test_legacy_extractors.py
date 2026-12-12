@@ -983,9 +983,18 @@ _RTF_CASES = {
     ),
     # Raw Shift-JIS: the trail byte of ソ and 表 is "\\"; that of 亜 (0x88 0x9f)
     # is also a lead byte value, so "\\par" after it is still a control word.
+    # In a skipped header too: the trail byte of 本 is "{".
     "native_dbcs_trail_byte": (
-        b"{\\rtf1\\ansicpg932 " + "ソ表亜".encode("cp932") + b"\\par x}",
+        b"{\\rtf1\\ansicpg932{\\header "
+        + "本}".encode("cp932")
+        + "ソ表亜".encode("cp932")
+        + b"\\par x}",
         "ソ表亜\nx",
+    ),
+    # A font name is read in its own \fcharset, not the document code page.
+    "native_dbcs_font_name": (
+        b"{\\rtf1{\\fonttbl{\\f1\\fcharset128 " + "本;}}".encode("cp932") + b"Body}",
+        "Body",
     ),
     "ansicpg1251": (
         rb"{\rtf1\ansi\ansicpg1251\'cf\'f0\'e8\'e2\'e5\'f2}",
@@ -1000,11 +1009,12 @@ _RTF_CASES = {
         "Body",
     ),
     "footnote_kept_apart": (rb"{\rtf1 a{\footnote {\i no}te}b}", "a note b"),
-    # shptxt is read; shprslt (the same shape for other readers) is not.
+    # shptxt is read on lines of its own; shprslt (the same shape for other
+    # readers) is not.
     "text_box_kept_once": (
-        rb"{\rtf1 Body {\shp{\*\shpinst{\sp{\sn fFilled}{\sv 0}}{\shptxt Box}}"
-        rb"{\shprslt{\pard Box\par}}}}",
-        "Body Box",
+        rb"{\rtf1 Body{\shp{\*\shpinst{\sp{\sn fFilled}{\sv 0}}{\shptxt Box}}"
+        rb"{\shprslt{\pard Box\par}}}After}",
+        "Body\nBox\nAfter",
     ),
     "field_result_kept": (
         rb"{\rtf1{\field{\*\fldinst HYPERLINK \"http://x\"}{\fldrslt link}}}",

@@ -495,6 +495,13 @@ _RTF_DOCUMENT_CODEPAGES = {"mac": "mac_roman", "pc": "cp437", "pca": "cp850"}
 _RTF_DBCS_CODEPAGES = frozenset({"cp932", "cp936", "cp949", "cp950", "cp1361"})
 
 
+def _ends_on_lead_byte(raw: bytes, codepage: str) -> bool:
+    """Whether ``raw``, read from a character boundary, ends inside a character."""
+    decoder = codecs.getincrementaldecoder(codepage)(errors="replace")
+    decoder.decode(raw)
+    return bool(decoder.getstate()[0])
+
+
 def _is_codec(name: str) -> bool:
     try:
         codecs.lookup(name)
@@ -541,7 +548,9 @@ def _extract_rtf(file_bytes: bytes) -> str:
     font_cp: dict[int, str] = {}  # font -> code page of its \'hh bytes
     defining = 0
     checked = 0  # pending[:checked] ends on a character boundary (DBCS scan)
-    note_depth = 0  # group depth of the open footnote (0: none)
+    # Group depth -> separator to emit when that group closes (a footnote or
+    # text box is a separate text flow).
+    apart: dict[int, str] = {}
     lbr_at = -1  # len(out) right after a \lbr break, which a \line repeats
 
     def codepage() -> str:
@@ -566,10 +575,9 @@ def _extract_rtf(file_bytes: bytes) -> str:
                 stack.append((dest, uc, font, dbch, dbfont))
                 fresh = True
             elif stack:
+                if (sep := apart.pop(len(stack), None)) is not None:
+                    out.append(sep)  # keep it off the text that follows
                 dest, uc, font, dbch, dbfont = stack.pop()
-                if note_depth > len(stack):  # the footnote ends here
-                    note_depth = 0
-                    out.append(" ")  # keep it off the text that follows
             skip = 0
             continue
         if text is not None and not text.strip("\r\n"):
@@ -590,16 +598,26 @@ def _extract_rtf(file_bytes: bytes) -> str:
         elif was_naming and word:
             dest = "*" + word
         elif was_fresh and word == "shptxt" and dest == "*shpinst":
-            dest = ""  # a text box's text is body text
+            dest = ""  # a text box's text is body text, a flow of its own
+            flush()
+            out.append("\n")
+            apart[len(stack)] = "\n"
         elif was_fresh and word == "footnote" and not dest:
             flush()
             out.append(" ")  # keep the note off the word it is anchored to
-            note_depth = len(stack)
+            apart[len(stack)] = " "
         # Binary data may hold braces: skip it, even in a skipped group. A
         # negative count must not move the scan backwards (endless loop).
         if word == "bin":
             pos += max(int(num or 0), 0)
         if dest:
+            # Skipped text is not decoded, but a raw double-byte character's
+            # trail byte must still not read as "\\", "{" or "}".
+            if text is not None and pos < len(data) and data[pos] not in "\r\n":
+                cp = font_cp.get(defining, doc_cp) if dest == "fonttbl" else codepage()
+                raw = text.replace("\r", "").replace("\n", "").encode("latin-1")
+                if cp in _RTF_DBCS_CODEPAGES and _ends_on_lead_byte(raw, cp):
+                    pos += 1
             continue
         if text is not None:
             text = text.replace("\r", "").replace("\n", "")
@@ -615,9 +633,7 @@ def _extract_rtf(file_bytes: bytes) -> str:
                 # Raw text ending on a lead byte: the next byte is its trail,
                 # even when it reads as "\\", "{" or "}". Only the bytes since
                 # the last boundary are decoded, so a long run stays linear.
-                decoder = codecs.getincrementaldecoder(cp)(errors="replace")
-                decoder.decode(bytes(pending[checked:]))
-                if decoder.getstate()[0]:
+                if _ends_on_lead_byte(bytes(pending[checked:]), cp):
                     pending.append(ord(data[pos]))
                     pos += 1
                 checked = len(pending)
