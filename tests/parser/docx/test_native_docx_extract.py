@@ -639,15 +639,21 @@ def test_placeholder_cell_keeps_its_column_without_text() -> None:
 
 
 @pytest.mark.offline
-def test_placeholder_row_is_left_out() -> None:
+@pytest.mark.parametrize("hidden", ["placeholder", "deleted"])
+def test_hidden_row_is_left_out(hidden: str) -> None:
     document = Document()
     table = _filled_table(document, 3, 2)
-    _wrap_in_placeholder(table.rows[1]._tr)
+    for idx in (0, 2):
+        table.rows[idx]._tr.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
+    if hidden == "placeholder":
+        _wrap_in_placeholder(table.rows[1]._tr)
+    else:
+        table.rows[1]._tr.get_or_add_trPr().append(OxmlElement("w:del"))
 
-    assert _saved_table_metadata(document)["rows"] == [
-        ["r0c0", "r0c1"],
-        ["r2c0", "r2c1"],
-    ]
+    result = _saved_table_metadata(document)
+    assert result["rows"] == [["r0c0", "r0c1"], ["r2c0", "r2c1"]]
+    # The hidden row must not interrupt the run of repeating headers.
+    assert result["header_indices"] == [0, 1]
 
 
 @pytest.mark.offline

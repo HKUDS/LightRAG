@@ -262,8 +262,12 @@ def _docx_table_grid_rows(tbl, budget) -> Iterator[list[str]]:
     """
     from docx.oxml.ns import qn  # type: ignore
 
+    from lightrag.parser.docx.ooxml import is_deleted_table_row
+
     above: dict[int, str] = {}
     for tr in _iter_docx_children(tbl, frozenset({qn("w:tr")})):
+        if is_deleted_table_row(tr):
+            continue
         row = _docx_empty_slots(_docx_grid_skip(tr, "w:gridBefore"), budget)
         current: dict[int, str] = {}
         for tc, hidden in _iter_docx_row_cells(tr):
