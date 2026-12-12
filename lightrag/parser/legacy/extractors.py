@@ -290,6 +290,11 @@ def _docx_table_grid_rows(tbl, budget) -> Iterator[list[str]]:
         yield row
 
 
+# Like expanded DOCX table text, chart titles repeated by reference have a
+# separate limit from the size of the XML stored in the archive.
+_MAX_REPEATED_CHART_TITLE_CHARS = 16 * 1024 * 1024
+
+
 def _extract_pptx(file_bytes: bytes) -> str:
     """Extract slide text, including tables and stored chart titles, in shape order.
 
@@ -302,14 +307,40 @@ def _extract_pptx(file_bytes: bytes) -> str:
     row count rather than with the XML, and no budget bounds it here.
 
     Read a chart title from its rich text or cached cell value. Do not open
-    the source workbook or infer a title from the series data.
+    the source workbook or infer a title from the series data. Repeated
+    references to one chart count toward a document-wide title expansion limit.
     """
     from pptx import Presentation  # type: ignore
+    from pptx.parts.chart import ChartPart
     from pptx.shapes.group import GroupShape
     from pptx.shapes.shapetree import GroupShapes, SlideShapes
 
     pptx_file = BytesIO(file_bytes)
     prs = Presentation(pptx_file)
+    title_lines: dict[ChartPart, str] = {}
+    remaining = _MAX_REPEATED_CHART_TITLE_CHARS
+
+    def chart_title_line(part: ChartPart) -> str:
+        nonlocal remaining
+        if part in title_lines:
+            line = title_lines[part]
+            remaining -= len(line)
+            if remaining < 0:
+                raise LegacyExtractionError(
+                    "PPTX repeated chart titles exceed the text limit"
+                )
+            return line
+
+        text = ""
+        if part.chart.has_title:
+            title = part.chart.chart_title
+            if title.has_text_frame:
+                text = title.text_frame.text
+            else:
+                text = title.element.xpath("string(c:tx/c:strRef/c:strCache/c:pt/c:v)")
+        line = text.replace("\v", "\n") + "\n" if text else ""
+        title_lines[part] = line
+        return line
 
     def iter_text(shapes: SlideShapes | GroupShapes) -> Iterator[str]:
         for shape in shapes:
@@ -328,17 +359,7 @@ def _extract_pptx(file_bytes: bytes) -> str:
                     if any(cell for cell in row_text):
                         yield "\t".join(row_text) + "\n"
             elif shape.has_chart:
-                chart = shape.chart
-                if chart.has_title:
-                    title = chart.chart_title
-                    if title.has_text_frame:
-                        text = title.text_frame.text
-                    else:
-                        text = title.element.xpath(
-                            "string(c:tx/c:strRef/c:strCache/c:pt/c:v)"
-                        )
-                    if text:
-                        yield text.replace("\v", "\n") + "\n"
+                yield chart_title_line(shape.chart_part)
             elif hasattr(shape, "text"):
                 # python-pptx reads a soft break (Shift+Enter) as "\v", which
                 # the pipeline's sanitizer deletes, gluing the words together.

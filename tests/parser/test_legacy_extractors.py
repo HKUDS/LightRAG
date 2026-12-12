@@ -485,7 +485,7 @@ def test_extract_text_pptx_reads_tables_and_chart_titles_in_shape_order():
     empty_table.cell(0, 0).text = ""
 
     chart_data = CategoryChartData()
-    chart_data.categories = ["Q1"]
+    chart_data.categories = ["Projected units"]
     chart_data.add_series("Units", [12])
 
     def add_chart():
@@ -496,13 +496,14 @@ def test_extract_text_pptx_reads_tables_and_chart_titles_in_shape_order():
     add_chart()  # A chart without a title contributes no line.
     add_chart().chart_title.text_frame.text = "Units sold\vQuarterly"
     linked = add_chart().chart_title
-    linked.element.append(
+    linked.element.insert(
+        0,
         parse_xml(
             '<c:tx xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">'
-            "<c:strRef><c:f>Sheet1!$B$1</c:f><c:strCache>"
+            "<c:strRef><c:f>Sheet1!$A$2</c:f><c:strCache>"
             '<c:ptCount val="1"/><c:pt idx="0"><c:v>Projected units</c:v></c:pt>'
             "</c:strCache></c:strRef></c:tx>"
-        )
+        ),
     )
     slide.shapes.add_textbox(0, Inches(4), Inches(2), Inches(1)).text = "Footer"
     file_bytes = BytesIO()
@@ -514,6 +515,34 @@ def test_extract_text_pptx_reads_tables_and_chart_titles_in_shape_order():
         "Latency\t12&emsp;&emsp;ms\tp95<br>p99<br>tail\\\\ref\n"
         "Units sold\nQuarterly\nProjected units\nFooter\n"
     )
+
+
+@pytest.mark.offline
+def test_extract_text_pptx_counts_repeated_chart_titles_across_slides(monkeypatch):
+    from types import SimpleNamespace
+
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    data = CategoryChartData()
+    data.categories = ["May"]
+    data.add_series("Orders", [12])
+    chart = slide.shapes.add_chart(
+        XL_CHART_TYPE.COLUMN_CLUSTERED, 0, 0, Inches(2), Inches(1), data
+    ).chart
+    chart.chart_title.text_frame.text = "Sales"
+    stream = BytesIO()
+    deck.save(stream)
+    # Both slides display the same chart part.
+    slides = [slide, slide]
+    monkeypatch.setattr("pptx.Presentation", lambda _: SimpleNamespace(slides=slides))
+    monkeypatch.setattr(
+        "lightrag.parser.legacy.extractors._MAX_REPEATED_CHART_TITLE_CHARS",
+        len("Sales\n"),
+    )
+    assert extract_text(stream.getvalue(), "pptx") == "Sales\nSales\n"
+    slides.append(slide)
+    with pytest.raises(LegacyExtractionError, match="repeated chart titles"):
+        extract_text(stream.getvalue(), "pptx")
 
 
 def _docx_bytes(document) -> bytes:
