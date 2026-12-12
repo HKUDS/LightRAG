@@ -672,7 +672,11 @@ def test_is_heading_only_detection():
 
 
 @pytest.mark.offline
-def test_heading_only_glues_forward_into_deeper_child():
+@pytest.mark.parametrize(
+    ("parents", "should_glue"),
+    [([], True), (["2.4"], True), (["References"], False)],
+)
+def test_heading_only_glues_forward_into_deeper_child(parents, should_glue):
     # `## 2.4` (heading-only) must bond with its deeper child `### 2.4.1`,
     # NOT get appended to the previous same-level block `## 2.3`.
     tokenizer = _make_tokenizer()
@@ -684,9 +688,16 @@ def test_heading_only_glues_forward_into_deeper_child():
         ),
     ]
 
+    # Filtering a heading can leave its child next to an unrelated section.
+    blocks[2]["parent_headings"] = parents
     out = _glue_heading_only_blocks(
         blocks, tokenizer=tokenizer, target_max=10000, target_ideal=7500
     )
+
+    if not should_glue:
+        assert [b["heading"] for b in out] == ["2.3", "2.4", "2.4.1"]
+        assert out[2]["parent_headings"] == parents
+        return
 
     assert len(out) == 2
     # 2.3 stays untouched — the lone heading was NOT glued onto its tail.

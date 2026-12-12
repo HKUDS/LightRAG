@@ -1815,7 +1815,8 @@ def _glue_heading_only_blocks(
 
     For a block that :func:`_is_heading_only` recognises whose NEXT block is
     STRICTLY DEEPER and whose ``table_chunk_role`` is ``none`` or ``first``,
-    the pair merges with ``keep="left"`` — preserving the shallower parent's
+    any recorded parent path must also agree with the current heading.
+    The pair merges with ``keep="left"`` — preserving the shallower parent's
     identity (``heading`` / ``level`` / ``parent_headings``) while appending the
     child's content. The merge is re-evaluated in place, so a chain of bare
     ancestors (``# 2`` → ``## 2.4`` → ``### 2.4.1``) collapses into one block
@@ -1941,6 +1942,9 @@ def _glue_heading_only_blocks(
             and not _is_pinned(nxt)
             and nxt.get("level", 1) > cur.get("level", 1)
             and nxt_role in ("none", "first")
+            # After filtering, the next deeper block can belong to a different
+            # branch. Fall back to depth alone when ancestry is unavailable.
+            and (not nxt.get("parent_headings") or _is_descendant(cur, nxt))
         ):
             cur = _merged_pair(cur, nxt, keep="left", tokenizer=tokenizer)
             # Preserve a "first" table-slice role so the bonded block still
