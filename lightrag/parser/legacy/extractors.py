@@ -502,8 +502,9 @@ def _extract_rtf(file_bytes: bytes) -> str:
     memory, not Python recursion. Skips the destinations in
     ``_RTF_SKIPPED_DESTINATIONS`` and every ``\\*`` group, maps paragraph, line,
     tab and table controls to whitespace, and decodes ``\\'hh`` bytes (and raw
-    high bytes) as runs with the code page of the current font's ``\\fcharset``,
-    else the document's (``\\ansicpg``, default 1252), so GBK pairs stay whole.
+    high bytes) as runs with the code page of the current font (``\\cpg``, else
+    ``\\fcharset``), else the document's (``\\ansicpg``, default 1252), so GBK
+    pairs stay whole.
     ``\\uN`` is a signed 16-bit code unit; the ``\\ucN`` fallback characters
     after it (default 1, scoped to the group) are dropped. Unbalanced braces are
     tolerated. Spec: RTF 1.9.1, "Unicode RTF" and "Font Table".
@@ -519,13 +520,13 @@ def _extract_rtf(file_bytes: bytes) -> str:
     skip = 0  # \u fallback characters still to drop
     fresh = False  # just after "{": the next token may name the destination
     doc_cp, deff = "cp1252", 0
-    font_cs: dict[int, int] = {}
+    font_cp: dict[int, str] = {}  # font -> code page of its \'hh bytes
     defining = 0
 
     def flush() -> None:
         if pending:
-            cp = _RTF_FONT_CODEPAGES.get(font_cs.get(deff if font is None else font, 0))
-            out.append(pending.decode(cp or doc_cp, errors="replace"))
+            cp = font_cp.get(deff if font is None else font, doc_cp)
+            out.append(pending.decode(cp, errors="replace"))
             pending.clear()
 
     pos = 0
@@ -544,11 +545,14 @@ def _extract_rtf(file_bytes: bytes) -> str:
         if text is not None and not text.strip("\r\n"):
             continue  # a source line break is not text: keep the group-start state
         was_fresh, fresh = fresh, False
-        if word in ("f", "fcharset") and dest == "fonttbl":
+        if word in ("f", "fcharset", "cpg") and dest == "fonttbl":
             if word == "f":
                 defining = int(num or 0)
-            else:
-                font_cs[defining] = int(num or 0)
+            elif word == "cpg":  # an explicit code page outranks the charset
+                if num and _is_codec(f"cp{int(num)}"):
+                    font_cp[defining] = f"cp{int(num)}"
+            elif int(num or 0) in _RTF_FONT_CODEPAGES:
+                font_cp.setdefault(defining, _RTF_FONT_CODEPAGES[int(num or 0)])
         if was_fresh and (symbol == "*" or word in _RTF_SKIPPED_DESTINATIONS):
             dest = dest or (symbol or word)
         # Binary data may hold braces: skip it, even in a skipped group. A

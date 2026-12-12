@@ -965,6 +965,11 @@ _RTF_CASES = {
         rb"{\f1\fnil\fcharset134 SimSun;}}\f1\'d5\'c5\'ce\'b0\f0  ok\par}",
         "张伟 ok",
     ),
+    # \cpg outranks the font's \fcharset (134 = GBK would garble these bytes).
+    "cpg_font_codepage": (
+        rb"{\rtf1\ansi\deff0{\fonttbl{\f0\cpg1251\fcharset134 Arial;}}\'cf\'f0}",
+        "Пр",
+    ),
     "ansicpg1251": (
         rb"{\rtf1\ansi\ansicpg1251\'cf\'f0\'e8\'e2\'e5\'f2}",
         "Привет",
