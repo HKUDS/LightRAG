@@ -727,6 +727,9 @@ async def test_generate_rag_response_preserves_reference_identities_and_contexts
     ("indices", "message"),
     [
         pytest.param([[0], [1, 2]], "match the content length", id="count_mismatch"),
+        pytest.param(
+            [[0, 1], None], "match the content length", id="null_with_content"
+        ),
         pytest.param([[0, 1], [1]], "unique non-negative", id="duplicate"),
         pytest.param([[0, -1], [2]], "unique non-negative", id="negative"),
     ],

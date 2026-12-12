@@ -509,7 +509,9 @@ class RAGEvaluator:
                 else:
                     chunks = []
                 if has_indices:
-                    indices = ref.get("chunk_indices", [])
+                    indices = ref.get("chunk_indices")
+                    if indices is None and not chunks:
+                        indices = []
                     if not isinstance(indices, list) or len(indices) != len(chunks):
                         raise ValueError("chunk_indices must match the content length")
                     for i, chunk in zip(indices, chunks):

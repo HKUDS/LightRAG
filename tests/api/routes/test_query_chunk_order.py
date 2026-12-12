@@ -27,9 +27,10 @@ async def test_query_preserves_chunk_order_for_ragas(monkeypatch, order):
     from lightrag.api.routers.query_routes import create_query_routes
 
     monkeypatch.setattr("lightrag.api.utils_api.auth_configured", False)
-    references, chunks = generate_reference_list_from_chunks(
-        [{"file_path": f"{text[0]}.md", "content": text} for text in order]
-    )
+    stored_chunks = [{"file_path": f"{text[0]}.md", "content": text} for text in order]
+    # /query serializes both content and chunk_indices as null for this file.
+    stored_chunks.append({"file_path": "C.md", "content": ""})
+    references, chunks = generate_reference_list_from_chunks(stored_chunks)
     query = AsyncMock(
         return_value={
             "llm_response": {"content": "answer"},
@@ -60,6 +61,7 @@ async def test_query_preserves_chunk_order_for_ragas(monkeypatch, order):
     assert result["references"] == [
         {"reference_id": "1", "file_path": "A.md", "content": ["A1", "A2"]},
         {"reference_id": "2", "file_path": "B.md", "content": ["B1"]},
+        {"reference_id": "3", "file_path": "C.md", "content": []},
     ]
     positions = {text: i for i, text in enumerate(order)}
     assert json.loads(stream.text.splitlines()[0])["references"] == [
@@ -75,4 +77,5 @@ async def test_query_preserves_chunk_order_for_ragas(monkeypatch, order):
             "content": ["B1"],
             "chunk_indices": [positions["B1"]],
         },
+        {"reference_id": "3", "file_path": "C.md"},
     ]
