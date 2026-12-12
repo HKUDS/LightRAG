@@ -9,6 +9,17 @@ from lightrag.utils import TokenTracker
 
 pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
 
+# What an OpenAI-style chat client (the Ollama-compatible /api/chat) forwards
+# as history: its own system prompt first, then the earlier turns. Converse
+# rejects a system role in ``messages``, so it must reach ``system``; the blank
+# one must be dropped, not sent as an empty text block.
+_HISTORY = [
+    {"role": "system", "content": "client persona"},
+    {"role": "system", "content": "  "},
+    {"role": "user", "content": "earlier question"},
+    {"role": "assistant", "content": "earlier answer"},
+]
+
 
 class _EventStream:
     def __init__(self, events):
@@ -61,20 +72,30 @@ class _Session:
 
 
 @pytest.mark.parametrize(
-    ("cache_fields", "cache_system_prompt", "expected", "system"),
+    ("cache_fields", "cache_system_prompt", "history", "expected", "system"),
     [
         pytest.param(
             {},
             False,
+            [],
             {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
             [{"text": "rules"}],
             id="no-cache-fields",
+        ),
+        pytest.param(
+            {},
+            False,
+            _HISTORY,
+            {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
+            [{"text": "rules"}, {"text": "client persona"}],
+            id="history-system-turn-joins-system",
         ),
         # With a cachePoint Converse reports inputTokens for the uncached tokens
         # only: the tracker's prompt_tokens must be the whole prompt.
         pytest.param(
             {"cacheReadInputTokens": 1500, "cacheWriteInputTokens": 0},
             True,
+            [],
             {
                 "prompt_tokens": 1510,
                 "completion_tokens": 4,
@@ -88,19 +109,25 @@ class _Session:
         pytest.param(
             {"cacheWriteInputTokens": 1500},
             True,
+            _HISTORY,
             {
                 "prompt_tokens": 1510,
                 "completion_tokens": 4,
                 "total_tokens": 1514,
                 "cache_creation_tokens": 1500,
             },
-            [{"text": "rules"}, {"cachePoint": {"type": "default"}}],
-            id="cache-write-only",
+            # The cache point stays on the binding's own system prompt.
+            [
+                {"text": "rules"},
+                {"cachePoint": {"type": "default"}},
+                {"text": "client persona"},
+            ],
+            id="cache-write-only-history-system-turn-after-cache-point",
         ),
     ],
 )
 async def test_non_streaming_usage_is_tracked_without_reaching_sdk(
-    cache_fields, cache_system_prompt, expected, system
+    cache_fields, cache_system_prompt, history, expected, system
 ):
     tracker = TokenTracker()
     # Spy on the raw payload: TokenTracker drops a None cache count, so only
@@ -129,6 +156,7 @@ async def test_non_streaming_usage_is_tracked_without_reaching_sdk(
             prompt="hello",
             system_prompt="rules",
             cache_system_prompt=cache_system_prompt,
+            history_messages=history,
             token_tracker=tracker,
         )
 
@@ -136,6 +164,14 @@ async def test_non_streaming_usage_is_tracked_without_reaching_sdk(
     assert add_usage.call_args.args[0] == expected
     assert tracker.get_usage() == {**expected, "call_count": 1}
     assert client.request["system"] == system
+    assert client.request["messages"] == [
+        *(
+            {"role": turn["role"], "content": [{"text": turn["content"]}]}
+            for turn in history
+            if turn["role"] != "system"
+        ),
+        {"role": "user", "content": [{"text": "hello"}]},
+    ]
     assert "token_tracker" not in client.request
     assert "cache_system_prompt" not in client.request
 

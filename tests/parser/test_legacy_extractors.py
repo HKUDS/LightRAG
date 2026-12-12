@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from io import BytesIO
 from zipfile import ZIP_DEFLATED, ZipFile
 from xml.etree import ElementTree as ET
@@ -16,7 +17,7 @@ from pptx import Presentation
 from pptx.enum.shapes import MSO_CONNECTOR
 from pptx.util import Inches
 
-from lightrag.parser.legacy.extractors import extract_text
+from lightrag.parser.legacy.extractors import LegacyExtractionError, extract_text
 
 
 _NS_URI = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -389,7 +390,9 @@ def test_extract_text_pptx_preserves_grouped_text_and_order(group_depth):
     slide = presentation.slides.add_slide(presentation.slide_layouts[6])
 
     def add_text(shapes, text):
-        shapes.add_textbox(0, 0, Inches(2), Inches(1)).text = text
+        shape = shapes.add_textbox(0, 0, Inches(2), Inches(1))
+        shape.text = text
+        return shape
 
     add_text(slide.shapes, "Before")
     shapes = slide.shapes
@@ -400,6 +403,14 @@ def test_extract_text_pptx_preserves_grouped_text_and_order(group_depth):
     shapes.add_group_shape()  # Empty groups must not add spurious newlines.
     add_text(shapes, "")  # Keep the existing empty-textbox newline behavior.
     add_text(shapes, "Group sibling")
+    # A text shape that is neither a text box nor has a geometry: python-pptx
+    # cannot classify it, but its text must still be extracted. If the guard
+    # below stops raising, this shape no longer pins that.
+    unclassified = add_text(shapes, "Unclassified shape")
+    del unclassified.element.xpath("./p:nvSpPr/p:cNvSpPr")[0].attrib["txBox"]
+    unclassified.element.spPr.remove(unclassified.element.spPr.prstGeom)
+    with pytest.raises(NotImplementedError):
+        unclassified.shape_type
     add_text(slide.shapes, "After")
     next_slide = presentation.slides.add_slide(presentation.slide_layouts[6])
     add_text(next_slide.shapes, "Next slide")
@@ -409,7 +420,7 @@ def test_extract_text_pptx_preserves_grouped_text_and_order(group_depth):
     # The soft break comes out as "\n": the pipeline's sanitizer deletes "\v".
     assert extract_text(file_bytes.getvalue(), "pptx") == (
         "Before\nGrouped paragraph\nSecond paragraph\nSoft break\n\n"
-        "Group sibling\nAfter\nNext slide\n"
+        "Group sibling\nUnclassified shape\nAfter\nNext slide\n"
     )
 
 
@@ -758,14 +769,22 @@ def test_extract_text_docx_reads_rows_and_cells_inside_content_controls():
     def cell(text: str) -> str:
         return f"<w:tc><w:p>{_run(text)}</w:p></w:tc>"
 
-    # Row 2 is a repeating section; row 1's second cell is custom XML.
+    # The repeating section includes a tracked row deletion and insertion; a
+    # deletion inside a cell (Apples: 2 -> 3) keeps its row.
+    edited = (
+        '<w:tc><w:p><w:del w:id="3" w:author="a"><w:r><w:delText>2</w:delText>'
+        f"</w:r></w:del>{_run('3')}</w:p></w:tc>"
+    )
     table = (
         f"<w:tbl {_W_DECL}><w:tblPr/>"
         "<w:tblGrid><w:gridCol/><w:gridCol/></w:tblGrid>"
         f'<w:tr>{cell("Item")}<w:customXml w:element="qty">{cell("Qty")}'
         "</w:customXml></w:tr>"
-        f"<w:sdt><w:sdtPr/><w:sdtContent><w:tr>{cell('Apples')}{cell('3')}</w:tr>"
-        f"<w:tr>{cell('Pears')}{cell('5')}</w:tr></w:sdtContent></w:sdt>"
+        f"<w:sdt><w:sdtPr/><w:sdtContent><w:tr>{cell('Apples')}{edited}</w:tr>"
+        '<w:tr><w:trPr><w:del w:id="1" w:author="a"/></w:trPr>'
+        f"{cell('Pears')}{cell('9')}</w:tr>"
+        '<w:tr><w:trPr><w:ins w:id="2" w:author="a"/></w:trPr>'
+        f"{cell('Pears')}{cell('5')}</w:tr></w:sdtContent></w:sdt>"
         "</w:tbl>"
     )
 
@@ -913,3 +932,133 @@ def test_extract_text_pdf_rejects_wrong_password():
 
     with pytest.raises(Exception, match="no password provided"):
         extract_text(file_bytes, "pdf")
+
+
+def _notebook_bytes(cells: list, *, metadata: dict | None = None) -> bytes:
+    """Serialize a minimal nbformat-4 notebook document around ``cells``."""
+    notebook = {
+        "cells": cells,
+        "metadata": metadata if metadata is not None else {},
+        "nbformat": 4,
+        "nbformat_minor": 5,
+    }
+    return json.dumps(notebook).encode("utf-8")
+
+
+@pytest.mark.offline
+def test_extract_text_ipynb_keeps_cell_sources_only():
+    # Markdown and raw cells are verbatim, code cells are fenced, and the
+    # cells are separated by blank lines. Exact equality also pins what must
+    # stay out: execution counts, every output kind (stream, result text,
+    # base64 image, error traceback) and cells with no text source.
+    file_bytes = _notebook_bytes(
+        [
+            {"cell_type": "markdown", "metadata": {}, "source": "# Study notes"},
+            {"cell_type": "code", "metadata": {}, "source": "", "outputs": []},
+            {"cell_type": "markdown", "metadata": {}},
+            "not-a-dict",
+            {
+                "cell_type": "code",
+                "execution_count": 7,
+                "metadata": {},
+                # nbformat's list-of-lines source form.
+                "source": ["fit = train(model)\n", "print(fit)"],
+                "outputs": [
+                    {
+                        "output_type": "stream",
+                        "name": "stdout",
+                        "text": ["STREAM-ONLY-TOKEN\n"],
+                    },
+                    {
+                        "output_type": "execute_result",
+                        "execution_count": 7,
+                        "metadata": {},
+                        "data": {
+                            "text/plain": ["RESULT-ONLY-TOKEN"],
+                            "image/png": "aW1hZ2Utb25seS10b2tlbg==",
+                        },
+                    },
+                    {
+                        "output_type": "error",
+                        "ename": "KeyError",
+                        "evalue": "'TRACE-ONLY-TOKEN'",
+                        "traceback": ["Traceback", "TRACE-ONLY-TOKEN"],
+                    },
+                ],
+            },
+            {"cell_type": "code", "metadata": {}, "source": [""]},
+            {"cell_type": "raw", "metadata": {}, "source": "draft remark"},
+            {
+                "cell_type": "code",
+                "metadata": {},
+                # A fence inside the code must not close the cell's fence.
+                "source": 'prompt = """\n```json\n{}\n```\n"""',
+            },
+        ]
+    )
+
+    assert extract_text(file_bytes, "ipynb") == (
+        "# Study notes\n\n"
+        "```python\nfit = train(model)\nprint(fit)\n```\n\n"
+        "draft remark\n\n"
+        '````python\nprompt = """\n```json\n{}\n```\n"""\n````'
+    )
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    "metadata,expected_fence",
+    [
+        pytest.param(
+            {"kernelspec": {"name": "julia-1.10", "language": "julia"}},
+            "```julia",
+            id="kernelspec-language",
+        ),
+        pytest.param(
+            {"kernelspec": {"name": "ir"}, "language_info": {"name": "R"}},
+            "```R",
+            id="language-info-name",
+        ),
+        pytest.param(
+            {"kernelspec": {"name": "x", "language": "   "}},
+            "```python",
+            id="blank-language-defaults-to-python",
+        ),
+    ],
+)
+def test_extract_text_ipynb_fence_language(metadata, expected_fence):
+    file_bytes = _notebook_bytes(
+        [{"cell_type": "code", "metadata": {}, "source": "pass", "outputs": []}],
+        metadata=metadata,
+    )
+
+    assert extract_text(file_bytes, "ipynb") == f"{expected_fence}\npass\n```"
+
+
+@pytest.mark.offline
+def test_extract_text_ipynb_without_any_source_extracts_nothing():
+    # The extractor returns ""; LegacyParser's "no usable text" guard then
+    # fails the document (pinned by its whitespace-only extraction test).
+    # A whitespace-only code cell must not be fenced into "text" either.
+    file_bytes = _notebook_bytes(
+        [
+            {"cell_type": "code", "metadata": {}, "source": "", "outputs": []},
+            {"cell_type": "code", "metadata": {}, "source": [" \n", "\t"]},
+        ]
+    )
+
+    assert extract_text(file_bytes, "ipynb") == ""
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    "file_bytes,match",
+    [
+        pytest.param(b"{not json", "invalid Jupyter notebook JSON", id="invalid-json"),
+        pytest.param(b"[1, 2, 3]", "JSON object", id="non-object-root"),
+        pytest.param(b'{"cells": {"a": 1}}', "no 'cells' list", id="cells-not-a-list"),
+    ],
+)
+def test_extract_text_ipynb_rejects_malformed(file_bytes, match):
+    with pytest.raises(LegacyExtractionError, match=match):
+        extract_text(file_bytes, "ipynb")

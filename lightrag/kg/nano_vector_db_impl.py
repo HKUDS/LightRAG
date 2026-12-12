@@ -6,7 +6,7 @@ import re
 import zlib
 from functools import partial
 from hashlib import md5
-from typing import Any, Awaitable, Callable, final
+from typing import Any, Awaitable, Callable, Collection, final
 from dataclasses import dataclass
 import numpy as np
 import time
@@ -958,8 +958,16 @@ class NanoVectorDBStorage(BaseVectorStorage):
                 "wrote.",
             )
 
+    def doc_filter_unavailable(self) -> str | None:
+        return self._chunk_doc_filter_unavailable()
+
     async def query(
-        self, query: str, top_k: int, query_embedding: list[float] = None
+        self,
+        query: str,
+        top_k: int,
+        query_embedding: list[float] = None,
+        *,
+        doc_ids: Collection[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Similarity search over data already materialized into ``self._client``.
 
@@ -975,6 +983,9 @@ class NanoVectorDBStorage(BaseVectorStorage):
         # best rows, so a non-positive k would return rows nobody asked for.
         if top_k < 1:
             raise ValueError(f"top_k must be a positive integer (got {top_k!r}).")
+        allowed = self._doc_filter_ids(doc_ids)
+        if allowed is not None and not allowed:
+            return []
 
         # Use provided embedding or compute it
         if query_embedding is not None:
@@ -987,10 +998,23 @@ class NanoVectorDBStorage(BaseVectorStorage):
             embedding = embedding[0]
 
         client = await self._get_client()
+        filter_lambda = None
+        if allowed is not None:
+            wanted = set(allowed)
+
+            def filter_lambda(row: dict) -> bool:
+                return row.get("full_doc_id") in wanted
+
+            # nano-vectordb cannot score an empty selection (it indexes the
+            # matrix with an empty float array), so answer that case here.
+            rows = getattr(client, "_NanoVectorDB__storage")["data"]
+            if not any(filter_lambda(row) for row in rows):
+                return []
         results = client.query(
             query=embedding,
             top_k=top_k,
             better_than_threshold=self.cosine_better_than_threshold,
+            filter_lambda=filter_lambda,
         )
         results = [
             {

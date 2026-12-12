@@ -170,6 +170,7 @@ from lightrag.operate import (
     normalize_keyword_extraction_json_mode,
     normalize_kg_chunk_pick_method,
     rebuild_knowledge_from_chunks,
+    validate_query_doc_ids,
 )
 from lightrag.utils_pipeline import (
     CUSTOM_CHUNK_PATCH_METADATA_KEY,
@@ -6911,6 +6912,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         if param.mode != "bypass":
             query = validate_rag_query(query)
             validate_query_top_k(param.top_k, param.chunk_top_k)
+        doc_ids = (
+            None
+            if param.doc_ids is None
+            else await validate_query_doc_ids(param, self.doc_status, self.chunks_vdb)
+        )
 
         global_config = self._build_global_config()
 
@@ -6933,6 +6939,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             disable_user_prompt_prefix=param.disable_user_prompt_prefix,
             enable_rerank=param.enable_rerank,
             include_retrieval_diagnostics=param.include_retrieval_diagnostics,
+            doc_ids=list(doc_ids) if doc_ids is not None else None,
         )
 
         query_result = None
@@ -7049,6 +7056,14 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         if param.mode != "bypass":
             query = validate_rag_query(query)
             validate_query_top_k(param.top_k, param.chunk_top_k)
+        doc_ids = (
+            None
+            if param.doc_ids is None
+            else await validate_query_doc_ids(param, self.doc_status, self.chunks_vdb)
+        )
+        if doc_ids is not None:
+            # A copy: the caller's QueryParam keeps the ids as given.
+            param = replace(param, doc_ids=list(doc_ids))
 
         logger.debug(f"[aquery_llm] Query param: {param}")
 

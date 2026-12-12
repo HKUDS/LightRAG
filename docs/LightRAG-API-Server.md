@@ -247,7 +247,7 @@ Then set `EMBEDDING_TOKENIZER=hf:mixedbread-ai/mxbai-embed-large-v1`.
 
 Vectors are embedded when a document is committed, not while it is extracted: one commit embeds the document's chunks, entities and relations together, plus whatever other in-flight documents (`MAX_PARALLEL_INSERT`) have merged by then. If that commit hits the provider's rate limit, LightRAG keeps the batches that succeeded and waits:
 
-- the `openai`, `azure_openai`, `jina`, `zhipu`, `gemini`, `voyageai` and `bedrock` bindings wait out each throttled (429) request for up to `EMBEDDING_TIMEOUT` seconds, honoring `Retry-After` (on `gemini`, the `RetryInfo` delay). A request whose `Retry-After` asks for more than the time it has left fails at once instead;
+- the `openai`, `azure_openai`, `jina`, `zhipu`, `gemini`, `voyageai`, `bedrock` and `ollama` bindings wait out each throttled (429) request for up to `EMBEDDING_TIMEOUT` seconds, honoring `Retry-After` where the provider sends one (on `gemini`, the `RetryInfo` delay; `bedrock` and `ollama` send none and back off 4, 8, 16, 32, then 60 s). A request whose `Retry-After` asks for more than the time it has left fails at once instead;
 - the pipeline then re-runs a commit that is still throttled after 15 s, 30 s and 60 s, embedding only what is missing.
 
 So one commit has a window **W** to get its embeddings through:
@@ -1363,6 +1363,22 @@ The `include_chunk_content` parameter (default: `false`) controls whether the ac
 - Without a reranker: a chunk in `after_rerank` but not in `after_top_k` was cut by `chunk_top_k`.
 - Only `/query/data` returns the diagnostics. `/query` and `/query/stream` accept the field but do not return them.
 - In `naive` mode and for the vector part of `mix`, vector search itself returns at most `chunk_top_k` chunks, so chunks ranked below that limit never appear in any stage.
+
+### Restricting a Query to Documents
+
+`/query`, `/query/stream` and `/query/data` accept an optional `doc_ids` list (at most 1000 ids). With `"mode": "naive"`, the vector search reads only the chunks of those documents and returns the selection's own `chunk_top_k` nearest chunks.
+
+```json
+{
+  "query": "your question",
+  "mode": "naive",
+  "doc_ids": ["doc-1f2e...", "doc-9a0b..."]
+}
+```
+
+The request is refused with **400** before any retrieval when `doc_ids` is empty, when the mode is not `naive` (the graph modes do not support it yet), when an id names no document or a document that is not `processed`, or when the configured chunk vector storage cannot filter by document (`MongoVectorDBStorage` and `OpenSearchVectorDBStorage` for now). `/query/data` returns the usual `failure` body with the reason; `/query` and `/query/stream` return it as `detail`, except that a stream with `include_progress=true` has already started and reports it as an `{"error": ...}` line.
+
+`doc_ids` narrows relevance; it is not access control. Omit it to search every document. Storage support and details: [Restricting a query to documents](ProgramingWithCore.md#restricting-a-query-to-documents-doc_ids).
 
 ### .env Examples
 

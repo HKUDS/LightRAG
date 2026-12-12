@@ -10,7 +10,7 @@ import numpy as np
 import configparser
 import asyncio
 
-from typing import Any, AsyncIterator, ClassVar, Sequence, Union, final
+from typing import Any, AsyncIterator, ClassVar, Collection, Sequence, Union, final
 
 from ..base import (
     CURSOR_END,
@@ -4862,7 +4862,12 @@ class MongoVectorDBStorage(BaseVectorStorage):
                 self._pending_vector_docs[doc_id] = pdoc
 
     async def query(
-        self, query: str, top_k: int, query_embedding: list[float] = None
+        self,
+        query: str,
+        top_k: int,
+        query_embedding: list[float] = None,
+        *,
+        doc_ids: Collection[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Queries the vector database using Atlas Vector Search.
 
@@ -4873,6 +4878,9 @@ class MongoVectorDBStorage(BaseVectorStorage):
         or flush first. Matches the deferred-embedding contract used by
         OpenSearch / FAISS / Nano.
         """
+        # Not supported yet: existing indexes may lack a usable full_doc_id
+        # filter field, so a set ``doc_ids`` is refused, never ignored.
+        self._doc_filter_ids(doc_ids)
         if query_embedding is not None:
             # Convert numpy array to list if needed for MongoDB compatibility
             if hasattr(query_embedding, "tolist"):

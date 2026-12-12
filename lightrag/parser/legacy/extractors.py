@@ -1,6 +1,6 @@
 """Legacy text extractors (moved from the API layer).
 
-``extract_text`` dispatches on file suffix: binary office/pdf formats use the
+``extract_text`` dispatches on file suffix: office/pdf/notebook formats use the
 dedicated ``_extract_*`` helpers; everything else is decoded as text (UTF-8,
 or UTF-16 / UTF-32 with a byte order mark; see
 :mod:`lightrag.parser.text_decoding`) with the same validation (empty /
@@ -11,6 +11,8 @@ instead of silently yielding an empty document.
 
 from __future__ import annotations
 
+import json
+import re
 from collections.abc import Iterator
 from contextlib import ExitStack
 from io import BytesIO
@@ -260,8 +262,12 @@ def _docx_table_grid_rows(tbl, budget) -> Iterator[list[str]]:
     """
     from docx.oxml.ns import qn  # type: ignore
 
+    from lightrag.parser.docx.ooxml import is_deleted_table_row
+
     above: dict[int, str] = {}
     for tr in _iter_docx_children(tbl, frozenset({qn("w:tr")})):
+        if is_deleted_table_row(tr):
+            continue
         row = _docx_empty_slots(_docx_grid_skip(tr, "w:gridBefore"), budget)
         current: dict[int, str] = {}
         for tc, hidden in _iter_docx_row_cells(tr):
@@ -294,7 +300,7 @@ def _extract_pptx(file_bytes: bytes) -> str:
     row count rather than with the XML, and no budget bounds it here.
     """
     from pptx import Presentation  # type: ignore
-    from pptx.enum.shapes import MSO_SHAPE_TYPE
+    from pptx.shapes.group import GroupShape
     from pptx.shapes.shapetree import GroupShapes, SlideShapes
 
     pptx_file = BytesIO(file_bytes)
@@ -303,7 +309,10 @@ def _extract_pptx(file_bytes: bytes) -> str:
     def iter_text(shapes: SlideShapes | GroupShapes) -> Iterator[str]:
         for shape in shapes:
             # Groups have no text of their own; their children can include groups.
-            if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+            # Test the class, not ``shape_type``: python-pptx raises
+            # NotImplementedError from that property for a shape it cannot
+            # classify, such as a text shape that declares no geometry.
+            if isinstance(shape, GroupShape):
                 yield from iter_text(shape.shapes)
             elif getattr(shape, "has_table", False):
                 for row in shape.table.rows:
@@ -442,12 +451,114 @@ def _extract_xlsx(file_bytes: bytes) -> str:
     return "\n".join(content_parts)
 
 
-# Suffixes (without dot) routed to dedicated binary extractors.
+def _ipynb_cell_source(cell: object) -> str:
+    """One notebook cell's ``source`` as text; "" when the cell has none.
+
+    nbformat stores a cell source either as a single string or as a list of
+    lines (the split a producer wrote before saving); both normalize to one
+    string here. A missing, empty or non-text source yields "" so the caller
+    skips the cell instead of writing a placeholder for it.
+    """
+    if not isinstance(cell, dict):
+        return ""
+    source = cell.get("source")
+    if isinstance(source, str):
+        return source
+    if isinstance(source, list):
+        return "".join(line for line in source if isinstance(line, str))
+    return ""
+
+
+def _ipynb_code_language(notebook: dict) -> str:
+    """Language to name on code-cell fences.
+
+    Read from ``metadata.kernelspec.language``, then
+    ``metadata.language_info.name`` (written by the kernel on save, so it is
+    present on notebooks whose kernelspec was stripped), and only then
+    defaulted to ``python``, the language a notebook carrying neither is
+    almost always in.
+    """
+    metadata = notebook.get("metadata")
+    if isinstance(metadata, dict):
+        for section, key in (("kernelspec", "language"), ("language_info", "name")):
+            entry = metadata.get(section)
+            if isinstance(entry, dict):
+                language = entry.get(key)
+                if isinstance(language, str) and language.strip():
+                    return language.strip()
+    return "python"
+
+
+_BACKTICK_RUN = re.compile(r"`+")
+
+
+def _ipynb_code_fence(source: str) -> str:
+    """A backtick fence longer than any backtick run inside ``source``.
+
+    Code that itself holds a fence (a prompt template quoting a ```json
+    block) would otherwise close a three-backtick fence early and turn the
+    rest of the cell into prose.
+    """
+    longest = max((len(run) for run in _BACKTICK_RUN.findall(source)), default=0)
+    return "`" * max(3, longest + 1)
+
+
+def _extract_ipynb(file_bytes: bytes) -> str:
+    """Extract Jupyter notebook content as plain text (suffix ``ipynb``).
+
+    Only the cell SOURCES are kept — that is the text the notebook's author
+    wrote. Markdown and raw cells are emitted verbatim; code cells are wrapped
+    in a fenced code block naming the notebook's language, so the entity
+    extractor sees the code as code and the prose as prose. Cell OUTPUTS are
+    dropped whole: execution counts, stream prints, displayed results, error
+    tracebacks and base64 image data are run-state noise that repeats or
+    contradicts the sources (a stale output, a traceback of a since-fixed
+    cell), and keeping them would make the same notebook extract differently
+    depending on when it was last run.
+
+    Malformed input (invalid JSON, a non-object root, a missing ``cells``
+    list) raises :class:`LegacyExtractionError` so the document fails at the
+    parse stage. A notebook whose cells all carry no source extracts to ""
+    and the caller's empty-text guard fails it, like any other empty file.
+    """
+    try:
+        notebook = json.loads(file_bytes)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise LegacyExtractionError(f"invalid Jupyter notebook JSON: {exc}") from exc
+
+    if not isinstance(notebook, dict):
+        raise LegacyExtractionError(
+            "Jupyter notebook must be a JSON object at the top level"
+        )
+
+    cells = notebook.get("cells")
+    if not isinstance(cells, list):
+        raise LegacyExtractionError("Jupyter notebook has no 'cells' list")
+
+    language = _ipynb_code_language(notebook)
+    parts: list[str] = []
+    for cell in cells:
+        source = _ipynb_cell_source(cell)
+        # A whitespace-only cell is skipped too: fenced, it would read as
+        # text and slip a blank notebook past the parser's empty-text guard.
+        if not source.strip():
+            continue
+        if isinstance(cell, dict) and cell.get("cell_type") == "code":
+            fence = _ipynb_code_fence(source)
+            parts.append(f"{fence}{language}\n{source}\n{fence}")
+        else:
+            parts.append(source)
+    return "\n\n".join(parts)
+
+
+# Suffixes (without dot) routed to a dedicated extractor instead of the
+# plain-text decoder.
 _BINARY_EXTRACTORS = {
     "pdf": _extract_pdf_pypdf,
     "docx": _extract_docx,
     "pptx": _extract_pptx,
     "xlsx": _extract_xlsx,
+    "ipynb": _extract_ipynb,
 }
 
 # OPC/OOXML formats — all ZIP archives, all parsed locally by a library that

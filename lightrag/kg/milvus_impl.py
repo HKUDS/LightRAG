@@ -2932,8 +2932,16 @@ class MilvusVectorDBStorage(BaseVectorStorage):
         finally:
             gate.release_read()
 
+    def doc_filter_unavailable(self) -> str | None:
+        return self._chunk_doc_filter_unavailable()
+
     async def query(
-        self, query: str, top_k: int, query_embedding: list[float] = None
+        self,
+        query: str,
+        top_k: int,
+        query_embedding: list[float] = None,
+        *,
+        doc_ids: Collection[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Similarity search against the persisted Milvus collection.
 
@@ -2944,7 +2952,13 @@ class MilvusVectorDBStorage(BaseVectorStorage):
         a search issued right after the flush can still miss those rows: it
         reads at the collection's default Bounded consistency (see
         ``MILVUS_POINT_READ_CONSISTENCY_LEVEL`` for why it stays there).
+
+        ``doc_ids`` becomes a ``full_doc_id in [...]`` filter, served by the
+        chunk collection's INVERTED index.
         """
+        allowed = self._doc_filter_ids(doc_ids)
+        if allowed is not None and not allowed:
+            return []
         # Ensure collection is loaded before querying. MilvusClient is a
         # synchronous SDK (blocking gRPC calls) -- run it off the event loop
         # thread so a search doesn't stall every other concurrent task, and off
@@ -2974,6 +2988,11 @@ class MilvusVectorDBStorage(BaseVectorStorage):
             },
         }
 
+        filter_kwargs = {}
+        if allowed is not None:
+            quoted = ", ".join(f'"{_escape_milvus_str(d)}"' for d in allowed)
+            filter_kwargs["filter"] = f"full_doc_id in [{quoted}]"
+
         # Re-gated: the embedding round trip above can have taken seconds.
         results = await self._run_gated(
             self._client.search,
@@ -2982,6 +3001,7 @@ class MilvusVectorDBStorage(BaseVectorStorage):
             limit=top_k,
             output_fields=output_fields,
             search_params=search_params,
+            **filter_kwargs,
         )
         return [
             {

@@ -362,6 +362,15 @@ _PGVECTOR_MAX_EF_SEARCH = 1000
 _DISTANCE_COLUMN = "_distance"
 
 
+# Transaction-scoped advisory lock under which one server at a time ensures
+# a chunk table's doc_ids index ($1 = index name). Transaction-scoped so that
+# a transaction-pooling proxy keeps the lock, the check and the build on one
+# backend; it is released by the COMMIT or ROLLBACK that ends the build.
+_DOC_FILTER_INDEX_LOCK_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))"
+)
+
+
 def _with_distance_resort(sql: str, vector_cast: str) -> str:
     """Wrap an IVFFLAT vector query so its rows come back in distance order.
 
@@ -4636,6 +4645,76 @@ class PGVectorStorage(BaseVectorStorage):
             )
 
     @staticmethod
+    async def _ensure_doc_filter_index(
+        db: PostgreSQLDB, table_name: str, base_table: str
+    ) -> None:
+        """Ensure the ``(workspace, full_doc_id)`` btree on a chunk table.
+
+        Without it a ``doc_ids`` search reaches its rows only through the
+        vector index's bounded iterative scan, which returns few or none of a
+        small selection's rows (docs/design/PgVectorFilteredSearch.md).
+
+        Rules:
+
+        * The build is a plain ``CREATE INDEX`` in one transaction that first
+          takes a transaction-scoped advisory lock, all on one connection:
+          servers starting together take turns and the later ones find the
+          index; a transaction-pooling proxy keeps the transaction on one
+          backend; a failed build rolls back and leaves no INVALID index.
+        * Never ``CONCURRENTLY`` (it cannot run in a transaction, and two
+          concurrent builds deadlock and leave an INVALID index), and never
+          through ``db.query`` / ``db.execute`` once the connection is held
+          (a pool of one would wait forever).
+        * Writes to the table wait for the build: once, at the first start
+          after the upgrade. Reads do not.
+        * An INVALID index can only come from outside this method; it is
+          reported, never dropped. A failure is logged and the filter still
+          works, at the lower recall.
+        """
+        if base_table != "LIGHTRAG_VDB_CHUNKS":
+            return
+        index_name = _safe_index_name(table_name, "workspace_full_doc_id")
+        # Scoped to the table: index names repeat across schemas.
+        valid_sql = (
+            "SELECT i.indisvalid AS valid FROM pg_index i "
+            "JOIN pg_class c ON c.oid = i.indexrelid "
+            "WHERE c.relname = $1 AND i.indrelid = to_regclass($2)"
+        )
+        try:
+            row = await db.query(valid_sql, [index_name, table_name])
+            if row and row.get("valid"):
+                return
+            async with db.pool.acquire() as conn:
+                async with conn.transaction():
+                    await conn.execute(_DOC_FILTER_INDEX_LOCK_SQL, index_name)
+                    # Re-read under the lock: the last holder may have built it.
+                    row = await conn.fetchrow(valid_sql, index_name, table_name)
+                    if row and row["valid"]:
+                        return
+                    if row:
+                        logger.warning(
+                            f"PostgreSQL, index {index_name} on {table_name} is "
+                            f"INVALID (an interrupted CREATE INDEX CONCURRENTLY run "
+                            f"outside LightRAG?); left as it is. Run "
+                            f"'DROP INDEX {index_name}' and restart to rebuild it"
+                        )
+                        return
+                    logger.info(
+                        f"PostgreSQL, Creating index {index_name} on {table_name}; "
+                        f"writes to it wait for the build"
+                    )
+                    await conn.execute(
+                        f"CREATE INDEX IF NOT EXISTS {index_name} "
+                        f"ON {table_name} (workspace, full_doc_id)"
+                    )
+        except Exception as e:
+            logger.warning(
+                f"PostgreSQL, Failed to create index {index_name} on {table_name} "
+                f"({type(e).__name__}): {e}; doc_ids searches fall back to the "
+                f"vector index and may return fewer rows"
+            )
+
+    @staticmethod
     async def _pg_migration_in_progress(
         db: PostgreSQLDB, table_name: str, workspace: str
     ) -> bool:
@@ -4910,6 +4989,7 @@ class PGVectorStorage(BaseVectorStorage):
             new_table_exists and (table_name.lower() == legacy_table_name.lower())
         ):
             await db._create_vector_index(table_name, embedding_dim)
+            await PGVectorStorage._ensure_doc_filter_index(db, table_name, base_table)
 
             workspace_count_query = (
                 f"SELECT COUNT(*) as count FROM {table_name} WHERE workspace = $1"
@@ -5016,6 +5096,9 @@ class PGVectorStorage(BaseVectorStorage):
 
             if not legacy_exists:
                 await db._create_vector_index(table_name, embedding_dim)
+                await PGVectorStorage._ensure_doc_filter_index(
+                    db, table_name, base_table
+                )
                 logger.info(
                     "Ensure this new table creation is caused by new workspace setup and not an unexpected embedding model change."
                 )
@@ -5023,6 +5106,7 @@ class PGVectorStorage(BaseVectorStorage):
 
         # Ensure vector index is created
         await db._create_vector_index(table_name, embedding_dim)
+        await PGVectorStorage._ensure_doc_filter_index(db, table_name, base_table)
 
         # Case 2: Legacy table exist
         if legacy_exists:
@@ -5633,9 +5717,23 @@ class PGVectorStorage(BaseVectorStorage):
             )
 
     #################### query method ###############
+    def doc_filter_unavailable(self) -> str | None:
+        return self._chunk_doc_filter_unavailable()
+
     async def query(
-        self, query: str, top_k: int, query_embedding: list[float] = None
+        self,
+        query: str,
+        top_k: int,
+        query_embedding: list[float] = None,
+        *,
+        doc_ids: Collection[str] | None = None,
     ) -> list[dict[str, Any]]:
+        """Similarity search; ``doc_ids`` filters the chunk table by
+        ``full_doc_id``, served by the btree ``setup_table`` ensures (see
+        docs/design/PgVectorFilteredSearch.md)."""
+        allowed = self._doc_filter_ids(doc_ids)
+        if allowed is not None and not allowed:
+            return []
         if query_embedding is not None:
             embedding = query_embedding
         else:
@@ -5653,7 +5751,13 @@ class PGVectorStorage(BaseVectorStorage):
             else "vector"
         )
         sql = SQL_TEMPLATES[self.namespace].format(
-            table_name=self.table_name, vector_cast=vector_cast
+            table_name=self.table_name,
+            vector_cast=vector_cast,
+            doc_filter=(
+                ""
+                if allowed is None
+                else "\n                AND full_doc_id = ANY($5::varchar[])"
+            ),
         )
         # IVFFLAT iterative scan is relaxed_order only: restore distance order.
         resort = (
@@ -5668,6 +5772,8 @@ class PGVectorStorage(BaseVectorStorage):
             "top_k": top_k,
             "embedding": embedding,
         }
+        if allowed is not None:
+            params["doc_ids"] = allowed
         results = await self.db.query(
             sql,
             params=list(params.values()),
@@ -11074,9 +11180,10 @@ SQL_TEMPLATES = {
               SELECT id,
                      content,
                      file_path,
+                     full_doc_id,
                      EXTRACT(EPOCH FROM create_time)::BIGINT AS created_at
               FROM {table_name}
-              WHERE workspace = $1
+              WHERE workspace = $1{doc_filter}
                 AND content_vector <=> $4::{vector_cast} < $2
               ORDER BY content_vector <=> $4::{vector_cast}
               LIMIT $3;

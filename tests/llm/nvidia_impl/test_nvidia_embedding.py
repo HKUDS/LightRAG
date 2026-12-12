@@ -16,6 +16,7 @@ from openai import AsyncOpenAI
 from lightrag.embedding_usage import EmbeddingUsageMonitor
 from lightrag.llm import nvidia_openai
 from lightrag.llm.nvidia_openai import nvidia_openai_embed
+from lightrag.utils import TokenTracker
 
 pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
 
@@ -73,14 +74,23 @@ async def test_embedding_encoding_preserves_numeric_vectors(
         ],
     )
     texts = ["document 0", "document 1"]
+    tracker = TokenTracker()
 
     with EmbeddingUsageMonitor(limit=100).collecting() as reported:
-        result = await nvidia_openai_embed(texts, encode=encode)
+        result = await nvidia_openai_embed(texts, encode=encode, token_tracker=tracker)
 
     assert result.dtype == np.float32
     np.testing.assert_array_equal(result, expected)
     # The response's input-token usage reaches the token counter check.
     assert reported.prompt_tokens == 7
+    # The same usage reaches token_tracker; an embed call invents no
+    # completion tokens.
+    assert tracker.get_usage() == {
+        "prompt_tokens": 7,
+        "completion_tokens": 0,
+        "total_tokens": 9,
+        "call_count": 1,
+    }
     assert requests[0]["input"] == texts
     assert requests[0]["encoding_format"] == encode
     assert client.is_closed()

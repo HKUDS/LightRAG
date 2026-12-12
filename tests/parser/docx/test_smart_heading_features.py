@@ -413,6 +413,23 @@ def test_visible_char_count_counts_a_non_breaking_hyphen() -> None:
     assert feats.visible_char_count == 8
 
 
+def test_ruby_reading_is_not_measured_as_paragraph_text() -> None:
+    """The body extractor reads a ruby's word, not the reading printed above
+    it in small type; measuring the reading made a 16pt "東京" a 5pt line."""
+    from lightrag.parser.docx.smart_heading.features import _visible_first_line
+
+    para = _xml_para(
+        "<w:r><w:ruby><w:rubyPr/>"
+        '<w:rt><w:r><w:rPr><w:sz w:val="10"/></w:rPr><w:t>とうきょう</w:t></w:r></w:rt>'
+        '<w:rubyBase><w:r><w:rPr><w:sz w:val="32"/></w:rPr><w:t>東京</w:t></w:r>'
+        "</w:rubyBase></w:ruby></w:r>"
+    )
+    feats = extract_paragraph_physical_features(para, StyleAttributes())
+    assert feats.font_size_pt == 16.0
+    assert feats.visible_char_count == 2
+    assert _visible_first_line(para) == (False, "東京")
+
+
 def test_first_line_size_restat_stops_at_a_carriage_return() -> None:
     from lightrag.parser.docx.smart_heading.features import (
         first_line_size_half_points,

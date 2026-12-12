@@ -186,6 +186,87 @@ for an ANN index. The helper column is removed before rows reach callers.
 * Materialising the workspace first (`WITH scoped AS MATERIALIZED ...`): exact,
   but linear in the workspace size on every query.
 
+## Filtering chunks by document (`doc_ids`)
+
+`QueryParam.doc_ids` adds `AND full_doc_id = ANY($5::varchar[])` to the
+`chunks` query. A selection is usually far smaller than a workspace, so it is
+the defect above at its worst: the iterative scan walks the global index and
+stops at its budget long before it has met a few documents' rows.
+
+`PGVectorStorage.setup_table` therefore ensures a btree on
+`(workspace, full_doc_id)` for every chunk table, new or existing
+(`_ensure_doc_filter_index`). With it the planner chooses per query: an exact
+scan of the selection's rows when they are few, the vector index when they are
+many.
+
+The build is a plain `CREATE INDEX IF NOT EXISTS` in one transaction that
+first takes `pg_advisory_xact_lock` on the index name and re-reads the
+catalog, all on one pooled connection:
+
+* **Servers starting together take turns.** The later ones wait for the lock,
+  find the index valid and stop.
+* **It holds behind a transaction-pooling proxy** (PgBouncer / Supavisor in
+  transaction mode, see the iterative-scan section above): the proxy keeps a
+  transaction on one backend, so the lock, the re-read and the build cannot
+  land on different backends. A session-level lock would not survive it, for
+  the reason `PostgresLegacyVectorMigration.md` gives.
+* **A failed build leaves nothing behind.** It rolls back, and the next start
+  tries again.
+* **One connection, never a second.** Nothing after the acquire goes through
+  `db.query` / `db.execute`: with `POSTGRES_MAX_CONNECTIONS=1` a second acquire
+  would wait forever for the one already held.
+
+Rejected:
+
+* **`CREATE INDEX CONCURRENTLY`**, which keeps writes going during the build.
+  It cannot run inside a transaction, so its coordination has to be a session
+  lock, which a transaction-pooling proxy breaks. Without coordination, three
+  servers running `CREATE INDEX CONCURRENTLY IF NOT EXISTS` on one table
+  together deadlocked in 3 of 3 runs (PostgreSQL 18, 2,000,000 rows): the
+  server that was building was the deadlock victim and left an `INVALID`
+  index, which the others had skipped as existing.
+* **Dropping an `INVALID` index.** None is left by this method now, so one
+  comes from a `CONCURRENTLY` run outside LightRAG, which may still be in
+  progress. It is reported with the command to drop it, never dropped.
+
+Accepted residue: writes to the chunk table wait for the build, once, at the
+first start after the upgrade; reads do not. Measured with the method itself,
+three servers starting together, each with a pool of one connection, a writer
+inserting throughout (PostgreSQL 18, 2,000,000 rows, a 1.1 GB table): the
+index was built once and valid, and the slowest insert waited 2.0-2.4 s with
+the table in the operating system's cache. Right after the bulk load the first
+read of the table also set its hint bits, and the build took 12 s. The wait
+grows with the table. Every later start costs one catalog lookup.
+
+Measured on pgvector 1.0.0 / PostgreSQL 16, 200,000 chunks x 384 dimensions in
+2,000 documents, HNSW `m=16, ef_construction=64`, `top_k=20`, 10 queries per
+size; recall is against an exact search of the selection:
+
+| Selected documents (rows) | no btree, threshold 0.2 | no btree, no threshold | btree, no threshold |
+|---|---|---|---|
+| 1 (100) | 100% (0 rows qualify) | 55% | 100%, 1 ms |
+| 10 (1,000) | 98% | 18% | 100%, 2 ms |
+| 100 (10,000) | 84% | 82% | 100%, 8 ms |
+| 1,000 (100,000) | 76% | 80% | 100%, 75 ms |
+| 2,000 (all) | 98% | 76% | 100%, 127 ms |
+
+What remains:
+
+* Between the two plans (a selection too large for the exact scan to be
+  chosen, too small for the index to find its rows quickly) recall is that of
+  the iterative scan; a live check at 30 of 300 documents gave 91%. It is
+  bounded by the same settings as *What remains* above.
+* No-DDL mode (`POSTGRES_AUTO_MIGRATE=false`) creates no index; the filter
+  still works, at the recall of the "no btree" columns. `docs/PostgreSQLNoDDL.md`
+  lists the index for administrators.
+* A failed index build is logged as a warning and leaves the same state, as
+  does a start that skips because another server holds the lock, until that
+  server's build completes.
+* The same live check passed with `IVFFLAT` (through the re-sort wrapper) and
+  `HNSW_HALFVEC`: no row outside the selection, distance order kept. At 30 of
+  300 documents recall was 79% with `IVFFLAT` (its probes bound it, as for an
+  unfiltered search) and 92% with `HNSW_HALFVEC`. `VCHORDRQ` is unexamined.
+
 ## Index choice for multi-workspace deployments
 
 When many workspaces share one vector table, prefer **`HNSW` or

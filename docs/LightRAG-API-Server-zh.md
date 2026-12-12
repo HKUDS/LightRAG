@@ -247,7 +247,7 @@ curl -L -o tokenizers/hf/mixedbread-ai/mxbai-embed-large-v1/tokenizer.json \
 
 向量在文档提交时才嵌入，而不是在抽取过程中：一次提交会一起嵌入该文档的 chunk、实体和关系，以及此时其他并行处理中的文档（`MAX_PARALLEL_INSERT`）已合并的内容。提交遇到服务商限流时，LightRAG 会保留已成功的批次并等待：
 
-- `openai`、`azure_openai`、`jina`、`zhipu`、`gemini`、`voyageai` 和 `bedrock` binding 对每个被限流（429）的请求最多等待 `EMBEDDING_TIMEOUT` 秒，并遵循 `Retry-After`（`gemini` 为 `RetryInfo` 的延迟）。若 `Retry-After` 要求的等待超过该请求剩余的时间，请求会立即失败；
+- `openai`、`azure_openai`、`jina`、`zhipu`、`gemini`、`voyageai`、`bedrock` 和 `ollama` binding 对每个被限流（429）的请求最多等待 `EMBEDDING_TIMEOUT` 秒，并在服务商提供时遵循 `Retry-After`（`gemini` 为 `RetryInfo` 的延迟；`bedrock` 和 `ollama` 不提供，按 4、8、16、32 秒、之后每次 60 秒退避）。若 `Retry-After` 要求的等待超过该请求剩余的时间，请求会立即失败；
 - 若提交仍被限流，流水线会在 15 秒、30 秒、60 秒后各重新提交一次，每次只嵌入尚缺的部分。
 
 因此一次提交有一个时间窗口 **W** 来完成嵌入：
@@ -1300,6 +1300,22 @@ RERANK_BY_DEFAULT=False
 - 没有重排序器时：出现在 `after_rerank` 而不在 `after_top_k` 的 chunk 被 `chunk_top_k` 截掉。
 - 只有 `/query/data` 会返回诊断信息。`/query` 和 `/query/stream` 接受该字段，但不返回。
 - 在 `naive` 模式以及 `mix` 的向量部分，向量检索本身最多返回 `chunk_top_k` 个 chunk，排在该上限之外的 chunk 不会出现在任何阶段中。
+
+### 按文档限定查询
+
+`/query`、`/query/stream` 和 `/query/data` 接受可选的 `doc_ids` 列表（最多 1000 个 id）。在 `"mode": "naive"` 下，向量检索只读取这些文档的 chunk，并返回所选文档自身最相近的 `chunk_top_k` 个 chunk。
+
+```json
+{
+  "query": "your question",
+  "mode": "naive",
+  "doc_ids": ["doc-1f2e...", "doc-9a0b..."]
+}
+```
+
+以下情况会在任何检索之前以 **400** 拒绝请求：`doc_ids` 为空；模式不是 `naive`（图谱模式暂不支持）；某个 id 不对应任何文档，或对应的文档状态不是 `processed`；或所配置的 chunk 向量存储无法按文档过滤（目前为 `MongoVectorDBStorage` 和 `OpenSearchVectorDBStorage`）。`/query/data` 以通常的 `failure` 响应返回原因；`/query` 和 `/query/stream` 在 `detail` 中返回原因，但 `include_progress=true` 的流已经开始，会以一行 `{"error": ...}` 报告原因。
+
+`doc_ids` 用于缩小相关范围，不是访问控制。省略它即检索全部文档。各存储的支持情况和细节见 [Restricting a query to documents](ProgramingWithCore.md#restricting-a-query-to-documents-doc_ids)。
 
 ### .env 文件示例
 

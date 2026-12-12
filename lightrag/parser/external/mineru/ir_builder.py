@@ -19,7 +19,8 @@ Conversion rules (informed by spec §3-§六):
 - Content emitted before the first heading lands in a synthetic
   ``Preface/Uncategorized`` block at level 0.
 - ``list`` items joined with ``\n``; ``code`` body taken from ``code_body``
-  if present.
+  if present, with ``code_caption`` lines before it and ``code_footnote``
+  lines after it.
 - ``table`` → IRTable + ``{{TBL:k}}`` placeholder. MinerU HTML tables are
   preserved verbatim on ``IRTable.html`` so merged cells (``rowspan`` /
   ``colspan``) survive in ``tables.json``; the block placeholder receives
@@ -358,7 +359,12 @@ class MinerUIRBuilder:
                 continue
 
             if item_type == "code":
-                if _append_text(item.get("code_body") or _coerce_text(item)):
+                parts = [
+                    *_as_str_list(item.get("code_caption")),
+                    item.get("code_body") or _coerce_text(item),
+                    *_as_str_list(item.get("code_footnote")),
+                ]
+                if _append_text("\n".join(p for p in parts if p)):
                     _record_position(item)
                 continue
 
@@ -405,8 +411,16 @@ class MinerUIRBuilder:
                 table = self._build_ir_table(item)
                 if table is None:
                     # Empty body — _build_ir_table already logged the drop.
-                    # Skip placeholder allocation and position recording so
-                    # the misidentified item leaves no trace in the IR.
+                    # No placeholder for the table itself, but a caption or
+                    # footnote it carries is still document text.
+                    leftover = [
+                        *_as_str_list(item.get("caption") or item.get("table_caption")),
+                        *_as_str_list(
+                            item.get("table_footnote") or item.get("footnotes")
+                        ),
+                    ]
+                    if _append_text("\n".join(leftover)):
+                        _record_position(item)
                     continue
                 placeholder = _next_key("tb")
                 table.placeholder_key = placeholder
@@ -573,8 +587,8 @@ class MinerUIRBuilder:
 
         captions = item.get("table_caption")
         caption = str(item.get("caption") or "")
-        if not caption and isinstance(captions, list) and captions:
-            caption = str(captions[0])
+        if not caption and isinstance(captions, list):
+            caption = _join_captions(captions)
 
         # The header representation follows the table's format so merged-cell
         # semantics survive: HTML tables keep the raw ``<thead>…</thead>``
@@ -622,8 +636,8 @@ class MinerUIRBuilder:
             or item.get("captions")
         )
         caption = str(item.get("caption") or "")
-        if not caption and isinstance(captions, list) and captions:
-            caption = str(captions[0])
+        if not caption and isinstance(captions, list):
+            caption = _join_captions(captions)
 
         fmt = Path(img_path).suffix.lower().lstrip(".") if img_path else ""
         if not fmt:
@@ -712,6 +726,16 @@ def _as_str_list(value: Any) -> list[str]:
         return [str(x) for x in value if str(x).strip()]
     s = str(value).strip()
     return [s] if s else []
+
+
+def _join_captions(captions: list) -> str:
+    """Join every non-blank caption entry with `` / ``.
+
+    MinerU emits one list entry per caption block (not per wrapped line),
+    so each entry is a whole caption; keep all of them, as the Docling
+    builder does.
+    """
+    return " / ".join(_as_str_list(captions))
 
 
 def _content_list_self_ref(index: int) -> str:
