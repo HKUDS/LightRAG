@@ -254,9 +254,12 @@ def _extract_error_detail(payload: Any, fallback_text: str) -> str:
 class LightRAGClient:
     """Async REST client wrapping ``lightrag-server`` public endpoints.
 
-    When aiohttp returns an HTTP error response, the client raises
-    ``LightRAGAPIError`` with the response detail. Requests override the
-    built-in ``raise_for_status=True`` check and honor custom callbacks.
+    An HTTP error response raises ``LightRAGAPIError`` with the server's
+    detail, also on an injected session created with
+    ``raise_for_status=True``: the client turns that check off for its own
+    requests, without changing the session. A ``raise_for_status`` callback
+    still runs; an exception it raises surfaces as
+    ``LightRAGConnectionError``, not ``LightRAGAPIError``.
     """
 
     def __init__(
