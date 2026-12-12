@@ -125,12 +125,28 @@ def _make_multi_sheet_xlsx_bytes() -> bytes:
 
 
 @pytest.mark.offline
-def test_extract_text_xlsx_falls_back_to_formula_text_when_cache_missing():
-    file_bytes = _make_xlsx_bytes(cached_formula_value=None)
+@pytest.mark.parametrize(
+    ("cached_value", "expected"),
+    [
+        # No cached value at all: index the formula text.
+        (None, "=SUM(A1:A2)"),
+        # Excel caches a formula that evaluates to "" as an empty <v/>: the
+        # cell is empty, not uncomputed, so its formula text is not content.
+        ("", ""),
+    ],
+)
+@pytest.mark.parametrize("dimension", [None, "B1:B1"])
+def test_extract_text_xlsx_falls_back_to_formula_text_when_cache_missing(
+    cached_value, expected, dimension
+):
+    file_bytes = _make_xlsx_bytes(cached_formula_value=cached_value)
+    if dimension is not None:
+        # A declared dimension that starts past A1 must not shift the cells.
+        file_bytes = _set_dimension(file_bytes, dimension)
 
     text = extract_text(file_bytes, "xlsx")
 
-    assert "=SUM(A1:A2)" in text
+    assert text.splitlines()[1] == f"1\t{expected}"
 
 
 @pytest.mark.offline
