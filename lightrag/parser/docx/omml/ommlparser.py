@@ -147,18 +147,6 @@ _ALIGNMENT_TAB = "\x00"
 _UNESCAPED_AMPERSAND = re.compile(r"(?<!\\)((?:\\\\)*)&")
 
 
-def _trailing_backslashes(text: str) -> int:
-    """Count the backslashes ``text`` ends in, without copying ``text``.
-
-    Called while a row is appended in place (see ``_gap``): neither a slice nor
-    a second reference to ``text`` may outlive the call.
-    """
-    count = 0
-    while count < len(text) and text[-1 - count] == "\\":
-        count += 1
-    return count
-
-
 def restore_alignment_tabs(latex: str) -> str:
     """Turn the sentinel ``parse_mr`` and ``parse_eq_arr`` emit back into ``&``."""
     return latex.replace(_ALIGNMENT_TAB, "&")
@@ -492,18 +480,25 @@ class OMMLParser:
         matrix cell) is text and is escaped like any other.
         """
         text = ""
+        # Backslashes the row ends in, updated from each piece alone: rescanning
+        # the row per run is quadratic. Only their parity decides whether a
+        # run's leading "&" is escaped, as escape_text_specials will count it.
+        trailing = 0
         try:
             for child in row:
                 if child.tag in self.parsers:
                     piece = self.parsers[child.tag](self, child)
                     gap = _gap(text, piece)
-                    if child.tag == qn("m:r"):
-                        # Count the backslashes Word left at the end of an
-                        # earlier run too, as escape_text_specials will.
-                        lead = "" if gap else "\\" * _trailing_backslashes(text)
+                    if gap:
+                        trailing = 0
+                    if child.tag == qn("m:r") and "&" in piece:
+                        lead = "\\" * (trailing % 2)
                         piece = _UNESCAPED_AMPERSAND.sub(
                             lambda m: m.group(1) + _ALIGNMENT_TAB, lead + piece
                         )[len(lead) :]
+                    stripped = piece.rstrip("\\")
+                    run = len(piece) - len(stripped)
+                    trailing = trailing + run if not stripped else run
                     text += gap + piece
         except AttributeError:
             # Same fallback as _parse_element for an OMML tag missing attributes.
