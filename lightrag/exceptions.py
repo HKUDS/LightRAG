@@ -1289,3 +1289,10 @@ class VectorStorageEmptyError(RuntimeError):
         self.container = container
         self.source = source
         self.workspace = workspace
+
+
+class QueryDocFilterError(ValueError):
+    """``QueryParam.doc_ids`` cannot be used for this query: empty, an unknown
+    or unprocessed document, a mode that does not support it, or a chunk
+    vector storage that cannot filter by document. Raised before any
+    retrieval; the API answers it with HTTP 400."""

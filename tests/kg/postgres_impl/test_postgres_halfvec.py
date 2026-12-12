@@ -1,6 +1,8 @@
 import pytest
 import numpy as np
 from unittest.mock import patch, AsyncMock
+
+from tests._pg_lock_pool import AdvisoryLockPool
 from lightrag.utils import EmbeddingFunc
 from lightrag.kg.postgres_impl import (
     PGVectorStorage,
@@ -34,6 +36,7 @@ def mock_pg_db():
 
     db.query = AsyncMock(side_effect=mock_query)
     db.execute = AsyncMock(side_effect=mock_execute)
+    db.pool = AdvisoryLockPool()  # the doc_ids index build's connection
 
     return db
 
