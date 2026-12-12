@@ -326,8 +326,16 @@ def test_delimiter_of_a_latex_special_character_never_reaches_the_output():
         # m:show off hides it but keeps its space (Word's \phantom).
         ('<m:phantPr><m:show m:val="0"/></m:phantPr>', r"a+\phantom{x}"),
         ('<m:phantPr><m:show m:val="off"/></m:phantPr>', r"a+\phantom{x}"),
+        ('<m:phantPr><m:show m:val="false"/></m:phantPr>', r"a+\phantom{x}"),
     ],
-    ids=["no-show", "smash", "show-without-val", "hidden", "hidden-off"],
+    ids=[
+        "no-show",
+        "smash",
+        "show-without-val",
+        "hidden",
+        "hidden-off",
+        "hidden-false",
+    ],
 )
 @pytest.mark.offline
 def test_phantom_keeps_its_base(phant_pr, expected):
