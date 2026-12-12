@@ -1036,6 +1036,17 @@ _RTF_CASES = {
     "nested_groups": (rb"{\rtf1 a {\b b {\i c}} d}", "a b c d"),
     "escaped_specials": (rb"{\rtf1 \{x\} \\ end}", r"{x} \ end"),
     "unknown_controls_ignored": (rb"{\rtf1 \foo123 \bar-5 \zz text}", "text"),
+    # IDs whose Python codec is not "cp<N>": Mac Roman (\'9f = ü), KOI8-R font.
+    "codepage_id_names": (
+        rb"{\rtf1\ansi\ansicpg10000{\fonttbl{\f1\cpg20866 X;}}M\'9fnchen "
+        rb"{\f1\'d0\'d2\'c9}}",
+        "München при",
+    ),
+    # GB18030 (54936) is double-byte too: the trail byte of 乗 is "\\".
+    "codepage_gb18030_raw": (
+        b"{\\rtf1\\ansicpg54936 " + "乗".encode("gb18030") + b"x}",
+        "乗x",
+    ),
     "unknown_ansicpg_falls_back": (rb"{\rtf1\ansicpg99999 M\'fcnchen}", "München"),
     "table_rows": (
         rb"{\rtf1 \intbl a\cell b\cell \row \intbl c\cell d\cell \row}",

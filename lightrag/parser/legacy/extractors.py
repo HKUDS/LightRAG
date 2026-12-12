@@ -492,7 +492,17 @@ _RTF_FONT_CODEPAGES = {
 }  # fmt: skip
 _RTF_DOCUMENT_CODEPAGES = {"mac": "mac_roman", "pc": "cp437", "pca": "cp850"}
 # Double-byte code pages: a trail byte may be "\\", "{" or "}" in raw text.
-_RTF_DBCS_CODEPAGES = frozenset({"cp932", "cp936", "cp949", "cp950", "cp1361"})
+_RTF_DBCS_CODEPAGES = frozenset(
+    {"cp932", "cp936", "cp949", "cp950", "cp1361", "gb18030"}
+)
+# Code page IDs whose Python codec is not named "cp<N>".
+_RTF_CODEPAGE_NAMES = {
+    10000: "mac_roman", 10006: "mac_greek", 10007: "mac_cyrillic",
+    10029: "mac_latin2", 10079: "mac_iceland", 10081: "mac_turkish",
+    20866: "koi8_r", 21866: "koi8_u", 20932: "euc_jp", 51932: "euc_jp",
+    51949: "euc_kr", 54936: "gb18030", 28603: "iso8859_13", 28605: "iso8859_15",
+    **{28590 + i: f"iso8859_{i}" for i in range(1, 10)},
+}  # fmt: skip
 
 
 def _ends_on_lead_byte(raw: bytes, codepage: str) -> bool:
@@ -502,12 +512,14 @@ def _ends_on_lead_byte(raw: bytes, codepage: str) -> bool:
     return bool(decoder.getstate()[0])
 
 
-def _is_codec(name: str) -> bool:
+def _rtf_codec(codepage_id: int) -> str | None:
+    """Python codec for an RTF code page ID (``\\ansicpgN``, ``\\cpgN``), if any."""
+    name = _RTF_CODEPAGE_NAMES.get(codepage_id, f"cp{codepage_id}")
     try:
         codecs.lookup(name)
     except LookupError:
-        return False
-    return True
+        return None
+    return name
 
 
 def _extract_rtf(file_bytes: bytes) -> str:
@@ -603,8 +615,8 @@ def _extract_rtf(file_bytes: bytes) -> str:
             if word == "f":
                 defining = int(num or 0)
             elif word == "cpg":  # an explicit code page outranks the charset
-                if num and _is_codec(f"cp{int(num)}"):
-                    font_cp[defining] = f"cp{int(num)}"
+                if num and (codec := _rtf_codec(int(num))):
+                    font_cp[defining] = codec
             elif int(num or 0) in _RTF_FONT_CODEPAGES:
                 font_cp.setdefault(defining, _RTF_FONT_CODEPAGES[int(num or 0)])
         if was_fresh and (symbol == "*" or word in _RTF_SKIPPED_DESTINATIONS):
@@ -692,8 +704,8 @@ def _extract_rtf(file_bytes: bytes) -> str:
                 select_font(word, n)
             elif word == "deff":
                 deff = n or 0
-            elif word == "ansicpg" and n and _is_codec(f"cp{n}"):
-                doc_cp = f"cp{n}"
+            elif word == "ansicpg" and n and (codec := _rtf_codec(n)):
+                doc_cp = codec
             elif word in _RTF_DOCUMENT_CODEPAGES:
                 doc_cp = _RTF_DOCUMENT_CODEPAGES[word]
             elif word == "lbr":  # text-wrapping break; Word follows it with \line
