@@ -311,7 +311,7 @@ Supported extensions: `docx` / `md` / `textpack`. How to enable:
 | --- | --- | --- |
 | Heading levels | Heading 1–9 (inferred from `pPr/outlineLvl` or the style inheritance chain), feeding the `P` chunking strategy's heading-based splitting | `blocks.jsonl` |
 | Paragraphs | Includes hyperlink text and list auto-numbering; tracked changes keep only the final text (deletions removed) | `blocks.jsonl` |
-| Tables | 2D structure, auto-expanding merged cells (colspan/rowspan) and extracting cross-page repeated headers | `tables.json` |
+| Tables | 2D structure, auto-expanding merged cells (colspan/rowspan) and extracting cross-page repeated headers; rows deleted by tracked changes are left out | `tables.json` |
 | Images / drawings | Embedded images exported to a resource directory, with placeholders left in the body | `drawings.json` + `<base>.blocks.assets/` |
 | Equations | OMML → LaTeX, distinguishing block-level vs inline | `equations.json` |
 
