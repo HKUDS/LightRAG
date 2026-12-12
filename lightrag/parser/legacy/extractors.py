@@ -454,17 +454,21 @@ _RTF_TOKEN = re.compile(
     re.S,
 )
 # Destinations that are not body text. A group opened with ``\*`` is skipped too
-# (RTF spec: a reader skips ignorable destinations it does not know). Headers and
-# footers repeat on every page; footnotes and field results (``fldrslt``) stay.
+# (RTF spec: a reader skips ignorable destinations it does not know), except a
+# text box's ``shptxt`` inside ``\*\shpinst``. Headers and footers repeat on
+# every page, index and TOC entries (``xe``, ``tc``) are not printed there, and
+# ``shprslt`` repeats a shape for readers that skip ``shpinst``. Footnotes and
+# field results (``fldrslt``) stay.
 _RTF_SKIPPED_DESTINATIONS = frozenset(
     "fonttbl colortbl stylesheet info pict object listtable listoverridetable "
     "revtbl filetbl themedata colorschememapping datastore latentstyles rsidtbl "
     "generator fldinst upr header headerl headerr headerf footer footerl footerr "
-    "footerf".split()
+    "footerf xe tc shprslt".split()
 )
 _RTF_TEXT_CONTROLS = {
     "par": "\n", "line": "\n", "sect": "\n", "page": "\n", "row": "\n",
-    "tab": "\t", "cell": "\t", "emspace": " ", "enspace": " ",
+    "softline": "\n", "softpage": "\n",
+    "tab": "\t", "cell": "\t", "nestcell": "\t", "emspace": " ", "enspace": " ",
     "emdash": "\u2014", "endash": "\u2013", "bullet": "\u2022",
     "lquote": "\u2018", "rquote": "\u2019", "ldblquote": "\u201c",
     "rdblquote": "\u201d",
@@ -506,8 +510,15 @@ def _extract_rtf(file_bytes: bytes) -> str:
     ``\\fcharset``), else the document's (``\\ansicpg``, default 1252), so GBK
     pairs stay whole.
     ``\\uN`` is a signed 16-bit code unit; the ``\\ucN`` fallback characters
-    after it (default 1, scoped to the group) are dropped. Unbalanced braces are
-    tolerated. Spec: RTF 1.9.1, "Unicode RTF" and "Font Table".
+    after it (default 1, scoped to the group) are dropped, control words
+    included. Unbalanced braces are tolerated. Spec: RTF 1.9.1, "Unicode RTF"
+    and "Font Table".
+
+    Best effort: it reads text, not layout. Not read, by design: the ``\\ud``
+    Unicode destination (the ``\\uN`` text beside it is), list numbering
+    definitions (the ``listtext`` a writer emits is), embedded object results,
+    and legacy drawing-object text (``\\do``). A missed control word drops only
+    its formatting; extend the tables above when one carries text.
     """
     data = file_bytes.decode("latin-1")
     if not data.lstrip("\ufeff \t\r\n").startswith("{\\rtf"):
@@ -519,6 +530,7 @@ def _extract_rtf(file_bytes: bytes) -> str:
     dest, uc, font = "", 1, None
     skip = 0  # \u fallback characters still to drop
     fresh = False  # just after "{": the next token may name the destination
+    naming = False  # just after "{\*": the next word names the destination
     doc_cp, deff = "cp1252", 0
     font_cp: dict[int, str] = {}  # font -> code page of its \'hh bytes
     defining = 0
@@ -545,6 +557,7 @@ def _extract_rtf(file_bytes: bytes) -> str:
         if text is not None and not text.strip("\r\n"):
             continue  # a source line break is not text: keep the group-start state
         was_fresh, fresh = fresh, False
+        was_naming, naming = naming, False
         if word in ("f", "fcharset", "cpg") and dest == "fonttbl":
             if word == "f":
                 defining = int(num or 0)
@@ -554,7 +567,15 @@ def _extract_rtf(file_bytes: bytes) -> str:
             elif int(num or 0) in _RTF_FONT_CODEPAGES:
                 font_cp.setdefault(defining, _RTF_FONT_CODEPAGES[int(num or 0)])
         if was_fresh and (symbol == "*" or word in _RTF_SKIPPED_DESTINATIONS):
-            dest = dest or (symbol or word)
+            if not dest:
+                dest, naming = symbol or word, symbol == "*"
+        elif was_naming and word:
+            dest = "*" + word
+        elif was_fresh and word == "shptxt" and dest == "*shpinst":
+            dest = ""  # a text box's text is body text
+        elif was_fresh and word == "footnote" and not dest:
+            flush()
+            out.append(" ")  # keep the note off the word it is anchored to
         # Binary data may hold braces: skip it, even in a skipped group. A
         # negative count must not move the scan backwards (endless loop).
         if word == "bin":
@@ -581,8 +602,7 @@ def _extract_rtf(file_bytes: bytes) -> str:
             n = int(num) if num else None
             if skip:
                 skip -= 1
-                if word in _RTF_TEXT_CONTROLS:
-                    continue  # a text control is a fallback character too
+                continue  # a control word is a fallback character too
             if word == "u" and n is not None:
                 flush()
                 out.append(chr((n + 0x10000) % 0x10000))

@@ -959,7 +959,8 @@ _RTF_CASES = {
         rb"{\rtf1\u8364\'80X}",
         "€X",
     ),
-    "uc_counts_text_controls": (rb"{\rtf1\u8364\par X}", "€X"),
+    # A control word in the fallback is skipped, not run: \uc0 must not apply.
+    "uc_fallback_skips_controls": (rb"{\rtf1\uc1\u945\uc0\u946?Z}", "αβZ"),
     "gbk_in_fcharset134_font": (
         rb"{\rtf1\ansi\ansicpg1252\deff0{\fonttbl{\f0\froman\fcharset0 Times;}"
         rb"{\f1\fnil\fcharset134 SimSun;}}\f1\'d5\'c5\'ce\'b0\f0  ok\par}",
@@ -979,16 +980,23 @@ _RTF_CASES = {
         b"{\\rtf1\\ansi{\r\n\\fonttbl{\\f0 Arial;}}{\\colortbl;\\red0\\green0\\blue0;}"
         rb"{\stylesheet{\s0 Normal;}}{\*\generator Msftedit 5.41}"
         rb"{\info{\title Secret}}{\header Page header}{\pict\wmetafile8 0102}"
-        rb"{\*\unknown{\b nested}}Body{\footer Page footer}}",
+        rb"{\*\unknown{\b nested}}Body{\footer Page footer}{\xe {Index}}{\tc Toc}}",
         "Body",
+    ),
+    "footnote_kept_apart": (rb"{\rtf1 a{\footnote note} b}", "a note b"),
+    # shptxt is read; shprslt (the same shape for other readers) is not.
+    "text_box_kept_once": (
+        rb"{\rtf1 Body {\shp{\*\shpinst{\sp{\sn fFilled}{\sv 0}}{\shptxt Box}}"
+        rb"{\shprslt{\pard Box\par}}}}",
+        "Body Box",
     ),
     "field_result_kept": (
         rb"{\rtf1{\field{\*\fldinst HYPERLINK \"http://x\"}{\fldrslt link}}}",
         "link",
     ),
     "whitespace_controls": (
-        rb"{\rtf1 a\par b\line c\tab d\page e\cell f\row g}",
-        "a\nb\nc\td\ne\tf\ng",
+        rb"{\rtf1 a\par b\line c\tab d\page e\cell f\row g\softline h\nestcell i}",
+        "a\nb\nc\td\ne\tf\ng\nh\ti",
     ),
     "nested_groups": (rb"{\rtf1 a {\b b {\i c}} d}", "a b c d"),
     "escaped_specials": (rb"{\rtf1 \{x\} \\ end}", r"{x} \ end"),
