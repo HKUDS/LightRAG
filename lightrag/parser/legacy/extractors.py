@@ -16,6 +16,7 @@ import json
 import re
 from collections.abc import Iterator
 from contextlib import ExitStack
+from dataclasses import dataclass
 from io import BytesIO
 from itertools import zip_longest
 
@@ -491,6 +492,8 @@ _RTF_FONT_CODEPAGES = {
     186: "cp1257", 204: "cp1251", 222: "cp874", 238: "cp1250",
 }  # fmt: skip
 _RTF_DOCUMENT_CODEPAGES = {"mac": "mac_roman", "pc": "cp437", "pca": "cp850"}
+# Controls that select the font, and so the code page, of the text after them.
+_RTF_FONT_CONTROLS = frozenset({"f", "plain", "dbch", "loch", "hich", "af"})
 # Double-byte code pages: a trail byte may be "\\", "{" or "}" in raw text.
 _RTF_DBCS_CODEPAGES = frozenset(
     {"cp932", "cp936", "cp949", "cp950", "cp1361", "gb18030"}
@@ -505,13 +508,6 @@ _RTF_CODEPAGE_NAMES = {
 }  # fmt: skip
 
 
-def _ends_on_lead_byte(raw: bytes, codepage: str) -> bool:
-    """Whether ``raw``, read from a character boundary, ends inside a character."""
-    decoder = codecs.getincrementaldecoder(codepage)(errors="replace")
-    decoder.decode(raw)
-    return bool(decoder.getstate()[0])
-
-
 def _rtf_codec(codepage_id: int) -> str | None:
     """Python codec for an RTF code page ID (``\\ansicpgN``, ``\\cpgN``), if any."""
     name = _RTF_CODEPAGE_NAMES.get(codepage_id, f"cp{codepage_id}")
@@ -520,6 +516,221 @@ def _rtf_codec(codepage_id: int) -> str | None:
     except LookupError:
         return None
     return name
+
+
+@dataclass(slots=True)
+class _RtfGroup:
+    """The state a ``{`` saves and its ``}`` restores."""
+
+    dest: str = ""  # skipped destination the group is inside ("": body text)
+    uc: int = 1  # \ucN: fallback bytes that follow each \uN
+    font: int | None = None  # \fN (None: the \deff font)
+    dbch: bool = False  # a \dbch (double-byte) run is selected
+    dbfont: int | None = None  # the \af font of that run
+    closer: str = ""  # separator to emit when this group closes
+
+
+class _RtfReader:
+    """One pass over the tokens of an RTF document; see ``_extract_rtf``.
+
+    Each token kind has one handler. Every handler that reads text or changes
+    the code page goes through ``_flush``, which is also where the double-byte
+    scan restarts, so ``_take_text`` is the only place that looks at lead bytes.
+    """
+
+    def __init__(self, data: str, start: int) -> None:
+        self.data = data
+        self.pos = start
+        self.out: list[str] = []
+        self.pending = bytearray()  # body bytes of the current run, undecoded
+        self.scan: codecs.IncrementalDecoder | None = None  # over that run
+        self.group = _RtfGroup()
+        self.stack: list[_RtfGroup] = []
+        self.skip = 0  # \u fallback bytes still to drop
+        self.doc_cp = "cp1252"
+        self.deff = 0
+        self.font_cp: dict[int, str] = {}  # font -> code page of its bytes
+        self.defining = 0  # font the font table is describing
+        self.lbr_at = -1  # len(out) right after a \lbr, which a \line repeats
+
+    def read(self) -> str:
+        data = self.data
+        naming = False  # the previous token was "\*": this word names its group
+        while self.pos < len(data) and (m := _RTF_TOKEN.match(data, self.pos)):
+            self.pos = m.end()
+            word, num, hexa, symbol, brace, text = m.groups()
+            was_naming, naming = naming, False
+            if brace == "{":
+                self._open_group()
+            elif brace:
+                if self._close_group():
+                    break  # the document ends where its root group closes
+            elif text is not None:
+                self._take_text(text)
+            elif hexa is not None:
+                self._take_byte(int(hexa, 16))
+            elif symbol == "*":
+                if not self.group.dest:  # an ignorable destination: skip it
+                    self.group.dest, naming = "*", True
+            elif symbol is not None:
+                self._take_symbol(symbol)
+            else:
+                self._take_word(word, int(num) if num else None, was_naming)
+        self._flush()
+        return "".join(self.out)
+
+    def _codepage(self) -> str:
+        group = self.group
+        if group.dbch and group.dbfont is not None:
+            return self.font_cp.get(group.dbfont, self.doc_cp)
+        font = self.deff if group.font is None else group.font
+        return self.font_cp.get(font, self.doc_cp)
+
+    def _flush(self) -> None:
+        """End the current run: decode it and restart the double-byte scan."""
+        if self.pending:
+            self.out.append(self.pending.decode(self._codepage(), errors="replace"))
+            self.pending.clear()
+        self.scan = None
+
+    def _mid_character(self, raw: bytes) -> bool:
+        """Feed ``raw`` to the run's scan; True when it ends on a lead byte."""
+        codepage = self._codepage()
+        if codepage not in _RTF_DBCS_CODEPAGES:
+            return False
+        if self.scan is None:
+            self.scan = codecs.getincrementaldecoder(codepage)(errors="replace")
+        self.scan.decode(raw)
+        return bool(self.scan.getstate()[0])
+
+    def _open_group(self) -> None:
+        self._flush()
+        group = self.group
+        self.stack.append(group)
+        self.group = _RtfGroup(
+            group.dest, group.uc, group.font, group.dbch, group.dbfont
+        )
+        self.skip = 0
+
+    def _close_group(self) -> bool:
+        """Leave the group; True when it was the root group."""
+        self._flush()
+        if self.group.closer:
+            self.out.append(self.group.closer)
+        self.group = self.stack.pop()
+        self.skip = 0
+        return not self.stack
+
+    def _take_text(self, text: str) -> None:
+        raw = text.replace("\r", "").replace("\n", "").encode("latin-1")
+        if not raw:
+            return  # a source line break is not text
+        data = self.data
+        if (
+            self._mid_character(raw)
+            and self.pos < len(data)
+            and data[self.pos] not in "\r\n"
+        ):
+            # Raw double-byte text that ends on a lead byte: the next byte is
+            # its trail, even when it reads as "\\", "{" or "}". Skipped
+            # groups are scanned too, or that byte would break their nesting.
+            trail = data[self.pos].encode("latin-1")
+            self.pos += 1
+            self._mid_character(trail)
+            raw += trail
+        if self.group.dest:
+            return
+        if self.skip:  # \ucN counts bytes, so a fallback is dropped whole
+            dropped, raw = raw[: self.skip], raw[self.skip :]
+            self.skip -= len(dropped)
+        self.pending += raw
+
+    def _take_byte(self, byte: int) -> None:
+        if self.group.dest:
+            return
+        if self.skip:
+            self.skip -= 1
+            return
+        self.pending.append(byte)
+
+    def _take_symbol(self, symbol: str) -> None:
+        if self.group.dest:
+            return
+        if self.skip:
+            self.skip -= 1
+        elif symbol in _RTF_SYMBOLS:
+            self._flush()
+            self.out.append(_RTF_SYMBOLS[symbol])
+
+    def _take_word(self, word: str, n: int | None, naming: bool) -> None:
+        group = self.group
+        if group.dest == "fonttbl":
+            if word == "f":
+                self.defining = n or 0
+            elif word == "cpg":  # an explicit code page outranks the charset
+                if n and (codec := _rtf_codec(n)):
+                    self.font_cp[self.defining] = codec
+            elif word == "fcharset" and (n or 0) in _RTF_FONT_CODEPAGES:
+                self.font_cp.setdefault(self.defining, _RTF_FONT_CODEPAGES[n or 0])
+        # Binary data may hold braces: skip it, even in a skipped group. A
+        # negative count must not move the scan backwards (endless loop).
+        if word == "bin":
+            self.pos += max(n or 0, 0)
+        # A destination word counts wherever it stands in its group: writers
+        # put spaces, line breaks and stray characters before it.
+        if naming and group.dest == "*":
+            group.dest = "*" + word
+        elif word in _RTF_SKIPPED_DESTINATIONS and not group.dest:
+            group.dest = word
+        elif word == "shptxt" and group.dest == "*shpinst":
+            # A text box's text is body text, in a flow of its own.
+            group.dest = ""
+            self._flush()
+            self.out.append("\n")
+            group.closer = "\n"
+            return
+        elif word == "footnote" and not group.dest:
+            self._flush()
+            self.out.append(" ")  # keep the note off the word it is anchored to
+            group.closer = " "
+            return
+        if word in _RTF_FONT_CONTROLS and (group.dest or not self.skip):
+            # Also inside a skipped group: its double-byte scan needs the font.
+            self._flush()
+            if word == "f":
+                group.font = n
+            elif word == "plain":
+                group.font, group.dbch, group.dbfont = None, False, None
+            elif word == "af":
+                if group.dbch:
+                    group.dbfont = n
+            else:
+                group.dbch = word == "dbch"
+            return
+        if group.dest:
+            return
+        if self.skip:
+            self.skip -= 1  # a control word is a fallback character too
+        elif word == "u" and n is not None:
+            self._flush()
+            self.out.append(chr((n + 0x10000) % 0x10000))
+            self.skip = group.uc
+        elif word == "uc":
+            group.uc = n or 0
+        elif word == "deff":
+            self.deff = n or 0
+        elif word == "ansicpg" and n and (codec := _rtf_codec(n)):
+            self.doc_cp = codec
+        elif word in _RTF_DOCUMENT_CODEPAGES:
+            self.doc_cp = _RTF_DOCUMENT_CODEPAGES[word]
+        elif word == "lbr":  # text-wrapping break; Word follows it with \line
+            self._flush()
+            self.out.append("\n")
+            self.lbr_at = len(self.out)
+        elif word in _RTF_TEXT_CONTROLS:
+            self._flush()
+            if not (word == "line" and self.lbr_at == len(self.out)):
+                self.out.append(_RTF_TEXT_CONTROLS[word])
 
 
 def _extract_rtf(file_bytes: bytes) -> str:
@@ -535,191 +746,26 @@ def _extract_rtf(file_bytes: bytes) -> str:
     keeps a trail byte that reads as ``\\``, ``{`` or ``}``.
     ``\\uN`` is a signed 16-bit code unit; the ``\\ucN`` fallback characters
     after it (default 1, scoped to the group) are dropped, control words
-    included. Unbalanced braces are tolerated. Spec: RTF 1.9.1, "Unicode RTF"
-    and "Font Table".
+    included. The document ends where its root group closes; an unclosed group
+    is read to the end of the file. Spec: RTF 1.9.1, "Unicode RTF" and "Font
+    Table".
 
     Best effort: it reads text, not layout. Not read, by design: the ``\\ud``
     Unicode destination (the ``\\uN`` text beside it is), list numbering
     definitions (the ``listtext`` a writer emits is), embedded object results,
-    and legacy drawing-object text (``\\do``). A missed control word drops only
-    its formatting; extend the tables above when one carries text.
+    legacy drawing-object text (``\\do``) and a hyperlink's target (its shown
+    text is). A missed control word drops only its formatting; extend the
+    tables above when one carries text.
     """
     data = file_bytes.decode("latin-1")
-    if not data.lstrip("\ufeff \t\r\n").startswith("{\\rtf"):
+    # Leading whitespace and a UTF-8 BOM (three Latin-1 characters here).
+    start = len(data) - len(data.lstrip("\xef\xbb\xbf \t\r\n"))
+    if not data.startswith("{\\rtf", start):
         raise LegacyExtractionError("File is not an RTF document")
 
-    out: list[str] = []
-    pending = bytearray()  # \'hh bytes not yet decoded
-    # Group state: destination, \uc, font, \dbch selected, its \af font.
-    stack: list[tuple[str, int, int | None, bool, int | None]] = []
-    dest, uc, font, dbch, dbfont = "", 1, None, False, None
-    skip = 0  # \u fallback characters still to drop
-    fresh = False  # just after "{": the next token may name the destination
-    naming = False  # just after "{\*": the next word names the destination
-    doc_cp, deff = "cp1252", 0
-    font_cp: dict[int, str] = {}  # font -> code page of its \'hh bytes
-    defining = 0
-    checked = 0  # pending[:checked] ends on a character boundary (DBCS scan)
-    # Group depth -> separator to emit when that group closes (a footnote or
-    # text box is a separate text flow).
-    apart: dict[int, str] = {}
-    lbr_at = -1  # len(out) right after a \lbr break, which a \line repeats
-
-    def codepage() -> str:
-        if dbch and dbfont is not None:  # a DBCS run in its associated font
-            return font_cp.get(dbfont, doc_cp)
-        return font_cp.get(deff if font is None else font, doc_cp)
-
-    def flush() -> None:
-        nonlocal checked
-        if pending:
-            out.append(pending.decode(codepage(), errors="replace"))
-            pending.clear()
-        checked = 0
-
-    def select_font(word: str, n: int | None) -> bool:
-        """Apply a font selection control; True when ``word`` was one."""
-        nonlocal font, dbch, dbfont
-        if word == "f":
-            font = n
-        elif word == "plain":
-            font, dbch, dbfont = None, False, None
-        elif word in ("dbch", "loch", "hich"):
-            dbch = word == "dbch"
-        elif word == "af" and dbch:
-            dbfont = n
-        else:
-            return False
-        return True
-
-    pos = 0
-    while pos < len(data) and (m := _RTF_TOKEN.match(data, pos)):
-        pos = m.end()
-        word, num, hexa, symbol, brace, text = m.groups()
-        if brace:
-            flush()
-            if brace == "{":
-                stack.append((dest, uc, font, dbch, dbfont))
-                fresh = True
-            elif stack:
-                if (sep := apart.pop(len(stack), None)) is not None:
-                    out.append(sep)  # keep it off the text that follows
-                dest, uc, font, dbch, dbfont = stack.pop()
-            skip = 0
-            continue
-        if text is not None and not text.strip("\r\n"):
-            continue  # a source line break is not text: keep the group-start state
-        was_fresh, fresh = fresh, False
-        was_naming, naming = naming, False
-        if word in ("f", "fcharset", "cpg") and dest == "fonttbl":
-            if word == "f":
-                defining = int(num or 0)
-            elif word == "cpg":  # an explicit code page outranks the charset
-                if num and (codec := _rtf_codec(int(num))):
-                    font_cp[defining] = codec
-            elif int(num or 0) in _RTF_FONT_CODEPAGES:
-                font_cp.setdefault(defining, _RTF_FONT_CODEPAGES[int(num or 0)])
-        if was_fresh and (symbol == "*" or word in _RTF_SKIPPED_DESTINATIONS):
-            if not dest:
-                dest, naming = symbol or word, symbol == "*"
-        elif was_naming and word:
-            dest = "*" + word
-        elif was_fresh and word == "shptxt" and dest == "*shpinst":
-            dest = ""  # a text box's text is body text, a flow of its own
-            flush()
-            out.append("\n")
-            apart[len(stack)] = "\n"
-        elif was_fresh and word == "footnote" and not dest:
-            flush()
-            out.append(" ")  # keep the note off the word it is anchored to
-            apart[len(stack)] = " "
-        # Binary data may hold braces: skip it, even in a skipped group. A
-        # negative count must not move the scan backwards (endless loop).
-        if word == "bin":
-            pos += max(int(num or 0), 0)
-        if dest:
-            # Skipped text is not decoded, but a raw double-byte character's
-            # trail byte must still not read as "\\", "{" or "}": track the
-            # group's font (group-scoped, so the font table's \f is harmless).
-            if word is not None:
-                select_font(word, int(num) if num else None)
-            elif text is not None and pos < len(data) and data[pos] not in "\r\n":
-                cp = font_cp.get(defining, doc_cp) if dest == "fonttbl" else codepage()
-                raw = text.replace("\r", "").replace("\n", "").encode("latin-1")
-                if cp in _RTF_DBCS_CODEPAGES and _ends_on_lead_byte(raw, cp):
-                    pos += 1
-            continue
-        if text is not None:
-            text = text.replace("\r", "").replace("\n", "")
-            cp = codepage()
-            if skip:
-                dropped, text = text[:skip], text[skip:]
-                skip = max(skip - len(dropped), 0)
-                if cp in _RTF_DBCS_CODEPAGES and _ends_on_lead_byte(
-                    dropped.encode("latin-1"), cp
-                ):
-                    # The fallback ends inside a character: its trail goes too.
-                    if text:
-                        text = text[1:]
-                    elif pos < len(data) and data[pos] not in "\r\n":
-                        pos += 1
-                    skip = max(skip - 1, 0)
-            pending.extend(text.encode("latin-1"))
-            if (
-                cp in _RTF_DBCS_CODEPAGES
-                and pos < len(data)
-                and data[pos] not in "\r\n"
-            ):
-                # Raw text ending on a lead byte: the next byte is its trail,
-                # even when it reads as "\\", "{" or "}". Only the bytes since
-                # the last boundary are decoded, so a long run stays linear.
-                if _ends_on_lead_byte(bytes(pending[checked:]), cp):
-                    pending.append(ord(data[pos]))
-                    pos += 1
-                checked = len(pending)
-        elif hexa is not None:
-            if skip:
-                skip -= 1
-            else:
-                pending.append(int(hexa, 16))
-        elif symbol is not None:
-            if skip:
-                skip -= 1
-            elif symbol in _RTF_SYMBOLS:
-                flush()
-                out.append(_RTF_SYMBOLS[symbol])
-        else:
-            n = int(num) if num else None
-            if skip:
-                skip -= 1
-                continue  # a control word is a fallback character too
-            if word == "u" and n is not None:
-                flush()
-                out.append(chr((n + 0x10000) % 0x10000))
-                skip = uc
-            elif word == "uc":
-                uc = n or 0
-            elif word in ("f", "plain", "dbch", "loch", "hich", "af"):
-                flush()
-                select_font(word, n)
-            elif word == "deff":
-                deff = n or 0
-            elif word == "ansicpg" and n and (codec := _rtf_codec(n)):
-                doc_cp = codec
-            elif word in _RTF_DOCUMENT_CODEPAGES:
-                doc_cp = _RTF_DOCUMENT_CODEPAGES[word]
-            elif word == "lbr":  # text-wrapping break; Word follows it with \line
-                flush()
-                out.append("\n")
-                lbr_at = len(out)
-            elif word in _RTF_TEXT_CONTROLS:
-                flush()
-                if not (word == "line" and lbr_at == len(out)):
-                    out.append(_RTF_TEXT_CONTROLS[word])
-    flush()
-
+    text = _RtfReader(data, start).read()
     # Re-join surrogate halves written as two \u escapes.
-    text = "".join(out).encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    text = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
     text = "\n".join(line.rstrip("\t") for line in text.split("\n")).strip()
     if not text:
         raise LegacyExtractionError("File contains no content or only whitespace")

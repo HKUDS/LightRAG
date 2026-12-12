@@ -951,9 +951,10 @@ _RTF_CASES = {
     "textedit": (_TEXTEDIT_RTF, "Name: 张伟\nStadt: München\nAlice\tBob"),
     # Word: \uc1 fallback "?" skipped, a surrogate pair split over two \u.
     "word_unicode": (_WORD_RTF, "Café €uro, \U0001f600!"),
+    # \uc is inherited by a nested group and restored when one closes.
     "uc_scope": (
-        rb"{\rtf1{\uc2\u8364ab}\u8364?X}",
-        "€€X",
+        rb"{\rtf1\uc2{\u8364ab}{\uc1\u8364?}\u8364abX}",
+        "€€€X",
     ),
     "uc_counts_hex_bytes": (
         rb"{\rtf1\u8364\'80X}",
@@ -1004,15 +1005,27 @@ _RTF_CASES = {
         b"{\\rtf1\\ansicpg932\\uc2\\u12477 " + "ソ".encode("cp932") + b"Body}",
         "ソBody",
     ),
+    # The scan follows the code page of each run: 0xaa is the lead byte of 猏
+    # (0xaa 0x5c) in GBK but a whole character in Shift-JIS, the font table's
+    # code page before it and the \f1 run's after it.
+    "native_dbcs_font_switch": (
+        b"{\\rtf1\\ansicpg936{\\fonttbl{\\f1\\fcharset128 S;}}"
+        + "猏".encode("gbk")
+        + b"\\f1 "
+        + "ソ".encode("cp932")
+        + b"x}",
+        "猏ソx",
+    ),
     "ansicpg1251": (
         rb"{\rtf1\ansi\ansicpg1251\'cf\'f0\'e8\'e2\'e5\'f2}",
         "Привет",
     ),
     "destinations_skipped": (
-        # A source line break after "{" still lets the next word name the group.
-        b"{\\rtf1\\ansi{\r\n\\fonttbl{\\f0 Arial;}}{\\colortbl;\\red0\\green0\\blue0;}"
+        # A destination word counts wherever it stands in its group: after a
+        # space and a line break (fonttbl), after another control word (info).
+        b"{\\rtf1\\ansi{ \r\n\\fonttbl{\\f0 Arial;}}{\\colortbl;\\red0\\green0\\blue0;}"
         rb"{\stylesheet{\s0 Normal;}}{\*\generator Msftedit 5.41}"
-        rb"{\info{\title Secret}}{\header Page header}{\pict\wmetafile8 0102}"
+        rb"{\b\info{\title Secret}}{\header Page header}{\pict\wmetafile8 0102}"
         rb"{\*\unknown{\b nested}}Body{\footer Page footer}{\xe {Index}}{\tc Toc}}",
         "Body",
     ),
@@ -1056,9 +1069,12 @@ _RTF_CASES = {
         rb"{\rtf1\deff1{\fonttbl{\f0 Times;}{\f1\fcharset134 SimSun;}}\'d5\'c5}",
         "张",
     ),
-    "brace_ends_unicode_fallback": (rb"{\rtf1 \u8364{}X}", "€X"),
+    # Either brace ends the fallback: X and Y are text, not fallback bytes.
+    "brace_ends_unicode_fallback": (rb"{\rtf1 \u8364{X}{\u8364}Y}", "€X€Y"),
     "unbalanced_open": (rb"{\rtf1 {a {b", "a b"),
-    "unbalanced_close": (rb"{\rtf1 a}}} b", "a b"),
+    # The document ends where its root group closes; the rest is not text.
+    "text_after_root_group": (rb"{\rtf1 a} b", "a"),
+    "utf8_bom": (b"\xef\xbb\xbf{\\rtf1 a}", "a"),
     "bin_data_is_skipped": (rb"{\rtf1 a{\*\foo\bin3 }}}hidden}b}", "ab"),
     # A negative count moved the scan backwards (by more than the token: forever).
     "bin_negative_count_ignored": (rb"{\rtf1 a\bin-5 b}", "ab"),
