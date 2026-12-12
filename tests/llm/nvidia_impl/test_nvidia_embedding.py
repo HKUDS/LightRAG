@@ -74,14 +74,23 @@ async def test_embedding_encoding_preserves_numeric_vectors(
         ],
     )
     texts = ["document 0", "document 1"]
+    tracker = TokenTracker()
 
     with EmbeddingUsageMonitor(limit=100).collecting() as reported:
-        result = await nvidia_openai_embed(texts, encode=encode)
+        result = await nvidia_openai_embed(texts, encode=encode, token_tracker=tracker)
 
     assert result.dtype == np.float32
     np.testing.assert_array_equal(result, expected)
     # The response's input-token usage reaches the token counter check.
     assert reported.prompt_tokens == 7
+    # The same usage reaches token_tracker; an embed call invents no
+    # completion tokens.
+    assert tracker.get_usage() == {
+        "prompt_tokens": 7,
+        "completion_tokens": 0,
+        "total_tokens": 9,
+        "call_count": 1,
+    }
     assert requests[0]["input"] == texts
     assert requests[0]["encoding_format"] == encode
     assert client.is_closed()
@@ -160,20 +169,3 @@ async def test_input_type_follows_lightrag_context(
 
     assert requests[0]["input_type"] == expected_input_type
     assert requests[0]["truncate"] == "END"
-
-
-async def test_token_tracker_records_response_usage(monkeypatch):
-    """``token_tracker`` matches ``openai_embed``'s contract (not implemented
-    here before): the response's ``usage.prompt_tokens`` / ``total_tokens``
-    are recorded, with no invented ``completion_tokens``."""
-    tracker = TokenTracker()
-    _mock_sdk(monkeypatch, [_row(0, [0.0] * 2048)])
-
-    await nvidia_openai_embed(["text"], token_tracker=tracker)
-
-    assert tracker.get_usage() == {
-        "prompt_tokens": 7,
-        "completion_tokens": 0,
-        "total_tokens": 9,
-        "call_count": 1,
-    }, "embed usage was not recorded, or invented completion tokens"
