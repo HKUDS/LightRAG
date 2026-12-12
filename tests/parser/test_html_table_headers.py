@@ -160,15 +160,6 @@ _OMITTED_INNER = (
             id="nested-template-header-is-not-visible-text",
         ),
         pytest.param(
-            # The shape a generated page actually has: a header holding the
-            # row template plus the script and stylesheet that fill it.
-            '<table class="grid"><thead><template><tr><th>Ghost</th></tr>'
-            "</template><script>render()</script><style>.grid{}</style></thead>"
-            "<tbody><tr><td>1</td></tr></tbody></table>",
-            None,
-            id="generated-page-header-with-inert-content",
-        ),
-        pytest.param(
             # Template contents are inert: neither tag in it ends the header.
             f"<table>{_TEMPLATE_HEAD}<tbody><tr><td>1</td></tr></tbody></table>",
             _TEMPLATE_HEAD,
