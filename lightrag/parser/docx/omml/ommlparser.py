@@ -147,6 +147,18 @@ _ALIGNMENT_TAB = "\x00"
 _UNESCAPED_AMPERSAND = re.compile(r"(?<!\\)((?:\\\\)*)&")
 
 
+def _trailing_backslashes(text: str) -> int:
+    """Count the backslashes ``text`` ends in, without copying ``text``.
+
+    Called while a row is appended in place (see ``_gap``): neither a slice nor
+    a second reference to ``text`` may outlive the call.
+    """
+    count = 0
+    while count < len(text) and text[-1 - count] == "\\":
+        count += 1
+    return count
+
+
 def restore_alignment_tabs(latex: str) -> str:
     """Turn the sentinel ``parse_mr`` and ``parse_eq_arr`` emit back into ``&``."""
     return latex.replace(_ALIGNMENT_TAB, "&")
@@ -488,8 +500,7 @@ class OMMLParser:
                     if child.tag == qn("m:r"):
                         # Count the backslashes Word left at the end of an
                         # earlier run too, as escape_text_specials will.
-                        joined = text + gap
-                        lead = "\\" * (len(joined) - len(joined.rstrip("\\")))
+                        lead = "" if gap else "\\" * _trailing_backslashes(text)
                         piece = _UNESCAPED_AMPERSAND.sub(
                             lambda m: m.group(1) + _ALIGNMENT_TAB, lead + piece
                         )[len(lead) :]
