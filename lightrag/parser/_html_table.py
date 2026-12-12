@@ -404,31 +404,90 @@ def unwrap_html_table(payload: str) -> str:
     sometimes emits, returning the outermost ``<table…>…</table>`` span. Keeps
     a single clean ``<table>`` so the writer does not nest tables and the
     non-greedy ``TABLE_TAG_RE`` is not truncated at an inner ``</table>``.
+    Tags inside an HTML comment are inert and are not boundaries: a decoy
+    table there must not become the start, and a ``</table>`` there must not
+    end the slice.
+
     Falls back to the stripped payload when no ``<table>`` element exists."""
     stripped = (payload or "").strip()
     lower = stripped.translate(_ASCII_LOWER)
     start = _find_table_open(lower)
     if start < 0:
         return stripped
-    close = lower.rfind("</table>")
+    close = _rfind_table_close(lower)
     if close < start:
         return stripped
     return stripped[start : close + len("</table>")]
 
 
 def _find_table_open(lower: str) -> int:
-    """First index of a real ``<table`` start tag (not e.g. ``<tablefoo``).
-    Returns -1 when none is present."""
-    return find_html_tag(lower, "table")
-
-
-def find_html_tag(lower: str, tag: str) -> int:
-    """First index of a real ``<tag`` start tag (not e.g. ``<tablefoo`` for
-    ``tag="table"``). ``lower`` must already be ASCII-lowercased with
-    ``_ASCII_LOWER``, not ``str.lower()``, whenever the returned index is used
-    to slice the original markup. Returns -1 when none is present."""
-    needle = f"<{tag}"
+    """First index of a real ``<table`` start tag (not e.g. ``<tablefoo``),
+    skipping any tag inside an HTML comment. Returns -1 when none is present."""
+    comments = _html_comment_spans(lower)
     idx = 0
+    while True:
+        idx = find_html_tag(lower, "table", idx)
+        if idx < 0:
+            return -1
+        span = _comment_at(comments, idx)
+        if span is None:
+            return idx
+        idx = span[1]
+
+
+_COMMENT_OPEN = "<!--"
+_COMMENT_CLOSE = "-->"
+
+
+def _html_comment_spans(lower: str) -> list[tuple[int, int]]:
+    """Half-open ``[start, end)`` spans of ``<!-- … -->`` in ``lower``.
+
+    An unterminated comment runs to the end, as an HTML parser reads it."""
+    spans: list[tuple[int, int]] = []
+    idx = 0
+    while True:
+        start = lower.find(_COMMENT_OPEN, idx)
+        if start < 0:
+            return spans
+        close = lower.find(_COMMENT_CLOSE, start + len(_COMMENT_OPEN))
+        if close < 0:
+            spans.append((start, len(lower)))
+            return spans
+        end = close + len(_COMMENT_CLOSE)
+        spans.append((start, end))
+        idx = end
+
+
+def _comment_at(spans: list[tuple[int, int]], idx: int) -> tuple[int, int] | None:
+    """The comment span holding ``idx``, if any."""
+    for start, end in spans:
+        if start <= idx < end:
+            return (start, end)
+    return None
+
+
+def _rfind_table_close(lower: str) -> int:
+    """Last ``</table>`` outside an HTML comment, or -1 when none is present."""
+    comments = _html_comment_spans(lower)
+    end = len(lower)
+    while True:
+        hit = lower.rfind("</table>", 0, end)
+        if hit < 0:
+            return -1
+        span = _comment_at(comments, hit)
+        if span is None:
+            return hit
+        end = span[0]
+
+
+def find_html_tag(lower: str, tag: str, start: int = 0) -> int:
+    """First index of a real ``<tag`` start tag (not e.g. ``<tablefoo`` for
+    ``tag="table"``) at or after ``start``. ``lower`` must already be
+    ASCII-lowercased with ``_ASCII_LOWER``, not ``str.lower()``, whenever the
+    returned index is used to slice the original markup. Returns -1 when none
+    is present."""
+    needle = f"<{tag}"
+    idx = start
     while True:
         idx = lower.find(needle, idx)
         if idx < 0:
@@ -454,7 +513,7 @@ def html_table_inner_body(html: str) -> str:
     if not starts_with_html_tag(lower, "table"):
         return stripped
     open_end = _open_tag_end(stripped)
-    close_start = lower.rfind("</table>")
+    close_start = _rfind_table_close(lower)
     if open_end < 0 or close_start <= open_end:
         return stripped
     return stripped[open_end + 1 : close_start].strip()

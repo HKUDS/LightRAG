@@ -18,6 +18,21 @@ def test_unwrap_preserves_unicode_and_complete_closing_tag(prefix, tag):
     assert unwrap_html_table(f"<html><body>{prefix}{table}</body></html>") == table
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        # A decoy table inside a comment before the real one.
+        "<!-- <table>decoy</table> --><table><tr><td>real</td></tr></table>",
+        # A comment after the table that still holds a closing tag.
+        "<table><tr><td>real</td></tr></table><!-- </table> -->",
+    ],
+    ids=["comment-before", "comment-after"],
+)
+def test_unwrap_ignores_tags_inside_comments(payload):
+    table = "<table><tr><td>real</td></tr></table>"
+    assert unwrap_html_table(payload) == table
+
+
 @pytest.mark.parametrize("tag", ["thead", "THEAD"])
 def test_header_slice_preserves_unicode_before_and_inside_header(tag):
     header = f"<{tag}><tr><th>İstanbul</th></tr></{tag}>"
