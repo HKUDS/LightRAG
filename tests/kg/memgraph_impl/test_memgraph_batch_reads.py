@@ -132,6 +132,12 @@ async def test_get_edges_batch_is_one_query_keyed_as_requested():
     assert len(driver.runs) == 1
     query, params = driver.runs[0]
     assert "UNWIND $pairs" in query and "-[r]-" in query
+    # The expand starts at the end with fewer relationships, never at a
+    # hub just because it is the pair's src.
+    assert "degree(start) <= degree(end)" in query
+    assert "MATCH (lo)-[r]-(hi)" in query
+    # Parallel edges come back in no fixed order; the lowest id is kept.
+    assert "ORDER BY id(r)" in query
     assert params == {
         "pairs": [
             {"src": "B", "tgt": "A"},
