@@ -404,10 +404,16 @@ def unwrap_html_table(payload: str) -> str:
     sometimes emits, returning the outermost ``<table…>…</table>`` span. Keeps
     a single clean ``<table>`` so the writer does not nest tables and the
     non-greedy ``TABLE_TAG_RE`` is not truncated at an inner ``</table>``.
-    Bounds come from the HTML tokenizer, so a ``<table`` inside an HTML
-    comment, an attribute value or script text is never a boundary.
+    Falls back to the stripped payload when no ``<table>`` element exists.
 
-    Falls back to the stripped payload when no ``<table>`` element exists."""
+    Bounds come from the HTML tokenizer, so a ``<table`` inside an HTML
+    comment, a CDATA section, a ``<template>``, an attribute value or script
+    text is never a boundary. When the tokenizer finds no complete table
+    (an unterminated ``<!--`` swallowing the ``</table>``, or ``a<b <table>``
+    reading ``<table`` as an attribute of ``<b``), the bounds fall back to a
+    character search, so such input slices exactly as before tokenizing.
+    Accepted residue: that fallback still takes a ``<table`` / ``</table>``
+    inside a comment as a boundary."""
     stripped = (payload or "").strip()
     bounds = _table_bounds(stripped)
     if bounds is None:
@@ -420,27 +426,38 @@ class _TableTagParser(HTMLParser):
     """The first ``<table`` start and the last ``</table>`` end of a payload.
 
     Tokenizing tells a tag from the same characters inside a comment, an
-    attribute value or script text. Positions stay as ``getpos()`` tuples and
-    are converted once, after parsing: converting every end tag would rescan
-    the text from its start for each table.
+    attribute value or script text. As in ``_TopLevelTheadFinder``, the
+    contents of a ``<template>`` are inert, so no tag inside one counts.
     """
+
+    # As in ``_TopLevelTheadFinder``: HTMLParser's raw-text list omits the
+    # RCDATA elements, so a literal ``<!--`` inside them would open a comment.
+    CDATA_CONTENT_ELEMENTS = HTMLParser.CDATA_CONTENT_ELEMENTS + _RCDATA_ELEMENTS
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=False)
+        self._template_depth = 0
+        # ``getpos()`` of the tags, converted once after parsing.
         self.first_start: tuple[int, int] | None = None
         self.last_end: tuple[int, int] | None = None
 
-    def handle_starttag(self, tag: str, attrs) -> None:
-        if tag == "table" and self.first_start is None:
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "template":
+            self._template_depth += 1
+        elif tag == "table" and not self._template_depth and self.first_start is None:
             self.first_start = self.getpos()
 
-    def handle_startendtag(self, tag: str, attrs) -> None:
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         # A self-closing table has no content; as a slice start it is still
-        # the tag a character search would have found.
-        self.handle_starttag(tag, attrs)
+        # the tag a character search would have found. A self-closing
+        # ``<template/>`` opens nothing.
+        if tag != "template":
+            self.handle_starttag(tag, attrs)
 
     def handle_endtag(self, tag: str) -> None:
-        if tag == "table":
+        if tag == "template":
+            self._template_depth = max(0, self._template_depth - 1)
+        elif tag == "table" and not self._template_depth:
             self.last_end = self.getpos()
 
 
@@ -449,16 +466,21 @@ def _table_bounds(text: str) -> tuple[int, int, int] | None:
 
     ``start`` is the ``<`` of the first ``<table`` start tag, ``close_start``
     the ``<`` of the last ``</table>`` end tag, and ``end`` the index just past
-    that tag's ``>``. ``None`` when either tag is missing or they are out of
-    order.
+    that tag's ``>``. When the tokenizer sees no complete table, the result of
+    :func:`_search_table_bounds` instead. ``None`` when either tag is missing
+    or they are out of order.
     """
     parser = _TableTagParser()
-    parser.feed(text)
-    parser.close()
+    try:
+        parser.feed(text)
+        parser.close()
+    except Exception as exc:  # pragma: no cover - HTMLParser is forgiving.
+        logger.debug("[html_table] failed to scan table HTML for bounds: %s", exc)
+        return _search_table_bounds(text)
     if parser.first_start is None or parser.last_end is None:
-        return None
-    start = _position_to_index(text, *parser.first_start)
-    close_start = _position_to_index(text, *parser.last_end)
+        return _search_table_bounds(text)
+    start = _pos_to_index(text, parser.first_start)
+    close_start = _pos_to_index(text, parser.last_end)
     if close_start < start:
         return None
     close_end = text.find(">", close_start)
@@ -467,27 +489,24 @@ def _table_bounds(text: str) -> tuple[int, int, int] | None:
     return start, close_start, close_end + 1
 
 
-def _position_to_index(text: str, line: int, offset: int) -> int:
-    """Index in ``text`` of an ``HTMLParser.getpos()`` position."""
-    if line <= 1:
-        return min(offset, len(text))
-    idx = 0
-    for _ in range(line - 1):
-        newline = text.find("\n", idx)
-        if newline < 0:
-            return len(text)
-        idx = newline + 1
-    return min(idx + offset, len(text))
+def _search_table_bounds(text: str) -> tuple[int, int, int] | None:
+    """:func:`_table_bounds` by character search: the first ``<table`` start
+    tag and the last literal ``</table>``, comments and all."""
+    lower = text.translate(_ASCII_LOWER)
+    start = find_html_tag(lower, "table")
+    close_start = lower.rfind("</table>")
+    if start < 0 or close_start < start:
+        return None
+    return start, close_start, close_start + len("</table>")
 
 
-def find_html_tag(lower: str, tag: str, start: int = 0) -> int:
+def find_html_tag(lower: str, tag: str) -> int:
     """First index of a real ``<tag`` start tag (not e.g. ``<tablefoo`` for
-    ``tag="table"``) at or after ``start``. ``lower`` must already be
-    ASCII-lowercased with ``_ASCII_LOWER``, not ``str.lower()``, whenever the
-    returned index is used to slice the original markup. Returns -1 when none
-    is present."""
+    ``tag="table"``). ``lower`` must already be ASCII-lowercased with
+    ``_ASCII_LOWER``, not ``str.lower()``, whenever the returned index is used
+    to slice the original markup. Returns -1 when none is present."""
     needle = f"<{tag}"
-    idx = start
+    idx = 0
     while True:
         idx = lower.find(needle, idx)
         if idx < 0:
