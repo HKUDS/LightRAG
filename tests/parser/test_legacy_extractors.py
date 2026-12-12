@@ -999,7 +999,7 @@ _RTF_CASES = {
         rb"{\*\unknown{\b nested}}Body{\footer Page footer}{\xe {Index}}{\tc Toc}}",
         "Body",
     ),
-    "footnote_kept_apart": (rb"{\rtf1 a{\footnote note} b}", "a note b"),
+    "footnote_kept_apart": (rb"{\rtf1 a{\footnote {\i no}te}b}", "a note b"),
     # shptxt is read; shprslt (the same shape for other readers) is not.
     "text_box_kept_once": (
         rb"{\rtf1 Body {\shp{\*\shpinst{\sp{\sn fFilled}{\sv 0}}{\shptxt Box}}"
@@ -1012,8 +1012,8 @@ _RTF_CASES = {
     ),
     "whitespace_controls": (
         rb"{\rtf1 a\par b\line c\tab d\page e\cell f\row g\softline h\nestcell i"
-        rb"\column j\softcol k\qmspace l}",
-        "a\nb\nc\td\ne\tf\ng\nh\ti\nj\nk l",
+        rb"\column j\softcol k\qmspace l\lbr1 m\lbr0\line n}",
+        "a\nb\nc\td\ne\tf\ng\nh\ti\nj\nk l\nm\nn",
     ),
     "nested_groups": (rb"{\rtf1 a {\b b {\i c}} d}", "a b c d"),
     "escaped_specials": (rb"{\rtf1 \{x\} \\ end}", r"{x} \ end"),

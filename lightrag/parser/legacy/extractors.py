@@ -541,6 +541,8 @@ def _extract_rtf(file_bytes: bytes) -> str:
     font_cp: dict[int, str] = {}  # font -> code page of its \'hh bytes
     defining = 0
     checked = 0  # pending[:checked] ends on a character boundary (DBCS scan)
+    note_depth = 0  # group depth of the open footnote (0: none)
+    lbr_at = -1  # len(out) right after a \lbr break, which a \line repeats
 
     def codepage() -> str:
         if dbch and dbfont is not None:  # a DBCS run in its associated font
@@ -565,6 +567,9 @@ def _extract_rtf(file_bytes: bytes) -> str:
                 fresh = True
             elif stack:
                 dest, uc, font, dbch, dbfont = stack.pop()
+                if note_depth > len(stack):  # the footnote ends here
+                    note_depth = 0
+                    out.append(" ")  # keep it off the text that follows
             skip = 0
             continue
         if text is not None and not text.strip("\r\n"):
@@ -589,6 +594,7 @@ def _extract_rtf(file_bytes: bytes) -> str:
         elif was_fresh and word == "footnote" and not dest:
             flush()
             out.append(" ")  # keep the note off the word it is anchored to
+            note_depth = len(stack)
         # Binary data may hold braces: skip it, even in a skipped group. A
         # negative count must not move the scan backwards (endless loop).
         if word == "bin":
@@ -655,9 +661,14 @@ def _extract_rtf(file_bytes: bytes) -> str:
                 doc_cp = f"cp{n}"
             elif word in _RTF_DOCUMENT_CODEPAGES:
                 doc_cp = _RTF_DOCUMENT_CODEPAGES[word]
+            elif word == "lbr":  # text-wrapping break; Word follows it with \line
+                flush()
+                out.append("\n")
+                lbr_at = len(out)
             elif word in _RTF_TEXT_CONTROLS:
                 flush()
-                out.append(_RTF_TEXT_CONTROLS[word])
+                if not (word == "line" and lbr_at == len(out)):
+                    out.append(_RTF_TEXT_CONTROLS[word])
     flush()
 
     # Re-join surrogate halves written as two \u escapes.
