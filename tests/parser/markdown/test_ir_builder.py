@@ -105,24 +105,31 @@ _HTML_TABLES = [
         "<table><thead><tr><th>K</th><th>V</th></tr></thead>"
         "<tbody><tr><td>a</td><td>1</td></tr></tbody></table>",
         "<thead><tr><th>K</th><th>V</th></tr></thead>",
+        None,
         id="explicit-end-tags",
     ),
     pytest.param(
         "<table><thead><tr><th>K<th>V</thead><tbody><tr><td>a<td>1</tbody></table>",
         "<thead><tr><th>K<th>V</thead>",
+        None,
         id="optional-end-tags",
     ),
     pytest.param(
         "<table>\n<thead>\n<tr><th>K</th><th>V</th></tr>\n</thead>\n"
-        "<tbody>\n<tr><td>a</td><td>1</td></tr>\n</tbody>\n</table>",
+        "<tbody>\n<tr><td>a</td><td><PRE class=c>\nx = 1\ny = 2\n</PRE></td></tr>"
+        "\n</tbody>\n</table>",
         "<thead> <tr><th>K</th><th>V</th></tr> </thead>",
+        # Line breaks become spaces, except in the text of a <pre>.
+        "<table> <thead> <tr><th>K</th><th>V</th></tr> </thead> "
+        "<tbody> <tr><td>a</td><td><PRE class=c>x = 1&#10;y = 2&#10;</PRE></td></tr>"
+        " </tbody> </table>",
         id="one-row-per-line",
     ),
 ]
 
 
-@pytest.mark.parametrize("html, thead", _HTML_TABLES)
-def test_html_table_becomes_html_irtable_with_thead_and_dims(html, thead):
+@pytest.mark.parametrize("html, thead, flat", _HTML_TABLES)
+def test_html_table_becomes_html_irtable_with_thead_and_dims(html, thead, flat):
     ir = _normalize(
         [{"content": table_marker("t1")}],
         {"md_tables": {"t1": {"kind": "html", "html": html}}},
@@ -130,8 +137,8 @@ def test_html_table_becomes_html_irtable_with_thead_and_dims(html, thead):
     (table,) = ir.blocks[0].tables
     assert table.rows is None
     # A blocks.jsonl tag is single-line (the P chunker recovers paragraphs with
-    # split("\n")), so the line breaks of the source are the only thing changed.
-    assert table.html == html.replace("\n", " ")
+    # split("\n")); ``flat`` is the source with its line breaks rewritten.
+    assert table.html == (flat or html)
     assert table.table_header == thead
     assert table.body_override and thead in table.body_override
     assert "\n" not in table.body_override
