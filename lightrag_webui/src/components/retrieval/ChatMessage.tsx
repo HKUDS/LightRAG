@@ -1,6 +1,6 @@
 import { ComponentProps, ReactNode, useEffect, useMemo, useRef, memo, useState } from 'react' // Import useMemo
 import { Message } from '@/api/lightrag'
-import useTheme from '@/hooks/useTheme'
+import useIsDarkMode from '@/hooks/useIsDarkMode'
 import { cn } from '@/lib/utils'
 
 import ReactMarkdown from 'react-markdown'
@@ -73,7 +73,9 @@ export const ChatMessage = ({
   isQuerying?: boolean
 }) => {
   const { t } = useTranslation()
-  const { theme } = useTheme()
+  // Resolved light/dark, not the raw setting: the default setting is 'system',
+  // which a `theme === 'dark'` check reads as light even on a dark OS.
+  const isDark = useIsDarkMode()
   // Deployment-level switch (ENABLE_AI_CONTENT_NOTICE), read from the server at
   // boot. Both query entries render answers through this component, so gating
   // it here is what covers /webui and /workspace alike.
@@ -193,11 +195,13 @@ export const ChatMessage = ({
     ul: ({ children }: { children?: ReactNode }) => <ul className="list-disc pl-5 my-2">{children}</ul>,
     ol: ({ children }: { children?: ReactNode }) => <ol className="list-decimal pl-5 my-2">{children}</ol>,
     li: ({ children }: { children?: ReactNode }) => <li className="my-1">{children}</li>,
+    pre: MarkdownPre,
     table: ScrollableTable
   }), [message.mermaidRendered, message.role]);
 
   const thinkingMarkdownComponents = useMemo(() => ({
     code: (props: any) => (<CodeHighlight {...props} renderAsDiagram={message.mermaidRendered ?? false} messageRole={message.role} />),
+    pre: MarkdownPre,
     table: ScrollableTable
   }), [message.mermaidRendered, message.role]);
 
@@ -331,7 +335,7 @@ export const ChatMessage = ({
                   // before it can render (GHSA-xpjq-3w4w-w5wr).
                   [rehypeSanitize, chatMarkdownSanitizeSchema],
                   ...((katexPlugin && (message.latexRendered ?? true)) ? [[katexPlugin, {
-                    errorColor: theme === 'dark' ? '#ef4444' : '#dc2626',
+                    errorColor: isDark ? '#ef4444' : '#dc2626',
                     throwOnError: false,
                     displayMode: false,
                     strict: false,
@@ -364,7 +368,7 @@ export const ChatMessage = ({
           content={finalDisplayContent}
           components={mainMarkdownComponents}
           katexPlugin={katexPlugin}
-          theme={theme}
+          isDark={isDark}
           latexRendered={message.latexRendered ?? true}
           role={message.role}
         />
@@ -410,14 +414,14 @@ const MessageMarkdown = memo(function MessageMarkdown({
   content,
   components,
   katexPlugin,
-  theme,
+  isDark,
   latexRendered,
   role
 }: {
   content: string
   components: ComponentProps<typeof ReactMarkdown>['components']
   katexPlugin: ((options?: KaTeXOptions) => any) | null
-  theme: string
+  isDark: boolean
   latexRendered: boolean
   role: Message['role']
 }) {
@@ -443,7 +447,7 @@ const MessageMarkdown = memo(function MessageMarkdown({
             ...((katexPlugin && latexRendered) ? [[
               katexPlugin,
               {
-                errorColor: theme === 'dark' ? '#ef4444' : '#dc2626',
+                errorColor: isDark ? '#ef4444' : '#dc2626',
                 throwOnError: false,
                 displayMode: false,
                 strict: false,
@@ -485,10 +489,29 @@ const isLargeJson = (language: string | undefined, content: string | undefined):
   return content.length > 5000; // JSON larger than 5KB is considered large JSON
 };
 
+// A fenced block's <pre>, except around a ```mermaid``` block. The prose
+// plugin paints <pre> dark in BOTH color schemes (gray-800 in light mode), which
+// suits code but not a diagram: mermaid's light theme draws #333 edges and
+// arrowheads that vanish on it. A diagram therefore sits directly on the
+// bubble, whose background follows the same light/dark as mermaid's theme.
+// Code blocks keep the <pre>; their highlighter paints its own background.
+const MarkdownPre = ({ node, children, ...props }: ComponentProps<'pre'> & { node?: any }) => {
+  const code = node?.children?.find((child: any) => child.type === 'element' && child.tagName === 'code')
+  const classes = code?.properties?.className
+  const isMermaid = Array.isArray(classes) && classes.includes('language-mermaid')
+  return isMermaid ? <div>{children}</div> : <pre {...props}>{children}</pre>
+}
+
+// Source of unique mermaid render ids; see the render call in CodeHighlight.
+let mermaidRenderSeq = 0;
+
 // Memoize the CodeHighlight component
 const CodeHighlight = memo(({ inline, className, children, renderAsDiagram = false, messageRole, ...props }: CodeHighlightProps) => {
-  const { theme } = useTheme();
-  const [hasRendered, setHasRendered] = useState(false); // State to track successful render
+  const isDark = useIsDarkMode();
+  // The color scheme the diagram currently on screen was rendered for, or
+  // null before the first successful render. Mermaid bakes its theme into the
+  // SVG, so a diagram is re-rendered whenever this differs from `isDark`.
+  const [renderedDark, setRenderedDark] = useState<boolean | null>(null);
   const match = className?.match(/language-(\w+)/);
   const language = match ? match[1] : undefined;
   const mermaidRef = useRef<HTMLDivElement>(null);
@@ -500,10 +523,15 @@ const CodeHighlight = memo(({ inline, className, children, renderAsDiagram = fal
 
   // Handle Mermaid rendering with debounce
   useEffect(() => {
-    // Effect should run when renderAsDiagram becomes true or hasRendered changes.
-    // The actual rendering logic inside checks language and hasRendered state.
-    if (renderAsDiagram && !hasRendered && language === 'mermaid' && mermaidRef.current) {
+    // Runs when renderAsDiagram becomes true, and again whenever the color
+    // scheme no longer matches the one the diagram on screen was rendered for.
+    // `cancelled` drops a render this effect started once a later run (or an
+    // unmount) supersedes it, so a slow render for the old scheme can never
+    // overwrite the new one.
+    let cancelled = false;
+    if (renderAsDiagram && renderedDark !== isDark && language === 'mermaid' && mermaidRef.current) {
       const container = mermaidRef.current; // Capture ref value
+      const isRerender = renderedDark !== null;
 
       // Clear previous timer if dependencies change before timeout (e.g., renderAsDiagram flips quickly)
       if (debounceTimerRef.current) {
@@ -513,8 +541,7 @@ const CodeHighlight = memo(({ inline, className, children, renderAsDiagram = fal
       debounceTimerRef.current = setTimeout(async () => {
         if (!container) return; // Container might have unmounted
 
-        // Double check hasRendered state inside timeout, in case it changed rapidly
-        if (hasRendered) return;
+        if (cancelled) return;
 
         // Dynamic import: mermaid stays out of both entries' first-load
         // closure and is fetched only when a diagram is actually rendered.
@@ -527,9 +554,8 @@ const CodeHighlight = memo(({ inline, className, children, renderAsDiagram = fal
           //
           // This MUST write something visible, like the two render-failure
           // paths below. Nothing has been put in the container yet (the
-          // loading indicator is set only after this await), the effect's
-          // dependencies cannot change again once the message settles, so
-          // nothing retries, and the plain-text fallback branch in the
+          // loading indicator is set only after this await), once the
+          // message settles nothing retries until the color scheme changes, and the plain-text fallback branch in the
           // render body only runs while `renderAsDiagram` is false. A bare
           // return therefore leaves a permanently blank gap where a diagram
           // belongs, with the source unreachable too.
@@ -545,13 +571,13 @@ const CodeHighlight = memo(({ inline, className, children, renderAsDiagram = fal
           }
           return;
         }
-        if (mermaidRef.current !== container || hasRendered) return;
+        if (mermaidRef.current !== container || cancelled) return;
 
         try {
           // Initialize mermaid config
           mermaid.initialize({
             startOnLoad: false,
-            theme: theme === 'dark' ? 'dark' : 'default',
+            theme: isDark ? 'dark' : 'default',
             // 'loose' disables mermaid's built-in DOMPurify output sanitization
             // and enables HTML labels / click JS; since the rendered SVG is
             // injected via innerHTML below, an attacker-controlled ```mermaid```
@@ -562,8 +588,10 @@ const CodeHighlight = memo(({ inline, className, children, renderAsDiagram = fal
             suppressErrorRendering: true,
           });
 
-          // Show loading indicator
-          container.innerHTML = '<div class="flex justify-center items-center p-4"><svg class="animate-spin h-5 w-5 text-primary" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg></div>';
+          // Show a loading indicator on the first render only. A re-render for
+          // a new color scheme keeps the old diagram until its replacement is
+          // ready, so a theme switch does not flash every diagram.
+          if (!isRerender) container.innerHTML = '<div class="flex justify-center items-center p-4"><svg class="animate-spin h-5 w-5 text-primary" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg></div>';
 
           // Preprocess mermaid content
           const rawContent = String(children).replace(/\n$/, '').trim();
@@ -603,13 +631,15 @@ const CodeHighlight = memo(({ inline, className, children, renderAsDiagram = fal
             .filter(line => !line.trim().startsWith('linkStyle'))
             .join('\n');
 
-          const mermaidId = `mermaid-${Date.now()}`;
+          // A per-render counter, not a timestamp: a color-scheme switch
+          // re-renders every diagram on the page within the same millisecond,
+          // and mermaid needs a distinct element id for each render.
+          const mermaidId = `mermaid-${++mermaidRenderSeq}`;
           mermaid.render(mermaidId, processedContent)
             .then(({ svg, bindFunctions }) => {
-              // Check ref and hasRendered state again inside async callback
-              if (mermaidRef.current === container && !hasRendered) {
+              if (cancelled) return;
+              if (mermaidRef.current === container) {
                 container.innerHTML = svg;
-                setHasRendered(true); // Mark as rendered successfully
                 if (bindFunctions) {
                   try {
                     bindFunctions(container);
@@ -618,11 +648,13 @@ const CodeHighlight = memo(({ inline, className, children, renderAsDiagram = fal
                     container.innerHTML += '<p class="text-orange-500 text-xs">Diagram interactions might be limited.</p>';
                   }
                 }
+                setRenderedDark(isDark); // Mark as rendered for this color scheme
               } else if (mermaidRef.current !== container) {
                 console.log('Mermaid container changed before rendering completed.');
               }
             })
             .catch(error => {
+              if (cancelled) return;
               console.error('Mermaid rendering promise error (debounced):', error);
               console.error('Failed content (debounced):', processedContent);
               if (mermaidRef.current === container) {
@@ -652,14 +684,15 @@ const CodeHighlight = memo(({ inline, className, children, renderAsDiagram = fal
 
     // Cleanup function to clear the timer on unmount or before re-running effect
     return () => {
+      cancelled = true;
       if (debounceTimerRef.current) {
         clearTimeout(debounceTimerRef.current);
       }
     };
   // Dependencies: renderAsDiagram ensures effect runs when diagram should be shown.
   // Dependencies include all values used inside the effect to satisfy exhaustive-deps.
-  // The !hasRendered check prevents re-execution of render logic after success.
-  }, [renderAsDiagram, hasRendered, language, children, theme]); // Add children and theme back
+  // The renderedDark === isDark check prevents re-execution after success.
+  }, [renderAsDiagram, renderedDark, isDark, language, children]);
 
   // For large JSON, skip syntax highlighting completely and use a simple pre tag
   if (isLargeJsonBlock) {
@@ -675,7 +708,7 @@ const CodeHighlight = memo(({ inline, className, children, renderAsDiagram = fal
   if (language === 'mermaid' && !renderAsDiagram) {
     return (
       <SyntaxHighlighter
-        style={theme === 'dark' ? oneDark : oneLight}
+        style={isDark ? oneDark : oneLight}
         PreTag="div"
         language="text" // Use text as language to avoid syntax highlighting errors
         {...props}
@@ -702,12 +735,12 @@ const CodeHighlight = memo(({ inline, className, children, renderAsDiagram = fal
   const getInlineCodeStyles = () => {
     if (messageRole === 'user') {
       // User messages have dark background (bg-primary), need light inline code
-      return theme === 'dark'
+      return isDark
         ? 'bg-primary-foreground/20 text-primary-foreground border border-primary-foreground/30'
         : 'bg-primary-foreground/20 text-primary-foreground border border-primary-foreground/30';
     } else {
       // Assistant messages have light background (bg-muted), need contrasting inline code
-      return theme === 'dark'
+      return isDark
         ? 'bg-muted-foreground/20 text-muted-foreground border border-muted-foreground/30'
         : 'bg-slate-200 text-slate-800 border border-slate-300';
     }
@@ -716,7 +749,7 @@ const CodeHighlight = memo(({ inline, className, children, renderAsDiagram = fal
   // Handle non-Mermaid code blocks
   return !isInline ? (
     <SyntaxHighlighter
-      style={theme === 'dark' ? oneDark : oneLight}
+      style={isDark ? oneDark : oneLight}
       PreTag="div"
       language={resolvePrismLanguage(language)}
       {...props}

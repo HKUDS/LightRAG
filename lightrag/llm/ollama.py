@@ -457,7 +457,12 @@ async def _ollama_model_if_cache(
                             chunk_usage = _ollama_usage_counts(chunk)
                             if chunk_usage is not None:
                                 usage_counts = chunk_usage
-                        yield chunk["message"]["content"]
+                        message = chunk["message"]
+                        if chunk.get("done_reason") == "length":
+                            # The terminal chunk can carry only the reason, no text.
+                            yield TruncatedResponse(message.get("content") or "")
+                        else:
+                            yield message["content"]
                         chunk = await anext(response, None)
                     # After the loop, inside the try: a consumer that
                     # disconnects mid-stream (GeneratorExit) is not billed,

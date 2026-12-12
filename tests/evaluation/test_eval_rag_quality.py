@@ -706,19 +706,50 @@ def _mock_api(payload):
     ],
 )
 async def test_generate_rag_response_preserves_reference_identities_and_contexts(
-    payload, contexts, references
+    payload, contexts, references, lightrag_log_records
 ):
     evaluator = object.__new__(RAGEvaluator)
     evaluator.rag_api_url = "http://lightrag.test"
 
     async with _mock_api(payload) as client:
-        response = await evaluator.generate_rag_response("q", client)
+        responses = [
+            await evaluator.generate_rag_response("q", client) for _ in range(2)
+        ]
 
-    assert response == {
-        "answer": "an answer",
-        "contexts": contexts,
-        "references": references,
+    expected = {"answer": "an answer", "contexts": contexts, "references": references}
+    assert responses == [expected, expected]
+    # A server without chunk_indices is reported once per run, not per answer.
+    warnings = [r for r in lightrag_log_records if "chunk_indices" in r.getMessage()]
+    assert len(warnings) == (1 if len(references) > 1 else 0)
+
+
+@pytest.mark.parametrize(
+    ("indices", "message"),
+    [
+        pytest.param([[0], [1, 2]], "match the content length", id="count_mismatch"),
+        pytest.param(
+            [[0, 1], None], "match the content length", id="null_with_content"
+        ),
+        pytest.param([[0, 1], [1]], "unique non-negative", id="duplicate"),
+        pytest.param([[0, -1], [2]], "unique non-negative", id="negative"),
+    ],
+)
+async def test_generate_rag_response_rejects_inconsistent_chunk_indices(
+    indices, message
+):
+    evaluator = object.__new__(RAGEvaluator)
+    evaluator.rag_api_url = "http://lightrag.test"
+    payload = {
+        "response": "an answer",
+        "references": [
+            {**_reference("A.md", "a1", "a2"), "chunk_indices": indices[0]},
+            {**_reference("B.md", "b1", reference_id="2"), "chunk_indices": indices[1]},
+        ],
     }
+
+    async with _mock_api(payload) as client:
+        with pytest.raises(Exception, match=message):
+            await evaluator.generate_rag_response("q", client)
 
 
 @pytest.mark.parametrize(

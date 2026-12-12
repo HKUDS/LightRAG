@@ -1015,7 +1015,8 @@ class _HTMLTableBoundaryFinder(HTMLParser):
     RCDATA/raw-text elements, tag-name rules -- is delegated to the standard
     library's tokenizer instead of being re-implemented by hand. This class
     only watches the ``table`` start/end tag events it already reports
-    correctly.
+    correctly. The contents of a ``<template>`` are inert, not part of the
+    table, so no tag inside one opens or closes a table.
     """
 
     # HTMLParser's version-dependent raw-text compatibility list omits the
@@ -1029,9 +1030,15 @@ class _HTMLTableBoundaryFinder(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=False)
         self._depth = 0
+        self._template_depth = 0
         self.end_pos: tuple[int, int] | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "template":
+            self._template_depth += 1
+            return
+        if self._template_depth:
+            return
         if self.end_pos is None and tag == "table":
             self._depth += 1
 
@@ -1042,6 +1049,11 @@ class _HTMLTableBoundaryFinder(HTMLParser):
         self.handle_endtag(tag)
 
     def handle_endtag(self, tag: str) -> None:
+        if tag == "template":
+            self._template_depth = max(0, self._template_depth - 1)
+            return
+        if self._template_depth:
+            return
         if self.end_pos is None and tag == "table":
             self._depth -= 1
             if self._depth == 0:

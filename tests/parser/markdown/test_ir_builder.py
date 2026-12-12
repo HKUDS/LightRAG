@@ -112,6 +112,12 @@ _HTML_TABLES = [
         "<thead><tr><th>K<th>V</thead>",
         id="optional-end-tags",
     ),
+    pytest.param(
+        "<table>\n<thead>\n<tr><th>K</th><th>V</th></tr>\n</thead>\n"
+        "<tbody>\n<tr><td>a</td><td>1</td></tr>\n</tbody>\n</table>",
+        "<thead> <tr><th>K</th><th>V</th></tr> </thead>",
+        id="one-row-per-line",
+    ),
 ]
 
 
@@ -123,9 +129,12 @@ def test_html_table_becomes_html_irtable_with_thead_and_dims(html, thead):
     )
     (table,) = ir.blocks[0].tables
     assert table.rows is None
-    assert table.html == html
+    # A blocks.jsonl tag is single-line (the P chunker recovers paragraphs with
+    # split("\n")), so the line breaks of the source are the only thing changed.
+    assert table.html == html.replace("\n", " ")
     assert table.table_header == thead
     assert table.body_override and thead in table.body_override
+    assert "\n" not in table.body_override
     assert (table.num_rows, table.num_cols) == (2, 2)
 
 

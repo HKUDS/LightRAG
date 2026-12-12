@@ -170,6 +170,9 @@ _METRIC_NAMES = (
 class RAGEvaluator:
     """Evaluate RAG system quality using RAGAS metrics"""
 
+    # Class default so the warning fires once per evaluator instance.
+    _warned_missing_chunk_indices = False
+
     def __init__(self, test_dataset_path: str = None, rag_api_url: str = None):
         """
         Initialize evaluator with test dataset
@@ -438,7 +441,7 @@ class RAGEvaluator:
             client: Shared httpx AsyncClient for connection pooling.
 
         Returns:
-            The answer, flattened chunk contexts, and groups of chunks by reference.
+            The answer, contexts in prompt order when available, and chunks by reference.
 
         Raises:
             Exception: If LightRAG API is unavailable.
@@ -488,12 +491,12 @@ class RAGEvaluator:
                     elif isinstance(content_preview, str):
                         logger.debug("🔍 Content Preview: %s...", content_preview[:100])
 
-            # Extract chunk content from enriched references.
-            # Note: content is a list of chunks per reference (one file may
-            # have multiple chunks). Keep each reference grouped as well as
-            # the legacy flattened contexts so source coverage can compare
-            # documents without treating repeated chunks as separate hits.
-            contexts = []
+            # Source coverage needs file groups, but Context Precision needs
+            # the order in which chunks appeared in the answering prompt.
+            has_indices = any(
+                ref.get("chunk_indices") is not None for ref in references
+            )
+            ranked_chunks = {}
             reference_groups = []
             for ref in references:
                 content = ref.get("content", [])
@@ -505,7 +508,18 @@ class RAGEvaluator:
                     chunks = [content]
                 else:
                     chunks = []
-                contexts.extend(chunks)
+                if has_indices:
+                    indices = ref.get("chunk_indices")
+                    if indices is None and not chunks:
+                        indices = []
+                    if not isinstance(indices, list) or len(indices) != len(chunks):
+                        raise ValueError("chunk_indices must match the content length")
+                    for i, chunk in zip(indices, chunks):
+                        if type(i) is not int or i < 0 or i in ranked_chunks:
+                            raise ValueError(
+                                "chunk_indices must be unique non-negative integers"
+                            )
+                        ranked_chunks[i] = chunk
                 reference_groups.append(
                     {
                         "reference_id": ref.get("reference_id"),
@@ -513,6 +527,20 @@ class RAGEvaluator:
                         "content": chunks,
                     }
                 )
+
+            if has_indices:
+                contexts = [ranked_chunks[i] for i in sorted(ranked_chunks)]
+            else:
+                # An older server omits positions on every answer: say it once.
+                if len(reference_groups) > 1 and not self._warned_missing_chunk_indices:
+                    self._warned_missing_chunk_indices = True
+                    logger.warning(
+                        "Missing chunk_indices from /query. Using file order for "
+                        "RAGAS, which may affect Context Precision."
+                    )
+                contexts = [
+                    chunk for ref in reference_groups for chunk in ref["content"]
+                ]
 
             return {
                 "answer": answer,
