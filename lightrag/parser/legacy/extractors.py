@@ -565,6 +565,21 @@ def _extract_rtf(file_bytes: bytes) -> str:
             pending.clear()
         checked = 0
 
+    def select_font(word: str, n: int | None) -> bool:
+        """Apply a font selection control; True when ``word`` was one."""
+        nonlocal font, dbch, dbfont
+        if word == "f":
+            font = n
+        elif word == "plain":
+            font, dbch, dbfont = None, False, None
+        elif word in ("dbch", "loch", "hich"):
+            dbch = word == "dbch"
+        elif word == "af" and dbch:
+            dbfont = n
+        else:
+            return False
+        return True
+
     pos = 0
     while pos < len(data) and (m := _RTF_TOKEN.match(data, pos)):
         pos = m.end()
@@ -612,8 +627,11 @@ def _extract_rtf(file_bytes: bytes) -> str:
             pos += max(int(num or 0), 0)
         if dest:
             # Skipped text is not decoded, but a raw double-byte character's
-            # trail byte must still not read as "\\", "{" or "}".
-            if text is not None and pos < len(data) and data[pos] not in "\r\n":
+            # trail byte must still not read as "\\", "{" or "}": track the
+            # group's font (group-scoped, so the font table's \f is harmless).
+            if word is not None:
+                select_font(word, int(num) if num else None)
+            elif text is not None and pos < len(data) and data[pos] not in "\r\n":
                 cp = font_cp.get(defining, doc_cp) if dest == "fonttbl" else codepage()
                 raw = text.replace("\r", "").replace("\n", "").encode("latin-1")
                 if cp in _RTF_DBCS_CODEPAGES and _ends_on_lead_byte(raw, cp):
@@ -621,10 +639,20 @@ def _extract_rtf(file_bytes: bytes) -> str:
             continue
         if text is not None:
             text = text.replace("\r", "").replace("\n", "")
-            if skip:
-                text, skip = text[skip:], max(skip - len(text), 0)
-            pending.extend(text.encode("latin-1"))
             cp = codepage()
+            if skip:
+                dropped, text = text[:skip], text[skip:]
+                skip = max(skip - len(dropped), 0)
+                if cp in _RTF_DBCS_CODEPAGES and _ends_on_lead_byte(
+                    dropped.encode("latin-1"), cp
+                ):
+                    # The fallback ends inside a character: its trail goes too.
+                    if text:
+                        text = text[1:]
+                    elif pos < len(data) and data[pos] not in "\r\n":
+                        pos += 1
+                    skip = max(skip - 1, 0)
+            pending.extend(text.encode("latin-1"))
             if (
                 cp in _RTF_DBCS_CODEPAGES
                 and pos < len(data)
@@ -659,18 +687,9 @@ def _extract_rtf(file_bytes: bytes) -> str:
                 skip = uc
             elif word == "uc":
                 uc = n or 0
-            elif word == "f":
+            elif word in ("f", "plain", "dbch", "loch", "hich", "af"):
                 flush()
-                font = n
-            elif word == "plain":
-                flush()
-                font, dbch, dbfont = None, False, None
-            elif word in ("dbch", "loch", "hich"):
-                flush()
-                dbch = word == "dbch"
-            elif word == "af" and dbch:
-                flush()
-                dbfont = n
+                select_font(word, n)
             elif word == "deff":
                 deff = n or 0
             elif word == "ansicpg" and n and _is_codec(f"cp{n}"):

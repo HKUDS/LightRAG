@@ -991,10 +991,18 @@ _RTF_CASES = {
         + b"\\par x}",
         "ソ表亜\nx",
     ),
-    # A font name is read in its own \fcharset, not the document code page.
+    # A font name is read in its own \fcharset, and a skipped header in the
+    # font it selects, not the document code page.
     "native_dbcs_font_name": (
-        b"{\\rtf1{\\fonttbl{\\f1\\fcharset128 " + "本;}}".encode("cp932") + b"Body}",
+        b"{\\rtf1{\\fonttbl{\\f0 Arial;}{\\f1\\fcharset128 "
+        + "本;}}{\\header\\f1 本}".encode("cp932")
+        + b"Body}",
         "Body",
+    ),
+    # A raw double-byte \u fallback (\uc2: ソ is 0x83 0x5c) is dropped whole.
+    "native_dbcs_unicode_fallback": (
+        b"{\\rtf1\\ansicpg932\\uc2\\u12477 " + "ソ".encode("cp932") + b"Body}",
+        "ソBody",
     ),
     "ansicpg1251": (
         rb"{\rtf1\ansi\ansicpg1251\'cf\'f0\'e8\'e2\'e5\'f2}",
