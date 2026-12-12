@@ -716,7 +716,9 @@ class OMMLParser:
                         val = child2.attrib.get(qn("m:val"), "on")
                         hidden = val.strip().lower() in ("0", "off", "false")
             if child.tag == qn("m:e"):
-                content = self.parse(child)
+                # Not parse(): the base is escaped with the rest of the
+                # equation, so a backslash before the phantom still counts.
+                content = self._parse_element(child)
         return f"\\phantom{{{content}}}" if hidden else content
 
     def parse_rad(self, root: Element) -> str:
