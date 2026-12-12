@@ -181,29 +181,14 @@ async def test_get_edges_batch_omits_missing_edges():
 
 
 @pytest.mark.asyncio
-async def test_get_edges_batch_returns_existing_edge_with_defaults():
+async def test_get_edges_batch_returns_existing_edges_with_defaults():
+    """The whole batch arrives as one record, one row per (src, tgt) pair."""
     stored_properties = {"weight": 2.0, "description": "A to B"}
-    storage, _ = _make_storage([{"rows": [["A", "B", [stored_properties]]]}])
-
-    assert await storage.get_edges_batch([{"src": "A", "tgt": "B"}]) == {
-        ("A", "B"): {
-            "weight": 2.0,
-            "source_id": None,
-            "description": "A to B",
-            "keywords": None,
-        }
-    }
-    assert stored_properties == {"weight": 2.0, "description": "A to B"}
-
-
-@pytest.mark.asyncio
-async def test_get_edges_batch_reads_a_whole_batch_from_one_record():
-    """The batch arrives as a single record, one row per (src, tgt) pair."""
     storage, calls = _make_storage(
         [
             {
                 "rows": [
-                    ["A", "B", [{"weight": 2.0, "description": "A to B"}]],
+                    ["A", "B", [stored_properties]],
                     ["C", "D", [{"description": "C to D", "keywords": "k"}]],
                 ]
             }
@@ -226,6 +211,7 @@ async def test_get_edges_batch_reads_a_whole_batch_from_one_record():
             "keywords": "k",
         },
     }
+    assert stored_properties == {"weight": 2.0, "description": "A to B"}
 
     query, _ = calls[0]
     assert "collect(properties(r)) AS edges" in query
