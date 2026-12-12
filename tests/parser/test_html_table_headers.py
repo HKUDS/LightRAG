@@ -130,6 +130,36 @@ _OMITTED_INNER = (
             id="nested-tbody-does-not-imply-the-outer-thead-end",
         ),
         pytest.param(
+            # A header whose only text sits in an inert <template> renders
+            # nothing, so it is not a header.
+            "<table><thead><template><tr><td>Ghost</td></tr></template></thead>"
+            "<tbody><tr><td>1</td></tr></tbody></table>",
+            None,
+            id="template-only-header-is-not-visible-text",
+        ),
+        pytest.param(
+            # <script> content is code, not rendered text.
+            "<table><thead><script>var x = 1</script></thead>"
+            "<tbody><tr><td>1</td></tr></tbody></table>",
+            None,
+            id="script-only-header-is-not-visible-text",
+        ),
+        pytest.param(
+            # <style> content is CSS, not rendered text.
+            "<table><thead><style>.a{color:red}</style></thead>"
+            "<tbody><tr><td>1</td></tr></tbody></table>",
+            None,
+            id="style-only-header-is-not-visible-text",
+        ),
+        pytest.param(
+            # Depth, not a flag: text after the inner </template> is still
+            # inside the outer one, so it is still inert.
+            "<table><thead><template><template>Inner</template>Ghost</template>"
+            "</thead><tbody><tr><td>1</td></tr></tbody></table>",
+            None,
+            id="nested-template-header-is-not-visible-text",
+        ),
+        pytest.param(
             # Template contents are inert: neither tag in it ends the header.
             f"<table>{_TEMPLATE_HEAD}<tbody><tr><td>1</td></tr></tbody></table>",
             _TEMPLATE_HEAD,
