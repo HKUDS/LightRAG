@@ -291,7 +291,7 @@ def _docx_table_grid_rows(tbl, budget) -> Iterator[list[str]]:
 
 
 def _extract_pptx(file_bytes: bytes) -> str:
-    """Extract PPTX text and tables, including nested groups, in shape order (synchronous).
+    """Extract slide text, including tables and stored chart titles, in shape order.
 
     A table yields one line per row that has text, its cells joined by tabs
     and escaped by :func:`_escape_table_cell`. A merged cell keeps its text in
@@ -300,6 +300,9 @@ def _extract_pptx(file_bytes: bytes) -> str:
     hides it) is left out. Unlike the DOCX extractor, a vertically merged cell
     is not repeated on the rows it spans: the output would then grow with the
     row count rather than with the XML, and no budget bounds it here.
+
+    Read a chart title from its rich text or cached cell value. Do not open
+    the source workbook or infer a title from the series data.
     """
     from pptx import Presentation  # type: ignore
     from pptx.shapes.group import GroupShape
@@ -324,6 +327,18 @@ def _extract_pptx(file_bytes: bytes) -> str:
                     ]
                     if any(cell for cell in row_text):
                         yield "\t".join(row_text) + "\n"
+            elif shape.has_chart:
+                chart = shape.chart
+                if chart.has_title:
+                    title = chart.chart_title
+                    if title.has_text_frame:
+                        text = title.text_frame.text
+                    else:
+                        text = title.element.xpath(
+                            "string(c:tx/c:strRef/c:strCache/c:pt/c:v)"
+                        )
+                    if text:
+                        yield text.replace("\v", "\n") + "\n"
             elif hasattr(shape, "text"):
                 # python-pptx reads a soft break (Shift+Enter) as "\v", which
                 # the pipeline's sanitizer deletes, gluing the words together.

@@ -14,6 +14,8 @@ from docx.oxml.shared import OxmlElement
 from docx.oxml.ns import qn
 from openpyxl import Workbook
 from pptx import Presentation
+from pptx.chart.data import CategoryChartData
+from pptx.enum.chart import XL_CHART_TYPE
 from pptx.enum.shapes import MSO_CONNECTOR
 from pptx.util import Inches
 
@@ -459,7 +461,7 @@ def test_extract_text_pptx_preserves_grouped_text_and_order(group_depth):
 
 
 @pytest.mark.offline
-def test_extract_text_pptx_extracts_tables():
+def test_extract_text_pptx_reads_tables_and_chart_titles_in_shape_order():
     presentation = Presentation()
     slide = presentation.slides.add_slide(presentation.slide_layouts[6])
     slide.shapes.add_textbox(0, 0, Inches(2), Inches(1)).text = "Heading"
@@ -482,6 +484,26 @@ def test_extract_text_pptx_extracts_tables():
     ).table
     empty_table.cell(0, 0).text = ""
 
+    chart_data = CategoryChartData()
+    chart_data.categories = ["Q1"]
+    chart_data.add_series("Units", [12])
+
+    def add_chart():
+        return slide.shapes.add_chart(
+            XL_CHART_TYPE.COLUMN_CLUSTERED, 0, 0, Inches(2), Inches(1), chart_data
+        ).chart
+
+    add_chart()  # A chart without a title contributes no line.
+    add_chart().chart_title.text_frame.text = "Units sold\vQuarterly"
+    linked = add_chart().chart_title
+    linked.element.append(
+        parse_xml(
+            '<c:tx xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+            "<c:strRef><c:f>Sheet1!$B$1</c:f><c:strCache>"
+            '<c:ptCount val="1"/><c:pt idx="0"><c:v>Projected units</c:v></c:pt>'
+            "</c:strCache></c:strRef></c:tx>"
+        )
+    )
     slide.shapes.add_textbox(0, Inches(4), Inches(2), Inches(1)).text = "Footer"
     file_bytes = BytesIO()
     presentation.save(file_bytes)
@@ -490,7 +512,7 @@ def test_extract_text_pptx_extracts_tables():
         "Heading\n"
         "Metric\t\tNotes\n"
         "Latency\t12&emsp;&emsp;ms\tp95<br>p99<br>tail\\\\ref\n"
-        "Footer\n"
+        "Units sold\nQuarterly\nProjected units\nFooter\n"
     )
 
 
