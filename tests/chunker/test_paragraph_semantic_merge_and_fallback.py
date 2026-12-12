@@ -673,15 +673,12 @@ def test_is_heading_only_detection():
 
 @pytest.mark.offline
 @pytest.mark.parametrize(
-    ("heading", "parents", "should_glue"),
-    [
-        ("2.4", [], True),
-        ("2.4", ["2.4"], True),
-        ("2.4", ["References"], False),
-        ("2.4 [part 2]", ["2.4 [part 2]"], True),
-    ],
+    ("heading", "parents"),
+    # A recorded path is compared verbatim: a heading that literally ends in
+    # "[part 2]" is not stripped like a generated split suffix.
+    [("2.4", []), ("2.4 [part 2]", ["2.4 [part 2]"])],
 )
-def test_heading_only_glues_forward_into_deeper_child(heading, parents, should_glue):
+def test_heading_only_glues_forward_into_deeper_child(heading, parents):
     # `## 2.4` (heading-only) must bond with its deeper child `### 2.4.1`,
     # NOT get appended to the previous same-level block `## 2.3`.
     tokenizer = _make_tokenizer()
@@ -693,16 +690,10 @@ def test_heading_only_glues_forward_into_deeper_child(heading, parents, should_g
         ),
     ]
 
-    # Filtering a heading can leave its child next to an unrelated section.
     blocks[2]["parent_headings"] = parents
     out = _glue_heading_only_blocks(
         blocks, tokenizer=tokenizer, target_max=10000, target_ideal=7500
     )
-
-    if not should_glue:
-        assert [b["heading"] for b in out] == ["2.3", heading, "2.4.1"]
-        assert out[2]["parent_headings"] == parents
-        return
 
     assert len(out) == 2
     # 2.3 stays untouched — the lone heading was NOT glued onto its tail.
@@ -714,6 +705,55 @@ def test_heading_only_glues_forward_into_deeper_child(heading, parents, should_g
     assert out[1]["level"] == 2
     assert f"## {heading}" in out[1]["content"]
     assert "### 2.4.1" in out[1]["content"]
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("child_parents", "should_glue"), [([], True), (["Other"], False)]
+)
+def test_heading_only_glue_through_chunker_with_anchor_split_child(
+    tmp_path, child_parents, should_glue
+):
+    # A sidecar without parent_headings: AnchorSplit gives the child's later
+    # fragments the partial path ["Child"], which must not stop the glued
+    # `## Parent` + `### Child` headings from bonding with the child's body.
+    # A recorded path naming another section still vetoes the glue.
+    rows = [
+        ("Peer", 2, "## Peer\nshort", []),
+        ("Parent", 2, "## Parent", []),
+        ("Child", 3, "### Child\n" + "x" * 75 + "\n\n" + "y" * 75, child_parents),
+    ]
+    blocks_path = tmp_path / "doc.blocks.jsonl"
+    blocks_path.write_text(
+        "\n".join(
+            json.dumps(
+                {
+                    "type": "content",
+                    "blockid": heading,
+                    "heading": heading,
+                    "level": level,
+                    "parent_headings": parents,
+                    "content": content,
+                }
+            )
+            for heading, level, content, parents in rows
+        ),
+        encoding="utf-8",
+    )
+
+    chunks = chunking_by_paragraph_semantic(
+        _make_tokenizer(),
+        "",
+        100,
+        blocks_path=str(blocks_path),
+        chunk_overlap_token_size=0,
+    )
+
+    glued = "## Parent\n\n### Child\n\n" + "x" * 75
+    if should_glue:
+        assert [c["content"] for c in chunks][:2] == ["## Peer\nshort", glued]
+    else:
+        assert all(glued not in c["content"] for c in chunks)
 
 
 @pytest.mark.offline
