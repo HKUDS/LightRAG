@@ -1075,6 +1075,7 @@ LightRAG 使用 4 种类型的存储用于不同目的：
 | `MilvusVectorDBStorage` | `MILVUS_URI`、`MILVUS_DB_NAME` |
 | `QdrantVectorDBStorage` | `QDRANT_URL`（`QDRANT_API_KEY` 可选） |
 | `MemgraphStorage` | `MEMGRAPH_URI` |
+| `HydraDBGraphStorage`（实验性） | `HYDRADB_URL`（`HYDRADB_AUTH_TOKEN`、`HYDRADB_NAMESPACE`、`HYDRADB_GRAPH_ID`、`HYDRADB_CELL_ID` 可选；参见 [design/HydraDBGraphStorage.md](./design/HydraDBGraphStorage.md)） |
 | `OpenSearchKVStorage` / `OpenSearchVectorDBStorage` / `OpenSearchGraphStorage` / `OpenSearchDocStatusStorage` | `OPENSEARCH_HOSTS` |
 
 PostgreSQL 存储默认在启动时建表并执行迁移，因此所配置的数据库角色需要 DDL 权限。如果表结构由管理员预先创建、运行时角色只有 `SELECT`、`INSERT`、`UPDATE`、`DELETE` 权限，请设置 `POSTGRES_AUTO_MIGRATE=false`（`PGGraphStorage` 不支持该模式）；初始化、版本升级和启动拒绝的处理见 [PostgreSQLNoDDL.md](./PostgreSQLNoDDL.md)。
