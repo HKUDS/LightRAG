@@ -404,22 +404,100 @@ def unwrap_html_table(payload: str) -> str:
     sometimes emits, returning the outermost ``<table…>…</table>`` span. Keeps
     a single clean ``<table>`` so the writer does not nest tables and the
     non-greedy ``TABLE_TAG_RE`` is not truncated at an inner ``</table>``.
-    Falls back to the stripped payload when no ``<table>`` element exists."""
+    Falls back to the stripped payload when no ``<table>`` element exists.
+
+    Bounds come from the HTML tokenizer, so a ``<table`` inside an HTML
+    comment, a CDATA section, a ``<template>``, an attribute value or script
+    text is never a boundary. When the tokenizer finds no complete table
+    (an unterminated ``<!--`` swallowing the ``</table>``, or ``a<b <table>``
+    reading ``<table`` as an attribute of ``<b``), the bounds fall back to a
+    character search, so such input slices exactly as before tokenizing.
+    Accepted residue: that fallback still takes a ``<table`` / ``</table>``
+    inside a comment as a boundary."""
     stripped = (payload or "").strip()
-    lower = stripped.translate(_ASCII_LOWER)
-    start = _find_table_open(lower)
-    if start < 0:
+    bounds = _table_bounds(stripped)
+    if bounds is None:
         return stripped
-    close = lower.rfind("</table>")
-    if close < start:
-        return stripped
-    return stripped[start : close + len("</table>")]
+    start, _, end = bounds
+    return stripped[start:end]
 
 
-def _find_table_open(lower: str) -> int:
-    """First index of a real ``<table`` start tag (not e.g. ``<tablefoo``).
-    Returns -1 when none is present."""
-    return find_html_tag(lower, "table")
+class _TableTagParser(HTMLParser):
+    """The first ``<table`` start and the last ``</table>`` end of a payload.
+
+    Tokenizing tells a tag from the same characters inside a comment, an
+    attribute value or script text. As in ``_TopLevelTheadFinder``, the
+    contents of a ``<template>`` are inert, so no tag inside one counts.
+    """
+
+    # As in ``_TopLevelTheadFinder``: HTMLParser's raw-text list omits the
+    # RCDATA elements, so a literal ``<!--`` inside them would open a comment.
+    CDATA_CONTENT_ELEMENTS = HTMLParser.CDATA_CONTENT_ELEMENTS + _RCDATA_ELEMENTS
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self._template_depth = 0
+        # ``getpos()`` of the tags, converted once after parsing.
+        self.first_start: tuple[int, int] | None = None
+        self.last_end: tuple[int, int] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "template":
+            self._template_depth += 1
+        elif tag == "table" and not self._template_depth and self.first_start is None:
+            self.first_start = self.getpos()
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        # A self-closing table has no content; as a slice start it is still
+        # the tag a character search would have found. A self-closing
+        # ``<template/>`` opens nothing.
+        if tag != "template":
+            self.handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "template":
+            self._template_depth = max(0, self._template_depth - 1)
+        elif tag == "table" and not self._template_depth:
+            self.last_end = self.getpos()
+
+
+def _table_bounds(text: str) -> tuple[int, int, int] | None:
+    """``(start, close_start, end)`` of the outermost table in ``text``.
+
+    ``start`` is the ``<`` of the first ``<table`` start tag, ``close_start``
+    the ``<`` of the last ``</table>`` end tag, and ``end`` the index just past
+    that tag's ``>``. When the tokenizer sees no complete table, the result of
+    :func:`_search_table_bounds` instead. ``None`` when either tag is missing
+    or they are out of order.
+    """
+    parser = _TableTagParser()
+    try:
+        parser.feed(text)
+        parser.close()
+    except Exception as exc:  # pragma: no cover - HTMLParser is forgiving.
+        logger.debug("[html_table] failed to scan table HTML for bounds: %s", exc)
+        return _search_table_bounds(text)
+    if parser.first_start is None or parser.last_end is None:
+        return _search_table_bounds(text)
+    start = _pos_to_index(text, parser.first_start)
+    close_start = _pos_to_index(text, parser.last_end)
+    if close_start < start:
+        return None
+    close_end = text.find(">", close_start)
+    if close_end < 0:
+        return None
+    return start, close_start, close_end + 1
+
+
+def _search_table_bounds(text: str) -> tuple[int, int, int] | None:
+    """:func:`_table_bounds` by character search: the first ``<table`` start
+    tag and the last literal ``</table>``, comments and all."""
+    lower = text.translate(_ASCII_LOWER)
+    start = find_html_tag(lower, "table")
+    close_start = lower.rfind("</table>")
+    if start < 0 or close_start < start:
+        return None
+    return start, close_start, close_start + len("</table>")
 
 
 def find_html_tag(lower: str, tag: str) -> int:
@@ -454,10 +532,10 @@ def html_table_inner_body(html: str) -> str:
     if not starts_with_html_tag(lower, "table"):
         return stripped
     open_end = _open_tag_end(stripped)
-    close_start = lower.rfind("</table>")
-    if open_end < 0 or close_start <= open_end:
+    bounds = _table_bounds(stripped)
+    if open_end < 0 or bounds is None or bounds[1] <= open_end:
         return stripped
-    return stripped[open_end + 1 : close_start].strip()
+    return stripped[open_end + 1 : bounds[1]].strip()
 
 
 def _open_tag_end(html: str) -> int:
