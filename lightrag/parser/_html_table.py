@@ -420,19 +420,19 @@ class _TableTagParser(HTMLParser):
     """The first ``<table`` start and the last ``</table>`` end of a payload.
 
     Tokenizing tells a tag from the same characters inside a comment, an
-    attribute value or script text, and gives each event's position.
+    attribute value or script text. Positions stay as ``getpos()`` tuples and
+    are converted once, after parsing: converting every end tag would rescan
+    the text from its start for each table.
     """
 
-    def __init__(self, text: str) -> None:
+    def __init__(self) -> None:
         super().__init__(convert_charrefs=False)
-        self._text = text
-        self.first_start: int | None = None
-        self.last_end: int | None = None
+        self.first_start: tuple[int, int] | None = None
+        self.last_end: tuple[int, int] | None = None
 
     def handle_starttag(self, tag: str, attrs) -> None:
         if tag == "table" and self.first_start is None:
-            line, offset = self.getpos()
-            self.first_start = _position_to_index(self._text, line, offset)
+            self.first_start = self.getpos()
 
     def handle_startendtag(self, tag: str, attrs) -> None:
         # A self-closing table has no content; as a slice start it is still
@@ -441,8 +441,7 @@ class _TableTagParser(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         if tag == "table":
-            line, offset = self.getpos()
-            self.last_end = _position_to_index(self._text, line, offset)
+            self.last_end = self.getpos()
 
 
 def _table_bounds(text: str) -> tuple[int, int, int] | None:
@@ -453,17 +452,19 @@ def _table_bounds(text: str) -> tuple[int, int, int] | None:
     that tag's ``>``. ``None`` when either tag is missing or they are out of
     order.
     """
-    parser = _TableTagParser(text)
+    parser = _TableTagParser()
     parser.feed(text)
     parser.close()
     if parser.first_start is None or parser.last_end is None:
         return None
-    if parser.last_end < parser.first_start:
+    start = _position_to_index(text, *parser.first_start)
+    close_start = _position_to_index(text, *parser.last_end)
+    if close_start < start:
         return None
-    close_end = text.find(">", parser.last_end)
+    close_end = text.find(">", close_start)
     if close_end < 0:
         return None
-    return parser.first_start, parser.last_end, close_end + 1
+    return start, close_start, close_end + 1
 
 
 def _position_to_index(text: str, line: int, offset: int) -> int:
