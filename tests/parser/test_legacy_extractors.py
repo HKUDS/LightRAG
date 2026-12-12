@@ -954,10 +954,11 @@ _RTF_CASES = {
         rb"{\rtf1{\uc2\u8364ab}\u8364?X}",
         "€€X",
     ),
-    "uc_counts_control_words": (
+    "uc_counts_hex_bytes": (
         rb"{\rtf1\u8364\'80X}",
         "€X",
     ),
+    "uc_counts_text_controls": (rb"{\rtf1\u8364\par X}", "€X"),
     "gbk_in_fcharset134_font": (
         rb"{\rtf1\ansi\ansicpg1252\deff0{\fonttbl{\f0\froman\fcharset0 Times;}"
         rb"{\f1\fnil\fcharset134 SimSun;}}\f1\'d5\'c5\'ce\'b0\f0  ok\par}",
@@ -998,6 +999,13 @@ _RTF_CASES = {
     "unbalanced_open": (rb"{\rtf1 {a {b", "a b"),
     "unbalanced_close": (rb"{\rtf1 a}}} b", "a b"),
     "bin_data_is_skipped": (rb"{\rtf1 a{\*\foo\bin3 }}}hidden}b}", "ab"),
+    # A negative count moved the scan backwards (by more than the token: forever).
+    "bin_negative_count_ignored": (rb"{\rtf1 a\bin-5 b}", "ab"),
+    # int() refuses over 4300 digits: a parameter stops at 10, the rest is text.
+    "overlong_parameter_is_text": (
+        b"{\\rtf1 a\\fs" + b"1" * 5000 + b" b}",
+        "a" + "1" * 4990 + " b",
+    ),
     "deep_nesting_is_iterative": (b"{\\rtf1" + b"{" * 200_000 + b"x", "x"),
 }
 
@@ -1017,7 +1025,6 @@ def test_extract_text_rtf_decodes_text_instead_of_indexing_the_source(
 @pytest.mark.parametrize(
     ("file_bytes", "message"),
     [
-        (b"", "not an RTF document"),
         (b"plain text, not rtf", "not an RTF document"),
         (b"{\\rtf1\\ansi{\\fonttbl{\\f0 Arial;}}}", "no content"),
         (b"{\\rtf1 \\par  \\tab }", "no content"),

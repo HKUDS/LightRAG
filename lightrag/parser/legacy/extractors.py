@@ -447,8 +447,10 @@ def _extract_xlsx(file_bytes: bytes) -> str:
     return "\n".join(content_parts)
 
 
+# A parameter is at most 10 digits (spec: 16- or 32-bit); longer runs are text.
 _RTF_TOKEN = re.compile(
-    r"\\([a-zA-Z]+)(-?\d+)? ?|\\'([0-9a-fA-F]{2})|\\([^a-zA-Z])|([{}])|([^\\{}]+)", re.S
+    r"\\([a-zA-Z]+)(-?\d{1,10})? ?|\\'([0-9a-fA-F]{2})|\\([^a-zA-Z])|([{}])|([^\\{}]+)",
+    re.S,
 )
 # Destinations that are not body text. A group opened with ``\*`` is skipped too
 # (RTF spec: a reader skips ignorable destinations it does not know). Headers and
@@ -546,10 +548,10 @@ def _extract_rtf(file_bytes: bytes) -> str:
                 font_cs[defining] = int(num or 0)
         if was_fresh and (symbol == "*" or word in _RTF_SKIPPED_DESTINATIONS):
             dest = dest or (symbol or word)
-        if (
-            word == "bin"
-        ):  # binary data may hold braces: skip it, even in a skipped group
-            pos += int(num or 0)
+        # Binary data may hold braces: skip it, even in a skipped group. A
+        # negative count must not move the scan backwards (endless loop).
+        if word == "bin":
+            pos += max(int(num or 0), 0)
         if dest:
             continue
         if text is not None:
@@ -572,6 +574,8 @@ def _extract_rtf(file_bytes: bytes) -> str:
             n = int(num) if num else None
             if skip:
                 skip -= 1
+                if word in _RTF_TEXT_CONTROLS:
+                    continue  # a text control is a fallback character too
             if word == "u" and n is not None:
                 flush()
                 out.append(chr((n + 0x10000) % 0x10000))
