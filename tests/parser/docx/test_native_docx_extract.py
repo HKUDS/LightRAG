@@ -182,10 +182,11 @@ def test_paragraph_drops_comment_markers_but_keeps_surrounding_text() -> None:
 
 
 # Run elements the run walkers must read: a carriage return, an absolute
-# position tab and a non-breaking hyphen each stand for a character, and a
-# phonetic guide (ruby, such as furigana) holds a word, read in place without
-# the reading printed above it. Each one used to vanish and join the text
-# around it ("line oneline two", "ReportPage 1", "COVID19", "私はへ").
+# position tab, a non-breaking hyphen and a symbol (w:sym, what Word's Insert
+# Symbol writes) each stand for a character, and a phonetic guide (ruby, such
+# as furigana) holds a word, read in place without the reading printed above
+# it. Each one used to vanish and join the text around it ("line oneline two",
+# "ReportPage 1", "COVID19", "p0.05", "私はへ").
 _CHARACTER_RUN_ELEMENTS = [
     pytest.param(
         "<w:t>line one</w:t><w:cr/><w:t>line two</w:t>", "line one\nline two", id="cr"
@@ -200,6 +201,32 @@ _CHARACTER_RUN_ELEMENTS = [
         "<w:t>COVID</w:t><w:noBreakHyphen/><w:t>19</w:t>",
         "COVID-19",
         id="noBreakHyphen",
+    ),
+    # A Symbol-font w:sym carries the font's own code, F000 + its byte.
+    pytest.param(
+        '<w:t>p</w:t><w:sym w:font="Symbol" w:char="F0A3"/><w:t>0.05</w:t>',
+        "p≤0.05",
+        id="sym-symbol-font",
+    ),
+    pytest.param(
+        '<w:t>5</w:t><w:sym w:font="Symbol" w:char="F0B1"/><w:t>0.2 </w:t>'
+        '<w:sym w:font="Symbol" w:char="F06D"/><w:t>m</w:t>',
+        "5±0.2 μm",
+        id="sym-symbol-font-greek",
+    ),
+    # The byte alone, without the F000 offset, names the same character.
+    pytest.param(
+        '<w:t>A</w:t><w:sym w:font="Symbol" w:char="00B1"/><w:t>B</w:t>',
+        "A±B",
+        id="sym-symbol-font-unshifted",
+    ),
+    # Other symbol fonts have their own code pages; Wingdings F0FC and 00FC are
+    # both its check mark, not U+00FC. Their characters stay out.
+    pytest.param(
+        '<w:t>done </w:t><w:sym w:font="Wingdings" w:char="F0FC"/>'
+        '<w:sym w:font="Wingdings" w:char="00FC"/>',
+        "done ",
+        id="sym-other-font",
     ),
     pytest.param(
         "<w:t>私は</w:t><w:ruby><w:rubyPr/>"

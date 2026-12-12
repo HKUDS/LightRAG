@@ -11,7 +11,7 @@ from docx.oxml.ns import qn
 from typing import List
 
 from .content_controls import is_hidden_inline_control, iter_blocks, iter_cells
-from .ooxml import is_on
+from .ooxml import is_on, sym_text
 from .zip_budget import DocxTableExpansionBudget
 from .drawing_image_extractor import (
     DrawingExtractionContext,
@@ -82,6 +82,9 @@ def extract_text_from_run_table(
         elif tag == "noBreakHyphen":
             # Non-breaking hyphen, written as a plain hyphen like the body walker.
             text += "-"
+        elif tag == "sym":
+            # A character from Insert Symbol, read like the body walker.
+            text += sym_text(child)
         elif tag == "drawing":
             text += extract_drawing_placeholder_from_element(
                 child,

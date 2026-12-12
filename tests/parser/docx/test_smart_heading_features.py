@@ -370,7 +370,8 @@ def test_first_line_size_restat_for_softbreak(tmp_path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# run elements that stand for a character (w:cr, w:ptab, w:noBreakHyphen)
+# run elements that stand for a character (w:cr, w:ptab, w:noBreakHyphen,
+# w:sym)
 # ---------------------------------------------------------------------------
 
 _W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -392,6 +393,9 @@ def _xml_para(body: str):
         '<w:br w:type="page"/>',
         "<w:cr/>",
         "<w:noBreakHyphen/>",
+        '<w:sym w:font="Symbol" w:char="F0B1"/>',
+        '<w:sym w:font="Symbol" w:char="00B1"/>',
+        '<w:sym w:font="Wingdings" w:char="00FC"/>',
     ],
 )
 def test_run_text_matches_body_extractor(child_xml) -> None:

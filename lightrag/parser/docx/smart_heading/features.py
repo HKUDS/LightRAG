@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from lightrag.parser.docx.content_controls import is_hidden_inline_control
-from lightrag.parser.docx.ooxml import is_on
+from lightrag.parser.docx.ooxml import is_on, sym_text
 from lightrag.utils import logger
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -413,7 +413,8 @@ def _run_visible_text(run) -> str:
     """Visible text of one run, read the way the body extractor reads it.
 
     ``w:t`` contents; ``w:tab`` / ``w:ptab`` as ``"\\t"``; a soft ``w:br`` or a
-    ``w:cr`` as ``"\\n"``; ``w:noBreakHyphen`` as ``"-"``. These must stay the
+    ``w:cr`` as ``"\\n"``; ``w:noBreakHyphen`` as ``"-"``; ``w:sym`` as
+    :func:`~lightrag.parser.docx.ooxml.sym_text` reads it. These must stay the
     characters ``parse_document.extract_text_from_run`` emits for the same
     elements: the soft-break heading split partitions THAT text at its first
     ``"\\n"``, and :func:`first_line_size_half_points` must clip these runs at
@@ -438,6 +439,8 @@ def _run_visible_text(run) -> str:
             parts.append("\t")
         elif tag == _w("noBreakHyphen"):
             parts.append("-")
+        elif tag == _w("sym"):
+            parts.append(sym_text(child))
     return "".join(parts)
 
 
@@ -535,7 +538,7 @@ def _visible_first_line(para_element) -> tuple[bool, str]:
       the reading of a phonetic guide (``_RUBY_READING``).
     - a drawing / picture / OLE object / OMML equation reached before the first
       visible character sets the flag (see :func:`leading_pad_em`);
-    - ``w:t`` text, ``w:tab`` / ``w:ptab`` and ``w:noBreakHyphen`` build the
+    - ``w:t`` text, ``w:tab`` / ``w:ptab``, ``w:noBreakHyphen`` and ``w:sym`` build the
       line; a soft ``w:br`` or a ``w:cr`` ends it (page / column breaks are
       invisible and ignored). Each maps to the character
       :func:`_run_visible_text` gives it.
@@ -572,6 +575,9 @@ def _visible_first_line(para_element) -> tuple[bool, str]:
             return
         if tag == _w("noBreakHyphen"):
             parts.append("-")
+            return
+        if tag == _w("sym"):
+            parts.append(sym_text(node))
             return
         if tag in (_w("br"), _w("cr")):
             # Only a soft (text-wrapping) break ends the line; page / column
@@ -805,8 +811,10 @@ def extract_paragraph_physical_features(
                     else:
                         has_nonleading_page_break_run = True
                 elif (
-                    child.tag == _w("t") and (child.text or "").strip()
-                ) or child.tag == _w("noBreakHyphen"):
+                    (child.tag == _w("t") and (child.text or "").strip())
+                    or child.tag == _w("noBreakHyphen")
+                    or (child.tag == _w("sym") and sym_text(child).strip())
+                ):
                     text_seen = True
             if text.strip():
                 text_seen = True
