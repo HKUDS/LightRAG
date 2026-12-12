@@ -435,27 +435,47 @@ def _find_table_open(lower: str) -> int:
         idx = span[1]
 
 
-_COMMENT_OPEN = "<!--"
-_COMMENT_CLOSE = "-->"
+class _CommentSpanParser(HTMLParser):
+    """Record the ``<!-- … -->`` spans of a payload by tokenizing it.
+
+    A string search for ``<!--`` also matches one inside a quoted attribute
+    value (``<table data-note="<!--">``), where it starts no comment; the
+    tokenizer tells the two apart. An unterminated comment still runs to the
+    end, because the parser hands its remaining content to ``handle_comment``
+    on close.
+    """
+
+    def __init__(self, text: str) -> None:
+        super().__init__(convert_charrefs=False)
+        self._text = text
+        self.spans: list[tuple[int, int]] = []
+
+    def handle_comment(self, data: str) -> None:
+        line, offset = self.getpos()
+        start = _position_to_index(self._text, line, offset)
+        end = start + len("<!--") + len(data) + len("-->")
+        self.spans.append((start, min(end, len(self._text))))
 
 
-def _html_comment_spans(lower: str) -> list[tuple[int, int]]:
-    """Half-open ``[start, end)`` spans of ``<!-- … -->`` in ``lower``.
+def _html_comment_spans(text: str) -> list[tuple[int, int]]:
+    """Half-open ``[start, end)`` spans of the HTML comments in ``text``."""
+    parser = _CommentSpanParser(text)
+    parser.feed(text)
+    parser.close()
+    return parser.spans
 
-    An unterminated comment runs to the end, as an HTML parser reads it."""
-    spans: list[tuple[int, int]] = []
+
+def _position_to_index(text: str, line: int, offset: int) -> int:
+    """Index in ``text`` of an ``HTMLParser.getpos()`` position."""
+    if line <= 1:
+        return min(offset, len(text))
     idx = 0
-    while True:
-        start = lower.find(_COMMENT_OPEN, idx)
-        if start < 0:
-            return spans
-        close = lower.find(_COMMENT_CLOSE, start + len(_COMMENT_OPEN))
-        if close < 0:
-            spans.append((start, len(lower)))
-            return spans
-        end = close + len(_COMMENT_CLOSE)
-        spans.append((start, end))
-        idx = end
+    for _ in range(line - 1):
+        newline = text.find("\n", idx)
+        if newline < 0:
+            return len(text)
+        idx = newline + 1
+    return min(idx + offset, len(text))
 
 
 def _comment_at(spans: list[tuple[int, int]], idx: int) -> tuple[int, int] | None:
