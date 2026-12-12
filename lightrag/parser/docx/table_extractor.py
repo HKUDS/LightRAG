@@ -257,6 +257,19 @@ def _grid_before(tr) -> int:
     return _grid_count(tr_pr.find(qn("w:gridBefore")) if tr_pr is not None else None, 0)
 
 
+def _grid_span(tc) -> int:
+    """Return how many grid columns a ``w:tc`` covers (``w:gridSpan``)."""
+    tc_pr = tc.find(qn("w:tcPr"))
+    # A span below 1 would stall or rewind the walk along the row: count it as 1.
+    return _grid_count(tc_pr.find(qn("w:gridSpan")) if tc_pr is not None else None, 1)
+
+
+def _row_grid_width(tr) -> int:
+    """Return how many grid columns a ``w:tr``'s cells reach: its
+    ``w:gridBefore`` plus every cell's ``w:gridSpan``."""
+    return _grid_before(tr) + sum(_grid_span(tc) for tc, _hidden in iter_cells(tr))
+
+
 def _nested_table_lines(
     tbl,
     parent: Table,
@@ -339,6 +352,10 @@ class TableExtractor:
           broke the merge. It keeps its own paraIds
 
         Grid alignment:
+        - The table is as wide as its ``w:tblGrid``; cells past a narrower grid
+          are left out. A table without grid columns (no ``w:tblGrid``, or one
+          with no ``w:gridCol``) is as wide as its widest row: its
+          ``w:gridBefore`` plus its cells' ``w:gridSpan``, so no cell is left out
         - A row that starts late (``w:gridBefore``) leaves its first grid
           columns empty, so its cells stay under the columns they are drawn in
         - Rows and cells inside a content control or custom XML markup count
@@ -393,6 +410,15 @@ class TableExtractor:
         num_cols = 0
         if tbl_grid is not None:
             num_cols = len(tbl_grid.findall(qn("w:gridCol")))
+        if num_cols == 0:
+            # No grid columns to read (Apache POI writes no w:tblGrid, pandoc
+            # before 2.14 an empty one): take the widest row, so that no cell
+            # is left out. A w:gridAfter adds no column, as it holds no cell.
+            # A grid narrower than its rows is still taken as written.
+            num_cols = max(
+                (_row_grid_width(tr) for tr in iter_blocks(tbl, _ROW_TAGS)),
+                default=0,
+            )
 
         if num_cols == 0:
             return {
@@ -448,10 +474,7 @@ class TableExtractor:
                 tcPr = tc.find(qn("w:tcPr"))
 
                 # Check gridSpan (horizontal merge)
-                # A span below 1 would stall or rewind grid_col: count it as 1.
-                grid_span = _grid_count(
-                    tcPr.find(qn("w:gridSpan")) if tcPr is not None else None, 1
-                )
+                grid_span = _grid_span(tc)
 
                 # Check vMerge (vertical merge)
                 vmerge_elem = None
