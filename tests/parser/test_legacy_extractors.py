@@ -1005,6 +1005,12 @@ _RTF_CASES = {
         b"{\\rtf1\\ansicpg932\\uc2\\u12477 " + "ソ".encode("cp932") + b"Body}",
         "ソBody",
     ),
+    # An escaped lead byte with a raw trail byte: 亜 is 0x88 0x9f, and the
+    # 0x9f must not read as a lead byte that takes the closing brace.
+    "native_dbcs_escaped_lead": (
+        b"{\\rtf1\\ansicpg932{\\header \\'88\x9f}\\'88\x9f}",
+        "亜",
+    ),
     # The scan follows the code page of each run: 0xaa is the lead byte of 猏
     # (0xaa 0x5c) in GBK but a whole character in Shift-JIS, the font table's
     # code page before it and the \f1 run's after it.
@@ -1033,8 +1039,8 @@ _RTF_CASES = {
     # shptxt is read on lines of its own; shprslt (the same shape for other
     # readers) is not.
     "text_box_kept_once": (
-        rb"{\rtf1 Body{\shp{\*\shpinst{\sp{\sn fFilled}{\sv 0}}{\shptxt Box}}"
-        rb"{\shprslt{\pard Box\par}}}After}",
+        b"{\\rtf1 Body{\\shp{\\*\r\n\\shpinst{\\sp{\\sn fFilled}{\\sv 0}}{\\shptxt Box}}"
+        b"{\\shprslt{\\pard Box\\par}}}After}",
         "Body\nBox\nAfter",
     ),
     "field_result_kept": (

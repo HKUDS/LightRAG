@@ -567,6 +567,8 @@ class _RtfReader:
                     break  # the document ends where its root group closes
             elif text is not None:
                 self._take_text(text)
+                # A source line break between "\\*" and its word is no token.
+                naming = was_naming and not text.strip("\r\n")
             elif hexa is not None:
                 self._take_byte(int(hexa, 16))
             elif symbol == "*":
@@ -646,6 +648,8 @@ class _RtfReader:
         self.pending += raw
 
     def _take_byte(self, byte: int) -> None:
+        # An escaped lead byte may be followed by a raw trail byte.
+        self._mid_character(bytes((byte,)))
         if self.group.dest:
             return
         if self.skip:
