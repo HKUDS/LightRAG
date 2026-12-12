@@ -330,11 +330,61 @@ def _extract_pptx(file_bytes: bytes) -> str:
     return "".join(text for slide in prs.slides for text in iter_text(slide.shapes))
 
 
+def _xlsx_empty_cached_formula_cells(sheet) -> set[tuple[int, int]]:
+    """``(row, column)`` of the formula cells whose cached result is empty text.
+
+    Excel stores a formula that evaluates to ``""`` (``=IF(A1,"x","")``) as an
+    empty ``<v/>`` on a ``t="str"`` cell. openpyxl reads that as no value at
+    all, the same as a formula the producer never calculated (which writes an
+    empty ``<v/>`` too, but on an untyped cell), and only the sheet XML tells
+    the two apart. A row or cell without an ``r`` reference is numbered after
+    the one before it, as openpyxl numbers it, so the coordinates match
+    ``iter_rows()`` after ``reset_dimensions()``.
+
+    Costs one more pass over the sheet XML: call it only once a cell actually
+    needs the formula-text fallback.
+    """
+    from defusedxml.ElementTree import iterparse  # type: ignore
+    from openpyxl.utils.cell import coordinate_to_tuple
+
+    main = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    cells: set[tuple[int, int]] = set()
+    row_number = 0
+    source = sheet._get_source()
+    try:
+        for _, element in iterparse(source):
+            if element.tag != main + "row":
+                continue
+            row_ref = element.get("r")
+            row_number = int(float(row_ref)) if row_ref else row_number + 1
+            column = 0
+            for cell in element.findall(main + "c"):
+                cell_ref = cell.get("r")
+                if cell_ref:
+                    row, column = coordinate_to_tuple(cell_ref)
+                else:
+                    row, column = row_number, column + 1
+                value = cell.find(main + "v")
+                if (
+                    cell.get("t") == "str"
+                    and cell.find(main + "f") is not None
+                    and value is not None
+                    and not value.text
+                ):
+                    cells.add((row, column))
+            element.clear()
+    finally:
+        source.close()
+    return cells
+
+
 def _extract_xlsx(file_bytes: bytes) -> str:
     """Extract XLSX content in tab-delimited format with sheet separators.
 
     Formula cells are indexed by their cached calculated value when the workbook
-    carries one, falling back to the formula text when it does not. openpyxl
+    carries one, falling back to the formula text when it does not. A formula
+    whose cached result is empty text is an empty cell, not an uncalculated one
+    (see :func:`_xlsx_empty_cached_formula_cells`). openpyxl
     fixes ``data_only`` at load time, so the workbook is deliberately loaded
     twice -- ``data_only=True`` for values, ``data_only=False`` for formulas.
 
@@ -417,10 +467,15 @@ def _extract_xlsx(file_bytes: bytes) -> str:
             sheet_rows: list[tuple[str, int]] = []
             sheet_width = 0
             pending_empty_rows = 0
-            for value_row, formula_row in zip_longest(
-                sheet.iter_rows(values_only=True),
-                formula_sheet.iter_rows(values_only=True),
-                fillvalue=(),
+            # Read only once a cell needs the fallback: most sheets never do.
+            empty_cached: set[tuple[int, int]] | None = None
+            for row_number, (value_row, formula_row) in enumerate(
+                zip_longest(
+                    sheet.iter_rows(values_only=True),
+                    formula_sheet.iter_rows(values_only=True),
+                    fillvalue=(),
+                ),
+                start=1,
             ):
                 width = max(len(value_row), len(formula_row))
                 if width == 0:
@@ -432,9 +487,16 @@ def _extract_xlsx(file_bytes: bytes) -> str:
                 sheet_width = max(sheet_width, width)
                 row_parts = []
                 row_has_content = False
-                for cell_value, formula_value in zip_longest(value_row, formula_row):
+                for column, (cell_value, formula_value) in enumerate(
+                    zip_longest(value_row, formula_row), start=1
+                ):
                     if cell_value is None:
-                        cell_value = formula_fallback(formula_value)
+                        fallback = formula_fallback(formula_value)
+                        if fallback is not None:
+                            if empty_cached is None:
+                                empty_cached = _xlsx_empty_cached_formula_cells(sheet)
+                            if (row_number, column) not in empty_cached:
+                                cell_value = fallback
                     cell_text = escape_cell(cell_value)
                     row_parts.append(cell_text)
                     if cell_text:
