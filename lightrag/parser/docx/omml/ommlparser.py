@@ -625,6 +625,11 @@ class OMMLParser:
             8897: "\\bigvee",
             8898: "\\bigcap",
             8899: "\\bigcup",
+            10752: "\\bigodot",
+            10753: "\\bigoplus",
+            10754: "\\bigotimes",
+            10756: "\\biguplus",
+            10758: "\\bigsqcup",
         }
         char = 8747
         for child in root:
@@ -637,7 +642,9 @@ class OMMLParser:
                                 char = ord(val)
                             except TypeError:
                                 pass
-        text = character_map.get(char, character_map[8721])
+        # An operator without a command keeps its own glyph: falling back to
+        # \sum silently turned a direct sum or tensor product into a sum.
+        text = character_map.get(char) or f"\\mathop{{{chr(char)}}}"
         sub = ""
         sup = ""
         content = ""

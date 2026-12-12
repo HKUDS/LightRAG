@@ -360,3 +360,34 @@ def test_control_word_is_separated_from_a_following_letter(body, expected):
     # test_other_delimiters_are_unchanged has nothing after the delimiter.
     math = ET.fromstring(f"<m:oMath {MATH_NS}>{body}</m:oMath>")
     assert convert_omml_to_latex(math) == expected
+
+
+@pytest.mark.parametrize(
+    ("chr_val", "operator"),
+    [
+        # Word's large-operator gallery writes these as m:chr; each one used
+        # to fall back to \sum, turning a direct sum into a sum.
+        ("⨀", r"\bigodot"),
+        ("⨁", r"\bigoplus"),
+        ("⨂", r"\bigotimes"),
+        ("⨄", r"\biguplus"),
+        ("⨆", r"\bigsqcup"),
+        # An operator with no command keeps its own glyph.
+        ("∱", r"\mathop{∱}"),
+        # Without m:chr the operator is the integral.
+        (None, r"\int"),
+        ("∑", r"\sum"),
+        ("⋃", r"\bigcup"),
+    ],
+)
+@pytest.mark.offline
+def test_nary_operator_keeps_its_meaning(chr_val, operator):
+    # No existing test covers m:nary; the delimiter tests above build m:d.
+    pr = "" if chr_val is None else f"<m:naryPr>{_chr('chr', chr_val)}</m:naryPr>"
+    math = ET.fromstring(
+        f"<m:oMath {MATH_NS}><m:nary>{pr}"
+        "<m:sub><m:r><m:t>i=1</m:t></m:r></m:sub>"
+        "<m:sup><m:r><m:t>n</m:t></m:r></m:sup>"
+        "<m:e><m:r><m:t>x</m:t></m:r></m:e></m:nary></m:oMath>"
+    )
+    assert convert_omml_to_latex(math) == operator + "_{i=1}^{n}{x}"
