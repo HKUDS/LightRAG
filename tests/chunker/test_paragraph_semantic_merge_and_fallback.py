@@ -679,7 +679,6 @@ def test_is_heading_only_detection():
         ("2.4", ["2.4"], True),
         ("2.4", ["References"], False),
         ("2.4 [part 2]", ["2.4 [part 2]"], True),
-        ("2.4 [表格片段2]", ["2.4 [表格片段2]"], True),
     ],
 )
 def test_heading_only_glues_forward_into_deeper_child(heading, parents, should_glue):

@@ -214,7 +214,7 @@ The no-anchor fallback path guarantees the algorithm **does not discard content*
 
 **Rule**: when a block is heading-only (only a heading, no body of its own) and the immediately following block is **strictly deeper**, glue it **forward** into that deeper child block while preserving the shallower **parent-heading** identity; all other cases are left as-is for LevelMerge.
 
-If the next block has a nonempty `parent_headings` path, that path must start with the current heading’s full path. This prevents a filtered section from leaving its child attached to an unrelated heading. Blocks without a recorded path still use depth alone.
+If the next block has a nonempty `parent_headings` path, that path must start with the current heading's full path. This prevents a filtered section from leaving its child attached to an unrelated heading. Blocks without a recorded path still use depth alone.
 
 **Effect**: a parent heading like `## 2.4` (no body) is never sliced off as a lone chunk and then absorbed backward by LevelMerge into the previous peer chunk `## 2.3`, becoming separated from its actual child content `### 2.4.1` — the heading always travels with its child content, with no loss of heading-path levels.
 

@@ -1935,10 +1935,12 @@ def _glue_heading_only_blocks(
         ancestors = child.get("parent_headings")
         if not ancestors:
             return True
-        # A literal heading can itself end in "[part 2]". Try its exact path
-        # before accounting for suffixes added during splitting.
+        # Compare the heading verbatim, NOT via _is_descendant: a heading-only
+        # row is never split, so ``heading`` carries no generated "[part n]"
+        # suffix, and stripping one would break a heading that literally ends
+        # in "[part 2]".
         path = list(parent.get("parent_headings") or []) + [parent["heading"]]
-        return ancestors[: len(path)] == path or _is_descendant(parent, child)
+        return ancestors[: len(path)] == path
 
     cur = blocks[0]
     cur_glued = False
