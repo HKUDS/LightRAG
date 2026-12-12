@@ -4,9 +4,11 @@ import { readFileSync } from 'fs'
 import { join } from 'path'
 import type { ComponentType } from 'react'
 import { act, cleanup } from '@testing-library/react'
+import type { Window as HappyDomWindow } from 'happy-dom'
 
 import { renderWithProviders } from '@/test/render'
 import { relativePath, sourceFiles } from '@/test/sourceScan'
+import { useSettingsStore } from '@/stores/settings'
 import type { MessageWithError } from '@/types/retrieval'
 
 /**
@@ -228,6 +230,69 @@ describe('mermaid renderer loads but the diagram does not', () => {
     // really does fill the container when the renderer works.
     expect(container().innerHTML).toContain('data-testid="diagram"')
     expect(container().textContent ?? '').not.toContain('failed to load')
+  })
+})
+
+describe('mermaid follows the resolved color scheme', () => {
+  // Mermaid bakes its theme into the SVG. A light-theme diagram on the dark
+  // message bubble draws its #333 edges on a near-black background, so the
+  // arrows vanish. Both tests drive the SETTING, as the user does.
+  const device = (window as unknown as HappyDomWindow).happyDOM.settings.device
+  const initialScheme = device.prefersColorScheme
+  const initialTheme = useSettingsStore.getState().theme
+
+  let themes: string[]
+
+  /** Records every theme mermaid is initialized with and echoes it in the SVG. */
+  const recordingMermaid = () => {
+    let current = ''
+    return {
+      initialize: (config: { theme?: string }) => {
+        current = String(config.theme)
+        themes.push(current)
+      },
+      render: async () => ({ svg: `<svg data-theme="${current}"></svg>` })
+    }
+  }
+
+  beforeEach(() => {
+    themes = []
+    stubLoader(workingLoader(recordingMermaid()))
+  })
+
+  afterEach(() => {
+    device.prefersColorScheme = initialScheme
+    useSettingsStore.setState({ theme: initialTheme })
+  })
+
+  test('the default system setting on a dark OS renders a dark diagram', async () => {
+    // The shipped default. The raw setting is 'system' here, so a
+    // `theme === 'dark'` check picked mermaid's light theme on a dark page.
+    device.prefersColorScheme = 'dark'
+    useSettingsStore.setState({ theme: 'system' })
+
+    renderDiagram()
+    await settleDiagram()
+
+    expect(themes).toEqual(['dark'])
+    expect(container().innerHTML).toContain('data-theme="dark"')
+  })
+
+  test('switching the theme re-renders an already rendered diagram', async () => {
+    useSettingsStore.setState({ theme: 'light' })
+    renderDiagram()
+    await settleDiagram()
+    expect(container().innerHTML).toContain('data-theme="default"')
+
+    await act(async () => {
+      useSettingsStore.setState({ theme: 'dark' })
+    })
+    // A re-render keeps the old diagram up instead of a loading spinner.
+    expect(container().innerHTML).toContain('data-theme="default"')
+    await settleDiagram()
+
+    expect(themes).toEqual(['default', 'dark'])
+    expect(container().innerHTML).toContain('data-theme="dark"')
   })
 })
 
