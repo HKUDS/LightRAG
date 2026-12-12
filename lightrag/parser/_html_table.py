@@ -408,9 +408,10 @@ def unwrap_html_table(payload: str) -> str:
 
     Bounds come from the HTML tokenizer, so a ``<table`` inside an HTML
     comment, a CDATA section, a ``<template>``, an attribute value or script
-    text is never a boundary. When the tokenizer finds no complete table
-    (an unterminated ``<!--`` swallowing the ``</table>``, or ``a<b <table>``
-    reading ``<table`` as an attribute of ``<b``), the bounds fall back to a
+    text is never a boundary. When the tokenizer finds no complete table, or
+    leaves one open (an unterminated ``<!--`` swallowing a ``</table>``, or
+    ``a<b <table>`` reading ``<table`` as an attribute of ``<b``), the
+    bounds fall back to a
     character search, so such input slices exactly as before tokenizing.
     Accepted residue: that fallback still takes a ``<table`` / ``</table>``
     inside a comment as a boundary."""
@@ -428,6 +429,10 @@ class _TableTagParser(HTMLParser):
     Tokenizing tells a tag from the same characters inside a comment, an
     attribute value or script text. As in ``_TopLevelTheadFinder``, the
     contents of a ``<template>`` are inert, so no tag inside one counts.
+    ``open_tables`` counts the tables still open where the input ends: with
+    none open, the last end tag closes the outermost table, while one left
+    open (a nested table's end followed by an unterminated ``<!--``) means
+    the last end tag may be a nested one.
     """
 
     # As in ``_TopLevelTheadFinder``: HTMLParser's raw-text list omits the
@@ -437,6 +442,7 @@ class _TableTagParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=False)
         self._template_depth = 0
+        self.open_tables = 0
         # ``getpos()`` of the tags, converted once after parsing.
         self.first_start: tuple[int, int] | None = None
         self.last_end: tuple[int, int] | None = None
@@ -444,20 +450,23 @@ class _TableTagParser(HTMLParser):
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag == "template":
             self._template_depth += 1
-        elif tag == "table" and not self._template_depth and self.first_start is None:
-            self.first_start = self.getpos()
+        elif tag == "table" and not self._template_depth:
+            self.open_tables += 1
+            if self.first_start is None:
+                self.first_start = self.getpos()
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        # A self-closing table has no content; as a slice start it is still
+        # A self-closing table opens nothing; as a slice start it is still
         # the tag a character search would have found. A self-closing
-        # ``<template/>`` opens nothing.
-        if tag != "template":
-            self.handle_starttag(tag, attrs)
+        # ``<template/>`` opens nothing either.
+        if tag == "table" and not self._template_depth and self.first_start is None:
+            self.first_start = self.getpos()
 
     def handle_endtag(self, tag: str) -> None:
         if tag == "template":
             self._template_depth = max(0, self._template_depth - 1)
         elif tag == "table" and not self._template_depth:
+            self.open_tables = max(0, self.open_tables - 1)
             self.last_end = self.getpos()
 
 
@@ -466,7 +475,8 @@ def _table_bounds(text: str) -> tuple[int, int, int] | None:
 
     ``start`` is the ``<`` of the first ``<table`` start tag, ``close_start``
     the ``<`` of the last ``</table>`` end tag, and ``end`` the index just past
-    that tag's ``>``. When the tokenizer sees no complete table, the result of
+    that tag's ``>``. When the tokenizer sees no complete table, or a table
+    is still open where the input ends, the result of
     :func:`_search_table_bounds` instead. ``None`` when either tag is missing
     or they are out of order.
     """
@@ -477,7 +487,7 @@ def _table_bounds(text: str) -> tuple[int, int, int] | None:
     except Exception as exc:  # pragma: no cover - HTMLParser is forgiving.
         logger.debug("[html_table] failed to scan table HTML for bounds: %s", exc)
         return _search_table_bounds(text)
-    if parser.first_start is None or parser.last_end is None:
+    if parser.first_start is None or parser.last_end is None or parser.open_tables:
         return _search_table_bounds(text)
     start = _pos_to_index(text, parser.first_start)
     close_start = _pos_to_index(text, parser.last_end)

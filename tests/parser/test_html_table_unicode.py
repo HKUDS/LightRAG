@@ -11,45 +11,42 @@ from lightrag.parser._html_table import (
 pytestmark = pytest.mark.offline
 
 
-# "x<y " makes the tokenizer read "<TABLE" as an attribute of "<y", so the
-# bounds come from the character-search fallback.
-@pytest.mark.parametrize("prefix", ["", "<p>İstanbul</p>", "x<y "])
-@pytest.mark.parametrize("tag", ["table", "TABLE"])
-def test_unwrap_preserves_unicode_and_complete_closing_tag(prefix, tag):
-    table = f'<{tag} data-city="İstanbul"><tr><td>İzmir</td></tr></{tag}>'
-    assert unwrap_html_table(f"<html><body>{prefix}{table}</body></html>") == table
-
-
-_REAL = "<table><tr><td>real</td></tr></table>"
-
-
 @pytest.mark.parametrize(
-    "payload, table, inner",
+    "prefix, cell, suffix, tag",
     [
-        # A decoy table inside a comment before the real one.
-        ("<!-- <table>decoy</table> -->" + _REAL, _REAL, "<tr><td>real</td></tr>"),
-        # A comment after the table that still holds a closing tag.
-        (_REAL + "<!-- </table> -->", _REAL, "<tr><td>real</td></tr>"),
-        # Inert template contents before the real table.
-        (
-            "<template><table>decoy</table></template>" + _REAL,
-            _REAL,
-            "<tr><td>real</td></tr>",
+        pytest.param("", "İzmir", "", "table", id="bare"),
+        pytest.param("<p>İstanbul</p>", "İzmir", "", "TABLE", id="unicode-prefix"),
+        # The tokenizer reads "<TABLE" as an attribute of "<y": the bounds
+        # come from the character-search fallback.
+        pytest.param("İ<y ", "İzmir", "", "TABLE", id="fallback-prefix"),
+        pytest.param(
+            "<!-- <table>decoy</table> -->", "İzmir", "", "table", id="comment-before"
         ),
-        # An unterminated comment hides the closing tag from the tokenizer;
-        # the character-search fallback still finds it.
-        (
-            "<html><body><table><tr><td>a<!-- b</td></tr></table></body></html>",
-            "<table><tr><td>a<!-- b</td></tr></table>",
-            "<tr><td>a<!-- b</td></tr>",
+        pytest.param(
+            "<template><table>decoy</table></template>",
+            "İzmir",
+            "",
+            "table",
+            id="template-before",
+        ),
+        pytest.param("", "İzmir", "<!-- </table> -->", "table", id="comment-after"),
+        # An unterminated comment leaves the outer table open after the
+        # nested one closes: the fallback, not the nested end, bounds it.
+        pytest.param(
+            "",
+            "<table><tr><td>i</td></tr></table>x<!-- y",
+            "",
+            "table",
+            id="nested-then-unterminated-comment",
         ),
     ],
-    ids=["comment-before", "comment-after", "template-before", "unterminated"],
 )
-def test_table_bounds_ignore_inert_markup(payload, table, inner):
-    assert unwrap_html_table(payload) == table
-    # From the table's start on, so a trailing comment reaches the inner body.
-    assert html_table_inner_body(payload[payload.index(table) :]) == inner
+def test_unwrap_preserves_unicode_and_complete_closing_tag(prefix, cell, suffix, tag):
+    table = f'<{tag} data-city="İstanbul"><tr><td>{cell}</td></tr></{tag}>'
+    assert (
+        unwrap_html_table(f"<html><body>{prefix}{table}{suffix}</body></html>") == table
+    )
+    assert html_table_inner_body(table + suffix) == f"<tr><td>{cell}</td></tr>"
 
 
 @pytest.mark.parametrize("tag", ["thead", "THEAD"])
