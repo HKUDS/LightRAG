@@ -183,7 +183,7 @@ def _escape_text_brace(match: "re.Match[str]") -> str:
 
 
 def restore_text_braces(latex: str) -> str:
-    """Turn the literal-brace sentinels back into escaped LaTeX braces.
+    r"""Turn the literal-brace sentinels back into escaped LaTeX braces.
 
     A brace already preceded by an odd number of backslashes is escaped by
     that backslash; adding another would turn ``\{`` into ``\\{``, a line
