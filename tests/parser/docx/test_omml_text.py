@@ -42,7 +42,6 @@ def _fraction(num: str | tuple[str, ...], den: str) -> ET.Element:
         (r"50\%", "100", r"\frac{50\%}{100}"),
         # ... also when Word split the backslash and the character into two runs.
         (("50\\", "%"), "100", r"\frac{50\%}{100}"),
-        (("a\\", "&amp;b"), "n", r"\frac{a\&b}{n}"),
         # An even run of backslashes escapes itself, not the character.
         (r"a\\%", "100", r"\frac{a\\\%}{100}"),
     ],

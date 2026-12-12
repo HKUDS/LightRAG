@@ -123,8 +123,9 @@ def escape_text_specials(latex: str) -> str:
     Word stores them as plain text ("50%", "$5"), but in LaTeX % comments out
     the rest of the equation, # is a parameter character, $ ends math mode and
     & is an alignment tab. The parser emits none of them itself, so every
-    occurrence comes from text: the matrix cell separator is the sentinel
-    ``_MATRIX_CELL_SEPARATOR`` until ``restore_matrix_cell_separators`` runs.
+    occurrence comes from text: a matrix cell separator or an equation-array
+    alignment point is the sentinel ``_ALIGNMENT_TAB`` until
+    ``restore_alignment_tabs`` runs.
     One preceded by an odd number of backslashes is already escaped; after an
     even number (a line break followed by the character) it is not. Run on the
     finished string, never per text run: Word may split "50\\%" between two
@@ -133,17 +134,22 @@ def escape_text_specials(latex: str) -> str:
     return re.sub(r"(?<!\\)((?:\\\\)*)([%#$&])", r"\1\\\2", latex)
 
 
-# Emitted between matrix cells and restored once the finished string has been
-# escaped. A separator must survive as a sentinel until then: on the finished
-# string a text ``&`` and a cell separator are indistinguishable, and escaping
-# per text run would count a backslash Word split into an earlier run wrongly.
+# Emitted for every ``&`` that is LaTeX syntax - a matrix cell separator, an
+# equation-array alignment point - and restored once the finished string has
+# been escaped. It must survive as a sentinel until then: on the finished string
+# a text ``&`` and an alignment tab are indistinguishable, and escaping per text
+# run would count a backslash Word split into an earlier run wrongly.
 # XML text cannot contain NUL, so the sentinel cannot collide with content.
-_MATRIX_CELL_SEPARATOR = "\x00"
+_ALIGNMENT_TAB = "\x00"
+
+# An "&" not escaped by a backslash: an even run of backslashes before it
+# escapes itself, the same rule ``escape_text_specials`` applies.
+_UNESCAPED_AMPERSAND = re.compile(r"(?<!\\)((?:\\\\)*)&")
 
 
-def restore_matrix_cell_separators(latex: str) -> str:
-    """Turn the sentinel ``parse_mr`` emits back into the cell separator."""
-    return latex.replace(_MATRIX_CELL_SEPARATOR, "&")
+def restore_alignment_tabs(latex: str) -> str:
+    """Turn the sentinel ``parse_mr`` and ``parse_eq_arr`` emit back into ``&``."""
+    return latex.replace(_ALIGNMENT_TAB, "&")
 
 
 class OMMLParser:
@@ -185,11 +191,9 @@ class OMMLParser:
 
         This is the only entry point whose result is valid LaTeX: the recursive
         step, :meth:`_parse_element`, leaves text specials unescaped and emits
-        matrix cell separators as the internal sentinel.
+        alignment tabs as the internal sentinel.
         """
-        return restore_matrix_cell_separators(
-            escape_text_specials(self._parse_element(root))
-        )
+        return restore_alignment_tabs(escape_text_specials(self._parse_element(root)))
 
     def _parse_element(self, root: Element) -> str:
         """Recursive step behind :meth:`parse`; not valid LaTeX on its own."""
@@ -462,8 +466,33 @@ class OMMLParser:
     def parse_eq_arr(self, root: Element) -> str:
         # aligned, not eqnarray*: KaTeX (the WebUI's renderer) has no
         # eqnarray* and rejects the whole formula; MathJax and amsmath take both.
-        rows = [self._parse_element(child) for child in root if child.tag == qn("m:e")]
+        rows = [
+            self._parse_eq_arr_row(child) for child in root if child.tag == qn("m:e")
+        ]
         return "\\begin{aligned}" + " \\\\ ".join(rows) + "\\end{aligned}"
+
+    def _parse_eq_arr_row(self, row: Element) -> str:
+        """Parse one ``m:e`` row of an equation array, keeping its alignment points.
+
+        Word stores an alignment point ("x&=1", the "&" of a piecewise
+        function) as a plain "&" in the text of the row's own runs, so those
+        become alignment tabs; an "&" inside a nested structure (a fraction, a
+        matrix cell) is text and is escaped like any other.
+        """
+        text = ""
+        try:
+            for child in row:
+                if child.tag in self.parsers:
+                    piece = self.parsers[child.tag](self, child)
+                    if child.tag == qn("m:r"):
+                        piece = _UNESCAPED_AMPERSAND.sub(
+                            lambda m: m.group(1) + _ALIGNMENT_TAB, piece
+                        )
+                    text += _gap(text, piece) + piece
+        except AttributeError:
+            # Same fallback as _parse_element for an OMML tag missing attributes.
+            return ""
+        return text
 
     def parse_f(self, root: Element) -> str:
         text = "\\frac{"
@@ -497,7 +526,7 @@ class OMMLParser:
         text = ""
         for child in root:
             if child.tag == qn("m:e"):
-                text += self._parse_element(child) + f" {_MATRIX_CELL_SEPARATOR} "
+                text += self._parse_element(child) + f" {_ALIGNMENT_TAB} "
         return text[:-2] + "\\\\ "  # Drop the trailing cell separator
 
     def parse_func(self, root: Element) -> str:
