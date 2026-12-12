@@ -44,6 +44,22 @@ def _fraction(num: str | tuple[str, ...], den: str) -> ET.Element:
         (("50\\", "%"), "100", r"\frac{50\%}{100}"),
         # An even run of backslashes escapes itself, not the character.
         (r"a\\%", "100", r"\frac{a\\\%}{100}"),
+        # A literal brace is LaTeX grouping: it disappears or leaves the group
+        # unbalanced, so text braces are escaped.
+        ("set {x}", "n", r"\frac{set \{x\}}{n}"),
+        ("x}", "n", r"\frac{x\}}{n}"),
+        ("{x", "n", r"\frac{\{x}{n}"),
+        # An already-escaped brace keeps its single backslash: adding another
+        # would turn `\{` into `\\{` (a line break and an unbalanced group).
+        ("\\{", "n", r"\frac{\{}{n}"),
+        (("\\", "{"), "n", r"\frac{\{}{n}"),
+        ("\\}", "n", r"\frac{\}}{n}"),
+        (("\\", "}"), "n", r"\frac{\}}{n}"),
+        # Two backslashes are a line break, so the brace still needs its own
+        # escape: the parity rule must not degrade to "skip when preceded by
+        # a backslash".
+        ("\\\\{", "n", r"\frac{\\\{}{n}"),
+        ("\\\\}", "n", r"\frac{\\\}}{n}"),
     ],
 )
 def test_latex_special_characters_in_text_are_escaped(num, den, expected):

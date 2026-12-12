@@ -156,6 +156,14 @@ def escape_text_specials(latex: str) -> str:
 # XML text cannot contain NUL, so the sentinel cannot collide with content.
 _ALIGNMENT_TAB = "\x00"
 
+# A literal brace in equation text is LaTeX grouping: it disappears from the
+# output or leaves a group unbalanced. Text runs carry the sentinels below
+# until the finished string is escaped, because the braces the parser itself
+# writes are structural and must stay. XML text cannot contain these control
+# characters, so they cannot collide with content.
+_TEXT_LBRACE = "\x01"
+_TEXT_RBRACE = "\x02"
+
 # An "&" not escaped by a backslash: an even run of backslashes before it
 # escapes itself, the same rule ``escape_text_specials`` applies.
 _UNESCAPED_AMPERSAND = re.compile(r"(?<!\\)((?:\\\\)*)&")
@@ -164,6 +172,25 @@ _UNESCAPED_AMPERSAND = re.compile(r"(?<!\\)((?:\\\\)*)&")
 def restore_alignment_tabs(latex: str) -> str:
     """Turn the sentinel ``parse_mr`` and ``parse_eq_arr`` emit back into ``&``."""
     return latex.replace(_ALIGNMENT_TAB, "&")
+
+
+_TEXT_BRACE_ESCAPE = re.compile(r"(?<!\\)((?:\\\\)*)([\x01\x02])")
+
+
+def _escape_text_brace(match: "re.Match[str]") -> str:
+    brace = r"\{" if match.group(2) == _TEXT_LBRACE else r"\}"
+    return match.group(1) + brace
+
+
+def restore_text_braces(latex: str) -> str:
+    """Turn the literal-brace sentinels back into escaped LaTeX braces.
+
+    A brace already preceded by an odd number of backslashes is escaped by
+    that backslash; adding another would turn ``\{`` into ``\\{``, a line
+    break followed by an unbalanced group. Only an even run needs the escape.
+    """
+    latex = _TEXT_BRACE_ESCAPE.sub(_escape_text_brace, latex)
+    return latex.replace(_TEXT_LBRACE, "{").replace(_TEXT_RBRACE, "}")
 
 
 class OMMLParser:
@@ -205,9 +232,11 @@ class OMMLParser:
 
         This is the only entry point whose result is valid LaTeX: the recursive
         step, :meth:`_parse_element`, leaves text specials unescaped and emits
-        alignment tabs as the internal sentinel.
+        alignment tabs and literal text braces as internal sentinels.
         """
-        return restore_alignment_tabs(escape_text_specials(self._parse_element(root)))
+        return restore_text_braces(
+            restore_alignment_tabs(escape_text_specials(self._parse_element(root)))
+        )
 
     def _parse_element(self, root: Element) -> str:
         """Recursive step behind :meth:`parse`; not valid LaTeX on its own."""
@@ -255,10 +284,14 @@ class OMMLParser:
             return " "
         for i, t in enumerate(text):
             if t in symbol_map:
+                # The mapped command carries structural braces of its own.
                 text[i] = symbol_map[t]
-        for key, value in replacements.items():
-            for i, t in enumerate(text):
-                text[i] = t.replace(key, value)
+                continue
+            for key, value in replacements.items():
+                t = t.replace(key, value)
+            # A text brace is grouping in LaTeX; keep it as a sentinel so the
+            # braces this module writes stay structural.
+            text[i] = t.replace("{", _TEXT_LBRACE).replace("}", _TEXT_RBRACE)
         return " ".join(text)
 
     def parse_acc(self, root: Element) -> str:
