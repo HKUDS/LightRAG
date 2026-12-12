@@ -195,11 +195,13 @@ export const ChatMessage = ({
     ul: ({ children }: { children?: ReactNode }) => <ul className="list-disc pl-5 my-2">{children}</ul>,
     ol: ({ children }: { children?: ReactNode }) => <ol className="list-decimal pl-5 my-2">{children}</ol>,
     li: ({ children }: { children?: ReactNode }) => <li className="my-1">{children}</li>,
+    pre: MarkdownPre,
     table: ScrollableTable
   }), [message.mermaidRendered, message.role]);
 
   const thinkingMarkdownComponents = useMemo(() => ({
     code: (props: any) => (<CodeHighlight {...props} renderAsDiagram={message.mermaidRendered ?? false} messageRole={message.role} />),
+    pre: MarkdownPre,
     table: ScrollableTable
   }), [message.mermaidRendered, message.role]);
 
@@ -486,6 +488,19 @@ const isLargeJson = (language: string | undefined, content: string | undefined):
   if (!content || language !== 'json') return false;
   return content.length > 5000; // JSON larger than 5KB is considered large JSON
 };
+
+// A fenced block's <pre>, except around a ```mermaid``` block. The prose
+// plugin paints <pre> dark in BOTH color schemes (gray-800 in light mode), which
+// suits code but not a diagram: mermaid's light theme draws #333 edges and
+// arrowheads that vanish on it. A diagram therefore sits directly on the
+// bubble, whose background follows the same light/dark as mermaid's theme.
+// Code blocks keep the <pre>; their highlighter paints its own background.
+const MarkdownPre = ({ node, children, ...props }: ComponentProps<'pre'> & { node?: any }) => {
+  const code = node?.children?.find((child: any) => child.type === 'element' && child.tagName === 'code')
+  const classes = code?.properties?.className
+  const isMermaid = Array.isArray(classes) && classes.includes('language-mermaid')
+  return isMermaid ? <div>{children}</div> : <pre {...props}>{children}</pre>
+}
 
 // Source of unique mermaid render ids; see the render call in CodeHighlight.
 let mermaidRenderSeq = 0;
