@@ -969,7 +969,8 @@ _RTF_CASES = {
         "Привет",
     ),
     "destinations_skipped": (
-        rb"{\rtf1\ansi{\fonttbl{\f0 Arial;}}{\colortbl;\red0\green0\blue0;}"
+        # A source line break after "{" still lets the next word name the group.
+        b"{\\rtf1\\ansi{\r\n\\fonttbl{\\f0 Arial;}}{\\colortbl;\\red0\\green0\\blue0;}"
         rb"{\stylesheet{\s0 Normal;}}{\*\generator Msftedit 5.41}"
         rb"{\info{\title Secret}}{\header Page header}{\pict\wmetafile8 0102}"
         rb"{\*\unknown{\b nested}}Body{\footer Page footer}}",

@@ -540,6 +540,8 @@ def _extract_rtf(file_bytes: bytes) -> str:
                 dest, uc, font = stack.pop()
             skip = 0
             continue
+        if text is not None and not text.strip("\r\n"):
+            continue  # a source line break is not text: keep the group-start state
         was_fresh, fresh = fresh, False
         if word in ("f", "fcharset") and dest == "fonttbl":
             if word == "f":
