@@ -1929,6 +1929,17 @@ def _glue_heading_only_blocks(
         else:
             out.append(block)
 
+    def _matches_parent_path(parent: dict[str, Any], child: dict[str, Any]) -> bool:
+        # Filtering can leave a deeper block next to an unrelated heading.
+        # Older sidecars without a path still rely on depth alone.
+        ancestors = child.get("parent_headings")
+        if not ancestors:
+            return True
+        # A literal heading can itself end in "[part 2]". Try its exact path
+        # before accounting for suffixes added during splitting.
+        path = list(parent.get("parent_headings") or []) + [parent["heading"]]
+        return ancestors[: len(path)] == path or _is_descendant(parent, child)
+
     cur = blocks[0]
     cur_glued = False
     for nxt in blocks[1:]:
@@ -1942,9 +1953,7 @@ def _glue_heading_only_blocks(
             and not _is_pinned(nxt)
             and nxt.get("level", 1) > cur.get("level", 1)
             and nxt_role in ("none", "first")
-            # After filtering, the next deeper block can belong to a different
-            # branch. Fall back to depth alone when ancestry is unavailable.
-            and (not nxt.get("parent_headings") or _is_descendant(cur, nxt))
+            and _matches_parent_path(cur, nxt)
         ):
             cur = _merged_pair(cur, nxt, keep="left", tokenizer=tokenizer)
             # Preserve a "first" table-slice role so the bonded block still

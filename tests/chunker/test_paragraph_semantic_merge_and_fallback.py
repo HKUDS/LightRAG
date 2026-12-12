@@ -673,16 +673,22 @@ def test_is_heading_only_detection():
 
 @pytest.mark.offline
 @pytest.mark.parametrize(
-    ("parents", "should_glue"),
-    [([], True), (["2.4"], True), (["References"], False)],
+    ("heading", "parents", "should_glue"),
+    [
+        ("2.4", [], True),
+        ("2.4", ["2.4"], True),
+        ("2.4", ["References"], False),
+        ("2.4 [part 2]", ["2.4 [part 2]"], True),
+        ("2.4 [表格片段2]", ["2.4 [表格片段2]"], True),
+    ],
 )
-def test_heading_only_glues_forward_into_deeper_child(parents, should_glue):
+def test_heading_only_glues_forward_into_deeper_child(heading, parents, should_glue):
     # `## 2.4` (heading-only) must bond with its deeper child `### 2.4.1`,
     # NOT get appended to the previous same-level block `## 2.3`.
     tokenizer = _make_tokenizer()
     blocks = [
         _hblock("## 2.3\n" + "a" * 40, heading="2.3", level=2, tokenizer=tokenizer),
-        _hblock("## 2.4", heading="2.4", level=2, tokenizer=tokenizer),
+        _hblock(f"## {heading}", heading=heading, level=2, tokenizer=tokenizer),
         _hblock(
             "### 2.4.1\n" + "b" * 40, heading="2.4.1", level=3, tokenizer=tokenizer
         ),
@@ -695,7 +701,7 @@ def test_heading_only_glues_forward_into_deeper_child(parents, should_glue):
     )
 
     if not should_glue:
-        assert [b["heading"] for b in out] == ["2.3", "2.4", "2.4.1"]
+        assert [b["heading"] for b in out] == ["2.3", heading, "2.4.1"]
         assert out[2]["parent_headings"] == parents
         return
 
@@ -705,9 +711,9 @@ def test_heading_only_glues_forward_into_deeper_child(parents, should_glue):
     assert "## 2.4" not in out[0]["content"]
     # The bonded group keeps the shallower parent identity (2.4 / level 2)
     # but carries the child content.
-    assert out[1]["heading"] == "2.4"
+    assert out[1]["heading"] == heading
     assert out[1]["level"] == 2
-    assert "## 2.4" in out[1]["content"]
+    assert f"## {heading}" in out[1]["content"]
     assert "### 2.4.1" in out[1]["content"]
 
 
