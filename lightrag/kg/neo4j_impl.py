@@ -1051,32 +1051,38 @@ class Neo4JStorage(BaseGraphStorage):
         async with self._driver.session(
             database=self._DATABASE, default_access_mode="READ"
         ) as session:
+            # The whole batch comes back as one record: with a record per pair
+            # the Python driver spends far more of this call decoding records
+            # than the database spends answering the query. The per-pair
+            # grouping is unchanged, so a repeated pair or parallel
+            # relationships still yield one entry.
             query = f"""
             UNWIND $pairs AS pair
             MATCH (start:`{workspace_label}` {{entity_id: pair.src}})-[r:DIRECTED]-(end:`{workspace_label}` {{entity_id: pair.tgt}})
-            RETURN pair.src AS src_id, pair.tgt AS tgt_id, collect(properties(r)) AS edges
+            WITH pair.src AS src_id, pair.tgt AS tgt_id, collect(properties(r)) AS edges
+            RETURN collect([src_id, tgt_id, edges]) AS rows
             """
             result = await session.run(query, pairs=pairs)
-            edges_dict = {}
-            async for record in result:
-                src = record["src_id"]
-                tgt = record["tgt_id"]
-                edges = record["edges"]
-                # MATCH only emits records for existing relationships, so the
-                # aggregate always contains at least one relationship.
-                edge_props = dict(edges[0])  # choose the first if multiple exist
-                # Ensure required keys exist with defaults
-                for key, default in {
-                    "weight": 1.0,
-                    "source_id": None,
-                    "description": None,
-                    "keywords": None,
-                }.items():
-                    if key not in edge_props:
-                        edge_props[key] = default
-                edges_dict[(src, tgt)] = edge_props
+            record = await result.single()
             await result.consume()
-            return edges_dict
+
+        rows = record["rows"] if record is not None else None
+        edges_dict = {}
+        for src, tgt, edges in rows or []:
+            # MATCH only emits rows for existing relationships, so the
+            # aggregate always contains at least one relationship.
+            edge_props = dict(edges[0])  # choose the first if multiple exist
+            # Ensure required keys exist with defaults
+            for key, default in {
+                "weight": 1.0,
+                "source_id": None,
+                "description": None,
+                "keywords": None,
+            }.items():
+                if key not in edge_props:
+                    edge_props[key] = default
+            edges_dict[(src, tgt)] = edge_props
+        return edges_dict
 
     @READ_RETRY
     async def get_node_edges(self, source_node_id: str) -> list[tuple[str, str]] | None:
