@@ -170,8 +170,8 @@ async def test_get_edges_batch_skips_query_for_empty_input():
 
 @pytest.mark.asyncio
 async def test_get_edges_batch_omits_missing_edges():
-    """A failed MATCH emits no row for the missing pair."""
-    storage, calls = _make_storage([])
+    """A failed MATCH leaves the pair out of the collected rows."""
+    storage, calls = _make_storage([{"rows": []}])
 
     assert await storage.get_edges_batch([{"src": "A", "tgt": "B"}]) == {}
 
@@ -183,9 +183,7 @@ async def test_get_edges_batch_omits_missing_edges():
 @pytest.mark.asyncio
 async def test_get_edges_batch_returns_existing_edge_with_defaults():
     stored_properties = {"weight": 2.0, "description": "A to B"}
-    storage, _ = _make_storage(
-        [{"src_id": "A", "tgt_id": "B", "edges": [stored_properties]}]
-    )
+    storage, _ = _make_storage([{"rows": [["A", "B", [stored_properties]]]}])
 
     assert await storage.get_edges_batch([{"src": "A", "tgt": "B"}]) == {
         ("A", "B"): {
@@ -196,3 +194,39 @@ async def test_get_edges_batch_returns_existing_edge_with_defaults():
         }
     }
     assert stored_properties == {"weight": 2.0, "description": "A to B"}
+
+
+@pytest.mark.asyncio
+async def test_get_edges_batch_reads_a_whole_batch_from_one_record():
+    """The batch arrives as a single record, one row per (src, tgt) pair."""
+    storage, calls = _make_storage(
+        [
+            {
+                "rows": [
+                    ["A", "B", [{"weight": 2.0, "description": "A to B"}]],
+                    ["C", "D", [{"description": "C to D", "keywords": "k"}]],
+                ]
+            }
+        ]
+    )
+
+    assert await storage.get_edges_batch(
+        [{"src": "A", "tgt": "B"}, {"src": "C", "tgt": "D"}]
+    ) == {
+        ("A", "B"): {
+            "weight": 2.0,
+            "source_id": None,
+            "description": "A to B",
+            "keywords": None,
+        },
+        ("C", "D"): {
+            "weight": 1.0,
+            "source_id": None,
+            "description": "C to D",
+            "keywords": "k",
+        },
+    }
+
+    query, _ = calls[0]
+    assert "collect(properties(r)) AS edges" in query
+    assert "RETURN collect([src_id, tgt_id, edges]) AS rows" in query
