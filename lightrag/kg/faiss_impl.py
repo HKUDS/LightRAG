@@ -3,7 +3,7 @@ import os
 import time
 import asyncio
 from hashlib import md5
-from typing import Any, Awaitable, Callable, final
+from typing import Any, Awaitable, Callable, Collection, final
 import json
 import numpy as np
 from dataclasses import dataclass
@@ -513,8 +513,24 @@ class FaissVectorDBStorage(BaseVectorStorage):
                 self._pending_deletes.discard(doc_id)
                 self._pending_upserts[doc_id] = _PendingFaissDoc(record=record)
 
+    def doc_filter_unavailable(self) -> str | None:
+        # The filtered search needs faiss.SearchParameters, which the older
+        # faiss-cpu releases the declared floor admits do not have.
+        if not hasattr(faiss, "SearchParameters"):
+            return (
+                f"{type(self).__name__} cannot filter a vector search by document: "
+                f"faiss {getattr(faiss, '__version__', '?')} has no "
+                f"SearchParameters; upgrade faiss-cpu"
+            )
+        return self._chunk_doc_filter_unavailable()
+
     async def query(
-        self, query: str, top_k: int, query_embedding: list[float] = None
+        self,
+        query: str,
+        top_k: int,
+        query_embedding: list[float] = None,
+        *,
+        doc_ids: Collection[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Similarity search over data already materialized into ``self._index``.
 
@@ -525,7 +541,13 @@ class FaissVectorDBStorage(BaseVectorStorage):
         pending data before a flush.
 
         Returns top_k results with their metadata + similarity distance.
+        With ``doc_ids``, the exact search is restricted to the rows of those
+        documents (found by scanning the metadata, as this storage is for
+        small-scale use).
         """
+        allowed = self._doc_filter_ids(doc_ids)
+        if allowed is not None and not allowed:
+            return []
         if query_embedding is not None:
             embedding = np.array([query_embedding], dtype=np.float32)
         else:
@@ -539,7 +561,21 @@ class FaissVectorDBStorage(BaseVectorStorage):
 
         # Perform the similarity search
         index = await self._get_index()
-        distances, indices = index.search(embedding, top_k)
+        if allowed is None:
+            distances, indices = index.search(embedding, top_k)
+        else:
+            wanted = set(allowed)
+            fids = [
+                fid
+                for fid, meta in self._id_to_meta.items()
+                if meta.get("full_doc_id") in wanted
+            ]
+            if not fids:
+                return []
+            selector = faiss.IDSelectorBatch(np.array(fids, dtype=np.int64))
+            distances, indices = index.search(
+                embedding, top_k, params=faiss.SearchParameters(sel=selector)
+            )
 
         distances = distances[0]
         indices = indices[0]

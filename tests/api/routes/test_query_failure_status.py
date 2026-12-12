@@ -28,6 +28,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from lightrag import LightRAG
+from lightrag.base import DocStatus
 from lightrag.utils import Tokenizer
 
 _original_argv = sys.argv[:]
@@ -68,6 +69,9 @@ def _open_auth(monkeypatch):
     monkeypatch.setattr(_utils_api, "auth_configured", False)
 
 
+_DOC_STATUS = {"doc-1": DocStatus.PROCESSED}
+
+
 @pytest.fixture
 def failing_rag(monkeypatch):
     """Retrieval finds a chunk; the answering LLM then times out."""
@@ -76,6 +80,7 @@ def failing_rag(monkeypatch):
         "chunk_id": "chunk-1",
         "content": "Retrieved evidence.",
         "file_path": "source.md",
+        "full_doc_id": "doc-1",
     }
     search = {
         "final_entities": [],
@@ -103,8 +108,21 @@ def failing_rag(monkeypatch):
         entities_vdb=None,
         relationships_vdb=None,
         text_chunks=SimpleNamespace(global_config=config),
+        # The stubbed search ignores doc_ids and returns chunk-1 of doc-1.
         chunks_vdb=SimpleNamespace(
-            cosine_better_than_threshold=0.0, query=AsyncMock(return_value=[chunk])
+            cosine_better_than_threshold=0.0,
+            query=AsyncMock(return_value=[chunk]),
+            doc_filter_unavailable=lambda: None,
+        ),
+        # Read only by a doc_ids request.
+        doc_status=SimpleNamespace(
+            get_docs_by_ids=AsyncMock(
+                side_effect=lambda ids, strict: {
+                    i: SimpleNamespace(status=_DOC_STATUS[i])
+                    for i in ids
+                    if i in _DOC_STATUS
+                }
+            )
         ),
         llm_response_cache=SimpleNamespace(
             global_config={"enable_llm_cache": False},
@@ -124,6 +142,7 @@ def failing_rag(monkeypatch):
     )
     rag.aquery_llm = partial(LightRAG.aquery_llm, rag)
     rag.aquery = partial(LightRAG.aquery, rag)
+    rag.aquery_data = partial(LightRAG.aquery_data, rag)
     return rag, answering_llm
 
 
@@ -199,6 +218,61 @@ def test_query_stream_with_progress_reports_the_failure_as_an_error_line(
     assert _SAFE_MESSAGE.match(lines[-1]["error"])
     assert not any("response" in line for line in lines)
     answering_llm.assert_awaited_once()
+
+
+# --------------------------------------------------------------------------- #
+# doc_ids: a caller's mistake is a 400 before retrieval; valid ids reach the
+# chunk search
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "path, body, expected",
+    [
+        pytest.param("/query", {"doc_ids": ["doc-x"]}, 400, id="query-unknown"),
+        pytest.param("/query/stream", {"doc_ids": ["doc-x"]}, 400, id="stream-unknown"),
+        pytest.param("/query/data", {"doc_ids": ["doc-x"]}, 400, id="data-unknown"),
+        pytest.param(
+            "/query/stream",
+            {"doc_ids": ["doc-x"], "include_progress": True},
+            200,
+            id="stream-progress-unknown",
+        ),
+        pytest.param("/query/data", {"doc_ids": ["doc-1"]}, 200, id="data-valid"),
+        # The answering LLM still times out; the search happens before it.
+        pytest.param("/query", {"doc_ids": ["doc-1", "doc-1"]}, 500, id="query-valid"),
+    ],
+)
+def test_query_doc_ids_are_checked_before_retrieval(failing_rag, path, body, expected):
+    rag, answering_llm = failing_rag
+
+    response = _query_client(rag).post(
+        path, json={"query": "Find evidence", "mode": "naive", **body}
+    )
+
+    assert response.status_code == expected
+    if expected != 400 and "doc-x" not in body["doc_ids"]:
+        wanted = body["doc_ids"][-1]
+        assert rag.chunks_vdb.query.call_args.kwargs["doc_ids"] == (wanted,)
+        if path == "/query/data":
+            assert "Retrieved evidence" in response.text
+        return
+    rag.chunks_vdb.query.assert_not_awaited()
+    answering_llm.assert_not_awaited()
+    if expected == 400 and path == "/query/data":  # this endpoint's own shape
+        message = response.json()["message"]
+        assert "unknown: ['doc-x']" in message
+        assert response.json() == {
+            "status": "failure",
+            "message": message,
+            "data": {},
+            "metadata": {},
+        }
+    elif expected == 400:
+        assert "doc_ids" in response.json()["detail"]
+    else:  # progress lines opened the stream: the reason arrives inline
+        last = json.loads(response.text.splitlines()[-1])
+        assert "unknown: ['doc-x']" in last["error"]
 
 
 # --------------------------------------------------------------------------- #

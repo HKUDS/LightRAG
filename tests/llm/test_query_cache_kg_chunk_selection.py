@@ -42,8 +42,17 @@ class _Model:
 class _ChunksVDB:
     cosine_better_than_threshold = 0.0
 
-    async def query(self, *_args, **_kwargs):
-        return [{"id": "chunk-1", "content": "topic chunk", "file_path": "a.md"}]
+    async def query(self, *_args, doc_ids=None, **_kwargs):
+        # The same chunk whatever the filter, so only the key can tell
+        # selections apart.
+        return [
+            {
+                "id": "chunk-1",
+                "content": "topic chunk",
+                "file_path": "a.md",
+                "full_doc_id": doc_ids[0] if doc_ids else "doc-1",
+            }
+        ]
 
 
 async def _rerank(query, documents, top_n=None):
@@ -71,12 +80,12 @@ def _config(model):
     }
 
 
-async def _run(config, cache, mode="local"):
+async def _run(config, cache, mode="local", doc_ids=None):
     if mode == "naive":
         return await naive_query(
             "query",
             _ChunksVDB(),
-            QueryParam(mode="naive", enable_rerank=True),
+            QueryParam(mode="naive", enable_rerank=True, doc_ids=doc_ids),
             config,
             hashing_kv=cache,
         )
@@ -217,3 +226,26 @@ async def test_same_retrieval_settings_still_hit_answer_cache(
     assert first.content == second.content == "answer-1"
     assert model.calls == 1
     assert len([key for key in cache.store if ":query:" in key]) == 1
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first,second,answers",
+    [
+        pytest.param(None, ["doc-1"], 2, id="filter-added"),
+        pytest.param(["doc-1"], ["doc-1", "doc-2"], 2, id="selection-grows"),
+        # The same selection in another order or with repeats is one entry.
+        pytest.param(["doc-2", "doc-1"], ["doc-1", "doc-2", "doc-2"], 1, id="same-set"),
+    ],
+)
+async def test_doc_ids_partition_the_naive_answer_cache(first, second, answers):
+    model = _Model()
+    config = _config(model)
+    cache = _Cache()
+
+    await _run(config, cache, "naive", doc_ids=first)
+    await _run(config, cache, "naive", doc_ids=second)
+
+    assert model.calls == answers
+    assert len([key for key in cache.store if ":query:" in key]) == answers

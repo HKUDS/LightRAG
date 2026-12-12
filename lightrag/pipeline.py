@@ -162,7 +162,7 @@ from lightrag.utils_pipeline import (
     doc_status_reset_metadata,
     read_source_file_basename,
     require_doc_status_record,
-    resolve_existing_doc_source,
+    resolve_source_key_spellings,
     resolve_doc_file_path,
     resolve_doc_status_parse_engine,
     SIDECAR_LOCATION_UNKNOWN,
@@ -763,10 +763,10 @@ class _PipelineMixin:
         """
         Pipeline for Processing Documents
 
-        1. Validate ids if provided or generate MD5 hash IDs and remove duplicate contents
-        2. Generate document initial status
-        3. Filter out already processed documents
-        4. Enqueue document in status
+        1. Validate inputs and prepare candidates in submission order.
+        2. Check for duplicates against storage and earlier admitted candidates.
+        3. Reserve capacity for new documents and record duplicate attempts.
+        4. Persist new documents and their initial status.
 
         Args:
             input: Single document string or list of document strings (can be empty when docs_format is pending_parse)
@@ -1059,7 +1059,7 @@ class _PipelineMixin:
             validate_chunk_token_sizes(snapshot)
             return snapshot
 
-        # 1. Validate ids and build contents (when lightrag: no content dedup, content may be empty)
+        # Validate caller-supplied IDs before preparing candidates.
         if ids is not None:
             if len(ids) != len(input):
                 raise ValueError("Number of IDs must match the number of documents")
@@ -1072,10 +1072,7 @@ class _PipelineMixin:
         file_paths_canonical = [
             normalize_document_file_path(path) for path in file_paths
         ]
-        contents: dict[str, dict[str, Any]] = {}
-        source_to_doc_id: dict[str, str] = {}
-        content_hash_to_doc_id: dict[str, str] = {}
-        duplicate_attempts: list[dict[str, Any]] = []
+        candidates: list[tuple[str, dict[str, Any]]] = []
 
         def _add_content(
             index: int,
@@ -1083,8 +1080,6 @@ class _PipelineMixin:
             doc_format: str,
         ) -> None:
             file_path_canonical = file_paths_canonical[index]
-
-            body_length = len(content)
 
             # Compute content hash: skip for pending_parse (content extracted later).
             content_hash: str | None = None
@@ -1103,42 +1098,6 @@ class _PipelineMixin:
                     f"{file_path_canonical}-{track_id}-{index}", prefix="doc-"
                 )
 
-            # NFC-keyed so two Unicode spellings of one name in a batch are
-            # duplicates too, as they are against doc_status.
-            source_key = unicodedata.normalize("NFC", file_path_canonical)
-            if known_source and source_key in source_to_doc_id:
-                duplicate_attempts.append(
-                    {
-                        "doc_id": doc_id,
-                        "original_doc_id": source_to_doc_id[source_key],
-                        "file_path": file_path_canonical,
-                        "content_length": body_length,
-                        "existing_status": "batch_duplicate",
-                        "existing_track_id": "",
-                        "duplicate_kind": "filename",
-                    }
-                )
-                return
-
-            if content_hash and content_hash in content_hash_to_doc_id:
-                duplicate_attempts.append(
-                    {
-                        "doc_id": doc_id,
-                        "original_doc_id": content_hash_to_doc_id[content_hash],
-                        "file_path": file_path_canonical,
-                        "content_length": body_length,
-                        "existing_status": "batch_duplicate",
-                        "existing_track_id": "",
-                        "duplicate_kind": "content_hash",
-                    }
-                )
-                return
-
-            if known_source:
-                source_to_doc_id[source_key] = doc_id
-            if content_hash:
-                content_hash_to_doc_id[content_hash] = doc_id
-
             content_data: dict[str, Any] = {
                 "content": content,
                 "file_path": file_path_canonical,
@@ -1146,6 +1105,10 @@ class _PipelineMixin:
             }
             if content_hash:
                 content_data["content_hash"] = content_hash
+            candidates.append((doc_id, content_data))
+
+        def _set_parse_options(index: int, content_data: dict[str, Any]) -> None:
+            doc_format = content_data["parse_format"]
             if engine := _parse_engine_at(index, doc_format):
                 content_data["parse_engine"] = engine
             if doc_format == FULL_DOCS_FORMAT_PENDING_PARSE:
@@ -1160,7 +1123,6 @@ class _PipelineMixin:
             # so the per-doc parameters are frozen even when ``F``
             # (default) is used.
             content_data["chunk_options"] = _chunk_options_at(index)
-            contents[doc_id] = content_data
 
         # ``ids`` outranks ``docs_format`` by design: explicit ids mark the
         # SDK raw direct-insert path (ainsert), which always enqueues the
@@ -1188,10 +1150,7 @@ class _PipelineMixin:
                     FULL_DOCS_FORMAT_PENDING_PARSE,
                 )
 
-        # 2. Generate document initial status (without content)
-        def _initial_doc_status(
-            doc_id: str, content_data: dict[str, Any]
-        ) -> dict[str, Any]:
+        def _initial_doc_status(content_data: dict[str, Any]) -> dict[str, Any]:
             body_text = content_data.get("content", "")
             base: dict[str, Any] = {
                 "status": DocStatus.PENDING,
@@ -1236,10 +1195,67 @@ class _PipelineMixin:
                 base["metadata"] = metadata
             return base
 
-        new_docs: dict[str, Any] = {
-            id_: _initial_doc_status(id_, content_data)
-            for id_, content_data in contents.items()
-        }
+        # All stored-duplicate checks run under this workspace's enqueue lock.
+        # Revisions share the stored row, but each gets its own classification.
+        stored_id_rows: dict[str, dict[str, Any] | None] = {}
+
+        async def _stored_duplicate(
+            doc_id: str, file_path: str, content_hash: str | None, *, id_exists: bool
+        ) -> dict[str, Any] | None:
+            if id_exists:
+                owner = doc_id
+                if doc_id not in stored_id_rows:
+                    stored_id_rows[doc_id] = await self.doc_status.get_by_id(doc_id)
+                existing_doc = stored_id_rows[doc_id]
+                stored_path = str(doc_status_field(existing_doc, "file_path") or "")
+                if has_known_document_source(file_path) and unicodedata.normalize(
+                    "NFC", file_path
+                ) == unicodedata.normalize("NFC", stored_path):
+                    kind = "filename"
+                elif content_hash and content_hash == doc_status_field(
+                    existing_doc, "content_hash"
+                ):
+                    kind = "content_hash"
+                else:
+                    kind = "id_conflict"
+            else:
+                resolution = None
+                if has_known_document_source(file_path):
+                    resolution = await resolve_source_key_spellings(
+                        self.doc_status, file_path
+                    )
+                if isinstance(resolution, SourceConflict):
+                    return {
+                        "duplicate_kind": "filename_conflict",
+                        "conflict_sample_doc_ids": resolution.sample_doc_ids,
+                        "conflict_candidate_count": resolution.candidate_count,
+                    }
+                if isinstance(resolution, SourceUnique):
+                    owner, existing_doc = resolution.doc_id, resolution.doc
+                    kind = "filename"
+                else:
+                    if not content_hash:
+                        return None
+                    # Ignore a historical pointer to this candidate's own ID.
+                    match = await get_existing_doc_by_content_hash(
+                        self.doc_status, content_hash, candidate_doc_id=doc_id
+                    )
+                    if match is None:
+                        return None
+                    owner, existing_doc = match
+                    kind = "content_hash"
+            return {
+                "duplicate_kind": kind,
+                "original_doc_id": owner,
+                "existing_status": doc_status_field(existing_doc, "status", "unknown"),
+                "existing_track_id": doc_status_field(existing_doc, "track_id", ""),
+            }
+
+        contents: dict[str, dict[str, Any]] = {}
+        new_docs: dict[str, Any] = {}
+        source_to_doc_id: dict[str, str] = {}
+        content_hash_to_doc_id: dict[str, str] = {}
+        duplicate_attempts: list[dict[str, Any]] = []
 
         # Serialise the dedup-read-then-upsert critical section across
         # concurrent enqueue calls within the same workspace.  Without
@@ -1250,7 +1266,7 @@ class _PipelineMixin:
         # the same content — bypassing the dedup that's supposed to
         # land one of them as ``duplicate_kind=content_hash`` FAILED.
         #
-        # The lock is workspace-scoped and only spans steps 3-4 below
+        # The lock is workspace-scoped and spans duplicate checks and writes
         # (filter_keys → upserts).  It does NOT block concurrent
         # processing (``apipeline_process_enqueue_documents`` reads
         # doc_status independently) or scan classification
@@ -1270,137 +1286,64 @@ class _PipelineMixin:
         # serialize lock, so the reservation outlives the doc_status upsert
         # exactly as §9.2 requires ("token 持续到 doc_status 可见").
         async with AsyncExitStack() as admission_stack, enqueue_serialize_lock:
-            # 3. Filter out already processed documents
-            # Get docs ids
-            all_new_doc_ids = set(new_docs.keys())
-            # Exclude IDs of documents that are already enqueued.  The previous
-            # ``reprocess_existing_non_processed`` flag has been removed: any
-            # same-name record (regardless of status) is treated as a duplicate
-            # here.  Recovering half-processed documents is now the job of the
-            # pipeline's resume logic, which runs in apipeline_process_enqueue_documents
-            # rather than this enqueue path.
-            unique_new_doc_ids = await self.doc_status.filter_keys(all_new_doc_ids)
+            missing_ids = await self.doc_status.filter_keys(
+                {doc_id for doc_id, _ in candidates}
+            )
 
-            for doc_id in list(unique_new_doc_ids):
-                content_data = contents[doc_id]
-
-                # 3a. Filename-based dedup: same basename always treated as
-                # duplicate. Resolved STRICTLY — a storage failure raises rather
-                # than reporting "no match", which this branch would read as
-                # "not a duplicate" and admit a second row for a filename that
-                # already exists.
-                resolution = await resolve_existing_doc_source(
-                    self.doc_status, content_data["file_path"]
-                )
-                if isinstance(resolution, SourceConflict):
-                    # Several primaries already share this basename (a historical
-                    # collision). Refuse rather than attach the new document to an
-                    # arbitrary one of them: which row is "the original" is
-                    # exactly what an operator has to decide, via the
-                    # source-conflict repair flow. The record is trackable so the
-                    # submitter sees why nothing was processed.
-                    unique_new_doc_ids.discard(doc_id)
-                    duplicate_attempts.append(
-                        {
-                            "doc_id": doc_id,
-                            "file_path": content_data["file_path"],
-                            "content_length": new_docs.get(doc_id, {}).get(
-                                "content_length", 0
-                            ),
-                            "conflict_sample_doc_ids": resolution.sample_doc_ids,
-                            "conflict_candidate_count": resolution.candidate_count,
-                            "duplicate_kind": "filename_conflict",
-                        }
-                    )
-                    continue
-                if isinstance(resolution, SourceUnique):
-                    unique_new_doc_ids.discard(doc_id)
-                    duplicate_attempts.append(
-                        {
-                            "doc_id": doc_id,
-                            "original_doc_id": resolution.doc_id,
-                            "file_path": content_data["file_path"],
-                            "content_length": new_docs.get(doc_id, {}).get(
-                                "content_length", 0
-                            ),
-                            "existing_status": doc_status_field(
-                                resolution.doc, "status", "unknown"
-                            ),
-                            "existing_track_id": doc_status_field(
-                                resolution.doc, "track_id", ""
-                            ),
-                            "duplicate_kind": "filename",
-                        }
-                    )
-                    continue
-
-                # 3b. Content-hash dedup: different filename but same body still dupes.
+            # Memoize storage rejections only for this batch and exact lookup
+            # identity. They never grant ownership of a source or content hash.
+            stored_rejections: dict[tuple[str, str, str | None], dict[str, Any]] = {}
+            for index, (doc_id, content_data) in enumerate(candidates):
+                file_path = content_data["file_path"]
+                source_key = unicodedata.normalize("NFC", file_path)
                 content_hash = content_data.get("content_hash")
-                if not content_hash:
-                    continue
-                hash_match = await get_existing_doc_by_content_hash(
-                    self.doc_status,
-                    content_hash,
-                    candidate_doc_id=doc_id,
-                )
-                if hash_match:
-                    existing_doc_id, existing_doc = hash_match
-                    unique_new_doc_ids.discard(doc_id)
-                    duplicate_attempts.append(
-                        {
-                            "doc_id": doc_id,
-                            "original_doc_id": existing_doc_id,
-                            "file_path": content_data["file_path"],
-                            "content_length": new_docs.get(doc_id, {}).get(
-                                "content_length", 0
-                            ),
-                            "existing_status": doc_status_field(
-                                existing_doc, "status", "unknown"
-                            ),
-                            "existing_track_id": doc_status_field(
-                                existing_doc, "track_id", ""
-                            ),
-                            "duplicate_kind": "content_hash",
-                        }
-                    )
+                # Only admitted inputs own a batch key. A rejected file must
+                # leave both its name and its content available to later inputs.
+                owner = None
+                if source_key in source_to_doc_id:
+                    owner, kind = source_to_doc_id[source_key], "filename"
+                elif content_hash in content_hash_to_doc_id:
+                    owner, kind = content_hash_to_doc_id[content_hash], "content_hash"
+                elif doc_id in contents:
+                    # A named and an anonymous input can derive the same ID.
+                    owner, kind = doc_id, "id_conflict"
+                if owner is not None:
+                    duplicate = {
+                        "duplicate_kind": kind,
+                        "original_doc_id": owner,
+                        "existing_status": "batch_duplicate",
+                        "existing_track_id": "",
+                    }
+                else:
+                    _set_parse_options(index, content_data)
+                    identity = (doc_id, file_path, content_hash)
+                    duplicate = stored_rejections.get(identity)
+                    if duplicate is None:
+                        duplicate = await _stored_duplicate(
+                            doc_id,
+                            file_path,
+                            content_hash,
+                            id_exists=doc_id not in missing_ids,
+                        )
+                        if duplicate is not None:
+                            stored_rejections[identity] = duplicate
+                    if duplicate is None:
+                        contents[doc_id] = content_data
+                        new_docs[doc_id] = _initial_doc_status(content_data)
+                        if has_known_document_source(file_path):
+                            source_to_doc_id[source_key] = doc_id
+                        if content_hash:
+                            content_hash_to_doc_id[content_hash] = doc_id
+                        continue
 
-            # Handle duplicate documents - create trackable records with current track_id
-            ignored_ids = list(all_new_doc_ids - unique_new_doc_ids)
-            for doc_id in ignored_ids:
-                if any(
-                    attempt.get("doc_id") == doc_id for attempt in duplicate_attempts
-                ):
-                    continue
-                existing_doc = await self.doc_status.get_by_id(doc_id)
                 duplicate_attempts.append(
                     {
+                        **duplicate,
                         "doc_id": doc_id,
-                        "original_doc_id": doc_id,
-                        "file_path": new_docs.get(doc_id, {}).get(
-                            "file_path", "unknown_source"
-                        ),
-                        "content_length": new_docs.get(doc_id, {}).get(
-                            "content_length", 0
-                        ),
-                        "existing_status": (
-                            existing_doc.get("status", "unknown")
-                            if existing_doc
-                            else "unknown"
-                        ),
-                        "existing_track_id": (
-                            existing_doc.get("track_id", "") if existing_doc else ""
-                        ),
-                        "duplicate_kind": "filename",
+                        "file_path": file_path,
+                        "content_length": len(content_data["content"]),
                     }
                 )
-
-            # The documents this call will actually write as new work. Computed
-            # BEFORE the reservation below, because the reservation's weight is
-            # the deduped count — and before the duplicate records are stored,
-            # because the reservation has to cover every write in this section.
-            admitted_doc_ids = [
-                doc_id for doc_id in unique_new_doc_ids if doc_id in new_docs
-            ]
 
             # Ingress reservation + admission (LR2 §9.2), at the ONE chokepoint
             # every entry point funnels through: endpoints, the SDK's
@@ -1429,7 +1372,7 @@ class _PipelineMixin:
                     pipeline_status,
                     pipeline_status_lock,
                     admission_token=admission_token,
-                    requested=len(admitted_doc_ids),
+                    requested=len(new_docs),
                     reject_when=reject_when,
                 )
                 if minted_token is not None:
@@ -1474,6 +1417,11 @@ class _PipelineMixin:
                     else:
                         if duplicate_kind == "content_hash":
                             error_prefix = "Identical content already exists under another filename."
+                        elif duplicate_kind == "id_conflict":
+                            error_prefix = (
+                                "Document ID collision. Supply distinct explicit IDs "
+                                "using the SDK's ids argument."
+                            )
                         else:
                             error_prefix = "File name already exists."
                         error_msg = (
@@ -1516,10 +1464,6 @@ class _PipelineMixin:
                         f"Created {len(duplicate_docs)} duplicate document records with track_id: {track_id}"
                     )
 
-            # Filter new_docs to only include documents with unique IDs (the set
-            # the reservation above was weighted for).
-            new_docs = {doc_id: new_docs[doc_id] for doc_id in admitted_doc_ids}
-
             if not new_docs:
                 logger.warning("No new unique documents were found.")
                 return
@@ -1556,8 +1500,7 @@ class _PipelineMixin:
                     full_docs_data[doc_id]["process_options"] = contents[doc_id][
                         "process_options"
                     ]
-                # ``chunk_options`` is always populated by ``_add_content``
-                # at enqueue time so it's persisted unconditionally.
+                # Persist the chunking options captured for this document.
                 if contents[doc_id].get("chunk_options") is not None:
                     full_docs_data[doc_id]["chunk_options"] = contents[doc_id][
                         "chunk_options"

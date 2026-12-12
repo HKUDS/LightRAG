@@ -9,7 +9,9 @@ the write buffer, read-your-writes rests on the level each read passes.
 
 These tests pin the level on every ``client.query`` a point read issues, and
 pin vector search staying on the collection default (an accepted residue, see
-``MILVUS_POINT_READ_CONSISTENCY_LEVEL``). All mocked; no Milvus server needed.
+``MILVUS_POINT_READ_CONSISTENCY_LEVEL``), with or without its ``doc_ids``
+filter (``full_doc_id in [...]``, refused outside the chunk namespace). All
+mocked; no Milvus server needed.
 """
 
 import asyncio
@@ -20,6 +22,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 
+from lightrag.exceptions import QueryDocFilterError
 from lightrag.kg.milvus_impl import (
     MilvusVectorDBStorage,
 )
@@ -132,9 +135,56 @@ async def test_delete_entity_relation_victim_lookup_reads_strong() -> None:
     assert deleted == ["rel-A-B"]
 
 
+def _chunks_storage() -> MilvusVectorDBStorage:
+    storage = _make_storage(namespace="chunks")
+    storage.meta_fields = {"full_doc_id", "content", "file_path"}
+    storage._client.search.return_value = [
+        [{"id": "c1", "distance": 0.9, "entity": {"full_doc_id": "doc-a"}}]
+    ]
+    return storage
+
+
 @pytest.mark.asyncio
-async def test_vector_search_stays_on_collection_default() -> None:
-    storage = _make_storage()
-    await storage.query("anything", top_k=3, query_embedding=[0.0] * 8)
+@pytest.mark.parametrize(
+    "doc_ids, expr",
+    [
+        pytest.param(None, None, id="unfiltered"),
+        pytest.param(
+            ["doc-b", "doc-a"], 'full_doc_id in ["doc-a", "doc-b"]', id="filtered"
+        ),
+        # A quote in an id cannot end the literal early.
+        pytest.param(
+            ['x"] or id != ["'], 'full_doc_id in ["x\\"] or id != [\\""]', id="escaped"
+        ),
+    ],
+)
+async def test_vector_search_filters_doc_ids_in_milvus(doc_ids, expr) -> None:
+    storage = _chunks_storage()
+
+    rows = await storage.query("q", top_k=3, query_embedding=[0.1] * 8, doc_ids=doc_ids)
+
     storage._client.search.assert_called_once()
-    assert "consistency_level" not in storage._client.search.call_args.kwargs
+    kwargs = storage._client.search.call_args.kwargs
+    assert kwargs.get("filter") == expr
+    assert "full_doc_id" in kwargs["output_fields"]
+    assert "consistency_level" not in kwargs
+    assert rows[0]["full_doc_id"] == "doc-a"
+
+
+@pytest.mark.asyncio
+async def test_vector_search_with_an_empty_selection_sends_no_request() -> None:
+    storage = _chunks_storage()
+
+    assert (
+        await storage.query("q", top_k=3, query_embedding=[0.1] * 8, doc_ids=[]) == []
+    )
+    storage._client.search.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_relationship_search_refuses_doc_ids_before_any_request() -> None:
+    storage = _make_storage(namespace="relationships")
+
+    with pytest.raises(QueryDocFilterError, match="stores no full_doc_id"):
+        await storage.query("q", top_k=3, query_embedding=[0.1] * 8, doc_ids=["doc-a"])
+    storage._client.search.assert_not_called()

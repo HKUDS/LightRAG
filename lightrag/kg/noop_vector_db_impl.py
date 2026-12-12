@@ -1,7 +1,7 @@
 """No-op vector storage for graph-only ingestion workflows."""
 
 from dataclasses import dataclass
-from typing import Any, ClassVar, final
+from typing import Any, ClassVar, Collection, final
 
 from lightrag.base import BaseVectorStorage
 from lightrag.exceptions import StorageCapabilityError
@@ -28,6 +28,8 @@ class NoopVectorDBStorage(BaseVectorStorage):
         query: str,
         top_k: int,
         query_embedding: list[float] | None = None,
+        *,
+        doc_ids: Collection[str] | None = None,
     ) -> list[dict[str, Any]]:
         raise StorageCapabilityError(
             "Vector retrieval is disabled by NoopVectorDBStorage. "

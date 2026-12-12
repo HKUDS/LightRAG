@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from tests._pg_lock_pool import AdvisoryLockPool
 from lightrag.kg.postgres_impl import (
     SQL_TEMPLATES,
     PGVectorStorage,
@@ -266,7 +267,9 @@ async def test_version_probe_ignores_uncovered_index() -> None:
 def test_resort_wrapper_restores_distance_order(namespace, vector_cast) -> None:
     """relaxed_order rows come out unsorted and the planner adds no sort, so the
     scan is materialised and re-sorted; ``+ 0`` defeats sort elimination."""
-    raw = SQL_TEMPLATES[namespace].format(table_name="t", vector_cast=vector_cast)
+    raw = SQL_TEMPLATES[namespace].format(
+        table_name="t", vector_cast=vector_cast, doc_filter=""
+    )
 
     wrapped = _with_distance_resort(raw, vector_cast)
 
@@ -309,8 +312,12 @@ async def test_query_resorts_only_for_ivfflat(index_type, wrapped) -> None:
     rows = await storage.query("q", top_k=5, query_embedding=[0.1, 0.2])
 
     call = storage.db.query.await_args
-    assert call.args[0].startswith("WITH relaxed AS MATERIALIZED") is wrapped
+    sql = call.args[0]
+    assert sql.startswith("WITH relaxed AS MATERIALIZED") is wrapped
     assert call.kwargs["iterative_scan"] is True
+    assert "full_doc_id,\n" in sql  # every row carries it for the caller's check
+    assert "full_doc_id = ANY" not in sql  # no doc_ids, no document predicate
+    assert len(call.kwargs["params"]) == 4
     if wrapped:
         # the helper column never reaches callers
         assert rows == [{"id": "a", "content": "x"}]
@@ -326,3 +333,120 @@ async def test_query_skips_resort_when_iterative_scan_unsupported() -> None:
     await storage.query("q", top_k=5, query_embedding=[0.1])
 
     assert not storage.db.query.await_args.args[0].startswith("WITH relaxed")
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_chunk_query_filters_by_document_in_sql() -> None:
+    # The unfiltered SQL is pinned by test_query_resorts_only_for_ivfflat.
+    storage = _storage("HNSW")
+    storage.meta_fields = {"full_doc_id", "content", "file_path"}
+
+    await storage.query(
+        "q", top_k=5, query_embedding=[0.1], doc_ids=["doc-b", "doc-a", "doc-b"]
+    )
+
+    call = storage.db.query.await_args
+    sql, values = call.args[0], call.kwargs["params"]
+    assert "full_doc_id,\n" in sql  # every row carries it for the caller's check
+    assert "AND full_doc_id = ANY($5::varchar[])" in sql
+    assert len(values) == 5
+    assert values[4] == ["doc-a", "doc-b"]
+    assert call.kwargs["iterative_scan"] is True
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_an_empty_selection_answers_without_a_query() -> None:
+    storage = _storage("HNSW")
+    storage.meta_fields = {"full_doc_id", "content", "file_path"}
+
+    assert await storage.query("q", top_k=5, query_embedding=[0.1], doc_ids=[]) == []
+    storage.db.query.assert_not_awaited()
+
+
+def _index_db(valid):
+    # valid: the catalog answer before the lock and, re-read under it, after.
+    before, after = valid if isinstance(valid, list) else [valid] * 2
+    db = _db("HNSW")
+    db.query = AsyncMock(return_value=None if before is None else {"valid": before})
+    db.execute = AsyncMock()
+    db.pool = AdvisoryLockPool(valid=after)
+    return db
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("base_table", "valid", "statements"),
+    [
+        pytest.param("LIGHTRAG_VDB_CHUNKS", None, ["CREATE"], id="missing"),
+        pytest.param("LIGHTRAG_VDB_CHUNKS", True, [], id="present"),
+        # Only a CONCURRENTLY run outside LightRAG leaves one: reported, and
+        # never dropped, as that run may still be in progress.
+        pytest.param("LIGHTRAG_VDB_CHUNKS", False, [], id="invalid"),
+        # Missing at first, built by the last lock holder by the time we hold it.
+        pytest.param("LIGHTRAG_VDB_CHUNKS", [None, True], [], id="built-meanwhile"),
+        pytest.param("LIGHTRAG_VDB_ENTITY", None, [], id="not-chunks"),
+    ],
+)
+async def test_chunk_tables_get_a_document_index(
+    base_table, valid, statements, lightrag_log_records
+) -> None:
+    db = _index_db(valid)
+
+    await PGVectorStorage._ensure_doc_filter_index(db, "t_model_384d", base_table)
+
+    sqls = db.pool.ddl()
+    assert [s.split()[0] for s in sqls] == statements
+    # Nothing but the first catalog read goes through the pool: the build's
+    # connection is held, and a pool of one would wait forever for another.
+    assert db.query.await_count == (1 if base_table == "LIGHTRAG_VDB_CHUNKS" else 0)
+    # Both catalog reads look for the index of this table only, since index
+    # names repeat across schemas.
+    lookups = [(c.args[0], c.args[1]) for c in db.query.await_args_list] + [
+        (c.args[0], list(c.args[1:])) for c in db.pool.conn.fetchrow.await_args_list
+    ]
+    assert all(
+        sql.endswith("WHERE c.relname = $1 AND i.indrelid = to_regclass($2)")
+        and args == ["idx_t_model_384d_workspace_full_doc_id", "t_model_384d"]
+        for sql, args in lookups
+    )
+    db.execute.assert_not_awaited()
+    locked = base_table == "LIGHTRAG_VDB_CHUNKS" and valid is not True
+    # The lock, the re-read and the build share one transaction, which a
+    # transaction-pooling proxy keeps on one backend.
+    assert ("pg_advisory_xact_lock" in "".join(db.pool.statements()[:1])) is locked
+    assert db.pool.in_transaction()
+    if "CREATE" in statements:
+        assert sqls[-1] == (
+            "CREATE INDEX IF NOT EXISTS idx_t_model_384d_workspace_full_doc_id "
+            "ON t_model_384d (workspace, full_doc_id)"
+        )
+    warned = any(
+        r.levelname == "WARNING" and "INVALID" in r.getMessage()
+        for r in lightrag_log_records
+    )
+    assert warned is (valid is False)
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_a_failed_document_index_build_is_logged_not_fatal(
+    lightrag_log_records,
+) -> None:
+    db = _index_db(None)
+
+    def fail_create(sql, *args):
+        if sql.startswith("CREATE"):
+            raise RuntimeError("permission denied")
+
+    db.pool.conn.execute.side_effect = fail_create
+
+    await PGVectorStorage._ensure_doc_filter_index(db, "t", "LIGHTRAG_VDB_CHUNKS")
+
+    assert [s.split()[0] for s in db.pool.ddl()] == ["CREATE"]
+    assert any(
+        r.levelname == "WARNING" and "permission denied" in r.getMessage()
+        for r in lightrag_log_records
+    )

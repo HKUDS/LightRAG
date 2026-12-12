@@ -18,7 +18,7 @@ import sys
 import time
 import asyncio
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, ClassVar, Sequence, Union, final
+from typing import Any, AsyncIterator, ClassVar, Collection, Sequence, Union, final
 import numpy as np
 import configparser
 
@@ -7692,7 +7692,12 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
                 )
 
     async def query(
-        self, query: str, top_k: int, query_embedding: list[float] = None
+        self,
+        query: str,
+        top_k: int,
+        query_embedding: list[float] = None,
+        *,
+        doc_ids: Collection[str] | None = None,
     ) -> list[dict[str, Any]]:
         """k-NN similarity search with cosine score conversion for lucene engine.
 
@@ -7703,6 +7708,9 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
         re-check that cannot reach the cluster raises rather than letting the
         stale mark answer for it.
         """
+        # Not supported yet: existing indexes may lack a usable full_doc_id
+        # filter field, so a set ``doc_ids`` is refused, never ignored.
+        self._doc_filter_ids(doc_ids)
         await self._recheck_index_presence()
         if not self._index_ready:
             return []
