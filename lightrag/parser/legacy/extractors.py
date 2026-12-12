@@ -472,7 +472,7 @@ _RTF_TEXT_CONTROLS = {
     "qmspace": " ",
     "emdash": "\u2014", "endash": "\u2013", "bullet": "\u2022",
     "lquote": "\u2018", "rquote": "\u2019", "ldblquote": "\u201c",
-    "rdblquote": "\u201d",
+    "rdblquote": "\u201d", "zwnj": "\u200c", "zwj": "\u200d",
 }  # fmt: skip
 _RTF_SYMBOLS = {
     "\\": "\\",

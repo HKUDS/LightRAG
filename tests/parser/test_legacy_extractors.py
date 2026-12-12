@@ -1030,8 +1030,8 @@ _RTF_CASES = {
     ),
     "whitespace_controls": (
         rb"{\rtf1 a\par b\line c\tab d\page e\cell f\row g\softline h\nestcell i"
-        rb"\column j\softcol k\qmspace l\lbr1 m\lbr0\line n}",
-        "a\nb\nc\td\ne\tf\ng\nh\ti\nj\nk l\nm\nn",
+        rb"\column j\softcol k\qmspace l\lbr1 m\lbr0\line n\zwnj o\zwj p}",
+        "a\nb\nc\td\ne\tf\ng\nh\ti\nj\nk l\nm\nn\u200co\u200dp",
     ),
     "nested_groups": (rb"{\rtf1 a {\b b {\i c}} d}", "a b c d"),
     "escaped_specials": (rb"{\rtf1 \{x\} \\ end}", r"{x} \ end"),
