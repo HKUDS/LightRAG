@@ -23,10 +23,7 @@ from lightrag import LightRAG
 from lightrag.base import DocStatus, SourceAbsent, SourceConflict, SourceUnique
 from lightrag.exceptions import StorageControlPlaneError
 from lightrag.utils import EmbeddingFunc, Tokenizer
-from lightrag.utils_pipeline import (
-    resolve_existing_doc_source,
-    resolve_source_key_spellings,
-)
+from lightrag.utils_pipeline import resolve_source_key_spellings
 
 pytestmark = pytest.mark.offline
 
@@ -76,28 +73,8 @@ async def _rows(rag) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# resolve_existing_doc_source
+# resolve_source_key_spellings
 # ---------------------------------------------------------------------------
-
-
-class _RaisingDocStatus:
-    """Stands in for a backend whose identity query fails."""
-
-    def __init__(self):
-        self.calls = 0
-
-    async def resolve_doc_source_strict(self, canonical_source_key):
-        self.calls += 1
-        raise StorageControlPlaneError("backend down")
-
-
-@pytest.mark.asyncio
-async def test_resolver_treats_unknown_source_as_absent_without_querying():
-    doc_status = _RaisingDocStatus()
-    assert isinstance(
-        await resolve_existing_doc_source(doc_status, "unknown_source"), SourceAbsent
-    )
-    assert doc_status.calls == 0
 
 
 class _SpellingDocStatus:
