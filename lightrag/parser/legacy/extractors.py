@@ -333,29 +333,41 @@ def _xlsx_empty_cached_formula_cells(sheet) -> set[tuple[int, int]]:
     empty ``<v/>`` on a ``t="str"`` cell. openpyxl reads that as no value at
     all, the same as a formula the producer never calculated (which writes an
     empty ``<v/>`` too, but on an untyped cell), and only the sheet XML tells
-    the two apart.
+    the two apart. A row or cell without an ``r`` reference is numbered after
+    the one before it, as openpyxl numbers it, so the coordinates match
+    ``iter_rows()`` after ``reset_dimensions()``.
+
+    Costs one more pass over the sheet XML: call it only once a cell actually
+    needs the formula-text fallback.
     """
     from defusedxml.ElementTree import iterparse  # type: ignore
     from openpyxl.utils.cell import coordinate_to_tuple
 
     main = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
     cells: set[tuple[int, int]] = set()
+    row_number = 0
     source = sheet._get_source()
     try:
         for _, element in iterparse(source):
-            if element.tag == main + "row":
-                element.clear()  # frees the cleared cells it still references
-            if element.tag != main + "c":
+            if element.tag != main + "row":
                 continue
-            value = element.find(main + "v")
-            if (
-                element.get("r")
-                and element.get("t") == "str"
-                and element.find(main + "f") is not None
-                and value is not None
-                and not value.text
-            ):
-                cells.add(coordinate_to_tuple(element.get("r")))
+            row_ref = element.get("r")
+            row_number = int(float(row_ref)) if row_ref else row_number + 1
+            column = 0
+            for cell in element.findall(main + "c"):
+                cell_ref = cell.get("r")
+                if cell_ref:
+                    row, column = coordinate_to_tuple(cell_ref)
+                else:
+                    row, column = row_number, column + 1
+                value = cell.find(main + "v")
+                if (
+                    cell.get("t") == "str"
+                    and cell.find(main + "f") is not None
+                    and value is not None
+                    and not value.text
+                ):
+                    cells.add((row, column))
             element.clear()
     finally:
         source.close()
@@ -451,7 +463,8 @@ def _extract_xlsx(file_bytes: bytes) -> str:
             sheet_rows: list[tuple[str, int]] = []
             sheet_width = 0
             pending_empty_rows = 0
-            empty_cached = _xlsx_empty_cached_formula_cells(sheet)
+            # Read only once a cell needs the fallback: most sheets never do.
+            empty_cached: set[tuple[int, int]] | None = None
             for row_number, (value_row, formula_row) in enumerate(
                 zip_longest(
                     sheet.iter_rows(values_only=True),
@@ -473,8 +486,13 @@ def _extract_xlsx(file_bytes: bytes) -> str:
                 for column, (cell_value, formula_value) in enumerate(
                     zip_longest(value_row, formula_row), start=1
                 ):
-                    if cell_value is None and (row_number, column) not in empty_cached:
-                        cell_value = formula_fallback(formula_value)
+                    if cell_value is None:
+                        fallback = formula_fallback(formula_value)
+                        if fallback is not None:
+                            if empty_cached is None:
+                                empty_cached = _xlsx_empty_cached_formula_cells(sheet)
+                            if (row_number, column) not in empty_cached:
+                                cell_value = fallback
                     cell_text = escape_cell(cell_value)
                     row_parts.append(cell_text)
                     if cell_text:

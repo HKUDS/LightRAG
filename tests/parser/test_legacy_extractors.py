@@ -126,23 +126,30 @@ def _make_multi_sheet_xlsx_bytes() -> bytes:
 
 @pytest.mark.offline
 @pytest.mark.parametrize(
-    ("cached_value", "expected"),
+    ("cached_value", "expected", "rewrite"),
     [
         # No cached value at all: index the formula text.
-        (None, "=SUM(A1:A2)"),
+        pytest.param(None, "=SUM(A1:A2)", None, id="uncached"),
         # Excel caches a formula that evaluates to "" as an empty <v/>: the
         # cell is empty, not uncomputed, so its formula text is not content.
-        ("", ""),
+        pytest.param("", "", None, id="empty-result"),
+        # A declared dimension that starts past A1 must not shift the cells.
+        pytest.param(
+            "",
+            "",
+            lambda data: _set_dimension(data, "B1:B1"),
+            id="empty-result-dimension-past-a1",
+        ),
+        # Rows and cells without an ``r`` reference follow the one before.
+        pytest.param("", "", lambda data: _drop_cell_refs(data), id="no-refs"),
     ],
 )
-@pytest.mark.parametrize("dimension", [None, "B1:B1"])
 def test_extract_text_xlsx_falls_back_to_formula_text_when_cache_missing(
-    cached_value, expected, dimension
+    cached_value, expected, rewrite
 ):
     file_bytes = _make_xlsx_bytes(cached_formula_value=cached_value)
-    if dimension is not None:
-        # A declared dimension that starts past A1 must not shift the cells.
-        file_bytes = _set_dimension(file_bytes, dimension)
+    if rewrite is not None:
+        file_bytes = rewrite(file_bytes)
 
     text = extract_text(file_bytes, "xlsx")
 
@@ -220,6 +227,17 @@ def _set_dimension(file_bytes: bytes, ref: str | None) -> bytes:
             root.remove(dimension)
         else:
             dimension.set("ref", ref)
+
+    return _rewrite_sheet1(file_bytes, rewrite)
+
+
+def _drop_cell_refs(file_bytes: bytes) -> bytes:
+    """Remove every ``<row r>`` and ``<c r>``; both are optional in OOXML."""
+
+    def rewrite(root) -> None:
+        for tag in ("row", "c"):
+            for element in root.iter(f"{{{_NS_URI}}}{tag}"):
+                element.attrib.pop("r", None)
 
     return _rewrite_sheet1(file_bytes, rewrite)
 
