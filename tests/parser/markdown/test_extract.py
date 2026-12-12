@@ -658,6 +658,29 @@ def test_html_table_ignores_quotes_inside_comments():
     assert ex.blocks[0]["content"].endswith(" tail")
 
 
+@pytest.mark.parametrize(
+    "html",
+    [
+        # A </table> inside an inert <template> closes no table.
+        "<table><tr><td><template></table></template></td></tr></table>",
+        # A <table> inside one opens no nested table, so the outer one still
+        # closes at its own </table> instead of staying open forever.
+        "<table><tr><td><template><table></template></td></tr></table>",
+        # The </table> follows an inner </template> but is still inside the
+        # outer one: only a depth counter keeps it inert.
+        "<table><tr><td><template><template>x</template></table></template>"
+        "</td></tr></table>",
+    ],
+    ids=["inert-close", "inert-open", "nested-template"],
+)
+def test_html_table_ignores_tags_inside_inert_template(html):
+    ex = _extract(html + " tail")
+
+    (table,) = ex.tables.values()
+    assert table["html"] == html
+    assert ex.blocks[0]["content"].endswith(" tail")
+
+
 def test_html_table_processes_inline_image_in_trailing_text():
     resolver = _StubResolver()
     ex = extract_markdown(
