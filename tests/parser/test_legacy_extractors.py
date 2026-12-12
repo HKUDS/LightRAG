@@ -832,7 +832,7 @@ def test_extract_text_docx_reads_rows_and_cells_inside_content_controls():
 
 
 @pytest.mark.offline
-def test_extract_text_docx_placeholder_cell_keeps_its_grid_columns():
+def test_extract_text_docx_hidden_cells_keep_their_grid_columns():
     def cell(text: str, span: int = 1) -> str:
         grid_span = f'<w:tcPr><w:gridSpan w:val="{span}"/></w:tcPr>' if span > 1 else ""
         return f"<w:tc>{grid_span}<w:p>{_run(text)}</w:p></w:tc>"
@@ -841,18 +841,23 @@ def test_extract_text_docx_placeholder_cell_keeps_its_grid_columns():
         "<w:sdt><w:sdtPr><w:showingPlcHdr/></w:sdtPr>"
         f"<w:sdtContent>{cell('Enter quantity', span=2)}</w:sdtContent></w:sdt>"
     )
+    deleted = (
+        '<w:tc><w:tcPr><w:gridSpan w:val="2"/><w:cellDel w:id="1" w:author="a"/>'
+        f"</w:tcPr><w:p>{_run('Old quote')}</w:p></w:tc>"
+    )
     table = (
         f"<w:tbl {_W_DECL}><w:tblPr/><w:tblGrid>{'<w:gridCol/>' * 4}</w:tblGrid>"
         f"<w:tr>{cell('Item')}{cell('Qty')}{cell('Price')}{cell('Note')}</w:tr>"
-        f"<w:tr>{cell('Apples')}{placeholder}{cell('fresh')}</w:tr></w:tbl>"
+        f"<w:tr>{cell('Apples')}{placeholder}{cell('fresh')}</w:tr>"
+        f"<w:tr>{cell('Pears')}{deleted}{cell('ripe')}</w:tr></w:tbl>"
     )
 
     def build(document):
         _append_xml(document, table)
 
-    # The placeholder spans Qty and Price; "fresh" stays under Note.
+    # Both hidden cells span Qty and Price. The notes keep their column.
     assert extract_text(_built_docx_bytes(build), "docx") == (
-        "Item\tQty\tPrice\tNote\nApples\t\t\tfresh"
+        "Item\tQty\tPrice\tNote\nApples\t\t\tfresh\nPears\t\t\tripe"
     )
 
 

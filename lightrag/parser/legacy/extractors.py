@@ -102,14 +102,15 @@ def _iter_docx_children(container, tags=_DOCX_BLOCK_TAGS):
 def _iter_docx_row_cells(container, hidden: bool = False):
     """Yield ``(w:tc, hidden)`` for each cell of a ``w:tr``, in order.
 
-    Looks through the same wrappers as :func:`_iter_docx_children`, but a cell
-    inside a control that :func:`_is_skipped_docx_control` names is still
-    yielded, with ``hidden`` set: it takes its grid columns, so the cells after
-    it keep theirs, and only its text is left out.
+    Looks through the same wrappers as :func:`_iter_docx_children`. A deleted
+    cell or one inside a control that :func:`_is_skipped_docx_control` names
+    keeps its grid columns with ``hidden`` set so only its text is left out.
     """
+    from lightrag.parser.docx.ooxml import is_deleted_table_cell
+
     for child in container:
         if child.tag == _W + "tc":
-            yield child, hidden
+            yield child, hidden or is_deleted_table_cell(child)
         elif child.tag in _DOCX_BLOCK_WRAPPERS:
             yield from _iter_docx_row_cells(
                 child,

@@ -29,7 +29,7 @@ that: it never reaches the table either way.
 
 from docx.oxml.ns import qn
 
-from .ooxml import is_deleted_table_row, is_on
+from .ooxml import is_deleted_table_cell, is_deleted_table_row, is_on
 
 # A content control keeps its content in w:sdtContent; custom XML markup
 # wraps it directly.
@@ -106,7 +106,7 @@ def is_bibliography_table(tbl) -> bool:
     Any child other than paragraph properties and position markers counts as
     content (text, equations, drawings, even an empty run), so a doubtful
     table stays body: misjudging it keeps a bibliography, never drops a cell.
-    Ignore paragraphs inside deleted rows, TOCs and placeholder controls:
+    Ignore paragraphs inside deleted rows or cells, TOCs and placeholder controls:
     those paragraphs never reach the extracted table.
     """
     found = False
@@ -114,7 +114,8 @@ def is_bibliography_table(tbl) -> bool:
         if all(child.tag in _NON_CONTENT for child in paragraph):
             continue
         if in_hidden_control(paragraph) or any(
-            is_deleted_table_row(row) for row in paragraph.iterancestors(qn("w:tr"))
+            is_deleted_table_row(node) or is_deleted_table_cell(node)
+            for node in paragraph.iterancestors(qn("w:tr"), qn("w:tc"))
         ):
             continue
         if not in_bibliography(paragraph):
@@ -154,13 +155,13 @@ def iter_blocks(container, tags: frozenset):
 def iter_cells(tr, hidden: bool = False):
     """Yield ``(w:tc, hidden)`` for each cell of a ``w:tr``, including wrapped ones.
 
-    A cell inside a control :func:`is_hidden_control` names is still
-    yielded, with ``hidden`` set: it takes its grid columns, so the cells
+    A deleted cell or one inside a control :func:`is_hidden_control` names
+    is yielded with ``hidden`` set. It takes its grid columns so the cells
     after it keep theirs, and only its paraIds are read.
     """
     for child in tr:
         if child.tag == qn("w:tc"):
-            yield child, hidden
+            yield child, hidden or is_deleted_table_cell(child)
         elif child.tag in WRAPPERS:
             yield from iter_cells(
                 child,
