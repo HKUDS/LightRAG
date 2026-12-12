@@ -177,7 +177,16 @@ class NativeMarkdownIRBuilder:
 
 def _build_table(placeholder: str, spec: dict) -> IRTable:
     if spec.get("kind") == "html":
-        raw = str(spec.get("html") or "")
+        # A blocks.jsonl tag holds no line break: the P chunker recovers
+        # paragraphs with split("\n"), so a table written one row per line
+        # would be read as prose and cut between any two of its lines. A line
+        # break is whitespace to HTML, so a space keeps the same table.
+        # Accepted residue: in the text of a <pre> or <textarea> cell a line
+        # break is rendered, and it is lost here (a code sample becomes one
+        # line; the text stays). Keeping it would mean telling text from
+        # markup inside the cell; regex attempts at that rewrote wrapped
+        # tags and went quadratic on unclosed openers, for a rare cell.
+        raw = str(spec.get("html") or "").replace("\n", " ")
         html = unwrap_html_table(raw) or None
         body_override = html_table_inner_body(html) or None if html else None
         info = extract_html_table_info(html or "")
