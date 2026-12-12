@@ -240,7 +240,7 @@ def test_query_stream_with_progress_reports_the_failure_as_an_error_line(
         ),
         pytest.param("/query/data", {"doc_ids": ["doc-1"]}, 200, id="data-valid"),
         # The answering LLM still times out; the search happens before it.
-        pytest.param("/query", {"doc_ids": [" doc-1", "doc-1"]}, 500, id="query-valid"),
+        pytest.param("/query", {"doc_ids": ["doc-1", "doc-1"]}, 500, id="query-valid"),
     ],
 )
 def test_query_doc_ids_are_checked_before_retrieval(failing_rag, path, body, expected):

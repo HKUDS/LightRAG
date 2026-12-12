@@ -46,8 +46,10 @@ def _chunks_vdb(reason=None):
 @pytest.mark.parametrize(
     "doc_ids, expected",
     [
+        # Custom ids are stored verbatim, so padding is part of the id; only
+        # blank entries are dropped.
         pytest.param(
-            ["doc-b", " doc-a ", "doc-b"], ("doc-a", "doc-b"), id="normalized"
+            ["doc-b", " doc-a ", "doc-b", "  "], (" doc-a ", "doc-b"), id="exact"
         ),
         pytest.param(("doc-a",), ("doc-a",), id="tuple"),
     ],

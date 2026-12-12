@@ -235,9 +235,9 @@ async def test_same_retrieval_settings_still_hit_answer_cache(
     [
         pytest.param(None, ["doc-1"], 2, id="filter-added"),
         pytest.param(["doc-1"], ["doc-1", "doc-2"], 2, id="selection-grows"),
-        # The same selection in another order or spelling is one entry.
+        # The same selection in another order or with repeats is one entry.
         pytest.param(
-            ["doc-2", "doc-1"], [" doc-1", "doc-2", "doc-2"], 1, id="same-set"
+            ["doc-2", "doc-1"], ["doc-1", "doc-2", "doc-2"], 1, id="same-set"
         ),
     ],
 )

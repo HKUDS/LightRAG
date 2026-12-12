@@ -405,11 +405,13 @@ async def test_chunk_tables_get_a_document_index(
     assert db.query.await_count == (1 if base_table == "LIGHTRAG_VDB_CHUNKS" else 0)
     # Both catalog reads look for the index of this table only, since index
     # names repeat across schemas.
-    lookups = [c.args[1] for c in db.query.await_args_list] + [
-        list(c.args[1:]) for c in db.pool.conn.fetchrow.await_args_list
+    lookups = [(c.args[0], c.args[1]) for c in db.query.await_args_list] + [
+        (c.args[0], list(c.args[1:])) for c in db.pool.conn.fetchrow.await_args_list
     ]
     assert all(
-        a == ["idx_t_model_384d_workspace_full_doc_id", "t_model_384d"] for a in lookups
+        sql.endswith("WHERE c.relname = $1 AND i.indrelid = to_regclass($2)")
+        and args == ["idx_t_model_384d_workspace_full_doc_id", "t_model_384d"]
+        for sql, args in lookups
     )
     db.execute.assert_not_awaited()
     locked = base_table == "LIGHTRAG_VDB_CHUNKS" and valid is not True

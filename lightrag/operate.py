@@ -6078,9 +6078,11 @@ async def extract_keywords_only(
 
 
 def normalize_query_doc_ids(doc_ids: Any) -> tuple[str, ...] | None:
-    """``QueryParam.doc_ids`` stripped, deduplicated and sorted; ``None`` if unset.
+    """``QueryParam.doc_ids`` deduplicated and sorted; ``None`` if unset.
 
-    Raises :class:`QueryDocFilterError` for a value that is not a list of ids
+    Ids are kept exactly as given, never stripped: a custom document id is
+    stored verbatim, so ``" doc-a "`` and ``"doc-a"`` name different
+    documents. Blank entries are ignored. Raises :class:`QueryDocFilterError` for a value that is not a list of ids
     or holds no id, so a typo can never be answered from every document.
     """
     if doc_ids is None:
@@ -6089,7 +6091,7 @@ def normalize_query_doc_ids(doc_ids: Any) -> tuple[str, ...] | None:
         doc_ids, (list, tuple, set, frozenset)
     ):
         raise QueryDocFilterError("doc_ids must be a list of document ids")
-    wanted = tuple(sorted({str(d).strip() for d in doc_ids if str(d).strip()}))
+    wanted = tuple(sorted({str(d) for d in doc_ids if str(d).strip()}))
     if not wanted:
         raise QueryDocFilterError("doc_ids is empty; omit it to search every document")
     return wanted
