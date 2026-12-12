@@ -997,6 +997,17 @@ def _consume_block_equation(lines: list[str], start: int) -> tuple[int, str]:
         body.append(inner_first.strip())
     j = start + 1
     while j < len(lines):
+        # A backtick fence opener means the ``$$`` was never closed as a block
+        # equation: backticks have no meaning in LaTeX. Consume nothing and let
+        # the caller keep the ``$$`` line as text, so the fence opens instead
+        # of being swallowed (and a ``$$`` inside it closing the equation).
+        # A tilde run is not checked: ``~`` is a LaTeX non-breaking space, and
+        # a body line such as ``~~~~&= c`` in an aligned environment cannot be
+        # told apart from a tilde fence. Accepted residue: an unclosed ``$$``
+        # followed by a ``~~~`` fence that contains ``$$`` still swallows it.
+        fence_match = _FENCE_RE.match(lines[j].rstrip())
+        if fence_match and fence_match.group(2)[0] == "`":
+            return 0, ""
         s = lines[j].strip()
         if s.endswith("$$"):
             tail = s[:-2].strip()
