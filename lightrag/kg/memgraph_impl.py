@@ -998,7 +998,9 @@ class MemgraphStorage(BaseGraphStorage):
                 # walks every relationship of the hub. Memgraph returns a
                 # node's relationships in no fixed order, so the rows are
                 # sorted by edge id: with several edges between a pair the
-                # lowest id is kept, as in get_edge.
+                # lowest id is kept, as in get_edge. The whole batch comes
+                # back as one record, which saves the driver decoding one
+                # record per row; collect() keeps the sorted order.
                 query = f"""
                 UNWIND $pairs AS pair
                 MATCH (start:`{workspace_label}` {{entity_id: pair.src}}),
@@ -1007,24 +1009,25 @@ class MemgraphStorage(BaseGraphStorage):
                      CASE WHEN degree(start) <= degree(end) THEN start ELSE end END AS lo,
                      CASE WHEN degree(start) <= degree(end) THEN end ELSE start END AS hi
                 MATCH (lo)-[r]-(hi)
-                RETURN pair.src AS src, pair.tgt AS tgt, properties(r) AS edge_properties
-                ORDER BY id(r)
+                WITH pair, r ORDER BY id(r)
+                RETURN collect([pair.src, pair.tgt, properties(r)]) AS rows
                 """
                 result = await session.run(
                     query,
                     pairs=[{"src": p["src"], "tgt": p["tgt"]} for p in pairs],
                 )
-                records = [record async for record in result]
+                record = await result.single()
                 await result.consume()
         except Exception as e:
             logger.error(f"[{self.workspace}] Error batch-getting edges: {str(e)}")
             raise
+        rows = record["rows"] if record is not None else None
         edges: dict[tuple[str, str], dict] = {}
-        for record in records:
-            key = (record["src"], record["tgt"])
+        for src, tgt, edge_properties in rows or []:
+            key = (src, tgt)
             if key in edges:
                 continue
-            edge_result = dict(record["edge_properties"])
+            edge_result = dict(edge_properties)
             for prop, default_value in {
                 "weight": 1.0,
                 "source_id": None,
