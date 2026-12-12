@@ -170,6 +170,9 @@ _METRIC_NAMES = (
 class RAGEvaluator:
     """Evaluate RAG system quality using RAGAS metrics"""
 
+    # Class default so the warning fires once per evaluator instance.
+    _warned_missing_chunk_indices = False
+
     def __init__(self, test_dataset_path: str = None, rag_api_url: str = None):
         """
         Initialize evaluator with test dataset
@@ -526,7 +529,9 @@ class RAGEvaluator:
             if has_indices:
                 contexts = [ranked_chunks[i] for i in sorted(ranked_chunks)]
             else:
-                if len(reference_groups) > 1:
+                # An older server omits positions on every answer: say it once.
+                if len(reference_groups) > 1 and not self._warned_missing_chunk_indices:
+                    self._warned_missing_chunk_indices = True
                     logger.warning(
                         "Missing chunk_indices from /query. Using file order for "
                         "RAGAS, which may affect Context Precision."

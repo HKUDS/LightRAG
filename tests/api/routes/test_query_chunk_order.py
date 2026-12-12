@@ -1,5 +1,6 @@
 """RAGAS must see chunks in prompt order even when /query groups them by file."""
 
+import json
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -39,12 +40,39 @@ async def test_query_preserves_chunk_order_for_ragas(monkeypatch, order):
     app.include_router(create_query_routes(SimpleNamespace(aquery_llm=query)))
     evaluator = object.__new__(RAGEvaluator)
     evaluator.rag_api_url = "http://lightrag.test"
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client:
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://lightrag.test"
+    ) as client:
         result = await evaluator.generate_rag_response("Which chunk?", client)
+        query.assert_awaited_once()
+        # /query/stream builds the same reference line as /query.
+        stream = await client.post(
+            "/query/stream",
+            json={
+                "query": "Which chunk?",
+                "stream": False,
+                "include_references": True,
+                "include_chunk_content": True,
+            },
+        )
 
-    query.assert_awaited_once()
     assert result["contexts"] == order
     assert result["references"] == [
         {"reference_id": "1", "file_path": "A.md", "content": ["A1", "A2"]},
         {"reference_id": "2", "file_path": "B.md", "content": ["B1"]},
+    ]
+    positions = {text: i for i, text in enumerate(order)}
+    assert json.loads(stream.text.splitlines()[0])["references"] == [
+        {
+            "reference_id": "1",
+            "file_path": "A.md",
+            "content": ["A1", "A2"],
+            "chunk_indices": [positions["A1"], positions["A2"]],
+        },
+        {
+            "reference_id": "2",
+            "file_path": "B.md",
+            "content": ["B1"],
+            "chunk_indices": [positions["B1"]],
+        },
     ]

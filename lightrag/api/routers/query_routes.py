@@ -30,13 +30,7 @@ from lightrag.constants import (
 )
 from lightrag.query_validation import validate_query_not_empty, validate_rag_query
 from lightrag.utils import logger
-from pydantic import (
-    BaseModel,
-    Field,
-    field_validator,
-    model_serializer,
-    model_validator,
-)
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class QueryRequest(BaseModel):
@@ -326,16 +320,8 @@ class ReferenceItem(BaseModel):
     )
     chunk_indices: Optional[List[int]] = Field(
         default=None,
-        description="Zero-based positions of the corresponding content entries in the final query context.",
+        description="Zero-based positions of the content entries in the final query context, aligned with content (only present when include_chunk_content=True)",
     )
-
-    @model_serializer(mode="wrap")
-    def _serialize_reference(self, handler):
-        # Before Pydantic 2.12, Field(exclude_if=...) breaks OpenAPI generation.
-        data = handler(self)
-        if self.chunk_indices is None:
-            data.pop("chunk_indices", None)
-        return data
 
 
 class QueryResponse(BaseModel):
@@ -418,6 +404,31 @@ class StreamChunkResponse(BaseModel):
             "always come from the LLM and carry no flag."
         ),
     )
+
+
+def _enrich_references_with_chunks(
+    references: list[dict[str, Any]], chunks: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Attach each reference's chunk contents and their context positions.
+
+    References are ordered by file frequency, chunks by their position in the
+    answering prompt; ``chunk_indices`` keeps that position so a client (the
+    RAGAS evaluator) can restore the prompt order from the grouped contents.
+    """
+    ref_id_to_indices: dict[str, list[int]] = {}
+    for index, chunk in enumerate(chunks):
+        ref_id = chunk.get("reference_id", "")
+        if ref_id and chunk.get("content"):
+            ref_id_to_indices.setdefault(ref_id, []).append(index)
+
+    enriched_references = []
+    for ref in references:
+        ref_copy = ref.copy()
+        if indices := ref_id_to_indices.get(ref.get("reference_id", "")):
+            ref_copy["content"] = [chunks[i]["content"] for i in indices]
+            ref_copy["chunk_indices"] = indices
+        enriched_references.append(ref_copy)
+    return enriched_references
 
 
 def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
@@ -684,24 +695,9 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
 
             # Enrich references with chunk content if requested
             if request.include_references and request.include_chunk_content:
-                chunks = data.get("chunks", [])
-                # References are ordered by file frequency, chunks by prompt position.
-                ref_id_to_indices = {}
-                for index, chunk in enumerate(chunks):
-                    ref_id = chunk.get("reference_id", "")
-                    if ref_id and chunk.get("content"):
-                        ref_id_to_indices.setdefault(ref_id, []).append(index)
-
-                # Add content to references
-                enriched_references = []
-                for ref in references:
-                    ref_copy = ref.copy()
-                    ref_id = ref.get("reference_id", "")
-                    if indices := ref_id_to_indices.get(ref_id):
-                        ref_copy["chunk_indices"] = indices
-                        ref_copy["content"] = [chunks[i]["content"] for i in indices]
-                    enriched_references.append(ref_copy)
-                references = enriched_references
+                references = _enrich_references_with_chunks(
+                    references, data.get("chunks", [])
+                )
 
             # Return response with or without references based on request
             if request.include_references:
@@ -746,23 +742,9 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
 
             # Enrich references with chunk content if requested
             if include_references and include_chunk_content:
-                data = result.get("data", {})
-                chunks = data.get("chunks", [])
-                ref_id_to_content: dict[str, list[str]] = {}
-                for chunk in chunks:
-                    ref_id = chunk.get("reference_id", "")
-                    content = chunk.get("content", "")
-                    if ref_id and content:
-                        ref_id_to_content.setdefault(ref_id, []).append(content)
-
-                enriched_references = []
-                for ref in references:
-                    ref_copy = ref.copy()
-                    ref_id = ref.get("reference_id", "")
-                    if ref_id in ref_id_to_content:
-                        ref_copy["content"] = ref_id_to_content[ref_id]
-                    enriched_references.append(ref_copy)
-                references = enriched_references
+                references = _enrich_references_with_chunks(
+                    references, result.get("data", {}).get("chunks", [])
+                )
 
             if llm_response.get("is_streaming"):
                 # Streaming: references first, then response chunks
@@ -831,8 +813,8 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                             },
                             "streaming_with_chunk_content": {
                                 "summary": "Streaming mode with chunk content (stream=true, include_chunk_content=true)",
-                                "description": "Multiple NDJSON lines when stream=True, include_references=True, and include_chunk_content=True. First line contains references with content arrays (one file may have multiple chunks), subsequent lines contain response chunks.",
-                                "value": '{"references": [{"reference_id": "1", "file_path": "/documents/ai_overview.pdf", "content": ["Artificial Intelligence (AI) represents a transformative field...", "AI systems can be categorized into narrow AI and general AI..."]}, {"reference_id": "2", "file_path": "/documents/ml_basics.txt", "content": ["Machine learning is a subset of AI that enables computers to learn..."]}]}\n{"response": "Artificial Intelligence (AI) is a branch of computer science"}\n{"response": " that aims to create intelligent machines capable of performing"}\n{"response": " tasks that typically require human intelligence."}',
+                                "description": "Multiple NDJSON lines when stream=True, include_references=True, and include_chunk_content=True. First line contains references with content arrays (one file may have multiple chunks) and their zero-based context positions in chunk_indices, subsequent lines contain response chunks.",
+                                "value": '{"references": [{"reference_id": "1", "file_path": "/documents/ai_overview.pdf", "content": ["Artificial Intelligence (AI) represents a transformative field...", "AI systems can be categorized into narrow AI and general AI..."], "chunk_indices": [0, 2]}, {"reference_id": "2", "file_path": "/documents/ml_basics.txt", "content": ["Machine learning is a subset of AI that enables computers to learn..."], "chunk_indices": [1]}]}\n{"response": "Artificial Intelligence (AI) is a branch of computer science"}\n{"response": " that aims to create intelligent machines capable of performing"}\n{"response": " tasks that typically require human intelligence."}',
                             },
                             "streaming_without_references": {
                                 "summary": "Streaming mode without references (stream=true)",
