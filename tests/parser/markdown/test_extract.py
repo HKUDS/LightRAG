@@ -871,11 +871,17 @@ def test_html_table_ignores_comment_marker_inside_rcdata(tag: str):
 
 
 def test_block_equation_single_and_multiline():
-    md = "$$ E = mc^2 $$\n\ntext\n\n$$\n\\sum x\n$$\n"
+    # The tilde line is LaTeX spacing, not a fence: it stays equation body.
+    md = (
+        "$$ E = mc^2 $$\n\ntext\n\n$$\n\\sum x\n$$\n\n"
+        "$$\na &= b \\\\\n~~~~&= c\n$$\n\n# Next\n"
+    )
     ex = _extract(md)
     latexes = list(ex.equations.values())
     assert "E = mc^2" in latexes
     assert "\\sum x" in latexes
+    assert "a &= b \\\\\n~~~~&= c" in latexes
+    assert ex.blocks[-1]["content"] == "# Next"
 
 
 def test_inline_dollar_not_recognized_as_equation():
