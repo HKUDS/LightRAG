@@ -68,11 +68,19 @@ lightrag documents failed --page-size 50
 lightrag documents types
 ```
 
-The query text options `--response-type`, `--user-prompt`, `--hl-keyword` and
-`--ll-keyword` (and the matching `LightRAGClient.query()` / `retrieve()`
-arguments) must contain a non-whitespace character and are sent verbatim,
-including any surrounding whitespace, so a client call hits the same answer
-cache entries as the identical REST request.
+`lightrag query` accepts `--response-type` and `--user-prompt` to guide the
+generated answer (`response_type` and `user_prompt` on `LightRAGClient.query()`).
+To inspect raw retrieval results, use `lightrag retrieve`. It accepts
+`--max-entity-tokens` and `--max-relation-tokens` to limit the entity and relation
+parts of the retrieved context (`max_entity_tokens` and `max_relation_tokens` on
+`LightRAGClient.retrieve()`).
+
+Both commands accept repeatable `--hl-keyword` and `--ll-keyword` options
+(`hl_keywords` and `ll_keywords` on the Python methods). Each supplied
+keyword, response type, and user prompt must contain a non-whitespace
+character. The client sends these values verbatim, including surrounding
+whitespace, so a `query` call can reuse the answer cached for an identical
+REST request.
 
 ### Compact views and `--full`
 
