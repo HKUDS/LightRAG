@@ -120,18 +120,26 @@ def test_chat_bypass_stream_uses_query_role_kwargs_without_mutating_base(monkeyp
 
 
 @pytest.mark.parametrize("endpoint", ["generate", "chat"])
-@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "stream, chunked",
+    [(False, False), (True, True), (True, False)],
+    ids=["json", "stream", "stream-string"],
+)
 @pytest.mark.parametrize(
     "result_type, reason", [(TruncatedResponse, "length"), (str, "stop")]
 )
-def test_ollama_done_reason(monkeypatch, endpoint, stream, result_type, reason):
+def test_ollama_done_reason(
+    monkeypatch, endpoint, stream, chunked, result_type, reason
+):
     async def chunks():
         yield "Steps one and"
         # Only the empty terminal chunk carries the marker.
         yield result_type("")
 
     async def query(prompt, *, stream, **_kwargs):
-        return chunks() if stream else result_type("Steps one and")
+        # A binding that cannot stream (zhipu) returns a string even when
+        # streaming was requested.
+        return chunks() if chunked else result_type("Steps one and")
 
     client, rag = _make_client(monkeypatch)
     rag.role_llm_funcs["query"] = query
