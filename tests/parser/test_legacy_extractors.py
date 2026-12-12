@@ -968,6 +968,173 @@ def test_extract_text_pdf_rejects_wrong_password():
         extract_text(file_bytes, "pdf")
 
 
+_TEXTEDIT_RTF = rb"""{\rtf1\ansi\ansicpg1252\cocoartf2761
+\cocoatextscaling0\cocoaplatform0{\fonttbl\f0\fswiss\fcharset0 Helvetica;}
+{\colortbl;\red255\green255\blue255;}
+{\*\expandedcolortbl;;}
+\paperw11900\paperh16840\margl1440\margr1440\vieww11520\viewh8400\viewkind0
+\pard\tx720\pardirnatural\partightenfactor0
+
+\f0\fs24 \cf0 Name: \uc0\u24352 \u20255 \
+Stadt: M\'fcnchen\
+\pard\intbl\itap1\pardeftab720\partightenfactor0
+\cf0 Alice\cell
+\pard\intbl\itap1\pardeftab720\partightenfactor0
+\cf0 Bob\cell \lastrow\row
+}"""
+
+_WORD_RTF = (
+    rb"{\rtf1\ansi\ansicpg1252\deff0{\fonttbl{\f0\fnil\fcharset0 Calibri;}}"
+    rb"\viewkind4\uc1\pard\f0\fs22 Caf\'e9 \u8364?uro, \u-10179?\u-8704?!\par}"
+)
+
+_RTF_CASES = {
+    # TextEdit: \uc0 Unicode, \'fc under ansicpg1252, a table, a font table first.
+    "textedit": (_TEXTEDIT_RTF, "Name: 张伟\nStadt: München\nAlice\tBob"),
+    # Word: \uc1 fallback "?" skipped, a surrogate pair split over two \u.
+    "word_unicode": (_WORD_RTF, "Café €uro, \U0001f600!"),
+    # \uc is inherited by a nested group and restored when one closes.
+    "uc_scope": (
+        rb"{\rtf1\uc2{\u8364ab}{\uc1\u8364?}\u8364abX}",
+        "€€€X",
+    ),
+    "uc_counts_hex_bytes": (
+        rb"{\rtf1\u8364\'80X}",
+        "€X",
+    ),
+    # A control word in the fallback is skipped, not run: \uc0 must not apply.
+    "uc_fallback_skips_controls": (rb"{\rtf1\uc1\u945\uc0\u946?Z}", "αβZ"),
+    "gbk_in_fcharset134_font": (
+        rb"{\rtf1\ansi\ansicpg1252\deff0{\fonttbl{\f0\froman\fcharset0 Times;}"
+        rb"{\f1\fnil\fcharset134 SimSun;}}\f1\'d5\'c5\'ce\'b0\f0  ok\par}",
+        "张伟 ok",
+    ),
+    # \cpg outranks the font's \fcharset (134 = GBK would garble these bytes).
+    "cpg_font_codepage": (
+        rb"{\rtf1\ansi\deff0{\fonttbl{\f0\cpg1251\fcharset134 Arial;}}\'cf\'f0}",
+        "Пр",
+    ),
+    "johab_fcharset130": (
+        rb"{\rtf1\ansi\deff0{\fonttbl{\f0\fcharset130 Batang;}}\'d0\'65}",
+        "한",
+    ),
+    # A \dbch run takes its \af font's code page; \loch returns to \f0.
+    "dbch_associated_font": (
+        rb"{\rtf1\ansi{\fonttbl{\f0\fcharset0 Arial;}{\f1\fcharset134 SimSun;}}"
+        rb"\f0\dbch\af1\'d5\'c5\loch\'e9}",
+        "张é",
+    ),
+    # Raw Shift-JIS: the trail byte of ソ and 表 is "\\"; that of 亜 (0x88 0x9f)
+    # is also a lead byte value, so "\\par" after it is still a control word.
+    # In a skipped header too: the trail byte of 本 is "{".
+    "native_dbcs_trail_byte": (
+        b"{\\rtf1\\ansicpg932{\\header "
+        + "本}".encode("cp932")
+        + "ソ表亜".encode("cp932")
+        + b"\\par x}",
+        "ソ表亜\nx",
+    ),
+    # A font name is read in its own \fcharset, and a skipped header in the
+    # font it selects, not the document code page.
+    "native_dbcs_font_name": (
+        b"{\\rtf1{\\fonttbl{\\f0 Arial;}{\\f1\\fcharset128 "
+        + "本;}}{\\header\\f1 本}".encode("cp932")
+        + b"Body}",
+        "Body",
+    ),
+    # A raw double-byte \u fallback (\uc2: ソ is 0x83 0x5c) is dropped whole.
+    "native_dbcs_unicode_fallback": (
+        b"{\\rtf1\\ansicpg932\\uc2\\u12477 " + "ソ".encode("cp932") + b"Body}",
+        "ソBody",
+    ),
+    # An escaped lead byte with a raw trail byte: 亜 is 0x88 0x9f, and the
+    # 0x9f must not read as a lead byte that takes the closing brace.
+    "native_dbcs_escaped_lead": (
+        b"{\\rtf1\\ansicpg932{\\header \\'88\x9f}\\'88\x9f}",
+        "亜",
+    ),
+    # The scan follows the code page of each run: 0xaa is the lead byte of 猏
+    # (0xaa 0x5c) in GBK but a whole character in Shift-JIS, the font table's
+    # code page before it and the \f1 run's after it.
+    "native_dbcs_font_switch": (
+        b"{\\rtf1\\ansicpg936{\\fonttbl{\\f1\\fcharset128 S;}}"
+        + "猏".encode("gbk")
+        + b"\\f1 "
+        + "ソ".encode("cp932")
+        + b"x}",
+        "猏ソx",
+    ),
+    "ansicpg1251": (
+        rb"{\rtf1\ansi\ansicpg1251\'cf\'f0\'e8\'e2\'e5\'f2}",
+        "Привет",
+    ),
+    "destinations_skipped": (
+        # A destination word counts wherever it stands in its group: after a
+        # space and a line break (fonttbl), after another control word (info).
+        b"{\\rtf1\\ansi{ \r\n\\fonttbl{\\f0 Arial;}}{\\colortbl;\\red0\\green0\\blue0;}"
+        rb"{\stylesheet{\s0 Normal;}}{\*\generator Msftedit 5.41}"
+        rb"{\b\info{\title Secret}}{\header Page header}{\pict\wmetafile8 0102}"
+        rb"{\*\unknown{\b nested}}Body{\footer Page footer}{\xe {Index}}{\tc Toc}}",
+        "Body",
+    ),
+    "footnote_kept_apart": (rb"{\rtf1 a{\footnote {\i no}te}b}", "a note b"),
+    # shptxt is read on lines of its own; shprslt (the same shape for other
+    # readers) is not.
+    "text_box_kept_once": (
+        b"{\\rtf1 Body{\\shp{\\*\r\n\\shpinst{\\sp{\\sn fFilled}{\\sv 0}}{\\shptxt Box}}"
+        b"{\\shprslt{\\pard Box\\par}}}After}",
+        "Body\nBox\nAfter",
+    ),
+    "field_result_kept": (
+        rb"{\rtf1{\field{\*\fldinst HYPERLINK \"http://x\"}{\fldrslt link}}}",
+        "link",
+    ),
+    "whitespace_controls": (
+        rb"{\rtf1 a\par b\line c\tab d\page e\cell f\row g\softline h\nestcell i"
+        rb"\column j\softcol k\qmspace l\lbr1 m\lbr0\line n\zwnj o\zwj p}",
+        "a\nb\nc\td\ne\tf\ng\nh\ti\nj\nk l\nm\nn\u200co\u200dp",
+    ),
+    "nested_groups": (rb"{\rtf1 a {\b b {\i c}} d}", "a b c d"),
+    "escaped_specials": (rb"{\rtf1 \{x\} \\ end}", r"{x} \ end"),
+    "unknown_controls_ignored": (rb"{\rtf1 \foo123 \bar-5 \zz text}", "text"),
+    # IDs whose Python codec is not "cp<N>": Mac Roman (\'9f = ü), KOI8-R font.
+    "codepage_id_names": (
+        rb"{\rtf1\ansi\ansicpg10000{\fonttbl{\f1\cpg20866 X;}}M\'9fnchen "
+        rb"{\f1\'d0\'d2\'c9}}",
+        "München при",
+    ),
+    # GB18030 (54936) is double-byte too: the trail byte of 乗 is "\\".
+    "codepage_gb18030_raw": (
+        b"{\\rtf1\\ansicpg54936 " + "乗".encode("gb18030") + b"x}",
+        "乗x",
+    ),
+    "unknown_ansicpg_falls_back": (rb"{\rtf1\ansicpg99999 M\'fcnchen}", "München"),
+    "table_rows": (
+        rb"{\rtf1 \intbl a\cell b\cell \row \intbl c\cell d\cell \row}",
+        "a\tb\nc\td",
+    ),
+    "deff_font_charset": (
+        rb"{\rtf1\deff1{\fonttbl{\f0 Times;}{\f1\fcharset134 SimSun;}}\'d5\'c5}",
+        "张",
+    ),
+    # Either brace ends the fallback: X and Y are text, not fallback bytes.
+    "brace_ends_unicode_fallback": (rb"{\rtf1 \u8364{X}{\u8364}Y}", "€X€Y"),
+    "unbalanced_open": (rb"{\rtf1 {a {b", "a b"),
+    # The document ends where its root group closes; the rest is not text.
+    "text_after_root_group": (rb"{\rtf1 a} b", "a"),
+    "utf8_bom": (b"\xef\xbb\xbf{\\rtf1 a}", "a"),
+    "bin_data_is_skipped": (rb"{\rtf1 a{\*\foo\bin3 }}}hidden}b}", "ab"),
+    # A negative count moved the scan backwards (by more than the token: forever).
+    "bin_negative_count_ignored": (rb"{\rtf1 a\bin-5 b}", "ab"),
+    # int() refuses over 4300 digits: a parameter stops at 10, the rest is text.
+    "overlong_parameter_is_text": (
+        b"{\\rtf1 a\\fs" + b"1" * 5000 + b" b}",
+        "a" + "1" * 4990 + " b",
+    ),
+    "deep_nesting_is_iterative": (b"{\\rtf1" + b"{" * 200_000 + b"x", "x"),
+}
+
+
 def _notebook_bytes(cells: list, *, metadata: dict | None = None) -> bytes:
     """Serialize a minimal nbformat-4 notebook document around ``cells``."""
     notebook = {
@@ -1037,6 +1204,31 @@ def test_extract_text_ipynb_keeps_cell_sources_only():
         "draft remark\n\n"
         '````python\nprompt = """\n```json\n{}\n```\n"""\n````'
     )
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("file_bytes", "expected"), _RTF_CASES.values(), ids=_RTF_CASES.keys()
+)
+def test_extract_text_rtf_decodes_text_instead_of_indexing_the_source(
+    file_bytes, expected
+):
+    # No test of an rtf file existed: it was decoded as text, source and all.
+    assert extract_text(file_bytes, "rtf") == expected
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("file_bytes", "message"),
+    [
+        (b"plain text, not rtf", "not an RTF document"),
+        (b"{\\rtf1\\ansi{\\fonttbl{\\f0 Arial;}}}", "no content"),
+        (b"{\\rtf1 \\par  \\tab }", "no content"),
+    ],
+)
+def test_extract_text_rtf_rejects_input_without_text(file_bytes, message):
+    with pytest.raises(LegacyExtractionError, match=message):
+        extract_text(file_bytes, "rtf")
 
 
 @pytest.mark.offline
