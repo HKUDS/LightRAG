@@ -670,6 +670,34 @@ def test_html_table_ignores_inert_template_closing_tag():
     assert ex.blocks[0]["content"].endswith(" tail")
 
 
+def test_html_table_ignores_a_table_close_after_an_inner_template():
+    # The </table> sits inside the outer template, after the inner one closed:
+    # only a depth counter still treats it as inert.
+    ex = _extract(
+        "<table><tr><td><template><template>x</template></table></template>"
+        "</td></tr></table>"
+    )
+
+    (table,) = ex.tables.values()
+    assert table["html"] == (
+        "<table><tr><td><template><template>x</template></table></template>"
+        "</td></tr></table>"
+    )
+
+
+def test_html_table_keeps_a_generated_table_with_an_inert_row_template():
+    html = (
+        '<table class="grid"><thead><tr><th>Name</th></tr></thead><tbody>'
+        "<tr><td><template><tr><td>Ghost</td></tr></template></td>"
+        "<td>real</td></tr></tbody></table>"
+    )
+    ex = _extract(html + " tail")
+
+    (table,) = ex.tables.values()
+    assert table["html"] == html
+    assert ex.blocks[0]["content"].endswith(" tail")
+
+
 def test_html_table_ignores_inert_template_opening_tag():
     # A <table> inside an inert <template> opens no nested table, so the
     # outer one closes at its own </table> instead of staying open forever.
