@@ -1011,8 +1011,9 @@ _RTF_CASES = {
         "link",
     ),
     "whitespace_controls": (
-        rb"{\rtf1 a\par b\line c\tab d\page e\cell f\row g\softline h\nestcell i}",
-        "a\nb\nc\td\ne\tf\ng\nh\ti",
+        rb"{\rtf1 a\par b\line c\tab d\page e\cell f\row g\softline h\nestcell i"
+        rb"\column j\softcol k\qmspace l}",
+        "a\nb\nc\td\ne\tf\ng\nh\ti\nj\nk l",
     ),
     "nested_groups": (rb"{\rtf1 a {\b b {\i c}} d}", "a b c d"),
     "escaped_specials": (rb"{\rtf1 \{x\} \\ end}", r"{x} \ end"),

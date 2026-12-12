@@ -467,8 +467,9 @@ _RTF_SKIPPED_DESTINATIONS = frozenset(
 )
 _RTF_TEXT_CONTROLS = {
     "par": "\n", "line": "\n", "sect": "\n", "page": "\n", "row": "\n",
-    "softline": "\n", "softpage": "\n",
+    "softline": "\n", "softpage": "\n", "column": "\n", "softcol": "\n",
     "tab": "\t", "cell": "\t", "nestcell": "\t", "emspace": " ", "enspace": " ",
+    "qmspace": " ",
     "emdash": "\u2014", "endash": "\u2013", "bullet": "\u2022",
     "lquote": "\u2018", "rquote": "\u2019", "ldblquote": "\u201c",
     "rdblquote": "\u201d",
