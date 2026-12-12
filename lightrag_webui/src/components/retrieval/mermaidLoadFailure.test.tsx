@@ -1,5 +1,5 @@
 /// <reference types="bun" />
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, jest, mock, test } from 'bun:test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
 import type { ComponentType } from 'react'
@@ -242,6 +242,9 @@ describe('mermaid follows the resolved color scheme', () => {
   const initialTheme = useSettingsStore.getState().theme
 
   let themes: string[]
+  // While true, renders stay pending until `releaseRender` is called.
+  let holdRenders: boolean
+  let releaseRender: () => void
 
   /** Records every theme mermaid is initialized with and echoes it in the SVG. */
   const recordingMermaid = () => {
@@ -251,16 +254,37 @@ describe('mermaid follows the resolved color scheme', () => {
         current = String(config.theme)
         themes.push(current)
       },
-      render: async () => ({ svg: `<svg data-theme="${current}"></svg>` })
+      render: () => {
+        const result = { svg: `<svg data-theme="${current}"></svg>` }
+        if (!holdRenders) return Promise.resolve(result)
+        return new Promise((resolve) => {
+          releaseRender = () => resolve(result)
+        })
+      }
     }
+  }
+
+  /**
+   * Fires the effect's 300 ms debounce on the fake clock, then lets the
+   * stubbed loader and render settle (a few microtask hops, no real time).
+   */
+  const fireDebounce = async (): Promise<void> => {
+    await act(async () => {
+      jest.advanceTimersByTime(300)
+      for (let i = 0; i < 10; i++) await Promise.resolve()
+    })
   }
 
   beforeEach(() => {
     themes = []
+    holdRenders = false
+    releaseRender = () => {}
     stubLoader(workingLoader(recordingMermaid()))
+    jest.useFakeTimers()
   })
 
   afterEach(() => {
+    jest.useRealTimers()
     device.prefersColorScheme = initialScheme
     useSettingsStore.setState({ theme: initialTheme })
   })
@@ -272,7 +296,7 @@ describe('mermaid follows the resolved color scheme', () => {
     useSettingsStore.setState({ theme: 'system' })
 
     renderDiagram()
-    await settleDiagram()
+    await fireDebounce()
 
     expect(themes).toEqual(['dark'])
     expect(container().innerHTML).toContain('data-theme="dark"')
@@ -281,17 +305,23 @@ describe('mermaid follows the resolved color scheme', () => {
   test('switching the theme re-renders an already rendered diagram', async () => {
     useSettingsStore.setState({ theme: 'light' })
     renderDiagram()
-    await settleDiagram()
+    await fireDebounce()
     expect(container().innerHTML).toContain('data-theme="default"')
 
+    holdRenders = true
     await act(async () => {
       useSettingsStore.setState({ theme: 'dark' })
     })
-    // A re-render keeps the old diagram up instead of a loading spinner.
-    expect(container().innerHTML).toContain('data-theme="default"')
-    await settleDiagram()
-
+    await fireDebounce()
+    // The dark render has started but not finished: the old diagram stays up
+    // instead of being replaced by a loading spinner.
     expect(themes).toEqual(['default', 'dark'])
+    expect(container().innerHTML).toContain('data-theme="default"')
+
+    await act(async () => {
+      releaseRender()
+      for (let i = 0; i < 10; i++) await Promise.resolve()
+    })
     expect(container().innerHTML).toContain('data-theme="dark"')
   })
 })
