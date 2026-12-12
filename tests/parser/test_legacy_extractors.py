@@ -971,6 +971,22 @@ _RTF_CASES = {
         rb"{\rtf1\ansi\deff0{\fonttbl{\f0\cpg1251\fcharset134 Arial;}}\'cf\'f0}",
         "Пр",
     ),
+    "johab_fcharset130": (
+        rb"{\rtf1\ansi\deff0{\fonttbl{\f0\fcharset130 Batang;}}\'d0\'65}",
+        "한",
+    ),
+    # A \dbch run takes its \af font's code page; \loch returns to \f0.
+    "dbch_associated_font": (
+        rb"{\rtf1\ansi{\fonttbl{\f0\fcharset0 Arial;}{\f1\fcharset134 SimSun;}}"
+        rb"\f0\dbch\af1\'d5\'c5\loch\'e9}",
+        "张é",
+    ),
+    # Raw Shift-JIS: the trail byte of ソ and 表 is "\\"; that of 亜 (0x88 0x9f)
+    # is also a lead byte value, so "\\par" after it is still a control word.
+    "native_dbcs_trail_byte": (
+        b"{\\rtf1\\ansicpg932 " + "ソ表亜".encode("cp932") + b"\\par x}",
+        "ソ表亜\nx",
+    ),
     "ansicpg1251": (
         rb"{\rtf1\ansi\ansicpg1251\'cf\'f0\'e8\'e2\'e5\'f2}",
         "Привет",

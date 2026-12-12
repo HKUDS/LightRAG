@@ -484,11 +484,14 @@ _RTF_SYMBOLS = {
 }
 # \fcharsetN of a font -> code page of its \'hh bytes (other values: document's).
 _RTF_FONT_CODEPAGES = {
-    77: "mac_roman", 128: "cp932", 129: "cp949", 134: "cp936", 136: "cp950",
+    77: "mac_roman", 128: "cp932", 129: "cp949", 130: "cp1361", 134: "cp936",
+    136: "cp950",
     161: "cp1253", 162: "cp1254", 163: "cp1258", 177: "cp1255", 178: "cp1256",
     186: "cp1257", 204: "cp1251", 222: "cp874", 238: "cp1250",
 }  # fmt: skip
 _RTF_DOCUMENT_CODEPAGES = {"mac": "mac_roman", "pc": "cp437", "pca": "cp850"}
+# Double-byte code pages: a trail byte may be "\\", "{" or "}" in raw text.
+_RTF_DBCS_CODEPAGES = frozenset({"cp932", "cp936", "cp949", "cp950", "cp1361"})
 
 
 def _is_codec(name: str) -> bool:
@@ -507,8 +510,9 @@ def _extract_rtf(file_bytes: bytes) -> str:
     ``_RTF_SKIPPED_DESTINATIONS`` and every ``\\*`` group, maps paragraph, line,
     tab and table controls to whitespace, and decodes ``\\'hh`` bytes (and raw
     high bytes) as runs with the code page of the current font (``\\cpg``, else
-    ``\\fcharset``), else the document's (``\\ansicpg``, default 1252), so GBK
-    pairs stay whole.
+    ``\\fcharset``; in a ``\\dbch`` run its ``\\af`` font), else the document's
+    (``\\ansicpg``, default 1252), so GBK pairs stay whole. Raw double-byte text
+    keeps a trail byte that reads as ``\\``, ``{`` or ``}``.
     ``\\uN`` is a signed 16-bit code unit; the ``\\ucN`` fallback characters
     after it (default 1, scoped to the group) are dropped, control words
     included. Unbalanced braces are tolerated. Spec: RTF 1.9.1, "Unicode RTF"
@@ -526,20 +530,28 @@ def _extract_rtf(file_bytes: bytes) -> str:
 
     out: list[str] = []
     pending = bytearray()  # \'hh bytes not yet decoded
-    stack: list[tuple[str, int, int | None]] = []  # (destination, \uc, font)
-    dest, uc, font = "", 1, None
+    # Group state: destination, \uc, font, \dbch selected, its \af font.
+    stack: list[tuple[str, int, int | None, bool, int | None]] = []
+    dest, uc, font, dbch, dbfont = "", 1, None, False, None
     skip = 0  # \u fallback characters still to drop
     fresh = False  # just after "{": the next token may name the destination
     naming = False  # just after "{\*": the next word names the destination
     doc_cp, deff = "cp1252", 0
     font_cp: dict[int, str] = {}  # font -> code page of its \'hh bytes
     defining = 0
+    checked = 0  # pending[:checked] ends on a character boundary (DBCS scan)
+
+    def codepage() -> str:
+        if dbch and dbfont is not None:  # a DBCS run in its associated font
+            return font_cp.get(dbfont, doc_cp)
+        return font_cp.get(deff if font is None else font, doc_cp)
 
     def flush() -> None:
+        nonlocal checked
         if pending:
-            cp = font_cp.get(deff if font is None else font, doc_cp)
-            out.append(pending.decode(cp, errors="replace"))
+            out.append(pending.decode(codepage(), errors="replace"))
             pending.clear()
+        checked = 0
 
     pos = 0
     while pos < len(data) and (m := _RTF_TOKEN.match(data, pos)):
@@ -548,10 +560,10 @@ def _extract_rtf(file_bytes: bytes) -> str:
         if brace:
             flush()
             if brace == "{":
-                stack.append((dest, uc, font))
+                stack.append((dest, uc, font, dbch, dbfont))
                 fresh = True
             elif stack:
-                dest, uc, font = stack.pop()
+                dest, uc, font, dbch, dbfont = stack.pop()
             skip = 0
             continue
         if text is not None and not text.strip("\r\n"):
@@ -587,6 +599,21 @@ def _extract_rtf(file_bytes: bytes) -> str:
             if skip:
                 text, skip = text[skip:], max(skip - len(text), 0)
             pending.extend(text.encode("latin-1"))
+            cp = codepage()
+            if (
+                cp in _RTF_DBCS_CODEPAGES
+                and pos < len(data)
+                and data[pos] not in "\r\n"
+            ):
+                # Raw text ending on a lead byte: the next byte is its trail,
+                # even when it reads as "\\", "{" or "}". Only the bytes since
+                # the last boundary are decoded, so a long run stays linear.
+                decoder = codecs.getincrementaldecoder(cp)(errors="replace")
+                decoder.decode(bytes(pending[checked:]))
+                if decoder.getstate()[0]:
+                    pending.append(ord(data[pos]))
+                    pos += 1
+                checked = len(pending)
         elif hexa is not None:
             if skip:
                 skip -= 1
@@ -614,7 +641,13 @@ def _extract_rtf(file_bytes: bytes) -> str:
                 font = n
             elif word == "plain":
                 flush()
-                font = None
+                font, dbch, dbfont = None, False, None
+            elif word in ("dbch", "loch", "hich"):
+                flush()
+                dbch = word == "dbch"
+            elif word == "af" and dbch:
+                flush()
+                dbfont = n
             elif word == "deff":
                 deff = n or 0
             elif word == "ansicpg" and n and _is_codec(f"cp{n}"):
