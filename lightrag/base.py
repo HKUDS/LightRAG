@@ -24,6 +24,7 @@ from .utils import EmbeddingFunc, get_env_value, logger
 from .types import KnowledgeGraph
 from .exceptions import (
     PendingEmbeddingError,
+    QueryDocFilterError,
     StorageCapabilityError,
     StorageRecordNotFoundError,
 )
@@ -210,6 +211,22 @@ class QueryParam:
     the final context. The IDs come from the query being answered, with no extra
     retrieval or LLM call. Only ``/query/data`` returns them. Default False:
     nothing is recorded and behaviour is unchanged.
+    """
+
+    # Declared last for the same reason as ``disable_user_prompt_prefix``.
+    doc_ids: list[str] | None = None
+    """Answer from these documents only. ``None`` (default) searches all.
+
+    Supported in ``naive`` mode: the chunk vector storage returns chunks of the
+    listed documents only, so every chunk sent to the LLM, and every reference,
+    comes from them. The knowledge-graph modes and ``bypass`` refuse it.
+
+    The query fails with ``QueryDocFilterError`` before any retrieval when an
+    id does not name a PROCESSED document, or when the chunk vector storage
+    cannot filter by document (``BaseVectorStorage.doc_filter_unavailable``).
+
+    A relevance filter, not access control: it limits which chunks are
+    retrieved, and workspaces remain the isolation mechanism.
     """
 
 
@@ -584,7 +601,12 @@ class BaseVectorStorage(StorageNameSpace, ABC):
 
     @abstractmethod
     async def query(
-        self, query: str, top_k: int, query_embedding: list[float] = None
+        self,
+        query: str,
+        top_k: int,
+        query_embedding: list[float] = None,
+        *,
+        doc_ids: Collection[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Query the vector storage and retrieve top_k results.
 
@@ -593,7 +615,57 @@ class BaseVectorStorage(StorageNameSpace, ABC):
             top_k: Number of top results to return
             query_embedding: Optional pre-computed embedding for the query.
                            If provided, skips embedding computation for better performance.
+            doc_ids: Return only rows whose ``full_doc_id`` is one of these
+                (the top ``top_k`` among them, not a filtered global top
+                ``top_k``), each row carrying its ``full_doc_id``. ``None``
+                searches every row; an empty collection returns ``[]``.
+
+        Rules for ``doc_ids``:
+
+        * Pass it only when :meth:`doc_filter_unavailable` returns ``None``.
+          An implementation that cannot honour it must raise
+          ``QueryDocFilterError`` (see :meth:`_doc_filter_ids`), never answer
+          unfiltered: callers rely on the filter for which documents an
+          answer may draw from.
+        * Callers still check each row's ``full_doc_id`` (a guard against a
+          backend that ignores the filter).
         """
+
+    def doc_filter_unavailable(self) -> str | None:
+        """Why ``query(doc_ids=...)`` cannot run now, or ``None`` when it can.
+
+        The default refuses: a storage opts in by overriding this and
+        honouring ``doc_ids`` in :meth:`query`. Built-in storages that support
+        it do so on the chunk namespace only (the one whose rows carry
+        ``full_doc_id``); callers must not assume the answer never changes.
+        """
+        return f"{type(self).__name__} cannot filter a vector search by document"
+
+    def _doc_filter_ids(self, doc_ids: Collection[str] | None) -> list[str] | None:
+        """``doc_ids`` as a sorted list, or ``None`` when unset.
+
+        Raises ``QueryDocFilterError`` with :meth:`doc_filter_unavailable`'s
+        reason when this storage cannot filter now. Implementations call it
+        first in :meth:`query`.
+        """
+        if doc_ids is None:
+            return None
+        if isinstance(doc_ids, str):
+            raise TypeError("doc_ids must be a collection of document ids")
+        reason = self.doc_filter_unavailable()
+        if reason is not None:
+            raise QueryDocFilterError(reason)
+        return sorted(set(doc_ids))
+
+    def _chunk_doc_filter_unavailable(self) -> str | None:
+        """The built-in storages' namespace rule: only rows that carry
+        ``full_doc_id`` (the chunk namespace) can be filtered by document."""
+        if "full_doc_id" in self.meta_fields:
+            return None
+        return (
+            f"{type(self).__name__} ({self.namespace}) stores no full_doc_id; "
+            f"only the chunk vector storage can filter by document"
+        )
 
     @abstractmethod
     async def upsert(self, data: dict[str, dict[str, Any]]) -> None:

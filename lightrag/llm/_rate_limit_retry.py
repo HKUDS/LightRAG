@@ -114,11 +114,22 @@ def complete_rate_limit_budget(retry_state: RetryCallState) -> float:
     what a retry must not outlive. Outside LightRAG, or when LightRAG sets no
     timeout, a positive numeric ``timeout`` argument applies, then the default.
     """
-    queue = {"hashing_kv": retry_state.kwargs.get("hashing_kv")}
+    return llm_call_rate_limit_budget(
+        retry_state.kwargs.get("hashing_kv"), retry_state.kwargs.get("timeout")
+    )
+
+
+def llm_call_rate_limit_budget(hashing_kv: Any, timeout: Any) -> float:
+    """``complete_rate_limit_budget`` for a call's ``hashing_kv`` and ``timeout``.
+
+    Reads the role's LLM timeout from the current context, so call it inside
+    the role call: a stream read later by another task has left that context.
+    """
+    queue = {"hashing_kv": hashing_kv}
     apply_llm_timeout(queue)
-    timeout = provider_timeout(queue.get("timeout"))
-    if not isinstance(timeout, (int, float)) or isinstance(timeout, bool):
-        timeout = retry_state.kwargs.get("timeout")
+    queue_timeout = provider_timeout(queue.get("timeout"))
+    if isinstance(queue_timeout, (int, float)) and not isinstance(queue_timeout, bool):
+        timeout = queue_timeout
     return rate_limit_budget(timeout, DEFAULT_LLM_TIMEOUT)
 
 

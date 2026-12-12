@@ -28,6 +28,7 @@ from lightrag.llm._rate_limit_retry import (
     RateLimitAwareRetry,
     complete_rate_limit_budget,
     embedding_rate_limit_budget,
+    llm_call_rate_limit_budget,
 )
 
 import numpy as np
@@ -268,21 +269,20 @@ def _is_ollama_rate_limit_error(exc: BaseException) -> bool:
     )
 
 
-# A 429 is waited out within the timeout the call's queue was sized from (the
-# shared schedule in lightrag.llm._rate_limit_retry); every other retryable
-# error gets three attempts.
-_COMPLETE_RETRY = RateLimitAwareRetry(
-    wait_exponential(multiplier=1, min=4, max=10),
-    complete_rate_limit_budget,
-    is_rate_limit=_is_ollama_rate_limit_error,
-    retry_after=lambda _error: None,
-)
-_EMBED_RETRY = RateLimitAwareRetry(
-    wait_exponential(multiplier=1, min=4, max=10),
-    embedding_rate_limit_budget,
-    is_rate_limit=_is_ollama_rate_limit_error,
-    retry_after=lambda _error: None,
-)
+def _ollama_retry(budget: Any) -> RateLimitAwareRetry:
+    """The decorators' schedule: a 429 is waited out within ``budget`` (the
+    shared schedule in lightrag.llm._rate_limit_retry); every other retryable
+    error gets three attempts."""
+    return RateLimitAwareRetry(
+        wait_exponential(multiplier=1, min=4, max=10),
+        budget,
+        is_rate_limit=_is_ollama_rate_limit_error,
+        retry_after=lambda _error: None,
+    )
+
+
+_COMPLETE_RETRY = _ollama_retry(complete_rate_limit_budget)
+_EMBED_RETRY = _ollama_retry(embedding_rate_limit_budget)
 
 
 @retry(
@@ -383,9 +383,10 @@ async def _ollama_model_if_cache(
         kwargs["options"] = {k: v for k, v in options.items() if k != "think"}
 
     host = kwargs.pop("host", None)
+    request_timeout = kwargs.pop("timeout", None)
     # <= 0 or unset: None, which is the Ollama client's own default.
-    timeout = provider_timeout(kwargs.pop("timeout", None))
-    kwargs.pop("hashing_kv", None)
+    timeout = provider_timeout(request_timeout)
+    hashing_kv = kwargs.pop("hashing_kv", None)
     api_key = kwargs.pop("api_key", None)
     # fallback to environment variable when not provided explicitly
     if not api_key:
@@ -418,12 +419,35 @@ async def _ollama_model_if_cache(
 
         response = await ollama_client.chat(model=model, messages=messages, **kwargs)
         if stream:
-            """cannot cache stream response and process reasoning"""
+            # The SDK sends the request on the stream's first read, after this
+            # decorated call has returned. Retry that read with the
+            # decorator's policy; fix the 429 budget now, while the role's
+            # timeout is in context, not in the task that reads the stream.
+            budget = llm_call_rate_limit_budget(hashing_kv, request_timeout)
+            stream_policy = _ollama_retry(lambda _state: budget)
+            stream_retry = _ollama_model_if_cache.retry.copy(
+                wait=stream_policy.wait, stop=stream_policy.stop
+            )
+
+            async def read_first_chunk():
+                nonlocal response
+                # Do not reuse an iterator after its request has failed.
+                current_response, response = response, None
+                if current_response is None:
+                    current_response = await ollama_client.chat(
+                        model=model, messages=messages, **kwargs
+                    )
+                iterator = aiter(current_response)
+                first_chunk = await anext(iterator, None)
+                response = iterator
+                return first_chunk
 
             async def inner():
                 usage_counts = None
                 try:
-                    async for chunk in response:
+                    chunk = await stream_retry(read_first_chunk)
+                    # Once a chunk arrives, another request could repeat output.
+                    while chunk is not None:
                         if token_tracker:
                             # The terminal chunk (done=true) is the one carrying
                             # the counters; earlier chunks have none. Keep the
@@ -434,6 +458,7 @@ async def _ollama_model_if_cache(
                             if chunk_usage is not None:
                                 usage_counts = chunk_usage
                         yield chunk["message"]["content"]
+                        chunk = await anext(response, None)
                     # After the loop, inside the try: a consumer that
                     # disconnects mid-stream (GeneratorExit) is not billed,
                     # matching the OpenAI binding. The Gemini binding accounts

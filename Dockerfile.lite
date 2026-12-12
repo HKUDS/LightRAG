@@ -45,9 +45,9 @@ COPY uv.lock .
 # The lightrag-cli workspace member: its metadata here, its sources below
 COPY lightrag-cli/pyproject.toml ./lightrag-cli/
 
-# Install project dependencies (base + API + hf-tokenizer extras) without the workspace projects (lightrag-hku, lightrag-cli) to improve caching
+# Install project dependencies (base + API + hf-tokenizer + observability extras) without the workspace projects (lightrag-hku, lightrag-cli) to improve caching
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev --extra api --extra hf-tokenizer --no-install-workspace --no-editable
+    uv sync --frozen --no-dev --extra api --extra hf-tokenizer --extra observability --no-install-workspace --no-editable
 
 # Copy project sources after dependency layer
 COPY lightrag/ ./lightrag/
@@ -61,7 +61,7 @@ COPY --from=frontend-builder /app/lightrag/api/webui ./lightrag/api/webui
 # local project on pyproject.toml / setup.py only, so with the cache mount a
 # source-only change would otherwise install the previous build's code.
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev --extra api --extra hf-tokenizer --no-editable \
+    uv sync --frozen --no-dev --extra api --extra hf-tokenizer --extra observability --no-editable \
         --reinstall-package lightrag-hku --reinstall-package lightrag-cli \
     && /app/.venv/bin/python -m ensurepip --upgrade
 

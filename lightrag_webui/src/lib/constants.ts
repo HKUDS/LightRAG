@@ -89,7 +89,8 @@ export const supportedFileTypes = {
     '.php', // # PHP source code
     '.css', // # Cascading Style Sheets
     '.scss', // # Sassy CSS
-    '.less'
+    '.less', // # Less
+    '.ipynb' // # Jupyter Notebook
   ],
   'application/pdf': ['.pdf'],
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document': ['.docx'],
