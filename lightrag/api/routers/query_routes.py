@@ -30,7 +30,13 @@ from lightrag.constants import (
 )
 from lightrag.query_validation import validate_query_not_empty, validate_rag_query
 from lightrag.utils import logger
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 
 class QueryRequest(BaseModel):
@@ -318,6 +324,18 @@ class ReferenceItem(BaseModel):
         default=None,
         description="List of chunk contents from this file (only present when include_chunk_content=True)",
     )
+    chunk_indices: Optional[List[int]] = Field(
+        default=None,
+        description="Zero-based positions of the corresponding content entries in the final query context.",
+    )
+
+    @model_serializer(mode="wrap")
+    def _serialize_reference(self, handler):
+        # Before Pydantic 2.12, Field(exclude_if=...) breaks OpenAPI generation.
+        data = handler(self)
+        if self.chunk_indices is None:
+            data.pop("chunk_indices", None)
+        return data
 
 
 class QueryResponse(BaseModel):
@@ -439,6 +457,11 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                                                 "items": {"type": "string"},
                                                 "description": "List of chunk contents from this file (only included when include_chunk_content=True)",
                                             },
+                                            "chunk_indices": {
+                                                "type": "array",
+                                                "items": {"type": "integer"},
+                                                "description": "Zero-based positions in the final query context, aligned with content.",
+                                            },
                                         },
                                     },
                                     "description": "Reference list (only included when include_references=True)",
@@ -473,6 +496,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                                         {
                                             "reference_id": "1",
                                             "file_path": "/documents/ai_overview.pdf",
+                                            "chunk_indices": [0, 2],
                                             "content": [
                                                 "Artificial Intelligence (AI) represents a transformative field in computer science focused on creating systems that can perform tasks requiring human-like intelligence. These tasks include learning from experience, understanding natural language, recognizing patterns, and making decisions.",
                                                 "AI systems can be categorized into narrow AI, which is designed for specific tasks, and general AI, which aims to match human cognitive abilities across a wide range of domains.",
@@ -481,6 +505,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                                         {
                                             "reference_id": "2",
                                             "file_path": "/documents/machine_learning.txt",
+                                            "chunk_indices": [1],
                                             "content": [
                                                 "Machine learning is a subset of AI that enables computers to learn and improve from experience without being explicitly programmed. It focuses on the development of algorithms that can access data and use it to learn for themselves."
                                             ],
@@ -660,23 +685,21 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
             # Enrich references with chunk content if requested
             if request.include_references and request.include_chunk_content:
                 chunks = data.get("chunks", [])
-                # Create a mapping from reference_id to chunk content
-                ref_id_to_content = {}
-                for chunk in chunks:
+                # References are ordered by file frequency, chunks by prompt position.
+                ref_id_to_indices = {}
+                for index, chunk in enumerate(chunks):
                     ref_id = chunk.get("reference_id", "")
-                    content = chunk.get("content", "")
-                    if ref_id and content:
-                        # Collect chunk content; join later to avoid quadratic string concatenation
-                        ref_id_to_content.setdefault(ref_id, []).append(content)
+                    if ref_id and chunk.get("content"):
+                        ref_id_to_indices.setdefault(ref_id, []).append(index)
 
                 # Add content to references
                 enriched_references = []
                 for ref in references:
                     ref_copy = ref.copy()
                     ref_id = ref.get("reference_id", "")
-                    if ref_id in ref_id_to_content:
-                        # Keep content as a list of chunks (one file may have multiple chunks)
-                        ref_copy["content"] = ref_id_to_content[ref_id]
+                    if indices := ref_id_to_indices.get(ref_id):
+                        ref_copy["chunk_indices"] = indices
+                        ref_copy["content"] = [chunks[i]["content"] for i in indices]
                     enriched_references.append(ref_copy)
                 references = enriched_references
 
