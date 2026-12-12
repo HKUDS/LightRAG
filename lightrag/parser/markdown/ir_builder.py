@@ -175,35 +175,18 @@ class NativeMarkdownIRBuilder:
         )
 
 
-# Elements whose text keeps its line breaks when the HTML is rendered.
-_PRESERVED_NEWLINES_RE = re.compile(
-    r"(<(pre|textarea)\b[^>]*>)(.*?)(</\2\s*>)", re.IGNORECASE | re.DOTALL
-)
-
-
-def _single_line_html(html: str) -> str:
-    """Return ``html`` without line breaks, rendering the same table.
-
-    A blocks.jsonl tag holds no line break: the P chunker recovers paragraphs
-    with ``split("\\n")``, so a table written one row per line would be read
-    as prose and cut between any two of its lines. A line break is whitespace
-    to HTML and becomes a space, except in the text of ``<pre>`` and
-    ``<textarea>``, where it is kept as ``&#10;`` (the line break right after
-    the start tag is not rendered and is dropped).
-    """
-
-    def _keep(m: re.Match[str]) -> str:
-        text = m.group(3)
-        if text.startswith("\n"):
-            text = text[1:]
-        return m.group(1) + text.replace("\n", "&#10;") + m.group(4)
-
-    return _PRESERVED_NEWLINES_RE.sub(_keep, html).replace("\n", " ")
-
-
 def _build_table(placeholder: str, spec: dict) -> IRTable:
     if spec.get("kind") == "html":
-        raw = _single_line_html(str(spec.get("html") or ""))
+        # A blocks.jsonl tag holds no line break: the P chunker recovers
+        # paragraphs with split("\n"), so a table written one row per line
+        # would be read as prose and cut between any two of its lines. A line
+        # break is whitespace to HTML, so a space keeps the same table.
+        # Accepted residue: in the text of a <pre> or <textarea> cell a line
+        # break is rendered, and it is lost here (a code sample becomes one
+        # line; the text stays). Keeping it would mean telling text from
+        # markup inside the cell; regex attempts at that rewrote wrapped
+        # tags and went quadratic on unclosed openers, for a rare cell.
+        raw = str(spec.get("html") or "").replace("\n", " ")
         html = unwrap_html_table(raw) or None
         body_override = html_table_inner_body(html) or None if html else None
         info = extract_html_table_info(html or "")
