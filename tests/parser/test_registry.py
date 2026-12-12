@@ -28,6 +28,9 @@ def test_suffix_capabilities_lookup():
     # ODF and EPUB are ZIP containers the legacy engine has no extractor for:
     # advertising them only turned every upload into a UTF-8 decode failure.
     assert {"odt", "epub"}.isdisjoint(registry.suffix_capabilities("legacy"))
+    # .ipynb has a dedicated legacy extractor; without the suffix declared
+    # here the upload allowlist and the parse-stage gate would both reject it.
+    assert "ipynb" in registry.suffix_capabilities("legacy")
 
 
 def test_docling_additional_suffixes_are_routable():

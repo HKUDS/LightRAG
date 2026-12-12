@@ -32,6 +32,12 @@ def _fraction(num: str | tuple[str, ...], den: str) -> ET.Element:
         ("50%", "100", r"\frac{50\%}{100}"),
         ("$5", "n", r"\frac{\$5}{n}"),
         ("#items", "n", r"\frac{\#items}{n}"),
+        # A literal ampersand is an alignment tab in LaTeX: outside a matrix it
+        # is a hard error, inside one it reads as the column separator.
+        ("R&amp;D", "n", r"\frac{R\&D}{n}"),
+        # Entities are decoded before parse_t runs, so a text that literally
+        # spells "&lt;" is text: it renders as "&lt;" rather than "\lt".
+        ("&amp;lt;", "n", r"\frac{\&lt;}{n}"),
         # Already escaped text is not escaped twice.
         (r"50\%", "100", r"\frac{50\%}{100}"),
         # ... also when Word split the backslash and the character into two runs.

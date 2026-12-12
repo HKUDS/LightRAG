@@ -34,6 +34,29 @@ def _omath(body: str) -> ET.Element:
             r"\begin{cases} a=1 \\ b=2 \end{cases}",
             id="brace-to-cases",
         ),
+        # Word stores an alignment point as a plain "&" in the row's runs: it
+        # must reach the environment as LaTeX syntax, not as an escaped symbol.
+        pytest.param(
+            "<m:eqArr><m:e><m:r><m:t>x</m:t></m:r><m:r><m:t>&amp;=1</m:t></m:r></m:e>"
+            "<m:e><m:r><m:t>y&amp;=2</m:t></m:r></m:e></m:eqArr>",
+            r"\begin{aligned}x&=1 \\ y&=2\end{aligned}",
+            id="alignment-point",
+        ),
+        # A backslash pair Word split across runs still escapes only itself.
+        pytest.param(
+            "<m:eqArr><m:e><m:r><m:t>x\\</m:t></m:r><m:r><m:t>\\&amp;=1</m:t></m:r>"
+            "</m:e></m:eqArr>",
+            r"\begin{aligned}x\\&=1\end{aligned}",
+            id="alignment-point-after-split-backslashes",
+        ),
+        # ... while an "&" nested inside a row's fraction is text.
+        pytest.param(
+            "<m:eqArr><m:e><m:f><m:num><m:r><m:t>R&amp;D</m:t></m:r></m:num>"
+            "<m:den><m:r><m:t>n</m:t></m:r></m:den></m:f>"
+            "<m:r><m:t>&amp;=1</m:t></m:r></m:e></m:eqArr>",
+            r"\begin{aligned}\frac{R\&D}{n}&=1\end{aligned}",
+            id="nested-ampersand-is-text",
+        ),
     ],
 )
 def test_equation_array_converts_to_a_katex_environment(body, expected):

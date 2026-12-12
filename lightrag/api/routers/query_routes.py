@@ -6,8 +6,10 @@ import asyncio
 import json
 import time
 from typing import Any, Dict, List, Literal, Optional
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import JSONResponse
 from lightrag.base import QueryParam
+from lightrag.exceptions import QueryDocFilterError
 from lightrag.api.input_limits import count_conversation_input_chars
 from lightrag.api.utils_api import (
     get_combined_auth_dependency,
@@ -172,6 +174,18 @@ class QueryRequest(BaseModel):
         "Only applies to /query/stream. When False (default), the stream "
         "preserves the original protocol order: references first, then "
         "response chunks — ensuring backward compatibility for existing clients.",
+    )
+
+    doc_ids: Optional[List[str]] = Field(
+        default=None,
+        max_length=1000,
+        description=(
+            "Answer from these documents only (ids as in /documents). Supported "
+            "with mode='naive': every chunk and reference comes from them. "
+            "Refused with 400 for other modes, for an unknown or unprocessed "
+            "id, or when the chunk vector storage cannot filter by document. "
+            "A relevance filter, not access control. Omit to search all."
+        ),
     )
 
     stream: Optional[bool] = Field(
@@ -681,6 +695,8 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                     response_time=response_time,
                     llm_generated=llm_generated,
                 )
+        except QueryDocFilterError as e:
+            raise HTTPException(status_code=400, detail=str(e))
         except Exception as e:
             logger.error(f"Error processing query: {str(e)}", exc_info=True)
             raise internal_server_error(e)
@@ -1080,8 +1096,14 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                         try:
                             result = await query_task
                         except Exception as e:
-                            message = stream_error_message(
-                                e, "Error in progress-enabled streaming query"
+                            # A caller's doc_ids mistake is safe to show; any
+                            # other failure gets the redacted message.
+                            message = (
+                                str(e)
+                                if isinstance(e, QueryDocFilterError)
+                                else stream_error_message(
+                                    e, "Error in progress-enabled streaming query"
+                                )
                             )
                             yield f"{json.dumps({'error': message})}\n"
                             return
@@ -1134,6 +1156,8 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                         "X-Accel-Buffering": "no",
                     },
                 )
+        except QueryDocFilterError as e:
+            raise HTTPException(status_code=400, detail=str(e))
         except Exception as e:
             logger.error(f"Error processing streaming query: {str(e)}", exc_info=True)
             raise internal_server_error(e)
@@ -1570,6 +1594,18 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                     data={},
                     metadata={},
                 )
+        except QueryDocFilterError as e:
+            # The shape this endpoint promises for a 400 (see its validation
+            # handler in lightrag_server.py), not FastAPI's {"detail": ...}.
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "status": "failure",
+                    "message": str(e),
+                    "data": {},
+                    "metadata": {},
+                },
+            )
         except Exception as e:
             logger.error(f"Error processing data query: {str(e)}", exc_info=True)
             raise internal_server_error(e)

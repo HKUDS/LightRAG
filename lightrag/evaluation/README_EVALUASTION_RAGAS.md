@@ -73,11 +73,13 @@ To check your own corpus instead, pass `--dataset`, `--oracle` and `--docs-dir`
 CJK text are both tokenized; CJK runs are indexed as overlapping character
 bigrams, after NFKC normalization (so full-width `ＲＡＧ` matches `RAG`).
 
-Each question in the oracle must be unique after trimming leading and trailing
-whitespace. To mark multiple documents as relevant to one question, list them
-together in that entry's `expected_documents` array. Duplicate questions are
-reported as input errors with the duplicate entry's one-based position, and the
-check exits with code `2` without printing evaluation results.
+The oracle JSON object contains an `oracle` array. Each entry requires a non-blank
+`question` string and a non-empty `expected_documents` array of non-blank document
+names. List all relevant documents for the same question in one entry. Questions
+must be unique after trimming leading and trailing whitespace. Invalid or duplicate
+entries are reported with their one-based position. The dataset JSON object
+contains a `test_cases` array of objects. A malformed oracle or dataset exits with
+code `2` before the check prints retrieval scores.
 
 **Basic usage (uses defaults):**
 ```bash
@@ -153,8 +155,10 @@ python -m lightrag.evaluation.compare_eval_runs baseline.json candidate.json \
 ```
 
 The command exits `0` when the comparison passes, `1` when a configured
-threshold is violated, and `2` for unreadable or ambiguous inputs. The JSON
+threshold is violated, and `2` for file errors or ambiguous inputs. The JSON
 printed to stdout (and written by `--output`) is the machine-readable summary.
+Use a separate file for `--output`. Passing either input file or a link to one
+as the output returns `2` and preserves both inputs.
 
 The metric decline is rounded to six decimal places before comparing it to
 the threshold; a decline equal to the threshold passes. `--max-new-failures`

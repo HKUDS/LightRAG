@@ -29,7 +29,7 @@ that: it never reaches the table either way.
 
 from docx.oxml.ns import qn
 
-from .ooxml import is_on
+from .ooxml import is_deleted_table_row, is_on
 
 # A content control keeps its content in w:sdtContent; custom XML markup
 # wraps it directly.
@@ -106,16 +106,16 @@ def is_bibliography_table(tbl) -> bool:
     Any child other than paragraph properties and position markers counts as
     content (text, equations, drawings, even an empty run), so a doubtful
     table stays body: misjudging it keeps a bibliography, never drops a cell.
-    A paragraph inside a TOC or placeholder control is skipped rather than
-    counted: it is already excluded from extraction either way, so counting
-    it would only stop a genuinely bibliography-only table from being
-    marked, never protect real content.
+    Ignore paragraphs inside deleted rows, TOCs and placeholder controls:
+    those paragraphs never reach the extracted table.
     """
     found = False
     for paragraph in tbl.iter(_P):
         if all(child.tag in _NON_CONTENT for child in paragraph):
             continue
-        if in_hidden_control(paragraph):
+        if in_hidden_control(paragraph) or any(
+            is_deleted_table_row(row) for row in paragraph.iterancestors(qn("w:tr"))
+        ):
             continue
         if not in_bibliography(paragraph):
             return False
@@ -136,14 +136,15 @@ def is_hidden_inline_control(node) -> bool:
 def iter_blocks(container, tags: frozenset):
     """Yield the children of ``container`` whose tag is in ``tags``, in order.
 
-    Includes the ones inside wrappers, except inside a control
+    Includes wrapped blocks, except deleted rows and the contents of controls
     :func:`is_hidden_control` names. Use it for body blocks, table rows and
     the paragraphs of a cell. Never for cells: a hidden cell still takes its
     grid columns, so use :func:`iter_cells`.
     """
     for child in container:
         if child.tag in tags:
-            yield child
+            if not is_deleted_table_row(child):
+                yield child
         elif child.tag in WRAPPERS and not (
             child.tag == _SDT and is_hidden_control(child)
         ):

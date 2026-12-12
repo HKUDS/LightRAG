@@ -71,11 +71,12 @@ from dotenv import load_dotenv
 # Falls back to standard OpenAI client if not available
 # Langfuse requires proper configuration to work correctly
 LANGFUSE_ENABLED = False
-try:
-    # Check if required Langfuse environment variables are set
-    langfuse_public_key = os.environ.get("LANGFUSE_PUBLIC_KEY")
-    langfuse_secret_key = os.environ.get("LANGFUSE_SECRET_KEY")
 
+# Check if required Langfuse environment variables are set
+langfuse_public_key = os.environ.get("LANGFUSE_PUBLIC_KEY")
+langfuse_secret_key = os.environ.get("LANGFUSE_SECRET_KEY")
+
+try:
     # Only enable Langfuse if both keys are configured
     if langfuse_public_key and langfuse_secret_key:
         from langfuse.openai import AsyncOpenAI  # type: ignore[import-untyped]
@@ -91,7 +92,14 @@ try:
 except ImportError:
     from openai import AsyncOpenAI
 
-    logger.debug("Langfuse not available, using standard OpenAI client")
+    if langfuse_public_key and langfuse_secret_key:
+        logger.warning(
+            "Langfuse keys are configured but the Langfuse client could not be "
+            "imported; tracing is off. Install lightrag-hku[observability] "
+            "(included in the official Docker images). Using standard OpenAI client."
+        )
+    else:
+        logger.debug("Langfuse not available, using standard OpenAI client")
 
 # use the .env that is inside the current folder
 # allows to use different .env file for each lightrag instance

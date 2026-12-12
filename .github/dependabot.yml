@@ -7,6 +7,13 @@ updates:
   # GitHub Actions
   # PR Strategy:
   #   - All updates (major/minor/patch): Grouped into a single PR
+  #
+  # Every workflow pins its actions to a full commit SHA followed by the
+  # release it belongs to: `uses: owner/action@<40-hex sha>  # vX.Y.Z`.
+  # Dependabot rewrites the SHA and the comment together, so keep that exact
+  # form when adding an action: a tag or branch ref can be moved upstream and
+  # would then run unreviewed, and a SHA without the version comment leaves
+  # the bump PR unreadable.
   # ============================================================
   - package-ecosystem: github-actions
     directory: /

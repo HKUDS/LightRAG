@@ -293,7 +293,11 @@ def _table_with_bibliography_cell(document, other: str | None):
     paragraph.getparent().getparent().find(qn("w:sdtPr")).append(
         OxmlElement("w:bibliography")
     )
-    if other == "text":
+    if other == "deleted_row":
+        row = table.add_row()
+        row.cells[0].text = "Old budget"
+        row._tr.get_or_add_trPr().append(OxmlElement("w:del"))
+    elif other == "text":
         table.cell(0, 0).text = "Budget: 100"
     elif other == "equation":
         from lxml import etree
@@ -312,12 +316,11 @@ def _table_with_bibliography_cell(document, other: str | None):
             _wrap(cell.paragraphs[0]._p, gallery="Table of Contents")
 
 
-@pytest.mark.parametrize("other", [None, "placeholder", "toc"])
+@pytest.mark.parametrize("other", [None, "placeholder", "toc", "deleted_row"])
 def test_table_holding_only_a_bibliography_is_a_references_block(
     tmp_path, other
 ) -> None:
-    # A placeholder or TOC cell is left out of extraction (see
-    # test_cell_paragraph_in_block_control), so it does not keep the table body.
+    # Content left out of extraction must not keep the table in the body.
     document = Document()
     document.add_heading("Conclusion", level=1)
     document.add_paragraph("We conclude.")

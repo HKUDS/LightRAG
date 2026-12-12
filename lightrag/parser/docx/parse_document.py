@@ -517,6 +517,15 @@ def extract_text_from_run(
                 context=drawing_context,
                 include_extended_attrs=True,
             )
+        elif tag == "ruby":
+            # A phonetic guide (ruby): w:rubyBase holds the word, read like
+            # paragraph content; w:rt, the reading printed above it, is left
+            # out, as the legacy extractor does.
+            base = child.find("w:rubyBase", ns)
+            if base is not None:
+                text += extract_paragraph_content(
+                    base, ns, drawing_context=drawing_context
+                )
 
     # Apply superscript/subscript markup if needed
     if text and vert_align == "superscript":

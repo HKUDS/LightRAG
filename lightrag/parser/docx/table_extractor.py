@@ -102,6 +102,14 @@ def extract_text_from_run_table(
                 context=drawing_context,
                 include_extended_attrs=True,
             )
+        elif tag == "ruby":
+            # A phonetic guide (ruby): the word in w:rubyBase only, as in the
+            # body walker.
+            base = child.find(qn_func("w:rubyBase"))
+            if base is not None:
+                text += extract_paragraph_content_table(
+                    base, qn_func, drawing_context=drawing_context
+                )
 
     # Apply superscript/subscript markup if needed
     if text and vert_align == "superscript":

@@ -469,9 +469,16 @@ async def bedrock_complete_if_cache(
         "max_completion_tokens",
     ]:
         kwargs.pop(k, None)
-    # Fix message history format
+    # Fix message history format. Converse accepts only user and assistant
+    # turns in ``messages``; a system turn in the history goes to ``system``,
+    # and a blank one is dropped (Converse rejects an empty text block).
     messages = []
+    history_system_texts: list[str] = []
     for history_message in history_messages:
+        if history_message.get("role") == "system":
+            if history_message["content"].strip():
+                history_system_texts.append(history_message["content"])
+            continue
         message = copy.copy(history_message)
         message["content"] = [{"text": message["content"]}]
         messages.append(message)
@@ -502,10 +509,14 @@ async def bedrock_complete_if_cache(
     args = {"modelId": model, "messages": messages}
 
     # Define system prompt
+    system_blocks: list[dict[str, Any]] = []
     if system_prompt:
-        args["system"] = [{"text": system_prompt}]
+        system_blocks.append({"text": system_prompt})
         if cache_system_prompt:
-            args["system"].append({"cachePoint": {"type": "default"}})
+            system_blocks.append({"cachePoint": {"type": "default"}})
+    system_blocks.extend({"text": text} for text in history_system_texts)
+    if system_blocks:
+        args["system"] = system_blocks
 
     # Map and set up inference parameters
     inference_params_map = {

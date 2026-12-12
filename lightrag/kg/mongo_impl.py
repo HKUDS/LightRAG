@@ -10,7 +10,7 @@ import numpy as np
 import configparser
 import asyncio
 
-from typing import Any, AsyncIterator, ClassVar, Sequence, Union, final
+from typing import Any, AsyncIterator, ClassVar, Collection, Sequence, Union, final
 
 from ..base import (
     CURSOR_END,
@@ -1379,13 +1379,8 @@ class MongoDocStatusStorage(DocStatusStorage):
         Uses the partial ``content_hash`` index. Empty strings are treated as a
         miss to align with the partial-index predicate; legacy rows missing the
         field cannot match a non-empty query because the query requires an
-        exact value. ``exclude_doc_id`` adds ``_id: {$ne: ...}`` plus a ``$nor``
-        clause dropping any row that merely POINTS at that id (``is_duplicate``
-        naming it as ``original_doc_id``), so the duplicate check excludes both
-        the doc being processed and a record of it in-query (see base contract),
-        still served by the content_hash index. Both are query predicates, so
-        skipping a pointer row cannot truncate the search — the sort + ``limit``
-        still yield the earliest row that survives them.
+        exact value. For deduplication, apply the base exclusions before
+        applying the limit.
 
         Fail-closed: a query error PROPAGATES. ``None`` means "confirmed no
         other holder", which the dedup callers act on destructively — they
@@ -1407,7 +1402,10 @@ class MongoDocStatusStorage(DocStatusStorage):
             query["$nor"] = [
                 {
                     "metadata.is_duplicate": True,
-                    "metadata.original_doc_id": exclude_doc_id,
+                    "$or": [
+                        {"metadata.duplicate_kind": "content_hash"},
+                        {"metadata.original_doc_id": exclude_doc_id},
+                    ],
                 }
             ]
         cursor = self._data.find(query).sort([("created_at", 1), ("_id", 1)]).limit(1)
@@ -4864,7 +4862,12 @@ class MongoVectorDBStorage(BaseVectorStorage):
                 self._pending_vector_docs[doc_id] = pdoc
 
     async def query(
-        self, query: str, top_k: int, query_embedding: list[float] = None
+        self,
+        query: str,
+        top_k: int,
+        query_embedding: list[float] = None,
+        *,
+        doc_ids: Collection[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Queries the vector database using Atlas Vector Search.
 
@@ -4875,6 +4878,9 @@ class MongoVectorDBStorage(BaseVectorStorage):
         or flush first. Matches the deferred-embedding contract used by
         OpenSearch / FAISS / Nano.
         """
+        # Not supported yet: existing indexes may lack a usable full_doc_id
+        # filter field, so a set ``doc_ids`` is refused, never ignored.
+        self._doc_filter_ids(doc_ids)
         if query_embedding is not None:
             # Convert numpy array to list if needed for MongoDB compatibility
             if hasattr(query_embedding, "tolist"):

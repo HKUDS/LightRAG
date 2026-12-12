@@ -181,9 +181,11 @@ def test_paragraph_drops_comment_markers_but_keeps_surrounding_text() -> None:
     assert extract_paragraph_content(para, PARAGRAPH_NS) == "visible"
 
 
-# Run elements that stand for a character: a carriage return, an absolute
-# position tab and a non-breaking hyphen. Each one used to vanish and join the
-# text around it ("line oneline two", "ReportPage 1", "COVID19").
+# Run elements the run walkers must read: a carriage return, an absolute
+# position tab and a non-breaking hyphen each stand for a character, and a
+# phonetic guide (ruby, such as furigana) holds a word, read in place without
+# the reading printed above it. Each one used to vanish and join the text
+# around it ("line oneline two", "ReportPage 1", "COVID19", "私はへ").
 _CHARACTER_RUN_ELEMENTS = [
     pytest.param(
         "<w:t>line one</w:t><w:cr/><w:t>line two</w:t>", "line one\nline two", id="cr"
@@ -198,6 +200,14 @@ _CHARACTER_RUN_ELEMENTS = [
         "<w:t>COVID</w:t><w:noBreakHyphen/><w:t>19</w:t>",
         "COVID-19",
         id="noBreakHyphen",
+    ),
+    pytest.param(
+        "<w:t>私は</w:t><w:ruby><w:rubyPr/>"
+        "<w:rt><w:r><w:t>とうきょう</w:t></w:r></w:rt>"
+        "<w:rubyBase><w:r><w:t>東京</w:t></w:r></w:rubyBase>"
+        "</w:ruby><w:t>へ</w:t>",
+        "私は東京へ",
+        id="ruby",
     ),
 ]
 
@@ -629,15 +639,21 @@ def test_placeholder_cell_keeps_its_column_without_text() -> None:
 
 
 @pytest.mark.offline
-def test_placeholder_row_is_left_out() -> None:
+@pytest.mark.parametrize("hidden", ["placeholder", "deleted"])
+def test_hidden_row_is_left_out(hidden: str) -> None:
     document = Document()
     table = _filled_table(document, 3, 2)
-    _wrap_in_placeholder(table.rows[1]._tr)
+    for idx in (0, 2):
+        table.rows[idx]._tr.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
+    if hidden == "placeholder":
+        _wrap_in_placeholder(table.rows[1]._tr)
+    else:
+        table.rows[1]._tr.get_or_add_trPr().append(OxmlElement("w:del"))
 
-    assert _saved_table_metadata(document)["rows"] == [
-        ["r0c0", "r0c1"],
-        ["r2c0", "r2c1"],
-    ]
+    result = _saved_table_metadata(document)
+    assert result["rows"] == [["r0c0", "r0c1"], ["r2c0", "r2c1"]]
+    # The hidden row must not interrupt the run of repeating headers.
+    assert result["header_indices"] == [0, 1]
 
 
 @pytest.mark.offline

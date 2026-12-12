@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -198,47 +199,142 @@ class OfflineRetrievalCheckTests(unittest.TestCase):
         self.assertEqual(summary["average_recall_at_k"], 1.0)
 
 
-@pytest.mark.parametrize(
-    "duplicate_question",
-    [
-        "Which file explains vector search?",
-        " \tWhich file explains vector search?\n",
-    ],
-    ids=["identical", "surrounding-whitespace"],
+_VECTOR_SEARCH = {
+    "question": "Which file explains vector search?",
+    "expected_documents": ["alpha.md"],
+}
+_ORACLE_PREFIX = [
+    _VECTOR_SEARCH,
+    {"question": "Where is deployment?", "expected_documents": ["beta.md"]},
+]
+_DATASET = {"test_cases": [{"question": _VECTOR_SEARCH["question"]}]}
+_ORACLE = {"oracle": [_VECTOR_SEARCH]}
+_BAD_DOCUMENTS = (
+    "oracle entry 1 needs a non-empty list of non-empty strings in expected_documents"
 )
-def test_main_rejects_duplicate_oracle_questions(tmp_path, capsys, duplicate_question):
-    question = "Which file explains vector search?"
-    dataset = tmp_path / "dataset.json"
-    dataset.write_text(
-        json.dumps({"test_cases": [{"question": question}]}), encoding="utf-8"
-    )
-    oracle = tmp_path / "oracle.json"
-    oracle.write_text(
-        json.dumps(
+_REPEATED = "oracle entry 3 repeats question 'Which file explains vector search?'"
+
+
+def _oracle_with(**fields):
+    return {"oracle": [_VECTOR_SEARCH | fields]}
+
+
+@pytest.mark.parametrize(
+    ("dataset_payload", "oracle_payload", "diagnostic"),
+    [
+        pytest.param(
+            _DATASET, [], "oracle.json must contain an oracle list", id="array-root"
+        ),
+        pytest.param(
+            _DATASET,
+            {"oracle": [None]},
+            "oracle.json: oracle entry 1 must be an object",
+            id="null-entry",
+        ),
+        pytest.param(
+            _DATASET,
+            _oracle_with(question=42),
+            "oracle.json: oracle entry 1 needs a non-empty question string",
+            id="numeric-question",
+        ),
+        pytest.param(
+            _DATASET,
+            _oracle_with(question=" \t"),
+            "oracle.json: oracle entry 1 needs a non-empty question string",
+            id="blank-question",
+        ),
+        # A string is iterable and every character is a non-blank string, so
+        # only the list check rejects it.
+        pytest.param(
+            _DATASET,
+            _oracle_with(expected_documents="alpha.md"),
+            f"oracle.json: {_BAD_DOCUMENTS}",
+            id="string-documents",
+        ),
+        pytest.param(
+            _DATASET,
+            _oracle_with(expected_documents=[]),
+            f"oracle.json: {_BAD_DOCUMENTS}",
+            id="no-documents",
+        ),
+        pytest.param(
+            _DATASET,
+            _oracle_with(expected_documents=["alpha.md", None]),
+            f"oracle.json: {_BAD_DOCUMENTS}",
+            id="null-document",
+        ),
+        pytest.param(
+            _DATASET,
+            _oracle_with(expected_documents=[" "]),
+            f"oracle.json: {_BAD_DOCUMENTS}",
+            id="blank-document",
+        ),
+        pytest.param(
+            _DATASET,
             {
                 "oracle": [
-                    {"question": question, "expected_documents": ["beta.md"]},
+                    *_ORACLE_PREFIX,
+                    _VECTOR_SEARCH | {"expected_documents": ["beta.md"]},
+                ]
+            },
+            f"oracle.json: {_REPEATED}",
+            id="duplicate",
+        ),
+        pytest.param(
+            _DATASET,
+            {
+                "oracle": [
+                    *_ORACLE_PREFIX,
                     {
-                        "question": "Where is deployment?",
+                        "question": " \tWhich file explains vector search?\n",
                         "expected_documents": ["beta.md"],
                     },
-                    {
-                        "question": duplicate_question,
-                        "expected_documents": ["alpha.md"],
-                    },
                 ]
-            }
+            },
+            f"oracle.json: {_REPEATED}",
+            id="duplicate-surrounding-whitespace",
         ),
-        encoding="utf-8",
+        pytest.param(
+            [],
+            _ORACLE,
+            "dataset.json must contain a test_cases list",
+            id="dataset-array-root",
+        ),
+        pytest.param(
+            {"test_cases": [_DATASET["test_cases"][0], None]},
+            _ORACLE,
+            "dataset.json: test case 2 must be an object",
+            id="dataset-null-case",
+        ),
+    ],
+)
+def test_main_rejects_invalid_inputs(
+    tmp_path, capsys, dataset_payload, oracle_payload, diagnostic
+):
+    dataset = tmp_path / "dataset.json"
+    dataset.write_text(json.dumps(dataset_payload), encoding="utf-8")
+    oracle = tmp_path / "oracle.json"
+    oracle.write_text(json.dumps(oracle_payload), encoding="utf-8")
+    (tmp_path / "alpha.md").write_text(
+        "Vector search compares embeddings.", encoding="utf-8"
     )
 
-    exit_code = main(["--dataset", str(dataset), "--oracle", str(oracle)])
+    exit_code = main(
+        [
+            "--strict",
+            "--dataset",
+            str(dataset),
+            "--oracle",
+            str(oracle),
+            "--docs-dir",
+            str(tmp_path),
+        ]
+    )
 
     captured = capsys.readouterr()
     assert exit_code == 2
     assert captured.err == (
-        "Sample retrieval check failed: "
-        f"Duplicate oracle question at entry 3: {question!r}\n"
+        f"Sample retrieval check failed: {tmp_path}{os.sep}{diagnostic}\n"
     )
     assert captured.out == ""
 

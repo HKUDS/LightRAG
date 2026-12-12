@@ -1,4 +1,4 @@
-"""WordprocessingML value helpers shared by the native DOCX parser.
+"""WordprocessingML helpers for DOCX extraction.
 
 Kept free of python-docx and ElementTree imports so that both the
 python-docx (lxml) code paths and the defusedxml readers can use it.
@@ -28,3 +28,14 @@ def is_on(elem) -> bool:
     attribute means off.
     """
     return elem.get(_W_VAL) not in _OFF_VALUES
+
+
+def is_deleted_table_row(element) -> bool:
+    """Only a deletion on the row's own properties removes the whole row.
+
+    A tracked deletion inside a cell leaves the surrounding row in place.
+    """
+    return (
+        element.tag == f"{{{W_NS}}}tr"
+        and element.find(f"{{{W_NS}}}trPr/{{{W_NS}}}del") is not None
+    )

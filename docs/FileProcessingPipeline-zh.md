@@ -274,7 +274,7 @@ Server 部署可以通过 `CUSTOM_CHUNKER=<注册名>`（或 `--custom-chunker`�
 
 | 引擎 | 说明 | 支持的文件格式（后缀） |
 | --- | --- | --- |
-| `legacy` | 旧版提取方式，在加入流水线前集中提取内容 | `txt` `md` `mdx` `pdf` `docx` `pptx` `xlsx` `rtf` `tex` `html` `htm` `csv` `json` `xml` `yaml` `yml` `log` `conf` `ini` `properties` `sql` `bat` `sh` `c` `h` `cpp` `hpp` `py` `java` `js` `ts` `swift` `go` `rb` `php` `css` `scss` `less` |
+| `legacy` | 旧版提取方式，在加入流水线前集中提取内容 | `txt` `md` `mdx` `pdf` `docx` `pptx` `xlsx` `rtf` `tex` `html` `htm` `csv` `json` `xml` `yaml` `yml` `log` `conf` `ini` `properties` `sql` `bat` `sh` `c` `h` `cpp` `hpp` `py` `java` `js` `ts` `swift` `go` `rb` `php` `css` `scss` `less` `ipynb` |
 | `native` | 内置智能结构化内容抽取器 | `docx` `md` `textpack` |
 | `mineru` | 外部 MinerU 内容提取引擎 | `pdf` `docx` `pptx` `xlsx` `png` `jpg` `jpeg` `jp2` `webp` `gif` `bmp`（可扩展，见 `MINERU_ADDITIONAL_SUFFIXES`） |
 | `docling` | 外部 Docling 内容提取引擎 | `pdf` `docx` `pptx` `xlsx` `md` `html` `xhtml` `png` `jpg` `jpeg` `tiff` `webp` `bmp`（可扩展，见 `DOCLING_ADDITIONAL_SUFFIXES`） |
@@ -310,8 +310,8 @@ native 直接解析 OOXML，能识别以下结构并写入对应 sidecar（sidec
 | 元素 | 抽取行为 | 落盘 |
 | --- | --- | --- |
 | 标题层级 | Heading 1–9（`pPr/outlineLvl` 或样式继承链推断），供 `P` 分块策略按标题切分 | `blocks.jsonl` |
-| 段落 | 含超链接文本、列表自动编号；修订追踪只保留最终文本（去掉删除部分） | `blocks.jsonl` |
-| 表格 | 2D 结构，自动展开合并单元格（colspan/rowspan）、提取跨页重复表头 | `tables.json` |
+| 段落 | 含超链接文本、列表自动编号；修订追踪只保留最终文本（去掉删除部分）；加了拼音指南（ruby，如拼音、日文振假名）的文字只保留文字本身，不保留标在上方的注音 | `blocks.jsonl` |
+| 表格 | 2D 结构，自动展开合并单元格（colspan/rowspan）、提取跨页重复表头；修订追踪删除的整行会被省略 | `tables.json` |
 | 图片 / drawing | 嵌入图片导出到资源目录，正文留占位符 | `drawings.json` + `<base>.blocks.assets/` |
 | 公式 | OMML → LaTeX，区分块级与行内 | `equations.json` |
 
@@ -899,7 +899,7 @@ __parsed__/<base>.docling_raw/
 - **文本接口**（`/documents/text`、`/documents/texts`）必须提供有效的 `file_source`，并按它的 basename 判定同名；缺失时直接返回 400。
 - **无来源文档**（SDK 调用 `insert` / `ainsert` 时不传 `file_paths`，`file_path` 记为 `unknown_source`）不参与同名查重——`unknown_source` 只是占位名，两份无来源文档不会因为它互相冲突——但**仍然按正文内容查重**：重复插入同一段正文依旧会被判为重复。空字符串与 `no-file-path` 同理。
 
-同一批入队内部、以及并发发起的两次入队，都不会双双穿透查重：后到的那条一定会被识别为重复并写为 `FAILED`。
+同一批入队内部、以及并发发起的两次入队，都不会双双穿透查重：后到的那条一定会被识别为重复并写为 `FAILED`。同一批内部，文档只与前面**实际录用**的文档比较：被判为重复的那条既不占用它的文件名，也不占用它的正文。因此库里已有旧版 `guide.docx` 时，一批里以 `guide.docx` 和 `handbook.docx` 提交同一段新正文，guide 判为同名重复，handbook 正常录用。
 
 ### 7.2 你会看到什么
 
@@ -910,10 +910,11 @@ __parsed__/<base>.docling_raw/
 | 文档列表多出一条 `FAILED`，`error_msg` 为 `File name already exists. Original doc_id: …, Status: …` | 批量入队或扫描时命中了文件名重复 |
 | `FAILED`，`error_msg` 为 `Identical content already exists under another filename. Original doc_id: …` | 命中了内容重复 |
 | `FAILED`，`error_msg` 为 `N existing documents already share this file name …` | 历史遗留的"一个文件名对应多条主记录"冲突，需要先按 doc id 修复 |
+| `FAILED`，`error_msg` 为 `Document ID collision. Supply distinct explicit IDs …` | 两份不同的文档对应到同一个 doc id：SDK 传入的 `ids` 已被另一份文档占用，或者一份无来源正文恰好等于另一份文档的文件名。换用互不相同的 `ids` 重新插入 |
 
-上传路径是 **fail-fast** 的：前两种情况直接 409，不写文件、也不在 `doc_status` 里留下任何痕迹。后三种会在文档列表里留下记录，但**记录形态不同**——运维时不能只按 `dup-` 前缀查找：
+上传路径是 **fail-fast** 的：前两种情况直接 409，不写文件、也不在 `doc_status` 里留下任何痕迹。后四种会在文档列表里留下记录，但**记录形态不同**——运维时不能只按 `dup-` 前缀查找：
 
-- **入队时发现的重复**（同名，或 `legacy` 路径上正文 hash 已存在）：新建一条 doc id 以 `dup-` 开头的 `FAILED` 记录，原文档不受影响。`metadata` 带 `duplicate_kind`（`filename` / `content_hash`）、`original_doc_id` 和 `original_track_id`，指向保留下来的那份正本。
+- **入队时发现的重复**（同名，或 `legacy` 路径上正文 hash 已存在）：新建一条 doc id 以 `dup-` 开头的 `FAILED` 记录，原文档不受影响。`metadata` 带 `duplicate_kind`（`filename` / `content_hash` / `id_conflict`）、`original_doc_id` 和 `original_track_id`，指向保留下来的那份正本。
 - **解析完成后才发现的内容重复**（`native` / `mineru` / `docling` 入队时还没有正文 hash）：**不会**新建 `dup-*` 记录，而是把本文档原有的 `doc-*` 记录就地改成 `FAILED`，写入 `metadata.is_duplicate=true` 与 `duplicate_kind=content_hash`，删掉本次临时写入的 `full_docs`，并把源文件归档到 `__parsed__`。
 - **`filename_conflict`**：库里已有多条主记录占用同一个文件名，系统**故意不替你选正本**，因此这条记录上的 `original_doc_id` 并不指向某个"保留下来的正本"——必须先按 [§7.3](#73-怎么处理) 修复冲突。
 

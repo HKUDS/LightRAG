@@ -1,12 +1,14 @@
 import pytest
-from unittest.mock import patch, AsyncMock
+from unittest.mock import AsyncMock, patch
 import numpy as np
 from lightrag.utils import EmbeddingFunc
 from lightrag.kg.postgres_impl import (
     PGVectorStorage,
+    _safe_index_name,
 )
 from lightrag.namespace import NameSpace
 from tests._pg_legacy_migration import answer_legacy_migration
+from tests._pg_lock_pool import AdvisoryLockPool
 
 
 pytestmark = pytest.mark.offline
@@ -45,6 +47,8 @@ def mock_pg_db():
     db.query = AsyncMock(side_effect=mock_query)
     db.execute = AsyncMock(side_effect=mock_execute)
 
+    db.pool = AdvisoryLockPool()  # the doc_ids index build's connection
+
     return db
 
 
@@ -74,6 +78,15 @@ def mock_embedding_func():
 
     func = EmbeddingFunc(embedding_dim=768, func=embed_func, model_name="test_model")
     return func
+
+
+def _assert_doc_filter_index_created(db, table_name):
+    """Every path of setup_table ensures the chunk table's doc_ids index."""
+    assert db.pool.ddl() == [
+        f"CREATE INDEX IF NOT EXISTS "
+        f"{_safe_index_name(table_name, 'workspace_full_doc_id')} "
+        f"ON {table_name} (workspace, full_doc_id)"
+    ]
 
 
 async def test_postgres_table_naming(
@@ -131,6 +144,10 @@ async def test_postgres_no_migration_needed(
         # Verify no table creation was attempted
         mock_create.assert_not_called()
 
+    # The existing chunk table still gets the doc_ids index: an upgrade
+    # gains it here.
+    _assert_doc_filter_index_created(mock_pg_db, storage.table_name)
+
 
 async def test_scenario_1_new_workspace_creation(
     mock_client_manager, mock_pg_db, mock_embedding_func
@@ -181,6 +198,8 @@ async def test_scenario_1_new_workspace_creation(
         assert (
             call_args[0][1] == storage.table_name
         )  # table_name is second positional arg
+
+    _assert_doc_filter_index_created(mock_pg_db, storage.table_name)
 
 
 async def test_scenario_2_legacy_upgrade_migration(
@@ -320,6 +339,8 @@ async def test_scenario_2_legacy_upgrade_migration(
         # Verify migration was executed
         assert len(migration_executed) > 0, "Migration should have been executed"
         mock_create.assert_called_once()
+
+    _assert_doc_filter_index_created(mock_pg_db, storage.table_name)
 
 
 async def test_scenario_3_multi_model_coexistence(
