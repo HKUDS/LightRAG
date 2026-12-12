@@ -59,6 +59,20 @@ FIXED_SIZE_DELIMITER_MAP = {
 # parenthesis rather than reaching the output.
 _FOLDABLE_SEPARATORS = frozenset("|,;:./")
 
+# An n-ary operator character with no command is emitted as \mathop{<char>}.
+# Inside that group only these characters are LaTeX syntax: they would unbalance
+# the group or demand an argument, and the whole formula would fail to render.
+# %, #, $ and & need no entry: escape_text_specials escapes them on the
+# finished string.
+_NARY_GLYPH_ESCAPES = {
+    "{": "\\{",
+    "}": "\\}",
+    "\\": "\\backslash",
+    "_": "\\_",
+    "^": "\\text{\\textasciicircum}",
+    "~": "\\text{\\textasciitilde}",
+}
+
 # How far back _gap looks for the backslash of a control word. The longest
 # one this module writes has 14 letters (\leftrightarrow); a longer run of
 # letters is equation text, not a command name.
@@ -702,7 +716,10 @@ class OMMLParser:
                                 pass
         # An operator without a command keeps its own glyph: falling back to
         # \sum silently turned a direct sum or tensor product into a sum.
-        text = character_map.get(char) or f"\\mathop{{{chr(char)}}}"
+        text = character_map.get(char)
+        if text is None:
+            glyph = chr(char)
+            text = f"\\mathop{{{_NARY_GLYPH_ESCAPES.get(glyph, glyph)}}}"
         sub = ""
         sup = ""
         content = ""

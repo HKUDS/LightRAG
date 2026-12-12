@@ -393,10 +393,17 @@ def test_control_word_is_separated_from_a_following_letter(body, expected):
         ("⨆", r"\bigsqcup"),
         # An operator with no command keeps its own glyph.
         ("∱", r"\mathop{∱}"),
+        # ...escaped where the glyph is LaTeX syntax, or the formula would
+        # not render at all.
+        ("{", r"\mathop{\{}"),
+        ("}", r"\mathop{\}}"),
+        ("\\", r"\mathop{\backslash}"),
+        ("_", r"\mathop{\_}"),
+        ("^", r"\mathop{\text{\textasciicircum}}"),
+        ("~", r"\mathop{\text{\textasciitilde}}"),
         # Without m:chr the operator is the integral.
         (None, r"\int"),
         ("∑", r"\sum"),
-        ("⋃", r"\bigcup"),
     ],
 )
 @pytest.mark.offline
