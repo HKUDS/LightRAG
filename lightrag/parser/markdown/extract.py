@@ -997,6 +997,12 @@ def _consume_block_equation(lines: list[str], start: int) -> tuple[int, str]:
         body.append(inner_first.strip())
     j = start + 1
     while j < len(lines):
+        # A fence opener can only mean the ``$$`` was never closed as a block
+        # equation: fenced code is not equation body. Consume nothing and let
+        # the caller keep the ``$$`` line as text, so the fence opens instead
+        # of being swallowed (and its inner ``$$`` closing the equation).
+        if _FENCE_RE.match(lines[j].rstrip()):
+            return 0, ""
         s = lines[j].strip()
         if s.endswith("$$"):
             tail = s[:-2].strip()

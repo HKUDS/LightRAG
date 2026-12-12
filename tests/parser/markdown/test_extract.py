@@ -891,10 +891,21 @@ def test_display_math_followed_by_prose_does_not_open_a_block():
     assert list(ex.equations.values()) == ["p = mv"]
 
 
-def test_unclosed_block_equation_is_plain_text():
-    ex = _extract("$$\nE = mc^2\nno closing")
+@pytest.mark.parametrize(
+    "md",
+    [
+        "$$\nE = mc^2\nno closing",
+        # A closing fence after the `$$` opener: the fence must open, not be
+        # consumed as equation body that closes on the `$$` inside it.
+        "$$ orphan\n\n```text\n$$\n```\n",
+    ],
+    ids=["no-closing", "fence-before-closing"],
+)
+def test_unclosed_block_equation_is_plain_text(md):
+    ex = _extract(md)
+
     assert not ex.equations
-    assert "$$" in ex.blocks[0]["content"]
+    assert ex.blocks[0]["content"] == md.strip()
 
 
 def test_inline_image_local_and_external_and_dedup():
