@@ -26,7 +26,7 @@ from lightrag.parser._markdown import (
 from lightrag.table_markup import dumps_json_table_body
 from lightrag.utils import logger
 from .numbering_resolver import NumberingResolver
-from .ooxml import is_on
+from .ooxml import is_on, sym_text
 from .content_controls import (
     in_bibliography,
     is_bibliography_table,
@@ -497,6 +497,9 @@ def extract_text_from_run(
             # A hyphen Word keeps on one line with its neighbours (COVID-19);
             # written as a plain hyphen so the word reads as typed.
             text += "-"
+        elif tag == "sym":
+            # A character from Insert Symbol (± in the Symbol font).
+            text += sym_text(child)
         elif tag == "drawing":
             text += extract_drawing_placeholder_from_element(
                 child,
