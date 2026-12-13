@@ -755,6 +755,13 @@ class OMMLParser:
             10758: "\\bigsqcup",
         }
         char = 8747
+        # Word records the author's limit placement (m:limLoc) and whether a
+        # limit is shown (m:subHide / m:supHide) on every n-ary operator.
+        # Dropping them leaves the placement to LaTeX's rendering context, and
+        # shows a limit the author chose to hide.
+        lim_loc = ""
+        sub_hidden = False
+        sup_hidden = False
         for child in root:
             if child.tag == qn("m:naryPr"):
                 for child2 in child:
@@ -765,6 +772,21 @@ class OMMLParser:
                                 char = ord(val)
                             except TypeError:
                                 pass
+                    elif child2.tag == qn("m:limLoc"):
+                        val = (child2.attrib.get(qn("m:val")) or "").strip()
+                        if val in ("subSup", "undOvr"):
+                            lim_loc = val
+                    elif child2.tag in (qn("m:subHide"), qn("m:supHide")):
+                        val = child2.attrib.get(qn("m:val"))
+                        hidden = val is None or val.strip().lower() not in (
+                            "0",
+                            "off",
+                            "false",
+                        )
+                        if child2.tag == qn("m:subHide"):
+                            sub_hidden = hidden
+                        else:
+                            sup_hidden = hidden
         # An operator without a command keeps its own glyph: falling back to
         # \sum silently turned a direct sum or tensor product into a sum.
         text = character_map.get(char)
@@ -781,9 +803,15 @@ class OMMLParser:
                 sup = self._parse_element(child)
             if child.tag == qn("m:e"):
                 content = self._parse_element(child)
-        if sub:
+        show_sub = bool(sub) and not sub_hidden
+        show_sup = bool(sup) and not sup_hidden
+        if lim_loc == "subSup" and (show_sub or show_sup):
+            text += "\\nolimits"
+        elif lim_loc == "undOvr" and (show_sub or show_sup):
+            text += "\\limits"
+        if show_sub:
             text += f"_{{{sub}}}"
-        if sup:
+        if show_sup:
             text += f"^{{{sup}}}"
         text += "{" + content + "}"
         return text

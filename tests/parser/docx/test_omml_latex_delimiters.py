@@ -462,3 +462,58 @@ def test_nary_operator_keeps_its_meaning(chr_val, operator):
         "<m:e><m:r><m:t>x</m:t></m:r></m:e></m:nary></m:oMath>"
     )
     assert convert_omml_to_latex(math) == operator + "_{i=1}^{n}{x}"
+
+
+@pytest.mark.parametrize(
+    ("pr", "expected"),
+    [
+        # Without m:limLoc the placement stays LaTeX's default.
+        (_chr("chr", "∑"), r"\sum_{i=1}^{n}{x}"),
+        # Word's side placement is \nolimits; above/below is \limits.
+        (
+            _chr("chr", "∑") + '<m:limLoc m:val="subSup"/>',
+            r"\sum\nolimits_{i=1}^{n}{x}",
+        ),
+        (
+            _chr("chr", "∑") + '<m:limLoc m:val="undOvr"/>',
+            r"\sum\limits_{i=1}^{n}{x}",
+        ),
+        # A hidden limit is not output, and with no limit left there is no
+        # placement marker either.
+        (_chr("chr", "∑") + '<m:subHide m:val="1"/>', r"\sum^{n}{x}"),
+        (_chr("chr", "∑") + '<m:supHide m:val="1"/>', r"\sum_{i=1}{x}"),
+        (
+            _chr("chr", "∑") + '<m:subHide m:val="1"/><m:supHide m:val="1"/>',
+            r"\sum{x}",
+        ),
+        (
+            _chr("chr", "∑") + '<m:limLoc m:val="subSup"/><m:subHide m:val="1"/>',
+            r"\sum\nolimits^{n}{x}",
+        ),
+        # An operator kept as \mathop needs the marker too: it has no
+        # above/below limits by default.
+        (
+            _chr("chr", "∱") + '<m:limLoc m:val="undOvr"/>',
+            r"\mathop{∱}\limits_{i=1}^{n}{x}",
+        ),
+    ],
+    ids=[
+        "default",
+        "side-limits",
+        "above-below",
+        "hidden-sub",
+        "hidden-sup",
+        "hidden-both",
+        "side-limits-hidden-sub",
+        "mathop-above-below",
+    ],
+)
+@pytest.mark.offline
+def test_nary_limits_follow_word_layout(pr, expected):
+    math = ET.fromstring(
+        f"<m:oMath {MATH_NS}><m:nary><m:naryPr>{pr}</m:naryPr>"
+        "<m:sub><m:r><m:t>i=1</m:t></m:r></m:sub>"
+        "<m:sup><m:r><m:t>n</m:t></m:r></m:sup>"
+        "<m:e><m:r><m:t>x</m:t></m:r></m:e></m:nary></m:oMath>"
+    )
+    assert convert_omml_to_latex(math) == expected
