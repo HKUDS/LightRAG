@@ -274,7 +274,9 @@ def test_table_cell_keeps_character_run_elements(run_xml: str, expected: str) ->
 # A complex field is begin, code, separate, result, end, each piece in its own
 # run, so _CHARACTER_RUN_ELEMENTS (one run per row) cannot hold these. A field
 # nested in another field's code shows nothing of its own; only the outer
-# result is shown.
+# result is shown. Both walkers share fields.nested_field_results, so the table
+# walker takes only the rows that reach its own branches (run, m:oMath,
+# m:oMathPara); the matching rules are pinned through the paragraph walker.
 
 
 def _field(code_runs: str, result_runs: str) -> str:
@@ -291,7 +293,22 @@ _PAGE_FIELD = _field(
     "<w:r><w:instrText> PAGE </w:instrText></w:r>", "<w:r><w:t>1</w:t></w:r>"
 )
 
-_FIELD_PARAGRAPHS = [
+_M_OPEN = (
+    '<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">'
+)
+
+
+# { IF { REF x } = "x" "one" "many" } whose REF result is the given XML.
+def _if_over(nested_result: str) -> str:
+    return _field(
+        "<w:r><w:instrText> IF </w:instrText></w:r>"
+        + _field("<w:r><w:instrText> REF x </w:instrText></w:r>", nested_result)
+        + '<w:r><w:instrText> = "x" "one" "many" </w:instrText></w:r>',
+        "<w:r><w:t>one</w:t></w:r>",
+    )
+
+
+_FIELD_WALKER_ROWS = [
     pytest.param(
         _field(
             "<w:r><w:instrText> IF </w:instrText></w:r>"
@@ -303,6 +320,24 @@ _FIELD_PARAGRAPHS = [
         "one tail",
         id="field-nested-in-code",
     ),
+    # The nested result may be an inline or a display equation.
+    pytest.param(
+        _if_over(_M_OPEN + "<m:r><m:t>x</m:t></m:r></m:oMath>"),
+        "one",
+        id="field-nested-equation-in-code",
+    ),
+    pytest.param(
+        _if_over(
+            '<m:oMathPara xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">'
+            + _M_OPEN
+            + "<m:r><m:t>x</m:t></m:r></m:oMath></m:oMathPara>"
+        ),
+        "one",
+        id="field-nested-display-equation-in-code",
+    ),
+]
+
+_FIELD_MATCHING_ROWS = [
     # A field nested in the result part is part of what Word shows.
     pytest.param(
         "<w:r><w:t>See </w:t></w:r>"
@@ -313,21 +348,7 @@ _FIELD_PARAGRAPHS = [
         "See page 1",
         id="field-nested-in-result",
     ),
-    # The nested result may be an equation, or a simple field.
-    pytest.param(
-        _field(
-            "<w:r><w:instrText> IF </w:instrText></w:r>"
-            + _field(
-                "<w:r><w:instrText> REF x </w:instrText></w:r>",
-                '<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">'
-                "<m:r><m:t>x</m:t></m:r></m:oMath>",
-            )
-            + '<w:r><w:instrText> = "x" "one" "many" </w:instrText></w:r>',
-            "<w:r><w:t>one</w:t></w:r>",
-        ),
-        "one",
-        id="field-nested-equation-in-code",
-    ),
+    # The nested result may be a simple field.
     pytest.param(
         _field(
             "<w:r><w:instrText> IF </w:instrText></w:r>"
@@ -382,17 +403,53 @@ _FIELD_PARAGRAPHS = [
         "one",
         id="field-nested-with-page-break-marker",
     ),
+    # A run holding both the nested result and shown text is kept whole:
+    # leaking "1" is accepted, dropping "one" is not.
+    pytest.param(
+        _field(
+            "<w:r><w:instrText> IF </w:instrText></w:r>"
+            '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+            "<w:r><w:instrText> PAGE </w:instrText></w:r>"
+            '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+            '<w:r><w:t>1</w:t><w:fldChar w:fldCharType="end"/>'
+            '<w:instrText> = 1 "one" "many" </w:instrText>'
+            '<w:fldChar w:fldCharType="separate"/><w:t>one</w:t></w:r>',
+            "",
+        ),
+        "1one",
+        id="run-mixing-nested-result-and-shown-text",
+    ),
+    # A delimiter in a tracked deletion is not part of the final document: a
+    # deleted end must not close the nested field before its result.
+    pytest.param(
+        _field(
+            "<w:r><w:instrText> IF </w:instrText></w:r>"
+            + _field(
+                "<w:r><w:instrText> PAGE </w:instrText></w:r>",
+                '<w:del w:id="1" w:author="a">'
+                '<w:r><w:fldChar w:fldCharType="end"/></w:r></w:del>'
+                "<w:r><w:t>1</w:t></w:r>",
+            )
+            + '<w:r><w:instrText> = 1 "one" "many" </w:instrText></w:r>',
+            "<w:r><w:t>one</w:t></w:r>",
+        )
+        + "<w:r><w:t> tail</w:t></w:r>",
+        "one tail",
+        id="deleted-delimiter-in-field-code",
+    ),
 ]
 
 
 @pytest.mark.offline
-@pytest.mark.parametrize(("runs_xml", "expected"), _FIELD_PARAGRAPHS)
+@pytest.mark.parametrize(
+    ("runs_xml", "expected"), _FIELD_WALKER_ROWS + _FIELD_MATCHING_ROWS
+)
 def test_paragraph_shows_only_field_results(runs_xml: str, expected: str) -> None:
     assert extract_paragraph_content(_p(runs_xml), PARAGRAPH_NS) == expected
 
 
 @pytest.mark.offline
-@pytest.mark.parametrize(("runs_xml", "expected"), _FIELD_PARAGRAPHS)
+@pytest.mark.parametrize(("runs_xml", "expected"), _FIELD_WALKER_ROWS)
 def test_table_cell_shows_only_field_results(runs_xml: str, expected: str) -> None:
     assert extract_paragraph_content_table(_p(runs_xml), qn) == expected
 
