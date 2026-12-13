@@ -467,58 +467,17 @@ def test_nary_operator_keeps_its_meaning(chr_val, operator):
 @pytest.mark.parametrize(
     ("pr", "expected"),
     [
-        # Without m:limLoc the placement stays LaTeX's default.
-        (_chr("chr", "∑"), r"\sum_{i=1}^{n}{x}"),
-        # Word's side placement is \nolimits; above/below is \limits.
-        (
-            _chr("chr", "∑") + '<m:limLoc m:val="subSup"/>',
-            r"\sum\nolimits_{i=1}^{n}{x}",
-        ),
-        (
-            _chr("chr", "∑") + '<m:limLoc m:val="undOvr"/>',
-            r"\sum\limits_{i=1}^{n}{x}",
-        ),
-        # A hidden limit is not output, and with no limit left there is no
-        # placement marker either.
-        (_chr("chr", "∑") + '<m:subHide m:val="1"/>', r"\sum^{n}{x}"),
-        (_chr("chr", "∑") + '<m:supHide m:val="1"/>', r"\sum_{i=1}{x}"),
-        (
-            _chr("chr", "∑") + '<m:subHide m:val="1"/><m:supHide m:val="1"/>',
-            r"\sum{x}",
-        ),
-        (
-            _chr("chr", "∑") + '<m:limLoc m:val="subSup"/><m:subHide m:val="1"/>',
-            r"\sum\nolimits^{n}{x}",
-        ),
-        # An operator kept as \mathop needs the marker too: it has no
-        # above/below limits by default.
-        # The element present without m:val is the schema's default,
-        # above/below; an absent element leaves the placement to the renderer.
-        (
-            _chr("chr", "∫") + "<m:limLoc/>",
-            r"\int\limits_{i=1}^{n}{x}",
-        ),
-        (
-            _chr("chr", "∱") + '<m:limLoc m:val="undOvr"/>',
-            r"\mathop{∱}\limits_{i=1}^{n}{x}",
-        ),
+        # A limit hidden in Word is not output, even when it holds content.
+        ('<m:subHide m:val="1"/>', r"\sum^{n}{x}"),
+        # A bare element means on; an explicit off shows the limit.
+        ('<m:supHide/><m:subHide m:val="off"/>', r"\sum_{i=1}{x}"),
     ],
-    ids=[
-        "default",
-        "side-limits",
-        "above-below",
-        "hidden-sub",
-        "hidden-sup",
-        "hidden-both",
-        "side-limits-hidden-sub",
-        "empty-limloc",
-        "mathop-above-below",
-    ],
+    ids=["hidden-sub", "hidden-sup-bare-and-explicit-off"],
 )
 @pytest.mark.offline
-def test_nary_limits_follow_word_layout(pr, expected):
+def test_nary_hidden_limit_is_not_output(pr, expected):
     math = ET.fromstring(
-        f"<m:oMath {MATH_NS}><m:nary><m:naryPr>{pr}</m:naryPr>"
+        f"<m:oMath {MATH_NS}><m:nary><m:naryPr>{_chr('chr', '∑')}{pr}</m:naryPr>"
         "<m:sub><m:r><m:t>i=1</m:t></m:r></m:sub>"
         "<m:sup><m:r><m:t>n</m:t></m:r></m:sup>"
         "<m:e><m:r><m:t>x</m:t></m:r></m:e></m:nary></m:oMath>"

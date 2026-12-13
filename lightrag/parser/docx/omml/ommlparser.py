@@ -755,11 +755,9 @@ class OMMLParser:
             10758: "\\bigsqcup",
         }
         char = 8747
-        # Word can record the author's limit placement (m:limLoc) and whether a
-        # limit is shown (m:subHide / m:supHide) on an n-ary operator. Dropping
-        # them leaves the placement to LaTeX's rendering context, and shows a
-        # limit the author chose to hide.
-        lim_loc = ""
+        # Word records whether each limit is shown (m:subHide / m:supHide).
+        # A hidden limit that still holds content is invisible in Word, so it
+        # is not output either.
         sub_hidden = False
         sup_hidden = False
         for child in root:
@@ -772,15 +770,6 @@ class OMMLParser:
                                 char = ord(val)
                             except TypeError:
                                 pass
-                    elif child2.tag == qn("m:limLoc"):
-                        val = (child2.attrib.get(qn("m:val")) or "").strip()
-                        # A present element without m:val is the schema's
-                        # default, above/below; only an absent element leaves
-                        # the placement to the renderer.
-                        if not val:
-                            lim_loc = "undOvr"
-                        elif val in ("subSup", "undOvr"):
-                            lim_loc = val
                     elif child2.tag in (qn("m:subHide"), qn("m:supHide")):
                         val = child2.attrib.get(qn("m:val"))
                         hidden = val is None or val.strip().lower() not in (
@@ -808,15 +797,9 @@ class OMMLParser:
                 sup = self._parse_element(child)
             if child.tag == qn("m:e"):
                 content = self._parse_element(child)
-        show_sub = bool(sub) and not sub_hidden
-        show_sup = bool(sup) and not sup_hidden
-        if lim_loc == "subSup" and (show_sub or show_sup):
-            text += "\\nolimits"
-        elif lim_loc == "undOvr" and (show_sub or show_sup):
-            text += "\\limits"
-        if show_sub:
+        if sub and not sub_hidden:
             text += f"_{{{sub}}}"
-        if show_sup:
+        if sup and not sup_hidden:
             text += f"^{{{sup}}}"
         text += "{" + content + "}"
         return text
