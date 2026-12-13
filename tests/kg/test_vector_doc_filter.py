@@ -1,12 +1,11 @@
-"""BaseVectorStorage.query(doc_ids=...): the opt-in contract, and the backends
-that do not opt in. The backends that filter are pinned next to their other
-query tests (Faiss and Nano in test_file_backed_vector_space.py).
+"""BaseVectorStorage.query(doc_ids=...): the opt-in contract, and a backend
+that cannot filter. The backends that filter are pinned next to their other
+query tests (Faiss and Nano in test_file_backed_vector_space.py, MongoDB and
+OpenSearch in their own directories).
 
-New because no test drove the contract, and there is no base.py test file. The
-MongoDB and OpenSearch query tests (test_mongo_vector_query_*.py,
-test_opensearch_vector_space.py) build a mocked client per backend; the
-refusal must come before any client, so one bare-instance case per backend
-covers both here, plus a Faiss whose faiss-cpu lacks the filtered search."""
+New because no test drove the contract, and there is no base.py test file.
+The refusal must come before any client, so a bare instance covers it: a Faiss
+whose faiss-cpu lacks the filtered search."""
 
 from types import SimpleNamespace
 
@@ -33,29 +32,15 @@ async def test_a_storage_that_does_not_opt_in_refuses_the_filter():
         BaseVectorStorage._doc_filter_ids(stub, ["doc-a"])
 
 
-@pytest.mark.parametrize(
-    "module, cls",
-    [
-        pytest.param("lightrag.kg.mongo_impl", "MongoVectorDBStorage", id="mongo"),
-        pytest.param(
-            "lightrag.kg.opensearch_impl", "OpenSearchVectorDBStorage", id="opensearch"
-        ),
-        # A faiss-cpu without SearchParameters, which the declared floor admits.
-        pytest.param("lightrag.kg.faiss_impl", "FaissVectorDBStorage", id="old-faiss"),
-    ],
-)
-async def test_backends_without_a_filter_field_refuse_before_any_request(
-    module, cls, monkeypatch
-):
+async def test_an_old_faiss_refuses_before_any_request(monkeypatch):
+    # A faiss-cpu without SearchParameters, which the declared floor admits.
     # Built bare: the refusal must come before anything touches a client.
-    impl = pytest.importorskip(module)
-    if cls == "FaissVectorDBStorage":
-        monkeypatch.setattr(impl, "faiss", SimpleNamespace(__version__="1.7.2"))
-    storage_cls = getattr(impl, cls)
-    storage = storage_cls.__new__(storage_cls)
+    impl = pytest.importorskip("lightrag.kg.faiss_impl")
+    monkeypatch.setattr(impl, "faiss", SimpleNamespace(__version__="1.7.2"))
+    storage = impl.FaissVectorDBStorage.__new__(impl.FaissVectorDBStorage)
 
     assert storage.doc_filter_unavailable().startswith(
-        f"{cls} cannot filter a vector search by document"
+        "FaissVectorDBStorage cannot filter a vector search by document"
     )
-    with pytest.raises(QueryDocFilterError, match=f"{cls} cannot filter"):
+    with pytest.raises(QueryDocFilterError, match="FaissVectorDBStorage cannot filter"):
         await storage.query("q", top_k=2, query_embedding=[1.0], doc_ids=["doc-a"])
