@@ -427,59 +427,47 @@ def test_control_word_is_separated_from_a_following_letter(body, expected):
 
 
 @pytest.mark.parametrize(
-    ("chr_val", "operator"),
+    ("chr_val", "operator", "hide", "limits"),
     [
-        # Word's large-operator gallery writes these as m:chr; each one used
-        # to fall back to \sum, turning a direct sum into a sum.
-        ("⨀", r"\bigodot"),
-        ("⨁", r"\bigoplus"),
-        ("⨂", r"\bigotimes"),
-        ("⨄", r"\biguplus"),
-        ("⨆", r"\bigsqcup"),
-        # An operator with no command keeps its own glyph.
-        ("∱", r"\mathop{∱}"),
-        # ...escaped where the glyph is LaTeX syntax, or the formula would
-        # not render at all.
-        ("{", r"\mathop{\{}"),
-        ("}", r"\mathop{\}}"),
-        ("\\", r"\mathop{\backslash}"),
-        ("_", r"\mathop{\_}"),
-        ("^", r"\mathop{\text{\textasciicircum}}"),
-        ("~", r"\mathop{\text{\textasciitilde}}"),
-        # Without m:chr the operator is the integral.
-        (None, r"\int"),
-        ("∑", r"\sum"),
+        (chr_val, operator, "", "_{i=1}^{n}")
+        for chr_val, operator in [
+            # Word's large-operator gallery writes these as m:chr; each one used
+            # to fall back to \sum, turning a direct sum into a sum.
+            ("⨀", r"\bigodot"),
+            ("⨁", r"\bigoplus"),
+            ("⨂", r"\bigotimes"),
+            ("⨄", r"\biguplus"),
+            ("⨆", r"\bigsqcup"),
+            # An operator with no command keeps its own glyph.
+            ("∱", r"\mathop{∱}"),
+            # ...escaped where the glyph is LaTeX syntax, or the formula would
+            # not render at all.
+            ("{", r"\mathop{\{}"),
+            ("}", r"\mathop{\}}"),
+            ("\\", r"\mathop{\backslash}"),
+            ("_", r"\mathop{\_}"),
+            ("^", r"\mathop{\text{\textasciicircum}}"),
+            ("~", r"\mathop{\text{\textasciitilde}}"),
+            # Without m:chr the operator is the integral.
+            (None, r"\int"),
+            ("∑", r"\sum"),
+        ]
+    ]
+    + [
+        # A limit hidden in Word is not output, even when it holds content.
+        ("∑", r"\sum", '<m:subHide m:val="1"/>', "^{n}"),
+        # A bare element means on; an explicit off shows the limit.
+        ("∑", r"\sum", '<m:supHide/><m:subHide m:val="off"/>', "_{i=1}"),
     ],
 )
 @pytest.mark.offline
-def test_nary_operator_keeps_its_meaning(chr_val, operator):
+def test_nary_operator_keeps_its_meaning(chr_val, operator, hide, limits):
     # No existing test covers m:nary; the delimiter tests above build m:d.
-    pr = "" if chr_val is None else f"<m:naryPr>{_chr('chr', chr_val)}</m:naryPr>"
+    pr = "" if chr_val is None else f"<m:naryPr>{_chr('chr', chr_val)}{hide}</m:naryPr>"
     math = ET.fromstring(
         f"<m:oMath {MATH_NS}><m:nary>{pr}"
         "<m:sub><m:r><m:t>i=1</m:t></m:r></m:sub>"
         "<m:sup><m:r><m:t>n</m:t></m:r></m:sup>"
         "<m:e><m:r><m:t>x</m:t></m:r></m:e></m:nary></m:oMath>"
     )
-    assert convert_omml_to_latex(math) == operator + "_{i=1}^{n}{x}"
-
-
-@pytest.mark.parametrize(
-    ("pr", "expected"),
-    [
-        # A limit hidden in Word is not output, even when it holds content.
-        ('<m:subHide m:val="1"/>', r"\sum^{n}{x}"),
-        # A bare element means on; an explicit off shows the limit.
-        ('<m:supHide/><m:subHide m:val="off"/>', r"\sum_{i=1}{x}"),
-    ],
-    ids=["hidden-sub", "hidden-sup-bare-and-explicit-off"],
-)
-@pytest.mark.offline
-def test_nary_hidden_limit_is_not_output(pr, expected):
-    math = ET.fromstring(
-        f"<m:oMath {MATH_NS}><m:nary><m:naryPr>{_chr('chr', '∑')}{pr}</m:naryPr>"
-        "<m:sub><m:r><m:t>i=1</m:t></m:r></m:sub>"
-        "<m:sup><m:r><m:t>n</m:t></m:r></m:sup>"
-        "<m:e><m:r><m:t>x</m:t></m:r></m:e></m:nary></m:oMath>"
-    )
-    assert convert_omml_to_latex(math) == expected
+    assert convert_omml_to_latex(math) == operator + limits + "{x}"
