@@ -670,10 +670,10 @@ chunker(tokenizer, content, chunk_token_size, **strategy_kwargs)   (分块时按
 - **`CHUNK_V_SENTENCE_SPLIT_REGEX`** —— str。默认值：
 
   ```text
-  (?<=[.?!])\s+|(?<=[。？！])
+  (?<=[.?!])\s+|(?<=[。？！])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)]{2})(?![」』）》】”’)])
   ```
 
-  喂给 LangChain `SemanticChunker` 的句子切分正则。默认同时识别英文 `.?!`（要求后接空白，因此 `0.95` 不会被切开）和中文 `。？！`（不要求空白，适应中文连写）。env 值是原始正则，无需 JSON 引号。
+  喂给 LangChain `SemanticChunker` 的句子切分正则。默认同时识别英文 `.?!`（要求后接空白，因此 `0.95` 不会被切开）和中文 `。？！`（不要求空白，适应中文连写）；紧跟在 `。？！` 之后的一个或两个后引号或后括号（`”’」』）》】)`）归入该句，在其后切分；连续三个时该句与下一句保持相连。直引号 `"` 也用作前引号，因此不视为后引号。env 值是原始正则，无需 JSON 引号。
 
 ##### V 的 Embedding 请求
 
@@ -738,7 +738,7 @@ chunker(tokenizer, content, chunk_token_size, **strategy_kwargs)   (分块时按
     "breakpoint_threshold_type": "percentile",                // percentile | standard_deviation | interquartile | gradient
     "breakpoint_threshold_amount": null,                      // null = LangChain 默认
     "buffer_size": 1,
-    "sentence_split_regex": "(?<=[.?!])\\s+|(?<=[。？！])"      // 默认正则兼容中英文句末标点
+    "sentence_split_regex": "(?<=[.?!])\\s+|(?<=[。？！])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)]{2})(?![」』）》】”’)])"      // 默认正则兼容中英文句末标点
                                                               // 仅可通过 env/SDK 配置（CHUNK_V_SENTENCE_SPLIT_REGEX）；REST 的
                                                               // `chunking.params` 传入该键会返回 422 —— 见 GHSA-32jh-39m7-8x84（ReDoS）
   },
