@@ -264,7 +264,10 @@ async def hf_model_if_cache(
             num_return_sequences=1,
             early_stopping=True,
         )
-        generated_ids = output[0][len(inputs["input_ids"][0]) :]
+        # With return_dict_in_generate, output[0] is the whole sequences
+        # batch, not the first sequence.
+        sequences = getattr(output, "sequences", output)
+        generated_ids = sequences[0][prompt_token_count:]
         response_text = hf_tokenizer.decode(generated_ids, skip_special_tokens=True)
 
         eos_token_id = getattr(

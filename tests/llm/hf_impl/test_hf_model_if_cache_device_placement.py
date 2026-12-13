@@ -29,6 +29,7 @@ already covers for hf_embed().
 
 from __future__ import annotations
 
+from collections import namedtuple
 import sys
 import types
 import importlib
@@ -109,7 +110,11 @@ class FakeModel:
             )
         prompt_ids = input_ids.data[0]
         generated_ids = prompt_ids + self.generated_ids
-        return FakeTensor([generated_ids], self.device, input_ids._host_has_cuda)
+        sequences = FakeTensor([generated_ids], self.device, input_ids._host_has_cuda)
+        if getattr(self.generation_config, "return_dict_in_generate", False):
+            # A ModelOutput exposes the entire batch at both .sequences and [0].
+            return namedtuple("GenerateOutput", "sequences")(sequences)
+        return sequences
 
 
 class FakeTokenizer:
@@ -186,7 +191,8 @@ def make_hf_module(
 
 
 @pytest.mark.asyncio
-async def test_cpu_only_host_cpu_model_generation_succeeds(monkeypatch):
+@pytest.mark.parametrize("structured", [False, True])
+async def test_cpu_only_host_cpu_model_generation_succeeds(monkeypatch, structured):
     """Item 1: a CPU-only host with the model on CPU must generate
     successfully -- and must never attempt to move anything to CUDA. Before
     the fix, the hard-coded `.to("cuda")` raised here immediately."""
@@ -194,6 +200,7 @@ async def test_cpu_only_host_cpu_model_generation_succeeds(monkeypatch):
         monkeypatch, model_device="cpu", host_has_cuda=False
     )
 
+    fake_model.generation_config.return_dict_in_generate = structured
     result = await hf_module.hf_model_if_cache("fake-model", "hello world")
 
     assert fake_model.received_kwargs["input_ids"].device.type == "cpu"
