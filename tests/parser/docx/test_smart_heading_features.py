@@ -408,6 +408,34 @@ def test_run_text_matches_body_extractor(child_xml) -> None:
     assert _run_visible_text(run) == extract_text_from_run(run, {"w": _W_NS})
 
 
+def test_nested_field_result_in_field_code_is_not_measured() -> None:
+    """{ IF { PAGE } = 1 "one" "many" } shows "one"; the PAGE result "1" sits
+    in the IF code and the body extractor leaves it out, so the feature walks
+    must too. test_run_text_matches_body_extractor compares one run at a time
+    and cannot see which field a run belongs to."""
+    from lightrag.parser.docx.smart_heading.features import _visible_first_line
+
+    def fld(kind: str) -> str:
+        return f'<w:r><w:fldChar w:fldCharType="{kind}"/></w:r>'
+
+    para = _xml_para(
+        fld("begin")
+        + "<w:r><w:instrText> IF </w:instrText></w:r>"
+        + fld("begin")
+        + "<w:r><w:instrText> PAGE </w:instrText></w:r>"
+        + fld("separate")
+        + "<w:r><w:t>1</w:t></w:r>"
+        + fld("end")
+        + '<w:r><w:instrText> = 1 "one" "many" </w:instrText></w:r>'
+        + fld("separate")
+        + "<w:r><w:t>one</w:t></w:r>"
+        + fld("end")
+    )
+    feats = extract_paragraph_physical_features(para, StyleAttributes())
+    assert "".join(rf.text for rf in feats.run_features) == "one"
+    assert _visible_first_line(para) == (False, "one")
+
+
 def test_visible_char_count_counts_a_non_breaking_hyphen() -> None:
     para = _xml_para("<w:r><w:t>COVID</w:t><w:noBreakHyphen/><w:t>19</w:t></w:r>")
     feats = extract_paragraph_physical_features(para, StyleAttributes())

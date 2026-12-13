@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from lightrag.parser.docx.content_controls import is_hidden_inline_control
+from lightrag.parser.docx.fields import nested_field_results
 from lightrag.parser.docx.ooxml import is_on, sym_text
 from lightrag.utils import logger
 
@@ -553,6 +554,7 @@ def _visible_first_line(para_element) -> tuple[bool, str]:
     parts: list[str] = []
     nontext_leads = False
     line_done = False
+    hidden = nested_field_results(para_element)
 
     def visit(node) -> None:
         nonlocal nontext_leads, line_done
@@ -561,6 +563,7 @@ def _visible_first_line(para_element) -> tuple[bool, str]:
             tag in _SKIP_REVISION_SUBTREES
             or tag == _RUBY_READING
             or is_hidden_inline_control(node)
+            or node in hidden
         ):
             return
         if tag in _PRUNE_SUBTREE_TAGS or tag in _OMML_TAGS:
@@ -766,6 +769,10 @@ def extract_paragraph_physical_features(
     has_leading_page_break_run = False
     has_nonleading_page_break_run = False
     text_seen = False
+    # A nested field's result inside another field's code is not shown, so it
+    # is pruned like the subtrees above. The set holds the elements themselves,
+    # which keeps their proxies alive, so membership is stable.
+    hidden_runs = nested_field_results(para_element)
 
     # Depth-first walk in document order, pruning opaque subtrees (drawings /
     # pictures / objects / textboxes) so their inner runs, field codes and
@@ -782,6 +789,7 @@ def extract_paragraph_physical_features(
             tag in _PRUNE_SUBTREE_TAGS
             or tag == _RUBY_READING
             or is_hidden_inline_control(node)
+            or node in hidden_runs
         ):
             return
         if tag == _w("r"):
