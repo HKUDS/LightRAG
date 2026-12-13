@@ -12,6 +12,7 @@ import json
 import logging
 import logging.handlers
 import math
+import numbers
 import configparser
 import os
 import re
@@ -7666,15 +7667,20 @@ def repair_vlm_json_escape_damage_nested(obj: Any, *, context: str = "") -> Any:
 
 
 # Opening fence only: CommonMark backtick or tilde fence (3+), optional json
-# tag. Possessive quantifiers keep the match linear; the closing fence is found
+# tag, or another info string (```jsonc, ~~~text) when the line ends after it.
+# The info string stops at a JSON opener or quote, so a value glued to the tag
+# (```jsonc{"a":1}) stays in the body for tolerant_load_json_dict to recover.
+# Possessive quantifiers keep the match linear; the closing fence is found
 # with rstrip in strip_markdown_code_fence, never by a backtracking body group.
 _CODE_FENCE_OPEN_PATTERN = re.compile(
-    r"\s*+(?P<fence>`{3,}+|~{3,}+)(?:[jJ][sS][oO][nN](?![A-Za-z0-9_]))?[ \t]*+(?:\r?\n)?"
+    r"\s*+(?P<fence>`{3,}+|~{3,}+)"
+    r'(?:[jJ][sS][oO][nN](?![A-Za-z0-9_])|[A-Za-z][^\s`~{\["]*+(?=[ \t]*+\r?\n))?'
+    r"[ \t]*+(?:\r?\n)?"
 )
 
 
 def strip_markdown_code_fence(text: str) -> str:
-    """Strip a surrounding markdown code fence (``` / ```` / ~~~, optional json tag).
+    """Strip a surrounding markdown code fence (``` / ```` / ~~~, optional info string).
 
     Why: LLM training priors strongly associate "JSON output" with fenced code
     blocks, so providers routinely wrap responses despite explicit instructions
@@ -8398,8 +8404,11 @@ def normalize_rerank_result(
         return None, "not an object"
 
     index = result.get("index")
-    if isinstance(index, bool) or not isinstance(index, int):
+    # numbers.Integral also covers NumPy integers (e.g. from np.argsort in a
+    # custom rerank function), which are not int subclasses.
+    if isinstance(index, bool) or not isinstance(index, numbers.Integral):
         return None, "invalid index"
+    index = int(index)
     if not 0 <= index < max_index:
         return None, "index out of range"
 

@@ -5,15 +5,20 @@ This module contains all query-related routes for the LightRAG API.
 import asyncio
 import json
 import time
+from collections.abc import Awaitable, Callable
 from typing import Any, Dict, List, Literal, Optional
+import anyio
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 from lightrag.base import QueryParam
 from lightrag.exceptions import QueryDocFilterError
 from lightrag.api.input_limits import count_conversation_input_chars
 from lightrag.api.utils_api import (
+    ManagedStreamingResponse,
     get_combined_auth_dependency,
     internal_server_error,
+    iter_async_stream,
+    make_once_stream_closer,
     stream_error_message,
 )
 from lightrag.constants import (
@@ -727,6 +732,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
         include_chunk_content: bool,
         include_response_time: bool,
         start_time: float,
+        close_response_stream: Callable[[], Awaitable[None]] | None = None,
     ):
         """Shared async generator that yields NDJSON lines for streaming responses.
 
@@ -747,19 +753,39 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                 )
 
             if llm_response.get("is_streaming"):
-                # Streaming: references first, then response chunks
-                if include_references:
-                    yield f"{json.dumps({'references': references})}\n"
-
                 response_stream = llm_response.get("response_iterator")
-                if response_stream:
-                    try:
-                        async for chunk in response_stream:
-                            if chunk:
-                                yield f"{json.dumps({'response': chunk})}\n"
-                    except Exception as e:
-                        message = stream_error_message(e, "Streaming error")
-                        yield f"{json.dumps({'error': message})}\n"
+                close_upstream = (
+                    close_response_stream
+                    if close_response_stream is not None
+                    else (
+                        make_once_stream_closer(response_stream)
+                        if response_stream is not None
+                        else None
+                    )
+                )
+                try:
+                    # Streaming: references first, then response chunks
+                    if include_references:
+                        yield f"{json.dumps({'references': references})}\n"
+
+                    if response_stream:
+                        chunks = iter_async_stream(
+                            response_stream,
+                            close_stream=close_upstream,
+                        )
+                        try:
+                            async for chunk in chunks:
+                                if chunk:
+                                    yield f"{json.dumps({'response': chunk})}\n"
+                        except Exception as e:
+                            message = stream_error_message(e, "Streaming error")
+                            yield f"{json.dumps({'error': message})}\n"
+                        finally:
+                            # Closes the producer task and the upstream.
+                            await chunks.aclose()
+                finally:
+                    if close_upstream is not None:
+                        await close_upstream()
             else:
                 # Non-streaming: complete response in one message
                 response_content = llm_response.get("content", "")
@@ -1039,8 +1065,6 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
             stream_mode = request.stream if request.stream is not None else True
             param = request.to_query_params(stream_mode)
 
-            from fastapi.responses import StreamingResponse
-
             start_time = time.perf_counter()
 
             # When the client opts in via include_progress, run aquery_llm as a
@@ -1082,7 +1106,44 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                 include_references = request.include_references
                 include_chunk_content = request.include_chunk_content
 
+                stream_iter = None
+                close_stream_iter: Callable[[], Awaitable[None]] | None = None
+                close_response_stream: Callable[[], Awaitable[None]] | None = None
+                progress_cleaned = False
+
+                async def _cleanup_progress_resources():
+                    nonlocal progress_cleaned, close_response_stream
+                    if progress_cleaned:
+                        return
+                    progress_cleaned = True
+                    with anyio.CancelScope(shield=True):
+                        if close_stream_iter is not None:
+                            await close_stream_iter()
+                        if not query_task.done():
+                            query_task.cancel()
+                        results = await asyncio.gather(
+                            query_task, return_exceptions=True
+                        )
+                        if close_response_stream is not None:
+                            await close_response_stream()
+                        elif (
+                            stream_iter is None
+                            and results
+                            and isinstance(results[0], dict)
+                        ):
+                            unconsumed = (
+                                results[0]
+                                .get("llm_response", {})
+                                .get("response_iterator")
+                            )
+                            if unconsumed is not None:
+                                close_response_stream = make_once_stream_closer(
+                                    unconsumed
+                                )
+                                await close_response_stream()
+
                 async def merged_generator():
+                    nonlocal stream_iter, close_stream_iter, close_response_stream
                     try:
                         # Drain progress events until the sentinel: a blocking get
                         # with no polling, no timeout, and no dropped-item race.
@@ -1114,24 +1175,39 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                             return
 
                         # Yield references + LLM response chunks + response_time.
+                        response_iterator = result.get("llm_response", {}).get(
+                            "response_iterator"
+                        )
+                        if response_iterator is not None:
+                            close_response_stream = make_once_stream_closer(
+                                response_iterator
+                            )
                         stream_gen = _build_stream_generator(
                             result=result,
                             include_references=include_references,
                             include_chunk_content=include_chunk_content,
                             include_response_time=True,
                             start_time=start_time,
+                            close_response_stream=close_response_stream,
                         )
-                        async for line in stream_gen():
+                        stream_iter = stream_gen()
+                        close_stream_iter = make_once_stream_closer(stream_iter)
+                        async for line in stream_iter:
                             yield line
                     finally:
-                        if not query_task.done():
-                            query_task.cancel()
-                            # Wait for cancellation cleanup so the task cannot
-                            # outlive the response generator after disconnect.
-                            await asyncio.gather(query_task, return_exceptions=True)
+                        await _cleanup_progress_resources()
 
-                return StreamingResponse(
-                    merged_generator(),
+                stream = merged_generator()
+                close_merged = make_once_stream_closer(stream)
+
+                async def _close_progress_response():
+                    try:
+                        await close_merged()
+                    finally:
+                        await _cleanup_progress_resources()
+
+                return ManagedStreamingResponse(
+                    stream,
                     media_type="application/x-ndjson",
                     headers={
                         "Cache-Control": "no-cache",
@@ -1139,20 +1215,39 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                         "Content-Type": "application/x-ndjson",
                         "X-Accel-Buffering": "no",
                     },
+                    on_close=_close_progress_response,
                 )
             else:
                 # Default path: no progress events, original protocol order preserved.
                 result = await rag.aquery_llm(request.query, param=param)
+                response_iterator = result.get("llm_response", {}).get(
+                    "response_iterator"
+                )
+                close_response_stream = (
+                    make_once_stream_closer(response_iterator)
+                    if response_iterator is not None
+                    else None
+                )
                 stream_gen = _build_stream_generator(
                     result=result,
                     include_references=request.include_references,
                     include_chunk_content=request.include_chunk_content,
                     include_response_time=False,
                     start_time=start_time,
+                    close_response_stream=close_response_stream,
                 )
+                stream = stream_gen()
+                close_stream = make_once_stream_closer(stream)
 
-                return StreamingResponse(
-                    stream_gen(),
+                async def _close_default_response():
+                    try:
+                        await close_stream()
+                    finally:
+                        if close_response_stream is not None:
+                            await close_response_stream()
+
+                return ManagedStreamingResponse(
+                    stream,
                     media_type="application/x-ndjson",
                     headers={
                         "Cache-Control": "no-cache",
@@ -1160,6 +1255,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                         "Content-Type": "application/x-ndjson",
                         "X-Accel-Buffering": "no",
                     },
+                    on_close=_close_default_response,
                 )
         except QueryDocFilterError as e:
             raise HTTPException(status_code=400, detail=str(e))

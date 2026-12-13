@@ -7,7 +7,6 @@ import time
 import json
 import re
 from enum import Enum
-from fastapi.responses import StreamingResponse
 import asyncio
 from lightrag import LightRAG, QueryParam
 from lightrag.api.input_limits import count_conversation_input_chars
@@ -28,8 +27,12 @@ from lightrag.query_validation import (
 )
 from lightrag.utils import TiktokenTokenizer, acount_tokens
 from lightrag.api.utils_api import (
+    ManagedStreamingResponse,
+    UpstreamStreamCancelled,
     get_combined_auth_dependency,
     internal_server_error,
+    iter_async_stream,
+    make_once_stream_closer,
     stream_error_message,
 )
 from fastapi import Depends
@@ -495,6 +498,12 @@ class OllamaAPI:
                         **role_kwargs,
                     )
 
+                    close_upstream = (
+                        make_once_stream_closer(response)
+                        if not isinstance(response, str)
+                        else None
+                    )
+
                     async def stream_generator():
                         first_chunk_time = None
                         last_chunk_time = time.time_ns()
@@ -537,8 +546,13 @@ class OllamaAPI:
                             }
                             yield f"{json.dumps(data, ensure_ascii=False)}\n"
                         else:
+                            chunks = iter_async_stream(
+                                response,
+                                close_stream=close_upstream,
+                                wrap_upstream_cancel=True,
+                            )
                             try:
-                                async for chunk in response:
+                                async for chunk in chunks:
                                     if is_truncated_response(chunk):
                                         done_reason = "length"
                                     if chunk:
@@ -555,8 +569,11 @@ class OllamaAPI:
                                             "done": False,
                                         }
                                         yield f"{json.dumps(data, ensure_ascii=False)}\n"
-                            except (asyncio.CancelledError, Exception) as e:
-                                if isinstance(e, asyncio.CancelledError):
+                            except asyncio.CancelledError:
+                                logger.info("Generate stream was cancelled")
+                                raise
+                            except (UpstreamStreamCancelled, Exception) as e:
+                                if isinstance(e, UpstreamStreamCancelled):
                                     error_msg = "Stream was cancelled by server"
                                     logger.error(f"Stream error: {error_msg}")
                                 else:
@@ -583,6 +600,9 @@ class OllamaAPI:
                                 }
                                 yield f"{json.dumps(final_data, ensure_ascii=False)}\n"
                                 return
+                            finally:
+                                # Closes the producer task and the upstream.
+                                await chunks.aclose()
                             if first_chunk_time is None:
                                 first_chunk_time = start_time
                             completion_tokens = await aestimate_tokens(total_response)
@@ -607,8 +627,18 @@ class OllamaAPI:
                             yield f"{json.dumps(data, ensure_ascii=False)}\n"
                             return
 
-                    return StreamingResponse(
-                        stream_generator(),
+                    stream = stream_generator()
+                    close_stream = make_once_stream_closer(stream)
+
+                    async def _close_generate_stream():
+                        try:
+                            await close_stream()
+                        finally:
+                            if close_upstream is not None:
+                                await close_upstream()
+
+                    return ManagedStreamingResponse(
+                        stream,
                         media_type="application/x-ndjson",
                         headers={
                             "Cache-Control": "no-cache",
@@ -616,6 +646,7 @@ class OllamaAPI:
                             "Content-Type": "application/x-ndjson",
                             "X-Accel-Buffering": "no",  # Ensure proper handling of streaming responses in Nginx proxy
                         },
+                        on_close=_close_generate_stream,
                     )
                 else:
                     first_chunk_time = time.time_ns()
@@ -738,6 +769,12 @@ class OllamaAPI:
                             cleaned_query, param=query_param
                         )
 
+                    close_upstream = (
+                        make_once_stream_closer(response)
+                        if not isinstance(response, str)
+                        else None
+                    )
+
                     async def stream_generator():
                         first_chunk_time = None
                         last_chunk_time = time.time_ns()
@@ -787,8 +824,13 @@ class OllamaAPI:
                             }
                             yield f"{json.dumps(data, ensure_ascii=False)}\n"
                         else:
+                            chunks = iter_async_stream(
+                                response,
+                                close_stream=close_upstream,
+                                wrap_upstream_cancel=True,
+                            )
                             try:
-                                async for chunk in response:
+                                async for chunk in chunks:
                                     if is_truncated_response(chunk):
                                         done_reason = "length"
                                     if chunk:
@@ -809,8 +851,11 @@ class OllamaAPI:
                                             "done": False,
                                         }
                                         yield f"{json.dumps(data, ensure_ascii=False)}\n"
-                            except (asyncio.CancelledError, Exception) as e:
-                                if isinstance(e, asyncio.CancelledError):
+                            except asyncio.CancelledError:
+                                logger.info("Chat stream was cancelled")
+                                raise
+                            except (UpstreamStreamCancelled, Exception) as e:
+                                if isinstance(e, UpstreamStreamCancelled):
                                     error_msg = "Stream was cancelled by server"
                                     logger.error(f"Stream error: {error_msg}")
                                 else:
@@ -845,6 +890,9 @@ class OllamaAPI:
                                 }
                                 yield f"{json.dumps(final_data, ensure_ascii=False)}\n"
                                 return
+                            finally:
+                                # Closes the producer task and the upstream.
+                                await chunks.aclose()
 
                             if first_chunk_time is None:
                                 first_chunk_time = start_time
@@ -872,8 +920,18 @@ class OllamaAPI:
                             }
                             yield f"{json.dumps(data, ensure_ascii=False)}\n"
 
-                    return StreamingResponse(
-                        stream_generator(),
+                    stream = stream_generator()
+                    close_stream = make_once_stream_closer(stream)
+
+                    async def _close_chat_stream():
+                        try:
+                            await close_stream()
+                        finally:
+                            if close_upstream is not None:
+                                await close_upstream()
+
+                    return ManagedStreamingResponse(
+                        stream,
                         media_type="application/x-ndjson",
                         headers={
                             "Cache-Control": "no-cache",
@@ -881,6 +939,7 @@ class OllamaAPI:
                             "Content-Type": "application/x-ndjson",
                             "X-Accel-Buffering": "no",  # Ensure proper handling of streaming responses in Nginx proxy
                         },
+                        on_close=_close_chat_stream,
                     )
                 else:
                     first_chunk_time = time.time_ns()

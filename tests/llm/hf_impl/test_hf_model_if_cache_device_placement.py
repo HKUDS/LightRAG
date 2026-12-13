@@ -29,6 +29,7 @@ already covers for hf_embed().
 
 from __future__ import annotations
 
+from collections import namedtuple
 import sys
 import types
 import importlib
@@ -109,7 +110,11 @@ class FakeModel:
             )
         prompt_ids = input_ids.data[0]
         generated_ids = prompt_ids + self.generated_ids
-        return FakeTensor([generated_ids], self.device, input_ids._host_has_cuda)
+        sequences = FakeTensor([generated_ids], self.device, input_ids._host_has_cuda)
+        if getattr(self.generation_config, "return_dict_in_generate", False):
+            # A ModelOutput exposes the entire batch at both .sequences and [0].
+            return namedtuple("GenerateOutput", "sequences")(sequences)
+        return sequences
 
 
 class FakeTokenizer:
@@ -240,18 +245,19 @@ async def test_cpu_offloaded_model_on_cuda_capable_host_uses_cpu_tensors(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_prompt_length_slicing_excludes_prompt_tokens(monkeypatch):
-    """Item 5, isolated: decode must only see the newly generated tokens,
-    using inputs["input_ids"] (not the raw tokenizer output) for the
-    prompt-length offset."""
+@pytest.mark.parametrize("structured", [False, True])
+async def test_prompt_length_slicing_excludes_prompt_tokens(monkeypatch, structured):
+    """Item 5, isolated: decode must only see the newly generated tokens of
+    the first sequence, whether generate() returns a plain tensor or a
+    structured output (return_dict_in_generate), whose [0] is the whole
+    sequences batch rather than its first row."""
     hf_module, fake_model, _ = make_hf_module(
         monkeypatch, model_device="cpu", host_has_cuda=False, prompt_ids=(1, 2, 3, 4, 5)
     )
+    fake_model.generation_config.return_dict_in_generate = structured
 
     result = await hf_module.hf_model_if_cache("fake-model", "hello world")
 
-    full_output = fake_model.received_kwargs is not None
-    assert full_output
     assert result == "decoded:[901, 902]"  # prompt ids [1..5] sliced off
 
 

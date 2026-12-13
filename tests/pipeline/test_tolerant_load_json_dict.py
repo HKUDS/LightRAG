@@ -31,6 +31,7 @@ pytestmark = pytest.mark.offline
         pytest.param('Source: git+ssh://example/repo//tree#readme {"a":1}', id="url"),
         pytest.param('Source: "see [1] here" {"a":1}', id="closed-double-quote"),
         pytest.param('Source: "a \\" [x" {"a":1}', id="escaped-quote-in-quote"),
+        pytest.param('```jsonc{"a":1}\n```', id="fence-info-string-glued-to-object"),
     ],
 )
 def test_prose_before_object_still_recovers_object(raw: str) -> None:
@@ -180,6 +181,21 @@ def test_malformed_object_with_trailing_citation_recovers() -> None:
             '```json\n{"a": 1}\n````',
             '{"a": 1}',
             id="commonmark-longer-backtick-closer",
+        ),
+        pytest.param(
+            '```jsonc\n{"a": 1}\n```',
+            '{"a": 1}',
+            id="other-info-string",
+        ),
+        pytest.param(
+            '~~~text \r\n{"a": 1}\n~~~',
+            '{"a": 1}',
+            id="other-info-string-tilde-crlf",
+        ),
+        pytest.param(
+            "```{a:1}\n```",
+            "{a:1}",
+            id="object-on-opening-line-is-not-an-info-string",
         ),
     ],
 )
