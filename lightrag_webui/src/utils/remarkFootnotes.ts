@@ -56,8 +56,9 @@ export const remarkFootnotes: Plugin<[], Root> = () => {
         })
       }
 
-      // Replace the text node if we found footnotes
-      if (replacements.length > 1) {
+      // Replace the text node if we found footnotes. A node that is only a
+      // footnote reference (e.g. right after bold text) has one replacement.
+      if (lastIndex > 0) {
         parent.children.splice(index, 1, ...replacements)
       }
     })
