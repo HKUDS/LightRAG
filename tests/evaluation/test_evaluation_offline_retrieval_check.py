@@ -33,6 +33,11 @@ class OfflineRetrievalCheckTests(unittest.TestCase):
 
         self.assertEqual(result.recall_at(2), 1.0)
 
+    def test_recall_at_returns_zero_when_expected_is_empty(self):
+        result = QueryResult(question="empty", expected=[], ranked=["alpha.md"])
+
+        self.assertEqual(result.recall_at(2), 0.0)
+
     def test_expected_document_ranks_first(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

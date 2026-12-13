@@ -67,6 +67,8 @@ class QueryResult:
 
     def recall_at(self, top_k: int) -> float:
         expected = set(self.expected)
+        if not expected:
+            return 0.0
         hits = expected & set(self.ranked[:top_k])
         return len(hits) / len(expected)
 
