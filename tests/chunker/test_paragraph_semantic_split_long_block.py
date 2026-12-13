@@ -336,7 +336,7 @@ def test_public_chunking_adds_part_suffixes_for_long_text_fallback(
 
     monkeypatch.setattr(rc_mod, "chunking_by_recursive_character", fake_chunker)
 
-    body = "z" * 260
+    body = "z" * 210
     blocks_path = _write_blocks_jsonl(
         tmp_path,
         [
@@ -353,6 +353,13 @@ def test_public_chunking_adds_part_suffixes_for_long_text_fallback(
                 "parent_headings": [heading],
                 "level": 3,
                 "content": "### Child\nDetails",
+            },
+            {
+                "type": "content",
+                "heading": "Grandchild",
+                "parent_headings": [heading, "Other"],
+                "level": 4,
+                "content": "#### Grandchild\nMore",
             },
         ],
     )
@@ -371,5 +378,7 @@ def test_public_chunking_adds_part_suffixes_for_long_text_fallback(
         "Heading [part 3]",
     ]
     # The last part absorbs its child by the original path, even when the
-    # displayed part number differs from one in the source heading.
-    assert chunks[-1]["content"].endswith("### Child\nDetails")
+    # displayed part number differs from one in the source heading. The
+    # grandchild is absorbed only after that merge, so the merged block must
+    # keep the original path too.
+    assert chunks[-1]["content"].endswith("### Child\nDetails\n\n#### Grandchild\nMore")
