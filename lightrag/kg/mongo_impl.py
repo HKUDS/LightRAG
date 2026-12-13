@@ -51,6 +51,7 @@ from ..constants import (
     DEFAULT_QUERY_PRIORITY,
 )
 from ..exceptions import (
+    QueryDocFilterError,
     SourceConflictRepairCASError,
     StorageCapabilityError,
     StorageControlPlaneError,
@@ -4380,6 +4381,93 @@ async def _read_collection_validator(db: AsyncDatabase, name: str) -> Any:
     return None
 
 
+def resolve_vector_index_names(workspace: str, namespace: str) -> tuple[str, str, str]:
+    """``(workspace, collection, index)`` names of a vector storage.
+
+    ``MONGODB_WORKSPACE`` overrides ``workspace``. Shared by
+    ``MongoVectorDBStorage`` and the tools that reach its index without
+    building one (``lightrag-migrate-mongo-doc-filter``), so both always name
+    the same objects.
+    """
+    mongodb_workspace = os.environ.get("MONGODB_WORKSPACE")
+    if mongodb_workspace and mongodb_workspace.strip():
+        effective = validate_workspace_override("MONGODB_WORKSPACE", mongodb_workspace)
+        logger.info(
+            f"Using MONGODB_WORKSPACE environment variable: '{effective}' "
+            f"(overriding '{workspace}/{namespace}')"
+        )
+    else:
+        effective = workspace or ""
+    if effective:
+        # Collection-specific index name for workspaced collections, so two
+        # workspaces never contend for one index name.
+        collection = f"{effective}_{namespace}"
+        return effective, collection, f"vector_knn_index_{collection}"
+    # The original index name, kept for existing deployments.
+    return "", namespace, "vector_knn_index"
+
+
+def vector_index_definition(embedding_dim: int, *, doc_filter: bool) -> dict:
+    """The Atlas Vector Search definition LightRAG creates.
+
+    ``doc_filter`` declares ``full_doc_id`` as a filter field, which
+    ``$vectorSearch`` needs before it accepts a filter on it (only the chunk
+    storage sets it).
+    """
+    fields: list[dict[str, Any]] = [
+        {
+            "type": "vector",
+            "numDimensions": embedding_dim,
+            "path": "vector",
+            "similarity": "cosine",
+        }
+    ]
+    if doc_filter:
+        fields.append({"type": "filter", "path": "full_doc_id"})
+    return {"fields": fields}
+
+
+def declares_doc_filter(definition: dict | None) -> bool:
+    """Whether a search index definition declares ``full_doc_id`` as a filter."""
+    return any(
+        spec.get("type") == "filter" and spec.get("path") == "full_doc_id"
+        for spec in (definition or {}).get("fields", [])
+    )
+
+
+def serves_doc_filter(index: dict) -> bool:
+    """Whether Atlas SERVES a definition declaring ``full_doc_id`` as a filter.
+
+    ``latestDefinition`` is the last one submitted, not the one queries use:
+    while an update builds, and after one that ended ``FAILED`` but stayed
+    queryable, Atlas keeps serving the previous version. So the index must be
+    ``READY``, and when ``statusDetail`` reports what each host serves
+    (``mainIndex``), every host must serve the field; a host that does not
+    report its definition counts as not serving it. A first build
+    (``PENDING`` / ``BUILDING`` and not queryable) serves no older version,
+    so its definition is the one queries get once it is built.
+
+    Deliberately conservative: ``STALE``, and ``FAILED`` while an older
+    version that already has the field keeps serving, count as not served;
+    the server then refuses ``doc_ids``, the safe direction.
+    """
+    status = index.get("status")
+    if status in ("PENDING", "BUILDING") and index.get("queryable") is False:
+        return declares_doc_filter(index.get("latestDefinition"))
+    if status != "READY":
+        return False
+    details = index.get("statusDetail") or []
+    if details:
+        # Reported per host: every host must serve it, and a host whose
+        # served definition is not reported counts as not serving it.
+        return all(
+            isinstance(detail, dict)
+            and declares_doc_filter((detail.get("mainIndex") or {}).get("definition"))
+            for detail in details
+        )
+    return declares_doc_filter(index.get("latestDefinition"))
+
+
 @dataclass
 class _PendingVectorDoc:
     """Buffered vector upsert waiting for embedding and/or bulk flush."""
@@ -4412,46 +4500,12 @@ class MongoVectorDBStorage(BaseVectorStorage):
         validate_workspace(self.workspace)
         self._validate_embedding_func()
 
-        # Check for MONGODB_WORKSPACE environment variable first (higher priority)
-        # This allows administrators to force a specific workspace for all MongoDB storage instances
-        mongodb_workspace = os.environ.get("MONGODB_WORKSPACE")
-        if mongodb_workspace and mongodb_workspace.strip():
-            # Use environment variable value, overriding the passed workspace parameter
-            effective_workspace = validate_workspace_override(
-                "MONGODB_WORKSPACE", mongodb_workspace
-            )
-            logger.info(
-                f"Using MONGODB_WORKSPACE environment variable: '{effective_workspace}' (overriding '{self.workspace}/{self.namespace}')"
-            )
-        else:
-            # Use the workspace parameter passed during initialization
-            effective_workspace = self.workspace
-            if effective_workspace:
-                logger.debug(
-                    f"Using passed workspace parameter: '{effective_workspace}'"
-                )
-
-        # Build final_namespace with workspace prefix for data isolation
-        # Keep original namespace unchanged for type detection logic
-        if effective_workspace:
-            self.final_namespace = f"{effective_workspace}_{self.namespace}"
-            self.workspace = effective_workspace
-            logger.debug(
-                f"Final namespace with workspace prefix: '{self.final_namespace}'"
-            )
-        else:
-            # When workspace is empty, final_namespace equals original namespace
-            self.final_namespace = self.namespace
-            self.workspace = ""
-            logger.debug(f"Final namespace (no workspace): '{self.final_namespace}'")
-
-        # Set index name based on workspace for backward compatibility
-        if effective_workspace:
-            # Use collection-specific index name for workspaced collections to avoid conflicts
-            self._index_name = f"vector_knn_index_{self.final_namespace}"
-        else:
-            # Keep original index name for backward compatibility with existing deployments
-            self._index_name = "vector_knn_index"
+        # MONGODB_WORKSPACE overrides the passed workspace. The original
+        # namespace stays unchanged for type detection.
+        self.workspace, self.final_namespace, self._index_name = (
+            resolve_vector_index_names(self.workspace, self.namespace)
+        )
+        logger.debug(f"Final namespace: '{self.final_namespace}'")
 
         kwargs = self.global_config.get("vector_db_storage_cls_kwargs", {})
         cosine_threshold = kwargs.get("cosine_better_than_threshold")
@@ -4487,6 +4541,12 @@ class MongoVectorDBStorage(BaseVectorStorage):
         self._pending_vector_docs: dict[str, _PendingVectorDoc] = {}
         self._pending_vector_deletes: set[str] = set()
         self._flush_lock = None
+        # Whether the search index declares full_doc_id as a filter field.
+        # Set by create_vector_index_if_not_exists, which every attach and
+        # rebuild goes through; False until then.
+        self._doc_filter_indexed = False
+        self._doc_filter_pending = False
+        self._doc_filter_index_missing = False
 
     async def initialize(self):
         """Attach to the vector collection, refusing a foreign embedding space.
@@ -4679,27 +4739,28 @@ class MongoVectorDBStorage(BaseVectorStorage):
 
     async def _wait_for_search_index_absent(
         self, index_name: str, *, timeout: float = 120.0, interval: float = 2.0
-    ) -> None:
-        """Poll until a dropped search index disappears.
+    ) -> bool:
+        """Poll until a dropped search index disappears; False on timeout.
 
         ``create_search_index`` rejects a name that still exists while the
         prior drop is in the DELETING state, so a recreate must wait for the
-        old index to clear first. Best-effort: on timeout it logs and returns
-        so the subsequent create surfaces any genuine conflict itself rather
-        than blocking initialize() indefinitely.
+        old index to clear first. On timeout it logs and returns False rather
+        than blocking indefinitely. A caller whose next step would accept the
+        still-listed index as current (a same-dimension one) must refuse on
+        False instead of proceeding.
         """
         deadline = time.monotonic() + timeout
         while True:
             cursor = await self._data.list_search_indexes()
             names = {idx["name"] for idx in await cursor.to_list(length=None)}
             if index_name not in names:
-                return
+                return True
             if time.monotonic() >= deadline:
                 logger.warning(
                     f"[{self.workspace}] dropped search index {index_name} still "
-                    f"present after {timeout:.0f}s; proceeding to recreate"
+                    f"present after {timeout:.0f}s"
                 )
-                return
+                return False
             await asyncio.sleep(interval)
 
     async def create_vector_index_if_not_exists(self):
@@ -4723,7 +4784,17 @@ class MongoVectorDBStorage(BaseVectorStorage):
         ``_assert_collection_is_usable`` before this runs. Transitional states
         (``PENDING``/``BUILDING``) are left alone -- they become queryable
         without intervention.
+
+        A new chunk index declares ``full_doc_id`` as a filter field. An
+        existing one that lacks it is left alone, never updated or rebuilt
+        here: rebuilding stops every query on the collection until the build
+        ends. ``query()`` then refuses ``doc_ids`` and names
+        ``lightrag-migrate-mongo-doc-filter``, re-reading the index first, so
+        a migration takes effect without a restart. ``drop()`` is the
+        exception: the collection is empty then, so it rebuilds the index with
+        the field (see ``_reprovision_vector_space``).
         """
+        doc_filter = "full_doc_id" in self.meta_fields
         try:
             indexes_cursor = await self._data.list_search_indexes()
             indexes = await indexes_cursor.to_list(length=None)
@@ -4760,6 +4831,17 @@ class MongoVectorDBStorage(BaseVectorStorage):
                     stored_model=None,
                     stored_dim=existing_dim,
                 )
+
+                self._set_doc_filter_flags(index)
+                rebuilding = index.get("status") == "FAILED" and not index.get(
+                    "queryable", True
+                )
+                # Not for an index about to be rebuilt with the field.
+                if doc_filter and not self._doc_filter_indexed and not rebuilding:
+                    logger.warning(
+                        f"[{self.workspace}] vector index {self._index_name}: "
+                        f"{self._doc_filter_refusal()}"
+                    )
 
                 # Self-heal a FAILED index, but ONLY when it is actually
                 # non-queryable. Atlas can report status="FAILED" while
@@ -4800,21 +4882,15 @@ class MongoVectorDBStorage(BaseVectorStorage):
                 return
 
             search_index_model = SearchIndexModel(
-                definition={
-                    "fields": [
-                        {
-                            "type": "vector",
-                            "numDimensions": self.embedding_func.embedding_dim,  # Ensure correct dimensions
-                            "path": "vector",
-                            "similarity": "cosine",  # Options: euclidean, cosine, dotProduct
-                        }
-                    ]
-                },
+                definition=vector_index_definition(
+                    self.embedding_func.embedding_dim, doc_filter=doc_filter
+                ),
                 name=self._index_name,
                 type="vectorSearch",
             )
 
             await self._data.create_search_index(search_index_model)
+            self._doc_filter_indexed = doc_filter
             logger.info(
                 f"[{self.workspace}] Vector index {self._index_name} created successfully."
             )
@@ -4861,6 +4937,60 @@ class MongoVectorDBStorage(BaseVectorStorage):
                 self._pending_vector_deletes.discard(doc_id)
                 self._pending_vector_docs[doc_id] = pdoc
 
+    def doc_filter_unavailable(self) -> str | None:
+        # Only the namespace rule: whether the index can filter is decided in
+        # query(), which re-reads the index before refusing (see there).
+        return self._chunk_doc_filter_unavailable()
+
+    def _set_doc_filter_flags(self, index: dict | None) -> None:
+        """Set the doc_ids flags from a listed search index (None: absent)."""
+        doc_filter = "full_doc_id" in self.meta_fields
+        definition = (index or {}).get("latestDefinition") or {}
+        self._doc_filter_index_missing = index is None
+        self._doc_filter_indexed = (
+            doc_filter and index is not None and serves_doc_filter(index)
+        )
+        # Declared but not served yet: an update still building, or one that
+        # FAILED while the old version keeps serving.
+        self._doc_filter_pending = (
+            doc_filter
+            and not self._doc_filter_indexed
+            and declares_doc_filter(definition)
+        )
+
+    def _doc_filter_refusal(self) -> str:
+        """Why this index cannot filter by document, as the flags stand."""
+        if self._doc_filter_index_missing:
+            # The tool leaves a missing index to the server's startup, so
+            # naming it here would send the operator round in a loop.
+            return (
+                f"{type(self).__name__} vector index '{self._index_name}' on "
+                f"collection '{self._collection_name}' does not exist (a clear may "
+                f"be rebuilding it); if it stays missing, restart the server, which "
+                f"creates it with full_doc_id as a filter field"
+            )
+        if self._doc_filter_pending:
+            return (
+                f"{type(self).__name__} vector index '{self._index_name}' declares "
+                f"full_doc_id as a filter field, but Atlas does not serve that "
+                f"definition yet (still building, or its build failed); run "
+                f"lightrag-migrate-mongo-doc-filter"
+            )
+        return (
+            f"{type(self).__name__} vector index '{self._index_name}' on "
+            f"collection '{self._collection_name}' does not declare full_doc_id "
+            f"as a filter field; run lightrag-migrate-mongo-doc-filter"
+        )
+
+    async def _refresh_doc_filter_flags(self) -> None:
+        """Re-read the search index and reset the doc_ids flags from it."""
+        cursor = await self._data.list_search_indexes(self._index_name)
+        found = None
+        for index in await cursor.to_list(length=None):
+            if index.get("name") == self._index_name:
+                found = index
+        self._set_doc_filter_flags(found)
+
     async def query(
         self,
         query: str,
@@ -4878,9 +5008,17 @@ class MongoVectorDBStorage(BaseVectorStorage):
         or flush first. Matches the deferred-embedding contract used by
         OpenSearch / FAISS / Nano.
         """
-        # Not supported yet: existing indexes may lack a usable full_doc_id
-        # filter field, so a set ``doc_ids`` is refused, never ignored.
-        self._doc_filter_ids(doc_ids)
+        allowed = self._doc_filter_ids(doc_ids)
+        if allowed == []:
+            return []
+        if allowed is not None and not self._doc_filter_indexed:
+            # The flags are set at startup; the migration tool, a finished
+            # build or another worker's drop() may have changed the index
+            # since. Re-read it before refusing (accepted queries pay nothing),
+            # and before the embedding, so a refusal costs none.
+            await self._refresh_doc_filter_flags()
+            if not self._doc_filter_indexed:
+                raise QueryDocFilterError(self._doc_filter_refusal())
         if query_embedding is not None:
             # Convert numpy array to list if needed for MongoDB compatibility
             if hasattr(query_embedding, "tolist"):
@@ -4901,17 +5039,21 @@ class MongoVectorDBStorage(BaseVectorStorage):
         limit = min(top_k, _VECTOR_SEARCH_MAX_NUM_CANDIDATES)
         num_candidates = max(limit, _VECTOR_SEARCH_MIN_NUM_CANDIDATES)
 
+        vector_search: dict[str, Any] = {
+            "index": self._index_name,  # Use stored index name for consistency
+            "path": "vector",
+            "queryVector": query_vector,
+            "numCandidates": num_candidates,
+            "limit": limit,
+        }
+        if allowed is not None:
+            # A pre-filter inside the search, not a cut of the global top
+            # ``limit`` afterwards (still approximate, as the search is).
+            vector_search["filter"] = {"full_doc_id": {"$in": allowed}}
+
         # Define the aggregation pipeline with the converted query vector
         pipeline = [
-            {
-                "$vectorSearch": {
-                    "index": self._index_name,  # Use stored index name for consistency
-                    "path": "vector",
-                    "queryVector": query_vector,
-                    "numCandidates": num_candidates,
-                    "limit": limit,
-                }
-            },
+            {"$vectorSearch": vector_search},
             {"$addFields": {"score": {"$meta": "vectorSearchScore"}}},
             # Atlas Vector Search normalizes a cosine-similarity index's
             # vectorSearchScore to (1 + cosine_similarity) / 2, in [0, 1] --
@@ -5388,9 +5530,17 @@ class MongoVectorDBStorage(BaseVectorStorage):
         catch that raise, so the drop failed and the operator was left deleting
         the index out of band. Three things have to happen here, in this order:
 
-        1. **Drop the search index when its dimension is wrong.** Only then:
-           the definition records a dimension and nothing else, so a
-           same-dimension MODEL change leaves a perfectly good index, and
+        1. **Drop the search index when its dimension is wrong**, or when a
+           chunk index does not declare ``full_doc_id`` as a filter field.
+           The collection is empty, so the rebuild that startup avoids is
+           short here (about a second on Atlas Local; vector queries fail
+           until it ends, as after a dimension change), and ``doc_ids`` then
+           needs no migration. "Declares" is read from ``latestDefinition``:
+           an update that declares the field but is still building, or whose
+           build failed, is left alone (rerun the migration tool), since
+           judging by what Atlas serves would rebuild on every clear wherever
+           ``statusDetail`` lacks the per-host definitions. Only then:
+           a same-dimension MODEL change leaves a perfectly good index, and
            rebuilding it would cost an Atlas index build for nothing.
         2. **Rewrite the validator marker.** The collection is empty, so this
            process's embedding space is now trivially the true one. Skipping it
@@ -5401,14 +5551,36 @@ class MongoVectorDBStorage(BaseVectorStorage):
         """
         index_dim = await self._read_search_index_dimension()
         expected_dim = self.embedding_func.embedding_dim
+        reason = None
         if index_dim is not None and index_dim != expected_dim:
+            reason = (
+                f"it was built for dimension {index_dim} and this instance embeds "
+                f"at {expected_dim}"
+            )
+        elif "full_doc_id" in self.meta_fields:
+            cursor = await self._data.list_search_indexes(self._index_name)
+            for index in await cursor.to_list(length=None):
+                if index.get("name") == self._index_name and not declares_doc_filter(
+                    index.get("latestDefinition")
+                ):
+                    reason = "it does not declare full_doc_id as a filter field"
+        if reason is not None:
             logger.warning(
-                f"[{self.workspace}] Dropping vector index {self._index_name}: it was "
-                f"built for dimension {index_dim} and this instance embeds at "
-                f"{expected_dim}"
+                f"[{self.workspace}] Dropping vector index {self._index_name}: {reason}"
             )
             await self._data.drop_search_index(self._index_name)
-            await self._wait_for_search_index_absent(self._index_name)
+            if not await self._wait_for_search_index_absent(self._index_name):
+                # create_vector_index_if_not_exists would take the DELETING
+                # index for the current one and create nothing, and the clear
+                # would report a success with no index once Atlas removes it.
+                raise StorageControlPlaneError(
+                    f"[{self.workspace}] Dropped every vector in "
+                    f"'{self._collection_name}' and the vector index "
+                    f"{self._index_name}, but Atlas still lists the index as "
+                    f"being deleted, so no new one was created. Once it is "
+                    f"gone, restart the server (it creates the index) or run "
+                    f"the clear again."
+                )
         if not await self._record_vector_space_marker():
             # A denied write does not leave the collection unmarked -- it
             # leaves whatever was there. On a collection previously marked for

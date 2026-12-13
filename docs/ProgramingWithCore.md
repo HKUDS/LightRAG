@@ -357,7 +357,8 @@ Before any retrieval, `aquery`, `aquery_data` and `aquery_llm` raise
 - the mode is not `naive`. The graph modes need a per-chunk index of entities
   and relations that does not exist yet, and `bypass` retrieves nothing;
 - an id names no document, or a document that is not `processed`;
-- the chunk vector storage cannot filter by document.
+- the chunk vector storage cannot filter by document, or cannot filter this
+  selection (see the table below).
 
 The filter is a relevance setting, not access control: it narrows what one
 query reads and is not a security boundary between documents. Answers are
@@ -370,7 +371,8 @@ served from another selection's cache entry.
 | `PGVectorStorage` | `full_doc_id` filter, served by a `(workspace, full_doc_id)` index created at startup ([details](design/PgVectorFilteredSearch.md#filtering-chunks-by-document-doc_ids)) |
 | `QdrantVectorDBStorage` | `full_doc_id` filter, served by a keyword payload index created at startup |
 | `MilvusVectorDBStorage` | `full_doc_id` filter, served by the existing INVERTED index |
-| `MongoVectorDBStorage`, `OpenSearchVectorDBStorage` | refused: existing indexes may lack a usable `full_doc_id` filter field |
+| `MongoVectorDBStorage` | `full_doc_id` filter field of the Atlas Vector Search index. A new chunk index declares it. An index created before that is left alone and `doc_ids` is refused on it, while unfiltered queries keep working, until [`lightrag-migrate-mongo-doc-filter`](../lightrag/tools/README_MIGRATE_MONGO_DOC_FILTER.md) adds the field (no restart needed) or `/documents/clear` rebuilds the emptied index with it |
+| `OpenSearchVectorDBStorage` | `terms` filter inside the k-NN search, on `full_doc_id` (mapped `keyword` in new indexes, and in older ones that had not mapped it yet) or on `full_doc_id.keyword` (older indexes whose rows mapped it dynamically). Refused when the field is mapped any other way, when the selection exceeds the index's `index.max_terms_count`, or for an id longer than the path's `ignore_above` (256 characters on `.keyword`) |
 
 A custom vector storage refuses `doc_ids` until it opts in: override
 `doc_filter_unavailable()` to return `None`, and make `query(..., doc_ids=...)`

@@ -1313,7 +1313,7 @@ RERANK_BY_DEFAULT=False
 }
 ```
 
-以下情况会在任何检索之前以 **400** 拒绝请求：`doc_ids` 为空；模式不是 `naive`（图谱模式暂不支持）；某个 id 不对应任何文档，或对应的文档状态不是 `processed`；或所配置的 chunk 向量存储无法按文档过滤（目前为 `MongoVectorDBStorage` 和 `OpenSearchVectorDBStorage`）。`/query/data` 以通常的 `failure` 响应返回原因；`/query` 和 `/query/stream` 在 `detail` 中返回原因，但 `include_progress=true` 的流已经开始，会以一行 `{"error": ...}` 报告原因。
+以下情况会在任何检索之前以 **400** 拒绝请求：`doc_ids` 为空；模式不是 `naive`（图谱模式暂不支持）；某个 id 不对应任何文档，或对应的文档状态不是 `processed`；或所配置的 chunk 向量存储无法按文档或按该选择过滤（见[存储表](ProgramingWithCore.md#restricting-a-query-to-documents-doc_ids)：在支持 `doc_ids` 之前创建的 MongoDB 索引，在运行 `lightrag-migrate-mongo-doc-filter` 或由 `/documents/clear` 重建之前；或 OpenSearch 索引无法过滤的选择）。`/query/data` 以通常的 `failure` 响应返回原因；`/query` 和 `/query/stream` 在 `detail` 中返回原因，但 `include_progress=true` 的流已经开始，会以一行 `{"error": ...}` 报告原因。
 
 `doc_ids` 用于缩小相关范围，不是访问控制。省略它即检索全部文档。各存储的支持情况和细节见 [Restricting a query to documents](ProgramingWithCore.md#restricting-a-query-to-documents-doc_ids)。
 

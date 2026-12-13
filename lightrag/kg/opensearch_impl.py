@@ -44,6 +44,7 @@ from ..base import (
     SourceUnique,
 )
 from ..exceptions import (
+    QueryDocFilterError,
     ReferencesIntactFlushError,
     SourceConflictRepairCASError,
     StorageCapabilityError,
@@ -554,6 +555,46 @@ def _read_vector_dimension(mapping: dict, index_name: str) -> int | None:
         )
     except (KeyError, TypeError):
         return None
+
+
+# OpenSearch's default index.max_terms_count: the most ids one ``terms`` query
+# accepts when the index does not set its own.
+_DEFAULT_MAX_TERMS_COUNT = 65536
+
+
+def _doc_filter_path(spec: Any) -> tuple[str | None, int | None]:
+    """Where a ``terms`` filter on ``full_doc_id`` matches exactly, given the
+    field's mapping, and that path's ``ignore_above`` (``None``: no limit).
+
+    ``(None, None)`` when no path can filter: the field is unmapped, or
+    mapped as neither ``keyword`` nor ``text`` with a ``keyword`` sub-field.
+    The wrong path fails silently -- ``terms`` on a ``text`` field, or on
+    ``.keyword`` of a field mapped ``keyword``, matches nothing and raises
+    nothing -- so the path must come from the index's own mapping.
+    """
+    if not isinstance(spec, dict):
+        return None, None
+    if spec.get("type") == "keyword":
+        path, keyword = "full_doc_id", spec
+    else:
+        keyword = (spec.get("fields") or {}).get("keyword")
+        if not (
+            spec.get("type") == "text"
+            and isinstance(keyword, dict)
+            and keyword.get("type") == "keyword"
+        ):
+            return None, None
+        path = "full_doc_id.keyword"
+    limit = keyword.get("ignore_above")
+    try:
+        return path, int(limit) if limit is not None else None
+    except (TypeError, ValueError):
+        return path, None
+
+
+def _utf16_length(value: str) -> int:
+    """Length as ``ignore_above`` counts it: Java chars (UTF-16 code units)."""
+    return len(value.encode("utf-16-le")) // 2
 
 
 def _workspace_collision_error(
@@ -7022,6 +7063,8 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
         # invocations into a single async_bulk roundtrip.
         self._pending_vector_docs: dict[str, _PendingVectorDoc] = {}
         self._pending_vector_deletes: set[str] = set()
+        # (full_doc_id mapping, index.max_terms_count); see _doc_filter_terms.
+        self._doc_filter_cache: tuple[dict | None, int] | None = None
         # Namespace-keyed lock (multi-process safe) is initialised in
         # initialize(). All buffer reads / writes and any destructive server
         # mutation (delete_by_query, drop, finalize) are serialised through
@@ -7334,6 +7377,7 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
                 )
                 mapping = await self.client.indices.get_mapping(index=self._index_name)
                 self._assert_index_is_usable(mapping)
+                await self._ensure_doc_filter_mapping(mapping)
                 return
 
             ef_construction = int(
@@ -7372,6 +7416,14 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
                         "tgt_id": {"type": "keyword"},
                         "file_path": {"type": "keyword"},
                         "created_at": {"type": "long"},
+                        # Filtered exactly by ``query(doc_ids=...)``; mapped
+                        # dynamically it would be ``text``, which ``terms``
+                        # never matches.
+                        **(
+                            {"full_doc_id": {"type": "keyword"}}
+                            if "full_doc_id" in self.meta_fields
+                            else {}
+                        ),
                     },
                     "dynamic": True,
                     # Ownership identity plus the embedding-space provenance.
@@ -7422,6 +7474,133 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
             # itself ready.
             mapping = await self.client.indices.get_mapping(index=self._index_name)
             self._assert_index_is_usable(mapping)
+
+    async def _ensure_doc_filter_mapping(self, mapping: dict) -> None:
+        """Map ``full_doc_id`` as ``keyword`` on an existing chunk index that
+        has not mapped it yet.
+
+        The ``content_hash`` pattern of the doc status index: ``put_mapping``
+        adds a new field and cannot change one, so an index whose rows already
+        mapped it dynamically (``text`` plus ``.keyword``) keeps that, and
+        :meth:`query` filters on ``.keyword``. A failed put is logged, not
+        raised: unfiltered queries do not need the field, and a filtered one
+        refuses while it is unmapped.
+        """
+        if "full_doc_id" not in self.meta_fields:
+            return
+        props = (
+            mapping.get(self._index_name, {}).get("mappings", {}).get("properties", {})
+        )
+        if "full_doc_id" in props:
+            return
+        try:
+            await self.client.indices.put_mapping(
+                index=self._index_name,
+                body={"properties": {"full_doc_id": {"type": "keyword"}}},
+            )
+            logger.info(
+                f"[{self.workspace}] Added full_doc_id keyword mapping to {self._index_name}"
+            )
+        except OpenSearchException as e:
+            logger.warning(
+                f"[{self.workspace}] Failed to add full_doc_id mapping to "
+                f"{self._index_name}: {e}"
+            )
+
+    async def _read_doc_filter_spec(self) -> tuple[dict | None, int]:
+        """``full_doc_id``'s mapping and ``index.max_terms_count``: one request."""
+        name = self._index_name
+        response = await self.client.indices.get(
+            index=name,
+            include_defaults=True,
+            filter_path=(
+                "*.mappings.properties.full_doc_id,"
+                "*.settings.index.max_terms_count,"
+                "*.defaults.index.max_terms_count"
+            ),
+        )
+        entry = response.get(name) or next(iter(response.values()), {})
+        spec = entry.get("mappings", {}).get("properties", {}).get("full_doc_id")
+        max_terms = _DEFAULT_MAX_TERMS_COUNT
+        for source in ("settings", "defaults"):
+            value = entry.get(source, {}).get("index", {}).get("max_terms_count")
+            if value is not None:
+                max_terms = int(value)
+                break
+        return spec, max_terms
+
+    def _doc_filter_or_refusal(
+        self, spec: dict | None, max_terms: int, allowed: list[str]
+    ) -> tuple[dict | None, str | None]:
+        """The ``terms`` filter for ``allowed``, or why this index refuses it."""
+        name = self._index_name
+        path, max_length = _doc_filter_path(spec)
+        if spec is None:
+            # Unmapped: adding the field at startup failed (for example, a
+            # denied mapping write). The addition is retried at every start.
+            return None, (
+                f"{type(self).__name__} index '{name}' does not map full_doc_id; "
+                f"adding it at startup failed (see the server log). Allow the "
+                f"mapping update and restart the server"
+            )
+        if path is None:
+            return None, (
+                f"{type(self).__name__} index '{name}' maps full_doc_id as "
+                f"{spec}; only a keyword field, or a text field with a keyword "
+                f"sub-field, can be filtered exactly. Recreate the index "
+                f"(lightrag-rebuild-vdb) to map it as keyword"
+            )
+        if len(allowed) > max_terms:
+            return None, (
+                f"doc_ids selects {len(allowed)} documents; index '{name}' accepts "
+                f"at most {max_terms} in one filter (index.max_terms_count)"
+            )
+        if max_length is not None:
+            too_long = [d for d in allowed if _utf16_length(d) > max_length]
+            if too_long:
+                return None, (
+                    f"doc_ids holds ids longer than {max_length} characters, which "
+                    f"index '{name}' does not index on {path} (ignore_above): "
+                    f"{too_long[:3]}"
+                )
+        return {"terms": {path: allowed}}, None
+
+    async def _doc_filter_terms(
+        self, allowed: list[str], *, refresh: bool = False
+    ) -> dict:
+        """The ``terms`` filter selecting ``allowed`` on this index.
+
+        The field's mapping and ``index.max_terms_count`` are read once and
+        cached. A cache can go stale: ``drop()`` -- also from a peer worker --
+        recreates the index with a ``keyword`` mapping, and a ``.keyword``
+        path cached before that matches nothing, without an error. So the
+        cache is re-read before any refusal, and ``query()`` re-reads it
+        (``refresh``) after a filtered search that found nothing, which is
+        all a stale path can produce from LightRAG's own changes (every index
+        it creates maps the field as ``keyword``). Not detected: an index
+        recreated outside LightRAG with ``full_doc_id`` as plain text while a
+        ``keyword`` path is cached, where an id that is a whole word of
+        another id also matches that one.
+
+        Raises ``QueryDocFilterError`` when no path can filter, when
+        ``allowed`` exceeds ``index.max_terms_count``, or when an id is longer
+        than the path's ``ignore_above`` (that id is not indexed, so its rows
+        could never match). Lets a transport error out.
+        """
+        fresh = refresh or self._doc_filter_cache is None
+        if fresh:
+            self._doc_filter_cache = await self._read_doc_filter_spec()
+        doc_filter, refusal = self._doc_filter_or_refusal(
+            *self._doc_filter_cache, allowed
+        )
+        if refusal is not None and not fresh:
+            self._doc_filter_cache = await self._read_doc_filter_spec()
+            doc_filter, refusal = self._doc_filter_or_refusal(
+                *self._doc_filter_cache, allowed
+            )
+        if refusal is not None:
+            raise QueryDocFilterError(refusal)
+        return doc_filter
 
     async def finalize(self):
         """Flush pending writes and release the OpenSearch client connection.
@@ -7691,6 +7870,11 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
                     f"(non-retryable). Sample: {sample_text}"
                 )
 
+    def doc_filter_unavailable(self) -> str | None:
+        # Whether the index can filter this selection is decided in query()
+        # from the cached mapping (_doc_filter_terms).
+        return self._chunk_doc_filter_unavailable()
+
     async def query(
         self,
         query: str,
@@ -7708,12 +7892,24 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
         re-check that cannot reach the cluster raises rather than letting the
         stale mark answer for it.
         """
-        # Not supported yet: existing indexes may lack a usable full_doc_id
-        # filter field, so a set ``doc_ids`` is refused, never ignored.
-        self._doc_filter_ids(doc_ids)
+        allowed = self._doc_filter_ids(doc_ids)
+        if allowed == []:
+            return []
         await self._recheck_index_presence()
         if not self._index_ready:
             return []
+        doc_filter = None
+        if allowed is not None:
+            # Before the embedding: a selection the index cannot filter is
+            # refused without paying for one.
+            try:
+                doc_filter = await self._doc_filter_terms(allowed)
+            except OpenSearchException as e:
+                if _is_missing_index_error(e):
+                    self._mark_index_missing()
+                    return []
+                logger.error(f"[{self.workspace}] Error reading the index mapping: {e}")
+                raise
         if query_embedding is not None:
             query_vector = (
                 query_embedding.tolist()
@@ -7726,16 +7922,34 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
             )
             query_vector = embedding[0].tolist()
 
+        knn: dict[str, Any] = {"vector": query_vector, "k": top_k}
         search_body = {
             "size": top_k,
-            "query": {"knn": {"vector": {"vector": query_vector, "k": top_k}}},
+            "query": {"knn": {"vector": knn}},
             "_source": {"excludes": ["vector"]},
         }
+        if doc_filter is not None:
+            # Efficient k-NN filtering: applied inside the search, not to the
+            # global top k afterwards.
+            knn["filter"] = doc_filter
         try:
             response = await self.client.search(
                 index=self._index_name, body=search_body
             )
             hits = response["hits"]["hits"]
+            if not hits and doc_filter is not None:
+                # All a cached path made stale by a peer's drop() can return:
+                # read the mapping again, and search again if the path moved.
+                fresh_filter = await self._doc_filter_terms(allowed, refresh=True)
+                if fresh_filter != doc_filter:
+                    search_body = {
+                        **search_body,
+                        "query": {"knn": {"vector": {**knn, "filter": fresh_filter}}},
+                    }
+                    response = await self.client.search(
+                        index=self._index_name, body=search_body
+                    )
+                    hits = response["hits"]["hits"]
             results = []
             cosine_similarities = []
             for hit in hits:
@@ -7768,6 +7982,11 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
             if _is_missing_index_error(e):
                 self._mark_index_missing()
                 return []
+            if doc_filter is not None and "index.max_terms_count" in str(e):
+                # The limit was lowered after it was cached: read it again,
+                # which raises the refusal (QueryDocFilterError) it now calls
+                # for, rather than letting a transport error stand for it.
+                await self._doc_filter_terms(allowed, refresh=True)
             # Matches the raise-on-unexpected-error convention every other
             # vector backend's query() follows (Postgres/Milvus/Qdrant/Mongo):
             # a transport error is not "no results," which the LLM would

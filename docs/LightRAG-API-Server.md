@@ -1376,7 +1376,7 @@ The `include_chunk_content` parameter (default: `false`) controls whether the ac
 }
 ```
 
-The request is refused with **400** before any retrieval when `doc_ids` is empty, when the mode is not `naive` (the graph modes do not support it yet), when an id names no document or a document that is not `processed`, or when the configured chunk vector storage cannot filter by document (`MongoVectorDBStorage` and `OpenSearchVectorDBStorage` for now). `/query/data` returns the usual `failure` body with the reason; `/query` and `/query/stream` return it as `detail`, except that a stream with `include_progress=true` has already started and reports it as an `{"error": ...}` line.
+The request is refused with **400** before any retrieval when `doc_ids` is empty, when the mode is not `naive` (the graph modes do not support it yet), when an id names no document or a document that is not `processed`, or when the configured chunk vector storage cannot filter by document or by this selection (see [the storage table](ProgramingWithCore.md#restricting-a-query-to-documents-doc_ids): a MongoDB index created before `doc_ids` support until `lightrag-migrate-mongo-doc-filter` has run or `/documents/clear` has rebuilt it, or an OpenSearch selection its index cannot filter). `/query/data` returns the usual `failure` body with the reason; `/query` and `/query/stream` return it as `detail`, except that a stream with `include_progress=true` has already started and reports it as an `{"error": ...}` line.
 
 `doc_ids` narrows relevance; it is not access control. Omit it to search every document. Storage support and details: [Restricting a query to documents](ProgramingWithCore.md#restricting-a-query-to-documents-doc_ids).
 

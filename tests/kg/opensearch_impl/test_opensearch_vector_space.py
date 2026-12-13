@@ -21,6 +21,10 @@ Rules pinned here (see ``docs/design/VectorSpaceProvenance.md``):
 - a refused instance stays drop-capable, which is what makes the refusal
   recoverable instead of a wedge.
 
+The doc_ids section pins the ``full_doc_id`` keyword mapping, and the filter
+path read from the index mapping: cached, and re-read when a filtered search
+finds nothing or the cached values would refuse.
+
 The cluster fake is stateful on purpose: two storage instances built against
 one ``FakeCluster`` really do meet on the same index, which a per-call
 ``AsyncMock`` cannot express.
@@ -38,9 +42,12 @@ pytest.importorskip(
     reason="opensearchpy is required for OpenSearch storage tests",
 )
 
-from opensearchpy.exceptions import RequestError  # type: ignore  # noqa: E402
+from opensearchpy.exceptions import NotFoundError, RequestError  # type: ignore  # noqa: E402
 
-from lightrag.exceptions import VectorSpaceMismatchError  # noqa: E402
+from lightrag.exceptions import (  # noqa: E402
+    QueryDocFilterError,
+    VectorSpaceMismatchError,
+)
 from lightrag.kg.opensearch_impl import (  # noqa: E402
     ClientManager,
     OpenSearchVectorDBStorage,
@@ -95,6 +102,12 @@ class FakeCluster:
 
     def __init__(self):
         self.mappings: dict[str, dict] = {}
+        # index.max_terms_count set on an index; the default applies otherwise.
+        self.max_terms: dict[str, str] = {}
+        # indices.get calls, the doc_ids filter's mapping reads.
+        self.mapping_reads = 0
+        # put_mapping of new fields raises this (a denied mapping write).
+        self.put_properties_error: Exception | None = None
 
     async def exists(self, index):
         return index in self.mappings
@@ -113,7 +126,23 @@ class FakeCluster:
             return {}
         return {index: {"mappings": self.mappings[index]}}
 
+    async def get(self, index, include_defaults=False, filter_path=None):
+        """``indices.get`` as the doc_ids filter reads it: the full_doc_id
+        mapping and index.max_terms_count (``filter_path`` drops the rest)."""
+        self.mapping_reads += 1
+        if index not in self.mappings:
+            raise NotFoundError(404, "index_not_found_exception", {})
+        entry: dict = {"defaults": {"index": {"max_terms_count": "65536"}}}
+        spec = self.mappings[index].get("properties", {}).get("full_doc_id")
+        if spec is not None:
+            entry["mappings"] = {"properties": {"full_doc_id": spec}}
+        if index in self.max_terms:
+            entry["settings"] = {"index": {"max_terms_count": self.max_terms[index]}}
+        return {index: entry}
+
     async def put_mapping(self, index, body):
+        if "properties" in body and self.put_properties_error is not None:
+            raise self.put_properties_error
         mappings = self.mappings[index]
         if "_meta" in body:
             mappings["_meta"] = body["_meta"]
@@ -134,6 +163,7 @@ class FakeCluster:
         client.indices.exists = AsyncMock(side_effect=self.exists)
         client.indices.create = AsyncMock(side_effect=self.create)
         client.indices.get_mapping = AsyncMock(side_effect=self.get_mapping)
+        client.indices.get = AsyncMock(side_effect=self.get)
         client.indices.put_mapping = AsyncMock(side_effect=self.put_mapping)
         client.indices.delete = AsyncMock(side_effect=self.delete)
         client.indices.refresh = AsyncMock(side_effect=self.refresh)
@@ -171,8 +201,10 @@ class _Embed:
     def __init__(self, model_name="model-a", embedding_dim=8):
         self.model_name = model_name
         self.embedding_dim = embedding_dim
+        self.calls = 0
 
     async def __call__(self, texts, **kwargs):
+        self.calls += 1
         return np.zeros((len(texts), self.embedding_dim), dtype=np.float32)
 
 
@@ -189,12 +221,15 @@ def global_config():
     }
 
 
-def _storage(global_config, embed, workspace="ws", namespace="entities"):
+def _storage(
+    global_config, embed, workspace="ws", namespace="entities", meta_fields=None
+):
     return OpenSearchVectorDBStorage(
         namespace=namespace,
         global_config=global_config,
         embedding_func=embed,
         workspace=workspace,
+        meta_fields=meta_fields,
     )
 
 
@@ -222,6 +257,8 @@ async def test_every_created_index_records_its_embedding_space(global_config, cl
     # The ownership identity the marker rides alongside must survive.
     assert meta[_WORKSPACE_META_KEY] == "ws"
     assert meta[_FINAL_NAMESPACE_META_KEY] == "ws_entities"
+    # Only the chunk index maps full_doc_id (see the doc_ids section).
+    assert "full_doc_id" not in cluster.mappings[INDEX]["properties"]
 
 
 @pytest.mark.asyncio
@@ -556,3 +593,202 @@ async def test_a_denied_mapping_write_reports_failure_instead_of_raising(
 
     assert await storage.adopt_vector_space() is False
     assert VECTOR_SPACE_MODEL_KEY not in cluster.meta_of(INDEX)
+
+
+# ---------------------------------------------------------------------------
+# doc_ids: the full_doc_id keyword mapping and the cached filter path
+# ---------------------------------------------------------------------------
+
+CHUNKS = "ws_chunks"
+_KEYWORD = {"type": "keyword"}
+# What dynamic mapping gives an index created before the keyword mapping.
+_DYNAMIC = {
+    "type": "text",
+    "fields": {"keyword": {"type": "keyword", "ignore_above": 256}},
+}
+
+
+def _chunk_storage(global_config):
+    return _storage(
+        global_config,
+        _Embed("bge-m3", 8),
+        namespace="chunks",
+        meta_fields={"full_doc_id", "content"},
+    )
+
+
+def _seed_chunks(cluster, spec):
+    cluster.seed_index(CHUNKS, model="bge-m3", dim=8, namespace="chunks")
+    if spec is not None:
+        cluster.mappings[CHUNKS]["properties"]["full_doc_id"] = spec
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "seeded, mapped",
+    [
+        pytest.param("none", _KEYWORD, id="created"),
+        # The content_hash pattern: a field nothing mapped yet is added.
+        pytest.param(None, _KEYWORD, id="added-to-an-old-index"),
+        # A mapped field cannot be changed; the query uses its .keyword path.
+        pytest.param(_DYNAMIC, _DYNAMIC, id="dynamic-left-alone"),
+        # A denied mapping write is logged, not raised: the storage still
+        # starts, and a filtered query refuses while the field is unmapped.
+        pytest.param("denied", None, id="put-denied"),
+    ],
+)
+async def test_a_chunk_index_maps_full_doc_id_as_keyword(
+    global_config, cluster, seeded, mapped
+):
+    if seeded == "denied":
+        _seed_chunks(cluster, None)
+        cluster.put_properties_error = RequestError(403, "denied", {})
+    elif seeded != "none":
+        _seed_chunks(cluster, seeded)
+
+    storage = await _initialize(_chunk_storage(global_config), cluster)
+
+    assert cluster.mappings[CHUNKS]["properties"].get("full_doc_id") == mapped
+    assert storage._index_ready is True
+
+
+_HIT = {
+    "hits": {
+        "hits": [{"_id": "c1", "_score": 1.0, "_source": {"full_doc_id": "a"}}],
+        "total": {"value": 1},
+    }
+}
+_NO_HIT = {"hits": {"hits": [], "total": {"value": 0}}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "before, after, outcome",
+    [
+        # Found something: the cached path is used, nothing is re-read.
+        pytest.param(_KEYWORD, "same", "cached", id="cached"),
+        # Found nothing on an unchanged mapping: one re-read, no second search.
+        pytest.param(_KEYWORD, "same", ["full_doc_id"], id="empty-same-path"),
+        # A peer's drop() recreated the index with keyword: the cached
+        # .keyword matched nothing, so the search runs again on the new path.
+        pytest.param(
+            _DYNAMIC, _KEYWORD, ["full_doc_id.keyword", "full_doc_id"], id="path-moved"
+        ),
+        # terms on a text field matches nothing, silently: refused instead,
+        # pointing at a rebuild (only a new index can change the type).
+        pytest.param(
+            _KEYWORD, {"type": "text"}, "lightrag-rebuild-vdb", id="text-only"
+        ),
+        # Never added (a denied mapping write): a restart retries it, so no
+        # destructive rebuild is suggested.
+        pytest.param(_KEYWORD, None, "restart the server", id="unmapped"),
+        # The index went missing: a confirmed absence, not an error.
+        pytest.param(_KEYWORD, "deleted", [], id="index-deleted"),
+        # A cached limit that would refuse is read again first ...
+        pytest.param(_KEYWORD, "limit-raised", "accepted", id="limit-raised"),
+        # ... and one lowered since makes OpenSearch fail the search, which
+        # ends in the refusal, not that transport error.
+        pytest.param(_KEYWORD, "limit-lowered", "max_terms_count", id="limit-lowered"),
+    ],
+)
+async def test_the_cached_filter_path_is_reread_when_it_could_be_stale(
+    global_config, cluster, before, after, outcome
+):
+    """The mapping is read once and cached; a stale cache can only find
+    nothing (or refuse), so those two outcomes re-read it before answering."""
+    storage = await _initialize(_chunk_storage(global_config), cluster)
+    props = cluster.mappings[CHUNKS]["properties"]
+    props["full_doc_id"] = before
+    if after == "limit-raised":
+        cluster.max_terms[CHUNKS] = "1"
+    storage.client.search.return_value = _HIT
+    await storage.query("q", top_k=3, query_embedding=[0.1] * 8, doc_ids=["a"])
+    reads = cluster.mapping_reads
+    assert reads == 1
+
+    # What a peer's drop(), or an operator, changes meanwhile.
+    if after == "deleted":
+        del cluster.mappings[CHUNKS]
+    elif after == "limit-raised":
+        cluster.max_terms[CHUNKS] = "2"
+    elif after == "limit-lowered":
+        cluster.max_terms[CHUNKS] = "1"
+    elif after is None:
+        props.pop("full_doc_id")
+    elif after != "same":
+        props["full_doc_id"] = after
+    storage.client.search.reset_mock()
+    storage.client.search.return_value = (
+        _HIT if outcome in ("cached", "accepted") else _NO_HIT
+    )
+    if after == "limit-lowered":
+        # OpenSearch's own response for it (opensearch-py puts the root
+        # cause's reason into the exception's text).
+        reason = (
+            "failed to create query: The number of terms [2] used in the Terms "
+            "Query request has exceeded the allowed maximum of [1]. This maximum "
+            "can be set by changing the [index.max_terms_count] index level setting."
+        )
+        storage.client.search.side_effect = RequestError(
+            400,
+            "search_phase_execution_exception",
+            {"error": {"root_cause": [{"reason": reason}], "reason": reason}},
+        )
+
+    call = storage.query("q", top_k=3, query_embedding=[0.1] * 8, doc_ids=["b", "a"])
+    if outcome == []:
+        assert await call == []
+        assert storage._index_ready is False
+        return
+    if isinstance(outcome, str) and outcome not in ("cached", "accepted"):
+        with pytest.raises(QueryDocFilterError, match=outcome) as refused:
+            await call
+        assert ("lightrag-rebuild-vdb" in str(refused.value)) is isinstance(after, dict)
+        assert cluster.mapping_reads == reads + 1
+        return
+    await call
+    paths = [
+        next(iter(c.kwargs["body"]["query"]["knn"]["vector"]["filter"]["terms"]))
+        for c in storage.client.search.call_args_list
+    ]
+    if outcome == "cached":
+        assert (paths, cluster.mapping_reads) == (["full_doc_id"], reads)
+    elif outcome == "accepted":
+        assert (paths, cluster.mapping_reads) == (["full_doc_id"], reads + 1)
+    else:
+        assert (paths, cluster.mapping_reads) == (outcome, reads + 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "spec, max_terms, doc_ids, refusal",
+    [
+        pytest.param(_KEYWORD, "2", ["a", "b"], None, id="at-max-terms"),
+        pytest.param(_KEYWORD, "2", ["a", "b", "c"], "max_terms_count", id="over"),
+        pytest.param(_DYNAMIC, None, ["x" * 256], None, id="at-ignore-above"),
+        # ignore_above counts UTF-16 units: 129 emoji are 258 of them.
+        pytest.param(_DYNAMIC, None, ["\U0001f600" * 129], "ignore_above", id="utf16"),
+        pytest.param(_KEYWORD, None, ["x" * 300], None, id="keyword-no-limit"),
+        pytest.param(_KEYWORD, None, [], "empty", id="empty-sends-nothing"),
+    ],
+)
+async def test_selections_the_index_cannot_filter_are_refused(
+    global_config, cluster, spec, max_terms, doc_ids, refusal
+):
+    _seed_chunks(cluster, spec)
+    if max_terms is not None:
+        cluster.max_terms[CHUNKS] = max_terms
+    storage = await _initialize(_chunk_storage(global_config), cluster)
+
+    # No precomputed vector: a refusal must come before the embedding call.
+    call = storage.query("q", top_k=3, doc_ids=doc_ids)
+    if refusal == "empty":
+        assert await call == []
+        storage.client.indices.get.assert_not_called()
+    elif refusal is not None:
+        with pytest.raises(QueryDocFilterError, match=refusal):
+            await call
+    else:
+        await call
+    assert storage.client.search.called is (refusal is None)
+    assert storage.embedding_func.calls == (1 if refusal is None else 0)
