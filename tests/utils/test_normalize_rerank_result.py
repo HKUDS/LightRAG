@@ -31,6 +31,7 @@ exercises it only indirectly through the happy path and a single bool-index case
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 
 from lightrag.utils import normalize_rerank_result
@@ -59,6 +60,16 @@ class TestAccepted:
             "relevance_score": expected_score,
         }
         assert isinstance(normalized["relevance_score"], float)
+
+    @pytest.mark.parametrize("index_type", [np.int64, np.int32, np.uint8])
+    def test_numpy_integer_index_is_accepted_as_int(self, index_type):
+        # A custom rerank_model_func commonly takes its indices from np.argsort,
+        # and NumPy integers are not int subclasses.
+        result = {"index": index_type(1), "relevance_score": np.float32(0.5)}
+        normalized, error = normalize_rerank_result(result, 2)
+        assert error is None
+        assert normalized == {"index": 1, "relevance_score": 0.5}
+        assert type(normalized["index"]) is int
 
 
 class TestResultShape:

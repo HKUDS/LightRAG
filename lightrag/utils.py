@@ -12,6 +12,7 @@ import json
 import logging
 import logging.handlers
 import math
+import numbers
 import configparser
 import os
 import re
@@ -8398,8 +8399,11 @@ def normalize_rerank_result(
         return None, "not an object"
 
     index = result.get("index")
-    if isinstance(index, bool) or not isinstance(index, int):
+    # numbers.Integral also covers NumPy integers (e.g. from np.argsort in a
+    # custom rerank function), which are not int subclasses.
+    if isinstance(index, bool) or not isinstance(index, numbers.Integral):
         return None, "invalid index"
+    index = int(index)
     if not 0 <= index < max_index:
         return None, "index out of range"
 
