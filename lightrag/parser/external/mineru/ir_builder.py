@@ -549,7 +549,7 @@ class MinerUIRBuilder:
                 # Non-HTML, non-JSON string (or JSON that failed to parse):
                 # fall back to the raw payload as the html body.
                 html = stripped or None
-            if html is not None:
+            if is_html_payload and html:
                 # A blocks.jsonl <table> tag holds no line break: the P chunker
                 # recovers paragraphs with split("\n"), so a table written across
                 # lines would be read as prose and cut between arbitrary lines.
@@ -557,12 +557,13 @@ class MinerUIRBuilder:
                 # table. Accepted residue: in a <pre> or <textarea> cell a line
                 # break is rendered and is lost here (its text stays); keeping it
                 # requires distinguishing text from markup inside the cell.
+                # The raw fallback above is not HTML: its line breaks separate
+                # rows, so it keeps them.
                 html = _flatten_line_breaks(html)
-                if is_html_payload:
-                    # ``or None`` so a degenerate ``<table></table>`` (empty
-                    # inner body) falls back to rendering ``table.html`` in the
-                    # writer instead of emitting an empty ``body_override``.
-                    body_override = html_table_inner_body(html) or None
+                # ``or None`` so a degenerate ``<table></table>`` (empty
+                # inner body) falls back to rendering ``table.html`` in the
+                # writer instead of emitting an empty ``body_override``.
+                body_override = html_table_inner_body(html) or None
         elif isinstance(body, dict):
             grid = body.get("grid") or body.get("rows")
             if isinstance(grid, list):

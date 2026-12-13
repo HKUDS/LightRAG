@@ -1083,32 +1083,6 @@ def test_adapter_empty_html_table_falls_back_to_full_html(tmp_path: Path) -> Non
 
 
 @pytest.mark.offline
-def test_adapter_raw_table_fallback_flattens_line_breaks(tmp_path: Path) -> None:
-    """A non-HTML, non-JSON string table_body falls back to ``table.html``;
-    line breaks must still be flattened so ``blocks.jsonl`` stays single-line."""
-    raw = _write_bundle(
-        tmp_path,
-        [
-            {
-                "type": "table",
-                "table_body": "Metric | Value\r\nAccuracy | 91%\rF1 | 92%\nLoss | 0.1",
-            }
-        ],
-    )
-    ir = MinerUIRBuilder().normalize_from_workdir(raw, document_name="h.pdf")
-    table = ir.blocks[0].tables[0]
-
-    assert table.rows is None
-    assert table.body_override is None
-    assert table.html == "Metric | Value Accuracy | 91% F1 | 92% Loss | 0.1"
-
-    paragraphs = _single_block_paragraphs(tmp_path, ir)
-    assert len(paragraphs) == 1
-    assert paragraphs[0]["is_table"] is True
-    assert "\r" not in paragraphs[0]["text"]
-
-
-@pytest.mark.offline
 def test_adapter_html_table_strips_html_body_wrapper(tmp_path: Path) -> None:
     """MinerU's table model may wrap output in ``<html><body>``; the adapter
     must unwrap to a single ``<table>`` so the writer does not nest tables and
