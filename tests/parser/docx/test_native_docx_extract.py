@@ -668,15 +668,23 @@ def _wrap_in_placeholder(element) -> None:
 
 
 @pytest.mark.offline
-def test_placeholder_cell_keeps_its_column_without_text() -> None:
+def test_hidden_cells_keep_their_columns_without_text() -> None:
     document = Document()
     table = _filled_table(document, 2, 3)
     _wrap_in_placeholder(table.rows[0]._tr.tc_lst[1])
+    table.rows[1]._tr.tc_lst[1].get_or_add_tcPr().append(OxmlElement("w:cellDel"))
+    # A deletion in the old properties is not a deletion of the current cell.
+    change = OxmlElement("w:tcPrChange")
+    previous = OxmlElement("w:tcPr")
+    previous.append(OxmlElement("w:cellDel"))
+    change.append(previous)
+    table.rows[1]._tr.tc_lst[2].get_or_add_tcPr().append(change)
 
     result = _saved_table_metadata(document, style_attributes=StyleAttributes())
 
-    assert result["rows"] == [["r0c0", "", "r0c2"], ["r1c0", "r1c1", "r1c2"]]
+    assert result["rows"] == [["r0c0", "", "r0c2"], ["r1c0", "", "r1c2"]]
     assert result["cell_features"][0][1] == ("", None, False)
+    assert result["cell_features"][1][1] == ("", None, False)
 
 
 @pytest.mark.offline

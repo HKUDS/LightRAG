@@ -39,3 +39,11 @@ def is_deleted_table_row(element) -> bool:
         element.tag == f"{{{W_NS}}}tr"
         and element.find(f"{{{W_NS}}}trPr/{{{W_NS}}}del") is not None
     )
+
+
+def is_deleted_table_cell(element) -> bool:
+    """Only the cell's current properties count, not a ``w:tcPrChange`` snapshot."""
+    return (
+        element.tag == f"{{{W_NS}}}tc"
+        and element.find(f"{{{W_NS}}}tcPr/{{{W_NS}}}cellDel") is not None
+    )
