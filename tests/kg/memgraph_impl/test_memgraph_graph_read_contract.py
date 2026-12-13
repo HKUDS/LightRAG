@@ -201,3 +201,7 @@ async def test_search_labels_folds_the_query_like_the_labels():
         "WHERE label_lower CONTAINS $query_lower OR label_lower CONTAINS query_folded"
         in cypher
     )
+    # Ranked by either form too: an exact or prefix match on the folded query
+    # must not fall back to the substring score.
+    assert "OR label_lower = query_folded THEN 1000" in cypher
+    assert "OR label_lower STARTS WITH query_folded THEN 500" in cypher
