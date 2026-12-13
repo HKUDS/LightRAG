@@ -44,6 +44,8 @@ def _parse_lvl_restart(lvl, ilvl: int) -> tuple[int | None, bool]:
 
 # Hangul readings of the ideographs ``_to_chinese`` emits (koreanCounting).
 _SINO_KOREAN_READINGS = str.maketrans("一二三四五六七八九十", "일이삼사오육칠팔구십")
+# ASCII digits -> their full-width forms (decimalFullWidth).
+_FULLWIDTH_DIGITS = str.maketrans("0123456789", "０１２３４５６７８９")
 # Native Korean number words (koreanLegal), indexed by digit; 0 is empty.
 _KOREAN_LEGAL_ONES = ("", *"하나 둘 셋 넷 다섯 여섯 일곱 여덟 아홉".split())
 _KOREAN_LEGAL_TENS = ("", *"열 스물 서른 마흔 쉰 예순 일흔 여든 아흔".split())
@@ -77,6 +79,16 @@ class NumberingResolver:
     # (not chineseCounting), which is why both are mapped here.
     FORMAT_CONVERTERS = {
         "decimal": lambda n: str(n),
+        # The other decimal spellings (ECMA-376 17.18.59): decimalZero pads
+        # to two digits (01 ... 09, 10), decimalFullWidth / decimalFullWidth2
+        # write each digit full width (U+FF10..U+FF19, as Japanese and
+        # Chinese templates do), decimalHalfWidth is plain decimal. Each
+        # renders any count, 0 included. Smart heading reads the first three
+        # in plain decimal (SHADOW_DECIMAL_FORMATS).
+        "decimalZero": lambda n: f"{n:02d}",
+        "decimalFullWidth": lambda n: str(n).translate(_FULLWIDTH_DIGITS),
+        "decimalFullWidth2": lambda n: str(n).translate(_FULLWIDTH_DIGITS),
+        "decimalHalfWidth": lambda n: str(n),
         # Word repeats a letter after each alphabet: a...z, aa...zz, aaa...
         "lowerLetter": lambda n: NumberingResolver._to_alpha(n),
         "upperLetter": lambda n: NumberingResolver._to_alpha(n).upper(),
@@ -187,8 +199,25 @@ class NumberingResolver:
     #: results for them are unchanged. ganada / chosung are not here: a
     #: decimal shadow would repeat the parent level's "1." and merge the two
     #: levels; they have :attr:`SHADOW_LETTER_FORMATS` instead.
+    #: decimalZero and the full-width decimals are here for the same reason:
+    #: they rendered as plain decimal before they had converters, and only a
+    #: shadowed format counts as a number leading a compound label, so
+    #: without one 01.b would read as its parent's 01. instead of as 1.2.
+    #: One accepted difference: where the homophone veto rejects the decimal
+    #: reading (spaCy tags 2.2.1 基础设施层), ``_shadow_text`` keeps Word's
+    #: label, and unlike a Hangul one 02.02.01 / ２.２.１ still reads as
+    #: numbering. An automatic label is real numbering, so this only removes
+    #: a level gap the decimal reading leaves.
     SHADOW_DECIMAL_FORMATS = frozenset(
-        {"koreanCounting", "koreanDigital", "koreanDigital2", "koreanLegal"}
+        {
+            "koreanCounting",
+            "koreanDigital",
+            "koreanDigital2",
+            "koreanLegal",
+            "decimalZero",
+            "decimalFullWidth",
+            "decimalFullWidth2",
+        }
     )
 
     #: numFmts smart heading detection reads as lowerLetter, and only in a
@@ -230,11 +259,16 @@ class NumberingResolver:
     #: and, like the upper bound, must be RECORDED rather than silent.
     #:
     #: Derived by exclusion so a newly mapped numFmt is covered by default: only
-    #: decimal / bullet / none render any count faithfully and are left out. A
-    #: future converter that genuinely renders 0 must be excluded here too — the
-    #: derivation errs toward a spurious warning rather than a silent wrong label.
+    #: the decimal family, bullet and none render any count faithfully and are
+    #: left out. A future converter that genuinely renders 0 must be excluded
+    #: here too — the derivation errs toward a spurious warning rather than a
+    #: silent wrong label.
     POSITIVE_DOMAIN_FORMATS = frozenset(FORMAT_CONVERTERS) - {
         "decimal",
+        "decimalZero",
+        "decimalFullWidth",
+        "decimalFullWidth2",
+        "decimalHalfWidth",
         "bullet",
         "none",
     }
