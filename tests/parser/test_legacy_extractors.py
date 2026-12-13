@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from io import BytesIO
 from zipfile import ZIP_DEFLATED, ZipFile
 from xml.etree import ElementTree as ET
@@ -17,6 +18,7 @@ from pptx import Presentation
 from pptx.chart.data import CategoryChartData
 from pptx.enum.chart import XL_CHART_TYPE
 from pptx.enum.shapes import MSO_CONNECTOR
+from pptx.opc.constants import RELATIONSHIP_TYPE as RT
 from pptx.util import Inches
 
 from lightrag.parser.legacy.extractors import LegacyExtractionError, extract_text
@@ -505,6 +507,24 @@ def test_extract_text_pptx_reads_tables_and_chart_titles_in_shape_order():
             "</c:strCache></c:strRef></c:tx>"
         ),
     )
+    # Frames that do not resolve to a chart part contribute nothing, as before
+    # charts were read: a dangling rId, an external target, no r:id at all, and
+    # a relationship to a part that is not a chart.
+    for broken in ("dangling", "external", "no-rid", "not-chart"):
+        frame_chart = add_chart()
+        frame_chart.chart_title.text_frame.text = "Unreachable"
+        ref = slide.shapes[-1]._element.xpath(".//c:chart")[0]
+        if broken == "dangling":
+            ref.set(qn("r:id"), "rId999")
+        elif broken == "external":
+            ref.set(qn("r:id"), slide.part.relate_to("http://x/c", RT.CHART, True))
+        elif broken == "no-rid":
+            del ref.attrib[qn("r:id")]
+        else:
+            ref.set(
+                qn("r:id"),
+                slide.part.relate_to(slide.slide_layout.part, RT.SLIDE_LAYOUT),
+            )
     slide.shapes.add_textbox(0, Inches(4), Inches(2), Inches(1)).text = "Footer"
     file_bytes = BytesIO()
     presentation.save(file_bytes)
@@ -519,30 +539,34 @@ def test_extract_text_pptx_reads_tables_and_chart_titles_in_shape_order():
 
 @pytest.mark.offline
 def test_extract_text_pptx_counts_repeated_chart_titles_across_slides(monkeypatch):
-    from types import SimpleNamespace
+    def deck_bytes(references: int) -> bytes:
+        deck = Presentation()
+        first = deck.slides.add_slide(deck.slide_layouts[6])
+        data = CategoryChartData()
+        data.categories = ["May"]
+        data.add_series("Orders", [12])
+        frame = first.shapes.add_chart(
+            XL_CHART_TYPE.COLUMN_CLUSTERED, 0, 0, Inches(2), Inches(1), data
+        )
+        frame.chart.chart_title.text_frame.text = "Sales"
+        # Further frames on a second slide display the same chart part.
+        second = deck.slides.add_slide(deck.slide_layouts[6])
+        rid = second.part.relate_to(frame.chart_part, RT.CHART)
+        for _ in range(references - 1):
+            copy = deepcopy(frame._element)
+            copy.xpath(".//c:chart")[0].set(qn("r:id"), rid)
+            second.shapes._spTree.append(copy)
+        stream = BytesIO()
+        deck.save(stream)
+        return stream.getvalue()
 
-    deck = Presentation()
-    slide = deck.slides.add_slide(deck.slide_layouts[6])
-    data = CategoryChartData()
-    data.categories = ["May"]
-    data.add_series("Orders", [12])
-    chart = slide.shapes.add_chart(
-        XL_CHART_TYPE.COLUMN_CLUSTERED, 0, 0, Inches(2), Inches(1), data
-    ).chart
-    chart.chart_title.text_frame.text = "Sales"
-    stream = BytesIO()
-    deck.save(stream)
-    # Both slides display the same chart part.
-    slides = [slide, slide]
-    monkeypatch.setattr("pptx.Presentation", lambda _: SimpleNamespace(slides=slides))
+    # The first title is paid for by its XML; only the repeats count.
     monkeypatch.setattr(
-        "lightrag.parser.legacy.extractors._MAX_REPEATED_CHART_TITLE_CHARS",
-        len("Sales\n"),
+        "lightrag.constants.PPTX_MAX_REPEATED_CHART_TITLE_CHARS", len("Sales\n")
     )
-    assert extract_text(stream.getvalue(), "pptx") == "Sales\nSales\n"
-    slides.append(slide)
+    assert extract_text(deck_bytes(2), "pptx") == "Sales\nSales\n"
     with pytest.raises(LegacyExtractionError, match="repeated chart titles"):
-        extract_text(stream.getvalue(), "pptx")
+        extract_text(deck_bytes(3), "pptx")
 
 
 def _docx_bytes(document) -> bytes:

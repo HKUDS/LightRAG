@@ -290,11 +290,6 @@ def _docx_table_grid_rows(tbl, budget) -> Iterator[list[str]]:
         yield row
 
 
-# Like expanded DOCX table text, chart titles repeated by reference have a
-# separate limit from the size of the XML stored in the archive.
-_MAX_REPEATED_CHART_TITLE_CHARS = 16 * 1024 * 1024
-
-
 def _extract_pptx(file_bytes: bytes) -> str:
     """Extract slide text, including tables and stored chart titles, in shape order.
 
@@ -309,16 +304,22 @@ def _extract_pptx(file_bytes: bytes) -> str:
     Read a chart title from its rich text or cached cell value. Do not open
     the source workbook or infer a title from the series data. Repeated
     references to one chart count toward a document-wide title expansion limit.
+    A chart frame that does not resolve to a chart part (no relationship, an
+    external or non-chart target) contributes no text, as before charts were
+    read: PowerPoint repairs such a frame rather than refusing the deck.
     """
     from pptx import Presentation  # type: ignore
+    from pptx.exc import InvalidXmlError
     from pptx.parts.chart import ChartPart
     from pptx.shapes.group import GroupShape
     from pptx.shapes.shapetree import GroupShapes, SlideShapes
 
+    from lightrag.constants import PPTX_MAX_REPEATED_CHART_TITLE_CHARS
+
     pptx_file = BytesIO(file_bytes)
     prs = Presentation(pptx_file)
     title_lines: dict[ChartPart, str] = {}
-    remaining = _MAX_REPEATED_CHART_TITLE_CHARS
+    remaining = PPTX_MAX_REPEATED_CHART_TITLE_CHARS
 
     def chart_title_line(part: ChartPart) -> str:
         nonlocal remaining
@@ -359,7 +360,12 @@ def _extract_pptx(file_bytes: bytes) -> str:
                     if any(cell for cell in row_text):
                         yield "\t".join(row_text) + "\n"
             elif shape.has_chart:
-                yield chart_title_line(shape.chart_part)
+                try:
+                    part = shape.chart_part
+                except (KeyError, ValueError, InvalidXmlError):
+                    continue
+                if isinstance(part, ChartPart):
+                    yield chart_title_line(part)
             elif hasattr(shape, "text"):
                 # python-pptx reads a soft break (Shift+Enter) as "\v", which
                 # the pipeline's sanitizer deletes, gluing the words together.

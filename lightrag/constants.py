@@ -234,6 +234,11 @@ DEFAULT_DOCX_MAX_ENTRIES = 10_000
 # See lightrag/parser/docx/zip_budget.py::DocxTableExpansionBudget.
 DOCX_MAX_TABLE_EXPANSION_CHARS = 16 * 1024 * 1024
 
+# PPTX chart title text emitted again for each further shape that displays the
+# same chart part (a few bytes of graphicFrame XML each), per presentation.
+# Not an env knob, for the same reason as the DOCX limit above.
+PPTX_MAX_REPEATED_CHART_TITLE_CHARS = 16 * 1024 * 1024
+
 # Limits for the legacy PDF extractor (pypdf). pypdf caps every object it reads
 # but not the document, and repeats work for each page and each form XObject
 # invocation, so a PDF of a few kilobytes could cost hours of CPU. pypdf
