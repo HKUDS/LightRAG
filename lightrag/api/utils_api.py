@@ -2,15 +2,19 @@
 Utility functions for the LightRAG API.
 """
 
-import os
 import argparse
+import asyncio
 import hmac
-from collections import OrderedDict
-from typing import Any, Mapping, Optional, List, Tuple
+import logging
+import os
 import sys
 import time
 import uuid
-import logging
+from collections import OrderedDict
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from typing import Any, Mapping, Optional, List, Tuple
+
+import anyio
 from ascii_colors import ASCIIColors
 from .._version import __api_version__ as api_version
 from .._version import __version__ as core_version
@@ -19,8 +23,10 @@ from lightrag.constants import (
 )
 from lightrag.api.runtime_validation import validate_runtime_target_from_env_file
 from fastapi import HTTPException, Security, Request, Response, status
+from fastapi.responses import StreamingResponse
 from fastapi.security import APIKeyHeader, OAuth2PasswordBearer
 from starlette.status import HTTP_403_FORBIDDEN
+from starlette.types import Receive, Scope, Send
 from ..utils import safe_log_value
 from lightrag.kg import deprecated_storage_message
 from lightrag.config_store import default_configuration_storage
@@ -108,6 +114,162 @@ def stream_error_message(exc: BaseException, context: str) -> str:
         exc_info=exc,
     )
     return f"{_INTERNAL_SERVER_ERROR_MESSAGE} (error_id: {error_id})"
+
+
+class UpstreamStreamCancelled(Exception):
+    """Wraps an asyncio.CancelledError raised by an upstream stream itself."""
+
+
+async def close_async_stream(stream: Any) -> None:
+    """Close an async iterator/generator safely under task cancellation."""
+    aclose = getattr(stream, "aclose", None)
+    if not callable(aclose):
+        return
+    try:
+        with anyio.CancelScope(shield=True):
+            await aclose()
+    except Exception as close_error:
+        logger.warning(f"Failed to close upstream stream: {close_error}")
+
+
+def make_once_stream_closer(stream: Any) -> Callable[[], Awaitable[None]]:
+    """Return an idempotent async closer that closes ``stream`` at most once."""
+    started = False
+    done = asyncio.Event()
+
+    async def _close() -> None:
+        nonlocal started
+        if started:
+            with anyio.CancelScope(shield=True):
+                await done.wait()
+            return
+        started = True
+        try:
+            await close_async_stream(stream)
+        finally:
+            done.set()
+
+    return _close
+
+
+async def iter_async_stream(
+    stream: Any,
+    *,
+    close_stream: Callable[[], Awaitable[None]] | None = None,
+    wrap_upstream_cancel: bool = False,
+) -> AsyncGenerator[Any, None]:
+    """Iterate ``stream`` in an isolated task so disconnect cancellation cannot
+    abort unshielded async cleanup inside the upstream generator's ``finally``.
+    """
+    closer = close_stream or make_once_stream_closer(stream)
+    try:
+        ait = stream.__aiter__()
+    except BaseException:
+        await closer()
+        raise
+
+    ait_closer = make_once_stream_closer(ait) if ait is not stream else None
+
+    async def _close_all() -> None:
+        if ait_closer is not None:
+            await ait_closer()
+        await closer()
+
+    loop = asyncio.get_running_loop()
+    want_next = asyncio.Event()
+    ready_future: asyncio.Future[tuple[str, Any]] | None = None
+    stop_requested = False
+    in_producer_cleanup = False
+
+    async def _producer() -> None:
+        nonlocal in_producer_cleanup
+        try:
+            while True:
+                await want_next.wait()
+                want_next.clear()
+                fut = ready_future
+                assert fut is not None
+                try:
+                    item = await ait.__anext__()
+                except StopAsyncIteration:
+                    if not fut.done():
+                        fut.set_result(("stop", None))
+                    return
+                except asyncio.CancelledError as exc:
+                    if stop_requested:
+                        raise
+                    if not fut.done():
+                        fut.set_result(("upstream_cancel", exc))
+                    return
+                except BaseException as exc:
+                    if not fut.done():
+                        fut.set_result(("error", exc))
+                    return
+                else:
+                    if not fut.done():
+                        fut.set_result(("item", item))
+        finally:
+            in_producer_cleanup = True
+            await _close_all()
+
+    producer_task = asyncio.create_task(_producer())
+    try:
+        while True:
+            ready_future = loop.create_future()
+            want_next.set()
+            kind, payload = await ready_future
+            if kind == "stop":
+                break
+            if kind == "upstream_cancel":
+                if wrap_upstream_cancel:
+                    raise UpstreamStreamCancelled() from payload
+                raise payload
+            if kind == "error":
+                raise payload
+            yield payload
+    finally:
+        stop_requested = True
+        if not producer_task.done() and not in_producer_cleanup:
+            producer_task.cancel()
+        with anyio.CancelScope(shield=True):
+            try:
+                await producer_task
+            except asyncio.CancelledError:
+                pass
+        await _close_all()
+
+
+class ManagedStreamingResponse(StreamingResponse):
+    """StreamingResponse that guarantees stream cleanup across ASGI versions."""
+
+    def __init__(
+        self,
+        *args: Any,
+        on_close: Callable[[], Awaitable[None]] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._on_close = on_close
+        self._closed = False
+
+    async def _run_on_close(self) -> None:
+        if self._closed or self._on_close is None:
+            return
+        self._closed = True
+        with anyio.CancelScope(shield=True):
+            await self._on_close()
+
+    async def stream_response(self, send: Send) -> None:
+        try:
+            await super().stream_response(send)
+        finally:
+            await self._run_on_close()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._run_on_close()
 
 
 # ========== Token Renewal Rate Limiting ==========
