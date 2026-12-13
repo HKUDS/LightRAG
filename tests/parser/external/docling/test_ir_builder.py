@@ -471,7 +471,8 @@ def test_docling_adapter_inline_group_emits_inline_formula(
 # ---------------------------------------------------------------------------
 
 
-def test_docling_adapter_table_grid_and_header(tmp_path: Path) -> None:
+@pytest.mark.parametrize("source", ["grid", "table_cells", "both"])
+def test_docling_adapter_table_grid_and_header(tmp_path: Path, source: str) -> None:
     tables = [
         {
             "self_ref": "#/tables/0",
@@ -501,6 +502,16 @@ def test_docling_adapter_table_grid_and_header(tmp_path: Path) -> None:
             "prov": [],
         }
     ]
+    data = tables[0]["data"]
+    if source == "table_cells":
+        data["table_cells"] = [
+            dict(cell, start_row_offset_idx=r, start_col_offset_idx=c)
+            for r, row in enumerate(data.pop("grid"))
+            for c, cell in enumerate(row)
+        ]
+    elif source == "both":
+        data["table_cells"] = [{"text": "ignored"}]
+
     texts = [
         _text_item(label="caption", text="Table caption", self_ref="#/texts/0"),
         _text_item(label="footnote", text="Note: x", self_ref="#/texts/1"),

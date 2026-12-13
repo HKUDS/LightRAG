@@ -594,7 +594,8 @@ def _precompute_consumed_refs(doc: dict, raw_dir: Path) -> tuple[set[str], set[s
             continue
         if _content_layer(table) != "body":
             continue
-        if not _table_rows_have_content(_table_rows(table)):
+        grid = _table_grid(table)
+        if not _table_rows_have_content(_rows_from_grid(grid)):
             continue
         for ref in _iter_refs(table.get("captions")):
             consumed.add(ref)
@@ -702,8 +703,8 @@ def _build_ir_table(
     ref_index: dict[str, dict],
 ) -> IRTable | None:
     data = item.get("data") or {}
-    grid = data.get("grid") if isinstance(data, dict) else None
-    rows = _table_rows(item)
+    grid = _table_grid(item)
+    rows = _rows_from_grid(grid)
 
     # Docling never populates IRTable.html, so a table without visible row
     # content would land in the sidecar as ``content=""`` and trip the
@@ -757,15 +758,20 @@ def _build_ir_table(
     )
 
 
-def _table_rows(item: dict) -> list[list[str]]:
-    """Cell text from ``data.grid``, falling back to ``data.table_cells``."""
+def _table_grid(item: dict) -> list[Any]:
+    """Return the cell grid that both body rows and repeating headers read.
+
+    A ``data.grid`` with at least one row wins; ``data.table_cells`` is
+    expanded into an equivalent grid only when no such grid exists, keeping
+    each cell's metadata so header detection sees its ``column_header`` flag.
+    """
     data = item.get("data") or {}
     if not isinstance(data, dict):
         return []
-    rows = _rows_from_grid(data.get("grid"))
-    if not rows and data.get("table_cells"):
-        rows = _rows_from_table_cells(data)
-    return rows
+    grid = data.get("grid")
+    if isinstance(grid, list) and any(isinstance(row, list) for row in grid):
+        return grid
+    return _grid_from_table_cells(data) if data.get("table_cells") else []
 
 
 def _table_rows_have_content(rows: list[list[str]]) -> bool:
@@ -777,10 +783,8 @@ def _table_rows_have_content(rows: list[list[str]]) -> bool:
     return False
 
 
-def _rows_from_grid(grid: Any) -> list[list[str]]:
+def _rows_from_grid(grid: list[Any]) -> list[list[str]]:
     out: list[list[str]] = []
-    if not isinstance(grid, list):
-        return out
     for row in grid:
         if not isinstance(row, list):
             continue
@@ -790,34 +794,34 @@ def _rows_from_grid(grid: Any) -> list[list[str]]:
     return out
 
 
-def _rows_from_table_cells(data: dict) -> list[list[str]]:
+def _grid_from_table_cells(data: dict) -> list[list[Any]]:
     num_rows = int(data.get("num_rows") or 0)
     num_cols = int(data.get("num_cols") or 0)
     cells = data.get("table_cells") or []
     if num_rows <= 0 or num_cols <= 0 or not isinstance(cells, list):
         return []
-    grid = [[""] * num_cols for _ in range(num_rows)]
+    grid: list[list[Any]] = [[""] * num_cols for _ in range(num_rows)]
     for cell in cells:
         if not isinstance(cell, dict):
             continue
-        text = str(cell.get("text") or "")
+        # Preserve the flat format's empty text without mutating the input.
+        if not cell.get("text"):
+            cell = {**cell, "text": ""}
         rs = int(cell.get("start_row_offset_idx") or 0)
         re_ = int(cell.get("end_row_offset_idx") or rs + 1)
         cs = int(cell.get("start_col_offset_idx") or 0)
         ce_ = int(cell.get("end_col_offset_idx") or cs + 1)
         for r in range(max(rs, 0), min(re_, num_rows)):
             for c in range(max(cs, 0), min(ce_, num_cols)):
-                grid[r][c] = text
+                grid[r][c] = cell
     return grid
 
 
-def _extract_table_header(grid: Any) -> list[list[str]] | None:
+def _extract_table_header(grid: list[Any]) -> list[list[str]] | None:
     """Return the contiguous top rows where every cell has
     ``column_header=True`` and ``start_row_offset_idx==0`` (the spec calls
     out both conditions to defeat false positives from spanning cells).
     """
-    if not isinstance(grid, list):
-        return None
     header_rows: list[list[str]] = []
     for row in grid:
         if not isinstance(row, list):
