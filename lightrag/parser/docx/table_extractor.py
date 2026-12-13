@@ -11,6 +11,7 @@ from docx.oxml.ns import qn
 from typing import List
 
 from .content_controls import is_hidden_inline_control, iter_blocks, iter_cells
+from .fields import nested_field_results
 from .ooxml import is_on, sym_text
 from .zip_budget import DocxTableExpansionBudget
 from .drawing_image_extractor import (
@@ -144,13 +145,19 @@ def extract_paragraph_content_table(
         Text string with equations wrapped in <equation> tags
     """
     parts = []
+    # A nested field's result inside another field's code is not shown.
+    hidden = nested_field_results(para_elem)
 
     def append_from(node) -> None:
         tag = node.tag.split("}")[-1]
         # Drop tracked-change deletions (w:del/w:moveFrom) and comment markers
         # (w:commentRangeStart/End, w:commentReference, w:annotationRef) so the
         # output only contains the final revised text without annotation glyphs.
-        if tag in _SKIP_PARAGRAPH_TAGS or is_hidden_inline_control(node):
+        if (
+            tag in _SKIP_PARAGRAPH_TAGS
+            or is_hidden_inline_control(node)
+            or node in hidden
+        ):
             return
         if tag == "r":
             parts.append(
