@@ -239,25 +239,27 @@ class TestAggregateChunkScores:
         assert aggregated[1]["relevance_score"] == 0.4
 
     def test_first_aggregation_with_chunks(self):
-        """Test first aggregation strategy"""
+        """Test first aggregation strategy picks earliest scored chunk regardless of provider order."""
+        # Score-descending provider order; doc 0's earliest chunk (0) scores
+        # 0.6 — distinct from first-seen/max (0.9), last-seen/min (0.2), and
+        # mean (~0.567) — so doc 1 (0.7) ranks ahead of doc 0.
         chunk_results = [
+            {"index": 2, "relevance_score": 0.9},
+            {"index": 3, "relevance_score": 0.7},
             {"index": 0, "relevance_score": 0.6},
-            {"index": 1, "relevance_score": 0.8},
-            {"index": 2, "relevance_score": 0.4},
+            {"index": 1, "relevance_score": 0.2},
         ]
-        doc_indices = [0, 0, 1]
+        doc_indices = [0, 0, 0, 1]
         num_original_docs = 2
 
         aggregated = aggregate_chunk_scores(
             chunk_results, doc_indices, num_original_docs, aggregation="first"
         )
 
-        assert len(aggregated) == 2
-        # First should use first score seen for each doc
-        assert aggregated[0]["index"] == 0
-        assert aggregated[0]["relevance_score"] == 0.6  # First score for doc 0
-        assert aggregated[1]["index"] == 1
-        assert aggregated[1]["relevance_score"] == 0.4
+        assert aggregated == [
+            {"index": 1, "relevance_score": 0.7},
+            {"index": 0, "relevance_score": 0.6},
+        ]
 
     def test_empty_chunk_results(self):
         """Test handling of empty results"""
