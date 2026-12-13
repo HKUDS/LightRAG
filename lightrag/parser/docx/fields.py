@@ -18,6 +18,7 @@ _FLD_CHAR_TYPE = f"{{{W_NS}}}fldCharType"
 _FLD_SIMPLE = f"{{{W_NS}}}fldSimple"
 _RUN = f"{{{W_NS}}}r"
 _OMATH = f"{{{_M_NS}}}oMath"
+_OMATH_PARA = f"{{{_M_NS}}}oMathPara"
 
 # Run children that are not shown text: properties, field code, and the
 # pagination marker Word leaves where it last broke the page.
@@ -38,7 +39,9 @@ _SKIP = frozenset(f"{{{W_NS}}}{tag}" for tag in ("del", "moveFrom", "pPr", "rPr"
 
 def nested_field_results(paragraph) -> frozenset:
     """The runs and ``m:oMath`` elements Word does not show because they hold a
-    nested field's result inside another field's code.
+    nested field's result inside another field's code, plus each
+    ``m:oMathPara`` whose equations are all hidden, so no walker meets an
+    empty display-equation wrapper.
 
     Only a field whose begin, separate and end all sit in this paragraph
     counts, and only a nested field that is closed inside the outer code. A run
@@ -52,6 +55,7 @@ def nested_field_results(paragraph) -> frozenset:
     # delimiters, ("content", unit) for each piece of shown content, where
     # unit is the run or m:oMath it belongs to.
     tokens: list[tuple[str, object]] = []
+    math_paras: list = []
 
     def scan(node, in_simple: bool) -> None:
         tag = node.tag
@@ -71,6 +75,8 @@ def nested_field_results(paragraph) -> frozenset:
         if tag == _OMATH:
             tokens.append(("content", node))
             return
+        if tag == _OMATH_PARA:
+            math_paras.append(node)
         if tag == _FLD_SIMPLE:
             # A simple field is a whole field: begin, then its result runs.
             tokens.append(("begin", None))
@@ -123,4 +129,9 @@ def nested_field_results(paragraph) -> frozenset:
             hidden_units.add(unit)
         else:
             shown_units.add(unit)
-    return frozenset(hidden_units - shown_units)
+    hidden = hidden_units - shown_units
+    for math_para in math_paras:
+        equations = [child for child in math_para if child.tag == _OMATH]
+        if equations and all(eq in hidden for eq in equations):
+            hidden.add(math_para)
+    return frozenset(hidden)

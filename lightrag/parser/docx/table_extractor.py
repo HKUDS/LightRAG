@@ -179,7 +179,7 @@ def extract_paragraph_content_table(
             from .omml import convert_omml_to_latex
 
             for omath in node:
-                if omath.tag.split("}")[-1] == "oMath" and omath not in hidden:
+                if omath.tag.split("}")[-1] == "oMath":
                     latex = convert_omml_to_latex(omath)
                     if latex:
                         parts.append(f"<equation>{latex}</equation>")

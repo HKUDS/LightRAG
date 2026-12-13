@@ -375,6 +375,7 @@ def test_first_line_size_restat_for_softbreak(tmp_path) -> None:
 # ---------------------------------------------------------------------------
 
 _W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_M_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
 
 
 def _xml_para(body: str):
@@ -408,7 +409,19 @@ def test_run_text_matches_body_extractor(child_xml) -> None:
     assert _run_visible_text(run) == extract_text_from_run(run, {"w": _W_NS})
 
 
-def test_nested_field_result_in_field_code_is_not_measured() -> None:
+@pytest.mark.parametrize(
+    "nested_result",
+    [
+        pytest.param("<w:r><w:t>1</w:t></w:r>", id="run"),
+        # A hidden display equation must not count as leading non-text content.
+        pytest.param(
+            f'<m:oMathPara xmlns:m="{_M_NS}"><m:oMath><m:r><m:t>1</m:t></m:r>'
+            "</m:oMath></m:oMathPara>",
+            id="display-equation",
+        ),
+    ],
+)
+def test_nested_field_result_in_field_code_is_not_measured(nested_result) -> None:
     """{ IF { PAGE } = 1 "one" "many" } shows "one"; the PAGE result "1" sits
     in the IF code and the body extractor leaves it out, so the feature walks
     must too. test_run_text_matches_body_extractor compares one run at a time
@@ -424,7 +437,7 @@ def test_nested_field_result_in_field_code_is_not_measured() -> None:
         + fld("begin")
         + "<w:r><w:instrText> PAGE </w:instrText></w:r>"
         + fld("separate")
-        + "<w:r><w:t>1</w:t></w:r>"
+        + nested_result
         + fld("end")
         + '<w:r><w:instrText> = 1 "one" "many" </w:instrText></w:r>'
         + fld("separate")
