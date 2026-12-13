@@ -350,3 +350,263 @@ class TestQueryStreamProtocolOrder:
 
         await iterator.aclose()
         assert cleanup_complete.is_set()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("include_progress", [False, True])
+    @pytest.mark.parametrize(
+        "disconnect_mode",
+        [
+            "aclose",
+            "asgi_23_backpressure",
+            "asgi_23_upstream_wait",
+            "asgi_24_body_oserror",
+            "asgi_24_start_oserror",
+            "normal_complete",
+        ],
+    )
+    async def test_disconnect_closes_upstream_llm_stream(
+        self, include_progress, disconnect_mode
+    ):
+        """Disconnecting mid-stream, or completing, closes the upstream exactly once."""
+        from fastapi import FastAPI
+        from starlette.requests import ClientDisconnect
+        from lightrag.api.routers.query_routes import QueryRequest, create_query_routes
+
+        # Set only once the upstream's async finally ran to its end, so a
+        # cleanup aborted by a re-delivered cancellation stays visible.
+        cleanup_completed = asyncio.Event()
+        waiting_for_next = asyncio.Event()
+        query_cancelled = asyncio.Event()
+        close_count = 0
+
+        class _SingleCloseStream:
+            def __init__(self, gen):
+                self._gen = gen
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                return await self._gen.__anext__()
+
+            async def aclose(self):
+                nonlocal close_count
+                close_count += 1
+                if close_count > 1:
+                    raise RuntimeError("upstream stream closed more than once")
+                await self._gen.aclose()
+
+        async def _upstream_gen():
+            try:
+                yield "chunk-1"
+                if disconnect_mode == "asgi_23_upstream_wait":
+                    waiting_for_next.set()
+                    await asyncio.Event().wait()
+                yield "chunk-2"
+            finally:
+                # Yield control to verify async cleanup finishes even under
+                # Starlette's level-triggered anyio cancel scope.
+                await asyncio.sleep(0)
+                cleanup_completed.set()
+
+        upstream_stream = _SingleCloseStream(_upstream_gen())
+
+        class _StreamingRag:
+            async def aquery_llm(self, *args, **kwargs):
+                callback = kwargs.get("progress_callback")
+                if callback:
+                    await callback("extracting_keywords")
+                    if disconnect_mode == "asgi_24_start_oserror":
+                        try:
+                            await asyncio.Event().wait()
+                        except asyncio.CancelledError:
+                            query_cancelled.set()
+                            raise
+                return {
+                    "data": {
+                        "references": [{"reference_id": "1", "file_path": "/a.md"}]
+                    },
+                    "llm_response": {
+                        "is_streaming": True,
+                        "response_iterator": upstream_stream,
+                    },
+                }
+
+        router = create_query_routes(_StreamingRag())
+
+        if disconnect_mode == "aclose":
+            endpoint = next(
+                route.endpoint
+                for route in router.routes
+                if route.path == "/query/stream"
+            )
+            response = await endpoint(
+                QueryRequest(
+                    query="test",
+                    mode="mix",
+                    include_references=True,
+                    include_progress=include_progress,
+                )
+            )
+            iterator = response.body_iterator
+            lines = [
+                json.loads(await anext(iterator))
+                for _ in range(3 if include_progress else 2)
+            ]
+            assert lines[-1] == {"response": "chunk-1"}
+            await iterator.aclose()
+            assert close_count == 1
+            # The producer task is torn down by aclose(), not left to the GC.
+            assert [t for t in asyncio.all_tasks() if not t.done()] == [
+                asyncio.current_task()
+            ]
+        else:
+            app = FastAPI()
+            app.include_router(router)
+            body = json.dumps(
+                {
+                    "query": "test",
+                    "mode": "mix",
+                    "include_references": True,
+                    "include_progress": include_progress,
+                }
+            ).encode()
+            disconnected = asyncio.Event()
+            received: list[bytes] = []
+            body_sent = False
+            stall_at = 3 if include_progress else 2
+            is_asgi_24 = disconnect_mode.startswith("asgi_24_") or (
+                disconnect_mode == "normal_complete"
+            )
+
+            async def receive():
+                nonlocal body_sent
+                if not body_sent:
+                    body_sent = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                if disconnect_mode == "asgi_23_upstream_wait":
+                    await waiting_for_next.wait()
+                    return {"type": "http.disconnect"}
+                await disconnected.wait()
+                return {"type": "http.disconnect"}
+
+            async def send(message):
+                if (
+                    disconnect_mode == "asgi_24_start_oserror"
+                    and message["type"] == "http.response.start"
+                ):
+                    # Let the background query_task start so we verify an
+                    # already-running query is cancelled on header write failure.
+                    await asyncio.sleep(0)
+                    raise OSError("client disconnected before response start")
+                if message["type"] == "http.response.body" and message.get("body"):
+                    received.append(message["body"])
+                    if len(received) == stall_at:
+                        if disconnect_mode == "asgi_24_body_oserror":
+                            raise OSError("client disconnected during body write")
+                        if disconnect_mode == "asgi_23_backpressure":
+                            disconnected.set()
+                            await asyncio.Event().wait()
+
+            scope = {
+                "type": "http",
+                "asgi": {
+                    "version": "3.0",
+                    "spec_version": "2.4" if is_asgi_24 else "2.3",
+                },
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/query/stream",
+                "raw_path": b"/query/stream",
+                "query_string": b"",
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode()),
+                ],
+                "client": ("127.0.0.1", 12345),
+                "server": ("testserver", 80),
+            }
+            if is_asgi_24 and disconnect_mode != "normal_complete":
+                with pytest.raises(ClientDisconnect):
+                    await app(scope, receive, send)
+            else:
+                await app(scope, receive, send)
+
+            if disconnect_mode == "asgi_24_start_oserror" and include_progress:
+                assert query_cancelled.is_set()
+                assert close_count == 0
+                return
+
+            if disconnect_mode == "normal_complete":
+                assert {"response": "chunk-2"} in [json.loads(b) for b in received]
+            elif disconnect_mode != "asgi_24_start_oserror":
+                assert json.loads(received[-1]) == {"response": "chunk-1"}
+            assert close_count == 1
+
+        if disconnect_mode != "asgi_24_start_oserror":  # the body never started
+            assert cleanup_completed.is_set()
+
+    @pytest.mark.asyncio
+    async def test_progress_disconnect_closes_unconsumed_response_iterator(self):
+        """If query_task finishes before progress draining ends, disconnect closes it once."""
+        from lightrag.api.routers.query_routes import QueryRequest, create_query_routes
+
+        query_returned = asyncio.Event()
+
+        class _ClosableStream:
+            def __init__(self, chunks=None):
+                self._chunks = list(chunks or [])
+                self.next_calls = 0
+                self.close_count = 0
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                self.next_calls += 1
+                if not self._chunks:
+                    raise StopAsyncIteration
+                return self._chunks.pop(0)
+
+            async def aclose(self):
+                await asyncio.sleep(0)
+                self.close_count += 1
+                if self.close_count > 1:
+                    raise RuntimeError("stream closed more than once")
+
+        unconsumed_stream = _ClosableStream(["should-not-be-read"])
+
+        class _FastRag:
+            def __init__(self, stream):
+                self._stream = stream
+
+            async def aquery_llm(self, *args, **kwargs):
+                if kwargs.get("progress_callback"):
+                    await kwargs["progress_callback"]("extracting_keywords")
+                query_returned.set()
+                return {
+                    "data": {"references": []},
+                    "llm_response": {
+                        "is_streaming": True,
+                        "response_iterator": self._stream,
+                    },
+                }
+
+        router = create_query_routes(_FastRag(unconsumed_stream))
+        endpoint = next(
+            route.endpoint for route in router.routes if route.path == "/query/stream"
+        )
+        response = await endpoint(
+            QueryRequest(query="test", mode="mix", include_progress=True)
+        )
+        iterator = response.body_iterator
+        first_line = json.loads(await anext(iterator))
+        assert first_line == {"progress": "extracting_keywords"}
+        # Ensure background query_task has already resolved before client disconnects.
+        await query_returned.wait()
+        await asyncio.sleep(0)
+
+        await iterator.aclose()
+        assert unconsumed_stream.next_calls == 0
+        assert unconsumed_stream.close_count == 1

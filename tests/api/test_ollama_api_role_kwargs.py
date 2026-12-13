@@ -1,5 +1,6 @@
 """Offline regression tests for the Ollama-compatible routes' query role."""
 
+import asyncio
 import importlib
 import json
 import sys
@@ -46,7 +47,7 @@ class _FakeRag:
         return "aquery"
 
 
-def _make_client(monkeypatch) -> tuple[TestClient, _FakeRag]:
+def _make_ollama_app(monkeypatch):
     monkeypatch.setattr(sys, "argv", [sys.argv[0]])
     for module_name in [
         "lightrag.api.config",
@@ -60,11 +61,15 @@ def _make_client(monkeypatch) -> tuple[TestClient, _FakeRag]:
     monkeypatch.setattr(
         ollama_api_module, "aestimate_tokens", AsyncMock(return_value=1)
     )
-    OllamaAPI = ollama_api_module.OllamaAPI
     rag = _FakeRag()
-    api = OllamaAPI(rag, top_k=20, api_key=None)
+    api = ollama_api_module.OllamaAPI(rag, top_k=20, api_key=None)
     app = FastAPI()
     app.include_router(api.router, prefix="/api")
+    return app, api.router, rag
+
+
+def _make_client(monkeypatch) -> tuple[TestClient, _FakeRag]:
+    app, _router, rag = _make_ollama_app(monkeypatch)
     return TestClient(app), rag
 
 
@@ -163,3 +168,273 @@ def test_ollama_done_reason(
     else:
         texts = [row["message"]["content"] for row in rows]
     assert texts == (["Steps one and", ""] if stream else ["Steps one and"])
+
+
+# /api/chat's bypass and RAG branches share one stream generator once they have
+# the upstream, so chat-rag stands for both; generate covers role_llm_funcs.
+_OLLAMA_STREAM_CASES = [
+    pytest.param(
+        "/api/generate",
+        {"model": "lightrag:latest", "prompt": "List steps", "stream": True},
+        False,
+        id="generate",
+    ),
+    pytest.param(
+        "/api/chat",
+        {
+            "model": "lightrag:latest",
+            "stream": True,
+            "messages": [{"role": "user", "content": "What does LightRAG index?"}],
+        },
+        True,
+        id="chat-rag",
+    ),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path, payload, uses_aquery", _OLLAMA_STREAM_CASES)
+@pytest.mark.parametrize(
+    "disconnect_mode",
+    [
+        "aclose",
+        "asgi_23_backpressure",
+        "asgi_23_upstream_wait",
+        "asgi_24_body_oserror",
+        "normal_complete",
+    ],
+)
+async def test_ollama_stream_disconnect_closes_upstream_stream(
+    monkeypatch, path, payload, uses_aquery, disconnect_mode
+):
+    """Ollama streaming endpoints must close the upstream iterator once across modes."""
+    from starlette.requests import ClientDisconnect
+
+    app, router, rag = _make_ollama_app(monkeypatch)
+    # Set only once the upstream's async finally ran to its end, so a
+    # cleanup aborted by a re-delivered cancellation stays visible.
+    cleanup_completed = asyncio.Event()
+    waiting_for_next = asyncio.Event()
+    close_count = 0
+
+    class _SingleCloseStream:
+        def __init__(self, gen):
+            self._gen = gen
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            return await self._gen.__anext__()
+
+        async def aclose(self):
+            nonlocal close_count
+            close_count += 1
+            if close_count > 1:
+                raise RuntimeError("upstream stream closed more than once")
+            await self._gen.aclose()
+
+    async def _upstream():
+        try:
+            yield "partial "
+            if disconnect_mode == "asgi_23_upstream_wait":
+                waiting_for_next.set()
+                await asyncio.Event().wait()
+            yield "more"
+        finally:
+            await asyncio.sleep(0)
+            cleanup_completed.set()
+
+    async def _stream_call(*_args, **_kwargs):
+        return _SingleCloseStream(_upstream())
+
+    if uses_aquery:
+        rag.aquery = _stream_call
+    else:
+        rag.role_llm_funcs["query"] = _stream_call
+
+    if disconnect_mode == "aclose":
+        route = next(
+            r
+            for r in router.routes
+            if getattr(r, "path", None) == path.removeprefix("/api")
+        )
+        raw_body = json.dumps(payload).encode()
+
+        class _FakeRequest:
+            headers = {"content-type": "application/json"}
+
+            async def body(self):
+                return raw_body
+
+            async def json(self):
+                return payload
+
+        response = await route.endpoint(_FakeRequest())
+        first_chunk = json.loads(await anext(response.body_iterator))
+        assert first_chunk["done"] is False
+        await response.body_iterator.aclose()
+        # The producer task is torn down by aclose(), not left to the GC.
+        assert [t for t in asyncio.all_tasks() if not t.done()] == [
+            asyncio.current_task()
+        ]
+    else:
+        raw_body = json.dumps(payload).encode()
+        disconnected = asyncio.Event()
+        received: list[bytes] = []
+        body_sent = False
+        is_asgi_24 = disconnect_mode in ("asgi_24_body_oserror", "normal_complete")
+
+        async def receive():
+            nonlocal body_sent
+            if not body_sent:
+                body_sent = True
+                return {"type": "http.request", "body": raw_body, "more_body": False}
+            if disconnect_mode == "asgi_23_upstream_wait":
+                await waiting_for_next.wait()
+                return {"type": "http.disconnect"}
+            await disconnected.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if message["type"] == "http.response.body" and message.get("body"):
+                received.append(message["body"])
+                if len(received) == 1:
+                    if disconnect_mode == "asgi_24_body_oserror":
+                        raise OSError("client disconnected")
+                    if disconnect_mode == "asgi_23_backpressure":
+                        disconnected.set()
+                        await asyncio.Event().wait()
+
+        scope = {
+            "type": "http",
+            "asgi": {
+                "version": "3.0",
+                "spec_version": "2.4" if is_asgi_24 else "2.3",
+            },
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode(),
+            "query_string": b"",
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(raw_body)).encode()),
+            ],
+            "client": ("127.0.0.1", 12345),
+            "server": ("testserver", 80),
+        }
+        if disconnect_mode == "asgi_24_body_oserror":
+            with pytest.raises(ClientDisconnect):
+                await app(scope, receive, send)
+        else:
+            await app(scope, receive, send)
+        assert json.loads(received[0])["done"] is False
+        if disconnect_mode == "normal_complete":
+            assert json.loads(received[-1])["done"] is True
+
+    assert cleanup_completed.is_set()
+    assert close_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path, payload, uses_aquery", _OLLAMA_STREAM_CASES)
+@pytest.mark.parametrize(
+    "origin", ["external_mid_stream", "external_during_close", "upstream"]
+)
+async def test_ollama_stream_cancellation_semantics_and_cleanup(
+    monkeypatch, path, payload, uses_aquery, origin
+):
+    """External cancellation propagates; upstream CancelledError keeps error frames.
+
+    external_mid_stream cancels the consumer while the upstream waits for its
+    next chunk; external_during_close cancels it while the producer is still
+    closing an upstream that already hit EOF. Both must re-raise and let the
+    upstream's async cleanup finish. upstream raises CancelledError from the
+    upstream itself, which keeps the error + done=True frames.
+    """
+    app, router, rag = _make_ollama_app(monkeypatch)
+    route = next(
+        r
+        for r in router.routes
+        if getattr(r, "path", None) == path.removeprefix("/api")
+    )
+    raw_body = json.dumps(payload).encode()
+
+    class _FakeRequest:
+        headers = {"content-type": "application/json"}
+
+        async def body(self):
+            return raw_body
+
+        async def json(self):
+            return payload
+
+    blocked = asyncio.Event()
+    release = asyncio.Event()
+    cleanup_done = asyncio.Event()
+
+    class _Stream:
+        def __init__(self):
+            self._step = 0
+            self.close_count = 0
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            self._step += 1
+            if self._step == 1:
+                return "partial "
+            if origin == "upstream":
+                raise asyncio.CancelledError("upstream cancelled")
+            if origin == "external_mid_stream":
+                blocked.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    await asyncio.sleep(0)
+                    cleanup_done.set()
+            raise StopAsyncIteration
+
+        async def aclose(self):
+            self.close_count += 1
+            if origin == "external_during_close":
+                blocked.set()
+                await release.wait()
+            if origin != "external_mid_stream":
+                cleanup_done.set()
+
+    upstream = _Stream()
+
+    async def _stream_call(*_args, **_kwargs):
+        return upstream
+
+    if uses_aquery:
+        rag.aquery = _stream_call
+    else:
+        rag.role_llm_funcs["query"] = _stream_call
+
+    response = await route.endpoint(_FakeRequest())
+    emitted = []
+
+    async def _consume():
+        async for line in response.body_iterator:
+            emitted.append(json.loads(line))
+
+    if origin == "upstream":
+        await _consume()
+        assert [row["done"] for row in emitted] == [False, False, True]
+        assert "Stream was cancelled by server" in emitted[1]["error"]
+    else:
+        task = asyncio.create_task(_consume())
+        await blocked.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert [row["done"] for row in emitted] == [False]
+    assert cleanup_done.is_set()
+    assert upstream.close_count == 1
