@@ -203,6 +203,11 @@ class NumberingResolver:
     #: they rendered as plain decimal before they had converters, and only a
     #: shadowed format counts as a number leading a compound label, so
     #: without one 01.b would read as its parent's 01. instead of as 1.2.
+    #: One accepted difference: where the homophone veto rejects the decimal
+    #: reading (spaCy tags 2.2.1 基础设施层), ``_shadow_text`` keeps Word's
+    #: label, and unlike a Hangul one 02.02.01 / ２.２.１ still reads as
+    #: numbering. An automatic label is real numbering, so this only removes
+    #: a level gap the decimal reading leaves.
     SHADOW_DECIMAL_FORMATS = frozenset(
         {
             "koreanCounting",
