@@ -122,8 +122,24 @@ async def test_spellings_cut_to_one_key_still_share_it(parse):
             "남녀고용평등과 일·가정 양립 지원에 관한 법률",
         ),
         (['"삼성"전자', "삼성전자", "“삼성”전자"], "삼성전자"),
+        (["《三体》", "《三体》”", "“《三体》"], "三体"),
+        # The outer quote pass runs behind the Hangul rule: in front of it, it
+        # would take the first spelling's pair and split these two.
+        (['".삼"‘', '".삼'], '".삼'),
+        # A pair around nothing, or around what the numeric filters reject,
+        # stays: the empty-name check has already run.
+        (["'\"\"'", '“""'], '""'),
+        (["'\"12\"'", '“"12"'], '"12"'),
     ],
-    ids=["quotes", "middle_dots", "hangul_quotes"],
+    ids=[
+        "quotes",
+        "middle_dots",
+        "hangul_quotes",
+        "exposed_outer_quotes",
+        "outer_quotes_after_hangul_rule",
+        "outer_quotes_around_nothing",
+        "outer_quotes_around_filtered_number",
+    ],
 )
 async def test_a_name_within_the_cap_still_gets_the_final_passes(
     parse, spellings, name
