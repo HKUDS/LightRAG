@@ -9,7 +9,8 @@ load-bearing rather than cosmetic:
 
 * **Malformed results are rejected, never coerced.** A result whose ``index`` or
   ``relevance_score`` cannot be trusted must be reported as an error rather than
-  normalized; silently accepting it would surface as a wrong ranking. Callers
+  normalized (a NumPy integer index is not malformed: it is an integer, and is
+  returned as a plain ``int``); silently accepting it would surface as a wrong ranking. Callers
   drop the rejected result, which means the chunk it pointed at is absent from
   the reranked output; a wholesale rejection is what makes
   ``apply_rerank_if_enabled`` fall back to the original chunk list. The ``bool``
@@ -50,6 +51,10 @@ class TestAccepted:
             ({"index": 2, "relevance_score": 3}, 4, 3.0),
             # The highest valid index is ``max_index - 1``.
             ({"index": 3, "relevance_score": 0.1}, 4, 0.1),
+            # NumPy integers (e.g. from np.argsort in a custom
+            # rerank_model_func) are not int subclasses but are integers;
+            # they are accepted and normalized to a plain int.
+            ({"index": np.int64(1), "relevance_score": np.float32(0.5)}, 2, 0.5),
         ],
     )
     def test_valid_result_is_normalized(self, result, max_index, expected_score):
@@ -59,17 +64,9 @@ class TestAccepted:
             "index": result["index"],
             "relevance_score": expected_score,
         }
-        assert isinstance(normalized["relevance_score"], float)
-
-    @pytest.mark.parametrize("index_type", [np.int64, np.int32, np.uint8])
-    def test_numpy_integer_index_is_accepted_as_int(self, index_type):
-        # A custom rerank_model_func commonly takes its indices from np.argsort,
-        # and NumPy integers are not int subclasses.
-        result = {"index": index_type(1), "relevance_score": np.float32(0.5)}
-        normalized, error = normalize_rerank_result(result, 2)
-        assert error is None
-        assert normalized == {"index": 1, "relevance_score": 0.5}
+        # Equality alone would let a NumPy scalar leak through unconverted.
         assert type(normalized["index"]) is int
+        assert isinstance(normalized["relevance_score"], float)
 
 
 class TestResultShape:
