@@ -49,7 +49,6 @@ import errno
 import hashlib
 import http.client
 import os
-import re
 import selectors
 import socket
 import string
@@ -61,7 +60,7 @@ import urllib.request
 from collections.abc import Callable
 from contextlib import contextmanager
 from ipaddress import ip_address, ip_network
-from math import ceil, isfinite
+from math import ceil, isinf
 from pathlib import Path
 from shutil import rmtree
 from typing import TYPE_CHECKING, Any
@@ -157,12 +156,10 @@ def _looks_like_svg(raw: bytes) -> bool:
     return b"<svg" in head[:2048].lower()
 
 
-# CSS length units resolved by CairoSVG's ``node_format`` on a root ``<svg>``
-# (96 px/in, default 12pt = 16px font_size). Matching CairoSVG's case-sensitive
-# unit table prevents a unit LightRAG resolves (e.g. ``q`` or ``PX``) from
-# masking a larger ``viewBox`` that CairoSVG falls back to when size() is 0.
+# Length units CairoSVG resolves on a root ``<svg>``, in pixels (96 px/in; the
+# font-relative ones against its default 12pt = 16px font). Case-sensitive, as
+# CairoSVG matches them: it reads ``100PX`` as unresolvable, not as 100 px.
 _SVG_UNIT_TO_PX = {
-    "": 1.0,
     "px": 1.0,
     "pt": 96.0 / 72.0,
     "pc": 16.0,
@@ -173,126 +170,67 @@ _SVG_UNIT_TO_PX = {
     "ex": 8.0,
     "ch": 8.0,
 }
-# ``123``, ``1.5``, ``1.``, ``.5``, or scientific notation (``1e7``, ``1.e7``,
-# ``1.5E-2``), with an optional leading ``+`` and optional unit. Written with
-# possessive quantifiers (no ambiguous adjacent digit runs) so long
-# non-matching attribute values fail in linear time.
-_SVG_LENGTH_RE = re.compile(
-    r"^(\+?+(?:[0-9]++(?:\.[0-9]*+)?+|\.[0-9]++)(?:[eE][+-]?+[0-9]++)?+)\s*+([a-zA-Z%]*+)$"
-)
-_SVG_VIEWBOX_FALLBACK = object()
 
 
 def _svg_length_px(value: str) -> float | None:
-    """Parse a CairoSVG-supported CSS/SVG length to pixels, or ``None`` for
-    percentage/unsupported units, non-finite values, or unparseable text."""
-    match = _SVG_LENGTH_RE.match(value.strip())
-    if not match:
-        return None
-    factor = _SVG_UNIT_TO_PX.get(match.group(2))
-    if factor is None:
-        return None
-    px = float(match.group(1)) * factor
-    return px if isfinite(px) else None
-
-
-def _parse_svg_axis(value: str | None) -> float | None | object:
-    """Resolve one root ``<svg>`` dimension attribute.
-
-    Returns positive finite pixels for a supported unit, ``_SVG_VIEWBOX_FALLBACK``
-    when the axis is absent or a finite percentage (which CairoSVG resolves to 0
-    on a root ``<svg>`` and replaces with ``viewBox``), or ``None`` to reject
-    unrecognized/ambiguous syntax rather than masking it with a smaller
-    ``viewBox``.
+    """Parse a root ``<svg>`` length to pixels the way CairoSVG does: a plain
+    number (anything ``float()`` accepts, so possibly negative or non-finite:
+    the caller checks), else the first space- or comma-separated token when it
+    is a number directly followed by a unit CairoSVG knows. ``None`` for
+    everything else (``%``, ``auto``, another unit, a space before the unit,
+    empty text) and for zero: CairoSVG takes such an axis from the ``viewBox``.
     """
-    if value is None:
-        return _SVG_VIEWBOX_FALLBACK
-    cleaned = value.strip()
-    if not cleaned:
-        return _SVG_VIEWBOX_FALLBACK
-    match = _SVG_LENGTH_RE.match(cleaned)
-    if not match:
-        return None
-    unit = match.group(2)
-    if unit == "%":
-        return _SVG_VIEWBOX_FALLBACK if isfinite(float(match.group(1))) else None
-    factor = _SVG_UNIT_TO_PX.get(unit)
+    try:
+        return float(value) or None
+    except ValueError:
+        pass
+    tokens = value.replace(",", " ").split(None, 1)
+    token = tokens[0] if tokens else ""
+    factor = _SVG_UNIT_TO_PX.get(token[-2:])
     if factor is None:
         return None
-    px = float(match.group(1)) * factor
-    return px if isfinite(px) and px > 0 else None
-
-
-def _svg_root_dimension_attrs(root: Any) -> tuple[str | None, str | None]:
-    """Effective ``width`` and ``height`` strings on a root ``<svg>``, applying
-    inline ``style`` overrides in the same precedence order as CairoSVG."""
-    attrs: dict[str, str | None] = {
-        "width": root.get("width"),
-        "height": root.get("height"),
-    }
-    style_attr = root.get("style")
-    if not style_attr:
-        return attrs["width"], attrs["height"]
     try:
-        import tinycss2
-    except ImportError:
-        low = style_attr.lower()
-        if "width" in low or "height" in low:
-            return "invalid", "invalid"
-        return attrs["width"], attrs["height"]
-    normal: list[tuple[str, str]] = []
-    important: list[tuple[str, str]] = []
-    for decl in tinycss2.parse_declaration_list(style_attr):
-        if decl.type != "declaration" or decl.name.startswith("-"):
-            continue
-        if decl.lower_name not in ("width", "height"):
-            continue
-        value = tinycss2.serialize(decl.value).strip()
-        (important if decl.important else normal).append((decl.lower_name, value))
-    for group in (normal, important):
-        for name, value in group:
-            attrs[name] = None if value == "inherit" else value
-    return attrs["width"], attrs["height"]
+        return float(token[:-2]) * factor or None
+    except ValueError:
+        return None
 
 
 def _svg_pixel_dimensions(raw: bytes) -> tuple[int, int] | None:
     """Best-effort render dimensions (px) for an SVG, from ``width``/``height``
-    (including inline ``style`` overrides) or, for missing/``%`` axes, the
-    ``viewBox``. Returns ``None`` when the root is not an ``<svg>``,
-    dimensions are missing/unresolvable/non-finite, or the XML does not parse
-    (parsed with defusedxml, which also blocks XML entity-expansion bombs)."""
+    and, for each axis they do not resolve, the ``viewBox``. Returns ``None``
+    when the root is not an ``<svg>``, a dimension is missing, non-finite or
+    not positive, or the XML does not parse (parsed with defusedxml, which also
+    blocks XML entity-expansion bombs).
+
+    An estimate of CairoSVG's canvas, not a guarantee: see "Accepted limits" in
+    docs/design/SvgRasterizationBudget.md for what it does not read."""
     try:
         from defusedxml.ElementTree import fromstring
 
         root = fromstring(raw)
     except Exception as exc:  # noqa: BLE001 - malformed / hostile XML
-        logger.debug("[native_md] SVG XML parse failed: %s", exc)
+        logger.warning("[native_md] SVG XML parse failed: %s", exc)
         return None
     if root.tag.rsplit("}", 1)[-1].lower() != "svg":
         return None
-    raw_width, raw_height = _svg_root_dimension_attrs(root)
-    width = _parse_svg_axis(raw_width)
-    height = _parse_svg_axis(raw_height)
+    width = _svg_length_px(root.get("width") or "")
+    height = _svg_length_px(root.get("height") or "")
     if width is None or height is None:
-        return None
-    if width is _SVG_VIEWBOX_FALLBACK or height is _SVG_VIEWBOX_FALLBACK:
         view_box = (root.get("viewBox") or "").replace(",", " ").split()
         if len(view_box) != 4:
             return None
         try:
-            vb_nums = [float(part) for part in view_box]
+            box_width, box_height = float(view_box[2]), float(view_box[3])
         except ValueError:
             return None
-        if not all(isfinite(v) for v in vb_nums):
-            return None
-        # Fill only absent / percentage axes so a resolved width/height is
-        # never masked by a smaller viewBox (matching CairoSVG's node_format).
-        if width is _SVG_VIEWBOX_FALLBACK:
-            width = vb_nums[2]
-        if height is _SVG_VIEWBOX_FALLBACK:
-            height = vb_nums[3]
-    assert isinstance(width, float) and isinstance(height, float)
-    if not (isfinite(width) and isfinite(height)) or width <= 0 or height <= 0:
+        # Per axis, as CairoSVG does: a resolved width keeps its value when
+        # only the height comes from the viewBox.
+        if width is None:
+            width = box_width
+        if height is None:
+            height = box_height
+    # ``not (x > 0)`` also rejects NaN; infinity would overflow ``ceil``.
+    if not (width > 0 and height > 0) or isinf(width) or isinf(height):
         return None
     return ceil(width), ceil(height)
 

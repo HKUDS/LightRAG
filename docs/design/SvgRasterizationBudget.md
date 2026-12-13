@@ -110,6 +110,22 @@ device so a library that prints cannot corrupt a response.
   bytecodes. CairoSVG walks the tree in Python and calls cairo for drawing, so
   a single drawing call (a huge blur, say) runs to its end, bounded by the
   canvas check, `RLIMIT_CPU` and the wall clock.
+- **The canvas check is an estimate.** `_svg_pixel_dimensions` reads the
+  root's `width`, `height` and `viewBox` attributes the way CairoSVG resolves
+  them (a number, or a number with one of its units; anything else, such as
+  `%`, `auto` or `100PX`, comes from the `viewBox`, per axis). It does not
+  read CSS: a root `style="width:..."` or a `<style>` rule that matches the
+  root overrides the attributes in CairoSVG, and CairoSVG also reads a few
+  malformed lengths (`100px-1`) that the check takes from the `viewBox`. Such
+  an SVG passes the check with a canvas larger than the one checked, and is
+  then bounded like any other render: by the child's address-space limit
+  (a surface that does not fit is not allocated), the CPU limits and the PNG
+  size limit.
+  Parsing CSS in the parent to close this was rejected: only CairoSVG's own
+  cascade gives the answer, and the limits above already hold without it.
+  What the check must never do is skip an image CairoSVG renders within the
+  budget, or raise: an unresolvable length falls back to the `viewBox`
+  instead of rejecting the image, and a non-finite size is a skipped image.
 - **The startup probe renders in-process.** `check_svg_rasterizer()` renders
   a fixed one-pixel SVG to find a missing libcairo. It takes no input.
 - **The raw-image cache is unaffected.** `.native_raw/` stores the PNG of a
