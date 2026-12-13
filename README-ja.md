@@ -624,6 +624,10 @@ LightRAG は、農業、コンピュータサイエンス、法律、混合ド�
 
 default モードのキャッシュ（抽出・要約・マルチモーダル解析・スマート見出し判定）を KV ストレージバックエンド間で移行し、workspace の分離を保ちます。
 
+**`migrate_mongo_doc_filter.py`** — `lightrag-migrate-mongo-doc-filter [--recreate]` — [README_MIGRATE_MONGO_DOC_FILTER.md](./lightrag/tools/README_MIGRATE_MONGO_DOC_FILTER.md)
+
+`doc_ids` 対応以前に作成された MongoDB の chunk ベクトルインデックスに `full_doc_id` をフィルタフィールドとして追加し（Atlas が許す場合はインプレースで更新）、再起動なしで `doc_ids` クエリを使えるようにします。
+
 **`kg_integrity_repair.py`** — `python -m lightrag.tools.kg_integrity_repair [--apply]` — [README_KG_INTEGRITY_REPAIR.md](./lightrag/tools/README_KG_INTEGRITY_REPAIR.md)
 
 グラフ全体を監査し、`full_entities` / `full_relations` の復旧アンカーから参照されていない寄与を検出、帰属不能な孤立オブジェクトを報告し、必要に応じてアンカーを補完して削除・再処理から再発見できるようにします。

@@ -29,8 +29,8 @@ What it does, for ONE workspace's chunk index:
 If creating fails after the drop, the index stays dropped and the tool says
 so; the server creates it, with the filter field, at its next start.
 
-It never changes documents or vectors, and never another workspace. Restart
-the server afterwards: it reads the index definition at startup.
+It never changes documents or vectors, and never another workspace. A running
+server needs no restart: it re-reads the index before refusing doc_ids.
 
 Usage:
     lightrag-migrate-mongo-doc-filter [--workspace NAME] [--recreate [--yes]]
@@ -393,7 +393,7 @@ async def migrate(
     say(
         "Done: Atlas serves full_doc_id as a filter field and a filtered search succeeds."
     )
-    say("Restart the LightRAG server so it accepts doc_ids.")
+    say("A running LightRAG server accepts doc_ids from its next query on.")
     return 0
 
 

@@ -48,8 +48,13 @@ filter field, at startup. A rerun of the tool does not create it.
 It never changes documents or vectors, and never touches another workspace or
 the entity and relation indexes.
 
-**Restart the LightRAG server afterwards**: it reads the index definition at
-startup and keeps refusing `doc_ids` until then.
+A running server needs no restart: before refusing `doc_ids` it re-reads the
+index, so it accepts them from the first query after Atlas serves the field.
+
+`/documents/clear` also adds the field: the collection is empty then, so the
+server rebuilds a chunk index without it, and the tool is not needed. The
+build of an empty index is short (about a second on Atlas Local), and vector
+queries fail until it ends.
 
 ## Usage
 

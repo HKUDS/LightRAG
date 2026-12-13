@@ -354,9 +354,16 @@ class _Embed:
     def __init__(self, model_name="model-a", embedding_dim=8):
         self.model_name = model_name
         self.embedding_dim = embedding_dim
+        self.calls = 0
 
     async def __call__(self, texts, **kwargs):
+        self.calls += 1
         return np.zeros((len(texts), self.embedding_dim), dtype=np.float32)
+
+
+CHUNKS = "test_chunks"
+CHUNKS_INDEX = "vector_knn_index_test_chunks"
+_FILTER_FIELD = {"type": "filter", "path": "full_doc_id"}
 
 
 @pytest.fixture
@@ -552,15 +559,44 @@ async def test_drop_rebuilds_the_search_index_on_a_dimension_change(mongo):
 
 
 @pytest.mark.asyncio
-async def test_drop_without_a_space_change_leaves_the_index_alone(mongo):
-    """The ordinary /documents/clear path must not pay an index rebuild."""
-    storage = await _initialize(_storage(_Embed("bge-m3", 8)), mongo)
+@pytest.mark.parametrize(
+    "namespace, doc_filter, rebuilt",
+    [
+        pytest.param("entities", False, False, id="entity-index"),
+        pytest.param("chunks", True, False, id="chunk-index-with-the-field"),
+        # The collection is empty after the clear, so the rebuild the startup
+        # avoids costs nothing, and doc_ids then needs no migration.
+        pytest.param("chunks", False, True, id="chunk-index-without-the-field"),
+    ],
+)
+async def test_drop_without_a_space_change_leaves_the_index_alone(
+    mongo, namespace, doc_filter, rebuilt
+):
+    """The ordinary /documents/clear path must not pay an index rebuild,
+    except to give an old chunk index the full_doc_id filter field."""
+    name, index = (
+        (COLLECTION, INDEX) if namespace == "entities" else (CHUNKS, CHUNKS_INDEX)
+    )
+    mongo.seed_collection(name, index_dim=8, index=index, doc_filter=doc_filter)
+    storage = await _initialize(
+        _storage(
+            _Embed("bge-m3", 8),
+            namespace=namespace,
+            meta_fields={"full_doc_id", "content"} if namespace == "chunks" else None,
+        ),
+        mongo,
+    )
 
     with patch.object(ClientManager, "get_client", return_value=mongo.db()):
         assert (await storage.drop())["status"] == "success"
 
-    assert mongo.dropped_indexes == []
-    assert mongo.index_dim() == 8
+    assert mongo.dropped_indexes == ([index] if rebuilt else [])
+    fields = mongo.search_indexes[index]["latestDefinition"]["fields"]
+    assert fields[0]["numDimensions"] == 8
+    assert (_FILTER_FIELD in fields) is (namespace == "chunks")
+    if namespace == "chunks":
+        await storage.query("q", top_k=2, query_embedding=[0.1] * 8, doc_ids=["d"])
+        assert "filter" in mongo.pipelines[-1][0]["$vectorSearch"]
 
 
 # ---------------------------------------------------------------------------
@@ -707,10 +743,6 @@ async def test_a_denied_collmod_reports_failure_instead_of_raising(mongo):
 # doc_ids: full_doc_id as a filter field of the chunk index
 # ---------------------------------------------------------------------------
 
-CHUNKS = "test_chunks"
-CHUNKS_INDEX = "vector_knn_index_test_chunks"
-_FILTER_FIELD = {"type": "filter", "path": "full_doc_id"}
-
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -731,6 +763,8 @@ _FILTER_FIELD = {"type": "filter", "path": "full_doc_id"}
         # Another worker's first build: nothing older is served, so the
         # definition counts, and the worker accepts once it is built.
         pytest.param("first-build", "BUILDING", None, id="first-build"),
+        # Gone while the server runs: the tool would say "nothing to do".
+        pytest.param(False, "READY", "restart the server", id="index-gone"),
     ],
 )
 async def test_the_chunk_index_filter_field(mongo, seeded_filter, status, refusal):
@@ -738,7 +772,9 @@ async def test_the_chunk_index_filter_field(mongo, seeded_filter, status, refusa
     rebuilt at startup (a rebuild stops every query on the collection), and
     doc_ids is refused on it while unfiltered queries keep working. Only a
     definition Atlas SERVES counts: one still building or whose build failed
-    is refused too."""
+    is refused too. The refusal re-reads the index, so once Atlas serves the
+    field the next query is accepted without a restart; an accepted query
+    reads nothing."""
     if seeded_filter is not None:
         mongo.seed_collection(
             CHUNKS,
@@ -767,9 +803,11 @@ async def test_the_chunk_index_filter_field(mongo, seeded_filter, status, refusa
     assert (mongo.updated_indexes, mongo.dropped_indexes) == ([], [])
     assert mongo.created_indexes == ([CHUNKS_INDEX] if seeded_filter is None else [])
     vector = [0.1] * 8
+    # The route preflight passes: whether the index can filter is query()'s.
+    assert storage.doc_filter_unavailable() is None
     if refusal is None:
-        assert storage.doc_filter_unavailable() is None
         mongo.search_indexes[CHUNKS_INDEX]["status"] = "READY"
+        listings = mongo._listings
         # The fake fails a filter the served definition lacks, as Atlas does.
         await storage.query(
             "q", top_k=2, query_embedding=vector, doc_ids=["doc-b", "doc-a", "doc-a"]
@@ -781,10 +819,23 @@ async def test_the_chunk_index_filter_field(mongo, seeded_filter, status, refusa
             await storage.query("q", top_k=2, query_embedding=vector, doc_ids=[]) == []
         )
         assert len(mongo.pipelines) == 1
+        assert mongo._listings == listings
     else:
-        assert refusal in storage.doc_filter_unavailable()
+        if refusal == "restart the server":
+            mongo.vanish_at_listing = mongo._listings + 1
         with pytest.raises(QueryDocFilterError, match=refusal):
-            await storage.query("q", top_k=2, query_embedding=vector, doc_ids=["doc-a"])
-        assert mongo.pipelines == []
+            await storage.query("q", top_k=2, doc_ids=["doc-a"])
+        assert (mongo.pipelines, storage.embedding_func.calls) == ([], 0)
+        if CHUNKS_INDEX not in mongo.search_indexes:
+            return
         await storage.query("q", top_k=2, query_embedding=vector)
         assert "filter" not in mongo.pipelines[-1][0]["$vectorSearch"]
+        # The migration lands while the server runs: Atlas now serves the field.
+        index = mongo.search_indexes[CHUNKS_INDEX]
+        index.pop("statusDetail", None)
+        index.update(status="READY", queryable=True)
+        if _FILTER_FIELD not in index["latestDefinition"]["fields"]:
+            index["latestDefinition"]["fields"].append(_FILTER_FIELD)
+        await storage.query("q", top_k=2, query_embedding=vector, doc_ids=["doc-a"])
+        stage = mongo.pipelines[-1][0]["$vectorSearch"]
+        assert stage["filter"] == {"full_doc_id": {"$in": ["doc-a"]}}

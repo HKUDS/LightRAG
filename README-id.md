@@ -624,6 +624,10 @@ Menghapus entri cache LLM yang chunk pemiliknya sudah tidak ada dan tidak lagi d
 
 Memigrasikan cache mode default (extraction, summary, analisis multimodal, smart-heading) antar-KV storage backend dengan tetap mempertahankan isolasi workspace.
 
+**`migrate_mongo_doc_filter.py`** — `lightrag-migrate-mongo-doc-filter [--recreate]` — [README_MIGRATE_MONGO_DOC_FILTER.md](./lightrag/tools/README_MIGRATE_MONGO_DOC_FILTER.md)
+
+Menambahkan `full_doc_id` sebagai filter field ke indeks vektor chunk MongoDB yang dibuat sebelum dukungan `doc_ids` (diperbarui di tempat bila Atlas mengizinkan), sehingga kueri `doc_ids` berfungsi tanpa restart.
+
 **`kg_integrity_repair.py`** — `python -m lightrag.tools.kg_integrity_repair [--apply]` — [README_KG_INTEGRITY_REPAIR.md](./lightrag/tools/README_KG_INTEGRITY_REPAIR.md)
 
 Mengaudit seluruh graph untuk kontribusi yang hilang dari recovery anchor `full_entities` / `full_relations`, melaporkan orphan yang tidak dapat dipulihkan, dan secara opsional memperbaiki anchor agar delete/retry dapat menemukannya kembali.

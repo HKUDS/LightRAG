@@ -371,7 +371,7 @@ served from another selection's cache entry.
 | `PGVectorStorage` | `full_doc_id` filter, served by a `(workspace, full_doc_id)` index created at startup ([details](design/PgVectorFilteredSearch.md#filtering-chunks-by-document-doc_ids)) |
 | `QdrantVectorDBStorage` | `full_doc_id` filter, served by a keyword payload index created at startup |
 | `MilvusVectorDBStorage` | `full_doc_id` filter, served by the existing INVERTED index |
-| `MongoVectorDBStorage` | `full_doc_id` filter field of the Atlas Vector Search index. A new chunk index declares it. An index created before that is left alone and `doc_ids` is refused on it, while unfiltered queries keep working, until [`lightrag-migrate-mongo-doc-filter`](../lightrag/tools/README_MIGRATE_MONGO_DOC_FILTER.md) adds the field and the server is restarted |
+| `MongoVectorDBStorage` | `full_doc_id` filter field of the Atlas Vector Search index. A new chunk index declares it. An index created before that is left alone and `doc_ids` is refused on it, while unfiltered queries keep working, until [`lightrag-migrate-mongo-doc-filter`](../lightrag/tools/README_MIGRATE_MONGO_DOC_FILTER.md) adds the field (no restart needed) or `/documents/clear` rebuilds the emptied index with it |
 | `OpenSearchVectorDBStorage` | `terms` filter inside the k-NN search, on `full_doc_id` (mapped `keyword` in new indexes, and in older ones that had not mapped it yet) or on `full_doc_id.keyword` (older indexes whose rows mapped it dynamically). Refused when the field is mapped any other way, when the selection exceeds the index's `index.max_terms_count`, or for an id longer than the path's `ignore_above` (256 characters on `.keyword`) |
 
 A custom vector storage refuses `doc_ids` until it opts in: override

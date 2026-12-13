@@ -51,6 +51,7 @@ from ..constants import (
     DEFAULT_QUERY_PRIORITY,
 )
 from ..exceptions import (
+    QueryDocFilterError,
     SourceConflictRepairCASError,
     StorageCapabilityError,
     StorageControlPlaneError,
@@ -4545,6 +4546,7 @@ class MongoVectorDBStorage(BaseVectorStorage):
         # rebuild goes through; False until then.
         self._doc_filter_indexed = False
         self._doc_filter_pending = False
+        self._doc_filter_index_missing = False
 
     async def initialize(self):
         """Attach to the vector collection, refusing a foreign embedding space.
@@ -4785,8 +4787,11 @@ class MongoVectorDBStorage(BaseVectorStorage):
         A new chunk index declares ``full_doc_id`` as a filter field. An
         existing one that lacks it is left alone, never updated or rebuilt
         here: rebuilding stops every query on the collection until the build
-        ends. ``doc_filter_unavailable`` then refuses ``doc_ids`` and names
-        ``lightrag-migrate-mongo-doc-filter``.
+        ends. ``query()`` then refuses ``doc_ids`` and names
+        ``lightrag-migrate-mongo-doc-filter``, re-reading the index first, so
+        a migration takes effect without a restart. ``drop()`` is the
+        exception: the collection is empty then, so it rebuilds the index with
+        the field (see ``_reprovision_vector_space``).
         """
         doc_filter = "full_doc_id" in self.meta_fields
         try:
@@ -4826,14 +4831,7 @@ class MongoVectorDBStorage(BaseVectorStorage):
                     stored_dim=existing_dim,
                 )
 
-                self._doc_filter_indexed = doc_filter and serves_doc_filter(index)
-                # Declared but not served yet: an update still building, or
-                # one that FAILED while the old version keeps serving.
-                self._doc_filter_pending = (
-                    doc_filter
-                    and not self._doc_filter_indexed
-                    and declares_doc_filter(definition)
-                )
+                self._set_doc_filter_flags(index)
                 rebuilding = index.get("status") == "FAILED" and not index.get(
                     "queryable", True
                 )
@@ -4841,7 +4839,7 @@ class MongoVectorDBStorage(BaseVectorStorage):
                 if doc_filter and not self._doc_filter_indexed and not rebuilding:
                     logger.warning(
                         f"[{self.workspace}] vector index {self._index_name}: "
-                        f"{self.doc_filter_unavailable()}"
+                        f"{self._doc_filter_refusal()}"
                     )
 
                 # Self-heal a FAILED index, but ONLY when it is actually
@@ -4939,23 +4937,58 @@ class MongoVectorDBStorage(BaseVectorStorage):
                 self._pending_vector_docs[doc_id] = pdoc
 
     def doc_filter_unavailable(self) -> str | None:
-        reason = self._chunk_doc_filter_unavailable()
-        if reason is not None or self._doc_filter_indexed:
-            return reason
+        # Only the namespace rule: whether the index can filter is decided in
+        # query(), which re-reads the index before refusing (see there).
+        return self._chunk_doc_filter_unavailable()
+
+    def _set_doc_filter_flags(self, index: dict | None) -> None:
+        """Set the doc_ids flags from a listed search index (None: absent)."""
+        doc_filter = "full_doc_id" in self.meta_fields
+        definition = (index or {}).get("latestDefinition") or {}
+        self._doc_filter_index_missing = index is None
+        self._doc_filter_indexed = (
+            doc_filter and index is not None and serves_doc_filter(index)
+        )
+        # Declared but not served yet: an update still building, or one that
+        # FAILED while the old version keeps serving.
+        self._doc_filter_pending = (
+            doc_filter
+            and not self._doc_filter_indexed
+            and declares_doc_filter(definition)
+        )
+
+    def _doc_filter_refusal(self) -> str:
+        """Why this index cannot filter by document, as the flags stand."""
+        if self._doc_filter_index_missing:
+            # The tool leaves a missing index to the server's startup, so
+            # naming it here would send the operator round in a loop.
+            return (
+                f"{type(self).__name__} vector index '{self._index_name}' on "
+                f"collection '{self._collection_name}' does not exist (a clear may "
+                f"be rebuilding it); if it stays missing, restart the server, which "
+                f"creates it with full_doc_id as a filter field"
+            )
         if self._doc_filter_pending:
             return (
                 f"{type(self).__name__} vector index '{self._index_name}' declares "
                 f"full_doc_id as a filter field, but Atlas does not serve that "
-                f"definition yet (it was still building, or its build failed, at "
-                f"startup); rerun lightrag-migrate-mongo-doc-filter, then restart "
-                f"the server"
+                f"definition yet (still building, or its build failed); run "
+                f"lightrag-migrate-mongo-doc-filter"
             )
         return (
             f"{type(self).__name__} vector index '{self._index_name}' on "
             f"collection '{self._collection_name}' does not declare full_doc_id "
-            f"as a filter field; run lightrag-migrate-mongo-doc-filter, then "
-            f"restart the server"
+            f"as a filter field; run lightrag-migrate-mongo-doc-filter"
         )
+
+    async def _refresh_doc_filter_flags(self) -> None:
+        """Re-read the search index and reset the doc_ids flags from it."""
+        cursor = await self._data.list_search_indexes(self._index_name)
+        found = None
+        for index in await cursor.to_list(length=None):
+            if index.get("name") == self._index_name:
+                found = index
+        self._set_doc_filter_flags(found)
 
     async def query(
         self,
@@ -4977,6 +5010,14 @@ class MongoVectorDBStorage(BaseVectorStorage):
         allowed = self._doc_filter_ids(doc_ids)
         if allowed == []:
             return []
+        if allowed is not None and not self._doc_filter_indexed:
+            # The flags are set at startup; the migration tool, a finished
+            # build or another worker's drop() may have changed the index
+            # since. Re-read it before refusing (accepted queries pay nothing),
+            # and before the embedding, so a refusal costs none.
+            await self._refresh_doc_filter_flags()
+            if not self._doc_filter_indexed:
+                raise QueryDocFilterError(self._doc_filter_refusal())
         if query_embedding is not None:
             # Convert numpy array to list if needed for MongoDB compatibility
             if hasattr(query_embedding, "tolist"):
@@ -5488,9 +5529,13 @@ class MongoVectorDBStorage(BaseVectorStorage):
         catch that raise, so the drop failed and the operator was left deleting
         the index out of band. Three things have to happen here, in this order:
 
-        1. **Drop the search index when its dimension is wrong.** Only then:
-           the definition records a dimension and nothing else, so a
-           same-dimension MODEL change leaves a perfectly good index, and
+        1. **Drop the search index when its dimension is wrong**, or when a
+           chunk index does not declare ``full_doc_id`` as a filter field.
+           The collection is empty, so the rebuild that startup avoids is
+           short here (about a second on Atlas Local; vector queries fail
+           until it ends, as after a dimension change), and ``doc_ids`` then
+           needs no migration. Only then:
+           a same-dimension MODEL change leaves a perfectly good index, and
            rebuilding it would cost an Atlas index build for nothing.
         2. **Rewrite the validator marker.** The collection is empty, so this
            process's embedding space is now trivially the true one. Skipping it
@@ -5501,11 +5546,22 @@ class MongoVectorDBStorage(BaseVectorStorage):
         """
         index_dim = await self._read_search_index_dimension()
         expected_dim = self.embedding_func.embedding_dim
+        reason = None
         if index_dim is not None and index_dim != expected_dim:
+            reason = (
+                f"it was built for dimension {index_dim} and this instance embeds "
+                f"at {expected_dim}"
+            )
+        elif "full_doc_id" in self.meta_fields:
+            cursor = await self._data.list_search_indexes(self._index_name)
+            for index in await cursor.to_list(length=None):
+                if index.get("name") == self._index_name and not declares_doc_filter(
+                    index.get("latestDefinition")
+                ):
+                    reason = "it does not declare full_doc_id as a filter field"
+        if reason is not None:
             logger.warning(
-                f"[{self.workspace}] Dropping vector index {self._index_name}: it was "
-                f"built for dimension {index_dim} and this instance embeds at "
-                f"{expected_dim}"
+                f"[{self.workspace}] Dropping vector index {self._index_name}: {reason}"
             )
             await self._data.drop_search_index(self._index_name)
             await self._wait_for_search_index_absent(self._index_name)
