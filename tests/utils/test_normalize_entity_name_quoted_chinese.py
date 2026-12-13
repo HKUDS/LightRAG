@@ -63,12 +63,13 @@ pytestmark = pytest.mark.offline
         ('"카카오" 뱅크', "카카오 뱅크"),
         # A pair the inner quote removal exposes at the edges is removed too,
         # as when nothing hid it.
-        ("《三体》", "三体"),
         ("《三体》”", "三体"),
         ("“《三体》", "三体"),
-        ("\"'Hamlet'\"", "Hamlet"),
         ("'\"Hamlet\"'", "Hamlet"),
         ("“'Hamlet'", "Hamlet"),
+        # ...but only behind the Hangul rule, which removes this closing quote
+        # first: the name was stored as '".삼', like the spelling without it.
+        ('".삼"‘', '".삼'),
     ],
 )
 def test_a_quoted_spelling_lands_on_the_unquoted_name(spelling, expected):

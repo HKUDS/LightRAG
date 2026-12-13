@@ -277,11 +277,12 @@ def _finalize_extracted_identifier(
     """Cap an extracted entity identifier, then run the final passes.
 
     ``identifier`` must come from ``normalize_entity_name(...,
-    final_space_pass=False)``. The passes (the second outer quote pass, the
-    second space pass, the interpunct rule and the Hangul quote rule) run after
-    the cap, never before it: each can make a name shorter (the interpunct
-    rule in bytes), so cutting its output can give two spellings different keys where the cut of the
-    previous rules gave them one, which breaks the merge-only rule of
+    final_space_pass=False)``. The passes (the second space pass, the
+    interpunct rule, the Hangul quote rule and, last, the second outer quote
+    pass) run after the cap, never before it: each can make a name shorter
+    (the interpunct rule in bytes), so cutting its output can give two
+    spellings different keys where the cut of the previous rules gave them
+    one, which breaks the merge-only rule of
     :func:`normalize_extracted_info`.
     Running them on the capped key keeps the new key a function of the stored
     one.
@@ -289,9 +290,9 @@ def _finalize_extracted_identifier(
     capped = _truncate_entity_identifier(
         identifier, DEFAULT_ENTITY_NAME_MAX_LENGTH, chunk_key, identifier_role
     )
-    return remove_quotes_next_to_hangul(
-        replace_araea_with_middle_dot(
-            remove_spaces_next_to_chinese(remove_exposed_outer_quotes(capped))
+    return remove_exposed_outer_quotes(
+        remove_quotes_next_to_hangul(
+            replace_araea_with_middle_dot(remove_spaces_next_to_chinese(capped))
         )
     )
 
