@@ -63,3 +63,7 @@ All tools delegate directly to `lightrag_cli.LightRAGClient` and mirror the CLI 
 | `--timeout` | `LIGHTRAG_TIMEOUT` | `120` | Upstream HTTP timeout in seconds |
 | `--allow-write` / `--no-allow-write` | `LIGHTRAG_MCP_ALLOW_WRITE` | `false` | Opt in to write tools (`insert_text`, `upload`) |
 | `--version` | — | — | Print `lightrag-mcp` version and exit |
+
+## Consuming Remote Streamable HTTP MCP Servers
+
+For the complementary client pattern — connecting a LightRAG ingestion pipeline to a remote Streamable HTTP MCP endpoint with strict HTTPS validation and least-privilege tool partitioning — see [Battle Training Streamable HTTP MCP Example](BattleTrainingMCPExample.md) (`examples/lightrag_battle_training_mcp_demo.py`).
