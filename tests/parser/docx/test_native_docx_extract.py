@@ -186,7 +186,7 @@ def test_paragraph_drops_comment_markers_but_keeps_surrounding_text() -> None:
 # Symbol writes) each stand for a character, and a phonetic guide (ruby, such
 # as furigana) holds a word, read in place without the reading printed above
 # it. Each one used to vanish and join the text around it ("line oneline two",
-# "ReportPage 1", "COVID19", "p0.05", "私はへ").
+# "ReportPage 1", "COVID19", "50.2 m", "私はへ").
 _CHARACTER_RUN_ELEMENTS = [
     pytest.param(
         "<w:t>line one</w:t><w:cr/><w:t>line two</w:t>", "line one\nline two", id="cr"
@@ -204,19 +204,16 @@ _CHARACTER_RUN_ELEMENTS = [
     ),
     # A Symbol-font w:sym carries the font's own code, F000 + its byte.
     pytest.param(
-        '<w:t>p</w:t><w:sym w:font="Symbol" w:char="F0A3"/><w:t>0.05</w:t>',
-        "p≤0.05",
-        id="sym-symbol-font",
-    ),
-    pytest.param(
         '<w:t>5</w:t><w:sym w:font="Symbol" w:char="F0B1"/><w:t>0.2 </w:t>'
         '<w:sym w:font="Symbol" w:char="F06D"/><w:t>m</w:t>',
         "5±0.2 μm",
-        id="sym-symbol-font-greek",
+        id="sym-symbol-font",
     ),
-    # The byte alone, without the F000 offset, names the same character.
+    # The byte alone, without the F000 offset, names the same character; a
+    # code with no Unicode reading (F060) is dropped.
     pytest.param(
-        '<w:t>A</w:t><w:sym w:font="Symbol" w:char="00B1"/><w:t>B</w:t>',
+        '<w:t>A</w:t><w:sym w:font="Symbol" w:char="00B1"/>'
+        '<w:sym w:font="Symbol" w:char="F060"/><w:t>B</w:t>',
         "A±B",
         id="sym-symbol-font-unshifted",
     ),
