@@ -6449,10 +6449,10 @@ def reject_reasoning_only_answer(response: Any) -> None:
     (``kg_query``, ``naive_query``, bypass mode). The query paths pass
     ``enable_cot=True``, and a ``<think>...</think>`` wrapper with no answer
     after it is a NON-empty string, so without this check it is returned and
-    cached as the answer. The bindings with a retry policy (OpenAI, OpenAI
-    Responses, Gemini) already raise on that shape in their non-streaming
-    path; this is the safety net for every other source of it: Zhipu, models
-    that put the trace inline in ``content``, and custom LLM functions.
+    cached as the answer. OpenAI, OpenAI Responses, Gemini, and Zhipu already
+    reject that shape in their non-streaming paths; this is the safety net
+    for models that put the trace inline in ``content`` and custom LLM
+    functions.
 
     Raises :class:`EmptyTruncatedResponseError` for a ``TruncatedResponse``
     and :class:`ReasoningOnlyResponseError` otherwise. Streaming responses and

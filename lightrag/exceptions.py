@@ -91,8 +91,8 @@ class ReasoningOnlyResponseError(RuntimeError):
     A ``<think>...</think>`` trace with nothing after it is a NON-empty
     string, so it would otherwise be returned, and cached, as the answer.
     Raised by ``lightrag.utils.reject_reasoning_only_answer`` for the sources
-    no binding check sees (inline ``<think>`` in ``content``, Zhipu, custom
-    LLM functions); the token-limit variant raises
+    no binding check sees (inline ``<think>`` in ``content``, custom LLM
+    functions); the token-limit variant raises
     :class:`EmptyTruncatedResponseError` instead.
     """
 
