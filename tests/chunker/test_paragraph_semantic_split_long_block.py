@@ -305,8 +305,9 @@ def test_public_chunking_adds_part_suffixes_for_anchor_split(tmp_path):
 
 
 @pytest.mark.offline
+@pytest.mark.parametrize("heading", ["Heading", "Heading [Part 2]"])
 def test_public_chunking_adds_part_suffixes_for_long_text_fallback(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, heading
 ):
     tokenizer = _make_tokenizer()
 
@@ -335,17 +336,31 @@ def test_public_chunking_adds_part_suffixes_for_long_text_fallback(
 
     monkeypatch.setattr(rc_mod, "chunking_by_recursive_character", fake_chunker)
 
-    body = "z" * 260
+    body = "z" * 210
     blocks_path = _write_blocks_jsonl(
         tmp_path,
         [
             {
                 "type": "content",
-                "heading": "Heading",
+                "heading": heading,
                 "parent_headings": [],
                 "level": 2,
                 "content": body,
-            }
+            },
+            {
+                "type": "content",
+                "heading": "Child",
+                "parent_headings": [heading],
+                "level": 3,
+                "content": "### Child\nDetails",
+            },
+            {
+                "type": "content",
+                "heading": "Grandchild",
+                "parent_headings": [heading, "Other"],
+                "level": 4,
+                "content": "#### Grandchild\nMore",
+            },
         ],
     )
 
@@ -362,3 +377,8 @@ def test_public_chunking_adds_part_suffixes_for_long_text_fallback(
         "Heading [part 2]",
         "Heading [part 3]",
     ]
+    # The last part absorbs its child by the original path, even when the
+    # displayed part number differs from one in the source heading. The
+    # grandchild is absorbed only after that merge, so the merged block must
+    # keep the original path too.
+    assert chunks[-1]["content"].endswith("### Child\nDetails\n\n#### Grandchild\nMore")

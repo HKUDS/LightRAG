@@ -172,7 +172,9 @@ def _apply_part_suffixes(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if len(blocks) <= 1:
         return blocks
     for idx, block in enumerate(blocks, start=1):
-        block["heading"] = _append_part_suffix(block.get("heading", ""), idx)
+        # A display label cannot recover a literal suffix in the source path.
+        block["path_heading"] = block.get("heading", "")
+        block["heading"] = _append_part_suffix(block["path_heading"], idx)
     return blocks
 
 
@@ -1722,12 +1724,12 @@ def _is_descendant(shallow: dict[str, Any], deep: dict[str, Any]) -> bool:
     its own ``heading``) must be a prefix of the deep block's
     ``parent_headings``. This prevents a shallow block from swallowing a deeper
     block that belongs to an unrelated branch of the document tree. The
-    shallow heading is stripped of any generated ``[part n]`` suffix first
-    because ``parent_headings`` never carry that suffix. A shallow block with
+    path uses the heading before part numbering, including any literal
+    ``[part n]`` in the source. A shallow block with
     no heading (preamble) yields an empty path that prefixes anything, so such
     blocks are not blocked from absorbing — they have no hierarchy to violate.
     """
-    head = _strip_generated_heading_suffixes(shallow.get("heading") or "")
+    head = shallow.get("path_heading", shallow.get("heading")) or ""
     shallow_full = list(shallow.get("parent_headings") or []) + ([head] if head else [])
     deep_parents = list(deep.get("parent_headings") or [])
     return deep_parents[: len(shallow_full)] == shallow_full
@@ -1748,6 +1750,7 @@ def _merged_pair(
     )
     return {
         "heading": base["heading"],
+        "path_heading": base.get("path_heading", base["heading"]),
         "parent_headings": list(base["parent_headings"]),
         "level": base["level"],
         "paragraphs": paragraphs,
@@ -1939,12 +1942,7 @@ def _glue_heading_only_blocks(
         ancestors = child.get("parent_headings")
         if not ancestry_recorded or not ancestors:
             return True
-        # Compare the heading verbatim, NOT via _is_descendant: a heading-only
-        # row is never split, so ``heading`` carries no generated "[part n]"
-        # suffix, and stripping one would break a heading that literally ends
-        # in "[part 2]".
-        path = list(parent.get("parent_headings") or []) + [parent["heading"]]
-        return ancestors[: len(path)] == path
+        return _is_descendant(parent, child)
 
     cur = blocks[0]
     cur_glued = False
@@ -2126,6 +2124,9 @@ def _merge_small_blocks(
                                 new_result.append(
                                     {
                                         "heading": cur["heading"],
+                                        "path_heading": cur.get(
+                                            "path_heading", cur["heading"]
+                                        ),
                                         "parent_headings": list(cur["parent_headings"]),
                                         "level": cur["level"],
                                         "paragraphs": absorbed_paragraphs,
