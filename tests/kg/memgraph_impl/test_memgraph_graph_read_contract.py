@@ -1,6 +1,6 @@
 """Read-path contracts MemgraphStorage shares with the other graph backends.
 
-Two invariants:
+Three invariants:
 
 1. ``get_node_edges`` returns None for a node that does not exist and ``[]``
    for one that exists with no relations. Answering ``[]`` for both makes a
@@ -9,6 +9,9 @@ Two invariants:
    reports a dead database as "this graph has no entities" -- and
    ``/graph/label/popular`` already turns an exception into a 500, so the
    swallow was the only thing standing between the user and an accurate error.
+3. ``search_labels`` folds the query with Memgraph's ``toLower()`` as well as
+   Python's ``str.lower()``, so a label with non-ASCII capitals is found by its
+   own name although ``toLower()`` folds only ASCII letters.
 """
 
 import pytest
@@ -45,9 +48,10 @@ class _FakeResult:
 
 
 class _FakeSession:
-    def __init__(self, result, run_error=None):
+    def __init__(self, result, run_error=None, calls=None):
         self._result = result
         self._run_error = run_error
+        self._calls = calls if calls is not None else []
 
     async def __aenter__(self):
         return self
@@ -56,6 +60,7 @@ class _FakeSession:
         return False
 
     async def run(self, query, parameters=None, **kwargs):
+        self._calls.append((query, kwargs))
         if self._run_error is not None:
             raise self._run_error
         return self._result
@@ -65,9 +70,10 @@ class _FakeDriver:
     def __init__(self, result, run_error=None):
         self._result = result
         self._run_error = run_error
+        self.calls = []
 
     def session(self, **kwargs):
-        return _FakeSession(self._result, self._run_error)
+        return _FakeSession(self._result, self._run_error, self.calls)
 
 
 def _make_storage(records=(), run_error=None, iter_error=None):
@@ -172,3 +178,30 @@ async def test_search_labels_still_short_circuits_on_blank_query():
     storage = _make_storage(run_error=RuntimeError("must not be reached"))
 
     assert await storage.search_labels("   ") == []
+
+
+@pytest.mark.asyncio
+async def test_search_labels_folds_the_query_like_the_labels():
+    """Memgraph's toLower() folds only ASCII letters, str.lower() every letter.
+
+    Matched only against the query lowercased by Python, a label with non-ASCII
+    capitals ("Österreich", "Москва") was not found even by its exact name, as
+    toLower() left the label's capitals in place. The stripped query is also
+    passed as typed and folded by toLower(), the same way as the labels.
+    """
+    storage = _make_storage(records=[{"label": "Österreich"}])
+
+    assert await storage.search_labels(" Österreich ") == ["Österreich"]
+
+    [(query, params)] = storage._driver.calls
+    assert params == {"query_lower": "österreich", "query_text": "Österreich"}
+    cypher = " ".join(query.split())
+    assert "toLower($query_text) AS query_folded" in cypher
+    assert (
+        "WHERE label_lower CONTAINS $query_lower OR label_lower CONTAINS query_folded"
+        in cypher
+    )
+    # Ranked by either form too: an exact or prefix match on the folded query
+    # must not fall back to the substring score.
+    assert "OR label_lower = query_folded THEN 1000" in cypher
+    assert "OR label_lower STARTS WITH query_folded THEN 500" in cypher

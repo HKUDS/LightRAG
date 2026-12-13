@@ -1743,7 +1743,8 @@ class MemgraphStorage(BaseGraphStorage):
                 "Memgraph driver is not initialized. Call 'await initialize()' first."
             )
 
-        query_lower = query.lower().strip()
+        query = query.strip()
+        query_lower = query.lower()
 
         if not query_lower:
             return []
@@ -1754,15 +1755,25 @@ class MemgraphStorage(BaseGraphStorage):
             async with self._driver.session(
                 database=self._DATABASE, default_access_mode="READ"
             ) as session:
+                # Memgraph's toLower() folds only ASCII letters ("ÖSTERREICH"
+                # becomes "Österreich"), while str.lower() folds every letter.
+                # The label is therefore also matched against the query folded
+                # by toLower(): folded the same way on both sides, a label is
+                # found by its own name whatever letters it holds. Case is still
+                # ignored only for ASCII letters, as far as toLower() goes.
                 cypher_query = f"""
                 MATCH (n:`{workspace_label}`)
                 WHERE n.entity_id IS NOT NULL
-                WITH n.entity_id AS label, toLower(n.entity_id) AS label_lower
+                WITH n.entity_id AS label, toLower(n.entity_id) AS label_lower,
+                     toLower($query_text) AS query_folded
                 WHERE label_lower CONTAINS $query_lower
+                   OR label_lower CONTAINS query_folded
                 WITH label, label_lower,
                      CASE
-                         WHEN label_lower = $query_lower THEN 1000
-                         WHEN label_lower STARTS WITH $query_lower THEN 500
+                         WHEN label_lower = $query_lower
+                           OR label_lower = query_folded THEN 1000
+                         WHEN label_lower STARTS WITH $query_lower
+                           OR label_lower STARTS WITH query_folded THEN 500
                          ELSE 100 - size(label)
                      END AS score
                 ORDER BY score DESC, label ASC
@@ -1770,7 +1781,9 @@ class MemgraphStorage(BaseGraphStorage):
                 RETURN label
                 """
 
-                result = await session.run(cypher_query, query_lower=query_lower)
+                result = await session.run(
+                    cypher_query, query_lower=query_lower, query_text=query
+                )
                 labels = []
                 async for record in result:
                     labels.append(record["label"])

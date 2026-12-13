@@ -531,17 +531,13 @@ class MinerUIRBuilder:
             rows = _normalize_grid(body)
         elif isinstance(body, str):
             stripped = body.strip()
-            if looks_like_html_table_payload(stripped):
+            is_html_payload = looks_like_html_table_payload(stripped)
+            if is_html_payload:
                 # MinerU's table model sometimes wraps output in a
                 # ``<html><body>…</body></html>`` document; unwrap to the bare
                 # ``<table>…</table>`` so the sidecar ``content`` stays a single
                 # clean table and the writer does not nest ``<table>`` wrappers.
                 html = unwrap_html_table(stripped) or None
-                if html:
-                    # ``or None`` so a degenerate ``<table></table>`` (empty
-                    # inner body) falls back to rendering ``table.html`` in the
-                    # writer instead of emitting an empty ``body_override``.
-                    body_override = html_table_inner_body(html) or None
             elif stripped.startswith("[") and stripped.endswith("]"):
                 try:
                     decoded = json.loads(stripped)
@@ -553,6 +549,21 @@ class MinerUIRBuilder:
                 # Non-HTML, non-JSON string (or JSON that failed to parse):
                 # fall back to the raw payload as the html body.
                 html = stripped or None
+            if is_html_payload and html:
+                # A blocks.jsonl <table> tag holds no line break: the P chunker
+                # recovers paragraphs with split("\n"), so a table written across
+                # lines would be read as prose and cut between arbitrary lines.
+                # Line breaks are whitespace in HTML, so a space keeps the same
+                # table. Accepted residue: in a <pre> or <textarea> cell a line
+                # break is rendered and is lost here (its text stays); keeping it
+                # requires distinguishing text from markup inside the cell.
+                # The raw fallback above is not HTML: its line breaks separate
+                # rows, so it keeps them.
+                html = _flatten_line_breaks(html)
+                # ``or None`` so a degenerate ``<table></table>`` (empty
+                # inner body) falls back to rendering ``table.html`` in the
+                # writer instead of emitting an empty ``body_override``.
+                body_override = html_table_inner_body(html) or None
         elif isinstance(body, dict):
             grid = body.get("grid") or body.get("rows")
             if isinstance(grid, list):
@@ -606,7 +617,12 @@ class MinerUIRBuilder:
                 and isinstance(table_header_raw, list)
                 and table_header_raw
             ):
-                table_header = _normalize_grid(table_header_raw)
+                # Flatten cell line breaks so the writer's ``header_grid_to_thead_html``
+                # emits a single-line ``<thead>`` in ``tables.json`` and split chunks.
+                table_header = [
+                    [_flatten_line_breaks(cell) for cell in row]
+                    for row in _normalize_grid(table_header_raw)
+                ]
         elif isinstance(table_header_raw, list) and table_header_raw:
             table_header = _normalize_grid(table_header_raw)
 
@@ -757,6 +773,11 @@ def _normalize_grid(grid: Any) -> list[list[str]]:
                 out_row.append(str(cell).strip())
         out.append(out_row)
     return out
+
+
+def _flatten_line_breaks(text: str) -> str:
+    """Replace CRLF, CR, and LF with single spaces for single-line sidecar tags."""
+    return text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
 
 
 def _ir_table_body_has_content(rows: list[list[str]] | None, html: str | None) -> bool:

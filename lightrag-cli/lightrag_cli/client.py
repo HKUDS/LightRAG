@@ -334,7 +334,9 @@ class LightRAGClient:
                 timeout=aiohttp.ClientTimeout(total=limit),
                 raise_for_status=False if uses_builtin_status_check else None,
             ) as resp:
-                raw_text = await resp.text()
+                # The diagnostic preview can contain undecodable bytes. JSON
+                # below is still decoded strictly from the original body.
+                raw_text = await resp.text(errors="replace")
                 try:
                     parsed_json = await resp.json(content_type=None)
                 except Exception:

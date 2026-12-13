@@ -5,6 +5,7 @@ regression that re-adds one of these errors to the retry predicate is caught.
 """
 
 import importlib
+import logging
 from types import SimpleNamespace
 
 import httpx
@@ -155,11 +156,13 @@ async def test_malformed_completion_raises_invalid_response_error(
 
 # Whitespace-only content: it also covers "", and pins the ``.strip()``.
 @pytest.mark.parametrize(
-    "content, finish_reason, error_name, attempts, fragment",
+    "content, reasoning_content, finish_reason, enable_cot, error_name, attempts, fragment",
     [
         pytest.param(
             "   ",
+            "",
             "stop",
+            False,
             "InvalidResponseError",
             1,
             "model produced no output",
@@ -167,17 +170,45 @@ async def test_malformed_completion_raises_invalid_response_error(
         ),
         pytest.param(
             "   ",
+            "",
             "length",
+            False,
             "EmptyTruncatedResponseError",
             1,
             "token limit",
             id="empty-length-fails-once",
         ),
+        # enable_cot=True must not turn a reasoning-only completion into a
+        # non-empty "<think>...</think>" answer that bypasses the empty and
+        # token-limit checks. The hint branch does not read enable_cot, so the
+        # enable_cot=False shape needs no case of its own.
+        pytest.param(
+            "   ",
+            "SECRET-REASONING private thought",
+            "stop",
+            True,
+            "InvalidResponseError",
+            1,
+            "reasoning-only output",
+            id="reasoning-only-stop-cot-fails-once",
+        ),
+        pytest.param(
+            "",
+            "SECRET-REASONING private thought",
+            "length",
+            True,
+            "EmptyTruncatedResponseError",
+            1,
+            "budget consumed by reasoning",
+            id="reasoning-only-length-cot-fails-once",
+        ),
         # An inference fault, not a verdict: retried, and the interrupted tail
         # is never returned.
         pytest.param(
             "interrupted tail",
+            "",
             "network_error",
+            False,
             "TransientZhipuResponseError",
             3,
             "finish_reason=network_error",
@@ -188,14 +219,21 @@ async def test_malformed_completion_raises_invalid_response_error(
 async def test_unusable_completion_type_selects_retry_policy(
     zhipu_module,
     install_client,
+    lightrag_log_records,
     content,
+    reasoning_content,
     finish_reason,
+    enable_cot,
     error_name,
     attempts,
     fragment,
 ):
     calls = install_client(
-        response=_fake_chat_response(content=content, finish_reason=finish_reason)
+        response=_fake_chat_response(
+            content=content,
+            reasoning_content=reasoning_content,
+            finish_reason=finish_reason,
+        )
     )
     expected = (
         EmptyTruncatedResponseError
@@ -204,9 +242,25 @@ async def test_unusable_completion_type_selects_retry_policy(
     )
 
     with pytest.raises(expected) as exc:
-        await zhipu_module.zhipu_complete_if_cache(prompt="hello", api_key="test-key")
+        await zhipu_module.zhipu_complete_if_cache(
+            prompt="hello", api_key="test-key", enable_cot=enable_cot
+        )
 
+    message = str(exc.value)
     assert type(exc.value) is expected
-    assert fragment in str(exc.value)
-    assert f"finish_reason={finish_reason}" in str(exc.value)
+    assert fragment in message
+    assert f"finish_reason={finish_reason}" in message
+    if reasoning_content:
+        expected_len = f"reasoning_content_len={len(reasoning_content.strip())}"
+        assert expected_len in message
+        assert reasoning_content not in message
+        assert any(
+            r.levelno == logging.ERROR and expected_len in r.getMessage()
+            for r in lightrag_log_records
+        )
+        assert not any(
+            reasoning_content in r.getMessage() for r in lightrag_log_records
+        )
+    elif finish_reason == "length":
+        assert "budget consumed by reasoning" not in message
     assert len(calls) == attempts

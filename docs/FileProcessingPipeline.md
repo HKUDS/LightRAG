@@ -310,8 +310,8 @@ Supported extensions: `docx` / `md` / `textpack`. How to enable:
 | Element | Extraction behavior | Sidecar |
 | --- | --- | --- |
 | Heading levels | Heading 1–9 (inferred from `pPr/outlineLvl` or the style inheritance chain), feeding the `P` chunking strategy's heading-based splitting | `blocks.jsonl` |
-| Paragraphs | Includes hyperlink text and list auto-numbering; tracked changes keep only the final text (deletions removed); text with a phonetic guide (ruby, such as furigana or pinyin) keeps the annotated word, not the reading printed above it | `blocks.jsonl` |
-| Tables | 2D structure, auto-expanding merged cells (colspan/rowspan) and extracting cross-page repeated headers; rows deleted by tracked changes are left out | `tables.json` |
+| Paragraphs | Includes hyperlink text and list auto-numbering; tracked changes keep only the final text (deletions removed); text with a phonetic guide (ruby, such as furigana or pinyin) keeps the annotated word, not the reading printed above it; a Symbol-font character added with Insert Symbol (`±`, `≤`, `μ`) reads as its Unicode character, while a symbol from another symbol font (Wingdings and the like) is dropped and text typed with the Symbol font applied reads as the letters typed (`a`, not `α`) | `blocks.jsonl` |
+| Tables | 2D structure, auto-expanding merged cells (colspan/rowspan) and extracting cross-page repeated headers; rows deleted by tracked changes are left out, and a cell deleted by tracked changes keeps its grid columns empty, so the cells after it stay under their headers (Word, on accepting the deletion, shifts them left instead) | `tables.json` |
 | Images / drawings | Embedded images exported to a resource directory, with placeholders left in the body | `drawings.json` + `<base>.blocks.assets/` |
 | Equations | OMML → LaTeX, distinguishing block-level vs inline | `equations.json` |
 

@@ -6449,10 +6449,10 @@ def reject_reasoning_only_answer(response: Any) -> None:
     (``kg_query``, ``naive_query``, bypass mode). The query paths pass
     ``enable_cot=True``, and a ``<think>...</think>`` wrapper with no answer
     after it is a NON-empty string, so without this check it is returned and
-    cached as the answer. The bindings with a retry policy (OpenAI, OpenAI
-    Responses, Gemini) already raise on that shape in their non-streaming
-    path; this is the safety net for every other source of it: Zhipu, models
-    that put the trace inline in ``content``, and custom LLM functions.
+    cached as the answer. OpenAI, OpenAI Responses, Gemini, and Zhipu already
+    reject that shape in their non-streaming paths; this is the safety net
+    for models that put the trace inline in ``content`` and custom LLM
+    functions.
 
     Raises :class:`EmptyTruncatedResponseError` for a ``TruncatedResponse``
     and :class:`ReasoningOnlyResponseError` otherwise. Streaming responses and
@@ -6862,6 +6862,70 @@ def replace_araea_with_middle_dot(text: str) -> str:
     return text.replace("\u318d", "\u00b7")
 
 
+_OUTER_QUOTE_PAIRS = (('"', '"'), ("'", "'"), ("“", "”"), ("‘", "’"), ("《", "》"))
+
+
+def _remove_outer_quote_pairs(text: str) -> str:
+    """Remove each outer quote or book title pair, in this order, once.
+
+    A pair goes only when the text between its marks holds neither mark. Only
+    the input's length is checked, so a lone quote that an earlier pair left
+    behind is removed as a pair of its own.
+    """
+    if len(text) < 2:
+        return text
+    for opening, closing in _OUTER_QUOTE_PAIRS:
+        if text.startswith(opening) and text.endswith(closing):
+            inner_content = text[1:-1]
+            if opening not in inner_content and closing not in inner_content:
+                text = inner_content
+    return text
+
+
+def _is_filtered_numeric_name(name: str) -> bool:
+    """Whether ``name`` is short numeric content that is not an identifier.
+
+    Fewer than 3 characters of digits only, or fewer than 6 of digits and dots
+    with at least one dot (``1.2.3``, ``12.3``, ``.123``, ``123.``).
+    """
+    if len(name) < 3 and re.match(r"^[0-9]+$", name):
+        return True
+    return len(name) < 6 and "." in name and all(c.isdigit() or c == "." for c in name)
+
+
+def remove_exposed_outer_quotes(text: str) -> str:
+    """Remove the outer quote pairs that the later rules left at the edges.
+
+    The outer quote rule of :func:`normalize_extracted_info` runs before the
+    inner quote removal and the strip, so a stray mark or space in front of a
+    pair hid it: ``《三体》”`` kept its book title marks while ``《三体》``
+    lost them, and ``'"Hamlet"'`` kept its double quotes while
+    ``"'Hamlet'"`` lost both pairs. One entity, two names.
+
+    This is the LAST rule of :func:`normalize_extracted_info`, which runs it
+    itself on the final value, so it is a function of the previous result and
+    can only merge names. It makes a name shorter, so a caller that cuts a
+    name to a length limit runs it on the cut name, after
+    :func:`remove_quotes_next_to_hangul`. Do not move it in front of the other
+    final passes: they remove marks too, and a pair removed before them splits
+    names they used to merge.
+
+    A pair stays when nothing would be left without it (``""``, ``《》``), or
+    only what the numeric filters reject (``"12"``): the caller's empty-name
+    check has already run, and the result must still be a name.
+    """
+    while True:
+        unwrapped = _remove_outer_quote_pairs(text)
+        if unwrapped == text:
+            return text
+        # Only the edges a removed pair exposed are stripped: a capped key
+        # may end in a space, and that key must stay as it is.
+        unwrapped = unwrapped.strip()
+        if not unwrapped or _is_filtered_numeric_name(unwrapped):
+            return text
+        text = unwrapped
+
+
 def remove_quotes_next_to_hangul(text: str) -> str:
     """Remove the straight quotes ``"`` and ``'`` next to a Hangul syllable.
 
@@ -6929,8 +6993,9 @@ def normalize_entity_name(input_text: str, *, final_space_pass: bool = True) -> 
 
     A caller that caps the identifier's length must pass
     ``final_space_pass=False`` and run :func:`remove_spaces_next_to_chinese`,
-    then :func:`replace_araea_with_middle_dot` and
-    :func:`remove_quotes_next_to_hangul`, on the capped result, as the
+    then :func:`replace_araea_with_middle_dot`,
+    :func:`remove_quotes_next_to_hangul` and
+    :func:`remove_exposed_outer_quotes`, on the capped result, as the
     extraction parsers in ``lightrag.operate`` do (see
     :func:`normalize_extracted_info`).
     """
@@ -6981,6 +7046,9 @@ def normalize_extracted_info(
         - Then, in a single-line value: remove the English quotation marks
           next to a Hangul syllable (``"삼성"전자`` gives ``삼성전자``); see
           :func:`remove_quotes_next_to_hangul`
+        - Finally, in a single-line value: remove the outer pairs the rules
+          above exposed at the edges (``《三体》”`` gives ``三体``); see
+          :func:`remove_exposed_outer_quotes`
 
     Args:
         name: Entity name to normalize
@@ -6990,12 +7058,14 @@ def normalize_extracted_info(
             contains no corresponding quote characters.
         multiline: whether the value is free text whose line breaks are
             kept (descriptions) or a single-line value (the default).
-        final_space_pass: ``False`` leaves out the last three rules above (the
-            second run of the space rules, the interpunct rule and the Hangul
-            quote rule). A caller that cuts the value to a length limit passes
-            ``False`` and runs :func:`remove_spaces_next_to_chinese`, then
+        final_space_pass: ``False`` leaves out the last four rules above (the
+            second run of the space rules, the interpunct rule, the Hangul
+            quote rule and the second outer quote pass). A caller that cuts
+            the value to a length limit passes ``False`` and runs
+            :func:`remove_spaces_next_to_chinese`, then
             :func:`replace_araea_with_middle_dot`, then
-            :func:`remove_quotes_next_to_hangul`, on the cut value: each can
+            :func:`remove_quotes_next_to_hangul`, then
+            :func:`remove_exposed_outer_quotes`, on the cut value: each can
             make a value shorter (the interpunct rule in bytes), so running
             them before the cut lets two spellings that used to be cut to the
             same key be cut to different ones.
@@ -7062,35 +7132,8 @@ def normalize_extracted_info(
     # break between two Chinese characters is content and stays.
     name = remove_spaces_next_to_chinese(name, multiline=multiline)
 
-    # Remove outer quotes
-    if len(name) >= 2:
-        # Handle double quotes
-        if name.startswith('"') and name.endswith('"'):
-            inner_content = name[1:-1]
-            if '"' not in inner_content:  # No double quotes inside
-                name = inner_content
-
-        # Handle single quotes
-        if name.startswith("'") and name.endswith("'"):
-            inner_content = name[1:-1]
-            if "'" not in inner_content:  # No single quotes inside
-                name = inner_content
-
-        # Handle Chinese-style double quotes
-        if name.startswith("“") and name.endswith("”"):
-            inner_content = name[1:-1]
-            if "“" not in inner_content and "”" not in inner_content:
-                name = inner_content
-        if name.startswith("‘") and name.endswith("’"):
-            inner_content = name[1:-1]
-            if "‘" not in inner_content and "’" not in inner_content:
-                name = inner_content
-
-        # Handle Chinese-style book title mark
-        if name.startswith("《") and name.endswith("》"):
-            inner_content = name[1:-1]
-            if "《" not in inner_content and "》" not in inner_content:
-                name = inner_content
+    # Remove outer quotes and book title marks
+    name = _remove_outer_quote_pairs(name)
 
     removed_inner_quotes = False
     if remove_inner_quotes:
@@ -7118,19 +7161,9 @@ def normalize_extracted_info(
     # Remove spaces from the beginning and end of the text
     name = name.strip()
 
-    # Filter out pure numeric content with length < 3
-    if len(name) < 3 and re.match(r"^[0-9]+$", name):
-        return ""
-
-    def should_filter_by_dots(text):
-        """
-        Check if the string consists only of dots and digits, with at least one dot
-        Filter cases include: 1.2.3, 12.3, .123, 123., 12.3., .1.23 etc.
-        """
-        return all(c.isdigit() or c == "." for c in text) and "." in text
-
-    if len(name) < 6 and should_filter_by_dots(name):
-        # Filter out mixed numeric and dot content with length < 6, requiring at least one dot
+    # Filter out short numeric content: digits only with length < 3, or
+    # digits and dots (at least one dot) with length < 6
+    if _is_filtered_numeric_name(name):
         return ""
 
     # Removing the inner quotes can leave a space the rules above ran too early
@@ -7157,6 +7190,11 @@ def normalize_extracted_info(
         name = replace_araea_with_middle_dot(name)
         # Same reasoning: it only merges, and it shortens a name.
         name = remove_quotes_next_to_hangul(name)
+        # The outer quote rule above ran before the inner quote removal and
+        # the strip, so a pair they exposed at the edges was left in place.
+        # Remove it now. Last of all: the passes above remove marks too, so
+        # only here is it a function of the previous result.
+        name = remove_exposed_outer_quotes(name)
 
     return name
 

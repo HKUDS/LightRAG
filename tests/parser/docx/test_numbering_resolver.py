@@ -554,6 +554,16 @@ def test_provenance_is_none_when_nothing_renders() -> None:
             ("EnNum", 11),
             id="single-digit-by-digit",
         ),
+        # Full-width digits read as decimal, as before the format rendered.
+        pytest.param(
+            ("decimalFullWidth",),
+            (12,),
+            "（%1）",
+            "（１２）",
+            "（12）",
+            ("EnDoubleParen", 12),
+            id="single-full-width",
+        ),
         pytest.param(
             ("decimal", "koreanCounting"),
             (1, 2),
@@ -621,6 +631,16 @@ def test_provenance_is_none_when_nothing_renders() -> None:
             "1.2",
             ("MultiLevelNum", None),
             id="compound-shadowed-number-parent",
+        ),
+        # A zero-padded parent leads with a number too: 01.b is not 01.
+        pytest.param(
+            ("decimalZero", "lowerLetter"),
+            (1, 2),
+            "%1.%2.",
+            "01.b.",
+            "1.2.",
+            ("MultiLevelNum", None),
+            id="compound-zero-padded-parent",
         ),
         # A hidden level renders empty in the shadow as in Word's label.
         pytest.param(
@@ -1048,6 +1068,18 @@ _COUNTING_FORMATS = (
             (87, "여든일곱"),
             (98, "아흔여덟"),
         )
+    ]
+    # The other decimal spellings rendered as plain decimal and were reported
+    # as unsupported: Word's 01, 02 list (decimalZero) and the full-width
+    # digits of Japanese and Chinese templates. They render 0 too.
+    + [
+        ("decimalZero", 0, "00"),
+        ("decimalZero", 9, "09"),
+        ("decimalZero", 10, "10"),
+        ("decimalFullWidth", 0, "０"),
+        ("decimalFullWidth", 123, "１２３"),
+        ("decimalFullWidth2", 10, "１０"),
+        ("decimalHalfWidth", 10, "10"),
     ],
 )
 def test_cjk_formats_render_in_domain_without_diagnostics(
@@ -1191,10 +1223,18 @@ def test_formats_without_a_domain_render_zero_and_stay_unrecorded(
     assert r._warnings == {}
 
 
-def test_only_decimal_bullet_none_are_outside_the_positive_domain() -> None:
+def test_only_the_decimal_family_bullet_none_are_outside_the_positive_domain() -> None:
     """POSITIVE_DOMAIN_FORMATS is derived by exclusion; a converter added to the
     exclusion must be one that genuinely renders 0, so the list is pinned."""
     excluded = set(NumberingResolver.FORMAT_CONVERTERS) - set(
         NumberingResolver.POSITIVE_DOMAIN_FORMATS
     )
-    assert excluded == {"decimal", "bullet", "none"}
+    assert excluded == {
+        "decimal",
+        "decimalZero",
+        "decimalFullWidth",
+        "decimalFullWidth2",
+        "decimalHalfWidth",
+        "bullet",
+        "none",
+    }

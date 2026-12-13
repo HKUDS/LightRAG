@@ -297,6 +297,10 @@ def _table_with_bibliography_cell(document, other: str | None):
         row = table.add_row()
         row.cells[0].text = "Old budget"
         row._tr.get_or_add_trPr().append(OxmlElement("w:del"))
+    elif other == "deleted_cell":
+        cell = table.cell(0, 0)
+        cell.text = "Old budget"
+        cell._tc.get_or_add_tcPr().append(OxmlElement("w:cellDel"))
     elif other == "text":
         table.cell(0, 0).text = "Budget: 100"
     elif other == "equation":
@@ -316,7 +320,9 @@ def _table_with_bibliography_cell(document, other: str | None):
             _wrap(cell.paragraphs[0]._p, gallery="Table of Contents")
 
 
-@pytest.mark.parametrize("other", [None, "placeholder", "toc", "deleted_row"])
+@pytest.mark.parametrize(
+    "other", [None, "placeholder", "toc", "deleted_row", "deleted_cell"]
+)
 def test_table_holding_only_a_bibliography_is_a_references_block(
     tmp_path, other
 ) -> None:
@@ -331,6 +337,7 @@ def test_table_holding_only_a_bibliography_is_a_references_block(
     refs = [b for b in blocks if b.get("session_type") == "references"]
     assert len(refs) == 1 and "[1] Foo." in refs[0]["content"]
     assert "We conclude." not in refs[0]["content"]
+    assert "Old budget" not in refs[0]["content"]
 
 
 @pytest.mark.parametrize(

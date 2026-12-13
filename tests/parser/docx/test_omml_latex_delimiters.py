@@ -336,16 +336,29 @@ def test_delimiter_of_a_latex_special_character_never_reaches_the_output():
 
 
 @pytest.mark.parametrize(
-    ("phant_pr", "expected"),
+    ("lead", "phant_pr", "base", "expected"),
     [
         # Without m:show, or with it on, the base is shown (Word's \smash).
-        ("", r"a+x"),
-        ('<m:phantPr><m:show m:val="1"/><m:zeroAsc m:val="1"/></m:phantPr>', r"a+x"),
-        ("<m:phantPr><m:show/></m:phantPr>", r"a+x"),
+        ("a+", "", "x", r"a+x"),
+        (
+            "a+",
+            '<m:phantPr><m:show m:val="1"/><m:zeroAsc m:val="1"/></m:phantPr>',
+            "x",
+            r"a+x",
+        ),
+        ("a+", "<m:phantPr><m:show/></m:phantPr>", "x", r"a+x"),
         # m:show off hides it but keeps its space (Word's \phantom).
-        ('<m:phantPr><m:show m:val="0"/></m:phantPr>', r"a+\phantom{x}"),
-        ('<m:phantPr><m:show m:val="off"/></m:phantPr>', r"a+\phantom{x}"),
-        ('<m:phantPr><m:show m:val="false"/></m:phantPr>', r"a+\phantom{x}"),
+        ("a+", '<m:phantPr><m:show m:val="0"/></m:phantPr>', "x", r"a+\phantom{x}"),
+        ("a+", '<m:phantPr><m:show m:val="off"/></m:phantPr>', "x", r"a+\phantom{x}"),
+        (
+            "a+",
+            '<m:phantPr><m:show m:val="false"/></m:phantPr>',
+            "x",
+            r"a+\phantom{x}",
+        ),
+        # The base is escaped with the whole equation: the backslash before it
+        # already escapes its brace, which must not gain a second one.
+        ("a\\", "", "{", r"a\{"),
     ],
     ids=[
         "no-show",
@@ -354,14 +367,66 @@ def test_delimiter_of_a_latex_special_character_never_reaches_the_output():
         "hidden",
         "hidden-off",
         "hidden-false",
+        "escape-spans-phantom",
     ],
 )
 @pytest.mark.offline
-def test_phantom_keeps_its_base(phant_pr, expected):
+def test_phantom_keeps_its_base(lead, phant_pr, base, expected):
     # No existing test covers m:phant; the tests above build m:d.
     math = ET.fromstring(
+        f"<m:oMath {MATH_NS}><m:r><m:t>{lead}</m:t></m:r>"
+        f"<m:phant>{phant_pr}<m:e><m:r><m:t>{base}</m:t></m:r></m:e></m:phant></m:oMath>"
+    )
+    assert convert_omml_to_latex(math) == expected
+
+
+_HIDE_ALL = "<m:hideTop/><m:hideBot/><m:hideLeft/><m:hideRight/>"
+
+
+@pytest.mark.parametrize(
+    ("box_pr", "expected"),
+    [
+        # A plain border box, and one whose hides are switched off, is boxed.
+        ("", r"a+\boxed{x}"),
+        (
+            '<m:borderBoxPr><m:hideTop m:val="0"/><m:hideBot m:val="off"/>'
+            '<m:hideLeft m:val="false"/><m:hideRight m:val="0"/></m:borderBoxPr>',
+            r"a+\boxed{x}",
+        ),
+        # Hiding only some sides has no LaTeX form; the box stays.
+        ("<m:borderBoxPr><m:hideTop/><m:hideBot/></m:borderBoxPr>", r"a+\boxed{x}"),
+        # All four sides hidden: no box is drawn.
+        (f"<m:borderBoxPr>{_HIDE_ALL}</m:borderBoxPr>", r"a+x"),
+        # Word's cancel: no box, a diagonal strike.
+        (f"<m:borderBoxPr>{_HIDE_ALL}<m:strikeBLTR/></m:borderBoxPr>", r"a+\cancel{x}"),
+        (
+            f'<m:borderBoxPr>{_HIDE_ALL}<m:strikeTLBR m:val="1"/></m:borderBoxPr>',
+            r"a+\bcancel{x}",
+        ),
+        (
+            f"<m:borderBoxPr>{_HIDE_ALL}<m:strikeBLTR/><m:strikeTLBR/></m:borderBoxPr>",
+            r"a+\xcancel{x}",
+        ),
+        # A strike over a visible box keeps the box.
+        ("<m:borderBoxPr><m:strikeBLTR/></m:borderBoxPr>", r"a+\cancel{\boxed{x}}"),
+    ],
+    ids=[
+        "plain",
+        "hides-off",
+        "partial-hide",
+        "all-hidden",
+        "cancel",
+        "bcancel",
+        "xcancel",
+        "strike-over-box",
+    ],
+)
+@pytest.mark.offline
+def test_border_box_honours_hidden_sides_and_strikes(box_pr, expected):
+    # No existing test covers m:borderBox; built like test_phantom_keeps_its_base.
+    math = ET.fromstring(
         f"<m:oMath {MATH_NS}><m:r><m:t>a+</m:t></m:r>"
-        f"<m:phant>{phant_pr}<m:e><m:r><m:t>x</m:t></m:r></m:e></m:phant></m:oMath>"
+        f"<m:borderBox>{box_pr}<m:e><m:r><m:t>x</m:t></m:r></m:e></m:borderBox></m:oMath>"
     )
     assert convert_omml_to_latex(math) == expected
 

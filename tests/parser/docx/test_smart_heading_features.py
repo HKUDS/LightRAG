@@ -370,7 +370,8 @@ def test_first_line_size_restat_for_softbreak(tmp_path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# run elements that stand for a character (w:cr, w:ptab, w:noBreakHyphen)
+# run elements that stand for a character (w:cr, w:ptab, w:noBreakHyphen,
+# w:sym)
 # ---------------------------------------------------------------------------
 
 _W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -392,6 +393,7 @@ def _xml_para(body: str):
         '<w:br w:type="page"/>',
         "<w:cr/>",
         "<w:noBreakHyphen/>",
+        '<w:sym w:font="Symbol" w:char="F0B1"/>',
     ],
 )
 def test_run_text_matches_body_extractor(child_xml) -> None:
@@ -492,9 +494,12 @@ def test_leading_pad_em_reads_ptab_and_carriage_return() -> None:
     assert leading_pad_em(
         _xml_para("<w:r><w:t>标题</w:t><w:cr/><w:tab/><w:tab/><w:t>续行</w:t></w:r>")
     ) == pytest.approx(0.0)
-    # A non-breaking hyphen is visible text, so it ends the pad scan.
+    # A non-breaking hyphen or a symbol is visible text, so it ends the pad scan.
     assert leading_pad_em(
         _xml_para("<w:r><w:noBreakHyphen/><w:t>    1</w:t></w:r>")
+    ) == pytest.approx(0.0)
+    assert leading_pad_em(
+        _xml_para('<w:r><w:sym w:font="Symbol" w:char="F0B1"/><w:t>    1</w:t></w:r>')
     ) == pytest.approx(0.0)
 
 
@@ -530,16 +535,15 @@ def test_page_break_evidence(tmp_path) -> None:
     assert p2.has_page_break_run is False
 
 
-def test_page_break_after_a_non_breaking_hyphen_is_not_leading() -> None:
-    """A w:noBreakHyphen is visible text: a page break after it in the same
-    run trails the paragraph's text, it does not lead it."""
-    from lxml import etree
-
-    w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
-    para = etree.fromstring(
-        f'<w:p xmlns:w="{w}"><w:r><w:noBreakHyphen/>'
-        '<w:br w:type="page"/><w:t>1</w:t></w:r></w:p>'
-    )
+@pytest.mark.parametrize(
+    "visible_xml",
+    ["<w:noBreakHyphen/>", '<w:sym w:font="Symbol" w:char="F0B1"/>'],
+    ids=["noBreakHyphen", "sym"],
+)
+def test_page_break_after_a_visible_run_element_is_not_leading(visible_xml) -> None:
+    """A w:noBreakHyphen or a w:sym is visible text: a page break after it in
+    the same run trails the paragraph's text, it does not lead it."""
+    para = _xml_para(f'<w:r>{visible_xml}<w:br w:type="page"/><w:t>1</w:t></w:r>')
     feats = extract_paragraph_physical_features(para, StyleAttributes())
     assert feats.has_page_break_run is True
     assert feats.has_leading_page_break_run is False

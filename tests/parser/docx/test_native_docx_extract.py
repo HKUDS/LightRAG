@@ -182,10 +182,11 @@ def test_paragraph_drops_comment_markers_but_keeps_surrounding_text() -> None:
 
 
 # Run elements the run walkers must read: a carriage return, an absolute
-# position tab and a non-breaking hyphen each stand for a character, and a
-# phonetic guide (ruby, such as furigana) holds a word, read in place without
-# the reading printed above it. Each one used to vanish and join the text
-# around it ("line oneline two", "ReportPage 1", "COVID19", "私はへ").
+# position tab, a non-breaking hyphen and a symbol (w:sym, what Word's Insert
+# Symbol writes) each stand for a character, and a phonetic guide (ruby, such
+# as furigana) holds a word, read in place without the reading printed above
+# it. Each one used to vanish and join the text around it ("line oneline two",
+# "ReportPage 1", "COVID19", "50.2 m", "私はへ").
 _CHARACTER_RUN_ELEMENTS = [
     pytest.param(
         "<w:t>line one</w:t><w:cr/><w:t>line two</w:t>", "line one\nline two", id="cr"
@@ -200,6 +201,29 @@ _CHARACTER_RUN_ELEMENTS = [
         "<w:t>COVID</w:t><w:noBreakHyphen/><w:t>19</w:t>",
         "COVID-19",
         id="noBreakHyphen",
+    ),
+    # A Symbol-font w:sym carries the font's own code, F000 + its byte.
+    pytest.param(
+        '<w:t>5</w:t><w:sym w:font="Symbol" w:char="F0B1"/><w:t>0.2 </w:t>'
+        '<w:sym w:font="Symbol" w:char="F06D"/><w:t>m</w:t>',
+        "5±0.2 μm",
+        id="sym-symbol-font",
+    ),
+    # The byte alone, without the F000 offset, names the same character; a
+    # code with no Unicode reading (F060) is dropped.
+    pytest.param(
+        '<w:t>A</w:t><w:sym w:font="Symbol" w:char="00B1"/>'
+        '<w:sym w:font="Symbol" w:char="F060"/><w:t>B</w:t>',
+        "A±B",
+        id="sym-symbol-font-unshifted",
+    ),
+    # Other symbol fonts have their own code pages; Wingdings F0FC and 00FC are
+    # both its check mark, not U+00FC. Their characters stay out.
+    pytest.param(
+        '<w:t>done </w:t><w:sym w:font="Wingdings" w:char="F0FC"/>'
+        '<w:sym w:font="Wingdings" w:char="00FC"/>',
+        "done ",
+        id="sym-other-font",
     ),
     pytest.param(
         "<w:t>私は</w:t><w:ruby><w:rubyPr/>"
@@ -506,6 +530,47 @@ def test_grid_before_row_keeps_cells_in_their_columns() -> None:
 
 
 @pytest.mark.offline
+@pytest.mark.parametrize(
+    ("grid", "widest_row"),
+    [
+        # Apache POI's createTable() writes no w:tblGrid at all.
+        pytest.param("missing", "gridSpan", id="no-grid"),
+        # pandoc before 2.14 writes <w:tblGrid/> when no column has a width.
+        pytest.param("empty", "gridBefore", id="empty-grid"),
+    ],
+)
+def test_table_without_grid_columns_is_as_wide_as_its_widest_row(
+    grid: str, widest_row: str
+) -> None:
+    """A table without grid columns is as wide as its widest row; reading no
+    columns from the missing grid dropped the whole table."""
+    document = Document()
+    table = _filled_table(document, 2, 3)
+    if widest_row == "gridSpan":
+        # Every row is two cells wide but three grid columns wide; the last
+        # cell, in a content control, counts like a direct one.
+        for row in range(2):
+            table.cell(row, 0).merge(table.cell(row, 1)).text = f"r{row}c0-1"
+        for tr in table._tbl.tr_lst:
+            _wrap(tr.tc_lst[-1], "sdt")
+        expected = [["r0c0-1", "", "r0c2"], ["r1c0-1", "", "r1c2"]]
+    else:
+        # The widest row starts late and sits in custom XML markup.
+        _skip_grid_columns(table.rows[0], after=1)
+        _skip_grid_columns(table.rows[1], before=1)
+        _wrap(table.rows[1]._tr, "customXml")
+        expected = [["r0c0", "r0c1", ""], ["", "r1c1", "r1c2"]]
+    tbl_grid = table._tbl.find(qn("w:tblGrid"))
+    if grid == "missing":
+        table._tbl.remove(tbl_grid)
+    else:
+        for grid_col in list(tbl_grid):
+            tbl_grid.remove(grid_col)
+
+    assert _saved_table_metadata(document)["rows"] == expected
+
+
+@pytest.mark.offline
 def test_vertical_merge_below_grid_before_row() -> None:
     document = Document()
     table = _filled_table(document, 2, 3)
@@ -627,15 +692,23 @@ def _wrap_in_placeholder(element) -> None:
 
 
 @pytest.mark.offline
-def test_placeholder_cell_keeps_its_column_without_text() -> None:
+def test_hidden_cells_keep_their_columns_without_text() -> None:
     document = Document()
     table = _filled_table(document, 2, 3)
     _wrap_in_placeholder(table.rows[0]._tr.tc_lst[1])
+    table.rows[1]._tr.tc_lst[1].get_or_add_tcPr().append(OxmlElement("w:cellDel"))
+    # A deletion in the old properties is not a deletion of the current cell.
+    change = OxmlElement("w:tcPrChange")
+    previous = OxmlElement("w:tcPr")
+    previous.append(OxmlElement("w:cellDel"))
+    change.append(previous)
+    table.rows[1]._tr.tc_lst[2].get_or_add_tcPr().append(change)
 
     result = _saved_table_metadata(document, style_attributes=StyleAttributes())
 
-    assert result["rows"] == [["r0c0", "", "r0c2"], ["r1c0", "r1c1", "r1c2"]]
+    assert result["rows"] == [["r0c0", "", "r0c2"], ["r1c0", "", "r1c2"]]
     assert result["cell_features"][0][1] == ("", None, False)
+    assert result["cell_features"][1][1] == ("", None, False)
 
 
 @pytest.mark.offline

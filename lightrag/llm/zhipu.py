@@ -233,8 +233,9 @@ async def zhipu_complete_if_cache(
     - `thinking`: forwarded to the Zhipu API as-is. To enable thinking output,
       pass a config such as `{"type": "enabled"}`.
     - `enable_cot`: LightRAG-only formatting switch. When True and the API
-      returns `reasoning_content`, it is preserved in the final string as
-      `<think>...</think>`.
+      returns `reasoning_content` alongside non-empty `content`, it is
+      prepended to the final string as `<think>...</think>`. A reasoning-only
+      response with empty `content` is still rejected as empty.
     - `response_format`: forwarded as Zhipu's OpenAI-compatible structured
       output parameter when supplied by callers.
     - `token_tracker`: optional token usage tracker, including any reported
@@ -413,40 +414,44 @@ async def zhipu_complete_if_cache(
         logger.warning(error_message)
         raise TransientZhipuResponseError(error_message)
 
-    if enable_cot and reasoning_content.strip():
-        if content:
-            content = f"<think>{reasoning_content}</think>{content}"
-        else:
-            content = f"<think>{reasoning_content}</think>"
-
     if not content.strip():
         # An empty completion silently loses the chunk's knowledge: the caller
         # would index no entities, cache "", and still report the document
-        # PROCESSED. The finish reason picks the type, and the type picks the
-        # retry policy: token-limit exhaustion is deterministic for a given
-        # prompt and output budget, so it fails once instead of re-buying the
-        # same full-budget generation.
+        # PROCESSED. Validate before prepending <think> so enable_cot=True
+        # cannot turn a reasoning-only completion into a non-empty response.
+        # The finish reason picks the type, and the type picks the retry
+        # policy: token-limit exhaustion is deterministic for a given prompt
+        # and output budget, so it fails once instead of re-buying the same
+        # full-budget generation.
+        reasoning_len = len(reasoning_content.strip())
         diagnostics = format_response_diagnostics(
             finish_reason=finish_reason,
             content_len=len(content),
-            reasoning_content_len=len(reasoning_content.strip()),
+            reasoning_content_len=reasoning_len,
         )
         if finish_reason == "length":
             hint = empty_length_truncated_hint(
                 "consider raising max_tokens or disabling thinking mode",
-                reasoning_consumed_budget=bool(reasoning_content.strip()),
+                reasoning_consumed_budget=bool(reasoning_len),
             )
             error_message = (
                 f"Received empty content from Zhipu API ({diagnostics}): {hint}"
             )
             logger.error(error_message)
             raise EmptyTruncatedResponseError(error_message)
-        error_message = (
-            "Received empty content from Zhipu API "
-            f"({diagnostics}): model produced no output"
-        )
+        if reasoning_len:
+            hint = (
+                "model returned reasoning-only output; "
+                "consider disabling thinking mode for this role"
+            )
+        else:
+            hint = "model produced no output"
+        error_message = f"Received empty content from Zhipu API ({diagnostics}): {hint}"
         logger.error(error_message)
         raise InvalidResponseError(error_message)
+
+    if enable_cot and reasoning_content.strip():
+        content = f"<think>{reasoning_content}</think>{content}"
 
     if finish_reason == "length":
         return TruncatedResponse(content)

@@ -7,6 +7,11 @@ matched it: the quoted spelling became ``Apple 苹果`` and the unquoted one
 ``Apple苹果``, two names for one entity. The space rules now run once more on
 the final single-line result.
 
+The outer quote rule ran before the inner quote removal and the strip too, so
+``《三体》”`` kept its book title marks while ``《三体》`` lost them, and
+``'"Hamlet"'`` kept its double quotes while ``"'Hamlet'"`` lost both pairs. It
+now runs once more on the final single-line result as well.
+
 Korean statutes write the interpunct as the letter ``ㆍ`` (U+318D), and an LLM
 writes ``·`` (U+00B7) in some chunks, so ``일ㆍ가정`` and ``일·가정`` were two
 names for one entity. A rule after the second pass now writes ``ㆍ`` as ``·``.
@@ -56,6 +61,15 @@ pytestmark = pytest.mark.offline
         ('Apple "사과"', "Apple 사과"),
         ('"사과" Apple', "사과 Apple"),
         ('"카카오" 뱅크', "카카오 뱅크"),
+        # A pair the inner quote removal exposes at the edges is removed too,
+        # as when nothing hid it.
+        ("《三体》”", "三体"),
+        ("“《三体》", "三体"),
+        ("'\"Hamlet\"'", "Hamlet"),
+        ("“'Hamlet'", "Hamlet"),
+        # ...but only behind the Hangul rule, which removes this closing quote
+        # first: the name was stored as '".삼', like the spelling without it.
+        ('".삼"‘', '".삼'),
     ],
 )
 def test_a_quoted_spelling_lands_on_the_unquoted_name(spelling, expected):
