@@ -5861,7 +5861,13 @@ async def aexport_data(
             pd.DataFrame(relationships_data) if relationships_data else pd.DataFrame()
         )
 
-        with pd.ExcelWriter(output_path, engine="xlsxwriter") as writer:
+        # Entity names are text. xlsxwriter reads a string that starts with "="
+        # as a formula by default, so a name like "=> arrow" lost its text.
+        with pd.ExcelWriter(
+            output_path,
+            engine="xlsxwriter",
+            engine_kwargs={"options": {"strings_to_formulas": False}},
+        ) as writer:
             if not entities_df.empty:
                 entities_df.to_excel(writer, sheet_name="Entities", index=False)
             if not relations_df.empty:
