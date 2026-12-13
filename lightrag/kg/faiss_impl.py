@@ -545,6 +545,12 @@ class FaissVectorDBStorage(BaseVectorStorage):
         documents (found by scanning the metadata, as this storage is for
         small-scale use).
         """
+        # faiss's Python wrapper asserts k > 0 and raises a bare AssertionError;
+        # refuse up front so callers get a diagnosable error, matching the Nano
+        # storage contract. Checked before the doc filter so an empty filter
+        # cannot swallow an invalid request.
+        if top_k < 1:
+            raise ValueError(f"top_k must be a positive integer (got {top_k!r}).")
         allowed = self._doc_filter_ids(doc_ids)
         if allowed is not None and not allowed:
             return []

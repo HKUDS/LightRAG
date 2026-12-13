@@ -168,6 +168,21 @@ async def test_read_your_writes_hides_queued_deletes(tmp_path):
 
 @pytest.mark.offline
 @pytest.mark.asyncio
+@pytest.mark.parametrize("top_k", [0, -1])
+async def test_query_refuses_a_non_positive_top_k(tmp_path, top_k):
+    """faiss asserts ``k > 0`` with a message-less AssertionError, so the
+    storage refuses first with the same ValueError the Nano storage raises."""
+    storage = await _make_storage(tmp_path, _CountingEmbed())
+    await _upsert_and_flush(
+        storage, {"a": {"content": "alpha"}, "b": {"content": "beta"}}
+    )
+
+    with pytest.raises(ValueError, match=rf"top_k must be a positive.*{top_k}"):
+        await storage.query("alpha", top_k=top_k)
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
 async def test_finalize_applies_deletes_without_upserts(tmp_path):
     embed = _CountingEmbed()
     storage = await _make_storage(tmp_path, embed)
