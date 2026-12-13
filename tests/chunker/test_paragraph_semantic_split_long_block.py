@@ -305,8 +305,9 @@ def test_public_chunking_adds_part_suffixes_for_anchor_split(tmp_path):
 
 
 @pytest.mark.offline
+@pytest.mark.parametrize("heading", ["Heading", "Heading [Part 2]"])
 def test_public_chunking_adds_part_suffixes_for_long_text_fallback(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, heading
 ):
     tokenizer = _make_tokenizer()
 
@@ -341,11 +342,18 @@ def test_public_chunking_adds_part_suffixes_for_long_text_fallback(
         [
             {
                 "type": "content",
-                "heading": "Heading",
+                "heading": heading,
                 "parent_headings": [],
                 "level": 2,
                 "content": body,
-            }
+            },
+            {
+                "type": "content",
+                "heading": "Child",
+                "parent_headings": [heading],
+                "level": 3,
+                "content": "### Child\nDetails",
+            },
         ],
     )
 
@@ -362,3 +370,6 @@ def test_public_chunking_adds_part_suffixes_for_long_text_fallback(
         "Heading [part 2]",
         "Heading [part 3]",
     ]
+    # The last part absorbs its child by the original path, even when the
+    # displayed part number differs from one in the source heading.
+    assert chunks[-1]["content"].endswith("### Child\nDetails")

@@ -303,14 +303,15 @@ def test_phase_a_keeps_different_parent_path_siblings_separate():
 
 
 @pytest.mark.offline
-def test_phase_b_shallow_absorbs_descendant_deeper():
+@pytest.mark.parametrize("heading", ["2.4", "2.4 [part 2]"])
+def test_phase_b_shallow_absorbs_descendant_deeper(heading):
     # Cross-level absorption is allowed when the deep block is nested under the
-    # shallow one: 2.4 (parents [2]) absorbs its child 2.4.1 (parents [2, 2.4]).
+    # shallow one, even if its original heading ends in a literal part label.
     tokenizer = _make_tokenizer()
     blocks = [
         _pblock(
             "a" * 40,
-            heading="2.4",
+            heading=heading,
             parent_headings=["2"],
             level=2,
             tokenizer=tokenizer,
@@ -318,7 +319,7 @@ def test_phase_b_shallow_absorbs_descendant_deeper():
         _pblock(
             "b" * 40,
             heading="2.4.1",
-            parent_headings=["2", "2.4"],
+            parent_headings=["2", heading],
             level=3,
             tokenizer=tokenizer,
         ),
@@ -334,14 +335,15 @@ def test_phase_b_shallow_absorbs_descendant_deeper():
 
 
 @pytest.mark.offline
-def test_phase_b_refuses_nondescendant_deeper():
-    # 2.4 must NOT absorb a deeper block from a different branch (2.5.1) even
-    # though it is shallower — that would be cross-topic pollution.
+@pytest.mark.parametrize("heading", ["2.4", "[Part 2]"])
+def test_phase_b_refuses_nondescendant_deeper(heading):
+    # Stripping a literal "[Part 2]" would leave only the common ancestor
+    # "2", allowing a different branch's child to be absorbed.
     tokenizer = _make_tokenizer()
     blocks = [
         _pblock(
             "a" * 40,
-            heading="2.4",
+            heading=heading,
             parent_headings=["2"],
             level=2,
             tokenizer=tokenizer,
