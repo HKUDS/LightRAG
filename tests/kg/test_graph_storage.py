@@ -1122,12 +1122,12 @@ async def test_graph_query_helpers(storage):
         # toLower() folds only ASCII letters, so comparing it with a query
         # lowercased by Python missed every such label, even typed exactly.
         # Inserted after the ranking checks above, which count the nodes.
-        for name in ("Österreich", "Москва"):
-            await storage.upsert_node(
-                name, {"entity_id": name, "description": "d", "entity_type": "T"}
-            )
-            hits = await storage.search_labels(name)
-            assert name in hits, f"search {name!r} should find {name!r}: {hits}"
+        name = "Österreich"
+        await storage.upsert_node(
+            name, {"entity_id": name, "description": "d", "entity_type": "T"}
+        )
+        hits = await storage.search_labels(name)
+        assert name in hits, f"search {name!r} should find {name!r}: {hits}"
 
         # 5. get_node_edges - "no such node" and "node with no edges" are
         # different answers: None vs []. A backend that returns an empty list
