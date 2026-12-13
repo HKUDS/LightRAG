@@ -939,11 +939,23 @@ def test_v_cancellation_before_the_bridge_future_exists_blocks_every_batch():
             "One sentence. Two 0.95 three! Four",
             ["One sentence.", "Two 0.95 three!", "Four"],
         ),
+        # Arabic and Urdu end a sentence with their own question mark and full
+        # stop, which are not ASCII ``?`` and ``.``.
+        (
+            "ما اسمك؟ اسمي علي. أين تسكن؟ في بغداد!",
+            ["ما اسمك؟", "اسمي علي.", "أين تسكن؟", "في بغداد!"],
+        ),
+        (
+            "یہ پہلا جملہ ہے۔ یہ دوسرا ہے۔ تیسرا؟",
+            ["یہ پہلا جملہ ہے۔", "یہ دوسرا ہے۔", "تیسرا؟"],
+        ),
     ],
 )
 def test_default_sentence_split_keeps_a_closing_mark_with_its_sentence(text, sentences):
     """One or two closing quotes or brackets after ``。？！`` end the sentence,
     they do not start the next one.
+
+    Arabic ``؟`` and Urdu ``۔`` end a sentence like ``?`` and ``.``.
 
     The default split matched right after the terminator, so ``好。”然后``
     became ``好。`` and ``”然后``: when a semantic breakpoint fell there, a V
