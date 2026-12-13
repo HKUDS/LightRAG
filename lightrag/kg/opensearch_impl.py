@@ -7474,6 +7474,16 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
             # itself ready.
             mapping = await self.client.indices.get_mapping(index=self._index_name)
             self._assert_index_is_usable(mapping)
+            # Same reasoning as the pre-existing-index branch above: we are
+            # attaching to an index this call did not build, so the winner's
+            # own create body is the only thing that could have mapped
+            # full_doc_id. A rolling deploy can pit an old-version winner
+            # (no full_doc_id in its create body) against a new-version loser
+            # here, and without this call that gap never heals -- the next
+            # restart of ANY worker takes the "already exists" branch above
+            # and backfills it, but until then doc_ids stays refused even
+            # though this process's own config supports it.
+            await self._ensure_doc_filter_mapping(mapping)
 
     async def _ensure_doc_filter_mapping(self, mapping: dict) -> None:
         """Map ``full_doc_id`` as ``keyword`` on an existing chunk index that

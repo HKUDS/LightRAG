@@ -652,6 +652,39 @@ async def test_a_chunk_index_maps_full_doc_id_as_keyword(
     assert storage._index_ready is True
 
 
+@pytest.mark.asyncio
+async def test_losing_the_create_race_also_backfills_full_doc_id(
+    global_config, cluster
+):
+    """The same gap as ``test_losing_the_create_race_accepts_a_compatible_index``,
+    for the doc_ids mapping instead of the embedding-space marker.
+
+    A rolling deploy can pit an old-version winner of ``indices.create``
+    (whose body never mapped ``full_doc_id``) against a new-version loser
+    attaching here. Both attach paths ("the index already exists" and "we
+    lost the create race") call ``_assert_index_is_usable`` for the same
+    reason; before this fix only the first one also called
+    ``_ensure_doc_filter_mapping``, so the loser's own doc_ids support never
+    took effect on this index until an unrelated restart happened to take the
+    other branch.
+    """
+    storage = _chunk_storage(global_config)
+    client = cluster.client()
+
+    async def _exists_then_lose(index):
+        # A peer (old version: no full_doc_id in its create body) wins the race.
+        cluster.seed_index(index, model="bge-m3", dim=8, namespace="chunks")
+        return False
+
+    client.indices.exists = AsyncMock(side_effect=_exists_then_lose)
+
+    with patch.object(ClientManager, "get_client", return_value=client):
+        await storage.initialize()
+
+    assert storage._index_ready is True
+    assert cluster.mappings[CHUNKS]["properties"].get("full_doc_id") == _KEYWORD
+
+
 _HIT = {
     "hits": {
         "hits": [{"_id": "c1", "_score": 1.0, "_source": {"full_doc_id": "a"}}],
