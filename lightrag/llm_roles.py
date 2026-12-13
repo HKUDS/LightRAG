@@ -237,8 +237,17 @@ class _RoleLLMMixin:
     # Non-secret keys whose names collide with a secret marker substring
     # (e.g. "thinking_token_budget" contains "token"). Matched globally at
     # every nesting level during metadata scrubbing, not only inside
-    # ``provider_options``.
-    _SAFE_OPTION_KEYS = {"thinking_token_budget"}
+    # ``provider_options``. The three token-budget options below are the
+    # actual field names ``binding_options.py`` sends through
+    # ``provider_options`` for OpenAI / OpenAI Responses / Gemini / Bedrock
+    # roles, so without this entry every one of those roles' token limits
+    # would disappear from get_llm_role_config()/startup logs.
+    _SAFE_OPTION_KEYS = {
+        "thinking_token_budget",
+        "max_tokens",
+        "max_completion_tokens",
+        "max_output_tokens",
+    }
 
     @staticmethod
     def _normalize_llm_role(role: str) -> str:

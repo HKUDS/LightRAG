@@ -322,6 +322,9 @@ def test_role_llm_config_logs_once_on_init_with_metadata(
                             "temperature": 0.1,
                             "token": "nested-token",
                             "thinking_token_budget": 2000,
+                            "max_tokens": 4096,
+                            "max_completion_tokens": 4096,
+                            "max_output_tokens": 4096,
                         },
                         "bedrock_aws_options": {
                             "region_name": "us-east-1",
@@ -339,6 +342,12 @@ def test_role_llm_config_logs_once_on_init_with_metadata(
     assert snapshot["max_async"] == 7
     assert snapshot["timeout"] == 42
     assert snapshot["metadata"]["provider_options"]["thinking_token_budget"] == 2000
+    # Real, non-secret token-budget option names (set this way by every
+    # OpenAI / OpenAI Responses / Gemini / Bedrock role) must survive
+    # scrubbing despite containing the "token" secret marker.
+    assert snapshot["metadata"]["provider_options"]["max_tokens"] == 4096
+    assert snapshot["metadata"]["provider_options"]["max_completion_tokens"] == 4096
+    assert snapshot["metadata"]["provider_options"]["max_output_tokens"] == 4096
     assert "token" not in snapshot["metadata"]["provider_options"]
 
     headers = _role_config_headers(caplog)
