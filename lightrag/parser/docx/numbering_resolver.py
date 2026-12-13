@@ -83,7 +83,8 @@ class NumberingResolver:
         # to two digits (01 ... 09, 10), decimalFullWidth / decimalFullWidth2
         # write each digit full width (U+FF10..U+FF19, as Japanese and
         # Chinese templates do), decimalHalfWidth is plain decimal. Each
-        # renders any count, 0 included.
+        # renders any count, 0 included. Smart heading reads the first three
+        # in plain decimal (SHADOW_DECIMAL_FORMATS).
         "decimalZero": lambda n: f"{n:02d}",
         "decimalFullWidth": lambda n: str(n).translate(_FULLWIDTH_DIGITS),
         "decimalFullWidth2": lambda n: str(n).translate(_FULLWIDTH_DIGITS),
@@ -198,12 +199,17 @@ class NumberingResolver:
     #: results for them are unchanged. ganada / chosung are not here: a
     #: decimal shadow would repeat the parent level's "1." and merge the two
     #: levels; they have :attr:`SHADOW_LETTER_FORMATS` instead.
+    #: decimalZero and the full-width decimals are here for the same reason:
+    #: they rendered as plain decimal before they had converters, and only a
+    #: shadowed format counts as a number leading a compound label, so
+    #: without one 01.b would read as its parent's 01. instead of as 1.2.
     SHADOW_DECIMAL_FORMATS = frozenset(
         {
             "koreanCounting",
             "koreanDigital",
             "koreanDigital2",
             "koreanLegal",
+            "decimalZero",
             "decimalFullWidth",
             "decimalFullWidth2",
         }
@@ -248,9 +254,10 @@ class NumberingResolver:
     #: and, like the upper bound, must be RECORDED rather than silent.
     #:
     #: Derived by exclusion so a newly mapped numFmt is covered by default: only
-    #: the decimal family, bullet and none render any count faithfully and are left out. A
-    #: future converter that genuinely renders 0 must be excluded here too — the
-    #: derivation errs toward a spurious warning rather than a silent wrong label.
+    #: the decimal family, bullet and none render any count faithfully and are
+    #: left out. A future converter that genuinely renders 0 must be excluded
+    #: here too — the derivation errs toward a spurious warning rather than a
+    #: silent wrong label.
     POSITIVE_DOMAIN_FORMATS = frozenset(FORMAT_CONVERTERS) - {
         "decimal",
         "decimalZero",

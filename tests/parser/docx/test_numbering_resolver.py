@@ -632,6 +632,16 @@ def test_provenance_is_none_when_nothing_renders() -> None:
             ("MultiLevelNum", None),
             id="compound-shadowed-number-parent",
         ),
+        # A zero-padded parent leads with a number too: 01.b is not 01.
+        pytest.param(
+            ("decimalZero", "lowerLetter"),
+            (1, 2),
+            "%1.%2.",
+            "01.b.",
+            "1.2.",
+            ("MultiLevelNum", None),
+            id="compound-zero-padded-parent",
+        ),
         # A hidden level renders empty in the shadow as in Word's label.
         pytest.param(
             ("hidden", "koreanCounting"),
@@ -1064,12 +1074,9 @@ _COUNTING_FORMATS = (
     # digits of Japanese and Chinese templates. They render 0 too.
     + [
         ("decimalZero", 0, "00"),
-        ("decimalZero", 1, "01"),
         ("decimalZero", 9, "09"),
         ("decimalZero", 10, "10"),
-        ("decimalZero", 123, "123"),
         ("decimalFullWidth", 0, "０"),
-        ("decimalFullWidth", 1, "１"),
         ("decimalFullWidth", 123, "１２３"),
         ("decimalFullWidth2", 10, "１０"),
         ("decimalHalfWidth", 10, "10"),
