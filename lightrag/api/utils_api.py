@@ -239,12 +239,23 @@ async def iter_async_stream(
         stop_requested = True
         if not producer_task.done() and not in_producer_cleanup:
             producer_task.cancel()
-        with anyio.CancelScope(shield=True):
+        # asyncio.wait neither forwards the consumer's cancellation to the
+        # producer nor raises the producer's own shutdown cancellation, so a
+        # CancelledError caught here is always aimed at the consumer: a native
+        # Task.cancel() that anyio's shield does not hold off. Let the producer
+        # finish its cleanup, then re-raise it.
+        consumer_cancelled: asyncio.CancelledError | None = None
+        while not producer_task.done():
             try:
-                await producer_task
-            except asyncio.CancelledError:
-                pass
+                with anyio.CancelScope(shield=True):
+                    await asyncio.wait((producer_task,))
+            except asyncio.CancelledError as exc:
+                consumer_cancelled = exc
+        if not producer_task.cancelled():
+            producer_task.exception()  # mark retrieved
         await _close_all()
+        if consumer_cancelled is not None:
+            raise consumer_cancelled
 
 
 class ManagedStreamingResponse(StreamingResponse):

@@ -357,10 +357,20 @@ async def test_ollama_stream_disconnect_closes_upstream_stream(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path, payload, uses_aquery", _OLLAMA_STREAM_CASES)
+@pytest.mark.parametrize(
+    "origin", ["external_mid_stream", "external_during_close", "upstream"]
+)
 async def test_ollama_stream_cancellation_semantics_and_cleanup(
-    monkeypatch, path, payload, uses_aquery
+    monkeypatch, path, payload, uses_aquery, origin
 ):
-    """External cancellation propagates; upstream CancelledError keeps error frames."""
+    """External cancellation propagates; upstream CancelledError keeps error frames.
+
+    external_mid_stream cancels the consumer while the upstream waits for its
+    next chunk; external_during_close cancels it while the producer is still
+    closing an upstream that already hit EOF. Both must re-raise and let the
+    upstream's async cleanup finish. upstream raises CancelledError from the
+    upstream itself, which keeps the error + done=True frames.
+    """
     app, router, rag = _make_ollama_app(monkeypatch)
     route = next(
         r
@@ -378,64 +388,11 @@ async def test_ollama_stream_cancellation_semantics_and_cleanup(
         async def json(self):
             return payload
 
-    # 1. External task cancellation while waiting for next chunk propagates
-    #    CancelledError and finishes upstream async cleanup once.
-    waiting_next = asyncio.Event()
+    blocked = asyncio.Event()
+    release = asyncio.Event()
     cleanup_done = asyncio.Event()
-    ext_close_count = 0
 
-    class _BlockingStream:
-        def __init__(self, gen):
-            self._gen = gen
-
-        def __aiter__(self):
-            return self
-
-        async def __anext__(self):
-            return await self._gen.__anext__()
-
-        async def aclose(self):
-            nonlocal ext_close_count
-            ext_close_count += 1
-            await self._gen.aclose()
-
-    async def _blocking_gen():
-        try:
-            yield "partial "
-            waiting_next.set()
-            await asyncio.Event().wait()
-        finally:
-            await asyncio.sleep(0)
-            cleanup_done.set()
-
-    async def _blocking_call(*_args, **_kwargs):
-        return _BlockingStream(_blocking_gen())
-
-    if uses_aquery:
-        rag.aquery = _blocking_call
-    else:
-        rag.role_llm_funcs["query"] = _blocking_call
-
-    ext_response = await route.endpoint(_FakeRequest())
-    emitted_ext = []
-
-    async def _consume():
-        async for line in ext_response.body_iterator:
-            emitted_ext.append(json.loads(line))
-
-    task = asyncio.create_task(_consume())
-    await waiting_next.wait()
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert len(emitted_ext) == 1
-    assert emitted_ext[0]["done"] is False
-    assert cleanup_done.is_set()
-    assert ext_close_count == 1
-
-    # 2. Upstream-originated CancelledError (client still connected) preserves
-    #    the Ollama error + done=True protocol frames and closes upstream once.
-    class _UpstreamCancellingIterator:
+    class _Stream:
         def __init__(self):
             self._step = 0
             self.close_count = 0
@@ -447,25 +404,54 @@ async def test_ollama_stream_cancellation_semantics_and_cleanup(
             self._step += 1
             if self._step == 1:
                 return "partial "
-            raise asyncio.CancelledError("upstream cancelled")
+            if origin == "upstream":
+                raise asyncio.CancelledError("upstream cancelled")
+            if origin == "external_mid_stream":
+                blocked.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    await asyncio.sleep(0)
+                    cleanup_done.set()
+            raise StopAsyncIteration
 
         async def aclose(self):
             self.close_count += 1
+            if origin == "external_during_close":
+                blocked.set()
+                await release.wait()
+            if origin != "external_mid_stream":
+                cleanup_done.set()
 
-    upstream_iter = _UpstreamCancellingIterator()
+    upstream = _Stream()
 
-    async def _upstream_cancel_call(*_args, **_kwargs):
-        return upstream_iter
+    async def _stream_call(*_args, **_kwargs):
+        return upstream
 
     if uses_aquery:
-        rag.aquery = _upstream_cancel_call
+        rag.aquery = _stream_call
     else:
-        rag.role_llm_funcs["query"] = _upstream_cancel_call
+        rag.role_llm_funcs["query"] = _stream_call
 
-    up_response = await route.endpoint(_FakeRequest())
-    emitted_up = [json.loads(line) async for line in up_response.body_iterator]
-    assert len(emitted_up) == 3
-    assert emitted_up[0]["done"] is False
-    assert "Stream was cancelled by server" in emitted_up[1]["error"]
-    assert emitted_up[2]["done"] is True
-    assert upstream_iter.close_count == 1
+    response = await route.endpoint(_FakeRequest())
+    emitted = []
+
+    async def _consume():
+        async for line in response.body_iterator:
+            emitted.append(json.loads(line))
+
+    if origin == "upstream":
+        await _consume()
+        assert [row["done"] for row in emitted] == [False, False, True]
+        assert "Stream was cancelled by server" in emitted[1]["error"]
+    else:
+        task = asyncio.create_task(_consume())
+        await blocked.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert [row["done"] for row in emitted] == [False]
+    assert cleanup_done.is_set()
+    assert upstream.close_count == 1

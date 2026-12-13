@@ -36,7 +36,9 @@ Starlette does not clean up behind it:
 - `iter_async_stream` pulls the upstream in a producer task of its own. A
   disconnect then reaches the upstream as one ordinary task cancellation, so
   the upstream's async cleanup runs to completion. The consumer waits for the
-  producer under a shield. A `CancelledError` the upstream raises by itself is
+  producer under a shield; a native `Task.cancel()` of the consumer that lands
+  during that wait is held until the producer finishes, then re-raised, so a
+  cancellation or an `asyncio.timeout()` is never turned into a normal end. A `CancelledError` the upstream raises by itself is
   told apart from one aimed at the consumer; the Ollama routes turn the former
   into their `"Stream was cancelled by server"` + `done: true` frames and
   re-raise the latter.
