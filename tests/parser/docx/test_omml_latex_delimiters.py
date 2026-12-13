@@ -380,6 +380,57 @@ def test_phantom_keeps_its_base(lead, phant_pr, base, expected):
     assert convert_omml_to_latex(math) == expected
 
 
+_HIDE_ALL = "<m:hideTop/><m:hideBot/><m:hideLeft/><m:hideRight/>"
+
+
+@pytest.mark.parametrize(
+    ("box_pr", "expected"),
+    [
+        # A plain border box, and one whose hides are switched off, is boxed.
+        ("", r"a+\boxed{x}"),
+        (
+            '<m:borderBoxPr><m:hideTop m:val="0"/><m:hideBot m:val="off"/>'
+            '<m:hideLeft m:val="false"/><m:hideRight m:val="0"/></m:borderBoxPr>',
+            r"a+\boxed{x}",
+        ),
+        # Hiding only some sides has no LaTeX form; the box stays.
+        ("<m:borderBoxPr><m:hideTop/><m:hideBot/></m:borderBoxPr>", r"a+\boxed{x}"),
+        # All four sides hidden: no box is drawn.
+        (f"<m:borderBoxPr>{_HIDE_ALL}</m:borderBoxPr>", r"a+x"),
+        # Word's cancel: no box, a diagonal strike.
+        (f"<m:borderBoxPr>{_HIDE_ALL}<m:strikeBLTR/></m:borderBoxPr>", r"a+\cancel{x}"),
+        (
+            f'<m:borderBoxPr>{_HIDE_ALL}<m:strikeTLBR m:val="1"/></m:borderBoxPr>',
+            r"a+\bcancel{x}",
+        ),
+        (
+            f"<m:borderBoxPr>{_HIDE_ALL}<m:strikeBLTR/><m:strikeTLBR/></m:borderBoxPr>",
+            r"a+\xcancel{x}",
+        ),
+        # A strike over a visible box keeps the box.
+        ("<m:borderBoxPr><m:strikeBLTR/></m:borderBoxPr>", r"a+\cancel{\boxed{x}}"),
+    ],
+    ids=[
+        "plain",
+        "hides-off",
+        "partial-hide",
+        "all-hidden",
+        "cancel",
+        "bcancel",
+        "xcancel",
+        "strike-over-box",
+    ],
+)
+@pytest.mark.offline
+def test_border_box_honours_hidden_sides_and_strikes(box_pr, expected):
+    # No existing test covers m:borderBox; built like test_phantom_keeps_its_base.
+    math = ET.fromstring(
+        f"<m:oMath {MATH_NS}><m:r><m:t>a+</m:t></m:r>"
+        f"<m:borderBox>{box_pr}<m:e><m:r><m:t>x</m:t></m:r></m:e></m:borderBox></m:oMath>"
+    )
+    assert convert_omml_to_latex(math) == expected
+
+
 @pytest.mark.offline
 def test_delimiter_map_keys_are_nfkc_normalized():
     # Lookups are handed an NFKC-normalized character, so a key that is not in

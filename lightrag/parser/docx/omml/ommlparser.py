@@ -356,11 +356,30 @@ class OMMLParser:
         return text
 
     def parse_border_box(self, root: Element) -> str:
-        text = "\\boxed{"
+        # Word draws a cancelled term as a border box with all four sides
+        # hidden and a diagonal strike; boxing it reversed its meaning.
+        props = {}
+        content = ""
         for child in root:
+            if child.tag == qn("m:borderBoxPr"):
+                for child2 in child:
+                    val = child2.attrib.get(qn("m:val"), "on")
+                    props[child2.tag] = val.strip().lower() not in ("0", "off", "false")
             if child.tag == qn("m:e"):
-                text += self._parse_element(child)
-        text += "}"
+                content += self._parse_element(child)
+        hidden = all(
+            props.get(qn(f"m:{side}"), False)
+            for side in ("hideTop", "hideBot", "hideLeft", "hideRight")
+        )
+        text = content if hidden else f"\\boxed{{{content}}}"
+        up = props.get(qn("m:strikeBLTR"), False)
+        down = props.get(qn("m:strikeTLBR"), False)
+        if up and down:
+            text = f"\\xcancel{{{text}}}"
+        elif up:
+            text = f"\\cancel{{{text}}}"
+        elif down:
+            text = f"\\bcancel{{{text}}}"
         return text
 
     def parse_box(self, root: Element) -> str:
