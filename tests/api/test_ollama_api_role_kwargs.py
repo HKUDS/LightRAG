@@ -47,7 +47,7 @@ class _FakeRag:
         return "aquery"
 
 
-def _make_client(monkeypatch) -> tuple[TestClient, _FakeRag]:
+def _make_ollama_app(monkeypatch):
     monkeypatch.setattr(sys, "argv", [sys.argv[0]])
     for module_name in [
         "lightrag.api.config",
@@ -61,11 +61,15 @@ def _make_client(monkeypatch) -> tuple[TestClient, _FakeRag]:
     monkeypatch.setattr(
         ollama_api_module, "aestimate_tokens", AsyncMock(return_value=1)
     )
-    OllamaAPI = ollama_api_module.OllamaAPI
     rag = _FakeRag()
-    api = OllamaAPI(rag, top_k=20, api_key=None)
+    api = ollama_api_module.OllamaAPI(rag, top_k=20, api_key=None)
     app = FastAPI()
     app.include_router(api.router, prefix="/api")
+    return app, api.router, rag
+
+
+def _make_client(monkeypatch) -> tuple[TestClient, _FakeRag]:
+    app, _router, rag = _make_ollama_app(monkeypatch)
     return TestClient(app), rag
 
 
@@ -164,27 +168,6 @@ def test_ollama_done_reason(
     else:
         texts = [row["message"]["content"] for row in rows]
     assert texts == (["Steps one and", ""] if stream else ["Steps one and"])
-
-
-def _make_ollama_app(monkeypatch):
-    monkeypatch.setattr(sys, "argv", [sys.argv[0]])
-    for module_name in [
-        "lightrag.api.config",
-        "lightrag.api.auth",
-        "lightrag.api.utils_api",
-        "lightrag.api.routers",
-        "lightrag.api.routers.ollama_api",
-    ]:
-        sys.modules.pop(module_name, None)
-    ollama_api_module = importlib.import_module("lightrag.api.routers.ollama_api")
-    monkeypatch.setattr(
-        ollama_api_module, "aestimate_tokens", AsyncMock(return_value=1)
-    )
-    rag = _FakeRag()
-    api = ollama_api_module.OllamaAPI(rag, top_k=20, api_key=None)
-    app = FastAPI()
-    app.include_router(api.router, prefix="/api")
-    return app, api.router, rag
 
 
 # /api/chat's bypass and RAG branches share one stream generator once they have
