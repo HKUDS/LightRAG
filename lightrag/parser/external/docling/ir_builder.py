@@ -759,7 +759,12 @@ def _build_ir_table(
 
 
 def _table_grid(item: dict) -> list[Any]:
-    """Use the same cell grid for body text and repeating headers."""
+    """Return the cell grid that both body rows and repeating headers read.
+
+    A ``data.grid`` with at least one row wins; ``data.table_cells`` is
+    expanded into an equivalent grid only when no such grid exists, keeping
+    each cell's metadata so header detection sees its ``column_header`` flag.
+    """
     data = item.get("data") or {}
     if not isinstance(data, dict):
         return []

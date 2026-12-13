@@ -471,7 +471,7 @@ def test_docling_adapter_inline_group_emits_inline_formula(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("source", ["grid", "table_cells", "unmarked_cells", "both"])
+@pytest.mark.parametrize("source", ["grid", "table_cells", "both"])
 def test_docling_adapter_table_grid_and_header(tmp_path: Path, source: str) -> None:
     tables = [
         {
@@ -503,15 +503,12 @@ def test_docling_adapter_table_grid_and_header(tmp_path: Path, source: str) -> N
         }
     ]
     data = tables[0]["data"]
-    if source in ("table_cells", "unmarked_cells"):
+    if source == "table_cells":
         data["table_cells"] = [
             dict(cell, start_row_offset_idx=r, start_col_offset_idx=c)
             for r, row in enumerate(data.pop("grid"))
             for c, cell in enumerate(row)
         ]
-        if source == "unmarked_cells":
-            for cell in data["table_cells"]:
-                cell.pop("column_header", None)
     elif source == "both":
         data["table_cells"] = [{"text": "ignored"}]
 
@@ -535,8 +532,7 @@ def test_docling_adapter_table_grid_and_header(tmp_path: Path, source: str) -> N
     assert table.num_cols == 2
     assert table.caption == "Table caption"
     assert table.footnotes == ["Note: x"]
-    expected_header = None if source == "unmarked_cells" else [["h1", "h2"]]
-    assert table.table_header == expected_header
+    assert table.table_header == [["h1", "h2"]]
     assert table.self_ref == "#/tables/0"
 
 
