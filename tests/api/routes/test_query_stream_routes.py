@@ -372,7 +372,9 @@ class TestQueryStreamProtocolOrder:
         from starlette.requests import ClientDisconnect
         from lightrag.api.routers.query_routes import QueryRequest, create_query_routes
 
-        upstream_closed = asyncio.Event()
+        # Set only once the upstream's async finally ran to its end, so a
+        # cleanup aborted by a re-delivered cancellation stays visible.
+        cleanup_completed = asyncio.Event()
         waiting_for_next = asyncio.Event()
         query_cancelled = asyncio.Event()
         close_count = 0
@@ -393,7 +395,6 @@ class TestQueryStreamProtocolOrder:
                 if close_count > 1:
                     raise RuntimeError("upstream stream closed more than once")
                 await self._gen.aclose()
-                upstream_closed.set()
 
         async def _upstream_gen():
             try:
@@ -406,7 +407,7 @@ class TestQueryStreamProtocolOrder:
                 # Yield control to verify async cleanup finishes even under
                 # Starlette's level-triggered anyio cancel scope.
                 await asyncio.sleep(0)
-                upstream_closed.set()
+                cleanup_completed.set()
 
         upstream_stream = _SingleCloseStream(_upstream_gen())
 
@@ -543,7 +544,8 @@ class TestQueryStreamProtocolOrder:
                 assert json.loads(received[-1]) == {"response": "chunk-1"}
             assert close_count == 1
 
-        assert upstream_closed.is_set()
+        if disconnect_mode != "asgi_24_start_oserror":  # the body never started
+            assert cleanup_completed.is_set()
 
     @pytest.mark.asyncio
     async def test_progress_disconnect_closes_unconsumed_response_iterator(self):

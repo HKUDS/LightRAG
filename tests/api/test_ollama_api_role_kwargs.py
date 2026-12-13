@@ -228,7 +228,9 @@ async def test_ollama_stream_disconnect_closes_upstream_stream(
     from starlette.requests import ClientDisconnect
 
     app, router, rag = _make_ollama_app(monkeypatch)
-    upstream_closed = asyncio.Event()
+    # Set only once the upstream's async finally ran to its end, so a
+    # cleanup aborted by a re-delivered cancellation stays visible.
+    cleanup_completed = asyncio.Event()
     waiting_for_next = asyncio.Event()
     close_count = 0
 
@@ -248,7 +250,6 @@ async def test_ollama_stream_disconnect_closes_upstream_stream(
             if close_count > 1:
                 raise RuntimeError("upstream stream closed more than once")
             await self._gen.aclose()
-            upstream_closed.set()
 
     async def _upstream():
         try:
@@ -259,7 +260,7 @@ async def test_ollama_stream_disconnect_closes_upstream_stream(
             yield "more"
         finally:
             await asyncio.sleep(0)
-            upstream_closed.set()
+            cleanup_completed.set()
 
     async def _stream_call(*_args, **_kwargs):
         return _SingleCloseStream(_upstream())
@@ -350,7 +351,7 @@ async def test_ollama_stream_disconnect_closes_upstream_stream(
         if disconnect_mode == "normal_complete":
             assert json.loads(received[-1])["done"] is True
 
-    assert upstream_closed.is_set()
+    assert cleanup_completed.is_set()
     assert close_count == 1
 
 
