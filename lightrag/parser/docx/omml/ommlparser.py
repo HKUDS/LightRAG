@@ -755,10 +755,10 @@ class OMMLParser:
             10758: "\\bigsqcup",
         }
         char = 8747
-        # Word records the author's limit placement (m:limLoc) and whether a
-        # limit is shown (m:subHide / m:supHide) on every n-ary operator.
-        # Dropping them leaves the placement to LaTeX's rendering context, and
-        # shows a limit the author chose to hide.
+        # Word can record the author's limit placement (m:limLoc) and whether a
+        # limit is shown (m:subHide / m:supHide) on an n-ary operator. Dropping
+        # them leaves the placement to LaTeX's rendering context, and shows a
+        # limit the author chose to hide.
         lim_loc = ""
         sub_hidden = False
         sup_hidden = False
@@ -774,7 +774,12 @@ class OMMLParser:
                                 pass
                     elif child2.tag == qn("m:limLoc"):
                         val = (child2.attrib.get(qn("m:val")) or "").strip()
-                        if val in ("subSup", "undOvr"):
+                        # A present element without m:val is the schema's
+                        # default, above/below; only an absent element leaves
+                        # the placement to the renderer.
+                        if not val:
+                            lim_loc = "undOvr"
+                        elif val in ("subSup", "undOvr"):
                             lim_loc = val
                     elif child2.tag in (qn("m:subHide"), qn("m:supHide")):
                         val = child2.attrib.get(qn("m:val"))

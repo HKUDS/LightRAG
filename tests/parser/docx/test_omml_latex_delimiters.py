@@ -492,6 +492,12 @@ def test_nary_operator_keeps_its_meaning(chr_val, operator):
         ),
         # An operator kept as \mathop needs the marker too: it has no
         # above/below limits by default.
+        # The element present without m:val is the schema's default,
+        # above/below; an absent element leaves the placement to the renderer.
+        (
+            _chr("chr", "∫") + "<m:limLoc/>",
+            r"\int\limits_{i=1}^{n}{x}",
+        ),
         (
             _chr("chr", "∱") + '<m:limLoc m:val="undOvr"/>',
             r"\mathop{∱}\limits_{i=1}^{n}{x}",
@@ -505,6 +511,7 @@ def test_nary_operator_keeps_its_meaning(chr_val, operator):
         "hidden-sup",
         "hidden-both",
         "side-limits-hidden-sub",
+        "empty-limloc",
         "mathop-above-below",
     ],
 )
