@@ -939,15 +939,23 @@ def test_v_cancellation_before_the_bridge_future_exists_blocks_every_batch():
             "One sentence. Two 0.95 three! Four",
             ["One sentence.", "Two 0.95 three!", "Four"],
         ),
+        # English: the whitespace split moves past one or two closing marks,
+        # straight quotes included, instead of not splitting at all.
+        ('He said, "Stop." Then he left.', ['He said, "Stop."', "Then he left."]),
+        ("“Is it?” she asked. Yes.", ["“Is it?”", "she asked.", "Yes."]),
+        ("(See above.) Next one.", ["(See above.)", "Next one."]),
+        ("He wrote: ‘(sic.)’ Then stopped.", ["He wrote: ‘(sic.)’", "Then stopped."]),
     ],
 )
 def test_default_sentence_split_keeps_a_closing_mark_with_its_sentence(text, sentences):
-    """One or two closing quotes or brackets after ``。？！`` end the sentence,
-    they do not start the next one.
+    """One or two closing quotes or brackets after ``。？！`` or ``.?!`` end the
+    sentence, they do not start the next one.
 
     The default split matched right after the terminator, so ``好。”然后``
     became ``好。`` and ``”然后``: when a semantic breakpoint fell there, a V
-    chunk started with the stray ``”``. Considered extending
+    chunk started with the stray ``”``. The English branch never split
+    ``"Stop." Then``, since the whitespace follows the quote, not the period,
+    so the two sentences were embedded as one. Considered extending
     ``test_v_chunker_spans_repeated_sentences_and_number_of_chunks``, but it
     checks span bookkeeping on English text, and no existing test pins what
     the default regex splits, so this is a new one.
