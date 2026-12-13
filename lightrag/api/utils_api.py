@@ -160,6 +160,14 @@ async def iter_async_stream(
 ) -> AsyncGenerator[Any, None]:
     """Iterate ``stream`` in an isolated task so disconnect cancellation cannot
     abort unshielded async cleanup inside the upstream generator's ``finally``.
+
+    Close it explicitly (``aclose()`` in a ``finally``, or
+    ``contextlib.aclosing``): a bare ``async for`` does not close this generator
+    when the consumer is closed at a ``yield``, leaving the producer task and the
+    upstream close to the garbage collector. An upstream
+    ``CancelledError`` (not one aimed at the consumer) is re-raised as is, or as
+    ``UpstreamStreamCancelled`` when ``wrap_upstream_cancel`` is set. See
+    docs/design/StreamingTeardown.md.
     """
     closer = close_stream or make_once_stream_closer(stream)
     try:
@@ -240,7 +248,13 @@ async def iter_async_stream(
 
 
 class ManagedStreamingResponse(StreamingResponse):
-    """StreamingResponse that guarantees stream cleanup across ASGI versions."""
+    """StreamingResponse that runs ``on_close`` once, however the response ends.
+
+    Starlette neither closes ``body_iterator`` nor runs ``background`` when the
+    client disconnects, on any ASGI spec version, so ``on_close`` must close the
+    body iterator and every upstream resource it holds, and must also cope with
+    a body iterator that never started. See docs/design/StreamingTeardown.md.
+    """
 
     def __init__(
         self,
@@ -258,12 +272,6 @@ class ManagedStreamingResponse(StreamingResponse):
         self._closed = True
         with anyio.CancelScope(shield=True):
             await self._on_close()
-
-    async def stream_response(self, send: Send) -> None:
-        try:
-            await super().stream_response(send)
-        finally:
-            await self._run_on_close()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         try:

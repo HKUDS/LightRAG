@@ -546,12 +546,13 @@ class OllamaAPI:
                             }
                             yield f"{json.dumps(data, ensure_ascii=False)}\n"
                         else:
+                            chunks = iter_async_stream(
+                                response,
+                                close_stream=close_upstream,
+                                wrap_upstream_cancel=True,
+                            )
                             try:
-                                async for chunk in iter_async_stream(
-                                    response,
-                                    close_stream=close_upstream,
-                                    wrap_upstream_cancel=True,
-                                ):
+                                async for chunk in chunks:
                                     if is_truncated_response(chunk):
                                         done_reason = "length"
                                     if chunk:
@@ -600,8 +601,8 @@ class OllamaAPI:
                                 yield f"{json.dumps(final_data, ensure_ascii=False)}\n"
                                 return
                             finally:
-                                if close_upstream is not None:
-                                    await close_upstream()
+                                # Closes the producer task and the upstream.
+                                await chunks.aclose()
                             if first_chunk_time is None:
                                 first_chunk_time = start_time
                             completion_tokens = await aestimate_tokens(total_response)
@@ -823,12 +824,13 @@ class OllamaAPI:
                             }
                             yield f"{json.dumps(data, ensure_ascii=False)}\n"
                         else:
+                            chunks = iter_async_stream(
+                                response,
+                                close_stream=close_upstream,
+                                wrap_upstream_cancel=True,
+                            )
                             try:
-                                async for chunk in iter_async_stream(
-                                    response,
-                                    close_stream=close_upstream,
-                                    wrap_upstream_cancel=True,
-                                ):
+                                async for chunk in chunks:
                                     if is_truncated_response(chunk):
                                         done_reason = "length"
                                     if chunk:
@@ -889,8 +891,8 @@ class OllamaAPI:
                                 yield f"{json.dumps(final_data, ensure_ascii=False)}\n"
                                 return
                             finally:
-                                if close_upstream is not None:
-                                    await close_upstream()
+                                # Closes the producer task and the upstream.
+                                await chunks.aclose()
 
                             if first_chunk_time is None:
                                 first_chunk_time = start_time

@@ -187,22 +187,14 @@ def _make_ollama_app(monkeypatch):
     return app, api.router, rag
 
 
+# /api/chat's bypass and RAG branches share one stream generator once they have
+# the upstream, so chat-rag stands for both; generate covers role_llm_funcs.
 _OLLAMA_STREAM_CASES = [
     pytest.param(
         "/api/generate",
         {"model": "lightrag:latest", "prompt": "List steps", "stream": True},
         False,
         id="generate",
-    ),
-    pytest.param(
-        "/api/chat",
-        {
-            "model": "lightrag:latest",
-            "stream": True,
-            "messages": [{"role": "user", "content": "/bypass List steps"}],
-        },
-        False,
-        id="chat-bypass",
     ),
     pytest.param(
         "/api/chat",
@@ -298,6 +290,10 @@ async def test_ollama_stream_disconnect_closes_upstream_stream(
         first_chunk = json.loads(await anext(response.body_iterator))
         assert first_chunk["done"] is False
         await response.body_iterator.aclose()
+        # The producer task is torn down by aclose(), not left to the GC.
+        assert [t for t in asyncio.all_tasks() if not t.done()] == [
+            asyncio.current_task()
+        ]
     else:
         raw_body = json.dumps(payload).encode()
         disconnected = asyncio.Event()

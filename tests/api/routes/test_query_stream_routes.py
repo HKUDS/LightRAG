@@ -361,12 +361,13 @@ class TestQueryStreamProtocolOrder:
             "asgi_23_upstream_wait",
             "asgi_24_body_oserror",
             "asgi_24_start_oserror",
+            "normal_complete",
         ],
     )
     async def test_disconnect_closes_upstream_llm_stream(
         self, include_progress, disconnect_mode
     ):
-        """Disconnecting mid-stream must close the upstream LLM response_iterator."""
+        """Disconnecting mid-stream, or completing, closes the upstream exactly once."""
         from fastapi import FastAPI
         from starlette.requests import ClientDisconnect
         from lightrag.api.routers.query_routes import QueryRequest, create_query_routes
@@ -454,6 +455,10 @@ class TestQueryStreamProtocolOrder:
             assert lines[-1] == {"response": "chunk-1"}
             await iterator.aclose()
             assert close_count == 1
+            # The producer task is torn down by aclose(), not left to the GC.
+            assert [t for t in asyncio.all_tasks() if not t.done()] == [
+                asyncio.current_task()
+            ]
         else:
             app = FastAPI()
             app.include_router(router)
@@ -469,7 +474,9 @@ class TestQueryStreamProtocolOrder:
             received: list[bytes] = []
             body_sent = False
             stall_at = 3 if include_progress else 2
-            is_asgi_24 = disconnect_mode.startswith("asgi_24_")
+            is_asgi_24 = disconnect_mode.startswith("asgi_24_") or (
+                disconnect_mode == "normal_complete"
+            )
 
             async def receive():
                 nonlocal body_sent
@@ -519,7 +526,7 @@ class TestQueryStreamProtocolOrder:
                 "client": ("127.0.0.1", 12345),
                 "server": ("testserver", 80),
             }
-            if is_asgi_24:
+            if is_asgi_24 and disconnect_mode != "normal_complete":
                 with pytest.raises(ClientDisconnect):
                     await app(scope, receive, send)
             else:
@@ -530,7 +537,9 @@ class TestQueryStreamProtocolOrder:
                 assert close_count == 0
                 return
 
-            if disconnect_mode != "asgi_24_start_oserror":
+            if disconnect_mode == "normal_complete":
+                assert {"response": "chunk-2"} in [json.loads(b) for b in received]
+            elif disconnect_mode != "asgi_24_start_oserror":
                 assert json.loads(received[-1]) == {"response": "chunk-1"}
             assert close_count == 1
 
@@ -539,7 +548,6 @@ class TestQueryStreamProtocolOrder:
     @pytest.mark.asyncio
     async def test_progress_disconnect_closes_unconsumed_response_iterator(self):
         """If query_task finishes before progress draining ends, disconnect closes it once."""
-        from fastapi import FastAPI
         from lightrag.api.routers.query_routes import QueryRequest, create_query_routes
 
         query_returned = asyncio.Event()
@@ -600,50 +608,3 @@ class TestQueryStreamProtocolOrder:
         await iterator.aclose()
         assert unconsumed_stream.next_calls == 0
         assert unconsumed_stream.close_count == 1
-
-        # Normal ASGI completion must also close the upstream stream exactly once.
-        completed_stream = _ClosableStream(["ok"])
-        app = FastAPI()
-        app.include_router(create_query_routes(_FastRag(completed_stream)))
-        body = json.dumps(
-            {"query": "test", "mode": "mix", "include_progress": False}
-        ).encode()
-        sent = []
-        body_sent = False
-
-        async def receive():
-            nonlocal body_sent
-            if not body_sent:
-                body_sent = True
-                return {"type": "http.request", "body": body, "more_body": False}
-            await asyncio.Event().wait()
-            return {"type": "http.disconnect"}
-
-        async def send(message):
-            sent.append(message)
-
-        await app(
-            {
-                "type": "http",
-                "asgi": {"version": "3.0", "spec_version": "2.4"},
-                "http_version": "1.1",
-                "method": "POST",
-                "scheme": "http",
-                "path": "/query/stream",
-                "raw_path": b"/query/stream",
-                "query_string": b"",
-                "headers": [
-                    (b"content-type", b"application/json"),
-                    (b"content-length", str(len(body)).encode()),
-                ],
-                "client": ("127.0.0.1", 12345),
-                "server": ("testserver", 80),
-            },
-            receive,
-            send,
-        )
-        assert completed_stream.close_count == 1
-        assert any(
-            m.get("type") == "http.response.body" and b'"ok"' in m.get("body", b"")
-            for m in sent
-        )

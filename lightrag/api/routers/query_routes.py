@@ -769,16 +769,20 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                         yield f"{json.dumps({'references': references})}\n"
 
                     if response_stream:
+                        chunks = iter_async_stream(
+                            response_stream,
+                            close_stream=close_upstream,
+                        )
                         try:
-                            async for chunk in iter_async_stream(
-                                response_stream,
-                                close_stream=close_upstream,
-                            ):
+                            async for chunk in chunks:
                                 if chunk:
                                     yield f"{json.dumps({'response': chunk})}\n"
                         except Exception as e:
                             message = stream_error_message(e, "Streaming error")
                             yield f"{json.dumps({'error': message})}\n"
+                        finally:
+                            # Closes the producer task and the upstream.
+                            await chunks.aclose()
                 finally:
                     if close_upstream is not None:
                         await close_upstream()
