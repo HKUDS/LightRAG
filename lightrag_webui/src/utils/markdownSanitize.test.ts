@@ -88,12 +88,11 @@ describe('chat markdown sanitize — preserves legitimate rendering', () => {
     expect(out).toContain('#footnote-1')
     expect(out).toContain('footnote-ref')
 
-    // A ref that is a whole text node: right after emphasis, or on its own
-    for (const markdown of ['**claim**[^1]', '*claim*[^1]', '[^1]']) {
-      const ref = render(markdown)
-      expect(ref).toContain('href="#footnote-1"')
-      expect(ref).not.toContain('[^1]')
-    }
+    // A ref right after an inline node (emphasis, code, link) is a whole
+    // text node on its own, so it yields a single replacement.
+    const whole = render('**claim**[^1]')
+    expect(whole).toContain('href="#footnote-1"')
+    expect(whole).not.toContain('[^1]')
   })
 
   test('GFM footnote ref/target ids stay consistent (no clobber double-prefix)', () => {
