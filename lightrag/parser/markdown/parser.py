@@ -49,7 +49,6 @@ import errno
 import hashlib
 import http.client
 import os
-import re
 import selectors
 import socket
 import string
@@ -61,7 +60,7 @@ import urllib.request
 from collections.abc import Callable
 from contextlib import contextmanager
 from ipaddress import ip_address, ip_network
-from math import ceil
+from math import ceil, isinf
 from pathlib import Path
 from shutil import rmtree
 from typing import TYPE_CHECKING, Any
@@ -157,48 +156,60 @@ def _looks_like_svg(raw: bytes) -> bool:
     return b"<svg" in head[:2048].lower()
 
 
-# CSS absolute-length units → pixels (96 px/in). Relative units (``%``, ``em``,
-# ``ex``) depend on a viewport we do not have, so a dimension in those units is
-# treated as unresolvable and falls back to the ``viewBox``.
+# Length units CairoSVG resolves on a root ``<svg>``, in pixels (96 px/in; the
+# font-relative ones against its default 12pt = 16px font). Case-sensitive, as
+# CairoSVG matches them: it reads ``100PX`` as unresolvable, not as 100 px.
 _SVG_UNIT_TO_PX = {
-    "": 1.0,
     "px": 1.0,
     "pt": 96.0 / 72.0,
     "pc": 16.0,
     "in": 96.0,
     "cm": 96.0 / 2.54,
     "mm": 96.0 / 25.4,
-    "q": 96.0 / 25.4 / 4.0,
+    "em": 16.0,
+    "ex": 8.0,
+    "ch": 8.0,
 }
-# ``123``, ``1.5`` or ``.5``, then an optional unit. Written without the
-# ``[0-9]*\.?[0-9]+`` shape, whose two digit runs split a long attribute value
-# every possible way before failing: that is quadratic in its length.
-_SVG_LENGTH_RE = re.compile(r"^([0-9]++(?:\.[0-9]++)?+|\.[0-9]++)\s*+([a-z%]*+)$")
 
 
 def _svg_length_px(value: str) -> float | None:
-    """Parse a CSS/SVG length to pixels, or ``None`` for an unresolvable unit
-    (``%`` / ``em`` / ``ex``) or unparseable text."""
-    match = _SVG_LENGTH_RE.match(value.strip().lower())
-    if not match:
-        return None
-    factor = _SVG_UNIT_TO_PX.get(match.group(2))
+    """Parse a root ``<svg>`` length to pixels the way CairoSVG does: a plain
+    number (anything ``float()`` accepts, so possibly negative or non-finite:
+    the caller checks), else the first space- or comma-separated token when it
+    is a number directly followed by a unit CairoSVG knows. ``None`` for
+    everything else (``%``, ``auto``, another unit, a space before the unit,
+    empty text) and for zero: CairoSVG takes such an axis from the ``viewBox``.
+    """
+    try:
+        return float(value) or None
+    except ValueError:
+        pass
+    tokens = value.replace(",", " ").split(None, 1)
+    token = tokens[0] if tokens else ""
+    factor = _SVG_UNIT_TO_PX.get(token[-2:])
     if factor is None:
         return None
-    return float(match.group(1)) * factor
+    try:
+        return float(token[:-2]) * factor or None
+    except ValueError:
+        return None
 
 
 def _svg_pixel_dimensions(raw: bytes) -> tuple[int, int] | None:
     """Best-effort render dimensions (px) for an SVG, from ``width``/``height``
-    or, failing that, the ``viewBox``. Returns ``None`` when the root is not an
-    ``<svg>``, dimensions are missing/unresolvable, or the XML does not parse
-    (parsed with defusedxml, which also blocks XML entity-expansion bombs)."""
+    and, for each axis they do not resolve, the ``viewBox``. Returns ``None``
+    when the root is not an ``<svg>``, a dimension is missing, non-finite or
+    not positive, or the XML does not parse (parsed with defusedxml, which also
+    blocks XML entity-expansion bombs).
+
+    An estimate of CairoSVG's canvas, not a guarantee: see "Accepted limits" in
+    docs/design/SvgRasterizationBudget.md for what it does not read."""
     try:
         from defusedxml.ElementTree import fromstring
 
         root = fromstring(raw)
     except Exception as exc:  # noqa: BLE001 - malformed / hostile XML
-        logger.debug("[native_md] SVG XML parse failed: %s", exc)
+        logger.warning("[native_md] SVG XML parse failed: %s", exc)
         return None
     if root.tag.rsplit("}", 1)[-1].lower() != "svg":
         return None
@@ -209,10 +220,17 @@ def _svg_pixel_dimensions(raw: bytes) -> tuple[int, int] | None:
         if len(view_box) != 4:
             return None
         try:
-            width, height = float(view_box[2]), float(view_box[3])
+            box_width, box_height = float(view_box[2]), float(view_box[3])
         except ValueError:
             return None
-    if width <= 0 or height <= 0:
+        # Per axis, as CairoSVG does: a resolved width keeps its value when
+        # only the height comes from the viewBox.
+        if width is None:
+            width = box_width
+        if height is None:
+            height = box_height
+    # ``not (x > 0)`` also rejects NaN; infinity would overflow ``ceil``.
+    if not (width > 0 and height > 0) or isinf(width) or isinf(height):
         return None
     return ceil(width), ceil(height)
 

@@ -41,6 +41,14 @@ def is_deleted_table_row(element) -> bool:
     )
 
 
+def is_deleted_table_cell(element) -> bool:
+    """Only the cell's current properties count, not a ``w:tcPrChange`` snapshot."""
+    return (
+        element.tag == f"{{{W_NS}}}tc"
+        and element.find(f"{{{W_NS}}}tcPr/{{{W_NS}}}cellDel") is not None
+    )
+
+
 # The Symbol font's code page (Adobe Symbol encoding, with the euro sign
 # Windows puts at A0), from 0x20. Word's Insert Symbol writes a character of
 # this font as w:sym, not as text. Greek capitals read as Greek letters, not

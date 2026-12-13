@@ -1118,6 +1118,17 @@ async def test_graph_query_helpers(storage):
         misses = await storage.search_labels("NoSuchEntityXYZ")
         assert "Alpha" not in misses and "Gamma" not in misses
 
+        # 4.1 A label with non-ASCII capitals is found by its own name. Memgraph's
+        # toLower() folds only ASCII letters, so comparing it with a query
+        # lowercased by Python missed every such label, even typed exactly.
+        # Inserted after the ranking checks above, which count the nodes.
+        name = "Österreich"
+        await storage.upsert_node(
+            name, {"entity_id": name, "description": "d", "entity_type": "T"}
+        )
+        hits = await storage.search_labels(name)
+        assert name in hits, f"search {name!r} should find {name!r}: {hits}"
+
         # 5. get_node_edges - "no such node" and "node with no edges" are
         # different answers: None vs []. A backend that returns an empty list
         # for both makes a deleted entity indistinguishable from an isolated

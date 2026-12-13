@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from io import BytesIO
 from zipfile import ZIP_DEFLATED, ZipFile
 from xml.etree import ElementTree as ET
@@ -14,7 +15,10 @@ from docx.oxml.shared import OxmlElement
 from docx.oxml.ns import qn
 from openpyxl import Workbook
 from pptx import Presentation
+from pptx.chart.data import CategoryChartData
+from pptx.enum.chart import XL_CHART_TYPE
 from pptx.enum.shapes import MSO_CONNECTOR
+from pptx.opc.constants import RELATIONSHIP_TYPE as RT
 from pptx.util import Inches
 
 from lightrag.parser.legacy.extractors import LegacyExtractionError, extract_text
@@ -459,7 +463,7 @@ def test_extract_text_pptx_preserves_grouped_text_and_order(group_depth):
 
 
 @pytest.mark.offline
-def test_extract_text_pptx_extracts_tables():
+def test_extract_text_pptx_reads_tables_and_chart_titles_in_shape_order():
     presentation = Presentation()
     slide = presentation.slides.add_slide(presentation.slide_layouts[6])
     slide.shapes.add_textbox(0, 0, Inches(2), Inches(1)).text = "Heading"
@@ -482,6 +486,45 @@ def test_extract_text_pptx_extracts_tables():
     ).table
     empty_table.cell(0, 0).text = ""
 
+    chart_data = CategoryChartData()
+    chart_data.categories = ["Projected units"]
+    chart_data.add_series("Units", [12])
+
+    def add_chart():
+        return slide.shapes.add_chart(
+            XL_CHART_TYPE.COLUMN_CLUSTERED, 0, 0, Inches(2), Inches(1), chart_data
+        ).chart
+
+    add_chart()  # A chart without a title contributes no line.
+    add_chart().chart_title.text_frame.text = "Units sold\vQuarterly"
+    linked = add_chart().chart_title
+    linked.element.insert(
+        0,
+        parse_xml(
+            '<c:tx xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+            "<c:strRef><c:f>Sheet1!$A$2</c:f><c:strCache>"
+            '<c:ptCount val="1"/><c:pt idx="0"><c:v>Projected units</c:v></c:pt>'
+            "</c:strCache></c:strRef></c:tx>"
+        ),
+    )
+    # Frames that do not resolve to a chart part contribute nothing, as before
+    # charts were read: a dangling rId, an external target, no r:id at all, and
+    # a relationship to a part that is not a chart.
+    for broken in ("dangling", "external", "no-rid", "not-chart"):
+        frame_chart = add_chart()
+        frame_chart.chart_title.text_frame.text = "Unreachable"
+        ref = slide.shapes[-1]._element.xpath(".//c:chart")[0]
+        if broken == "dangling":
+            ref.set(qn("r:id"), "rId999")
+        elif broken == "external":
+            ref.set(qn("r:id"), slide.part.relate_to("http://x/c", RT.CHART, True))
+        elif broken == "no-rid":
+            del ref.attrib[qn("r:id")]
+        else:
+            ref.set(
+                qn("r:id"),
+                slide.part.relate_to(slide.slide_layout.part, RT.SLIDE_LAYOUT),
+            )
     slide.shapes.add_textbox(0, Inches(4), Inches(2), Inches(1)).text = "Footer"
     file_bytes = BytesIO()
     presentation.save(file_bytes)
@@ -490,8 +533,40 @@ def test_extract_text_pptx_extracts_tables():
         "Heading\n"
         "Metric\t\tNotes\n"
         "Latency\t12&emsp;&emsp;ms\tp95<br>p99<br>tail\\\\ref\n"
-        "Footer\n"
+        "Units sold\nQuarterly\nProjected units\nFooter\n"
     )
+
+
+@pytest.mark.offline
+def test_extract_text_pptx_counts_repeated_chart_titles_across_slides(monkeypatch):
+    def deck_bytes(references: int) -> bytes:
+        deck = Presentation()
+        first = deck.slides.add_slide(deck.slide_layouts[6])
+        data = CategoryChartData()
+        data.categories = ["May"]
+        data.add_series("Orders", [12])
+        frame = first.shapes.add_chart(
+            XL_CHART_TYPE.COLUMN_CLUSTERED, 0, 0, Inches(2), Inches(1), data
+        )
+        frame.chart.chart_title.text_frame.text = "Sales"
+        # Further frames on a second slide display the same chart part.
+        second = deck.slides.add_slide(deck.slide_layouts[6])
+        rid = second.part.relate_to(frame.chart_part, RT.CHART)
+        for _ in range(references - 1):
+            copy = deepcopy(frame._element)
+            copy.xpath(".//c:chart")[0].set(qn("r:id"), rid)
+            second.shapes._spTree.append(copy)
+        stream = BytesIO()
+        deck.save(stream)
+        return stream.getvalue()
+
+    # The first title is paid for by its XML; only the repeats count.
+    monkeypatch.setattr(
+        "lightrag.constants.PPTX_MAX_REPEATED_CHART_TITLE_CHARS", len("Sales\n")
+    )
+    assert extract_text(deck_bytes(2), "pptx") == "Sales\nSales\n"
+    with pytest.raises(LegacyExtractionError, match="repeated chart titles"):
+        extract_text(deck_bytes(3), "pptx")
 
 
 def _docx_bytes(document) -> bytes:
@@ -832,7 +907,7 @@ def test_extract_text_docx_reads_rows_and_cells_inside_content_controls():
 
 
 @pytest.mark.offline
-def test_extract_text_docx_placeholder_cell_keeps_its_grid_columns():
+def test_extract_text_docx_hidden_cells_keep_their_grid_columns():
     def cell(text: str, span: int = 1) -> str:
         grid_span = f'<w:tcPr><w:gridSpan w:val="{span}"/></w:tcPr>' if span > 1 else ""
         return f"<w:tc>{grid_span}<w:p>{_run(text)}</w:p></w:tc>"
@@ -841,18 +916,23 @@ def test_extract_text_docx_placeholder_cell_keeps_its_grid_columns():
         "<w:sdt><w:sdtPr><w:showingPlcHdr/></w:sdtPr>"
         f"<w:sdtContent>{cell('Enter quantity', span=2)}</w:sdtContent></w:sdt>"
     )
+    deleted = (
+        '<w:tc><w:tcPr><w:gridSpan w:val="2"/><w:cellDel w:id="1" w:author="a"/>'
+        f"</w:tcPr><w:p>{_run('Old quote')}</w:p></w:tc>"
+    )
     table = (
         f"<w:tbl {_W_DECL}><w:tblPr/><w:tblGrid>{'<w:gridCol/>' * 4}</w:tblGrid>"
         f"<w:tr>{cell('Item')}{cell('Qty')}{cell('Price')}{cell('Note')}</w:tr>"
-        f"<w:tr>{cell('Apples')}{placeholder}{cell('fresh')}</w:tr></w:tbl>"
+        f"<w:tr>{cell('Apples')}{placeholder}{cell('fresh')}</w:tr>"
+        f"<w:tr>{cell('Pears')}{deleted}{cell('ripe')}</w:tr></w:tbl>"
     )
 
     def build(document):
         _append_xml(document, table)
 
-    # The placeholder spans Qty and Price; "fresh" stays under Note.
+    # Both hidden cells span Qty and Price. The notes keep their column.
     assert extract_text(_built_docx_bytes(build), "docx") == (
-        "Item\tQty\tPrice\tNote\nApples\t\t\tfresh"
+        "Item\tQty\tPrice\tNote\nApples\t\t\tfresh\nPears\t\t\tripe"
     )
 
 

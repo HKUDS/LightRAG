@@ -1803,6 +1803,7 @@ def _glue_heading_only_blocks(
     target_max: int,
     target_ideal: int,
     chunk_overlap_token_size: int = 0,
+    ancestry_recorded: bool = True,
 ) -> list[dict[str, Any]]:
     """Glue each body-less heading block forward into its deeper child block.
 
@@ -1815,7 +1816,11 @@ def _glue_heading_only_blocks(
 
     For a block that :func:`_is_heading_only` recognises whose NEXT block is
     STRICTLY DEEPER and whose ``table_chunk_role`` is ``none`` or ``first``,
-    the pair merges with ``keep="left"`` — preserving the shallower parent's
+    a nonempty ``parent_headings`` on the next block must also start with the
+    current heading's full path. Pass ``ancestry_recorded=False`` when the
+    sidecar recorded no paths: AnchorSplit then synthesizes a partial path
+    (``[child heading]``) that must not veto the depth-only rule.
+    The pair merges with ``keep="left"`` — preserving the shallower parent's
     identity (``heading`` / ``level`` / ``parent_headings``) while appending the
     child's content. The merge is re-evaluated in place, so a chain of bare
     ancestors (``# 2`` → ``## 2.4`` → ``### 2.4.1``) collapses into one block
@@ -1928,6 +1933,19 @@ def _glue_heading_only_blocks(
         else:
             out.append(block)
 
+    def _matches_parent_path(parent: dict[str, Any], child: dict[str, Any]) -> bool:
+        # Filtering can leave a deeper block next to an unrelated heading.
+        # Older sidecars without paths still rely on depth alone.
+        ancestors = child.get("parent_headings")
+        if not ancestry_recorded or not ancestors:
+            return True
+        # Compare the heading verbatim, NOT via _is_descendant: a heading-only
+        # row is never split, so ``heading`` carries no generated "[part n]"
+        # suffix, and stripping one would break a heading that literally ends
+        # in "[part 2]".
+        path = list(parent.get("parent_headings") or []) + [parent["heading"]]
+        return ancestors[: len(path)] == path
+
     cur = blocks[0]
     cur_glued = False
     for nxt in blocks[1:]:
@@ -1941,6 +1959,7 @@ def _glue_heading_only_blocks(
             and not _is_pinned(nxt)
             and nxt.get("level", 1) > cur.get("level", 1)
             and nxt_role in ("none", "first")
+            and _matches_parent_path(cur, nxt)
         ):
             cur = _merged_pair(cur, nxt, keep="left", tokenizer=tokenizer)
             # Preserve a "first" table-slice role so the bonded block still
@@ -2438,6 +2457,10 @@ def chunking_by_paragraph_semantic(
                 doc_id or "unknown",
             )
 
+    # Whether the sidecar records ancestry. Read before AnchorSplit, which
+    # synthesizes partial paths HeadingGlue must not mistake for recorded ones.
+    ancestry_recorded = any(row.get("parent_headings") for row in rows)
+
     # Build initial blocks (HeadingBlocks output, already persisted).
     initial: list[dict[str, Any]] = []
     for row in rows:
@@ -2524,6 +2547,7 @@ def chunking_by_paragraph_semantic(
         target_max=target_max,
         target_ideal=target_ideal,
         chunk_overlap_token_size=overlap,
+        ancestry_recorded=ancestry_recorded,
     )
 
     # LevelMerge — bottom-up, level-aware small-block merging.
