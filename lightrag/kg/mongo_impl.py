@@ -5534,7 +5534,11 @@ class MongoVectorDBStorage(BaseVectorStorage):
            The collection is empty, so the rebuild that startup avoids is
            short here (about a second on Atlas Local; vector queries fail
            until it ends, as after a dimension change), and ``doc_ids`` then
-           needs no migration. Only then:
+           needs no migration. "Declares" is read from ``latestDefinition``:
+           an update that declares the field but is still building, or whose
+           build failed, is left alone (rerun the migration tool), since
+           judging by what Atlas serves would rebuild on every clear wherever
+           ``statusDetail`` lacks the per-host definitions. Only then:
            a same-dimension MODEL change leaves a perfectly good index, and
            rebuilding it would cost an Atlas index build for nothing.
         2. **Rewrite the validator marker.** The collection is empty, so this
