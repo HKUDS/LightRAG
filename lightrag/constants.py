@@ -148,10 +148,17 @@ MAX_R_SEPARATORS = 64
 # level, so it is expensive for the same reason a long list is.
 MAX_R_SEPARATOR_CHARS = 256
 # DEFAULT_SENTENCE_SPLIT_REGEX: pattern fed to langchain SemanticChunker.
-# Two alternates so the English branch keeps its ``\s+`` requirement
-# (avoiding ``0.95`` mid-token splits) while the Chinese branch matches
-# bare ``。？！`` (CJK has no inter-sentence whitespace).
-DEFAULT_SENTENCE_SPLIT_REGEX = r"(?<=[.?!])\s+|(?<=[。？！])"
+# The English branch keeps its ``\s+`` requirement (avoiding ``0.95``
+# mid-token splits) while the Chinese branches match bare ``。？！`` (CJK has
+# no inter-sentence whitespace). A closing quote or bracket right after the
+# terminator (``好。”`` / ``行こう。」`` / ``見よ。）``) belongs to the sentence,
+# so the split moves after it. Two or more marks in a row (``。」）``) are
+# never split apart: that sentence stays joined to the next one instead.
+DEFAULT_SENTENCE_SPLIT_REGEX = (
+    r"(?<=[.?!])\s+"
+    r"|(?<=[。？！])(?![」』）”’])"
+    r"|(?<=[。？！][」』）”’])(?![」』）”’])"
+)
 
 # DEFAULT_CHUNK_P_SIZE: paragraph-semantic chunker target size when
 # CHUNK_P_SIZE env is unset.  Deliberately larger than the global
