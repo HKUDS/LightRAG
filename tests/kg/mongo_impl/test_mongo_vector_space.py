@@ -567,6 +567,9 @@ async def test_drop_rebuilds_the_search_index_on_a_dimension_change(mongo):
         # The collection is empty after the clear, so the rebuild the startup
         # avoids costs nothing, and doc_ids then needs no migration.
         pytest.param("chunks", False, True, id="chunk-index-without-the-field"),
+        # Atlas still lists the dropped index (DELETING) when the wait ends:
+        # the same-dimension index must not pass for the rebuilt one.
+        pytest.param("chunks", False, "lingers", id="old-index-still-deleting"),
     ],
 )
 async def test_drop_without_a_space_change_leaves_the_index_alone(
@@ -586,6 +589,16 @@ async def test_drop_without_a_space_change_leaves_the_index_alone(
         ),
         mongo,
     )
+
+    if rebuilt == "lingers":
+        mongo.drop_lingers = True
+        wait = storage._wait_for_search_index_absent
+        storage._wait_for_search_index_absent = lambda name: wait(name, timeout=0)
+        with patch.object(ClientManager, "get_client", return_value=mongo.db()):
+            result = await storage.drop()
+        assert result["status"] == "error" and "still lists" in result["message"]
+        assert (mongo.dropped_indexes, mongo.created_indexes) == ([index], [])
+        return
 
     with patch.object(ClientManager, "get_client", return_value=mongo.db()):
         assert (await storage.drop())["status"] == "success"

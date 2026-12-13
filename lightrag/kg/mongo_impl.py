@@ -4739,27 +4739,28 @@ class MongoVectorDBStorage(BaseVectorStorage):
 
     async def _wait_for_search_index_absent(
         self, index_name: str, *, timeout: float = 120.0, interval: float = 2.0
-    ) -> None:
-        """Poll until a dropped search index disappears.
+    ) -> bool:
+        """Poll until a dropped search index disappears; False on timeout.
 
         ``create_search_index`` rejects a name that still exists while the
         prior drop is in the DELETING state, so a recreate must wait for the
-        old index to clear first. Best-effort: on timeout it logs and returns
-        so the subsequent create surfaces any genuine conflict itself rather
-        than blocking initialize() indefinitely.
+        old index to clear first. On timeout it logs and returns False rather
+        than blocking indefinitely. A caller whose next step would accept the
+        still-listed index as current (a same-dimension one) must refuse on
+        False instead of proceeding.
         """
         deadline = time.monotonic() + timeout
         while True:
             cursor = await self._data.list_search_indexes()
             names = {idx["name"] for idx in await cursor.to_list(length=None)}
             if index_name not in names:
-                return
+                return True
             if time.monotonic() >= deadline:
                 logger.warning(
                     f"[{self.workspace}] dropped search index {index_name} still "
-                    f"present after {timeout:.0f}s; proceeding to recreate"
+                    f"present after {timeout:.0f}s"
                 )
-                return
+                return False
             await asyncio.sleep(interval)
 
     async def create_vector_index_if_not_exists(self):
@@ -5568,7 +5569,18 @@ class MongoVectorDBStorage(BaseVectorStorage):
                 f"[{self.workspace}] Dropping vector index {self._index_name}: {reason}"
             )
             await self._data.drop_search_index(self._index_name)
-            await self._wait_for_search_index_absent(self._index_name)
+            if not await self._wait_for_search_index_absent(self._index_name):
+                # create_vector_index_if_not_exists would take the DELETING
+                # index for the current one and create nothing, and the clear
+                # would report a success with no index once Atlas removes it.
+                raise StorageControlPlaneError(
+                    f"[{self.workspace}] Dropped every vector in "
+                    f"'{self._collection_name}' and the vector index "
+                    f"{self._index_name}, but Atlas still lists the index as "
+                    f"being deleted, so no new one was created. Once it is "
+                    f"gone, restart the server (it creates the index) or run "
+                    f"the clear again."
+                )
         if not await self._record_vector_space_marker():
             # A denied write does not leave the collection unmarked -- it
             # leaves whatever was there. On a collection previously marked for
