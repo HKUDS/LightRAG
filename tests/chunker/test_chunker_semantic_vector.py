@@ -929,8 +929,12 @@ def test_v_cancellation_before_the_bridge_future_exists_blocks_every_batch():
         ("（見よ。）次の文。", ["（見よ。）", "次の文。"]),
         ("她问：“真的吗？”我说：‘是的！’", ["她问：“真的吗？”", "我说：‘是的！’"]),
         ("第一句。第二句！第三句？", ["第一句。", "第二句！", "第三句？"]),
-        # Two closing marks in a row are never split apart.
-        ("「待て。」）次の文。", ["「待て。」）次の文。"]),
+        # Two closing marks stay with the sentence; three keep it joined to
+        # the next one (a lookbehind is fixed-width).
+        ("（他说：“好。”）然后走了。", ["（他说：“好。”）", "然后走了。"]),
+        ("（“「好。」”）然后。", ["（“「好。」”）然后。"]),
+        # A straight quote also opens quotes, so it is not a closing mark.
+        ('他说："好。"然后走了。', ['他说："好。', '"然后走了。']),
         (
             "One sentence. Two 0.95 three! Four",
             ["One sentence.", "Two 0.95 three!", "Four"],
@@ -938,8 +942,8 @@ def test_v_cancellation_before_the_bridge_future_exists_blocks_every_batch():
     ],
 )
 def test_default_sentence_split_keeps_a_closing_mark_with_its_sentence(text, sentences):
-    """A closing quote or bracket after ``。？！`` ends the sentence, it does
-    not start the next one.
+    """One or two closing quotes or brackets after ``。？！`` end the sentence,
+    they do not start the next one.
 
     The default split matched right after the terminator, so ``好。”然后``
     became ``好。`` and ``”然后``: when a semantic breakpoint fell there, a V
