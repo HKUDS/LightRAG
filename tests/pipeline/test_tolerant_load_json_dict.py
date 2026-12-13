@@ -181,6 +181,21 @@ def test_malformed_object_with_trailing_citation_recovers() -> None:
             '{"a": 1}',
             id="commonmark-longer-backtick-closer",
         ),
+        pytest.param(
+            '```jsonc\n{"a": 1}\n```',
+            '{"a": 1}',
+            id="other-info-string",
+        ),
+        pytest.param(
+            '~~~text \r\n{"a": 1}\n~~~',
+            '{"a": 1}',
+            id="other-info-string-tilde-crlf",
+        ),
+        pytest.param(
+            '```{"a": 1}\n```',
+            '{"a": 1}',
+            id="object-on-opening-line-is-not-an-info-string",
+        ),
     ],
 )
 def test_strip_markdown_code_fence_commonmark_variants(raw: str, expected: str) -> None:
