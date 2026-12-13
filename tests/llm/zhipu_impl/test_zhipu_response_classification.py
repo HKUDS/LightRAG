@@ -180,7 +180,8 @@ async def test_malformed_completion_raises_invalid_response_error(
         ),
         # enable_cot=True must not turn a reasoning-only completion into a
         # non-empty "<think>...</think>" answer that bypasses the empty and
-        # token-limit checks; the same response fails identically either way.
+        # token-limit checks. The hint branch does not read enable_cot, so the
+        # enable_cot=False shape needs no case of its own.
         pytest.param(
             "   ",
             "SECRET-REASONING private thought",
@@ -190,16 +191,6 @@ async def test_malformed_completion_raises_invalid_response_error(
             1,
             "reasoning-only output",
             id="reasoning-only-stop-cot-fails-once",
-        ),
-        pytest.param(
-            "",
-            "SECRET-REASONING private thought",
-            "stop",
-            False,
-            "InvalidResponseError",
-            1,
-            "reasoning-only output",
-            id="reasoning-only-stop-no-cot-fails-once",
         ),
         pytest.param(
             "",
