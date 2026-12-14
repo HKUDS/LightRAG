@@ -17,14 +17,26 @@ _SETTINGS = [
     ("ENABLED", "guard_enabled", False, "true", True),
     ("RATE_LIMIT", "guard_rate_limit", 600, "25", 25),
     ("RATE_LIMIT_WINDOW", "guard_rate_limit_window", 60, "7", 7),
-    ("TRUSTED_PROXIES", "guard_trusted_proxies", "127.0.0.1,::1", "10.0.0.0/8", "10.0.0.0/8"),
+    (
+        "TRUSTED_PROXIES",
+        "guard_trusted_proxies",
+        "127.0.0.1,::1",
+        "10.0.0.0/8",
+        "10.0.0.0/8",
+    ),
     ("TRUSTED_PROXY_DEPTH", "guard_trusted_proxy_depth", 1, "3", 3),
     ("WHITELIST", "guard_whitelist", "", "192.0.2.0/24", "192.0.2.0/24"),
     ("BLACKLIST", "guard_blacklist", "", "198.51.100.9", "198.51.100.9"),
     ("PENETRATION_DETECTION", "guard_penetration_detection", True, "false", False),
     ("SCAN_BODY", "guard_scan_body", False, "true", True),
     ("PASSIVE_MODE", "guard_passive_mode", False, "true", True),
-    ("EXCLUDE_PATHS", "guard_exclude_paths", DEFAULT_EXCLUDE_PATHS, "/health", "/health"),
+    (
+        "EXCLUDE_PATHS",
+        "guard_exclude_paths",
+        DEFAULT_EXCLUDE_PATHS,
+        "/health",
+        "/health",
+    ),
 ]
 _IDS = [setting[0] for setting in _SETTINGS]
 _FIELDS = ("variable", "attribute", "default", "override", "parsed")
@@ -41,7 +53,9 @@ def _parse_guard_args(monkeypatch, variable: str, value: str | None):
 
 
 @pytest.mark.parametrize(_FIELDS, _SETTINGS, ids=_IDS)
-def test_guard_setting_default(monkeypatch, variable, attribute, default, override, parsed):
+def test_guard_setting_default(
+    monkeypatch, variable, attribute, default, override, parsed
+):
     assert getattr(_parse_guard_args(monkeypatch, variable, None), attribute) == default
 
 
