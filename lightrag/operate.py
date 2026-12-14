@@ -2159,8 +2159,11 @@ async def _rebuild_from_extraction_result(
     """Parse cached extraction result using the same logic as extract_entities.
 
     Supports both JSON and delimiter-based formats for backward compatibility.
-    Attempts JSON parsing first; if the cached result looks like JSON (starts with '{'),
-    uses the JSON parser. Otherwise, falls back to the traditional delimiter-based parser.
+    A result that looks like JSON (starts with '{' or is a closed fence) is read
+    by the JSON parser, any other result by the delimiter parser. A row that
+    reads nothing that way goes to the other parser when it carries that
+    format's records (the tuple delimiter, or an object with an extraction
+    field), since initial extraction may have read it in the other mode.
 
     Args:
         text_chunks_storage: Text chunks storage to get chunk data
@@ -2180,15 +2183,16 @@ async def _rebuild_from_extraction_result(
         else "unknown_source"
     )
 
-    # Auto-detect format: try JSON first if the result looks like JSON
+    # Parse once here and hand the payload down. The parse outcome, not the
+    # emptiness of what was extracted from it, is what decides below whether
+    # the failure being recovered from was already reported -- the two are
+    # different things, and a payload carrying the wrong schema
+    # ({"answer": "none found"}) extracts nothing while parsing perfectly.
+    parsed = tolerant_load_json_dict(extraction_result)
+    has_extraction_fields = "entities" in parsed or "relationships" in parsed
+    has_tuple_delimiter = PROMPTS["DEFAULT_TUPLE_DELIMITER"] in extraction_result
     json_parse_reported_failure = False
     if _looks_like_json_extraction_result(extraction_result):
-        # Parse once here and hand the payload down. The parse outcome, not the
-        # emptiness of what was extracted from it, is what decides below whether
-        # the failure being recovered from was already reported -- the two are
-        # different things, and a payload carrying the wrong schema
-        # ({"answer": "none found"}) extracts nothing while parsing perfectly.
-        parsed = tolerant_load_json_dict(extraction_result)
         # Likely JSON format (from entity_extraction_use_json mode)
         nodes, edges = await _process_json_extraction_result(
             extraction_result,
@@ -2198,16 +2202,49 @@ async def _rebuild_from_extraction_result(
             parsed=parsed,
         )
         # A successful parse (tolerant_load_json_dict's own non-empty-dict
-        # signal) is accepted even when it legitimately yields no nodes/edges.
-        if nodes or edges or parsed:
+        # signal) is accepted even when it legitimately yields no nodes/edges,
+        # unless it carries no extraction field and delimiter records follow
+        # it: a text-mode answer opening with a "{note: ...}" line, whose
+        # records initial extraction in text mode read.
+        if (
+            nodes
+            or edges
+            or (parsed and (has_extraction_fields or not has_tuple_delimiter))
+        ):
             return nodes, edges
-        # Only an unrecoverable payload can reach here, and
-        # _process_json_extraction_result has already logged that failure. The
-        # delimiter parser below is a speculative rescue for a payload that
-        # merely looked like JSON, so its own "no completion delimiter"
-        # complaint would report that same single failure a second time; it is
-        # demoted to DEBUG for this call.
-        json_parse_reported_failure = True
+        # An unrecoverable payload has already been logged by
+        # _process_json_extraction_result. The delimiter parser below is a
+        # speculative rescue for a payload that merely looked like JSON, so its
+        # own "no completion delimiter" complaint would report that same single
+        # failure a second time; it is demoted to DEBUG for that payload. The
+        # "{note: ...}" answer reported nothing and keeps the WARNING.
+        json_parse_reported_failure = not parsed
+    elif has_extraction_fields:
+        # Initial extraction in JSON mode also recovers an object behind
+        # leading prose, a bare "json" tag, a BOM, or a fence that is unclosed
+        # or followed by a remark, none of which starts with "{". The delimiter
+        # parser reads nothing from such a row and does not raise, so read it
+        # as JSON when, and only when, the delimiter parser finds no record:
+        # a text-mode answer quoting {"entities": ...} in a description keeps
+        # its records.
+        nodes, edges = await _process_extraction_result(
+            extraction_result,
+            chunk_id,
+            timestamp,
+            file_path,
+            tuple_delimiter=PROMPTS["DEFAULT_TUPLE_DELIMITER"],
+            completion_delimiter=PROMPTS["DEFAULT_COMPLETION_DELIMITER"],
+            warn_on_missing_completion_delimiter=has_tuple_delimiter,
+        )
+        if nodes or edges:
+            return nodes, edges
+        return await _process_json_extraction_result(
+            extraction_result,
+            chunk_id,
+            timestamp,
+            file_path,
+            parsed=parsed,
+        )
 
     # Fall back to traditional delimiter-based parsing
     return await _process_extraction_result(
