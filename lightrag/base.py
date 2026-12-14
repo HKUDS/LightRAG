@@ -2109,8 +2109,8 @@ class DocStatusStorage(BaseKVStorage, ABC):
         `status_filters` takes precedence over `status_filter`. Empty multi-status
         filters are treated as no filter for backward-compatible request handling.
         """
-        if status_filters:
-            return {status.value for status in status_filters}
+        if status_filters is not None:
+            return {status.value for status in status_filters} or None
         if status_filter is not None:
             return {status_filter.value}
         return None
