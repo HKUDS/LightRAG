@@ -142,6 +142,13 @@ def _collect_docx_inline_text(element, parts: list[str]) -> None:
             # A w:tab outside a run is a tab stop of the paragraph properties.
             if element.tag == _W + "r":
                 parts.append(str(child))
+        elif tag == _W + "sym":
+            # What Word's Insert Symbol writes for "≤" or "±": a character in
+            # a w:sym, not in a w:t. The native walkers read it the same way.
+            if element.tag == _W + "r":
+                from lightrag.parser.docx.ooxml import sym_text
+
+                parts.append(sym_text(child))
         elif tag == _MC + "AlternateContent":
             branch = child.find(_MC + "Choice")
             if branch is None:
