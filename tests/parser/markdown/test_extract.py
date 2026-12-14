@@ -247,6 +247,17 @@ def test_headings_split_blocks_and_track_parents(indent):
             [("Main", []), ("Next", ["Main"])],
             id="closed-by-paragraph",
         ),
+        # A column-0 fence can interrupt the item's paragraph, too.
+        pytest.param(
+            "- step\n```py\n# code\n```\n  ## Next\nbody\n",
+            [("Main", []), ("Next", ["Main"])],
+            id="closed-by-fence",
+        ),
+        pytest.param(
+            "- step\n\n  ~~~\n  code\n  ~~~\n  ## Nested\n",
+            [("Main", [])],
+            id="list-nested-fence",
+        ),
         # A column-0 heading closes the list without a blank line.
         pytest.param(
             "- item\n## Sub\n  ### Deep\nbody\n",
