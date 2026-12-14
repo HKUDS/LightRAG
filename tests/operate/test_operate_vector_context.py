@@ -12,15 +12,20 @@ the vdb query, so a real failure propagates instead of being swallowed.
 
 With ``doc_ids`` the filter is handed to the store, and a row the store returns
 from outside the selection is dropped and logged, never answered from.
+
+The ``_perform_kg_search`` tests here pin the mix-mode branches around it:
+local, global and vector reads overlap, results merge by branch rather than
+by completion order, and a failing read cancels and drains its siblings.
 """
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from lightrag.base import QueryParam
-from lightrag.operate import _get_vector_context
+from lightrag.operate import QueryProgress, _get_vector_context, _perform_kg_search
 
 pytestmark = pytest.mark.offline
 
@@ -45,6 +50,98 @@ class _HitVDB:
     async def query(self, *args, **kwargs):
         self.kwargs = kwargs
         return [{"content": "hello", "id": "chunk-1", "file_path": "a.txt"}]
+
+
+async def _mix_search(query, graph, progress=None):
+    vdb = SimpleNamespace(cosine_better_than_threshold=0.2, query=query)
+    async with asyncio.timeout(2):
+        return await _perform_kg_search(
+            query="question",
+            ll_keywords="cities",
+            hl_keywords="railways",
+            knowledge_graph_inst=graph,
+            entities_vdb=vdb,
+            relationships_vdb=vdb,
+            text_chunks_db=SimpleNamespace(global_config={}, embedding_func=None),
+            query_param=QueryParam(mode="mix"),
+            chunks_vdb=vdb,
+            progress_callback=progress,
+        )
+
+
+async def test_mix_reads_overlap_but_merge_local_first():
+    ready = asyncio.Barrier(3)
+    global_nodes_read = asyncio.Event()
+
+    async def query(text, **kwargs):
+        await ready.wait()
+        if text == "cities":
+            await global_nodes_read.wait()  # force the global branch to finish first
+            return [{"entity_name": "Paris"}, {"entity_name": "Lyon"}]
+        if text == "railways":
+            return [{"src_id": "London", "tgt_id": "Paris"}]
+        return await _HitVDB().query(text, **kwargs)
+
+    async def nodes(ids):
+        if "London" in ids:
+            global_nodes_read.set()
+        return {name: {} for name in ids}
+
+    graph = SimpleNamespace(
+        global_config={},
+        get_nodes_batch=nodes,
+        node_degrees_batch=AsyncMock(return_value={"Paris": 2, "Lyon": 1}),
+        get_ranked_edges_batch=AsyncMock(return_value=([("London", "Paris", 3)], 1)),
+        get_edges_batch=AsyncMock(return_value={("London", "Paris"): {"weight": 1}}),
+    )
+    progress = AsyncMock()
+    result = await _mix_search(query, graph, progress)
+
+    assert [e["entity_name"] for e in result["final_entities"]] == [
+        "Paris",
+        "London",
+        "Lyon",
+    ]
+    assert [r["src_tgt"] for r in result["final_relations"]] == [("London", "Paris")]
+    assert result["chunk_tracking"] == {
+        "chunk-1": {"source": "C", "frequency": 1, "order": 1}
+    }
+    assert [call.args[0] for call in progress.await_args_list] == [
+        QueryProgress.RETRIEVING_ENTITIES,
+        QueryProgress.RETRIEVING_RELATIONS,
+        QueryProgress.RETRIEVING_CHUNKS,
+    ]
+
+
+async def test_mix_graph_failure_drains_both_nested_and_sibling_reads():
+    pending = []
+    both_started = asyncio.Event()
+
+    async def block():
+        read = asyncio.Future()
+        pending.append(read)
+        if len(pending) == 2:
+            both_started.set()
+        return await read
+
+    async def query(text, **kwargs):
+        if text == "cities":
+            return [{"entity_name": "Paris"}]
+        if text == "railways":
+            return []
+        return await block()
+
+    async def nodes(ids):
+        await both_started.wait()
+        raise RuntimeError("graph unavailable")
+
+    async def degrees(ids):
+        return await block()
+
+    graph = SimpleNamespace(get_nodes_batch=nodes, node_degrees_batch=degrees)
+    with pytest.raises(RuntimeError, match="graph unavailable"):
+        await _mix_search(query, graph)
+    assert all(read.cancelled() for read in pending)
 
 
 async def test_get_vector_context_propagates_backend_error():

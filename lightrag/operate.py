@@ -136,6 +136,10 @@ class QueryProgress:
 
     These string constants are sent to the frontend via the progress_callback
     so the UI can show which pipeline step is currently executing.
+
+    The KG search branches run concurrently: their ``RETRIEVING_*`` events are
+    all sent, in that order, before any branch starts, so the latest event
+    names the last active branch, not the only one still running.
     """
 
     EXTRACTING_KEYWORDS = "extracting_keywords"
@@ -6333,19 +6337,6 @@ async def _perform_kg_search(
     No token truncation or formatting - just raw search results.
     """
 
-    # Initialize result containers
-    local_entities = []
-    local_relations = []
-    global_entities = []
-    global_relations = []
-    vector_chunks = []
-    chunk_tracking = {}
-
-    # Handle different query modes
-
-    # Track chunk sources and metadata for final logging
-    chunk_tracking = {}  # chunk_id -> {source, frequency, order}
-
     # Pre-compute embeddings needed by the selected mode in a single batch call.
     # Only embed texts that the active retrieval branches will actually use:
     #   - query        → used by mix-mode chunk search or VECTOR chunk selection
@@ -6402,51 +6393,65 @@ async def _perform_kg_search(
             except Exception as e:
                 logger.warning(f"Failed to batch pre-compute embeddings: {e}")
 
-    # Each store is searched with the query string resolved above, so a mode
-    # never reaches a store it does not own (see _resolve_kg_search_queries).
-    if entity_query:
-        if progress_callback:
+    # Announce the active branches in order before starting any reads: a
+    # callback can itself fail or be cancelled.
+    if progress_callback:
+        if entity_query:
             await progress_callback(QueryProgress.RETRIEVING_ENTITIES)
-        local_entities, local_relations = await _get_node_data(
-            entity_query,
-            knowledge_graph_inst,
-            entities_vdb,
-            query_param,
-            query_embedding=ll_embedding,
-        )
-
-    if relation_query:
-        if progress_callback:
+        if relation_query:
             await progress_callback(QueryProgress.RETRIEVING_RELATIONS)
-        global_relations, global_entities = await _get_edge_data(
-            relation_query,
-            knowledge_graph_inst,
-            relationships_vdb,
-            query_param,
-            query_embedding=hl_embedding,
+        if search_vector_chunks:
+            await progress_callback(QueryProgress.RETRIEVING_CHUNKS)
+
+    local_task = global_task = vector_task = None
+    if entity_query:
+        local_task = asyncio.create_task(
+            _get_node_data(
+                entity_query,
+                knowledge_graph_inst,
+                entities_vdb,
+                query_param,
+                query_embedding=ll_embedding,
+            )
+        )
+    if relation_query:
+        global_task = asyncio.create_task(
+            _get_edge_data(
+                relation_query,
+                knowledge_graph_inst,
+                relationships_vdb,
+                query_param,
+                query_embedding=hl_embedding,
+            )
+        )
+    if search_vector_chunks:
+        vector_task = asyncio.create_task(
+            _get_vector_context(query, chunks_vdb, query_param, query_embedding)
         )
 
-    # Get vector chunks for mix mode
-    if search_vector_chunks:
-        if progress_callback:
-            await progress_callback(QueryProgress.RETRIEVING_CHUNKS)
-        vector_chunks = await _get_vector_context(
-            query,
-            chunks_vdb,
-            query_param,
-            query_embedding,
-        )
-        # Track vector chunks with source metadata
-        for i, chunk in enumerate(vector_chunks):
-            chunk_id = chunk.get("chunk_id") or chunk.get("id")
-            if chunk_id:
-                chunk_tracking[chunk_id] = {
-                    "source": "C",
-                    "frequency": 1,  # Vector chunks always have frequency 1
-                    "order": i + 1,  # 1-based order in vector search results
-                }
-            else:
-                logger.warning(f"Vector chunk missing chunk_id: {chunk}")
+    # Drain siblings on failure, but merge by branch, not by completion order.
+    await wait_tasks_with_drain(
+        [task for task in (local_task, global_task, vector_task) if task],
+        context="KG search",
+    )
+    local_entities, local_relations = local_task.result() if local_task else ([], [])
+    global_relations, global_entities = (
+        global_task.result() if global_task else ([], [])
+    )
+    vector_chunks = vector_task.result() if vector_task else []
+
+    # Track vector chunks with source metadata
+    chunk_tracking = {}
+    for i, chunk in enumerate(vector_chunks):
+        chunk_id = chunk.get("chunk_id") or chunk.get("id")
+        if chunk_id:
+            chunk_tracking[chunk_id] = {
+                "source": "C",
+                "frequency": 1,  # Vector chunks always have frequency 1
+                "order": i + 1,  # 1-based order in vector search results
+            }
+        else:
+            logger.warning(f"Vector chunk missing chunk_id: {chunk}")
 
     # Round-robin merge entities
     final_entities = []
@@ -7505,11 +7510,11 @@ async def _get_node_data(
     # Extract all entity IDs from your results list
     node_ids = [r["entity_name"] for r in results]
 
-    # Call the batch node retrieval and degree functions concurrently.
-    nodes_dict, degrees_dict = await asyncio.gather(
-        knowledge_graph_inst.get_nodes_batch(node_ids),
-        knowledge_graph_inst.node_degrees_batch(node_ids),
-    )
+    # Neither read may outlive the local branch if the other fails.
+    nodes = asyncio.create_task(knowledge_graph_inst.get_nodes_batch(node_ids))
+    degrees = asyncio.create_task(knowledge_graph_inst.node_degrees_batch(node_ids))
+    await wait_tasks_with_drain([nodes, degrees], context="local graph reads")
+    nodes_dict, degrees_dict = nodes.result(), degrees.result()
 
     # Now, if you need the node data and degree in order:
     node_datas = [nodes_dict.get(nid) for nid in node_ids]
