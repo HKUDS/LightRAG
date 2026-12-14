@@ -628,6 +628,10 @@ default モードのキャッシュ（抽出・要約・マルチモーダル解
 
 `doc_ids` 対応以前に作成された MongoDB の chunk ベクトルインデックスに `full_doc_id` をフィルタフィールドとして追加し（Atlas が許す場合はインプレースで更新）、再起動なしで `doc_ids` クエリを使えるようにします。
 
+**`rebuild_chunk_kg_refs.py`** — `lightrag-rebuild-chunk-kg-refs [--apply]` — [README_REBUILD_CHUNK_KG_REFS.md](./lightrag/tools/README_REBUILD_CHUNK_KG_REFS.md)
+
+chunk tracking をもとに、このインデックス導入以前にインデックス化されたデータへ `chunk_kg_refs` 前方インデックスの行（各 chunk のエンティティとリレーション）を書き込みます。既定はドライランで、何も削除しません。サーバーの停止が必要です。
+
 **`kg_integrity_repair.py`** — `python -m lightrag.tools.kg_integrity_repair [--apply]` — [README_KG_INTEGRITY_REPAIR.md](./lightrag/tools/README_KG_INTEGRITY_REPAIR.md)
 
 グラフ全体を監査し、`full_entities` / `full_relations` の復旧アンカーから参照されていない寄与を検出、帰属不能な孤立オブジェクトを報告し、必要に応じてアンカーを補完して削除・再処理から再発見できるようにします。
