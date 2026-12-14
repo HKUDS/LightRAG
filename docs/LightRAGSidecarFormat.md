@@ -325,8 +325,6 @@ During the modal analysis stage, when the length of the `content` field exceeds 
 
 `positions` is an array of objects that identifies which piece of text in the file the `blockid` content comes from, allowing the original content to be located and displayed in the source file during content traceability. When the content of a `blockid` is composed of several columns from the layout, multiple `position` objects appear, with each `position` object corresponding to one layout box or column. To accommodate different document formats' content positioning approaches, the system supports the following types of `position` object.
 
-When Docling joins text and formulas on one line, the block retains the positions of each item that contributes content, even if the first item has no position.
-
 `position` objects have multiple types, and the `type` field determines its type:
 
 * paraid
@@ -365,6 +363,8 @@ The `bbox_attributes` field of the `meta` line in `blocks.jsonl` holds global bb
     "charspan": [10, 999]
 }]
 ```
+
+A block line joined from several source items (for example a Docling line of text and inline formulas) carries one `bbox` object for each item that has a location, in reading order. An item without a location adds nothing and does not drop the positions of the items around it.
 
 * heading
 

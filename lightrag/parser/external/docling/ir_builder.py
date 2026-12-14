@@ -321,7 +321,11 @@ class DoclingIRBuilder:
                 _visit_ref(ref)
 
         def _handle_inline_group(group: dict) -> None:
-            """``inline`` groups concatenate text and inline formulas on one line."""
+            """``inline`` groups concatenate text and inline formulas on one line.
+
+            Every child that contributes a piece records its own positions: a
+            child without ``prov`` must not drop the boxes of the others.
+            """
             buf: list[str] = []
             for child_ref in group.get("children") or []:
                 ref = _ref_str(child_ref)
