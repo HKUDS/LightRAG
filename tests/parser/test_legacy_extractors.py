@@ -1182,6 +1182,11 @@ _RTF_CASES = {
         rb"{\rtf1 A\deleted old{\deleted0 B}more\deleted0 C\deleted1 x\plain D}",
         "ABCD",
     ),
+    "destination_word_as_unicode_fallback": (
+        rb"{\rtf1 A\deleted\u66\shptxt\deleted0 B\deleted\u67\footnote\deleted0 C"
+        rb"\u68\footnote E}",
+        "ABCDE",
+    ),
     "nested_groups": (rb"{\rtf1 a {\b b {\i c}} d}", "a b c d"),
     "escaped_specials": (rb"{\rtf1 \{x\} \\ end}", r"{x} \ end"),
     "unknown_controls_ignored": (rb"{\rtf1 \foo123 \bar-5 \zz text}", "text"),

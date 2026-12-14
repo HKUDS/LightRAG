@@ -797,7 +797,7 @@ class _RtfReader:
             group.dest = "*" + word
         elif word in _RTF_SKIPPED_DESTINATIONS and not group.dest:
             group.dest = word
-        elif group.deleted and word in ("footnote", "shptxt"):
+        elif group.deleted and not self.skip and word in ("footnote", "shptxt"):
             # A deleted note or text box can reset formatting inside its own flow.
             group.dest = word
         elif word == "shptxt" and group.dest == "*shpinst":
@@ -807,7 +807,7 @@ class _RtfReader:
             self.out.append("\n")
             group.closer = "\n"
             return
-        elif word == "footnote" and not group.dest:
+        elif word == "footnote" and not group.dest and not self.skip:
             self._flush()
             self.out.append(" ")  # keep the note off the word it is anchored to
             group.closer = " "
