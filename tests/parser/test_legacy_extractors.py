@@ -1312,7 +1312,11 @@ def test_extract_text_rtf_decodes_text_instead_of_indexing_the_source(
         (b"plain text, not rtf", "not an RTF document"),
         (b"{\\rtf1\\ansi{\\fonttbl{\\f0 Arial;}}}", "no content"),
         (b"{\\rtf1 \\par  \\tab }", "no content"),
-        (rb"{\rtf1\deleted obsolete{\footnote\plain note}}", "no content"),
+        (
+            rb"{\rtf1\deleted obsolete{\footnote\plain note}"
+            rb"{\*\shpinst{\shptxt\plain box}}}",
+            "no content",
+        ),
     ],
 )
 def test_extract_text_rtf_rejects_input_without_text(file_bytes, message):
