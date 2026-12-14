@@ -45,6 +45,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import AsyncIterator
+from json import JSONDecodeError
 from typing import Any, Union
 
 import pipmaster as pm
@@ -414,6 +415,8 @@ def _account_stream_usage(token_tracker: Any, usage: Any) -> None:
         | retry_if_exception_type(APIConnectionError)
         | retry_if_exception_type(APITimeoutError)
         | retry_if_exception_type(InvalidResponseError)
+        # Truncated application/json fails in the SDK before shape validation.
+        | retry_if_exception_type(JSONDecodeError)
         | retry_if_exception_type(InternalServerError)
         | retry_if_exception_type(TransientBadRequestError)
     ),
