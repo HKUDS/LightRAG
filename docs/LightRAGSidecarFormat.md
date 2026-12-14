@@ -364,6 +364,8 @@ The `bbox_attributes` field of the `meta` line in `blocks.jsonl` holds global bb
 }]
 ```
 
+A block line joined from several source items (for example a Docling line of text and inline formulas) carries one `bbox` object for each item that has a location, in reading order. An item without a location adds nothing and does not drop the positions of the items around it.
+
 * heading
 
 Applicable to Markdown-like files; locates content by heading. `anchor` is the starting heading (for handling duplicated headings, refer to the Markdown anchor specification); `charspan` is an optional field specifying that the content starts at character m and ends at character n of the paragraph. When `charspan` is not provided, the `blockid` covers the entire content of the start and end paragraphs.

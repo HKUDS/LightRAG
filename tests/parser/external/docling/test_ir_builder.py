@@ -435,10 +435,20 @@ def test_docling_adapter_inline_group_emits_inline_formula(
             label="formula",
             text="x_i",
             orig="x_i",
+            page_no=2,
+            bbox=(10.0, 80.0, 40.0, 60.0),
             self_ref="#/texts/2",
         ),
-        _text_item(label="text", text="omega", self_ref="#/texts/3"),
+        _text_item(
+            label="text",
+            text="omega",
+            self_ref="#/texts/3",
+            page_no=2,
+            bbox=(45.0, 80.0, 90.0, 60.0),
+        ),
     ]
+    # The first word has no location. The formula and the last word do.
+    texts[1]["prov"] = []
     groups = [
         {
             "self_ref": "#/groups/0",
@@ -464,6 +474,11 @@ def test_docling_adapter_inline_group_emits_inline_formula(
     assert "alpha {{EQI:eq1}} omega" in block.content_template
     assert [eq.is_block for eq in block.equations] == [False]
     assert block.equations[0].latex == "x_i"
+    assert [(p.anchor, p.range) for p in block.positions] == [
+        ("1", [10.0, 100.0, 200.0, 80.0]),
+        ("2", [10.0, 80.0, 40.0, 60.0]),
+        ("2", [45.0, 80.0, 90.0, 60.0]),
+    ]
 
 
 # ---------------------------------------------------------------------------
