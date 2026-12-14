@@ -1174,6 +1174,14 @@ _RTF_CASES = {
         rb"\column j\softcol k\qmspace l\lbr1 m\lbr0\line n\zwnj o\zwj p}",
         "a\nb\nc\td\ne\tf\ng\nh\ti\nj\nk l\nm\nn\u200co\u200dp",
     ),
+    "tracked_replacement": (
+        rb"{\rtf1 Total: {\deleted 1{\b 2}\'30\u8364?\~\tab}{\revised 90} due}",
+        "Total: 90 due",
+    ),
+    "deletion_toggle": (
+        rb"{\rtf1 A\deleted old{\deleted0 B}more\deleted0 C\deleted1 x\plain D}",
+        "ABCD",
+    ),
     "nested_groups": (rb"{\rtf1 a {\b b {\i c}} d}", "a b c d"),
     "escaped_specials": (rb"{\rtf1 \{x\} \\ end}", r"{x} \ end"),
     "unknown_controls_ignored": (rb"{\rtf1 \foo123 \bar-5 \zz text}", "text"),
@@ -1304,6 +1312,7 @@ def test_extract_text_rtf_decodes_text_instead_of_indexing_the_source(
         (b"plain text, not rtf", "not an RTF document"),
         (b"{\\rtf1\\ansi{\\fonttbl{\\f0 Arial;}}}", "no content"),
         (b"{\\rtf1 \\par  \\tab }", "no content"),
+        (rb"{\rtf1\deleted obsolete{\footnote\plain note}}", "no content"),
     ],
 )
 def test_extract_text_rtf_rejects_input_without_text(file_bytes, message):

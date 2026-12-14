@@ -636,6 +636,7 @@ class _RtfGroup:
     font: int | None = None  # \fN (None: the \deff font)
     dbch: bool = False  # a \dbch (double-byte) run is selected
     dbfont: int | None = None  # the \af font of that run
+    deleted: bool = False  # \deleted marks a tracked deletion
     closer: str = ""  # separator to emit when this group closes
 
 
@@ -700,7 +701,8 @@ class _RtfReader:
     def _flush(self) -> None:
         """End the current run: decode it and restart the double-byte scan."""
         if self.pending:
-            self.out.append(self.pending.decode(self._codepage(), errors="replace"))
+            if not self.group.deleted:
+                self.out.append(self.pending.decode(self._codepage(), errors="replace"))
             self.pending.clear()
         self.scan = None
 
@@ -719,7 +721,7 @@ class _RtfReader:
         group = self.group
         self.stack.append(group)
         self.group = _RtfGroup(
-            group.dest, group.uc, group.font, group.dbch, group.dbfont
+            group.dest, group.uc, group.font, group.dbch, group.dbfont, group.deleted
         )
         self.skip = 0
 
@@ -771,7 +773,7 @@ class _RtfReader:
             return
         if self.skip:
             self.skip -= 1
-        elif symbol in _RTF_SYMBOLS:
+        elif not self.group.deleted and symbol in _RTF_SYMBOLS:
             self._flush()
             self.out.append(_RTF_SYMBOLS[symbol])
 
@@ -795,6 +797,9 @@ class _RtfReader:
             group.dest = "*" + word
         elif word in _RTF_SKIPPED_DESTINATIONS and not group.dest:
             group.dest = word
+        elif group.deleted and word in ("footnote", "shptxt"):
+            # A deleted note or text box can reset formatting inside its own flow.
+            group.dest = word
         elif word == "shptxt" and group.dest == "*shpinst":
             # A text box's text is body text, in a flow of its own.
             group.dest = ""
@@ -814,6 +819,7 @@ class _RtfReader:
                 group.font = n
             elif word == "plain":
                 group.font, group.dbch, group.dbfont = None, False, None
+                group.deleted = False
             elif word == "af":
                 if group.dbch:
                     group.dbfont = n
@@ -824,9 +830,13 @@ class _RtfReader:
             return
         if self.skip:
             self.skip -= 1  # a control word is a fallback character too
+        elif word == "deleted":
+            self._flush()
+            group.deleted = n != 0
         elif word == "u" and n is not None:
             self._flush()
-            self.out.append(chr((n + 0x10000) % 0x10000))
+            if not group.deleted:
+                self.out.append(chr((n + 0x10000) % 0x10000))
             self.skip = group.uc
         elif word == "uc":
             group.uc = n or 0
@@ -836,6 +846,8 @@ class _RtfReader:
             self.doc_cp = codec
         elif word in _RTF_DOCUMENT_CODEPAGES:
             self.doc_cp = _RTF_DOCUMENT_CODEPAGES[word]
+        elif group.deleted:
+            return
         elif word == "lbr":  # text-wrapping break; Word follows it with \line
             self._flush()
             self.out.append("\n")
@@ -859,7 +871,8 @@ def _extract_rtf(file_bytes: bytes) -> str:
     keeps a trail byte that reads as ``\\``, ``{`` or ``}``.
     ``\\uN`` is a signed 16-bit code unit; the ``\\ucN`` fallback characters
     after it (default 1, scoped to the group) are dropped, control words
-    included. The document ends where its root group closes; an unclosed group
+    included. Tracked deletions (``\\deleted``) are omitted and insertions stay.
+    The document ends where its root group closes; an unclosed group
     is read to the end of the file. Spec: RTF 1.9.1, "Unicode RTF" and "Font
     Table".
 
