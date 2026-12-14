@@ -5230,10 +5230,16 @@ class TestVectorStorageBatching:
                 assert len(vecs["v1"]) == 128
                 assert embed_func.call_count == 1
                 mock_client.mget.assert_not_awaited()
+                # Neither the first read nor a cache hit may edit the upsert.
+                expected = vecs["v1"].copy()
+                vecs["v1"][0] = -1.0
+                cached = await s.get_vectors_by_ids(["v1"])
+                assert cached["v1"] == expected
+                cached["v1"][1] = -2.0
                 await s.index_done_callback()
                 assert embed_func.call_count == 1
                 actions = mock_bulk.call_args[0][1]
-                assert actions[0]["_source"]["vector"] == vecs["v1"]
+                assert actions[0]["_source"]["vector"] == expected
 
     @pytest.mark.asyncio
     async def test_finalize_flushes_pending_ops(
