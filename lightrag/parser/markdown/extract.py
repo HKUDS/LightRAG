@@ -810,9 +810,9 @@ def extract_markdown(
     # item is list-nested content, left as text; telling it from an indented
     # top-level heading would need list parsing, so while a list may be open
     # every indented ``#`` line stays text, as it did before indented headings
-    # were read. The list counts as closed only at a column-0 heading, or at a
-    # column-0 line after a blank line (without one it can be a lazy
-    # continuation of the item's paragraph).
+    # were read. A column-0 heading or fence opener closes the list. Other
+    # column-0 lines need a preceding blank line because they can be lazy
+    # continuations of the item's paragraph.
     in_list = False
     # Front matter is metadata, not markdown: its ``# comment`` lines are no
     # headings. It stays verbatim at the start of the preface block.
@@ -846,6 +846,8 @@ def extract_markdown(
                 i += 1
                 continue
         if fence_match:
+            if not fence_match.group(1):
+                in_list = False
             fence = (
                 fence_match.group(2)[0],
                 len(fence_match.group(2)),
