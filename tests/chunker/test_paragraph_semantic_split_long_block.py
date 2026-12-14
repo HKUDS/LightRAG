@@ -382,3 +382,126 @@ def test_public_chunking_adds_part_suffixes_for_long_text_fallback(
     # grandchild is absorbed only after that merge, so the merged block must
     # keep the original path too.
     assert chunks[-1]["content"].endswith("### Child\nDetails\n\n#### Grandchild\nMore")
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("section_heading", "tag"),
+    [
+        pytest.param(
+            "Derivation",
+            '<equation id="eq-0001" format="latex">$$\n\\begin{aligned}\na &= b + c \\\\\n\nd &= e + f\n\\end{aligned}\n$$</equation>',
+            id="multiline-equation-with-blank-line",
+        ),
+        pytest.param(
+            "Physics",
+            '<equation id="eq-0002" format="latex">E = mc^2</equation>',
+            id="short-single-line-equation",
+        ),
+        pytest.param(
+            "Topology",
+            '<drawing id="im-0001" format="png" caption="Coolant loop diagram" path="assets/loop.png" src="" />',
+            id="short-single-line-drawing",
+        ),
+        pytest.param(
+            "Architecture",
+            '<drawing id="im-0002" format="png" caption="System\n\narchitecture" path="assets/arch.png" src="" />',
+            id="multiline-drawing-caption",
+        ),
+    ],
+)
+def test_public_chunking_keeps_multimodal_tags_atomic_and_out_of_headings(
+    tmp_path, section_heading: str, tag: str
+):
+    tokenizer = _make_tokenizer()
+    lead_prose = (
+        "Measured mass flow along the primary coolant loop remains steady "
+        "across all nominal power bands and calibrated thermal sensors."
+    )
+    trailing_prose = (
+        "Transient pressure drops across the secondary heat exchanger decay "
+        "exponentially once the bypass valve reaches its equilibrium angle."
+    )
+    assert len(lead_prose) > 100 and len(trailing_prose) > 100
+
+    body = "\n".join([lead_prose, tag, trailing_prose])
+    blocks_path = _write_blocks_jsonl(
+        tmp_path,
+        [
+            {
+                "type": "content",
+                "blockid": "blk-0001",
+                "heading": section_heading,
+                "parent_headings": [],
+                "level": 2,
+                "content": body,
+            }
+        ],
+    )
+
+    target_max = 280
+    chunks = chunking_by_paragraph_semantic(
+        tokenizer,
+        body,
+        chunk_token_size=target_max,
+        blocks_path=blocks_path,
+        chunk_overlap_token_size=0,
+    )
+
+    assert len(chunks) >= 2
+    assert all(chunk["tokens"] <= target_max for chunk in chunks)
+    assert [chunk["heading"]["heading"] for chunk in chunks] == [
+        f"{section_heading} [part {idx}]" for idx in range(1, len(chunks) + 1)
+    ]
+    assert sum(1 for chunk in chunks if tag in chunk["content"]) == 1
+
+
+@pytest.mark.offline
+def test_split_long_block_skips_standalone_tags_but_keeps_inline_equation_prose():
+    tokenizer = _make_tokenizer()
+    lead = "Calibration measurements over the initial thermal stabilization cycle: " * 3
+    standalone_eq = '<equation id="eq-0003" format="latex">F = ma</equation>'
+    inline_prose = '<equation format="latex">a</equation> and <equation format="latex">b</equation>'
+    prose_subheading = "Experimental Setup"
+    tail = (
+        "Subsequent neutron flux readings remained within nominal tolerance limits: "
+        * 3
+    )
+
+    assert len(standalone_eq) <= 100
+    assert len(inline_prose) <= 100
+
+    # Standalone tag must be skipped in favor of the real prose subheading.
+    blocks_standalone = _split_long_block(
+        [
+            {"text": lead},
+            {"text": standalone_eq},
+            {"text": prose_subheading},
+            {"text": tail},
+        ],
+        heading="Methods",
+        parent_headings=[],
+        level=2,
+        table_chunk_role="none",
+        tokenizer=tokenizer,
+        target_max=340,
+        target_ideal=255,
+    )
+    assert [b["heading"] for b in blocks_standalone] == ["Methods", prose_subheading]
+
+    # Prose containing two separate inline equations stays an eligible anchor.
+    blocks_inline = _split_long_block(
+        [
+            {"text": lead},
+            {"text": inline_prose},
+            {"text": tail},
+        ],
+        heading="Methods",
+        parent_headings=[],
+        level=2,
+        table_chunk_role="none",
+        tokenizer=tokenizer,
+        target_max=340,
+        target_ideal=255,
+    )
+    assert [b["heading"] for b in blocks_inline] == ["Methods", inline_prose]
