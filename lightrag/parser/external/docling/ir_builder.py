@@ -323,7 +323,6 @@ class DoclingIRBuilder:
         def _handle_inline_group(group: dict) -> None:
             """``inline`` groups concatenate text and inline formulas on one line."""
             buf: list[str] = []
-            pages_recorded = False
             for child_ref in group.get("children") or []:
                 ref = _ref_str(child_ref)
                 if ref in consumed_refs:
@@ -344,9 +343,7 @@ class DoclingIRBuilder:
                 )
                 if piece:
                     buf.append(piece)
-                    if not pages_recorded:
-                        _record_positions(child)
-                        pages_recorded = True
+                    _record_positions(child)
             line = " ".join(buf).strip()
             if line:
                 _append_text(line)

@@ -325,6 +325,8 @@ equations.json 文件的 `blockid` `heading` `parent_headings` `surrounding` `ll
 
 `positions`是一个对象数组，用于标识`blockid`的内容来之文件中的哪一个文字，用于内容溯源的时候能够在原始文件中找到和显示对应的内容。当`blockid`的内容是由版面的多个栏目合并而成时，会出现多个`position` 对象，每个`position` 对象对应1个版面方框或栏目。为了适应不同的文档格式的内容定位方式，系统提供了以下几种`position` 对象对象类型。
 
+Docling 将文字和公式拼成一行时，文本块会保留各段文字和公式提供的位置信息。即使首段没有位置，后续内容的位置也会保留。
+
 `position` 对象有多种类型，对象的`type`字段决定了其类型：
 
 * paraid

@@ -325,6 +325,8 @@ During the modal analysis stage, when the length of the `content` field exceeds 
 
 `positions` is an array of objects that identifies which piece of text in the file the `blockid` content comes from, allowing the original content to be located and displayed in the source file during content traceability. When the content of a `blockid` is composed of several columns from the layout, multiple `position` objects appear, with each `position` object corresponding to one layout box or column. To accommodate different document formats' content positioning approaches, the system supports the following types of `position` object.
 
+When Docling joins text and formulas on one line, the block retains the positions of each item that contributes content, even if the first item has no position.
+
 `position` objects have multiple types, and the `type` field determines its type:
 
 * paraid
