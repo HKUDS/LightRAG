@@ -1137,6 +1137,28 @@ _RTF_CASES = {
         rb"{\f1\fnil\fcharset134 SimSun;}}\f1\'d5\'c5\'ce\'b0\f0  ok\par}",
         "张伟 ok",
     ),
+    # Cocoa writes fcharset0 bytes as CP1252 even when it declares
+    # \ansicpg936; its own reader returns the accented letters, so the parser
+    # must too instead of pairing them with the next byte as GBK.
+    "cocoa_ansicpg936_latin1": (
+        rb"{\rtf1\ansi\ansicpg936\cocoartf2761"
+        rb"{\fonttbl\f0\fswiss\fcharset0 Helvetica;}"
+        rb"\f0 caf\'e9 na\'efve fa\'e7ade \'80\'a5\'a9\'ae}",
+        "café naïve façade €¥©®",
+    ),
+    # Without the Cocoa marker the document code page still governs, so the
+    # same fcharset0 font keeps decoding a valid GBK pair as one character.
+    "non_cocoa_fcharset0_uses_ansicpg": (
+        rb"{\rtf1\ansi\ansicpg936{\fonttbl{\f0\fcharset0 Helvetica;}}"
+        rb"\f0 \'d5\'c5}",
+        "张",
+    ),
+    # An explicit \cpg on the font outranks even the Cocoa fcharset0 default.
+    "cocoa_cpg_overrides_fcharset0": (
+        rb"{\rtf1\ansi\ansicpg1252\cocoartf2761"
+        rb"{\fonttbl{\f0\cpg936\fcharset0 Helvetica;}}\f0 \'d5\'c5}",
+        "张",
+    ),
     # \cpg outranks the font's \fcharset (134 = GBK would garble these bytes).
     "cpg_font_codepage": (
         rb"{\rtf1\ansi\deff0{\fonttbl{\f0\cpg1251\fcharset134 Arial;}}\'cf\'f0}",

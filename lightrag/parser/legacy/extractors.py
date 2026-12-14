@@ -616,7 +616,8 @@ _RTF_SYMBOLS = {
     "\n": "\n",
     "\r": "\n",
 }
-# \fcharsetN of a font -> code page of its \'hh bytes (other values: document's).
+# \fcharsetN of a font -> code page of its \'hh bytes (other values: the
+# document's, except Cocoa's 0, which is CP1252).
 _RTF_FONT_CODEPAGES = {
     77: "mac_roman", 128: "cp932", 129: "cp949", 130: "cp1361", 134: "cp936",
     136: "cp950",
@@ -681,6 +682,7 @@ class _RtfReader:
         self.stack: list[_RtfGroup] = []
         self.skip = 0  # \u fallback bytes still to drop
         self.doc_cp = "cp1252"
+        self.cocoa = False  # written by Cocoa: its fcharset0 is CP1252
         self.deff = 0
         self.font_cp: dict[int, str] = {}  # font -> code page of its bytes
         self.defining = 0  # font the font table is describing
@@ -808,8 +810,13 @@ class _RtfReader:
             elif word == "cpg":  # an explicit code page outranks the charset
                 if n and (codec := _rtf_codec(n)):
                     self.font_cp[self.defining] = codec
-            elif word == "fcharset" and (n or 0) in _RTF_FONT_CODEPAGES:
-                self.font_cp.setdefault(self.defining, _RTF_FONT_CODEPAGES[n or 0])
+            elif word == "fcharset":
+                codec = _RTF_FONT_CODEPAGES.get(n or 0)
+                if codec is None and self.cocoa and not n:
+                    # Cocoa's ANSI font is CP1252, whatever \ansicpg says.
+                    codec = "cp1252"
+                if codec:
+                    self.font_cp.setdefault(self.defining, codec)
         # Binary data may hold braces: skip it, even in a skipped group. A
         # negative count must not move the scan backwards (endless loop).
         if word == "bin":
@@ -867,6 +874,11 @@ class _RtfReader:
             self.deff = n or 0
         elif word == "ansicpg" and n and (codec := _rtf_codec(n)):
             self.doc_cp = codec
+        elif word == "cocoartf":
+            # Cocoa writes \'hh bytes under \fcharset0 as CP1252 even when it
+            # declares another \ansicpg, and reads them back that way; see
+            # _RTF_FONT_CODEPAGES.
+            self.cocoa = True
         elif word in _RTF_DOCUMENT_CODEPAGES:
             self.doc_cp = _RTF_DOCUMENT_CODEPAGES[word]
         elif group.deleted:
@@ -890,8 +902,10 @@ def _extract_rtf(file_bytes: bytes) -> str:
     tab and table controls to whitespace, and decodes ``\\'hh`` bytes (and raw
     high bytes) as runs with the code page of the current font (``\\cpg``, else
     ``\\fcharset``; in a ``\\dbch`` run its ``\\af`` font), else the document's
-    (``\\ansicpg``, default 1252), so GBK pairs stay whole. Raw double-byte text
-    keeps a trail byte that reads as ``\\``, ``{`` or ``}``.
+    (``\\ansicpg``, default 1252), so GBK pairs stay whole. A Cocoa document
+    (``\\cocoartf``) decodes ``\\fcharset0`` bytes as CP1252 whatever its
+    ``\\ansicpg`` says, as Cocoa's own reader does. Raw double-byte text keeps a
+    trail byte that reads as ``\\``, ``{`` or ``}``.
     ``\\uN`` is a signed 16-bit code unit; the ``\\ucN`` fallback characters
     after it (default 1, scoped to the group) are dropped, control words
     included. Tracked deletions (``\\deleted``) are omitted and insertions stay.
