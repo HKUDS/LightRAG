@@ -79,6 +79,13 @@ async def test_unparseable_json_payload_reports_the_failure_exactly_once(
             '("entity"<|#|>Alice<|#|>person<|#|>reads {"entities": []} files)',
             id="records-quoting-an-extraction-object",
         ),
+        # Opens with an object that parses but carries no extraction field:
+        # initial extraction in text mode reads the records that follow it,
+        # and the JSON parser reported nothing, so the warning must survive.
+        pytest.param(
+            '{note: records follow}\n("entity"<|#|>Alice<|#|>person<|#|>an engineer)',
+            id="wrong-schema-object-first",
+        ),
     ],
 )
 async def test_delimiter_payload_missing_its_terminator_still_warns(
@@ -100,31 +107,15 @@ async def test_delimiter_payload_missing_its_terminator_still_warns(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "raw",
-    [
-        pytest.param(
-            '{}\n("entity"<|#|>Alice<|#|>person<|#|>an engineer)\n<|COMPLETE|>',
-            id="empty-object",
-        ),
-        # Parses, but carries no extraction field: initial extraction in text
-        # mode reads the records that follow it.
-        pytest.param(
-            "{note: records follow}\n"
-            '("entity"<|#|>Alice<|#|>person<|#|>an engineer)\n<|COMPLETE|>',
-            id="wrong-schema-object",
-        ),
-    ],
-)
 async def test_json_payload_rescued_by_the_delimiter_parser_keeps_its_records(
-    raw: str, caplog, lightrag_caplog
+    caplog, lightrag_caplog
 ) -> None:
     """Demoting the warning must not disturb the rescue itself: an empty JSON
     object with delimiter records appended still yields those records."""
     with caplog.at_level(logging.WARNING, logger="lightrag"):
         nodes, _edges = await _rebuild_from_extraction_result(
             DummyKV(),
-            raw,
+            '{}\n("entity"<|#|>Alice<|#|>person<|#|>an engineer)\n<|COMPLETE|>',
             chunk_id="chunk-3",
             timestamp=1,
         )
