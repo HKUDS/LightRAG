@@ -125,28 +125,23 @@ THROTTLE_BODY = {
 # --------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("status_code", [408, 409])
-async def test_transient_status_is_retried(monkeypatch, status_code):
-    """The client is built with ``max_retries=0``, so 408 / 409 — which the
-    SDK loop used to retry — are retried only if tenacity covers them."""
-    responses, _ = _install(monkeypatch, [_status_error(status_code), _ok("done")])
-
-    result = await openai_responses_complete_if_cache("gpt-5.6", "hi")
-
-    assert result == "done"
-    assert len(responses.calls) == 2
-
-
-async def test_json_decode_error_is_retried(monkeypatch):
-    """A gateway that returns HTTP 200 with a truncated application/json body
-    makes the SDK raise a bare ``json.JSONDecodeError`` while parsing the
-    response, before any OpenAI error type is constructed. Chat Completions
-    and embeddings already retry this (see ``openai_complete_if_cache`` /
-    ``openai_embed``); the Responses driver must not fail the whole call on
-    the first such truncation."""
-    responses, _ = _install(
-        monkeypatch, [JSONDecodeError("Expecting value", "", 0), _ok("done")]
-    )
+@pytest.mark.parametrize(
+    "transient_error",
+    [
+        pytest.param(lambda: _status_error(408), id="408"),
+        pytest.param(lambda: _status_error(409), id="409"),
+        # A gateway's HTTP 200 with a truncated application/json body makes the
+        # SDK raise a bare JSONDecodeError before any OpenAI error type exists.
+        pytest.param(
+            lambda: JSONDecodeError("Expecting value", "", 0), id="malformed-json"
+        ),
+    ],
+)
+async def test_transient_error_is_retried(monkeypatch, transient_error):
+    """The client is built with ``max_retries=0``, so these are retried only
+    if tenacity covers them: 408 / 409 (which the SDK loop used to retry) and
+    the truncated-JSON decode failure the Chat Completions driver retries."""
+    responses, _ = _install(monkeypatch, [transient_error(), _ok("done")])
 
     result = await openai_responses_complete_if_cache("gpt-5.6", "hi")
 
