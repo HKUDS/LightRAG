@@ -630,6 +630,9 @@ def _seed_chunks(cluster, spec):
         pytest.param("none", _KEYWORD, id="created"),
         # The content_hash pattern: a field nothing mapped yet is added.
         pytest.param(None, _KEYWORD, id="added-to-an-old-index"),
+        # The same index, created by an older peer between our exists() and
+        # our create: the loser of the race attaches to it.
+        pytest.param("lost-race", _KEYWORD, id="added-after-losing-the-race"),
         # A mapped field cannot be changed; the query uses its .keyword path.
         pytest.param(_DYNAMIC, _DYNAMIC, id="dynamic-left-alone"),
         # A denied mapping write is logged, not raised: the storage still
@@ -643,10 +646,20 @@ async def test_a_chunk_index_maps_full_doc_id_as_keyword(
     if seeded == "denied":
         _seed_chunks(cluster, None)
         cluster.put_properties_error = RequestError(403, "denied", {})
-    elif seeded != "none":
+    elif seeded not in ("none", "lost-race"):
         _seed_chunks(cluster, seeded)
 
-    storage = await _initialize(_chunk_storage(global_config), cluster)
+    storage = _chunk_storage(global_config)
+    client = cluster.client()
+    if seeded == "lost-race":
+
+        async def _exists_then_lose(index):
+            _seed_chunks(cluster, None)
+            return False
+
+        client.indices.exists = AsyncMock(side_effect=_exists_then_lose)
+    with patch.object(ClientManager, "get_client", return_value=client):
+        await storage.initialize()
 
     assert cluster.mappings[CHUNKS]["properties"].get("full_doc_id") == mapped
     assert storage._index_ready is True

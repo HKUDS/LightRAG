@@ -7363,6 +7363,8 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
         not build runs ``_assert_index_is_usable`` -- including the loser of the
         ``indices.create`` race, which previously validated ownership alone and
         could mark itself ready against vectors of another dimension entirely.
+        Both attach paths also add the ``full_doc_id`` keyword mapping
+        (:meth:`_ensure_doc_filter_mapping`).
         """
         lost_create_race = False
         try:
@@ -7474,6 +7476,11 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
             # itself ready.
             mapping = await self.client.indices.get_mapping(index=self._index_name)
             self._assert_index_is_usable(mapping)
+            # As in the pre-existing-index branch: the winner may be an older
+            # version whose create body did not map full_doc_id. Without this
+            # call the field stays unmapped (doc_ids refused) until the first
+            # chunk write maps it dynamically as text, never as keyword.
+            await self._ensure_doc_filter_mapping(mapping)
 
     async def _ensure_doc_filter_mapping(self, mapping: dict) -> None:
         """Map ``full_doc_id`` as ``keyword`` on an existing chunk index that
