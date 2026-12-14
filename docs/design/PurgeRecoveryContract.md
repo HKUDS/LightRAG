@@ -73,7 +73,7 @@ python -m lightrag.tools.repair_shared_chunks
 python -m lightrag.tools.repair_shared_chunks --apply
 ```
 
-The tool gives each owner a separate chunk row with its file path and chunk order, copies the stored embedding and carries over the extraction cache references. It expands the corresponding tracking rows, updates the graph and vector metadata, and unions the affected documents' recovery anchors. Graph-only workspaces skip vector operations. Each split ID is a fixed-length ASCII hash that fits the 64-byte Milvus primary key. Normal source caps still apply to the graph. The historical row cannot distinguish the authors of individual facts. If it also records a direct writer, its physical row and attribution survive. The cache list continues to use the regular shared-cache semantics described under [Deletion rebuild evidence](#deletion-rebuild-evidence), including explicit cache deletion.
+The tool gives each owner a separate chunk row with its file path and chunk order, copies the stored embedding, carries over the extraction cache references and copies the chunk's forward-index row (`chunk_kg_refs`) when it has one; a chunk without a row leaves its copies without one, for `lightrag-rebuild-chunk-kg-refs`. Retirement deletes the old row with the old chunk. It expands the corresponding tracking rows, updates the graph and vector metadata, and unions the affected documents' recovery anchors. Graph-only workspaces skip vector operations. Each split ID is a fixed-length ASCII hash that fits the 64-byte Milvus primary key. Normal source caps still apply to the graph. The historical row cannot distinguish the authors of individual facts. If it also records a direct writer, its physical row and attribution survive. The cache list continues to use the regular shared-cache semantics described under [Deletion rebuild evidence](#deletion-rebuild-evidence), including explicit cache deletion.
 
 The chunk order comes from the legacy row for the owner that wrote it last, and from the position in the manifest for every other owner. v1.4.16 compacted a manifest when a document repeated a paragraph, so a manifest position after a repeat can match another chunk's stored order. The order is metadata only.
 
@@ -88,6 +88,22 @@ An affected document with any purge journal requires a consistent pre-purge back
 Relation chunk tracking is the authoritative chunk list, so the no-source placeholders must never be written into it.
 
 A tracking row whose graph object is gone is not repairable one row at a time: `BaseKVStorage` has no enumeration API, so nothing can sweep for it. The operator remedy is the offline `lightrag-repair-chunk-tracking` tool, run only after every writer for the workspace has stopped. It replaces one or both namespaces from current graph keys, retains authoritative rows for live objects (including rename/merge/manual-create results), and supplements them from cached extraction results. It never seeds from graph `source_id`, whose reuse is precisely the provenance downgrade this section forbids. It is ungated, unlike `_migrate_chunk_tracking_storage`, which only fires on an empty namespace. See [ProgramingWithCore.md → Repairing chunk tracking](../ProgramingWithCore.md#repairing-chunk-tracking).
+
+## Chunk → objects forward index
+
+`chunk_kg_refs` holds one row per chunk: the entity names (`entity_names`) and relation pairs (`relation_pairs`, each pair sorted) that the chunk's extraction produced, relation endpoints included. It is a **candidate list for queries** restricted to documents, and nothing else. Purge, the deletion rebuild, `lightrag-repair-chunk-tracking`, `audit_kg_integrity` and every other recovery path never read it: attribution comes from the anchors and from chunk tracking, as above. A row that is missing, stale or wrong can therefore cost a query a candidate, but can never make a purge delete or keep the wrong object.
+
+- **Written** by `merge_nodes_and_edges` right after the anchor phase, in create **and** patch mode (the anchors are written in create mode only), for every chunk of the merge. A chunk that extracted nothing gets an empty row, and so does every chunk of a `skip_kg` document, which skips the merge, so a missing row means "indexed before the index existed", not "nothing here". The write is not flushed there; `_insert_done` flushes it with the other index storages.
+- **Deleted** in purge step 7 together with the chunks, and flushed in the same call.
+- **Copied** by `python -m lightrag.tools.repair_shared_chunks` to every private copy of a shared chunk, and deleted with the retired chunk.
+- **Rebuilt** for data indexed before the index existed by `lightrag-rebuild-chunk-kg-refs` ([README](../../lightrag/tools/README_REBUILD_CHUNK_KG_REFS.md)). It inverts chunk tracking, never `source_id`, writes the union of the stored row and the inversion, and never removes a name or a row.
+
+### Accepted residues
+
+- **A crash between the merge and the flush loses the batch's rows** on a backend that buffers writes. The documents are not PROCESSED, so they are reprocessed and the rows are written again; a row that is still missing afterwards is filled by the rebuild tool.
+- **On `OpenSearchKVStorage`, a row write that failed retryably stays in the process's buffer** while the batch reaches PROCESSED: `_require_tracking_commit_landed` checks only the tracking stores, which it guards against a whole-row read-modify-write landing late. A forward row is written whole by the one document that owns its chunk, so landing late is harmless (after a purge it is a row nobody reaches), and a row lost with the process is filled by the rebuild tool.
+- **A purge failure after the chunk delete but before the row delete leaves rows behind.** They name objects the purge already handled and are reached only through their chunk, which no longer exists. The retry repeats step 7.
+- **Rows record extraction, not the graph's later edits.** `ainsert_custom_kg` writes no rows (the rebuild tool fills them from tracking), and an entity rename, an entity merge or an admin edit does not update the rows that name the old object. A reader must resolve every name and pair against the graph and drop what is gone; a renamed or merged object is then missing from the candidate list until the rebuild tool runs again.
 
 ## LLM extraction cache reachability
 
