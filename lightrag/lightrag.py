@@ -4067,6 +4067,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                             llm_response_cache=self.llm_response_cache,
                             entity_chunks_storage=self.entity_chunks,
                             relation_chunks_storage=self.relation_chunks,
+                            chunk_ids=list(inserting_chunks),
+                            chunk_kg_refs_storage=self.chunk_kg_refs,
                             file_path=file_path,
                             truncation_tally=truncation_tally,
                             truncation_write_ahead=_journal_truncation_write_ahead,

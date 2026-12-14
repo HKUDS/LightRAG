@@ -90,7 +90,7 @@ from lightrag.chunker.registry import (
     invoke_chunker,
 )
 from lightrag.kg.pipeline_ingress import PipelineIngressMessage
-from lightrag.operate import merge_nodes_and_edges
+from lightrag.operate import collect_chunk_kg_refs, merge_nodes_and_edges
 from lightrag.parser.base import ParseContext
 from lightrag.parser.exceptions import (
     ParsePipelineCancelled,
@@ -5843,6 +5843,8 @@ class _PipelineMixin:
                             llm_response_cache=self.llm_response_cache,
                             entity_chunks_storage=self.entity_chunks,
                             relation_chunks_storage=self.relation_chunks,
+                            chunk_ids=list(chunks),
+                            chunk_kg_refs_storage=self.chunk_kg_refs,
                             current_file_number=current_file_number,
                             total_files=ctx.total_files,
                             file_path=file_path,
@@ -5850,6 +5852,13 @@ class _PipelineMixin:
                                 self._mark_graph_mutation_started, doc_id, status_doc
                             ),
                             truncation_tally=truncation_tally,
+                        )
+                    else:
+                        # Nothing was extracted, so every chunk gets an empty
+                        # forward-index row, as from the merge: a missing row
+                        # must keep meaning "indexed before the index existed".
+                        await self.chunk_kg_refs.upsert(
+                            collect_chunk_kg_refs(list(chunks), [])
                         )
 
                     # If another in-flight document already triggered an abort

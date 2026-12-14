@@ -3984,6 +3984,35 @@ def collect_kg_merge_candidates(
     return candidate_entities, candidate_relations
 
 
+def collect_chunk_kg_refs(
+    chunk_ids: list[str], chunk_results: list
+) -> dict[str, dict[str, list]]:
+    """Build the ``chunk_kg_refs`` row of every chunk of a merge.
+
+    ``chunk_ids[i]`` is the chunk ``chunk_results[i]`` was extracted from.
+    Each row holds that chunk's candidates under the same rule as
+    :func:`collect_kg_merge_candidates`, so a relation's endpoints are always
+    in its row. A chunk that extracted nothing gets an empty row: a missing
+    row then only ever means data indexed before the forward index existed.
+    An empty ``chunk_results`` (an extraction that returned no results at
+    all) gives every chunk an empty row; any other length mismatch raises.
+    """
+    if not chunk_results:
+        chunk_results = [({}, {})] * len(chunk_ids)
+    if len(chunk_ids) != len(chunk_results):
+        raise ValueError(
+            f"{len(chunk_ids)} chunk ids for {len(chunk_results)} chunk results"
+        )
+    rows: dict[str, dict[str, list]] = {}
+    for chunk_id, result in zip(chunk_ids, chunk_results):
+        entities, relations = collect_kg_merge_candidates([result])
+        rows[chunk_id] = {
+            "entity_names": sorted(entities),
+            "relation_pairs": [list(pair) for pair in sorted(relations)],
+        }
+    return rows
+
+
 async def merge_nodes_and_edges(
     chunk_results: list,
     knowledge_graph_inst: BaseGraphStorage,
@@ -4005,6 +4034,8 @@ async def merge_nodes_and_edges(
     truncation_tally: TokenLimitTruncationTally | None = None,
     truncation_write_ahead: Callable[[TokenLimitTruncationTally], Awaitable[None]]
     | None = None,
+    chunk_ids: list[str] | None = None,
+    chunk_kg_refs_storage: BaseKVStorage | None = None,
 ) -> None:
     """Merge extracted entities/relations into the KG behind write-ahead anchors.
 
@@ -4031,6 +4062,13 @@ async def merge_nodes_and_edges(
         llm_response_cache: LLM response cache
         entity_chunks_storage: Storage tracking full chunk lists per entity
         relation_chunks_storage: Storage tracking full chunk lists per relation
+        chunk_ids: The chunk each ``chunk_results`` entry came from, in order.
+            Required with ``chunk_kg_refs_storage``; a length mismatch raises
+            before any write.
+        chunk_kg_refs_storage: The chunk -> objects forward index. Written in
+            create AND patch mode (unlike the anchors), not flushed here: it
+            is a query candidate list, not recovery evidence. See
+            docs/design/PurgeRecoveryContract.md.
         current_file_number: Current file number for logging
         total_files: Total files for logging
         file_path: File path for logging
@@ -4068,6 +4106,12 @@ async def merge_nodes_and_edges(
         async with pipeline_status_lock:
             if pipeline_status.get("cancellation_requested", False):
                 raise PipelineCancelledException("User cancelled during merge phase")
+
+    chunk_kg_refs = (
+        collect_chunk_kg_refs(chunk_ids or [], chunk_results)
+        if chunk_kg_refs_storage is not None
+        else None
+    )
 
     # Operation-scoped status logger shared by all entity/relation merge tasks
     # of this document: the first history write fetches the shared list once;
@@ -4191,6 +4235,9 @@ async def merge_nodes_and_edges(
         # with the anchors already in place — the safe direction.
         if on_anchors_durable is not None:
             await on_anchors_durable()
+
+    if chunk_kg_refs:
+        await chunk_kg_refs_storage.upsert(chunk_kg_refs)
 
     entity_tasks: list[asyncio.Task] = []
     edge_tasks: list[asyncio.Task] = []
