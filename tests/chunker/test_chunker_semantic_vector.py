@@ -945,6 +945,7 @@ def test_v_cancellation_before_the_bridge_future_exists_blocks_every_batch():
         ("“Is it?” she asked. Yes.", ["“Is it?”", "she asked.", "Yes."]),
         ("(See above.) Next one.", ["(See above.)", "Next one."]),
         ("He wrote: ‘(sic.)’ Then stopped.", ["He wrote: ‘(sic.)’", "Then stopped."]),
+        ("'Done.' [Ok.] Next.", ["'Done.'", "[Ok.]", "Next."]),
     ],
 )
 def test_default_sentence_split_keeps_a_closing_mark_with_its_sentence(text, sentences):
