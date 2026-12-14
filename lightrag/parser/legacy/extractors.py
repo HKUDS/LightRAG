@@ -867,8 +867,10 @@ def _extract_rtf(file_bytes: bytes) -> str:
     tab and table controls to whitespace, and decodes ``\\'hh`` bytes (and raw
     high bytes) as runs with the code page of the current font (``\\cpg``, else
     ``\\fcharset``; in a ``\\dbch`` run its ``\\af`` font), else the document's
-    (``\\ansicpg``, default 1252), so GBK pairs stay whole. A Cocoa document (``\\cocoartf``) keeps ``\\fcharset0`` bytes as CP1252 even when its ``\\ansicpg`` names another code page: its own reader does, so the bytes are single characters, not double-byte pairs. Raw double-byte text
-    keeps a trail byte that reads as ``\\``, ``{`` or ``}``.
+    (``\\ansicpg``, default 1252), so GBK pairs stay whole. A Cocoa document
+    (``\\cocoartf``) decodes ``\\fcharset0`` bytes as CP1252 whatever its
+    ``\\ansicpg`` says, as Cocoa's own reader does. Raw double-byte text keeps a
+    trail byte that reads as ``\\``, ``{`` or ``}``.
     ``\\uN`` is a signed 16-bit code unit; the ``\\ucN`` fallback characters
     after it (default 1, scoped to the group) are dropped, control words
     included. The document ends where its root group closes; an unclosed group
