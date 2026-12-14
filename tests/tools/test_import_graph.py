@@ -1,0 +1,282 @@
+"""Tests for ``lightrag.tools.import_graph`` (the graph.jsonl importer, issue #5231).
+
+The round-trip and merge tests export a real ``NetworkXStorage`` with
+``export_graph`` and import the file into another one; the refusal tests use a
+recording fake, because what they pin is that nothing reaches the storage.
+"""
+
+import argparse
+import json
+
+import pytest
+
+from lightrag.kg.networkx_impl import NetworkXStorage
+from lightrag.kg.shared_storage import initialize_share_data
+from lightrag.tools import export_graph as eg
+from lightrag.tools import import_graph as ig
+from lightrag.utils import EmbeddingFunc
+
+pytestmark = pytest.mark.offline
+
+_NODES = {
+    "alice": {
+        "entity_id": "alice",
+        "entity_type": "person",
+        "description": "plain, with a comma",
+        "source_id": "chunk-1",
+        "rank_hint": 7,
+    },
+    "한국": {"entity_id": "한국", "entity_type": "국가", "description": "유니코드"},
+    "bob": {"entity_id": "bob", "entity_type": "person", "description": "file bob"},
+    "isolated": {"entity_id": "isolated", "entity_type": "thing"},
+}
+_EDGES = [
+    ("한국", "alice", {"weight": 1.5, "description": "unicode endpoint"}),
+    ("bob", "alice", {"weight": 2.0, "keywords": "k1,k2"}),
+]
+
+
+async def _never_embed(*_args, **_kwargs):
+    raise RuntimeError("import tests never embed")
+
+
+async def _networkx(tmp_path, workspace, nodes=None, edges=()) -> NetworkXStorage:
+    initialize_share_data()
+    storage = NetworkXStorage(
+        namespace="chunk_entity_relation",
+        workspace=workspace,
+        global_config={"working_dir": str(tmp_path / "rag")},
+        embedding_func=EmbeddingFunc(embedding_dim=1, func=_never_embed),
+    )
+    await storage.initialize()
+    if nodes:
+        await storage.upsert_nodes_batch([(k, dict(v)) for k, v in nodes.items()])
+    if edges:
+        await storage.upsert_edges_batch([(s, t, dict(p)) for s, t, p in edges])
+    return storage
+
+
+async def _exported(tmp_path) -> str:
+    source = await _networkx(tmp_path, "src", _NODES, _EDGES)
+    await eg.export_graph(source, str(tmp_path / "out"))
+    return str(tmp_path / "out" / "graph.jsonl")
+
+
+async def _graph(storage) -> tuple[dict, dict]:
+    nodes = {
+        n["id"]: {k: v for k, v in n.items() if k != "id"}
+        for n in await storage.get_all_nodes()
+    }
+    edges = {}
+    for e in await storage.get_all_edges():
+        props = {k: v for k, v in e.items() if k not in ("source", "target")}
+        edges[tuple(sorted((e["source"], e["target"])))] = props
+    return nodes, edges
+
+
+def _pair(a, b):
+    return tuple(sorted((a, b)))
+
+
+async def test_round_trip_restores_every_property_durably(tmp_path):
+    path = await _exported(tmp_path)
+    target = await _networkx(tmp_path, "dst")
+
+    # batch_size 1 drives the multi-batch path of both write phases.
+    report = await ig.import_graph(target, path, batch_size=1)
+
+    assert (report.nodes_written, report.edges_written) == (4, 2)
+    assert report.source["workspace"] == "src"
+    assert "lightrag-rebuild-vdb" in report.as_dict()["next_step"]
+    # A fresh instance reads the GraphML file: the import was committed.
+    nodes, edges = await _graph(await _networkx(tmp_path, "dst"))
+    assert nodes == _NODES
+    assert edges == {_pair(s, t): p for s, t, p in _EDGES}
+
+
+def _write(tmp_path, *records) -> str:
+    header = {"type": "header", "format": "lightrag-graph", "version": 1}
+    path = tmp_path / "graph.jsonl"
+    with open(path, "w", encoding="utf-8") as f:
+        for record in (header, *records):
+            f.write(record if isinstance(record, str) else json.dumps(record))
+            f.write("\n")
+    return str(path)
+
+
+def _node(node_id, **props):
+    return {"type": "node", "id": node_id, "properties": props}
+
+
+def _edge(source, target, **props):
+    return {"type": "edge", "source": source, "target": target, "properties": props}
+
+
+class RecordingGraph:
+    """Empty-or-not fake that records every write and commit."""
+
+    def __init__(self, labels=()):
+        self.workspace = "fake"
+        self._labels = list(labels)
+        self.writes = []
+
+    async def iter_labels(self, batch_size):
+        for i in range(0, len(self._labels), batch_size):
+            yield self._labels[i : i + batch_size]
+
+    async def upsert_nodes_batch(self, nodes):
+        self.writes.append(("nodes", nodes))
+
+    async def upsert_edges_batch(self, edges):
+        self.writes.append(("edges", edges))
+
+    async def index_done_callback(self):
+        self.writes.append(("commit", None))
+
+
+@pytest.mark.parametrize(
+    "records, message",
+    [
+        pytest.param(["{not json"], "line 3: not valid JSON", id="bad-json"),
+        pytest.param(
+            [_node("b"), _edge("first", "b"), _node("c")],
+            "line 5: a node after the first edge",
+            id="node-after-edge",
+        ),
+        pytest.param([_node("a"), _node("a")], "duplicate node id 'a'", id="dup-node"),
+        pytest.param([_node("a"), _edge("a", "a")], "self-loop", id="self-loop"),
+        pytest.param([_node("a", bad=None)], "line 3:", id="none-property"),
+        pytest.param([_node("")], "'id' must be a non-empty string", id="empty-id"),
+        pytest.param(
+            [_node("a"), _edge("a", "ghost")], "--skip-dangling-edges", id="dangling"
+        ),
+        pytest.param([{"type": "comment"}], "unknown record type", id="unknown-type"),
+    ],
+)
+async def test_an_invalid_file_is_refused_before_any_write(tmp_path, records, message):
+    # A valid node first, so a refusal that came after a write would show.
+    path = _write(tmp_path, _node("first"), *records)
+    storage = RecordingGraph()
+
+    with pytest.raises(ig.ImportRefused, match=message):
+        await ig.import_graph(storage, path)
+
+    assert storage.writes == []
+
+
+@pytest.mark.parametrize(
+    "header, message",
+    [
+        ({"type": "node", "id": "a"}, "must be the export header"),
+        (
+            {"type": "header", "format": "other", "version": 1},
+            "is not 'lightrag-graph'",
+        ),
+        ({"type": "header", "format": "lightrag-graph", "version": 2}, "version 2"),
+    ],
+)
+async def test_a_foreign_header_is_refused(tmp_path, header, message):
+    path = tmp_path / "graph.jsonl"
+    path.write_text(json.dumps(header) + "\n", encoding="utf-8")
+    storage = RecordingGraph()
+
+    with pytest.raises(ig.ImportRefused, match=message):
+        await ig.import_graph(storage, str(path))
+
+    assert storage.writes == []
+
+
+async def test_dangling_edges_are_skipped_and_counted_on_request(tmp_path):
+    path = _write(
+        tmp_path,
+        _node("a", entity_type="t"),
+        _node("b"),
+        _edge("a", "ghost"),
+        _edge("a", "b", weight=1.0),
+        _edge("b", "a", weight=3.0),
+    )
+    storage = RecordingGraph()
+
+    report = await ig.import_graph(storage, path, skip_dangling_edges=True)
+
+    assert storage.writes == [
+        # entity_id is filled in when the file has none.
+        (
+            "nodes",
+            [("a", {"entity_type": "t", "entity_id": "a"}), ("b", {"entity_id": "b"})],
+        ),
+        ("edges", [("a", "b", {"weight": 1.0}), ("b", "a", {"weight": 3.0})]),
+        ("commit", None),
+    ]
+    out = report.as_dict()
+    assert (out["dangling_edges_skipped"], out["dangling_edge_examples"]) == (
+        1,
+        [["a", "ghost"]],
+    )
+    assert out["duplicate_edge_pairs"] == 1
+
+
+async def test_dry_run_and_a_non_empty_target_write_nothing(tmp_path):
+    path = _write(tmp_path, _node("a"))
+    empty, busy = RecordingGraph(), RecordingGraph(labels=["existing"])
+
+    report = await ig.import_graph(empty, path, dry_run=True)
+    with pytest.raises(ig.ImportRefused, match="target graph is not empty"):
+        await ig.import_graph(busy, path)
+
+    assert (empty.writes, busy.writes) == ([], [])
+    assert (report.nodes_in_file, report.nodes_written) == (1, 0)
+    assert "next_step" not in report.as_dict()
+
+
+@pytest.mark.parametrize("merge", ["skip", "overwrite"])
+async def test_merge_into_a_non_empty_target(tmp_path, merge):
+    path = await _exported(tmp_path)
+    kept = {"entity_id": "bob", "entity_type": "person", "description": "target bob"}
+    target = await _networkx(
+        tmp_path,
+        "dst",
+        {"bob": kept, "carol": {"entity_id": "carol", "entity_type": "person"}},
+        [("bob", "alice", {"weight": 9.0, "description": "target edge"})],
+    )
+    await target.upsert_node("alice", dict(_NODES["alice"]))
+
+    report = await ig.import_graph(target, path, merge=merge)
+
+    nodes, edges = await _graph(target)
+    assert set(nodes) == {*_NODES, "carol"}
+    if merge == "skip":
+        assert nodes["bob"]["description"] == "target bob"
+        assert edges[_pair("bob", "alice")]["weight"] == 9.0
+        assert (report.nodes_skipped_existing, report.edges_skipped_existing) == (2, 1)
+        assert (report.nodes_written, report.edges_written) == (2, 1)
+    else:
+        assert nodes["bob"]["description"] == "file bob"
+        assert edges[_pair("bob", "alice")]["weight"] == 2.0
+        assert (report.nodes_written, report.edges_written) == (4, 2)
+    assert report.target_was_empty is False
+
+
+async def test_cli_imports_into_the_configured_networkx_workspace(
+    tmp_path, monkeypatch, capsys
+):
+    path = await _exported(tmp_path)
+    monkeypatch.setenv("WORKING_DIR", str(tmp_path / "rag"))
+    monkeypatch.setenv("LIGHTRAG_GRAPH_STORAGE", "NetworkXStorage")
+    args = argparse.Namespace(
+        input=path,
+        workspace="cli",
+        graph_storage=None,
+        merge=None,
+        skip_dangling_edges=False,
+        batch_size=ig.DEFAULT_BATCH_SIZE,
+        dry_run=False,
+    )
+
+    first_code = await ig._async_main(args)
+    first = json.loads(capsys.readouterr().out)
+    second_code = await ig._async_main(args)
+
+    assert (first_code, first["nodes_written"], first["workspace"]) == (0, 4, "cli")
+    assert second_code == 2
+    assert "not empty" in json.loads(capsys.readouterr().out)["error"]

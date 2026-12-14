@@ -1,0 +1,117 @@
+# Graph Import Tool
+
+`lightrag-import-graph` reads a `graph.jsonl` written by
+[`lightrag-export-graph`](../lightrag/tools/README_EXPORT_GRAPH.md) and writes its entities and
+relations into a workspace's graph storage. Use it to restore a backup, move a
+graph to another host, workspace or graph backend, or load a graph that was
+edited offline.
+
+Like the exporter, it works on **graph storage only**. It does not write
+vectors, documents, chunks or the LLM cache. After an import, rebuild the
+entity and relation vectors from the restored graph with
+[`lightrag-rebuild-vdb`](../lightrag/tools/README_REBUILD_VDB.md).
+
+**Stop the server (and any other writer) for the target workspace before you
+import.** The tool writes to the storage directly. It does not go through the
+server's pipeline or admin locks.
+
+## Usage
+
+```bash
+# Restore into an empty workspace on the configured backend
+lightrag-import-graph --input ./graph_export/graph.jsonl --workspace space1
+
+# Validate the file and check the target, without writing
+lightrag-import-graph --input graph.jsonl --dry-run
+
+# Import into a workspace that already has data
+lightrag-import-graph --input graph.jsonl --merge skip       # keep what is there
+lightrag-import-graph --input graph.jsonl --merge overwrite  # the file wins
+
+# Then rebuild the entity and relation vectors
+lightrag-rebuild-vdb
+```
+
+The tool reads the same `.env` as the server and the exporter:
+`LIGHTRAG_GRAPH_STORAGE` selects the backend (or pass `--graph-storage`), its
+usual connection variables locate it, and `WORKSPACE` selects the workspace
+unless `--workspace` names one exactly (`--workspace ""` is the default
+workspace). With `NetworkXStorage`, the GraphML file under `WORKING_DIR` is
+written.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--input` | (required) | the `graph.jsonl` to import |
+| `--workspace` | `WORKSPACE` | exact workspace name |
+| `--graph-storage` | `LIGHTRAG_GRAPH_STORAGE` | graph storage class |
+| `--merge` | off | `skip` or `overwrite`; allows a non-empty target |
+| `--skip-dangling-edges` | off | drop edges whose endpoint is not in the file |
+| `--batch-size` | `500` | nodes or edges per storage call |
+| `--dry-run` | off | validate and check the target, write nothing |
+
+The summary is printed as JSON on stdout. Warnings go to stderr, so stdout
+always parses. Exit code `0` means the import finished (or the dry run passed),
+`1` means the graph storage could not be initialized, and `2` means the import
+was refused and nothing was written.
+
+## What is checked before the first write
+
+The tool reads the whole file once before it writes anything. Any of these
+refuses the import (exit code `2`), names the line, and writes nothing:
+
+| Check | Why |
+|---|---|
+| The first record is a header with `format: "lightrag-graph"` and `version: 1` | the file must be an export in a version this tool reads |
+| Records come in the exporter's order: header, nodes, edges | the dangling-edge check needs every node before the first edge |
+| Node ids are unique and every id, `source` and `target` is a non-empty string | a duplicate would silently replace the earlier node |
+| No edge has the same source and target | a graph must not contain a self-loop |
+| Every property passes `validate_graph_attributes` | the shared rule for values every graph backend can store |
+| Every edge endpoint is a node in the file | most backends would create a bare endpoint node without properties |
+
+An export that reported `"consistent": false` can hold dangling edges. Pass
+`--skip-dangling-edges` to import the rest of the graph. The summary then
+counts the skipped edges under `dangling_edges_skipped` and lists up to 20
+under `dangling_edge_examples`.
+
+A node without an `entity_id` property gets one equal to its id, because every
+backend looks nodes up by it. A stored `entity_id` that differs from the id is
+kept as it is.
+
+Values the exporter wrote as the strings `"NaN"`, `"Infinity"` and
+`"-Infinity"` are imported as those strings (see *Non-finite numbers* in the
+export README).
+
+## Non-empty targets
+
+By default a target workspace that already holds any node is refused, so an
+import never mixes into existing data by accident.
+
+- `--merge skip` keeps every node and edge that already exists in the target
+  (`has_nodes_batch` / `get_edges_batch`) and writes only the new ones. The
+  summary counts them under `nodes_skipped_existing` and
+  `edges_skipped_existing`.
+- `--merge overwrite` upserts every node and edge in the file, so an existing
+  object takes the file's properties.
+
+Two edges in the file for the same undirected pair (`A->B` beside `B->A`) are
+both upserted; the later one wins. The summary counts them under
+`duplicate_edge_pairs`.
+
+## How it writes
+
+1. Validation pass: node ids and edge pairs go to a private temporary SQLite
+   file (removed when the run ends), so memory does not grow with the graph.
+2. Node pass: nodes are written with `upsert_nodes_batch`, `--batch-size` at a
+   time.
+3. Edge pass: edges are written with `upsert_edges_batch`, `--batch-size` at a
+   time.
+4. Commit: `index_done_callback` makes the writes durable. A NetworkX commit
+   that is declined because another process changed the file fails the run
+   instead of being reported as an import.
+
+## When a run fails part-way
+
+There is no transaction across the batches. If a storage error stops the run
+after some batches were written, the error is printed and the exit code is not
+`0`. The target then holds part of the graph. Upserts are idempotent, so
+re-running the same command with `--merge overwrite` completes the import.
