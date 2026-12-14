@@ -29,15 +29,17 @@ pytestmark = [pytest.mark.offline, pytest.mark.usefixtures(_isolate_env.__name__
 
 # The guard keeps process-wide handlers (rate limiter, ban list), so every test
 # uses its own client IPs to stay independent of test order.
-_octet = itertools.count(1)
+_hosts = itertools.count(1)
 
 
 def _peer() -> str:
-    return f"203.0.113.{next(_octet)}"
+    n = next(_hosts)
+    return f"198.18.{n // 256}.{n % 256}"
 
 
 def _forwarded() -> str:
-    return f"198.51.100.{next(_octet)}"
+    n = next(_hosts)
+    return f"198.19.{n // 256}.{n % 256}"
 
 
 @pytest.fixture(autouse=True)
@@ -269,16 +271,17 @@ async def test_streaming_response_is_not_buffered(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("scan_body", "pre_read_low", "pre_read_high"),
+    ("scan_body", "pre_read"),
     [
-        ("false", 0, 0),
-        # Only a bounded prefix (256 KiB = 4 chunks) of the 64-chunk upload.
-        ("true", 1, 63),
+        ("false", 0),
+        # Reads until the buffer passes the 256 KiB scan window (4 x 64 KiB), so
+        # 5 of the 64 chunks; a whole-body read would show 64.
+        ("true", 5),
     ],
     ids=["not-scanned", "opt-in-bounded-prefix"],
 )
 async def test_upload_reaches_the_app_without_being_pre_read(
-    monkeypatch, scan_body, pre_read_low, pre_read_high
+    monkeypatch, scan_body, pre_read
 ):
     app = _guarded_app(monkeypatch, ENABLED="true", SCAN_BODY=scan_body)
     chunk, chunks = b"x" * 65536, 64
@@ -311,4 +314,4 @@ async def test_upload_reaches_the_app_without_being_pre_read(
         m.get("body", b"") for m in sent if m["type"] == "http.response.body"
     )
     assert (status, body) == (200, b'{"size":%d}' % (len(chunk) * chunks))
-    assert pre_read_low <= seen_at_handler[0] <= pre_read_high
+    assert seen_at_handler == [pre_read]
