@@ -149,9 +149,9 @@ MAX_R_SEPARATORS = 64
 MAX_R_SEPARATOR_CHARS = 256
 # DEFAULT_SENTENCE_SPLIT_REGEX: pattern fed to langchain SemanticChunker.
 # The English branch keeps its ``\s+`` requirement (avoiding ``0.95``
-# mid-token splits) and also ends a sentence at the Arabic question mark ``؟``
-# and the Urdu full stop ``۔``, while the Chinese branches match bare ``。？！`` (CJK has
-# no inter-sentence whitespace). One or two closing quotes or brackets right
+# mid-token splits) and also ends a sentence at the Arabic question mark
+# ``؟`` and the Urdu full stop ``۔``, while the Chinese branches match bare
+# ``。？！`` (CJK has no inter-sentence whitespace). One or two closing quotes or brackets right
 # after the terminator (``好。”`` / ``行こう。」`` / ``好。”）``) belong to the
 # sentence, so the split moves after them; a lookbehind must be fixed-width,
 # so a run of three or more is never split apart and that sentence stays

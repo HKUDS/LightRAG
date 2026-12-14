@@ -673,7 +673,7 @@ Windows are cut at character boundaries of the source (the same `Tokenizer.split
   (?<=[.?!؟۔])\s+|(?<=[。？！])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)]{2})(?![」』）》】”’)])
   ```
 
-  The sentence split fed to LangChain's `SemanticChunker`. The default recognizes English `.?!` (requiring trailing whitespace, so `0.95` survives) and Chinese `。？！` (no whitespace required, matching continuous Chinese text). One or two closing quotes or brackets right after `。？！` (`”’」』）》】)`) stay with their sentence, so the split comes after them; a run of three keeps the sentence joined to the next one. A straight `"` is not treated as closing, since it opens quotes too. The env value is the raw regex — no JSON quoting.
+  The sentence split fed to LangChain's `SemanticChunker`. The default recognizes English `.?!`, the Arabic question mark `؟` and the Urdu full stop `۔` (requiring trailing whitespace, so `0.95` survives) and Chinese `。？！` (no whitespace required, matching continuous Chinese text). One or two closing quotes or brackets right after `。？！` (`”’」』）》】)`) stay with their sentence, so the split comes after them; a run of three keeps the sentence joined to the next one. A straight `"` is not treated as closing, since it opens quotes too. The env value is the raw regex — no JSON quoting.
 
 ##### V's embedding requests
 
