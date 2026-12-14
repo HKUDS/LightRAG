@@ -440,6 +440,11 @@ def _extract_xlsx(file_bytes: bytes) -> str:
     fixes ``data_only`` at load time, so the workbook is deliberately loaded
     twice -- ``data_only=True`` for values, ``data_only=False`` for formulas.
 
+    A workbook with no cell content, or with only whitespace cells, returns an
+    empty string: sheet titles, separators and whitespace are formatting, and
+    the parser's no-usable-text guard fails such a document instead of
+    persisting them as body text.
+
     Both workbooks are opened ``read_only``, so rows stream from the sheet XML
     instead of becoming one object per cell, and both are closed on every exit.
     Three rules keep that mode equal to the normal one:
@@ -494,6 +499,10 @@ def _extract_xlsx(file_bytes: bytes) -> str:
 
     content_parts: list[str] = []
     sheet_separator = "=" * 20
+    # Sheet titles, separators and whitespace-only cells are formatting, not
+    # body text: a workbook with nothing else must reach LegacyParser's "no
+    # usable text" guard rather than persist them.
+    has_content = False
     with ExitStack() as stack:
         wb_values = load_workbook(BytesIO(file_bytes), data_only=True, read_only=True)
         stack.callback(wb_values.close)
@@ -549,6 +558,11 @@ def _extract_xlsx(file_bytes: bytes) -> str:
                                 empty_cached = _xlsx_empty_cached_formula_cells(sheet)
                             if (row_number, column) not in empty_cached:
                                 cell_value = fallback
+                    # Judge usefulness before escaping: escaping turns a tab
+                    # or newline into a visible backslash sequence, and a
+                    # whitespace-only value is not body text either.
+                    if cell_value is not None and str(cell_value).strip():
+                        has_content = True
                     cell_text = escape_cell(cell_value)
                     row_parts.append(cell_text)
                     if cell_text:
@@ -561,6 +575,8 @@ def _extract_xlsx(file_bytes: bytes) -> str:
                 if line:
                     line += "\t" * (sheet_width - width)
                 content_parts.append(line)
+    if not has_content:
+        return ""
     content_parts.append(sheet_separator)
     return "\n".join(content_parts)
 

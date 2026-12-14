@@ -160,6 +160,48 @@ def test_extract_text_xlsx_falls_back_to_formula_text_when_cache_missing(
     assert text.splitlines()[1] == f"1\t{expected}"
 
 
+def _make_blank_xlsx_bytes(*, fill: object = None) -> bytes:
+    """An openpyxl-saved workbook whose sheets hold no cell content unless
+    ``fill`` is given: titles and separators are all the extractor emits."""
+    bio = BytesIO()
+    wb = Workbook()
+    wb.active.title = "Cover"
+    data = wb.create_sheet("Data")
+    if fill is not None:
+        data["A1"] = fill
+    wb.save(bio)
+    return bio.getvalue()
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    "fill",
+    [None, "   ", "\t\n"],
+    ids=["no-cells", "spaces", "tab-newline"],
+)
+def test_extract_text_xlsx_without_any_cell_content_extracts_nothing(fill):
+    # Sheet titles, separators and whitespace-only cells are formatting, not
+    # body text: the extractor must return "" so LegacyParser's "no usable
+    # text" guard fails the doc instead of persisting it. The tab/newline case
+    # must be judged before escaping, which turns it into visible text.
+    assert extract_text(_make_blank_xlsx_bytes(fill=fill), "xlsx") == ""
+
+
+@pytest.mark.offline
+def test_extract_text_xlsx_keeps_formatting_when_a_sheet_has_content():
+    # The blank-workbook guard must not drop the visible sheet separators of a
+    # workbook that does have content, including the empty sheet's title.
+    text = extract_text(_make_blank_xlsx_bytes(fill=0), "xlsx")
+
+    assert text == (
+        "==================== Sheet: Cover ====================\n"
+        "\n"
+        "==================== Sheet: Data ====================\n"
+        "0\n"
+        "===================="
+    )
+
+
 @pytest.mark.offline
 def test_extract_text_xlsx_handles_multiple_sheets_and_string_results():
     file_bytes = _make_multi_sheet_xlsx_bytes()
