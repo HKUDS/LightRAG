@@ -120,6 +120,12 @@ async def test_repair_shared_legacy_chunk_and_delete_each_owner(
     monkeypatch.setattr(rag.chunks_vdb.embedding_func, "func", by_content)
     shared, private = await _seed_shared_legacy_chunks(rag)
     await rag.full_entities.upsert({"B": {"entity_names": ["Archived"], "count": 1}})
+    # A forward-index row (written by the rebuild tool before the repair).
+    refs = {
+        "entity_names": ["Atlas", "Borealis"],
+        "relation_pairs": [["Atlas", "Borealis"]],
+    }
+    await rag.chunk_kg_refs.upsert({shared: dict(refs)})
     cache_id = "default:extract:legacy"
     await rag._insert_done()
     original = await rag.chunks_vdb.get_vectors_by_ids([shared, private])
@@ -208,8 +214,12 @@ async def test_repair_shared_legacy_chunk_and_delete_each_owner(
     assert set((await rag.entity_chunks.get_by_id("Atlas"))["chunk_ids"]) == {a, b}
     assert await rag.text_chunks.get_by_id(shared) is None
     assert await rag.chunks_vdb.get_by_id(shared) is None
+    # Each copy names the shared chunk's objects; the old row is retired.
+    copied = await rag.chunk_kg_refs.get_by_ids([a, b, shared])
+    assert [{k: r[k] for k in refs} if r else r for r in copied] == [refs, refs, None]
     result = await rag.adelete_by_doc_id("A")
     assert result.status_code == 200, result.message
+    assert await rag.chunk_kg_refs.get_by_id(a) is None
     row = await rag.text_chunks.get_by_id(b)
     assert row["full_doc_id"] == "B" and row["llm_cache_list"] == [cache_id]
     assert await rag.llm_response_cache.get_by_id(cache_id)
@@ -441,6 +451,9 @@ async def test_offline_repair_cli_without_embedding_dim(
         assert await read_ownership(rag) == VERIFIED
         assert await rag.text_chunks.get_by_id(shared) is None
         (b,) = (await rag.doc_status.get_by_id("B"))["chunks_list"]
+        # A shared chunk without a forward row leaves its copies without one
+        # (not an empty row, which would claim it extracted nothing).
+        assert await rag.chunk_kg_refs.get_by_id(b) is None
         assert (await rag.adelete_by_doc_id("A")).status_code == 200
         assert (await rag.text_chunks.get_by_id(b))["full_doc_id"] == "B"
         assert (await rag.chunk_entity_relation_graph.get_node("Atlas"))[
@@ -452,3 +465,37 @@ async def test_offline_repair_cli_without_embedding_dim(
             )
     finally:
         await rag.finalize_storages()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fault", "message"),
+    [("buffered", "still buffered after flush"), ("lost", "did not persist")],
+)
+async def test_forward_index_copy_must_land_before_retirement(
+    creation_rag, monkeypatch, fault, message
+):
+    """A forward-index copy the flush did not land stops the repair before the
+    shared chunk is retired. The successful copy is pinned by
+    ``test_repair_shared_legacy_chunk_and_delete_each_owner``."""
+    rag = creation_rag
+    shared, _ = await _seed_shared_legacy_chunks(rag)
+    await rag.chunk_kg_refs.upsert(
+        {shared: {"entity_names": ["Atlas"], "relation_pairs": []}}
+    )
+    await rag._insert_done()
+
+    async def buffered():
+        return True
+
+    async def lost(data):
+        return None
+
+    if fault == "buffered":
+        monkeypatch.setattr(rag.chunk_kg_refs, "has_retained_writes", buffered)
+    else:
+        monkeypatch.setattr(rag.chunk_kg_refs, "upsert", lost)
+    with pytest.raises(RuntimeError, match=f"Forward-index copy .*{message}"):
+        await repair_shared_chunks(rag, apply=True)
+    assert await rag.text_chunks.get_by_id_strict(shared)
+    assert await rag.chunk_kg_refs.get_by_id_strict(shared)
