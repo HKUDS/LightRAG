@@ -279,10 +279,17 @@ class MemgraphStorage(BaseGraphStorage):
             result = None
             try:
                 workspace_label = self._get_workspace_label()
-                query = (
-                    f"MATCH (a:`{workspace_label}` {{entity_id: $source_entity_id}})-[r]-(b:`{workspace_label}` {{entity_id: $target_entity_id}}) "
-                    "RETURN COUNT(r) > 0 AS edgeExists"
-                )
+                # Expand from the end with fewer relationships, as get_edge
+                # does: a single path pattern expands from its first node, so
+                # a hub as source would walk every relationship of the hub.
+                query = f"""
+                MATCH (a:`{workspace_label}` {{entity_id: $source_entity_id}}),
+                      (b:`{workspace_label}` {{entity_id: $target_entity_id}})
+                WITH CASE WHEN degree(a) <= degree(b) THEN a ELSE b END AS lo,
+                     CASE WHEN degree(a) <= degree(b) THEN b ELSE a END AS hi
+                MATCH (lo)-[r]-(hi)
+                RETURN COUNT(r) > 0 AS edgeExists
+                """
                 result = await session.run(
                     query,
                     source_entity_id=source_node_id,
