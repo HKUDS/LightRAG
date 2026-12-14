@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from lightrag.llm.bedrock import bedrock_complete_if_cache
-from lightrag.utils import TokenTracker
+from lightrag.utils import TokenTracker, is_truncated_response
 
 pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
 
@@ -176,12 +176,20 @@ async def test_non_streaming_usage_is_tracked_without_reaching_sdk(
     assert "cache_system_prompt" not in client.request
 
 
-async def test_streaming_usage_is_tracked_after_message_stop():
+@pytest.mark.parametrize(
+    ("stop_reason", "truncated"),
+    [
+        ("end_turn", False),
+        ("max_tokens", True),
+        ("model_context_window_exceeded", True),
+    ],
+)
+async def test_streaming_usage_is_tracked_after_message_stop(stop_reason, truncated):
     tracker = TokenTracker()
     event_stream = _EventStream(
         [
             {"contentBlockDelta": {"delta": {"text": "answer"}}},
-            {"messageStop": {"stopReason": "end_turn"}},
+            {"messageStop": {"stopReason": stop_reason}},
             {
                 "metadata": {
                     "usage": {
@@ -208,7 +216,8 @@ async def test_streaming_usage_is_tracked_after_message_stop():
         )
         chunks = [chunk async for chunk in result]
 
-    assert chunks == ["answer"]
+    assert is_truncated_response(chunks[-1]) is truncated
+    assert chunks == (["answer", ""] if truncated else ["answer"])
     assert tracker.get_usage() == {
         "prompt_tokens": 28,
         "completion_tokens": 3,

@@ -603,6 +603,11 @@ async def bedrock_complete_if_cache(
                                     )
                                 guardrail_verified = True
 
+                    if stop_reason in ("max_tokens", "model_context_window_exceeded"):
+                        # messageStop follows the last text delta. Signal length
+                        # to the Ollama-compatible routes without repeating text.
+                        yield TruncatedResponse("")
+
                     if stop_reason == "content_filtered":
                         raise _content_policy_violation(stop_reason)
                     if stop_reason == "guardrail_intervened" and not guardrail_verified:
