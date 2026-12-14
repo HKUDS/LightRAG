@@ -121,6 +121,56 @@ async def test_legacy_parse_whitespace_only_extraction_raises(
     assert archived == []
 
 
+@pytest.mark.parametrize(
+    "fill",
+    [None, "   ", "\t\n"],
+    ids=["no-cells", "spaces", "tab-newline"],
+)
+async def test_legacy_parse_blank_xlsx_raises_before_side_effects(
+    tmp_path, archived, fill
+):
+    # An openpyxl-saved workbook with two sheets and no usable cell content:
+    # sheet titles, separators and whitespace-only cells are formatting, so
+    # the parse must fail before the document is persisted or the source
+    # archived.
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    wb.active.title = "Cover"
+    data = wb.create_sheet("Data")
+    if fill is not None:
+        data["A1"] = fill
+    source = tmp_path / "blank.xlsx"
+    wb.save(source)
+    rag = _FakeRag()
+
+    with pytest.raises(LegacyExtractionError, match="extracted no usable text"):
+        await LegacyParser().parse(_ctx(rag, source))
+
+    assert rag.persisted == []
+    assert archived == []
+
+
+async def test_legacy_parse_xlsx_with_a_zero_cell_persists(tmp_path, archived):
+    # A real cell whose value is falsy is still content: the blank-workbook
+    # guard must not drop a workbook holding only ``0``.
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    wb.active.title = "Cover"
+    summary = wb.create_sheet("Data")
+    summary["A1"] = 0
+    source = tmp_path / "zero.xlsx"
+    wb.save(source)
+    rag = _FakeRag()
+
+    result = await LegacyParser().parse(_ctx(rag, source))
+
+    assert "0" in result.content
+    assert len(rag.persisted) == 1
+    assert archived == [str(source)]
+
+
 async def test_legacy_parse_passes_pdf_password_from_env(
     tmp_path, archived, monkeypatch
 ):
