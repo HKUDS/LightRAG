@@ -323,8 +323,8 @@ def test_role_llm_config_logs_once_on_init_with_metadata(
                             "token": "nested-token",
                             "thinking_token_budget": 2000,
                             "max_tokens": 2048,
-                            "max_completion_tokens": 2048,
-                            "max_output_tokens": 2048,
+                            "max_completion_tokens": 3072,
+                            "max_output_tokens": 4096,
                         },
                         "bedrock_aws_options": {
                             "region_name": "us-east-1",
@@ -343,8 +343,8 @@ def test_role_llm_config_logs_once_on_init_with_metadata(
     assert snapshot["timeout"] == 42
     assert snapshot["metadata"]["provider_options"]["thinking_token_budget"] == 2000
     assert snapshot["metadata"]["provider_options"]["max_tokens"] == 2048
-    assert snapshot["metadata"]["provider_options"]["max_completion_tokens"] == 2048
-    assert snapshot["metadata"]["provider_options"]["max_output_tokens"] == 2048
+    assert snapshot["metadata"]["provider_options"]["max_completion_tokens"] == 3072
+    assert snapshot["metadata"]["provider_options"]["max_output_tokens"] == 4096
     assert "token" not in snapshot["metadata"]["provider_options"]
 
     headers = _role_config_headers(caplog)
