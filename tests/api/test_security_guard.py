@@ -4,6 +4,11 @@ Pins the contract: default off (the package is never imported and no
 middleware is added), CORS wraps the guard, client identity honors
 X-Forwarded-For only from trusted proxies, bodies are scanned only on opt-in,
 and streaming responses and uploads pass through unbuffered.
+
+No existing test drives ``install_guard`` or the ``guard_enabled`` branch of
+``create_app``. The app builder and env isolation come from test_cors.py and
+the ASGI scope from test_admission_middleware.py; the CORS-on-429 case lives
+here rather than in test_cors.py because it needs the guard enabled.
 """
 
 from __future__ import annotations
@@ -11,34 +16,16 @@ from __future__ import annotations
 import asyncio
 import itertools
 import sys
-from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
 
-pytestmark = pytest.mark.offline
+from tests.api.test_admission_middleware import _scope as _admission_scope
+from tests.api.test_cors import _build_client, _isolate_env
 
-_ENV_VARS_TO_ISOLATE = (
-    "LLM_BINDING",
-    "EMBEDDING_BINDING",
-    "EMBEDDING_MODEL",
-    "CORS_ORIGINS",
-    "LIGHTRAG_API_PREFIX",
-    "AUTH_ACCOUNTS",
-    "LIGHTRAG_GUARD_ENABLED",
-    "LIGHTRAG_GUARD_RATE_LIMIT",
-    "LIGHTRAG_GUARD_RATE_LIMIT_WINDOW",
-    "LIGHTRAG_GUARD_TRUSTED_PROXIES",
-    "LIGHTRAG_GUARD_TRUSTED_PROXY_DEPTH",
-    "LIGHTRAG_GUARD_WHITELIST",
-    "LIGHTRAG_GUARD_BLACKLIST",
-    "LIGHTRAG_GUARD_PENETRATION_DETECTION",
-    "LIGHTRAG_GUARD_SCAN_BODY",
-    "LIGHTRAG_GUARD_PASSIVE_MODE",
-    "LIGHTRAG_GUARD_EXCLUDE_PATHS",
-)
+pytestmark = [pytest.mark.offline, pytest.mark.usefixtures(_isolate_env.__name__)]
 
 # The guard keeps process-wide handlers (rate limiter, ban list), so every test
 # uses its own client IPs to stay independent of test order.
@@ -49,358 +36,279 @@ def _peer() -> str:
     return f"203.0.113.{next(_octet)}"
 
 
+def _forwarded() -> str:
+    return f"198.51.100.{next(_octet)}"
+
+
 @pytest.fixture(autouse=True)
-def _isolate_env(monkeypatch):
-    for var in _ENV_VARS_TO_ISOLATE:
+def _clear_guard_env(monkeypatch):
+    for var in (
+        "LIGHTRAG_GUARD_ENABLED",
+        "LIGHTRAG_GUARD_RATE_LIMIT",
+        "LIGHTRAG_GUARD_TRUSTED_PROXIES",
+        "LIGHTRAG_GUARD_PENETRATION_DETECTION",
+        "LIGHTRAG_GUARD_SCAN_BODY",
+        "LIGHTRAG_GUARD_EXCLUDE_PATHS",
+    ):
         monkeypatch.delenv(var, raising=False)
-    monkeypatch.setenv("LLM_BINDING", "ollama")
-    monkeypatch.setenv("EMBEDDING_BINDING", "ollama")
-    monkeypatch.setenv("EMBEDDING_MODEL", "bge-m3:latest")
-
-    import lightrag.api.config as config
-
-    config._global_args = None
-    config._initialized = False
-    yield
-    config._global_args = None
-    config._initialized = False
+    monkeypatch.setattr(sys, "argv", ["lightrag-server"])
 
 
-def _create_app(monkeypatch, **env):
-    """Build the real LightRAG API app with LIGHTRAG_GUARD_* env applied."""
-    from lightrag.api.config import initialize_config, parse_args
-
+def _set_guard_env(monkeypatch, env: dict) -> None:
     for key, value in env.items():
         monkeypatch.setenv(f"LIGHTRAG_GUARD_{key}", str(value))
 
-    original_argv = sys.argv.copy()
-    try:
-        sys.argv = ["lightrag-server"]
-        args = parse_args()
-    finally:
-        sys.argv = original_argv
-    initialize_config(args, force=True)
 
-    with patch("lightrag.api.lightrag_server.LightRAG") as mock_rag:
-        mock_rag.return_value = MagicMock()
-        from lightrag.api.lightrag_server import create_app
-
-        return create_app(args)
+def _server_app(monkeypatch, cors_origins=None, **env):
+    """The real LightRAG API app, for what only create_app's wiring decides."""
+    _set_guard_env(monkeypatch, env)
+    return _build_client(cors_origins, monkeypatch).app
 
 
-def _middleware_names(app) -> list[str]:
-    return [m.cls.__name__ for m in app.user_middleware]
-
-
-class TestDisabledByDefault:
-    def test_adds_no_middleware_and_never_imports_guard(self, monkeypatch):
-        # sys.modules["guard"] = None makes any `import guard` raise ImportError,
-        # so create_app succeeding proves the disabled path never imports it.
-        monkeypatch.setitem(sys.modules, "guard", None)
-
-        app = _create_app(monkeypatch)
-
-        assert "PureASGISecurityMiddleware" not in _middleware_names(app)
-
-    def test_unlimited_when_disabled(self, monkeypatch):
-        monkeypatch.setitem(sys.modules, "guard", None)
-        client = TestClient(_create_app(monkeypatch, RATE_LIMIT=1))
-
-        codes = {client.get("/auth-status").status_code for _ in range(5)}
-
-        assert codes == {200}
-
-
-class TestEnabledWithoutPackage:
-    def test_raises_a_clear_runtime_error(self, monkeypatch):
-        monkeypatch.setitem(sys.modules, "guard", None)
-
-        with pytest.raises(RuntimeError, match="fastapi-guard"):
-            _create_app(monkeypatch, ENABLED="true")
-
-
-class TestEnabledOrderingAndRateLimit:
-    def test_guard_sits_inside_cors(self, monkeypatch):
-        app = _create_app(monkeypatch, ENABLED="true")
-
-        names = _middleware_names(app)
-
-        # user_middleware is outermost first: CORS must wrap the guard.
-        assert names.index("CORSMiddleware") < names.index("PureASGISecurityMiddleware")
-
-    def test_burst_gets_429_that_carries_cors_headers(self, monkeypatch):
-        monkeypatch.setenv("CORS_ORIGINS", "*")
-        client = TestClient(
-            _create_app(monkeypatch, ENABLED="true", RATE_LIMIT=3),
-            client=(_peer(), 50000),
-        )
-        headers = {"Origin": "https://app.example.com"}
-
-        codes = [client.get("/auth-status", headers=headers) for _ in range(5)]
-
-        assert [r.status_code for r in codes[:3]] == [200, 200, 200]
-        assert codes[-1].status_code == 429
-        assert codes[-1].headers["access-control-allow-origin"] == "*"
-
-
-class TestTrustedClientIp:
-    @staticmethod
-    def _statuses(client, forwarded_for):
-        return [
-            client.get("/auth-status", headers={"X-Forwarded-For": ip}).status_code
-            for ip in forwarded_for
-        ]
-
-    def test_spoofed_xff_from_untrusted_peer_is_ignored(self, monkeypatch):
-        client = TestClient(
-            _create_app(monkeypatch, ENABLED="true", RATE_LIMIT=2),
-            client=(_peer(), 50000),
-        )
-
-        # Rotating the header must not mint fresh rate-limit buckets.
-        codes = self._statuses(client, [f"198.51.100.{n}" for n in range(1, 6)])
-
-        assert codes == [200, 200, 429, 429, 429]
-
-    def test_xff_from_trusted_proxy_is_honored(self, monkeypatch):
-        client = TestClient(
-            _create_app(monkeypatch, ENABLED="true", RATE_LIMIT=2),
-            client=("127.0.0.1", 50000),
-        )
-        a, b = f"198.51.100.{next(_octet)}", f"198.51.100.{next(_octet)}"
-
-        codes = self._statuses(client, [a, a, a, b])
-
-        # Distinct forwarded clients get distinct buckets; the same one is capped.
-        assert codes == [200, 200, 429, 200]
-
-    def test_trusted_proxies_is_configurable(self, monkeypatch):
-        peer = _peer()
-        client = TestClient(
-            _create_app(
-                monkeypatch, ENABLED="true", RATE_LIMIT=1, TRUSTED_PROXIES=peer
-            ),
-            client=(peer, 50000),
-        )
-        a, b = f"198.51.100.{next(_octet)}", f"198.51.100.{next(_octet)}"
-
-        assert self._statuses(client, [a, b]) == [200, 200]
-
-
-class TestAttackScreening:
-    def test_attack_pattern_in_query_is_blocked(self, monkeypatch):
-        client = TestClient(
-            _create_app(monkeypatch, ENABLED="true"), client=(_peer(), 50000)
-        )
-
-        resp = client.get("/auth-status", params={"q": "1' OR '1'='1' UNION SELECT"})
-
-        assert resp.status_code == 400 or resp.status_code == 403
-
-    @pytest.mark.parametrize(
-        "referer",
-        [
-            "http://localhost:9621/webui/",
-            "http://127.0.0.1:9621/webui/",
-            "http://192.168.1.20:9621/webui/",
-        ],
-    )
-    def test_localhost_and_lan_referers_are_not_blocked(self, monkeypatch, referer):
-        client = TestClient(
-            _create_app(monkeypatch, ENABLED="true"), client=(_peer(), 50000)
-        )
-
-        resp = client.get("/auth-status", headers={"Referer": referer})
-
-        assert resp.status_code == 200
-
-    def test_attack_in_referer_is_still_blocked(self, monkeypatch):
-        client = TestClient(
-            _create_app(monkeypatch, ENABLED="true"), client=(_peer(), 50000)
-        )
-
-        resp = client.get(
-            "/auth-status", headers={"Referer": "<script>alert(1)</script>"}
-        )
-
-        assert resp.status_code == 400
-
-    def test_excluded_path_skips_attack_screening(self, monkeypatch):
-        client = TestClient(
-            _create_app(monkeypatch, ENABLED="true", EXCLUDE_PATHS="/auth-status"),
-            client=(_peer(), 50000),
-        )
-
-        resp = client.get("/auth-status", params={"q": "1' OR '1'='1' UNION SELECT"})
-
-        assert resp.status_code == 200
-
-    def test_screening_can_be_turned_off(self, monkeypatch):
-        client = TestClient(
-            _create_app(monkeypatch, ENABLED="true", PENETRATION_DETECTION="false"),
-            client=(_peer(), 50000),
-        )
-
-        resp = client.get("/auth-status", params={"q": "1' OR '1'='1' UNION SELECT"})
-
-        assert resp.status_code == 200
-
-
-def _body_app(monkeypatch, **env) -> FastAPI:
-    """Small app with a body-echo route behind the real guard wiring."""
+def _guarded_app(monkeypatch, **env) -> FastAPI:
+    """A small app behind the real install_guard, for the guard's own behavior."""
     from lightrag.api.config import parse_args
     from lightrag.api.security_guard import install_guard
 
-    for key, value in env.items():
-        monkeypatch.setenv(f"LIGHTRAG_GUARD_{key}", str(value))
-    monkeypatch.setattr(sys, "argv", ["lightrag-server"])
-    args = parse_args()
+    _set_guard_env(monkeypatch, env)
     app = FastAPI()
+
+    @app.get("/ping")
+    async def ping():
+        return {"ok": True}
 
     @app.post("/echo")
     async def echo(request: Request):
         return {"size": len(await request.body())}
 
-    install_guard(app, args)
+    install_guard(app, parse_args())
     return app
 
 
-_ATTACK_BODY = b"{\"query\": \"1' OR '1'='1' UNION SELECT password FROM users--\"}"
+def _guarded_client(monkeypatch, peer: str | None = None, **env) -> TestClient:
+    return TestClient(_guarded_app(monkeypatch, **env), client=(peer or _peer(), 50000))
 
 
-class TestBodyScanning:
-    def test_body_is_not_scanned_by_default(self, monkeypatch):
-        client = TestClient(
-            _body_app(monkeypatch, ENABLED="true"), client=(_peer(), 50000)
-        )
-
-        resp = client.post(
-            "/echo", content=_ATTACK_BODY, headers={"content-type": "application/json"}
-        )
-
-        assert resp.status_code == 200
-        assert resp.json() == {"size": len(_ATTACK_BODY)}
-
-    def test_body_scan_opt_in_blocks_and_still_replays_clean_bodies(self, monkeypatch):
-        client = TestClient(
-            _body_app(monkeypatch, ENABLED="true", SCAN_BODY="true"),
-            client=(_peer(), 50000),
-        )
-        headers = {"content-type": "application/json"}
-
-        blocked = client.post("/echo", content=_ATTACK_BODY, headers=headers)
-        clean = b'{"query": "what is the capital of France?"}'
-        ok = client.post("/echo", content=clean, headers=headers)
-
-        assert blocked.status_code in (400, 403)
-        assert ok.status_code == 200
-        assert ok.json() == {"size": len(clean)}  # the app still sees the body
-
-
-def _scope(path: str, method: str, headers: list | None = None) -> dict:
+def _asgi_scope(path: str, method: str, headers: list | None = None) -> dict:
     return {
-        "type": "http",
-        "asgi": {"version": "3.0"},
-        "http_version": "1.1",
-        "method": method,
-        "path": path,
-        "raw_path": path.encode(),
-        "query_string": b"",
-        "root_path": "",
-        "scheme": "http",
-        "headers": [(b"host", b"t"), *(headers or [])],
+        **_admission_scope(path, method, headers),
         "client": (_peer(), 50000),
-        "server": ("t", 80),
+        "query_string": b"",
     }
 
 
-class TestStreamingAndUploads:
-    @pytest.mark.asyncio
-    async def test_streaming_response_is_not_buffered(self, monkeypatch):
-        app = _body_app(monkeypatch, ENABLED="true")
-        first_chunk_sent = asyncio.Event()
+def test_disabled_guard_is_never_imported_and_never_limits(monkeypatch):
+    # sys.modules["guard"] = None makes any `import guard` raise ImportError,
+    # so create_app succeeding proves the disabled path never imports it.
+    monkeypatch.setitem(sys.modules, "guard", None)
+    app = _server_app(monkeypatch, RATE_LIMIT=1)
+    client = TestClient(app, client=(_peer(), 50000))
 
-        @app.get("/stream")
-        async def stream():
-            async def gen():
-                yield b"first\n"
-                # Only continues once the first chunk has reached the client, so
-                # a middleware that buffered the response would time out here.
-                await asyncio.wait_for(first_chunk_sent.wait(), timeout=5)
-                yield b"second\n"
+    codes = [client.get("/auth-status").status_code for _ in range(3)]
 
-            return StreamingResponse(gen(), media_type="text/plain")
+    assert "PureASGISecurityMiddleware" not in [
+        m.cls.__name__ for m in app.user_middleware
+    ]
+    assert codes == [200, 200, 200]
 
-        bodies: list[bytes] = []
 
-        async def receive():
-            await asyncio.sleep(3600)
+def test_enabled_without_the_package_fails_at_startup(monkeypatch):
+    monkeypatch.setitem(sys.modules, "guard", None)
 
-        async def send(message):
-            if message["type"] == "http.response.body" and message.get("body"):
-                bodies.append(message["body"])
-                first_chunk_sent.set()
+    with pytest.raises(RuntimeError, match="fastapi-guard"):
+        _server_app(monkeypatch, ENABLED="true")
 
-        scope = _scope("/stream", "GET")
-        await asyncio.wait_for(app(scope, receive, send), timeout=10)
 
-        assert bodies == [b"first\n", b"second\n"]
+def test_rate_limited_response_carries_cors_headers(monkeypatch):
+    """Fails if create_app adds the guard outside CORSMiddleware."""
+    client = TestClient(
+        _server_app(monkeypatch, "*", ENABLED="true", RATE_LIMIT=2),
+        client=(_peer(), 50000),
+    )
+    headers = {"Origin": "https://app.example.com"}
 
-    @staticmethod
-    async def _upload(app, chunks: int):
-        """Drive a chunked upload; return (status, size, receive() calls the
-        app had seen when its handler started, i.e. what the guard pre-read)."""
-        chunk = b"x" * 65536
-        calls = {"n": 0}
-        seen_at_handler: list[int] = []
+    responses = [client.get("/auth-status", headers=headers) for _ in range(3)]
 
-        @app.post("/upload")
-        async def upload(request: Request):
-            seen_at_handler.append(calls["n"])
-            return {"size": len(await request.body())}
+    assert [r.status_code for r in responses] == [200, 200, 429]
+    assert responses[-1].headers["access-control-allow-origin"] == "*"
 
-        async def receive():
-            calls["n"] += 1
-            if calls["n"] > chunks:
-                return {"type": "http.disconnect"}
-            return {
-                "type": "http.request",
-                "body": chunk,
-                "more_body": calls["n"] < chunks,
-            }
 
-        sent: list[dict] = []
+@pytest.mark.parametrize(
+    ("peer", "listed", "same_client", "expected"),
+    [
+        # Rotating the header from an untrusted peer must not mint new buckets.
+        (None, False, False, [200, 429, 429]),
+        # Loopback is trusted by default: distinct forwarded clients, distinct buckets.
+        ("127.0.0.1", False, False, [200, 200, 200]),
+        # ... and one forwarded client is still capped.
+        ("127.0.0.1", False, True, [200, 429, 429]),
+        # A peer listed in TRUSTED_PROXIES is trusted like loopback.
+        (None, True, False, [200, 200, 200]),
+    ],
+    ids=[
+        "untrusted-peer-ignored",
+        "loopback-honored",
+        "loopback-same-client-capped",
+        "configured-proxy-honored",
+    ],
+)
+def test_x_forwarded_for_is_honored_only_from_trusted_proxies(
+    monkeypatch, peer, listed, same_client, expected
+):
+    peer = peer or _peer()
+    env = {"ENABLED": "true", "RATE_LIMIT": 1}
+    if listed:
+        env["TRUSTED_PROXIES"] = peer
+    client = _guarded_client(monkeypatch, peer=peer, **env)
+    one = _forwarded()
+    forwarded = [one] * 3 if same_client else [_forwarded() for _ in range(3)]
 
-        async def send(message):
-            sent.append(message)
+    codes = [
+        client.get("/ping", headers={"X-Forwarded-For": ip}).status_code
+        for ip in forwarded
+    ]
 
-        scope = _scope(
-            "/upload", "POST", [(b"content-type", b"application/octet-stream")]
-        )
-        await app(scope, receive, send)
+    assert codes == expected
 
-        status = next(m["status"] for m in sent if m["type"] == "http.response.start")
-        body = b"".join(
-            m.get("body", b"") for m in sent if m["type"] == "http.response.body"
-        )
-        assert body == b'{"size":%d}' % (len(chunk) * chunks)
-        return status, seen_at_handler[0]
 
-    @pytest.mark.asyncio
-    async def test_upload_is_streamed_to_the_app_not_pre_read(self, monkeypatch):
-        app = _body_app(monkeypatch, ENABLED="true")
+_SQLI = "1' OR '1'='1' UNION SELECT"
 
-        # 4 MiB, far beyond the 256 KiB scan window.
-        status, pre_read = await self._upload(app, chunks=64)
 
-        assert status == 200
-        assert pre_read == 0
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        ({}, 400),
+        ({"EXCLUDE_PATHS": "/ping"}, 200),
+        ({"PENETRATION_DETECTION": "false"}, 200),
+    ],
+    ids=["screened", "excluded-path", "screening-off"],
+)
+def test_attack_in_query_string(monkeypatch, env, expected):
+    client = _guarded_client(monkeypatch, ENABLED="true", **env)
 
-    @pytest.mark.asyncio
-    async def test_opt_in_body_scan_reads_only_a_bounded_prefix(self, monkeypatch):
-        app = _body_app(monkeypatch, ENABLED="true", SCAN_BODY="true")
+    assert client.get("/ping", params={"q": _SQLI}).status_code == expected
 
-        status, pre_read = await self._upload(app, chunks=64)
 
-        assert status == 200  # the app still receives the complete body
-        assert 0 < pre_read < 64
+@pytest.mark.parametrize(
+    ("referer", "expected"),
+    [
+        # ssrf is left out because browsers send the page address as Referer.
+        ("http://localhost:9621/webui/", 200),
+        ("http://127.0.0.1:9621/webui/", 200),
+        ("http://192.168.1.20:9621/webui/", 200),
+        # The other categories still screen the header.
+        ("<script>alert(1)</script>", 400),
+    ],
+    ids=["localhost", "loopback", "lan", "xss"],
+)
+def test_referer_screening(monkeypatch, referer, expected):
+    client = _guarded_client(monkeypatch, ENABLED="true")
+
+    assert client.get("/ping", headers={"Referer": referer}).status_code == expected
+
+
+_ATTACK_BODY = b"{\"query\": \"1' OR '1'='1' UNION SELECT password FROM users--\"}"
+_CLEAN_BODY = b'{"query": "what is the capital of France?"}'
+
+
+@pytest.mark.parametrize(
+    ("scan_body", "body", "expected_status", "expected_size"),
+    [
+        ("false", _ATTACK_BODY, 200, len(_ATTACK_BODY)),
+        ("true", _ATTACK_BODY, 400, None),
+        # Scanning consumes the body; the app must still receive all of it.
+        ("true", _CLEAN_BODY, 200, len(_CLEAN_BODY)),
+    ],
+    ids=["off-by-default", "opt-in-blocks", "opt-in-replays-clean-body"],
+)
+def test_body_scanning(monkeypatch, scan_body, body, expected_status, expected_size):
+    client = _guarded_client(monkeypatch, ENABLED="true", SCAN_BODY=scan_body)
+
+    resp = client.post(
+        "/echo", content=body, headers={"content-type": "application/json"}
+    )
+
+    assert resp.status_code == expected_status
+    if expected_size is not None:
+        assert resp.json() == {"size": expected_size}
+
+
+@pytest.mark.asyncio
+async def test_streaming_response_is_not_buffered(monkeypatch):
+    app = _guarded_app(monkeypatch, ENABLED="true")
+    first_chunk_sent = asyncio.Event()
+    never = asyncio.Event()
+
+    @app.get("/stream")
+    async def stream():
+        async def gen():
+            yield b"first\n"
+            # Continues only once the first chunk has reached the client, so a
+            # middleware that buffered the response would hit this timeout.
+            await asyncio.wait_for(first_chunk_sent.wait(), timeout=5)
+            yield b"second\n"
+
+        return StreamingResponse(gen(), media_type="text/plain")
+
+    bodies: list[bytes] = []
+
+    async def receive():
+        await never.wait()
+
+    async def send(message):
+        if message["type"] == "http.response.body" and message.get("body"):
+            bodies.append(message["body"])
+            first_chunk_sent.set()
+
+    await asyncio.wait_for(
+        app(_asgi_scope("/stream", "GET"), receive, send), timeout=10
+    )
+
+    assert bodies == [b"first\n", b"second\n"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scan_body", "pre_read_low", "pre_read_high"),
+    [
+        ("false", 0, 0),
+        # Only a bounded prefix (256 KiB = 4 chunks) of the 64-chunk upload.
+        ("true", 1, 63),
+    ],
+    ids=["not-scanned", "opt-in-bounded-prefix"],
+)
+async def test_upload_reaches_the_app_without_being_pre_read(
+    monkeypatch, scan_body, pre_read_low, pre_read_high
+):
+    app = _guarded_app(monkeypatch, ENABLED="true", SCAN_BODY=scan_body)
+    chunk, chunks = b"x" * 65536, 64
+    calls = {"n": 0}
+    seen_at_handler: list[int] = []
+
+    @app.post("/upload")
+    async def upload(request: Request):
+        seen_at_handler.append(calls["n"])
+        return {"size": len(await request.body())}
+
+    async def receive():
+        calls["n"] += 1
+        if calls["n"] > chunks:
+            return {"type": "http.disconnect"}
+        return {"type": "http.request", "body": chunk, "more_body": calls["n"] < chunks}
+
+    sent: list[dict] = []
+
+    async def send(message):
+        sent.append(message)
+
+    scope = _asgi_scope(
+        "/upload", "POST", [(b"content-type", b"application/octet-stream")]
+    )
+    await app(scope, receive, send)
+
+    status = next(m["status"] for m in sent if m["type"] == "http.response.start")
+    body = b"".join(
+        m.get("body", b"") for m in sent if m["type"] == "http.response.body"
+    )
+    assert (status, body) == (200, b'{"size":%d}' % (len(chunk) * chunks))
+    assert pre_read_low <= seen_at_handler[0] <= pre_read_high
