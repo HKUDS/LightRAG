@@ -7002,13 +7002,18 @@ def normalize_entity_name(input_text: str, *, final_space_pass: bool = True) -> 
     ``final_space_pass=False`` and run :func:`remove_spaces_next_to_chinese`,
     then :func:`replace_araea_with_middle_dot`,
     :func:`remove_quotes_next_to_hangul` and
-    :func:`remove_exposed_outer_quotes`, on the capped result, as the
-    extraction parsers in ``lightrag.operate`` do (see
-    :func:`normalize_extracted_info`).
+    :func:`remove_exposed_outer_quotes`, on the capped result, then apply the
+    selected entity-name plugin, as the extraction parsers in
+    ``lightrag.operate`` do (see :func:`normalize_extracted_info`). With the
+    default final pass, the plugin runs here for graph API and custom-KG
+    callers too.
     """
-    return sanitize_and_normalize_extracted_text(
+    from lightrag.entity_name_normalizer import apply_entity_name_normalizer
+
+    normalized = sanitize_and_normalize_extracted_text(
         input_text, remove_inner_quotes=True, final_space_pass=final_space_pass
     )
+    return apply_entity_name_normalizer(normalized) if final_space_pass else normalized
 
 
 def normalize_extracted_info(
