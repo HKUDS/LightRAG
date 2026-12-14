@@ -57,6 +57,24 @@ async def test_rebuild_accepts_valid_empty_json_without_delimiter_warning(
             '"description":"an engineer"}],"relationships":[]}\n~~~',
             id="tilde-fence",
         ),
+        # Shapes initial JSON extraction recovers (tolerant_load_json_dict)
+        # although the response neither starts with "{" nor is a closed
+        # fence; the delimiter parser reads nothing from them.
+        pytest.param(
+            'Here is the result:\n{"entities":[{"name":"Alice","type":"person",'
+            '"description":"an engineer"}],"relationships":[]}',
+            id="leading-prose",
+        ),
+        pytest.param(
+            '```json\n{"entities":[{"name":"Alice","type":"person",'
+            '"description":"an engineer"}],"relationships":[]}\n```\nDone.',
+            id="fence-then-remark",
+        ),
+        pytest.param(
+            '```json\n{"entities":[{"name":"Alice","type":"person",'
+            '"description":"an engineer"}],"relationships":[]}',
+            id="unclosed-fence",
+        ),
     ],
 )
 async def test_rebuild_returns_entities_from_plain_and_fenced_json(
