@@ -12,6 +12,10 @@ the vdb query, so a real failure propagates instead of being swallowed.
 
 With ``doc_ids`` the filter is handed to the store, and a row the store returns
 from outside the selection is dropped and logged, never answered from.
+
+The ``_perform_kg_search`` tests here pin the mix-mode branches around it:
+local, global and vector reads overlap, results merge by branch rather than
+by completion order, and a failing read cancels and drains its siblings.
 """
 
 import asyncio

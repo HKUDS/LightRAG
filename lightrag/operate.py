@@ -136,6 +136,10 @@ class QueryProgress:
 
     These string constants are sent to the frontend via the progress_callback
     so the UI can show which pipeline step is currently executing.
+
+    The KG search branches run concurrently: their ``RETRIEVING_*`` events are
+    all sent, in that order, before any branch starts, so the latest event
+    names the last active branch, not the only one still running.
     """
 
     EXTRACTING_KEYWORDS = "extracting_keywords"
