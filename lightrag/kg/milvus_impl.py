@@ -3678,7 +3678,7 @@ class MilvusVectorDBStorage(BaseVectorStorage):
                     if pending.vector is None:
                         docs_to_embed.append((doc_id, pending))
                     else:
-                        result[doc_id] = pending.vector
+                        result[doc_id] = pending.vector.copy()
                     continue
                 remaining.append(doc_id)
 
@@ -3713,7 +3713,7 @@ class MilvusVectorDBStorage(BaseVectorStorage):
                     # Cache float32 to match the flush path so the buffered
                     # vector dtype is uniform regardless of which path embedded.
                     pdoc.vector = np.array(embedding, dtype=np.float32).tolist()
-                    result[doc_id] = pdoc.vector
+                    result[doc_id] = pdoc.vector.copy()
                     await _cooperative_yield(i)
 
         if not remaining:

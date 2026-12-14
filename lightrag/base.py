@@ -810,7 +810,10 @@ class BaseVectorStorage(StorageNameSpace, ABC):
 
         Returns:
             Dictionary mapping IDs to their vector embeddings
-            Format: {id: [vector_values], ...}
+            Format: {id: [vector_values], ...}. Each list belongs to the
+            caller: editing it must not change what the storage holds or
+            will write, so an implementation returning a buffered vector
+            returns a copy.
         """
         pass
 

@@ -8294,7 +8294,7 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
                     if pending.vector is None:
                         docs_to_embed.append((doc_id, pending))
                     else:
-                        result[doc_id] = pending.vector
+                        result[doc_id] = pending.vector.copy()
                     continue
                 remaining.append(doc_id)
             index_ready = self._index_ready
@@ -8329,7 +8329,7 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
                     zip(docs_to_embed, embeddings), start=1
                 ):
                     pending_doc.vector = embedding.tolist()
-                    result[doc_id] = pending_doc.vector
+                    result[doc_id] = pending_doc.vector.copy()
                     await _cooperative_yield(i)
 
         if not remaining:
