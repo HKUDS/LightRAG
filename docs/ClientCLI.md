@@ -82,6 +82,24 @@ character. The client sends these values verbatim, including surrounding
 whitespace, so a `query` call can reuse the answer cached for an identical
 REST request.
 
+### Search selected documents
+
+Get the IDs of processed documents with `lightrag documents list --status processed`.
+Use `--mode naive` and repeat `--doc-id` for each document to search.
+
+```bash
+lightrag query "What changed?" --mode naive --doc-id doc-a --doc-id doc-b
+lightrag retrieve "What changed?" --mode naive --doc-id doc-a --doc-id doc-b
+```
+
+In Python, pass `mode="naive", doc_ids=["doc-a", "doc-b"]` to
+`LightRAGClient.query()` or `LightRAGClient.retrieve()`. Use 1 to 1,000 IDs.
+Each ID is sent as given, including any commas or surrounding spaces.
+Omitting the filter searches all documents. An empty list is rejected.
+
+Use a matching server release that supports `doc_ids`. Older servers may ignore
+unknown fields. This filter limits retrieval and does not enforce access control.
+
 ### Compact views and `--full`
 
 `status`, `pipeline`, `documents status` and `documents failed` print a compact view by default and the server's raw response with `--full`:

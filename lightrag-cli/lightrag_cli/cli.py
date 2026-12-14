@@ -195,6 +195,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_ret.add_argument("--max-relation-tokens", type=int, default=None)
     p_ret.add_argument("--max-total-tokens", type=int, default=None)
 
+    for command in (p_query, p_ret):
+        command.add_argument(
+            "--doc-id",
+            dest="doc_ids",
+            action="append",
+            metavar="ID",
+            help="Search only this processed document (repeatable, requires --mode naive)",
+        )
+
     # graph
     p_graph = subparsers.add_parser("graph", help="Inspect the knowledge graph")
     graph_sub = p_graph.add_subparsers(dest="graph_command", required=True)
@@ -574,6 +583,7 @@ async def dispatch_command(
     if cmd == "query":
         kwargs = _omit_none(
             mode=args.mode,
+            doc_ids=args.doc_ids,
             top_k=args.top_k,
             chunk_top_k=args.chunk_top_k,
             response_type=args.response_type,
@@ -590,6 +600,7 @@ async def dispatch_command(
     if cmd == "retrieve":
         kwargs = _omit_none(
             mode=args.mode,
+            doc_ids=args.doc_ids,
             top_k=args.top_k,
             chunk_top_k=args.chunk_top_k,
             hl_keywords=args.hl_keywords,

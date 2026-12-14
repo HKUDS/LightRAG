@@ -75,6 +75,19 @@ def test_client_config_normalizes_and_hides_api_key():
         ),
         (
             "query",
+            ("Explain the chart",),
+            {"mode": "naive", "doc_ids": (" doc-a ", "doc-b")},
+            "POST",
+            "/api/query",
+            {},
+            {
+                "query": "Explain the chart",
+                "mode": "naive",
+                "doc_ids": [" doc-a ", "doc-b"],
+            },
+        ),
+        (
+            "query",
             ("Explain graph indexing",),
             {
                 "mode": "local",
@@ -115,6 +128,20 @@ def test_client_config_normalizes_and_hides_api_key():
             "/api/query/data",
             {},
             {"query": "graph context", "mode": "mix"},
+        ),
+        (
+            "retrieve",
+            ("Cite sources",),
+            # The REST limit applies before deduplication. Exactly 1,000 IDs fit.
+            {"mode": "naive", "doc_ids": ["报告/2026,12", "doc#1"] * 500},
+            "POST",
+            "/api/query/data",
+            {},
+            {
+                "query": "Cite sources",
+                "mode": "naive",
+                "doc_ids": ["报告/2026,12", "doc#1"] * 500,
+            },
         ),
         (
             "retrieve",
@@ -426,6 +453,12 @@ async def test_client_upload_file_track_status_and_status_aggregation(tmp_path: 
         ("query", ("   ",), {}, "'query'"),
         ("query", ("hi",), {"mode": "bogus"}, "'mode'"),
         ("query", ("hi",), {"top_k": True}, "'top_k'"),
+        ("query", ("hi",), {"doc_ids": ["doc-a"]}, "naive"),
+        ("retrieve", ("hi",), {"mode": "hybrid", "doc_ids": ["doc-a"]}, "naive"),
+        ("query", ("hi",), {"mode": "naive", "doc_ids": []}, "doc_ids"),
+        ("retrieve", ("hi",), {"mode": "naive", "doc_ids": "doc-a"}, "doc_ids"),
+        ("query", ("hi",), {"mode": "naive", "doc_ids": ["a", " "]}, "doc_ids"),
+        ("retrieve", ("hi",), {"mode": "naive", "doc_ids": ["d"] * 1001}, "1000"),
         ("query", ("Explain indexing",), {"response_type": " \t\n"}, "'response_type'"),
         ("retrieve", ("hi",), {"mode": "bypass"}, "'mode'"),
         ("search_graph_labels", ("a",), {"limit": "20"}, "'limit'"),

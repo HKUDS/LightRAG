@@ -34,6 +34,8 @@ QUERY_MODES: tuple[str, ...] = (
     "bypass",
 )
 RETRIEVE_MODES: tuple[str, ...] = ("local", "global", "hybrid", "naive", "mix")
+# Mirrors QueryRequest.doc_ids. The server checks the limit before deduplication.
+MAX_QUERY_DOC_IDS = 1000
 # Mirrors DocStatus in lightrag/base.py, excluding deprecated "preprocessed".
 DOC_STATUSES: tuple[str, ...] = (
     "pending",
@@ -226,6 +228,21 @@ def _optional_str_list(
             )
         items.append(cleaned)
     return items
+
+
+def _add_doc_filter(payload: dict[str, Any], doc_ids: Sequence[str] | None) -> None:
+    """Keep an explicit selection distinct from an unrestricted search."""
+    if doc_ids is None:
+        return
+    if payload["mode"] != "naive":
+        raise LightRAGValidationError("'doc_ids' requires mode='naive'")
+    # Custom IDs are stored verbatim. Stripping one can select a different document.
+    ids = _optional_str_list(doc_ids, "doc_ids", strip=False)
+    if not ids or len(ids) > MAX_QUERY_DOC_IDS:
+        raise LightRAGValidationError(
+            f"'doc_ids' must contain between 1 and {MAX_QUERY_DOC_IDS} document IDs"
+        )
+    payload["doc_ids"] = ids
 
 
 def _extract_error_detail(payload: Any, fallback_text: str) -> str:
@@ -453,6 +470,7 @@ class LightRAGClient:
         query: str,
         *,
         mode: str = "mix",
+        doc_ids: Sequence[str] | None = None,
         top_k: int | None = None,
         chunk_top_k: int | None = None,
         response_type: str | None = None,
@@ -468,6 +486,7 @@ class LightRAGClient:
             "query": _require_non_empty_str(query, "query"),
             "mode": _validate_enum(mode, "mode", QUERY_MODES),
         }
+        _add_doc_filter(payload, doc_ids)
         for key, raw in (
             ("top_k", top_k),
             ("chunk_top_k", chunk_top_k),
@@ -501,6 +520,7 @@ class LightRAGClient:
         query: str,
         *,
         mode: str = "mix",
+        doc_ids: Sequence[str] | None = None,
         top_k: int | None = None,
         chunk_top_k: int | None = None,
         hl_keywords: Sequence[str] | None = None,
@@ -514,6 +534,7 @@ class LightRAGClient:
             "query": _require_non_empty_str(query, "query"),
             "mode": _validate_enum(mode, "mode", RETRIEVE_MODES),
         }
+        _add_doc_filter(payload, doc_ids)
         for key, raw in (
             ("top_k", top_k),
             ("chunk_top_k", chunk_top_k),

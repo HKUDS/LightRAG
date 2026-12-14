@@ -202,6 +202,7 @@ def create_mcp_server(
             "Modes: 'mix' (default, graph + vector chunks), 'local' (specific "
             "entities), 'global' (high-level themes), 'hybrid' (local + global "
             "graph), 'naive' (vector chunks only), 'bypass' (direct LLM). "
+            "To limit sources, set mode='naive' and pass doc_ids from lightrag_documents_list. "
             "Prefer 'lightrag_retrieve' when you want raw evidence."
         ),
         annotations=query_annotations,
@@ -209,6 +210,7 @@ def create_mcp_server(
     async def lightrag_query(
         query: str,
         mode: QueryMode | None = None,
+        doc_ids: list[str] | None = None,
         top_k: int | None = None,
         chunk_top_k: int | None = None,
         response_type: str | None = None,
@@ -222,6 +224,7 @@ def create_mcp_server(
     ) -> dict[str, Any]:
         kwargs = _omit_none(
             mode=mode,
+            doc_ids=doc_ids,
             top_k=top_k,
             chunk_top_k=chunk_top_k,
             response_type=response_type,
@@ -241,13 +244,15 @@ def create_mcp_server(
         description=(
             "Retrieve raw entities, relationships, text chunks, and source "
             "references via /query/data without invoking LightRAG's answering "
-            "LLM."
+            "LLM. To limit sources, set mode='naive' and pass doc_ids from "
+            "lightrag_documents_list."
         ),
         annotations=read_only,
     )
     async def lightrag_retrieve(
         query: str,
         mode: RetrieveMode | None = None,
+        doc_ids: list[str] | None = None,
         top_k: int | None = None,
         chunk_top_k: int | None = None,
         hl_keywords: list[str] | None = None,
@@ -259,6 +264,7 @@ def create_mcp_server(
     ) -> dict[str, Any]:
         kwargs = _omit_none(
             mode=mode,
+            doc_ids=doc_ids,
             top_k=top_k,
             chunk_top_k=chunk_top_k,
             hl_keywords=hl_keywords,
