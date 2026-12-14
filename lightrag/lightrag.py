@@ -2389,6 +2389,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             embedding_func=self.embedding_func,
         )
 
+        self.chunk_kg_refs: BaseKVStorage = self.key_string_value_json_storage_cls(  # type: ignore
+            namespace=NameSpace.KV_STORE_CHUNK_KG_REFS,
+            workspace=self.workspace,
+            embedding_func=self.embedding_func,
+        )
+
         self.chunk_entity_relation_graph: BaseGraphStorage = self.graph_storage_cls(  # type: ignore
             namespace=NameSpace.GRAPH_STORE_CHUNK_ENTITY_RELATION,
             workspace=self.workspace,
@@ -2534,6 +2540,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             ("full_relations", self.full_relations),
             ("entity_chunks", self.entity_chunks),
             ("relation_chunks", self.relation_chunks),
+            ("chunk_kg_refs", self.chunk_kg_refs),
             ("entities_vdb", self.entities_vdb),
             ("relationships_vdb", self.relationships_vdb),
             ("chunks_vdb", self.chunks_vdb),
@@ -3221,6 +3228,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 ("full_relations", self.full_relations),
                 ("entity_chunks", self.entity_chunks),
                 ("relation_chunks", self.relation_chunks),
+                ("chunk_kg_refs", self.chunk_kg_refs),
                 ("entities_vdb", self.entities_vdb),
                 ("relationships_vdb", self.relationships_vdb),
                 ("chunks_vdb", self.chunks_vdb),
@@ -5181,6 +5189,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 self.full_relations,
                 self.entity_chunks,
                 self.relation_chunks,
+                self.chunk_kg_refs,
                 self.llm_response_cache,
                 self.entities_vdb,
                 self.relationships_vdb,

@@ -6358,6 +6358,7 @@ def create_document_routes(
                 rag.full_relations,
                 rag.entity_chunks,
                 rag.relation_chunks,
+                rag.chunk_kg_refs,
                 rag.entities_vdb,
                 rag.relationships_vdb,
                 rag.chunks_vdb,

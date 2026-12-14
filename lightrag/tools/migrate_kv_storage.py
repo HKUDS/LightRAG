@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Backend-to-backend migration of a workspace's KV and doc-status data.
 
-Moves the seven parts that describe a workspace's documents --
+Moves the eight parts that describe a workspace's documents --
 ``full_docs``, ``text_chunks``, ``full_entities``, ``full_relations``,
-``entity_chunks``, ``relation_chunks`` and ``doc_status`` -- between the
-allow-listed backend pairs (``ALLOWED_MIGRATION_PAIRS``: JSON -> PostgreSQL)
-through the public storage API only. The graph, the vector stores, the LLM
+``entity_chunks``, ``relation_chunks``, ``chunk_kg_refs`` and ``doc_status``
+-- between the allow-listed backend pairs (``ALLOWED_MIGRATION_PAIRS``:
+JSON -> PostgreSQL) through the public storage API only. The graph, the vector stores, the LLM
 cache and the configuration have their own tools (``migrate_graph_storage``,
 ``rebuild_vdb``, ``migrate_llm_cache``, ``migrate_config``).
 
-The seven parts move as ONE unit or not at all. They carry the deletion
+The eight parts move as ONE unit or not at all. They carry the deletion
 recovery state together -- the anchors (``full_entities`` /
 ``full_relations``), chunk tracking, and the ``kg_write_state`` / purge /
 patch journals inside ``doc_status.metadata`` -- so a target holding some of
@@ -27,7 +27,7 @@ Rules a caller must know:
   ``LIGHTRAG_CONFIG_STORAGE`` on a database holds nothing here, so it is
   not detected: stopping it is the operator's job.
 * The target must be empty for the workspace, part by part, or the run is
-  refused; ``--force-empty-target`` drops the seven target parts instead.
+  refused; ``--force-empty-target`` drops the eight target parts instead.
 * The target keeps only what its schema stores (``TARGET_FIELDS``); every
   other source field is listed in the report under ``dropped_fields``.
   A legacy ``doc_status`` row without ``file_path`` gets ``"no-file-path"``,
@@ -78,6 +78,7 @@ KV_NAMESPACES: tuple[str, ...] = (
     "full_relations",
     "entity_chunks",
     "relation_chunks",
+    "chunk_kg_refs",
 )
 DOC_STATUS = "doc_status"
 PARTS: tuple[str, ...] = KV_NAMESPACES + (DOC_STATUS,)
@@ -124,6 +125,7 @@ TARGET_FIELDS: dict[str, tuple[str, ...]] = {
     "full_relations": ("relation_pairs", "count"),
     "entity_chunks": ("chunk_ids", "count"),
     "relation_chunks": ("chunk_ids", "count"),
+    "chunk_kg_refs": ("entity_names", "relation_pairs"),
     DOC_STATUS: (
         "content_summary",
         "content_length",
@@ -152,6 +154,7 @@ REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "full_relations": ("relation_pairs", "count"),
     "entity_chunks": ("chunk_ids", "count"),
     "relation_chunks": ("chunk_ids", "count"),
+    "chunk_kg_refs": ("entity_names", "relation_pairs"),
     DOC_STATUS: ("content_summary", "content_length", "status", "file_path"),
 }
 _DATE_FIELDS = ("created_at", "updated_at")
@@ -166,6 +169,7 @@ _PG_TABLE: dict[str, str] = {
     "full_relations": "LIGHTRAG_FULL_RELATIONS",
     "entity_chunks": "LIGHTRAG_ENTITY_CHUNKS",
     "relation_chunks": "LIGHTRAG_RELATION_CHUNKS",
+    "chunk_kg_refs": "LIGHTRAG_CHUNK_KG_REFS",
     DOC_STATUS: "LIGHTRAG_DOC_STATUS",
 }
 _PG_COLUMN: dict[tuple[str, str], str] = {("full_docs", "file_path"): "doc_name"}
@@ -173,6 +177,8 @@ _INT4_RANGE = (-(2**31), 2**31 - 1)
 # JSONB columns the PostgreSQL reads normalize to {} when they hold anything
 # but an object (``PGKVStorage.get_by_id`` / ``get_by_ids``).
 _DICT_FIELDS = frozenset({"chunk_options", "heading", "sidecar"})
+# ... and these to [] when they hold anything but a list, None included.
+_LIST_FIELDS = {"chunk_kg_refs": frozenset({"entity_names", "relation_pairs"})}
 # A doc_status row with a missing or empty ``file_path`` reads back as this on
 # every backend (``JsonDocStatusStorage._normalize_status_row``, the
 # PostgreSQL scheduling reads), but PostgreSQL's upsert needs the key.
@@ -349,6 +355,9 @@ def column_problems(part: str, row_id: str, row: dict[str, Any]) -> list[str]:
     problems: list[str] = []
     for name, value in values.items():
         kind = columns.get(_PG_COLUMN.get((part, name), name), "")
+        if name in _LIST_FIELDS.get(part, ()) and not isinstance(value, list):
+            problems.append(f"{row_id!r}: {name} is not a list ({value!r})")
+            continue
         if value is None:
             continue
         if kind == "text" or kind.startswith("varchar:"):
@@ -569,7 +578,7 @@ async def plan_migration(
     if not any(source_rows.values()):
         workspace = getattr(sources[KV_NAMESPACES[0]], "workspace", None)
         raise MigrationPreconditionError(
-            f"source workspace {workspace!r} has no rows in any of the seven "
+            f"source workspace {workspace!r} has no rows in any of the eight "
             "parts; check WORKING_DIR and --workspace"
         )
     report.written_ids = {part: sorted(rows) for part, rows in source_rows.items()}
@@ -588,7 +597,7 @@ async def _check_targets_empty(
         raise MigrationPreconditionError(
             f"target workspace {report.workspace!r} already holds rows in "
             f"{non_empty}; refusing to write (--force-empty-target drops the "
-            "seven target parts instead)"
+            "eight target parts instead)"
         )
 
 
@@ -756,7 +765,7 @@ def _check_resolved_workspaces(
 
 
 async def _build_parts(kv_backend: str, workspace: str) -> dict[str, Any]:
-    """Instantiate and initialize the seven storages of one side.
+    """Instantiate and initialize the eight storages of one side.
 
     Imports stay inside: importing this module must not need a DB driver.
     Storages already initialized are finalized if a later one fails.
@@ -967,7 +976,8 @@ def main(argv: list[str] | None = None) -> None:
         description=(
             "Migrate one workspace's KV and doc-status data (full_docs, "
             "text_chunks, full_entities, full_relations, entity_chunks, "
-            "relation_chunks, doc_status) from JSON to PostgreSQL through the "
+            "relation_chunks, chunk_kg_refs, doc_status) from JSON to "
+            "PostgreSQL through the "
             "public storage API. Stop every LightRAG process serving the "
             "workspace first. Default is a dry run that writes nothing."
         )
@@ -988,7 +998,7 @@ def main(argv: list[str] | None = None) -> None:
         "--force-empty-target",
         action="store_true",
         help=(
-            "DANGEROUS: drop the seven target parts of the workspace before "
+            "DANGEROUS: drop the eight target parts of the workspace before "
             "migrating instead of refusing a non-empty target"
         ),
     )

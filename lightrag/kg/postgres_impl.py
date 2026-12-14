@@ -3647,6 +3647,23 @@ def _config_row_payload(row: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in row.items() if k not in _CONFIG_ROW_COLUMNS}
 
 
+def _decode_chunk_kg_refs_row(row: dict[str, Any]) -> None:
+    """Decode a ``LIGHTRAG_CHUNK_KG_REFS`` result in place: both JSONB
+    columns back to lists, like the anchor namespaces' reads."""
+    for column in ("entity_names", "relation_pairs"):
+        value = row.get(column)
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError:
+                value = []
+        row[column] = value if isinstance(value, list) else []
+    create_time = row.get("create_time", 0)
+    update_time = row.get("update_time", 0)
+    row["create_time"] = create_time
+    row["update_time"] = create_time if update_time == 0 else update_time
+
+
 def _config_row_from_pg(row: dict[str, Any]) -> dict[str, Any]:
     """Rebuild the KV row a caller expects from a ``LIGHTRAG_CONFIG`` result."""
     payload = row.get("value")
@@ -3834,6 +3851,10 @@ class PGKVStorage(BaseKVStorage):
             response["create_time"] = create_time
             response["update_time"] = create_time if update_time == 0 else update_time
 
+        # Special handling for CHUNK_KG_REFS namespace
+        if response and is_namespace(self.namespace, NameSpace.KV_STORE_CHUNK_KG_REFS):
+            _decode_chunk_kg_refs_row(response)
+
         # Special handling for ENTITY_CHUNKS namespace
         if response and is_namespace(self.namespace, NameSpace.KV_STORE_ENTITY_CHUNKS):
             # Parse chunk_ids JSON string back to list
@@ -4019,6 +4040,12 @@ class PGKVStorage(BaseKVStorage):
                 update_time = result.get("update_time", 0)
                 result["create_time"] = create_time
                 result["update_time"] = create_time if update_time == 0 else update_time
+
+        # Special handling for CHUNK_KG_REFS namespace
+        if results and is_namespace(self.namespace, NameSpace.KV_STORE_CHUNK_KG_REFS):
+            for result in results:
+                if result:
+                    _decode_chunk_kg_refs_row(result)
 
         # Special handling for ENTITY_CHUNKS namespace
         if results and is_namespace(self.namespace, NameSpace.KV_STORE_ENTITY_CHUNKS):
@@ -4238,6 +4265,23 @@ class PGKVStorage(BaseKVStorage):
                         k,
                         json.dumps(v["chunk_ids"]),
                         v["count"],
+                        current_time,
+                        current_time,
+                    )
+                )
+                await _cooperative_yield(i)
+        elif is_namespace(self.namespace, NameSpace.KV_STORE_CHUNK_KG_REFS):
+            upsert_sql = SQL_TEMPLATES["upsert_chunk_kg_refs"]
+            current_time = datetime.datetime.now(timezone.utc).replace(tzinfo=None)
+            for i, (k, v) in enumerate(data.items(), start=1):
+                # Tuple order must match SQL: (workspace, id, entity_names,
+                #   relation_pairs, create_time, update_time)
+                batch_values.append(
+                    (
+                        self.workspace,
+                        k,
+                        json.dumps(v["entity_names"]),
+                        json.dumps(v["relation_pairs"]),
                         current_time,
                         current_time,
                     )
@@ -10710,6 +10754,7 @@ NAMESPACE_TABLE_MAP = {
     NameSpace.KV_STORE_FULL_RELATIONS: "LIGHTRAG_FULL_RELATIONS",
     NameSpace.KV_STORE_ENTITY_CHUNKS: "LIGHTRAG_ENTITY_CHUNKS",
     NameSpace.KV_STORE_RELATION_CHUNKS: "LIGHTRAG_RELATION_CHUNKS",
+    NameSpace.KV_STORE_CHUNK_KG_REFS: "LIGHTRAG_CHUNK_KG_REFS",
     NameSpace.KV_STORE_LLM_RESPONSE_CACHE: "LIGHTRAG_LLM_CACHE",
     NameSpace.KV_STORE_CONFIG: "LIGHTRAG_CONFIG",
     NameSpace.VECTOR_STORE_CHUNKS: "LIGHTRAG_VDB_CHUNKS",
@@ -10908,6 +10953,17 @@ TABLES = {
                     CONSTRAINT LIGHTRAG_RELATION_CHUNKS_PK PRIMARY KEY (workspace, id)
                     )"""
     },
+    "LIGHTRAG_CHUNK_KG_REFS": {
+        "ddl": """CREATE TABLE LIGHTRAG_CHUNK_KG_REFS (
+                    id VARCHAR(255),
+                    workspace VARCHAR(255),
+                    entity_names JSONB,
+                    relation_pairs JSONB,
+                    create_time TIMESTAMP(0) DEFAULT CURRENT_TIMESTAMP,
+                    update_time TIMESTAMP(0) DEFAULT CURRENT_TIMESTAMP,
+                    CONSTRAINT LIGHTRAG_CHUNK_KG_REFS_PK PRIMARY KEY (workspace, id)
+                    )"""
+    },
 }
 
 
@@ -11000,6 +11056,16 @@ SQL_TEMPLATES = {
                                  EXTRACT(EPOCH FROM create_time)::BIGINT as create_time,
                                  EXTRACT(EPOCH FROM update_time)::BIGINT as update_time
                                  FROM LIGHTRAG_RELATION_CHUNKS WHERE workspace=$1 AND id = ANY($2)
+                                """,
+    "get_by_id_chunk_kg_refs": """SELECT id, entity_names, relation_pairs,
+                                EXTRACT(EPOCH FROM create_time)::BIGINT as create_time,
+                                EXTRACT(EPOCH FROM update_time)::BIGINT as update_time
+                                FROM LIGHTRAG_CHUNK_KG_REFS WHERE workspace=$1 AND id=$2
+                               """,
+    "get_by_ids_chunk_kg_refs": """SELECT id, entity_names, relation_pairs,
+                                 EXTRACT(EPOCH FROM create_time)::BIGINT as create_time,
+                                 EXTRACT(EPOCH FROM update_time)::BIGINT as update_time
+                                 FROM LIGHTRAG_CHUNK_KG_REFS WHERE workspace=$1 AND id = ANY($2)
                                 """,
     "get_by_id_config": """SELECT id, value,
                                 EXTRACT(EPOCH FROM create_time)::BIGINT as create_time,
@@ -11118,6 +11184,14 @@ SQL_TEMPLATES = {
                       ON CONFLICT (workspace,id) DO UPDATE
                       SET chunk_ids=EXCLUDED.chunk_ids,
                       count=EXCLUDED.count,
+                      update_time = EXCLUDED.update_time
+                     """,
+    "upsert_chunk_kg_refs": """INSERT INTO LIGHTRAG_CHUNK_KG_REFS (workspace, id, entity_names,
+                      relation_pairs, create_time, update_time)
+                      VALUES ($1, $2, $3, $4, $5, $6)
+                      ON CONFLICT (workspace,id) DO UPDATE
+                      SET entity_names=EXCLUDED.entity_names,
+                      relation_pairs=EXCLUDED.relation_pairs,
                       update_time = EXCLUDED.update_time
                      """,
     # SQL for VectorStorage

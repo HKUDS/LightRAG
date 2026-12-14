@@ -75,7 +75,7 @@ The run, in order:
      failure, not as "no documents";
    - whether `text_chunks` holds any data, and the same for each other KV
      namespace it drops (`full_docs`, `full_entities`, `full_relations`,
-     `entity_chunks`, `relation_chunks`) -- these can hold rows while
+     `entity_chunks`, `relation_chunks`, `chunk_kg_refs`) -- these can hold rows while
      doc-status and chunks are empty, after an interrupted write;
    - whether the knowledge graph holds entities, and relations;
    - whether each vector storage is empty or has vectors; one that refused
@@ -132,6 +132,7 @@ Deleted, as `DELETE /documents` deletes them:
 |---|---|
 | `text_chunks`, `full_docs` | chunk and document text |
 | `full_entities`, `full_relations`, `entity_chunks`, `relation_chunks` | per-document write-ahead anchors and chunk tracking |
+| `chunk_kg_refs` | the entities and relations extracted from each chunk |
 | `entities_vdb`, `relationships_vdb`, `chunks_vdb` | the three vector indexes |
 | `chunk_entity_relation_graph` | the knowledge graph |
 | `doc_status` | document processing status |

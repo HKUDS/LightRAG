@@ -8,7 +8,7 @@ re-indexing the documents. Supported pairs:
 | --- | --- |
 | `JsonKVStorage` (+ `JsonDocStatusStorage`) | `PGKVStorage` (+ `PGDocStatusStorage`) |
 
-It moves the seven parts that describe a workspace's documents, together:
+It moves the eight parts that describe a workspace's documents, together:
 
 | Part | Holds |
 | --- | --- |
@@ -16,6 +16,7 @@ It moves the seven parts that describe a workspace's documents, together:
 | `text_chunks` | the chunks, with their `llm_cache_list` |
 | `full_entities`, `full_relations` | each document's write-ahead anchors |
 | `entity_chunks`, `relation_chunks` | chunk tracking per entity and relation |
+| `chunk_kg_refs` | the entities and relations extracted from each chunk |
 | `doc_status` | status, chunk list, dates, and `metadata` |
 
 They move as one unit or not at all. Together they carry the deletion recovery
@@ -53,8 +54,8 @@ NFS and SMB mounts) the claim cannot be taken either, and a warning is logged.
 In both cases only you can make sure nothing is running.
 
 **The target must be empty for the workspace**, part by part. A non-empty part
-is refused before anything is written. `--force-empty-target` drops the seven
-target parts of that workspace instead (only those seven: the graph, the
+is refused before anything is written. `--force-empty-target` drops the eight
+target parts of that workspace instead (only those eight: the graph, the
 vectors, the LLM cache and the configuration are left alone).
 
 **One workspace per run, with the same name on both sides.** `--workspace`
@@ -91,7 +92,7 @@ python -m lightrag.tools.migrate_kv_storage --workspace my_ws --verify
 | `--apply` | Perform the migration |
 | `--verify` | Compare an already migrated target with the source |
 | `--workspace` | The workspace to migrate (default: `WORKSPACE`) |
-| `--force-empty-target` | Drop the seven target parts instead of refusing a non-empty target |
+| `--force-empty-target` | Drop the eight target parts instead of refusing a non-empty target |
 | `--batch-size` | Rows per read page and per write batch (default 200) |
 | `--source-backend`, `--target-backend` | The pair; only the one above is accepted |
 
