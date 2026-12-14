@@ -8237,11 +8237,17 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             # that would say what to clean up are gone with them. See
             # docs/design/PurgeRecoveryContract.md. A failure before this point
             # leaves the chunks in place, so graph objects never reference
-            # deleted chunks.
+            # deleted chunks. The chunks' forward-index rows go with them: a
+            # row left behind by a failure here names objects already handled
+            # and is never reached (queries start from chunks), and the retry
+            # repeats this step.
             try:
                 await self.chunks_vdb.delete(chunk_ids)
                 await self.text_chunks.delete(chunk_ids)
-                await self._flush_storages([self.chunks_vdb, self.text_chunks])
+                await self.chunk_kg_refs.delete(chunk_ids)
+                await self._flush_storages(
+                    [self.chunks_vdb, self.text_chunks, self.chunk_kg_refs]
+                )
                 async with pipeline_status_lock:
                     log_message = f"[purge] {doc_id}: deleted {len(chunk_ids)} chunk(s) from storage"
                     logger.info(log_message)

@@ -687,6 +687,10 @@ async def test_zero_entity_extraction_deletes_normally(tmp_path, per_chunk):
         # Both rows present and empty, and the merge did run.
         assert (await rag.full_entities.get_by_id(doc_id))["entity_names"] == []
         assert (await rag.full_relations.get_by_id(doc_id))["relation_pairs"] == []
+        refs = await rag.chunk_kg_refs.get_by_ids(chunk_ids)
+        assert [(r["entity_names"], r["relation_pairs"]) for r in refs] == [
+            ([], [])
+        ] * len(chunk_ids)
         assert row["metadata"][KG_WRITE_STATE_METADATA_KEY] == (
             KG_WRITE_STATE_GRAPH_MUTATION_STARTED
         )
@@ -754,6 +758,11 @@ async def test_skip_kg_document_deletes_without_anchors(tmp_path):
         assert row["metadata"][KG_WRITE_STATE_METADATA_KEY] == KG_WRITE_STATE_PRE_GRAPH
         chunk_ids = await _chunk_ids(rag, doc_id)
         assert chunk_ids, "skip_kg still produces chunks for naive/mix retrieval"
+        # Empty forward-index rows, as for a chunk that extracted nothing.
+        assert [
+            (row["entity_names"], row["relation_pairs"])
+            for row in await rag.chunk_kg_refs.get_by_ids(chunk_ids)
+        ] == [([], [])] * len(chunk_ids)
 
         result = await rag.adelete_by_doc_id(doc_id)
 
@@ -762,6 +771,7 @@ async def test_skip_kg_document_deletes_without_anchors(tmp_path):
         assert all(
             chunk is None for chunk in await rag.text_chunks.get_by_ids(chunk_ids)
         )
+        assert await rag.chunk_kg_refs.get_by_ids(chunk_ids) == [None] * len(chunk_ids)
     finally:
         await rag.finalize_storages()
 

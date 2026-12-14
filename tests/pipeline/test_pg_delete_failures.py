@@ -37,15 +37,18 @@ def _failing_pg_delete(cls, namespace: str, workspace: str):
 
 
 @pytest.mark.asyncio
-async def test_pg_chunk_delete_failure_preserves_retry_state(tmp_path):
+@pytest.mark.parametrize("failing", ["text_chunks", "chunk_kg_refs"])
+async def test_pg_chunk_delete_failure_preserves_retry_state(tmp_path, failing):
+    """``chunk_kg_refs``: the chunks are already gone when the forward-index
+    delete fails; the stage still fails and the retry finishes the step."""
     rag = await _build_rag(tmp_path, f"pg-chunks-{uuid4().hex[:8]}")
-    original_delete = rag.text_chunks.delete
+    store = getattr(rag, failing)
+    original_delete = store.delete
     try:
         doc_id = await _ingest(rag)
         chunk_ids = await _chunk_ids(rag, doc_id)
-        rag.text_chunks.delete = _failing_pg_delete(
-            PGKVStorage, rag.text_chunks.namespace, rag.workspace
-        )
+        assert all(await rag.chunk_kg_refs.get_by_ids(chunk_ids))
+        store.delete = _failing_pg_delete(PGKVStorage, store.namespace, rag.workspace)
 
         result = await rag.adelete_by_doc_id(doc_id)
 
@@ -54,16 +57,18 @@ async def test_pg_chunk_delete_failure_preserves_retry_state(tmp_path):
         assert row is not None
         assert row["metadata"]["deletion_failure_stage"] == "delete_chunks"
         assert await rag.full_docs.get_by_id(doc_id) is not None
-        assert all(await rag.text_chunks.get_by_ids(chunk_ids))
+        if failing == "text_chunks":
+            assert all(await rag.text_chunks.get_by_ids(chunk_ids))
 
-        rag.text_chunks.delete = original_delete
+        store.delete = original_delete
         retry = await rag.adelete_by_doc_id(doc_id)
         assert retry.status == "success"
         assert await rag.doc_status.get_by_id(doc_id) is None
         assert await rag.full_docs.get_by_id(doc_id) is None
         assert not any(await rag.text_chunks.get_by_ids(chunk_ids))
+        assert not any(await rag.chunk_kg_refs.get_by_ids(chunk_ids))
     finally:
-        rag.text_chunks.delete = original_delete
+        store.delete = original_delete
         await rag.finalize_storages()
 
 
