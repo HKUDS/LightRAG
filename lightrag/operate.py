@@ -6912,15 +6912,18 @@ def _fit_kg_context_to_total_budget(
 
 
 async def _attach_content_headings(
-    chunks: list[dict], text_chunks_db: BaseKVStorage | None
+    chunks: list[dict],
+    text_chunks_db: BaseKVStorage | None,
+    *graph_sources: list[dict],
 ) -> None:
     """Backfill the ``content_headings`` field onto chunks in place.
 
-    Vector chunks never carry a ``heading`` field (chunks_vdb does not store it),
-    and the round-robin merge drops the entity/relation headings too. So we look
-    the chunks up by ``chunk_id`` in text_chunks storage and attach the parent
-    heading path. Only chunks that actually have parent headings get the field,
-    so empty paths are omitted from the JSON sent to the LLM.
+    Vector chunks do not carry headings, and the round-robin merge drops them
+    from entity and relation chunks too. When ``graph_sources`` are passed,
+    reuse those already-fetched text rows by ``chunk_id`` (even when a vector
+    hit won the merge for the same ID) and query ``text_chunks_db`` only for
+    missing IDs; a graph row without headings already tells us to omit the
+    field. Without ``graph_sources``, every chunk is fetched from storage.
 
     Each level is char-capped inside ``format_parent_headings`` and the joined
     path is token-budgeted against ``DEFAULT_MAX_SECTION_CONTEXT_TOKENS`` here —
@@ -6932,8 +6935,26 @@ async def _attach_content_headings(
     if not text_chunks_db or not chunks:
         return
     tokenizer = text_chunks_db.global_config.get("tokenizer")
-    chunk_ids = [c.get("chunk_id") for c in chunks]
-    chunk_data_list = await text_chunks_db.get_by_ids(chunk_ids)
+    rows = {
+        chunk_id: row
+        for source in graph_sources
+        for row in source
+        if (chunk_id := row.get("chunk_id"))
+    }
+    if rows:
+        missing = list(
+            dict.fromkeys(
+                chunk_id
+                for chunk in chunks
+                if (chunk_id := chunk.get("chunk_id")) and chunk_id not in rows
+            )
+        )
+        if missing:
+            rows.update(zip(missing, await text_chunks_db.get_by_ids(missing)))
+        chunk_data_list = [rows.get(chunk.get("chunk_id")) for chunk in chunks]
+    else:
+        chunk_ids = [c.get("chunk_id") for c in chunks]
+        chunk_data_list = await text_chunks_db.get_by_ids(chunk_ids)
 
     def _backfill() -> None:
         for chunk, data in zip(chunks, chunk_data_list):
@@ -7060,7 +7081,9 @@ async def _merge_all_chunks(
     if text_chunks_db and text_chunks_db.global_config.get(
         "enable_content_headings", False
     ):
-        await _attach_content_headings(merged_chunks, text_chunks_db)
+        await _attach_content_headings(
+            merged_chunks, text_chunks_db, entity_chunks, relation_chunks
+        )
 
     return merged_chunks
 
