@@ -155,10 +155,16 @@ MAX_R_SEPARATOR_CHARS = 256
 # sentence, so the split moves after them; a lookbehind must be fixed-width,
 # so a run of three or more is never split apart and that sentence stays
 # joined to the next one. A straight ``"`` is not in the set: it opens quotes
-# as often as it closes them.
+# as often as it closes them. The English branch moves its split past one or
+# two closing marks the same way (``"Stop." Then`` / ``(See above.) Then``);
+# there the straight quotes are closing marks too, since the whitespace the
+# split needs must follow them.
 _SENTENCE_CLOSERS = "」』）》】”’)"
+_LATIN_SENTENCE_CLOSERS = "\"'”’)\\]"
 DEFAULT_SENTENCE_SPLIT_REGEX = (
     r"(?<=[.?!])\s+"
+    rf"|(?<=[.?!][{_LATIN_SENTENCE_CLOSERS}])\s+"
+    rf"|(?<=[.?!][{_LATIN_SENTENCE_CLOSERS}]{{2}})\s+"
     rf"|(?<=[。？！])(?![{_SENTENCE_CLOSERS}])"
     rf"|(?<=[。？！][{_SENTENCE_CLOSERS}])(?![{_SENTENCE_CLOSERS}])"
     rf"|(?<=[。？！][{_SENTENCE_CLOSERS}]{{2}})(?![{_SENTENCE_CLOSERS}])"
