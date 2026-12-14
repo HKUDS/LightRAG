@@ -336,7 +336,7 @@ The affected blocks' `positions` degrade to `[{"type": "paraid", "range": null}]
 
 Beyond `docx`, the `native` engine also supports Markdown:
 
-- `md`: splits by heading (ATX `#`), recognizes native pipe tables (with header), HTML `<table>` (with `<thead>`, preserving colspan/rowspan), block-level equations (a paragraph starting with `$$` and ending with `$$`; inline `$...$` is not recognized), and embedded images (base64 data URLs). Content inside fenced code blocks (```` ``` ````) is kept verbatim and not interpreted, and so is a YAML front matter block at the top of the file (between `---` lines), which stays at the start of the preface block. As with `docx`, `md` still defaults to `legacy`; select native via `LIGHTRAG_PARSER=md:native` or a filename `[native]` hint.
+- `md`: splits by heading (ATX `#`), recognizes native pipe tables (with header), HTML `<table>` (with `<thead>`, preserving colspan/rowspan), block-level equations (a paragraph starting with `$$` and ending with `$$`; inline `$...$` is not recognized), and embedded images (base64 data URLs). Content inside fenced code blocks (```` ``` ````) is kept verbatim and not interpreted, and so is a YAML front matter block at the top of the file (between `---` lines), which stays at the start of the preface block. A code fence starting in the first column ends a preceding list, so a heading indented by up to three spaces after the block starts a new section. As with `docx`, `md` still defaults to `legacy`; select native via `LIGHTRAG_PARSER=md:native` or a filename `[native]` hint.
 - `textpack`: a TextBundle-format zip package (markdown body plus a resource directory, conventionally `assets/`; the export format of Bear / Ulysses, etc.). Only `native` supports this extension, so it is routed to native automatically without a hint/rule.
   - **Package structure requirements** (the body is located by extension, not a fixed `text.markdown` name, so you can pack it with any zip tool):
     - The body file may have any name, as long as its extension is `.md` or `.markdown`.
@@ -670,10 +670,10 @@ Windows are cut at character boundaries of the source (the same `Tokenizer.split
 - **`CHUNK_V_SENTENCE_SPLIT_REGEX`** — str. Default:
 
   ```text
-  (?<=[.?!؟۔])\s+|(?<=[。？！])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)]{2})(?![」』）》】”’)])
+  (?<=[.?!؟۔])\s+|(?<=[.?!؟۔]["'”’)\]])\s+|(?<=[.?!؟۔]["'”’)\]]{2})\s+|(?<=[。？！])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)]{2})(?![」』）》】”’)])
   ```
 
-  The sentence split fed to LangChain's `SemanticChunker`. The default recognizes English `.?!`, the Arabic question mark `؟` and the Urdu full stop `۔` (requiring trailing whitespace, so `0.95` survives) and Chinese `。？！` (no whitespace required, matching continuous Chinese text). One or two closing quotes or brackets right after `。？！` (`”’」』）》】)`) stay with their sentence, so the split comes after them; a run of three keeps the sentence joined to the next one. A straight `"` is not treated as closing, since it opens quotes too. The env value is the raw regex — no JSON quoting.
+  The sentence split fed to LangChain's `SemanticChunker`. The default recognizes English `.?!`, the Arabic question mark `؟` and the Urdu full stop `۔` (requiring trailing whitespace, so `0.95` survives) and Chinese `。？！` (no whitespace required, matching continuous Chinese text). One or two closing quotes or brackets right after `。？！` (`”’」』）》】)`) stay with their sentence, so the split comes after them; a run of three keeps the sentence joined to the next one. A straight `"` is not treated as closing, since it opens quotes too. After `.?!؟۔` the split likewise comes after one or two closing marks (`"'”’)]`, straight quotes included because whitespace must follow them), so `"Stop." Then` splits after the quote. The env value is the raw regex — no JSON quoting.
 
 ##### V's embedding requests
 
@@ -738,7 +738,7 @@ Three layers of semantic guarantee:
     "breakpoint_threshold_type": "percentile",                // percentile | standard_deviation | interquartile | gradient
     "breakpoint_threshold_amount": null,                      // null = LangChain default
     "buffer_size": 1,
-    "sentence_split_regex": "(?<=[.?!؟۔])\\s+|(?<=[。？！])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)]{2})(?![」』）》】”’)])"      // default regex handles both English and Chinese sentence-ending punctuation
+    "sentence_split_regex": "(?<=[.?!؟۔])\\s+|(?<=[.?!؟۔][\"'”’)\\]])\\s+|(?<=[.?!؟۔][\"'”’)\\]]{2})\\s+|(?<=[。？！])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)]{2})(?![」』）》】”’)])"      // default regex handles both English and Chinese sentence-ending punctuation
                                                               // env/SDK only (CHUNK_V_SENTENCE_SPLIT_REGEX); the REST `chunking.params`
                                                               // object rejects this key with 422 — see GHSA-32jh-39m7-8x84 (ReDoS)
   },

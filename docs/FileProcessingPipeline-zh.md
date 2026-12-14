@@ -336,7 +336,7 @@ native docx 会采集 Word 2013+ 写入的 `w14:paraId` 作为段落级溯源锚
 
 `native` 引擎除 `docx` 外还支持 Markdown：
 
-- `md`：按标题（ATX `#`）分块，识别 md 原生竖线表格（含表头）、HTML `<table>`（含 `<thead>`，保留 colspan/rowspan）、段落级公式（以 `$$` 开头并以 `$$` 结束的段落；行内 `$...$` 不识别）、内嵌图片（base64 data URL）。代码围栏（```` ``` ````）内的内容原样保留，不参与识别；文件开头的 YAML front matter（`---` 行之间）同样原样保留在 Preface 块开头。与 `docx` 一样，`md` 默认仍走 `legacy`，需用 `LIGHTRAG_PARSER=md:native` 或文件名 `[native]` hint 选择 native。
+- `md`：按标题（ATX `#`）分块，识别 md 原生竖线表格（含表头）、HTML `<table>`（含 `<thead>`，保留 colspan/rowspan）、段落级公式（以 `$$` 开头并以 `$$` 结束的段落；行内 `$...$` 不识别）、内嵌图片（base64 data URL）。代码围栏（```` ``` ````）内的内容原样保留，不参与识别；文件开头的 YAML front matter（`---` 行之间）同样原样保留在 Preface 块开头。顶格开始的代码围栏会结束前面的列表，代码块后缩进不超过三个空格的标题会开启新章节。与 `docx` 一样，`md` 默认仍走 `legacy`，需用 `LIGHTRAG_PARSER=md:native` 或文件名 `[native]` hint 选择 native。
 - `textpack`：TextBundle 规范的 zip 包（md 正文 + 资源目录，约定为 `assets/`，Bear / Ulysses 等导出格式）。只有 `native` 支持该后缀，因此无需 hint/规则即自动路由到 native。
   - **包内结构要求**（正文按扩展名定位，不要求固定叫 `text.markdown`，方便用任意 zip 工具自行打包）：
     - 正文文件名任意，扩展名为 `.md` 或 `.markdown` 即可。
@@ -670,10 +670,10 @@ chunker(tokenizer, content, chunk_token_size, **strategy_kwargs)   (分块时按
 - **`CHUNK_V_SENTENCE_SPLIT_REGEX`** —— str。默认值：
 
   ```text
-  (?<=[.?!؟۔])\s+|(?<=[。？！])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)]{2})(?![」』）》】”’)])
+  (?<=[.?!؟۔])\s+|(?<=[.?!؟۔]["'”’)\]])\s+|(?<=[.?!؟۔]["'”’)\]]{2})\s+|(?<=[。？！])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)]{2})(?![」』）》】”’)])
   ```
 
-  喂给 LangChain `SemanticChunker` 的句子切分正则。默认同时识别英文 `.?!`、阿拉伯文问号 `؟` 与乌尔都文句号 `۔`（要求后接空白，因此 `0.95` 不会被切开）和中文 `。？！`（不要求空白，适应中文连写）；紧跟在 `。？！` 之后的一个或两个后引号或后括号（`”’」』）》】)`）归入该句，在其后切分；连续三个时该句与下一句保持相连。直引号 `"` 也用作前引号，因此不视为后引号。env 值是原始正则，无需 JSON 引号。
+  喂给 LangChain `SemanticChunker` 的句子切分正则。默认同时识别英文 `.?!`、阿拉伯文问号 `؟` 与乌尔都文句号 `۔`（要求后接空白，因此 `0.95` 不会被切开）和中文 `。？！`（不要求空白，适应中文连写）；紧跟在 `。？！` 之后的一个或两个后引号或后括号（`”’」』）》】)`）归入该句，在其后切分；连续三个时该句与下一句保持相连。直引号 `"` 也用作前引号，因此不视为后引号。`.?!؟۔` 之后同样在一个或两个后引号或后括号（`"'”’)]`，此处直引号也算，因为其后必须有空白）之后切分，因此 `"Stop." Then` 在引号之后切开。env 值是原始正则，无需 JSON 引号。
 
 ##### V 的 Embedding 请求
 
@@ -738,7 +738,7 @@ chunker(tokenizer, content, chunk_token_size, **strategy_kwargs)   (分块时按
     "breakpoint_threshold_type": "percentile",                // percentile | standard_deviation | interquartile | gradient
     "breakpoint_threshold_amount": null,                      // null = LangChain 默认
     "buffer_size": 1,
-    "sentence_split_regex": "(?<=[.?!؟۔])\\s+|(?<=[。？！])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)]{2})(?![」』）》】”’)])"      // 默认正则兼容中英文句末标点
+    "sentence_split_regex": "(?<=[.?!؟۔])\\s+|(?<=[.?!؟۔][\"'”’)\\]])\\s+|(?<=[.?!؟۔][\"'”’)\\]]{2})\\s+|(?<=[。？！])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)]{2})(?![」』）》】”’)])"      // 默认正则兼容中英文句末标点
                                                               // 仅可通过 env/SDK 配置（CHUNK_V_SENTENCE_SPLIT_REGEX）；REST 的
                                                               // `chunking.params` 传入该键会返回 422 —— 见 GHSA-32jh-39m7-8x84（ReDoS）
   },

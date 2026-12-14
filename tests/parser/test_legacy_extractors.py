@@ -744,6 +744,11 @@ def test_extract_text_docx_reads_runs_nested_in_a_paragraph():
         _run("Updated ")
         + f'<w:fldSimple w:instr="DATE">{_run("2024-05-01")}</w:fldSimple>',
         f'<w:smartTag w:uri="urn:x" w:element="place">{_run("Reutlingen")}</w:smartTag>',
+        # Insert Symbol writes "≤" and "±" as w:sym, not w:t. The Symbol font is
+        # read; another font's character has no known code page and stays out.
+        '<w:r><w:t>p</w:t><w:sym w:font="Symbol" w:char="F0A3"/>'
+        '<w:t>0.05 and A</w:t><w:sym w:font="Symbol" w:char="F0B1"/><w:t>B</w:t></w:r>',
+        '<w:r><w:t>done </w:t><w:sym w:font="Wingdings" w:char="F0FC"/></w:r>',
     ]
 
     def build(document):
@@ -752,6 +757,7 @@ def test_extract_text_docx_reads_runs_nested_in_a_paragraph():
 
     assert extract_text(_built_docx_bytes(build), "docx") == (
         "Signed by Jane Doe\nDose: 20 mg\nUpdated 2024-05-01\nReutlingen"
+        "\np\u22640.05 and A\u00b1B\ndone "
     )
 
 
@@ -1174,6 +1180,19 @@ _RTF_CASES = {
         rb"\column j\softcol k\qmspace l\lbr1 m\lbr0\line n\zwnj o\zwj p}",
         "a\nb\nc\td\ne\tf\ng\nh\ti\nj\nk l\nm\nn\u200co\u200dp",
     ),
+    "tracked_replacement": (
+        rb"{\rtf1 Total: {\deleted 1{\b 2}\'30\u8364?\~\tab}{\revised 90} due}",
+        "Total: 90 due",
+    ),
+    "deletion_toggle": (
+        rb"{\rtf1 A\deleted old{\deleted0 B}more\deleted0 C\deleted1 x\plain D}",
+        "ABCD",
+    ),
+    "destination_word_as_unicode_fallback": (
+        rb"{\rtf1 A\deleted\u66\shptxt\deleted0 B\deleted\u67\footnote\deleted0 C"
+        rb"\u68\footnote E}",
+        "ABCDE",
+    ),
     "nested_groups": (rb"{\rtf1 a {\b b {\i c}} d}", "a b c d"),
     "escaped_specials": (rb"{\rtf1 \{x\} \\ end}", r"{x} \ end"),
     "unknown_controls_ignored": (rb"{\rtf1 \foo123 \bar-5 \zz text}", "text"),
@@ -1304,6 +1323,11 @@ def test_extract_text_rtf_decodes_text_instead_of_indexing_the_source(
         (b"plain text, not rtf", "not an RTF document"),
         (b"{\\rtf1\\ansi{\\fonttbl{\\f0 Arial;}}}", "no content"),
         (b"{\\rtf1 \\par  \\tab }", "no content"),
+        (
+            rb"{\rtf1\deleted obsolete{\footnote\plain note}"
+            rb"{\*\shpinst{\shptxt\plain box}}}",
+            "no content",
+        ),
     ],
 )
 def test_extract_text_rtf_rejects_input_without_text(file_bytes, message):
