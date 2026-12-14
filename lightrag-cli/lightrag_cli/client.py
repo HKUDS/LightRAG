@@ -387,14 +387,15 @@ class LightRAGClient:
         The server answers HTTP 200 whether it starts the deletion or refuses
         it: read ``status`` (``deletion_started``, ``busy``, ``not_allowed``).
         ``deletion_started`` means a background job began, not that it
-        finished.
+        finished. Non-boolean deletion flags raise ``LightRAGValidationError``
+        before the request.
         """
         if isinstance(doc_ids, str) or not doc_ids:
             raise LightRAGValidationError("doc_ids must be a non-empty list")
         body = {
             "doc_ids": [_require_non_empty_str(d, "doc_id") for d in doc_ids],
-            "delete_file": delete_file,
-            "delete_llm_cache": delete_llm_cache,
+            "delete_file": _validate_bool(delete_file, "delete_file"),
+            "delete_llm_cache": _validate_bool(delete_llm_cache, "delete_llm_cache"),
         }
         return await self._request(
             "DELETE", "/documents/delete_document", json_body=body

@@ -438,6 +438,13 @@ async def test_client_upload_file_track_status_and_status_aggregation(tmp_path: 
         ("delete_documents", ([],), {}, "doc_ids"),
         ("delete_documents", ("doc-1",), {}, "doc_ids"),
         ("delete_documents", (["doc-1", " "],), {}, "'doc_id'"),
+        ("delete_documents", (["doc-1"],), {"delete_file": "false"}, "'delete_file'"),
+        (
+            "delete_documents",
+            (["doc-1"],),
+            {"delete_llm_cache": 1},
+            "'delete_llm_cache'",
+        ),
         (
             "clear_documents",
             (),
