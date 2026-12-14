@@ -5,6 +5,7 @@ import json
 import pytest
 
 from lightrag.chunker.paragraph_semantic import (
+    _block_to_paragraphs,
     _split_long_block,
     chunking_by_paragraph_semantic,
 )
@@ -457,28 +458,23 @@ def test_public_chunking_keeps_multimodal_tags_atomic_and_out_of_headings(
 
 
 @pytest.mark.offline
-def test_split_long_block_skips_standalone_tags_but_keeps_inline_equation_prose():
+def test_split_long_block_keeps_prose_with_two_inline_equations_as_anchor():
+    """Only a paragraph that is ONE whole tag is refused as an anchor.
+
+    The standalone-tag refusal is pinned through the public path by
+    ``test_public_chunking_keeps_multimodal_tags_atomic_and_out_of_headings``.
+    """
     tokenizer = _make_tokenizer()
     lead = "Calibration measurements over the initial thermal stabilization cycle: " * 3
-    standalone_eq = '<equation id="eq-0003" format="latex">F = ma</equation>'
     inline_prose = '<equation format="latex">a</equation> and <equation format="latex">b</equation>'
-    prose_subheading = "Experimental Setup"
     tail = (
         "Subsequent neutron flux readings remained within nominal tolerance limits: "
         * 3
     )
-
-    assert len(standalone_eq) <= 100
     assert len(inline_prose) <= 100
 
-    # Standalone tag must be skipped in favor of the real prose subheading.
-    blocks_standalone = _split_long_block(
-        [
-            {"text": lead},
-            {"text": standalone_eq},
-            {"text": prose_subheading},
-            {"text": tail},
-        ],
+    blocks = _split_long_block(
+        [{"text": lead}, {"text": inline_prose}, {"text": tail}],
         heading="Methods",
         parent_headings=[],
         level=2,
@@ -487,21 +483,45 @@ def test_split_long_block_skips_standalone_tags_but_keeps_inline_equation_prose(
         target_max=340,
         target_ideal=255,
     )
-    assert [b["heading"] for b in blocks_standalone] == ["Methods", prose_subheading]
+    assert [b["heading"] for b in blocks] == ["Methods", inline_prose]
 
-    # Prose containing two separate inline equations stays an eligible anchor.
-    blocks_inline = _split_long_block(
-        [
-            {"text": lead},
-            {"text": inline_prose},
-            {"text": tail},
-        ],
-        heading="Methods",
-        parent_headings=[],
-        level=2,
-        table_chunk_role="none",
-        tokenizer=tokenizer,
-        target_max=340,
-        target_ideal=255,
-    )
-    assert [b["heading"] for b in blocks_inline] == ["Methods", inline_prose]
+
+_REAL_EQUATION = '<equation id="eq-0004" format="latex">$$\nx = 1\n$$</equation>'
+_REAL_DRAWING = (
+    '<drawing id="im-0003" format="png" caption="Loop" path="a.png" src="" />'
+)
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("stray_line", "real_tag"),
+    [
+        pytest.param(
+            "Write math inside an <equation> tag.",
+            _REAL_EQUATION,
+            id="unclosed-equation-body",
+        ),
+        pytest.param(
+            "The <equation element is never opened.",
+            _REAL_EQUATION,
+            id="unclosed-equation-attributes",
+        ),
+        pytest.param(
+            "The <drawing element has no end here.",
+            _REAL_DRAWING,
+            id="unclosed-drawing",
+        ),
+    ],
+)
+def test_block_to_paragraphs_stray_opener_keeps_line_boundaries(
+    stray_line: str, real_tag: str
+):
+    """A literal opener in prose must not extend to a later real tag's end."""
+    lines = [
+        stray_line,
+        "First paragraph between the stray opener and the real tag.",
+        "Second paragraph between the stray opener and the real tag.",
+        real_tag,
+    ]
+    paragraphs = _block_to_paragraphs("\n".join(lines))
+    assert [p["text"] for p in paragraphs] == lines

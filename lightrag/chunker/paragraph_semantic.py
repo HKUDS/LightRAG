@@ -178,8 +178,15 @@ def _apply_part_suffixes(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return blocks
 
 
+# Prose is not escaped, so a literal ``<equation`` or ``<drawing`` that never
+# closes is ordinary input. Attributes stop at the next ``<`` or ``>`` (writers
+# escape both in attribute values) and an equation body at the next
+# ``<equation`` opener, so such an opener fails there instead of scanning on
+# to a later tag's end: that keeps the scan linear and stops a stray opener
+# from swallowing the paragraph boundaries between it and a real tag.
 _MULTIMODAL_TAG_RE = re.compile(
-    r"<equation\b[^>]*>.*?</equation>|<drawing\b[^>]*/>",
+    r"<equation\b[^<>]*>(?:(?!<equation\b|</equation>).)*</equation>"
+    r"|<drawing\b[^<>]*/>",
     flags=re.IGNORECASE | re.DOTALL,
 )
 
