@@ -208,6 +208,24 @@ def test_split_long_block_character_fallback_keeps_configured_overlap(monkeypatc
         ),
         pytest.param(
             [
+                {"text": "x" * 1500},
+                # Two inline equations are prose, not ONE standalone tag; the
+                # standalone refusal is pinned by the public chunking test.
+                {
+                    "text": '<equation format="latex">a</equation> and '
+                    '<equation format="latex">b</equation>'
+                },
+                {"text": "y" * 1500},
+            ],
+            _make_tokenizer(),
+            1000,
+            750,
+            '<equation format="latex">a</equation> and '
+            '<equation format="latex">b</equation>',
+            id="prose-with-two-inline-equations",
+        ),
+        pytest.param(
+            [
                 {"text": "a " * 50},
                 {"text": "   "},  # eligible (len>0), 0 alnum tokens -> tied at 50
                 {"text": "..."},  # same cumulative position; earlier anchor must win
@@ -455,35 +473,6 @@ def test_public_chunking_keeps_multimodal_tags_atomic_and_out_of_headings(
         f"{section_heading} [part {idx}]" for idx in range(1, len(chunks) + 1)
     ]
     assert sum(1 for chunk in chunks if tag in chunk["content"]) == 1
-
-
-@pytest.mark.offline
-def test_split_long_block_keeps_prose_with_two_inline_equations_as_anchor():
-    """Only a paragraph that is ONE whole tag is refused as an anchor.
-
-    The standalone-tag refusal is pinned through the public path by
-    ``test_public_chunking_keeps_multimodal_tags_atomic_and_out_of_headings``.
-    """
-    tokenizer = _make_tokenizer()
-    lead = "Calibration measurements over the initial thermal stabilization cycle: " * 3
-    inline_prose = '<equation format="latex">a</equation> and <equation format="latex">b</equation>'
-    tail = (
-        "Subsequent neutron flux readings remained within nominal tolerance limits: "
-        * 3
-    )
-    assert len(inline_prose) <= 100
-
-    blocks = _split_long_block(
-        [{"text": lead}, {"text": inline_prose}, {"text": tail}],
-        heading="Methods",
-        parent_headings=[],
-        level=2,
-        table_chunk_role="none",
-        tokenizer=tokenizer,
-        target_max=340,
-        target_ideal=255,
-    )
-    assert [b["heading"] for b in blocks] == ["Methods", inline_prose]
 
 
 _REAL_EQUATION = '<equation id="eq-0004" format="latex">$$\nx = 1\n$$</equation>'
