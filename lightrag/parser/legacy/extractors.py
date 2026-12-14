@@ -551,8 +551,8 @@ def _extract_xlsx(file_bytes: bytes) -> str:
                                 empty_cached = _xlsx_empty_cached_formula_cells(sheet)
                             if (row_number, column) not in empty_cached:
                                 cell_value = fallback
-                    # Judge usefulness before escaping: a tab or newline
-                    # becomes visible "\\t" / "\\n" text afterwards, and a
+                    # Judge usefulness before escaping: escaping turns a tab
+                    # or newline into a visible backslash sequence, and a
                     # whitespace-only value is not body text either.
                     if cell_value is not None and str(cell_value).strip():
                         has_content = True

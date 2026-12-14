@@ -174,11 +174,17 @@ def _make_blank_xlsx_bytes(*, fill: object = None) -> bytes:
 
 
 @pytest.mark.offline
-def test_extract_text_xlsx_without_any_cell_content_extracts_nothing():
-    # Sheet titles and separators are formatting, not body text: the extractor
-    # must return "" so LegacyParser's "no usable text" guard fails the doc
-    # instead of persisting a workbook with no cells.
-    assert extract_text(_make_blank_xlsx_bytes(), "xlsx") == ""
+@pytest.mark.parametrize(
+    "fill",
+    [None, "   ", "\t\n"],
+    ids=["no-cells", "spaces", "tab-newline"],
+)
+def test_extract_text_xlsx_without_any_cell_content_extracts_nothing(fill):
+    # Sheet titles, separators and whitespace-only cells are formatting, not
+    # body text: the extractor must return "" so LegacyParser's "no usable
+    # text" guard fails the doc instead of persisting it. The tab/newline case
+    # must be judged before escaping, which turns it into visible text.
+    assert extract_text(_make_blank_xlsx_bytes(fill=fill), "xlsx") == ""
 
 
 @pytest.mark.offline
