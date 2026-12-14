@@ -184,12 +184,16 @@ def open_upload_file(path: Path) -> BinaryIO:
         raise LightRAGValidationError(f"Cannot open file {path}: {exc}") from exc
 
 
-def _optional_bool(value: Any, name: str) -> bool | None:
-    if value is None:
-        return None
+def _validate_bool(value: Any, name: str) -> bool:
     if not isinstance(value, bool):
         raise LightRAGValidationError(f"'{name}' must be a boolean")
     return value
+
+
+def _optional_bool(value: Any, name: str) -> bool | None:
+    if value is None:
+        return None
+    return _validate_bool(value, name)
 
 
 def _validate_enum(value: Any, name: str, choices: tuple[str, ...]) -> str:
@@ -405,6 +409,8 @@ class LightRAGClient:
     ) -> dict[str, Any]:
         """Delete every document of the workspace via ``DELETE /documents``.
 
+        Pass booleans for the parsed-file and cache deletion flags.
+        Invalid flags raise ``LightRAGValidationError`` before the request.
         Synchronous on the server and possibly long, so it has no time limit
         unless ``timeout_seconds`` sets one. The server answers HTTP 200 with
         ``status`` ``success``, ``partial_success``, ``busy`` or ``fail``.
@@ -415,7 +421,7 @@ class LightRAGClient:
                 ("delete_parsed_files", delete_parsed_files),
                 ("clear_llm_cache", clear_llm_cache),
             )
-            if enabled
+            if _validate_bool(enabled, key)
         }
         return await self._request(
             "DELETE",

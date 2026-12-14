@@ -438,6 +438,13 @@ async def test_client_upload_file_track_status_and_status_aggregation(tmp_path: 
         ("delete_documents", ([],), {}, "doc_ids"),
         ("delete_documents", ("doc-1",), {}, "doc_ids"),
         ("delete_documents", (["doc-1", " "],), {}, "'doc_id'"),
+        (
+            "clear_documents",
+            (),
+            {"delete_parsed_files": "false"},
+            "'delete_parsed_files'",
+        ),
+        ("clear_documents", (), {"clear_llm_cache": None}, "'clear_llm_cache'"),
     ],
 )
 async def test_client_validation_fails_before_http_request(
