@@ -158,6 +158,18 @@ def _extract_with_calls(markdown: str):
             "    ![code](code.png)",
             id="thematic-break-ends-list",
         ),
+        # A setext underline turns the paragraph above into a heading, which
+        # ends it; ``--`` is no thematic break, so it reaches the setext rule.
+        pytest.param(
+            "Title\n===\n    ![h1](h1.png)\n",
+            "    ![h1](h1.png)",
+            id="after-setext-equals",
+        ),
+        pytest.param(
+            "Title\n--\n    ![h2](h2.png)\n",
+            "    ![h2](h2.png)",
+            id="after-setext-dashes",
+        ),
     ],
 )
 def test_indented_code_keeps_image_syntax_literal(markdown, literal):
@@ -190,6 +202,14 @@ def test_image_after_an_indented_code_block_still_resolves():
             "- item\n  * * *\n    ![inside](i.png)\n",
             "i.png",
             id="thematic-break-inside-list",
+        ),
+        # An unquoted ``===`` cannot underline a blockquote paragraph, even
+        # after a lazy line: it continues that paragraph, and so does the
+        # indented line.
+        pytest.param(
+            "> quote\nlazy\n===\n    ![q](q.png)\n",
+            "q.png",
+            id="equals-after-blockquote",
         ),
     ],
 )

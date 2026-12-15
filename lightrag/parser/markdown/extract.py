@@ -84,6 +84,13 @@ _HEADING_TRAILING_HASHES_RE = re.compile(r"(?<!\s)\s++#++\s*+$")
 _THEMATIC_BREAK_RE = re.compile(
     r"^ {0,3}(?:(?:\*[ \t]*+){3,}|(?:-[ \t]*+){3,}|(?:_[ \t]*+){3,})$"
 )
+# A setext heading underline. Under a paragraph line it turns that paragraph
+# into a heading, which ends it, so an indented line after it is indented code.
+# The extractor still keeps the heading itself as text.
+_SETEXT_UNDERLINE_RE = re.compile(r"^ {0,3}(?:=++|-++)[ \t]*+$")
+# A blockquote line. Its paragraph cannot take a setext underline from an
+# unquoted line, which is a lazy continuation or a new paragraph instead.
+_BLOCKQUOTE_RE = re.compile(r"^ {0,3}>")
 # A fence opener or closer, with its leading whitespace in group 1. As in
 # CommonMark, the info string after a backtick run may not contain a backtick: a
 # line holding only an inline code span such as ```pip install x``` is text, not
@@ -825,6 +832,8 @@ def extract_markdown(
     # Whether the previous line was paragraph text. An indented line that
     # follows one is a lazy continuation, not an indented code block.
     previous_plain = False
+    # Whether that paragraph started inside a blockquote.
+    paragraph_quoted = False
     # Front matter is metadata, not markdown: its ``# comment`` lines are no
     # headings. It stays verbatim at the start of the preface block.
     i = _front_matter_length(lines)
@@ -978,9 +987,18 @@ def extract_markdown(
             cur_lines.append(line)
         else:
             _emit_inline(line)
+        setext_underline = (
+            previous_plain
+            and not paragraph_quoted
+            and _SETEXT_UNDERLINE_RE.match(line) is not None
+        )
+        paragraph_quoted = _BLOCKQUOTE_RE.match(line) is not None or (
+            previous_plain and paragraph_quoted
+        )
         previous_plain = (
             bool(line.strip())
             and not indented_code
+            and not setext_underline
             and not _THEMATIC_BREAK_RE.match(line)
         )
         i += 1
