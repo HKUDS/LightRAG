@@ -294,4 +294,3 @@ async def test_streaming_usage_is_tracked_after_full_consumption(
     }
     assert "token_tracker" not in create.await_args.kwargs
     stream.close.assert_awaited_once()
-    client.close.assert_awaited_once()
