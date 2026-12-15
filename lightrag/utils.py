@@ -6909,12 +6909,13 @@ def remove_exposed_outer_quotes(text: str) -> str:
     lost them, and ``'"Hamlet"'`` kept its double quotes while
     ``"'Hamlet'"`` lost both pairs. One entity, two names.
 
-    This is the LAST rule of :func:`normalize_extracted_info`, which runs it
-    itself on the final value, so it is a function of the previous result and
-    can only merge names. It makes a name shorter, so a caller that cuts a
-    name to a length limit runs it on the cut name, after
+    This is the last quote rule of :func:`normalize_extracted_info`, which
+    runs it itself on the final value, so it is a function of the previous
+    result and can only merge names; only :func:`remove_arabic_tatweel`,
+    which removes no mark, runs after it. It makes a name shorter, so a caller
+    that cuts a name to a length limit runs it on the cut name, after
     :func:`remove_quotes_next_to_hangul`. Do not move it in front of the other
-    final passes: they remove marks too, and a pair removed before them splits
+    quote passes: they remove marks too, and a pair removed before them splits
     names they used to merge.
 
     A pair stays when nothing would be left without it (``""``, ``《》``), or
@@ -6950,6 +6951,48 @@ def remove_quotes_next_to_hangul(text: str) -> str:
     """
     text = re.sub(r"['\"]+(?=[\uac00-\ud7a3])", "", text)
     return re.sub(r"(?<=[\uac00-\ud7a3])['\"]+", "", text)
+
+
+# Arabic-script letters and the marks written on them (harakat, shadda,
+# superscript alef, Quranic marks), from the Arabic, Arabic Supplement and
+# Arabic Extended-A/B blocks, and the presentation forms that text extracted
+# from a PDF often carries instead (Arabic Presentation Forms-A and -B). U+0640
+# itself, the Arabic-Indic digits, punctuation, symbols and the BOM (U+FEFF)
+# are left out.
+_ARABIC_LETTER_OR_MARK = (
+    "\u0610-\u061a\u0620-\u063f\u0641-\u065f\u066e-\u06d3\u06d5-\u06dc"
+    "\u06df-\u06e8\u06ea-\u06ef\u06fa-\u06fc\u06ff\u0750-\u077f"
+    "\u0870-\u0887\u0889-\u088e\u0898-\u08e1\u08e3-\u08ff"
+    "\ufb50-\ufbb1\ufbd3-\ufd3d\ufd50-\ufd8f\ufd92-\ufdc7\ufdf0-\ufdfb"
+    "\ufe70-\ufe74\ufe76-\ufefc"
+)
+_TATWEEL_NEXT_TO_ARABIC = re.compile(
+    rf"(?<=[{_ARABIC_LETTER_OR_MARK}])\u0640+|\u0640+(?=[{_ARABIC_LETTER_OR_MARK}])"
+)
+
+
+def remove_arabic_tatweel(text: str) -> str:
+    """Remove the Arabic tatweel (U+0640) joined to an Arabic letter.
+
+    The tatweel (kashida) only stretches the joining stroke between two
+    letters; it carries no sound and no meaning. Justified Arabic text, and
+    many PDFs, use it to fill a line (``مـحـمـد``, ``الـكتاب``), and an LLM
+    copies it in some chunks and not in others, so ``الكتـاب`` and
+    ``الكتاب`` were two nodes for one entity.
+
+    Only a tatweel next to an Arabic letter or mark goes, so a name keeps at
+    least that letter and never becomes empty or a number; a tatweel standing
+    alone, or between spaces, stays.
+
+    This is a rule of :func:`normalize_extracted_info`, which runs it itself,
+    last and on the final value, so it is a function of the previous result
+    and can only merge names. It makes a name shorter, so a caller that cuts
+    a name to a length limit runs it on the cut name, after
+    :func:`remove_exposed_outer_quotes`. It never removes a quote or changes
+    which character a name starts or ends with, other than a tatweel, so it
+    leaves no pair for that pass to find.
+    """
+    return _TATWEEL_NEXT_TO_ARABIC.sub("", text)
 
 
 def sanitize_and_normalize_extracted_text(
@@ -7001,8 +7044,9 @@ def normalize_entity_name(input_text: str, *, final_space_pass: bool = True) -> 
     A caller that caps the identifier's length must pass
     ``final_space_pass=False`` and run :func:`remove_spaces_next_to_chinese`,
     then :func:`replace_araea_with_middle_dot`,
-    :func:`remove_quotes_next_to_hangul` and
-    :func:`remove_exposed_outer_quotes`, on the capped result, as the
+    :func:`remove_quotes_next_to_hangul`,
+    :func:`remove_exposed_outer_quotes` and :func:`remove_arabic_tatweel`,
+    on the capped result, as the
     extraction parsers in ``lightrag.operate`` do (see
     :func:`normalize_extracted_info`).
     """
@@ -7053,9 +7097,12 @@ def normalize_extracted_info(
         - Then, in a single-line value: remove the English quotation marks
           next to a Hangul syllable (``"삼성"전자`` gives ``삼성전자``); see
           :func:`remove_quotes_next_to_hangul`
-        - Finally, in a single-line value: remove the outer pairs the rules
+        - Then, in a single-line value: remove the outer pairs the rules
           above exposed at the edges (``《三体》”`` gives ``三体``); see
           :func:`remove_exposed_outer_quotes`
+        - Finally, in a single-line value: remove the Arabic tatweel joined
+          to a letter (``الكتـاب`` gives ``الكتاب``); see
+          :func:`remove_arabic_tatweel`
 
     Args:
         name: Entity name to normalize
@@ -7065,14 +7112,15 @@ def normalize_extracted_info(
             contains no corresponding quote characters.
         multiline: whether the value is free text whose line breaks are
             kept (descriptions) or a single-line value (the default).
-        final_space_pass: ``False`` leaves out the last four rules above (the
+        final_space_pass: ``False`` leaves out the last five rules above (the
             second run of the space rules, the interpunct rule, the Hangul
-            quote rule and the second outer quote pass). A caller that cuts
-            the value to a length limit passes ``False`` and runs
-            :func:`remove_spaces_next_to_chinese`, then
+            quote rule, the second outer quote pass and the tatweel rule). A
+            caller that cuts the value to a length limit passes ``False`` and
+            runs :func:`remove_spaces_next_to_chinese`, then
             :func:`replace_araea_with_middle_dot`, then
             :func:`remove_quotes_next_to_hangul`, then
-            :func:`remove_exposed_outer_quotes`, on the cut value: each can
+            :func:`remove_exposed_outer_quotes`, then
+            :func:`remove_arabic_tatweel`, on the cut value: each can
             make a value shorter (the interpunct rule in bytes), so running
             them before the cut lets two spellings that used to be cut to the
             same key be cut to different ones.
@@ -7202,6 +7250,9 @@ def normalize_extracted_info(
         # Remove it now. Last of all: the passes above remove marks too, so
         # only here is it a function of the previous result.
         name = remove_exposed_outer_quotes(name)
+        # The tatweel rule removes no quote, so it can run after that pass
+        # and still leave nothing for it to find. Last, so it only merges.
+        name = remove_arabic_tatweel(name)
 
     return name
 
