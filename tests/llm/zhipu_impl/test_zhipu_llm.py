@@ -3,6 +3,7 @@ import importlib
 import sys
 import threading
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import numpy as np
 import pytest
@@ -621,6 +622,117 @@ async def test_zhipu_if_cache_structured_output_disables_cot(monkeypatch):
 
     assert result == '{"answer":"ok"}'
     assert "<think>" not in result
+
+
+def _hashing_kv(llm_model_name):
+    return SimpleNamespace(global_config={"llm_model_name": llm_model_name})
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "call_kwargs, expected_model",
+    [
+        pytest.param({}, "glm-4-flashx", id="no-hashing-kv"),
+        pytest.param({"hashing_kv": None}, "glm-4-flashx", id="hashing-kv-none"),
+        pytest.param(
+            {"hashing_kv": SimpleNamespace()}, "glm-4-flashx", id="no-global-config"
+        ),
+        pytest.param(
+            {"hashing_kv": SimpleNamespace(global_config=None)},
+            "glm-4-flashx",
+            id="non-mapping-global-config",
+        ),
+        pytest.param(
+            {"hashing_kv": SimpleNamespace(global_config={})},
+            "glm-4-flashx",
+            id="missing-llm-model-name",
+        ),
+        pytest.param({"hashing_kv": _hashing_kv(None)}, "glm-4-flashx", id="cfg-none"),
+        pytest.param({"hashing_kv": _hashing_kv("")}, "glm-4-flashx", id="cfg-empty"),
+        pytest.param(
+            {"hashing_kv": _hashing_kv("   ")}, "glm-4-flashx", id="cfg-whitespace"
+        ),
+        pytest.param(
+            {"hashing_kv": _hashing_kv("glm-4-plus")}, "glm-4-plus", id="cfg-set"
+        ),
+        pytest.param(
+            {"hashing_kv": _hashing_kv(" glm-4-plus ")}, "glm-4-plus", id="cfg-padded"
+        ),
+        pytest.param(
+            {"model": "glm-4-air", "hashing_kv": _hashing_kv("glm-4-plus")},
+            "glm-4-air",
+            id="explicit-wins",
+        ),
+        pytest.param(
+            {"model": " glm-4-air ", "hashing_kv": _hashing_kv("glm-4-plus")},
+            "glm-4-air",
+            id="explicit-padded",
+        ),
+        pytest.param(
+            {"model": None, "hashing_kv": _hashing_kv("glm-4-plus")},
+            "glm-4-plus",
+            id="explicit-none-falls-through",
+        ),
+        pytest.param(
+            {"model": "", "hashing_kv": _hashing_kv("glm-4-plus")},
+            "glm-4-plus",
+            id="explicit-empty-falls-through",
+        ),
+        pytest.param(
+            {"model": "  ", "hashing_kv": _hashing_kv("glm-4-plus")},
+            "glm-4-plus",
+            id="explicit-whitespace-falls-through",
+        ),
+        pytest.param({"model": ""}, "glm-4-flashx", id="explicit-empty-no-cfg"),
+    ],
+)
+async def test_zhipu_complete_resolves_model_precedence(
+    monkeypatch, call_kwargs, expected_model
+):
+    zhipu_module = _load_zhipu_module(monkeypatch, FakeClientBase)
+    mock = AsyncMock(return_value="answer")
+    monkeypatch.setattr(zhipu_module, "zhipu_complete_if_cache", mock)
+
+    await zhipu_module.zhipu_complete("hello", **call_kwargs)
+
+    mock.assert_awaited_once()
+    forwarded = mock.await_args.kwargs
+    assert forwarded["model"] == expected_model
+    if "hashing_kv" in call_kwargs:
+        # The retry budget reads hashing_kv off the call, so it must survive.
+        assert forwarded["hashing_kv"] is call_kwargs["hashing_kv"]
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_zhipu_complete_forwards_configured_model_and_strips_hashing_kv(
+    monkeypatch,
+):
+    captured_calls = []
+
+    class FakeClient(FakeClientBase):
+        def __init__(self, api_key=None, **kwargs):
+            self.api_key = api_key
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+
+        def create(self, **kwargs):
+            captured_calls.append(kwargs)
+            return _fake_chat_response(content="answer")
+
+    zhipu_module = _load_zhipu_module(monkeypatch, FakeClient)
+
+    result = await zhipu_module.zhipu_complete(
+        prompt="hello",
+        api_key="test-key",
+        model=None,
+        hashing_kv=_hashing_kv("glm-4-plus"),
+    )
+
+    assert result == "answer"
+    assert len(captured_calls) == 1
+    assert captured_calls[0]["model"] == "glm-4-plus"
+    assert "hashing_kv" not in captured_calls[0]
 
 
 _TRANSIENT_ERRORS = [
