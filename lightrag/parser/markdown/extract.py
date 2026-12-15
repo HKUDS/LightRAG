@@ -818,9 +818,9 @@ def extract_markdown(
     # item is list-nested content, left as text; telling it from an indented
     # top-level heading would need list parsing, so while a list may be open
     # every indented ``#`` line stays text, as it did before indented headings
-    # were read. A column-0 heading or fence opener closes the list. Other
-    # column-0 lines need a preceding blank line because they can be lazy
-    # continuations of the item's paragraph.
+    # were read. A column-0 heading, fence opener or thematic break closes the
+    # list. Other column-0 lines need a preceding blank line because they can
+    # be lazy continuations of the item's paragraph.
     in_list = False
     # Whether the previous line was paragraph text. An indented line that
     # follows one is a lazy continuation, not an indented code block.
@@ -872,7 +872,13 @@ def extract_markdown(
 
         # --- ATX heading ---------------------------------------------------
         heading_match = _HEADING_RE.match(line)
-        if _LIST_ITEM_RE.match(line):
+        if _THEMATIC_BREAK_RE.match(line):
+            # A thematic break is never a list item, even when its marks are
+            # spaced like one (``* * *``). A column-0 break also ends an open
+            # list; an indented one stays inside it.
+            if not line[:1].isspace():
+                in_list = False
+        elif _LIST_ITEM_RE.match(line):
             in_list = True
         elif line[:1].strip() and (heading_match or i == 0 or not lines[i - 1].strip()):
             in_list = False

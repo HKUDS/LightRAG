@@ -135,10 +135,28 @@ def _extract_with_calls(markdown: str):
         ),
         pytest.param("\t![t](t.png)\n", "\t![t](t.png)", id="tab"),
         # A thematic break ends a paragraph too, so the indented line is code.
+        # The spaces between the marks make ``* * *`` and ``- - -`` list-item
+        # shaped; the break still wins over the list-marker reading.
         pytest.param(
             "Intro\n\n---\n    ![hr](hr.png)\n",
             "    ![hr](hr.png)",
             id="after-thematic-break",
+        ),
+        pytest.param(
+            "Intro\n\n* * *\n    ![hr](hr.png)\n",
+            "    ![hr](hr.png)",
+            id="after-star-thematic-break",
+        ),
+        pytest.param(
+            "Intro\n\n- - -\n    ![hr](hr.png)\n",
+            "    ![hr](hr.png)",
+            id="after-spaced-dash-thematic-break",
+        ),
+        # A column-0 break ends an open list, so the indented line is code.
+        pytest.param(
+            "- item\n* * *\n    ![code](code.png)\n",
+            "    ![code](code.png)",
+            id="thematic-break-ends-list",
         ),
     ],
 )
@@ -165,6 +183,13 @@ def test_image_after_an_indented_code_block_still_resolves():
         pytest.param("- item\n\n    ![list](l.png)\n", "l.png", id="list-after-blank"),
         pytest.param(
             "Paragraph\n    ![cont](c.png)\n", "c.png", id="paragraph-continuation"
+        ),
+        # An indented break stays inside the list, so the indented image is
+        # list content, not an indented code block.
+        pytest.param(
+            "- item\n  * * *\n    ![inside](i.png)\n",
+            "i.png",
+            id="thematic-break-inside-list",
         ),
     ],
 )
