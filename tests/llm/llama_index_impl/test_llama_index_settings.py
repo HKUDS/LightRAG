@@ -66,6 +66,11 @@ def test_lazy_model_settings_are_assigned_without_loading_defaults(monkeypatch):
     settings = copy(Settings)
     embed_model = MockEmbedding(embed_dim=3)
     llm = MockLLM()
+    # Assigning ``llm`` runs llama_index's resolve_llm, which reads the global
+    # Settings.callback_manager; that getter creates the default manager on
+    # first read. Read it here so the snapshot does not depend on which test
+    # touched it first (alone, or on an xdist worker, nothing has).
+    _ = Settings.callback_manager
     before = vars(Settings).copy()
 
     assert configure_llama_index(settings, embed_model=embed_model, llm=llm) is settings
