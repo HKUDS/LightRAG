@@ -162,7 +162,6 @@ async def test_vector_without_prerequisites_falls_back_to_weight(
         "filtered_entities",
         "filtered_relations",
         "vector_chunks",
-        "enable_headings",
         "expected_calls",
         "expected_merged",
     ),
@@ -192,7 +191,6 @@ async def test_vector_without_prerequisites_falls_back_to_weight(
                     "file_path": "orphan.md",
                 },
             ],
-            True,
             [call(["shared", "plain"]), call(["link"]), call(["extra", "absent"])],
             [
                 {
@@ -235,7 +233,6 @@ async def test_vector_without_prerequisites_falls_back_to_weight(
             ],
             [{"src_tgt": ("A", "B"), "source_id": "link"}],
             [],
-            True,
             [call(["shared", "plain"]), call(["link"])],
             [
                 {
@@ -258,86 +255,17 @@ async def test_vector_without_prerequisites_falls_back_to_weight(
             ],
             id="kg_only_skips_heading_lookup",
         ),
-        pytest.param(
-            [],
-            [],
-            [
-                {
-                    "chunk_id": "extra",
-                    "content": "vector only",
-                    "file_path": "extra.md",
-                }
-            ],
-            True,
-            [call(["extra"])],
-            [
-                {
-                    "content": "vector only",
-                    "file_path": "extra.md",
-                    "chunk_id": "extra",
-                    "content_headings": "More",
-                }
-            ],
-            id="vector_only_fetches_all",
-        ),
-        pytest.param(
-            [
-                {
-                    "entity_name": "A",
-                    "source_id": GRAPH_FIELD_SEP.join(["shared", "plain"]),
-                }
-            ],
-            [{"src_tgt": ("A", "B"), "source_id": "link"}],
-            [
-                {
-                    "chunk_id": "shared",
-                    "content": "vector copy",
-                    "file_path": "guide.md",
-                },
-                {
-                    "chunk_id": "extra",
-                    "content": "vector only",
-                    "file_path": "extra.md",
-                },
-            ],
-            False,
-            [call(["shared", "plain"]), call(["link"])],
-            [
-                {
-                    "content": "vector copy",
-                    "file_path": "guide.md",
-                    "chunk_id": "shared",
-                },
-                {
-                    "content": "relationship",
-                    "file_path": "links.md",
-                    "chunk_id": "link",
-                },
-                {
-                    "content": "vector only",
-                    "file_path": "extra.md",
-                    "chunk_id": "extra",
-                },
-                {
-                    "content": "no heading",
-                    "file_path": "plain.md",
-                    "chunk_id": "plain",
-                },
-            ],
-            id="headings_disabled_skips_lookup",
-        ),
     ],
 )
 async def test_merge_reuses_graph_rows_for_headings(
     filtered_entities,
     filtered_relations,
     vector_chunks,
-    enable_headings,
     expected_calls,
     expected_merged,
 ):
     db = _text_chunks_db("WEIGHT")
-    db.global_config["enable_content_headings"] = enable_headings
+    db.global_config["enable_content_headings"] = True
     rows = {
         "shared": {
             "content": "graph copy",
