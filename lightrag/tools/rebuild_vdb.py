@@ -65,6 +65,7 @@ vectors live in exactly the same embedding space.
 
 import argparse
 import asyncio
+import functools
 import os
 import sys
 import pickle
@@ -125,6 +126,7 @@ from lightrag.kg.working_dir_lock import (
 from lightrag.namespace import NameSpace
 from lightrag.utils import (
     EmbeddingFunc,
+    bind_embedding_timeout,
     compute_mdhash_id,
     get_env_value,
     logger,
@@ -186,6 +188,28 @@ def _ensure_vector_rebuild_supported(vdb) -> None:
             "rebuild target. Configure a persistent vector storage before "
             "calling the rebuild library API."
         )
+
+
+def _limit_embedding_calls(func, max_async: int, timeout: Any):
+    """``func`` with the server's embedding limits: at most ``max_async``
+    calls in flight, each seeing ``timeout`` as its ``embedding_timeout()``.
+
+    ``LightRAG.__post_init__`` applies both (``EMBEDDING_FUNC_MAX_ASYNC``,
+    ``EMBEDDING_TIMEOUT``); this tool builds no LightRAG, so without this a
+    deferred-embedding flush sends every batch at once and the binding's
+    request timeout and 429 window fall back to their defaults.
+    """
+    if max_async < 1:
+        raise ValueError(f"EMBEDDING_FUNC_MAX_ASYNC must be >= 1; got {max_async}")
+    gate = asyncio.Semaphore(max_async)
+    bound = bind_embedding_timeout(func, timeout)
+
+    @functools.wraps(bound)
+    async def limited(*args, **kwargs):
+        async with gate:
+            return await bound(*args, **kwargs)
+
+    return limited
 
 
 async def _drop_vdb(vdb, label: str) -> None:
@@ -1025,7 +1049,13 @@ class RebuildTool:
         # an unresolved spec is rebuilt on every count, and an hf: spec
         # reloads its tokenizer file for each payload truncated.
         embedding_func = replace(
-            embedding_func, tokenizer=embedding_func.resolve_tokenizer()
+            embedding_func,
+            func=_limit_embedding_calls(
+                embedding_func.func,
+                global_args.embedding_func_max_async,
+                global_args.embedding_timeout,
+            ),
+            tokenizer=embedding_func.resolve_tokenizer(),
         )
         print(
             f"- Embedding: binding={global_args.embedding_binding} "
