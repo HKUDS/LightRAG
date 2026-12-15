@@ -88,10 +88,12 @@ def get_default_host(binding_type: str, *, use_llm_host: bool = True) -> str:
         "bedrock": "DEFAULT_BEDROCK_ENDPOINT",
         "gemini": "DEFAULT_GEMINI_ENDPOINT",
         "voyageai": "DEFAULT_VOYAGEAI_ENDPOINT",
+        "jina": "https://api.jina.ai/v1/embeddings",
     }
     default_host = defaults.get(binding_type, "http://localhost:11434")
-    # voyageai is embedding-only, so LLM_BINDING_HOST never names its endpoint.
-    if use_llm_host and binding_type not in {"azure_openai", "voyageai"}:
+    # voyageai and jina are embedding-only, so LLM_BINDING_HOST never names
+    # their endpoint.
+    if use_llm_host and binding_type not in {"azure_openai", "voyageai", "jina"}:
         return os.getenv("LLM_BINDING_HOST", default_host)
     return default_host
 
