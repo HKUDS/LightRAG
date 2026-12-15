@@ -35,6 +35,7 @@ def test_default_host_and_its_override(monkeypatch, binding, default):
         ("azure_openai", "https://azure.example"),
         # Embedding-only: an LLM gateway URL must never become its endpoint.
         ("voyageai", "DEFAULT_VOYAGEAI_ENDPOINT"),
+        ("jina", "https://api.jina.ai/v1/embeddings"),
     ],
 )
 def test_default_ignores_llm_host(monkeypatch, binding, expected):
