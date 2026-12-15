@@ -106,21 +106,26 @@ async def test_get_nodes_batch_is_one_query_with_get_node_results():
 
 @pytest.mark.asyncio
 async def test_get_edges_batch_is_one_query_keyed_as_requested():
+    # The whole batch arrives as one record of [src, tgt, properties] rows.
     driver = _FakeDriver(
         [
             {
-                "src": "B",
-                "tgt": "A",
-                "edge_properties": {
-                    "weight": 2.0,
-                    "source_id": "c1",
-                    "description": "d",
-                    "keywords": "k",
-                },
-            },
-            {"src": "B", "tgt": "A", "edge_properties": {"weight": 9.0}},
-            # A missing core property gets get_edge's default.
-            {"src": "A", "tgt": "C", "edge_properties": {"source_id": "c2"}},
+                "rows": [
+                    [
+                        "B",
+                        "A",
+                        {
+                            "weight": 2.0,
+                            "source_id": "c1",
+                            "description": "d",
+                            "keywords": "k",
+                        },
+                    ],
+                    ["B", "A", {"weight": 9.0}],
+                    # A missing core property gets get_edge's default.
+                    ["A", "C", {"source_id": "c2"}],
+                ]
+            }
         ]
     )
     storage = _storage(driver)
@@ -132,6 +137,13 @@ async def test_get_edges_batch_is_one_query_keyed_as_requested():
     assert len(driver.runs) == 1
     query, params = driver.runs[0]
     assert "UNWIND $pairs" in query and "-[r]-" in query
+    # The expand starts at the end with fewer relationships, never at a
+    # hub just because it is the pair's src.
+    assert "degree(start) <= degree(end)" in query
+    assert "MATCH (lo)-[r]-(hi)" in query
+    # Parallel edges come back in no fixed order; the lowest id is kept.
+    assert "ORDER BY id(r)" in query
+    assert "RETURN collect(" in query
     assert params == {
         "pairs": [
             {"src": "B", "tgt": "A"},
