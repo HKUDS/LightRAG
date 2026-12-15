@@ -27,7 +27,8 @@ ATX headings, simple pipe tables (with a header row), block-level ``$$`` math,
 inline ``![alt](src)`` images, and HTML ``<table>`` blocks. Escaped pipes
 (``\\|``) inside a table cell are unescaped into cell text. An escaped
 ``\\![`` and an image inside a single-line inline code span stay literal
-text. Reference-style images, nested tables, setext headings and
+text, and so does an image on an indented code line (four columns or a tab).
+Reference-style images, nested tables, setext headings and
 list/quote-nested structures are left as verbatim text rather than
 misrecognised. An ATX heading may be indented by up to three spaces, except
 while a list may be open: there an indented ``#`` line stays text. A YAML
@@ -76,6 +77,13 @@ _HEADING_RE = re.compile(r"^ {0,3}(#{1,6})\s+((?:.*\S)?)\s*$")
 # lookbehind starts a match only at the first space of a run, so a long run
 # that is not followed by ``#`` is scanned once rather than once per position.
 _HEADING_TRAILING_HASHES_RE = re.compile(r"(?<!\s)\s++#++\s*+$")
+# A thematic break: three or more ``*``, ``-`` or ``_`` in one line, at most
+# three columns deep. It ends a paragraph, so an indented line after it is
+# indented code, not a continuation. The runs are possessive so a long line of
+# marks is scanned once.
+_THEMATIC_BREAK_RE = re.compile(
+    r"^ {0,3}(?:(?:\*[ \t]*+){3,}|(?:-[ \t]*+){3,}|(?:_[ \t]*+){3,})$"
+)
 # A fence opener or closer, with its leading whitespace in group 1. As in
 # CommonMark, the info string after a backtick run may not contain a backtick: a
 # line holding only an inline code span such as ```pip install x``` is text, not
@@ -814,6 +822,9 @@ def extract_markdown(
     # column-0 lines need a preceding blank line because they can be lazy
     # continuations of the item's paragraph.
     in_list = False
+    # Whether the previous line was paragraph text. An indented line that
+    # follows one is a lazy continuation, not an indented code block.
+    previous_plain = False
     # Front matter is metadata, not markdown: its ``# comment`` lines are no
     # headings. It stays verbatim at the start of the preface block.
     i = _front_matter_length(lines)
@@ -843,6 +854,7 @@ def extract_markdown(
                 cur_lines.append(line)
                 if closes:
                     fence = None
+                previous_plain = False
                 i += 1
                 continue
         if fence_match:
@@ -854,6 +866,7 @@ def extract_markdown(
                 len(fence_match.group(1).expandtabs(4)),
             )
             cur_lines.append(line)
+            previous_plain = False
             i += 1
             continue
 
@@ -873,6 +886,7 @@ def extract_markdown(
             heading_stack.append((level, clean))
             _flush()
             _open(level, clean, raw, parents)
+            previous_plain = False
             i += 1
             continue
 
@@ -884,6 +898,7 @@ def extract_markdown(
                 out.equations[ref] = latex
                 cur_lines.append(equation_marker(ref))
                 has_block_payload = True
+                previous_plain = False
                 i += consumed
                 continue
 
@@ -925,6 +940,7 @@ def extract_markdown(
                     trailing = sub_trailing
                 if trailing:
                     _emit_inline(trailing)
+                previous_plain = False
                 i = last_idx + 1
                 continue
 
@@ -940,15 +956,45 @@ def extract_markdown(
                 out.tables[ref] = {"kind": "pipe", "rows": rows, "header": header}
                 cur_lines.append(table_marker(ref))
                 has_block_payload = True
+                previous_plain = False
                 i += consumed
                 continue
 
         # --- plain text line (inline images resolved here) -----------------
-        _emit_inline(line)
+        # An indented code line keeps its image examples literal: CommonMark
+        # reads the line as code, not as a paragraph. A line that continues a
+        # paragraph, or sits inside a list (where the same indent is list
+        # content), is not code and its images still resolve.
+        indented_code = (
+            not in_list and not previous_plain and _is_indented_code_line(line)
+        )
+        if indented_code:
+            cur_lines.append(line)
+        else:
+            _emit_inline(line)
+        previous_plain = (
+            bool(line.strip())
+            and not indented_code
+            and not _THEMATIC_BREAK_RE.match(line)
+        )
         i += 1
 
     _flush()
     return out
+
+
+def _is_indented_code_line(line: str) -> bool:
+    """True for a non-blank line indented four or more columns.
+
+    CommonMark reads such a line as an indented code block unless it continues
+    a paragraph or sits inside a list item; the caller decides those with its
+    ``previous_plain`` and list state. A tab reaches column four, expanded the
+    same way as the fence-indent check.
+    """
+    if not line.strip():
+        return False
+    leading = line[: len(line) - len(line.lstrip(" \t"))]
+    return len(leading.expandtabs(4)) >= 4
 
 
 # CommonMark indents a fence by at most three columns relative to its container

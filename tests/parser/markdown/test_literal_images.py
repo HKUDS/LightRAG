@@ -104,3 +104,72 @@ def test_skipped_code_spans_are_copied_verbatim():
     calls, out = _resolved(line)
     assert calls == ["x.png"]
     assert out == "`a` ``b ` c`` <img> `![y](y.png)` tail"
+
+
+def _extract_with_calls(markdown: str):
+    calls: list[str] = []
+
+    class Resolver:
+        def resolve(self, src):
+            calls.append(src)
+            return ResolvedImage(kind="external", url=src)
+
+    return calls, extract_markdown(markdown, image_resolver=Resolver())
+
+
+@pytest.mark.parametrize(
+    ("markdown", "literal"),
+    [
+        pytest.param(
+            "# Guide\n\nExample:\n\n    ![logo](logo.png)\n\nEnd\n",
+            "    ![logo](logo.png)",
+            id="after-paragraph-blank",
+        ),
+        # CommonMark starts an indented code block after any block that is not
+        # a paragraph, with or without a blank line in between.
+        pytest.param("# H\n    ![a](a.png)\n", "    ![a](a.png)", id="after-heading"),
+        pytest.param(
+            "```\ncode\n```\n    ![f](f.png)\n",
+            "    ![f](f.png)",
+            id="after-fence",
+        ),
+        pytest.param("\t![t](t.png)\n", "\t![t](t.png)", id="tab"),
+        # A thematic break ends a paragraph too, so the indented line is code.
+        pytest.param(
+            "Intro\n\n---\n    ![hr](hr.png)\n",
+            "    ![hr](hr.png)",
+            id="after-thematic-break",
+        ),
+    ],
+)
+def test_indented_code_keeps_image_syntax_literal(markdown, literal):
+    calls, result = _extract_with_calls(markdown)
+
+    assert calls == []
+    assert not result.drawings
+    assert literal in result.blocks[0]["content"]
+
+
+def test_image_after_an_indented_code_block_still_resolves():
+    calls, result = _extract_with_calls("    ![code](code.png)\n\n![real](real.png)\n")
+
+    assert calls == ["real.png"]
+    assert "    ![code](code.png)" in result.blocks[0]["content"]
+    assert [d["src"] for d in result.drawings.values()] == ["real.png"]
+
+
+@pytest.mark.parametrize(
+    ("markdown", "src"),
+    [
+        pytest.param("- item\n    ![list](l.png)\n", "l.png", id="list-continuation"),
+        pytest.param("- item\n\n    ![list](l.png)\n", "l.png", id="list-after-blank"),
+        pytest.param(
+            "Paragraph\n    ![cont](c.png)\n", "c.png", id="paragraph-continuation"
+        ),
+    ],
+)
+def test_indented_image_outside_an_indented_code_block_resolves(markdown, src):
+    calls, result = _extract_with_calls(markdown)
+
+    assert calls == [src]
+    assert len(result.drawings) == 1
