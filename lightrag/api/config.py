@@ -611,6 +611,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     except argparse.ArgumentError:
         binding_args = binding_parser.parse_known_args([])[0]
     llm_binding_value = binding_args.llm_binding
+    embedding_binding_value = binding_args.embedding_binding
+    if llm_binding_value == "openai-ollama":
+        # Resolved below to an openai LLM and an ollama embedding; register the
+        # options of those bindings, or OPENAI_LLM_* is silently ignored.
+        llm_binding_value = "openai"
+        embedding_binding_value = "ollama"
 
     # Add LLM binding options based on determined value
     if llm_binding_value == "ollama":
@@ -623,8 +629,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         GeminiLLMOptions.add_args(parser)
     elif llm_binding_value == "bedrock":
         BedrockLLMOptions.add_args(parser)
-
-    embedding_binding_value = binding_args.embedding_binding
 
     # Add embedding binding options based on determined value
     if embedding_binding_value == "ollama":
