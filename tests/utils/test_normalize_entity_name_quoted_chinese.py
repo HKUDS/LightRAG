@@ -194,7 +194,7 @@ def _name_before_the_second_pass(raw: str) -> str:
 # Latin, digit and Chinese text, a few things the normalizer rewrites, and
 # every quote it removes. Four pieces reach both sides of the bug: 'A "苹' has
 # the space before the quote, '苹" A' has it after.
-_PIECES = ["A", "1", "苹", " ", "(", ".", "<br>", "\n", *"\"'“”‘’《》«»"]
+_PIECES = ["A", "1", "苹", " ", "(", ".", "<br>", "\n", *"\"'“”‘’《》"]
 
 # Every kind of whitespace the rules treat differently: the second pass matches
 # any \s, the collapse only spaces, tabs and line breaks, U+00A0 becomes a
@@ -207,6 +207,10 @@ _HANGUL_PIECES = ["A", "가", "苹", " ", "ㆍ", *"\"'“”"]
 # Arabic letters and a harakah next to the tatweel, a space, digits and quotes.
 _ARABIC_PIECES = ["A", "ب", "\u0640", "\u064e", " ", "1", '"', "“"]
 
+# The guillemets next to text, a digit and a dot (the numeric filters), a space
+# (the strip of the exposed edges) and the quotes of the first pass.
+_GUILLEMET_PIECES = ["A", "1", ".", " ", '"', "“", "《", "«", "»"]
+
 
 def _generated_names(pieces):
     for length in range(1, 5):
@@ -216,8 +220,8 @@ def _generated_names(pieces):
 
 @pytest.mark.parametrize(
     "pieces",
-    [_PIECES, _WHITESPACE_PIECES, _HANGUL_PIECES, _ARABIC_PIECES],
-    ids=["quotes", "whitespace", "hangul", "arabic"],
+    [_PIECES, _WHITESPACE_PIECES, _HANGUL_PIECES, _ARABIC_PIECES, _GUILLEMET_PIECES],
+    ids=["quotes", "whitespace", "hangul", "arabic", "guillemets"],
 )
 def test_the_second_pass_only_merges_names(pieces):
     new_name_by_old_name: dict[str, str] = {}
