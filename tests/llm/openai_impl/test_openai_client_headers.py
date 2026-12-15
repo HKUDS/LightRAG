@@ -105,6 +105,58 @@ async def test_missing_custom_headers_keep_lightrag_defaults(monkeypatch, config
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("explicit", "configs", "expected"),
+    [
+        pytest.param(
+            {},
+            {"base_url": "http://localhost:8000/v1", "api_key": "configs-key"},
+            {"base_url": "http://localhost:8000/v1", "api_key": "configs-key"},
+            id="configs-beat-defaults",
+        ),
+        pytest.param(
+            {"base_url": "https://explicit.invalid/v1", "api_key": "explicit-key"},
+            {"base_url": "http://localhost:8000/v1", "api_key": "configs-key"},
+            {"base_url": "https://explicit.invalid/v1", "api_key": "explicit-key"},
+            id="explicit-beats-configs",
+        ),
+        pytest.param(
+            {},
+            {},
+            {"base_url": "https://environment.invalid/v1", "api_key": "env-key"},
+            id="environment-without-configs",
+        ),
+    ],
+)
+async def test_client_configs_endpoint_and_key_precedence(
+    monkeypatch, explicit, configs, expected
+):
+    """explicit params > client_configs > environment, as the docstring says.
+
+    A ``base_url`` in ``client_configs`` used to be replaced by
+    OPENAI_API_BASE (or api.openai.com), sending the request and its key to
+    another endpoint than the one configured.
+    """
+    monkeypatch.setenv("OPENAI_API_BASE", "https://environment.invalid/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "env-key")
+    async with create_openai_async_client(client_configs=configs, **explicit) as client:
+        assert str(client.base_url).rstrip("/") == expected["base_url"]
+        assert client.api_key == expected["api_key"]
+
+
+@pytest.mark.asyncio
+async def test_azure_client_configs_key_beats_environment(monkeypatch):
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "env-key")
+    async with create_openai_async_client(
+        base_url="https://example.invalid",
+        use_azure=True,
+        api_version="2024-02-01",
+        client_configs={"api_key": "configs-key"},
+    ) as client:
+        assert client.api_key == "configs-key"
+
+
+@pytest.mark.asyncio
 async def test_azure_custom_headers_are_preserved(monkeypatch):
     monkeypatch.setenv("DASHSCOPE_WORKSPACE_ID", "environment-workspace")
     headers = {"X-Custom-Route": "azure-route"}
