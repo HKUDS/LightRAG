@@ -11,7 +11,8 @@ The parsers now cap first and run the pass on the capped key.
 
 The interpunct rule (``ㆍ`` to ``·``) makes a name shorter in bytes, so the
 parsers run it after the cap as well, behind the second pass, and the Hangul
-quote rule behind that.
+quote rule behind that. The second outer quote pass, which also removes the
+guillemets ``« »``, runs behind the Hangul quote rule.
 
 The Arabic tatweel rule shortens a name too, so it runs after the cap,
 last of all.
@@ -126,6 +127,7 @@ async def test_spellings_cut_to_one_key_still_share_it(parse):
         ),
         (['"삼성"전자', "삼성전자", "“삼성”전자"], "삼성전자"),
         (["《三体》", "《三体》”", "“《三体》"], "三体"),
+        (["«الأم»", "الأم", '"«الأم»"'], "الأم"),
         # The outer quote pass runs behind the Hangul rule: in front of it, it
         # would take the first spelling's pair and split these two.
         (['".삼"‘', '".삼'], '".삼'),
@@ -140,6 +142,7 @@ async def test_spellings_cut_to_one_key_still_share_it(parse):
         "middle_dots",
         "hangul_quotes",
         "exposed_outer_quotes",
+        "guillemets",
         "outer_quotes_after_hangul_rule",
         "outer_quotes_around_nothing",
         "outer_quotes_around_filtered_number",

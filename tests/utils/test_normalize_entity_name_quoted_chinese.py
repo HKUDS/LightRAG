@@ -10,7 +10,9 @@ the final single-line result.
 The outer quote rule ran before the inner quote removal and the strip too, so
 ``《三体》”`` kept its book title marks while ``《三体》`` lost them, and
 ``'"Hamlet"'`` kept its double quotes while ``"'Hamlet'"`` lost both pairs. It
-now runs once more on the final single-line result as well.
+now runs once more on the final single-line result as well, and that run also
+removes the guillemets ``« »``, which the first run does not know: ``«الأم»``
+and ``الأم`` were two names for one entity.
 
 Korean statutes write the interpunct as the letter ``ㆍ`` (U+318D), and an LLM
 writes ``·`` (U+00B7) in some chunks, so ``일ㆍ가정`` and ``일·가정`` were two
@@ -72,6 +74,19 @@ pytestmark = pytest.mark.offline
         ("“《三体》", "三体"),
         ("'\"Hamlet\"'", "Hamlet"),
         ("“'Hamlet'", "Hamlet"),
+        # Guillemets around the whole name go in the same pass, and inside a
+        # name they stay, as book title marks do.
+        ("«الأم»", "الأم"),
+        ("« Le Monde »", "Le Monde"),
+        ('"«الأم»"', "الأم"),
+        ("كتاب «الأم» للشافعي", "كتاب «الأم» للشافعي"),
+        ("«الأم» و«الرسالة»", "«الأم» و«الرسالة»"),
+        ("«»", "«»"),
+        ("«12»", "«12»"),
+        # ...and they come in a loop of their own, behind the other pairs:
+        # one loop for all would keep both pairs here, since removing them
+        # leaves nothing, while the name was stored as «».
+        ('"«»"”', "«»"),
         # ...but only behind the Hangul rule, which removes this closing quote
         # first: the name was stored as '".삼', like the spelling without it.
         ('".삼"‘', '".삼'),
@@ -192,6 +207,10 @@ _HANGUL_PIECES = ["A", "가", "苹", " ", "ㆍ", *"\"'“”"]
 # Arabic letters and a harakah next to the tatweel, a space, digits and quotes.
 _ARABIC_PIECES = ["A", "ب", "\u0640", "\u064e", " ", "1", '"', "“"]
 
+# The guillemets next to text, a digit and a dot (the numeric filters), a space
+# (the strip of the exposed edges) and the quotes of the first pass.
+_GUILLEMET_PIECES = ["A", "1", ".", " ", '"', "“", "《", "«", "»"]
+
 
 def _generated_names(pieces):
     for length in range(1, 5):
@@ -201,8 +220,8 @@ def _generated_names(pieces):
 
 @pytest.mark.parametrize(
     "pieces",
-    [_PIECES, _WHITESPACE_PIECES, _HANGUL_PIECES, _ARABIC_PIECES],
-    ids=["quotes", "whitespace", "hangul", "arabic"],
+    [_PIECES, _WHITESPACE_PIECES, _HANGUL_PIECES, _ARABIC_PIECES, _GUILLEMET_PIECES],
+    ids=["quotes", "whitespace", "hangul", "arabic", "guillemets"],
 )
 def test_the_second_pass_only_merges_names(pieces):
     new_name_by_old_name: dict[str, str] = {}
