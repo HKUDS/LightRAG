@@ -258,6 +258,9 @@ def _extract_error_detail(payload: Any, fallback_text: str) -> str:
 class LightRAGClient:
     """Async REST client wrapping ``lightrag-server`` public endpoints.
 
+    Every endpoint expects a JSON response. An empty body raises
+    ``LightRAGAPIError`` even on a successful HTTP status.
+
     An HTTP error response raises ``LightRAGAPIError`` with the server's
     detail, also on an injected session created with
     ``raise_for_status=True``: the client turns that check off for its own
@@ -350,10 +353,11 @@ class LightRAGClient:
                     raise LightRAGAPIError(
                         resp.status, _extract_error_detail(parsed_json, raw_text), path
                     )
-                if parsed_json is None and raw_text.strip():
+                if parsed_json is None:
+                    preview = raw_text.strip()[:200] or "<empty>"
                     raise LightRAGAPIError(
                         resp.status,
-                        f"expected JSON response body, got: {raw_text.strip()[:200]}",
+                        f"expected JSON response body, got: {preview}",
                         path,
                     )
                 return parsed_json
