@@ -123,11 +123,10 @@ class ContentPolicyViolationError(RuntimeError):
       the caller's own limit. A policy stop is not truncation: flagged partial
       text must never be returned or cached as a complete answer.
 
-    Message-only constructor (a single positional string): ``lightrag.utils``
-    re-raises binding errors as ``type(e)(error_msg)`` and
-    ``create_prefixed_exception`` reconstructs via ``type(e)(*args)``, so
-    keyword-only structured fields would degrade to ``TypeError`` and lose the
-    type in doc_status.
+    Message-only constructor (a single positional string): ``create_prefixed_exception``
+    (used by ``lightrag.utils`` and ``lightrag.operate``) reconstructs via
+    ``type(e)(*args)``, so keyword-only structured fields would fall back to
+    ``RuntimeError`` and lose the type in doc_status.
 
     Streaming may raise after partial text was already yielded — accepted
     residue: the error tells the consumer the answer is flagged/incomplete.

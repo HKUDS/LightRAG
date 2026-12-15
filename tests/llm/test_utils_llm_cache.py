@@ -2,7 +2,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from lightrag.exceptions import EmptyTruncatedResponseError
+from lightrag.exceptions import (
+    ContentPolicyViolationError,
+    EmptyTruncatedResponseError,
+)
 from lightrag.utils import (
     TruncatedResponse,
     is_truncated_response,
@@ -481,3 +484,59 @@ async def test_callers_without_a_chunk_storage_keep_the_legacy_order():
 
     assert result == "judged"
     assert list(cache._store) == collector
+
+
+class _KwOnlyError(Exception):
+    """Mimics ``openai.APIStatusError``: keyword-only structured fields."""
+
+    def __init__(self, msg, *, code):
+        super().__init__(msg)
+        self.code = code
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_uncached_llm_error_is_prefixed_and_keeps_its_type():
+    original = ValueError("boom")
+
+    async def fake_llm(*args, **kwargs):
+        raise original
+
+    with pytest.raises(ValueError) as exc_info:
+        await use_llm_func_with_cache("prompt", fake_llm, llm_response_cache=None)
+
+    assert type(exc_info.value) is ValueError
+    assert str(exc_info.value) == "[LLM func]: boom"
+    assert exc_info.value.__cause__ is original
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_uncached_llm_error_with_keyword_only_constructor_falls_back():
+    original = _KwOnlyError("boom", code=500)
+
+    async def fake_llm(*args, **kwargs):
+        raise original
+
+    with pytest.raises(RuntimeError) as exc_info:
+        await use_llm_func_with_cache("prompt", fake_llm, llm_response_cache=None)
+
+    assert type(exc_info.value) is RuntimeError
+    assert str(exc_info.value) == "[LLM func]: _KwOnlyError: boom"
+    assert exc_info.value.__cause__ is original
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_uncached_content_policy_violation_keeps_its_type():
+    original = ContentPolicyViolationError("blocked by moderation")
+
+    async def fake_llm(*args, **kwargs):
+        raise original
+
+    with pytest.raises(ContentPolicyViolationError) as exc_info:
+        await use_llm_func_with_cache("prompt", fake_llm, llm_response_cache=None)
+
+    assert type(exc_info.value) is ContentPolicyViolationError
+    assert str(exc_info.value) == "[LLM func]: blocked by moderation"
+    assert exc_info.value.__cause__ is original
