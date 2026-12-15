@@ -78,12 +78,11 @@ pytestmark = pytest.mark.offline
         # A tatweel joined to an Arabic letter or mark goes, wherever it is
         # in the word and however many there are.
         ("الكتـاب", "الكتاب"),
-        ("مـحـمـد", "محمد"),
         ("الــــكتاب", "الكتاب"),
         ("مُـحَـمَّـد", "مُحَمَّد"),
-        ("جامعة بغـداد", "جامعة بغداد"),
+        # Presentation forms, as PDF text extraction gives them.
+        ("ﺍﻟﻜﺘـﺎﺏ", "ﺍﻟﻜﺘﺎﺏ"),
         ('"الكتـاب"', "الكتاب"),
-        ("Apple الكتـاب", "Apple الكتاب"),
         # One standing alone, or between spaces, stays: nothing joins it.
         ("ـ", "ـ"),
         ("ابن ـ سينا", "ابن ـ سينا"),

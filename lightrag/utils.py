@@ -6955,12 +6955,16 @@ def remove_quotes_next_to_hangul(text: str) -> str:
 
 # Arabic-script letters and the marks written on them (harakat, shadda,
 # superscript alef, Quranic marks), from the Arabic, Arabic Supplement and
-# Arabic Extended-A blocks. U+0640 itself and the Arabic-Indic digits are
-# left out.
+# Arabic Extended-A/B blocks, and the presentation forms that text extracted
+# from a PDF often carries instead (Arabic Presentation Forms-A and -B). U+0640
+# itself, the Arabic-Indic digits, punctuation, symbols and the BOM (U+FEFF)
+# are left out.
 _ARABIC_LETTER_OR_MARK = (
     "\u0610-\u061a\u0620-\u063f\u0641-\u065f\u066e-\u06d3\u06d5-\u06dc"
     "\u06df-\u06e8\u06ea-\u06ef\u06fa-\u06fc\u06ff\u0750-\u077f"
     "\u0870-\u0887\u0889-\u088e\u0898-\u08e1\u08e3-\u08ff"
+    "\ufb50-\ufbb1\ufbd3-\ufd3d\ufd50-\ufd8f\ufd92-\ufdc7\ufdf0-\ufdfb"
+    "\ufe70-\ufe74\ufe76-\ufefc"
 )
 _TATWEEL_NEXT_TO_ARABIC = re.compile(
     rf"(?<=[{_ARABIC_LETTER_OR_MARK}])\u0640+|\u0640+(?=[{_ARABIC_LETTER_OR_MARK}])"
