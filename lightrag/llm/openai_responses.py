@@ -471,8 +471,9 @@ async def openai_responses_complete_if_cache(
         The completion text, or an async iterator of text chunks when
         streaming. Token-limit-truncated non-streaming output is wrapped in
         ``TruncatedResponse`` so the cache layer skips persisting it; a
-        truncated stream logs a warning instead, since chunks already yielded
-        cannot be re-wrapped.
+        truncated stream logs a warning and emits a trailing empty
+        ``TruncatedResponse`` marker so streaming consumers can distinguish a
+        token-limit stop from a normal completion.
 
     Raises:
         InvalidResponseError: The response carried no usable text, the
@@ -655,9 +656,11 @@ async def _stream_response(
 
     Truncation: a stream that exhausts ``max_output_tokens`` terminates with
     ``response.incomplete`` rather than ``response.completed``. Partial output
-    is kept and a warning logged; a truncated stream that yielded nothing
-    raises ``EmptyTruncatedResponseError``, matching the non-streaming path's
-    rule that budget exhaustion with no usable text is non-retryable.
+    is kept, a warning is logged, and an empty ``TruncatedResponse`` marker is
+    yielded at the end so streaming consumers can report a token-limit stop; a
+    truncated stream that yielded nothing raises ``EmptyTruncatedResponseError``,
+    matching the non-streaming path's rule that budget exhaustion with no usable
+    text is non-retryable.
 
     Failure: a generation that fails after the request was accepted terminates
     with ``response.failed``, which is neither of those terminals nor the
@@ -863,14 +866,15 @@ async def _stream_response(
         if truncated:
             if body_text_seen or reasoning_text_seen:
                 # Partial output already reached the consumer, so raising here
-                # would discard text it can still salvage. Mirrors the
-                # non-streaming path, which returns partial content wrapped in
-                # TruncatedResponse - a wrapper a generator cannot apply to
-                # chunks it has already yielded.
+                # would discard text it can still salvage. Emit an empty
+                # TruncatedResponse marker so streaming consumers (such as the
+                # Ollama-compatible routes) can distinguish a token-limit stop
+                # from a normal completion without repeating text.
                 logger.warning(
                     "OpenAI Responses stream truncated by token limit, "
                     "returning partial content"
                 )
+                yield TruncatedResponse("")
             else:
                 output_tokens = getattr(final_usage, "output_tokens", None)
                 usage_details = getattr(final_usage, "output_tokens_details", None)
