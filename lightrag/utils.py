@@ -8075,6 +8075,12 @@ async def pick_by_vector_similarity(
     and keep a single top-k across all batches, breaking ties by first
     occurrence in the candidate list.
 
+    Accepted residue: the batched reads share no snapshot, so a vector
+    re-embedded between two reads can rank one batch on the old vector and
+    another on the new. This only reorders candidates of the same query and
+    heals on the next query. Once a vector is missing, the remaining batches
+    are still read so the inconsistency warning reports the full count.
+
     Args:
         query: User's original query string
         text_chunks_storage: Text chunks storage instance
