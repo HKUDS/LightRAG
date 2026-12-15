@@ -633,26 +633,37 @@ async def test_gemini_finish_reason_sets_truncation_marker(
 @pytest.mark.offline
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("candidate_parts", "expected"),
+    ("candidate_parts", "stream", "expected"),
     [
         pytest.param(
             [[("plan", True), ('{"entities":[{"name":"Al', False), ('i"}]}', False)]],
+            False,
             '{"entities":[{"name":"Ali"}]}',
             id="one-candidate-split-json",
         ),
         pytest.param(
+            [[("pl", True), ("an", True)]],
+            True,
+            "<think>plan</think>",
+            # Non-streaming strips <think> tags, so the thought join is
+            # observable only on a streamed chunk.
+            id="streamed-chunk-split-thought",
+        ),
+        pytest.param(
             [[("first", False)], [("second", False)]],
+            False,
             "first\nsecond",
             id="two-candidates-stay-on-separate-lines",
         ),
     ],
 )
 async def test_gemini_joins_the_text_parts_of_one_candidate_as_is(
-    monkeypatch, request, candidate_parts, expected
+    monkeypatch, request, candidate_parts, stream, expected
 ):
     """A candidate's text parts are pieces of one answer, as in the SDK's
     ``response.text``: no separator goes between them, or JSON split across
-    parts stops parsing. Thought parts are left out of the answer."""
+    parts stops parsing. Thought parts follow the same rule, in a streamed
+    chunk too; without ``enable_cot`` they are left out of the answer."""
     gemini_module = _load_gemini_module(monkeypatch, request)
     response = _make_fake_gemini_response(finish_reason="STOP")
     response.candidates = [
@@ -668,13 +679,25 @@ async def test_gemini_joins_the_text_parts_of_one_candidate_as_is(
         for parts in candidate_parts
     ]
     fake_client = _make_nonstreaming_client(response)
+
+    async def _single_chunk_stream():
+        yield response
+
+    async def _fake_generate_content_stream(**kwargs):
+        return _single_chunk_stream()
+
+    fake_client.aio.models.generate_content_stream = _fake_generate_content_stream
     monkeypatch.setattr(gemini_module, "_get_gemini_client", lambda *args: fake_client)
 
     result = await gemini_module.gemini_complete_if_cache(
         model="gemini-model",
         prompt="Extract entities",
         api_key="test-key",
+        stream=stream,
+        enable_cot=stream,
     )
+    if stream:
+        result = "".join([chunk async for chunk in result])
 
     assert result == expected
 
