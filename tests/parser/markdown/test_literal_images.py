@@ -211,6 +211,20 @@ def test_image_after_an_indented_code_block_still_resolves():
             "q.png",
             id="equals-after-blockquote",
         ),
+        # An over-indented fence after a paragraph is no fence: its lines
+        # continue the paragraph, and so does the image after it.
+        pytest.param(
+            "para\n    ~~~\n    ~~~\n    ![real](real.png)\n",
+            "real.png",
+            id="over-indented-fence-continues-paragraph",
+        ),
+        # Inside an over-indented fence (indented code), a shallower line is
+        # paragraph text in CommonMark, which the image then continues.
+        pytest.param(
+            "* * *\n    ~~~\n  text\n    ~~~\n    ![t](t.png)\n",
+            "t.png",
+            id="paragraph-inside-over-indented-fence",
+        ),
     ],
 )
 def test_indented_image_outside_an_indented_code_block_resolves(markdown, src):

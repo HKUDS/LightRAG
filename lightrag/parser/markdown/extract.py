@@ -835,6 +835,29 @@ def extract_markdown(
     previous_plain = False
     # Whether that paragraph started inside a blockquote.
     paragraph_quoted = False
+
+    def _is_indented_code(line: str) -> bool:
+        return not in_list and not previous_plain and _is_indented_code_line(line)
+
+    def _track_paragraph(line: str, indented_code: bool) -> None:
+        # Update ``previous_plain`` for a line read as paragraph text, or as
+        # the indented code it is in CommonMark (``indented_code``).
+        nonlocal previous_plain, paragraph_quoted
+        setext_underline = (
+            previous_plain
+            and not paragraph_quoted
+            and _SETEXT_UNDERLINE_RE.match(line) is not None
+        )
+        paragraph_quoted = _BLOCKQUOTE_RE.match(line) is not None or (
+            previous_plain and paragraph_quoted
+        )
+        previous_plain = (
+            bool(line.strip())
+            and not indented_code
+            and not setext_underline
+            and not _THEMATIC_BREAK_RE.match(line)
+        )
+
     # Front matter is metadata, not markdown: its ``# comment`` lines are no
     # headings. It stays verbatim at the start of the preface block.
     i = _front_matter_length(lines)
@@ -862,9 +885,12 @@ def extract_markdown(
                 fence = None
             else:
                 cur_lines.append(line)
+                if fence[2] <= _FENCE_MAX_INDENT:
+                    previous_plain = False
+                else:
+                    _track_paragraph(line, _is_indented_code(line))
                 if closes:
                     fence = None
-                previous_plain = False
                 i += 1
                 continue
         if fence_match:
@@ -876,7 +902,13 @@ def extract_markdown(
                 len(fence_match.group(1).expandtabs(4)),
             )
             cur_lines.append(line)
-            previous_plain = False
+            # An over-indented fence is no fence in CommonMark: its lines are
+            # paragraph text or indented code, so they move ``previous_plain``
+            # as such, though they stay verbatim here.
+            if fence[2] <= _FENCE_MAX_INDENT:
+                previous_plain = False
+            else:
+                _track_paragraph(line, _is_indented_code(line))
             i += 1
             continue
 
@@ -981,27 +1013,12 @@ def extract_markdown(
         # reads the line as code, not as a paragraph. A line that continues a
         # paragraph, or sits inside a list (where the same indent is list
         # content), is not code and its images still resolve.
-        indented_code = (
-            not in_list and not previous_plain and _is_indented_code_line(line)
-        )
+        indented_code = _is_indented_code(line)
         if indented_code:
             cur_lines.append(line)
         else:
             _emit_inline(line)
-        setext_underline = (
-            previous_plain
-            and not paragraph_quoted
-            and _SETEXT_UNDERLINE_RE.match(line) is not None
-        )
-        paragraph_quoted = _BLOCKQUOTE_RE.match(line) is not None or (
-            previous_plain and paragraph_quoted
-        )
-        previous_plain = (
-            bool(line.strip())
-            and not indented_code
-            and not setext_underline
-            and not _THEMATIC_BREAK_RE.match(line)
-        )
+        _track_paragraph(line, indented_code)
         i += 1
 
     _flush()
