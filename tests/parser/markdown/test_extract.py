@@ -1150,6 +1150,26 @@ def test_inline_image_scanner_memory_stays_bounded(line):
 
 
 @pytest.mark.parametrize(
+    "markdown",
+    [
+        pytest.param("-" * 200_000, id="dash-break"),
+        pytest.param("*" * 200_000, id="star-break"),
+        pytest.param("_" * 200_000, id="underscore-break"),
+    ],
+)
+def test_thematic_break_memory_stays_bounded_on_long_mark_runs(markdown):
+    # A greedy repetition of the mark keeps backtracking state per mark:
+    # about 15 MiB here, far above what copying the line takes.
+    tracemalloc.start()
+    try:
+        extract_markdown(markdown, image_resolver=_StubResolver())
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 4 * len(markdown) + 2_000_000
+
+
+@pytest.mark.parametrize(
     "unit",
     [
         "![](a(",

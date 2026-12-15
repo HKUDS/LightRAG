@@ -79,10 +79,11 @@ _HEADING_RE = re.compile(r"^ {0,3}(#{1,6})\s+((?:.*\S)?)\s*$")
 _HEADING_TRAILING_HASHES_RE = re.compile(r"(?<!\s)\s++#++\s*+$")
 # A thematic break: three or more ``*``, ``-`` or ``_`` in one line, at most
 # three columns deep. It ends a paragraph, so an indented line after it is
-# indented code, not a continuation. The runs are possessive so a long line of
-# marks is scanned once.
+# indented code, not a continuation. Both the runs and their repetitions are
+# possessive: a greedy repetition keeps backtracking state per mark, so a
+# million-mark line once took tens of MiB.
 _THEMATIC_BREAK_RE = re.compile(
-    r"^ {0,3}(?:(?:\*[ \t]*+){3,}|(?:-[ \t]*+){3,}|(?:_[ \t]*+){3,})$"
+    r"^ {0,3}(?:(?:\*[ \t]*+){3,}+|(?:-[ \t]*+){3,}+|(?:_[ \t]*+){3,}+)$"
 )
 # A setext heading underline. Under a paragraph line it turns that paragraph
 # into a heading, which ends it, so an indented line after it is indented code.
