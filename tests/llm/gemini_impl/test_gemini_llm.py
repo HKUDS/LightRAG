@@ -144,11 +144,12 @@ def _make_fake_gemini_response(
     (None), as the SDK returns them, and prompt_feedback carries the reason.
     ``total`` sets the usage total (prompt 1, candidates ``total - 1``).
     """
+    # A list models one candidate whose text arrives split over several parts
     parts = []
-    if thought_text:
-        parts.append(SimpleNamespace(text=thought_text, thought=True))
-    if regular_text:
-        parts.append(SimpleNamespace(text=regular_text, thought=False))
+    for text, thought in ((thought_text, True), (regular_text, False)):
+        for piece in [text] if isinstance(text, str) else text:
+            if piece:
+                parts.append(SimpleNamespace(text=piece, thought=thought))
 
     if block_reason is not None:
         candidates = None
@@ -415,7 +416,8 @@ async def test_gemini_streaming_decodes_escapes_split_across_chunks(
     # before </think>, the answer's at the end of the stream.
     gemini_module = _load_gemini_module(monkeypatch, request)
     responses = [
-        _make_fake_gemini_response(thought_text=r"think \ud83d"),
+        # One chunk whose thought text is split over two parts, joined as-is
+        _make_fake_gemini_response(thought_text=["think ", r"\ud83d"]),
         _make_fake_gemini_response(thought_text=r"\ude00 \u4f"),
         _make_fake_gemini_response(regular_text=r"ans\u00"),
         _make_fake_gemini_response(regular_text=r"41 \u4f"),
@@ -606,6 +608,13 @@ async def test_gemini_returns_text_with_partial_token_counts(
     [
         pytest.param("MAX_TOKENS", '{"entities":[{"name":"Ali', True, id="max-tokens"),
         pytest.param("STOP", '{"entities":[]}', False, id="stop"),
+        # One candidate's text parts are pieces of one answer: no separator
+        pytest.param(
+            "STOP",
+            ['{"entities":[{"name":"Al', 'i"}]}'],
+            False,
+            id="stop-json-split-across-parts",
+        ),
     ],
 )
 async def test_gemini_finish_reason_sets_truncation_marker(
@@ -626,80 +635,31 @@ async def test_gemini_finish_reason_sets_truncation_marker(
         api_key="test-key",
     )
 
-    assert result == raw_json
+    assert result == "".join(raw_json)
     assert is_truncated_response(result) is truncated
 
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("candidate_parts", "stream", "expected"),
-    [
-        pytest.param(
-            [[("plan", True), ('{"entities":[{"name":"Al', False), ('i"}]}', False)]],
-            False,
-            '{"entities":[{"name":"Ali"}]}',
-            id="one-candidate-split-json",
-        ),
-        pytest.param(
-            [[("pl", True), ("an", True)]],
-            True,
-            "<think>plan</think>",
-            # Non-streaming strips <think> tags, so the thought join is
-            # observable only on a streamed chunk.
-            id="streamed-chunk-split-thought",
-        ),
-        pytest.param(
-            [[("first", False)], [("second", False)]],
-            False,
-            "first\nsecond",
-            id="two-candidates-stay-on-separate-lines",
-        ),
-    ],
-)
-async def test_gemini_joins_the_text_parts_of_one_candidate_as_is(
-    monkeypatch, request, candidate_parts, stream, expected
-):
-    """A candidate's text parts are pieces of one answer, as in the SDK's
-    ``response.text``: no separator goes between them, or JSON split across
-    parts stops parsing. Thought parts follow the same rule, in a streamed
-    chunk too; without ``enable_cot`` they are left out of the answer."""
+async def test_gemini_separate_candidates_stay_on_separate_lines(monkeypatch, request):
+    """Only the parts of one candidate are joined as-is; candidates are separate answers."""
     gemini_module = _load_gemini_module(monkeypatch, request)
     response = _make_fake_gemini_response(finish_reason="STOP")
     response.candidates = [
         SimpleNamespace(
-            content=SimpleNamespace(
-                parts=[
-                    SimpleNamespace(text=text, thought=thought)
-                    for text, thought in parts
-                ]
-            ),
+            content=SimpleNamespace(parts=[SimpleNamespace(text=text, thought=False)]),
             finish_reason="STOP",
         )
-        for parts in candidate_parts
+        for text in ("first", "second")
     ]
     fake_client = _make_nonstreaming_client(response)
-
-    async def _single_chunk_stream():
-        yield response
-
-    async def _fake_generate_content_stream(**kwargs):
-        return _single_chunk_stream()
-
-    fake_client.aio.models.generate_content_stream = _fake_generate_content_stream
     monkeypatch.setattr(gemini_module, "_get_gemini_client", lambda *args: fake_client)
 
     result = await gemini_module.gemini_complete_if_cache(
-        model="gemini-model",
-        prompt="Extract entities",
-        api_key="test-key",
-        stream=stream,
-        enable_cot=stream,
+        model="gemini-model", prompt="Question", api_key="test-key"
     )
-    if stream:
-        result = "".join([chunk async for chunk in result])
 
-    assert result == expected
+    assert result == "first\nsecond"
 
 
 @pytest.mark.offline
