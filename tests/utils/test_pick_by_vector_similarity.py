@@ -28,14 +28,17 @@ class _StubChunksVDB:
         return {cid: self._vectors[cid] for cid in ids if cid in self._vectors}
 
 
-async def test_partial_missing_vectors_falls_back_and_warns():
+async def test_partial_missing_vectors_falls_back_and_warns(monkeypatch):
+    monkeypatch.setattr("lightrag.utils._CHUNK_VECTOR_BATCH_SIZE", 2)
     query_embedding = np.array([1.0, 0.0, 0.0])
-    entity_info = [{"sorted_chunks": ["c0", "c1", "c2"]}]
-    # c2 has no stored vector; the function should not rank the partial set.
+    entity_info = [{"sorted_chunks": [f"c{i}" for i in range(9)]}]
+    # Three empty reads between valid batches invalidate the entire ranking.
+    # Include the last vector in the count and cap the sample across batches.
     vdb = _StubChunksVDB(
         {
             "c0": np.array([1.0, 0.0, 0.0]),
             "c1": np.array([0.9, 0.1, 0.0]),
+            "c8": np.array([0.0, 0.0, 1.0]),
         }
     )
 
@@ -56,10 +59,10 @@ async def test_partial_missing_vectors_falls_back_and_warns():
     assert mock_warning.call_count == 1
     fmt, expected, retrieved, missing, sample = mock_warning.call_args.args
     assert "data inconsistency detected" in fmt
-    assert expected == 3
-    assert retrieved == 2
-    assert missing == 1
-    assert "c2" in str(sample)
+    assert expected == 9
+    assert retrieved == 3
+    assert missing == 6
+    assert sample == ["c2", "c3", "c4", "c5", "c6"]
 
 
 async def test_no_vectors_at_all_returns_empty():
