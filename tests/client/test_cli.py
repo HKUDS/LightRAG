@@ -43,8 +43,11 @@ class _RecordingClient:
         # Successive poll answers for the --wait tests (the last one repeats).
         self.pipeline_states: list[dict[str, Any]] = [{"busy": False}]
         self.track_states: list[dict[str, Any]] = []
+        self.track_states_by_id: dict[str, list[dict[str, Any]]] = {}
         self.delete_response: dict[str, Any] = {"status": "deletion_started"}
         self.clear_response: dict[str, Any] = {"status": "success"}
+        self.supported_extensions: list[str] = [".pdf"]
+        self.document_pages: list[dict[str, Any]] = []
 
     async def status(self) -> dict[str, Any]:
         self.calls.append(("status", (), {}))
@@ -64,7 +67,7 @@ class _RecordingClient:
 
     async def get_supported_file_types(self) -> dict[str, Any]:
         self.calls.append(("get_supported_file_types", (), {}))
-        return {"supported_extensions": [".pdf"], "engines": {}}
+        return {"supported_extensions": list(self.supported_extensions), "engines": {}}
 
     async def query(self, query: str, **kwargs: Any) -> dict[str, Any]:
         self.calls.append(("query", (query,), kwargs))
@@ -84,6 +87,11 @@ class _RecordingClient:
 
     async def list_documents(self, **kwargs: Any) -> dict[str, Any]:
         self.calls.append(("list_documents", (), kwargs))
+        if self.document_pages:
+            page = kwargs.get("page", 1)
+            if 1 <= page <= len(self.document_pages):
+                return self.document_pages[page - 1]
+            return {"documents": [], "pagination": {"has_next": False}}
         return {
             "documents": [{"id": "d1", "status": "failed", "error_msg": "boom"}],
             "pagination": {"total_count": 7},
@@ -91,9 +99,10 @@ class _RecordingClient:
 
     async def get_track_status(self, track_id: str) -> dict[str, Any]:
         self.calls.append(("get_track_status", (track_id,), {}))
-        if not self.track_states:
+        states = self.track_states_by_id.get(track_id, self.track_states)
+        if not states:
             return {"track_id": track_id, "status_summary": {"processed": 1}}
-        state = self.track_states
+        state = states
         current = state.pop(0) if len(state) > 1 else state[0]
         if current is _HANG:
             await asyncio.Event().wait()
@@ -622,6 +631,510 @@ async def test_cli_insert_text_stdin_and_multi_file_upload(
     assert "backend exploded" in results[1]["error"]
     assert "permission denied" in results[2]["error"]
     assert results[3]["response"] == {"status": "success", "track_id": "up-d.txt"}
+
+
+async def test_cli_documents_sync_dry_run_plans_all_categories_without_uploads(
+    tmp_path: Path,
+):
+    root = tmp_path / "kb"
+    (root / "sub").mkdir(parents=True)
+    (root / "a").mkdir()
+    (root / "b").mkdir()
+    (root / ".hidden_dir").mkdir()
+    new_pdf = root / "new.pdf"
+    new_md = root / "sub" / "also_new.md"
+    present_pdf = root / "present.pdf"
+    dup_a = root / "a" / "dup.pdf"
+    dup_b = root / "b" / "dup.pdf"
+    unsupported = root / "notes.bin"
+    for path in (
+        new_pdf,
+        new_md,
+        present_pdf,
+        dup_a,
+        dup_b,
+        unsupported,
+        root / ".hidden.pdf",
+        root / ".hidden_dir" / "inside.pdf",
+    ):
+        path.write_bytes(b"data")
+
+    fake = _RecordingClient()
+    fake.supported_extensions = [".md", ".pdf"]
+    fake.document_pages = [
+        {
+            "documents": [
+                {"file_path": "present.pdf"},
+                {"file_path": "gone.pdf"},
+            ],
+            "pagination": {"page": 1, "has_next": True},
+        },
+        {
+            "documents": [{"file_path": "server2.pdf"}],
+            "pagination": {"page": 2, "has_next": False},
+        },
+    ]
+    args = build_parser().parse_args(["documents", "sync", str(root), "--dry-run"])
+    outcome = await dispatch_command(fake, args)  # type: ignore[arg-type]
+
+    assert outcome.exit_code == 0
+    assert outcome.payload == {
+        "directory": str(root),
+        "dry_run": True,
+        "plan": {
+            "new": [str(new_pdf), str(new_md)],
+            "present": [str(present_pdf)],
+            "conflicts": [{"name": "dup.pdf", "files": [str(dup_a), str(dup_b)]}],
+            "unsupported": [str(unsupported)],
+            "server_only": ["gone.pdf", "server2.pdf"],
+        },
+        "results": [],
+    }
+    assert [call[0] for call in fake.calls] == [
+        "get_supported_file_types",
+        "list_documents",
+        "list_documents",
+    ]
+    assert [call[2] for call in fake.calls[1:]] == [
+        {
+            "page": 1,
+            "page_size": 200,
+            "sort_field": "file_path",
+            "sort_direction": "asc",
+        },
+        {
+            "page": 2,
+            "page_size": 200,
+            "sort_field": "file_path",
+            "sort_direction": "asc",
+        },
+    ]
+
+
+async def test_cli_documents_sync_uploads_only_new_and_reports_failures(tmp_path: Path):
+    root = tmp_path / "kb"
+    (root / "sub").mkdir(parents=True)
+    (root / "a").mkdir()
+    (root / "b").mkdir()
+    present = root / "present.pdf"
+    new1 = root / "new1.pdf"
+    bad = root / "sub" / "bad.pdf"
+    dup_a = root / "a" / "dup.pdf"
+    dup_b = root / "b" / "dup.pdf"
+    for path in (present, new1, bad, dup_a, dup_b):
+        path.write_bytes(b"data")
+
+    fake = _RecordingClient()
+    fake.document_pages = [
+        {
+            "documents": [{"file_path": "present.pdf"}],
+            "pagination": {"page": 1, "has_next": False},
+        }
+    ]
+    fake.upload_errors["bad.pdf"] = LightRAGAPIError(
+        409, "already exists", "/documents/upload"
+    )
+    args = build_parser().parse_args(["documents", "sync", str(root)])
+    outcome = await dispatch_command(fake, args)  # type: ignore[arg-type]
+
+    assert outcome.exit_code == 1
+    assert outcome.payload["plan"]["new"] == [str(new1), str(bad)]
+    assert outcome.payload["plan"]["present"] == [str(present)]
+    assert outcome.payload["plan"]["conflicts"] == [
+        {"name": "dup.pdf", "files": [str(dup_a), str(dup_b)]}
+    ]
+    results = outcome.payload["results"]
+    assert [entry["file"] for entry in results] == [str(new1), str(bad)]
+    assert results[0] == {
+        "file": str(new1),
+        "response": {"status": "success", "track_id": "up-new1.pdf"},
+    }
+    assert results[1]["file"] == str(bad)
+    assert "already exists" in results[1]["error"]
+    assert "response" not in results[1]
+    uploaded = [call[1][0].name for call in fake.calls if call[0] == "upload_file"]
+    assert uploaded == ["new1.pdf", "bad.pdf"]
+
+
+@pytest.mark.parametrize(
+    "documents,wait_flags,expected_exit,expected_finished,expected_sleeps",
+    [
+        (
+            [{"id": "d1", "file_path": "a.pdf", "status": "processed"}],
+            [],
+            0,
+            True,
+            [],
+        ),
+        (
+            [
+                {
+                    "id": "d1",
+                    "file_path": "a.pdf",
+                    "status": "failed",
+                    "error_msg": "boom",
+                }
+            ],
+            [],
+            1,
+            True,
+            [],
+        ),
+        (
+            [{"id": "d1", "file_path": "a.pdf", "status": "processing"}],
+            ["--wait-timeout", "5", "--interval", "3"],
+            3,
+            False,
+            [3],
+        ),
+    ],
+)
+async def test_cli_documents_sync_wait_polls_track_until_finished_or_timeout(
+    tmp_path: Path,
+    documents: list[dict[str, Any]],
+    wait_flags: list[str],
+    expected_exit: int,
+    expected_finished: bool,
+    expected_sleeps: list[float],
+):
+    root = tmp_path / "kb"
+    root.mkdir()
+    (root / "a.pdf").write_bytes(b"a")
+    summary: dict[str, int] = {}
+    for doc in documents:
+        status = doc["status"]
+        summary[status] = summary.get(status, 0) + 1
+    raw = {
+        "track_id": "up-a.pdf",
+        "status_summary": summary,
+        "documents": documents,
+    }
+    fake = _RecordingClient()
+    fake.document_pages = [{"documents": [], "pagination": {"has_next": False}}]
+    fake.track_states_by_id["up-a.pdf"] = [raw]
+    now = [0.0]
+    slept: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        slept.append(seconds)
+        now[0] += seconds
+
+    err = io.StringIO()
+    args = build_parser().parse_args(
+        ["documents", "sync", str(root), "--wait", *wait_flags]
+    )
+    outcome = await dispatch_command(
+        fake,  # type: ignore[arg-type]
+        args,
+        stderr=err,
+        sleep=fake_sleep,
+        clock=lambda: now[0],
+    )
+
+    assert outcome.exit_code == expected_exit
+    assert slept == expected_sleeps
+    result = outcome.payload["results"][0]
+    assert result["response"] == {"status": "success", "track_id": "up-a.pdf"}
+    assert result["track"] == views.track_view(raw)
+    assert result["track"]["finished"] is expected_finished
+    polls = [call for call in fake.calls if call[0] == "get_track_status"]
+    assert len(polls) == len(expected_sleeps) + 1
+    assert all(call[1] == ("up-a.pdf",) for call in polls)
+    assert "lightrag: track up-a.pdf:" in err.getvalue()
+    if expected_exit == 3:
+        assert "gave up waiting" in err.getvalue()
+    else:
+        assert "gave up waiting" not in err.getvalue()
+
+
+async def test_cli_documents_sync_wait_polls_every_upload_track(tmp_path: Path):
+    root = tmp_path / "kb"
+    root.mkdir()
+    (root / "a.pdf").write_bytes(b"a")
+    (root / "b.pdf").write_bytes(b"b")
+    raw_a = {
+        "track_id": "up-a.pdf",
+        "status_summary": {"processed": 1},
+        "documents": [{"id": "d1", "file_path": "a.pdf", "status": "processed"}],
+    }
+    raw_b = {
+        "track_id": "up-b.pdf",
+        "status_summary": {"processed": 1},
+        "documents": [{"id": "d2", "file_path": "b.pdf", "status": "processed"}],
+    }
+    fake = _RecordingClient()
+    fake.document_pages = [{"documents": [], "pagination": {"has_next": False}}]
+    fake.track_states_by_id["up-a.pdf"] = [raw_a]
+    fake.track_states_by_id["up-b.pdf"] = [raw_b]
+    args = build_parser().parse_args(["documents", "sync", str(root), "--wait"])
+    outcome = await dispatch_command(
+        fake,  # type: ignore[arg-type]
+        args,
+        stderr=io.StringIO(),
+    )
+
+    assert outcome.exit_code == 0
+    assert [entry["track"] for entry in outcome.payload["results"]] == [
+        views.track_view(raw_a),
+        views.track_view(raw_b),
+    ]
+    polls = [call[1] for call in fake.calls if call[0] == "get_track_status"]
+    assert polls == [("up-a.pdf",), ("up-b.pdf",)]
+
+
+@pytest.mark.parametrize("extension", [".pdf", ".PDF"])
+async def test_cli_documents_sync_extension_filter_is_case_insensitive(
+    tmp_path: Path, extension: str
+):
+    root = tmp_path / "kb"
+    root.mkdir()
+    report = root / "REPORT.PDF"
+    report.write_bytes(b"data")
+    fake = _RecordingClient()
+    fake.supported_extensions = [extension]
+    fake.document_pages = [{"documents": [], "pagination": {"has_next": False}}]
+    args = build_parser().parse_args(["documents", "sync", str(root), "--dry-run"])
+    outcome = await dispatch_command(fake, args)  # type: ignore[arg-type]
+
+    assert outcome.exit_code == 0
+    assert outcome.payload["plan"]["new"] == [str(report)]
+    assert outcome.payload["plan"]["unsupported"] == []
+
+
+async def test_cli_documents_sync_wait_timeout_keeps_track_field_on_all_uploads(
+    tmp_path: Path,
+):
+    root = tmp_path / "kb"
+    root.mkdir()
+    (root / "a.pdf").write_bytes(b"a")
+    (root / "b.pdf").write_bytes(b"b")
+    busy = {
+        "track_id": "up-a.pdf",
+        "status_summary": {"processing": 1},
+        "documents": [{"id": "d1", "file_path": "a.pdf", "status": "processing"}],
+    }
+    fake = _RecordingClient()
+    fake.document_pages = [{"documents": [], "pagination": {"has_next": False}}]
+    fake.track_states_by_id["up-a.pdf"] = [busy]
+    now = [0.0]
+
+    async def fake_sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    args = build_parser().parse_args(
+        [
+            "documents",
+            "sync",
+            str(root),
+            "--wait",
+            "--wait-timeout",
+            "5",
+            "--interval",
+            "3",
+        ]
+    )
+    outcome = await dispatch_command(
+        fake,  # type: ignore[arg-type]
+        args,
+        stderr=io.StringIO(),
+        sleep=fake_sleep,
+        clock=lambda: now[0],
+    )
+
+    assert outcome.exit_code == 3
+    results = outcome.payload["results"]
+    assert [entry["file"] for entry in results] == [
+        str(root / "a.pdf"),
+        str(root / "b.pdf"),
+    ]
+    assert results[0]["track"] == views.track_view(busy)
+    assert results[0]["track"]["finished"] is False
+    assert results[1]["track"] is None
+    polls = [call[1] for call in fake.calls if call[0] == "get_track_status"]
+    assert polls == [("up-a.pdf",), ("up-a.pdf",)]
+
+
+async def test_cli_documents_sync_duplicate_basename_present_when_server_holds_it(
+    tmp_path: Path,
+):
+    root = tmp_path / "kb"
+    (root / "a").mkdir(parents=True)
+    (root / "b").mkdir()
+    dup_a = root / "a" / "dup.pdf"
+    dup_b = root / "b" / "dup.pdf"
+    dup_a.write_bytes(b"a")
+    dup_b.write_bytes(b"b")
+    fake = _RecordingClient()
+    fake.document_pages = [
+        {"documents": [{"file_path": "dup.pdf"}], "pagination": {"has_next": False}}
+    ]
+    args = build_parser().parse_args(["documents", "sync", str(root)])
+    outcome = await dispatch_command(fake, args)  # type: ignore[arg-type]
+
+    assert outcome.exit_code == 0
+    assert outcome.payload["plan"]["present"] == [str(dup_a), str(dup_b)]
+    assert outcome.payload["plan"]["conflicts"] == []
+    assert outcome.payload["plan"]["new"] == []
+    assert outcome.payload["results"] == []
+    assert [call for call in fake.calls if call[0] == "upload_file"] == []
+
+
+@pytest.mark.parametrize("kind", ["missing", "file"])
+def test_main_documents_sync_rejects_bad_directory_exit_2_before_network(
+    tmp_path: Path, kind: str, capsys: pytest.CaptureFixture[str]
+):
+    target = tmp_path / ("missing" if kind == "missing" else "a.txt")
+    if kind == "file":
+        target.write_bytes(b"x")
+    code = main(["documents", "sync", str(target)], env={})
+    captured = capsys.readouterr()
+    assert code == 2
+    assert captured.out == ""
+    assert "lightrag error:" in captured.err
+    expected = "Directory not found" if kind == "missing" else "not a directory"
+    assert expected in captured.err
+
+
+@pytest.mark.parametrize(
+    "argv_tail,match",
+    [
+        (["--interval", "2"], "need --wait"),
+        (["--wait-timeout", "2"], "need --wait"),
+        (["--wait", "--dry-run"], "--wait"),
+        (["--wait", "--interval", "0"], "--interval"),
+    ],
+)
+async def test_cli_documents_sync_wait_and_dry_run_flags_checked_before_sending(
+    tmp_path: Path, argv_tail: list[str], match: str
+):
+    root = tmp_path / "kb"
+    root.mkdir()
+    fake = _RecordingClient()
+    args = build_parser().parse_args(["documents", "sync", str(root), *argv_tail])
+    with pytest.raises(LightRAGValidationError, match=match):
+        await dispatch_command(fake, args)  # type: ignore[arg-type]
+    assert fake.calls == []
+
+
+async def test_main_documents_sync_prints_one_json_document_without_uploads(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    root = tmp_path / "kb"
+    root.mkdir()
+    (root / "new.pdf").write_bytes(b"new")
+    (root / "present.pdf").write_bytes(b"present")
+    upload_calls: list[str] = []
+
+    async def handle_types(_request: web.Request) -> web.Response:
+        return web.json_response({"supported_extensions": [".pdf"], "engines": {}})
+
+    async def handle_paginated(_request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "documents": [{"id": "d1", "file_path": "present.pdf"}],
+                "pagination": {
+                    "page": 1,
+                    "page_size": 200,
+                    "total_count": 1,
+                    "total_pages": 1,
+                    "has_next": False,
+                    "has_prev": False,
+                },
+                "status_counts": {"processed": 1},
+            }
+        )
+
+    async def handle_upload(_request: web.Request) -> web.Response:
+        upload_calls.append("upload")
+        return web.json_response({"status": "success", "track_id": "t-1"})
+
+    app = web.Application()
+    app.router.add_get("/documents/supported_file_types", handle_types)
+    app.router.add_post("/documents/paginated", handle_paginated)
+    app.router.add_post("/documents/upload", handle_upload)
+
+    async with TestServer(app) as server:
+        url = f"http://{server.host}:{server.port}"
+        code = await asyncio.to_thread(
+            main,
+            [
+                "--url",
+                url,
+                "--compact",
+                "documents",
+                "sync",
+                str(root),
+                "--dry-run",
+            ],
+            env={},
+        )
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert captured.err == ""
+    assert len(captured.out.splitlines()) == 1
+    payload = json.loads(captured.out)
+    assert payload == {
+        "directory": str(root),
+        "dry_run": True,
+        "plan": {
+            "new": [str(root / "new.pdf")],
+            "present": [str(root / "present.pdf")],
+            "conflicts": [],
+            "unsupported": [],
+            "server_only": [],
+        },
+        "results": [],
+    }
+    assert upload_calls == []
+
+
+async def test_main_documents_sync_upload_failure_exits_1_and_prints_results(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    root = tmp_path / "kb"
+    root.mkdir()
+    (root / "new.pdf").write_bytes(b"new")
+
+    async def handle_types(_request: web.Request) -> web.Response:
+        return web.json_response({"supported_extensions": [".pdf"], "engines": {}})
+
+    async def handle_paginated(_request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "documents": [],
+                "pagination": {"page": 1, "has_next": False},
+                "status_counts": {},
+            }
+        )
+
+    async def handle_upload(_request: web.Request) -> web.Response:
+        return web.json_response(
+            {"detail": "Document storage already contains new.pdf"}, status=409
+        )
+
+    app = web.Application()
+    app.router.add_get("/documents/supported_file_types", handle_types)
+    app.router.add_post("/documents/paginated", handle_paginated)
+    app.router.add_post("/documents/upload", handle_upload)
+
+    async with TestServer(app) as server:
+        url = f"http://{server.host}:{server.port}"
+        code = await asyncio.to_thread(
+            main,
+            ["--url", url, "--compact", "documents", "sync", str(root)],
+            env={},
+        )
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.err == ""
+    payload = json.loads(captured.out)
+    assert payload["plan"]["new"] == [str(root / "new.pdf")]
+    assert len(payload["results"]) == 1
+    assert payload["results"][0]["file"] == str(root / "new.pdf")
+    assert "Document storage already contains new.pdf" in payload["results"][0]["error"]
+    assert "response" not in payload["results"][0]
 
 
 def test_resolve_client_config_precedence_and_errors():
