@@ -22,7 +22,14 @@ from urllib.parse import quote
 import pytest
 
 from lightrag.parser.external.mineru import is_bundle_valid
+from lightrag.parser.external.mineru.cache import compute_size_and_hash
 from lightrag.parser.external.mineru.client import MinerURawClient
+from tests.parser.external.mineru._v1_fixtures import (
+    V1_IMAGE_BYTES,
+    V1_IMAGE_REL,
+    v1_middle_json,
+    v1_result_zip,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -74,12 +81,20 @@ class _FakeAsyncClient:
     def __init__(self, *_: Any, **__: Any) -> None:
         self.posts: list[dict] = []
         self.gets: list[str] = []
+        # Models httpx client-level default headers (merged into every request).
+        self.headers: dict[str, str] = {}
 
     async def __aenter__(self) -> "_FakeAsyncClient":
         return self
 
     async def __aexit__(self, *_: Any) -> None:
         pass
+
+    def _merge_headers(self, headers: Any) -> dict[str, str]:
+        # httpx merges client default headers under per-request headers on
+        # EVERY request (per-request wins). Modeled here so a credential leaked
+        # into client.headers before a request is visible to the dispatcher.
+        return {**self.headers, **(headers or {})}
 
     async def post(
         self,
@@ -90,6 +105,7 @@ class _FakeAsyncClient:
         data: Any = None,
         headers: Any = None,
     ) -> _FakeResponse:
+        merged = self._merge_headers(headers)
         self.posts.append(
             {
                 "url": url,
@@ -97,11 +113,11 @@ class _FakeAsyncClient:
                 "files": files,
                 "json": json,
                 "data": data,
-                "headers": headers,
+                "headers": merged,
             }
         )
         return _CURRENT.dispatcher.post(
-            url, content=content, files=files, json=json, data=data, headers=headers
+            url, content=content, files=files, json=json, data=data, headers=merged
         )
 
     async def put(
@@ -111,13 +127,17 @@ class _FakeAsyncClient:
         content: Any = None,
         headers: Any = None,
     ) -> _FakeResponse:
-        return _CURRENT.dispatcher.put(url, data=data, content=content, headers=headers)
+        return _CURRENT.dispatcher.put(
+            url, data=data, content=content, headers=self._merge_headers(headers)
+        )
 
     async def get(
         self, url: str, params: Any = None, headers: Any = None
     ) -> _FakeResponse:
         self.gets.append(url)
-        return _CURRENT.dispatcher.get(url, params=params, headers=headers)
+        return _CURRENT.dispatcher.get(
+            url, params=params, headers=self._merge_headers(headers)
+        )
 
     def stream(self, method: str, url: str, **kwargs: Any) -> _FakeStreamContext:
         assert method == "GET", f"unexpected stream method {method}"
@@ -125,6 +145,7 @@ class _FakeAsyncClient:
         # already implements, rather than requiring every _Dispatcher
         # subclass to separately implement streaming.
         self.gets.append(url)
+        kwargs["headers"] = self._merge_headers(kwargs.get("headers"))
         return _FakeStreamContext(_CURRENT.dispatcher.get(url, **kwargs))
 
 
@@ -445,7 +466,7 @@ async def test_client_local_mode_round_trip(
     _CURRENT.dispatcher = dispatcher
     manifest = await MinerURawClient().download_into(raw, src)
 
-    assert dispatcher.headers is None
+    assert dispatcher.headers == {}
     assert dispatcher.form_data
     assert dispatcher.form_data["backend"] == "hybrid-auto-engine"
     assert dispatcher.form_data["parse_method"] == "auto"
@@ -1252,3 +1273,1064 @@ def test_select_content_list_candidate_skips_unreadable_candidate(
     readable.write_text(json.dumps([{"type": "text", "text": "readable"}]))
 
     assert _select_content_list_candidate(raw, tmp_path / "demo.pdf") == readable
+
+
+# ---------------------------------------------------------------------------
+# local_v1 mode: MinerU 4.0 V1 uploads -> parse jobs -> files
+# ---------------------------------------------------------------------------
+
+_V1_ENDPOINT = "http://127.0.0.1:8000"
+_V1_UPLOAD_URL = f"{_V1_ENDPOINT}/v1/uploads/up-1/content"
+_V1_COMPLETE_URL = f"{_V1_ENDPOINT}/v1/uploads/up-1/complete"
+_V1_JOBS_URL = f"{_V1_ENDPOINT}/v1/parse/jobs"
+_V1_POLL_URL = f"{_V1_ENDPOINT}/v1/parse/jobs/job-1"
+_V1_FILE_URL = f"{_V1_ENDPOINT}/v1/files/zip-1/content"
+
+
+class _LocalV1Dispatcher(_Dispatcher):
+    """Records every call and asserts API-call auth so a swallowed
+    AssertionError cannot hide. PUT/download headers are recorded for the
+    test to assert (same-origin vs cross-origin vs anonymous)."""
+
+    def __init__(
+        self,
+        *,
+        token: str | None = "token-v1",
+        upload_url: str = _V1_UPLOAD_URL,
+        zip_bytes: bytes | None = None,
+        dedup: bool = False,
+    ) -> None:
+        self.token = token
+        self.upload_url = upload_url
+        self.zip_bytes = v1_result_zip() if zip_bytes is None else zip_bytes
+        self.dedup = dedup
+        self.calls: list[tuple[str, str]] = []
+        self.upload_json: dict | None = None
+        self.put_content: Any = None
+        self.put_headers: dict | None = None
+        self.complete_json: dict | None = None
+        self.job_json: dict | None = None
+        self.download_headers: dict | None = None
+        self.polls = 0
+        self.put_status = 200
+        self.complete_status = "completed"
+        self.poll_states = ["queued", "running", "completed"]
+        self.zip_file_id: str | None = "zip-1"
+        self.job_error: dict | None = None
+
+    def _check_api_auth(self, headers: Any) -> None:
+        headers = headers or {}
+        if self.token:
+            assert headers.get("Authorization") == f"Bearer {self.token}", headers
+        else:
+            assert "Authorization" not in headers, headers
+
+    def _poll_response(self) -> _FakeResponse:
+        state = self.poll_states[min(self.polls - 1, len(self.poll_states) - 1)]
+        file_entry: dict[str, Any] = {
+            "file_id": "file-1",
+            "name": "demo.pdf",
+            "status": state,
+        }
+        if state in ("completed", "partial") and self.zip_file_id:
+            file_entry["output_files"] = {
+                "zip": {"file_id": self.zip_file_id, "bytes": len(self.zip_bytes)}
+            }
+        if self.job_error is not None:
+            file_entry["error"] = self.job_error
+        return _FakeResponse(
+            text=json.dumps(
+                {"job_id": "job-1", "status": state, "files": [file_entry]}
+            )
+        )
+
+    def post(self, url: str, **kwargs: Any) -> _FakeResponse:
+        self.calls.append(("POST", url))
+        headers = kwargs.get("headers")
+        if url == f"{_V1_ENDPOINT}/v1/uploads":
+            self._check_api_auth(headers)
+            self.upload_json = kwargs.get("json")
+            if self.dedup:
+                return _FakeResponse(
+                    text=json.dumps(
+                        {"id": "up-1", "status": "completed", "file": {"id": "file-1"}}
+                    )
+                )
+            return _FakeResponse(
+                text=json.dumps(
+                    {
+                        "id": "up-1",
+                        "status": "pending",
+                        "upload_url": self.upload_url,
+                        "upload_method": "PUT",
+                        "upload_headers": {"Content-Type": "application/pdf"},
+                    }
+                )
+            )
+        if url == _V1_COMPLETE_URL:
+            self._check_api_auth(headers)
+            self.complete_json = kwargs.get("json")
+            file_rec = {"id": "file-1"} if self.complete_status == "completed" else None
+            return _FakeResponse(
+                text=json.dumps(
+                    {"id": "up-1", "status": self.complete_status, "file": file_rec}
+                )
+            )
+        if url == _V1_JOBS_URL:
+            self._check_api_auth(headers)
+            self.job_json = kwargs.get("json")
+            return _FakeResponse(
+                text=json.dumps({"job_id": "job-1", "status": "queued"})
+            )
+        raise AssertionError(f"unexpected POST {url}")
+
+    def put(self, url: str, **kwargs: Any) -> _FakeResponse:
+        self.calls.append(("PUT", url))
+        assert url == self.upload_url, url
+        self.put_content = kwargs.get("content")
+        self.put_headers = kwargs.get("headers")
+        return _FakeResponse(status_code=self.put_status)
+
+    def get(self, url: str, **kwargs: Any) -> _FakeResponse:
+        self.calls.append(("GET", url))
+        headers = kwargs.get("headers")
+        if url == _V1_POLL_URL:
+            self._check_api_auth(headers)
+            self.polls += 1
+            return self._poll_response()
+        if url == _V1_FILE_URL:
+            self.download_headers = headers
+            return _FakeResponse(
+                content=self.zip_bytes, headers={"Content-Type": "application/zip"}
+            )
+        raise AssertionError(f"unexpected GET {url}")
+
+
+def _set_local_v1_env(monkeypatch: pytest.MonkeyPatch, *, token: str | None = "token-v1"):
+    monkeypatch.setenv("MINERU_API_MODE", "local_v1")
+    monkeypatch.setenv("MINERU_LOCAL_ENDPOINT", _V1_ENDPOINT)
+    monkeypatch.setenv("MINERU_POLL_INTERVAL_SECONDS", "0")
+    monkeypatch.setenv("MINERU_MAX_POLLS", "5")
+    if token is None:
+        monkeypatch.delenv("MINERU_API_TOKEN", raising=False)
+    else:
+        monkeypatch.setenv("MINERU_API_TOKEN", token)
+
+
+@pytest.mark.offline
+async def test_client_local_v1_round_trip(
+    tmp_path: Path, fake_httpx: type, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _set_local_v1_env(monkeypatch)
+    monkeypatch.setenv("MINERU_V1_TIER", "standard")
+    monkeypatch.setenv("MINERU_V1_OCR_MODE", "txt")
+    monkeypatch.setenv("MINERU_PAGE_RANGES", "1-5,8")
+
+    src = tmp_path / "demo.pdf"
+    src.write_bytes(b"PDFBYTES" * 200)
+    raw = tmp_path / "demo.mineru_raw"
+    raw.mkdir()
+
+    dispatcher = _LocalV1Dispatcher()
+    _CURRENT.dispatcher = dispatcher
+    manifest = await MinerURawClient().download_into(raw, src)
+
+    _, prefixed_hash = compute_size_and_hash(src)
+    sha256sum = prefixed_hash.removeprefix("sha256:")
+    assert dispatcher.upload_json == {
+        "filename": "demo.pdf",
+        "bytes": src.stat().st_size,
+        "mime_type": "application/pdf",
+        "purpose": "parse",
+        "sha256sum": sha256sum,
+    }
+    # PUT streams the raw bytes with Content-Length + server Content-Type +
+    # same-origin Bearer.
+    assert await _collect_async_bytes(dispatcher.put_content) == src.read_bytes()
+    assert dispatcher.put_headers["Content-Length"] == str(src.stat().st_size)
+    assert dispatcher.put_headers["Content-Type"] == "application/pdf"
+    assert dispatcher.put_headers["Authorization"] == "Bearer token-v1"
+    assert dispatcher.complete_json == {"sha256sum": sha256sum}
+    # Exact job JSON; forbidden legacy keys must be absent (server extra=forbid).
+    assert dispatcher.job_json == {
+        "files": [
+            {
+                "source": {"type": "file_id", "file_id": "file-1"},
+                "page_range": "1-5,8",
+            }
+        ],
+        "tier": "standard",
+        "ocr_mode": "txt",
+        "output_formats": ["zip"],
+    }
+    for forbidden in (
+        "language",
+        "enable_table",
+        "enable_formula",
+        "model_version",
+        "is_ocr",
+        "backend",
+        "parse_method",
+        "image_analysis",
+        "callback",
+    ):
+        assert forbidden not in dispatcher.job_json
+    assert dispatcher.polls == 3
+    assert dispatcher.download_headers["Authorization"] == "Bearer token-v1"
+
+    assert manifest.task_id == "job-1"
+    assert manifest.api_mode == "local_v1"
+    assert manifest.endpoint_signature == _V1_ENDPOINT
+    assert manifest.options_signature.startswith("sha256:")
+    content_list = json.loads((raw / "content_list.json").read_text(encoding="utf-8"))
+    assert content_list[0]["text"] == "1 Introduction"
+    assert content_list[0]["text_level"] == 1
+    assert (raw / V1_IMAGE_REL).read_bytes() == V1_IMAGE_BYTES
+    assert is_bundle_valid(raw, src) is True
+
+
+@pytest.mark.offline
+async def test_client_local_v1_omits_empty_tier_and_page_range(
+    tmp_path: Path, fake_httpx: type, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _set_local_v1_env(monkeypatch)
+    monkeypatch.delenv("MINERU_V1_TIER", raising=False)
+    monkeypatch.delenv("MINERU_PAGE_RANGES", raising=False)
+
+    src = tmp_path / "demo.pdf"
+    src.write_bytes(b"PDFBYTES" * 50)
+    raw = tmp_path / "demo.mineru_raw"
+    raw.mkdir()
+
+    dispatcher = _LocalV1Dispatcher()
+    _CURRENT.dispatcher = dispatcher
+    await MinerURawClient().download_into(raw, src)
+
+    assert dispatcher.job_json == {
+        "files": [{"source": {"type": "file_id", "file_id": "file-1"}}],
+        "ocr_mode": "auto",
+        "output_formats": ["zip"],
+    }
+    assert "tier" not in dispatcher.job_json
+    assert "page_range" not in dispatcher.job_json["files"][0]
+
+
+@pytest.mark.offline
+async def test_client_local_v1_dedup_skips_put_and_complete(
+    tmp_path: Path, fake_httpx: type, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _set_local_v1_env(monkeypatch)
+    src = tmp_path / "demo.pdf"
+    src.write_bytes(b"PDFBYTES" * 50)
+    raw = tmp_path / "demo.mineru_raw"
+    raw.mkdir()
+
+    dispatcher = _LocalV1Dispatcher(dedup=True)
+    _CURRENT.dispatcher = dispatcher
+    manifest = await MinerURawClient().download_into(raw, src)
+
+    assert not any(method == "PUT" for method, _ in dispatcher.calls)
+    assert _V1_COMPLETE_URL not in [url for _, url in dispatcher.calls]
+    assert dispatcher.put_content is None
+    assert dispatcher.complete_json is None
+    assert manifest.task_id == "job-1"
+    assert (raw / "content_list.json").is_file()
+
+
+@pytest.mark.offline
+async def test_client_local_v1_cross_origin_upload_url_strips_token(
+    tmp_path: Path, fake_httpx: type, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _set_local_v1_env(monkeypatch)
+    src = tmp_path / "demo.pdf"
+    src.write_bytes(b"PDFBYTES" * 50)
+    raw = tmp_path / "demo.mineru_raw"
+    raw.mkdir()
+
+    dispatcher = _LocalV1Dispatcher(
+        upload_url="https://cdn.example.com/presigned/up-1"
+    )
+    _CURRENT.dispatcher = dispatcher
+    await MinerURawClient().download_into(raw, src)
+
+    # Cross-origin pre-signed PUT never receives the credential...
+    assert "Authorization" not in dispatcher.put_headers
+    assert dispatcher.put_headers["Content-Type"] == "application/pdf"
+    # ...while same-origin API calls (asserted in-dispatcher) and the download do.
+    assert dispatcher.download_headers["Authorization"] == "Bearer token-v1"
+
+
+@pytest.mark.offline
+async def test_client_local_v1_anonymous_sends_no_authorization(
+    tmp_path: Path, fake_httpx: type, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _set_local_v1_env(monkeypatch, token=None)
+    src = tmp_path / "demo.pdf"
+    src.write_bytes(b"PDFBYTES" * 50)
+    raw = tmp_path / "demo.mineru_raw"
+    raw.mkdir()
+
+    dispatcher = _LocalV1Dispatcher(token=None)
+    _CURRENT.dispatcher = dispatcher
+    await MinerURawClient().download_into(raw, src)
+
+    assert "Authorization" not in (dispatcher.put_headers or {})
+    assert "Authorization" not in (dispatcher.download_headers or {})
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("poll_states", "zip_file_id", "job_error", "max_polls", "exc", "needle"),
+    [
+        (["failed"], "zip-1", {"message": "bad pdf"}, "5", RuntimeError, "bad pdf"),
+        (
+            ["canceled"],
+            "zip-1",
+            {"message": "cancelled by user"},
+            "5",
+            RuntimeError,
+            "cancelled by user",
+        ),
+        (
+            ["partial"],
+            None,
+            {"message": "no zip produced"},
+            "5",
+            RuntimeError,
+            "no zip produced",
+        ),
+        (["completed"], None, None, "5", RuntimeError, "completed without a zip"),
+        (["running"], "zip-1", None, "2", TimeoutError, "polling timeout"),
+    ],
+    ids=["failed", "canceled", "partial_no_zip", "completed_missing_zip", "timeout"],
+)
+async def test_client_local_v1_poll_error_paths(
+    tmp_path: Path,
+    fake_httpx: type,
+    monkeypatch: pytest.MonkeyPatch,
+    poll_states: list[str],
+    zip_file_id: str | None,
+    job_error: dict | None,
+    max_polls: str,
+    exc: type[Exception],
+    needle: str,
+) -> None:
+    _set_local_v1_env(monkeypatch)
+    monkeypatch.setenv("MINERU_MAX_POLLS", max_polls)
+    src = tmp_path / "demo.pdf"
+    src.write_bytes(b"PDFBYTES" * 50)
+    raw = tmp_path / "demo.mineru_raw"
+    raw.mkdir()
+
+    dispatcher = _LocalV1Dispatcher()
+    dispatcher.poll_states = poll_states
+    dispatcher.zip_file_id = zip_file_id
+    dispatcher.job_error = job_error
+    _CURRENT.dispatcher = dispatcher
+    with pytest.raises(exc, match=needle):
+        await MinerURawClient().download_into(raw, src)
+
+
+class _LocalV1UnauthorizedDispatcher(_LocalV1Dispatcher):
+    def post(self, url: str, **kwargs: Any) -> _FakeResponse:
+        if url == f"{_V1_ENDPOINT}/v1/uploads":
+            return _FakeResponse(
+                status_code=401,
+                text=json.dumps(
+                    {"error": {"code": "invalid_api_key", "message": "invalid api key"}}
+                ),
+            )
+        return super().post(url, **kwargs)
+
+
+@pytest.mark.offline
+async def test_client_local_v1_unauthorized_surfaces_detail(
+    tmp_path: Path, fake_httpx: type, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _set_local_v1_env(monkeypatch)
+    src = tmp_path / "demo.pdf"
+    src.write_bytes(b"PDFBYTES" * 50)
+    raw = tmp_path / "demo.mineru_raw"
+    raw.mkdir()
+
+    _CURRENT.dispatcher = _LocalV1UnauthorizedDispatcher()
+    with pytest.raises(RuntimeError) as exc_info:
+        await MinerURawClient().download_into(raw, src)
+    message = str(exc_info.value)
+    assert "MinerU local_v1 upload create" in message
+    assert "HTTP 401" in message
+    assert "invalid api key" in message
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("attr", "value", "needle"),
+    [
+        ("put_status", 500, "MinerU local_v1 file upload"),
+        ("complete_status", "pending", "upload complete did not return a completed file"),
+    ],
+    ids=["put_non_2xx", "complete_not_completed"],
+)
+async def test_client_local_v1_upload_error_paths(
+    tmp_path: Path,
+    fake_httpx: type,
+    monkeypatch: pytest.MonkeyPatch,
+    attr: str,
+    value: Any,
+    needle: str,
+) -> None:
+    _set_local_v1_env(monkeypatch)
+    src = tmp_path / "demo.pdf"
+    src.write_bytes(b"PDFBYTES" * 50)
+    raw = tmp_path / "demo.mineru_raw"
+    raw.mkdir()
+
+    dispatcher = _LocalV1Dispatcher()
+    setattr(dispatcher, attr, value)
+    _CURRENT.dispatcher = dispatcher
+    with pytest.raises(RuntimeError, match=needle):
+        await MinerURawClient().download_into(raw, src)
+
+
+@pytest.mark.offline
+async def test_client_local_v1_missing_middle_json_raises(
+    tmp_path: Path, fake_httpx: type, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _set_local_v1_env(monkeypatch)
+    src = tmp_path / "demo.pdf"
+    src.write_bytes(b"PDFBYTES" * 50)
+    raw = tmp_path / "demo.mineru_raw"
+    raw.mkdir()
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("markdown.md", "# no middle json")
+    _CURRENT.dispatcher = _LocalV1Dispatcher(zip_bytes=buf.getvalue())
+    with pytest.raises(RuntimeError, match="missing middle_json.json"):
+        await MinerURawClient().download_into(raw, src)
+
+
+@pytest.mark.offline
+async def test_client_local_v1_unsupported_schema_version_raises(
+    tmp_path: Path, fake_httpx: type, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _set_local_v1_env(monkeypatch)
+    src = tmp_path / "demo.pdf"
+    src.write_bytes(b"PDFBYTES" * 50)
+    raw = tmp_path / "demo.mineru_raw"
+    raw.mkdir()
+
+    middle = v1_middle_json()
+    middle["schema_version"] = "1.0"
+    _CURRENT.dispatcher = _LocalV1Dispatcher(zip_bytes=v1_result_zip(middle))
+    with pytest.raises(RuntimeError, match="schema_version"):
+        await MinerURawClient().download_into(raw, src)
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("env", "match"),
+    [
+        ({}, "MINERU_LOCAL_ENDPOINT"),
+        ({"MINERU_LOCAL_ENDPOINT": "http://127.0.0.1:8000/v1"}, "MINERU_LOCAL_ENDPOINT"),
+        (
+            {"MINERU_LOCAL_ENDPOINT": "http://127.0.0.1:8000/v1/uploads"},
+            "MINERU_LOCAL_ENDPOINT",
+        ),
+        (
+            {"MINERU_LOCAL_ENDPOINT": _V1_ENDPOINT, "MINERU_V1_TIER": "premium"},
+            "MINERU_V1_TIER",
+        ),
+        (
+            {"MINERU_LOCAL_ENDPOINT": _V1_ENDPOINT, "MINERU_V1_OCR_MODE": "fast"},
+            "MINERU_V1_OCR_MODE",
+        ),
+    ],
+    ids=["missing_endpoint", "v1_suffix", "uploads_suffix", "bad_tier", "bad_ocr_mode"],
+)
+def test_client_local_v1_construction_validation(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, str], match: str
+) -> None:
+    monkeypatch.setenv("MINERU_API_MODE", "local_v1")
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    with pytest.raises(ValueError, match=match):
+        MinerURawClient()
+
+
+# ---------------------------------------------------------------------------
+# local_tasks mode: MinerU 4.1+ /v1/tasks JSON manifest -> PUT -> poll -> result_url
+# ---------------------------------------------------------------------------
+
+_TASKS_ENDPOINT = "http://127.0.0.1:8000"
+_TASKS_CREATE_URL = f"{_TASKS_ENDPOINT}/v1/tasks"
+_TASKS_TASK_ID = "job-t1"
+_TASKS_UPLOAD_URL = f"{_TASKS_ENDPOINT}/v1/tasks/job-t1/uploads/file-t1"
+_TASKS_POLL_URL = f"{_TASKS_ENDPOINT}/v1/tasks/job-t1"
+_TASKS_RESULT_URL = f"{_TASKS_ENDPOINT}/v1/files/file-t1/content"
+
+
+class _LocalTasksDispatcher(_Dispatcher):
+    """Records every call and asserts API-call auth so a swallowed
+    AssertionError cannot hide. PUT/download headers are recorded for the
+    test to assert (same-origin vs cross-origin vs anonymous). Mirrors
+    _LocalV1Dispatcher but speaks the 4.1+ tasks protocol: one create POST,
+    an optional per-file PUT (no complete call), poll, absolute result_url."""
+
+    def __init__(
+        self,
+        *,
+        token: str | None = "token-tasks",
+        upload_url: str = _TASKS_UPLOAD_URL,
+        result_url: str = _TASKS_RESULT_URL,
+        zip_bytes: bytes | None = None,
+        dedup: bool = False,
+    ) -> None:
+        self.token = token
+        self.upload_url = upload_url
+        self.result_url = result_url
+        self.zip_bytes = v1_result_zip() if zip_bytes is None else zip_bytes
+        self.dedup = dedup
+        self.calls: list[tuple[str, str]] = []
+        self.create_json: dict | None = None
+        self.create_kwargs: dict | None = None
+        self.put_content: Any = None
+        self.put_headers: dict | None = None
+        self.download_headers: dict | None = None
+        self.polls = 0
+        self.create_status = 202
+        self.create_error_body: dict | None = None
+        self.put_status = 200
+        self.put_error_body: dict | None = None
+        self.poll_states = ["waiting-file", "pending", "running", "completed"]
+        self.result_url_enabled = True
+        self.partial_file_status = "failed"
+        self.file_error: dict | None = None
+        self.task_error: dict | None = None
+
+    def _check_api_auth(self, headers: Any) -> None:
+        headers = headers or {}
+        if self.token:
+            assert headers.get("Authorization") == f"Bearer {self.token}", headers
+        else:
+            assert "Authorization" not in headers, headers
+
+    def _poll_response(self) -> _FakeResponse:
+        state = self.poll_states[min(self.polls - 1, len(self.poll_states) - 1)]
+        file_state = self.partial_file_status if state == "partial" else state
+        file_entry: dict[str, Any] = {
+            "file_id": "file-t1",
+            "file_name": "demo.pdf",
+            "status": file_state,
+        }
+        if file_state == "completed" and self.result_url_enabled:
+            file_entry["result_url"] = self.result_url
+        if self.file_error is not None:
+            file_entry["error"] = self.file_error
+        payload: dict[str, Any] = {
+            "task_id": _TASKS_TASK_ID,
+            "status": state,
+            "created_at": "2026-12-15T00:00:00+00:00",
+            "output_formats": ["default"],
+            "progress": {
+                "completed": 1 if file_state == "completed" else 0,
+                "failed": 1 if file_state == "failed" else 0,
+                "total": 1,
+            },
+            "files": [file_entry],
+        }
+        if self.task_error is not None:
+            payload["error"] = self.task_error
+        return _FakeResponse(text=json.dumps(payload))
+
+    def post(self, url: str, **kwargs: Any) -> _FakeResponse:
+        self.calls.append(("POST", url))
+        if url == _TASKS_CREATE_URL:
+            self._check_api_auth(kwargs.get("headers"))
+            self.create_json = kwargs.get("json")
+            self.create_kwargs = kwargs
+            if self.create_status != 202:
+                return _FakeResponse(
+                    status_code=self.create_status,
+                    text=json.dumps(self.create_error_body or {}),
+                )
+            file_entry: dict[str, Any] = {
+                "file_id": "file-t1",
+                "file_name": "demo.pdf",
+                "status": "pending" if self.dedup else "waiting-file",
+            }
+            if not self.dedup:
+                file_entry["upload"] = {
+                    "url": self.upload_url,
+                    "headers": {"Content-Type": "application/octet-stream"},
+                    "expires_at": 1800003600,
+                }
+            return _FakeResponse(
+                status_code=202,
+                text=json.dumps(
+                    {
+                        "task_id": _TASKS_TASK_ID,
+                        "status": "pending" if self.dedup else "waiting-file",
+                        "files": [file_entry],
+                    }
+                ),
+            )
+        raise AssertionError(f"unexpected POST {url}")
+
+    def put(self, url: str, **kwargs: Any) -> _FakeResponse:
+        self.calls.append(("PUT", url))
+        assert url == self.upload_url, url
+        self.put_content = kwargs.get("content")
+        self.put_headers = kwargs.get("headers")
+        if self.put_status != 200:
+            return _FakeResponse(
+                status_code=self.put_status,
+                text=json.dumps(self.put_error_body or {}),
+            )
+        return _FakeResponse(
+            text=json.dumps(
+                {"task_id": _TASKS_TASK_ID, "file_id": "file-t1", "status": "pending"}
+            )
+        )
+
+    def get(self, url: str, **kwargs: Any) -> _FakeResponse:
+        self.calls.append(("GET", url))
+        headers = kwargs.get("headers")
+        if url == _TASKS_POLL_URL:
+            self._check_api_auth(headers)
+            self.polls += 1
+            return self._poll_response()
+        if url == self.result_url:
+            self.download_headers = headers
+            return _FakeResponse(
+                content=self.zip_bytes, headers={"Content-Type": "application/zip"}
+            )
+        raise AssertionError(f"unexpected GET {url}")
+
+
+def _set_local_tasks_env(
+    monkeypatch: pytest.MonkeyPatch, *, token: str | None = "token-tasks"
+) -> None:
+    monkeypatch.setenv("MINERU_API_MODE", "local_tasks")
+    monkeypatch.setenv("MINERU_LOCAL_ENDPOINT", _TASKS_ENDPOINT)
+    monkeypatch.setenv("MINERU_POLL_INTERVAL_SECONDS", "0")
+    monkeypatch.setenv("MINERU_MAX_POLLS", "5")
+    if token is None:
+        monkeypatch.delenv("MINERU_API_TOKEN", raising=False)
+    else:
+        monkeypatch.setenv("MINERU_API_TOKEN", token)
+
+
+@pytest.mark.offline
+async def test_client_local_tasks_round_trip(
+    tmp_path: Path, fake_httpx: type, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _set_local_tasks_env(monkeypatch)
+    monkeypatch.setenv("MINERU_V1_TIER", "standard")
+    monkeypatch.setenv("MINERU_V1_OCR_MODE", "txt")
+    monkeypatch.setenv("MINERU_PAGE_RANGES", "1-5,8")
+
+    src = tmp_path / "demo.pdf"
+    src.write_bytes(b"PDFBYTES" * 200)
+    raw = tmp_path / "demo.mineru_raw"
+    raw.mkdir()
+
+    dispatcher = _LocalTasksDispatcher()
+    _CURRENT.dispatcher = dispatcher
+    manifest = await MinerURawClient().download_into(raw, src)
+
+    _, prefixed_hash = compute_size_and_hash(src)
+    sha256sum = prefixed_hash.removeprefix("sha256:")
+    # Exact create JSON; forbidden keys absent (server extra=forbid → 400).
+    assert dispatcher.create_json == {
+        "files": [
+            {
+                "file_name": "demo.pdf",
+                "bytes": src.stat().st_size,
+                "sha256sum": sha256sum,
+                "page_range": "1-5,8",
+            }
+        ],
+        "tier": "standard",
+        "ocr_mode": "txt",
+        "output_formats": ["default"],
+    }
+    for forbidden in (
+        "source",
+        "file_id",
+        "client_file_id",
+        "callback",
+        "url",
+        "language",
+        "enable_table",
+        "enable_formula",
+        "model_version",
+        "is_ocr",
+        "backend",
+        "parse_method",
+        "image_analysis",
+    ):
+        assert forbidden not in dispatcher.create_json
+        assert forbidden not in dispatcher.create_json["files"][0]
+    # JSON body path (httpx json= sets Content-Type: application/json), no
+    # form/multipart/raw bytes, and no query params on the create URL.
+    assert dispatcher.create_kwargs["json"] is not None
+    assert dispatcher.create_kwargs["data"] is None
+    assert dispatcher.create_kwargs["content"] is None
+    assert dispatcher.create_kwargs["files"] is None
+    assert dispatcher.calls[0] == ("POST", _TASKS_CREATE_URL)
+    assert "?" not in dispatcher.calls[0][1]
+    # PUT streams raw bytes with Content-Length + server upload.headers +
+    # same-origin Bearer.
+    assert await _collect_async_bytes(dispatcher.put_content) == src.read_bytes()
+    assert dispatcher.put_headers["Content-Length"] == str(src.stat().st_size)
+    assert dispatcher.put_headers["Content-Type"] == "application/octet-stream"
+    assert dispatcher.put_headers["Authorization"] == "Bearer token-tasks"
+    # waiting-file -> pending -> running -> completed.
+    assert dispatcher.polls == 4
+    assert dispatcher.download_headers["Authorization"] == "Bearer token-tasks"
+    # Exactly one POST (create): NO complete call after the PUT.
+    assert sum(1 for method, _ in dispatcher.calls if method == "POST") == 1
+
+    assert manifest.task_id == _TASKS_TASK_ID
+    assert manifest.api_mode == "local_tasks"
+    assert manifest.endpoint_signature == _TASKS_ENDPOINT
+    assert manifest.options_signature.startswith("sha256:")
+    content_list = json.loads((raw / "content_list.json").read_text(encoding="utf-8"))
+    assert content_list[0]["text"] == "1 Introduction"
+    assert content_list[0]["text_level"] == 1
+    assert (raw / V1_IMAGE_REL).read_bytes() == V1_IMAGE_BYTES
+    assert is_bundle_valid(raw, src) is True
+
+
+@pytest.mark.offline
+async def test_client_local_tasks_omits_empty_tier_and_page_range(
+    tmp_path: Path, fake_httpx: type, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _set_local_tasks_env(monkeypatch)
+    monkeypatch.delenv("MINERU_V1_TIER", raising=False)
+    monkeypatch.delenv("MINERU_PAGE_RANGES", raising=False)
+
+    src = tmp_path / "demo.pdf"
+    src.write_bytes(b"PDFBYTES" * 50)
+    raw = tmp_path / "demo.mineru_raw"
+    raw.mkdir()
+
+    dispatcher = _LocalTasksDispatcher()
+    _CURRENT.dispatcher = dispatcher
+    await MinerURawClient().download_into(raw, src)
+
+    _, prefixed_hash = compute_size_and_hash(src)
+    assert dispatcher.create_json == {
+        "files": [
+            {
+                "file_name": "demo.pdf",
+                "bytes": src.stat().st_size,
+                "sha256sum": prefixed_hash.removeprefix("sha256:"),
+            }
+        ],
+        "ocr_mode": "auto",
+        "output_formats": ["default"],
+    }
+    assert "tier" not in dispatcher.create_json
+    assert "page_range" not in dispatcher.create_json["files"][0]
+
+
+@pytest.mark.offline
+async def test_client_local_tasks_dedup_skips_put(
+    tmp_path: Path, fake_httpx: type, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _set_local_tasks_env(monkeypatch)
+    src = tmp_path / "demo.pdf"
+    src.write_bytes(b"PDFBYTES" * 50)
+    raw = tmp_path / "demo.mineru_raw"
+    raw.mkdir()
+
+    dispatcher = _LocalTasksDispatcher(dedup=True)
+    _CURRENT.dispatcher = dispatcher
+    manifest = await MinerURawClient().download_into(raw, src)
+
+    # sha256 dedup hit: create returns files[0] pending WITHOUT upload → zero PUT.
+    assert not any(method == "PUT" for method, _ in dispatcher.calls)
+    assert dispatcher.put_content is None
+    assert dispatcher.put_headers is None
+    assert manifest.task_id == _TASKS_TASK_ID
+    assert (raw / "content_list.json").is_file()
+
+
+@pytest.mark.offline
+async def test_client_local_tasks_cross_origin_upload_and_result_strip_token(
+    tmp_path: Path, fake_httpx: type, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _set_local_tasks_env(monkeypatch)
+    src = tmp_path / "demo.pdf"
+    src.write_bytes(b"PDFBYTES" * 50)
+    raw = tmp_path / "demo.mineru_raw"
+    raw.mkdir()
+
+    dispatcher = _LocalTasksDispatcher(
+        upload_url="https://cdn.example.com/presigned/t1",
+        result_url="https://cdn.example.com/results/t1.zip",
+    )
+    _CURRENT.dispatcher = dispatcher
+    await MinerURawClient().download_into(raw, src)
+
+    # Cross-origin signed upload AND result URLs never receive the credential...
+    assert "Authorization" not in dispatcher.put_headers
+    assert dispatcher.put_headers["Content-Type"] == "application/octet-stream"
+    assert "Authorization" not in dispatcher.download_headers
+    # ...while same-origin API calls do (asserted in-dispatcher on create/poll).
+    assert dispatcher.polls >= 1
+
+
+@pytest.mark.offline
+async def test_client_local_tasks_anonymous_sends_no_authorization(
+    tmp_path: Path, fake_httpx: type, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _set_local_tasks_env(monkeypatch, token=None)
+    src = tmp_path / "demo.pdf"
+    src.write_bytes(b"PDFBYTES" * 50)
+    raw = tmp_path / "demo.mineru_raw"
+    raw.mkdir()
+
+    dispatcher = _LocalTasksDispatcher(token=None)
+    _CURRENT.dispatcher = dispatcher
+    await MinerURawClient().download_into(raw, src)
+
+    assert "Authorization" not in (dispatcher.put_headers or {})
+    assert "Authorization" not in (dispatcher.download_headers or {})
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("poll_states", "result_url_enabled", "file_error", "task_error", "max_polls", "exc", "needle"),
+    [
+        (["failed"], True, {"code": "parse_failed", "message": "bad pdf"}, None, "5", RuntimeError, "parse_failed: bad pdf"),
+        (["canceled"], True, {"code": "canceled", "message": "cancelled by user"}, None, "5", RuntimeError, "canceled: cancelled by user"),
+        (["failed"], True, None, {"code": "internal_error", "message": "server fault"}, "5", RuntimeError, "internal_error: server fault"),
+        (["partial"], False, {"code": "parse_failed", "message": "no result produced"}, None, "5", RuntimeError, "no result produced"),
+        (["completed"], False, None, None, "5", RuntimeError, "completed without a result_url"),
+        (["running"], True, None, None, "2", TimeoutError, "polling timeout"),
+    ],
+    ids=["failed", "canceled", "failed_top_level_error", "partial_no_result", "completed_missing_result_url", "timeout"],
+)
+async def test_client_local_tasks_poll_error_paths(
+    tmp_path: Path,
+    fake_httpx: type,
+    monkeypatch: pytest.MonkeyPatch,
+    poll_states: list[str],
+    result_url_enabled: bool,
+    file_error: dict | None,
+    task_error: dict | None,
+    max_polls: str,
+    exc: type[Exception],
+    needle: str,
+) -> None:
+    _set_local_tasks_env(monkeypatch)
+    monkeypatch.setenv("MINERU_MAX_POLLS", max_polls)
+    src = tmp_path / "demo.pdf"
+    src.write_bytes(b"PDFBYTES" * 50)
+    raw = tmp_path / "demo.mineru_raw"
+    raw.mkdir()
+
+    dispatcher = _LocalTasksDispatcher()
+    dispatcher.poll_states = poll_states
+    dispatcher.result_url_enabled = result_url_enabled
+    dispatcher.file_error = file_error
+    dispatcher.task_error = task_error
+    _CURRENT.dispatcher = dispatcher
+    with pytest.raises(exc, match=needle):
+        await MinerURawClient().download_into(raw, src)
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("poll_states", "partial_file_status", "expected_polls"),
+    [
+        # Parent "partial" but files[0] completed with a result_url → use it.
+        (["partial"], "completed", 1),
+        # An unrecognized parent state must continue, not fail or hang.
+        (["some-future-state", "completed"], "failed", 2),
+    ],
+    ids=["partial_success", "unknown_state_continue"],
+)
+async def test_client_local_tasks_poll_success_paths(
+    tmp_path: Path,
+    fake_httpx: type,
+    monkeypatch: pytest.MonkeyPatch,
+    poll_states: list[str],
+    partial_file_status: str,
+    expected_polls: int,
+) -> None:
+    _set_local_tasks_env(monkeypatch)
+    src = tmp_path / "demo.pdf"
+    src.write_bytes(b"PDFBYTES" * 50)
+    raw = tmp_path / "demo.mineru_raw"
+    raw.mkdir()
+
+    dispatcher = _LocalTasksDispatcher()
+    dispatcher.poll_states = poll_states
+    dispatcher.partial_file_status = partial_file_status
+    _CURRENT.dispatcher = dispatcher
+    manifest = await MinerURawClient().download_into(raw, src)
+
+    assert dispatcher.polls == expected_polls
+    assert manifest.task_id == _TASKS_TASK_ID
+    assert manifest.api_mode == "local_tasks"
+    content_list = json.loads((raw / "content_list.json").read_text(encoding="utf-8"))
+    assert content_list[0]["text"] == "1 Introduction"
+    assert content_list[0]["text_level"] == 1
+    assert (raw / V1_IMAGE_REL).read_bytes() == V1_IMAGE_BYTES
+    assert is_bundle_valid(raw, src) is True
+
+
+@pytest.mark.offline
+async def test_client_local_tasks_unauthorized_surfaces_detail(
+    tmp_path: Path, fake_httpx: type, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _set_local_tasks_env(monkeypatch)
+    src = tmp_path / "demo.pdf"
+    src.write_bytes(b"PDFBYTES" * 50)
+    raw = tmp_path / "demo.mineru_raw"
+    raw.mkdir()
+
+    dispatcher = _LocalTasksDispatcher()
+    dispatcher.create_status = 401
+    dispatcher.create_error_body = {
+        "error": {"code": "invalid_api_key", "message": "invalid api key"}
+    }
+    _CURRENT.dispatcher = dispatcher
+    with pytest.raises(RuntimeError) as exc_info:
+        await MinerURawClient().download_into(raw, src)
+    message = str(exc_info.value)
+    assert "MinerU local_tasks task create" in message
+    assert "HTTP 401" in message
+    assert "invalid api key" in message
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("put_status", "put_error_body", "needle"),
+    [
+        (410, {"error": {"code": "upload_expired", "message": "upload window expired"}}, "upload_expired"),
+        (400, {"error": {"code": "upload_size_mismatch", "message": "declared bytes differ"}}, "upload_size_mismatch"),
+        (500, None, "MinerU local_tasks file upload"),
+    ],
+    ids=["upload_expired_410", "size_mismatch_400", "put_non_2xx"],
+)
+async def test_client_local_tasks_upload_error_paths(
+    tmp_path: Path,
+    fake_httpx: type,
+    monkeypatch: pytest.MonkeyPatch,
+    put_status: int,
+    put_error_body: dict | None,
+    needle: str,
+) -> None:
+    _set_local_tasks_env(monkeypatch)
+    src = tmp_path / "demo.pdf"
+    src.write_bytes(b"PDFBYTES" * 50)
+    raw = tmp_path / "demo.mineru_raw"
+    raw.mkdir()
+
+    dispatcher = _LocalTasksDispatcher()
+    dispatcher.put_status = put_status
+    dispatcher.put_error_body = put_error_body
+    _CURRENT.dispatcher = dispatcher
+    with pytest.raises(RuntimeError) as exc_info:
+        await MinerURawClient().download_into(raw, src)
+    message = str(exc_info.value)
+    assert needle in message
+    assert f"HTTP {put_status}" in message
+    # No retry: the failed PUT is the only upload attempt.
+    assert sum(1 for method, _ in dispatcher.calls if method == "PUT") == 1
+
+
+@pytest.mark.offline
+async def test_client_local_tasks_missing_middle_json_raises(
+    tmp_path: Path, fake_httpx: type, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _set_local_tasks_env(monkeypatch)
+    src = tmp_path / "demo.pdf"
+    src.write_bytes(b"PDFBYTES" * 50)
+    raw = tmp_path / "demo.mineru_raw"
+    raw.mkdir()
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("markdown.md", "# no middle json")
+    _CURRENT.dispatcher = _LocalTasksDispatcher(zip_bytes=buf.getvalue())
+    with pytest.raises(RuntimeError, match="missing middle_json.json"):
+        await MinerURawClient().download_into(raw, src)
+
+
+@pytest.mark.offline
+async def test_client_local_tasks_unsupported_schema_version_raises(
+    tmp_path: Path, fake_httpx: type, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _set_local_tasks_env(monkeypatch)
+    src = tmp_path / "demo.pdf"
+    src.write_bytes(b"PDFBYTES" * 50)
+    raw = tmp_path / "demo.mineru_raw"
+    raw.mkdir()
+
+    middle = v1_middle_json()
+    middle["schema_version"] = "1.0"
+    _CURRENT.dispatcher = _LocalTasksDispatcher(zip_bytes=v1_result_zip(middle))
+    with pytest.raises(RuntimeError, match="schema_version"):
+        await MinerURawClient().download_into(raw, src)
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize("upload_name", ["..", "x" * 1025], ids=["dotdot", "too_long"])
+async def test_client_local_tasks_rejects_bad_file_name(
+    tmp_path: Path, fake_httpx: type, monkeypatch: pytest.MonkeyPatch, upload_name: str
+) -> None:
+    _set_local_tasks_env(monkeypatch)
+    src = tmp_path / "demo.pdf"
+    src.write_bytes(b"PDFBYTES" * 50)
+    raw = tmp_path / "demo.mineru_raw"
+    raw.mkdir()
+
+    _CURRENT.dispatcher = _LocalTasksDispatcher()
+    with pytest.raises(ValueError, match="file_name"):
+        await MinerURawClient().download_into(raw, src, upload_name=upload_name)
+
+
+@pytest.mark.offline
+async def test_client_local_tasks_empty_file_raises(
+    tmp_path: Path, fake_httpx: type, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _set_local_tasks_env(monkeypatch)
+    src = tmp_path / "demo.pdf"
+    src.write_bytes(b"")
+    raw = tmp_path / "demo.mineru_raw"
+    raw.mkdir()
+
+    _CURRENT.dispatcher = _LocalTasksDispatcher()
+    with pytest.raises(ValueError, match="empty"):
+        await MinerURawClient().download_into(raw, src)
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("env", "match"),
+    [
+        ({}, "MINERU_LOCAL_ENDPOINT"),
+        ({"MINERU_LOCAL_ENDPOINT": "http://127.0.0.1:8000/v1"}, "MINERU_LOCAL_ENDPOINT"),
+        ({"MINERU_LOCAL_ENDPOINT": "http://127.0.0.1:8000/v1/tasks"}, "MINERU_LOCAL_ENDPOINT"),
+        ({"MINERU_LOCAL_ENDPOINT": "http://127.0.0.1:8000/tasks"}, "MINERU_LOCAL_ENDPOINT"),
+        ({"MINERU_LOCAL_ENDPOINT": "http://127.0.0.1:8000/file_parse"}, "MINERU_LOCAL_ENDPOINT"),
+        ({"MINERU_LOCAL_ENDPOINT": "http://127.0.0.1:8000/health"}, "MINERU_LOCAL_ENDPOINT"),
+        ({"MINERU_LOCAL_ENDPOINT": _TASKS_ENDPOINT, "MINERU_V1_TIER": "premium"}, "MINERU_V1_TIER"),
+        ({"MINERU_LOCAL_ENDPOINT": _TASKS_ENDPOINT, "MINERU_V1_OCR_MODE": "fast"}, "MINERU_V1_OCR_MODE"),
+    ],
+    ids=["missing_endpoint", "v1_suffix", "tasks_suffix", "legacy_tasks_suffix", "file_parse_suffix", "health_suffix", "bad_tier", "bad_ocr_mode"],
+)
+def test_client_local_tasks_construction_validation(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, str], match: str
+) -> None:
+    monkeypatch.setenv("MINERU_API_MODE", "local_tasks")
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    with pytest.raises(ValueError, match=match):
+        MinerURawClient()
