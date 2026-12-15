@@ -4,6 +4,8 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from lightrag.utils import is_truncated_response
+
 
 class _FakeGeminiAPIError(Exception):
     """Stand-in for google.genai.errors.APIError."""
@@ -354,20 +356,54 @@ def test_gemini_vertexai_env_off_uses_api_key(monkeypatch, request, value):
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_gemini_streaming_structured_output_disables_cot(monkeypatch, request):
+@pytest.mark.parametrize(
+    ("finish_reason", "trailing_usage_only", "truncated"),
+    [
+        pytest.param("STOP", False, False, id="stop"),
+        # Real Gemini streams often emit finish_reason=MAX_TOKENS on the final
+        # content chunk followed by a usage-only chunk with candidates=None;
+        # the trailing chunk must update usage without clearing the marker.
+        pytest.param("MAX_TOKENS", True, True, id="max-tokens-trailing-usage"),
+    ],
+)
+async def test_gemini_streaming_structured_output_disables_cot(
+    monkeypatch, request, finish_reason, trailing_usage_only, truncated
+):
     gemini_module = _load_gemini_module(monkeypatch, request)
 
-    fake_stream_response = _make_fake_gemini_response(
+    content_chunk = _make_fake_gemini_response(
         regular_text='{"answer":"ok"}',
         thought_text="this should not be included",
+        finish_reason=finish_reason,
     )
-    fake_stream_response.usage_metadata.cached_content_token_count = 5
+    content_chunk.usage_metadata.cached_content_token_count = 5
+    stream_chunks = [content_chunk]
+    expected_total = 3
+    if trailing_usage_only:
+        usage_chunk = SimpleNamespace(
+            candidates=None,
+            prompt_feedback=SimpleNamespace(block_reason=None),
+            usage_metadata=SimpleNamespace(
+                prompt_token_count=1,
+                candidates_token_count=6,
+                total_token_count=7,
+                cached_content_token_count=5,
+            ),
+        )
+        stream_chunks.append(usage_chunk)
+        expected_total = 7
 
-    async def _single_chunk_stream(response):
-        yield response
+    stream_closed = []
+
+    async def _chunk_stream():
+        try:
+            for item in stream_chunks:
+                yield item
+        finally:
+            stream_closed.append(True)
 
     async def _fake_generate_content_stream(**kwargs):
-        return _single_chunk_stream(fake_stream_response)
+        return _chunk_stream()
 
     fake_client = SimpleNamespace(
         aio=SimpleNamespace(
@@ -390,17 +426,18 @@ async def test_gemini_streaming_structured_output_disables_cot(monkeypatch, requ
         api_key="test-key",
         token_tracker=tracker,
     )
-    chunks = []
-    async for chunk in stream:
-        chunks.append(chunk)
+    chunks = [chunk async for chunk in stream]
 
-    assert "".join(chunks) == '{"answer":"ok"}'
+    assert chunks == (['{"answer":"ok"}', ""] if truncated else ['{"answer":"ok"}'])
+    assert is_truncated_response(chunks[-1]) is truncated
+    assert not any(is_truncated_response(chunk) for chunk in chunks[:-1])
+    assert stream_closed == [True]
     # The streamed usage reaches the tracker, cached prompt tokens included.
     assert recorded == [
         {
             "prompt_tokens": 1,
-            "completion_tokens": 2,
-            "total_tokens": 3,
+            "completion_tokens": expected_total - 1,
+            "total_tokens": expected_total,
             "cached_prompt_tokens": 5,
         }
     ]
@@ -408,18 +445,51 @@ async def test_gemini_streaming_structured_output_disables_cot(monkeypatch, requ
 
 @pytest.mark.offline
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("responses", "expected_chunks", "truncated"),
+    [
+        pytest.param(
+            [
+                _make_fake_gemini_response(thought_text=r"think \ud83d"),
+                _make_fake_gemini_response(thought_text=r"\ude00 \u4f"),
+                _make_fake_gemini_response(regular_text=r"ans\u00"),
+                _make_fake_gemini_response(
+                    regular_text=r"41 \u4f", finish_reason="STOP"
+                ),
+            ],
+            [
+                "<think>",
+                "think ",
+                "😀 ",
+                r"\u4f",
+                "</think>",
+                "ans",
+                "A ",
+                r"\u4f",
+            ],
+            False,
+            id="thought-then-answer-stop",
+        ),
+        # When MAX_TOKENS cuts off a COT stream mid-thought, the pending escape
+        # tail and closing </think> tag must precede the truncation marker.
+        pytest.param(
+            [
+                _make_fake_gemini_response(
+                    thought_text=r"think \u4f", finish_reason="MAX_TOKENS"
+                ),
+            ],
+            ["<think>", "think ", r"\u4f", "</think>", ""],
+            True,
+            id="thought-only-max-tokens",
+        ),
+    ],
+)
 async def test_gemini_streaming_decodes_escapes_split_across_chunks(
-    monkeypatch, request
+    monkeypatch, request, responses, expected_chunks, truncated
 ):
     # Thoughts and answer are two texts; the thought's open escape is flushed
     # before </think>, the answer's at the end of the stream.
     gemini_module = _load_gemini_module(monkeypatch, request)
-    responses = [
-        _make_fake_gemini_response(thought_text=r"think \ud83d"),
-        _make_fake_gemini_response(thought_text=r"\ude00 \u4f"),
-        _make_fake_gemini_response(regular_text=r"ans\u00"),
-        _make_fake_gemini_response(regular_text=r"41 \u4f"),
-    ]
 
     async def _chunks():
         for response in responses:
@@ -445,16 +515,10 @@ async def test_gemini_streaming_decodes_escapes_split_across_chunks(
         api_key="test-key",
     )
 
-    assert [chunk async for chunk in stream] == [
-        "<think>",
-        "think ",
-        "😀 ",
-        r"\u4f",
-        "</think>",
-        "ans",
-        "A ",
-        r"\u4f",
-    ]
+    chunks = [chunk async for chunk in stream]
+    assert chunks == expected_chunks
+    assert is_truncated_response(chunks[-1]) is truncated
+    assert not any(is_truncated_response(chunk) for chunk in chunks[:-1])
 
 
 @pytest.mark.offline
@@ -613,7 +677,6 @@ async def test_gemini_finish_reason_sets_truncation_marker(
 ):
     """MAX_TOKENS truncation is returned for salvage but flagged uncacheable."""
     gemini_module = _load_gemini_module(monkeypatch, request)
-    from lightrag.utils import is_truncated_response
 
     fake_client = _make_nonstreaming_client(
         _make_fake_gemini_response(regular_text=raw_json, finish_reason=finish_reason)
