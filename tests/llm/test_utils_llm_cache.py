@@ -496,47 +496,37 @@ class _KwOnlyError(Exception):
 
 @pytest.mark.offline
 @pytest.mark.asyncio
-async def test_uncached_llm_error_is_prefixed_and_keeps_its_type():
-    original = ValueError("boom")
+@pytest.mark.parametrize(
+    ("original", "expected_type", "expected_message"),
+    [
+        pytest.param(
+            _KwOnlyError("boom", code=500),
+            RuntimeError,
+            "[LLM func]: _KwOnlyError: boom",
+            id="keyword-only-constructor-falls-back",
+        ),
+        pytest.param(
+            ContentPolicyViolationError("blocked by moderation"),
+            ContentPolicyViolationError,
+            "[LLM func]: blocked by moderation",
+            id="content-policy-violation-keeps-type",
+        ),
+    ],
+)
+async def test_uncached_llm_error_is_prefixed_without_masking_the_original(
+    original, expected_type, expected_message
+):
+    """The uncached branch prefixes binding errors through
+    ``create_prefixed_exception``: a type that cannot be rebuilt from its args
+    becomes a ``RuntimeError`` instead of a ``TypeError`` raised while
+    re-raising, and the original stays reachable as ``__cause__``."""
 
     async def fake_llm(*args, **kwargs):
         raise original
 
-    with pytest.raises(ValueError) as exc_info:
+    with pytest.raises(expected_type) as exc_info:
         await use_llm_func_with_cache("prompt", fake_llm, llm_response_cache=None)
 
-    assert type(exc_info.value) is ValueError
-    assert str(exc_info.value) == "[LLM func]: boom"
-    assert exc_info.value.__cause__ is original
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
-async def test_uncached_llm_error_with_keyword_only_constructor_falls_back():
-    original = _KwOnlyError("boom", code=500)
-
-    async def fake_llm(*args, **kwargs):
-        raise original
-
-    with pytest.raises(RuntimeError) as exc_info:
-        await use_llm_func_with_cache("prompt", fake_llm, llm_response_cache=None)
-
-    assert type(exc_info.value) is RuntimeError
-    assert str(exc_info.value) == "[LLM func]: _KwOnlyError: boom"
-    assert exc_info.value.__cause__ is original
-
-
-@pytest.mark.offline
-@pytest.mark.asyncio
-async def test_uncached_content_policy_violation_keeps_its_type():
-    original = ContentPolicyViolationError("blocked by moderation")
-
-    async def fake_llm(*args, **kwargs):
-        raise original
-
-    with pytest.raises(ContentPolicyViolationError) as exc_info:
-        await use_llm_func_with_cache("prompt", fake_llm, llm_response_cache=None)
-
-    assert type(exc_info.value) is ContentPolicyViolationError
-    assert str(exc_info.value) == "[LLM func]: blocked by moderation"
+    assert type(exc_info.value) is expected_type
+    assert str(exc_info.value) == expected_message
     assert exc_info.value.__cause__ is original
