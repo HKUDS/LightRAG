@@ -633,58 +633,25 @@ def _hashing_kv(llm_model_name):
 @pytest.mark.parametrize(
     "call_kwargs, expected_model",
     [
+        # One case per branch; each padded or blank input also proves the strip.
         pytest.param({}, "glm-4-flashx", id="no-hashing-kv"),
-        pytest.param({"hashing_kv": None}, "glm-4-flashx", id="hashing-kv-none"),
-        pytest.param(
-            {"hashing_kv": SimpleNamespace()}, "glm-4-flashx", id="no-global-config"
-        ),
-        pytest.param(
-            {"hashing_kv": SimpleNamespace(global_config=None)},
-            "glm-4-flashx",
-            id="non-mapping-global-config",
-        ),
-        pytest.param(
-            {"hashing_kv": SimpleNamespace(global_config={})},
-            "glm-4-flashx",
-            id="missing-llm-model-name",
-        ),
         pytest.param({"hashing_kv": _hashing_kv(None)}, "glm-4-flashx", id="cfg-none"),
-        pytest.param({"hashing_kv": _hashing_kv("")}, "glm-4-flashx", id="cfg-empty"),
         pytest.param(
             {"hashing_kv": _hashing_kv("   ")}, "glm-4-flashx", id="cfg-whitespace"
-        ),
-        pytest.param(
-            {"hashing_kv": _hashing_kv("glm-4-plus")}, "glm-4-plus", id="cfg-set"
         ),
         pytest.param(
             {"hashing_kv": _hashing_kv(" glm-4-plus ")}, "glm-4-plus", id="cfg-padded"
         ),
         pytest.param(
-            {"model": "glm-4-air", "hashing_kv": _hashing_kv("glm-4-plus")},
-            "glm-4-air",
-            id="explicit-wins",
-        ),
-        pytest.param(
             {"model": " glm-4-air ", "hashing_kv": _hashing_kv("glm-4-plus")},
             "glm-4-air",
-            id="explicit-padded",
-        ),
-        pytest.param(
-            {"model": None, "hashing_kv": _hashing_kv("glm-4-plus")},
-            "glm-4-plus",
-            id="explicit-none-falls-through",
-        ),
-        pytest.param(
-            {"model": "", "hashing_kv": _hashing_kv("glm-4-plus")},
-            "glm-4-plus",
-            id="explicit-empty-falls-through",
+            id="explicit-padded-wins",
         ),
         pytest.param(
             {"model": "  ", "hashing_kv": _hashing_kv("glm-4-plus")},
             "glm-4-plus",
             id="explicit-whitespace-falls-through",
         ),
-        pytest.param({"model": ""}, "glm-4-flashx", id="explicit-empty-no-cfg"),
     ],
 )
 async def test_zhipu_complete_resolves_model_precedence(

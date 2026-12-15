@@ -492,6 +492,12 @@ async def zhipu_complete(
 ):
     """Zhipu completion wrapper with LightRAG structured-output shims.
 
+    Model selection: an explicit non-blank ``model`` kwarg wins, then
+    ``hashing_kv.global_config["llm_model_name"]``, then
+    ``ZHIPU_DEFAULT_MODEL``. Under ``LightRAG`` the second always exists, so
+    set ``llm_model_name`` to a Zhipu model ID: its default ``"gpt-4o-mini"``
+    is sent to Zhipu as is and rejected there.
+
     Structured output note:
     - This adapter accepts OpenAI-style ``response_format`` and forwards it to
       Zhipu's compatible chat-completions API.
