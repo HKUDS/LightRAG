@@ -6794,10 +6794,8 @@ async def use_llm_func_with_cache(
             safe_user_prompt, system_prompt=safe_system_prompt, **kwargs
         )
     except Exception as e:
-        # Add [LLM func] prefix to error message
-        error_msg = f"[LLM func] {str(e)}"
-        # Re-raise with the same exception type but modified message
-        raise type(e)(error_msg) from e
+        prefixed_exception = create_prefixed_exception(e, "[LLM func]")
+        raise prefixed_exception from e
 
     # Generate timestamp for non-cached LLM call
     current_timestamp = int(time.time())
