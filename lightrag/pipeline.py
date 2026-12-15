@@ -6946,10 +6946,10 @@ class _PipelineMixin:
 
         # Resolve which modalities the user opted into for this document.
         if process_options is None:
-            try:
-                content_data = await self.full_docs.get_by_id(doc_id) or {}
-            except Exception:
-                content_data = {}
+            # A failed read must fail the document, never fall back to "no
+            # options": that skipped analysis and let the process stage
+            # index the document without its images, tables and equations.
+            content_data = await self.full_docs.get_by_id(doc_id) or {}
             options_str = (
                 content_data.get("process_options")
                 if isinstance(content_data, dict)
