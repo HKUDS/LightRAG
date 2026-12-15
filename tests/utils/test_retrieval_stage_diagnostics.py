@@ -46,6 +46,7 @@ async def _run(
     diagnostics,
     *,
     n=6,
+    top_k=40,
     chunk_top_k=3,
     token_limit=10_000,
     scores=None,
@@ -59,7 +60,7 @@ async def _run(
         query="q",
         unique_chunks=_chunks(n),
         query_param=QueryParam(
-            enable_rerank=scores is not None, chunk_top_k=chunk_top_k
+            enable_rerank=scores is not None, top_k=top_k, chunk_top_k=chunk_top_k
         ),
         global_config=config,
         chunk_token_limit=token_limit,
@@ -85,6 +86,16 @@ CASES = {
             "after_token_truncation": TOP3,
         },
     ),
+    # QueryParam: chunk_top_k=None "defaults to top_k value", so the same cut.
+    "none_is_top_k_without_reranker": (
+        {"top_k": 3, "chunk_top_k": None},
+        {
+            "merged": ALL,
+            "after_rerank": ALL,
+            "after_top_k": TOP3,
+            "after_token_truncation": TOP3,
+        },
+    ),
     # Ran and kept nothing: an empty list, not a missing key.
     "token_budget_cut": (
         {"token_limit": 1},
@@ -99,6 +110,17 @@ CASES = {
     # after_rerank_top_n, and after_rerank (score filter) loses nothing more.
     "top_k_cut_inside_reranker": (
         {"scores": HIGH},
+        {
+            "merged": ALL,
+            "after_rerank_top_n": RERANKED_TOP3,
+            "after_rerank": RERANKED_TOP3,
+            "after_top_k": RERANKED_TOP3,
+            "after_token_truncation": RERANKED_TOP3,
+        },
+    ),
+    # chunk_top_k=None asks the reranker for top_k, not every merged chunk.
+    "none_is_top_k_inside_reranker": (
+        {"top_k": 3, "chunk_top_k": None, "scores": HIGH},
         {
             "merged": ALL,
             "after_rerank_top_n": RERANKED_TOP3,
