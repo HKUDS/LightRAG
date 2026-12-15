@@ -116,12 +116,18 @@ def _validate_envelope(middle: dict) -> None:
 def _render_block(block: dict, page_idx: int) -> dict | None:
     btype = block.get("type")
     if btype == "doc_title":
-        item = {"type": "text", "text": _render_spans(block.get("content") or []),
-                "text_level": 1}
+        item = {
+            "type": "text",
+            "text": _render_spans(block.get("content") or []),
+            "text_level": 1,
+        }
         _add_anchor(item, block)
     elif btype == "paragraph_title":
-        item = {"type": "text", "text": _render_spans(block.get("content") or []),
-                "text_level": block["level"]}
+        item = {
+            "type": "text",
+            "text": _render_spans(block.get("content") or []),
+            "text_level": block["level"],
+        }
         _add_anchor(item, block)
     elif btype == "text":
         item = {"type": "text", "text": _render_spans(block.get("content") or [])}
@@ -129,8 +135,10 @@ def _render_block(block: dict, page_idx: int) -> dict | None:
     elif btype in _AUX_TYPES:
         item = {"type": btype, "text": _render_spans(block.get("content") or [])}
     elif btype == "page_footnote":
-        item = {"type": "page_footnote",
-                "text": _render_spans(block.get("content") or [])}
+        item = {
+            "type": "page_footnote",
+            "text": _render_spans(block.get("content") or []),
+        }
         _add_anchor(item, block)
     elif btype == "equation":
         item = _render_equation(block)
@@ -145,7 +153,8 @@ def _render_block(block: dict, page_idx: int) -> dict | None:
     else:
         logger.warning(
             "[content_list_v1] skipping unknown block type %r (page_idx=%s)",
-            btype, page_idx,
+            btype,
+            page_idx,
         )
         return None
     return _finalize(item, block, page_idx)
@@ -218,21 +227,31 @@ def _render_visual(block: dict) -> dict:
     img_path = _resolve_image(body)
     embedded = _render_embedded(body.get("content") or "")
     if btype == "image":
-        item = {"type": "image", "img_path": img_path,
-                "image_caption": _annotation_texts(captions),
-                "image_footnote": _annotation_texts(footnotes)}
+        item = {
+            "type": "image",
+            "img_path": img_path,
+            "image_caption": _annotation_texts(captions),
+            "image_footnote": _annotation_texts(footnotes),
+        }
         if embedded:
             item["content"] = embedded
     elif btype == "table":
-        item = {"type": "table", "img_path": img_path,
-                "table_caption": _annotation_texts(captions),
-                "table_footnote": _annotation_texts(footnotes)}
+        item = {
+            "type": "table",
+            "img_path": img_path,
+            "table_caption": _annotation_texts(captions),
+            "table_footnote": _annotation_texts(footnotes),
+        }
         if embedded:
             item["table_body"] = embedded
     else:  # chart: content is always present, even when empty
-        item = {"type": "chart", "img_path": img_path, "content": embedded,
-                "chart_caption": _annotation_texts(captions),
-                "chart_footnote": _annotation_texts(footnotes)}
+        item = {
+            "type": "chart",
+            "img_path": img_path,
+            "content": embedded,
+            "chart_caption": _annotation_texts(captions),
+            "chart_footnote": _annotation_texts(footnotes),
+        }
     if block.get("sub_type"):
         item["sub_type"] = block["sub_type"]
     return item
@@ -260,7 +279,8 @@ def _render_list(block: dict) -> dict:
         "sub_type": str(block.get("sub_type") or "text"),
         "list_items": [
             _render_spans(leaf.get("content") or [])
-            for leaf in leaves if leaf.get("content")
+            for leaf in leaves
+            if leaf.get("content")
         ],
     }
 
@@ -305,15 +325,18 @@ def _render_ref_group(blocks: list[dict], page_idx: int) -> dict:
             "sub_type": "ref_text",
             "list_items": [
                 _render_spans(b.get("content") or [])
-                for b in blocks if b.get("content")
+                for b in blocks
+                if b.get("content")
             ],
         }
         bboxes = [b["bbox"] for b in blocks if b.get("bbox") is not None]
         carrier: dict = {}
         if bboxes:
             carrier["bbox"] = [
-                min(b[0] for b in bboxes), min(b[1] for b in bboxes),
-                max(b[2] for b in bboxes), max(b[3] for b in bboxes),
+                min(b[0] for b in bboxes),
+                min(b[1] for b in bboxes),
+                max(b[2] for b in bboxes),
+                max(b[3] for b in bboxes),
             ]
         return _finalize(item, carrier, page_idx)
     except (KeyError, AttributeError, TypeError) as exc:
@@ -325,9 +348,7 @@ def _render_ref_group(blocks: list[dict], page_idx: int) -> dict:
 def _render_embedded(content: str) -> str:
     if not content:
         return ""
-    replaced = _EQ_RE.sub(
-        lambda m: " $" + html.unescape(m.group(1)) + "$ ", content
-    )
+    replaced = _EQ_RE.sub(lambda m: " $" + html.unescape(m.group(1)) + "$ ", content)
     return replaced.strip()
 
 
@@ -366,7 +387,7 @@ def _apply_styles(content: str, styles: list[str]) -> str:
     if not core:
         return content
     lead = content[: len(content) - len(content.lstrip())]
-    trail = content[len(content.rstrip()):]
+    trail = content[len(content.rstrip()) :]
     wrapper = _SIMPLE_WRAPPERS.get(frozenset(styles))
     if wrapper is not None:
         return f"{lead}{wrapper}{core}{wrapper}{trail}"
@@ -406,8 +427,10 @@ def _render_hyperlink(span: dict) -> str:
     if not url or url == ".":
         return label
     safe_url = (
-        url.replace("\\", "%5C").replace(" ", "%20")
-        .replace("(", "%28").replace(")", "%29")
+        url.replace("\\", "%5C")
+        .replace(" ", "%20")
+        .replace("(", "%28")
+        .replace(")", "%29")
     )
     safe_label = _UNESCAPED_BRACKET_RE.sub(r"\\\1", label)
     return f"[{safe_label}]({safe_url})"
@@ -428,7 +451,7 @@ def _index_label_spans(spans: list[dict]) -> list[dict]:
     plain = "".join(_span_plain_text(s) for s in spans)
     if "\t" in plain:
         cut = plain.rfind("\t")
-        tail = plain[cut + 1:].strip()
+        tail = plain[cut + 1 :].strip()
         if tail and len(tail) <= 12 and _PAGE_TOKEN_RE.fullmatch(tail):
             spans = _cut_spans(spans, cut)
     return _tabs_to_spaces(spans)
@@ -444,7 +467,9 @@ def _cut_spans(spans: list[dict], limit: int) -> list[dict]:
             out.append(span)
             limit -= len(text)
         elif span.get("type") == "hyperlink":
-            out.append({**span, "content": _cut_spans(span.get("content") or [], limit)})
+            out.append(
+                {**span, "content": _cut_spans(span.get("content") or [], limit)}
+            )
             limit = 0
         else:
             out.append({**span, "content": (span.get("content") or "")[:limit]})

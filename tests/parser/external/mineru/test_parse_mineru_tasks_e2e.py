@@ -186,9 +186,7 @@ def test_local_tasks_full_chain_emits_sidecar(
             assert equation_item["content"] == "E = mc^2"
 
             anchors = {
-                p.get("anchor")
-                for row in rows
-                for p in row.get("positions") or []
+                p.get("anchor") for row in rows for p in row.get("positions") or []
             }
             assert "1" in anchors and "2" in anchors
 

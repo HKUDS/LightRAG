@@ -147,9 +147,7 @@ def test_parse_engine_params_multi_segment_v1_family(monkeypatch, mode):
 
 
 @pytest.mark.parametrize("mode", ["local_v1", "local_tasks"])
-@pytest.mark.parametrize(
-    "value", ["all", "r1", "1-r1", "r3-r1", "8", "1-5", "r2-r5"]
-)
+@pytest.mark.parametrize("value", ["all", "r1", "1-r1", "r3-r1", "8", "1-5", "r2-r5"])
 def test_parse_engine_params_v1_family_segment_forms_accepted(monkeypatch, mode, value):
     monkeypatch.setenv("MINERU_API_MODE", mode)
     parsed, errors = parse_engine_params(
@@ -159,9 +157,7 @@ def test_parse_engine_params_v1_family_segment_forms_accepted(monkeypatch, mode,
 
 
 @pytest.mark.parametrize("mode", ["local_v1", "local_tasks"])
-@pytest.mark.parametrize(
-    "value", ["1-", "01", "5-1", "0", "r0", "-5", "r1-3"]
-)
+@pytest.mark.parametrize("value", ["1-", "01", "5-1", "0", "r0", "-5", "r1-3"])
 def test_parse_engine_params_v1_family_bad_segments_rejected(monkeypatch, mode, value):
     monkeypatch.setenv("MINERU_API_MODE", mode)
     parsed, errors = parse_engine_params(

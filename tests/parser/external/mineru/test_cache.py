@@ -470,7 +470,14 @@ def test_v1_bundle_valid_round_trip(
         ("MINERU_ENABLE_TABLE", "false", True),
         ("MINERU_ENABLE_FORMULA", "false", True),
     ],
-    ids=["tier", "ocr_mode", "page_ranges", "language", "enable_table", "enable_formula"],
+    ids=[
+        "tier",
+        "ocr_mode",
+        "page_ranges",
+        "language",
+        "enable_table",
+        "enable_formula",
+    ],
 )
 def test_v1_signature_partition_membership(
     v1_bundle: tuple[Path, Manifest],
@@ -568,9 +575,14 @@ def test_legacy_signature_byte_continuity(mode: str) -> None:
             "v1_ocr_mode": "txt",
             "page_ranges": "2-4,7",
         }
-    expected = "sha256:" + hashlib.sha256(
-        json.dumps(old_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
+    expected = (
+        "sha256:"
+        + hashlib.sha256(
+            json.dumps(old_payload, sort_keys=True, separators=(",", ":")).encode(
+                "utf-8"
+            )
+        ).hexdigest()
+    )
     assert mineru_options_signature(api_mode=mode, **options) == expected
 
 
@@ -631,7 +643,14 @@ def test_tasks_bundle_valid_round_trip(
         ("MINERU_ENABLE_TABLE", "false", True),
         ("MINERU_ENABLE_FORMULA", "false", True),
     ],
-    ids=["tier", "ocr_mode", "page_ranges", "language", "enable_table", "enable_formula"],
+    ids=[
+        "tier",
+        "ocr_mode",
+        "page_ranges",
+        "language",
+        "enable_table",
+        "enable_formula",
+    ],
 )
 def test_tasks_signature_partition_membership(
     tasks_bundle: tuple[Path, Manifest],

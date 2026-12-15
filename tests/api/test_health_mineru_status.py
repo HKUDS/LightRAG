@@ -43,7 +43,11 @@ def test_v1_family_defaults(monkeypatch, mode):
     monkeypatch.setenv("MINERU_LOCAL_ENDPOINT", "http://mineru.test:8000")
     monkeypatch.delenv("MINERU_PAGE_RANGES", raising=False)
     status = _server._build_mineru_status()
-    assert status["options"] == {"v1_tier": "", "v1_ocr_mode": "auto", "page_ranges": ""}
+    assert status["options"] == {
+        "v1_tier": "",
+        "v1_ocr_mode": "auto",
+        "page_ranges": "",
+    }
 
 
 def test_official_projection_unchanged(monkeypatch):

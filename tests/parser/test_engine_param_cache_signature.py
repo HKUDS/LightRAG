@@ -110,9 +110,12 @@ def test_mineru_local_v1_signature_payload_fields():
         "v1_ocr_mode": "txt",
         "page_ranges": "1-5,8",
     }
-    expected = "sha256:" + hashlib.sha256(
-        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
+    expected = (
+        "sha256:"
+        + hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+    )
     # Passing legacy-only options must not change the V1 hash (excluded).
     assert (
         mineru_options_signature(
@@ -159,9 +162,12 @@ def test_mineru_local_tasks_signature_payload_fields():
         "v1_ocr_mode": "txt",
         "page_ranges": "1-5,8",
     }
-    expected = "sha256:" + hashlib.sha256(
-        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
+    expected = (
+        "sha256:"
+        + hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+    )
     # Passing legacy-only options must not change the tasks hash (excluded).
     assert (
         mineru_options_signature(

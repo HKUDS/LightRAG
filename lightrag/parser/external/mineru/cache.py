@@ -334,8 +334,7 @@ def mineru_options_signature(
             "signature_version": 1,
             "api_mode": "local_v1",
             "v1_tier": str(v1_tier or "").strip(),
-            "v1_ocr_mode": str(v1_ocr_mode or "").strip()
-            or DEFAULT_MINERU_V1_OCR_MODE,
+            "v1_ocr_mode": str(v1_ocr_mode or "").strip() or DEFAULT_MINERU_V1_OCR_MODE,
             "page_ranges": str(page_ranges or "").strip(),
         }
     elif mode == "local_tasks":
@@ -346,8 +345,7 @@ def mineru_options_signature(
             "signature_version": 1,
             "api_mode": "local_tasks",
             "v1_tier": str(v1_tier or "").strip(),
-            "v1_ocr_mode": str(v1_ocr_mode or "").strip()
-            or DEFAULT_MINERU_V1_OCR_MODE,
+            "v1_ocr_mode": str(v1_ocr_mode or "").strip() or DEFAULT_MINERU_V1_OCR_MODE,
             "page_ranges": str(page_ranges or "").strip(),
         }
     else:

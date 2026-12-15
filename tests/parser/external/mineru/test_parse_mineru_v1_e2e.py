@@ -164,9 +164,7 @@ def test_local_v1_full_chain_emits_sidecar(
 
             # 1-based page anchors (middle page_idx 0/1 -> "1"/"2").
             anchors = {
-                p.get("anchor")
-                for row in rows
-                for p in row.get("positions") or []
+                p.get("anchor") for row in rows for p in row.get("positions") or []
             }
             assert "1" in anchors and "2" in anchors
 

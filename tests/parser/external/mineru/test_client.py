@@ -1339,9 +1339,7 @@ class _LocalV1Dispatcher(_Dispatcher):
         if self.job_error is not None:
             file_entry["error"] = self.job_error
         return _FakeResponse(
-            text=json.dumps(
-                {"job_id": "job-1", "status": state, "files": [file_entry]}
-            )
+            text=json.dumps({"job_id": "job-1", "status": state, "files": [file_entry]})
         )
 
     def post(self, url: str, **kwargs: Any) -> _FakeResponse:
@@ -1406,7 +1404,9 @@ class _LocalV1Dispatcher(_Dispatcher):
         raise AssertionError(f"unexpected GET {url}")
 
 
-def _set_local_v1_env(monkeypatch: pytest.MonkeyPatch, *, token: str | None = "token-v1"):
+def _set_local_v1_env(
+    monkeypatch: pytest.MonkeyPatch, *, token: str | None = "token-v1"
+):
     monkeypatch.setenv("MINERU_API_MODE", "local_v1")
     monkeypatch.setenv("MINERU_LOCAL_ENDPOINT", _V1_ENDPOINT)
     monkeypatch.setenv("MINERU_POLL_INTERVAL_SECONDS", "0")
@@ -1547,9 +1547,7 @@ async def test_client_local_v1_cross_origin_upload_url_strips_token(
     raw = tmp_path / "demo.mineru_raw"
     raw.mkdir()
 
-    dispatcher = _LocalV1Dispatcher(
-        upload_url="https://cdn.example.com/presigned/up-1"
-    )
+    dispatcher = _LocalV1Dispatcher(upload_url="https://cdn.example.com/presigned/up-1")
     _CURRENT.dispatcher = dispatcher
     await MinerURawClient().download_into(raw, src)
 
@@ -1667,7 +1665,11 @@ async def test_client_local_v1_unauthorized_surfaces_detail(
     ("attr", "value", "needle"),
     [
         ("put_status", 500, "MinerU local_v1 file upload"),
-        ("complete_status", "pending", "upload complete did not return a completed file"),
+        (
+            "complete_status",
+            "pending",
+            "upload complete did not return a completed file",
+        ),
     ],
     ids=["put_non_2xx", "complete_not_completed"],
 )
@@ -1732,7 +1734,10 @@ async def test_client_local_v1_unsupported_schema_version_raises(
     ("env", "match"),
     [
         ({}, "MINERU_LOCAL_ENDPOINT"),
-        ({"MINERU_LOCAL_ENDPOINT": "http://127.0.0.1:8000/v1"}, "MINERU_LOCAL_ENDPOINT"),
+        (
+            {"MINERU_LOCAL_ENDPOINT": "http://127.0.0.1:8000/v1"},
+            "MINERU_LOCAL_ENDPOINT",
+        ),
         (
             {"MINERU_LOCAL_ENDPOINT": "http://127.0.0.1:8000/v1/uploads"},
             "MINERU_LOCAL_ENDPOINT",
@@ -2103,16 +2108,71 @@ async def test_client_local_tasks_anonymous_sends_no_authorization(
 
 @pytest.mark.offline
 @pytest.mark.parametrize(
-    ("poll_states", "result_url_enabled", "file_error", "task_error", "max_polls", "exc", "needle"),
+    (
+        "poll_states",
+        "result_url_enabled",
+        "file_error",
+        "task_error",
+        "max_polls",
+        "exc",
+        "needle",
+    ),
     [
-        (["failed"], True, {"code": "parse_failed", "message": "bad pdf"}, None, "5", RuntimeError, "parse_failed: bad pdf"),
-        (["canceled"], True, {"code": "canceled", "message": "cancelled by user"}, None, "5", RuntimeError, "canceled: cancelled by user"),
-        (["failed"], True, None, {"code": "internal_error", "message": "server fault"}, "5", RuntimeError, "internal_error: server fault"),
-        (["partial"], False, {"code": "parse_failed", "message": "no result produced"}, None, "5", RuntimeError, "no result produced"),
-        (["completed"], False, None, None, "5", RuntimeError, "completed without a result_url"),
+        (
+            ["failed"],
+            True,
+            {"code": "parse_failed", "message": "bad pdf"},
+            None,
+            "5",
+            RuntimeError,
+            "parse_failed: bad pdf",
+        ),
+        (
+            ["canceled"],
+            True,
+            {"code": "canceled", "message": "cancelled by user"},
+            None,
+            "5",
+            RuntimeError,
+            "canceled: cancelled by user",
+        ),
+        (
+            ["failed"],
+            True,
+            None,
+            {"code": "internal_error", "message": "server fault"},
+            "5",
+            RuntimeError,
+            "internal_error: server fault",
+        ),
+        (
+            ["partial"],
+            False,
+            {"code": "parse_failed", "message": "no result produced"},
+            None,
+            "5",
+            RuntimeError,
+            "no result produced",
+        ),
+        (
+            ["completed"],
+            False,
+            None,
+            None,
+            "5",
+            RuntimeError,
+            "completed without a result_url",
+        ),
         (["running"], True, None, None, "2", TimeoutError, "polling timeout"),
     ],
-    ids=["failed", "canceled", "failed_top_level_error", "partial_no_result", "completed_missing_result_url", "timeout"],
+    ids=[
+        "failed",
+        "canceled",
+        "failed_top_level_error",
+        "partial_no_result",
+        "completed_missing_result_url",
+        "timeout",
+    ],
 )
 async def test_client_local_tasks_poll_error_paths(
     tmp_path: Path,
@@ -2212,8 +2272,21 @@ async def test_client_local_tasks_unauthorized_surfaces_detail(
 @pytest.mark.parametrize(
     ("put_status", "put_error_body", "needle"),
     [
-        (410, {"error": {"code": "upload_expired", "message": "upload window expired"}}, "upload_expired"),
-        (400, {"error": {"code": "upload_size_mismatch", "message": "declared bytes differ"}}, "upload_size_mismatch"),
+        (
+            410,
+            {"error": {"code": "upload_expired", "message": "upload window expired"}},
+            "upload_expired",
+        ),
+        (
+            400,
+            {
+                "error": {
+                    "code": "upload_size_mismatch",
+                    "message": "declared bytes differ",
+                }
+            },
+            "upload_size_mismatch",
+        ),
         (500, None, "MinerU local_tasks file upload"),
     ],
     ids=["upload_expired_410", "size_mismatch_400", "put_non_2xx"],
@@ -2316,15 +2389,45 @@ async def test_client_local_tasks_empty_file_raises(
     ("env", "match"),
     [
         ({}, "MINERU_LOCAL_ENDPOINT"),
-        ({"MINERU_LOCAL_ENDPOINT": "http://127.0.0.1:8000/v1"}, "MINERU_LOCAL_ENDPOINT"),
-        ({"MINERU_LOCAL_ENDPOINT": "http://127.0.0.1:8000/v1/tasks"}, "MINERU_LOCAL_ENDPOINT"),
-        ({"MINERU_LOCAL_ENDPOINT": "http://127.0.0.1:8000/tasks"}, "MINERU_LOCAL_ENDPOINT"),
-        ({"MINERU_LOCAL_ENDPOINT": "http://127.0.0.1:8000/file_parse"}, "MINERU_LOCAL_ENDPOINT"),
-        ({"MINERU_LOCAL_ENDPOINT": "http://127.0.0.1:8000/health"}, "MINERU_LOCAL_ENDPOINT"),
-        ({"MINERU_LOCAL_ENDPOINT": _TASKS_ENDPOINT, "MINERU_V1_TIER": "premium"}, "MINERU_V1_TIER"),
-        ({"MINERU_LOCAL_ENDPOINT": _TASKS_ENDPOINT, "MINERU_V1_OCR_MODE": "fast"}, "MINERU_V1_OCR_MODE"),
+        (
+            {"MINERU_LOCAL_ENDPOINT": "http://127.0.0.1:8000/v1"},
+            "MINERU_LOCAL_ENDPOINT",
+        ),
+        (
+            {"MINERU_LOCAL_ENDPOINT": "http://127.0.0.1:8000/v1/tasks"},
+            "MINERU_LOCAL_ENDPOINT",
+        ),
+        (
+            {"MINERU_LOCAL_ENDPOINT": "http://127.0.0.1:8000/tasks"},
+            "MINERU_LOCAL_ENDPOINT",
+        ),
+        (
+            {"MINERU_LOCAL_ENDPOINT": "http://127.0.0.1:8000/file_parse"},
+            "MINERU_LOCAL_ENDPOINT",
+        ),
+        (
+            {"MINERU_LOCAL_ENDPOINT": "http://127.0.0.1:8000/health"},
+            "MINERU_LOCAL_ENDPOINT",
+        ),
+        (
+            {"MINERU_LOCAL_ENDPOINT": _TASKS_ENDPOINT, "MINERU_V1_TIER": "premium"},
+            "MINERU_V1_TIER",
+        ),
+        (
+            {"MINERU_LOCAL_ENDPOINT": _TASKS_ENDPOINT, "MINERU_V1_OCR_MODE": "fast"},
+            "MINERU_V1_OCR_MODE",
+        ),
     ],
-    ids=["missing_endpoint", "v1_suffix", "tasks_suffix", "legacy_tasks_suffix", "file_parse_suffix", "health_suffix", "bad_tier", "bad_ocr_mode"],
+    ids=[
+        "missing_endpoint",
+        "v1_suffix",
+        "tasks_suffix",
+        "legacy_tasks_suffix",
+        "file_parse_suffix",
+        "health_suffix",
+        "bad_tier",
+        "bad_ocr_mode",
+    ],
 )
 def test_client_local_tasks_construction_validation(
     monkeypatch: pytest.MonkeyPatch, env: dict[str, str], match: str

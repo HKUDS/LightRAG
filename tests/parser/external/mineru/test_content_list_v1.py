@@ -221,17 +221,13 @@ def test_text_block_anchor_and_bbox_absent() -> None:
 
 def test_text_empty_anchor_omitted() -> None:
     block = {"type": "text", "content": [_text("body")], "anchor": ""}
-    assert _render_block(block) == [
-        {"type": "text", "text": "body", "page_idx": 0}
-    ]
+    assert _render_block(block) == [{"type": "text", "text": "body", "page_idx": 0}]
 
 
 @pytest.mark.parametrize("btype", ["header", "footer", "page_number", "aside_text"])
 def test_aux_text_types(btype: str) -> None:
     block = {"type": btype, "content": [_text("aux text")]}
-    assert _render_block(block) == [
-        {"type": btype, "text": "aux text", "page_idx": 0}
-    ]
+    assert _render_block(block) == [{"type": btype, "text": "aux text", "page_idx": 0}]
 
 
 def test_page_footnote() -> None:
@@ -486,7 +482,9 @@ def test_code(block: dict, expected: dict) -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(("sub_type", "expected_sub_type"), [(None, "text"), ("ordered", "ordered")])
+@pytest.mark.parametrize(
+    ("sub_type", "expected_sub_type"), [(None, "text"), ("ordered", "ordered")]
+)
 def test_list_flatten_depth_first_no_bullets(sub_type, expected_sub_type: str) -> None:
     block = {
         "type": "list",
@@ -529,7 +527,10 @@ def test_index_depth_anchor_and_page_tail() -> None:
             },
             {"type": "text", "content": [_text("")]},  # empty label skipped
             {"type": "text", "content": [_text("Appendix\tiv")]},  # roman tail
-            {"type": "text", "content": [_text("Glossary\txyzword")]},  # not a page token
+            {
+                "type": "text",
+                "content": [_text("Glossary\txyzword")],
+            },  # not a page token
         ],
     }
     assert _render_block(block) == [
@@ -556,10 +557,22 @@ def test_ref_text_consecutive_grouping_and_envelope() -> None:
     # Exact binary fractions (k/8) so int(v*1000) is unambiguous; the envelope
     # is (min x0, min y0, max x1, max y1) over members, then truncated.
     blocks = [
-        {"type": "ref_text", "content": [_text("Ref A")], "bbox": [0.125, 0.25, 0.5, 0.625]},
-        {"type": "ref_text", "content": [_text("Ref B")], "bbox": [0.25, 0.125, 0.75, 0.5]},
+        {
+            "type": "ref_text",
+            "content": [_text("Ref A")],
+            "bbox": [0.125, 0.25, 0.5, 0.625],
+        },
+        {
+            "type": "ref_text",
+            "content": [_text("Ref B")],
+            "bbox": [0.25, 0.125, 0.75, 0.5],
+        },
         {"type": "text", "content": [_text("separator")]},
-        {"type": "ref_text", "content": [_text("Ref C")], "bbox": [0.375, 0.125, 0.875, 0.25]},
+        {
+            "type": "ref_text",
+            "content": [_text("Ref C")],
+            "bbox": [0.375, 0.125, 0.875, 0.25],
+        },
     ]
     assert render_content_list_v1(_envelope([_page(0, blocks)])) == [
         {
@@ -679,16 +692,42 @@ def test_embedded_html(body: str, expected: str) -> None:
             "<s><u>x</u></s>",
             id="underline_strike_html_order",
         ),
-        pytest.param(_text("x", ["italic", "emphasis"]), "<em>x</em>", id="italic_emphasis_single_em"),
-        pytest.param(_text(" x ", ["bold"]), " **x** ", id="whitespace_outside_wrapper"),
+        pytest.param(
+            _text("x", ["italic", "emphasis"]),
+            "<em>x</em>",
+            id="italic_emphasis_single_em",
+        ),
+        pytest.param(
+            _text(" x ", ["bold"]), " **x** ", id="whitespace_outside_wrapper"
+        ),
         pytest.param(_text("x"), "x", id="no_styles"),
         pytest.param(_text("a*b_c`d~e$f"), r"a\*b\_c\`d\~e\$f", id="specials_escaped"),
-        pytest.param({"type": "equation_inline", "content": "x^2"}, "$x^2$", id="equation_inline"),
-        pytest.param({"type": "code_inline", "content": "a`b"}, "``a`b``", id="code_single_backtick"),
-        pytest.param({"type": "code_inline", "content": "`x`"}, "`` `x` ``", id="code_starts_backtick_pad"),
-        pytest.param({"type": "code_inline", "content": "a\nb"}, "`a b`", id="code_newline_to_space"),
-        pytest.param({"type": "code_inline", "content": " x "}, "`  x  `", id="code_space_pad"),
-        pytest.param({"type": "code_inline", "content": "a``b"}, "```a``b```", id="code_double_backtick_fence"),
+        pytest.param(
+            {"type": "equation_inline", "content": "x^2"}, "$x^2$", id="equation_inline"
+        ),
+        pytest.param(
+            {"type": "code_inline", "content": "a`b"},
+            "``a`b``",
+            id="code_single_backtick",
+        ),
+        pytest.param(
+            {"type": "code_inline", "content": "`x`"},
+            "`` `x` ``",
+            id="code_starts_backtick_pad",
+        ),
+        pytest.param(
+            {"type": "code_inline", "content": "a\nb"},
+            "`a b`",
+            id="code_newline_to_space",
+        ),
+        pytest.param(
+            {"type": "code_inline", "content": " x "}, "`  x  `", id="code_space_pad"
+        ),
+        pytest.param(
+            {"type": "code_inline", "content": "a``b"},
+            "```a``b```",
+            id="code_double_backtick_fence",
+        ),
         pytest.param(
             {"type": "hyperlink", "url": "https://e.com", "content": [_text("link")]},
             "[link](https://e.com)",
@@ -710,7 +749,11 @@ def test_embedded_html(body: str, expected: str) -> None:
             id="link_empty_label",
         ),
         pytest.param(
-            {"type": "hyperlink", "url": "https://e.com/a b(c)\\d", "content": [_text("L")]},
+            {
+                "type": "hyperlink",
+                "url": "https://e.com/a b(c)\\d",
+                "content": [_text("L")],
+            },
             "[L](https://e.com/a%20b%28c%29%5Cd)",
             id="link_url_escaping",
         ),
@@ -720,7 +763,11 @@ def test_embedded_html(body: str, expected: str) -> None:
             id="link_label_bracket_escaping",
         ),
         pytest.param(
-            {"type": "hyperlink", "url": "https://e.com", "content": [_text("bold", ["bold"])]},
+            {
+                "type": "hyperlink",
+                "url": "https://e.com",
+                "content": [_text("bold", ["bold"])],
+            },
             "[**bold**](https://e.com)",
             id="link_styled_label",
         ),

@@ -633,9 +633,7 @@ class MinerURawClient:
         # The 4.0 job model is extra="forbid": send ONLY files/tier/ocr_mode/
         # output_formats. language/enable_table/enable_formula/model_version/
         # backend/parse_method/callback do not exist and would 400.
-        file_entry: dict[str, Any] = {
-            "source": {"type": "file_id", "file_id": file_id}
-        }
+        file_entry: dict[str, Any] = {"source": {"type": "file_id", "file_id": file_id}}
         if self.page_ranges:
             file_entry["page_range"] = self.page_ranges
         payload: dict[str, Any] = {"files": [file_entry]}

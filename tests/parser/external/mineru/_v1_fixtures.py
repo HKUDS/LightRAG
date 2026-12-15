@@ -106,8 +106,16 @@ def v1_middle_json() -> dict:
                         "bbox": [0.1, 0.8, 0.9, 0.95],
                         "sub_type": "text",
                         "content": [
-                            {"type": "text", "index": 0, "content": [_span("item one")]},
-                            {"type": "text", "index": 1, "content": [_span("item two")]},
+                            {
+                                "type": "text",
+                                "index": 0,
+                                "content": [_span("item one")],
+                            },
+                            {
+                                "type": "text",
+                                "index": 1,
+                                "content": [_span("item two")],
+                            },
                         ],
                     },
                 ],
