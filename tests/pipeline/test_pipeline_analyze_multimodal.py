@@ -2082,10 +2082,11 @@ async def test_analyze_worker_stamps_truncation_on_the_failed_row(tmp_path, rais
 
 class _FakeCacheBackendError(RuntimeError):
     """Stand-in for a storage-backend failure raised by a multimodal cache
-    read — e.g. redis-py ``MaxConnectionsError`` surfacing through a retry
-    wrapper. Deliberately NOT a :class:`MultimodalAnalysisError`, so it
-    exercises the fail-fast pass's wrapping of an unexpected item error rather
-    than the existing hard-failure contract for model-contract violations."""
+    read or by the ``full_docs`` read of the modality opt-ins — e.g. redis-py
+    ``MaxConnectionsError`` surfacing through a retry wrapper. Deliberately
+    NOT a :class:`MultimodalAnalysisError`, so it exercises the fail-fast
+    pass's wrapping of an unexpected item error rather than the existing
+    hard-failure contract for model-contract violations."""
 
 
 async def _explode_on_cache_read(*_args, **_kwargs):
@@ -2106,7 +2107,7 @@ async def _explode_on_options_read(*_args, **_kwargs):
     ],
 )
 @pytest.mark.asyncio
-async def test_analyze_worker_fails_document_with_original_cache_error(
+async def test_analyze_worker_fails_document_with_original_backend_error(
     tmp_path, monkeypatch, failing_read, expected_in_error
 ):
     """End-to-end worker view of the same defect: the document must be failed
