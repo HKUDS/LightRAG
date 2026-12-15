@@ -28,6 +28,7 @@ from tests.parser.external.mineru._v1_fixtures import (
     V1_IMAGE_BYTES,
     V1_IMAGE_REL,
     V1_TABLE_HTML,
+    v1_middle_json,
     v1_result_zip,
 )
 from tests.parser.external.mineru.test_client import (
@@ -70,13 +71,52 @@ def fake_httpx(monkeypatch: pytest.MonkeyPatch) -> type:
     return fake
 
 
-def _tasks_zip_with_pagination() -> bytes:
+def _middle_with_index() -> dict:
+    """The shared two-page middle plus a TOC ``index`` block on page 1.
+
+    Built here (not in _v1_fixtures) so the shared fixture's exact shape stays
+    pinned for its other consumers. The index block exercises the IR builder's
+    list/index dispatch through the full render -> IR -> sidecar chain: its
+    labels must survive into the sidecar blocks instead of being dropped.
+    """
+    middle = v1_middle_json()
+    middle["pages"][0]["blocks"].append(
+        {
+            "type": "index",
+            "index": 3,
+            "bbox": [0.1, 0.75, 0.9, 0.95],
+            "content": [
+                {
+                    "type": "text",
+                    "content": [
+                        {"type": "text", "content": "1 Introduction\t1", "styles": []}
+                    ],
+                    "anchor": "intro",
+                },
+                {
+                    "type": "index",
+                    "content": [
+                        {
+                            "type": "text",
+                            "content": [
+                                {"type": "text", "content": "Sub A\t12", "styles": []}
+                            ],
+                        }
+                    ],
+                },
+            ],
+        }
+    )
+    return middle
+
+
+def _tasks_zip_with_pagination(middle: dict) -> bytes:
     """The standard 4.4.6 bundle plus an adaptive-pagination directory.
 
     Built here (not in _v1_fixtures) so the shared 4.0 fixture stays untouched;
     pagination/ is a 4.4.x-only artifact the client must tolerate and bookkeep.
     """
-    buf = io.BytesIO(v1_result_zip())
+    buf = io.BytesIO(v1_result_zip(middle))
     with zipfile.ZipFile(buf, "a") as zf:
         zf.writestr("pagination/source.pdf", b"%PDF-1.4 pagination-source")
         zf.writestr(
@@ -112,7 +152,10 @@ def test_local_tasks_full_chain_emits_sidecar(
         src = input_dir / "demo.pdf"
         src.write_bytes(b"PDFPDF" * 256)
 
-        zip_bytes = _tasks_zip_with_pagination() if pagination else v1_result_zip()
+        middle = _middle_with_index()
+        zip_bytes = (
+            _tasks_zip_with_pagination(middle) if pagination else v1_result_zip(middle)
+        )
         dispatcher = _LocalTasksDispatcher(zip_bytes=zip_bytes)
         _CURRENT.dispatcher = dispatcher
 
@@ -173,6 +216,9 @@ def test_local_tasks_full_chain_emits_sidecar(
             assert '<table id="tb-' in contents
             assert 'format="html"' in contents
             assert 'rowspan="2"' in contents
+            # TOC labels from the index block survive the render -> IR chain:
+            # the builder consumes index like list, in order with indentation.
+            assert "- [1 Introduction](#intro)\n    - Sub A" in contents
 
             tables = json.loads((parsed_dir / "demo.tables.json").read_text())["tables"]
             (_, table_item) = next(iter(tables.items()))
