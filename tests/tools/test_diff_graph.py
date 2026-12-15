@@ -1,0 +1,239 @@
+"""Tests for ``lightrag-diff-graph`` (``lightrag/tools/diff_graph.py``).
+
+The round-trip test diffs two real ``lightrag-export-graph`` outputs of a
+``NetworkXStorage`` graph; the other tests write small ``graph.jsonl`` files
+directly, so each one shows a single rule.
+"""
+
+import json
+
+import pytest
+
+from lightrag.tools import diff_graph as dg
+from lightrag.tools import export_graph as eg
+
+from .test_export_graph import _networkx
+
+pytestmark = pytest.mark.offline
+
+_HEADER = {"type": "header", "format": "lightrag-graph", "version": 1}
+
+
+def _write(path, records, header=_HEADER):
+    lines = ([header] if header is not None else []) + list(records)
+    path.write_text(
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in lines),
+        encoding="utf-8",
+    )
+    return str(path)
+
+
+def _node(node_id, **props):
+    return {"type": "node", "id": node_id, "properties": props}
+
+
+def _edge(source, target, **props):
+    return {"type": "edge", "source": source, "target": target, "properties": props}
+
+
+def _read(path):
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+async def test_round_trip_of_two_exports_reports_each_change(tmp_path):
+    nodes = {
+        "alice": {
+            "entity_id": "alice",
+            "entity_type": "person",
+            "description": "an engineer",
+            "source_id": "c1<SEP>c2",
+            "file_path": "a.txt",
+        },
+        "bob": {"entity_id": "bob", "entity_type": "person", "file_path": "a.txt"},
+        "carol": {"entity_id": "carol", "entity_type": "person", "file_path": "b.txt"},
+    }
+    edges = [
+        ("alice", "bob", {"weight": "1.0", "description": "colleagues"}),
+        ("bob", "carol", {"weight": "1.0", "file_path": "b.txt"}),
+    ]
+    storage = await _networkx(tmp_path, nodes=nodes, edges=edges)
+    await eg.export_graph(storage, str(tmp_path / "before"))
+
+    # Re-ordered source_id parts are not a change; the description is.
+    await storage.upsert_node(
+        "alice",
+        {**nodes["alice"], "source_id": "c2<SEP>c1", "description": "a manager"},
+    )
+    await storage.delete_node("carol")  # also removes bob-carol
+    await storage.upsert_node(
+        "dave", {"entity_id": "dave", "entity_type": "org", "file_path": "c.txt"}
+    )
+    await storage.upsert_edge("dave", "alice", {"weight": "2.0", "file_path": "c.txt"})
+    await eg.export_graph(storage, str(tmp_path / "after"))
+
+    out = tmp_path / "changes.jsonl"
+    report = dg.diff_graph(
+        str(tmp_path / "before" / "graph.jsonl"),
+        str(tmp_path / "after" / "graph.jsonl"),
+        output=str(out),
+    )
+    summary = report.as_dict()
+
+    assert summary["identical"] is False
+    assert summary["nodes"] == {
+        "old": 3, "new": 3, "added": 1, "removed": 1, "changed": 1, "unchanged": 1
+    }  # fmt: skip
+    assert summary["edges"] == {
+        "old": 2, "new": 2, "added": 1, "removed": 1, "changed": 0, "unchanged": 1
+    }  # fmt: skip
+    assert summary["changed_fields"] == {"nodes": {"description": 1}, "edges": {}}
+    assert summary["examples"]["nodes"]["changed"] == ["alice"]
+    # The backend chooses the stored direction of an undirected edge.
+    assert [sorted(p) for p in summary["examples"]["edges"]["added"]] == [
+        ["alice", "dave"]
+    ]
+    by_file = {row["file_path"]: row for row in summary["by_file"]}
+    assert by_file["c.txt"] == {
+        "file_path": "c.txt",
+        "edges_added": 1,
+        "nodes_added": 1,
+    }
+    assert by_file["b.txt"] == {
+        "file_path": "b.txt", "edges_removed": 1, "nodes_removed": 1
+    }  # fmt: skip
+
+    header, *records = _read(out)
+    assert header["format"] == "lightrag-graph-diff"
+    assert header["old"]["workspace"] == "ws"
+    changed = [r for r in records if r["change"] == "changed"]
+    assert changed == [
+        {
+            "type": "node",
+            "change": "changed",
+            "id": "alice",
+            "fields": ["description"],
+            "old": {"description": "an engineer"},
+            "new": {"description": "a manager"},
+        }
+    ]
+    removed = {r.get("id") or (r["source"], r["target"]) for r in records if r["change"] == "removed"}  # fmt: skip
+    assert removed == {"carol", ("bob", "carol")}
+
+
+@pytest.mark.parametrize(
+    ("ignore", "changed_fields"),
+    [((), {"created_at": 1}), (("created_at",), {})],
+)
+def test_order_direction_and_sep_order_are_not_changes(
+    tmp_path, ignore, changed_fields
+):
+    old = _write(
+        tmp_path / "old.jsonl",
+        [
+            _node("a", source_id="c1<SEP>c2", created_at=1),
+            _node("b"),
+            _edge("a", "b", weight=1.0, file_path="x.txt<SEP>y.txt"),
+        ],
+    )
+    new = _write(
+        tmp_path / "new.jsonl",
+        [
+            _node("b"),
+            _node("a", source_id="c2<SEP>c1", created_at=2),
+            _edge("b", "a", weight=1.0, file_path="y.txt<SEP>x.txt"),
+        ],
+    )
+
+    report = dg.diff_graph(old, new, ignore_fields=ignore)
+
+    assert report.as_dict()["changed_fields"]["nodes"] == changed_fields
+    assert report.edges["changed"] == 0
+    assert report.identical is (not changed_fields)
+
+
+def test_duplicate_rows_are_counted_and_the_first_kept(tmp_path):
+    old = _write(
+        tmp_path / "old.jsonl",
+        [
+            _node("a", description="first"),
+            _node("a", description="second"),
+            _node("b"),
+            _edge("a", "b", weight=1.0),
+            _edge("b", "a", weight=9.0),
+        ],
+    )
+    new = _write(
+        tmp_path / "new.jsonl",
+        [_node("a", description="first"), _node("b"), _edge("a", "b", weight=1.0)],
+    )
+
+    report = dg.diff_graph(old, new)
+
+    assert report.duplicates == {
+        "old": {"nodes": 1, "edges": 1},
+        "new": {"nodes": 0, "edges": 0},
+    }
+    assert report.identical
+
+
+@pytest.mark.parametrize(
+    ("header", "records", "message"),
+    [
+        ({**_HEADER, "format": "other"}, [], "old.jsonl:1: format 'other'"),
+        ({**_HEADER, "version": 2}, [], "old.jsonl:1: version 2 is not supported"),
+        (None, [_node("a")], "old.jsonl:1: the first record must be the header"),
+        (_HEADER, [_node("a"), {"type": "chunk"}], "old.jsonl:3: unknown record type"),
+        (_HEADER, [_HEADER], "old.jsonl:2: a second header"),
+        (_HEADER, [{"type": "node", "id": 7}], "old.jsonl:2: node id must be a string"),
+        (_HEADER, [_edge("a", None)], "old.jsonl:2: edge endpoints must be strings"),
+        (_HEADER, [{**_node("a"), "properties": []}], "properties must be an object"),
+    ],
+)
+def test_malformed_input_is_refused_without_output(tmp_path, header, records, message):
+    old = _write(tmp_path / "old.jsonl", records, header=header)
+    new = _write(tmp_path / "new.jsonl", [])
+    out = tmp_path / "changes.jsonl"
+
+    with pytest.raises(dg.DiffError, match=message):
+        dg.diff_graph(old, new, output=str(out))
+
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["new.jsonl", "old.jsonl"]
+
+
+def test_invalid_json_and_empty_file_are_refused(tmp_path):
+    old = tmp_path / "old.jsonl"
+    old.write_text(json.dumps(_HEADER) + "\n\n{not json\n", encoding="utf-8")
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text("", encoding="utf-8")
+    new = _write(tmp_path / "new.jsonl", [])
+
+    with pytest.raises(dg.DiffError, match=r"old\.jsonl:3: invalid JSON"):
+        dg.diff_graph(str(old), new)
+    with pytest.raises(dg.DiffError, match="empty file, no header"):
+        dg.diff_graph(str(empty), new)
+
+
+def test_cli_exit_codes_and_output_overwrite(tmp_path, capsys):
+    old = _write(tmp_path / "old.jsonl", [_node("a")])
+    same = _write(tmp_path / "same.jsonl", [_node("a")])
+    new = _write(tmp_path / "new.jsonl", [_node("a"), _node("b")])
+    out = tmp_path / "changes.jsonl"
+    out.write_text("keep me\n", encoding="utf-8")
+
+    dg.main([old, same])  # identical: no SystemExit, exit status 0
+    assert json.loads(capsys.readouterr().out)["identical"] is True
+
+    with pytest.raises(SystemExit) as refused:
+        dg.main([old, new, "--output", str(out)])
+    assert refused.value.code == 2
+    assert "pass --overwrite" in capsys.readouterr().err
+    assert out.read_text(encoding="utf-8") == "keep me\n"
+
+    with pytest.raises(SystemExit) as differs:
+        dg.main([old, new, "--output", str(out), "--overwrite"])
+    assert differs.value.code == 1
+    assert json.loads(capsys.readouterr().out)["nodes"]["added"] == 1
+    assert [r["id"] for r in _read(out)[1:]] == ["b"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "changes.jsonl", "new.jsonl", "old.jsonl", "same.jsonl"
+    ]  # fmt: skip
