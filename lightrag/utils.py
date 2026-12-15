@@ -5,6 +5,7 @@ import sys
 
 import asyncio
 import contextvars
+import heapq
 import html
 import csv
 import inspect
@@ -7983,6 +7984,80 @@ def pick_by_weighted_polling(
     return selected_chunks
 
 
+# A 768-dimensional embedding decoded to a list of Python floats takes about
+# 24 KiB. Limit live vectors to one ~24 MiB batch at that dimension.
+_CHUNK_VECTOR_BATCH_SIZE = 1024
+
+
+async def _rank_chunk_vectors(
+    chunk_ids: list[str],
+    chunks_vdb: "BaseVectorStorage",
+    query_embedding: np.ndarray,
+    limit: int,
+) -> list[str]:
+    """Rank ordered, unique candidates without retaining all their vectors."""
+    # The worst candidate is at the root. At equal scores evict the later
+    # occurrence first, regardless of the order returned by the store.
+    winners: list[tuple[float, int]] = []
+    missing_count = 0
+    missing_sample: list[str] = []
+    for start in range(0, len(chunk_ids), _CHUNK_VECTOR_BATCH_SIZE):
+        # In-memory stores can complete a read without yielding to the loop.
+        await _cooperative_yield(start, every=_CHUNK_VECTOR_BATCH_SIZE)
+        batch = chunk_ids[start : start + _CHUNK_VECTOR_BATCH_SIZE]
+        vectors = await chunks_vdb.get_vectors_by_ids(batch)
+        for position, chunk_id in enumerate(batch, start):
+            if chunk_id not in vectors:
+                missing_count += 1
+                if len(missing_sample) < 5:
+                    missing_sample.append(chunk_id)
+                continue
+            if missing_count:
+                # Finish counting for the diagnostic, but any missing vector
+                # already means callers must fall back to WEIGHT.
+                continue
+
+            try:
+                # Convert list-backed vectors only once for dot and norm.
+                score = cosine_similarity(
+                    query_embedding, np.asarray(vectors[chunk_id])
+                )
+            except Exception as e:
+                logger.warning(
+                    f"Vector similarity chunk selection: failed to calculate similarity for chunk {chunk_id}: {e}"
+                )
+                continue
+            entry = (score, -position)
+            if len(winners) < limit:
+                heapq.heappush(winners, entry)
+            else:
+                heapq.heappushpop(winners, entry)
+
+        # Rebinding on the next iteration would keep two batches live.
+        del vectors
+
+    if missing_count == len(chunk_ids):
+        logger.warning(
+            "Vector similarity chunk selection: no vectors retrieved from chunks_vdb"
+        )
+        return []
+
+    if missing_count:
+        logger.warning(
+            "Vector similarity chunk selection: data inconsistency detected "
+            "(expected %s, retrieved %s, missing %s). Falling back to WEIGHT method. "
+            "Missing chunk IDs (sample): %s. "
+            "Vector/text storages may be out of sync; consider re-embedding or repairing.",
+            len(chunk_ids),
+            len(chunk_ids) - missing_count,
+            missing_count,
+            missing_sample,
+        )
+        return []
+
+    return [chunk_ids[-neg_index] for _, neg_index in sorted(winners, reverse=True)]
+
+
 async def pick_by_vector_similarity(
     query: str,
     text_chunks_storage: "BaseKVStorage",
@@ -7996,7 +8071,9 @@ async def pick_by_vector_similarity(
     Vector similarity-based text chunk selection algorithm.
 
     This algorithm selects text chunks based on cosine similarity between
-    the query embedding and text chunk embeddings.
+    the query embedding and text chunk embeddings. Read vectors in batches
+    and keep a single top-k across all batches, breaking ties by first
+    occurrence in the candidate list.
 
     Args:
         query: User's original query string
@@ -8050,65 +8127,9 @@ async def pick_by_vector_similarity(
                 "Using pre-computed query embedding for vector similarity chunk selection"
             )
 
-        # Get chunk embeddings from vector database
-        chunk_vectors = await chunks_vdb.get_vectors_by_ids(all_chunk_ids)
-        logger.debug(
-            f"Vector similarity chunk selection: {len(chunk_vectors)} chunk vectors Retrieved"
+        selected_chunks = await _rank_chunk_vectors(
+            all_chunk_ids, chunks_vdb, np.asarray(query_embedding), num_of_chunks
         )
-
-        if not chunk_vectors:
-            logger.warning(
-                "Vector similarity chunk selection: no vectors retrieved from chunks_vdb"
-            )
-            return []
-
-        if len(chunk_vectors) != len(all_chunk_ids):
-            # A referenced chunk with no stored vector signals an inconsistency
-            # between the graph/text stores and the vector store. Keep the
-            # existing safety behavior: abort vector ranking so callers can fall
-            # back to the WEIGHT method, but make the mismatch easier to observe
-            # and repair by logging counts and a bounded sample of missing IDs.
-            expected = len(all_chunk_ids)
-            retrieved = len(chunk_vectors)
-            missing_ids = [
-                chunk_id for chunk_id in all_chunk_ids if chunk_id not in chunk_vectors
-            ]
-            sample = missing_ids[:5]
-            logger.warning(
-                "Vector similarity chunk selection: data inconsistency detected "
-                "(expected %s, retrieved %s, missing %s). Falling back to WEIGHT method. "
-                "Missing chunk IDs (sample): %s. "
-                "Vector/text storages may be out of sync; consider re-embedding or repairing.",
-                expected,
-                retrieved,
-                expected - retrieved,
-                sample,
-            )
-            return []
-
-        # Calculate cosine similarities
-        similarities = []
-        valid_vectors = 0
-        for chunk_id in all_chunk_ids:
-            if chunk_id in chunk_vectors:
-                chunk_embedding = chunk_vectors[chunk_id]
-                try:
-                    # Calculate cosine similarity
-                    similarity = cosine_similarity(query_embedding, chunk_embedding)
-                    similarities.append((chunk_id, similarity))
-                    valid_vectors += 1
-                except Exception as e:
-                    logger.warning(
-                        f"Vector similarity chunk selection: failed to calculate similarity for chunk {chunk_id}: {e}"
-                    )
-            else:
-                logger.warning(
-                    f"Vector similarity chunk selection:  no vector found for chunk {chunk_id}"
-                )
-
-        # Sort by similarity (highest first) and select top num_of_chunks
-        similarities.sort(key=lambda x: x[1], reverse=True)
-        selected_chunks = [chunk_id for chunk_id, _ in similarities[:num_of_chunks]]
 
         logger.debug(
             f"Vector similarity chunk selection: {len(selected_chunks)} chunks from {len(all_chunk_ids)} candidates"
