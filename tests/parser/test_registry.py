@@ -248,6 +248,19 @@ def test_mineru_endpoint_requirement_tracks_api_mode(monkeypatch):
     assert registry.engine_endpoint_requirement("mineru") == "MINERU_API_TOKEN"
     monkeypatch.setenv("MINERU_API_MODE", "local")
     assert registry.engine_endpoint_requirement("mineru") == "MINERU_LOCAL_ENDPOINT"
+    monkeypatch.setenv("MINERU_API_MODE", "local_v1")
+    assert registry.engine_endpoint_requirement("mineru") == "MINERU_LOCAL_ENDPOINT"
+    monkeypatch.setenv("MINERU_API_MODE", "local_tasks")
+    assert registry.engine_endpoint_requirement("mineru") == "MINERU_LOCAL_ENDPOINT"
+
+
+@pytest.mark.parametrize("mode", ["local", "local_v1", "local_tasks"])
+def test_mineru_local_family_endpoint_gate(monkeypatch, mode):
+    monkeypatch.setenv("MINERU_API_MODE", mode)
+    monkeypatch.delenv("MINERU_LOCAL_ENDPOINT", raising=False)
+    assert registry.engine_endpoint_configured("mineru") is False
+    monkeypatch.setenv("MINERU_LOCAL_ENDPOINT", "http://mineru.test:8000")
+    assert registry.engine_endpoint_configured("mineru") is True
 
 
 def test_capability_queries_do_not_import_parser_impls():
