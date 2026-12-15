@@ -27,10 +27,10 @@ ATX headings, simple pipe tables (with a header row), block-level ``$$`` math,
 inline ``![alt](src)`` images, and HTML ``<table>`` blocks. Escaped pipes
 (``\\|``) inside a table cell are unescaped into cell text. An escaped
 ``\\![`` and an image inside a single-line inline code span stay literal
-text, and so does an image on an indented code line (four columns or a tab).
-Reference-style images, nested tables, setext headings and
-list/quote-nested structures are left as verbatim text rather than
-misrecognised. An ATX heading may be indented by up to three spaces, except
+text, and so does an image on a line CommonMark reads as indented code
+(see ``_indented_code_lines``). Reference-style images, nested tables,
+setext headings and list/quote-nested structures are left as verbatim text
+rather than misrecognised. An ATX heading may be indented by up to three spaces, except
 while a list may be open: there an indented ``#`` line stays text. A YAML
 front matter block at the top of the file stays verbatim text in the preface:
 see ``_front_matter_length``.
@@ -44,6 +44,8 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Protocol
+
+from markdown_it import MarkdownIt
 
 from lightrag.parser._html_table import starts_with_html_tag
 from lightrag.parser._markdown import render_heading_line
@@ -77,14 +79,6 @@ _HEADING_RE = re.compile(r"^ {0,3}(#{1,6})\s+((?:.*\S)?)\s*$")
 # lookbehind starts a match only at the first space of a run, so a long run
 # that is not followed by ``#`` is scanned once rather than once per position.
 _HEADING_TRAILING_HASHES_RE = re.compile(r"(?<!\s)\s++#++\s*+$")
-# A thematic break: three or more ``*``, ``-`` or ``_`` in one line, at most
-# three columns deep. It ends a paragraph, so an indented line after it is
-# indented code, not a continuation. Both the runs and their repetitions are
-# possessive: a greedy repetition keeps backtracking state per mark, so a
-# million-mark line once took tens of MiB.
-_THEMATIC_BREAK_RE = re.compile(
-    r"^ {0,3}(?:(?:\*[ \t]*+){3,}+|(?:-[ \t]*+){3,}+|(?:_[ \t]*+){3,}+)$"
-)
 # A fence opener or closer, with its leading whitespace in group 1. As in
 # CommonMark, the info string after a backtick run may not contain a backtick: a
 # line holding only an inline code span such as ```pip install x``` is text, not
@@ -819,40 +813,15 @@ def extract_markdown(
     # item is list-nested content, left as text; telling it from an indented
     # top-level heading would need list parsing, so while a list may be open
     # every indented ``#`` line stays text, as it did before indented headings
-    # were read. A column-0 heading, fence opener or thematic break closes the
-    # list. Other column-0 lines need a preceding blank line because they can
-    # be lazy continuations of the item's paragraph.
+    # were read. A column-0 heading or fence opener closes the list. Other
+    # column-0 lines need a preceding blank line because they can be lazy
+    # continuations of the item's paragraph.
     in_list = False
-    # Whether the previous line was paragraph text. An indented line that
-    # follows one is a lazy continuation, not an indented code block. Only
-    # unambiguous blocks end a paragraph here: a blank line, a heading, a fence
-    # of at most three columns, an equation, a table, a thematic break or
-    # indented code. Misreading a paragraph as ended keeps an image literal
-    # that the line-based reading resolved, so uncertain cases keep resolving.
-    # Accepted residue: a setext underline (``===``, ``--``) is not read as
-    # ending its paragraph, because whether the line above it is a paragraph,
-    # a link reference definition or an HTML block needs a block parser. An
-    # indented image right under a setext heading therefore still resolves,
-    # where CommonMark reads it as code.
-    previous_plain = False
-
-    def _is_indented_code(line: str) -> bool:
-        return not in_list and not previous_plain and _is_indented_code_line(line)
-
-    def _track_paragraph(line: str, indented_code: bool) -> None:
-        # Update ``previous_plain`` for a line read as paragraph text, or as
-        # the indented code it is in CommonMark (``indented_code``).
-        nonlocal previous_plain
-        previous_plain = (
-            bool(line.strip())
-            and not indented_code
-            and not _THEMATIC_BREAK_RE.match(line)
-        )
-
     # Front matter is metadata, not markdown: its ``# comment`` lines are no
     # headings. It stays verbatim at the start of the preface block.
     i = _front_matter_length(lines)
     cur_lines.extend(lines[:i])
+    code_lines = _indented_code_lines(lines, i)
     while i < n:
         line = lines[i]
         stripped = line.strip()
@@ -876,10 +845,6 @@ def extract_markdown(
                 fence = None
             else:
                 cur_lines.append(line)
-                if fence[2] <= _FENCE_MAX_INDENT:
-                    previous_plain = False
-                else:
-                    _track_paragraph(line, _is_indented_code(line))
                 if closes:
                     fence = None
                 i += 1
@@ -893,25 +858,12 @@ def extract_markdown(
                 len(fence_match.group(1).expandtabs(4)),
             )
             cur_lines.append(line)
-            # An over-indented fence is no fence in CommonMark: its lines are
-            # paragraph text or indented code, so they move ``previous_plain``
-            # as such, though they stay verbatim here.
-            if fence[2] <= _FENCE_MAX_INDENT:
-                previous_plain = False
-            else:
-                _track_paragraph(line, _is_indented_code(line))
             i += 1
             continue
 
         # --- ATX heading ---------------------------------------------------
         heading_match = _HEADING_RE.match(line)
-        if _THEMATIC_BREAK_RE.match(line):
-            # A thematic break is never a list item, even when its marks are
-            # spaced like one (``* * *``). A column-0 break also ends an open
-            # list; an indented one stays inside it.
-            if not line[:1].isspace():
-                in_list = False
-        elif _LIST_ITEM_RE.match(line):
+        if _LIST_ITEM_RE.match(line):
             in_list = True
         elif line[:1].strip() and (heading_match or i == 0 or not lines[i - 1].strip()):
             in_list = False
@@ -925,7 +877,6 @@ def extract_markdown(
             heading_stack.append((level, clean))
             _flush()
             _open(level, clean, raw, parents)
-            previous_plain = False
             i += 1
             continue
 
@@ -937,7 +888,6 @@ def extract_markdown(
                 out.equations[ref] = latex
                 cur_lines.append(equation_marker(ref))
                 has_block_payload = True
-                previous_plain = False
                 i += consumed
                 continue
 
@@ -979,7 +929,6 @@ def extract_markdown(
                     trailing = sub_trailing
                 if trailing:
                     _emit_inline(trailing)
-                previous_plain = False
                 i = last_idx + 1
                 continue
 
@@ -995,39 +944,59 @@ def extract_markdown(
                 out.tables[ref] = {"kind": "pipe", "rows": rows, "header": header}
                 cur_lines.append(table_marker(ref))
                 has_block_payload = True
-                previous_plain = False
                 i += consumed
                 continue
 
         # --- plain text line (inline images resolved here) -----------------
-        # An indented code line keeps its image examples literal: CommonMark
-        # reads the line as code, not as a paragraph. A line that continues a
-        # paragraph, or sits inside a list (where the same indent is list
-        # content), is not code and its images still resolve.
-        indented_code = _is_indented_code(line)
-        if indented_code:
+        if i in code_lines:
+            # An image example in indented code stays literal text.
             cur_lines.append(line)
         else:
             _emit_inline(line)
-        _track_paragraph(line, indented_code)
         i += 1
 
     _flush()
     return out
 
 
-def _is_indented_code_line(line: str) -> bool:
-    """True for a non-blank line indented four or more columns.
+# Block structure only: inline parsing is the larger cost and is not needed.
+# Pipe tables are on because this extractor reads them too, so the parser sees
+# the same table blocks around an indented line.
+_BLOCK_PARSER = MarkdownIt("commonmark").enable("table").disable("inline")
 
-    CommonMark reads such a line as an indented code block unless it continues
-    a paragraph or sits inside a list item; the caller decides those with its
-    ``previous_plain`` and list state. A tab reaches column four, expanded the
-    same way as the fence-indent check.
+
+def _may_hold_indented_code_image(line: str) -> bool:
+    """True when four spaces or a tab precede the line's first ``![``.
+
+    Every line of indented code with an image passes, inside a quote or a
+    list item too (``>     ![x](x.png)``): its indent is four columns past
+    any container marker. ``str.find`` keeps this linear on long lines.
     """
-    if not line.strip():
+    pos = line.find("![")
+    if pos < 0:
         return False
-    leading = line[: len(line) - len(line.lstrip(" \t"))]
-    return len(leading.expandtabs(4)) >= 4
+    prefix = line[:pos]
+    return "    " in prefix or "\t" in prefix
+
+
+def _indented_code_lines(lines: list[str], start: int) -> frozenset[int]:
+    """Indexes of ``lines[start:]`` that CommonMark reads as indented code.
+
+    Whether an indented line is code or the continuation of a paragraph, a
+    list item or a quote depends on the block structure around it, which only
+    a block parser gets right; the extractor's own line rules do not model it.
+    The parser runs only when some line holds an image after four spaces or a
+    tab, so a document without one is extracted exactly as before.
+    ``lines`` must come from ``str.splitlines``, so joining them with ``\n``
+    gives the parser the same line numbering.
+    """
+    if not any(_may_hold_indented_code_image(line) for line in lines[start:]):
+        return frozenset()
+    code: set[int] = set()
+    for token in _BLOCK_PARSER.parse("\n".join(lines[start:])):
+        if token.type == "code_block" and token.map:
+            code.update(range(start + token.map[0], start + token.map[1]))
+    return frozenset(code)
 
 
 # CommonMark indents a fence by at most three columns relative to its container

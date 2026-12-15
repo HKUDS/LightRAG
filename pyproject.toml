@@ -34,6 +34,9 @@ dependencies = [
     # tenacity dependency. With the floor such a bump fails to resolve instead.
     "google-genai>=2.0.0,<3.0.0",
     "json_repair>=0.59.9,<1.0.0",
+    # CommonMark block parsing for the native markdown parser: which indented
+    # lines are code, so image examples in them stay literal text.
+    "markdown-it-py>=3.0.0,<5.0.0",
     "nano-vectordb",
     "networkx",
     "numpy>=1.24.0,<3.0.0",
@@ -78,6 +81,9 @@ api = [
     "aiohttp",
     "configparser",
     "json_repair>=0.59.9,<1.0.0",
+    # CommonMark block parsing for the native markdown parser: which indented
+    # lines are code, so image examples in them stay literal text.
+    "markdown-it-py>=3.0.0,<5.0.0",
     "nano-vectordb",
     "networkx",
     "numpy>=1.24.0,<3.0.0",

@@ -2,6 +2,7 @@
 
 import pytest
 
+from lightrag.parser.markdown import extract as extract_module
 from lightrag.parser.markdown.extract import (
     ResolvedImage,
     _replace_inline_images,
@@ -30,6 +31,13 @@ def _resolved(line: str) -> tuple[list[str], str]:
         "![a `b](example.png)`",
         # An escaped ``]`` never ends the alt text.
         r"![a\](example.png)",
+        # Indented code, which the ``" and"`` line after the blank line ends.
+        "    ![code](code.png)\n\n",
+        "\t![tab](tab.png)\n\n",
+        # Code in a quote: the indent follows the container marker.
+        ">     ![q](q.png)\n\n",
+        # Front matter is skipped, so the parser's line numbers are offset.
+        "---\ntitle: x\n---\n\n    ![fm](fm.png)\n\n",
     ],
 )
 def test_literal_images_are_preserved_without_resolving(literal):
@@ -56,6 +64,10 @@ def test_literal_images_are_preserved_without_resolving(literal):
         r"\`",  # an escaped single backtick opens nothing
         r"`a\`",  # a backslash does not escape a closing run
         "``a`` ",  # a closed span ends before the image
+        # An indented line that CommonMark does not read as code.
+        "Paragraph\n    ",  # a lazy paragraph continuation
+        # Lines the extractor takes as a table, but CommonMark as paragraph text.
+        "para\n    | a | b |\n    |---|---|\n    ",
     ],
 )
 def test_escaped_backslash_or_unclosed_code_does_not_hide_image(prefix):
@@ -106,117 +118,43 @@ def test_skipped_code_spans_are_copied_verbatim():
     assert out == "`a` ``b ` c`` <img> `![y](y.png)` tail"
 
 
-def _extract_with_calls(markdown: str):
-    calls: list[str] = []
+def test_a_document_without_an_indented_image_is_not_block_parsed(monkeypatch):
+    parsed = []
+
+    class Parser:
+        def parse(self, text):
+            parsed.append(text)
+            raise AssertionError("block parser called")
+
+    monkeypatch.setattr(extract_module, "_BLOCK_PARSER", Parser())
+    calls = []
 
     class Resolver:
         def resolve(self, src):
             calls.append(src)
             return ResolvedImage(kind="external", url=src)
 
-    return calls, extract_markdown(markdown, image_resolver=Resolver())
+    # Indented lines and images, but no image after four spaces or a tab.
+    extract_markdown(
+        "Para ![a](a.png)\n\n    code\n\n  ![b](b.png)    ![c](c.png)\n",
+        image_resolver=Resolver(),
+    )
+    assert parsed == []
+    assert calls == ["a.png", "b.png", "c.png"]
 
 
-@pytest.mark.parametrize(
-    ("markdown", "literal"),
-    [
-        pytest.param(
-            "# Guide\n\nExample:\n\n    ![logo](logo.png)\n\nEnd\n",
-            "    ![logo](logo.png)",
-            id="after-paragraph-blank",
-        ),
-        # CommonMark starts an indented code block after any block that is not
-        # a paragraph, with or without a blank line in between.
-        pytest.param("# H\n    ![a](a.png)\n", "    ![a](a.png)", id="after-heading"),
-        pytest.param(
-            "```\ncode\n```\n    ![f](f.png)\n",
-            "    ![f](f.png)",
-            id="after-fence",
-        ),
-        pytest.param("\t![t](t.png)\n", "\t![t](t.png)", id="tab"),
-        # A thematic break ends a paragraph too, so the indented line is code.
-        # The spaces between the marks make ``* * *`` and ``- - -`` list-item
-        # shaped; the break still wins over the list-marker reading.
-        pytest.param(
-            "Intro\n\n---\n    ![hr](hr.png)\n",
-            "    ![hr](hr.png)",
-            id="after-thematic-break",
-        ),
-        pytest.param(
-            "Intro\n\n* * *\n    ![hr](hr.png)\n",
-            "    ![hr](hr.png)",
-            id="after-star-thematic-break",
-        ),
-        pytest.param(
-            "Intro\n\n- - -\n    ![hr](hr.png)\n",
-            "    ![hr](hr.png)",
-            id="after-spaced-dash-thematic-break",
-        ),
-        # A column-0 break ends an open list, so the indented line is code.
-        pytest.param(
-            "- item\n* * *\n    ![code](code.png)\n",
-            "    ![code](code.png)",
-            id="thematic-break-ends-list",
-        ),
-    ],
-)
-def test_indented_code_keeps_image_syntax_literal(markdown, literal):
-    calls, result = _extract_with_calls(markdown)
+def test_an_indented_image_right_after_a_pipe_table_is_code():
+    # The parser reads pipe tables as the extractor does: without them the two
+    # table lines would be a paragraph that the indented line continues.
+    calls = []
 
+    class Resolver:
+        def resolve(self, src):
+            calls.append(src)
+            return ResolvedImage(kind="external", url=src)
+
+    result = extract_markdown(
+        "| a | b |\n|---|---|\n    ![t](t.png)\n", image_resolver=Resolver()
+    )
     assert calls == []
-    assert not result.drawings
-    assert literal in result.blocks[0]["content"]
-
-
-def test_image_after_an_indented_code_block_still_resolves():
-    calls, result = _extract_with_calls("    ![code](code.png)\n\n![real](real.png)\n")
-
-    assert calls == ["real.png"]
-    assert "    ![code](code.png)" in result.blocks[0]["content"]
-    assert [d["src"] for d in result.drawings.values()] == ["real.png"]
-
-
-@pytest.mark.parametrize(
-    ("markdown", "src"),
-    [
-        pytest.param("- item\n    ![list](l.png)\n", "l.png", id="list-continuation"),
-        pytest.param("- item\n\n    ![list](l.png)\n", "l.png", id="list-after-blank"),
-        pytest.param(
-            "Paragraph\n    ![cont](c.png)\n", "c.png", id="paragraph-continuation"
-        ),
-        # An indented break stays inside the list, so the indented image is
-        # list content, not an indented code block.
-        pytest.param(
-            "- item\n  * * *\n    ![inside](i.png)\n",
-            "i.png",
-            id="thematic-break-inside-list",
-        ),
-        # A setext-looking underline does not end the paragraph here: after a
-        # link reference definition it is a paragraph of its own, which the
-        # image continues, and telling the two apart needs a block parser.
-        pytest.param(
-            "[ref]: /url\n===\n    ![real](real.png)\n",
-            "real.png",
-            id="equals-after-reference-definition",
-        ),
-        # An over-indented fence after a paragraph is no fence: its lines
-        # continue the paragraph, and so does the image after it.
-        pytest.param(
-            "para\n    ~~~\n    ~~~\n    ![real](real.png)\n",
-            "real.png",
-            id="over-indented-fence-continues-paragraph",
-        ),
-        # Inside an over-indented fence (indented code), a shallower line is
-        # paragraph text in CommonMark, which the image then continues.
-        pytest.param(
-            "* * *\n    ~~~\n  text\n    ~~~\n    ![t](t.png)\n",
-            "t.png",
-            id="paragraph-inside-over-indented-fence",
-        ),
-    ],
-)
-def test_indented_image_outside_an_indented_code_block_resolves(markdown, src):
-    calls, result = _extract_with_calls(markdown)
-
-    assert calls == [src]
-    assert len(result.drawings) == 1
+    assert "    ![t](t.png)" in result.blocks[0]["content"]
