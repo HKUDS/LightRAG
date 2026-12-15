@@ -469,11 +469,16 @@ class OMMLParser:
                             _normalize_separator(child2.attrib.get(qn("m:val"))) or ""
                         )
 
-        # A named matrix environment supplies the delimiters itself. It can
-        # only stand for the whole group if its sole argument is one matrix.
+        # A named matrix or cases environment supplies its own delimiters.
+        # It can only stand for the whole group if it is the sole expression.
         elements = root.findall(qn("m:e"))
         if len(elements) == 1:
             parts = [part for part in elements[0] if part.tag in self.parsers]
+            if len(parts) == 1 and parts[0].tag == qn("m:eqArr"):
+                # Only this array becomes cases. Nested arrays still need
+                # their own aligned environment for row breaks and tabs.
+                if start_bracket == "{" and not end_bracket:
+                    return self.parse_eq_arr(parts[0], cases=True)
             if len(parts) == 1 and parts[0].tag == qn("m:m"):
                 matrix = parts[0]
                 if start_bracket == "(" and end_bracket == ")":
@@ -506,17 +511,6 @@ class OMMLParser:
                 end = " " + FIXED_SIZE_DELIMITER_MAP[end_bracket]
             else:
                 end = " " + "\\right" + DELIMITER_MAP.get(end_bracket, ")")
-        # If there is no end bracket and this tag contains an m:eqArr tag as a
-        # child, we assume that the eqArr should be translated to a cases environment
-        # instead of an aligned environment.
-        else:
-            for child in root:
-                if child.tag == qn("m:e"):
-                    for child2 in child:
-                        if child2.tag == qn("m:eqArr"):
-                            text = text.replace("\\begin{aligned}", "")
-                            text = text.replace("\\end{aligned}", "")
-                            return "\\begin{cases} " + text + " \\end{cases}"
         # \left and \right must come in pairs; "." is the empty delimiter
         # used when Word only specifies one side (e.g. a single opening brace).
         # The double brackets map to fixed-size sequences, not \left/\right.
@@ -526,13 +520,15 @@ class OMMLParser:
             start = "\\left. " + start
         return start + text + end
 
-    def parse_eq_arr(self, root: Element) -> str:
+    def parse_eq_arr(self, root: Element, *, cases: bool = False) -> str:
+        rows = " \\\\ ".join(
+            self._parse_eq_arr_row(child) for child in root if child.tag == qn("m:e")
+        )
+        if cases:
+            return "\\begin{cases} " + rows + " \\end{cases}"
         # aligned, not eqnarray*: KaTeX (the WebUI's renderer) has no
         # eqnarray* and rejects the whole formula; MathJax and amsmath take both.
-        rows = [
-            self._parse_eq_arr_row(child) for child in root if child.tag == qn("m:e")
-        ]
-        return "\\begin{aligned}" + " \\\\ ".join(rows) + "\\end{aligned}"
+        return "\\begin{aligned}" + rows + "\\end{aligned}"
 
     def _parse_eq_arr_row(self, row: Element) -> str:
         """Parse one ``m:e`` row of an equation array, keeping its alignment points.
