@@ -208,8 +208,9 @@ async def _invert_tracking(rag, spool: _Spool, report: ChunkKgRefsReport) -> Non
                 pairs.append(tuple(sorted((src, tgt))))
         report.relations += len(pairs)
         # A name holding the separator makes the tracking key ambiguous:
-        # such a pair's row could belong to another pair.
-        ambiguous = [p for p in pairs if GRAPH_FIELD_SEP in p[0] + p[1]]
+        # such a pair's row could belong to another pair. Each name is checked
+        # alone: joined, two clean names can spell the separator.
+        ambiguous = [p for p in pairs if any(GRAPH_FIELD_SEP in name for name in p)]
         keyed = [p for p in pairs if p not in ambiguous]
         rows = await _read_rows(
             rag.relation_chunks, [make_relation_chunk_key(*p) for p in keyed]

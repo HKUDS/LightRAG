@@ -116,8 +116,9 @@ async def test_untracked_objects_are_reported_and_added_after_repair(
     rerun adds it to the row that already exists, keeping every stored name.
     A relation whose endpoint holds the tracking-key separator is reported
     apart: its key could name another pair's row, and no tracking repair
-    changes that. A relation's endpoints
-    are in its chunk's row even when an endpoint's own tracking omits it."""
+    changes that; two clean names whose concatenation spells the separator
+    are not. A relation's endpoints are in its chunk's row even when an
+    endpoint's own tracking omits it."""
     rag = creation_rag
     a, _ = await _ingest_old_workspace(rag)
     await rag.chunk_kg_refs.upsert(
@@ -132,8 +133,20 @@ async def test_untracked_objects_are_reported_and_added_after_repair(
             {"entity_id": name, "entity_type": "x", "description": "d", "source_id": a},
         )
     await graph.upsert_edge("Atlas", odd, {"source_id": a, "weight": 1.0})
+    # Two clean names whose concatenation spells the separator.
+    left, right = GRAPH_FIELD_SEP[:3], GRAPH_FIELD_SEP[3:]
+    for name in (left, right):
+        await graph.upsert_node(
+            name,
+            {"entity_id": name, "entity_type": "x", "description": "d", "source_id": a},
+        )
+        await rag.entity_chunks.upsert({name: {"chunk_ids": [a], "count": 1}})
+    await graph.upsert_edge(left, right, {"source_id": a, "weight": 1.0})
     await rag.relation_chunks.upsert(
-        {make_relation_chunk_key("Atlas", odd): {"chunk_ids": [a], "count": 1}}
+        {
+            make_relation_chunk_key("Atlas", odd): {"chunk_ids": [a], "count": 1},
+            make_relation_chunk_key(left, right): {"chunk_ids": [a], "count": 1},
+        }
     )
 
     report = await rebuild_chunk_kg_refs(rag, apply=True)
@@ -142,8 +155,8 @@ async def test_untracked_objects_are_reported_and_added_after_repair(
     assert report.ambiguous_sample == [f"'Atlas' ~ {odd!r}"]
     assert report.rows_extended == 1
     assert _fields(await rag.chunk_kg_refs.get_by_id_strict(a)) == {
-        "entity_names": ["Atlas", "Borealis", "Legacy"],
-        "relation_pairs": [["Atlas", "Borealis"]],
+        "entity_names": sorted(["Atlas", "Borealis", "Legacy", left, right]),
+        "relation_pairs": sorted([["Atlas", "Borealis"], sorted([left, right])]),
     }
     _print_report(report)
     untracked, ambiguous = capsys.readouterr().err.strip().split("\n")
@@ -158,12 +171,9 @@ async def test_untracked_objects_are_reported_and_added_after_repair(
     )
     rerun = await rebuild_chunk_kg_refs(rag, apply=True)
     assert (rerun.untracked, rerun.rows_extended, rerun.chunks_absent) == (1, 1, 1)
-    assert (await rag.chunk_kg_refs.get_by_id_strict(a))["entity_names"] == [
-        "Atlas",
-        "Borealis",
-        "Legacy",
-        "Orphan",
-    ]
+    assert (await rag.chunk_kg_refs.get_by_id_strict(a))["entity_names"] == sorted(
+        ["Atlas", "Borealis", "Legacy", "Orphan", left, right]
+    )
     for key in ("manual_creation", "chunk-gone"):
         assert await rag.chunk_kg_refs.get_by_id_strict(key) is None
 
@@ -179,11 +189,24 @@ async def test_allow_empty_graph_gives_every_chunk_an_empty_row(creation_rag):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["cancelled", "dry_run", "refused", "retained"])
+async def test_cli_opens_nothing_before_the_writers_stopped_confirmation(
+    monkeypatch,
+):
+    built = []
+    monkeypatch.setattr(tool, "_build_rag", lambda: built.append(1))
+    monkeypatch.setattr("builtins.input", lambda _prompt: "no")
+    args = argparse.Namespace(
+        apply=True, yes=False, allow_empty_graph=False, spool_dir=None
+    )
+    assert await tool.run(args) is True
+    assert built == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["dry_run", "refused", "retained"])
 async def test_cli(creation_rag, monkeypatch, capsys, outcome):
-    """Nothing opens before the writers-stopped confirmation; a dry run
-    succeeds without writing; a refusal, or a write the flush did not land,
-    exits non-zero, explained on stderr."""
+    """A dry run succeeds without writing; a refusal, or a write the flush
+    did not land, exits non-zero, explained on stderr."""
     rag = creation_rag
     await _ingest_old_workspace(rag)
     built = []
@@ -199,7 +222,6 @@ async def test_cli(creation_rag, monkeypatch, capsys, outcome):
         writes.append(data)
 
     monkeypatch.setattr(rag.chunk_kg_refs, "upsert", record)
-    monkeypatch.setattr("builtins.input", lambda _prompt: "no")
     if outcome == "refused":
         await rag.chunk_entity_relation_graph.drop()
 
@@ -210,7 +232,7 @@ async def test_cli(creation_rag, monkeypatch, capsys, outcome):
         monkeypatch.setattr(rag.chunk_kg_refs, "has_retained_writes", retained)
     args = argparse.Namespace(
         apply=outcome in ("refused", "retained"),
-        yes=outcome != "cancelled",
+        yes=True,
         allow_empty_graph=False,
         spool_dir=None,
     )
@@ -218,8 +240,8 @@ async def test_cli(creation_rag, monkeypatch, capsys, outcome):
     ok = await tool.run(args)
 
     out, err = capsys.readouterr()
-    assert ok is (outcome in ("cancelled", "dry_run"))
-    assert built == ([] if outcome == "cancelled" else [rag])
+    assert ok is (outcome == "dry_run")
+    assert built == [rag]
     assert len(writes) == (outcome == "retained")
     if outcome == "dry_run":
         assert "Rows to write: 2 new (1 of them empty)" in out
