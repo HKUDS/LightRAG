@@ -6871,8 +6871,16 @@ def replace_araea_with_middle_dot(text: str) -> str:
 
 _OUTER_QUOTE_PAIRS = (('"', '"'), ("'", "'"), ("“", "”"), ("‘", "’"), ("《", "》"))
 
+# The pairs the final pass removes: the ones above, then the guillemets « »
+# that Arabic, French, Russian and many other languages quote with. They are
+# left out of the first pass on purpose: a final pass is a function of the
+# previous result, so a new pair there can only merge names.
+_EXPOSED_OUTER_QUOTE_PAIRS = (*_OUTER_QUOTE_PAIRS, ("«", "»"))
 
-def _remove_outer_quote_pairs(text: str) -> str:
+
+def _remove_outer_quote_pairs(
+    text: str, pairs: tuple[tuple[str, str], ...] = _OUTER_QUOTE_PAIRS
+) -> str:
     """Remove each outer quote or book title pair, in this order, once.
 
     A pair goes only when the text between its marks holds neither mark. Only
@@ -6881,7 +6889,7 @@ def _remove_outer_quote_pairs(text: str) -> str:
     """
     if len(text) < 2:
         return text
-    for opening, closing in _OUTER_QUOTE_PAIRS:
+    for opening, closing in pairs:
         if text.startswith(opening) and text.endswith(closing):
             inner_content = text[1:-1]
             if opening not in inner_content and closing not in inner_content:
@@ -6909,6 +6917,12 @@ def remove_exposed_outer_quotes(text: str) -> str:
     lost them, and ``'"Hamlet"'`` kept its double quotes while
     ``"'Hamlet'"`` lost both pairs. One entity, two names.
 
+    It also removes the guillemets ``« »``, which the first run does not know:
+    an LLM keeps them in some chunks and drops them in others, so
+    ``«الأم»`` and ``الأم``, or ``« Le Monde »`` and ``Le Monde``, were two
+    names for one entity. Guillemets inside a name stay, as book title marks
+    do.
+
     This is the last quote rule of :func:`normalize_extracted_info`, which
     runs it itself on the final value, so it is a function of the previous
     result and can only merge names; only :func:`remove_arabic_tatweel`,
@@ -6918,12 +6932,21 @@ def remove_exposed_outer_quotes(text: str) -> str:
     quote passes: they remove marks too, and a pair removed before them splits
     names they used to merge.
 
-    A pair stays when nothing would be left without it (``""``, ``《》``), or
-    only what the numeric filters reject (``"12"``): the caller's empty-name
-    check has already run, and the result must still be a name.
+    A pair stays when nothing would be left without it (``""``, ``《》``,
+    ``«»``), or only what the numeric filters reject (``"12"``): the caller's
+    empty-name check has already run, and the result must still be a name.
     """
+    # The guillemets come in a second loop, on the first loop's result, so
+    # that adding them only merges: in one loop, ``"«»"`` would keep both
+    # pairs (removing them leaves nothing) while ``«»`` stays as it was.
+    text = _remove_exposed_pairs(text, _OUTER_QUOTE_PAIRS)
+    return _remove_exposed_pairs(text, _EXPOSED_OUTER_QUOTE_PAIRS)
+
+
+def _remove_exposed_pairs(text: str, pairs: tuple[tuple[str, str], ...]) -> str:
+    """Remove ``pairs`` at the edges until none is left (see the caller)."""
     while True:
-        unwrapped = _remove_outer_quote_pairs(text)
+        unwrapped = _remove_outer_quote_pairs(text, pairs)
         if unwrapped == text:
             return text
         # Only the edges a removed pair exposed are stripped: a capped key
