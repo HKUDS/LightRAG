@@ -3,6 +3,7 @@ import os
 import sys
 import threading
 import warnings
+from collections.abc import Mapping
 from ..utils import verbose_debug
 
 if sys.version_info < (3, 9):
@@ -45,6 +46,9 @@ from lightrag.utils import (
 
 import numpy as np
 from typing import Any, Union, List, Optional, Dict
+
+# The most cost/performance balance model in glm-4 series
+ZHIPU_DEFAULT_MODEL = "glm-4-flashx"
 
 
 class InvalidResponseError(Exception):
@@ -216,7 +220,7 @@ _EMBED_RETRY = RateLimitAwareRetry(
 )
 async def zhipu_complete_if_cache(
     prompt: Union[str, List[Dict[str, str]]],
-    model: str = "glm-4-flashx",  # The most cost/performance balance model in glm-4 series
+    model: str = ZHIPU_DEFAULT_MODEL,
     api_key: Optional[str] = None,
     system_prompt: Optional[str] = None,
     history_messages: List[Dict[str, str]] = [],
@@ -458,6 +462,25 @@ async def zhipu_complete_if_cache(
     return content
 
 
+def _clean_model_name(value: object) -> str | None:
+    if isinstance(value, str):
+        value = value.strip()
+        return value or None
+    return None
+
+
+def _resolve_zhipu_model(kwargs: dict[str, Any]) -> str:
+    explicit = _clean_model_name(kwargs.pop("model", None))
+    if explicit:
+        return explicit
+    global_config = getattr(kwargs.get("hashing_kv"), "global_config", None)
+    if isinstance(global_config, Mapping):
+        configured = _clean_model_name(global_config.get("llm_model_name"))
+        if configured:
+            return configured
+    return ZHIPU_DEFAULT_MODEL
+
+
 async def zhipu_complete(
     prompt,
     system_prompt=None,
@@ -468,6 +491,12 @@ async def zhipu_complete(
     **kwargs,
 ):
     """Zhipu completion wrapper with LightRAG structured-output shims.
+
+    Model selection: an explicit non-blank ``model`` kwarg wins, then
+    ``hashing_kv.global_config["llm_model_name"]``, then
+    ``ZHIPU_DEFAULT_MODEL``. Under ``LightRAG`` the second always exists, so
+    set ``llm_model_name`` to a Zhipu model ID: its default ``"gpt-4o-mini"``
+    is sent to Zhipu as is and rejected there.
 
     Structured output note:
     - This adapter accepts OpenAI-style ``response_format`` and forwards it to
@@ -505,8 +534,10 @@ async def zhipu_complete(
             kwargs["response_format"] = {"type": "json_object"}
             enable_cot = False
 
+    model = _resolve_zhipu_model(kwargs)
     return await zhipu_complete_if_cache(
         prompt=prompt,
+        model=model,
         system_prompt=system_prompt,
         history_messages=history_messages,
         enable_cot=enable_cot,
