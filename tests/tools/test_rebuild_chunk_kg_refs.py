@@ -61,13 +61,16 @@ async def test_rebuild_reproduces_the_rows_ingestion_writes(
 ):
     """``lossy_batch_reads``: ``get_by_ids`` answers every key with a miss, as
     a backend may on a failed read; the strict point reads must still find
-    the tracking rows. Batches of one make every read span several pages. B
+    the tracking rows, each matched to its own key (one batch, so several
+    misses are confirmed together). Otherwise batches of one make every read
+    span several pages. B
     is stored as RAG-Anything leaves a document whose multimodal step is
     pending: it reads back as PREPROCESSED, but its text was indexed, so its
     chunk gets a row."""
     rag = creation_rag
     a, b = await _ingest_old_workspace(rag)
-    monkeypatch.setattr(tool, "_BATCH", 1)
+    if not lossy_batch_reads:
+        monkeypatch.setattr(tool, "_BATCH", 1)
     await rag.doc_status.upsert(
         {"B": {**await rag.doc_status.get_by_id("B"), "multimodal_processed": False}}
     )

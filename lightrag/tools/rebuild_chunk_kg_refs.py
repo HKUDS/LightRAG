@@ -56,6 +56,10 @@ from lightrag.utils import (
 )
 
 _BATCH = 500
+# Concurrent strict point reads per batch. A first run finds no forward row,
+# so every chunk is a miss to confirm; one at a time that is one round trip
+# per chunk in the store.
+_CONFIRM_CONCURRENCY = 16
 _SAMPLE = 20
 _ENTITY, _RELATION = 0, 1
 
@@ -98,10 +102,27 @@ async def _read_rows(storage, keys: list[str]) -> list[dict[str, Any] | None]:
         raise RuntimeError(
             f"{storage.namespace}: read returned {len(rows)} rows for {len(keys)} keys"
         )
-    return [
-        row if row is not None else await storage.get_by_id_strict(key)
-        for key, row in zip(keys, rows)
-    ]
+    misses = [key for key, row in zip(keys, rows) if row is None]
+    if not misses:
+        return list(rows)
+    gate = asyncio.Semaphore(_CONFIRM_CONCURRENCY)
+
+    async def confirm(key: str) -> dict[str, Any] | None:
+        async with gate:
+            return await storage.get_by_id_strict(key)
+
+    tasks = [asyncio.ensure_future(confirm(key)) for key in misses]
+    try:
+        found = await asyncio.gather(*tasks)
+    except BaseException:
+        # A failed read must not leave its siblings reading a store the
+        # caller is about to finalize.
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    confirmed = dict(zip(misses, found))
+    return [row if row is not None else confirmed[key] for key, row in zip(keys, rows)]
 
 
 def _tracked_chunks(row: dict[str, Any]) -> list[str]:
