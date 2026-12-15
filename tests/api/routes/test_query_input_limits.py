@@ -211,6 +211,16 @@ def test_token_budgets_are_bounded(field):
         _build(**{field: MAX_QUERY_TOKEN_BUDGET + 1})
 
 
+@pytest.mark.parametrize("value", [-0.01, 1.01])
+def test_mmr_lambda_is_bounded(value):
+    """MMR trades relevance against diversity on a [0, 1] scale; the REST
+    model refuses anything else, and an accepted value reaches QueryParam."""
+    for bound in (0.0, 1.0):
+        assert _build(mmr_lambda=bound).to_query_params(False).mmr_lambda == bound
+    with pytest.raises(ValidationError):
+        _build(mmr_lambda=value)
+
+
 # --------------------------------------------------------------------------- #
 # Regression: the limits must not disturb ordinary requests
 # --------------------------------------------------------------------------- #

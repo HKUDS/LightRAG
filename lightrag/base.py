@@ -207,7 +207,8 @@ class QueryParam:
     """Record the chunk IDs that survive each retrieval stage of this query.
 
     When True, ``raw_data["metadata"]["retrieval_diagnostics"]`` lists chunk IDs
-    after retrieval, merge, rerank, ``chunk_top_k`` and token truncation, and in
+    after retrieval, merge, rerank, MMR (when
+    ``mmr_lambda`` is set), ``chunk_top_k`` and token truncation, and in
     the final context. The IDs come from the query being answered, with no extra
     retrieval or LLM call. Only ``/query/data`` returns them. Default False:
     nothing is recorded and behaviour is unchanged.
@@ -227,6 +228,29 @@ class QueryParam:
 
     A relevance filter, not access control: it limits which chunks are
     retrieved, and workspaces remain the isolation mechanism.
+    """
+
+    # Declared last for the same reason as ``disable_user_prompt_prefix``.
+    mmr_lambda: float | None = get_env_value(
+        "MMR_LAMBDA", None, float, special_none=True
+    )
+    """Choose the final ``chunk_top_k`` chunks by Maximal Marginal Relevance.
+
+    ``None`` (default) keeps the most relevant chunks, as before. A value in
+    ``[0, 1]`` instead picks each next chunk by
+    ``mmr_lambda * relevance - (1 - mmr_lambda) * max similarity to the chunks
+    already picked``: ``1.0`` is pure relevance, lower values skip chunks that
+    repeat ones already chosen. Any other value raises ``QueryMMRLambdaError``
+    (a ``ValueError``) before retrieval.
+
+    Similarity uses the vectors stored in the chunk vector storage, so no chunk
+    is embedded again. Relevance is the rerank score when the reranker's order
+    was used, otherwise query-chunk cosine similarity. With MMR on, the chunk
+    vector search fetches ``MMR_CANDIDATE_MULTIPLIER`` times ``chunk_top_k``
+    candidates and the reranker scores all of them, so MMR has alternatives
+    to choose from; the context still holds at most ``chunk_top_k`` chunks.
+    If a candidate has no stored vector, the plain relevance cut is used and a
+    warning is logged.
     """
 
 

@@ -156,6 +156,20 @@ class QueryRequest(BaseModel):
         description="Enable reranking for retrieved text chunks. If True but no rerank model is configured, a warning will be issued. Default is True.",
     )
 
+    mmr_lambda: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Choose the final chunk_top_k chunks by Maximal Marginal Relevance "
+            "instead of relevance alone, so near-duplicate chunks do not fill "
+            "the context. 1.0 is pure relevance; lower values favour chunks "
+            "unlike those already chosen (0.5 to 0.7 is a common start). "
+            "Similarity uses the stored chunk vectors, with no extra LLM call. "
+            "Omit to use the server default (MMR_LAMBDA; off when unset)."
+        ),
+    )
+
     include_references: Optional[bool] = Field(
         default=True,
         description="If True, includes reference list in responses. Affects /query and /query/stream endpoints. /query/data always includes references.",
@@ -168,7 +182,7 @@ class QueryRequest(BaseModel):
 
     include_retrieval_diagnostics: Optional[bool] = Field(
         default=False,
-        description="If True, /query/data adds metadata.retrieval_diagnostics: the chunk IDs that survive each retrieval stage of this same query (merged, after_rerank_top_n, after_rerank, after_top_k, after_token_truncation, final_context). A stage missing from the object was not reached; an empty list means it ran and kept nothing. Only /query/data returns it; /query and /query/stream accept the field but never return the diagnostics. Costs no extra retrieval or LLM call.",
+        description="If True, /query/data adds metadata.retrieval_diagnostics: the chunk IDs that survive each retrieval stage of this same query (merged, after_rerank_top_n, after_rerank, after_mmr, after_top_k, after_token_truncation, final_context). A stage missing from the object was not reached; an empty list means it ran and kept nothing. Only /query/data returns it; /query and /query/stream accept the field but never return the diagnostics. Costs no extra retrieval or LLM call.",
     )
 
     include_progress: Optional[bool] = Field(

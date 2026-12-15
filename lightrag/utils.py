@@ -60,6 +60,7 @@ from lightrag.constants import (
     GRAPH_FIELD_SEP,
     DEFAULT_MAX_TOTAL_TOKENS,
     DEFAULT_PROCESSING_PRIORITY,
+    DEFAULT_QUERY_PRIORITY,
     DEFAULT_SOURCE_IDS_LIMIT_METHOD,
     VALID_SOURCE_IDS_LIMIT_METHODS,
     SOURCE_IDS_LIMIT_METHOD_FIFO,
@@ -8132,6 +8133,134 @@ async def _rank_chunk_vectors(
     return [chunk_ids[-neg_index] for _, neg_index in sorted(winners, reverse=True)]
 
 
+def _mmr_order(
+    relevance: np.ndarray, unit_vectors: np.ndarray, limit: int, mmr_lambda: float
+) -> list[int]:
+    """Greedy MMR over ``relevance`` and unit row vectors.
+
+    Ties go to the earlier candidate, so ``mmr_lambda=1.0`` is a stable sort
+    by relevance.
+    """
+    count = len(relevance)
+    limit = min(limit, count)
+    taken = np.zeros(count, dtype=bool)
+    # Highest similarity of each candidate to any chunk picked so far.
+    max_similarity = np.full(count, -np.inf)
+    order: list[int] = []
+    for _ in range(limit):
+        if order:
+            redundancy = max_similarity
+            score = mmr_lambda * relevance - (1.0 - mmr_lambda) * redundancy
+        else:
+            score = relevance.copy()
+        score[taken] = -np.inf
+        best = int(np.argmax(score))
+        order.append(best)
+        taken[best] = True
+        np.maximum(
+            max_similarity, unit_vectors @ unit_vectors[best], out=max_similarity
+        )
+    return order
+
+
+async def select_chunks_by_mmr(
+    query: str,
+    chunks: list[dict],
+    limit: int,
+    mmr_lambda: float,
+    chunks_vdb: "BaseVectorStorage",
+    *,
+    use_rerank_scores: bool,
+    query_embedding=None,
+) -> list[dict] | None:
+    """Pick up to ``limit`` chunks by Maximal Marginal Relevance.
+
+    Returns the chosen chunks in pick order, or ``None`` when MMR cannot run
+    (a chunk without an id or a stored vector, a storage or embedding error);
+    the caller then keeps its plain relevance cut. It never raises.
+
+    Rules:
+    - Similarity between chunks is the cosine of the vectors stored in
+      ``chunks_vdb``; no chunk is embedded again.
+    - Relevance is ``rerank_score`` when ``use_rerank_scores`` and every chunk
+      carries a numeric one, otherwise the query-chunk cosine. ``query_embedding``
+      is reused when given; otherwise the query is embedded once.
+    - Relevance is used as is, like the cosine redundancy term it is weighed
+      against, so a reranker is expected to score on the ``[0, 1]`` scale that
+      ``min_rerank_score`` already assumes.
+    """
+    if limit <= 0 or not chunks:
+        return []
+    chunk_ids = [c.get("chunk_id") or c.get("id") for c in chunks]
+    if not all(isinstance(cid, str) and cid for cid in chunk_ids):
+        logger.warning(
+            "MMR chunk selection: a chunk has no id; keeping relevance order"
+        )
+        return None
+
+    try:
+        unique_ids = list(dict.fromkeys(chunk_ids))
+        vectors: dict[str, list[float]] = {}
+        for start in range(0, len(unique_ids), _CHUNK_VECTOR_BATCH_SIZE):
+            batch = unique_ids[start : start + _CHUNK_VECTOR_BATCH_SIZE]
+            vectors.update(await chunks_vdb.get_vectors_by_ids(batch))
+        missing = [cid for cid in unique_ids if cid not in vectors]
+        if missing:
+            logger.warning(
+                "MMR chunk selection: %d of %d chunks have no stored vector "
+                "(sample: %s); keeping relevance order. Vector and text storages "
+                "may be out of sync.",
+                len(missing),
+                len(unique_ids),
+                missing[:5],
+            )
+            return None
+
+        matrix = np.asarray([vectors[cid] for cid in chunk_ids], dtype=np.float64)
+        if matrix.ndim != 2 or not np.isfinite(matrix).all():
+            logger.warning(
+                "MMR chunk selection: stored vectors are not a finite matrix; "
+                "keeping relevance order"
+            )
+            return None
+        norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+        unit_vectors = np.divide(
+            matrix, norms, out=np.zeros_like(matrix), where=norms > 0
+        )
+
+        rerank_scores = [c.get("rerank_score") for c in chunks]
+        if use_rerank_scores and all(
+            isinstance(v, numbers.Real) and not isinstance(v, bool) and math.isfinite(v)
+            for v in rerank_scores
+        ):
+            relevance = np.asarray(rerank_scores, dtype=np.float64)
+        else:
+            if query_embedding is None:
+                embedded = await chunks_vdb.embedding_func(
+                    [query], context="query", _priority=DEFAULT_QUERY_PRIORITY
+                )
+                query_embedding = embedded[0]
+            query_vector = np.asarray(query_embedding, dtype=np.float64)
+            query_norm = np.linalg.norm(query_vector)
+            if query_norm == 0 or not np.isfinite(query_norm):
+                logger.warning(
+                    "MMR chunk selection: query embedding is zero or not finite; "
+                    "keeping relevance order"
+                )
+                return None
+            relevance = unit_vectors @ (query_vector / query_norm)
+
+        order = _mmr_order(relevance, unit_vectors, limit, mmr_lambda)
+    except Exception as e:
+        logger.warning(
+            f"MMR chunk selection failed ({type(e).__name__}: {e}); "
+            "keeping relevance order"
+        )
+        return None
+
+    return [chunks[i] for i in order]
+
+
 async def pick_by_vector_similarity(
     query: str,
     text_chunks_storage: "BaseKVStorage",
@@ -8554,6 +8683,8 @@ async def process_chunks_unified(
     progress_callback=None,
     rerank_outcome: dict | None = None,
     diagnostics: dict | None = None,
+    chunks_vdb: "BaseVectorStorage | None" = None,
+    query_embedding=None,
 ) -> list[dict]:
     """
     Unified processing for text chunks: deduplication, chunk_top_k limiting, reranking, and token truncation.
@@ -8571,12 +8702,19 @@ async def process_chunks_unified(
             whether the reranker's order was used. It is False when no chunk
             reached the reranker or the reranker fell back to the input order,
             and the answer cache must key on it (see ``_rerank_cache_key``).
+            ``rerank_outcome["mmr_applied"]`` is set to whether MMR chose the
+            chunks (see ``QueryParam.mmr_lambda`` and ``_mmr_cache_key``).
+        chunks_vdb: Chunk vector storage whose stored vectors MMR compares.
+            Without it ``mmr_lambda`` is ignored.
+        query_embedding: The query's embedding when the caller already has
+            it, so MMR does not embed the query again.
 
     Returns:
         Processed and filtered list of text chunks
     """
     if rerank_outcome is not None:
         rerank_outcome["applied"] = False
+        rerank_outcome["mmr_applied"] = False
     if not unique_chunks:
         return []
 
@@ -8587,13 +8725,18 @@ async def process_chunks_unified(
     # entity and relation chunks, so treating None as "no limit" here would let
     # far more than ``top_k`` chunks reach the reranker and the prompt.
     chunk_limit = query_param.chunk_top_k or query_param.top_k
+    mmr_lambda = getattr(query_param, "mmr_lambda", None)
+    use_mmr = mmr_lambda is not None and chunks_vdb is not None and bool(query)
 
     # 1. Apply reranking if enabled and query is provided
     reranked = False
     if query_param.enable_rerank and query and unique_chunks:
         if progress_callback:
             await progress_callback("reranking")
-        rerank_top_k = chunk_limit or len(unique_chunks)
+        # MMR needs the whole scored pool to choose chunk_top_k from.
+        rerank_top_k = (
+            len(unique_chunks) if use_mmr else (chunk_limit or len(unique_chunks))
+        )
         unique_chunks, reranked = await _rerank_documents(
             query=query,
             retrieved_docs=unique_chunks,
@@ -8636,7 +8779,29 @@ async def process_chunks_unified(
 
     record_chunk_stage(diagnostics, "after_rerank", unique_chunks)
 
-    # 3. Apply the chunk_top_k limit (top_k when chunk_top_k is None)
+    # 3. Choose chunk_top_k chunks by MMR when asked; any failure falls back
+    # to the plain relevance cut below.
+    if use_mmr and len(unique_chunks) > 1:
+        mmr_chunks = await select_chunks_by_mmr(
+            query,
+            unique_chunks,
+            chunk_limit or len(unique_chunks),
+            mmr_lambda,
+            chunks_vdb,
+            use_rerank_scores=reranked,
+            query_embedding=query_embedding,
+        )
+        if mmr_chunks is not None:
+            logger.debug(
+                f"MMR selection: {len(mmr_chunks)} chunks from "
+                f"{len(unique_chunks)} candidates (lambda: {mmr_lambda})"
+            )
+            unique_chunks = mmr_chunks
+            if rerank_outcome is not None:
+                rerank_outcome["mmr_applied"] = True
+            record_chunk_stage(diagnostics, "after_mmr", unique_chunks)
+
+    # 4. Apply the chunk_top_k limit (top_k when chunk_top_k is None)
     if chunk_limit is not None and chunk_limit > 0:
         if len(unique_chunks) > chunk_limit:
             unique_chunks = unique_chunks[:chunk_limit]
@@ -8646,7 +8811,7 @@ async def process_chunks_unified(
 
     record_chunk_stage(diagnostics, "after_top_k", unique_chunks)
 
-    # 4. Token-based final truncation
+    # 5. Token-based final truncation
     tokenizer = global_config.get("tokenizer")
     if tokenizer and unique_chunks:
         # Set default chunk_token_limit if not provided
@@ -8688,7 +8853,7 @@ async def process_chunks_unified(
 
     record_chunk_stage(diagnostics, "after_token_truncation", unique_chunks)
 
-    # 5. add id field to each chunk
+    # 6. add id field to each chunk
     final_chunks = []
     for i, chunk in enumerate(unique_chunks):
         chunk_with_id = chunk.copy()

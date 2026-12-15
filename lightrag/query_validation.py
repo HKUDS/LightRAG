@@ -100,6 +100,26 @@ def validate_query_top_k(top_k: int, chunk_top_k: int | None) -> None:
         )
 
 
+class QueryMMRLambdaError(QueryValidationError):
+    """Raised when ``mmr_lambda`` is set to a value outside ``[0, 1]``."""
+
+
+def validate_query_mmr_lambda(mmr_lambda: float | None) -> None:
+    """Reject an ``mmr_lambda`` that is neither ``None`` nor a finite value in
+    ``[0, 1]``, before any storage is queried."""
+
+    if mmr_lambda is None:
+        return
+    if (
+        isinstance(mmr_lambda, bool)
+        or not isinstance(mmr_lambda, (int, float))
+        or not 0.0 <= mmr_lambda <= 1.0
+    ):
+        raise QueryMMRLambdaError(
+            f"mmr_lambda must be None or a number in [0, 1] (got {mmr_lambda!r})."
+        )
+
+
 def _is_wide_character(character: str) -> bool:
     codepoint = ord(character)
     return any(start <= codepoint <= end for start, end in _WIDE_CODEPOINT_RANGES)

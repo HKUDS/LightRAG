@@ -1,6 +1,7 @@
 import pytest
 
 from lightrag.base import QueryContextResult, QueryParam
+from lightrag.constants import MMR_CANDIDATE_MULTIPLIER
 from lightrag.operate import kg_query, naive_query
 from lightrag.utils import Tokenizer
 
@@ -281,3 +282,62 @@ async def test_graph_answer_cache_key_reads_chunk_top_k_none_as_top_k(
 
     assert model.calls == 1
     assert len([key for key in cache.store if ":query:" in key]) == 1
+
+
+class _MMRChunksVDB(_ChunksVDB):
+    """Two near-identical chunks and a distinct one, with stored vectors."""
+
+    def __init__(self, with_vectors: bool):
+        self.with_vectors = with_vectors
+        self.searches: list[tuple] = []
+
+    async def query(self, *_args, top_k=None, query_embedding=None, **_kwargs):
+        self.searches.append((top_k, query_embedding))
+        return [
+            {"id": cid, "content": f"chunk {cid}", "file_path": f"{cid}.md"}
+            for cid in ("c1", "c2", "c3")
+        ]
+
+    async def get_vectors_by_ids(self, ids):
+        vectors = {"c1": [1.0, 0.0, 0.0], "c2": [1.0, 0.01, 0.0], "c3": [0.8, 0.0, 0.6]}
+        return {i: vectors[i] for i in ids} if self.with_vectors else {}
+
+    async def embedding_func(self, texts, **_kwargs):
+        return [[1.0, 0.0, 0.0] for _ in texts]
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_mmr_partitions_the_naive_answer_cache_only_when_it_ran():
+    model = _Model()
+    config = _config(model)
+    cache = _Cache()
+
+    searches = []
+
+    async def ask(mmr_lambda, with_vectors=True):
+        vdb = _MMRChunksVDB(with_vectors)
+        result = await naive_query(
+            "query",
+            vdb,
+            QueryParam(
+                mode="naive", enable_rerank=False, chunk_top_k=2, mmr_lambda=mmr_lambda
+            ),
+            config,
+            hashing_kv=cache,
+        )
+        searches.extend(vdb.searches)
+        return result
+
+    assert (await ask(None)).content == "answer-1"
+    # No stored vectors: MMR falls back to the relevance order, the same
+    # context as no MMR, so it shares that entry.
+    assert (await ask(0.3, with_vectors=False)).content == "answer-1"
+    # MMR moves c3 ahead of c1's near-duplicate: a new entry, which then hits.
+    assert (await ask(0.3)).content == "answer-2"
+    assert (await ask(0.3)).content == "answer-2"
+    assert model.calls == 2
+    # Without MMR the search fetches chunk_top_k; with it, a wider pool, and
+    # the query embedding MMR needs is computed once and shared with it.
+    assert searches[0] == (2, None)
+    assert searches[2] == (2 * MMR_CANDIDATE_MULTIPLIER, [1.0, 0.0, 0.0])
