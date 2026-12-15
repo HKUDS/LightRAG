@@ -244,6 +244,24 @@ class StorageNameSpace(ABC):
         """Finalize the storage"""
         pass
 
+    async def health_check(self) -> bool:
+        """Prove that the storage can serve right now.
+
+        Raise when it cannot: the backend is unreachable, the storage was
+        never initialized or was already finalized, or the object it serves
+        from (a collection, an index) is gone. Return ``True`` when a remote
+        backend answered, ``False`` when the storage is in-process and there
+        is nothing to reach.
+
+        Backends with a remote server override this with the cheapest round
+        trip that proves it: a ping, ``SELECT 1``, a connectivity check, or
+        a lookup of their own collection. The probe must never write and
+        must stay cheap, since readiness probes call it every few seconds.
+        The caller (``LightRAG.ahealth_check``) enforces the timeout, so an
+        override does not need its own.
+        """
+        return False
+
     @abstractmethod
     async def index_done_callback(self) -> None:
         """Commit the storage operations after indexing.

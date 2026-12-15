@@ -21,6 +21,7 @@ from lightrag.base import OllamaServerInfos
 
 from lightrag.constants import (
     DEFAULT_WOKERS,
+    DEFAULT_HEALTH_READY_TIMEOUT,
     DEFAULT_WORKING_DIR,
     DEFAULT_INPUT_DIR,
     DEFAULT_TIMEOUT,
@@ -726,6 +727,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     # Get MAX_GRAPH_NODES from environment
     args.max_graph_nodes = get_env_value("MAX_GRAPH_NODES", 1000, int)
+
+    # Per-storage probe timeout (seconds) for GET /health/ready.
+    args.health_ready_timeout = get_env_value(
+        "HEALTH_READY_TIMEOUT", DEFAULT_HEALTH_READY_TIMEOUT, float
+    )
+    if not args.health_ready_timeout > 0:
+        logger.warning(
+            f"HEALTH_READY_TIMEOUT must be positive, got "
+            f"{args.health_ready_timeout!r}; using {DEFAULT_HEALTH_READY_TIMEOUT}"
+        )
+        args.health_ready_timeout = DEFAULT_HEALTH_READY_TIMEOUT
 
     # Handle openai-ollama special case
     if args.llm_binding == "openai-ollama":

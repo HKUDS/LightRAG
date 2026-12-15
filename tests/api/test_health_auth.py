@@ -93,6 +93,17 @@ class _FakeLightRAG:
     async def get_rerank_queue_status(self):
         return {}
 
+    # /health/ready: the report the next check returns (or the exception it
+    # raises), and the timeouts it was called with.
+    health_report: dict | Exception = {"ready": True, "storages": {}}
+    health_timeouts: list[float] = []
+
+    async def ahealth_check(self, timeout=5.0):
+        type(self).health_timeouts.append(timeout)
+        if isinstance(self.health_report, Exception):
+            raise self.health_report
+        return self.health_report
+
 
 class _FakeOllamaAPI:
     def __init__(self, *_args, **_kwargs):
@@ -311,3 +322,77 @@ def test_combined_mode_valid_api_key_unlocks_config(monkeypatch):
 
     assert resp.status_code == 200
     _assert_full_config(resp.json())
+
+
+# --------------------------------------------------------------------------- #
+# /health/ready: storage readiness, 200/503, details only when authenticated.
+# --------------------------------------------------------------------------- #
+_READY_REPORT = {
+    "ready": True,
+    "storages_status": "initialized",
+    "storages": {
+        "doc_status": {
+            "backend": "PGDocStatusStorage",
+            "ok": True,
+            "probed": True,
+            "latency_ms": 1.5,
+        }
+    },
+}
+_NOT_READY_REPORT = {
+    "ready": False,
+    "storages_status": "initialized",
+    "storages": {
+        "chunk_entity_relation_graph": {
+            "backend": "Neo4JStorage",
+            "ok": False,
+            "error_type": "ServiceUnavailable",
+            "error": "Couldn't connect",
+            "latency_ms": 3.0,
+        }
+    },
+}
+
+
+@pytest.mark.parametrize(
+    "report, status_code, status",
+    [
+        pytest.param(_READY_REPORT, 200, "ready", id="ready"),
+        pytest.param(_NOT_READY_REPORT, 503, "not_ready", id="not-ready"),
+    ],
+)
+def test_readiness_status_and_disclosure(monkeypatch, report, status_code, status):
+    monkeypatch.setenv("HEALTH_READY_TIMEOUT", "2.5")
+    monkeypatch.setattr(_FakeLightRAG, "health_report", report)
+    monkeypatch.setattr(_FakeLightRAG, "health_timeouts", [])
+    client = _build_client(monkeypatch, api_key="secret-key")
+    _set_auth_mode(monkeypatch, auth_configured=False)
+
+    anonymous = client.get("/health/ready")
+    authenticated = client.get("/health/ready", headers={"X-API-Key": "secret-key"})
+
+    # Reachable without credentials (probes cannot log in), status only.
+    assert anonymous.status_code == status_code
+    assert anonymous.json() == {"status": status}
+    assert anonymous.headers["cache-control"] == "no-store"
+    assert authenticated.status_code == status_code
+    assert authenticated.json() == {
+        "status": status,
+        "storages_status": "initialized",
+        "storages": report["storages"],
+    }
+    assert _FakeLightRAG.health_timeouts == [2.5, 2.5]
+
+
+def test_readiness_check_that_raises_is_not_ready(monkeypatch):
+    monkeypatch.setattr(_FakeLightRAG, "health_report", RuntimeError("boom"))
+    client = _build_client(monkeypatch)
+    _set_auth_mode(monkeypatch, auth_configured=False)
+
+    resp = client.get("/health/ready")
+
+    assert resp.status_code == 503
+    assert resp.json() == {
+        "status": "not_ready",
+        "reason": "check failed: RuntimeError",
+    }

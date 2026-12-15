@@ -501,6 +501,13 @@ class MongoKVStorage(BaseKVStorage):
                 f"[{self.workspace}] Use MongoDB as KV {self._collection_name}"
             )
 
+    async def health_check(self) -> bool:
+        """Run the ``ping`` command against this storage's database."""
+        if self.db is None:
+            raise StorageNotInitializedError(type(self).__name__)
+        await self.db.command("ping")
+        return True
+
     async def finalize(self):
         if self.db is not None:
             await ClientManager.release_client(self.db)
@@ -823,6 +830,13 @@ class MongoDocStatusStorage(DocStatusStorage):
             logger.debug(
                 f"[{self.workspace}] Use MongoDB as DocStatus {self._collection_name}"
             )
+
+    async def health_check(self) -> bool:
+        """Run the ``ping`` command against this storage's database."""
+        if self.db is None:
+            raise StorageNotInitializedError(type(self).__name__)
+        await self.db.command("ping")
+        return True
 
     async def finalize(self):
         if self.db is not None:
@@ -2017,6 +2031,13 @@ class MongoGraphStorage(BaseGraphStorage):
             logger.debug(
                 f"[{self.workspace}] Use MongoDB as KG {self._collection_name}"
             )
+
+    async def health_check(self) -> bool:
+        """Run the ``ping`` command against this storage's database."""
+        if self.db is None:
+            raise StorageNotInitializedError(type(self).__name__)
+        await self.db.command("ping")
+        return True
 
     async def finalize(self):
         if self.db is not None:
@@ -4707,6 +4728,13 @@ class MongoVectorDBStorage(BaseVectorStorage):
                 f"collection '{self._collection_name}': {e}"
             )
             return False
+
+    async def health_check(self) -> bool:
+        """Run the ``ping`` command against this storage's database."""
+        if self.db is None:
+            raise StorageNotInitializedError(type(self).__name__)
+        await self.db.command("ping")
+        return True
 
     async def finalize(self):
         """Flush pending vector ops, release the Mongo client, surface unflushed data."""

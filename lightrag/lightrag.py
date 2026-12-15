@@ -3221,26 +3221,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         """
         if self._storages_status == StoragesStatus.INITIALIZED:
             await self._commit_cache_pair_before_finalize()
-            storages = [
-                ("full_docs", self.full_docs),
-                ("text_chunks", self.text_chunks),
-                ("full_entities", self.full_entities),
-                ("full_relations", self.full_relations),
-                ("entity_chunks", self.entity_chunks),
-                ("relation_chunks", self.relation_chunks),
-                ("chunk_kg_refs", self.chunk_kg_refs),
-                ("entities_vdb", self.entities_vdb),
-                ("relationships_vdb", self.relationships_vdb),
-                ("chunks_vdb", self.chunks_vdb),
-                ("chunk_entity_relation_graph", self.chunk_entity_relation_graph),
-                ("llm_response_cache", self.llm_response_cache),
-                ("doc_status", self.doc_status),
-                # Initialized first, released last: a business storage's
-                # final flush may still want it open. Exactly once -- the
-                # early-failure rollback only runs while the status is
-                # CREATED, which never reaches this branch.
-                ("configuration_storage", self.configuration_storage),
-            ]
+            # The configuration storage comes last and is released exactly
+            # once: the early-failure rollback only runs while the status is
+            # CREATED, which never reaches this branch.
+            storages = self._named_storages()
 
             # Finalize each storage individually to ensure one failure doesn't prevent others from closing
             successful_finalizations = []
@@ -3290,6 +3274,101 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 logger.debug("All storages finalized successfully")
 
             self._storages_status = StoragesStatus.FINALIZED
+
+    def _named_storages(self) -> list[tuple[str, StorageNameSpace | None]]:
+        """Every storage of this instance with its name, in finalize order."""
+        return [
+            ("full_docs", self.full_docs),
+            ("text_chunks", self.text_chunks),
+            ("full_entities", self.full_entities),
+            ("full_relations", self.full_relations),
+            ("entity_chunks", self.entity_chunks),
+            ("relation_chunks", self.relation_chunks),
+            ("chunk_kg_refs", self.chunk_kg_refs),
+            ("entities_vdb", self.entities_vdb),
+            ("relationships_vdb", self.relationships_vdb),
+            ("chunks_vdb", self.chunks_vdb),
+            ("chunk_entity_relation_graph", self.chunk_entity_relation_graph),
+            ("llm_response_cache", self.llm_response_cache),
+            ("doc_status", self.doc_status),
+            # Initialized first, released last: a business storage's
+            # final flush may still want it open.
+            ("configuration_storage", self.configuration_storage),
+        ]
+
+    async def ahealth_check(self, timeout: float = 5.0) -> dict[str, Any]:
+        """Probe every storage concurrently and report whether this instance can serve.
+
+        Each storage's ``health_check()`` runs under its own ``timeout``
+        (seconds), so one hung backend neither delays the others nor the
+        caller beyond ``timeout``. Nothing is written. Safe to call often,
+        for example from a readiness probe.
+
+        Returns a dict with:
+
+        * ``ready``: ``True`` only when the storages are initialized, startup
+          did not refuse the instance, and every probe succeeded.
+        * ``storages_status``: the lifecycle status (``initialized`` etc.).
+        * ``reason``: set when ``ready`` is ``False`` without probing
+          (storages not initialized, or startup refused).
+        * ``storages``: per storage name, ``backend`` (class name), ``ok``,
+          ``latency_ms``, and ``probed`` (``False`` for in-process storages
+          with no server to reach) or ``error_type`` and ``error``.
+
+        Never raises for a failing backend: a failure is reported in the
+        result. Cancellation propagates.
+        """
+        if not timeout > 0:
+            raise ValueError(f"timeout must be positive, got {timeout!r}")
+        status = self._storages_status
+        result: dict[str, Any] = {
+            "ready": False,
+            "storages_status": status.value,
+            "storages": {},
+        }
+        if status != StoragesStatus.INITIALIZED:
+            result["reason"] = f"storages are {status.value}, not initialized"
+            return result
+        if self._startup_refusal is not None:
+            result["reason"] = (
+                f"startup refused this instance: {type(self._startup_refusal).__name__}"
+            )
+            return result
+
+        async def probe(storage: StorageNameSpace) -> dict[str, Any]:
+            entry: dict[str, Any] = {"backend": type(storage).__name__}
+            started = time.perf_counter()
+            try:
+                probed = await asyncio.wait_for(storage.health_check(), timeout)
+            except asyncio.TimeoutError:
+                entry.update(
+                    ok=False,
+                    error_type="TimeoutError",
+                    error=f"no answer within {timeout:g}s",
+                )
+            except Exception as exc:
+                entry.update(
+                    ok=False,
+                    error_type=type(exc).__name__,
+                    # First line, bounded: a driver error can embed a whole
+                    # server reply, and some errors carry multi-line advice.
+                    error=(str(exc).strip().splitlines() or [""])[0][:300],
+                )
+            else:
+                entry.update(ok=True, probed=bool(probed))
+            entry["latency_ms"] = round((time.perf_counter() - started) * 1000, 2)
+            return entry
+
+        named = [(name, s) for name, s in self._named_storages() if s is not None]
+        entries = await asyncio.gather(*(probe(s) for _, s in named))
+        result["storages"] = {name: entry for (name, _), entry in zip(named, entries)}
+        result["ready"] = all(entry["ok"] for entry in entries)
+        failed = [name for (name, _), e in zip(named, entries) if not e["ok"]]
+        if failed:
+            logger.warning(
+                f"[{self.workspace}] Health check failed for: {', '.join(failed)}"
+            )
+        return result
 
     async def get_graph_labels(self):
         text = await self.chunk_entity_relation_graph.get_all_labels()

@@ -66,6 +66,7 @@ from ..exceptions import (
     SourceConflictRepairCASError,
     StorageCapabilityError,
     StorageControlPlaneError,
+    StorageNotInitializedError,
     StorageRecordNotFoundError,
     VectorSpaceMismatchError,
 )
@@ -1021,6 +1022,21 @@ class PostgreSQLDB:
                 raise
             self._pool_connect_failure = None
             self._pool_connect_generation += 1
+
+    async def ping(self) -> None:
+        """Run ``SELECT 1`` on one pooled connection, without the retry loop.
+
+        For health probes: a probe must report an outage, not wait it out
+        behind the transient-error retries ``query`` applies. Opens the pool
+        if it is not open yet (the same single-flight reconnect ``query``
+        uses); raises whatever the connect or the query raises.
+        """
+        await self._ensure_pool()
+        pool = self.pool
+        if pool is None:
+            raise ConnectionError("PostgreSQL connection pool is not available")
+        async with pool.acquire() as connection:
+            await connection.fetchval("SELECT 1")
 
     async def _reset_pool(self, failed_pool: Pool | None = None) -> None:
         async with self._pool_reconnect_lock:
@@ -3735,6 +3751,13 @@ class PGKVStorage(BaseKVStorage):
                 # Use "default" for compatibility (lowest priority)
                 self.workspace = "default"
 
+    async def health_check(self) -> bool:
+        """``SELECT 1`` on a pooled connection of the shared PostgreSQL client."""
+        if self.db is None:
+            raise StorageNotInitializedError(type(self).__name__)
+        await self.db.ping()
+        return True
+
     async def finalize(self):
         if self.db is not None:
             await ClientManager.release_client(self.db)
@@ -5319,6 +5342,13 @@ class PGVectorStorage(BaseVectorStorage):
                 base_table=self.legacy_table_name,  # base_table for DDL template lookup
             )
 
+    async def health_check(self) -> bool:
+        """``SELECT 1`` on a pooled connection of the shared PostgreSQL client."""
+        if self.db is None:
+            raise StorageNotInitializedError(type(self).__name__)
+        await self.db.ping()
+        return True
+
     async def finalize(self):
         """Flush pending vector ops then release the shared PG client.
 
@@ -6567,6 +6597,13 @@ class PGDocStatusStorage(DocStatusStorage):
 
             # NOTE: Table creation is handled by PostgreSQLDB.initdb() during initialization
             # No need to create table here as it's already created in the TABLES dict
+
+    async def health_check(self) -> bool:
+        """``SELECT 1`` on a pooled connection of the shared PostgreSQL client."""
+        if self.db is None:
+            raise StorageNotInitializedError(type(self).__name__)
+        await self.db.ping()
+        return True
 
     async def finalize(self):
         if self.db is not None:
@@ -8589,6 +8626,13 @@ class PGGraphStorage(BaseGraphStorage):
                     with_age=True,
                     graph_name=self.graph_name,
                 )
+
+    async def health_check(self) -> bool:
+        """``SELECT 1`` on a pooled connection of the shared PostgreSQL client."""
+        if self.db is None:
+            raise StorageNotInitializedError(type(self).__name__)
+        await self.db.ping()
+        return True
 
     async def finalize(self):
         if self.db is not None:

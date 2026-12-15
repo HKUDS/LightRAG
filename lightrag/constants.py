@@ -641,6 +641,9 @@ DEFAULT_MAX_PENDING_DOCUMENTS = 0
 # otherwise do all of them before being refused.
 DEFAULT_MAX_TEXTS_PER_REQUEST = 0
 
+# Per-storage probe timeout (seconds) for the server's GET /health/ready.
+DEFAULT_HEALTH_READY_TIMEOUT = 5.0
+
 # Ceiling on the text of ONE document, in UTF-8 bytes, checked on the parsed
 # body before chunking (``MAX_DOCUMENT_TEXT_BYTES``; ``0`` disables it). A
 # document is processed as one unit, so its tokenization, chunks and extracted

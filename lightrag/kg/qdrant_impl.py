@@ -18,6 +18,7 @@ from ..constants import DEFAULT_QUERY_PRIORITY, QDRANT_SUBMIT_LIMIT
 from ..exceptions import (
     DataMigrationError,
     StorageCapabilityError,
+    StorageNotInitializedError,
     VectorSpaceMismatchError,
 )
 from ..kg.shared_storage import get_data_init_lock, get_namespace_lock
@@ -1569,6 +1570,19 @@ class QdrantVectorDBStorage(BaseVectorStorage):
         except Exception as e:
             logger.error(f"[{self.workspace}] Error getting vectors: {e}")
             return result
+
+    async def health_check(self) -> bool:
+        """Check that this storage's collection still exists on the server.
+
+        Catches a dropped collection as well as an unreachable server.
+        """
+        client = self._client
+        if client is None:
+            raise StorageNotInitializedError(type(self).__name__)
+        collection = self.final_namespace
+        if not await run_in_qdrant_executor(client.collection_exists, collection):
+            raise LookupError(f"Qdrant collection {collection!r} does not exist")
+        return True
 
     async def finalize(self):
         """Flush pending vector ops, then release the Qdrant client.

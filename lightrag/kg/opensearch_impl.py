@@ -1322,6 +1322,14 @@ class OpenSearchKVStorage(BaseKVStorage):
             self.client, self._index_name, self.workspace, self.final_namespace
         )
 
+    async def health_check(self) -> bool:
+        """``ping()`` the OpenSearch cluster; a ``False`` answer is a failure."""
+        if self.client is None:
+            raise StorageNotInitializedError(type(self).__name__)
+        if not await self.client.ping():
+            raise ConnectionError("OpenSearch cluster did not answer the ping")
+        return True
+
     async def finalize(self):
         """Flush pending writes and release the OpenSearch client connection.
 
@@ -2676,6 +2684,14 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
             f"[{self.workspace}] Backfilled '__mirrored_id' for {missing} legacy "
             f"doc(s) in '{self._index_name}'"
         )
+
+    async def health_check(self) -> bool:
+        """``ping()`` the OpenSearch cluster; a ``False`` answer is a failure."""
+        if self.client is None:
+            raise StorageNotInitializedError(type(self).__name__)
+        if not await self.client.ping():
+            raise ConnectionError("OpenSearch cluster did not answer the ping")
+        return True
 
     async def finalize(self):
         """Release the OpenSearch client connection."""
@@ -4987,6 +5003,14 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                     f"delete folded reverse doc {old_id} in {self._edges_index} "
                     f"(Phase-2 delete will retry): {e}"
                 )
+
+    async def health_check(self) -> bool:
+        """``ping()`` the OpenSearch cluster; a ``False`` answer is a failure."""
+        if self.client is None:
+            raise StorageNotInitializedError(type(self).__name__)
+        if not await self.client.ping():
+            raise ConnectionError("OpenSearch cluster did not answer the ping")
+        return True
 
     async def finalize(self):
         """Release the OpenSearch client connection."""
@@ -7608,6 +7632,14 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
         if refusal is not None:
             raise QueryDocFilterError(refusal)
         return doc_filter
+
+    async def health_check(self) -> bool:
+        """``ping()`` the OpenSearch cluster; a ``False`` answer is a failure."""
+        if self.client is None:
+            raise StorageNotInitializedError(type(self).__name__)
+        if not await self.client.ping():
+            raise ConnectionError("OpenSearch cluster did not answer the ping")
+        return True
 
     async def finalize(self):
         """Flush pending writes and release the OpenSearch client connection.

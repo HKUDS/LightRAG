@@ -17,7 +17,7 @@ from tenacity import (
 import logging
 from ..utils import logger, parse_bool_setting, validate_workspace
 from ..base import BaseGraphStorage
-from ..exceptions import GraphEntityIdNotUniqueError
+from ..exceptions import GraphEntityIdNotUniqueError, StorageNotInitializedError
 from ..types import KnowledgeGraph, KnowledgeGraphNode, KnowledgeGraphEdge
 from ..kg.shared_storage import get_data_init_lock
 import pipmaster as pm
@@ -625,6 +625,13 @@ class Neo4JStorage(BaseGraphStorage):
                 logger.error(
                     f"[{self.workspace}] Failed to create or verify full-text index '{index_name}': {str(e)}"
                 )
+
+    async def health_check(self) -> bool:
+        """Verify that the driver can reach a server that serves this database."""
+        if self._driver is None:
+            raise StorageNotInitializedError(type(self).__name__)
+        await self._driver.verify_connectivity()
+        return True
 
     async def finalize(self):
         """Close the Neo4j driver and release all resources"""

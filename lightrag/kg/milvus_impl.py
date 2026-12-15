@@ -31,6 +31,7 @@ from ..constants import (
 from ..exceptions import (
     StorageCapabilityError,
     StorageControlPlaneError,
+    StorageNotInitializedError,
     VectorSpaceMismatchError,
 )
 from ..kg.shared_storage import get_data_init_lock, get_namespace_lock
@@ -3738,6 +3739,19 @@ class MilvusVectorDBStorage(BaseVectorStorage):
                 f"[{self.workspace}] Error retrieving vectors by IDs from {self.namespace}: {e}"
             )
             return result
+
+    async def health_check(self) -> bool:
+        """Check that this storage's collection still exists on the server.
+
+        Catches a dropped collection as well as an unreachable server.
+        """
+        client = self._client
+        if client is None:
+            raise StorageNotInitializedError(type(self).__name__)
+        collection = self.final_namespace
+        if not await run_in_milvus_executor(client.has_collection, collection):
+            raise LookupError(f"Milvus collection {collection!r} does not exist")
+        return True
 
     async def finalize(self):
         """Flush pending vector ops, then release the Milvus gRPC channel.

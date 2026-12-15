@@ -57,6 +57,7 @@ from lightrag.constants import CUSTOM_CHUNK_PATCH_METADATA_KEY
 from lightrag.exceptions import (
     SourceConflictRepairCASError,
     StorageControlPlaneError,
+    StorageNotInitializedError,
     StorageRecordNotFoundError,
 )
 from ..kg.shared_storage import get_data_init_lock
@@ -550,6 +551,13 @@ class RedisKVStorage(BaseKVStorage):
                 logger.debug(
                     f"[{self.workspace}] Released Redis connection pool reference for {self.namespace}"
                 )
+
+    async def health_check(self) -> bool:
+        """``PING`` the Redis server through this storage's connection pool."""
+        if self._redis is None:
+            raise StorageNotInitializedError(type(self).__name__)
+        await self._redis.ping()
+        return True
 
     async def finalize(self):
         """Release the Redis client and shared-pool reference on shutdown.
@@ -1240,6 +1248,13 @@ class RedisDocStatusStorage(DocStatusStorage):
                 logger.debug(
                     f"[{self.workspace}] Released Redis connection pool reference for doc status {self.namespace}"
                 )
+
+    async def health_check(self) -> bool:
+        """``PING`` the Redis server through this storage's connection pool."""
+        if self._redis is None:
+            raise StorageNotInitializedError(type(self).__name__)
+        await self._redis.ping()
+        return True
 
     async def finalize(self):
         """Release the Redis client and shared-pool reference on shutdown.
