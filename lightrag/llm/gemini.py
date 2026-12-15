@@ -429,12 +429,14 @@ def _extract_response_text(
     if not candidates:
         return ("", "")
 
-    regular_parts: list[str] = []
-    thought_parts: list[str] = []
+    regular_texts: list[str] = []
+    thought_texts: list[str] = []
 
     for candidate in candidates:
         if not getattr(candidate, "content", None):
             continue
+        regular_parts: list[str] = []
+        thought_parts: list[str] = []
         # Use 'or []' to handle None values from parts attribute
         for part in getattr(candidate.content, "parts", None) or []:
             text = getattr(part, "text", None)
@@ -449,7 +451,16 @@ def _extract_response_text(
             elif not is_thought:
                 regular_parts.append(text)
 
-    return ("\n".join(regular_parts), "\n".join(thought_parts))
+        # The parts of one candidate are consecutive pieces of one answer and
+        # are joined as-is, as the SDK's own ``response.text`` does; a newline
+        # here would land inside a word or a JSON string split across parts.
+        # Separate candidates stay on separate lines.
+        if regular_parts:
+            regular_texts.append("".join(regular_parts))
+        if thought_parts:
+            thought_texts.append("".join(thought_parts))
+
+    return ("\n".join(regular_texts), "\n".join(thought_texts))
 
 
 # Safety-family finish reasons are provider moderation / policy verdicts, not

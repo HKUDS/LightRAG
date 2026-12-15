@@ -632,6 +632,55 @@ async def test_gemini_finish_reason_sets_truncation_marker(
 
 @pytest.mark.offline
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("candidate_parts", "expected"),
+    [
+        pytest.param(
+            [[("plan", True), ('{"entities":[{"name":"Al', False), ('i"}]}', False)]],
+            '{"entities":[{"name":"Ali"}]}',
+            id="one-candidate-split-json",
+        ),
+        pytest.param(
+            [[("first", False)], [("second", False)]],
+            "first\nsecond",
+            id="two-candidates-stay-on-separate-lines",
+        ),
+    ],
+)
+async def test_gemini_joins_the_text_parts_of_one_candidate_as_is(
+    monkeypatch, request, candidate_parts, expected
+):
+    """A candidate's text parts are pieces of one answer, as in the SDK's
+    ``response.text``: no separator goes between them, or JSON split across
+    parts stops parsing. Thought parts are left out of the answer."""
+    gemini_module = _load_gemini_module(monkeypatch, request)
+    response = _make_fake_gemini_response(finish_reason="STOP")
+    response.candidates = [
+        SimpleNamespace(
+            content=SimpleNamespace(
+                parts=[
+                    SimpleNamespace(text=text, thought=thought)
+                    for text, thought in parts
+                ]
+            ),
+            finish_reason="STOP",
+        )
+        for parts in candidate_parts
+    ]
+    fake_client = _make_nonstreaming_client(response)
+    monkeypatch.setattr(gemini_module, "_get_gemini_client", lambda *args: fake_client)
+
+    result = await gemini_module.gemini_complete_if_cache(
+        model="gemini-model",
+        prompt="Extract entities",
+        api_key="test-key",
+    )
+
+    assert result == expected
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
 async def test_gemini_thinking_only_max_tokens_response_raises(monkeypatch, request):
     """The #3597 shape on Gemini: the whole budget went to the thought trace.
 
