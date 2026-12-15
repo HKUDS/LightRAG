@@ -39,7 +39,7 @@ see ``_front_matter_length``.
 from __future__ import annotations
 
 import re
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
@@ -821,7 +821,7 @@ def extract_markdown(
     # headings. It stays verbatim at the start of the preface block.
     i = _front_matter_length(lines)
     cur_lines.extend(lines[:i])
-    code_lines = _indented_code_lines(lines, i)
+    code_lines = _indented_code_lines(text, lines, i)
     while i < n:
         line = lines[i]
         stripped = line.strip()
@@ -979,23 +979,65 @@ def _may_hold_indented_code_image(line: str) -> bool:
     return "    " in prefix or "\t" in prefix
 
 
-def _indented_code_lines(lines: list[str], start: int) -> frozenset[int]:
-    """Indexes of ``lines[start:]`` that CommonMark reads as indented code.
+def _indented_code_lines(text: str, lines: list[str], start: int) -> frozenset[int]:
+    """Indexes of ``lines[start:]`` that hold an image inside indented code.
 
     Whether an indented line is code or the continuation of a paragraph, a
     list item or a quote depends on the block structure around it, which only
     a block parser gets right; the extractor's own line rules do not model it.
-    The parser runs only when some line holds an image after four spaces or a
-    tab, so a document without one is extracted exactly as before.
-    ``lines`` must come from ``str.splitlines``, so joining them with ``\n``
-    gives the parser the same line numbering.
+    ``lines`` must be ``text.splitlines()``. The parser runs only when some
+    line holds an image after four spaces or a tab, so a document without one
+    is extracted exactly as before, and only those lines are returned. The
+    parse costs time and memory linear in the document, a few times what the
+    extraction itself takes.
+
+    ``str.splitlines`` also breaks at U+2028, form feed and other separators
+    that CommonMark keeps inside a line, so the parser reads the original text
+    and each candidate is mapped to the CommonMark line it starts in. A
+    candidate that starts after such a separator is judged by that whole
+    line; an image after the separator in an indented code line, with no
+    indent of its own, is not a candidate and still resolves.
     """
-    if not any(_may_hold_indented_code_image(line) for line in lines[start:]):
+    candidates = [
+        index
+        for index in range(start, len(lines))
+        if _may_hold_indented_code_image(lines[index])
+    ]
+    if not candidates:
         return frozenset()
+    # Walk the line terminators: only CR, LF and CRLF end a CommonMark line.
+    # The parser reads the text after the front matter, so its line numbers
+    # count from ``start``.
+    cm_lines: list[int] = []
+    pending = iter(candidates)
+    next_candidate = next(pending)
+    source_offset = cm_start = cm_line = position = 0
+    for index in range(candidates[-1] + 1):
+        if index == start:
+            source_offset, cm_start = position, cm_line
+        if index == next_candidate:
+            cm_lines.append(cm_line - cm_start)
+            next_candidate = next(pending, -1)
+        position += len(lines[index])
+        if text.startswith("\r\n", position):
+            position += 2
+            cm_line += 1
+        else:
+            if position < len(text) and text[position] in "\r\n":
+                cm_line += 1
+            position += 1
+    source = text[source_offset:]
+    ranges = [
+        token.map
+        for token in _BLOCK_PARSER.parse(source)
+        if token.type == "code_block" and token.map
+    ]
+    range_starts = [first for first, _ in ranges]
     code: set[int] = set()
-    for token in _BLOCK_PARSER.parse("\n".join(lines[start:])):
-        if token.type == "code_block" and token.map:
-            code.update(range(start + token.map[0], start + token.map[1]))
+    for index, line_number in zip(candidates, cm_lines):
+        k = bisect_right(range_starts, line_number) - 1
+        if k >= 0 and line_number < ranges[k][1]:
+            code.add(index)
     return frozenset(code)
 
 

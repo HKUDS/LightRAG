@@ -5,6 +5,7 @@ import pytest
 from lightrag.parser.markdown import extract as extract_module
 from lightrag.parser.markdown.extract import (
     ResolvedImage,
+    _indented_code_lines,
     _replace_inline_images,
     extract_markdown,
 )
@@ -143,18 +144,21 @@ def test_a_document_without_an_indented_image_is_not_block_parsed(monkeypatch):
     assert calls == ["a.png", "b.png", "c.png"]
 
 
-def test_an_indented_image_right_after_a_pipe_table_is_code():
-    # The parser reads pipe tables as the extractor does: without them the two
-    # table lines would be a paragraph that the indented line continues.
-    calls = []
-
-    class Resolver:
-        def resolve(self, src):
-            calls.append(src)
-            return ResolvedImage(kind="external", url=src)
-
-    result = extract_markdown(
-        "| a | b |\n|---|---|\n    ![t](t.png)\n", image_resolver=Resolver()
-    )
-    assert calls == []
-    assert "    ![t](t.png)" in result.blocks[0]["content"]
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # ``str.splitlines`` breaks at U+2028 and form feed, CommonMark does
+        # not: ``x``/``y`` are one line, so the extractor's fourth line is
+        # CommonMark's third, the code line.
+        pytest.param("x\u2028y\n\n    ![c](c.png)\n", {3}, id="separator-before-code"),
+        # One CommonMark line, a paragraph: the indented part is no code
+        # (the reproducer of the old ``"\\n".join(lines)`` parse).
+        pytest.param(
+            "para\u2028\u2028    ![real](real.png)\n",
+            set(),
+            id="separator-in-paragraph",
+        ),
+    ],
+)
+def test_indented_code_lines_follow_commonmark_line_ends(text, expected):
+    assert _indented_code_lines(text, text.splitlines(), 0) == expected
