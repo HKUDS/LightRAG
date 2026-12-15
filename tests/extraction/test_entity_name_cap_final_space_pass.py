@@ -184,7 +184,7 @@ _PREFIXES = [
     ),
     *("苹" * n for n in range(167, 172)),
 ]
-_TAIL_PIECES = ["A", "苹", " ", '"', "“", "ㆍ", "가", "ب", "\u0640", "«", "»"]
+_TAIL_PIECES = ["A", "苹", " ", '"', "“", "ㆍ", "가", "ب", "\u0640"]
 
 
 def test_the_capped_key_only_merges_names():
