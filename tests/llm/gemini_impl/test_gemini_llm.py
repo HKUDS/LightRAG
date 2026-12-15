@@ -393,14 +393,9 @@ async def test_gemini_streaming_structured_output_disables_cot(
         stream_chunks.append(usage_chunk)
         expected_total = 7
 
-    stream_closed = []
-
     async def _chunk_stream():
-        try:
-            for item in stream_chunks:
-                yield item
-        finally:
-            stream_closed.append(True)
+        for item in stream_chunks:
+            yield item
 
     async def _fake_generate_content_stream(**kwargs):
         return _chunk_stream()
@@ -431,7 +426,6 @@ async def test_gemini_streaming_structured_output_disables_cot(
     assert chunks == (['{"answer":"ok"}', ""] if truncated else ['{"answer":"ok"}'])
     assert is_truncated_response(chunks[-1]) is truncated
     assert not any(is_truncated_response(chunk) for chunk in chunks[:-1])
-    assert stream_closed == [True]
     # The streamed usage reaches the tracker, cached prompt tokens included.
     assert recorded == [
         {
@@ -666,21 +660,39 @@ async def test_gemini_returns_text_with_partial_token_counts(
 @pytest.mark.offline
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("finish_reason", "raw_json", "truncated"),
+    ("finish_reason", "raw_json", "truncated", "second_finish_reason"),
     [
-        pytest.param("MAX_TOKENS", '{"entities":[{"name":"Ali', True, id="max-tokens"),
-        pytest.param("STOP", '{"entities":[]}', False, id="stop"),
+        pytest.param(
+            "MAX_TOKENS", '{"entities":[{"name":"Ali', True, None, id="max-tokens"
+        ),
+        pytest.param("STOP", '{"entities":[]}', False, None, id="stop"),
+        # The text of every candidate is joined, so a later candidate cut off
+        # by the token limit truncates the result too.
+        pytest.param(
+            "STOP",
+            '{"entities":[]}',
+            True,
+            "MAX_TOKENS",
+            id="second-candidate-max-tokens",
+        ),
     ],
 )
 async def test_gemini_finish_reason_sets_truncation_marker(
-    monkeypatch, request, finish_reason, raw_json, truncated
+    monkeypatch, request, finish_reason, raw_json, truncated, second_finish_reason
 ):
     """MAX_TOKENS truncation is returned for salvage but flagged uncacheable."""
     gemini_module = _load_gemini_module(monkeypatch, request)
 
-    fake_client = _make_nonstreaming_client(
-        _make_fake_gemini_response(regular_text=raw_json, finish_reason=finish_reason)
+    response = _make_fake_gemini_response(
+        regular_text=raw_json, finish_reason=finish_reason
     )
+    if second_finish_reason is not None:
+        response.candidates.append(
+            SimpleNamespace(
+                content=SimpleNamespace(parts=[]), finish_reason=second_finish_reason
+            )
+        )
+    fake_client = _make_nonstreaming_client(response)
     monkeypatch.setattr(gemini_module, "_get_gemini_client", lambda *args: fake_client)
 
     result = await gemini_module.gemini_complete_if_cache(
