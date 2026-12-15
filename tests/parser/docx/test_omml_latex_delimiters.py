@@ -244,6 +244,19 @@ def test_double_angle_brackets_are_fixed_size(beg, end, expected):
             _matrix("(", ")", f"<m:e><m:m><m:mr>{_MATRIX_ARG}</m:mr></m:m></m:e>"),
             r"\begin{pmatrix} \begin{matrix} a \end{matrix} \end{pmatrix}",
         ),
+        (
+            _matrix(
+                "(",
+                ")",
+                f"<m:e>{_MATRIX}<m:r><m:t>-B</m:t></m:r></m:e>",
+            ),
+            r"\left( \begin{matrix} a \end{matrix}-B \right)",
+        ),
+        # m:ctrlPr renders nothing, so it must not count as a second part.
+        (
+            _matrix("(", ")", f"<m:e>{_MATRIX}<m:ctrlPr/></m:e>"),
+            r"\begin{pmatrix} a \end{pmatrix}",
+        ),
     ],
     ids=[
         "fullwidth-parentheses",
@@ -254,6 +267,8 @@ def test_double_angle_brackets_are_fixed_size(beg, end, expected):
         "terms-on-both-sides",
         "separate-arguments",
         "only-outer-matrix-gets-parentheses",
+        "term-after-matrix",
+        "control-properties-are-ignored",
     ],
 )
 @pytest.mark.offline
