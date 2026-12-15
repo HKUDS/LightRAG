@@ -1606,3 +1606,42 @@ This endpoint provides comprehensive status information including:
 * Content summary and metadata
 * Error messages if processing failed
 * Timestamps for creation and updates
+
+## Replacing a document by re-uploading it
+
+By default `/documents/upload` refuses a file whose name is already in the workspace with HTTP 409. To update a document from a newer version of its file, send the multipart form field `replace=true` with the upload:
+
+```bash
+curl -X POST http://localhost:9621/documents/upload \
+  -H "X-API-Key: <key>" \
+  -F "file=@./manuals/handbook.pdf" \
+  -F "replace=true"
+
+# The same through the CLI; --replace applies to every file of the batch
+lightrag documents upload --replace ./manuals/*.pdf
+```
+
+The server compares the upload with the stored document and answers in one of three ways:
+
+| Stored document | Response | What happens |
+| --- | --- | --- |
+| `processed`, and its stored source file has exactly the uploaded bytes | `200`, `status="unchanged"`, the stored document's own `track_id` | Nothing. The upload is discarded. |
+| `processed` with different bytes, or `failed` | `200`, `status="success"`, a new `track_id` | The old document is deleted, then the new file is indexed under the new `track_id`. |
+| `pending`, `parsing`, `analyzing` or `processing` | `409` | Nothing. Replace it once it is processed or has failed. |
+
+So a client can upload a whole folder again with `replace=true` and let the server decide what to reindex: unchanged files cost one hash comparison each.
+
+**Why a replace is cheap.** The deletion keeps the LLM extraction cache (it runs as `DELETE /documents/delete_document` with `delete_file=true` and `delete_llm_cache=false`). Extraction results are cached by chunk text, so when the new version is chunked, every chunk whose text did not change is answered from that cache, and only new or edited chunks go to the LLM. Embeddings are computed again for every chunk.
+
+**Steps and what each failure leaves behind.**
+
+1. The upload is written to a private directory, `INPUT_DIR/<workspace>/__replace_staging__/<id>/`. `/documents/scan` reads only files at the top of the input directory, so it never ingests a staged file.
+2. The unchanged check compares the upload, by size and SHA-256, with the stored source: the file of that name in the input directory, or the copy that processing archived under `__parsed__/`. A source archived under another name (`name_001.ext` after a name collision) is not found, and the upload is then treated as changed. That costs a reindex served from the cache, never a lost update.
+3. The request takes the destructive slot that a document deletion takes. It refuses with `409` while the pipeline is busy (processing, scanning, or another upload in flight), and the stored document is untouched. Retry once the pipeline is idle.
+4. In the background, the old document is deleted. If the deletion fails or is refused, the old document stays as it was, the new upload is discarded, and the pipeline history says so.
+5. The staged file is moved to `INPUT_DIR` under its own name. A move never overwrites: if a file of that name is still there (for example, a source that the deletion kept because another document references it), the replace stops after the deletion and the pipeline history asks you to remove that file and upload again.
+6. The new file is queued for indexing. If an exclusive operation took the pipeline in the meantime, the file stays in `INPUT_DIR` and the next `/documents/scan` indexes it; the pipeline history says so.
+
+The staging directory is removed in every case. A server that stops during a replace can leave a directory under `__replace_staging__/`; it is never ingested and can be deleted.
+
+A replace keeps the document id, because the id of an uploaded document derives from its file name. As after any deletion, query answers cached before the replace are no longer served, and `DELETE /documents/query_cache` erases them.

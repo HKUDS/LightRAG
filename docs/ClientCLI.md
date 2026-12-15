@@ -54,6 +54,8 @@ lightrag documents list --page 1 --page-size 20 --status processed --status fail
 lightrag documents insert-text "Architecture notes..." --file-source notes.md
 cat notes.md | lightrag documents insert-text - --file-source notes.md
 lightrag documents upload ./docs/paper.pdf
+# Re-upload a changed file in place (unchanged files report status "unchanged")
+lightrag documents upload --replace ./docs/paper.pdf
 lightrag documents status "<track_id>"
 
 # Block until an upload is processed (exit 1 if a document failed, 3 on timeout)

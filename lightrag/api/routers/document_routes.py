@@ -6,6 +6,7 @@ import asyncio
 import base64
 import binascii
 import errno
+import hashlib
 import math
 import os
 import re
@@ -47,6 +48,7 @@ from fastapi import (
     APIRouter,
     Depends,
     File,
+    Form,
     HTTPException,
     Query,
     Request,
@@ -980,15 +982,18 @@ class InsertResponse(BaseModel):
     """Response model for document insertion operations
 
     Attributes:
-        status: Status of the operation (success, partial_success, failure).
-            Same-name conflicts are rejected with HTTP 409 rather than being
-            reported as a "duplicated" 200 response, so this field never
-            takes that value any more.
+        status: Status of the operation (success, partial_success, failure,
+            unchanged). Same-name conflicts are rejected with HTTP 409 rather
+            than being reported as a "duplicated" 200 response, so this field
+            never takes that value any more. ``unchanged`` is returned only by
+            ``/documents/upload`` with ``replace=true`` when the stored
+            document already holds the uploaded bytes; ``track_id`` is then
+            the stored document's own.
         message: Detailed message describing the operation result
         track_id: Tracking ID for monitoring processing status
     """
 
-    status: Literal["success", "partial_success", "failure"] = Field(
+    status: Literal["success", "partial_success", "failure", "unchanged"] = Field(
         description="Status of the operation"
     )
     message: str = Field(description="Message describing the operation result")
@@ -1661,10 +1666,10 @@ def get_doc_track_id(doc_status: Any) -> str:
     return str(track_id or "")
 
 
-async def get_existing_doc_by_file_path_candidates(
+async def get_existing_doc_match_by_file_path_candidates(
     doc_status: Any, file_path: Path | str
-) -> dict[str, Any] | None:
-    """Find an existing document by canonical basename, in any Unicode spelling.
+) -> tuple[str, dict[str, Any]] | None:
+    """Find ``(doc_id, record)`` by canonical basename, in any Unicode spelling.
 
     The spelling received is tried first (see
     :func:`lightrag.utils_pipeline.document_source_spellings`).
@@ -1675,9 +1680,21 @@ async def get_existing_doc_by_file_path_candidates(
     for spelling in document_source_spellings(basename):
         match = await doc_status.get_doc_by_file_basename(spelling)
         if match:
-            _, existing_doc_data = match
-            return existing_doc_data
+            doc_id, existing_doc_data = match
+            return doc_id, existing_doc_data
     return None
+
+
+async def get_existing_doc_by_file_path_candidates(
+    doc_status: Any, file_path: Path | str
+) -> dict[str, Any] | None:
+    """Find an existing document by canonical basename, in any Unicode spelling.
+
+    Same lookup as :func:`get_existing_doc_match_by_file_path_candidates`,
+    returning the record only.
+    """
+    match = await get_existing_doc_match_by_file_path_candidates(doc_status, file_path)
+    return match[1] if match else None
 
 
 def has_repeated_file_source(file_sources: list[str]) -> bool:
@@ -4741,6 +4758,236 @@ async def background_delete_documents(
                 logger.error(f"Error processing pending documents after deletion: {e}")
 
 
+# Directory under the workspace INPUT_DIR that holds a ``replace=true`` upload
+# while the document it replaces is deleted. The scan only reads files at the
+# top of INPUT_DIR, so nothing here is ever ingested by accident.
+REPLACE_STAGING_DIR_NAME = "__replace_staging__"
+
+
+def _file_sha256(path: Path) -> str:
+    with open(path, "rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def stored_source_matches_upload(
+    input_dir: Path, names: Collection[str], uploaded: Path
+) -> bool:
+    """Whether a stored source of a document holds exactly ``uploaded``'s bytes.
+
+    Looks for each name in ``names`` at the top of ``input_dir`` (a source not
+    archived yet) and under ``__parsed__`` (where processing archives it).
+    Symlinks are not followed. ``False`` when no stored copy is found: the
+    caller then treats the upload as changed, which costs a reprocess served
+    from the LLM cache, never a lost update. Blocking I/O: call it off the
+    event loop.
+    """
+    try:
+        uploaded_size = uploaded.stat().st_size
+    except OSError:
+        return False
+    uploaded_digest: str | None = None
+    for directory in (input_dir, input_dir / PARSED_DIR_NAME):
+        for name in names:
+            if not name or name == UNKNOWN_FILE_SOURCE:
+                continue
+            candidate = directory / name
+            try:
+                if candidate.is_symlink() or not candidate.is_file():
+                    continue
+                if candidate.stat().st_size != uploaded_size:
+                    continue
+                if uploaded_digest is None:
+                    uploaded_digest = _file_sha256(uploaded)
+                if _file_sha256(candidate) == uploaded_digest:
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def publish_staged_upload(staged: Path, final: Path) -> None:
+    """Move a staged upload to ``final`` without ever replacing a file there.
+
+    Raises ``FileExistsError`` when ``final`` exists (a symlink included). A
+    hard link is tried first; where the filesystem has none, the bytes are
+    copied into an exclusively created file, which is removed again if the
+    copy fails. Blocking I/O: call it off the event loop.
+    """
+    try:
+        os.link(staged, final, follow_symlinks=False)
+        return
+    except FileExistsError:
+        raise
+    except OSError:
+        pass
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    descriptor = os.open(final, flags, 0o600)
+    try:
+        with os.fdopen(descriptor, "wb") as target, open(staged, "rb") as source:
+            shutil.copyfileobj(source, target)
+    except BaseException:
+        try:
+            final.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def discard_staged_upload(staging_dir: Path | None) -> None:
+    """Remove one replace upload's private staging directory, if any."""
+    if staging_dir is None:
+        return
+    shutil.rmtree(staging_dir, ignore_errors=True)
+
+
+async def _record_replace_message(
+    rag: LightRAG, message: str, *, error: bool = False
+) -> None:
+    """Log a replace outcome and add it to the pipeline history."""
+    from lightrag.exceptions import PipelineNotInitializedError
+    from lightrag.kg.shared_storage import get_namespace_data, get_namespace_lock
+
+    if error:
+        logger.error(message)
+    else:
+        logger.info(message)
+    try:
+        pipeline_status = await get_namespace_data(
+            "pipeline_status", workspace=rag.workspace
+        )
+    except PipelineNotInitializedError:
+        return
+    async with get_namespace_lock("pipeline_status", workspace=rag.workspace):
+        pipeline_status["latest_message"] = message
+        append_pipeline_history(pipeline_status, message)
+
+
+async def _index_replacement_upload(
+    rag: LightRAG,
+    old_doc_id: str,
+    staged_path: Path,
+    final_path: Path,
+    track_id: str,
+) -> None:
+    """Second half of a replace: queue the new file once the old one is gone.
+
+    Runs after the deletion has released the destructive slot. Every exit that
+    does not queue the file says why in the pipeline history; none of them
+    leaves the old document half-replaced, because the deletion already
+    finished (or refused) as a whole.
+    """
+    name = final_path.name
+    try:
+        remaining = await rag.doc_status.get_by_id(old_doc_id)
+    except Exception as lookup_error:
+        await _record_replace_message(
+            rag,
+            f"Replace of '{name}' stopped: could not confirm that document "
+            f"{old_doc_id} was deleted ({lookup_error}). The new upload was "
+            "discarded; upload it again with replace=true.",
+            error=True,
+        )
+        return
+    if remaining:
+        await _record_replace_message(
+            rag,
+            f"Replace of '{name}' stopped: document {old_doc_id} was not "
+            "deleted (see the deletion messages above). The stored document "
+            "is unchanged and the new upload was discarded.",
+            error=True,
+        )
+        return
+
+    try:
+        await asyncio.to_thread(publish_staged_upload, staged_path, final_path)
+    except FileExistsError:
+        await _record_replace_message(
+            rag,
+            f"Replace of '{name}' stopped after deleting {old_doc_id}: a file "
+            "with that name is still in the input directory. Remove it, then "
+            "upload the new version again.",
+            error=True,
+        )
+        return
+    except OSError as publish_error:
+        await _record_replace_message(
+            rag,
+            f"Replace of '{name}' stopped after deleting {old_doc_id}: the new "
+            f"file could not be written to the input directory ({publish_error}). "
+            "Upload it again.",
+            error=True,
+        )
+        return
+
+    enqueue_token = uuid4().hex
+    try:
+        try:
+            await _reserve_enqueue_slot(rag, enqueue_token)
+        except HTTPException as refusal:
+            # The file is already in INPUT_DIR, so the next scan indexes it.
+            await _record_replace_message(
+                rag,
+                f"Replace of '{name}': the new version is in the input directory "
+                f"but was not queued ({refusal.detail}). Run /documents/scan to "
+                "index it.",
+                error=True,
+            )
+            return
+        await _record_replace_message(
+            rag,
+            f"Replace of '{name}': old document {old_doc_id} deleted, "
+            "indexing the new version",
+        )
+        await pipeline_index_file(
+            rag, final_path, track_id, admission_token=enqueue_token
+        )
+    finally:
+        await _release_enqueue_slot(rag, enqueue_token)
+
+
+async def background_replace_document(
+    rag: LightRAG,
+    doc_manager: DocumentManager,
+    old_doc_id: str,
+    staged_path: Path,
+    final_path: Path,
+    track_id: str,
+    destructive_token: str,
+) -> None:
+    """Replace one document with a staged upload of the same name.
+
+    The caller holds the destructive slot under ``destructive_token``. The old
+    document is deleted exactly as ``DELETE /documents/delete_document`` would
+    with ``delete_file=true`` and ``delete_llm_cache=false``, which releases
+    the slot; then the staged file is published and indexed. Keeping the
+    extraction cache is what makes the replace cheap: chunks whose text did
+    not change are served from it instead of the LLM. The staging directory is
+    always removed. The order, and the residues of each failed step, are in
+    ``docs/LightRAG-API-Server.md`` (*Replacing a document by re-uploading it*).
+    """
+    try:
+        try:
+            await background_delete_documents(
+                rag,
+                doc_manager,
+                [old_doc_id],
+                delete_file=True,
+                delete_llm_cache=False,
+                token=destructive_token,
+            )
+        finally:
+            # Owner-checked and idempotent: a no-op after the deletion's own
+            # release, and the release if it never got that far.
+            await _release_destructive_busy(rag, destructive_token)
+        await _index_replacement_upload(
+            rag, old_doc_id, staged_path, final_path, track_id
+        )
+    finally:
+        await asyncio.to_thread(discard_staged_upload, staged_path.parent)
+
+
 def create_document_routes(
     rag: LightRAG, doc_manager: DocumentManager, api_key: Optional[str] = None
 ):
@@ -5475,6 +5722,15 @@ def create_document_routes(
         managed_tasks: set = Depends(get_managed_background_tasks),
         file: UploadFile = File(...),
         http_request: Request = None,
+        # Last, so positional callers of the older signature keep working.
+        replace: bool = Form(
+            False,
+            description=(
+                "Replace a processed or failed document of the same name "
+                "instead of refusing with 409. Identical bytes return "
+                "status='unchanged' and reprocess nothing."
+            ),
+        ),
     ):
         """
         Upload a file to the input directory and index it.
@@ -5501,9 +5757,17 @@ def create_document_routes(
            - **HTTP 409** is returned when a same-name record already exists.
              The response detail names the conflict source ("Document
              storage already contains ..." or "Input directory already
-             contains ...").  Clients must delete the existing document
-             (``DELETE /documents/{doc_id}``) before re-uploading; there is
-             no longer a 200 ``status="duplicated"`` soft-fail response.
+             contains ...").  Clients delete the existing document first,
+             or pass ``replace=true`` (below).
+
+        **Replace (``replace=true``)**: a same-name document that is
+        PROCESSED or FAILED is replaced; any other status is still a 409.
+        A PROCESSED document whose stored source has the uploaded bytes
+        returns ``status="unchanged"`` with its own track_id and nothing
+        is written. Otherwise the destructive slot is taken (409 when the
+        pipeline is busy), the old document is deleted with its file but
+        not its LLM cache, and the new file is indexed under the returned
+        track_id. Steps and failure residues: ``docs/LightRAG-API-Server.md``.
 
         2. **Content Duplicate (Asynchronous Detection)**:
            - Detected during background processing after content extraction
@@ -5515,11 +5779,6 @@ def create_document_routes(
              - `metadata.is_duplicate=true` with reference to original document
              - `metadata.original_doc_id` points to the existing document
              - `metadata.original_track_id` shows the original upload's track_id
-
-        **Why Different Behavior?**
-        - Filename check is fast (simple lookup), done synchronously
-        - Content extraction is expensive (PDF/DOCX parsing), done asynchronously
-        - This design prevents blocking the client during expensive operations
 
         **Concurrency Constraint:**
         - The endpoint refuses with HTTP 409 only while one of the
@@ -5556,6 +5815,8 @@ def create_document_routes(
 
         enqueue_token, admission_adopted = _adopt_or_new_enqueue_token(http_request)
         handed_off = False
+        staging_dir: Path | None = None
+        replace_handed_off = False
         try:
             # Reject upload while a scan is in its CLASSIFICATION
             # phase or a destructive job (clear / per-doc delete) is
@@ -5630,50 +5891,92 @@ def create_document_routes(
                     )
 
             file_path = doc_manager.input_dir / safe_filename
+            final_path = file_path
+            canonical_filename = normalize_file_path(safe_filename)
+            # Called directly (tests, internal callers) the parameter still
+            # holds its ``Form`` default, which is truthy: only a real True
+            # from the form opts in.
+            replace_requested = replace is True
 
             # Strict name pre-check.  Both the INPUT directory and doc_status
             # must be free of any same-canonical-basename record before we
-            # accept the upload.  Replacing an existing document requires an
-            # explicit DELETE first; we no longer write a "duplicated" 200
-            # response that silently no-ops.
+            # accept the upload, unless the caller asked to replace it.
             existing_doc_data = await get_existing_doc_by_file_path_candidates(
                 rag.doc_status, file_path
             )
             if existing_doc_data:
                 status = get_doc_status_value(existing_doc_data) or "unknown"
-                raise HTTPException(
-                    status_code=409,
-                    detail=(
-                        f"Document storage already contains '{safe_filename}' "
-                        f"(Status: {status}). Delete the existing record before re-uploading."
-                    ),
+                if not replace_requested:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            f"Document storage already contains '{safe_filename}' "
+                            f"(Status: {status}). Delete the existing record before "
+                            "re-uploading, or upload it with replace=true."
+                        ),
+                    )
+                if status not in (DocStatus.PROCESSED.value, DocStatus.FAILED.value):
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            f"Document '{safe_filename}' is still in the pipeline "
+                            f"(Status: {status}). Replace it once it is processed "
+                            "or has failed."
+                        ),
+                    )
+                existing_match = await get_existing_doc_match_by_file_path_candidates(
+                    rag.doc_status, file_path
                 )
-
-            # INPUT directory check, using canonical parser-hint names.
-            # Fast path: exact filename match avoids iterdir on large input directories.
-            canonical_filename = normalize_file_path(safe_filename)
-            if file_path.exists():
-                existing_input_file: Path | None = file_path
+                if existing_match is None:
+                    # Deleted between the two reads: nothing left to replace.
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            f"Document '{safe_filename}' changed while the upload "
+                            "was checked. Upload it again."
+                        ),
+                    )
+                replace_doc_id, existing_doc_data = existing_match
             else:
-                existing_input_file = find_existing_file_by_file_path(
-                    doc_manager.input_dir, canonical_filename
+                replace_doc_id = None
+
+            # INPUT directory check, using canonical parser-hint names. A
+            # replace skips it: the deletion removes the old source, and the
+            # new file is published only if that name is free by then.
+            # Fast path: exact filename match avoids iterdir on large input directories.
+            if replace_doc_id is None:
+                if file_path.exists():
+                    existing_input_file: Path | None = file_path
+                else:
+                    existing_input_file = find_existing_file_by_file_path(
+                        doc_manager.input_dir, canonical_filename
+                    )
+                if existing_input_file:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            f"Input directory already contains a file with the same "
+                            f"canonical basename ('{existing_input_file.name}'). "
+                            f"Remove or rename it before re-uploading."
+                        ),
+                    )
+                write_dir = doc_manager.input_dir
+            else:
+                # Stage the replacement in a private directory the scan never
+                # reads, so the old document's deletion cannot race it.
+                staging_dir = (
+                    doc_manager.input_dir / REPLACE_STAGING_DIR_NAME / uuid4().hex
                 )
-            if existing_input_file:
-                raise HTTPException(
-                    status_code=409,
-                    detail=(
-                        f"Input directory already contains a file with the same "
-                        f"canonical basename ('{existing_input_file.name}'). "
-                        f"Remove or rename it before re-uploading."
-                    ),
-                )
+                staging_dir.mkdir(parents=True)
+                write_dir = staging_dir
+                file_path = staging_dir / safe_filename
 
             # Async streaming write with size check
             bytes_written = 0
             chunk_size = 1024 * 1024  # 1MB chunks
             needs_cleanup = False
 
-            upload_opener = upload_file_opener(doc_manager.input_dir)
+            upload_opener = upload_file_opener(write_dir)
             out_file_context = aiofiles.open(file_path, "xb", opener=upload_opener)
 
             opened = False
@@ -5790,6 +6093,96 @@ def create_document_routes(
                     detail=f"File too large. Maximum size: {global_args.max_upload_size / 1024 / 1024:.1f}MB, uploaded: {bytes_written / 1024 / 1024:.1f}MB",
                 )
 
+            if replace_doc_id is not None:
+                stored_names = {
+                    safe_filename,
+                    canonical_filename,
+                    normalize_file_path(
+                        str(
+                            existing_doc_data.get("file_path")
+                            if isinstance(existing_doc_data, dict)
+                            else getattr(existing_doc_data, "file_path", "")
+                        )
+                    ),
+                }
+                if get_doc_status_value(
+                    existing_doc_data
+                ) == DocStatus.PROCESSED.value and await asyncio.to_thread(
+                    stored_source_matches_upload,
+                    doc_manager.input_dir,
+                    stored_names,
+                    file_path,
+                ):
+                    return InsertResponse(
+                        status="unchanged",
+                        message=(
+                            f"File '{safe_filename}' is identical to processed "
+                            f"document {replace_doc_id}; nothing to reprocess."
+                        ),
+                        track_id=get_doc_track_id(existing_doc_data),
+                    )
+
+                # The deletion needs the destructive slot, which refuses while
+                # any enqueue slot is held -- this request's own included.
+                await _release_enqueue_slot(rag, enqueue_token)
+                destructive_token = uuid4().hex
+                try:
+                    acquired, reason = await _acquire_destructive_busy(
+                        rag,
+                        destructive_token,
+                        kind="delete",
+                        operation_record={
+                            "kind": "delete",
+                            "doc_ids": [replace_doc_id],
+                        },
+                    )
+                    if not acquired:
+                        raise HTTPException(
+                            status_code=409,
+                            detail=(
+                                f"Cannot replace '{safe_filename}' now: {reason} "
+                                "Retry once the pipeline is idle."
+                            ),
+                        )
+                    track_id = generate_track_id("upload")
+                    staged_path = file_path
+
+                    async def _replace_work(started):
+                        started.set()
+                        await background_replace_document(
+                            rag,
+                            doc_manager,
+                            replace_doc_id,
+                            staged_path,
+                            final_path,
+                            track_id,
+                            destructive_token,
+                        )
+
+                    async def _replace_backstop():
+                        await _release_destructive_busy(rag, destructive_token)
+
+                    await start_reserved_background_task(
+                        managed_tasks,
+                        work=_replace_work,
+                        backstop_release=_replace_backstop,
+                    )
+                    replace_handed_off = True
+                finally:
+                    if not replace_handed_off:
+                        await _release_destructive_busy(rag, destructive_token)
+
+                return InsertResponse(
+                    status="success",
+                    message=(
+                        f"File '{safe_filename}' uploaded; replacing document "
+                        f"{replace_doc_id}. The old version is deleted (its LLM "
+                        "cache is kept), then the new one is processed in "
+                        "background."
+                    ),
+                    track_id=track_id,
+                )
+
             track_id = generate_track_id("upload")
 
             # Bg task: enqueue -> release the admission slot -> drive
@@ -5852,6 +6245,10 @@ def create_document_routes(
             # any sibling bg task triggers its own processing pass.
             if not handed_off:
                 await _release_enqueue_slot(rag, enqueue_token)
+            # A replace that never reached its background task leaves nothing
+            # staged behind; the task removes the directory itself otherwise.
+            if not replace_handed_off:
+                await asyncio.to_thread(discard_staged_upload, staging_dir)
 
     @router.post(
         "/text", response_model=InsertResponse, dependencies=[Depends(combined_auth)]

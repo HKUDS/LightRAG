@@ -603,8 +603,15 @@ class LightRAGClient:
         }
         return await self._request("POST", "/documents/text", json_body=body)
 
-    async def upload_file(self, file_path: str | Path) -> dict[str, Any]:
-        """Upload a local file via multipart ``POST /documents/upload``."""
+    async def upload_file(
+        self, file_path: str | Path, *, replace: bool = False
+    ) -> dict[str, Any]:
+        """Upload a local file via multipart ``POST /documents/upload``.
+
+        ``replace=True`` replaces a processed or failed document of the same
+        name instead of being refused with 409; the server answers
+        ``status="unchanged"`` when the stored copy already has these bytes.
+        """
         path = validate_upload_path(file_path)
 
         content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
@@ -619,4 +626,6 @@ class LightRAGClient:
                 filename=path.name,
                 content_type=content_type,
             )
+            if replace:
+                form.add_field("replace", "true")
             return await self._request("POST", "/documents/upload", data=form)
