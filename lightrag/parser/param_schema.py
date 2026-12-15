@@ -553,6 +553,20 @@ def _coerce_engine_value(
             "MINERU_API_MODE=local (the default); the official, local_v1 and "
             "local_tasks APIs ignore it"
         )
+    # ``language`` feeds the legacy local and official MinerU requests only;
+    # the 4.x self-hosted APIs (local_v1, local_tasks) neither send it nor fold
+    # it into the cache key, so accepting it under those modes would persist a
+    # directive that silently does nothing (same defect class as the
+    # local_parse_method guard above).
+    if spec.canonical == "language" and _mineru_api_mode() in (
+        "local_v1",
+        "local_tasks",
+    ):
+        return None, (
+            f"{label}: 'language' only applies to MINERU_API_MODE=local and "
+            "MINERU_API_MODE=official; the local_v1 and local_tasks 4.x "
+            "self-hosted APIs do not carry language"
+        )
     if spec.kind == "bool":
         parsed = _parse_bool(value)
         if parsed is None:

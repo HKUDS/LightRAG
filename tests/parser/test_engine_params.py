@@ -177,6 +177,29 @@ def test_parse_engine_params_local_parse_method_rejected_v1_family(monkeypatch, 
     assert mode in errors[0]
 
 
+@pytest.mark.parametrize("mode", ["local", "official"])
+def test_parse_engine_params_language_accepted_local_and_official(monkeypatch, mode):
+    # Both the legacy local and official requests carry language, so the
+    # directive is meaningful under these modes and must stay accepted.
+    monkeypatch.setenv("MINERU_API_MODE", mode)
+    parsed, errors = parse_engine_params("language=en", engine="mineru", label="x")
+    assert errors == [] and parsed == {"language": "en"}
+
+
+@pytest.mark.parametrize("mode", ["local_v1", "local_tasks"])
+def test_parse_engine_params_language_rejected_v1_family(monkeypatch, mode):
+    # The 4.x self-hosted APIs neither send language nor fold it into the
+    # cache key, so accepting it would persist a silent no-op directive.
+    monkeypatch.setenv("MINERU_API_MODE", mode)
+    parsed, errors = parse_engine_params("language=en", engine="mineru", label="x")
+    assert "language" not in parsed
+    assert errors and "'language'" in errors[0]
+    assert mode in errors[0]
+    # The remedy names the modes that do carry language.
+    assert "MINERU_API_MODE=local" in errors[0]
+    assert "MINERU_API_MODE=official" in errors[0]
+
+
 @pytest.mark.parametrize(
     "block,engine,needle",
     [
