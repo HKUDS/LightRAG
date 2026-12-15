@@ -4131,3 +4131,204 @@ async def get_relation_info(
         result["vector_data"] = vector_data
 
     return result
+
+
+def _document_object_chunk_ids(tracking_row: Any, graph_data: Any) -> set[str]:
+    """Chunk ids an entity or relation is attributed to.
+
+    The same rule document deletion uses: the ``entity_chunks`` /
+    ``relation_chunks`` row when it is present (even an empty one), and the
+    graph object's ``source_id`` only when there is no usable row.
+    """
+    from .utils import has_chunk_tracking_row
+
+    if has_chunk_tracking_row(tracking_row):
+        chunk_ids = tracking_row["chunk_ids"]
+    else:
+        source_id = (
+            graph_data.get("source_id") if isinstance(graph_data, dict) else None
+        )
+        if not isinstance(source_id, str):
+            return set()
+        chunk_ids = source_id.split(GRAPH_FIELD_SEP)
+    return {
+        chunk_id.strip()
+        for chunk_id in chunk_ids
+        if isinstance(chunk_id, str)
+        and chunk_id.strip()
+        and chunk_id.strip() not in RELATION_NO_EVIDENCE_SOURCE_IDS
+    }
+
+
+def _anchor_list(row: Any, key: str) -> list | None:
+    if isinstance(row, dict) and isinstance(row.get(key), list):
+        return row[key]
+    return None
+
+
+async def get_document_graph(
+    *,
+    doc_id: str,
+    doc_status_storage,
+    full_entities_storage,
+    full_relations_storage,
+    entity_chunks_storage,
+    relation_chunks_storage,
+    chunk_entity_relation_graph,
+    max_nodes: int,
+):
+    """Build the :class:`~lightrag.types.DocumentGraph` of one document.
+
+    Read-only. The document's entities and relations come from its
+    ``full_entities`` / ``full_relations`` rows; their properties come from
+    the graph through ``get_nodes_batch`` / ``get_edges_batch``, so this works
+    on every graph backend. Returns ``None`` when ``doc_status`` does not know
+    ``doc_id``.
+
+    When more than ``max_nodes`` entities are present, the ones with the most
+    relations in this document are kept, and only edges between kept nodes
+    are returned. ``exclusive_*`` and ``missing_*`` always cover the whole
+    document, not only the returned nodes.
+    """
+    from .types import DocumentGraph, KnowledgeGraphEdge, KnowledgeGraphNode
+    from .utils import make_relation_chunk_key
+
+    status_row = await doc_status_storage.get_by_id(doc_id)
+    if status_row is None:
+        return None
+
+    status = status_row.get("status")
+    status = getattr(status, "value", status)
+    file_path = status_row.get("file_path")
+    chunks_list = status_row.get("chunks_list")
+    doc_chunk_ids = (
+        {chunk_id for chunk_id in chunks_list if isinstance(chunk_id, str)}
+        if isinstance(chunks_list, list)
+        else set()
+    )
+
+    entity_row, relation_row = await asyncio.gather(
+        full_entities_storage.get_by_id(doc_id),
+        full_relations_storage.get_by_id(doc_id),
+    )
+    raw_names = _anchor_list(entity_row, "entity_names")
+    raw_pairs = _anchor_list(relation_row, "relation_pairs")
+    result = DocumentGraph(
+        doc_id=doc_id,
+        file_path=file_path if isinstance(file_path, str) else None,
+        status=str(status) if status is not None else None,
+        anchors_found=raw_names is not None or raw_pairs is not None,
+    )
+
+    entity_names = sorted(
+        {name for name in raw_names or [] if isinstance(name, str) and name}
+    )
+    relation_pairs: list[tuple[str, str]] = []
+    seen_pair_keys: set[tuple[str, str]] = set()
+    for pair in raw_pairs or []:
+        if (
+            not isinstance(pair, (list, tuple))
+            or len(pair) != 2
+            or not all(isinstance(part, str) and part for part in pair)
+            or pair[0] == pair[1]
+        ):
+            continue
+        key = tuple(sorted(pair))
+        if key in seen_pair_keys:
+            continue
+        seen_pair_keys.add(key)
+        relation_pairs.append((pair[0], pair[1]))
+
+    # A relation's endpoints are nodes of the document even when an old row
+    # left them out of entity_names.
+    all_names = sorted(
+        set(entity_names) | {name for pair in relation_pairs for name in pair}
+    )
+    nodes_data = (
+        await chunk_entity_relation_graph.get_nodes_batch(all_names)
+        if all_names
+        else {}
+    )
+    present_names = [name for name in all_names if nodes_data.get(name) is not None]
+    present_set = set(present_names)
+    result.missing_entities = [name for name in entity_names if name not in present_set]
+
+    candidate_pairs = [
+        pair
+        for pair in relation_pairs
+        if pair[0] in present_set and pair[1] in present_set
+    ]
+    edges_data = (
+        await chunk_entity_relation_graph.get_edges_batch(
+            [{"src": src, "tgt": tgt} for src, tgt in candidate_pairs]
+        )
+        if candidate_pairs
+        else {}
+    )
+    present_pairs = [
+        pair for pair in candidate_pairs if edges_data.get(pair) is not None
+    ]
+    present_pair_set = set(present_pairs)
+    result.missing_relations = sorted(
+        [list(pair) for pair in relation_pairs if pair not in present_pair_set]
+    )
+
+    if doc_chunk_ids:
+        entity_rows, relation_rows = await asyncio.gather(
+            entity_chunks_storage.get_by_ids(present_names)
+            if present_names
+            else asyncio.sleep(0, result=[]),
+            relation_chunks_storage.get_by_ids(
+                [make_relation_chunk_key(src, tgt) for src, tgt in present_pairs]
+            )
+            if present_pairs
+            else asyncio.sleep(0, result=[]),
+        )
+        result.exclusive_entities = [
+            name
+            for name, row in zip(present_names, entity_rows)
+            if (chunks := _document_object_chunk_ids(row, nodes_data[name]))
+            and chunks <= doc_chunk_ids
+        ]
+        result.exclusive_relations = sorted(
+            [
+                list(pair)
+                for pair, row in zip(present_pairs, relation_rows)
+                if (chunks := _document_object_chunk_ids(row, edges_data[pair]))
+                and chunks <= doc_chunk_ids
+            ]
+        )
+
+    kept_names = present_names
+    if len(present_names) > max_nodes:
+        local_degree = {name: 0 for name in present_names}
+        for src, tgt in present_pairs:
+            local_degree[src] += 1
+            local_degree[tgt] += 1
+        kept_names = sorted(
+            sorted(present_names, key=lambda name: (-local_degree[name], name))[
+                :max_nodes
+            ]
+        )
+        result.is_truncated = True
+    kept_set = set(kept_names)
+
+    for name in kept_names:
+        properties = dict(nodes_data[name])
+        result.nodes.append(
+            KnowledgeGraphNode(id=name, labels=[name], properties=properties)
+        )
+    for src, tgt in present_pairs:
+        if src not in kept_set or tgt not in kept_set:
+            continue
+        low, high = sorted((src, tgt))
+        result.edges.append(
+            KnowledgeGraphEdge(
+                id=f"{low}-{high}",
+                type="DIRECTED",
+                source=src,
+                target=tgt,
+                properties=dict(edges_data[(src, tgt)]),
+            )
+        )
+    return result

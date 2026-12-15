@@ -1346,6 +1346,21 @@ RERANK_BY_DEFAULT=False
 
 `doc_ids` 用于缩小相关范围，不是访问控制。省略它即检索全部文档。各存储的支持情况和细节见 [Restricting a query to documents](ProgramingWithCore.md#restricting-a-query-to-documents-doc_ids)。
 
+### 查看文档对图谱的贡献
+
+`GET /graph/document?doc_id=<id>` 返回某个文档贡献的那部分知识图谱，只读。`nodes` 和 `edges` 的格式与 `GET /graphs` 相同，能渲染其中一个的客户端也能渲染另一个。`max_nodes`（默认 1000，上限为 `MAX_GRAPH_NODES`）限制返回的节点数；超出时保留在该文档中关系最多的实体，并将 `is_truncated` 设为 `true`。
+
+```bash
+curl -H "X-API-Key: <key>" "http://localhost:9621/graph/document?doc_id=doc-1f2e..."
+```
+
+**说明**：
+- `exclusive_entities` / `exclusive_relations` 列出所有来源 chunk 都属于该文档的对象，即删除该文档时会被删除的对象；其余对象与其他文档共享，删除时只会重建。对象的 chunk 集合取自 `entity_chunks` / `relation_chunks`，没有跟踪行时取自其 `source_id`，与文档删除使用的规则相同。文档没有 chunk 列表时这两项为 `null`。
+- `missing_entities` / `missing_relations` 是文档抽取时记录、但已不在图谱中的名称，例如合并或重命名之后。
+- 文档没有 `full_entities` / `full_relations` 行时（尚未处理，或插入时未构建知识图谱），`anchors_found` 为 `false`，图谱为空。
+- 即使节点被截断，`exclusive_*` 和 `missing_*` 也覆盖整个文档。
+- 未知的 `doc_id` 返回 **404**。在 Python 中使用 `await rag.aget_document_graph(doc_id, max_nodes=None)`，未知文档返回 `None`。
+
 ### .env 文件示例
 
 下面示例适合作为已有部署的调优参考。首次运行建议优先阅读[渐进式配置示例](#渐进式配置示例)，而不是直接手动复制完整 `env.example`。

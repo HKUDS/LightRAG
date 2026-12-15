@@ -335,6 +335,44 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
             logger.error(traceback.format_exc())
             raise internal_server_error(e)
 
+    @router.get("/graph/document", dependencies=[Depends(combined_auth)])
+    async def get_document_graph(
+        doc_id: str = Query(..., min_length=1, description="Document id"),
+        max_nodes: int = Query(1000, description="Maximum nodes to return", ge=1),
+    ):
+        """
+        Retrieve the part of the knowledge graph that one document contributed.
+
+        Read-only. ``nodes`` / ``edges`` have the same shape as ``/graphs``.
+        ``exclusive_entities`` / ``exclusive_relations`` list the objects whose
+        every source chunk belongs to this document, i.e. what deleting it
+        removes; ``missing_entities`` / ``missing_relations`` list names the
+        document recorded that are no longer in the graph. ``anchors_found``
+        is false when the document has no extraction rows yet (not processed,
+        or inserted without a knowledge graph).
+
+        Args:
+            doc_id (str): Document id
+            max_nodes (int, optional): Maximum nodes to return. Capped at
+                MAX_GRAPH_NODES. When exceeded, the entities with the most
+                relations in this document are kept and ``is_truncated`` is
+                true.
+
+        Returns:
+            DocumentGraph: the document's subgraph. 404 for an unknown doc_id.
+        """
+        try:
+            result = await rag.aget_document_graph(doc_id, max_nodes=max_nodes)
+        except Exception as e:
+            logger.error(f"Error getting document graph for '{doc_id}': {str(e)}")
+            logger.error(traceback.format_exc())
+            raise internal_server_error(e)
+        if result is None:
+            raise HTTPException(
+                status_code=404, detail=f"Document '{doc_id}' not found"
+            )
+        return result
+
     @router.get("/graph/entity/exists", dependencies=[Depends(combined_auth)])
     async def check_entity_exists(
         name: str = Query(..., description="Entity name to check"),

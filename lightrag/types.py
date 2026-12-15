@@ -64,3 +64,26 @@ class KnowledgeGraph(BaseModel):
     nodes: list[KnowledgeGraphNode] = []
     edges: list[KnowledgeGraphEdge] = []
     is_truncated: bool = False
+
+
+class DocumentGraph(KnowledgeGraph):
+    """The part of the knowledge graph that one document contributed.
+
+    ``nodes`` / ``edges`` have the same shape as :class:`KnowledgeGraph`, so a
+    client that renders ``/graphs`` can render this too.
+    """
+
+    doc_id: str
+    file_path: Optional[str] = None
+    status: Optional[str] = None
+    # False when the document has no full_entities / full_relations rows: it
+    # is not processed yet, it was inserted with skip_kg, or it predates them.
+    anchors_found: bool = True
+    # Objects whose every tracked source chunk belongs to this document, i.e.
+    # what deleting the document removes. None when the document has no
+    # chunk list to compare against.
+    exclusive_entities: Optional[list[str]] = None
+    exclusive_relations: Optional[list[list[str]]] = None
+    # Names in the document's rows that are no longer in the graph.
+    missing_entities: list[str] = []
+    missing_relations: list[list[str]] = []

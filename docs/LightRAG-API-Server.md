@@ -1409,6 +1409,37 @@ The request is refused with **400** before any retrieval when `doc_ids` is empty
 
 `doc_ids` narrows relevance; it is not access control. Omit it to search every document. Storage support and details: [Restricting a query to documents](ProgramingWithCore.md#restricting-a-query-to-documents-doc_ids).
 
+### Inspecting What a Document Contributed to the Graph
+
+`GET /graph/document?doc_id=<id>` returns the part of the knowledge graph that one document contributed. It is read-only. `nodes` and `edges` have the same shape as `GET /graphs`, so a client that renders one can render the other. `max_nodes` (default 1000, capped at `MAX_GRAPH_NODES`) limits the nodes returned; when it is exceeded, the entities with the most relations in this document are kept and `is_truncated` is `true`.
+
+```bash
+curl -H "X-API-Key: <key>" "http://localhost:9621/graph/document?doc_id=doc-1f2e..."
+```
+
+```json
+{
+  "doc_id": "doc-1f2e...",
+  "file_path": "a.md",
+  "status": "processed",
+  "anchors_found": true,
+  "nodes": [{"id": "Bar", "labels": ["Bar"], "properties": {"entity_type": "concept"}}],
+  "edges": [{"id": "Bar-Foo", "type": "DIRECTED", "source": "Bar", "target": "Foo", "properties": {"weight": 1.0}}],
+  "is_truncated": false,
+  "exclusive_entities": ["Bar"],
+  "exclusive_relations": [["Bar", "Foo"]],
+  "missing_entities": [],
+  "missing_relations": []
+}
+```
+
+**Notes**:
+- `exclusive_entities` / `exclusive_relations` list the objects whose every source chunk belongs to this document. These are the objects that deleting the document removes; the others are shared with other documents and are only rebuilt. The chunk set of an object comes from `entity_chunks` / `relation_chunks`, or from its `source_id` when it has no tracking row, the same rule document deletion uses. They are `null` when the document has no chunk list.
+- `missing_entities` / `missing_relations` are names the document recorded at extraction that are no longer in the graph, for example after a merge or a rename.
+- `anchors_found` is `false` when the document has no `full_entities` / `full_relations` rows: it is not processed yet, or it was inserted without a knowledge graph. The graph is then empty.
+- `exclusive_*` and `missing_*` cover the whole document, also when the nodes are truncated.
+- An unknown `doc_id` returns **404**. From Python, use `await rag.aget_document_graph(doc_id, max_nodes=None)`, which returns `None` for an unknown document.
+
 ### .env Examples
 
 The examples below are reference snippets for tuning existing deployments. For a first run, follow [Progressive Setup Recipes](#progressive-setup-recipes) instead of copying the entire `env.example` file by hand.
