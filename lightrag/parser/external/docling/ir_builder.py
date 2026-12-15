@@ -15,7 +15,9 @@ Conversion rules:
   the link, the sidecar doesn't make it either.
 - ``content_layer != "body"`` is filtered everywhere (top-level traversal,
   group expansion, picture children). Furniture / background never leaks
-  into blocks, positions, or consumed_refs.
+  into blocks, positions, or consumed_refs. The body children of a
+  non-body text or group are still read: Docling nests the paragraphs that
+  follow a hidden DOCX heading or title under it.
 - ``texts[*].label="title"`` → heading level 1; ``"section_header"`` →
   Docling ``level + 1`` (default 2 when level missing).
 - ``texts[*].label="caption"|"footnote"`` are dropped from the reading
@@ -270,9 +272,16 @@ class DoclingIRBuilder:
             item = ref_index.get(ref)
             if item is None:
                 return
-            if _content_layer(item) != "body":
-                return
             kind = _ref_kind(ref)
+            if _content_layer(item) != "body":
+                # Left out, but not its children, as docling-core's own
+                # iterate_items does: Word's backend nests the paragraphs
+                # that follow a hidden heading or title under it, and they
+                # are body text. A child outside the body is filtered by
+                # its own layer here.
+                if kind in {"texts", "groups"}:
+                    _visit_children(item)
+                return
 
             if kind == "groups":
                 _visit_group(item)
