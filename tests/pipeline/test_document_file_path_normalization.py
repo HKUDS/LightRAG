@@ -252,6 +252,7 @@ async def test_custom_chunks_merge_extracted_entities_into_kg(monkeypatch):
         "full_relations",
         "entity_chunks",
         "relation_chunks",
+        "chunk_kg_refs",
         "llm_response_cache",
     ):
         setattr(rag, attr, object())
@@ -360,6 +361,7 @@ async def test_custom_chunks_persist_before_extraction(monkeypatch):
         "full_relations",
         "entity_chunks",
         "relation_chunks",
+        "chunk_kg_refs",
         "llm_response_cache",
     ):
         setattr(rag, attr, object())
@@ -436,6 +438,7 @@ def _custom_chunks_rag(monkeypatch, status):
         "full_relations",
         "entity_chunks",
         "relation_chunks",
+        "chunk_kg_refs",
         "llm_response_cache",
     ):
         setattr(rag, attr, object())

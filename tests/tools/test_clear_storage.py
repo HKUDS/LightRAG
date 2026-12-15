@@ -1259,7 +1259,7 @@ class TestClear:
 
     async def test_the_llm_cache_is_not_among_the_dropped_storages(self):
         assert "llm_response_cache" not in DATA_STORAGE_LABELS
-        assert len(DATA_STORAGE_LABELS) == 11
+        assert len(DATA_STORAGE_LABELS) == 12
 
     async def test_every_storage_is_attempted_even_after_one_fails(self, tmp_path):
         tool = make_tool(
@@ -1272,7 +1272,7 @@ class TestClear:
         for label in DATA_STORAGE_LABELS:
             tool.storages[label].drop.assert_awaited_once()
         assert [label for label, _ in outcome.failed] == ["full_docs"]
-        assert len(outcome.succeeded) == 10
+        assert len(outcome.succeeded) == 11
 
     async def test_a_partial_drop_keeps_the_configuration_records_and_fails(
         self, tmp_path, recorded_config_delete, capsys
@@ -1536,7 +1536,7 @@ class TestSetup:
         failed = dict(outcome.failed)
         assert "not constructed" in failed["chunk_entity_relation_graph"]
         assert "by hand" in failed["chunk_entity_relation_graph"]
-        assert len(outcome.succeeded) == 10
+        assert len(outcome.succeeded) == 11
 
     async def test_a_server_backend_that_cannot_be_constructed_refuses_the_run(
         self, tmp_path, monkeypatch, capsys

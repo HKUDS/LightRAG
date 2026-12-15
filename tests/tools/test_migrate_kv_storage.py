@@ -52,6 +52,10 @@ ROW: dict[str, dict[str, Any]] = {
     "full_relations": {"relation_pairs": [["Guido", "Python"]], "count": 1},
     "entity_chunks": {"chunk_ids": ["doc-1-chunk-000"], "count": 1},
     "relation_chunks": {"chunk_ids": ["doc-1-chunk-000"], "count": 1},
+    "chunk_kg_refs": {
+        "entity_names": ["Guido", "Python"],
+        "relation_pairs": [["Guido", "Python"]],
+    },
     "doc_status": {
         "content_summary": "Guido",
         "content_length": 32,
@@ -78,6 +82,8 @@ def rows_for(part: str, n: int = 5) -> dict[str, dict[str, Any]]:
             row["content_length"] = 32 + i
         elif "count" in row:
             row["count"] += i
+        elif part == "chunk_kg_refs":
+            row["entity_names"].append(f"Entity {i}")
         else:
             row["content"] += f" #{i}"
         out[f"{part}-{i}"] = row
@@ -304,6 +310,13 @@ def test_expected_target_row_applies_the_targets_defaults(part, row, expected_su
             "heading is not an object",
             "id-1",
             id="object-read-back-as-empty",
+        ),
+        pytest.param(
+            "chunk_kg_refs",
+            {**ROW["chunk_kg_refs"], "relation_pairs": None},
+            "relation_pairs is not a list",
+            "id-1",
+            id="list-read-back-as-empty",
         ),
         pytest.param(
             "full_entities",

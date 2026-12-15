@@ -226,6 +226,7 @@ lightrag-rebuild-vdb = "lightrag.tools.rebuild_vdb:main"
 lightrag-clear-storage = "lightrag.tools.clear_storage:main"
 lightrag-migrate-config = "lightrag.tools.migrate_config:main"
 lightrag-migrate-mongo-doc-filter = "lightrag.tools.migrate_mongo_doc_filter:main"
+lightrag-rebuild-chunk-kg-refs = "lightrag.tools.rebuild_chunk_kg_refs:main"
 lightrag-export-graph = "lightrag.tools.export_graph:main"
 # The `lightrag` command is declared only by lightrag-cli.
 

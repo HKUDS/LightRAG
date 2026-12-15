@@ -159,8 +159,35 @@ async def _write_copies(rag, docs, owners, updates):
                 )
             ):
                 raise RuntimeError(f"Text copy {key} did not persist")
+        await _copy_chunk_kg_refs(rag, old, list(rows))
         if getattr(rag.chunks_vdb, "persists_vectors", True):
             await _copy_vector(rag, rag.chunks_vdb, old, rows)
+
+
+async def _copy_chunk_kg_refs(rag, old, keys):
+    """Give every copy the shared chunk's forward-index row, if it has one.
+
+    The copies hold the same text, so they name the same objects. A chunk
+    without a row (indexed before the forward index existed) leaves its
+    copies without one too, for the forward-index rebuild tool to fill.
+    """
+    source = await rag.chunk_kg_refs.get_by_id_strict(old)
+    if source is None:
+        return
+    fields = ("entity_names", "relation_pairs")
+    row = {
+        "entity_names": list(source.get("entity_names") or []),
+        "relation_pairs": [list(p) for p in source.get("relation_pairs") or []],
+    }
+    # A fresh dict per key: a backend's upsert may add bookkeeping to it.
+    await rag.chunk_kg_refs.upsert({key: dict(row) for key in keys})
+    await rag._flush_storages([rag.chunk_kg_refs])
+    if await rag.chunk_kg_refs.has_retained_writes():
+        raise RuntimeError("Forward-index copy still buffered after flush")
+    for key in keys:
+        stored = await rag.chunk_kg_refs.get_by_id_strict(key)
+        if not stored or any(stored.get(f) != row[f] for f in fields):
+            raise RuntimeError(f"Forward-index copy {key} did not persist")
 
 
 def _expand(ids, replacements):
@@ -394,7 +421,7 @@ async def repair_shared_chunks(rag, *, apply=False):
             if stored is None or any(stored.get(k) != v for k, v in fields.items()):
                 raise RuntimeError(f"Re-keyed manifest did not persist: {doc}")
         if obsolete:
-            stores = [rag.text_chunks]
+            stores = [rag.text_chunks, rag.chunk_kg_refs]
             if getattr(rag.chunks_vdb, "persists_vectors", True):
                 stores.insert(0, rag.chunks_vdb)
             for store in stores:

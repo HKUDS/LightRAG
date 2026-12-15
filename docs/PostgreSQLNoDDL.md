@@ -118,7 +118,7 @@ already provisions them together:
 
 - `LIGHTRAG_DOC_FULL`, `LIGHTRAG_DOC_CHUNKS`, `LIGHTRAG_LLM_CACHE`, `LIGHTRAG_CONFIG`
 - `LIGHTRAG_DOC_STATUS`, `LIGHTRAG_FULL_ENTITIES`, `LIGHTRAG_FULL_RELATIONS`
-- `LIGHTRAG_ENTITY_CHUNKS`, `LIGHTRAG_RELATION_CHUNKS`
+- `LIGHTRAG_ENTITY_CHUNKS`, `LIGHTRAG_RELATION_CHUNKS`, `LIGHTRAG_CHUNK_KG_REFS`
 
 Each name is resolved through the runtime `search_path` using `to_regclass`.
 Column, key, index and privilege checks use that relation's OID. An unrelated

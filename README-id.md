@@ -628,6 +628,10 @@ Memigrasikan cache mode default (extraction, summary, analisis multimodal, smart
 
 Menambahkan `full_doc_id` sebagai filter field ke indeks vektor chunk MongoDB yang dibuat sebelum dukungan `doc_ids` (diperbarui di tempat bila Atlas mengizinkan), sehingga kueri `doc_ids` berfungsi tanpa restart.
 
+**`rebuild_chunk_kg_refs.py`** — `lightrag-rebuild-chunk-kg-refs [--apply]` — [README_REBUILD_CHUNK_KG_REFS.md](./lightrag/tools/README_REBUILD_CHUNK_KG_REFS.md)
+
+Menulis baris indeks maju `chunk_kg_refs` (entitas dan relasi setiap chunk) untuk data yang diindeks sebelum indeks itu ada, dari chunk tracking. Secara default hanya dry run; tidak pernah menghapus apa pun. Server harus dihentikan.
+
 **`kg_integrity_repair.py`** — `python -m lightrag.tools.kg_integrity_repair [--apply]` — [README_KG_INTEGRITY_REPAIR.md](./lightrag/tools/README_KG_INTEGRITY_REPAIR.md)
 
 Mengaudit seluruh graph untuk kontribusi yang hilang dari recovery anchor `full_entities` / `full_relations`, melaporkan orphan yang tidak dapat dipulihkan, dan secara opsional memperbaiki anchor agar delete/retry dapat menemukannya kembali.
