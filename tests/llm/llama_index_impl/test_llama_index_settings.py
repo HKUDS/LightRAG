@@ -70,7 +70,7 @@ def test_lazy_model_settings_are_assigned_without_loading_defaults(monkeypatch):
     # Settings.callback_manager; that getter creates the default manager on
     # first read. Read it here so the snapshot does not depend on which test
     # touched it first (alone, or on an xdist worker, nothing has).
-    assert Settings.callback_manager is not None
+    _ = Settings.callback_manager
     before = vars(Settings).copy()
 
     assert configure_llama_index(settings, embed_model=embed_model, llm=llm) is settings
