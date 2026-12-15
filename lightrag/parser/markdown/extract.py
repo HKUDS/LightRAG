@@ -85,13 +85,6 @@ _HEADING_TRAILING_HASHES_RE = re.compile(r"(?<!\s)\s++#++\s*+$")
 _THEMATIC_BREAK_RE = re.compile(
     r"^ {0,3}(?:(?:\*[ \t]*+){3,}+|(?:-[ \t]*+){3,}+|(?:_[ \t]*+){3,}+)$"
 )
-# A setext heading underline. Under a paragraph line it turns that paragraph
-# into a heading, which ends it, so an indented line after it is indented code.
-# The extractor still keeps the heading itself as text.
-_SETEXT_UNDERLINE_RE = re.compile(r"^ {0,3}(?:=++|-++)[ \t]*+$")
-# A blockquote line. Its paragraph cannot take a setext underline from an
-# unquoted line, which is a lazy continuation or a new paragraph instead.
-_BLOCKQUOTE_RE = re.compile(r"^ {0,3}>")
 # A fence opener or closer, with its leading whitespace in group 1. As in
 # CommonMark, the info string after a backtick run may not contain a backtick: a
 # line holding only an inline code span such as ```pip install x``` is text, not
@@ -831,10 +824,17 @@ def extract_markdown(
     # be lazy continuations of the item's paragraph.
     in_list = False
     # Whether the previous line was paragraph text. An indented line that
-    # follows one is a lazy continuation, not an indented code block.
+    # follows one is a lazy continuation, not an indented code block. Only
+    # unambiguous blocks end a paragraph here: a blank line, a heading, a fence
+    # of at most three columns, an equation, a table, a thematic break or
+    # indented code. Misreading a paragraph as ended keeps an image literal
+    # that the line-based reading resolved, so uncertain cases keep resolving.
+    # Accepted residue: a setext underline (``===``, ``--``) is not read as
+    # ending its paragraph, because whether the line above it is a paragraph,
+    # a link reference definition or an HTML block needs a block parser. An
+    # indented image right under a setext heading therefore still resolves,
+    # where CommonMark reads it as code.
     previous_plain = False
-    # Whether that paragraph started inside a blockquote.
-    paragraph_quoted = False
 
     def _is_indented_code(line: str) -> bool:
         return not in_list and not previous_plain and _is_indented_code_line(line)
@@ -842,19 +842,10 @@ def extract_markdown(
     def _track_paragraph(line: str, indented_code: bool) -> None:
         # Update ``previous_plain`` for a line read as paragraph text, or as
         # the indented code it is in CommonMark (``indented_code``).
-        nonlocal previous_plain, paragraph_quoted
-        setext_underline = (
-            previous_plain
-            and not paragraph_quoted
-            and _SETEXT_UNDERLINE_RE.match(line) is not None
-        )
-        paragraph_quoted = _BLOCKQUOTE_RE.match(line) is not None or (
-            previous_plain and paragraph_quoted
-        )
+        nonlocal previous_plain
         previous_plain = (
             bool(line.strip())
             and not indented_code
-            and not setext_underline
             and not _THEMATIC_BREAK_RE.match(line)
         )
 
