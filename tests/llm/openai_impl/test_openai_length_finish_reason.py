@@ -74,14 +74,15 @@ class _FakeAsyncStream:
         return None
 
 
-def _make_stream_chunk(content=None, reasoning_content=None):
+def _make_stream_chunk(content=None, reasoning_content=None, finish_reason=None):
     return SimpleNamespace(
         choices=[
             SimpleNamespace(
                 delta=SimpleNamespace(
                     content=content,
                     reasoning_content=reasoning_content,
-                )
+                ),
+                finish_reason=finish_reason,
             )
         ]
     )
@@ -223,6 +224,39 @@ async def test_streaming_structured_output_disables_cot():
 
     assert "".join(chunks) == '{"answer":"ok"}'
     fake_client.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("finish_reason", "truncated"), [("length", True), ("stop", False)]
+)
+async def test_stream_finish_reason_sets_truncation_marker(finish_reason, truncated):
+    """A stream stopped by the output limit ends with the empty marker.
+
+    The content is unchanged and the marker travels after it, so callers see
+    both the partial text and why it stopped.
+    """
+    fake_stream = _FakeAsyncStream(
+        [
+            _make_stream_chunk(content="partial"),
+            _make_stream_chunk(finish_reason=finish_reason),
+        ]
+    )
+    fake_client = _make_fake_client(fake_stream)
+
+    with patch(
+        "lightrag.llm.openai.create_openai_async_client",
+        return_value=fake_client,
+    ):
+        stream = await openai_complete_if_cache(
+            model="test-model",
+            prompt="Extract entities",
+            stream=True,
+        )
+        chunks = [chunk async for chunk in stream]
+
+    assert "".join(chunks) == "partial"
+    assert any(is_truncated_response(chunk) for chunk in chunks) is truncated
 
 
 @pytest.mark.asyncio
