@@ -112,6 +112,10 @@ def test_parse_engine_params_multi_segment_rejected_local(monkeypatch):
     )
     assert parsed == {} or "page_range" not in parsed
     assert errors and "local supports only a single page" in errors[0]
+    # The remedy names every multi-segment-capable mode.
+    assert "MINERU_API_MODE=official" in errors[0]
+    assert "MINERU_API_MODE=local_v1" in errors[0]
+    assert "MINERU_API_MODE=local_tasks" in errors[0]
 
 
 def test_parse_engine_params_local_parse_method_accepted_local(monkeypatch):
@@ -131,6 +135,50 @@ def test_parse_engine_params_local_parse_method_rejected_official(monkeypatch):
     )
     assert "local_parse_method" not in parsed
     assert errors and "MINERU_API_MODE=local" in errors[0]
+
+
+@pytest.mark.parametrize("mode", ["local_v1", "local_tasks"])
+def test_parse_engine_params_multi_segment_v1_family(monkeypatch, mode):
+    monkeypatch.setenv("MINERU_API_MODE", mode)
+    parsed, errors = parse_engine_params(
+        "page_range=1-3,page_range=5,page_range=7-9", engine="mineru", label="x"
+    )
+    assert errors == [] and parsed == {"page_range": "1-3,5,7-9"}
+
+
+@pytest.mark.parametrize("mode", ["local_v1", "local_tasks"])
+@pytest.mark.parametrize(
+    "value", ["all", "r1", "1-r1", "r3-r1", "8", "1-5", "r2-r5"]
+)
+def test_parse_engine_params_v1_family_segment_forms_accepted(monkeypatch, mode, value):
+    monkeypatch.setenv("MINERU_API_MODE", mode)
+    parsed, errors = parse_engine_params(
+        f"page_range={value}", engine="mineru", label="x"
+    )
+    assert errors == [] and parsed == {"page_range": value}
+
+
+@pytest.mark.parametrize("mode", ["local_v1", "local_tasks"])
+@pytest.mark.parametrize(
+    "value", ["1-", "01", "5-1", "0", "r0", "-5", "r1-3"]
+)
+def test_parse_engine_params_v1_family_bad_segments_rejected(monkeypatch, mode, value):
+    monkeypatch.setenv("MINERU_API_MODE", mode)
+    parsed, errors = parse_engine_params(
+        f"page_range={value}", engine="mineru", label="x"
+    )
+    assert "page_range" not in parsed and errors
+
+
+@pytest.mark.parametrize("mode", ["local_v1", "local_tasks"])
+def test_parse_engine_params_local_parse_method_rejected_v1_family(monkeypatch, mode):
+    monkeypatch.setenv("MINERU_API_MODE", mode)
+    parsed, errors = parse_engine_params(
+        "local_parse_method=ocr", engine="mineru", label="x"
+    )
+    assert "local_parse_method" not in parsed
+    assert errors and "MINERU_API_MODE=local" in errors[0]
+    assert mode in errors[0]
 
 
 @pytest.mark.parametrize(

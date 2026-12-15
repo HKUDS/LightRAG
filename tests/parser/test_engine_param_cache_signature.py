@@ -79,6 +79,104 @@ def test_mineru_local_form_reflects_parse_method(monkeypatch):
     assert client._local_form_data()["parse_method"] == "ocr"
 
 
+def test_mineru_local_v1_signature_partition(monkeypatch):
+    monkeypatch.setenv("MINERU_API_MODE", "local_v1")
+    monkeypatch.setenv("MINERU_LOCAL_ENDPOINT", "http://mineru.example")
+    from lightrag.parser.external.mineru.cache import current_mineru_options_signature
+
+    base = current_mineru_options_signature()
+    assert current_mineru_options_signature({"page_range": "1-3,5"}) != base
+    monkeypatch.setenv("MINERU_V1_TIER", "advanced")
+    monkeypatch.setenv("MINERU_V1_OCR_MODE", "ocr")
+    changed = current_mineru_options_signature()
+    assert changed != base
+    # Legacy-only knobs are excluded from the V1 partition.
+    monkeypatch.setenv("MINERU_LANGUAGE", "en")
+    monkeypatch.setenv("MINERU_ENABLE_TABLE", "false")
+    monkeypatch.setenv("MINERU_ENABLE_FORMULA", "false")
+    assert current_mineru_options_signature() == changed
+
+
+def test_mineru_local_v1_signature_payload_fields():
+    import hashlib
+    import json
+
+    from lightrag.parser.external.mineru.cache import mineru_options_signature
+
+    payload = {
+        "signature_version": 1,
+        "api_mode": "local_v1",
+        "v1_tier": "standard",
+        "v1_ocr_mode": "txt",
+        "page_ranges": "1-5,8",
+    }
+    expected = "sha256:" + hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    # Passing legacy-only options must not change the V1 hash (excluded).
+    assert (
+        mineru_options_signature(
+            api_mode="local_v1",
+            v1_tier="standard",
+            v1_ocr_mode="txt",
+            page_ranges="1-5,8",
+            language="en",
+            enable_table=False,
+            enable_formula=False,
+        )
+        == expected
+    )
+
+
+def test_mineru_local_tasks_signature_partition(monkeypatch):
+    monkeypatch.setenv("MINERU_API_MODE", "local_tasks")
+    monkeypatch.setenv("MINERU_LOCAL_ENDPOINT", "http://mineru.example")
+    from lightrag.parser.external.mineru.cache import current_mineru_options_signature
+
+    base = current_mineru_options_signature()
+    assert current_mineru_options_signature({"page_range": "1-3,5"}) != base
+    monkeypatch.setenv("MINERU_V1_TIER", "advanced")
+    monkeypatch.setenv("MINERU_V1_OCR_MODE", "ocr")
+    changed = current_mineru_options_signature()
+    assert changed != base
+    # Legacy-only knobs are excluded from the tasks partition.
+    monkeypatch.setenv("MINERU_LANGUAGE", "en")
+    monkeypatch.setenv("MINERU_ENABLE_TABLE", "false")
+    monkeypatch.setenv("MINERU_ENABLE_FORMULA", "false")
+    assert current_mineru_options_signature() == changed
+
+
+def test_mineru_local_tasks_signature_payload_fields():
+    import hashlib
+    import json
+
+    from lightrag.parser.external.mineru.cache import mineru_options_signature
+
+    payload = {
+        "signature_version": 1,
+        "api_mode": "local_tasks",
+        "v1_tier": "standard",
+        "v1_ocr_mode": "txt",
+        "page_ranges": "1-5,8",
+    }
+    expected = "sha256:" + hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    # Passing legacy-only options must not change the tasks hash (excluded).
+    assert (
+        mineru_options_signature(
+            api_mode="local_tasks",
+            v1_tier="standard",
+            v1_ocr_mode="txt",
+            page_ranges="1-5,8",
+            language="en",
+            enable_table=False,
+            enable_formula=False,
+        )
+        == expected
+    )
+
+
 # --------------------------------------------------------------------------- #
 # Docling
 # --------------------------------------------------------------------------- #
