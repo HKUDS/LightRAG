@@ -1545,8 +1545,13 @@ async def azure_openai_complete_if_cache(
     base_url = (
         base_url or os.getenv("AZURE_OPENAI_ENDPOINT") or os.getenv("LLM_BINDING_HOST")
     )
+    # A key in openai_client_configs outranks the environment, as in
+    # create_openai_async_client.
     api_key = (
-        api_key or os.getenv("AZURE_OPENAI_API_KEY") or os.getenv("LLM_BINDING_API_KEY")
+        api_key
+        or (kwargs.get("openai_client_configs") or {}).get("api_key")
+        or os.getenv("AZURE_OPENAI_API_KEY")
+        or os.getenv("LLM_BINDING_API_KEY")
     )
     api_version = (
         api_version
@@ -1678,8 +1683,11 @@ async def azure_openai_embed(
         or os.getenv("AZURE_EMBEDDING_ENDPOINT")
         or os.getenv("EMBEDDING_BINDING_HOST")
     )
+    # A key in client_configs outranks the environment, as in
+    # create_openai_async_client.
     api_key = (
         api_key
+        or (client_configs or {}).get("api_key")
         or os.getenv("AZURE_EMBEDDING_API_KEY")
         or os.getenv("EMBEDDING_BINDING_API_KEY")
     )

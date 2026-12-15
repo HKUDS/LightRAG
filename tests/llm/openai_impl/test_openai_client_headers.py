@@ -3,7 +3,10 @@
 import httpx
 import pytest
 
+from lightrag.llm import openai as openai_module
 from lightrag.llm.openai import (
+    azure_openai_complete_if_cache,
+    azure_openai_embed,
     create_openai_async_client,
     openai_complete_if_cache,
     openai_embed,
@@ -144,16 +147,76 @@ async def test_client_configs_endpoint_and_key_precedence(
         assert client.api_key == expected["api_key"]
 
 
-@pytest.mark.asyncio
-async def test_azure_client_configs_key_beats_environment(monkeypatch):
-    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "env-key")
+class _ClientBuilt(Exception):
+    """Stops a wrapper once its client exists; no retry predicate matches it."""
+
+
+async def _key_built_by(monkeypatch, call):
+    """Run a wrapper up to its client construction; return the client's key."""
+    real_builder = openai_module.create_openai_async_client
+    built = []
+
+    def recording_builder(**kwargs):
+        built.append(real_builder(**kwargs).api_key)
+        raise _ClientBuilt
+
+    monkeypatch.setattr(openai_module, "create_openai_async_client", recording_builder)
+    with pytest.raises(_ClientBuilt):
+        await call()
+    return built[0]
+
+
+async def _azure_builder(monkeypatch, configs):
     async with create_openai_async_client(
         base_url="https://example.invalid",
         use_azure=True,
         api_version="2024-02-01",
-        client_configs={"api_key": "configs-key"},
+        client_configs=configs,
     ) as client:
-        assert client.api_key == "configs-key"
+        return client.api_key
+
+
+async def _azure_complete(monkeypatch, configs):
+    return await _key_built_by(
+        monkeypatch,
+        lambda: azure_openai_complete_if_cache(
+            "deployment",
+            "prompt",
+            base_url="https://example.invalid",
+            openai_client_configs=configs,
+        ),
+    )
+
+
+async def _azure_embed(monkeypatch, configs):
+    return await _key_built_by(
+        monkeypatch,
+        lambda: azure_openai_embed.func(
+            ["text"], base_url="https://example.invalid", client_configs=configs
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "entry",
+    [
+        pytest.param(_azure_builder, id="builder"),
+        pytest.param(_azure_complete, id="complete-wrapper"),
+        pytest.param(_azure_embed, id="embed-wrapper"),
+    ],
+)
+async def test_azure_client_configs_key_beats_environment(monkeypatch, entry):
+    """The Azure wrappers read the environment key themselves, so every entry
+    point, not only the builder, must consult client_configs first."""
+    for name in (
+        "AZURE_OPENAI_API_KEY",
+        "LLM_BINDING_API_KEY",
+        "AZURE_EMBEDDING_API_KEY",
+        "EMBEDDING_BINDING_API_KEY",
+    ):
+        monkeypatch.setenv(name, "env-key")
+    assert await entry(monkeypatch, {"api_key": "configs-key"}) == "configs-key"
 
 
 @pytest.mark.asyncio
