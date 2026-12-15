@@ -500,8 +500,10 @@ async def test_streaming_yields_output_text_deltas(
     result = await openai_responses_complete_if_cache(
         "gpt-5.6", "hi", stream=True, openai_client_configs=client_configs
     )
+    chunks = [chunk async for chunk in result]
 
-    assert await _collect(result) == "hello"
+    assert chunks == ["hel", "lo"]
+    assert not any(is_truncated_response(chunk) for chunk in chunks)
     assert stream.aclosed
     assert client.closed is client_closed
 
@@ -630,8 +632,11 @@ async def test_streaming_records_usage_from_incomplete_event(monkeypatch):
     result = await openai_responses_complete_if_cache(
         "gpt-5.6", "hi", stream=True, token_tracker=tracker
     )
+    chunks = [chunk async for chunk in result]
 
-    assert await _collect(result) == "partial", "partial output is kept"
+    assert chunks == ["partial", ""], "partial output is kept with truncation marker"
+    assert is_truncated_response(chunks[-1])
+    assert not is_truncated_response(chunks[0])
     assert recorded == [{"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7}]
 
 
@@ -891,8 +896,11 @@ async def test_streaming_reasoning_only_truncation_is_not_treated_as_empty(monke
     result = await openai_responses_complete_if_cache(
         "gpt-5.6", "hi", stream=True, enable_cot=True
     )
+    chunks = [chunk async for chunk in result]
 
-    assert await _collect(result) == "<think>thinking</think>"
+    assert chunks == ["<think>", "thinking", "</think>", ""]
+    assert is_truncated_response(chunks[-1])
+    assert not any(is_truncated_response(chunk) for chunk in chunks[:-1])
 
 
 async def test_streaming_failed_terminal_raises_with_the_provider_reason(monkeypatch):
