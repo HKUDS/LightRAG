@@ -249,3 +249,41 @@ async def test_doc_ids_partition_the_naive_answer_cache(first, second, answers):
 
     assert model.calls == answers
     assert len([key for key in cache.store if ":query:" in key]) == answers
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first,second,answers",
+    [
+        # chunk_top_k=None keeps top_k chunks, the same context as naming top_k.
+        pytest.param(None, 3, 1, id="none-is-top-k"),
+        pytest.param(3, 5, 2, id="explicit-values-differ"),
+    ],
+)
+async def test_graph_answer_cache_key_reads_chunk_top_k_none_as_top_k(
+    first, second, answers, stub_query_context
+):
+    model = _Model()
+    config = _config(model)
+    cache = _Cache()
+
+    for chunk_top_k in (first, second):
+        await kg_query(
+            "query",
+            None,
+            None,
+            None,
+            _TextChunks(config),
+            QueryParam(
+                mode="local",
+                top_k=3,
+                chunk_top_k=chunk_top_k,
+                ll_keywords=["topic"],
+            ),
+            config,
+            hashing_kv=cache,
+        )
+
+    assert model.calls == answers
+    assert len([key for key in cache.store if ":query:" in key]) == answers

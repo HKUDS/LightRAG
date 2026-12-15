@@ -8532,13 +8532,18 @@ async def process_chunks_unified(
 
     origin_count = len(unique_chunks)
     record_chunk_stage(diagnostics, "merged", unique_chunks)
+    # ``QueryParam.chunk_top_k=None`` means "use ``top_k``", as in
+    # ``_get_vector_context``. In the graph modes the merged list also holds the
+    # entity and relation chunks, so treating None as "no limit" here would let
+    # far more than ``top_k`` chunks reach the reranker and the prompt.
+    chunk_limit = query_param.chunk_top_k or query_param.top_k
 
     # 1. Apply reranking if enabled and query is provided
     reranked = False
     if query_param.enable_rerank and query and unique_chunks:
         if progress_callback:
             await progress_callback("reranking")
-        rerank_top_k = query_param.chunk_top_k or len(unique_chunks)
+        rerank_top_k = chunk_limit or len(unique_chunks)
         unique_chunks, reranked = await _rerank_documents(
             query=query,
             retrieved_docs=unique_chunks,
@@ -8581,10 +8586,10 @@ async def process_chunks_unified(
 
     record_chunk_stage(diagnostics, "after_rerank", unique_chunks)
 
-    # 3. Apply chunk_top_k limiting if specified
-    if query_param.chunk_top_k is not None and query_param.chunk_top_k > 0:
-        if len(unique_chunks) > query_param.chunk_top_k:
-            unique_chunks = unique_chunks[: query_param.chunk_top_k]
+    # 3. Apply the chunk_top_k limit (top_k when chunk_top_k is None)
+    if chunk_limit is not None and chunk_limit > 0:
+        if len(unique_chunks) > chunk_limit:
+            unique_chunks = unique_chunks[:chunk_limit]
         logger.debug(
             f"Kept chunk_top-k: {len(unique_chunks)} chunks (deduplicated original: {origin_count})"
         )

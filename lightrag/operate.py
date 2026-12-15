@@ -5648,7 +5648,10 @@ async def kg_query(
         # value is unchanged, so existing entries keep hitting.
         response_type,
         query_param.top_k,
-        query_param.chunk_top_k,
+        # The chunk limit the context was built with: None means top_k. An
+        # explicit value keeps its key; None moves to top_k's, retiring answers
+        # cached while None let every merged chunk through.
+        query_param.chunk_top_k or query_param.top_k,
         query_param.max_entity_tokens,
         query_param.max_relation_tokens,
         query_param.max_total_tokens,
