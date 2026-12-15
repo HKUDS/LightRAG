@@ -13,6 +13,7 @@ Covers every failure mode that triggers a re-download:
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -26,7 +27,10 @@ from lightrag.parser.external.mineru import (
     is_bundle_valid,
     raw_dir_for_parsed_dir,
 )
-from lightrag.parser.external.mineru.cache import current_mineru_options_signature
+from lightrag.parser.external.mineru.cache import (
+    current_mineru_options_signature,
+    mineru_options_signature,
+)
 from lightrag.parser.external.mineru.manifest import write_manifest
 
 pytestmark = pytest.mark.offline
@@ -407,3 +411,256 @@ def test_compute_size_and_hash_consistency(tmp_path: Path) -> None:
     size, h = compute_size_and_hash(p)
     assert size == len(payload)
     assert h.startswith("sha256:") and len(h) == len("sha256:") + 64
+
+
+# ---------------------------------------------------------------------------
+# local_v1 signature partition + legacy byte-continuity
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def v1_bundle(
+    tmp_path: Path, source_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, Manifest]:
+    monkeypatch.setenv("MINERU_API_MODE", "local_v1")
+    monkeypatch.setenv("MINERU_LOCAL_ENDPOINT", "http://mineru.example")
+    monkeypatch.setenv("MINERU_V1_TIER", "standard")
+    monkeypatch.setenv("MINERU_V1_OCR_MODE", "txt")
+    monkeypatch.setenv("MINERU_PAGE_RANGES", "1-5,8")
+    raw = tmp_path / "src.mineru_raw"
+    raw.mkdir()
+    content_list = raw / "content_list.json"
+    content_list.write_text('[{"type":"text","text":"v1"}]', encoding="utf-8")
+    crit_size, crit_hash = compute_size_and_hash(content_list)
+    src_size, src_hash = compute_size_and_hash(source_file)
+    manifest = Manifest(
+        source_content_hash=src_hash,
+        source_size_bytes=src_size,
+        source_filename_at_parse=source_file.name,
+        critical_file=ManifestFile(
+            path="content_list.json", size=crit_size, sha256=crit_hash
+        ),
+        files=[],
+        total_size_bytes=crit_size,
+        task_id="job-v1",
+        api_mode="local_v1",
+        endpoint_signature="http://mineru.example",
+        options_signature=current_mineru_options_signature(),
+    )
+    write_manifest(raw, manifest)
+    return raw, manifest
+
+
+def test_v1_bundle_valid_round_trip(
+    v1_bundle: tuple[Path, Manifest], source_file: Path
+) -> None:
+    raw, _ = v1_bundle
+    assert is_bundle_valid(raw, source_file) is True
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "valid"),
+    [
+        ("MINERU_V1_TIER", "advanced", False),
+        ("MINERU_V1_OCR_MODE", "ocr", False),
+        ("MINERU_PAGE_RANGES", "2-6", False),
+        # Legacy-only knobs are excluded from the V1 partition: changing them
+        # must NOT invalidate a V1 bundle (the V1 request cannot carry them).
+        ("MINERU_LANGUAGE", "en", True),
+        ("MINERU_ENABLE_TABLE", "false", True),
+        ("MINERU_ENABLE_FORMULA", "false", True),
+    ],
+    ids=["tier", "ocr_mode", "page_ranges", "language", "enable_table", "enable_formula"],
+)
+def test_v1_signature_partition_membership(
+    v1_bundle: tuple[Path, Manifest],
+    source_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    key: str,
+    value: str,
+    valid: bool,
+) -> None:
+    raw, _ = v1_bundle
+    monkeypatch.setenv(key, value)
+    assert is_bundle_valid(raw, source_file) is valid
+
+
+def test_v1_to_local_mode_switch_misses(
+    v1_bundle: tuple[Path, Manifest],
+    source_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw, _ = v1_bundle
+    monkeypatch.setenv("MINERU_API_MODE", "local")
+    assert is_bundle_valid(raw, source_file) is False
+
+
+def test_local_to_v1_mode_switch_misses(
+    fresh_bundle: tuple[Path, Manifest],
+    source_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw, _ = fresh_bundle
+    monkeypatch.setenv("MINERU_API_MODE", "local_v1")
+    monkeypatch.setenv("MINERU_LOCAL_ENDPOINT", "http://mineru.example")
+    assert is_bundle_valid(raw, source_file) is False
+
+
+@pytest.mark.parametrize("mode", ["official", "local", "local_v1"])
+def test_legacy_signature_byte_continuity(mode: str) -> None:
+    """Pin the exact pre-change partition hash for fixed official/local/local_v1 options.
+
+    The expected hash is computed inline from the OLD payload structure (an
+    independent oracle), so any drift in the frozen base/official/local/local_v1
+    partitions — moving a field, adding a key — goes red. Non-default unequal
+    values ensure a restore-vs-default regression is visible. local_v1 is frozen
+    by iteration 1 and must stay byte-identical when local_tasks is added.
+    """
+    common = {
+        "language": "en",
+        "enable_table": False,
+        "enable_formula": False,
+        "page_ranges": "2-4,7",
+    }
+    if mode == "official":
+        options = {"model_version": "pipeline", "is_ocr": True, **common}
+        old_payload = {
+            "signature_version": 1,
+            "api_mode": "official",
+            "language": "en",
+            "enable_table": False,
+            "enable_formula": False,
+            "model_version": "pipeline",
+            "is_ocr": True,
+            "page_ranges": "2-4,7",
+        }
+    elif mode == "local":
+        options = {
+            "local_backend": "pipeline",
+            "local_parse_method": "ocr",
+            "local_image_analysis": True,
+            "local_start_page_id": 3,
+            "local_end_page_id": 9,
+            **common,
+        }
+        old_payload = {
+            "signature_version": 1,
+            "api_mode": "local",
+            "language": "en",
+            "enable_table": False,
+            "enable_formula": False,
+            "local_backend": "pipeline",
+            "local_parse_method": "ocr",
+            "local_image_analysis": True,
+            "local_start_page_id": 3,
+            "local_end_page_id": 9,
+        }
+    else:  # local_v1
+        options = {
+            "v1_tier": "standard",
+            "v1_ocr_mode": "txt",
+            "page_ranges": "2-4,7",
+        }
+        old_payload = {
+            "signature_version": 1,
+            "api_mode": "local_v1",
+            "v1_tier": "standard",
+            "v1_ocr_mode": "txt",
+            "page_ranges": "2-4,7",
+        }
+    expected = "sha256:" + hashlib.sha256(
+        json.dumps(old_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    assert mineru_options_signature(api_mode=mode, **options) == expected
+
+
+# ---------------------------------------------------------------------------
+# local_tasks signature partition (mirrors local_v1; legacy partitions frozen)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def tasks_bundle(
+    tmp_path: Path, source_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, Manifest]:
+    monkeypatch.setenv("MINERU_API_MODE", "local_tasks")
+    monkeypatch.setenv("MINERU_LOCAL_ENDPOINT", "http://mineru.example")
+    monkeypatch.setenv("MINERU_V1_TIER", "standard")
+    monkeypatch.setenv("MINERU_V1_OCR_MODE", "txt")
+    monkeypatch.setenv("MINERU_PAGE_RANGES", "1-5,8")
+    raw = tmp_path / "src.mineru_raw"
+    raw.mkdir()
+    content_list = raw / "content_list.json"
+    content_list.write_text('[{"type":"text","text":"tasks"}]', encoding="utf-8")
+    crit_size, crit_hash = compute_size_and_hash(content_list)
+    src_size, src_hash = compute_size_and_hash(source_file)
+    manifest = Manifest(
+        source_content_hash=src_hash,
+        source_size_bytes=src_size,
+        source_filename_at_parse=source_file.name,
+        critical_file=ManifestFile(
+            path="content_list.json", size=crit_size, sha256=crit_hash
+        ),
+        files=[],
+        total_size_bytes=crit_size,
+        task_id="job-tasks",
+        api_mode="local_tasks",
+        endpoint_signature="http://mineru.example",
+        options_signature=current_mineru_options_signature(),
+    )
+    write_manifest(raw, manifest)
+    return raw, manifest
+
+
+def test_tasks_bundle_valid_round_trip(
+    tasks_bundle: tuple[Path, Manifest], source_file: Path
+) -> None:
+    raw, _ = tasks_bundle
+    assert is_bundle_valid(raw, source_file) is True
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "valid"),
+    [
+        ("MINERU_V1_TIER", "advanced", False),
+        ("MINERU_V1_OCR_MODE", "ocr", False),
+        ("MINERU_PAGE_RANGES", "2-6", False),
+        # Legacy-only knobs are excluded from the tasks partition: changing them
+        # must NOT invalidate a tasks bundle (the tasks request cannot carry them).
+        ("MINERU_LANGUAGE", "en", True),
+        ("MINERU_ENABLE_TABLE", "false", True),
+        ("MINERU_ENABLE_FORMULA", "false", True),
+    ],
+    ids=["tier", "ocr_mode", "page_ranges", "language", "enable_table", "enable_formula"],
+)
+def test_tasks_signature_partition_membership(
+    tasks_bundle: tuple[Path, Manifest],
+    source_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    key: str,
+    value: str,
+    valid: bool,
+) -> None:
+    raw, _ = tasks_bundle
+    monkeypatch.setenv(key, value)
+    assert is_bundle_valid(raw, source_file) is valid
+
+
+def test_tasks_to_local_v1_mode_switch_misses(
+    tasks_bundle: tuple[Path, Manifest],
+    source_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw, _ = tasks_bundle
+    monkeypatch.setenv("MINERU_API_MODE", "local_v1")
+    assert is_bundle_valid(raw, source_file) is False
+
+
+def test_local_v1_to_tasks_mode_switch_misses(
+    v1_bundle: tuple[Path, Manifest],
+    source_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw, _ = v1_bundle
+    monkeypatch.setenv("MINERU_API_MODE", "local_tasks")
+    assert is_bundle_valid(raw, source_file) is False

@@ -54,6 +54,10 @@ DEFAULT_MINERU_LOCAL_END_PAGE_ID = 99999
 DEFAULT_MINERU_ENABLE_TABLE = True
 DEFAULT_MINERU_ENABLE_FORMULA = True
 DEFAULT_MINERU_IS_OCR = False
+DEFAULT_MINERU_V1_TIER = ""
+DEFAULT_MINERU_V1_OCR_MODE = "auto"
+VALID_MINERU_V1_TIERS = frozenset({"flash", "basic", "standard", "advanced"})
+VALID_MINERU_V1_OCR_MODES = frozenset({"auto", "txt", "ocr"})
 
 
 def raw_dir_for_parsed_dir(parsed_dir: Path) -> Path:
@@ -112,7 +116,11 @@ def _current_api_mode() -> str:
 
 def _normalize_api_mode(mode: str) -> str:
     mode = str(mode or "").strip().lower()
-    return mode if mode in {"official", "local"} else DEFAULT_MINERU_API_MODE
+    return (
+        mode
+        if mode in {"official", "local", "local_v1", "local_tasks"}
+        else DEFAULT_MINERU_API_MODE
+    )
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -145,7 +153,7 @@ def _current_endpoint_signature() -> str:
             .strip()
             .rstrip("/")
         )
-    if mode == "local":
+    if mode in ("local", "local_v1", "local_tasks"):
         return os.getenv("MINERU_LOCAL_ENDPOINT", "").strip().rstrip("/")
     return ""
 
@@ -195,6 +203,11 @@ class MinerUParserOptions:
     local_image_analysis: bool
     local_start_page_id: int
     local_end_page_id: int
+    # /v1 self-hosted family knobs (local_v1 = MinerU 4.0, local_tasks = 4.1+).
+    # Empty tier → omitted from the request so the server picks its default.
+    # Ignored by official/local.
+    v1_tier: str = DEFAULT_MINERU_V1_TIER
+    v1_ocr_mode: str = DEFAULT_MINERU_V1_OCR_MODE
 
     @classmethod
     def from_env(
@@ -246,6 +259,23 @@ class MinerUParserOptions:
         )
         if mode == "local" and page_ranges:
             local_start, local_end = local_page_bounds(page_ranges)
+        v1_tier = os.getenv("MINERU_V1_TIER", DEFAULT_MINERU_V1_TIER).strip()
+        v1_ocr_mode = (
+            os.getenv("MINERU_V1_OCR_MODE", "").strip() or DEFAULT_MINERU_V1_OCR_MODE
+        )
+        if mode in ("local_v1", "local_tasks"):
+            if v1_tier and v1_tier not in VALID_MINERU_V1_TIERS:
+                raise ValueError(
+                    "MINERU_V1_TIER must be one of "
+                    f"{', '.join(sorted(VALID_MINERU_V1_TIERS))} "
+                    f"(or empty for the server default), got {v1_tier!r}"
+                )
+            if v1_ocr_mode not in VALID_MINERU_V1_OCR_MODES:
+                raise ValueError(
+                    "MINERU_V1_OCR_MODE must be one of "
+                    f"{', '.join(sorted(VALID_MINERU_V1_OCR_MODES))}, "
+                    f"got {v1_ocr_mode!r}"
+                )
         return cls(
             api_mode=mode,
             model_version=(
@@ -269,6 +299,8 @@ class MinerUParserOptions:
             ),
             local_start_page_id=local_start,
             local_end_page_id=local_end,
+            v1_tier=v1_tier,
+            v1_ocr_mode=v1_ocr_mode,
         )
 
     def signature(self) -> str:
@@ -289,36 +321,64 @@ def mineru_options_signature(
     local_image_analysis: bool = DEFAULT_MINERU_LOCAL_IMAGE_ANALYSIS,
     local_start_page_id: int = DEFAULT_MINERU_LOCAL_START_PAGE_ID,
     local_end_page_id: int = DEFAULT_MINERU_LOCAL_END_PAGE_ID,
+    v1_tier: str = DEFAULT_MINERU_V1_TIER,
+    v1_ocr_mode: str = DEFAULT_MINERU_V1_OCR_MODE,
 ) -> str:
     mode = _normalize_api_mode(api_mode)
-    payload: dict[str, Any] = {
-        "signature_version": 1,
-        "api_mode": mode,
-        "language": str(language or "").strip() or DEFAULT_MINERU_LANGUAGE,
-        "enable_table": bool(enable_table),
-        "enable_formula": bool(enable_formula),
-    }
-    if mode == "official":
-        payload.update(
-            {
-                "model_version": str(model_version or "").strip()
-                or DEFAULT_MINERU_MODEL_VERSION,
-                "is_ocr": bool(is_ocr),
-                "page_ranges": str(page_ranges or "").strip(),
-            }
-        )
+    if mode == "local_v1":
+        # Independent partition: the V1 job request cannot carry language /
+        # enable_table / enable_formula, so folding them in would invalidate
+        # V1 bundles on meaningless changes. The legacy partitions below are
+        # kept byte-identical so existing official/local caches stay valid.
+        payload: dict[str, Any] = {
+            "signature_version": 1,
+            "api_mode": "local_v1",
+            "v1_tier": str(v1_tier or "").strip(),
+            "v1_ocr_mode": str(v1_ocr_mode or "").strip()
+            or DEFAULT_MINERU_V1_OCR_MODE,
+            "page_ranges": str(page_ranges or "").strip(),
+        }
+    elif mode == "local_tasks":
+        # Independent partition mirroring local_v1: the 4.1+ tasks request
+        # cannot carry language / enable_table / enable_formula either, so
+        # folding them in would invalidate bundles on meaningless changes.
+        payload = {
+            "signature_version": 1,
+            "api_mode": "local_tasks",
+            "v1_tier": str(v1_tier or "").strip(),
+            "v1_ocr_mode": str(v1_ocr_mode or "").strip()
+            or DEFAULT_MINERU_V1_OCR_MODE,
+            "page_ranges": str(page_ranges or "").strip(),
+        }
     else:
-        payload.update(
-            {
-                "local_backend": str(local_backend or "").strip()
-                or DEFAULT_MINERU_LOCAL_BACKEND,
-                "local_parse_method": str(local_parse_method or "").strip()
-                or DEFAULT_MINERU_LOCAL_PARSE_METHOD,
-                "local_image_analysis": bool(local_image_analysis),
-                "local_start_page_id": int(local_start_page_id),
-                "local_end_page_id": int(local_end_page_id),
-            }
-        )
+        payload = {
+            "signature_version": 1,
+            "api_mode": mode,
+            "language": str(language or "").strip() or DEFAULT_MINERU_LANGUAGE,
+            "enable_table": bool(enable_table),
+            "enable_formula": bool(enable_formula),
+        }
+        if mode == "official":
+            payload.update(
+                {
+                    "model_version": str(model_version or "").strip()
+                    or DEFAULT_MINERU_MODEL_VERSION,
+                    "is_ocr": bool(is_ocr),
+                    "page_ranges": str(page_ranges or "").strip(),
+                }
+            )
+        else:
+            payload.update(
+                {
+                    "local_backend": str(local_backend or "").strip()
+                    or DEFAULT_MINERU_LOCAL_BACKEND,
+                    "local_parse_method": str(local_parse_method or "").strip()
+                    or DEFAULT_MINERU_LOCAL_PARSE_METHOD,
+                    "local_image_analysis": bool(local_image_analysis),
+                    "local_start_page_id": int(local_start_page_id),
+                    "local_end_page_id": int(local_end_page_id),
+                }
+            )
 
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return "sha256:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
