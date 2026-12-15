@@ -23,6 +23,60 @@ docker compose -f compose.yaml --profile api up -d
 
 For image build details, GPU driver setup, model weight locations, etc., refer to the official README: <https://github.com/opendatalab/MinerU>.
 
+**MinerU 4.0.x and `MINERU_API_MODE=local_v1`.** The `mineru-api` container above speaks the legacy `/tasks` protocol, which pairs with `MINERU_API_MODE=local`. Self-hosted MinerU 4.0.x exposes a different HTTP API: the V1 upload / parse-job / file flow (`/v1/uploads`, `/v1/parse/jobs`, `/v1/files`). Start that server with `mineru-kit api-server` from a 4.0.x release and point LightRAG at the base URL it listens on:
+
+```bash
+mineru-kit api-server
+# for a keyed server, add a shared Bearer key:
+mineru-kit api-server --api-key <key>
+```
+
+```bash
+MINERU_API_MODE=local_v1
+MINERU_LOCAL_ENDPOINT=http://<your_mineru_local_server_ip>:8000
+# MINERU_API_TOKEN=<key>   # only when the server was started with --api-key
+```
+
+On a flash-only 4.0.x server (`mineru-kit api-server --tier flash`), set `MINERU_V1_TIER=flash` explicitly: 4.0.x does not fall back to flash when tier is omitted and answers `503 quality_tier_unavailable`, while MinerU 4.1+ auto-selects the only available tier.
+
+This mode targets **MinerU 4.0.0 through 4.0.12 only**. MinerU 4.1 removed `/v1/uploads` and `/v1/parse/jobs`, so a 4.1+ server answers 404 to the V1 flow. The LightRAG-side variables are described in [FileProcessingPipeline.md §3.4](./FileProcessingPipeline.md#34-using-the-mineru-file-parsing-engine).
+
+**MinerU 4.1+ and `MINERU_API_MODE=local_tasks`.** MinerU 4.1 replaced the V1 upload / parse-job flow with the `/v1/tasks` JSON-manifest protocol, which stays stable through 4.4.6. The same `mineru-kit` CLI starts that server; `--tier` selects the serving profile:
+
+```bash
+mineru-kit api-server --host 127.0.0.1 --port 8000 --tier flash
+# add a shared Bearer key when the service is reachable beyond localhost:
+mineru-kit api-server --host 127.0.0.1 --port 8000 --tier flash --api-key <key>
+```
+
+`--tier flash` is the cheapest profile: it answers with the small models only and never loads the VLM, which is enough for born-digital text PDFs. `--tier auto` may pull the VLM, so expect a larger model set and a GPU. Prefetch the models before the first request:
+
+```bash
+mineru-kit models download --tier basic    # small bundle, about 0.9 GB
+```
+
+Set `MINERU_MODEL_SOURCE=modelscope` on the server to download through the ModelScope mirror when Hugging Face is unreachable, and `HF_HUB_DISABLE_XET=1` if the Hugging Face Xet transfer stalls.
+
+```bash
+MINERU_API_MODE=local_tasks
+MINERU_LOCAL_ENDPOINT=http://<your_mineru_local_server_ip>:8000
+# MINERU_V1_TIER=flash              # empty = server default; flash/basic/standard/advanced
+MINERU_V1_OCR_MODE=auto            # auto/txt/ocr
+# MINERU_API_TOKEN=<key>           # only when the server was started with --api-key
+```
+
+Version scope:
+
+| `MINERU_API_MODE` | Server | Scope |
+| --- | --- | --- |
+| `local` | legacy `mineru-api` | mineru-api 2.x / 3.x, legacy `/tasks` protocol |
+| `local_v1` | `mineru-kit api-server` | 4.0.0 through 4.0.12, V1 upload / parse-job / file flow |
+| `local_tasks` | `mineru-kit api-server` | 4.1 through 4.4.6, `/v1/tasks` JSON manifest |
+
+MinerU 4.1 removed `/v1/uploads` and `/v1/parse/jobs` (a 4.1+ server answers 404 to that flow), and 4.0.x has no `/v1/tasks` JSON manifest. The mode is explicit: LightRAG does not probe the server version to pick one. The tasks protocol's operational limits: the per-file upload link is valid for 3600 seconds and polling does not renew it (`410 upload_expired` after a stalled upload), task records live in server memory (a restart answers `404` for an in-flight task), and the Bearer key is sent only to server-built API calls and same-origin upload / result URLs. A 302 redirect on the result URL is not followed. The upload-window and in-memory-record failures heal through the normal document retry, which re-runs the flow from the beginning. The LightRAG-side variables are described in [FileProcessingPipeline.md §3.4](./FileProcessingPipeline.md#34-using-the-mineru-file-parsing-engine).
+
+Running a 4.0.x and a 4.1+ server side by side requires a separate `--upload-dir` for each (the second refuses to start with `Upload directory is already owned by another API service` on a shared default), while the model directory can be shared.
+
 **Advanced configuration: enabling vLLM preload and title-level correction (optional)**
 
 On top of the basic deployment, it is recommended to additionally enable two MinerU **server-side** features for your local MinerU. Both modify MinerU container-side configuration (the in-container `mineru.json` and the official `compose.yaml`), and do not involve any LightRAG env variable; title-level correction additionally requires an available LLM API.
