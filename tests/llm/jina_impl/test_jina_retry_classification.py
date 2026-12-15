@@ -15,7 +15,9 @@ pytestmark = pytest.mark.offline
 _URL = "https://api.jina.ai/v1/embeddings"
 
 
-def _status_response(status: int, headers: dict | None = None) -> MagicMock:
+def _status_response(
+    status: int, headers: dict | None = None, body: bytes | None = None
+) -> MagicMock:
     response = MagicMock(status=status)
     response.headers = CIMultiDictProxy(
         CIMultiDict({"content-type": "application/json", **(headers or {})})
@@ -24,7 +26,11 @@ def _status_response(status: int, headers: dict | None = None) -> MagicMock:
         url=_URL, method="POST", headers={}, real_url=_URL
     )
     response.history = ()
-    response.text = AsyncMock(return_value=f'{{"detail": "HTTP {status}"}}')
+    if body is None:
+        response.text = AsyncMock(return_value=f'{{"detail": "HTTP {status}"}}')
+    else:
+        # Decode with whatever errors= the caller passes, as aiohttp does.
+        response.text = AsyncMock(side_effect=body.decode)
     return response
 
 
@@ -73,7 +79,13 @@ async def _attempts_for(monkeypatch, outcome, timeout=None) -> tuple[int, Except
     ("outcome", "timeout", "expected_sleeps"),
     [
         pytest.param(_status_response(401), None, [], id="permanent-status"),
-        pytest.param(_status_response(503), None, [4, 4], id="transient-status"),
+        # The body is not valid UTF-8: decoding it must not mask the status.
+        pytest.param(
+            _status_response(503, body=b"Service unavailable \xff"),
+            None,
+            [4, 4],
+            id="transient-status",
+        ),
         pytest.param(aiohttp.InvalidURL("not-a-valid-url"), None, [], id="invalid-url"),
         pytest.param(
             aiohttp.ClientConnectionError("reset"), None, [4, 4], id="connection"

@@ -420,7 +420,7 @@ async def generic_rerank_api(
     async with aiohttp.ClientSession(**session_kwargs) as session:
         async with session.post(base_url, headers=headers, json=payload) as response:
             if response.status != 200:
-                error_text = await response.text()
+                error_text = await response.text(errors="replace")
                 content_type = response.headers.get("content-type", "").lower()
                 # The doctype is case-insensitive in HTML, and a legacy one
                 # (<!DOCTYPE HTML PUBLIC ...>) continues after "html", so the
