@@ -288,8 +288,11 @@ def create_openai_async_client(
     """Create an AsyncOpenAI or AsyncAzureOpenAI client with the given configuration.
 
     Args:
-        api_key: OpenAI API key. If None, uses the OPENAI_API_KEY environment variable.
-        base_url: Base URL for the OpenAI API. If None, uses the default OpenAI API URL.
+        api_key: OpenAI API key. If None, uses ``client_configs["api_key"]``, then
+            the OPENAI_API_KEY environment variable.
+        base_url: Base URL for the OpenAI API. If None, uses
+            ``client_configs["base_url"]``, then OPENAI_API_BASE, then the default
+            OpenAI API URL.
         use_azure: Whether to create an Azure OpenAI client. Default is False.
         azure_deployment: Azure OpenAI deployment name (only used when use_azure=True).
         api_version: Azure OpenAI API version (only used when use_azure=True).
@@ -322,13 +325,16 @@ def create_openai_async_client(
     if use_azure:
         from openai import AsyncAzureOpenAI
 
-        if not api_key:
-            api_key = os.environ.get("AZURE_OPENAI_API_KEY") or os.environ.get(
-                "LLM_BINDING_API_KEY"
-            )
-
         if client_configs is None:
             client_configs = {}
+
+        # Precedence: explicit param > client_configs > environment.
+        if not api_key:
+            api_key = (
+                client_configs.get("api_key")
+                or os.environ.get("AZURE_OPENAI_API_KEY")
+                or os.environ.get("LLM_BINDING_API_KEY")
+            )
 
         # Create a merged config dict with precedence: explicit params > client_configs
         merged_configs = {
@@ -350,8 +356,12 @@ def create_openai_async_client(
 
         return AsyncAzureOpenAI(**merged_configs)
     else:
+        if client_configs is None:
+            client_configs = {}
+
+        # Precedence: explicit param > client_configs > environment.
         if not api_key:
-            api_key = os.environ["OPENAI_API_KEY"]
+            api_key = client_configs.get("api_key") or os.environ["OPENAI_API_KEY"]
 
         default_headers = {
             "User-Agent": f"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_8) LightRAG/{__api_version__}",
@@ -360,9 +370,6 @@ def create_openai_async_client(
         dashscope_workspace_id = os.getenv("DASHSCOPE_WORKSPACE_ID", "").strip()
         if dashscope_workspace_id:
             default_headers["X-DashScope-Workspace"] = dashscope_workspace_id
-
-        if client_configs is None:
-            client_configs = {}
 
         # Header names are case-insensitive: a caller key that differs from a
         # default only in case must replace it, not be sent alongside it.
@@ -381,7 +388,7 @@ def create_openai_async_client(
 
         if base_url is not None:
             merged_configs["base_url"] = base_url
-        else:
+        elif not client_configs.get("base_url"):
             merged_configs["base_url"] = os.environ.get(
                 "OPENAI_API_BASE", "https://api.openai.com/v1"
             )
@@ -1538,8 +1545,13 @@ async def azure_openai_complete_if_cache(
     base_url = (
         base_url or os.getenv("AZURE_OPENAI_ENDPOINT") or os.getenv("LLM_BINDING_HOST")
     )
+    # A key in openai_client_configs outranks the environment, as in
+    # create_openai_async_client.
     api_key = (
-        api_key or os.getenv("AZURE_OPENAI_API_KEY") or os.getenv("LLM_BINDING_API_KEY")
+        api_key
+        or (kwargs.get("openai_client_configs") or {}).get("api_key")
+        or os.getenv("AZURE_OPENAI_API_KEY")
+        or os.getenv("LLM_BINDING_API_KEY")
     )
     api_version = (
         api_version
@@ -1671,8 +1683,11 @@ async def azure_openai_embed(
         or os.getenv("AZURE_EMBEDDING_ENDPOINT")
         or os.getenv("EMBEDDING_BINDING_HOST")
     )
+    # A key in client_configs outranks the environment, as in
+    # create_openai_async_client.
     api_key = (
         api_key
+        or (client_configs or {}).get("api_key")
         or os.getenv("AZURE_EMBEDDING_API_KEY")
         or os.getenv("EMBEDDING_BINDING_API_KEY")
     )
