@@ -447,10 +447,9 @@ class OMMLParser:
         start_bracket = "("
         end_bracket = ")"
         seperator = "|"
-        is_matrix = False
         for child in root:
-            for child2 in child:
-                if child.tag == qn("m:dPr"):
+            if child.tag == qn("m:dPr"):
+                for child2 in child:
                     # Only an ABSENT begChr / sepChr / endChr selects its
                     # default. One present without its schema-required m:val
                     # is drawn by Word (verified on Word for Mac 16.64) as no
@@ -469,15 +468,32 @@ class OMMLParser:
                         seperator = (
                             _normalize_separator(child2.attrib.get(qn("m:val"))) or ""
                         )
-                if child2.tag == qn("m:m"):
-                    is_matrix = True
 
-        for child in root:
-            if child.tag == qn("m:e"):
-                if text:
-                    text += seperator
-                piece = self._parse_element(child)
-                text += _gap(text, piece) + piece
+        # A named matrix environment supplies the delimiters itself. It can
+        # only stand for the whole group if its sole argument is one matrix.
+        elements = root.findall(qn("m:e"))
+        if len(elements) == 1:
+            parts = [part for part in elements[0] if part.tag in self.parsers]
+            if len(parts) == 1 and parts[0].tag == qn("m:m"):
+                matrix = parts[0]
+                if start_bracket == "(" and end_bracket == ")":
+                    return self.parse_m(matrix, "pmatrix")
+                if start_bracket == "|" and end_bracket == "|":
+                    return self.parse_m(matrix, "vmatrix")
+                if start_bracket == "‖" and end_bracket == "‖":
+                    return self.parse_m(matrix, "Vmatrix")
+                # CJK brackets such as 【 】 also map to square brackets.
+                if (
+                    DELIMITER_MAP.get(start_bracket) == "["
+                    and DELIMITER_MAP.get(end_bracket) == "]"
+                ):
+                    return self.parse_m(matrix, "bmatrix")
+
+        for child in elements:
+            if text:
+                text += seperator
+            piece = self._parse_element(child)
+            text += _gap(text, piece) + piece
         start = ""
         end = ""
         if start_bracket:
@@ -508,25 +524,6 @@ class OMMLParser:
             end += " \\right."
         elif "\\right" in end and "\\left" not in start:
             start = "\\left. " + start
-        if is_matrix:
-            # A named environment carries its own brackets, so one may only be
-            # chosen when the delimiters ARE those brackets. Normalized above,
-            # so a fullwidth ( or | selects the same flavour as its ASCII
-            # counterpart; 【 】 and 〔 〕 reach bmatrix the same way, through
-            # the square bracket they map to. Anything else - an angle, a
-            # floor, a one-sided pair - keeps the delimiters the author wrote
-            # around a plain matrix, rather than being told it is a bmatrix.
-            if start_bracket == "(" and end_bracket == ")":
-                return text.replace("{matrix}", "{pmatrix}")
-            elif start_bracket == "|" and end_bracket == "|":
-                return text.replace("{matrix}", "{vmatrix}")
-            elif start_bracket == "‖" and end_bracket == "‖":
-                return text.replace("{matrix}", "{Vmatrix}")
-            elif (
-                DELIMITER_MAP.get(start_bracket) == "["
-                and DELIMITER_MAP.get(end_bracket) == "]"
-            ):
-                return text.replace("{matrix}", "{bmatrix}")
         return start + text + end
 
     def parse_eq_arr(self, root: Element) -> str:
@@ -593,11 +590,9 @@ class OMMLParser:
         text += num + "}{" + den + "}"
         return text
 
-    def parse_m(self, root: Element) -> str:
-        text = "\\begin{matrix} "
-        text += self._parse_element(root)[:-3]  # Remove the last ' \\'
-        text += "\\end{matrix}"
-        return text
+    def parse_m(self, root: Element, environment: str = "matrix") -> str:
+        rows = self._parse_element(root)[:-3]  # Remove the last row separator.
+        return f"\\begin{{{environment}}} {rows}\\end{{{environment}}}"
 
     def parse_mr(self, root: Element) -> str:
         text = ""
