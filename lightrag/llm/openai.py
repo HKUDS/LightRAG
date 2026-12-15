@@ -809,6 +809,9 @@ async def openai_complete_if_cache(
             # yielding anything more, so a trailing usage-only chunk is still
             # recorded before the verdict is raised.
             policy_finish_reason = None
+            # A token-limit stop is reported after the partial content it
+            # leaves, like the other streaming bindings.
+            stream_truncated = False
 
             # COT (Chain of Thought) state tracking
             cot_active = False
@@ -848,6 +851,8 @@ async def openai_complete_if_cache(
                     )
                     if stream_finish_reason in CONTENT_POLICY_FINISH_REASONS:
                         policy_finish_reason = stream_finish_reason
+                    if stream_finish_reason == "length":
+                        stream_truncated = True
                     if policy_finish_reason is not None:
                         continue
 
@@ -932,6 +937,12 @@ async def openai_complete_if_cache(
                     logger.debug(f"Streaming token usage (from API): {token_counts}")
                 elif token_tracker:
                     logger.debug("No usage information available in streaming response")
+                if stream_truncated:
+                    logger.warning(
+                        "OpenAI stream truncated by token limit "
+                        "(finish_reason=length), returning partial content"
+                    )
+                    yield TruncatedResponse("")
             except GeneratorExit:
                 # Consumer disconnect mid-COT: tell the finally block below to
                 # skip its yield, which would otherwise abort cleanup with
