@@ -753,7 +753,7 @@ Open WebUI 使用 LLM 来执行会话标题和会话关键词生成任务。因�
 服务器还在 `/v1` 下提供 OpenAI 兼容接口，供使用 OpenAI Chat Completions 协议而不是 Ollama 协议的客户端访问：
 
 - `GET /v1/models` 列出模拟的 LightRAG 模型（默认 `lightrag:latest`）。
-- `POST /v1/chat/completions` 将最后一条用户消息交给 LightRAG 处理，返回 `chat.completion` 对象；当 `stream: true` 时返回服务器发送事件（`chat.completion.chunk` 增量，最后以 `data: [DONE]` 结束）。`stream_options.include_usage` 会在末尾添加一个带估算 token 用量的 usage 块。
+- `POST /v1/chat/completions` 将最后一条用户消息交给 LightRAG 处理，返回 `chat.completion` 对象；当 `stream: true` 时返回服务器发送事件（`chat.completion.chunk` 增量，最后以 `data: [DONE]` 结束）。`stream_options.include_usage` 会在末尾添加一个带估算 token 用量的 usage 块（prompt 计数只包含发送的消息，不包含检索到的上下文）。
 
 查询模式沿用 Ollama 端点的消息前缀，也可以通过可选的 `mode` 字段指定（例如通过 OpenAI SDK 的 `extra_body`）。system 和 developer 消息在 RAG 模式下成为查询的 `user_prompt`，在 `/bypass` 模式下成为底层 LLM 的 `system_prompt`。与 Ollama 端点相同，Open WebUI 生成会话标题和标签的请求会直接交给 LLM，不做检索。消息的 `content` 可以是字符串或 `text` 内容块列表；图片内容块会返回 400。
 

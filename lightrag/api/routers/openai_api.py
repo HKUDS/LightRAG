@@ -220,7 +220,20 @@ class OpenAIAPI:
                 _require_nonempty_ollama_query(cleaned_query)
 
                 user_prompt = _merge_user_prompt(system_prompt, parsed_user_prompt)
-                prompt_tokens = await aestimate_tokens(cleaned_query)
+                # Everything the caller sent the model: instructions, history
+                # and query. Retrieved context is not counted; no estimate
+                # here can see it.
+                prompt_tokens = await aestimate_tokens(
+                    "\n\n".join(
+                        part
+                        for part in (
+                            user_prompt,
+                            *(turn["content"] for turn in conversation_history),
+                            cleaned_query,
+                        )
+                        if part
+                    )
+                )
                 model_name = self.ollama_server_infos.LIGHTRAG_MODEL
                 completion_id = f"chatcmpl-{uuid.uuid4().hex}"
                 created = int(time.time())

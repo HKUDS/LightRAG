@@ -753,7 +753,7 @@ When using LightRAG for content queries, avoid combining the search process with
 The server also exposes an OpenAI-compatible surface under `/v1` for clients that speak the OpenAI Chat Completions protocol instead of Ollama's:
 
 - `GET /v1/models` lists the simulated LightRAG model (`lightrag:latest` by default).
-- `POST /v1/chat/completions` runs the last user message through LightRAG and returns a `chat.completion` object, or Server-Sent Events (`chat.completion.chunk` deltas followed by `data: [DONE]`) when `stream: true`. `stream_options.include_usage` adds a final usage chunk with estimated token counts.
+- `POST /v1/chat/completions` runs the last user message through LightRAG and returns a `chat.completion` object, or Server-Sent Events (`chat.completion.chunk` deltas followed by `data: [DONE]`) when `stream: true`. `stream_options.include_usage` adds a final usage chunk with estimated token counts (the prompt count covers the messages sent, not the retrieved context).
 
 Query modes use the same message prefixes as the Ollama endpoints, and can also be selected with an optional `mode` field (for example via the OpenAI SDK's `extra_body`). System and developer messages become the query's `user_prompt` in RAG modes and the LLM's `system_prompt` in `/bypass` mode. As on the Ollama endpoints, Open WebUI's title and tag generation requests go to the LLM directly, without retrieval. Message content may be a string or a list of `text` parts; image parts are refused with 400.
 

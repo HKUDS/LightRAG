@@ -69,7 +69,13 @@ class _FakeRag:
 
 
 def _client_for(module, rag, monkeypatch, *, api_key=None):
-    monkeypatch.setattr(module, "aestimate_tokens", AsyncMock(return_value=1))
+    # A word count: prompt and completion then differ, so a swapped usage field
+    # or a dropped input shows.
+    monkeypatch.setattr(
+        module,
+        "aestimate_tokens",
+        AsyncMock(side_effect=lambda text: len(text.split())),
+    )
     utils_api = importlib.import_module("lightrag.api.utils_api")
     monkeypatch.setattr(utils_api, "auth_configured", False)
     monkeypatch.setattr(utils_api, "whitelist_patterns", [("/health", False)])
@@ -158,10 +164,11 @@ def test_chat_completions_non_stream_uses_aquery_history_system_and_mode(client,
             "finish_reason": "stop",
         }
     ]
+    # Instructions (7 words), history (4) and query (4); "Theme one." is 2.
     assert body["usage"] == {
-        "prompt_tokens": 1,
-        "completion_tokens": 1,
-        "total_tokens": 2,
+        "prompt_tokens": 15,
+        "completion_tokens": 2,
+        "total_tokens": 17,
     }
 
 
@@ -243,7 +250,7 @@ def test_chat_completions_streams_sse_chunks_usage_and_finish_reason(
     payload = {
         "model": "lightrag:latest",
         "stream": True,
-        "messages": [{"role": "user", "content": "Say hello"}],
+        "messages": [{"role": "user", "content": "Please say hello now"}],
     }
     if include_usage:
         payload["stream_options"] = {"include_usage": True}
@@ -275,9 +282,9 @@ def test_chat_completions_streams_sse_chunks_usage_and_finish_reason(
     if include_usage:
         assert len(usage_events) == 1
         assert usage_events[0]["usage"] == {
-            "prompt_tokens": 1,
-            "completion_tokens": 1,
-            "total_tokens": 2,
+            "prompt_tokens": 4,
+            "completion_tokens": 2,
+            "total_tokens": 6,
         }
     else:
         assert usage_events == []
