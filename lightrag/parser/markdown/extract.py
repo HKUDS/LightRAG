@@ -1013,8 +1013,8 @@ def _indented_code_lines(text: str, lines: list[str], start: int) -> frozenset[i
     ``lines`` must be ``text.splitlines()``. The parser runs only when some
     line holds an image or a block payload after four spaces or a tab, so a
     document without one is extracted exactly as before, and only those lines
-    are returned. The parse costs time and memory linear in the document, a few
-    times what the extraction itself takes.
+    are returned. The parse costs time and memory linear in the document,
+    roughly ten times what the extraction itself takes.
 
     ``str.splitlines`` also breaks at U+2028, form feed and other separators
     that CommonMark keeps inside a line, so the parser reads the original text

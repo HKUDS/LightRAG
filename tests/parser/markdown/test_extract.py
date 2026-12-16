@@ -530,11 +530,13 @@ def test_pipe_table_with_header():
     # CRLF line ends, and an indented image right after the last row: the
     # block parser reads tables as this extractor does, so the line is
     # indented code, not a paragraph continuation, and stays literal. Counting
-    # CRLF as two line ends would misplace it. The indented table example
-    # between them is code as well, so it must not become body rows of the
-    # real table that precedes it.
+    # CRLF as two line ends would misplace it. The indented lines between
+    # them are code as well, so none may become a body row of the real table:
+    # the first holds only an escaped pipe, which must still stop the row
+    # scan, and the indented table example after it must not become a table.
     md = (
         "| Name | Age |\r\n|------|-----|\r\n| Bob | 30 |\r\n| Sue | 25 |\r\n"
+        "    echo a \\| b\r\n"
         "    | foo | bar |\r\n"
         "    | --- | --- |\r\n"
         "    | 3 | 4 |\r\n"
@@ -549,24 +551,13 @@ def test_pipe_table_with_header():
     assert table["header"] == [["Name", "Age"]]
     assert resolver.calls == []
     for literal in (
+        "    echo a \\| b",
         "    | foo | bar |",
         "    | --- | --- |",
         "    | 3 | 4 |",
         "    ![t](t.png)",
     ):
         assert literal in ex.blocks[0]["content"]
-
-
-def test_pipe_table_stops_before_indented_escaped_pipe():
-    # An indented code line whose only pipe is escaped is still a candidate for
-    # the block parser: the row scan must stop there instead of treating the
-    # line as a body row just because it contains a pipe character.
-    md = "| a | b |\n| --- | --- |\n| 1 | 2 |\n    echo a \\| b\n"
-    ex = _extract(md)
-
-    (table,) = ex.tables.values()
-    assert table["rows"] == [["1", "2"]]
-    assert "    echo a \\| b" in ex.blocks[0]["content"]
 
 
 @pytest.mark.parametrize(
