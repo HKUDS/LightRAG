@@ -932,15 +932,19 @@ async def test_build_embedding_func_applies_the_server_embedding_settings(monkey
     from lightrag.utils import WorkerTimeoutError
 
     async def hangs(texts):
-        await asyncio.sleep(0.2)
+        await asyncio.Event().wait()
+
+    async def yields_once(texts):
+        # Any cap, even 0s, would cancel this call at its first yield.
+        await asyncio.sleep(0)
         return np.zeros((len(texts), 2))
 
+    capped = rebuild_vdb._limit_embedding_calls(hangs, 1, 0.01)
     with pytest.raises(WorkerTimeoutError, match="0.02s"):
-        await rebuild_vdb._limit_embedding_calls(hangs, 1, 0.01)(["x"])
-    assert (await rebuild_vdb._limit_embedding_calls(hangs, 1, 0)(["x"])).shape == (
-        1,
-        2,
-    )
+        # The outer guard turns a missing cap into a failure, not a hang.
+        await asyncio.wait_for(capped(["x"]), 2)
+    uncapped = rebuild_vdb._limit_embedding_calls(yields_once, 1, 0)
+    assert (await uncapped(["x"])).shape == (1, 2)
 
 
 @pytest.mark.asyncio
