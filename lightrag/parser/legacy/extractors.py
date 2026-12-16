@@ -150,9 +150,9 @@ def _collect_docx_inline_text(element, parts: list[str]) -> None:
 
                 parts.append(sym_text(child))
         elif tag == _MC + "AlternateContent":
-            branch = child.find(_MC + "Choice")
-            if branch is None:
-                branch = child.find(_MC + "Fallback")
+            from lightrag.parser.docx.ooxml import select_alternate_content_branch
+
+            branch = select_alternate_content_branch(child)
             if branch is not None:
                 _collect_docx_inline_text(branch, parts)
         elif tag in _DOCX_SKIPPED_INLINE or (

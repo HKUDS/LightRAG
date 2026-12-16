@@ -24,7 +24,7 @@ from lightrag.constants import (
 from lightrag.sidecar.writer import safe_asset_filename
 from lightrag.utils import get_env_value, logger, safe_log_value
 
-from .ooxml import MC_NS as _MC_NS_URI, select_alternate_content_branch
+from .ooxml import select_alternate_content_branch
 
 try:
     from defusedxml import ElementTree as ET
@@ -41,7 +41,6 @@ NS = {
 }
 
 REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
-MC_NS = f"{{{_MC_NS_URI}}}"
 CONTENT_TYPE_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
 IMAGE_REL_TYPE = (
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"

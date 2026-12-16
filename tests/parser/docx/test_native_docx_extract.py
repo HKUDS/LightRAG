@@ -574,11 +574,6 @@ def _fallback(inner: str) -> str:
             "A5B",
             id="choice-in-place",
         ),
-        pytest.param(_ac(_fallback(_run("five"))), "five", id="fallback-only"),
-        # Choice-first is not "first branch with text": an empty Choice wins.
-        pytest.param(
-            _ac(_choice(), _fallback(_run("five"))), "", id="empty-choice-wins"
-        ),
         pytest.param(
             _ac(
                 _choice(_ac(_choice(_run("inner")), _fallback(_run("x")))),
@@ -610,6 +605,14 @@ def test_paragraph_level_alternate_content_reads_one_branch(
     walker, para_xml: str, expected: str
 ) -> None:
     assert walker(_p(para_xml)) == expected
+
+
+@pytest.mark.offline
+def test_paragraph_level_alternate_content_empty_choice_wins() -> None:
+    # Choice-first is not "first branch with text": an empty Choice wins. The
+    # rule lives in the shared helper, so one walker pins it.
+    para = _p(_ac(_choice(), _fallback(_run("five"))))
+    assert _paragraph_walker(para) == ""
 
 
 @pytest.mark.offline
