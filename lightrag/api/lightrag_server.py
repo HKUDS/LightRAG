@@ -40,6 +40,7 @@ from lightrag.api.utils_api import (
 from lightrag.api.admission_middleware import AdmissionMiddleware
 from lightrag.api.startup_errors import StartupErrorMiddleware
 from lightrag.api.body_limit_middleware import BodyLimitMiddleware, resolve_body_limits
+from lightrag.api.webhooks import WebhookConfig, WebhookDispatcher
 from .config import (
     global_args,
     normalize_api_prefix,
@@ -1718,13 +1719,23 @@ def create_app(args):
     # Initialize document manager with workspace support for data isolation
     doc_manager = DocumentManager(args.input_dir, workspace=args.workspace)
 
+    # Fail at startup, not at the first event, on a malformed WEBHOOK_* setting.
+    webhook_config = WebhookConfig.from_args(args)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         """Lifespan context manager for startup and shutdown events"""
         # Store background tasks
         app.state.background_tasks = set()
+        webhook_dispatcher: WebhookDispatcher | None = None
 
         try:
+            # Before the storages, so a pipeline resumed at startup is reported.
+            if webhook_config is not None:
+                webhook_dispatcher = WebhookDispatcher(webhook_config)
+                await webhook_dispatcher.start()
+                rag.add_document_status_listener(webhook_dispatcher.enqueue)
+
             # Initialize database connections
             # Note: initialize_storages() now auto-initializes pipeline_status for rag.workspace
             await rag.initialize_storages()
@@ -1764,6 +1775,14 @@ def create_app(args):
             shutdown_cancel = await drain_reserved_background_tasks(
                 app.state.background_tasks
             )
+
+            # After the pipeline tasks stopped, so their last events are queued.
+            if webhook_dispatcher is not None:
+                rag.remove_document_status_listener(webhook_dispatcher.enqueue)
+                try:
+                    await webhook_dispatcher.aclose()
+                except Exception as webhook_close_error:
+                    logger.warning(f"Webhook shutdown failed: {webhook_close_error}")
 
             # Clean up database connections
             await rag.finalize_storages()

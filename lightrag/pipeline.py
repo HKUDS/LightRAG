@@ -90,6 +90,11 @@ from lightrag.chunker.registry import (
     invoke_chunker,
 )
 from lightrag.kg.pipeline_ingress import PipelineIngressMessage
+from lightrag.document_events import (
+    DocumentStatusListener,
+    dispatch_document_status_events,
+    events_from_status_records,
+)
 from lightrag.operate import collect_chunk_kg_refs, merge_nodes_and_edges
 from lightrag.parser.base import ParseContext
 from lightrag.parser.exceptions import (
@@ -1460,6 +1465,7 @@ class _PipelineMixin:
                 # Store duplicate records in doc_status
                 if duplicate_docs:
                     await self.doc_status.upsert(duplicate_docs)
+                    await self._notify_document_status(duplicate_docs)
                     logger.info(
                         f"Created {len(duplicate_docs)} duplicate document records with track_id: {track_id}"
                     )
@@ -1683,6 +1689,7 @@ class _PipelineMixin:
         # Store error documents in doc_status
         if error_docs:
             await self.doc_status.upsert(error_docs)
+            await self._notify_document_status(error_docs)
             # Log each error for debugging
             for doc_id, error_doc in error_docs.items():
                 logger.error(
@@ -6141,6 +6148,48 @@ class _PipelineMixin:
     # doc_status state-machine helpers (shared by all layers)
     # ============================================================
 
+    def add_document_status_listener(self, listener: DocumentStatusListener) -> None:
+        """Call ``listener`` when a document reaches ``processed`` or ``failed``.
+
+        The listener receives a :class:`~lightrag.document_events.DocumentStatusEvent`
+        after the final status is written to ``doc_status``. It may be sync or
+        async, must return quickly, and its exceptions are logged, never raised.
+        Events come from the ingestion pipeline (enqueue and processing), not
+        from ``ainsert_custom_kg`` / ``ainsert_custom_chunks``, whose caller
+        already holds the result. See ``lightrag/document_events.py``.
+        Registering the same listener twice is a no-op.
+        """
+        if not callable(listener):
+            raise TypeError("listener must be callable")
+        # A plain attribute, not a dataclass field: ``_build_global_config``
+        # deep-copies every field (``asdict``), and a listener bound to an
+        # object holding a lock or a client cannot be copied.
+        listeners = self.__dict__.setdefault("_document_status_listeners", [])
+        if listener not in listeners:
+            listeners.append(listener)
+
+    def remove_document_status_listener(self, listener: DocumentStatusListener) -> None:
+        """Stop calling ``listener``; removing an unknown listener is a no-op."""
+        listeners = self.__dict__.get("_document_status_listeners", [])
+        if listener in listeners:
+            listeners.remove(listener)
+
+    async def _notify_document_status(
+        self, records: Mapping[str, Mapping[str, Any]]
+    ) -> None:
+        """Emit events for the final-status records of a ``doc_status`` upsert.
+
+        Call only after the upsert returned: an event announces a durable
+        status. Never raises (see ``dispatch_document_status_events``).
+        """
+        listeners = getattr(self, "_document_status_listeners", None)
+        if not listeners:
+            return
+        await dispatch_document_status_events(
+            list(listeners),
+            events_from_status_records(records, getattr(self, "workspace", "")),
+        )
+
     async def _upsert_doc_status_transition(
         self,
         doc_id: str,
@@ -6197,6 +6246,7 @@ class _PipelineMixin:
         if extra_fields:
             payload.update(extra_fields)
         await self.doc_status.upsert({doc_id: payload})
+        await self._notify_document_status({doc_id: payload})
 
     async def _raise_if_cancelled(
         self,
@@ -6731,35 +6781,34 @@ class _PipelineMixin:
                 f"Original doc_id: {original_doc_id}, Status: {original_status}"
             )
 
-            await self.doc_status.upsert(
-                {
-                    doc_id: {
-                        "status": DocStatus.FAILED,
-                        "content_summary": (
-                            f"[DUPLICATE:content_hash] Original document: "
-                            f"{original_doc_id}"
-                        ),
-                        "content_length": content_length,
-                        "chunks_count": 0,
-                        "chunks_list": [],
-                        "created_at": status_doc.created_at,
-                        "updated_at": now,
-                        "file_path": file_path,
-                        "track_id": status_doc.track_id,
-                        "content_hash": content_hash,
-                        "error_msg": message,
-                        "metadata": doc_status_transition_metadata(
-                            status_doc,
-                            extra={
-                                "is_duplicate": True,
-                                "duplicate_kind": "content_hash",
-                                "original_doc_id": original_doc_id,
-                                "original_track_id": original_track_id,
-                            },
-                        ),
-                    }
+            duplicate_record: dict[str, Any] = {
+                doc_id: {
+                    "status": DocStatus.FAILED,
+                    "content_summary": (
+                        f"[DUPLICATE:content_hash] Original document: {original_doc_id}"
+                    ),
+                    "content_length": content_length,
+                    "chunks_count": 0,
+                    "chunks_list": [],
+                    "created_at": status_doc.created_at,
+                    "updated_at": now,
+                    "file_path": file_path,
+                    "track_id": status_doc.track_id,
+                    "content_hash": content_hash,
+                    "error_msg": message,
+                    "metadata": doc_status_transition_metadata(
+                        status_doc,
+                        extra={
+                            "is_duplicate": True,
+                            "duplicate_kind": "content_hash",
+                            "original_doc_id": original_doc_id,
+                            "original_track_id": original_track_id,
+                        },
+                    ),
                 }
-            )
+            }
+            await self.doc_status.upsert(duplicate_record)
+        await self._notify_document_status(duplicate_record)
         try:
             await self.full_docs.delete([doc_id])
             await self.full_docs.index_done_callback()

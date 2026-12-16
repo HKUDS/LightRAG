@@ -308,6 +308,8 @@ def test_enqueue_after_deleting_the_original_of_a_post_parse_duplicate(
             copy_id = compute_mdhash_id("copy.txt", prefix="doc-")
             await rag.ainsert(body, file_paths="original.txt")
             (directory / "copy.txt").write_text(body)
+            events = []
+            rag.add_document_status_listener(events.append)
             await rag.apipeline_enqueue_documents(
                 "",
                 file_paths="copy.txt",
@@ -316,6 +318,9 @@ def test_enqueue_after_deleting_the_original_of_a_post_parse_duplicate(
             )
             await rag.apipeline_process_enqueue_documents()
             copy = await rag.doc_status.get_by_id(copy_id)
+            # The post-parse marking announces the copy's final status once.
+            assert [(e.doc_id, e.status) for e in events] == [(copy_id, "failed")]
+            assert events[0].error_msg == copy["error_msg"]
             assert copy["metadata"]["duplicate_kind"] == "content_hash"
             assert copy["metadata"]["original_doc_id"] == original_id
             await rag.adelete_by_doc_id(original_id)
