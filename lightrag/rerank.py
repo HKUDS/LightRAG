@@ -186,7 +186,8 @@ def aggregate_chunk_scores(
         aggregation: Strategy for aggregating scores ("max", "mean", "first").
             "first" selects the score of each document's earliest scored chunk
             (lowest chunk index present in chunk_results), independent of
-            provider result ordering.
+            provider result ordering. A chunk index the provider returns more
+            than once counts once, at its highest score, under every strategy.
 
     Returns:
         List of results for original documents [{"index": doc_idx, "relevance_score": score}, ...]
