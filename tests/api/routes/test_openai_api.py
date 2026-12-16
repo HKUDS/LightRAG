@@ -43,7 +43,8 @@ class _FakeRag:
         self.llm_model_kwargs = {"route": "base"}
         self.role_llm_kwargs = {"query": {"route": "query"}}
         self.ollama_server_infos = SimpleNamespace(
-            LIGHTRAG_MODEL="lightrag:latest",
+            # Not the default name, and not what the requests send as "model".
+            LIGHTRAG_MODEL="kb-notes:v2",
             LIGHTRAG_CREATED_AT="2024-01-15T00:00:00Z",
             LIGHTRAG_SIZE=0,
             LIGHTRAG_DIGEST="sha256:lightrag",
@@ -117,7 +118,7 @@ def test_models_lists_simulated_lightrag_model(client):
     assert body["object"] == "list"
     assert len(body["data"]) == 1
     model = body["data"][0]
-    assert model["id"] == "lightrag:latest"
+    assert model["id"] == "kb-notes:v2"
     assert model["object"] == "model"
     assert model["owned_by"] == "lightrag"
     assert isinstance(model["created"], int)
@@ -155,7 +156,7 @@ def test_chat_completions_non_stream_uses_aquery_history_system_and_mode(client,
 
     body = response.json()
     assert body["object"] == "chat.completion"
-    assert body["model"] == "lightrag:latest"
+    assert body["model"] == "kb-notes:v2"
     assert body["id"].startswith("chatcmpl-")
     assert body["choices"] == [
         {
@@ -262,6 +263,7 @@ def test_chat_completions_streams_sse_chunks_usage_and_finish_reason(
     events = _sse_events(response)
     assert all(event["object"] == "chat.completion.chunk" for event in events)
     assert len({event["id"] for event in events}) == 1
+    assert {event["model"] for event in events} == {"kb-notes:v2"}
 
     content = "".join(
         choice["delta"].get("content", "")
