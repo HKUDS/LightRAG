@@ -17,6 +17,7 @@ import numbers
 import configparser
 import os
 import re
+import unicodedata
 import time
 import uuid
 import threading
@@ -6935,8 +6936,8 @@ def remove_exposed_outer_quotes(text: str) -> str:
 
     This is the last quote rule of :func:`normalize_extracted_info`, which
     runs it itself on the final value, so it is a function of the previous
-    result and can only merge names; only :func:`remove_arabic_tatweel`,
-    which removes no mark, runs after it. It makes a name shorter, so a caller
+    result and can only merge names; only :func:`remove_arabic_tatweel` and
+    :func:`compose_unicode`, which remove no mark, run after it. It makes a name shorter, so a caller
     that cuts a name to a length limit runs it on the cut name, after
     :func:`remove_quotes_next_to_hangul`. Do not move it in front of the other
     quote passes: they remove marks too, and a pair removed before them splits
@@ -7028,6 +7029,25 @@ def remove_arabic_tatweel(text: str) -> str:
     return _TATWEEL_NEXT_TO_ARABIC.sub("", text)
 
 
+def compose_unicode(text: str) -> str:
+    """Write a name in Unicode Normalization Form C (NFC).
+
+    The same letter can be one code point or a base letter and a combining
+    mark: ``é`` as U+00E9 or ``e`` + U+0301, ``آ`` as U+0622 or ``ا`` + U+0653,
+    a Hangul syllable as one code point or its jamo. They look the same, but
+    text copied from macOS file names, some PDFs and some keyboards gives the
+    second spelling, so ``São Paulo`` and ``São Paulo`` were two names for one
+    entity.
+
+    This is the last rule of :func:`normalize_extracted_info`, on the final
+    value, so it is a function of the previous result and can only merge
+    names. For a few characters, such as ``क़`` (U+0958), NFC gives more code
+    points than it reads, so a caller that cuts a name to a length limit runs
+    it on the cut name and cuts again.
+    """
+    return unicodedata.normalize("NFC", text)
+
+
 def sanitize_and_normalize_extracted_text(
     input_text: str,
     remove_inner_quotes=False,
@@ -7078,8 +7098,8 @@ def normalize_entity_name(input_text: str, *, final_space_pass: bool = True) -> 
     ``final_space_pass=False`` and run :func:`remove_spaces_next_to_chinese`,
     then :func:`replace_araea_with_middle_dot`,
     :func:`remove_quotes_next_to_hangul`,
-    :func:`remove_exposed_outer_quotes` and :func:`remove_arabic_tatweel`,
-    on the capped result, as the
+    :func:`remove_exposed_outer_quotes`, :func:`remove_arabic_tatweel` and
+    :func:`compose_unicode`, on the capped result, as the
     extraction parsers in ``lightrag.operate`` do (see
     :func:`normalize_extracted_info`).
     """
@@ -7133,9 +7153,12 @@ def normalize_extracted_info(
         - Then, in a single-line value: remove the outer pairs the rules
           above exposed at the edges (``《三体》”`` gives ``三体``); see
           :func:`remove_exposed_outer_quotes`
-        - Finally, in a single-line value: remove the Arabic tatweel joined
+        - Then, in a single-line value: remove the Arabic tatweel joined
           to a letter (``الكتـاب`` gives ``الكتاب``); see
           :func:`remove_arabic_tatweel`
+        - Finally, in a single-line value: write the value in Unicode NFC, so
+          a letter written with a combining mark is the same name as the
+          precomposed letter; see :func:`compose_unicode`
 
     Args:
         name: Entity name to normalize
@@ -7145,15 +7168,17 @@ def normalize_extracted_info(
             contains no corresponding quote characters.
         multiline: whether the value is free text whose line breaks are
             kept (descriptions) or a single-line value (the default).
-        final_space_pass: ``False`` leaves out the last five rules above (the
+        final_space_pass: ``False`` leaves out the last six rules above (the
             second run of the space rules, the interpunct rule, the Hangul
-            quote rule, the second outer quote pass and the tatweel rule). A
+            quote rule, the second outer quote pass, the tatweel rule and
+            NFC). A
             caller that cuts the value to a length limit passes ``False`` and
             runs :func:`remove_spaces_next_to_chinese`, then
             :func:`replace_araea_with_middle_dot`, then
             :func:`remove_quotes_next_to_hangul`, then
             :func:`remove_exposed_outer_quotes`, then
-            :func:`remove_arabic_tatweel`, on the cut value: each can
+            :func:`remove_arabic_tatweel`, then :func:`compose_unicode`, on
+            the cut value: each can
             make a value shorter (the interpunct rule in bytes), so running
             them before the cut lets two spellings that used to be cut to the
             same key be cut to different ones.
@@ -7284,8 +7309,10 @@ def normalize_extracted_info(
         # only here is it a function of the previous result.
         name = remove_exposed_outer_quotes(name)
         # The tatweel rule removes no quote, so it can run after that pass
-        # and still leave nothing for it to find. Last, so it only merges.
+        # and still leave nothing for it to find.
         name = remove_arabic_tatweel(name)
+        # NFC changes no quote, space or tatweel. Last, so it only merges.
+        name = compose_unicode(name)
 
     return name
 

@@ -14,8 +14,10 @@ parsers run it after the cap as well, behind the second pass, and the Hangul
 quote rule behind that. The second outer quote pass, which also removes the
 guillemets ``« »``, runs behind the Hangul quote rule.
 
-The Arabic tatweel rule shortens a name too, so it runs after the cap,
-last of all.
+The Arabic tatweel rule shortens a name too, so it runs after the cap.
+
+NFC runs after it, last of all. It can lengthen a few characters (U+0958
+becomes two code points), so the composed key is cut again.
 
 The merge-only rule is in "Entity name normalization changes",
 docs/design/PurgeRecoveryContract.md.
@@ -28,7 +30,10 @@ import json
 
 import pytest
 
-from lightrag.constants import DEFAULT_ENTITY_NAME_MAX_LENGTH
+from lightrag.constants import (
+    DEFAULT_ENTITY_NAME_MAX_BYTES,
+    DEFAULT_ENTITY_NAME_MAX_LENGTH,
+)
 from lightrag.operate import (
     _finalize_extracted_identifier,
     _process_extraction_result,
@@ -136,6 +141,7 @@ async def test_spellings_cut_to_one_key_still_share_it(parse):
         (["'\"\"'", '“""'], '""'),
         (["'\"12\"'", '“"12"'], '"12"'),
         (["مكتبة الكتـاب", "مكتبة الكتاب", '"مكتبة الكتـاب"'], "مكتبة الكتاب"),
+        (["Sa\u0303o Paulo", "São Paulo", '"Sa\u0303o Paulo"'], "São Paulo"),
     ],
     ids=[
         "quotes",
@@ -147,6 +153,7 @@ async def test_spellings_cut_to_one_key_still_share_it(parse):
         "outer_quotes_around_nothing",
         "outer_quotes_around_filtered_number",
         "arabic_tatweel",
+        "nfc",
     ],
 )
 async def test_a_name_within_the_cap_still_gets_the_final_passes(
@@ -184,7 +191,7 @@ _PREFIXES = [
     ),
     *("苹" * n for n in range(167, 172)),
 ]
-_TAIL_PIECES = ["A", "苹", " ", '"', "“", "ㆍ", "가", "ب", "\u0640"]
+_TAIL_PIECES = ["A", "苹", " ", '"', "“", "ㆍ", "가", "ب", "\u0640", "\u0301", "\u0958"]
 
 
 def test_the_capped_key_only_merges_names():
@@ -198,6 +205,9 @@ def test_the_capped_key_only_merges_names():
 
                 # Two spellings that shared a key must still share one.
                 assert new_key_by_old_key.setdefault(old_key, new_key) == new_key, raw
+                # ...and NFC, which lengthens U+0958, keeps the key in limits.
+                assert len(new_key) <= DEFAULT_ENTITY_NAME_MAX_LENGTH, raw
+                assert len(new_key.encode()) <= DEFAULT_ENTITY_NAME_MAX_BYTES, raw
 
     # ...and the pass did merge some: the check above is not vacuous.
     assert len(set(new_key_by_old_key.values())) < len(new_key_by_old_key)
