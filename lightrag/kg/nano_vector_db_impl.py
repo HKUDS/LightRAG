@@ -1743,6 +1743,7 @@ class NanoVectorDBStorage(BaseVectorStorage):
         if remaining:
             client = await self._get_client()
             resident_map: dict[str, dict[str, Any]] = {}
+            matrix_only_ids: list[str] = []
             for result in client.get(remaining):
                 if not result:
                     continue
@@ -1760,6 +1761,18 @@ class NanoVectorDBStorage(BaseVectorStorage):
                     vector_f16 = np.frombuffer(decompressed, dtype=np.float16)
                     vector_f32 = vector_f16.astype(np.float32).tolist()
                     vectors_dict[result["__id__"]] = vector_f32
+                elif doc_id is not None:
+                    matrix_only_ids.append(doc_id)
+            if matrix_only_ids:
+                # A row written before the compressed "vector" field existed
+                # keeps its vector only in the client matrix. That copy is
+                # L2-normalized, which every caller (cosine scoring) accepts.
+                storage = getattr(client, "_NanoVectorDB__storage")
+                row_index = {dp["__id__"]: i for i, dp in enumerate(storage["data"])}
+                for doc_id in matrix_only_ids:
+                    vectors_dict[doc_id] = (
+                        storage["matrix"][row_index[doc_id]].astype(np.float32).tolist()
+                    )
             for requested_id, redo in redo_docs.items():
                 resident = resident_map.get(str(requested_id))
                 if (
