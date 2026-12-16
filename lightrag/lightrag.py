@@ -2389,6 +2389,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             embedding_func=self.embedding_func,
         )
 
+        self.chunk_kg_refs: BaseKVStorage = self.key_string_value_json_storage_cls(  # type: ignore
+            namespace=NameSpace.KV_STORE_CHUNK_KG_REFS,
+            workspace=self.workspace,
+            embedding_func=self.embedding_func,
+        )
+
         self.chunk_entity_relation_graph: BaseGraphStorage = self.graph_storage_cls(  # type: ignore
             namespace=NameSpace.GRAPH_STORE_CHUNK_ENTITY_RELATION,
             workspace=self.workspace,
@@ -2534,6 +2540,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             ("full_relations", self.full_relations),
             ("entity_chunks", self.entity_chunks),
             ("relation_chunks", self.relation_chunks),
+            ("chunk_kg_refs", self.chunk_kg_refs),
             ("entities_vdb", self.entities_vdb),
             ("relationships_vdb", self.relationships_vdb),
             ("chunks_vdb", self.chunks_vdb),
@@ -3221,6 +3228,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 ("full_relations", self.full_relations),
                 ("entity_chunks", self.entity_chunks),
                 ("relation_chunks", self.relation_chunks),
+                ("chunk_kg_refs", self.chunk_kg_refs),
                 ("entities_vdb", self.entities_vdb),
                 ("relationships_vdb", self.relationships_vdb),
                 ("chunks_vdb", self.chunks_vdb),
@@ -4059,6 +4067,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                             llm_response_cache=self.llm_response_cache,
                             entity_chunks_storage=self.entity_chunks,
                             relation_chunks_storage=self.relation_chunks,
+                            chunk_ids=list(inserting_chunks),
+                            chunk_kg_refs_storage=self.chunk_kg_refs,
                             file_path=file_path,
                             truncation_tally=truncation_tally,
                             truncation_write_ahead=_journal_truncation_write_ahead,
@@ -5181,6 +5191,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 self.full_relations,
                 self.entity_chunks,
                 self.relation_chunks,
+                self.chunk_kg_refs,
                 self.llm_response_cache,
                 self.entities_vdb,
                 self.relationships_vdb,
@@ -6942,6 +6953,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             doc_ids=list(doc_ids) if doc_ids is not None else None,
         )
 
+        # Both retrieval paths return None when all evidence is lost. Keep
+        # the trace here so that it survives that exit without changing the
+        # no-result contract for callers that generate an answer.
+        diagnostics = {} if data_param.include_retrieval_diagnostics else None
         query_result = None
 
         if data_param.mode in ["local", "global", "hybrid", "mix"]:
@@ -6956,7 +6971,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 global_config,
                 hashing_kv=self.llm_response_cache,
                 system_prompt=None,
+                diagnostics=diagnostics,
                 chunks_vdb=self.chunks_vdb,
+                chunk_kg_refs=self.chunk_kg_refs,
             )
         elif data_param.mode == "naive":
             logger.debug(f"[aquery_data] Using naive_query for mode: {data_param.mode}")
@@ -6967,6 +6984,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 global_config,
                 hashing_kv=self.llm_response_cache,
                 system_prompt=None,
+                diagnostics=diagnostics,
                 text_chunks_db=self.text_chunks,
             )
         elif data_param.mode == "bypass":
@@ -6999,6 +7017,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     "mode": data_param.mode,
                 },
             }
+            # Still empty if we stopped before search (e.g. no keywords).
+            if diagnostics:
+                final_data["metadata"]["retrieval_diagnostics"] = diagnostics
             logger.info("[aquery_data] Query returned no results.")
         else:
             # Extract raw_data from QueryResult
@@ -7084,6 +7105,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 system_prompt=system_prompt,
                 chunks_vdb=self.chunks_vdb,
                 progress_callback=progress_callback,
+                chunk_kg_refs=self.chunk_kg_refs,
             )
         elif param.mode == "naive":
             query_result = await naive_query(
@@ -8226,11 +8248,17 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             # that would say what to clean up are gone with them. See
             # docs/design/PurgeRecoveryContract.md. A failure before this point
             # leaves the chunks in place, so graph objects never reference
-            # deleted chunks.
+            # deleted chunks. The chunks' forward-index rows go with them: a
+            # row left behind by a failure here names objects already handled
+            # and is never reached (queries start from chunks), and the retry
+            # repeats this step.
             try:
                 await self.chunks_vdb.delete(chunk_ids)
                 await self.text_chunks.delete(chunk_ids)
-                await self._flush_storages([self.chunks_vdb, self.text_chunks])
+                await self.chunk_kg_refs.delete(chunk_ids)
+                await self._flush_storages(
+                    [self.chunks_vdb, self.text_chunks, self.chunk_kg_refs]
+                )
                 async with pipeline_status_lock:
                     log_message = f"[purge] {doc_id}: deleted {len(chunk_ids)} chunk(s) from storage"
                     logger.info(log_message)

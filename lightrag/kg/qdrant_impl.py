@@ -1470,6 +1470,7 @@ class QdrantVectorDBStorage(BaseVectorStorage):
         Pending docs whose vector hasn't been embedded yet are embedded
         lazily inside the lock; the resulting vector is cached on the
         buffered ``_PendingVectorDoc`` so the next flush won't re-embed.
+        Editing a returned list leaves the buffered vector unchanged.
 
         Visibility caveat for ids not in the buffer: the server-side
         ``retrieve`` fallback runs *outside* ``_flush_lock``. A concurrent
@@ -1496,7 +1497,7 @@ class QdrantVectorDBStorage(BaseVectorStorage):
                     if pending.vector is None:
                         docs_to_embed.append((doc_id, pending))
                     else:
-                        result[doc_id] = pending.vector
+                        result[doc_id] = pending.vector.copy()
                     continue
                 remaining.append(doc_id)
 
@@ -1529,7 +1530,7 @@ class QdrantVectorDBStorage(BaseVectorStorage):
                     zip(docs_to_embed, embeddings), start=1
                 ):
                     pdoc.vector = np.array(embedding, dtype=np.float32).tolist()
-                    result[doc_id] = pdoc.vector
+                    result[doc_id] = pdoc.vector.copy()
                     await _cooperative_yield(i)
 
         if not remaining:

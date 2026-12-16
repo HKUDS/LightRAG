@@ -624,6 +624,14 @@ Deletes chunk-scoped LLM cache rows whose owning chunk no longer exists and that
 
 Migrates default-mode caches (extraction, summary, multimodal analysis, smart-heading) between KV storage backends, preserving workspace isolation.
 
+**`migrate_mongo_doc_filter.py`** — `lightrag-migrate-mongo-doc-filter [--recreate]` — [README_MIGRATE_MONGO_DOC_FILTER.md](./lightrag/tools/README_MIGRATE_MONGO_DOC_FILTER.md)
+
+Adds `full_doc_id` as a filter field to a MongoDB chunk vector index created before `doc_ids` support, in place where Atlas allows it, so `doc_ids` queries work on it without a restart.
+
+**`rebuild_chunk_kg_refs.py`** — `lightrag-rebuild-chunk-kg-refs [--apply]` — [README_REBUILD_CHUNK_KG_REFS.md](./lightrag/tools/README_REBUILD_CHUNK_KG_REFS.md)
+
+Writes the `chunk_kg_refs` forward-index rows (the entities and relations of each chunk) for data indexed before that index existed, from chunk tracking. Dry run by default; never removes anything. Requires the server to be stopped.
+
 **`kg_integrity_repair.py`** — `python -m lightrag.tools.kg_integrity_repair [--apply]` — [README_KG_INTEGRITY_REPAIR.md](./lightrag/tools/README_KG_INTEGRITY_REPAIR.md)
 
 Audits the whole graph for contributions missing from the `full_entities` / `full_relations` recovery anchors, reports irrecoverable orphans, and optionally repairs the anchors so delete/retry can discover them again.

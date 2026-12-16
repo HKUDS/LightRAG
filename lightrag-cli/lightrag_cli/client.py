@@ -184,12 +184,16 @@ def open_upload_file(path: Path) -> BinaryIO:
         raise LightRAGValidationError(f"Cannot open file {path}: {exc}") from exc
 
 
-def _optional_bool(value: Any, name: str) -> bool | None:
-    if value is None:
-        return None
+def _validate_bool(value: Any, name: str) -> bool:
     if not isinstance(value, bool):
         raise LightRAGValidationError(f"'{name}' must be a boolean")
     return value
+
+
+def _optional_bool(value: Any, name: str) -> bool | None:
+    if value is None:
+        return None
+    return _validate_bool(value, name)
 
 
 def _validate_enum(value: Any, name: str, choices: tuple[str, ...]) -> str:
@@ -253,6 +257,9 @@ def _extract_error_detail(payload: Any, fallback_text: str) -> str:
 
 class LightRAGClient:
     """Async REST client wrapping ``lightrag-server`` public endpoints.
+
+    Every endpoint expects a JSON response. An empty body raises
+    ``LightRAGAPIError`` even on a successful HTTP status.
 
     An HTTP error response raises ``LightRAGAPIError`` with the server's
     detail, also on an injected session created with
@@ -346,10 +353,11 @@ class LightRAGClient:
                     raise LightRAGAPIError(
                         resp.status, _extract_error_detail(parsed_json, raw_text), path
                     )
-                if parsed_json is None and raw_text.strip():
+                if parsed_json is None:
+                    preview = raw_text.strip()[:200] or "<empty>"
                     raise LightRAGAPIError(
                         resp.status,
-                        f"expected JSON response body, got: {raw_text.strip()[:200]}",
+                        f"expected JSON response body, got: {preview}",
                         path,
                     )
                 return parsed_json
@@ -383,14 +391,15 @@ class LightRAGClient:
         The server answers HTTP 200 whether it starts the deletion or refuses
         it: read ``status`` (``deletion_started``, ``busy``, ``not_allowed``).
         ``deletion_started`` means a background job began, not that it
-        finished.
+        finished. Non-boolean deletion flags raise ``LightRAGValidationError``
+        before the request.
         """
         if isinstance(doc_ids, str) or not doc_ids:
             raise LightRAGValidationError("doc_ids must be a non-empty list")
         body = {
             "doc_ids": [_require_non_empty_str(d, "doc_id") for d in doc_ids],
-            "delete_file": delete_file,
-            "delete_llm_cache": delete_llm_cache,
+            "delete_file": _validate_bool(delete_file, "delete_file"),
+            "delete_llm_cache": _validate_bool(delete_llm_cache, "delete_llm_cache"),
         }
         return await self._request(
             "DELETE", "/documents/delete_document", json_body=body
@@ -405,6 +414,8 @@ class LightRAGClient:
     ) -> dict[str, Any]:
         """Delete every document of the workspace via ``DELETE /documents``.
 
+        Pass booleans for the parsed-file and cache deletion flags.
+        Invalid flags raise ``LightRAGValidationError`` before the request.
         Synchronous on the server and possibly long, so it has no time limit
         unless ``timeout_seconds`` sets one. The server answers HTTP 200 with
         ``status`` ``success``, ``partial_success``, ``busy`` or ``fail``.
@@ -415,7 +426,7 @@ class LightRAGClient:
                 ("delete_parsed_files", delete_parsed_files),
                 ("clear_llm_cache", clear_llm_cache),
             )
-            if enabled
+            if _validate_bool(enabled, key)
         }
         return await self._request(
             "DELETE",

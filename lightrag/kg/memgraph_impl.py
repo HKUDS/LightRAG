@@ -279,10 +279,17 @@ class MemgraphStorage(BaseGraphStorage):
             result = None
             try:
                 workspace_label = self._get_workspace_label()
-                query = (
-                    f"MATCH (a:`{workspace_label}` {{entity_id: $source_entity_id}})-[r]-(b:`{workspace_label}` {{entity_id: $target_entity_id}}) "
-                    "RETURN COUNT(r) > 0 AS edgeExists"
-                )
+                # Expand from the end with fewer relationships, as get_edge
+                # does: a single path pattern expands from its first node, so
+                # a hub as source would walk every relationship of the hub.
+                query = f"""
+                MATCH (a:`{workspace_label}` {{entity_id: $source_entity_id}}),
+                      (b:`{workspace_label}` {{entity_id: $target_entity_id}})
+                WITH CASE WHEN degree(a) <= degree(b) THEN a ELSE b END AS lo,
+                     CASE WHEN degree(a) <= degree(b) THEN b ELSE a END AS hi
+                MATCH (lo)-[r]-(hi)
+                RETURN COUNT(r) > 0 AS edgeExists
+                """
                 result = await session.run(
                     query,
                     source_entity_id=source_node_id,
@@ -574,9 +581,19 @@ class MemgraphStorage(BaseGraphStorage):
             result = None
             try:
                 workspace_label = self._get_workspace_label()
+                # Expand from the end with fewer relationships, as
+                # get_edges_batch does. Memgraph returns a node's
+                # relationships in no fixed order, so with several edges
+                # between the pair the one with the lowest id is taken, here
+                # and in get_edges_batch, whichever way the pair is asked.
                 query = f"""
-                MATCH (start:`{workspace_label}` {{entity_id: $source_entity_id}})-[r]-(end:`{workspace_label}` {{entity_id: $target_entity_id}})
+                MATCH (start:`{workspace_label}` {{entity_id: $source_entity_id}}),
+                      (end:`{workspace_label}` {{entity_id: $target_entity_id}})
+                WITH CASE WHEN degree(start) <= degree(end) THEN start ELSE end END AS lo,
+                     CASE WHEN degree(start) <= degree(end) THEN end ELSE start END AS hi
+                MATCH (lo)-[r]-(hi)
                 RETURN properties(r) as edge_properties
+                ORDER BY id(r)
                 """
                 result = await session.run(
                     query,
@@ -967,9 +984,9 @@ class MemgraphStorage(BaseGraphStorage):
         """Fetch several edges in one UNWIND query.
 
         Same result per pair as :meth:`get_edge`: keyed by the pair as
-        requested, direction-independent, the first edge kept on a duplicate,
-        and missing core properties filled with the same defaults. An absent
-        edge is left out.
+        requested, direction-independent, the edge with the lowest id kept
+        when several join the pair, and missing core properties filled with
+        the same defaults. An absent edge is left out.
         """
         if not pairs:
             return {}
@@ -982,26 +999,42 @@ class MemgraphStorage(BaseGraphStorage):
             async with self._driver.session(
                 database=self._DATABASE, default_access_mode="READ"
             ) as session:
+                # Both ends are found by index first and the expand starts at
+                # the end with fewer relationships. Matching the path in one
+                # pattern expands from start, so a pair whose start is a hub
+                # walks every relationship of the hub. Memgraph returns a
+                # node's relationships in no fixed order, so the rows are
+                # sorted by edge id: with several edges between a pair the
+                # lowest id is kept, as in get_edge. The whole batch comes
+                # back as one record, which saves the driver decoding one
+                # record per row; collect() keeps the sorted order.
                 query = f"""
                 UNWIND $pairs AS pair
-                MATCH (start:`{workspace_label}` {{entity_id: pair.src}})-[r]-(end:`{workspace_label}` {{entity_id: pair.tgt}})
-                RETURN pair.src AS src, pair.tgt AS tgt, properties(r) AS edge_properties
+                MATCH (start:`{workspace_label}` {{entity_id: pair.src}}),
+                      (end:`{workspace_label}` {{entity_id: pair.tgt}})
+                WITH pair,
+                     CASE WHEN degree(start) <= degree(end) THEN start ELSE end END AS lo,
+                     CASE WHEN degree(start) <= degree(end) THEN end ELSE start END AS hi
+                MATCH (lo)-[r]-(hi)
+                WITH pair, r ORDER BY id(r)
+                RETURN collect([pair.src, pair.tgt, properties(r)]) AS rows
                 """
                 result = await session.run(
                     query,
                     pairs=[{"src": p["src"], "tgt": p["tgt"]} for p in pairs],
                 )
-                records = [record async for record in result]
+                record = await result.single()
                 await result.consume()
         except Exception as e:
             logger.error(f"[{self.workspace}] Error batch-getting edges: {str(e)}")
             raise
+        rows = record["rows"] if record is not None else None
         edges: dict[tuple[str, str], dict] = {}
-        for record in records:
-            key = (record["src"], record["tgt"])
+        for src, tgt, edge_properties in rows or []:
+            key = (src, tgt)
             if key in edges:
                 continue
-            edge_result = dict(record["edge_properties"])
+            edge_result = dict(edge_properties)
             for prop, default_value in {
                 "weight": 1.0,
                 "source_id": None,

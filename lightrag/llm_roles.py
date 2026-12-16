@@ -238,7 +238,12 @@ class _RoleLLMMixin:
     # (e.g. "thinking_token_budget" contains "token"). Matched globally at
     # every nesting level during metadata scrubbing, not only inside
     # ``provider_options``.
-    _SAFE_OPTION_KEYS = {"thinking_token_budget"}
+    _SAFE_OPTION_KEYS = {
+        "thinking_token_budget",
+        "max_tokens",
+        "max_completion_tokens",
+        "max_output_tokens",
+    }
 
     @staticmethod
     def _normalize_llm_role(role: str) -> str:
@@ -569,17 +574,16 @@ class _RoleLLMMixin:
                     state.metadata["binding"] != state.metadata["base_binding"]
                 )
 
-            if metadata_updated:
+            if metadata_updated and model_func is None:
                 builder = getattr(self, "_llm_role_builder", None)
-                if builder is None and model_func is None:
+                if builder is None:
                     raise ValueError(
                         "Runtime role builder is not configured; provide model_func or register_role_llm_builder() first"
                     )
-                if builder is not None:
-                    built_func, built_kwargs = builder(role, state.metadata)
-                    state.raw_func = built_func
-                    if model_kwargs is None and built_kwargs is not None:
-                        state.kwargs = built_kwargs
+                built_func, built_kwargs = builder(role, state.metadata)
+                state.raw_func = built_func
+                if model_kwargs is None and built_kwargs is not None:
+                    state.kwargs = built_kwargs
 
             self._rebuild_single_role_llm_func(role)
         except Exception:
@@ -612,8 +616,10 @@ class _RoleLLMMixin:
         Update a role-specific LLM configuration at runtime.
 
         Supports lightweight updates (kwargs/max_async/timeout/model_func) directly.
-        For binding/model/host/api_key/provider_options updates, a role builder must
-        be registered via register_role_llm_builder().
+        For binding/model/host/api_key/provider_options updates, pass model_func or
+        register a builder via register_role_llm_builder(). An explicit model_func
+        takes precedence over the builder and keeps existing model_kwargs unless
+        model_kwargs is also passed.
         """
         old_wrapped = self._apply_llm_role_config_update(
             role,

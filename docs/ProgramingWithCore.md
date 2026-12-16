@@ -132,7 +132,7 @@ Compact `chunker` shape:
     "buffer_size": 1,
     // env/SDK only (CHUNK_V_SENTENCE_SPLIT_REGEX); the REST chunking.params
     // object rejects this key with 422 — see GHSA-32jh-39m7-8x84 (ReDoS)
-    "sentence_split_regex": "(?<=[.?!])\\s+|(?<=[。？！])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)]{2})(?![」』）》】”’)])"
+    "sentence_split_regex": "(?<=[.?!؟۔])\\s+|(?<=[.?!؟۔][\"'”’)\\]])\\s+|(?<=[.?!؟۔][\"'”’)\\]]{2})\\s+|(?<=[。？！])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)]{2})(?![」』）》】”’)])"
   },
   "paragraph_semantic": {
     "chunk_token_size": 2000,
@@ -299,7 +299,7 @@ class QueryParam:
     """
 
     doc_ids: list[str] | None = None
-    """Restrict retrieval to these documents. Supported in mode='naive' only; see below."""
+    """Restrict retrieval to these documents. Every mode except bypass; see below."""
 ```
 
 > The default value of `top_k` can be changed by the environment variable `TOP_K`.
@@ -345,19 +345,48 @@ budget left no room" warning is logged.
 
 #### Restricting a query to documents (`doc_ids`)
 
-`QueryParam(mode="naive", doc_ids=["doc-...", ...])` searches only the chunks
-of the listed documents. The chunk vector storage applies the filter inside its
-search, so the query gets the selection's own `chunk_top_k` nearest chunks, not
-the share of a store-wide top-k that happens to belong to it.
+`QueryParam(doc_ids=["doc-...", ...])` answers from the listed documents only,
+in every retrieval mode. Every chunk sent to the LLM, and every reference,
+comes from them.
+
+- **`naive`**: the chunk vector storage applies the filter inside its search,
+  so the query gets the selection's own `chunk_top_k` nearest chunks, not the
+  share of a store-wide top-k that happens to belong to it.
+- **`local`, `global`, `hybrid`, `mix`**: the query searches the selected
+  documents' chunks first (the question and each keyword list the mode uses),
+  and the `chunk_kg_refs` forward index turns those chunks into the entities
+  and relations they name. Local and global retrieval rank only those objects,
+  under the stores' usual thresholds, and keep a relation of a local entity
+  only when a chunk of the selection names it. Every entity and relation in
+  the context lists only the selected documents' chunks and file paths. In
+  `mix`, the vector chunks come from the question's filtered search.
+
+What the graph modes do not filter: an entity or relation **description** is a
+summary written across every document that mentions the object, so it can
+mention facts from an unselected document. The filter decides which objects
+and chunks reach the context, not what a description says.
+
+Data indexed before the forward index existed has no `chunk_kg_refs` rows: its
+chunks can still be retrieved, but they add no entities or relations, and the
+query logs a warning naming the tool that fills the rows,
+[`lightrag-rebuild-chunk-kg-refs`](../lightrag/tools/README_REBUILD_CHUNK_KG_REFS.md).
+Run it again after renaming or merging entities: the rows record extraction,
+and a renamed object is missing from a filtered query until then. The
+mechanism, its bounds and its accepted residues are in
+[DocIdsGraphQueries.md](design/DocIdsGraphQueries.md).
 
 Before any retrieval, `aquery`, `aquery_data` and `aquery_llm` raise
 `QueryDocFilterError` (a `ValueError`; HTTP 400 on the REST API) when:
 
 - `doc_ids` is empty, or is not a list of ids;
-- the mode is not `naive`. The graph modes need a per-chunk index of entities
-  and relations that does not exist yet, and `bypass` retrieves nothing;
+- the mode is `bypass`, which retrieves nothing;
 - an id names no document, or a document that is not `processed`;
-- the chunk vector storage cannot filter by document.
+- the chunk vector storage cannot filter by document, or cannot filter this
+  selection (see the table below).
+
+Called directly, `kg_query` also refuses `doc_ids` unless it is given both
+`chunks_vdb` and `chunk_kg_refs`; `aquery`, `aquery_data` and `aquery_llm`
+pass them.
 
 The filter is a relevance setting, not access control: it narrows what one
 query reads and is not a security boundary between documents. Answers are
@@ -370,7 +399,8 @@ served from another selection's cache entry.
 | `PGVectorStorage` | `full_doc_id` filter, served by a `(workspace, full_doc_id)` index created at startup ([details](design/PgVectorFilteredSearch.md#filtering-chunks-by-document-doc_ids)) |
 | `QdrantVectorDBStorage` | `full_doc_id` filter, served by a keyword payload index created at startup |
 | `MilvusVectorDBStorage` | `full_doc_id` filter, served by the existing INVERTED index |
-| `MongoVectorDBStorage`, `OpenSearchVectorDBStorage` | refused: existing indexes may lack a usable `full_doc_id` filter field |
+| `MongoVectorDBStorage` | `full_doc_id` filter field of the Atlas Vector Search index. A new chunk index declares it. An index created before that is left alone and `doc_ids` is refused on it, while unfiltered queries keep working, until [`lightrag-migrate-mongo-doc-filter`](../lightrag/tools/README_MIGRATE_MONGO_DOC_FILTER.md) adds the field (no restart needed) or `/documents/clear` rebuilds the emptied index with it |
+| `OpenSearchVectorDBStorage` | `terms` filter inside the k-NN search, on `full_doc_id` (mapped `keyword` in new indexes, and in older ones that had not mapped it yet) or on `full_doc_id.keyword` (older indexes whose rows mapped it dynamically). Refused when the field is mapped any other way, when the selection exceeds the index's `index.max_terms_count`, or for an id longer than the path's `ignore_above` (256 characters on `.keyword`) |
 
 A custom vector storage refuses `doc_ids` until it opts in: override
 `doc_filter_unavailable()` to return `None`, and make `query(..., doc_ids=...)`

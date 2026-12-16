@@ -131,6 +131,7 @@ DATA_STORAGE_LABELS: Tuple[str, ...] = (
     "full_relations",
     "entity_chunks",
     "relation_chunks",
+    "chunk_kg_refs",
     "entities_vdb",
     "relationships_vdb",
     "chunks_vdb",
@@ -139,12 +140,12 @@ DATA_STORAGE_LABELS: Tuple[str, ...] = (
 )
 
 # The KV namespaces dropped besides ``text_chunks``, which has its own line.
-OTHER_KV_LABELS: Tuple[str, ...] = DATA_STORAGE_LABELS[1:6]
+OTHER_KV_LABELS: Tuple[str, ...] = DATA_STORAGE_LABELS[1:7]
 VECTOR_LABELS: Tuple[str, ...] = ("entities_vdb", "relationships_vdb", "chunks_vdb")
 
 # Which configured backend (``resolve_storage_names`` key) each label uses.
 STORAGE_KIND_OF_LABEL: Dict[str, str] = {
-    **{label: "kv" for label in DATA_STORAGE_LABELS[:6]},
+    **{label: "kv" for label in DATA_STORAGE_LABELS[:7]},
     **{label: "vector" for label in VECTOR_LABELS},
     "chunk_entity_relation_graph": "graph",
     "doc_status": "doc_status",
@@ -457,6 +458,7 @@ class ClearTool:
             "full_relations": NameSpace.KV_STORE_FULL_RELATIONS,
             "entity_chunks": NameSpace.KV_STORE_ENTITY_CHUNKS,
             "relation_chunks": NameSpace.KV_STORE_RELATION_CHUNKS,
+            "chunk_kg_refs": NameSpace.KV_STORE_CHUNK_KG_REFS,
         }
         if label in vector_meta:
             namespace, meta_fields = vector_meta[label]

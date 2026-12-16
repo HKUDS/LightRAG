@@ -217,6 +217,7 @@ UPDATED_BY_INSERT = "lightrag.pipeline"
 UPDATED_BY_DELETE = "lightrag.delete_document"
 UPDATED_BY_ADMIN_WRITE = "lightrag.admin_graph_write"
 UPDATED_BY_CUSTOM_CHUNKS = "lightrag.insert_custom_chunks"
+UPDATED_BY_REBUILD_CHUNK_KG_REFS = "lightrag-rebuild-chunk-kg-refs"
 _CORPUS_VERSION_SCHEMA = "{token: str (random uuid4 hex; empty is the absent row)}"
 
 CHUNK_OWNERSHIP_SUFFIX = "legacy_chunk_ownership"
@@ -280,10 +281,12 @@ CONFIG_KEY_REGISTRY: dict[str, ConfigKeySpec] = {
         # Read by every answer-cache query (before retrieval) and copied by
         # the migration. Written by everything that changes what a query
         # retrieves: the insert pipeline, document deletion, the admin graph
-        # writes, ``ainsert_custom_chunks``, the vector rebuild tool, both
-        # clear paths, and the migration. Neither clear path deletes it:
-        # deleting the row would return the workspace to the empty token and
-        # make every answer cached before the first write reachable again.
+        # writes, ``ainsert_custom_chunks``, the vector rebuild tool, the
+        # forward-index rebuild tool (its rows decide what a ``doc_ids`` query
+        # retrieves), both clear paths, and the migration. Neither clear path
+        # deletes it: deleting the row would return the workspace to the empty
+        # token and make every answer cached before the first write reachable
+        # again.
         readers=(UPDATED_BY_QUERY, UPDATED_BY_MIGRATE),
         writers=(
             UPDATED_BY_INSERT,
@@ -292,6 +295,7 @@ CONFIG_KEY_REGISTRY: dict[str, ConfigKeySpec] = {
             UPDATED_BY_CUSTOM_CHUNKS,
             "repair_shared_chunks",
             UPDATED_BY_REBUILD,
+            UPDATED_BY_REBUILD_CHUNK_KG_REFS,
             DELETED_BY_CLEAR_ENDPOINT,
             DELETED_BY_CLEAR_TOOL,
             UPDATED_BY_MIGRATE,

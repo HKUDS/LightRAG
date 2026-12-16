@@ -76,6 +76,23 @@ class DefaultRAGStorageConfig:
     DOC_STATUS_STORAGE = "JsonDocStatusStorage"
 
 
+# Bindings that resolve their own endpoint even when ``use_llm_host`` is true:
+# embedding-only providers (``voyageai``, ``jina``) and Azure OpenAI (which has
+# its own endpoint variable).
+_BINDINGS_IGNORING_LLM_HOST = frozenset({"azure_openai", "voyageai", "jina"})
+
+# Bindings that call the same OpenAI-compatible base URL, so an embedding
+# binding in this family may inherit LLM_BINDING_HOST from a sibling LLM binding.
+_OPENAI_HOST_FAMILY = frozenset({"openai", "openai_responses"})
+
+
+def _share_llm_host(llm_binding: str, embedding_binding: str) -> bool:
+    """Whether an unset EMBEDDING_BINDING_HOST may inherit LLM_BINDING_HOST."""
+    if llm_binding == embedding_binding:
+        return True
+    return {llm_binding, embedding_binding} <= _OPENAI_HOST_FAMILY
+
+
 def get_default_host(binding_type: str, *, use_llm_host: bool = True) -> str:
     """Resolve a binding's endpoint, optionally applying the base host override."""
     defaults = {
@@ -88,10 +105,12 @@ def get_default_host(binding_type: str, *, use_llm_host: bool = True) -> str:
         "bedrock": "DEFAULT_BEDROCK_ENDPOINT",
         "gemini": "DEFAULT_GEMINI_ENDPOINT",
         "voyageai": "DEFAULT_VOYAGEAI_ENDPOINT",
+        "jina": "https://api.jina.ai/v1/embeddings",
     }
     default_host = defaults.get(binding_type, "http://localhost:11434")
-    # voyageai is embedding-only, so LLM_BINDING_HOST never names its endpoint.
-    if use_llm_host and binding_type not in {"azure_openai", "voyageai"}:
+    # Azure OpenAI, VoyageAI and Jina resolve their own endpoint, so
+    # LLM_BINDING_HOST never names it.
+    if use_llm_host and binding_type not in _BINDINGS_IGNORING_LLM_HOST:
         return os.getenv("LLM_BINDING_HOST", default_host)
     return default_host
 
@@ -315,6 +334,21 @@ def normalize_binding_name(binding: str | None) -> str | None:
     if binding == "aws_bedrock":
         return "bedrock"
     return binding
+
+
+def resolve_combined_binding(
+    llm_binding: str | None, embedding_binding: str | None
+) -> tuple[str | None, str | None]:
+    """Split the combined ``openai-ollama`` LLM binding into its two bindings.
+
+    It means an ``openai`` LLM with an ``ollama`` embedding, whatever the
+    embedding binding says. Every place that branches on the bindings must see
+    the resolved pair, or the provider options of the real bindings are never
+    registered and their environment variables are silently ignored.
+    """
+    if llm_binding == "openai-ollama":
+        return "openai", "ollama"
+    return llm_binding, embedding_binding
 
 
 def get_binding_env_value(env_key: str, default: str) -> str:
@@ -608,7 +642,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         binding_args, _ = binding_parser.parse_known_args(argv)
     except argparse.ArgumentError:
         binding_args = binding_parser.parse_known_args([])[0]
-    llm_binding_value = binding_args.llm_binding
+    llm_binding_value, embedding_binding_value = resolve_combined_binding(
+        binding_args.llm_binding, binding_args.embedding_binding
+    )
 
     # Add LLM binding options based on determined value
     if llm_binding_value == "ollama":
@@ -621,8 +657,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         GeminiLLMOptions.add_args(parser)
     elif llm_binding_value == "bedrock":
         BedrockLLMOptions.add_args(parser)
-
-    embedding_binding_value = binding_args.embedding_binding
 
     # Add embedding binding options based on determined value
     if embedding_binding_value == "ollama":
@@ -727,17 +761,40 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     # Get MAX_GRAPH_NODES from environment
     args.max_graph_nodes = get_env_value("MAX_GRAPH_NODES", 1000, int)
 
-    # Handle openai-ollama special case
-    if args.llm_binding == "openai-ollama":
-        args.llm_binding = "openai"
-        args.embedding_binding = "ollama"
+    # Same resolution as the one the provider options were registered with.
+    args.llm_binding, args.embedding_binding = resolve_combined_binding(
+        args.llm_binding, args.embedding_binding
+    )
 
     args.llm_binding_host = get_env_value(
         "LLM_BINDING_HOST", get_default_host(args.llm_binding)
     )
-    args.embedding_binding_host = get_env_value(
-        "EMBEDDING_BINDING_HOST", get_default_host(args.embedding_binding)
-    )
+    embedding_binding_host = get_env_value("EMBEDDING_BINDING_HOST", None)
+    if embedding_binding_host is None:
+        if _share_llm_host(args.llm_binding, args.embedding_binding):
+            embedding_binding_host = get_default_host(args.embedding_binding)
+        else:
+            # A cross-provider embedding binding must not inherit the base LLM
+            # gateway: it may be incompatible and would receive this binding's
+            # API key. Mirror the cross-provider role defaults. An explicit
+            # empty EMBEDDING_BINDING_HOST keeps its SDK-default meaning.
+            embedding_binding_host = get_default_host(
+                args.embedding_binding, use_llm_host=False
+            )
+            llm_host = get_env_value("LLM_BINDING_HOST", None)
+            if (
+                args.embedding_binding not in _BINDINGS_IGNORING_LLM_HOST
+                and isinstance(llm_host, str)
+                and llm_host.strip()
+            ):
+                logger.warning(
+                    f"Embedding binding '{args.embedding_binding}' differs from base "
+                    f"LLM binding '{args.llm_binding}' and has no "
+                    f"EMBEDDING_BINDING_HOST; using the "
+                    f"{args.embedding_binding} default host "
+                    f"{embedding_binding_host}, not LLM_BINDING_HOST"
+                )
+    args.embedding_binding_host = embedding_binding_host
     args.llm_binding_api_key = get_env_value("LLM_BINDING_API_KEY", None)
     args.embedding_binding_api_key = get_env_value("EMBEDDING_BINDING_API_KEY", "")
 

@@ -129,9 +129,11 @@ async def test_status_retry_follows_the_shared_classification(
 
 
 async def test_transient_status_then_success_returns_results():
-    """A 503 followed by a 200 yields the second attempt's results."""
+    """A 503 with invalid UTF-8 must still retry and return the 200 results."""
+    unavailable = _response(503)
+    unavailable.text = AsyncMock(side_effect=b"Service unavailable \xff".decode)
     ok = _response(200, {"results": [{"index": 1, "relevance_score": 0.9}]})
-    session = _session(_response(503), ok)
+    session = _session(unavailable, ok)
 
     result = await _rerank(session)
 

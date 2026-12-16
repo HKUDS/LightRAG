@@ -310,7 +310,7 @@ native 直接解析 OOXML，能识别以下结构并写入对应 sidecar（sidec
 | 元素 | 抽取行为 | 落盘 |
 | --- | --- | --- |
 | 标题层级 | Heading 1–9（`pPr/outlineLvl` 或样式继承链推断），供 `P` 分块策略按标题切分 | `blocks.jsonl` |
-| 段落 | 含超链接文本、列表自动编号；修订追踪只保留最终文本（去掉删除部分）；加了拼音指南（ruby，如拼音、日文振假名）的文字只保留文字本身，不保留标在上方的注音；用“插入符号”插入的 Symbol 字体字符（`±`、`≤`、`μ`）读成对应的 Unicode 字符，其他符号字体（Wingdings 等）的符号被丢弃，套用 Symbol 字体直接输入的文字按输入的字母读出（`a` 而不是 `α`） | `blocks.jsonl` |
+| 段落 | 含超链接文本、列表自动编号；修订追踪只保留最终文本（去掉删除部分）；加了拼音指南（ruby，如拼音、日文振假名）的文字只保留文字本身，不保留标在上方的注音；用“插入符号”插入的 Symbol 字体字符（`±`、`≤`、`μ`）读成对应的 Unicode 字符，其他符号字体（Wingdings 等）的符号被丢弃，套用 Symbol 字体直接输入的文字按输入的字母读出（`a` 而不是 `α`）；嵌在另一个域代码里的域（`{ IF { PAGE } = 1 "one" "many" }`）与 Word 一样只输出外层域的结果，但外层域代码延续到下一段，或同一个 run 里既有嵌套域结果又有显示文字时，嵌套域结果会保留 | `blocks.jsonl` |
 | 表格 | 2D 结构，自动展开合并单元格（colspan/rowspan）、提取跨页重复表头；修订追踪删除的整行会被省略；修订追踪删除的单元格保留其网格列但内容为空，其后的单元格仍对齐各自的表头（Word 接受该删除后则会将其左移） | `tables.json` |
 | 图片 / drawing | 嵌入图片导出到资源目录，正文留占位符 | `drawings.json` + `<base>.blocks.assets/` |
 | 公式 | OMML → LaTeX，区分块级与行内 | `equations.json` |
@@ -336,7 +336,7 @@ native docx 会采集 Word 2013+ 写入的 `w14:paraId` 作为段落级溯源锚
 
 `native` 引擎除 `docx` 外还支持 Markdown：
 
-- `md`：按标题（ATX `#`）分块，识别 md 原生竖线表格（含表头）、HTML `<table>`（含 `<thead>`，保留 colspan/rowspan）、段落级公式（以 `$$` 开头并以 `$$` 结束的段落；行内 `$...$` 不识别）、内嵌图片（base64 data URL）。代码围栏（```` ``` ````）内的内容原样保留，不参与识别；文件开头的 YAML front matter（`---` 行之间）同样原样保留在 Preface 块开头。与 `docx` 一样，`md` 默认仍走 `legacy`，需用 `LIGHTRAG_PARSER=md:native` 或文件名 `[native]` hint 选择 native。
+- `md`：按标题（ATX `#`）分块，识别 md 原生竖线表格（含表头）、HTML `<table>`（含 `<thead>`，保留 colspan/rowspan）、段落级公式（以 `$$` 开头并以 `$$` 结束的段落；行内 `$...$` 不识别）、内嵌图片（base64 data URL）。代码围栏（```` ``` ````）内的内容原样保留，不参与识别；文件开头的 YAML front matter（`---` 行之间）同样原样保留在 Preface 块开头。顶格开始的代码围栏会结束前面的列表，代码块后缩进不超过三个空格的标题会开启新章节。与 `docx` 一样，`md` 默认仍走 `legacy`，需用 `LIGHTRAG_PARSER=md:native` 或文件名 `[native]` hint 选择 native。
 - `textpack`：TextBundle 规范的 zip 包（md 正文 + 资源目录，约定为 `assets/`，Bear / Ulysses 等导出格式）。只有 `native` 支持该后缀，因此无需 hint/规则即自动路由到 native。
   - **包内结构要求**（正文按扩展名定位，不要求固定叫 `text.markdown`，方便用任意 zip 工具自行打包）：
     - 正文文件名任意，扩展名为 `.md` 或 `.markdown` 即可。
@@ -670,10 +670,10 @@ chunker(tokenizer, content, chunk_token_size, **strategy_kwargs)   (分块时按
 - **`CHUNK_V_SENTENCE_SPLIT_REGEX`** —— str。默认值：
 
   ```text
-  (?<=[.?!])\s+|(?<=[。？！])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)]{2})(?![」』）》】”’)])
+  (?<=[.?!؟۔])\s+|(?<=[.?!؟۔]["'”’)\]])\s+|(?<=[.?!؟۔]["'”’)\]]{2})\s+|(?<=[。？！])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)]{2})(?![」』）》】”’)])
   ```
 
-  喂给 LangChain `SemanticChunker` 的句子切分正则。默认同时识别英文 `.?!`（要求后接空白，因此 `0.95` 不会被切开）和中文 `。？！`（不要求空白，适应中文连写）；紧跟在 `。？！` 之后的一个或两个后引号或后括号（`”’」』）》】)`）归入该句，在其后切分；连续三个时该句与下一句保持相连。直引号 `"` 也用作前引号，因此不视为后引号。env 值是原始正则，无需 JSON 引号。
+  喂给 LangChain `SemanticChunker` 的句子切分正则。默认同时识别英文 `.?!`、阿拉伯文问号 `؟` 与乌尔都文句号 `۔`（要求后接空白，因此 `0.95` 不会被切开）和中文 `。？！`（不要求空白，适应中文连写）；紧跟在 `。？！` 之后的一个或两个后引号或后括号（`”’」』）》】)`）归入该句，在其后切分；连续三个时该句与下一句保持相连。直引号 `"` 也用作前引号，因此不视为后引号。`.?!؟۔` 之后同样在一个或两个后引号或后括号（`"'”’)]`，此处直引号也算，因为其后必须有空白）之后切分，因此 `"Stop." Then` 在引号之后切开。env 值是原始正则，无需 JSON 引号。
 
 ##### V 的 Embedding 请求
 
@@ -738,7 +738,7 @@ chunker(tokenizer, content, chunk_token_size, **strategy_kwargs)   (分块时按
     "breakpoint_threshold_type": "percentile",                // percentile | standard_deviation | interquartile | gradient
     "breakpoint_threshold_amount": null,                      // null = LangChain 默认
     "buffer_size": 1,
-    "sentence_split_regex": "(?<=[.?!])\\s+|(?<=[。？！])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)]{2})(?![」』）》】”’)])"      // 默认正则兼容中英文句末标点
+    "sentence_split_regex": "(?<=[.?!؟۔])\\s+|(?<=[.?!؟۔][\"'”’)\\]])\\s+|(?<=[.?!؟۔][\"'”’)\\]]{2})\\s+|(?<=[。？！])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)]{2})(?![」』）》】”’)])"      // 默认正则兼容中英文句末标点
                                                               // 仅可通过 env/SDK 配置（CHUNK_V_SENTENCE_SPLIT_REGEX）；REST 的
                                                               // `chunking.params` 传入该键会返回 422 —— 见 GHSA-32jh-39m7-8x84（ReDoS）
   },
@@ -1196,7 +1196,7 @@ PENDING ─►├─ parse_queues["mineru"]  ─► [mineru 池  × N2] ─┼�
 | 子步骤 | 行为 |
 | --- | --- |
 | 引擎对比 | 若 `process_options` 隐含的引擎 ≠ `full_docs.parse_engine`，**仅 warn**，不重新解析。已抽取的内容是不可变事实，重新跑不同引擎会产生不一致。要切换引擎请先 delete 整个文档再重传。 |
-| 旧 chunks / 实体 / 关系清理 | 读 `status_doc.chunks_list` 收集旧 chunk id 集，调 `_purge_doc_chunks_and_kg(doc_id, chunk_ids)`：从 `chunks_vdb` / `text_chunks` 删除 chunk 行；按 `entity_chunks` / `relation_chunks` 反查受影响的实体 / 关系，对失去全部源的条目直接从图谱与向量库删除，对仍有其它文档贡献的条目调 `rebuild_knowledge_from_chunks` 用剩余 chunks 重建；最后删除 `full_entities` / `full_relations` 中本 doc 的索引行。purge 完成后 `status_doc.chunks_list = []` / `chunks_count = 0` 重置，避免后续 state-machine upsert 写回旧 ID。 |
+| 旧 chunks / 实体 / 关系清理 | 读 `status_doc.chunks_list` 收集旧 chunk id 集，调 `_purge_doc_chunks_and_kg(doc_id, chunk_ids)`：从 `chunks_vdb` / `text_chunks` / `chunk_kg_refs` 删除 chunk 行；按 `entity_chunks` / `relation_chunks` 反查受影响的实体 / 关系，对失去全部源的条目直接从图谱与向量库删除，对仍有其它文档贡献的条目调 `rebuild_knowledge_from_chunks` 用剩余 chunks 重建；最后删除 `full_entities` / `full_relations` 中本 doc 的索引行。purge 完成后 `status_doc.chunks_list = []` / `chunks_count = 0` 重置，避免后续 state-machine upsert 写回旧 ID。 |
 | `analyze_multimodal` | 对已启用模态，每次运行都会重新计算 sidecar item 分析并覆盖已有的 `llm_analyze_result`。由于 LLM cache 的存在重复计算通常会保持语义字段不变，只会重写 `analyze_time` 等运行时字段；cache miss，例如更换模型和提示词等，保存内容才可能与上次不同。 |
 | 重新分块 | 按新 `process_options.chunking` 选策略，参数从 `full_docs.chunk_options` 读取（入队快照，不会因续跑被覆盖；env 改动后老文档仍按入队那一刻的参数分块）。P 走 paragraph_semantic，F/R/V 走对应内置 chunker，C 走自定义 callback；若 callback 已移除，则告警后走 fixed-token fallback。 |
 | 实体抽取 / KG-skip | 按新 `process_options.skip_kg` 决定 |

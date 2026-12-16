@@ -2825,6 +2825,7 @@ async def test_clear_documents_sets_and_clears_destructive_busy(tmp_path):
             self.full_relations = spy
             self.entity_chunks = spy
             self.relation_chunks = spy
+            self.chunk_kg_refs = spy
             self.entities_vdb = spy
             self.relationships_vdb = spy
             self.chunks_vdb = spy
@@ -4213,12 +4214,15 @@ def test_third_party_engine_suffixes_join_allowlist_and_scan(tmp_path, monkeypat
 class _DropStorage:
     """Minimal storage stub whose drop() returns a preset result dict."""
 
-    def __init__(self, drop_result, namespace="ns", workspace="clear-test"):
+    def __init__(self, drop_result, namespace="ns", workspace="clear-test", log=None):
         self._drop_result = drop_result
         self.namespace = namespace
         self.workspace = workspace
+        self._log = log
 
     async def drop(self):
+        if self._log is not None:
+            self._log.append(self.namespace)
         return self._drop_result
 
 
@@ -4227,19 +4231,21 @@ class _ClearRag:
 
     def __init__(self, chunks_drop_result):
         self.workspace = "clear-test"
+        self.dropped: list[str] = []
         ok = {"status": "success", "message": "data dropped"}
-        self.text_chunks = _DropStorage(ok, "text_chunks")
-        self.full_docs = _DropStorage(ok, "full_docs")
-        self.full_entities = _DropStorage(ok, "full_entities")
-        self.full_relations = _DropStorage(ok, "full_relations")
-        self.entity_chunks = _DropStorage(ok, "entity_chunks")
-        self.relation_chunks = _DropStorage(ok, "relation_chunks")
-        self.entities_vdb = _DropStorage(ok, "entities")
-        self.relationships_vdb = _DropStorage(ok, "relationships")
+        self.text_chunks = _DropStorage(ok, "text_chunks", log=self.dropped)
+        self.full_docs = _DropStorage(ok, "full_docs", log=self.dropped)
+        self.full_entities = _DropStorage(ok, "full_entities", log=self.dropped)
+        self.full_relations = _DropStorage(ok, "full_relations", log=self.dropped)
+        self.entity_chunks = _DropStorage(ok, "entity_chunks", log=self.dropped)
+        self.relation_chunks = _DropStorage(ok, "relation_chunks", log=self.dropped)
+        self.chunk_kg_refs = _DropStorage(ok, "chunk_kg_refs", log=self.dropped)
+        self.entities_vdb = _DropStorage(ok, "entities", log=self.dropped)
+        self.relationships_vdb = _DropStorage(ok, "relationships", log=self.dropped)
         # The storage under test: drop() result is configurable.
-        self.chunks_vdb = _DropStorage(chunks_drop_result, "chunks")
-        self.chunk_entity_relation_graph = _DropStorage(ok, "graph")
-        self.doc_status = _DropStorage(ok, "doc_status")
+        self.chunks_vdb = _DropStorage(chunks_drop_result, "chunks", log=self.dropped)
+        self.chunk_entity_relation_graph = _DropStorage(ok, "graph", log=self.dropped)
+        self.doc_status = _DropStorage(ok, "doc_status", log=self.dropped)
 
 
 def _clear_endpoint(router):
@@ -4289,3 +4295,19 @@ async def test_clear_documents_succeeds_when_all_drops_succeed(tmp_path):
     response = await _clear_endpoint(router)()
 
     assert response.status == "success"
+    assert sorted(rag.dropped) == sorted(
+        [
+            "text_chunks",
+            "full_docs",
+            "full_entities",
+            "full_relations",
+            "entity_chunks",
+            "relation_chunks",
+            "chunk_kg_refs",
+            "entities",
+            "relationships",
+            "chunks",
+            "graph",
+            "doc_status",
+        ]
+    )

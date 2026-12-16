@@ -1376,6 +1376,7 @@ async def _edit_entity_impl(
                         "description": description,
                         "keywords": keywords,
                         "weight": weight,
+                        "file_path": edge_data.get("file_path", ""),
                     }
                 }
                 await relationships_vdb.upsert(relation_data)
@@ -1778,6 +1779,7 @@ async def _edit_entity_impl(
                 "source_id": source_id,
                 "description": description,
                 "entity_type": entity_type,
+                "file_path": new_node_data.get("file_path", ""),
             }
         }
         await entities_vdb.upsert(entity_data)
@@ -2304,6 +2306,7 @@ async def aedit_relation(
                     "description": description,
                     "keywords": keywords,
                     "weight": weight,
+                    "file_path": new_edge_data.get("file_path", ""),
                 }
             }
 

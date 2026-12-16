@@ -69,9 +69,12 @@ expected sample documents before running LightRAG, embeddings, LLM calls, or
 RAGAS.
 
 To check your own corpus instead, pass `--dataset`, `--oracle` and `--docs-dir`
-(a folder of Markdown files), shaped like the bundled samples. English words and
-CJK text are both tokenized; CJK runs are indexed as overlapping character
-bigrams, after NFKC normalization (so full-width `ＲＡＧ` matches `RAG`).
+(a folder of Markdown files), shaped like the bundled samples. The ranker
+normalizes text with NFKC (so full-width `ＲＡＧ` matches `RAG`) and indexes CJK
+runs as overlapping character bigrams. Words in other scripts, such as `café`,
+`поиск` or `हिन्दी`, are kept whole with their combining marks; single
+characters outside CJK and common English stopwords are skipped. Thai, Lao,
+Khmer and Myanmar text is not segmented: each run between spaces is one term.
 
 The oracle JSON object contains an `oracle` array. Each entry requires a non-blank
 `question` string and a non-empty `expected_documents` array of non-blank document

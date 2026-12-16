@@ -748,6 +748,29 @@ When using LightRAG for content queries, avoid combining the search process with
 /mix[Use mermaid format for diagrams] Please draw a character relationship diagram for Scrooge
 ```
 
+## OpenAI-Compatible Chat API
+
+The server also exposes an OpenAI-compatible surface under `/v1` for clients that speak the OpenAI Chat Completions protocol instead of Ollama's:
+
+- `GET /v1/models` lists the simulated LightRAG model (`lightrag:latest` by default).
+- `POST /v1/chat/completions` runs the last user message through LightRAG and returns a `chat.completion` object, or Server-Sent Events (`chat.completion.chunk` deltas followed by `data: [DONE]`) when `stream: true`. `stream_options.include_usage` adds a final usage chunk with estimated token counts (the prompt count covers the messages sent, not the retrieved context).
+
+Query modes use the same message prefixes as the Ollama endpoints, and can also be selected with an optional `mode` field (for example via the OpenAI SDK's `extra_body`). System and developer messages become the query's `user_prompt` in RAG modes and the LLM's `system_prompt` in `/bypass` mode. As on the Ollama endpoints, Open WebUI's title and tag generation requests go to the LLM directly, without retrieval. Message content may be a string or a list of `text` parts; image parts are refused with 400.
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:9621/v1", api_key="<LIGHTRAG_API_KEY or anything>")
+r = client.chat.completions.create(
+    model="lightrag:latest",
+    messages=[{"role": "user", "content": "What are the top themes?"}],
+    extra_body={"mode": "hybrid"},
+)
+print(r.choices[0].message.content)
+```
+
+Like the Ollama routes, the `/v1` routes accept the API key as `Authorization: Bearer <key>` or `X-API-Key`. Unlike `/api/*`, `/v1/*` is not in the default `WHITELIST_PATHS`, so it follows the server's normal authentication settings (including account JWT bearer tokens). On a server with no API key and no `AUTH_ACCOUNTS`, any bearer value is accepted, so the SDK's placeholder key works. With `AUTH_ACCOUNTS` set, configure `LIGHTRAG_API_KEY` for OpenAI clients: a login JWT used as their key stops working when it expires.
+
 ## API Key and Authentication
 
 By default, the LightRAG Server can be accessed without any authentication. We can configure the server with an API Key or account credentials to secure it.
@@ -1357,8 +1380,10 @@ The `include_chunk_content` parameter (default: `false`) controls whether the ac
 
 **Notes**:
 - `retrieved` holds the chunks found by vector search (`C`), entity lookup (`E`) or relation lookup (`R`), with their source tag and order, before merging. Chunks are keyed by ID, so a chunk found by more than one source keeps the `source` and `order` of the last one written (`C`, then `E`, then `R`).
-- A stage that is missing from `stages` was not reached. An empty list means the stage ran and kept nothing. A query that returns no result at all (for example when no chunk survives the token budget) returns the usual `failure` response without `retrieval_diagnostics`.
-- `after_rerank_top_n` is recorded only when a reranker ran and its order was used. The reranker is called with `top_n=chunk_top_k`, so the `chunk_top_k` cut happens inside it. `after_rerank` is the list after the `min_rerank_score` filter, or the merged list when no reranker ran.
+- A missing stage was skipped. An empty list means the stage ran and kept nothing.
+- If retrieval ran but no evidence survived, the usual `failure` response includes `metadata.retrieval_diagnostics`. An empty search has `retrieved: []` and `stages: {}`. If the reranker returned IDs in `after_rerank_top_n` but `after_rerank` is empty, the score filter removed all of them. An empty `final_context` means no chunk reached the prompt. If an earlier stage is already empty (for example `after_rerank`), that stage removed the chunks. If every other stage still has IDs, or `final_context` is the only stage, the token budget is the cause: the rendered prompt had no room for the remaining chunks, or the prompt template, the query and any graph context alone used up `max_total_tokens`.
+- A query that stops before search, for example because no keywords could be extracted, has no `retrieval_diagnostics`.
+- `after_rerank_top_n` is recorded only when a reranker ran and its order was used. The reranker is called with `top_n=chunk_top_k`, and its result is cut to that many chunks even when it returns more, so the `chunk_top_k` cut happens at this stage. `after_rerank` is the list after the `min_rerank_score` filter, or the merged list when no reranker ran.
 - With a reranker: a chunk in `merged` but not in `after_rerank_top_n` was cut by `chunk_top_k`; a chunk in `after_rerank_top_n` but not in `after_rerank` was removed by `min_rerank_score`.
 - Without a reranker: a chunk in `after_rerank` but not in `after_top_k` was cut by `chunk_top_k`.
 - Only `/query/data` returns the diagnostics. `/query` and `/query/stream` accept the field but do not return them.
@@ -1366,17 +1391,21 @@ The `include_chunk_content` parameter (default: `false`) controls whether the ac
 
 ### Restricting a Query to Documents
 
-`/query`, `/query/stream` and `/query/data` accept an optional `doc_ids` list (at most 1000 ids). With `"mode": "naive"`, the vector search reads only the chunks of those documents and returns the selection's own `chunk_top_k` nearest chunks.
+`/query`, `/query/stream` and `/query/data` accept an optional `doc_ids` list (at most 1000 ids), in every mode except `bypass`. Every chunk and reference in the answer comes from those documents.
+
+- With `"mode": "naive"`, the vector search reads only the chunks of those documents and returns the selection's own `chunk_top_k` nearest chunks.
+- With `local`, `global`, `hybrid` or `mix`, the query starts from the selected documents' chunks and shows only the entities and relations those chunks name, each with only the selected documents' chunks and file paths. Entity and relation **descriptions are not filtered**: each is a summary across every document that mentions the object.
+- Documents indexed before the `chunk_kg_refs` forward index existed add no entities or relations in the graph modes until [`lightrag-rebuild-chunk-kg-refs`](../lightrag/tools/README_REBUILD_CHUNK_KG_REFS.md) has run; the server logs a warning when a query meets such chunks.
 
 ```json
 {
   "query": "your question",
-  "mode": "naive",
+  "mode": "mix",
   "doc_ids": ["doc-1f2e...", "doc-9a0b..."]
 }
 ```
 
-The request is refused with **400** before any retrieval when `doc_ids` is empty, when the mode is not `naive` (the graph modes do not support it yet), when an id names no document or a document that is not `processed`, or when the configured chunk vector storage cannot filter by document (`MongoVectorDBStorage` and `OpenSearchVectorDBStorage` for now). `/query/data` returns the usual `failure` body with the reason; `/query` and `/query/stream` return it as `detail`, except that a stream with `include_progress=true` has already started and reports it as an `{"error": ...}` line.
+The request is refused with **400** before any retrieval when `doc_ids` is empty, when the mode is `bypass`, when an id names no document or a document that is not `processed`, or when the configured chunk vector storage cannot filter by document or by this selection (see [the storage table](ProgramingWithCore.md#restricting-a-query-to-documents-doc_ids): a MongoDB index created before `doc_ids` support until `lightrag-migrate-mongo-doc-filter` has run or `/documents/clear` has rebuilt it, or an OpenSearch selection its index cannot filter). `/query/data` returns the usual `failure` body with the reason; `/query` and `/query/stream` return it as `detail`, except that a stream with `include_progress=true` has already started and reports it as an `{"error": ...}` line.
 
 `doc_ids` narrows relevance; it is not access control. Omit it to search every document. Storage support and details: [Restricting a query to documents](ProgramingWithCore.md#restricting-a-query-to-documents-doc_ids).
 

@@ -269,6 +269,191 @@ def test_table_cell_keeps_character_run_elements(run_xml: str, expected: str) ->
     assert extract_paragraph_content_table(para, qn) == expected
 
 
+# --- complex fields, both walkers ---------------------------------------------
+#
+# A complex field is begin, code, separate, result, end, each piece in its own
+# run, so _CHARACTER_RUN_ELEMENTS (one run per row) cannot hold these. A field
+# nested in another field's code shows nothing of its own; only the outer
+# result is shown. Both walkers share fields.nested_field_results, so the table
+# walker takes only the rows that reach its own branches (run, m:oMath,
+# m:oMathPara); the matching rules are pinned through the paragraph walker.
+
+
+def _field(code_runs: str, result_runs: str) -> str:
+    return (
+        '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+        f"{code_runs}"
+        '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+        f"{result_runs}"
+        '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+    )
+
+
+_PAGE_FIELD = _field(
+    "<w:r><w:instrText> PAGE </w:instrText></w:r>", "<w:r><w:t>1</w:t></w:r>"
+)
+
+_M_OPEN = (
+    '<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">'
+)
+
+
+# { IF { REF x } = "x" "one" "many" } whose REF result is the given XML.
+def _if_over(nested_result: str) -> str:
+    return _field(
+        "<w:r><w:instrText> IF </w:instrText></w:r>"
+        + _field("<w:r><w:instrText> REF x </w:instrText></w:r>", nested_result)
+        + '<w:r><w:instrText> = "x" "one" "many" </w:instrText></w:r>',
+        "<w:r><w:t>one</w:t></w:r>",
+    )
+
+
+_FIELD_WALKER_ROWS = [
+    pytest.param(
+        _field(
+            "<w:r><w:instrText> IF </w:instrText></w:r>"
+            + _PAGE_FIELD
+            + '<w:r><w:instrText> = 1 "one" "many" </w:instrText></w:r>',
+            "<w:r><w:t>one</w:t></w:r>",
+        )
+        + "<w:r><w:t> tail</w:t></w:r>",
+        "one tail",
+        id="field-nested-in-code",
+    ),
+    # The nested result may be an inline or a display equation.
+    pytest.param(
+        _if_over(_M_OPEN + "<m:r><m:t>x</m:t></m:r></m:oMath>"),
+        "one",
+        id="field-nested-equation-in-code",
+    ),
+    pytest.param(
+        _if_over(
+            '<m:oMathPara xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">'
+            + _M_OPEN
+            + "<m:r><m:t>x</m:t></m:r></m:oMath></m:oMathPara>"
+        ),
+        "one",
+        id="field-nested-display-equation-in-code",
+    ),
+]
+
+_FIELD_MATCHING_ROWS = [
+    # A field nested in the result part is part of what Word shows.
+    pytest.param(
+        "<w:r><w:t>See </w:t></w:r>"
+        + _field(
+            '<w:r><w:instrText> HYPERLINK "#x" </w:instrText></w:r>',
+            "<w:r><w:t>page </w:t></w:r>" + _PAGE_FIELD,
+        ),
+        "See page 1",
+        id="field-nested-in-result",
+    ),
+    # The nested result may be a simple field.
+    pytest.param(
+        _field(
+            "<w:r><w:instrText> IF </w:instrText></w:r>"
+            '<w:fldSimple w:instr=" PAGE "><w:r><w:t>1</w:t></w:r></w:fldSimple>'
+            '<w:r><w:instrText> = 1 "one" "many" </w:instrText></w:r>',
+            "<w:r><w:t>one</w:t></w:r>",
+        ),
+        "one",
+        id="simple-field-nested-in-code",
+    ),
+    # Text sharing a run with a delimiter keeps its own side of it.
+    pytest.param(
+        '<w:r><w:t>p. </w:t><w:fldChar w:fldCharType="begin"/></w:r>'
+        "<w:r><w:instrText> PAGE </w:instrText></w:r>"
+        '<w:r><w:fldChar w:fldCharType="separate"/><w:t>1</w:t>'
+        '<w:fldChar w:fldCharType="end"/></w:r>',
+        "p. 1",
+        id="field-delimiters-share-runs",
+    ),
+    # A field left open keeps the text after it.
+    pytest.param(
+        "<w:r><w:t>keep </w:t></w:r>"
+        '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+        "<w:r><w:instrText> PAGE </w:instrText></w:r>"
+        "<w:r><w:t>tail</w:t></w:r>",
+        "keep tail",
+        id="field-left-open",
+    ),
+    # A stray end inside a simple field closes nothing: the IF stays open.
+    pytest.param(
+        '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+        "<w:r><w:instrText> IF </w:instrText></w:r>"
+        + _PAGE_FIELD
+        + '<w:fldSimple w:instr=" PAGE ">'
+        '<w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t>2</w:t></w:r>'
+        "</w:fldSimple><w:r><w:t> tail</w:t></w:r>",
+        "12 tail",
+        id="field-delimiter-inside-simple-field",
+    ),
+    # Word's last-rendered page break marker is not shown text.
+    pytest.param(
+        _field(
+            "<w:r><w:instrText> IF </w:instrText></w:r>"
+            '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+            "<w:r><w:instrText> PAGE </w:instrText></w:r>"
+            '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+            '<w:r><w:t>1</w:t><w:fldChar w:fldCharType="end"/>'
+            "<w:lastRenderedPageBreak/></w:r>"
+            '<w:r><w:instrText> = 1 "one" "many" </w:instrText></w:r>',
+            "<w:r><w:t>one</w:t></w:r>",
+        ),
+        "one",
+        id="field-nested-with-page-break-marker",
+    ),
+    # A run holding both the nested result and shown text is kept whole:
+    # leaking "1" is accepted, dropping "one" is not.
+    pytest.param(
+        _field(
+            "<w:r><w:instrText> IF </w:instrText></w:r>"
+            '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+            "<w:r><w:instrText> PAGE </w:instrText></w:r>"
+            '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+            '<w:r><w:t>1</w:t><w:fldChar w:fldCharType="end"/>'
+            '<w:instrText> = 1 "one" "many" </w:instrText>'
+            '<w:fldChar w:fldCharType="separate"/><w:t>one</w:t></w:r>',
+            "",
+        ),
+        "1one",
+        id="run-mixing-nested-result-and-shown-text",
+    ),
+    # A delimiter in a tracked deletion is not part of the final document: a
+    # deleted end must not close the nested field before its result.
+    pytest.param(
+        _field(
+            "<w:r><w:instrText> IF </w:instrText></w:r>"
+            + _field(
+                "<w:r><w:instrText> PAGE </w:instrText></w:r>",
+                '<w:del w:id="1" w:author="a">'
+                '<w:r><w:fldChar w:fldCharType="end"/></w:r></w:del>'
+                "<w:r><w:t>1</w:t></w:r>",
+            )
+            + '<w:r><w:instrText> = 1 "one" "many" </w:instrText></w:r>',
+            "<w:r><w:t>one</w:t></w:r>",
+        )
+        + "<w:r><w:t> tail</w:t></w:r>",
+        "one tail",
+        id="deleted-delimiter-in-field-code",
+    ),
+]
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("runs_xml", "expected"), _FIELD_WALKER_ROWS + _FIELD_MATCHING_ROWS
+)
+def test_paragraph_shows_only_field_results(runs_xml: str, expected: str) -> None:
+    assert extract_paragraph_content(_p(runs_xml), PARAGRAPH_NS) == expected
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(("runs_xml", "expected"), _FIELD_WALKER_ROWS)
+def test_table_cell_shows_only_field_results(runs_xml: str, expected: str) -> None:
+    assert extract_paragraph_content_table(_p(runs_xml), qn) == expected
+
+
 # --- mc:AlternateContent, both walkers ---------------------------------------
 #
 # Word wraps every shape, text box and group in mc:AlternateContent: mc:Choice
@@ -360,6 +545,83 @@ def test_alternate_content_yields_placeholders_for_images_only(
     walker, run_xml: str, expected: str
 ) -> None:
     assert walker(_p(f"<w:r>{run_xml}</w:r>")) == expected
+
+
+def _run(text: str) -> str:
+    return f"<w:r><w:t>{text}</w:t></w:r>"
+
+
+def _ac(*branches: str) -> str:
+    return f"<mc:AlternateContent {_AC_NS}>{''.join(branches)}</mc:AlternateContent>"
+
+
+def _choice(inner: str = "") -> str:
+    return f'<mc:Choice Requires="wps">{inner}</mc:Choice>'
+
+
+def _fallback(inner: str) -> str:
+    return f"<mc:Fallback>{inner}</mc:Fallback>"
+
+
+# Each walker carries its own wrapper check and comment guard, so those cases
+# run on both; the branch rule itself lives in the shared helper.
+_PARAGRAPH_AC_CASES = [
+    # In place, in document order, and the Choice alone: "A5fiveB" reads both.
+    (
+        "choice-in-place",
+        _run("A") + _ac(_choice(_run("5")), _fallback(_run("five"))) + _run("B"),
+        "A5B",
+    ),
+    (
+        "nested",
+        _ac(
+            _choice(_ac(_choice(_run("inner")), _fallback(_run("x")))),
+            _fallback(_run("y")),
+        ),
+        "inner",
+    ),
+    # Only the markup-compatibility namespace is a wrapper.
+    (
+        "foreign-namespace",
+        '<x:AlternateContent xmlns:x="http://example.com/x">'
+        f"<x:Choice>{_run('a')}</x:Choice><x:Fallback>{_run('b')}</x:Fallback>"
+        "</x:AlternateContent>",
+        "ab",
+    ),
+    (
+        "comment-child",
+        _ac(
+            "<!-- note -->",
+            _choice("<!-- inner -->" + _run("5")),
+            _fallback(_run("five")),
+        ),
+        "5",
+    ),
+]
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("walker", "para_xml", "expected"),
+    [
+        pytest.param(walker, para_xml, expected, id=f"{case}-{walker.__name__}")
+        for case, para_xml, expected in _PARAGRAPH_AC_CASES
+        for walker in (_paragraph_walker, _table_cell_walker)
+    ]
+    + [
+        # Choice-first is not "first branch with text": an empty Choice wins.
+        pytest.param(
+            _paragraph_walker,
+            _ac(_choice(), _fallback(_run("five"))),
+            "",
+            id="empty-choice-wins",
+        ),
+    ],
+)
+def test_paragraph_level_alternate_content_reads_one_branch(
+    walker, para_xml: str, expected: str
+) -> None:
+    assert walker(_p(para_xml)) == expected
 
 
 @pytest.mark.offline

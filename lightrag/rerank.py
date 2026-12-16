@@ -183,7 +183,11 @@ def aggregate_chunk_scores(
         chunk_results: Rerank results for chunks [{"index": chunk_idx, "relevance_score": score}, ...]
         doc_indices: Maps each chunk index to original document index
         num_original_docs: Total number of original documents
-        aggregation: Strategy for aggregating scores ("max", "mean", "first")
+        aggregation: Strategy for aggregating scores ("max", "mean", "first").
+            "first" selects the score of each document's earliest scored chunk
+            (lowest chunk index present in chunk_results), independent of
+            provider result ordering. A chunk index the provider returns more
+            than once counts once, at its highest score, under every strategy.
 
     Returns:
         List of results for original documents [{"index": doc_idx, "relevance_score": score}, ...]
@@ -191,8 +195,8 @@ def aggregate_chunk_scores(
     if not chunk_results or not doc_indices:
         return []
 
-    # Group scores by original document index
-    doc_scores: Dict[int, List[float]] = {i: [] for i in range(num_original_docs)}
+    # Keep one score per chunk, matching indexed query reranking.
+    doc_scores: Dict[int, Dict[int, float]] = {}
 
     for result in chunk_results:
         normalized_result, _ = normalize_rerank_result(result, len(doc_indices))
@@ -207,22 +211,27 @@ def aggregate_chunk_scores(
             isinstance(original_doc_idx, int)
             and 0 <= original_doc_idx < num_original_docs
         ):
-            doc_scores[original_doc_idx].append(score)
+            scores = doc_scores.setdefault(original_doc_idx, {})
+            scores[chunk_idx] = max(scores.get(chunk_idx, score), score)
+
     # Aggregate scores
     aggregated_results = []
-    for doc_idx, scores in doc_scores.items():
-        if not scores:
+    # Preserve original document order for tied scores.
+    for doc_idx in range(num_original_docs):
+        if doc_idx not in doc_scores:
             continue
+        entries = doc_scores[doc_idx]
 
         if aggregation == "max":
-            final_score = max(scores)
+            final_score = max(entries.values())
         elif aggregation == "mean":
-            final_score = sum(scores) / len(scores)
+            final_score = sum(entries.values()) / len(entries)
         elif aggregation == "first":
-            final_score = scores[0]
+            # Providers typically return results sorted by score, not chunk order.
+            final_score = entries[min(entries)]
         else:
             logger.warning(f"Unknown aggregation strategy: {aggregation}, using max")
-            final_score = max(scores)
+            final_score = max(entries.values())
 
         aggregated_results.append(
             {
@@ -414,7 +423,7 @@ async def generic_rerank_api(
     async with aiohttp.ClientSession(**session_kwargs) as session:
         async with session.post(base_url, headers=headers, json=payload) as response:
             if response.status != 200:
-                error_text = await response.text()
+                error_text = await response.text(errors="replace")
                 content_type = response.headers.get("content-type", "").lower()
                 # The doctype is case-insensitive in HTML, and a legacy one
                 # (<!DOCTYPE HTML PUBLIC ...>) continues after "html", so the

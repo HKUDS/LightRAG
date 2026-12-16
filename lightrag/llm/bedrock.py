@@ -294,6 +294,11 @@ def _converse_usage_counts(usage: dict[str, Any]) -> dict[str, int]:
     return counts
 
 
+# Converse stopReason values that mean the answer was cut off by a token limit.
+# Shared by the streaming and non-streaming paths so both flag the same stops.
+_TRUNCATION_STOP_REASONS = frozenset({"max_tokens", "model_context_window_exceeded"})
+
+
 _RETRYABLE_BEDROCK_ERRORS = (
     BedrockRateLimitError,
     BedrockConnectionError,
@@ -603,6 +608,11 @@ async def bedrock_complete_if_cache(
                                     )
                                 guardrail_verified = True
 
+                    if stop_reason in _TRUNCATION_STOP_REASONS:
+                        # messageStop follows the last text delta. Signal length
+                        # to the Ollama-compatible routes without repeating text.
+                        yield TruncatedResponse("")
+
                     if stop_reason == "content_filtered":
                         raise _content_policy_violation(stop_reason)
                     if stop_reason == "guardrail_intervened" and not guardrail_verified:
@@ -710,7 +720,7 @@ async def bedrock_complete_if_cache(
             content = "".join(text_blocks) if text_blocks else None
 
             hit_context_limit = stop_reason == "model_context_window_exceeded"
-            truncated = stop_reason == "max_tokens" or hit_context_limit
+            truncated = stop_reason in _TRUNCATION_STOP_REASONS
 
             if not content or content.strip() == "":
                 # Already a failure before this change; what was missing is the

@@ -11,7 +11,11 @@ The parsers now cap first and run the pass on the capped key.
 
 The interpunct rule (``ㆍ`` to ``·``) makes a name shorter in bytes, so the
 parsers run it after the cap as well, behind the second pass, and the Hangul
-quote rule behind that.
+quote rule behind that. The second outer quote pass, which also removes the
+guillemets ``« »``, runs behind the Hangul quote rule.
+
+The Arabic tatweel rule shortens a name too, so it runs after the cap,
+last of all.
 
 The merge-only rule is in "Entity name normalization changes",
 docs/design/PurgeRecoveryContract.md.
@@ -123,6 +127,7 @@ async def test_spellings_cut_to_one_key_still_share_it(parse):
         ),
         (['"삼성"전자', "삼성전자", "“삼성”전자"], "삼성전자"),
         (["《三体》", "《三体》”", "“《三体》"], "三体"),
+        (["«الأم»", "الأم", '"«الأم»"'], "الأم"),
         # The outer quote pass runs behind the Hangul rule: in front of it, it
         # would take the first spelling's pair and split these two.
         (['".삼"‘', '".삼'], '".삼'),
@@ -130,15 +135,18 @@ async def test_spellings_cut_to_one_key_still_share_it(parse):
         # stays: the empty-name check has already run.
         (["'\"\"'", '“""'], '""'),
         (["'\"12\"'", '“"12"'], '"12"'),
+        (["مكتبة الكتـاب", "مكتبة الكتاب", '"مكتبة الكتـاب"'], "مكتبة الكتاب"),
     ],
     ids=[
         "quotes",
         "middle_dots",
         "hangul_quotes",
         "exposed_outer_quotes",
+        "guillemets",
         "outer_quotes_after_hangul_rule",
         "outer_quotes_around_nothing",
         "outer_quotes_around_filtered_number",
+        "arabic_tatweel",
     ],
 )
 async def test_a_name_within_the_cap_still_gets_the_final_passes(
@@ -176,7 +184,7 @@ _PREFIXES = [
     ),
     *("苹" * n for n in range(167, 172)),
 ]
-_TAIL_PIECES = ["A", "苹", " ", '"', "“", "ㆍ", "가"]
+_TAIL_PIECES = ["A", "苹", " ", '"', "“", "ㆍ", "가", "ب", "\u0640"]
 
 
 def test_the_capped_key_only_merges_names():

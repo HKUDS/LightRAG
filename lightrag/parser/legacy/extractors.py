@@ -142,10 +142,17 @@ def _collect_docx_inline_text(element, parts: list[str]) -> None:
             # A w:tab outside a run is a tab stop of the paragraph properties.
             if element.tag == _W + "r":
                 parts.append(str(child))
+        elif tag == _W + "sym":
+            # What Word's Insert Symbol writes for "≤" or "±": a character in
+            # a w:sym, not in a w:t. The native walkers read it the same way.
+            if element.tag == _W + "r":
+                from lightrag.parser.docx.ooxml import sym_text
+
+                parts.append(sym_text(child))
         elif tag == _MC + "AlternateContent":
-            branch = child.find(_MC + "Choice")
-            if branch is None:
-                branch = child.find(_MC + "Fallback")
+            from lightrag.parser.docx.ooxml import select_alternate_content_branch
+
+            branch = select_alternate_content_branch(child)
             if branch is not None:
                 _collect_docx_inline_text(branch, parts)
         elif tag in _DOCX_SKIPPED_INLINE or (
@@ -433,6 +440,11 @@ def _extract_xlsx(file_bytes: bytes) -> str:
     fixes ``data_only`` at load time, so the workbook is deliberately loaded
     twice -- ``data_only=True`` for values, ``data_only=False`` for formulas.
 
+    A workbook with no cell content, or with only whitespace cells, returns an
+    empty string: sheet titles, separators and whitespace are formatting, and
+    the parser's no-usable-text guard fails such a document instead of
+    persisting them as body text.
+
     Both workbooks are opened ``read_only``, so rows stream from the sheet XML
     instead of becoming one object per cell, and both are closed on every exit.
     Three rules keep that mode equal to the normal one:
@@ -487,6 +499,10 @@ def _extract_xlsx(file_bytes: bytes) -> str:
 
     content_parts: list[str] = []
     sheet_separator = "=" * 20
+    # Sheet titles, separators and whitespace-only cells are formatting, not
+    # body text: a workbook with nothing else must reach LegacyParser's "no
+    # usable text" guard rather than persist them.
+    has_content = False
     with ExitStack() as stack:
         wb_values = load_workbook(BytesIO(file_bytes), data_only=True, read_only=True)
         stack.callback(wb_values.close)
@@ -542,6 +558,11 @@ def _extract_xlsx(file_bytes: bytes) -> str:
                                 empty_cached = _xlsx_empty_cached_formula_cells(sheet)
                             if (row_number, column) not in empty_cached:
                                 cell_value = fallback
+                    # Judge usefulness before escaping: escaping turns a tab
+                    # or newline into a visible backslash sequence, and a
+                    # whitespace-only value is not body text either.
+                    if cell_value is not None and str(cell_value).strip():
+                        has_content = True
                     cell_text = escape_cell(cell_value)
                     row_parts.append(cell_text)
                     if cell_text:
@@ -554,6 +575,8 @@ def _extract_xlsx(file_bytes: bytes) -> str:
                 if line:
                     line += "\t" * (sheet_width - width)
                 content_parts.append(line)
+    if not has_content:
+        return ""
     content_parts.append(sheet_separator)
     return "\n".join(content_parts)
 
@@ -593,7 +616,8 @@ _RTF_SYMBOLS = {
     "\n": "\n",
     "\r": "\n",
 }
-# \fcharsetN of a font -> code page of its \'hh bytes (other values: document's).
+# \fcharsetN of a font -> code page of its \'hh bytes (other values: the
+# document's, except Cocoa's 0, which is CP1252).
 _RTF_FONT_CODEPAGES = {
     77: "mac_roman", 128: "cp932", 129: "cp949", 130: "cp1361", 134: "cp936",
     136: "cp950",
@@ -636,6 +660,7 @@ class _RtfGroup:
     font: int | None = None  # \fN (None: the \deff font)
     dbch: bool = False  # a \dbch (double-byte) run is selected
     dbfont: int | None = None  # the \af font of that run
+    deleted: bool = False  # \deleted marks a tracked deletion
     closer: str = ""  # separator to emit when this group closes
 
 
@@ -657,6 +682,7 @@ class _RtfReader:
         self.stack: list[_RtfGroup] = []
         self.skip = 0  # \u fallback bytes still to drop
         self.doc_cp = "cp1252"
+        self.cocoa = False  # written by Cocoa: its fcharset0 is CP1252
         self.deff = 0
         self.font_cp: dict[int, str] = {}  # font -> code page of its bytes
         self.defining = 0  # font the font table is describing
@@ -700,7 +726,8 @@ class _RtfReader:
     def _flush(self) -> None:
         """End the current run: decode it and restart the double-byte scan."""
         if self.pending:
-            self.out.append(self.pending.decode(self._codepage(), errors="replace"))
+            if not self.group.deleted:
+                self.out.append(self.pending.decode(self._codepage(), errors="replace"))
             self.pending.clear()
         self.scan = None
 
@@ -719,7 +746,7 @@ class _RtfReader:
         group = self.group
         self.stack.append(group)
         self.group = _RtfGroup(
-            group.dest, group.uc, group.font, group.dbch, group.dbfont
+            group.dest, group.uc, group.font, group.dbch, group.dbfont, group.deleted
         )
         self.skip = 0
 
@@ -771,7 +798,7 @@ class _RtfReader:
             return
         if self.skip:
             self.skip -= 1
-        elif symbol in _RTF_SYMBOLS:
+        elif not self.group.deleted and symbol in _RTF_SYMBOLS:
             self._flush()
             self.out.append(_RTF_SYMBOLS[symbol])
 
@@ -783,8 +810,13 @@ class _RtfReader:
             elif word == "cpg":  # an explicit code page outranks the charset
                 if n and (codec := _rtf_codec(n)):
                     self.font_cp[self.defining] = codec
-            elif word == "fcharset" and (n or 0) in _RTF_FONT_CODEPAGES:
-                self.font_cp.setdefault(self.defining, _RTF_FONT_CODEPAGES[n or 0])
+            elif word == "fcharset":
+                codec = _RTF_FONT_CODEPAGES.get(n or 0)
+                if codec is None and self.cocoa and not n:
+                    # Cocoa's ANSI font is CP1252, whatever \ansicpg says.
+                    codec = "cp1252"
+                if codec:
+                    self.font_cp.setdefault(self.defining, codec)
         # Binary data may hold braces: skip it, even in a skipped group. A
         # negative count must not move the scan backwards (endless loop).
         if word == "bin":
@@ -795,6 +827,9 @@ class _RtfReader:
             group.dest = "*" + word
         elif word in _RTF_SKIPPED_DESTINATIONS and not group.dest:
             group.dest = word
+        elif group.deleted and not self.skip and word in ("footnote", "shptxt"):
+            # A deleted note or text box can reset formatting inside its own flow.
+            group.dest = word
         elif word == "shptxt" and group.dest == "*shpinst":
             # A text box's text is body text, in a flow of its own.
             group.dest = ""
@@ -802,7 +837,7 @@ class _RtfReader:
             self.out.append("\n")
             group.closer = "\n"
             return
-        elif word == "footnote" and not group.dest:
+        elif word == "footnote" and not group.dest and not self.skip:
             self._flush()
             self.out.append(" ")  # keep the note off the word it is anchored to
             group.closer = " "
@@ -814,6 +849,7 @@ class _RtfReader:
                 group.font = n
             elif word == "plain":
                 group.font, group.dbch, group.dbfont = None, False, None
+                group.deleted = False
             elif word == "af":
                 if group.dbch:
                     group.dbfont = n
@@ -824,9 +860,13 @@ class _RtfReader:
             return
         if self.skip:
             self.skip -= 1  # a control word is a fallback character too
+        elif word == "deleted":
+            self._flush()
+            group.deleted = n != 0
         elif word == "u" and n is not None:
             self._flush()
-            self.out.append(chr((n + 0x10000) % 0x10000))
+            if not group.deleted:
+                self.out.append(chr((n + 0x10000) % 0x10000))
             self.skip = group.uc
         elif word == "uc":
             group.uc = n or 0
@@ -834,8 +874,15 @@ class _RtfReader:
             self.deff = n or 0
         elif word == "ansicpg" and n and (codec := _rtf_codec(n)):
             self.doc_cp = codec
+        elif word == "cocoartf":
+            # Cocoa writes \'hh bytes under \fcharset0 as CP1252 even when it
+            # declares another \ansicpg, and reads them back that way; see
+            # _RTF_FONT_CODEPAGES.
+            self.cocoa = True
         elif word in _RTF_DOCUMENT_CODEPAGES:
             self.doc_cp = _RTF_DOCUMENT_CODEPAGES[word]
+        elif group.deleted:
+            return
         elif word == "lbr":  # text-wrapping break; Word follows it with \line
             self._flush()
             self.out.append("\n")
@@ -855,11 +902,14 @@ def _extract_rtf(file_bytes: bytes) -> str:
     tab and table controls to whitespace, and decodes ``\\'hh`` bytes (and raw
     high bytes) as runs with the code page of the current font (``\\cpg``, else
     ``\\fcharset``; in a ``\\dbch`` run its ``\\af`` font), else the document's
-    (``\\ansicpg``, default 1252), so GBK pairs stay whole. Raw double-byte text
-    keeps a trail byte that reads as ``\\``, ``{`` or ``}``.
+    (``\\ansicpg``, default 1252), so GBK pairs stay whole. A Cocoa document
+    (``\\cocoartf``) decodes ``\\fcharset0`` bytes as CP1252 whatever its
+    ``\\ansicpg`` says, as Cocoa's own reader does. Raw double-byte text keeps a
+    trail byte that reads as ``\\``, ``{`` or ``}``.
     ``\\uN`` is a signed 16-bit code unit; the ``\\ucN`` fallback characters
     after it (default 1, scoped to the group) are dropped, control words
-    included. The document ends where its root group closes; an unclosed group
+    included. Tracked deletions (``\\deleted``) are omitted and insertions stay.
+    The document ends where its root group closes; an unclosed group
     is read to the end of the file. Spec: RTF 1.9.1, "Unicode RTF" and "Font
     Table".
 

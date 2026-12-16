@@ -172,8 +172,23 @@ def _apply_part_suffixes(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if len(blocks) <= 1:
         return blocks
     for idx, block in enumerate(blocks, start=1):
-        block["heading"] = _append_part_suffix(block.get("heading", ""), idx)
+        # A display label cannot recover a literal suffix in the source path.
+        block["path_heading"] = block.get("heading", "")
+        block["heading"] = _append_part_suffix(block["path_heading"], idx)
     return blocks
+
+
+# Prose is not escaped, so a literal ``<equation`` or ``<drawing`` that never
+# closes is ordinary input. Attributes stop at the next ``<`` or ``>`` (writers
+# escape both in attribute values) and an equation body at the next
+# ``<equation`` opener, so such an opener fails there instead of scanning on
+# to a later tag's end: that keeps the scan linear and stops a stray opener
+# from swallowing the paragraph boundaries between it and a real tag.
+_MULTIMODAL_TAG_RE = re.compile(
+    r"<equation\b[^<>]*>(?:(?!<equation\b|</equation>).)*</equation>"
+    r"|<drawing\b[^<>]*/>",
+    flags=re.IGNORECASE | re.DOTALL,
+)
 
 
 def _is_table_paragraph(text: str) -> bool:
@@ -181,15 +196,56 @@ def _is_table_paragraph(text: str) -> bool:
     return stripped.startswith("<table ") and stripped.endswith("</table>")
 
 
+def _is_multimodal_tag_paragraph(text: str) -> bool:
+    """Return True when ``text`` is a standalone ``<equation>`` or ``<drawing/>`` tag."""
+    stripped = text.strip()
+    if not stripped.startswith("<"):
+        return False
+    match = _MULTIMODAL_TAG_RE.match(stripped)
+    # Non-greedy match stops at the first closing tag, so prose holding
+    # two separate inline equations leaves match.end() < len(stripped).
+    return match is not None and match.end() == len(stripped)
+
+
+def _split_block_lines(content: str) -> list[str]:
+    """Split ``content`` on newlines except inside complete multimodal tags."""
+    if "<" not in content:
+        return content.split("\n")
+    protected_spans = [
+        (match.start(), match.end()) for match in _MULTIMODAL_TAG_RE.finditer(content)
+    ]
+    if not protected_spans:
+        return content.split("\n")
+
+    lines: list[str] = []
+    chunk_start = 0
+    span_idx = 0
+    num_spans = len(protected_spans)
+    pos = content.find("\n")
+    while pos != -1:
+        while span_idx < num_spans and protected_spans[span_idx][1] <= pos:
+            span_idx += 1
+        if span_idx < num_spans:
+            span_start, span_end = protected_spans[span_idx]
+            if span_start < pos < span_end:
+                pos = content.find("\n", span_end)
+                continue
+        lines.append(content[chunk_start:pos])
+        chunk_start = pos + 1
+        pos = content.find("\n", chunk_start)
+    lines.append(content[chunk_start:])
+    return lines
+
+
 def _block_to_paragraphs(content: str) -> list[dict[str, Any]]:
     """Recover the per-paragraph view of a rewritten block.
 
-    The sidecar writer joins paragraphs with ``\\n`` and emits
-    tables/equations/drawings as single-line tags with no internal newlines,
-    so ``split("\\n")`` faithfully recovers paragraph boundaries.
+    The sidecar writer joins paragraphs with ``\\n``. Tables and drawings are
+    usually single-line, whereas block ``<equation>`` (and multi-line attribute)
+    tags may span lines; splitting preserves those complete tags atomically.
     """
     paragraphs: list[dict[str, Any]] = []
-    for line in content.split("\n"):
+    for line in _split_block_lines(content):
         if not line.strip():
             continue
         paragraphs.append({"text": line, "is_table": _is_table_paragraph(line)})
@@ -1415,6 +1471,7 @@ def _split_long_block(
         if (
             idx > 0
             and not para.get("is_table", False)
+            and not _is_multimodal_tag_paragraph(text)
             and 0 < len(text) <= _MAX_ANCHOR_CANDIDATE_LENGTH
         ):
             candidates.append({"index": idx, "text": text, "position": cumulative})
@@ -1722,12 +1779,12 @@ def _is_descendant(shallow: dict[str, Any], deep: dict[str, Any]) -> bool:
     its own ``heading``) must be a prefix of the deep block's
     ``parent_headings``. This prevents a shallow block from swallowing a deeper
     block that belongs to an unrelated branch of the document tree. The
-    shallow heading is stripped of any generated ``[part n]`` suffix first
-    because ``parent_headings`` never carry that suffix. A shallow block with
+    path uses the heading before part numbering, including any literal
+    ``[part n]`` in the source. A shallow block with
     no heading (preamble) yields an empty path that prefixes anything, so such
     blocks are not blocked from absorbing — they have no hierarchy to violate.
     """
-    head = _strip_generated_heading_suffixes(shallow.get("heading") or "")
+    head = shallow.get("path_heading", shallow.get("heading")) or ""
     shallow_full = list(shallow.get("parent_headings") or []) + ([head] if head else [])
     deep_parents = list(deep.get("parent_headings") or [])
     return deep_parents[: len(shallow_full)] == shallow_full
@@ -1748,6 +1805,7 @@ def _merged_pair(
     )
     return {
         "heading": base["heading"],
+        "path_heading": base.get("path_heading", base["heading"]),
         "parent_headings": list(base["parent_headings"]),
         "level": base["level"],
         "paragraphs": paragraphs,
@@ -1939,12 +1997,7 @@ def _glue_heading_only_blocks(
         ancestors = child.get("parent_headings")
         if not ancestry_recorded or not ancestors:
             return True
-        # Compare the heading verbatim, NOT via _is_descendant: a heading-only
-        # row is never split, so ``heading`` carries no generated "[part n]"
-        # suffix, and stripping one would break a heading that literally ends
-        # in "[part 2]".
-        path = list(parent.get("parent_headings") or []) + [parent["heading"]]
-        return ancestors[: len(path)] == path
+        return _is_descendant(parent, child)
 
     cur = blocks[0]
     cur_glued = False
@@ -2126,6 +2179,9 @@ def _merge_small_blocks(
                                 new_result.append(
                                     {
                                         "heading": cur["heading"],
+                                        "path_heading": cur.get(
+                                            "path_heading", cur["heading"]
+                                        ),
                                         "parent_headings": list(cur["parent_headings"]),
                                         "level": cur["level"],
                                         "paragraphs": absorbed_paragraphs,
@@ -2337,9 +2393,9 @@ def chunking_by_paragraph_semantic(
     Notes:
         blocks.jsonl field analysis vs. algorithm requirements:
 
-          - ``content`` (``\\n``-joined, tags single-line) → split back into
-            per-paragraph text via ``split("\\n")``; lossless because
-            table/equation/drawing tags are single-line replacements.
+          - ``content`` (``\\n``-joined) → split back into per-paragraph text via
+            :func:`_block_to_paragraphs`, keeping multi-line ``<equation>`` /
+            ``<drawing>`` tags atomic.
           - ``heading`` / ``parent_headings`` / ``level`` → consumed by
             AnchorSplit/LevelMerge for hierarchy-aware merging. A row split into
             multiple fragments gets a ``[part n]`` suffix on ``heading`` after

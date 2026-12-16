@@ -160,6 +160,48 @@ def test_extract_text_xlsx_falls_back_to_formula_text_when_cache_missing(
     assert text.splitlines()[1] == f"1\t{expected}"
 
 
+def _make_blank_xlsx_bytes(*, fill: object = None) -> bytes:
+    """An openpyxl-saved workbook whose sheets hold no cell content unless
+    ``fill`` is given: titles and separators are all the extractor emits."""
+    bio = BytesIO()
+    wb = Workbook()
+    wb.active.title = "Cover"
+    data = wb.create_sheet("Data")
+    if fill is not None:
+        data["A1"] = fill
+    wb.save(bio)
+    return bio.getvalue()
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    "fill",
+    [None, "   ", "\t\n"],
+    ids=["no-cells", "spaces", "tab-newline"],
+)
+def test_extract_text_xlsx_without_any_cell_content_extracts_nothing(fill):
+    # Sheet titles, separators and whitespace-only cells are formatting, not
+    # body text: the extractor must return "" so LegacyParser's "no usable
+    # text" guard fails the doc instead of persisting it. The tab/newline case
+    # must be judged before escaping, which turns it into visible text.
+    assert extract_text(_make_blank_xlsx_bytes(fill=fill), "xlsx") == ""
+
+
+@pytest.mark.offline
+def test_extract_text_xlsx_keeps_formatting_when_a_sheet_has_content():
+    # The blank-workbook guard must not drop the visible sheet separators of a
+    # workbook that does have content, including the empty sheet's title.
+    text = extract_text(_make_blank_xlsx_bytes(fill=0), "xlsx")
+
+    assert text == (
+        "==================== Sheet: Cover ====================\n"
+        "\n"
+        "==================== Sheet: Data ====================\n"
+        "0\n"
+        "===================="
+    )
+
+
 @pytest.mark.offline
 def test_extract_text_xlsx_handles_multiple_sheets_and_string_results():
     file_bytes = _make_multi_sheet_xlsx_bytes()
@@ -744,6 +786,11 @@ def test_extract_text_docx_reads_runs_nested_in_a_paragraph():
         _run("Updated ")
         + f'<w:fldSimple w:instr="DATE">{_run("2024-05-01")}</w:fldSimple>',
         f'<w:smartTag w:uri="urn:x" w:element="place">{_run("Reutlingen")}</w:smartTag>',
+        # Insert Symbol writes "≤" and "±" as w:sym, not w:t. The Symbol font is
+        # read; another font's character has no known code page and stays out.
+        '<w:r><w:t>p</w:t><w:sym w:font="Symbol" w:char="F0A3"/>'
+        '<w:t>0.05 and A</w:t><w:sym w:font="Symbol" w:char="F0B1"/><w:t>B</w:t></w:r>',
+        '<w:r><w:t>done </w:t><w:sym w:font="Wingdings" w:char="F0FC"/></w:r>',
     ]
 
     def build(document):
@@ -752,6 +799,7 @@ def test_extract_text_docx_reads_runs_nested_in_a_paragraph():
 
     assert extract_text(_built_docx_bytes(build), "docx") == (
         "Signed by Jane Doe\nDose: 20 mg\nUpdated 2024-05-01\nReutlingen"
+        "\np\u22640.05 and A\u00b1B\ndone "
     )
 
 
@@ -1089,6 +1137,28 @@ _RTF_CASES = {
         rb"{\f1\fnil\fcharset134 SimSun;}}\f1\'d5\'c5\'ce\'b0\f0  ok\par}",
         "张伟 ok",
     ),
+    # Cocoa writes fcharset0 bytes as CP1252 even when it declares
+    # \ansicpg936; its own reader returns the accented letters, so the parser
+    # must too instead of pairing them with the next byte as GBK.
+    "cocoa_ansicpg936_latin1": (
+        rb"{\rtf1\ansi\ansicpg936\cocoartf2761"
+        rb"{\fonttbl\f0\fswiss\fcharset0 Helvetica;}"
+        rb"\f0 caf\'e9 na\'efve fa\'e7ade \'80\'a5\'a9\'ae}",
+        "café naïve façade €¥©®",
+    ),
+    # Without the Cocoa marker the document code page still governs, so the
+    # same fcharset0 font keeps decoding a valid GBK pair as one character.
+    "non_cocoa_fcharset0_uses_ansicpg": (
+        rb"{\rtf1\ansi\ansicpg936{\fonttbl{\f0\fcharset0 Helvetica;}}"
+        rb"\f0 \'d5\'c5}",
+        "张",
+    ),
+    # An explicit \cpg on the font outranks even the Cocoa fcharset0 default.
+    "cocoa_cpg_overrides_fcharset0": (
+        rb"{\rtf1\ansi\ansicpg1252\cocoartf2761"
+        rb"{\fonttbl{\f0\cpg936\fcharset0 Helvetica;}}\f0 \'d5\'c5}",
+        "张",
+    ),
     # \cpg outranks the font's \fcharset (134 = GBK would garble these bytes).
     "cpg_font_codepage": (
         rb"{\rtf1\ansi\deff0{\fonttbl{\f0\cpg1251\fcharset134 Arial;}}\'cf\'f0}",
@@ -1173,6 +1243,19 @@ _RTF_CASES = {
         rb"{\rtf1 a\par b\line c\tab d\page e\cell f\row g\softline h\nestcell i"
         rb"\column j\softcol k\qmspace l\lbr1 m\lbr0\line n\zwnj o\zwj p}",
         "a\nb\nc\td\ne\tf\ng\nh\ti\nj\nk l\nm\nn\u200co\u200dp",
+    ),
+    "tracked_replacement": (
+        rb"{\rtf1 Total: {\deleted 1{\b 2}\'30\u8364?\~\tab}{\revised 90} due}",
+        "Total: 90 due",
+    ),
+    "deletion_toggle": (
+        rb"{\rtf1 A\deleted old{\deleted0 B}more\deleted0 C\deleted1 x\plain D}",
+        "ABCD",
+    ),
+    "destination_word_as_unicode_fallback": (
+        rb"{\rtf1 A\deleted\u66\shptxt\deleted0 B\deleted\u67\footnote\deleted0 C"
+        rb"\u68\footnote E}",
+        "ABCDE",
     ),
     "nested_groups": (rb"{\rtf1 a {\b b {\i c}} d}", "a b c d"),
     "escaped_specials": (rb"{\rtf1 \{x\} \\ end}", r"{x} \ end"),
@@ -1304,6 +1387,11 @@ def test_extract_text_rtf_decodes_text_instead_of_indexing_the_source(
         (b"plain text, not rtf", "not an RTF document"),
         (b"{\\rtf1\\ansi{\\fonttbl{\\f0 Arial;}}}", "no content"),
         (b"{\\rtf1 \\par  \\tab }", "no content"),
+        (
+            rb"{\rtf1\deleted obsolete{\footnote\plain note}"
+            rb"{\*\shpinst{\shptxt\plain box}}}",
+            "no content",
+        ),
     ],
 )
 def test_extract_text_rtf_rejects_input_without_text(file_bytes, message):

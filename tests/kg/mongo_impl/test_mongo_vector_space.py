@@ -23,6 +23,10 @@ Rules pinned here (see ``docs/design/VectorSpaceProvenance.md``):
 - a refused instance stays drop-capable, and drop converges;
 - a ``collMod`` that is denied degrades to unmarked, never to a refusal.
 
+The doc_ids section pins ``full_doc_id`` as a filter field of the chunk index;
+tests/tools/test_migrate_mongo_doc_filter.py drives this fake for the
+migration tool.
+
 The Mongo fake is stateful: the collection, its validator and its search index
 outlive a storage instance, which is the only way to express "a previous
 deployment left this behind".
@@ -42,7 +46,10 @@ pytest.importorskip(
 
 from pymongo.errors import OperationFailure  # type: ignore  # noqa: E402
 
-from lightrag.exceptions import VectorSpaceMismatchError  # noqa: E402
+from lightrag.exceptions import (  # noqa: E402
+    QueryDocFilterError,
+    VectorSpaceMismatchError,
+)
 from lightrag.kg.mongo_impl import (  # noqa: E402
     ClientManager,
     MongoVectorDBStorage,
@@ -104,28 +111,99 @@ class FakeMongo:
         self.collmod_error: Exception | None = None
         self.collmod_calls: list[dict] = []
         self.dropped_indexes: list[str] = []
+        # Search index updates: None succeeds; an exception is raised instead.
+        self.update_error: Exception | None = None
+        # With update_lands, the update is applied before the error is raised
+        # (a reply lost after the server acted).
+        self.update_lands = False
+        # False: an accepted update is not reflected yet (status and version
+        # as before), as a listing taken right after the request can be.
+        self.update_bumps_version = True
+        # A dropped index that stays listed (DELETING).
+        self.drop_lingers = False
+        # The next $vectorSearch raises this.
+        self.aggregate_error: Exception | None = None
+        # create_search_index raises this; with create_raced, after another
+        # process (a restarting server) created the index first.
+        self.create_error: Exception | None = None
+        self.create_raced = False
+        self.updated_indexes: list[str] = []
+        self.created_indexes: list[str] = []
+        # The status a created or updated index reports (Atlas builds it).
+        self.build_status = "READY"
+        # A created index stays PENDING and not queryable for this many
+        # listings before it reaches build_status (0: built at once).
+        self.build_listings = 0
+        # The index is gone from this listing on (dropped by someone else).
+        self.vanish_at_listing: int | None = None
+        self._listings = 0
+        # A polling loop that never ends fails here at once, instead of
+        # spinning until its timeout while every call is recorded.
+        self.max_listings = 50
+        self._building: dict[str, int] = {}
+        self.pipelines: list[list] = []
 
     # -- seeding ------------------------------------------------------------
 
-    def seed_collection(self, name=COLLECTION, *, validator=None, index_dim=None):
+    def seed_collection(
+        self,
+        name=COLLECTION,
+        *,
+        validator=None,
+        index_dim=None,
+        index=INDEX,
+        doc_filter=False,
+        status="READY",
+        served_doc_filter=None,
+        queryable=True,
+        version=0,
+    ):
         """Leave behind what a previous deployment would have left."""
         self.collections[name] = {"validator": validator}
         if index_dim is not None:
-            self.search_indexes[INDEX] = {
-                "name": INDEX,
-                "status": "READY",
-                "queryable": True,
-                "latestDefinition": {
-                    "fields": [
-                        {
-                            "type": "vector",
-                            "path": "vector",
-                            "numDimensions": index_dim,
-                            "similarity": "cosine",
-                        }
-                    ]
-                },
+            fields = [
+                {
+                    "type": "vector",
+                    "path": "vector",
+                    "numDimensions": index_dim,
+                    "similarity": "cosine",
+                }
+            ]
+            if doc_filter:
+                fields.append({"type": "filter", "path": "full_doc_id"})
+            self.search_indexes[index] = {
+                "name": index,
+                "status": status,
+                "queryable": queryable,
+                "latestDefinition": {"fields": fields},
             }
+            if version is not None:
+                # Atlas Local reports no definition version at all.
+                self.search_indexes[index]["latestDefinitionVersion"] = {
+                    "version": version
+                }
+            if isinstance(served_doc_filter, list):
+                # Several hosts, each serving its own definition.
+                self.search_indexes[index]["statusDetail"] = [
+                    {
+                        "hostname": f"h{n}",
+                        "mainIndex": {
+                            "definition": {
+                                "fields": fields[:1] + (fields[1:] if serves else [])
+                            }
+                        },
+                    }
+                    for n, serves in enumerate(served_doc_filter)
+                ]
+            elif served_doc_filter == "unreported":
+                # A host listed without the definition it serves.
+                self.search_indexes[index]["statusDetail"] = [{"hostname": "h0"}]
+            elif served_doc_filter is not None:
+                # What the host serves (mainIndex), as Atlas reports it.
+                served = fields[:1] + (fields[1:] if served_doc_filter else [])
+                self.search_indexes[index]["statusDetail"] = [
+                    {"hostname": "h0", "mainIndex": {"definition": {"fields": served}}}
+                ]
 
     def validator_of(self, name=COLLECTION):
         return self.collections[name]["validator"]
@@ -169,21 +247,83 @@ class FakeMongo:
 
     # -- collection ---------------------------------------------------------
 
-    async def list_search_indexes(self):
-        return _AsyncCursor(list(self.search_indexes.values()))
+    async def list_search_indexes(self, name=None):
+        self._listings += 1
+        if self._listings > self.max_listings:
+            raise AssertionError(f"more than {self.max_listings} index listings")
+        if self._listings == self.vanish_at_listing:
+            self.search_indexes.clear()
+        for index_name, left in list(self._building.items()):
+            if left:
+                self._building[index_name] = left - 1
+            elif index_name in self.search_indexes:
+                del self._building[index_name]
+                self.search_indexes[index_name].update(
+                    status=self.build_status,
+                    queryable=self.build_status == "READY",
+                )
+        return _AsyncCursor(
+            [i for n, i in self.search_indexes.items() if name in (None, n)]
+        )
 
     async def create_search_index(self, model):
         document = model.document
+        if self.create_error is not None and not self.create_raced:
+            raise self.create_error
+        self.created_indexes.append(document["name"])
+        building = self.build_listings > 0
         self.search_indexes[document["name"]] = {
             "name": document["name"],
-            "status": "READY",
-            "queryable": True,
+            "status": "PENDING" if building else self.build_status,
+            "queryable": False if building else self.build_status == "READY",
             "latestDefinition": document["definition"],
         }
+        if building:
+            self._building[document["name"]] = self.build_listings
+        if self.create_error is not None:
+            raise self.create_error
+
+    async def update_search_index(self, name, definition):
+        if self.update_error is not None and not self.update_lands:
+            raise self.update_error
+        self.updated_indexes.append(name)
+        index = self.search_indexes[name]
+        if not self.update_bumps_version:
+            # Atlas still lists the state from before the update.
+            index["latestDefinition"] = definition
+        else:
+            # Atlas keeps serving the old version while the new one builds.
+            index.update(status=self.build_status, latestDefinition=definition)
+            if "latestDefinitionVersion" in index:
+                index["latestDefinitionVersion"] = {
+                    "version": index["latestDefinitionVersion"]["version"] + 1
+                }
+        if self.update_error is not None:
+            raise self.update_error
 
     async def drop_search_index(self, name):
         self.dropped_indexes.append(name)
-        self.search_indexes.pop(name, None)
+        if not self.drop_lingers:
+            self.search_indexes.pop(name, None)
+
+    async def aggregate(self, pipeline, **kwargs):
+        """$vectorSearch, refusing a filter the SERVED definition lacks, as
+        Atlas does ("Path 'full_doc_id' needs to be indexed as filter"). The
+        submitted definition is served only once the index is READY."""
+        self.pipelines.append(pipeline)
+        if self.aggregate_error is not None:
+            raise self.aggregate_error
+        stage = pipeline[0]["$vectorSearch"]
+        index = self.search_indexes[stage["index"]]
+        if "filter" in stage and not (
+            index["status"] == "READY"
+            and any(
+                f.get("type") == "filter" and f.get("path") == "full_doc_id"
+                for f in index["latestDefinition"]["fields"]
+            )
+        ):
+            raise OperationFailure("Path 'full_doc_id' needs to be indexed as filter")
+        return _AsyncCursor([])
 
     def db(self):
         db = MagicMock()
@@ -199,6 +339,8 @@ class FakeMongo:
         collection.list_search_indexes = AsyncMock(side_effect=self.list_search_indexes)
         collection.create_search_index = AsyncMock(side_effect=self.create_search_index)
         collection.drop_search_index = AsyncMock(side_effect=self.drop_search_index)
+        collection.update_search_index = AsyncMock(side_effect=self.update_search_index)
+        collection.aggregate = AsyncMock(side_effect=self.aggregate)
         collection.delete_many = AsyncMock(return_value=MagicMock(deleted_count=3))
         collection.bulk_write = AsyncMock()
         collection.find = MagicMock(return_value=_AsyncCursor([]))
@@ -212,9 +354,16 @@ class _Embed:
     def __init__(self, model_name="model-a", embedding_dim=8):
         self.model_name = model_name
         self.embedding_dim = embedding_dim
+        self.calls = 0
 
     async def __call__(self, texts, **kwargs):
+        self.calls += 1
         return np.zeros((len(texts), self.embedding_dim), dtype=np.float32)
+
+
+CHUNKS = "test_chunks"
+CHUNKS_INDEX = "vector_knn_index_test_chunks"
+_FILTER_FIELD = {"type": "filter", "path": "full_doc_id"}
 
 
 @pytest.fixture
@@ -222,7 +371,7 @@ def mongo():
     return FakeMongo()
 
 
-def _storage(embed, workspace="test", namespace="entities"):
+def _storage(embed, workspace="test", namespace="entities", meta_fields=None):
     return MongoVectorDBStorage(
         namespace=namespace,
         workspace=workspace,
@@ -231,7 +380,7 @@ def _storage(embed, workspace="test", namespace="entities"):
             "vector_db_storage_cls_kwargs": {"cosine_better_than_threshold": 0.2},
         },
         embedding_func=embed,
-        meta_fields={"content"},
+        meta_fields=meta_fields or {"content"},
     )
 
 
@@ -254,6 +403,9 @@ def _marker(mongo):
 async def test_a_created_collection_records_its_embedding_space(mongo):
     await _initialize(_storage(_Embed("bge-m3", 8)), mongo)
     assert _marker(mongo) == ("bge-m3", 8)
+    # Only the chunk index declares a filter field (see the doc_ids section).
+    fields = mongo.search_indexes[INDEX]["latestDefinition"]["fields"]
+    assert [f["type"] for f in fields] == ["vector"]
 
 
 @pytest.mark.asyncio
@@ -407,15 +559,57 @@ async def test_drop_rebuilds_the_search_index_on_a_dimension_change(mongo):
 
 
 @pytest.mark.asyncio
-async def test_drop_without_a_space_change_leaves_the_index_alone(mongo):
-    """The ordinary /documents/clear path must not pay an index rebuild."""
-    storage = await _initialize(_storage(_Embed("bge-m3", 8)), mongo)
+@pytest.mark.parametrize(
+    "namespace, doc_filter, rebuilt",
+    [
+        pytest.param("entities", False, False, id="entity-index"),
+        pytest.param("chunks", True, False, id="chunk-index-with-the-field"),
+        # The collection is empty after the clear, so the rebuild the startup
+        # avoids costs nothing, and doc_ids then needs no migration.
+        pytest.param("chunks", False, True, id="chunk-index-without-the-field"),
+        # Atlas still lists the dropped index (DELETING) when the wait ends:
+        # the same-dimension index must not pass for the rebuilt one.
+        pytest.param("chunks", False, "lingers", id="old-index-still-deleting"),
+    ],
+)
+async def test_drop_without_a_space_change_leaves_the_index_alone(
+    mongo, namespace, doc_filter, rebuilt
+):
+    """The ordinary /documents/clear path must not pay an index rebuild,
+    except to give an old chunk index the full_doc_id filter field."""
+    name, index = (
+        (COLLECTION, INDEX) if namespace == "entities" else (CHUNKS, CHUNKS_INDEX)
+    )
+    mongo.seed_collection(name, index_dim=8, index=index, doc_filter=doc_filter)
+    storage = await _initialize(
+        _storage(
+            _Embed("bge-m3", 8),
+            namespace=namespace,
+            meta_fields={"full_doc_id", "content"} if namespace == "chunks" else None,
+        ),
+        mongo,
+    )
+
+    if rebuilt == "lingers":
+        mongo.drop_lingers = True
+        wait = storage._wait_for_search_index_absent
+        storage._wait_for_search_index_absent = lambda name: wait(name, timeout=0)
+        with patch.object(ClientManager, "get_client", return_value=mongo.db()):
+            result = await storage.drop()
+        assert result["status"] == "error" and "still lists" in result["message"]
+        assert (mongo.dropped_indexes, mongo.created_indexes) == ([index], [])
+        return
 
     with patch.object(ClientManager, "get_client", return_value=mongo.db()):
         assert (await storage.drop())["status"] == "success"
 
-    assert mongo.dropped_indexes == []
-    assert mongo.index_dim() == 8
+    assert mongo.dropped_indexes == ([index] if rebuilt else [])
+    fields = mongo.search_indexes[index]["latestDefinition"]["fields"]
+    assert fields[0]["numDimensions"] == 8
+    assert (_FILTER_FIELD in fields) is (namespace == "chunks")
+    if namespace == "chunks":
+        await storage.query("q", top_k=2, query_embedding=[0.1] * 8, doc_ids=["d"])
+        assert "filter" in mongo.pipelines[-1][0]["$vectorSearch"]
 
 
 # ---------------------------------------------------------------------------
@@ -556,3 +750,105 @@ async def test_a_denied_collmod_reports_failure_instead_of_raising(mongo):
 
     assert await storage.adopt_vector_space() is False
     assert mongo.validator_of() is None
+
+
+# ---------------------------------------------------------------------------
+# doc_ids: full_doc_id as a filter field of the chunk index
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "seeded_filter, status, refusal",
+    [
+        pytest.param(None, None, None, id="new-index-declares-it"),
+        pytest.param(False, "READY", "does not declare", id="old-index-left-alone"),
+        pytest.param(True, "READY", None, id="migrated-index"),
+        # Submitted but not served: Atlas still serves the old definition.
+        pytest.param(True, "BUILDING", "does not serve", id="update-still-building"),
+        pytest.param(True, "FAILED", "does not serve", id="update-failed"),
+        # READY, but one of two hosts still serves a definition without it.
+        pytest.param("host-old", "READY", "does not serve", id="host-serves-old"),
+        pytest.param("host-new", "READY", None, id="every-host-serves-it"),
+        pytest.param(
+            "host-unreported", "READY", "does not serve", id="host-unreported"
+        ),
+        # Another worker's first build: nothing older is served, so the
+        # definition counts, and the worker accepts once it is built.
+        pytest.param("first-build", "BUILDING", None, id="first-build"),
+        # Gone while the server runs: the tool would say "nothing to do".
+        pytest.param(False, "READY", "restart the server", id="index-gone"),
+    ],
+)
+async def test_the_chunk_index_filter_field(mongo, seeded_filter, status, refusal):
+    """A new chunk index declares full_doc_id; an old one is never updated or
+    rebuilt at startup (a rebuild stops every query on the collection), and
+    doc_ids is refused on it while unfiltered queries keep working. Only a
+    definition Atlas SERVES counts: one still building or whose build failed
+    is refused too. The refusal re-reads the index, so once Atlas serves the
+    field the next query is accepted without a restart; an accepted query
+    reads nothing."""
+    if seeded_filter is not None:
+        mongo.seed_collection(
+            CHUNKS,
+            index_dim=8,
+            index=CHUNKS_INDEX,
+            doc_filter=bool(seeded_filter),
+            status=status,
+            served_doc_filter={
+                "host-old": [True, False],
+                "host-new": True,
+                "host-unreported": "unreported",
+            }.get(seeded_filter),
+            queryable=seeded_filter != "first-build",
+        )
+    storage = await _initialize(
+        _storage(
+            _Embed("bge-m3", 8),
+            namespace="chunks",
+            meta_fields={"full_doc_id", "content"},
+        ),
+        mongo,
+    )
+
+    fields = mongo.search_indexes[CHUNKS_INDEX]["latestDefinition"]["fields"]
+    assert (_FILTER_FIELD in fields) is (seeded_filter is not False)
+    assert (mongo.updated_indexes, mongo.dropped_indexes) == ([], [])
+    assert mongo.created_indexes == ([CHUNKS_INDEX] if seeded_filter is None else [])
+    vector = [0.1] * 8
+    # The route preflight passes: whether the index can filter is query()'s.
+    assert storage.doc_filter_unavailable() is None
+    if refusal is None:
+        mongo.search_indexes[CHUNKS_INDEX]["status"] = "READY"
+        listings = mongo._listings
+        # The fake fails a filter the served definition lacks, as Atlas does.
+        await storage.query(
+            "q", top_k=2, query_embedding=vector, doc_ids=["doc-b", "doc-a", "doc-a"]
+        )
+        stage = mongo.pipelines[-1][0]["$vectorSearch"]
+        assert stage["filter"] == {"full_doc_id": {"$in": ["doc-a", "doc-b"]}}
+        # An empty selection matches nothing and sends nothing.
+        assert (
+            await storage.query("q", top_k=2, query_embedding=vector, doc_ids=[]) == []
+        )
+        assert len(mongo.pipelines) == 1
+        assert mongo._listings == listings
+    else:
+        if refusal == "restart the server":
+            mongo.vanish_at_listing = mongo._listings + 1
+        with pytest.raises(QueryDocFilterError, match=refusal):
+            await storage.query("q", top_k=2, doc_ids=["doc-a"])
+        assert (mongo.pipelines, storage.embedding_func.calls) == ([], 0)
+        if CHUNKS_INDEX not in mongo.search_indexes:
+            return
+        await storage.query("q", top_k=2, query_embedding=vector)
+        assert "filter" not in mongo.pipelines[-1][0]["$vectorSearch"]
+        # The migration lands while the server runs: Atlas now serves the field.
+        index = mongo.search_indexes[CHUNKS_INDEX]
+        index.pop("statusDetail", None)
+        index.update(status="READY", queryable=True)
+        if _FILTER_FIELD not in index["latestDefinition"]["fields"]:
+            index["latestDefinition"]["fields"].append(_FILTER_FIELD)
+        await storage.query("q", top_k=2, query_embedding=vector, doc_ids=["doc-a"])
+        stage = mongo.pipelines[-1][0]["$vectorSearch"]
+        assert stage["filter"] == {"full_doc_id": {"$in": ["doc-a"]}}

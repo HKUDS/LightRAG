@@ -26,7 +26,13 @@ from lightrag.parser._markdown import (
 from lightrag.table_markup import dumps_json_table_body
 from lightrag.utils import logger
 from .numbering_resolver import NumberingResolver
-from .ooxml import is_on, sym_text
+from .fields import nested_field_results
+from .ooxml import (
+    MC_ALTERNATE_CONTENT,
+    is_on,
+    select_alternate_content_branch,
+    sym_text,
+)
 from .content_controls import (
     in_bibliography,
     is_bibliography_table,
@@ -560,13 +566,21 @@ def extract_paragraph_content(
         Text string with equations wrapped in <equation> tags
     """
     parts = []
+    # A nested field's result inside another field's code is not shown.
+    hidden = nested_field_results(element)
 
     def append_from(node) -> None:
+        if not isinstance(node.tag, str):
+            return
         tag = node.tag.split("}")[-1]
         # Drop tracked-change deletions (w:del/w:moveFrom) and comment markers
         # (w:commentRangeStart/End, w:commentReference, w:annotationRef) so the
         # output only contains the final revised text without annotation glyphs.
-        if tag in _SKIP_PARAGRAPH_TAGS or is_hidden_inline_control(node):
+        if (
+            tag in _SKIP_PARAGRAPH_TAGS
+            or is_hidden_inline_control(node)
+            or node in hidden
+        ):
             return
         if tag == "r":
             parts.append(
@@ -588,6 +602,12 @@ def extract_paragraph_content(
                     latex = convert_omml_to_latex(omath)
                     if latex:
                         parts.append(f"<equation>{latex}</equation>")
+            return
+        if node.tag == MC_ALTERNATE_CONTENT:
+            branch = select_alternate_content_branch(node)
+            if branch is not None:
+                for child in branch:
+                    append_from(child)
             return
         for child in node:
             append_from(child)

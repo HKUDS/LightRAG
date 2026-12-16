@@ -83,6 +83,20 @@ def _validate_ollama_rag_query(query: str) -> str:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+_OPENWEBUI_METADATA_TASK = re.compile(r"\n<chat_history>\nUSER:")
+
+
+def is_openwebui_metadata_task(query: str) -> bool:
+    """Whether ``query`` is an Open WebUI title, tag or follow-up generation task.
+
+    Open WebUI renders the conversation into such prompts as a
+    ``<chat_history>`` block of ``USER:`` / ``ASSISTANT:`` lines. Those tasks go
+    to the LLM directly: a retrieval pass would cost a query and degrade the
+    generated title.
+    """
+    return _OPENWEBUI_METADATA_TASK.search(query) is not None
+
+
 def _bound_input_chars(total: int) -> None:
     """Reject an already-measured normalized model-input budget."""
     if total > MAX_REQUEST_TEXT_CHARS:
@@ -945,10 +959,10 @@ class OllamaAPI:
                     first_chunk_time = time.time_ns()
 
                     # Determine if the request is prefix with "/bypass" or from Open WebUI's session title and session keyword generation task
-                    match_result = re.search(
-                        r"\n<chat_history>\nUSER:", cleaned_query, re.MULTILINE
-                    )
-                    if match_result or mode == SearchMode.bypass:
+                    if (
+                        is_openwebui_metadata_task(cleaned_query)
+                        or mode == SearchMode.bypass
+                    ):
                         role_kwargs = (
                             dict(self.rag.role_llm_kwargs["query"])
                             if self.rag.role_llm_kwargs["query"] is not None

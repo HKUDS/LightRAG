@@ -748,6 +748,29 @@ Open WebUI 使用 LLM 来执行会话标题和会话关键词生成任务。因�
 /mix[使用mermaid格式画图] 请画出 Scrooge 的人物关系图谱
 ```
 
+## OpenAI 兼容聊天 API
+
+服务器还在 `/v1` 下提供 OpenAI 兼容接口，供使用 OpenAI Chat Completions 协议而不是 Ollama 协议的客户端访问：
+
+- `GET /v1/models` 列出模拟的 LightRAG 模型（默认 `lightrag:latest`）。
+- `POST /v1/chat/completions` 将最后一条用户消息交给 LightRAG 处理，返回 `chat.completion` 对象；当 `stream: true` 时返回服务器发送事件（`chat.completion.chunk` 增量，最后以 `data: [DONE]` 结束）。`stream_options.include_usage` 会在末尾添加一个带估算 token 用量的 usage 块（prompt 计数只包含发送的消息，不包含检索到的上下文）。
+
+查询模式沿用 Ollama 端点的消息前缀，也可以通过可选的 `mode` 字段指定（例如通过 OpenAI SDK 的 `extra_body`）。system 和 developer 消息在 RAG 模式下成为查询的 `user_prompt`，在 `/bypass` 模式下成为底层 LLM 的 `system_prompt`。与 Ollama 端点相同，Open WebUI 生成会话标题和标签的请求会直接交给 LLM，不做检索。消息的 `content` 可以是字符串或 `text` 内容块列表；图片内容块会返回 400。
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:9621/v1", api_key="<LIGHTRAG_API_KEY or anything>")
+r = client.chat.completions.create(
+    model="lightrag:latest",
+    messages=[{"role": "user", "content": "What are the top themes?"}],
+    extra_body={"mode": "hybrid"},
+)
+print(r.choices[0].message.content)
+```
+
+与 Ollama 端点相同，`/v1` 端点接受 `Authorization: Bearer <key>` 或 `X-API-Key` 形式的 API 密钥。与 `/api/*` 不同，`/v1/*` 不在默认 `WHITELIST_PATHS` 中，因此遵循服务器正常的认证设置（包括账户 JWT bearer token）。服务器既未设置 API 密钥也未设置 `AUTH_ACCOUNTS` 时，任何 bearer 值都会被接受，SDK 的占位密钥即可使用。设置了 `AUTH_ACCOUNTS` 时，请为 OpenAI 客户端配置 `LIGHTRAG_API_KEY`：作为密钥使用的登录 JWT 过期后会失效。
+
 ## API 密钥和认证
 
 默认情况下，LightRAG 服务器可以在没有任何认证的情况下访问。我们可以使用 API 密钥或账户凭证配置服务器以确保其安全。
@@ -1294,8 +1317,10 @@ RERANK_BY_DEFAULT=False
 
 **说明**:
 - `retrieved` 是合并前由向量检索（`C`）、实体查找（`E`）或关系查找（`R`）得到的 chunk，附带来源标记和顺序。chunk 以 ID 为键，被多个来源找到的 chunk 保留最后写入的来源和顺序（`C`，然后 `E`，然后 `R`）。
-- `stages` 中缺少某个阶段表示该阶段没有执行，空列表表示该阶段执行了但没有保留任何 chunk。查询完全没有结果时（例如没有 chunk 通过 token 预算），返回通常的 `failure` 响应，其中不含 `retrieval_diagnostics`。
-- `after_rerank_top_n` 只在运行了重排序器且采用了它的排序时记录。重排序器以 `top_n=chunk_top_k` 调用，所以 `chunk_top_k` 的截断发生在其内部。`after_rerank` 是经过 `min_rerank_score` 过滤之后的列表，没有运行重排序器时与合并结果相同。
+- `stages` 中缺少某个阶段表示该阶段没有执行，空列表表示该阶段执行了但没有保留任何 chunk。
+- 检索已执行但没有可用证据时，原有的 `failure` 响应会包含 `metadata.retrieval_diagnostics`。检索无命中时，`retrieved` 为 `[]`，`stages` 为 `{}`。如果 `after_rerank_top_n` 有 ID 但 `after_rerank` 为空，说明所有 chunk 都被分数阈值过滤了。`final_context` 为空表示没有 chunk 进入提示词。如果更早的某个阶段已经为空（例如 `after_rerank`），chunk 是在那个阶段被去掉的。如果其他阶段都仍有 ID，或者 `final_context` 是唯一的阶段，原因是 token 预算：渲染后的提示词放不下剩余的 chunk，或者提示词模板、查询和图谱上下文本身就已用完 `max_total_tokens`。
+- 查询在检索前结束时（例如未能提取关键词而提前返回），响应中没有 `retrieval_diagnostics`。
+- `after_rerank_top_n` 只在运行了重排序器且采用了它的排序时记录。重排序器以 `top_n=chunk_top_k` 调用，即使它返回更多结果也会被截断到这个数量，所以 `chunk_top_k` 的截断发生在这一阶段。`after_rerank` 是经过 `min_rerank_score` 过滤之后的列表，没有运行重排序器时与合并结果相同。
 - 有重排序器时：出现在 `merged` 而不在 `after_rerank_top_n` 的 chunk 被 `chunk_top_k` 截掉；出现在 `after_rerank_top_n` 而不在 `after_rerank` 的 chunk 被 `min_rerank_score` 过滤掉。
 - 没有重排序器时：出现在 `after_rerank` 而不在 `after_top_k` 的 chunk 被 `chunk_top_k` 截掉。
 - 只有 `/query/data` 会返回诊断信息。`/query` 和 `/query/stream` 接受该字段，但不返回。
@@ -1303,17 +1328,21 @@ RERANK_BY_DEFAULT=False
 
 ### 按文档限定查询
 
-`/query`、`/query/stream` 和 `/query/data` 接受可选的 `doc_ids` 列表（最多 1000 个 id）。在 `"mode": "naive"` 下，向量检索只读取这些文档的 chunk，并返回所选文档自身最相近的 `chunk_top_k` 个 chunk。
+`/query`、`/query/stream` 和 `/query/data` 接受可选的 `doc_ids` 列表（最多 1000 个 id），适用于除 `bypass` 之外的所有模式。回答中的每个 chunk 和每条引用都来自这些文档。
+
+- 在 `"mode": "naive"` 下，向量检索只读取这些文档的 chunk，并返回所选文档自身最相近的 `chunk_top_k` 个 chunk。
+- 在 `local`、`global`、`hybrid` 或 `mix` 下，查询从所选文档的 chunk 出发，只展示这些 chunk 提到的实体和关系，且每个实体和关系只带所选文档的 chunk 和文件路径。实体和关系的**描述不会被过滤**：每条描述都是对提到该对象的所有文档的汇总。
+- 在 `chunk_kg_refs` 正向索引出现之前建立索引的文档，在运行 [`lightrag-rebuild-chunk-kg-refs`](../lightrag/tools/README_REBUILD_CHUNK_KG_REFS.md) 之前不会在图谱模式中贡献任何实体或关系；查询遇到这类 chunk 时，服务器会记录一条警告。
 
 ```json
 {
   "query": "your question",
-  "mode": "naive",
+  "mode": "mix",
   "doc_ids": ["doc-1f2e...", "doc-9a0b..."]
 }
 ```
 
-以下情况会在任何检索之前以 **400** 拒绝请求：`doc_ids` 为空；模式不是 `naive`（图谱模式暂不支持）；某个 id 不对应任何文档，或对应的文档状态不是 `processed`；或所配置的 chunk 向量存储无法按文档过滤（目前为 `MongoVectorDBStorage` 和 `OpenSearchVectorDBStorage`）。`/query/data` 以通常的 `failure` 响应返回原因；`/query` 和 `/query/stream` 在 `detail` 中返回原因，但 `include_progress=true` 的流已经开始，会以一行 `{"error": ...}` 报告原因。
+以下情况会在任何检索之前以 **400** 拒绝请求：`doc_ids` 为空；模式为 `bypass`；某个 id 不对应任何文档，或对应的文档状态不是 `processed`；或所配置的 chunk 向量存储无法按文档或按该选择过滤（见[存储表](ProgramingWithCore.md#restricting-a-query-to-documents-doc_ids)：在支持 `doc_ids` 之前创建的 MongoDB 索引，在运行 `lightrag-migrate-mongo-doc-filter` 或由 `/documents/clear` 重建之前；或 OpenSearch 索引无法过滤的选择）。`/query/data` 以通常的 `failure` 响应返回原因；`/query` 和 `/query/stream` 在 `detail` 中返回原因，但 `include_progress=true` 的流已经开始，会以一行 `{"error": ...}` 报告原因。
 
 `doc_ids` 用于缩小相关范围，不是访问控制。省略它即检索全部文档。各存储的支持情况和细节见 [Restricting a query to documents](ProgramingWithCore.md#restricting-a-query-to-documents-doc_ids)。
 

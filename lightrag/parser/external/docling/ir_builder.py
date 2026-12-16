@@ -15,7 +15,11 @@ Conversion rules:
   the link, the sidecar doesn't make it either.
 - ``content_layer != "body"`` is filtered everywhere (top-level traversal,
   group expansion, picture children). Furniture / background never leaks
-  into blocks, positions, or consumed_refs.
+  into blocks, positions, or consumed_refs. The body children of a
+  non-body text or group are still read, as docling-core's own traversal
+  reads them: Docling nests the paragraphs that follow a hidden DOCX
+  heading or title under it. A non-body table or picture still drops its
+  children.
 - ``texts[*].label="title"`` → heading level 1; ``"section_header"`` →
   Docling ``level + 1`` (default 2 when level missing).
 - ``texts[*].label="caption"|"footnote"`` are dropped from the reading
@@ -270,9 +274,18 @@ class DoclingIRBuilder:
             item = ref_index.get(ref)
             if item is None:
                 return
-            if _content_layer(item) != "body":
-                return
             kind = _ref_kind(ref)
+            if _content_layer(item) != "body":
+                # Left out, but not its children, as docling-core's own
+                # traversal does for a text or group: Word's backend nests
+                # the paragraphs that follow a hidden heading or title under
+                # it, and they are body text. A child outside the body is
+                # filtered by its own layer here. A non-body table or
+                # picture keeps dropping its children: the Word backend
+                # nests no body text under one.
+                if kind in {"texts", "groups"}:
+                    _visit_children(item)
+                return
 
             if kind == "groups":
                 _visit_group(item)
@@ -321,9 +334,12 @@ class DoclingIRBuilder:
                 _visit_ref(ref)
 
         def _handle_inline_group(group: dict) -> None:
-            """``inline`` groups concatenate text and inline formulas on one line."""
+            """``inline`` groups concatenate text and inline formulas on one line.
+
+            Every child that contributes a piece records its own positions: a
+            child without ``prov`` must not drop the boxes of the others.
+            """
             buf: list[str] = []
-            pages_recorded = False
             for child_ref in group.get("children") or []:
                 ref = _ref_str(child_ref)
                 if ref in consumed_refs:
@@ -344,9 +360,7 @@ class DoclingIRBuilder:
                 )
                 if piece:
                     buf.append(piece)
-                    if not pages_recorded:
-                        _record_positions(child)
-                        pages_recorded = True
+                    _record_positions(child)
             line = " ".join(buf).strip()
             if line:
                 _append_text(line)

@@ -10,11 +10,18 @@ the final single-line result.
 The outer quote rule ran before the inner quote removal and the strip too, so
 ``《三体》”`` kept its book title marks while ``《三体》`` lost them, and
 ``'"Hamlet"'`` kept its double quotes while ``"'Hamlet'"`` lost both pairs. It
-now runs once more on the final single-line result as well.
+now runs once more on the final single-line result as well, and that run also
+removes the guillemets ``« »``, which the first run does not know: ``«الأم»``
+and ``الأم`` were two names for one entity.
 
 Korean statutes write the interpunct as the letter ``ㆍ`` (U+318D), and an LLM
 writes ``·`` (U+00B7) in some chunks, so ``일ㆍ가정`` and ``일·가정`` were two
 names for one entity. A rule after the second pass now writes ``ㆍ`` as ``·``.
+
+Justified Arabic text and many PDFs stretch words with the tatweel ``ـ``
+(U+0640), and an LLM copies it in some chunks only, so ``الكتـاب`` and
+``الكتاب`` were two names for one entity. A last rule now removes a tatweel
+joined to an Arabic letter.
 
 A change to what a name normalizes to may only merge names that used to
 differ, never split names that used to be equal (see "Entity name normalization
@@ -67,9 +74,33 @@ pytestmark = pytest.mark.offline
         ("“《三体》", "三体"),
         ("'\"Hamlet\"'", "Hamlet"),
         ("“'Hamlet'", "Hamlet"),
+        # Guillemets around the whole name go in the same pass, and inside a
+        # name they stay, as book title marks do.
+        ("«الأم»", "الأم"),
+        ("« Le Monde »", "Le Monde"),
+        ('"«الأم»"', "الأم"),
+        ("كتاب «الأم» للشافعي", "كتاب «الأم» للشافعي"),
+        ("«الأم» و«الرسالة»", "«الأم» و«الرسالة»"),
+        ("«»", "«»"),
+        ("«12»", "«12»"),
+        # ...and they come in a loop of their own, behind the other pairs:
+        # one loop for all would keep both pairs here, since removing them
+        # leaves nothing, while the name was stored as «».
+        ('"«»"”', "«»"),
         # ...but only behind the Hangul rule, which removes this closing quote
         # first: the name was stored as '".삼', like the spelling without it.
         ('".삼"‘', '".삼'),
+        # A tatweel joined to an Arabic letter or mark goes, wherever it is
+        # in the word and however many there are.
+        ("الكتـاب", "الكتاب"),
+        ("الــــكتاب", "الكتاب"),
+        ("مُـحَـمَّـد", "مُحَمَّد"),
+        # Presentation forms, as PDF text extraction gives them.
+        ("ﺍﻟﻜﺘـﺎﺏ", "ﺍﻟﻜﺘﺎﺏ"),
+        ('"الكتـاب"', "الكتاب"),
+        # One standing alone, or between spaces, stays: nothing joins it.
+        ("ـ", "ـ"),
+        ("ابن ـ سينا", "ابن ـ سينا"),
     ],
 )
 def test_a_quoted_spelling_lands_on_the_unquoted_name(spelling, expected):
@@ -173,6 +204,13 @@ _WHITESPACE_PIECES = ["A", "1", "苹", " ", "\t", "\u00a0", "\u202f", "\u3000", 
 # Hangul next to every quote the Hangul rule removes and every one it leaves.
 _HANGUL_PIECES = ["A", "가", "苹", " ", "ㆍ", *"\"'“”"]
 
+# Arabic letters and a harakah next to the tatweel, a space, digits and quotes.
+_ARABIC_PIECES = ["A", "ب", "\u0640", "\u064e", " ", "1", '"', "“"]
+
+# The guillemets next to text, a digit and a dot (the numeric filters), a space
+# (the strip of the exposed edges) and the quotes of the first pass.
+_GUILLEMET_PIECES = ["A", "1", ".", " ", '"', "“", "《", "«", "»"]
+
 
 def _generated_names(pieces):
     for length in range(1, 5):
@@ -182,8 +220,8 @@ def _generated_names(pieces):
 
 @pytest.mark.parametrize(
     "pieces",
-    [_PIECES, _WHITESPACE_PIECES, _HANGUL_PIECES],
-    ids=["quotes", "whitespace", "hangul"],
+    [_PIECES, _WHITESPACE_PIECES, _HANGUL_PIECES, _ARABIC_PIECES, _GUILLEMET_PIECES],
+    ids=["quotes", "whitespace", "hangul", "arabic", "guillemets"],
 )
 def test_the_second_pass_only_merges_names(pieces):
     new_name_by_old_name: dict[str, str] = {}

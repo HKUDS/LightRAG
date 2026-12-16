@@ -95,6 +95,8 @@ def test_embedding_options_follow_effective_cli_binding(monkeypatch, selector):
         ["--llm-binding=openai"],
         ["--llm-binding", "ollama", "--llm-binding", "openai"],
         ["--llm-bind", "openai"],
+        # Resolved to the openai LLM binding after the parse.
+        ["--llm-binding=openai-ollama"],
     ],
 )
 def test_env_only_llm_options_follow_effective_cli_binding(monkeypatch, selector):
@@ -114,11 +116,19 @@ def test_env_only_llm_options_follow_effective_cli_binding(monkeypatch, selector
     assert args.openai_llm_temperature == 0.3
 
 
-def test_env_only_embedding_options_follow_effective_cli_binding(monkeypatch):
+@pytest.mark.parametrize(
+    "selector",
+    [
+        ["--embedding-binding=ollama"],
+        # openai-ollama forces the ollama embedding binding after the parse.
+        ["--llm-binding=openai-ollama"],
+    ],
+)
+def test_env_only_embedding_options_follow_effective_cli_binding(monkeypatch, selector):
     monkeypatch.setenv("LLM_BINDING", "openai")
     monkeypatch.setenv("EMBEDDING_BINDING", "openai")
     monkeypatch.setenv("OLLAMA_EMBEDDING_NUM_CTX", "4096")
-    monkeypatch.setattr(sys, "argv", ["lightrag-server", "--embedding-binding=ollama"])
+    monkeypatch.setattr(sys, "argv", ["lightrag-server", *selector])
 
     args = parse_args()
 

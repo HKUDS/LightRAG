@@ -7,6 +7,10 @@ python-docx (lxml) code paths and the defusedxml readers can use it.
 from __future__ import annotations
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+MC_ALTERNATE_CONTENT = f"{{{MC_NS}}}AlternateContent"
+_MC_CHOICE = f"{{{MC_NS}}}Choice"
+_MC_FALLBACK = f"{{{MC_NS}}}Fallback"
 
 _W_VAL = f"{{{W_NS}}}val"
 
@@ -90,3 +94,14 @@ def sym_text(elem) -> str:
     if not 0x20 <= code <= 0xFF:
         return ""
     return _SYMBOL_FONT_PAGE[code - 0x20].replace("\0", "")
+
+
+def select_alternate_content_branch(elem):
+    """Return the first ``mc:Choice`` child, or ``mc:Fallback`` without one."""
+    for child in elem:
+        if isinstance(child.tag, str) and child.tag == _MC_CHOICE:
+            return child
+    for child in elem:
+        if isinstance(child.tag, str) and child.tag == _MC_FALLBACK:
+            return child
+    return None
