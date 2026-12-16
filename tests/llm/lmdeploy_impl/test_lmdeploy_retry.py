@@ -73,8 +73,13 @@ async def test_does_not_retry_permanent_request_error(
         yield in_band_error
 
     fake_lmdeploy.generate = fake_generate
+    # A raised RequestError must reach the caller as itself (the retry
+    # decorator's reraise promise), not wrapped in a plain RuntimeError.
+    expected_type = (
+        fake_lmdeploy.RequestError if in_band_error is None else RuntimeError
+    )
 
-    with pytest.raises(RuntimeError, match=match):
+    with pytest.raises(expected_type, match=match):
         await lmdeploy_model_if_cache(model="lmdeploy-model", prompt="hello")
 
     assert attempts["count"] == 1
