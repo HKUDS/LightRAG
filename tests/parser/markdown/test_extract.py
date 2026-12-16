@@ -475,41 +475,6 @@ def test_indented_fence_example_preserves_later_heading_and_table(indent):
     assert table["rows"] == [["Engine", "native"]]
 
 
-@pytest.mark.parametrize(
-    "literal",
-    [
-        pytest.param("    $$x^2 + y^2 = z^2$$\n", id="equation"),
-        pytest.param(
-            "    | Name | Age |\n    | --- | --- |\n    | Bob | 30 |\n",
-            id="pipe-table",
-        ),
-        pytest.param(
-            "    <table><tr><td>Engine</td><td>native</td></tr></table>\n",
-            id="html-table",
-        ),
-        pytest.param("\t$$x^2$$\n", id="tab-equation"),
-        pytest.param(
-            "- Example:\n\n      $$x^2$$\n",
-            id="list-equation",
-        ),
-    ],
-)
-def test_indented_code_block_payloads_stay_literal(literal):
-    # A Markdown tutorial's indented example is CommonMark code, not a block
-    # equation or table: keep every line verbatim and resolve only the real
-    # image after the block.
-    md = "Syntax examples:\n\n" + literal + "\n![after](after.png)\n"
-    resolver = _StubResolver()
-
-    ex = extract_markdown(md, image_resolver=resolver)
-
-    assert not ex.equations
-    assert not ex.tables
-    assert literal.rstrip("\n") in ex.blocks[0]["content"]
-    assert resolver.calls == ["after.png"]
-    assert len(ex.drawings) == 1
-
-
 def test_indented_pipe_table_inside_a_list_is_still_a_table():
     # Real docs put a table under a numbered item; the block parser reads it
     # as a table inside the list, not as indented code, so the guard keeps it.

@@ -1,4 +1,4 @@
-"""Literal image examples must not trigger image resolution."""
+"""Literal examples must not trigger image resolution or become blocks."""
 
 import pytest
 
@@ -39,9 +39,16 @@ def _resolved(line: str) -> tuple[list[str], str]:
         ">     ![q](q.png)\n\n",
         # Front matter is skipped, so the parser's line numbers are offset.
         "---\ntitle: x\n---\n\n    ![fm](fm.png)\n\n",
+        # Block payload examples in indented code stay code, not an equation
+        # or a table.
+        "    $$x^2 + y^2 = z^2$$\n\n",
+        "    | Name | Age |\n    | --- | --- |\n    | Bob | 30 |\n\n",
+        "    <table><tr><td>Engine</td><td>native</td></tr></table>\n\n",
+        "\t$$x^2$$\n\n",
+        "- Example:\n\n      $$x^2$$\n\n",
     ],
 )
-def test_literal_images_are_preserved_without_resolving(literal):
+def test_literal_examples_are_preserved_without_resolving(literal):
     calls = []
 
     class Resolver:
@@ -54,6 +61,8 @@ def test_literal_images_are_preserved_without_resolving(literal):
     )
     assert calls == ["real.png"]
     assert len(result.drawings) == 1
+    assert not result.equations
+    assert not result.tables
     assert literal in result.blocks[0]["content"]
 
 
