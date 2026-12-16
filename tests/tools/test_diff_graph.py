@@ -52,7 +52,11 @@ async def test_round_trip_of_two_exports_reports_each_change(tmp_path):
             "file_path": "a.txt",
         },
         "bob": {"entity_id": "bob", "entity_type": "person", "file_path": "a.txt"},
-        "carol": {"entity_id": "carol", "entity_type": "person", "file_path": "b.txt"},
+        "carol": {
+            "entity_id": "carol",
+            "entity_type": "person",
+            "file_path": "b.txt<SEP>...truncated...(KEEP Old)",
+        },
     }
     edges = [
         ("alice", "bob", {"weight": "1.0", "description": "colleagues"}),
@@ -67,12 +71,16 @@ async def test_round_trip_of_two_exports_reports_each_change(tmp_path):
         {**nodes["alice"], "source_id": "c2<SEP>c1", "description": "a manager"},
     )
     await storage.delete_node("carol")  # also removes bob-carol
-    # The truncation placeholder operate.py appends names no file.
+    # The truncation placeholders operate.py appends name no file.
     dave_files = "c.txt<SEP>...truncated...(KEEP 1/2)"
     await storage.upsert_node(
         "dave", {"entity_id": "dave", "entity_type": "org", "file_path": dave_files}
     )
-    await storage.upsert_edge("dave", "alice", {"weight": "2.0", "file_path": "c.txt"})
+    await storage.upsert_edge(
+        "dave",
+        "alice",
+        {"weight": "2.0", "file_path": "c.txt<SEP>...truncated...(FIFO)"},
+    )
     await eg.export_graph(storage, str(tmp_path / "after"))
 
     out = tmp_path / "changes.jsonl"

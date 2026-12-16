@@ -60,11 +60,13 @@ MAX_REPORTED_FILES = 20
 INSERT_BATCH = 1000
 SIDES = ("old", "new")
 CHANGES = ("added", "removed", "changed")
-# The entry operate.py appends to a truncated file_path list (see
-# DEFAULT_FILE_PATH_MORE_PLACEHOLDER); it names no file, so by_file skips it.
+# The entry operate.py appends to a truncated file_path list names no file, so
+# by_file skips it. Its word is configurable (file_path_more_placeholder), so
+# the shape is matched: "...<word>...(KEEP Old)", "...<word>...(FIFO)" from
+# ingestion, "...<word>...(KEEP 100/151)" from a rebuild.
 _FILE_PATH_PLACEHOLDER = re.compile(
-    rf"^\.\.\..*\.\.\.\(({SOURCE_IDS_LIMIT_METHOD_KEEP}|{SOURCE_IDS_LIMIT_METHOD_FIFO})"
-    r" \d+/\d+\)$"
+    rf"^\.\.\..+\.\.\.\(({SOURCE_IDS_LIMIT_METHOD_KEEP}|{SOURCE_IDS_LIMIT_METHOD_FIFO})"
+    r"( Old| \d+/\d+)?\)$"
 )
 
 

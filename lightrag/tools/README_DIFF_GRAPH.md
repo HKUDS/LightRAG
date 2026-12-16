@@ -113,8 +113,9 @@ Line order does not matter.
 - `by_file` groups the changes by the source files named in `file_path`, the
   old and the new value together, so a changed record counts for every file
   it names, not only for the file that caused the change. The placeholder
-  that ends a truncated `file_path` list (`...truncated...(KEEP 100/151)`) is
-  not a file and is left out. It lists the 20 files with the most changes;
+  that ends a truncated `file_path` list (`...truncated...(KEEP Old)`,
+  `...truncated...(FIFO)` or `...truncated...(KEEP 100/151)`, whatever the
+  placeholder word) is not a file and is left out. It lists the 20 files with the most changes;
   `files_with_changes` is the total.
 - `examples` lists up to 20 node ids or edge pairs for each kind of change.
   Use `--output` for all of them.
