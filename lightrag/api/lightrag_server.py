@@ -74,6 +74,7 @@ from lightrag.parser.external.mineru.cache import MinerUParserOptions
 from lightrag.api.routers.query_routes import create_query_routes
 from lightrag.api.routers.graph_routes import create_graph_routes
 from lightrag.api.routers.ollama_api import OllamaAPI
+from lightrag.api.routers.openai_api import OpenAIAPI
 from lightrag.api.routers.ui_customization_routes import create_ui_customization_routes
 from lightrag.api.ui_customization import (
     WEBUI_CHROME_LOCALES,
@@ -2775,6 +2776,10 @@ def create_app(args):
     # Add Ollama API routes
     ollama_api = OllamaAPI(rag, top_k=args.top_k, api_key=api_key)
     app.include_router(ollama_api.router, prefix="/api")
+
+    # Add OpenAI-compatible chat API routes
+    openai_api = OpenAIAPI(rag, top_k=args.top_k, api_key=api_key)
+    app.include_router(openai_api.router, prefix="/v1")
 
     if api_docs_enabled:
         # Custom Swagger UI endpoint for offline support
