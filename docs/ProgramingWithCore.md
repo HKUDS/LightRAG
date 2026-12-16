@@ -299,7 +299,7 @@ class QueryParam:
     """
 
     doc_ids: list[str] | None = None
-    """Restrict retrieval to these documents. Supported in mode='naive' only; see below."""
+    """Restrict retrieval to these documents. Every mode except bypass; see below."""
 ```
 
 > The default value of `top_k` can be changed by the environment variable `TOP_K`.
@@ -345,20 +345,48 @@ budget left no room" warning is logged.
 
 #### Restricting a query to documents (`doc_ids`)
 
-`QueryParam(mode="naive", doc_ids=["doc-...", ...])` searches only the chunks
-of the listed documents. The chunk vector storage applies the filter inside its
-search, so the query gets the selection's own `chunk_top_k` nearest chunks, not
-the share of a store-wide top-k that happens to belong to it.
+`QueryParam(doc_ids=["doc-...", ...])` answers from the listed documents only,
+in every retrieval mode. Every chunk sent to the LLM, and every reference,
+comes from them.
+
+- **`naive`**: the chunk vector storage applies the filter inside its search,
+  so the query gets the selection's own `chunk_top_k` nearest chunks, not the
+  share of a store-wide top-k that happens to belong to it.
+- **`local`, `global`, `hybrid`, `mix`**: the query searches the selected
+  documents' chunks first (the question and each keyword list the mode uses),
+  and the `chunk_kg_refs` forward index turns those chunks into the entities
+  and relations they name. Local and global retrieval rank only those objects,
+  under the stores' usual thresholds, and keep a relation of a local entity
+  only when a chunk of the selection names it. Every entity and relation in
+  the context lists only the selected documents' chunks and file paths. In
+  `mix`, the vector chunks come from the question's filtered search.
+
+What the graph modes do not filter: an entity or relation **description** is a
+summary written across every document that mentions the object, so it can
+mention facts from an unselected document. The filter decides which objects
+and chunks reach the context, not what a description says.
+
+Data indexed before the forward index existed has no `chunk_kg_refs` rows: its
+chunks can still be retrieved, but they add no entities or relations, and the
+query logs a warning naming the tool that fills the rows,
+[`lightrag-rebuild-chunk-kg-refs`](../lightrag/tools/README_REBUILD_CHUNK_KG_REFS.md).
+Run it again after renaming or merging entities: the rows record extraction,
+and a renamed object is missing from a filtered query until then. The
+mechanism, its bounds and its accepted residues are in
+[DocIdsGraphQueries.md](design/DocIdsGraphQueries.md).
 
 Before any retrieval, `aquery`, `aquery_data` and `aquery_llm` raise
 `QueryDocFilterError` (a `ValueError`; HTTP 400 on the REST API) when:
 
 - `doc_ids` is empty, or is not a list of ids;
-- the mode is not `naive`. The graph modes need a per-chunk index of entities
-  and relations that does not exist yet, and `bypass` retrieves nothing;
+- the mode is `bypass`, which retrieves nothing;
 - an id names no document, or a document that is not `processed`;
 - the chunk vector storage cannot filter by document, or cannot filter this
   selection (see the table below).
+
+Called directly, `kg_query` also refuses `doc_ids` unless it is given both
+`chunks_vdb` and `chunk_kg_refs`; `aquery`, `aquery_data` and `aquery_llm`
+pass them.
 
 The filter is a relevance setting, not access control: it narrows what one
 query reads and is not a security boundary between documents. Answers are

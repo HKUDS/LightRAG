@@ -279,7 +279,9 @@ are not versioned.
 the insert pipeline, document deletion, the admin graph writes (`acreate_*` /
 `aedit_*` / `adelete_by_entity` / `adelete_by_relation` / `amerge_entities` /
 `ainsert_custom_kg`, at the exit of `_admin_write_gate`),
-`ainsert_custom_chunks`, `lightrag-rebuild-vdb` and both clear paths. A new
+`ainsert_custom_chunks`, `lightrag-rebuild-vdb`,
+`lightrag-rebuild-chunk-kg-refs` (its rows decide what a `doc_ids` query
+retrieves) and both clear paths. A new
 writer of the graph, the chunks or the vectors must be added to that list:
 nothing else tells the answer cache that the corpus moved.
 

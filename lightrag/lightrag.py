@@ -6973,6 +6973,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 system_prompt=None,
                 diagnostics=diagnostics,
                 chunks_vdb=self.chunks_vdb,
+                chunk_kg_refs=self.chunk_kg_refs,
             )
         elif data_param.mode == "naive":
             logger.debug(f"[aquery_data] Using naive_query for mode: {data_param.mode}")
@@ -7104,6 +7105,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 system_prompt=system_prompt,
                 chunks_vdb=self.chunks_vdb,
                 progress_callback=progress_callback,
+                chunk_kg_refs=self.chunk_kg_refs,
             )
         elif param.mode == "naive":
             query_result = await naive_query(

@@ -1391,17 +1391,21 @@ The `include_chunk_content` parameter (default: `false`) controls whether the ac
 
 ### Restricting a Query to Documents
 
-`/query`, `/query/stream` and `/query/data` accept an optional `doc_ids` list (at most 1000 ids). With `"mode": "naive"`, the vector search reads only the chunks of those documents and returns the selection's own `chunk_top_k` nearest chunks.
+`/query`, `/query/stream` and `/query/data` accept an optional `doc_ids` list (at most 1000 ids), in every mode except `bypass`. Every chunk and reference in the answer comes from those documents.
+
+- With `"mode": "naive"`, the vector search reads only the chunks of those documents and returns the selection's own `chunk_top_k` nearest chunks.
+- With `local`, `global`, `hybrid` or `mix`, the query starts from the selected documents' chunks and shows only the entities and relations those chunks name, each with only the selected documents' chunks and file paths. Entity and relation **descriptions are not filtered**: each is a summary across every document that mentions the object.
+- Documents indexed before the `chunk_kg_refs` forward index existed add no entities or relations in the graph modes until [`lightrag-rebuild-chunk-kg-refs`](../lightrag/tools/README_REBUILD_CHUNK_KG_REFS.md) has run; the server logs a warning when a query meets such chunks.
 
 ```json
 {
   "query": "your question",
-  "mode": "naive",
+  "mode": "mix",
   "doc_ids": ["doc-1f2e...", "doc-9a0b..."]
 }
 ```
 
-The request is refused with **400** before any retrieval when `doc_ids` is empty, when the mode is not `naive` (the graph modes do not support it yet), when an id names no document or a document that is not `processed`, or when the configured chunk vector storage cannot filter by document or by this selection (see [the storage table](ProgramingWithCore.md#restricting-a-query-to-documents-doc_ids): a MongoDB index created before `doc_ids` support until `lightrag-migrate-mongo-doc-filter` has run or `/documents/clear` has rebuilt it, or an OpenSearch selection its index cannot filter). `/query/data` returns the usual `failure` body with the reason; `/query` and `/query/stream` return it as `detail`, except that a stream with `include_progress=true` has already started and reports it as an `{"error": ...}` line.
+The request is refused with **400** before any retrieval when `doc_ids` is empty, when the mode is `bypass`, when an id names no document or a document that is not `processed`, or when the configured chunk vector storage cannot filter by document or by this selection (see [the storage table](ProgramingWithCore.md#restricting-a-query-to-documents-doc_ids): a MongoDB index created before `doc_ids` support until `lightrag-migrate-mongo-doc-filter` has run or `/documents/clear` has rebuilt it, or an OpenSearch selection its index cannot filter). `/query/data` returns the usual `failure` body with the reason; `/query` and `/query/stream` return it as `detail`, except that a stream with `include_progress=true` has already started and reports it as an `{"error": ...}` line.
 
 `doc_ids` narrows relevance; it is not access control. Omit it to search every document. Storage support and details: [Restricting a query to documents](ProgramingWithCore.md#restricting-a-query-to-documents-doc_ids).
 

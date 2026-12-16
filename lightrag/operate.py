@@ -12,6 +12,7 @@ import json_repair
 from typing import Any, AsyncIterator, overload, Literal, Callable, Awaitable
 from collections import Counter, defaultdict
 
+from lightrag import query_doc_scope
 from lightrag.config_store import CORPUS_VERSION_EMPTY, read_corpus_version
 from lightrag.exceptions import (
     EmptySummaryResponseError,
@@ -5455,6 +5456,7 @@ async def kg_query(
     progress_callback: ProgressCallback | None = None,
     *,
     diagnostics: dict | None = None,
+    chunk_kg_refs: BaseKVStorage | None = None,
 ) -> QueryResult | None:
     """
     Execute knowledge graph query and return unified QueryResult object.
@@ -5489,13 +5491,16 @@ async def kg_query(
         Returns None when no relevant context could be constructed for the query.
 
     Raises:
-        QueryDocFilterError: ``query_param.doc_ids`` is set; the
-            knowledge-graph modes cannot honour it, and must not answer
-            unfiltered.
+        QueryDocFilterError: ``query_param.doc_ids`` is set and ``chunks_vdb``
+            or ``chunk_kg_refs`` (the chunk -> objects forward index) is not
+            given: the answer must never fall back to every document.
+            ``validate_query_doc_ids`` is the caller's job, as for
+            ``naive_query``.
     """
-    if query_param.doc_ids is not None:
+    doc_ids = normalize_query_doc_ids(query_param.doc_ids)
+    if doc_ids is not None and (chunks_vdb is None or chunk_kg_refs is None):
         raise QueryDocFilterError(
-            f"doc_ids is supported in mode='naive' only, not mode='{query_param.mode}'"
+            "doc_ids needs the chunk vector storage and the chunk_kg_refs forward index"
         )
     if not query:
         return QueryResult(content=PROMPTS["fail_response"], llm_generated=False)
@@ -5562,6 +5567,7 @@ async def kg_query(
         system_prompt=system_prompt,
         user_prompt_prefix=global_config.get("user_prompt_prefix", ""),
         diagnostics=diagnostics,
+        chunk_kg_refs=chunk_kg_refs,
     )
 
     if context_result is None:
@@ -5713,6 +5719,8 @@ async def kg_query(
         # store's context, so it must miss; every other entry keeps hitting,
         # which is why _ANSWER_CACHE_POLICY_VERSION does not need a bump.
         *(("\n<kg_keyword_fallback>\n", keyword_fallback) if keyword_fallback else ()),
+        # Present only with doc_ids, so every other key is unchanged.
+        *(("\n<doc_ids>\n", *doc_ids) if doc_ids else ()),
         # Read from `retrieval_config`, the dict the chunk processing reads.
         *_rerank_cache_key(
             context_result.raw_data.get("metadata", {})
@@ -6214,6 +6222,9 @@ def normalize_query_doc_ids(doc_ids: Any) -> tuple[str, ...] | None:
     return wanted
 
 
+_DOC_IDS_MODES = ("naive", "local", "global", "hybrid", "mix")
+
+
 async def validate_query_doc_ids(
     query_param: QueryParam,
     doc_status: DocStatusStorage,
@@ -6221,8 +6232,8 @@ async def validate_query_doc_ids(
 ) -> tuple[str, ...] | None:
     """Check ``query_param.doc_ids`` before any retrieval; return it normalized.
 
-    Raises :class:`QueryDocFilterError` when the mode does not support it
-    (only ``naive`` does), the chunk vector storage cannot filter by document,
+    Raises :class:`QueryDocFilterError` when the mode does not retrieve
+    (``bypass``), the chunk vector storage cannot filter by document,
     or an id does not name a PROCESSED document. Reads ``doc_status`` only when
     ``doc_ids`` is set, strictly: a failed read raises its own error and is
     never reported as an unknown id. Returns ``None`` when ``doc_ids`` is unset.
@@ -6230,9 +6241,10 @@ async def validate_query_doc_ids(
     wanted = normalize_query_doc_ids(query_param.doc_ids)
     if wanted is None:
         return None
-    if query_param.mode != "naive":
+    if query_param.mode not in _DOC_IDS_MODES:
         raise QueryDocFilterError(
-            f"doc_ids is supported in mode='naive' only, not mode='{query_param.mode}'"
+            f"doc_ids needs a retrieval mode ({', '.join(_DOC_IDS_MODES)}), "
+            f"not mode='{query_param.mode}'"
         )
     reason = chunks_vdb.doc_filter_unavailable()
     if reason is not None:
@@ -6303,38 +6315,34 @@ async def _get_vector_context(
             query_embedding=query_embedding,
             doc_ids=doc_ids,
         )
-        allowed = set(doc_ids)
-        outside = [r.get("id") for r in results if r.get("full_doc_id") not in allowed]
-        if outside:
-            # The storage contract says this cannot happen; never let it
-            # reach the answer.
-            logger.error(
-                f"{type(chunks_vdb).__name__} returned {len(outside)} chunk(s) "
-                f"outside doc_ids, dropped: {outside[:5]}"
-            )
-            results = [r for r in results if r.get("full_doc_id") in allowed]
+        results = query_doc_scope.rows_in_selection(chunks_vdb, results, doc_ids)
     if not results:
         logger.info(
             f"Naive query: 0 chunks (chunk_top_k:{search_top_k} cosine:{cosine_threshold})"
         )
         return []
 
-    valid_chunks = []
-    for result in results:
-        if "content" in result:
-            chunk_with_metadata = {
-                "content": result["content"],
-                "created_at": result.get("created_at", None),
-                "file_path": result.get("file_path", "unknown_source"),
-                "source_type": "vector",  # Mark the source type
-                "chunk_id": result.get("id"),  # Add chunk_id for deduplication
-            }
-            valid_chunks.append(chunk_with_metadata)
+    valid_chunks = _vector_chunks(results)
 
     logger.info(
         f"Naive query: {len(valid_chunks)} chunks (chunk_top_k:{search_top_k} cosine:{cosine_threshold})"
     )
     return valid_chunks
+
+
+def _vector_chunks(results: list[dict]) -> list[dict]:
+    """Chunk search rows in the shape the chunk merge takes."""
+    return [
+        {
+            "content": result["content"],
+            "created_at": result.get("created_at", None),
+            "file_path": result.get("file_path", "unknown_source"),
+            "source_type": "vector",  # Mark the source type
+            "chunk_id": result.get("id"),  # Add chunk_id for deduplication
+        }
+        for result in results
+        if "content" in result
+    ]
 
 
 def _kg_keyword_fallback(mode: str, ll_keywords: str, hl_keywords: str) -> str:
@@ -6403,11 +6411,19 @@ async def _perform_kg_search(
     query_param: QueryParam,
     chunks_vdb: BaseVectorStorage = None,
     progress_callback: ProgressCallback | None = None,
+    chunk_kg_refs: BaseKVStorage | None = None,
 ) -> dict[str, Any]:
     """
     Pure search logic that retrieves raw entities, relations, and vector chunks.
     No token truncation or formatting - just raw search results.
+
+    With ``query_param.doc_ids`` the search starts from the selected
+    documents' chunks: local and global retrieval run on the sub-graph those
+    chunks name (``chunk_kg_refs``), mix takes its vector chunks from the
+    question's filtered search, and every record carries only the selected
+    documents' chunks. The result then holds the ``doc_scope``.
     """
+    doc_ids = normalize_query_doc_ids(query_param.doc_ids)
 
     # Pre-compute embeddings needed by the selected mode in a single batch call.
     # Only embed texts that the active retrieval branches will actually use:
@@ -6431,7 +6447,11 @@ async def _perform_kg_search(
     )
     if actual_embedding_func:
         chunk_query = (
-            query if kg_chunk_pick_method == "VECTOR" or search_vector_chunks else None
+            query
+            if kg_chunk_pick_method == "VECTOR"
+            or search_vector_chunks
+            or doc_ids is not None
+            else None
         )
         # Short-query fallback or explicit keywords can send the same text to
         # several stores, and all three use the same embedding context: embed
@@ -6475,6 +6495,21 @@ async def _perform_kg_search(
         if search_vector_chunks:
             await progress_callback(QueryProgress.RETRIEVING_CHUNKS)
 
+    doc_scope = None
+    filtered_lists: list[list[dict]] = []
+    if doc_ids is not None:
+        doc_scope, filtered_lists = await query_doc_scope.build_doc_scope(
+            chunks_vdb,
+            chunk_kg_refs,
+            [
+                (query, query_embedding),
+                (entity_query, ll_embedding),
+                (relation_query, hl_embedding),
+            ],
+            query_param.chunk_top_k or query_param.top_k,
+            doc_ids,
+        )
+
     local_task = global_task = vector_task = None
     if entity_query:
         local_task = asyncio.create_task(
@@ -6484,6 +6519,8 @@ async def _perform_kg_search(
                 entities_vdb,
                 query_param,
                 query_embedding=ll_embedding,
+                doc_scope=doc_scope,
+                text_chunks_db=text_chunks_db,
             )
         )
     if relation_query:
@@ -6494,9 +6531,10 @@ async def _perform_kg_search(
                 relationships_vdb,
                 query_param,
                 query_embedding=hl_embedding,
+                doc_scope=doc_scope,
             )
         )
-    if search_vector_chunks:
+    if search_vector_chunks and doc_scope is None:
         vector_task = asyncio.create_task(
             _get_vector_context(query, chunks_vdb, query_param, query_embedding)
         )
@@ -6511,6 +6549,11 @@ async def _perform_kg_search(
         global_task.result() if global_task else ([], [])
     )
     vector_chunks = vector_task.result() if vector_task else []
+    if search_vector_chunks and doc_scope is not None:
+        # The question's own filtered search, cut to what mix asks for.
+        vector_chunks = _vector_chunks(
+            filtered_lists[0][: query_param.chunk_top_k or query_param.top_k]
+        )
 
     # Track vector chunks with source metadata
     chunk_tracking = {}
@@ -6581,6 +6624,14 @@ async def _perform_kg_search(
                 final_relations.append(relation)
                 seen_relations.add(rel_key)
 
+    if doc_scope is not None:
+        final_entities = await query_doc_scope.scope_records(
+            final_entities, text_chunks_db, doc_scope
+        )
+        final_relations = await query_doc_scope.scope_records(
+            final_relations, text_chunks_db, doc_scope
+        )
+
     logger.info(
         f"Raw search results: {len(final_entities)} entities, {len(final_relations)} relations, {len(vector_chunks)} vector chunks"
     )
@@ -6591,6 +6642,7 @@ async def _perform_kg_search(
         "vector_chunks": vector_chunks,
         "chunk_tracking": chunk_tracking,
         "query_embedding": query_embedding,
+        "doc_scope": doc_scope,
     }
 
 
@@ -7061,9 +7113,11 @@ async def _merge_all_chunks(
     chunks_vdb: BaseVectorStorage = None,
     chunk_tracking: dict = None,
     query_embedding: list[float] = None,
+    doc_scope: query_doc_scope.DocScope | None = None,
 ) -> list[dict]:
     """
     Merge chunks from different sources: vector_chunks + entity_chunks + relation_chunks.
+    With ``doc_scope`` a merged chunk outside the selected documents is dropped.
     """
     if chunk_tracking is None:
         chunk_tracking = {}
@@ -7148,6 +7202,8 @@ async def _merge_all_chunks(
     logger.info(
         f"Round-robin merged chunks: {origin_len} -> {len(merged_chunks)} (deduplicated {origin_len - len(merged_chunks)})"
     )
+    if doc_scope is not None:
+        merged_chunks = query_doc_scope.drop_chunks_outside(merged_chunks, doc_scope)
 
     # Backfill heading path before token truncation so it counts toward the budget
     if text_chunks_db and text_chunks_db.global_config.get(
@@ -7452,6 +7508,7 @@ async def _build_query_context(
     user_prompt_prefix: str | None = None,
     *,
     diagnostics: dict | None = None,
+    chunk_kg_refs: BaseKVStorage | None = None,
 ) -> QueryContextResult | None:
     """
     Main query context building function using the new 4-stage architecture:
@@ -7476,6 +7533,7 @@ async def _build_query_context(
         query_param,
         chunks_vdb,
         progress_callback=progress_callback,
+        chunk_kg_refs=chunk_kg_refs,
     )
 
     diagnostics = _start_retrieval_diagnostics(query_param, diagnostics)
@@ -7526,6 +7584,7 @@ async def _build_query_context(
         chunks_vdb=chunks_vdb,
         chunk_tracking=search_result["chunk_tracking"],
         query_embedding=search_result["query_embedding"],
+        doc_scope=search_result.get("doc_scope"),
     )
 
     # Graph picks update chunk_tracking during the merge.
@@ -7603,14 +7662,28 @@ async def _get_node_data(
     entities_vdb: BaseVectorStorage,
     query_param: QueryParam,
     query_embedding=None,
+    doc_scope: query_doc_scope.DocScope | None = None,
+    text_chunks_db: BaseKVStorage | None = None,
 ):
+    """Local retrieval. With ``doc_scope`` the entities are ranked among the
+    sub-graph's only, and their relations keep only edges a chunk of the
+    selected documents names (``text_chunks_db`` is then required)."""
     logger.info(
         f"Query nodes: {query} (top_k:{query_param.top_k}, cosine:{entities_vdb.cosine_better_than_threshold})"
     )
 
-    results = await entities_vdb.query(
-        query, top_k=query_param.top_k, query_embedding=query_embedding
-    )
+    if doc_scope is None:
+        results = await entities_vdb.query(
+            query, top_k=query_param.top_k, query_embedding=query_embedding
+        )
+    else:
+        results = await query_doc_scope.rank_sub_graph_entities(
+            entities_vdb,
+            doc_scope.sub_graph,
+            query,
+            query_embedding,
+            query_param.top_k,
+        )
 
     if not len(results):
         return [], []
@@ -7641,6 +7714,8 @@ async def _get_node_data(
         node_datas,
         query_param,
         knowledge_graph_inst,
+        doc_scope=doc_scope,
+        text_chunks_db=text_chunks_db,
     )
 
     logger.info(
@@ -7656,6 +7731,8 @@ async def _find_most_related_edges_from_entities(
     node_datas: list[dict],
     query_param: QueryParam,
     knowledge_graph_inst: BaseGraphStorage,
+    doc_scope: query_doc_scope.DocScope | None = None,
+    text_chunks_db: BaseKVStorage | None = None,
 ):
     node_names = [dp["entity_name"] for dp in node_datas]
     limit = _relation_candidate_limit(query_param, knowledge_graph_inst)
@@ -7688,6 +7765,13 @@ async def _find_most_related_edges_from_entities(
                 **edge_props,
             }
             all_edges_data.append(combined)
+
+    if doc_scope is not None:
+        # Before the merge with global relations, so a dropped edge takes no
+        # place there; inside the candidate limit, so it is not replaced.
+        all_edges_data = await query_doc_scope.keep_edges_mentioned_by_the_selection(
+            all_edges_data, text_chunks_db, doc_scope
+        )
 
     # Pair first, so (rank, weight) ties don't follow the storage's order.
     all_edges_data.sort(key=lambda x: x["src_tgt"])
@@ -7940,14 +8024,27 @@ async def _get_edge_data(
     relationships_vdb: BaseVectorStorage,
     query_param: QueryParam,
     query_embedding=None,
+    doc_scope: query_doc_scope.DocScope | None = None,
 ):
+    """Global retrieval. With ``doc_scope`` the relations are ranked among
+    the sub-graph's only, and their entities are the endpoints the sub-graph
+    holds."""
     logger.info(
         f"Query edges: {keywords} (top_k:{query_param.top_k}, cosine:{relationships_vdb.cosine_better_than_threshold})"
     )
 
-    results = await relationships_vdb.query(
-        keywords, top_k=query_param.top_k, query_embedding=query_embedding
-    )
+    if doc_scope is None:
+        results = await relationships_vdb.query(
+            keywords, top_k=query_param.top_k, query_embedding=query_embedding
+        )
+    else:
+        results = await query_doc_scope.rank_sub_graph_relations(
+            relationships_vdb,
+            doc_scope.sub_graph,
+            keywords,
+            query_embedding,
+            query_param.top_k,
+        )
 
     if not len(results):
         return [], []
@@ -7984,6 +8081,7 @@ async def _get_edge_data(
         edge_datas,
         query_param,
         knowledge_graph_inst,
+        doc_scope=doc_scope,
     )
 
     logger.info(
@@ -7997,9 +8095,20 @@ async def _find_most_related_entities_from_relationships(
     edge_datas: list[dict],
     query_param: QueryParam,
     knowledge_graph_inst: BaseGraphStorage,
+    doc_scope: query_doc_scope.DocScope | None = None,
 ):
     entity_names = []
-    seen = set()
+    # With doc_scope only the endpoints the sub-graph holds.
+    seen = (
+        set()
+        if doc_scope is None
+        else {
+            name
+            for e in edge_datas
+            for name in (e["src_id"], e["tgt_id"])
+            if name not in doc_scope.sub_graph.entities
+        }
+    )
 
     for e in edge_datas:
         if e["src_id"] not in seen:

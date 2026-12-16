@@ -23,6 +23,12 @@ in [PurgeRecoveryContract.md](../../docs/design/PurgeRecoveryContract.md)).
 
 It never removes a name or a row, so it is safe to rerun.
 
+An applied run that wrote a row moves the workspace's corpus version, a failed
+run included, so `doc_ids` answers cached before the rows existed are not
+served after them. If the tool reports that the version could not be updated,
+clear the query cache (`DELETE /documents/query_cache`) before serving
+queries.
+
 **Tracking only.** The graph `source_id` is never used: it is a capped view of
 the tracking rows and can name chunks a purge already removed. An object
 without a tracking row is in no forward row. The report counts these objects

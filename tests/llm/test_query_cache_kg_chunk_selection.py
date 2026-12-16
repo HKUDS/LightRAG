@@ -95,9 +95,14 @@ async def _run(config, cache, mode="local", doc_ids=None):
         None,
         None,
         _TextChunks(config),
-        QueryParam(mode=mode, enable_rerank=True, ll_keywords=["topic"]),
+        QueryParam(
+            mode=mode, enable_rerank=True, ll_keywords=["topic"], doc_ids=doc_ids
+        ),
         config,
         hashing_kv=cache,
+        # Unused by the stubbed context; doc_ids refuses without them.
+        chunks_vdb=_ChunksVDB(),
+        chunk_kg_refs=object(),
     )
 
 
@@ -277,13 +282,16 @@ async def test_same_retrieval_settings_still_hit_answer_cache(
         pytest.param(["doc-2", "doc-1"], ["doc-1", "doc-2", "doc-2"], 1, id="same-set"),
     ],
 )
-async def test_doc_ids_partition_the_naive_answer_cache(first, second, answers):
+@pytest.mark.parametrize("mode", ["naive", "local"])
+async def test_doc_ids_partition_the_answer_cache(
+    mode, first, second, answers, stub_query_context
+):
     model = _Model()
     config = _config(model)
     cache = _Cache()
 
-    await _run(config, cache, "naive", doc_ids=first)
-    await _run(config, cache, "naive", doc_ids=second)
+    await _run(config, cache, mode, doc_ids=first)
+    await _run(config, cache, mode, doc_ids=second)
 
     assert model.calls == answers
     assert len([key for key in cache.store if ":query:" in key]) == answers

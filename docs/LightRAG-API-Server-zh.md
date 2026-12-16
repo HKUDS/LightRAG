@@ -1328,17 +1328,21 @@ RERANK_BY_DEFAULT=False
 
 ### 按文档限定查询
 
-`/query`、`/query/stream` 和 `/query/data` 接受可选的 `doc_ids` 列表（最多 1000 个 id）。在 `"mode": "naive"` 下，向量检索只读取这些文档的 chunk，并返回所选文档自身最相近的 `chunk_top_k` 个 chunk。
+`/query`、`/query/stream` 和 `/query/data` 接受可选的 `doc_ids` 列表（最多 1000 个 id），适用于除 `bypass` 之外的所有模式。回答中的每个 chunk 和每条引用都来自这些文档。
+
+- 在 `"mode": "naive"` 下，向量检索只读取这些文档的 chunk，并返回所选文档自身最相近的 `chunk_top_k` 个 chunk。
+- 在 `local`、`global`、`hybrid` 或 `mix` 下，查询从所选文档的 chunk 出发，只展示这些 chunk 提到的实体和关系，且每个实体和关系只带所选文档的 chunk 和文件路径。实体和关系的**描述不会被过滤**：每条描述都是对提到该对象的所有文档的汇总。
+- 在 `chunk_kg_refs` 正向索引出现之前建立索引的文档，在运行 [`lightrag-rebuild-chunk-kg-refs`](../lightrag/tools/README_REBUILD_CHUNK_KG_REFS.md) 之前不会在图谱模式中贡献任何实体或关系；查询遇到这类 chunk 时，服务器会记录一条警告。
 
 ```json
 {
   "query": "your question",
-  "mode": "naive",
+  "mode": "mix",
   "doc_ids": ["doc-1f2e...", "doc-9a0b..."]
 }
 ```
 
-以下情况会在任何检索之前以 **400** 拒绝请求：`doc_ids` 为空；模式不是 `naive`（图谱模式暂不支持）；某个 id 不对应任何文档，或对应的文档状态不是 `processed`；或所配置的 chunk 向量存储无法按文档或按该选择过滤（见[存储表](ProgramingWithCore.md#restricting-a-query-to-documents-doc_ids)：在支持 `doc_ids` 之前创建的 MongoDB 索引，在运行 `lightrag-migrate-mongo-doc-filter` 或由 `/documents/clear` 重建之前；或 OpenSearch 索引无法过滤的选择）。`/query/data` 以通常的 `failure` 响应返回原因；`/query` 和 `/query/stream` 在 `detail` 中返回原因，但 `include_progress=true` 的流已经开始，会以一行 `{"error": ...}` 报告原因。
+以下情况会在任何检索之前以 **400** 拒绝请求：`doc_ids` 为空；模式为 `bypass`；某个 id 不对应任何文档，或对应的文档状态不是 `processed`；或所配置的 chunk 向量存储无法按文档或按该选择过滤（见[存储表](ProgramingWithCore.md#restricting-a-query-to-documents-doc_ids)：在支持 `doc_ids` 之前创建的 MongoDB 索引，在运行 `lightrag-migrate-mongo-doc-filter` 或由 `/documents/clear` 重建之前；或 OpenSearch 索引无法过滤的选择）。`/query/data` 以通常的 `failure` 响应返回原因；`/query` 和 `/query/stream` 在 `detail` 中返回原因，但 `include_progress=true` 的流已经开始，会以一行 `{"error": ...}` 报告原因。
 
 `doc_ids` 用于缩小相关范围，不是访问控制。省略它即检索全部文档。各存储的支持情况和细节见 [Restricting a query to documents](ProgramingWithCore.md#restricting-a-query-to-documents-doc_ids)。
 
