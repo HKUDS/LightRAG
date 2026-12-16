@@ -2,8 +2,10 @@
 
 import pytest
 
+from lightrag.parser.markdown import extract as extract_module
 from lightrag.parser.markdown.extract import (
     ResolvedImage,
+    _indented_code_lines,
     _replace_inline_images,
     extract_markdown,
 )
@@ -30,6 +32,13 @@ def _resolved(line: str) -> tuple[list[str], str]:
         "![a `b](example.png)`",
         # An escaped ``]`` never ends the alt text.
         r"![a\](example.png)",
+        # Indented code, which the ``" and"`` line after the blank line ends.
+        "    ![code](code.png)\n\n",
+        "\t![tab](tab.png)\n\n",
+        # Code in a quote: the indent follows the container marker.
+        ">     ![q](q.png)\n\n",
+        # Front matter is skipped, so the parser's line numbers are offset.
+        "---\ntitle: x\n---\n\n    ![fm](fm.png)\n\n",
     ],
 )
 def test_literal_images_are_preserved_without_resolving(literal):
@@ -56,6 +65,10 @@ def test_literal_images_are_preserved_without_resolving(literal):
         r"\`",  # an escaped single backtick opens nothing
         r"`a\`",  # a backslash does not escape a closing run
         "``a`` ",  # a closed span ends before the image
+        # An indented line that CommonMark does not read as code.
+        "Paragraph\n    ",  # a lazy paragraph continuation
+        # Lines the extractor takes as a table, but CommonMark as paragraph text.
+        "para\n    | a | b |\n    |---|---|\n    ",
     ],
 )
 def test_escaped_backslash_or_unclosed_code_does_not_hide_image(prefix):
@@ -104,3 +117,48 @@ def test_skipped_code_spans_are_copied_verbatim():
     calls, out = _resolved(line)
     assert calls == ["x.png"]
     assert out == "`a` ``b ` c`` <img> `![y](y.png)` tail"
+
+
+def test_a_document_without_an_indented_image_is_not_block_parsed(monkeypatch):
+    parsed = []
+
+    class Parser:
+        def parse(self, text):
+            parsed.append(text)
+            raise AssertionError("block parser called")
+
+    monkeypatch.setattr(extract_module, "_BLOCK_PARSER", Parser())
+    calls = []
+
+    class Resolver:
+        def resolve(self, src):
+            calls.append(src)
+            return ResolvedImage(kind="external", url=src)
+
+    # Indented lines and images, but no image after four spaces or a tab.
+    extract_markdown(
+        "Para ![a](a.png)\n\n    code\n\n  ![b](b.png)    ![c](c.png)\n",
+        image_resolver=Resolver(),
+    )
+    assert parsed == []
+    assert calls == ["a.png", "b.png", "c.png"]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # ``str.splitlines`` breaks at U+2028 and form feed, CommonMark does
+        # not: ``x``/``y`` are one line, so the extractor's fourth line is
+        # CommonMark's third, the code line.
+        pytest.param("x\u2028y\n\n    ![c](c.png)\n", {3}, id="separator-before-code"),
+        # One CommonMark line, a paragraph: the indented part is no code
+        # (the reproducer of the old ``"\\n".join(lines)`` parse).
+        pytest.param(
+            "para\u2028\u2028    ![real](real.png)\n",
+            set(),
+            id="separator-in-paragraph",
+        ),
+    ],
+)
+def test_indented_code_lines_follow_commonmark_line_ends(text, expected):
+    assert _indented_code_lines(text, text.splitlines(), 0) == expected

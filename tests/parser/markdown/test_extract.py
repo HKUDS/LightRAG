@@ -476,13 +476,23 @@ def test_indented_fence_example_preserves_later_heading_and_table(indent):
 
 
 def test_pipe_table_with_header():
-    md = "| Name | Age |\n|------|-----|\n| Bob | 30 |\n| Sue | 25 |\n"
-    ex = _extract(md)
+    # CRLF line ends, and an indented image right after the last row: the
+    # block parser reads tables as this extractor does, so the line is
+    # indented code, not a paragraph continuation, and stays literal. Counting
+    # CRLF as two line ends would misplace it.
+    md = (
+        "| Name | Age |\r\n|------|-----|\r\n| Bob | 30 |\r\n| Sue | 25 |\r\n"
+        "    ![t](t.png)\r\n"
+    )
+    resolver = _StubResolver()
+    ex = extract_markdown(md, image_resolver=resolver)
     assert len(ex.tables) == 1
     (table,) = ex.tables.values()
     assert table["kind"] == "pipe"
     assert table["rows"] == [["Bob", "30"], ["Sue", "25"]]
     assert table["header"] == [["Name", "Age"]]
+    assert resolver.calls == []
+    assert "    ![t](t.png)" in ex.blocks[0]["content"]
 
 
 @pytest.mark.parametrize(

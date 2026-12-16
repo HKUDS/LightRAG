@@ -27,9 +27,10 @@ ATX headings, simple pipe tables (with a header row), block-level ``$$`` math,
 inline ``![alt](src)`` images, and HTML ``<table>`` blocks. Escaped pipes
 (``\\|``) inside a table cell are unescaped into cell text. An escaped
 ``\\![`` and an image inside a single-line inline code span stay literal
-text. Reference-style images, nested tables, setext headings and
-list/quote-nested structures are left as verbatim text rather than
-misrecognised. An ATX heading may be indented by up to three spaces, except
+text, and so does an image on a line CommonMark reads as indented code
+(see ``_indented_code_lines``). Reference-style images, nested tables,
+setext headings and list/quote-nested structures are left as verbatim text
+rather than misrecognised. An ATX heading may be indented by up to three spaces, except
 while a list may be open: there an indented ``#`` line stays text. A YAML
 front matter block at the top of the file stays verbatim text in the preface:
 see ``_front_matter_length``.
@@ -38,11 +39,13 @@ see ``_front_matter_length``.
 from __future__ import annotations
 
 import re
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Protocol
+
+from markdown_it import MarkdownIt
 
 from lightrag.parser._html_table import starts_with_html_tag
 from lightrag.parser._markdown import render_heading_line
@@ -818,6 +821,7 @@ def extract_markdown(
     # headings. It stays verbatim at the start of the preface block.
     i = _front_matter_length(lines)
     cur_lines.extend(lines[:i])
+    code_lines = _indented_code_lines(text, lines, i)
     while i < n:
         line = lines[i]
         stripped = line.strip()
@@ -944,11 +948,97 @@ def extract_markdown(
                 continue
 
         # --- plain text line (inline images resolved here) -----------------
-        _emit_inline(line)
+        if i in code_lines:
+            # An image example in indented code stays literal text.
+            cur_lines.append(line)
+        else:
+            _emit_inline(line)
         i += 1
 
     _flush()
     return out
+
+
+# Block structure only: inline parsing is the larger cost and is not needed.
+# Pipe tables are on because this extractor reads them too, so the parser sees
+# the same table blocks around an indented line.
+_BLOCK_PARSER = MarkdownIt("commonmark").enable("table").disable("inline")
+
+
+def _may_hold_indented_code_image(line: str) -> bool:
+    """True when four spaces or a tab precede the line's first ``![``.
+
+    Every line of indented code with an image passes, inside a quote or a
+    list item too (``>     ![x](x.png)``): its indent is four columns past
+    any container marker. ``str.find`` keeps this linear on long lines.
+    """
+    pos = line.find("![")
+    if pos < 0:
+        return False
+    prefix = line[:pos]
+    return "    " in prefix or "\t" in prefix
+
+
+def _indented_code_lines(text: str, lines: list[str], start: int) -> frozenset[int]:
+    """Indexes of ``lines[start:]`` that hold an image inside indented code.
+
+    Whether an indented line is code or the continuation of a paragraph, a
+    list item or a quote depends on the block structure around it, which only
+    a block parser gets right; the extractor's own line rules do not model it.
+    ``lines`` must be ``text.splitlines()``. The parser runs only when some
+    line holds an image after four spaces or a tab, so a document without one
+    is extracted exactly as before, and only those lines are returned. The
+    parse costs time and memory linear in the document, a few times what the
+    extraction itself takes.
+
+    ``str.splitlines`` also breaks at U+2028, form feed and other separators
+    that CommonMark keeps inside a line, so the parser reads the original text
+    and each candidate is mapped to the CommonMark line it starts in. A
+    candidate that starts after such a separator is judged by that whole
+    line; an image after the separator in an indented code line, with no
+    indent of its own, is not a candidate and still resolves.
+    """
+    candidates = [
+        index
+        for index in range(start, len(lines))
+        if _may_hold_indented_code_image(lines[index])
+    ]
+    if not candidates:
+        return frozenset()
+    # Walk the line terminators: only CR, LF and CRLF end a CommonMark line.
+    # The parser reads the text after the front matter, so its line numbers
+    # count from ``start``.
+    cm_lines: list[int] = []
+    pending = iter(candidates)
+    next_candidate = next(pending)
+    source_offset = cm_start = cm_line = position = 0
+    for index in range(candidates[-1] + 1):
+        if index == start:
+            source_offset, cm_start = position, cm_line
+        if index == next_candidate:
+            cm_lines.append(cm_line - cm_start)
+            next_candidate = next(pending, -1)
+        position += len(lines[index])
+        if text.startswith("\r\n", position):
+            position += 2
+            cm_line += 1
+        else:
+            if position < len(text) and text[position] in "\r\n":
+                cm_line += 1
+            position += 1
+    source = text[source_offset:]
+    ranges = [
+        token.map
+        for token in _BLOCK_PARSER.parse(source)
+        if token.type == "code_block" and token.map
+    ]
+    range_starts = [first for first, _ in ranges]
+    code: set[int] = set()
+    for index, line_number in zip(candidates, cm_lines):
+        k = bisect_right(range_starts, line_number) - 1
+        if k >= 0 and line_number < ranges[k][1]:
+            code.add(index)
+    return frozenset(code)
 
 
 # CommonMark indents a fence by at most three columns relative to its container
