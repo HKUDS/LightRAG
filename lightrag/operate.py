@@ -5429,6 +5429,18 @@ def _resolve_response_type(response_type: str | None) -> str:
     return _DEFAULT_RESPONSE_TYPE
 
 
+def _start_retrieval_diagnostics(
+    query_param: QueryParam, diagnostics: dict | None
+) -> dict | None:
+    """Start a trace after search, using the caller's per-request dict if supplied."""
+    if not query_param.include_retrieval_diagnostics:
+        return None
+    if diagnostics is None:
+        diagnostics = {}
+    diagnostics["stages"] = {}
+    return diagnostics
+
+
 async def kg_query(
     query: str,
     knowledge_graph_inst: BaseGraphStorage,
@@ -5441,6 +5453,8 @@ async def kg_query(
     system_prompt: str | None = None,
     chunks_vdb: BaseVectorStorage = None,
     progress_callback: ProgressCallback | None = None,
+    *,
+    diagnostics: dict | None = None,
 ) -> QueryResult | None:
     """
     Execute knowledge graph query and return unified QueryResult object.
@@ -5456,6 +5470,8 @@ async def kg_query(
         hashing_kv: Cache storage
         system_prompt: System prompt
         chunks_vdb: Document chunks vector database
+        diagnostics: Optional fresh dict to retain the trace even on a None
+            result when query_param.include_retrieval_diagnostics is set.
 
     Returns:
         QueryResult | None: Unified query result object containing:
@@ -5545,6 +5561,7 @@ async def kg_query(
         # will actually render below, not the default one.
         system_prompt=system_prompt,
         user_prompt_prefix=global_config.get("user_prompt_prefix", ""),
+        diagnostics=diagnostics,
     )
 
     if context_result is None:
@@ -7321,10 +7338,12 @@ async def _build_context_str(
         token_memo,
     )
     if fitted is None:
+        record_chunk_stage(diagnostics, "final_context", [])
         return budget_failure()
     entities_context, relations_context, retained_chunks, result, reference_list = (
         fitted
     )
+    record_chunk_stage(diagnostics, "final_context", retained_chunks)
     if truncated_chunks and not retained_chunks:
         outcome = (
             "the answer uses graph context only"
@@ -7345,7 +7364,6 @@ async def _build_context_str(
     ):
         return budget_failure()
     truncated_chunks = retained_chunks
-    record_chunk_stage(diagnostics, "final_context", truncated_chunks)
 
     logger.info(
         f"Final context: {len(entities_context)} entities, {len(relations_context)} relations, {len(truncated_chunks)} chunks"
@@ -7407,7 +7425,15 @@ async def _build_context_str(
     return result, final_data
 
 
-# Now let's update the old _build_query_context to use the new architecture
+def _record_kg_retrieval(diagnostics: dict | None, search_result: dict) -> None:
+    """Snapshot vector hits and any graph picks made before retrieval stopped."""
+    if diagnostics is not None:
+        diagnostics["retrieved"] = [
+            {"chunk_id": cid, "source": t["source"], "order": t["order"]}
+            for cid, t in search_result["chunk_tracking"].items()
+        ]
+
+
 async def _build_query_context(
     query: str,
     ll_keywords: str,
@@ -7421,6 +7447,8 @@ async def _build_query_context(
     progress_callback: ProgressCallback | None = None,
     system_prompt: str | None = None,
     user_prompt_prefix: str | None = None,
+    *,
+    diagnostics: dict | None = None,
 ) -> QueryContextResult | None:
     """
     Main query context building function using the new 4-stage architecture:
@@ -7447,12 +7475,14 @@ async def _build_query_context(
         progress_callback=progress_callback,
     )
 
-    if not search_result["final_entities"] and not search_result["final_relations"]:
-        if query_param.mode != "mix":
-            return None
-        else:
-            if not search_result["chunk_tracking"]:
-                return None
+    diagnostics = _start_retrieval_diagnostics(query_param, diagnostics)
+    if (
+        not search_result["final_entities"]
+        and not search_result["final_relations"]
+        and (query_param.mode != "mix" or not search_result["chunk_tracking"])
+    ):
+        _record_kg_retrieval(diagnostics, search_result)
+        return None
 
     # Prompt rendering uses the live query config, while chunk selection must
     # keep the storage snapshot. Override only the prefix for token budgeting.
@@ -7476,6 +7506,7 @@ async def _build_query_context(
     )
 
     if truncation_result.get("token_budget_exceeded"):
+        _record_kg_retrieval(diagnostics, search_result)
         return None
 
     # Stage 3: Merge chunks using filtered entities/relations
@@ -7492,22 +7523,15 @@ async def _build_query_context(
         query_embedding=search_result["query_embedding"],
     )
 
+    # Graph picks update chunk_tracking during the merge.
+    _record_kg_retrieval(diagnostics, search_result)
     if (
         not merged_chunks
         and not truncation_result["entities_context"]
         and not truncation_result["relations_context"]
     ):
+        record_chunk_stage(diagnostics, "merged", [])
         return None
-
-    diagnostics: dict | None = (
-        {"stages": {}} if query_param.include_retrieval_diagnostics else None
-    )
-    if diagnostics is not None:
-        # Retrieved: vector hits plus entity/relation chunk picks, before the merge and rerank.
-        diagnostics["retrieved"] = [
-            {"chunk_id": cid, "source": t["source"], "order": t["order"]}
-            for cid, t in search_result["chunk_tracking"].items()
-        ]
 
     # Stage 4: Build final LLM context with dynamic token processing
     # _build_context_str now always returns tuple[str, dict]
@@ -7527,8 +7551,11 @@ async def _build_query_context(
         diagnostics=diagnostics,
     )
 
-    # A budget failure also returns an empty context, so this covers both.
     if not context:
+        # The prompt can exhaust the budget before process_chunks_unified
+        # gets a chance to record the merge.
+        if diagnostics is not None and "merged" not in diagnostics["stages"]:
+            record_chunk_stage(diagnostics, "merged", merged_chunks)
         return None
 
     # Add processing info to raw_data (preserve existing metadata including
@@ -8261,6 +8288,8 @@ async def naive_query(
     system_prompt: str | None = None,
     text_chunks_db: BaseKVStorage | None = None,
     return_raw_data: Literal[True] = True,
+    *,
+    diagnostics: dict | None = None,
 ) -> dict[str, Any]: ...
 
 
@@ -8274,6 +8303,8 @@ async def naive_query(
     system_prompt: str | None = None,
     text_chunks_db: BaseKVStorage | None = None,
     return_raw_data: Literal[False] = False,
+    *,
+    diagnostics: dict | None = None,
 ) -> str | AsyncIterator[str]: ...
 
 
@@ -8286,6 +8317,8 @@ async def naive_query(
     system_prompt: str | None = None,
     text_chunks_db: BaseKVStorage | None = None,
     progress_callback: ProgressCallback | None = None,
+    *,
+    diagnostics: dict | None = None,
 ) -> QueryResult | None:
     """
     Execute naive query and return unified QueryResult object.
@@ -8297,6 +8330,8 @@ async def naive_query(
         global_config: Global configuration
         hashing_kv: Cache storage
         system_prompt: System prompt
+        diagnostics: Optional fresh dict to retain the trace even on a None
+            result when query_param.include_retrieval_diagnostics is set.
 
     Returns:
         QueryResult | None: Unified query result object containing:
@@ -8336,7 +8371,13 @@ async def naive_query(
         query, chunks_vdb, query_param, None, doc_ids=doc_ids
     )
 
-    if chunks is None or len(chunks) == 0:
+    diagnostics = _start_retrieval_diagnostics(query_param, diagnostics)
+    if diagnostics is not None:
+        diagnostics["retrieved"] = [
+            {"chunk_id": c.get("chunk_id"), "source": "C", "order": i + 1}
+            for i, c in enumerate(chunks or [])
+        ]
+    if not chunks:
         logger.info(
             "[naive_query] No relevant document chunks found; returning no-result."
         )
@@ -8391,14 +8432,6 @@ async def naive_query(
 
     # Process chunks using unified processing with dynamic token limit
     rerank_outcome: dict[str, bool] = {}
-    diagnostics: dict | None = (
-        {"stages": {}} if query_param.include_retrieval_diagnostics else None
-    )
-    if diagnostics is not None:
-        diagnostics["retrieved"] = [
-            {"chunk_id": c.get("chunk_id"), "source": "C", "order": i + 1}
-            for i, c in enumerate(chunks)
-        ]
     processed_chunks = await process_chunks_unified(
         query=query,
         unique_chunks=chunks,
@@ -8439,6 +8472,7 @@ async def naive_query(
         render_sys_prompt,
     )
     if fitted is None:
+        record_chunk_stage(diagnostics, "final_context", [])
         logger.warning(
             f"Token budget left no room for any of {len(processed_chunks)} "
             f"retrieved chunks once the context was rendered into the prompt "

@@ -6953,6 +6953,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             doc_ids=list(doc_ids) if doc_ids is not None else None,
         )
 
+        # Both retrieval paths return None when all evidence is lost. Keep
+        # the trace here so that it survives that exit without changing the
+        # no-result contract for callers that generate an answer.
+        diagnostics = {} if data_param.include_retrieval_diagnostics else None
         query_result = None
 
         if data_param.mode in ["local", "global", "hybrid", "mix"]:
@@ -6967,6 +6971,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 global_config,
                 hashing_kv=self.llm_response_cache,
                 system_prompt=None,
+                diagnostics=diagnostics,
                 chunks_vdb=self.chunks_vdb,
             )
         elif data_param.mode == "naive":
@@ -6978,6 +6983,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 global_config,
                 hashing_kv=self.llm_response_cache,
                 system_prompt=None,
+                diagnostics=diagnostics,
                 text_chunks_db=self.text_chunks,
             )
         elif data_param.mode == "bypass":
@@ -7010,6 +7016,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     "mode": data_param.mode,
                 },
             }
+            # Still empty if we stopped before search (e.g. no keywords).
+            if diagnostics:
+                final_data["metadata"]["retrieval_diagnostics"] = diagnostics
             logger.info("[aquery_data] Query returned no results.")
         else:
             # Extract raw_data from QueryResult

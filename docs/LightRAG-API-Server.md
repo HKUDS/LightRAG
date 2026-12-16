@@ -1357,7 +1357,9 @@ The `include_chunk_content` parameter (default: `false`) controls whether the ac
 
 **Notes**:
 - `retrieved` holds the chunks found by vector search (`C`), entity lookup (`E`) or relation lookup (`R`), with their source tag and order, before merging. Chunks are keyed by ID, so a chunk found by more than one source keeps the `source` and `order` of the last one written (`C`, then `E`, then `R`).
-- A stage that is missing from `stages` was not reached. An empty list means the stage ran and kept nothing. A query that returns no result at all (for example when no chunk survives the token budget) returns the usual `failure` response without `retrieval_diagnostics`.
+- A missing stage was skipped. An empty list means the stage ran and kept nothing.
+- If retrieval ran but no evidence survived, the usual `failure` response includes `metadata.retrieval_diagnostics`. An empty search has `retrieved: []` and `stages: {}`. If the reranker returned IDs in `after_rerank_top_n` but `after_rerank` is empty, the score filter removed all of them. If `after_token_truncation` still has IDs but `final_context` is empty, the rendered prompt could not fit any chunks.
+- A query that stops before search, for example because no keywords could be extracted, has no `retrieval_diagnostics`.
 - `after_rerank_top_n` is recorded only when a reranker ran and its order was used. The reranker is called with `top_n=chunk_top_k`, so the `chunk_top_k` cut happens inside it. `after_rerank` is the list after the `min_rerank_score` filter, or the merged list when no reranker ran.
 - With a reranker: a chunk in `merged` but not in `after_rerank_top_n` was cut by `chunk_top_k`; a chunk in `after_rerank_top_n` but not in `after_rerank` was removed by `min_rerank_score`.
 - Without a reranker: a chunk in `after_rerank` but not in `after_top_k` was cut by `chunk_top_k`.

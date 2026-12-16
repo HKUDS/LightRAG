@@ -209,8 +209,9 @@ class QueryParam:
     When True, ``raw_data["metadata"]["retrieval_diagnostics"]`` lists chunk IDs
     after retrieval, merge, rerank, ``chunk_top_k`` and token truncation, and in
     the final context. The IDs come from the query being answered, with no extra
-    retrieval or LLM call. Only ``/query/data`` returns them. Default False:
-    nothing is recorded and behaviour is unchanged.
+    retrieval or LLM call. Of the HTTP endpoints, only ``/query/data`` returns
+    them. If retrieval runs but leaves no evidence, ``aquery_data`` includes
+    the stages reached in the failure metadata. Default False.
     """
 
     # Declared last for the same reason as ``disable_user_prompt_prefix``.
