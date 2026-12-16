@@ -333,9 +333,7 @@ class BindingOptions:
                 env_type = resolved_type if resolved_type in (int, float) else str
                 env_value = get_env_value(f"{arg_item['env_name']}", _UNSET, env_type)
                 if env_value is _UNSET or (
-                    resolved_type is str
-                    and isinstance(env_value, str)
-                    and not env_value.strip()
+                    resolved_type is str and not env_value.strip()
                 ):
                     env_value = argparse.SUPPRESS
                 group.add_argument(
