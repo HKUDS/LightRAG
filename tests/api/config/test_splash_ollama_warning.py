@@ -146,3 +146,17 @@ def test_accounts_only_warns_and_points_at_the_api_key(monkeypatch):
 
     assert _WARNING_MARKER in output
     assert "set\n    LIGHTRAG_API_KEY" in output
+
+
+def test_ipv6_host_uses_a_bracketed_url(monkeypatch):
+    """`::1` is in the banner's own loopback set, so its access URL must be RFC 3986 valid,
+    while the `::` wildcard bind uses `localhost` like `0.0.0.0`.
+    """
+    output = _splash(monkeypatch, host="::1", api_prefix=None)
+    assert "http://[::1]:9621" in output
+    assert "http://[::1]:9621/docs" in output
+    assert "http://::1:9621" not in output
+
+    wildcard_output = _splash(monkeypatch, host="::", api_prefix=None)
+    assert "http://localhost:9621" in wildcard_output
+    assert "http://[::]:9621" not in wildcard_output

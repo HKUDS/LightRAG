@@ -1014,7 +1014,7 @@ def display_splash_screen(args: argparse.Namespace) -> None:
     # Server Access Information
     protocol = "https" if args.ssl else "http"
     api_docs_enabled = bool(getattr(args, "enable_api_docs", True))
-    if args.host == "0.0.0.0":
+    if args.host in ("0.0.0.0", "::"):
         ASCIIColors.magenta("\n🌐 Server Access Information:")
         ASCIIColors.white("    ├─ WebUI (local): ", end="")
         ASCIIColors.yellow(f"{protocol}://localhost:{args.port}")
@@ -1030,7 +1030,7 @@ def display_splash_screen(args: argparse.Namespace) -> None:
             ASCIIColors.yellow("disabled (ENABLE_API_DOCS=false)")
 
         ASCIIColors.magenta("\n📝 Note:")
-        ASCIIColors.cyan("""    Since the server is running on 0.0.0.0:
+        ASCIIColors.cyan(f"""    Since the server is running on {args.host}:
     - Use 'localhost' or '127.0.0.1' for local access
     - Use your machine's IP address for remote access
     - To find your IP address:
@@ -1038,7 +1038,10 @@ def display_splash_screen(args: argparse.Namespace) -> None:
       • Linux/Mac: Run 'ifconfig' or 'ip addr' in terminal
     """)
     else:
-        base_url = f"{protocol}://{args.host}:{args.port}"
+        display_host = args.host
+        if ":" in display_host and not display_host.startswith("["):
+            display_host = f"[{display_host}]"
+        base_url = f"{protocol}://{display_host}:{args.port}"
         ASCIIColors.magenta("\n🌐 Server Access Information:")
         ASCIIColors.white("    ├─ WebUI (local): ", end="")
         ASCIIColors.yellow(f"{base_url}")
