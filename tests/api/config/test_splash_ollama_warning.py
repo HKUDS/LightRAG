@@ -87,13 +87,19 @@ def _splash(
     return "\n".join(str(arg) for call in colors.mock_calls for arg in call.args)
 
 
-def test_warns_on_a_network_bind(monkeypatch):
+# "::" refuses 127.0.0.1: asyncio opens its IPv6 listener with IPV6_V6ONLY set.
+@pytest.mark.parametrize(
+    "host, loopback_hint", [("0.0.0.0", "127.0.0.1"), ("::", "[::1]")]
+)
+def test_warns_on_a_network_bind(monkeypatch, host, loopback_hint):
     """The original trigger, unchanged. With a key configured, the remedy is to
-    drop the explicit /api entry."""
-    output = _splash(monkeypatch, host="0.0.0.0", api_prefix=None)
+    drop the explicit /api entry. Both wildcard binds point at localhost."""
+    output = _splash(monkeypatch, host=host, api_prefix=None)
 
     assert _WARNING_MARKER in output
     assert "remove /api from WHITELIST_PATHS" in output
+    assert "http://localhost:9621/docs" in output
+    assert f"'localhost' or '{loopback_hint}'" in output
 
 
 def test_warns_behind_a_reverse_proxy_prefix_on_loopback(monkeypatch):
@@ -108,11 +114,17 @@ def test_warns_behind_a_reverse_proxy_prefix_on_loopback(monkeypatch):
     assert "reverse-proxy prefix" in output
 
 
-def test_silent_on_loopback_without_a_prefix(monkeypatch):
-    """Nothing is reachable, so nothing to warn about."""
-    output = _splash(monkeypatch, host="127.0.0.1", api_prefix=None)
+@pytest.mark.parametrize(
+    "host, base_url",
+    [("127.0.0.1", "http://127.0.0.1:9621"), ("::1", "http://[::1]:9621")],
+)
+def test_silent_on_loopback_without_a_prefix(monkeypatch, host, base_url):
+    """Nothing is reachable, so nothing to warn about. An IPv6 literal is
+    bracketed in the access URLs (RFC 3986)."""
+    output = _splash(monkeypatch, host=host, api_prefix=None)
 
     assert _WARNING_MARKER not in output
+    assert f"{base_url}/docs" in output
 
 
 @pytest.mark.parametrize("api_prefix", ["", "/", "   "])
@@ -146,20 +158,3 @@ def test_accounts_only_warns_and_points_at_the_api_key(monkeypatch):
 
     assert _WARNING_MARKER in output
     assert "set\n    LIGHTRAG_API_KEY" in output
-
-
-def test_ipv6_host_uses_a_bracketed_url(monkeypatch):
-    """`::1` is in the banner's own loopback set, so its access URL must be RFC 3986 valid,
-    while the `::` wildcard bind uses `localhost` like `0.0.0.0`.
-    """
-    output = _splash(monkeypatch, host="::1", api_prefix=None)
-    assert "http://[::1]:9621" in output
-    assert "http://[::1]:9621/docs" in output
-    assert "http://::1:9621" not in output
-
-    wildcard_output = _splash(monkeypatch, host="::", api_prefix=None)
-    assert "http://localhost:9621" in wildcard_output
-    assert "http://[::]:9621" not in wildcard_output
-    # The IPv6 listener is V6ONLY, so 127.0.0.1 is refused on a "::" bind.
-    assert "'localhost' or '[::1]'" in wildcard_output
-    assert "'localhost' or '127.0.0.1'" not in wildcard_output
