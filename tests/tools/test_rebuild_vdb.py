@@ -888,7 +888,7 @@ async def test_build_embedding_func_applies_the_server_embedding_settings(monkey
         in_flight += 1
         peak = max(peak, in_flight)
         timeouts.append(embedding_timeout())
-        await asyncio.sleep(0.01)
+        await asyncio.sleep(0)
         in_flight -= 1
         return np.zeros((len(texts), 2))
 
