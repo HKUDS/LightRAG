@@ -563,41 +563,58 @@ def _fallback(inner: str) -> str:
     return f"<mc:Fallback>{inner}</mc:Fallback>"
 
 
+# Each walker carries its own wrapper check and comment guard, so those cases
+# run on both; the branch rule itself lives in the shared helper.
+_PARAGRAPH_AC_CASES = [
+    # In place, in document order, and the Choice alone: "A5fiveB" reads both.
+    (
+        "choice-in-place",
+        _run("A") + _ac(_choice(_run("5")), _fallback(_run("five"))) + _run("B"),
+        "A5B",
+    ),
+    (
+        "nested",
+        _ac(
+            _choice(_ac(_choice(_run("inner")), _fallback(_run("x")))),
+            _fallback(_run("y")),
+        ),
+        "inner",
+    ),
+    # Only the markup-compatibility namespace is a wrapper.
+    (
+        "foreign-namespace",
+        '<x:AlternateContent xmlns:x="http://example.com/x">'
+        f"<x:Choice>{_run('a')}</x:Choice><x:Fallback>{_run('b')}</x:Fallback>"
+        "</x:AlternateContent>",
+        "ab",
+    ),
+    (
+        "comment-child",
+        _ac(
+            "<!-- note -->",
+            _choice("<!-- inner -->" + _run("5")),
+            _fallback(_run("five")),
+        ),
+        "5",
+    ),
+]
+
+
 @pytest.mark.offline
-@pytest.mark.parametrize("walker", [_paragraph_walker, _table_cell_walker])
 @pytest.mark.parametrize(
-    ("para_xml", "expected"),
+    ("walker", "para_xml", "expected"),
     [
-        # In place, in document order, and the Choice alone: "A5fiveB" reads both.
+        pytest.param(walker, para_xml, expected, id=f"{case}-{walker.__name__}")
+        for case, para_xml, expected in _PARAGRAPH_AC_CASES
+        for walker in (_paragraph_walker, _table_cell_walker)
+    ]
+    + [
+        # Choice-first is not "first branch with text": an empty Choice wins.
         pytest.param(
-            _run("A") + _ac(_choice(_run("5")), _fallback(_run("five"))) + _run("B"),
-            "A5B",
-            id="choice-in-place",
-        ),
-        pytest.param(
-            _ac(
-                _choice(_ac(_choice(_run("inner")), _fallback(_run("x")))),
-                _fallback(_run("y")),
-            ),
-            "inner",
-            id="nested",
-        ),
-        # Only the markup-compatibility namespace is a wrapper.
-        pytest.param(
-            '<x:AlternateContent xmlns:x="http://example.com/x">'
-            f"<x:Choice>{_run('a')}</x:Choice><x:Fallback>{_run('b')}</x:Fallback>"
-            "</x:AlternateContent>",
-            "ab",
-            id="foreign-namespace",
-        ),
-        pytest.param(
-            _ac(
-                "<!-- note -->",
-                _choice("<!-- inner -->" + _run("5")),
-                _fallback(_run("five")),
-            ),
-            "5",
-            id="comment-child",
+            _paragraph_walker,
+            _ac(_choice(), _fallback(_run("five"))),
+            "",
+            id="empty-choice-wins",
         ),
     ],
 )
@@ -605,14 +622,6 @@ def test_paragraph_level_alternate_content_reads_one_branch(
     walker, para_xml: str, expected: str
 ) -> None:
     assert walker(_p(para_xml)) == expected
-
-
-@pytest.mark.offline
-def test_paragraph_level_alternate_content_empty_choice_wins() -> None:
-    # Choice-first is not "first branch with text": an empty Choice wins. The
-    # rule lives in the shared helper, so one walker pins it.
-    para = _p(_ac(_choice(), _fallback(_run("five"))))
-    assert _paragraph_walker(para) == ""
 
 
 @pytest.mark.offline
