@@ -10,15 +10,51 @@ Role overrides that do not parse (a bool, int, float or JSON field): the
 override is ignored with a warning naming the variable, so the role keeps the
 base option. Storing the raw string instead would send e.g.
 ``temperature="0.7x"`` to the provider and fail at request time.
+
+String options: a blank value (``KEY=`` in .env/Compose, or whitespace only) is
+"unset", as for the numeric ones, so ``reasoning_effort=""`` never reaches the
+provider. A non-blank value is passed through verbatim, whitespace included.
 """
 
 from argparse import ArgumentParser, Namespace
 
 import pytest
 
-from lightrag.llm.binding_options import OllamaLLMOptions, OpenAILLMOptions
+from lightrag.llm.binding_options import (
+    BindingOptions,
+    OllamaLLMOptions,
+    OpenAILLMOptions,
+    _resolve_optional_type,
+)
 
 pytestmark = pytest.mark.offline
+
+
+def _iter_binding_option_classes(base=BindingOptions):
+    seen = set()
+    stack = list(base.__subclasses__())
+    while stack:
+        cls = stack.pop()
+        if cls in seen:
+            continue
+        seen.add(cls)
+        if getattr(cls, "_binding_name", None):
+            yield cls
+        stack.extend(cls.__subclasses__())
+
+
+# Every ``str`` option of every provider, discovered so a new one is covered.
+_STR_OPTIONS = [
+    pytest.param(cls, item["env_name"], id=item["env_name"])
+    for cls in _iter_binding_option_classes()
+    for item in cls.args_env_name_type_value()
+    if _resolve_optional_type(item["type"]) is str
+]
+_BLANKS = ["", "  ", "\t"]
+
+
+def _field(options_cls, env_name):
+    return env_name[len(options_cls._binding_name) + 1 :].lower()
 
 
 @pytest.mark.parametrize(
@@ -151,3 +187,72 @@ def test_env_option_that_does_not_parse_keeps_binding_default(
     assert bool(warnings) is warns
     # The fallback is named readably, not as argparse's "==SUPPRESS==" sentinel.
     assert not [m for m in warnings if "SUPPRESS" in m]
+
+
+def test_str_options_are_discovered():
+    assert len(_STR_OPTIONS) >= 8
+
+
+@pytest.mark.parametrize("blank", _BLANKS, ids=["empty", "spaces", "tab"])
+@pytest.mark.parametrize(("options_cls", "env_name"), _STR_OPTIONS)
+def test_blank_str_env_option_stays_unset(
+    monkeypatch, lightrag_log_records, options_cls, env_name, blank
+):
+    monkeypatch.setenv(env_name, blank)
+    parser = ArgumentParser()
+    options_cls.add_args(parser)
+
+    options = options_cls.options_dict(parser.parse_args([]))
+
+    assert _field(options_cls, env_name) not in options
+    assert not [r for r in lightrag_log_records if env_name in r.getMessage()]
+
+
+@pytest.mark.parametrize("blank", _BLANKS, ids=["empty", "spaces", "tab"])
+@pytest.mark.parametrize(("options_cls", "env_name"), _STR_OPTIONS)
+def test_blank_str_role_override_keeps_base(
+    monkeypatch, lightrag_log_records, options_cls, env_name, blank
+):
+    field = _field(options_cls, env_name)
+    monkeypatch.setenv(f"EXTRACT_{env_name}", blank)
+    args = Namespace(**{f"{options_cls._binding_name}_{field}": "high"})
+
+    options = options_cls.options_dict_for_role(args, "extract")
+
+    assert options[field] == "high"
+    assert not [r for r in lightrag_log_records if env_name in r.getMessage()]
+
+
+@pytest.mark.parametrize(("options_cls", "env_name"), _STR_OPTIONS)
+def test_non_blank_str_option_is_passed_verbatim(monkeypatch, options_cls, env_name):
+    field = _field(options_cls, env_name)
+    monkeypatch.setenv(env_name, " high ")
+    monkeypatch.setenv(f"EXTRACT_{env_name}", " high ")
+    parser = ArgumentParser()
+    options_cls.add_args(parser)
+
+    from_env = options_cls.options_dict(parser.parse_args([]))
+    from_role = options_cls.options_dict_for_role(Namespace(), "extract")
+
+    assert from_env[field] == " high "
+    assert from_role[field] == " high "
+
+
+def test_explicit_blank_cli_str_flag_is_kept(monkeypatch):
+    monkeypatch.delenv("OPENAI_LLM_REASONING_EFFORT", raising=False)
+    parser = ArgumentParser()
+    OpenAILLMOptions.add_args(parser)
+
+    args = parser.parse_args(["--openai-llm-reasoning_effort", ""])
+
+    assert args.openai_llm_reasoning_effort == ""
+
+
+def test_blank_think_env_is_false_not_unset(monkeypatch):
+    monkeypatch.setenv("OLLAMA_LLM_THINK", "")
+    parser = ArgumentParser()
+    OllamaLLMOptions.add_args(parser)
+
+    args = parser.parse_args([])
+
+    assert args.ollama_llm_think is False
