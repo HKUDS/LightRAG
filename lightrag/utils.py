@@ -8382,7 +8382,7 @@ async def _rerank_documents(
             document_texts.append(content)
 
         # Custom rerank functions bypass generic_rerank_api's check, and the
-        # legacy-format slice below would treat a negative top_n as "drop N".
+        # slice below would treat a negative top_n as "drop N".
         if top_n is not None and top_n < 0:
             raise ValueError(f"top_n must be non-negative, got {top_n}")
 
@@ -8465,7 +8465,6 @@ async def _rerank_documents(
                 logger.info(
                     f"Successfully reranked: {len(reranked_docs)} chunks from {len(retrieved_docs)} original chunks"
                 )
-                return reranked_docs, True
             else:
                 # Legacy results carry document text directly, in rank order.
                 reranked_docs = [
@@ -8486,7 +8485,12 @@ async def _rerank_documents(
                         reranked_docs[pos] = {**source, **row}
 
                 logger.info(f"Using legacy rerank format: {len(reranked_docs)} chunks")
-                return (reranked_docs[:top_n] if top_n else reranked_docs), True
+
+            # A custom reranker may return every document despite top_n.
+            # Limit only after deduplication and sorting for indexed results.
+            if top_n is not None and len(reranked_docs) > top_n:
+                reranked_docs = reranked_docs[:top_n]
+            return reranked_docs, True
         else:
             logger.warning("Rerank returned empty results, using original chunks")
             return retrieved_docs, False
@@ -8602,8 +8606,7 @@ async def process_chunks_unified(
         if rerank_outcome is not None:
             rerank_outcome["applied"] = reranked
         if reranked:
-            # The reranker applies top_n=chunk_top_k itself, so its output
-            # already carries that cut; the score filter below comes after.
+            # _rerank_documents enforces top_n before the score filter below.
             record_chunk_stage(diagnostics, "after_rerank_top_n", unique_chunks)
 
     # 2. Filter by minimum rerank score after a successful rerank
