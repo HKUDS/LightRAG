@@ -496,20 +496,18 @@ class OllamaAPI:
                 start_time = time.time_ns()
                 prompt_tokens = await aestimate_tokens(query)
 
-                role_kwargs = (
-                    dict(self.rag.role_llm_kwargs["query"])
-                    if self.rag.role_llm_kwargs["query"] is not None
-                    else dict(self.rag.llm_model_kwargs)
-                )
+                # role_llm_funcs["query"] already binds the role's effective kwargs;
+                # pass only per-request overrides so they cannot shadow them.
+                call_kwargs: dict[str, Any] = {}
                 if request.system:
-                    role_kwargs["system_prompt"] = request.system
+                    call_kwargs["system_prompt"] = request.system
 
                 if request.stream:
                     response = await (self.rag.role_llm_funcs["query"])(
                         query,
                         stream=True,
                         _priority=DEFAULT_QUERY_PRIORITY,
-                        **role_kwargs,
+                        **call_kwargs,
                     )
 
                     close_upstream = (
@@ -668,7 +666,7 @@ class OllamaAPI:
                         query,
                         stream=False,
                         _priority=DEFAULT_QUERY_PRIORITY,
-                        **role_kwargs,
+                        **call_kwargs,
                     )
                     last_chunk_time = time.time_ns()
 
@@ -763,19 +761,17 @@ class OllamaAPI:
                 if request.stream:
                     # Determine if the request is prefix with "/bypass"
                     if mode == SearchMode.bypass:
-                        role_kwargs = (
-                            dict(self.rag.role_llm_kwargs["query"])
-                            if self.rag.role_llm_kwargs["query"] is not None
-                            else dict(self.rag.llm_model_kwargs)
-                        )
+                        # role_llm_funcs["query"] already binds the role's effective kwargs;
+                        # pass only per-request overrides so they cannot shadow them.
+                        call_kwargs: dict[str, Any] = {}
                         if request.system:
-                            role_kwargs["system_prompt"] = request.system
+                            call_kwargs["system_prompt"] = request.system
                         response = await (self.rag.role_llm_funcs["query"])(
                             cleaned_query,
                             stream=True,
                             history_messages=conversation_history,
                             _priority=DEFAULT_QUERY_PRIORITY,
-                            **role_kwargs,
+                            **call_kwargs,
                         )
                     else:
                         cleaned_query = _validate_ollama_rag_query(cleaned_query)
@@ -963,20 +959,18 @@ class OllamaAPI:
                         is_openwebui_metadata_task(cleaned_query)
                         or mode == SearchMode.bypass
                     ):
-                        role_kwargs = (
-                            dict(self.rag.role_llm_kwargs["query"])
-                            if self.rag.role_llm_kwargs["query"] is not None
-                            else dict(self.rag.llm_model_kwargs)
-                        )
+                        # role_llm_funcs["query"] already binds the role's effective kwargs;
+                        # pass only per-request overrides so they cannot shadow them.
+                        call_kwargs: dict[str, Any] = {}
                         if request.system:
-                            role_kwargs["system_prompt"] = request.system
+                            call_kwargs["system_prompt"] = request.system
 
                         response_text = await (self.rag.role_llm_funcs["query"])(
                             cleaned_query,
                             stream=False,
                             history_messages=conversation_history,
                             _priority=DEFAULT_QUERY_PRIORITY,
-                            **role_kwargs,
+                            **call_kwargs,
                         )
                     else:
                         cleaned_query = _validate_ollama_rag_query(cleaned_query)

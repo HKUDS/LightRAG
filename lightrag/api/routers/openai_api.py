@@ -285,19 +285,17 @@ class OpenAIAPI:
                 )
 
                 async def _call_query_llm(stream: bool):
-                    role_kwargs = (
-                        dict(self.rag.role_llm_kwargs["query"])
-                        if self.rag.role_llm_kwargs["query"] is not None
-                        else dict(self.rag.llm_model_kwargs)
-                    )
+                    # role_llm_funcs["query"] already binds the role's effective kwargs;
+                    # pass only per-request overrides so they cannot shadow them.
+                    call_kwargs: dict[str, Any] = {}
                     if user_prompt:
-                        role_kwargs["system_prompt"] = user_prompt
+                        call_kwargs["system_prompt"] = user_prompt
                     return await (self.rag.role_llm_funcs["query"])(
                         cleaned_query,
                         stream=stream,
                         history_messages=conversation_history,
                         _priority=DEFAULT_QUERY_PRIORITY,
-                        **role_kwargs,
+                        **call_kwargs,
                     )
 
                 if request.stream:

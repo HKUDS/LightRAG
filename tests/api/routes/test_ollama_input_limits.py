@@ -50,8 +50,6 @@ class _ExplodingRAG:
             LIGHTRAG_CREATED_AT="now",
             LIGHTRAG_DIGEST="sha",
         )
-        self.role_llm_kwargs = {"query": None}
-        self.llm_model_kwargs = {}
         self.role_llm_funcs = {"query": self._llm}
 
     async def _llm(self, prompt, **kwargs):  # pragma: no cover - overridden
