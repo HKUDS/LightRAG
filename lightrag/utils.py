@@ -6397,29 +6397,41 @@ def remove_think_tags(text: str) -> str:
     return TruncatedResponse(cleaned) if was_truncated else cleaned
 
 
+def _is_unclosed_think(cleaned: str) -> bool:
+    """Return True when ``remove_think_tags`` output is an unclosed think block.
+
+    Case-sensitive, like ``remove_think_tags``. Only a LEADING ``<think>``
+    counts: a ``<think>`` after answer text leaves that answer to salvage.
+    """
+    stripped = cleaned.strip()
+    return stripped.startswith("<think>") and "</think>" not in stripped
+
+
 def _reject_empty_truncated_response(
     cleaned: str, *, raw_len: int, cache_type: str, chunk_id: str | None
 ) -> None:
-    """Fail a truncated response that think-tag removal left with nothing.
+    """Fail a truncated response that think-tag removal left empty or unclosed.
 
     The provider bindings each escalate their own empty + token-limit response,
-    but they cannot see this one: ``<think>reasoning</think>`` with no answer
-    after it is a NON-empty payload, so it passes every binding's check and
-    only becomes visibly empty here. This function is the shared throat that
-    every KG-building LLM call passes through, so the rule lands once for all
-    four providers.
+    but they cannot see this one: ``<think>reasoning</think>`` with no answer,
+    or an unclosed ``<think>reasoning`` cut off mid-trace, is a NON-empty
+    payload, so it passes every binding's check and only shows here. This
+    function is the shared throat that every KG-building LLM call passes
+    through, so the rule lands once for all four providers.
 
     Parse-stage callers (``cache_type="smartheading"``) already treat an empty
     answer as an error — ``_parse_llm_json`` raises ``TitleBlockLLMError`` on
     it — so this only replaces "answer carries no JSON object" with the actual
     cause and its remedy.
     """
-    if not is_truncated_response(cleaned) or cleaned.strip():
+    if not is_truncated_response(cleaned):
+        return
+    if cleaned.strip() and not _is_unclosed_think(cleaned):
         return
     diagnostics = format_response_diagnostics(
         chunk_id=chunk_id,
-        # Everything the model produced was reasoning, by construction: the
-        # payload was non-empty before think-tag removal and empty after.
+        # Everything the model produced was reasoning, by construction: what
+        # think-tag removal left is empty or an unclosed <think> block.
         reasoning_content_len=raw_len,
     )
     hint = empty_length_truncated_hint(
@@ -6446,8 +6458,7 @@ def is_reasoning_only_answer(response: Any) -> bool:
     if not isinstance(response, str) or not response.strip():
         return False
     cleaned = remove_think_tags(response)
-    unclosed_think = cleaned.startswith("<think>") and "</think>" not in cleaned
-    return not cleaned or unclosed_think
+    return not cleaned or _is_unclosed_think(cleaned)
 
 
 def reject_reasoning_only_answer(response: Any) -> None:
