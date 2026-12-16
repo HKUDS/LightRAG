@@ -95,31 +95,40 @@ async def test_batches_overlap_up_to_the_cap_and_share_the_loop(
         assert max(Counter(turns_seen).values()) == 2, turns_seen
 
 
+def _score_each_id(store, ids):
+    return scope.score_vdb_ids(store, ids, [1.0, 0.0])
+
+
+def _search_each_id(store, ids):
+    return scope.search_chunk_pool(store, [(i, None) for i in ids], 1, ["A"])
+
+
 @pytest.mark.asyncio
-async def test_a_failed_batch_cancels_the_rest_and_raises_as_is(monkeypatch):
+@pytest.mark.parametrize(
+    "run", [_score_each_id, _search_each_id], ids=["vector-batches", "pool-searches"]
+)
+async def test_a_failed_read_cancels_the_rest_and_raises_as_is(monkeypatch, run):
     monkeypatch.setattr(scope, "VECTOR_FETCH_BATCH", 1)
     cancelled, never = [], asyncio.Event()
 
-    async def get_vectors_by_ids(ids):
-        if ids == ["v0"]:
+    async def read(key):
+        if key == "v0":
             await asyncio.sleep(0)
             raise ValueError("store down")
         try:
             await never.wait()
         except asyncio.CancelledError:
-            cancelled.append(ids[0])
+            cancelled.append(key)
             raise
 
-    # Bounded: if the others were left running, cleanup would wait forever.
+    store = SimpleNamespace(
+        get_vectors_by_ids=lambda ids: read(ids[0]),
+        query=lambda text, *a, **kw: read(text),
+    )
+    # Bounded: if the others were left running, cleanup would wait forever,
+    # and a pool search left running would never record its cancellation.
     with pytest.raises(ValueError, match="store down"):
-        await asyncio.wait_for(
-            scope.score_vdb_ids(
-                SimpleNamespace(get_vectors_by_ids=get_vectors_by_ids),
-                ["v0", "v1", "v2", "v3"],
-                [1.0, 0.0],
-            ),
-            timeout=5,
-        )
+        await asyncio.wait_for(run(store, ["v0", "v1", "v2", "v3"]), timeout=5)
     assert sorted(cancelled) == ["v1", "v2", "v3"]
 
 

@@ -39,6 +39,7 @@ from lightrag.utils import (
     logger,
     make_relation_vdb_ids,
     split_string_by_multi_markers,
+    wait_tasks_with_drain,
 )
 
 # Vectors read per get_vectors_by_ids call, and calls in flight at once.
@@ -186,7 +187,8 @@ async def search_chunk_pool(
     Each list holds the store's top ``top_k`` rows restricted to ``doc_ids``,
     checked with ``rows_in_selection``. A text given twice (the keyword
     fallback sends one list to both stores) is searched once; the caller
-    embeds each distinct text once, so its embedding is the same.
+    embeds each distinct text once, so its embedding is the same. One failed
+    search cancels the others, and its error is raised unchanged.
     """
     distinct: dict[str, list[float] | None] = {}
     for text, embedding in searches:
@@ -199,8 +201,9 @@ async def search_chunk_pool(
         )
         return rows_in_selection(chunks_vdb, rows, doc_ids)
 
-    found = await asyncio.gather(*(_search(t, e) for t, e in distinct.items()))
-    by_text = dict(zip(distinct, found))
+    tasks = [asyncio.ensure_future(_search(t, e)) for t, e in distinct.items()]
+    await wait_tasks_with_drain(tasks, context="doc_ids chunk pool")
+    by_text = {text: task.result() for text, task in zip(distinct, tasks)}
     return [list(by_text[text]) if text else [] for text, _ in searches]
 
 
