@@ -78,7 +78,7 @@ class QueryResult:
 
 
 # CJK text (kana, the ideograph blocks, Hangul syllables) has no word
-# boundaries the ASCII pattern could split on without a dictionary: Chinese and
+# boundaries a word pattern could split on without a dictionary: Chinese and
 # Japanese use no spaces, and Korean attaches particles to its words. A run of
 # it is therefore indexed as overlapping character bigrams, as Lucene's CJK
 # analyzer does.
@@ -96,22 +96,24 @@ _CJK_CHARS = (
     "\uf900-\ufaff"
     "\U00020000-\U0003ffff"
 )
-_TOKEN_PATTERN = re.compile(rf"[a-z0-9]+|[{_CJK_CHARS}]+")
+# Exclude CJK from the word branch so a mixed run like "Поиск图谱" splits.
+_TOKEN_PATTERN = re.compile(rf"(?P<cjk>[{_CJK_CHARS}]+)|[^\W_{_CJK_CHARS}]+")
 
 
 def tokenize(text: str) -> list[str]:
     """Split text into ranking terms.
 
     Text is NFKC-normalized first, so full-width ASCII ("\uff32\uff21\uff27") matches its
-    ASCII form and half-width katakana matches full-width katakana. ASCII words
-    are kept unless they are stopwords or a single character. A run of CJK
+    ASCII form and half-width katakana matches full-width katakana. Alphanumeric words
+    outside CJK are kept unless they are stopwords or a single character. A run of CJK
     characters becomes its overlapping bigrams; a lone CJK character is kept as
     is, since one ideograph is often a whole word.
     """
     tokens: list[str] = []
     normalized = unicodedata.normalize("NFKC", text).lower()
-    for run in _TOKEN_PATTERN.findall(normalized):
-        if run.isascii():
+    for match in _TOKEN_PATTERN.finditer(normalized):
+        run = match.group()
+        if match.lastgroup != "cjk":
             if run not in STOPWORDS and len(run) > 1:
                 tokens.append(run)
         elif len(run) == 1:
