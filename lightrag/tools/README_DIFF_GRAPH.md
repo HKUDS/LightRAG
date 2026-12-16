@@ -160,7 +160,9 @@ Both files must start with the header the exporter writes, with
 `"format": "lightrag-graph"` and `"version": 1`. The diff is refused, with
 the file name and line number, and nothing is written, when:
 
-- a line is not UTF-8 text or not valid JSON (blank lines are skipped);
+- a line is not UTF-8 text or not valid JSON (blank lines are skipped),
+  including the non-standard `NaN` / `Infinity` constants, a lone surrogate
+  escape such as `"\ud800"`, and nesting deeper than Python's recursion limit;
 - a record is not a `node` or an `edge`, or a second header appears;
 - a node id or an edge endpoint is not a string, or `properties` is not an
   object;

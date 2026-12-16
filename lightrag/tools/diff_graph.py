@@ -331,10 +331,17 @@ def _records(path: str) -> Iterator[tuple[int, Any]]:
             if not line.strip():
                 continue
             try:
-                yield lineno, json.loads(line)
-            except ValueError as exc:
-                # JSONDecodeError, or an integer past Python's digit limit.
+                record = json.loads(line)
+                # Every record must also write back as strict UTF-8 JSON, as
+                # the diff writes it: this refuses bare NaN / Infinity, and a
+                # lone surrogate escape (\ud800) SQLite cannot store.
+                json.dumps(record, ensure_ascii=False, allow_nan=False).encode()
+            except (ValueError, RecursionError) as exc:
+                # ValueError covers JSONDecodeError, an integer past Python's
+                # digit limit and UnicodeEncodeError; RecursionError is nesting
+                # deeper than the interpreter's limit.
                 raise DiffError(f"{path}:{lineno}: invalid JSON ({exc})") from None
+            yield lineno, record
 
 
 def _properties(path: str, lineno: int, record: dict) -> dict[str, Any]:
