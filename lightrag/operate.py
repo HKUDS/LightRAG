@@ -87,6 +87,7 @@ from lightrag.base import (
     QueryResult,
     QueryContextResult,
 )
+from lightrag.query_timings import record_cache_hit, timed_stage
 from lightrag.chunk_schema import (
     HEADING_BREADCRUMB_SEP,
     format_heading_context,
@@ -5711,13 +5712,19 @@ async def kg_query(
         serialize_llm_cache_identity(llm_cache_identity),
     )
 
-    cached_result = _drop_reasoning_only_cache_hit(
-        await handle_cache(
-            answer_cache_kv, args_hash, user_query, query_param.mode, cache_type="query"
+    with timed_stage("llm"):
+        cached_result = _drop_reasoning_only_cache_hit(
+            await handle_cache(
+                answer_cache_kv,
+                args_hash,
+                user_query,
+                query_param.mode,
+                cache_type="query",
+            )
         )
-    )
 
     if cached_result is not None:
+        record_cache_hit("answer")
         cached_response, _ = cached_result  # Extract content, ignore timestamp
         logger.info(
             " == LLM cache == Query cache hit, using cached response as query result"
@@ -5726,13 +5733,14 @@ async def kg_query(
     else:
         if progress_callback:
             await progress_callback(QueryProgress.GENERATING_RESPONSE)
-        response = await use_model_func(
-            user_query,
-            system_prompt=sys_prompt,
-            history_messages=query_param.conversation_history,
-            enable_cot=True,
-            stream=query_param.stream,
-        )
+        with timed_stage("llm"):
+            response = await use_model_func(
+                user_query,
+                system_prompt=sys_prompt,
+                history_messages=query_param.conversation_history,
+                enable_cot=True,
+                stream=query_param.stream,
+            )
         # A reasoning trace with no answer is a failed generation, not an
         # answer: never return it as one, never cache it.
         reject_reasoning_only_answer(response)
@@ -5821,9 +5829,10 @@ async def get_keywords_from_query(
         return hl_keywords, ll_keywords
 
     # Extract keywords directly from the current query text.
-    hl_keywords, ll_keywords = await extract_keywords_only(
-        query, query_param, global_config, hashing_kv
-    )
+    with timed_stage("keywords"):
+        hl_keywords, ll_keywords = await extract_keywords_only(
+            query, query_param, global_config, hashing_kv
+        )
     return hl_keywords, ll_keywords
 
 
@@ -6078,6 +6087,7 @@ async def extract_keywords_only(
             cached_response
         )
         if is_valid_payload:
+            record_cache_hit("keywords")
             return hl_keywords, ll_keywords
         else:
             logger.warning(
@@ -7434,18 +7444,19 @@ async def _build_query_context(
         return None
 
     # Stage 1: Pure search
-    search_result = await _perform_kg_search(
-        query,
-        ll_keywords,
-        hl_keywords,
-        knowledge_graph_inst,
-        entities_vdb,
-        relationships_vdb,
-        text_chunks_db,
-        query_param,
-        chunks_vdb,
-        progress_callback=progress_callback,
-    )
+    with timed_stage("kg_search"):
+        search_result = await _perform_kg_search(
+            query,
+            ll_keywords,
+            hl_keywords,
+            knowledge_graph_inst,
+            entities_vdb,
+            relationships_vdb,
+            text_chunks_db,
+            query_param,
+            chunks_vdb,
+            progress_callback=progress_callback,
+        )
 
     if not search_result["final_entities"] and not search_result["final_relations"]:
         if query_param.mode != "mix":
@@ -7466,31 +7477,33 @@ async def _build_query_context(
     token_memo: dict[str, int] = {}
 
     # Stage 2: Apply token truncation for LLM efficiency
-    truncation_result = await _apply_token_truncation(
-        search_result,
-        query_param,
-        budget_config,
-        query=query,
-        system_prompt=system_prompt,
-        token_memo=token_memo,
-    )
+    with timed_stage("token_truncation"):
+        truncation_result = await _apply_token_truncation(
+            search_result,
+            query_param,
+            budget_config,
+            query=query,
+            system_prompt=system_prompt,
+            token_memo=token_memo,
+        )
 
     if truncation_result.get("token_budget_exceeded"):
         return None
 
     # Stage 3: Merge chunks using filtered entities/relations
-    merged_chunks = await _merge_all_chunks(
-        filtered_entities=truncation_result["filtered_entities"],
-        filtered_relations=truncation_result["filtered_relations"],
-        vector_chunks=search_result["vector_chunks"],
-        query=query,
-        knowledge_graph_inst=knowledge_graph_inst,
-        text_chunks_db=text_chunks_db,
-        query_param=query_param,
-        chunks_vdb=chunks_vdb,
-        chunk_tracking=search_result["chunk_tracking"],
-        query_embedding=search_result["query_embedding"],
-    )
+    with timed_stage("chunk_merge"):
+        merged_chunks = await _merge_all_chunks(
+            filtered_entities=truncation_result["filtered_entities"],
+            filtered_relations=truncation_result["filtered_relations"],
+            vector_chunks=search_result["vector_chunks"],
+            query=query,
+            knowledge_graph_inst=knowledge_graph_inst,
+            text_chunks_db=text_chunks_db,
+            query_param=query_param,
+            chunks_vdb=chunks_vdb,
+            chunk_tracking=search_result["chunk_tracking"],
+            query_embedding=search_result["query_embedding"],
+        )
 
     if (
         not merged_chunks
@@ -7511,21 +7524,22 @@ async def _build_query_context(
 
     # Stage 4: Build final LLM context with dynamic token processing
     # _build_context_str now always returns tuple[str, dict]
-    context, raw_data = await _build_context_str(
-        entities_context=truncation_result["entities_context"],
-        relations_context=truncation_result["relations_context"],
-        merged_chunks=merged_chunks,
-        query=query,
-        query_param=query_param,
-        global_config=budget_config,
-        chunk_tracking=search_result["chunk_tracking"],
-        entity_id_to_original=truncation_result["entity_id_to_original"],
-        relation_id_to_original=truncation_result["relation_id_to_original"],
-        progress_callback=progress_callback,
-        system_prompt=system_prompt,
-        token_memo=token_memo,
-        diagnostics=diagnostics,
-    )
+    with timed_stage("context_build"):
+        context, raw_data = await _build_context_str(
+            entities_context=truncation_result["entities_context"],
+            relations_context=truncation_result["relations_context"],
+            merged_chunks=merged_chunks,
+            query=query,
+            query_param=query_param,
+            global_config=budget_config,
+            chunk_tracking=search_result["chunk_tracking"],
+            entity_id_to_original=truncation_result["entity_id_to_original"],
+            relation_id_to_original=truncation_result["relation_id_to_original"],
+            progress_callback=progress_callback,
+            system_prompt=system_prompt,
+            token_memo=token_memo,
+            diagnostics=diagnostics,
+        )
 
     # A budget failure also returns an empty context, so this covers both.
     if not context:
@@ -8332,9 +8346,10 @@ async def naive_query(
     # Storage kwargs can override the top-level threshold.
     cosine_threshold = chunks_vdb.cosine_better_than_threshold
     doc_ids = normalize_query_doc_ids(query_param.doc_ids)
-    chunks = await _get_vector_context(
-        query, chunks_vdb, query_param, None, doc_ids=doc_ids
-    )
+    with timed_stage("vector_search"):
+        chunks = await _get_vector_context(
+            query, chunks_vdb, query_param, None, doc_ids=doc_ids
+        )
 
     if chunks is None or len(chunks) == 0:
         logger.info(
@@ -8399,58 +8414,63 @@ async def naive_query(
             {"chunk_id": c.get("chunk_id"), "source": "C", "order": i + 1}
             for i, c in enumerate(chunks)
         ]
-    processed_chunks = await process_chunks_unified(
-        query=query,
-        unique_chunks=chunks,
-        query_param=query_param,
-        global_config=global_config,
-        source_type="vector",
-        chunk_token_limit=available_chunk_tokens,  # Pass dynamic limit
-        progress_callback=progress_callback,
-        rerank_outcome=rerank_outcome,
-        diagnostics=diagnostics,
-    )
-    rerank_applied = rerank_outcome.get("applied", False)
-
-    if not processed_chunks:
-        logger.info(
-            "[naive_query] No chunks survived final filtering; returning no-result."
+    with timed_stage("context_build"):
+        processed_chunks = await process_chunks_unified(
+            query=query,
+            unique_chunks=chunks,
+            query_param=query_param,
+            global_config=global_config,
+            source_type="vector",
+            chunk_token_limit=available_chunk_tokens,  # Pass dynamic limit
+            progress_callback=progress_callback,
+            rerank_outcome=rerank_outcome,
+            diagnostics=diagnostics,
         )
-        return None
+        rerank_applied = rerank_outcome.get("applied", False)
 
-    # The chunk limit above reserves a fixed allowance for the reference list
-    # and the context template, and counts the context slot once. Check the
-    # prompt that is actually sent and drop trailing chunks until it fits, so
-    # max_total_tokens bounds naive queries the same way it bounds graph modes.
-    def render_sys_prompt(context: str) -> str:
-        return sys_prompt_template.format(
-            response_type=response_type,
-            user_prompt=effective_user_prompt.slot,
-            content_data=context,
-            context_data=context,
+        if not processed_chunks:
+            logger.info(
+                "[naive_query] No chunks survived final filtering; returning no-result."
+            )
+            return None
+
+        # The chunk limit above reserves a fixed allowance for the reference list
+        # and the context template, and counts the context slot once. Check the
+        # prompt that is actually sent and drop trailing chunks until it fits, so
+        # max_total_tokens bounds naive queries the same way it bounds graph modes.
+        def render_sys_prompt(context: str) -> str:
+            return sys_prompt_template.format(
+                response_type=response_type,
+                user_prompt=effective_user_prompt.slot,
+                content_data=context,
+                context_data=context,
+            )
+
+        fitted = await run_in_tokenizer_executor(
+            _fit_naive_chunks_to_total_budget,
+            processed_chunks,
+            query,
+            max_total_tokens,
+            tokenizer,
+            render_sys_prompt,
         )
-
-    fitted = await run_in_tokenizer_executor(
-        _fit_naive_chunks_to_total_budget,
-        processed_chunks,
-        query,
-        max_total_tokens,
-        tokenizer,
-        render_sys_prompt,
-    )
-    if fitted is None:
-        logger.warning(
-            f"Token budget left no room for any of {len(processed_chunks)} "
-            f"retrieved chunks once the context was rendered into the prompt "
-            f"(max_total_tokens: {max_total_tokens}); the query returns no result. "
-            "Raise max_total_tokens."
+        if fitted is None:
+            logger.warning(
+                f"Token budget left no room for any of {len(processed_chunks)} "
+                f"retrieved chunks once the context was rendered into the prompt "
+                f"(max_total_tokens: {max_total_tokens}); the query returns no result. "
+                "Raise max_total_tokens."
+            )
+            return None
+        reference_list, processed_chunks_with_ref_ids, context_content, sys_prompt = (
+            fitted
         )
-        return None
-    reference_list, processed_chunks_with_ref_ids, context_content, sys_prompt = fitted
-    budget_dropped_chunks = len(processed_chunks_with_ref_ids) < len(processed_chunks)
-    record_chunk_stage(diagnostics, "final_context", processed_chunks_with_ref_ids)
+        budget_dropped_chunks = len(processed_chunks_with_ref_ids) < len(
+            processed_chunks
+        )
+        record_chunk_stage(diagnostics, "final_context", processed_chunks_with_ref_ids)
 
-    logger.info(f"Final context: {len(processed_chunks_with_ref_ids)} chunks")
+        logger.info(f"Final context: {len(processed_chunks_with_ref_ids)} chunks")
 
     # Build raw data structure for naive mode using processed chunks with reference IDs
     raw_data = convert_to_user_format(
@@ -8538,25 +8558,32 @@ async def naive_query(
         "\n<llm_identity>\n",
         serialize_llm_cache_identity(llm_cache_identity),
     )
-    cached_result = _drop_reasoning_only_cache_hit(
-        await handle_cache(
-            answer_cache_kv, args_hash, user_query, query_param.mode, cache_type="query"
+    with timed_stage("llm"):
+        cached_result = _drop_reasoning_only_cache_hit(
+            await handle_cache(
+                answer_cache_kv,
+                args_hash,
+                user_query,
+                query_param.mode,
+                cache_type="query",
+            )
         )
-    )
     if cached_result is not None:
+        record_cache_hit("answer")
         cached_response, _ = cached_result  # Extract content, ignore timestamp
         logger.info(
             " == LLM cache == Query cache hit, using cached response as query result"
         )
         response = cached_response
     else:
-        response = await use_model_func(
-            user_query,
-            system_prompt=sys_prompt,
-            history_messages=query_param.conversation_history,
-            enable_cot=True,
-            stream=query_param.stream,
-        )
+        with timed_stage("llm"):
+            response = await use_model_func(
+                user_query,
+                system_prompt=sys_prompt,
+                history_messages=query_param.conversation_history,
+                enable_cot=True,
+                stream=query_param.stream,
+            )
         # A reasoning trace with no answer is a failed generation, not an
         # answer: never return it as one, never cache it.
         reject_reasoning_only_answer(response)

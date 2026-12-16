@@ -229,6 +229,15 @@ class QueryParam:
     retrieved, and workspaces remain the isolation mechanism.
     """
 
+    include_timings: bool = False
+    """Record an exclusive per-stage latency breakdown for this query.
+
+    When True, ``raw_data["metadata"]["timings"]`` holds ``total_ms``,
+    ``stages_ms``, ``unattributed_ms`` and ``cache_hits``. Only stages that ran
+    are present. Default False: nothing is recorded and responses are
+    unchanged.
+    """
+
 
 @dataclass
 class StorageNameSpace(ABC):

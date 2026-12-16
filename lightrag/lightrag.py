@@ -19,7 +19,7 @@ except Exception:  # pragma: no cover - optional dependency
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import InitVar, asdict, dataclass, field, replace
 from datetime import datetime, timezone
-from functools import partial
+from functools import partial, wraps
 from typing import (
     Any,
     AsyncIterator,
@@ -232,6 +232,7 @@ from lightrag.exceptions import (
     RecoveryAnchorMissingError,
     flush_may_have_lost_reference,
 )
+from lightrag.query_timings import capture_query_timings, timed_stage
 from lightrag.utils import (
     Tokenizer,
     cancellation_was_deferred,
@@ -871,6 +872,23 @@ def _merge_custom_kg_file_paths(
         else:
             paths = paths[:max_file_paths] + [f"...{placeholder}...(KEEP Old)"]
     return GRAPH_FIELD_SEP.join(paths)
+
+
+def _capture_query_timings(fn):
+    """Attach ``metadata.timings`` to a query result when the flag is on."""
+
+    @wraps(fn)
+    async def wrapper(self, query, param=QueryParam(), *args, **kwargs):
+        enabled = bool(getattr(param, "include_timings", False))
+        with capture_query_timings(enabled) as recorder:
+            result = await fn(self, query, param, *args, **kwargs)
+            if recorder is not None and isinstance(result, dict):
+                metadata = result.setdefault("metadata", {})
+                if isinstance(metadata, dict):
+                    metadata["timings"] = recorder.snapshot()
+            return result
+
+    return wrapper
 
 
 @final
@@ -6806,6 +6824,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             owning_loop=self._owning_loop,
         )
 
+    @_capture_query_timings
     async def aquery_data(
         self,
         query: str,
@@ -6951,6 +6970,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             enable_rerank=param.enable_rerank,
             include_retrieval_diagnostics=param.include_retrieval_diagnostics,
             doc_ids=list(doc_ids) if doc_ids is not None else None,
+            include_timings=getattr(param, "include_timings", False),
         )
 
         query_result = None
@@ -7030,6 +7050,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         await self._query_done()
         return final_data
 
+    @_capture_query_timings
     async def aquery_llm(
         self,
         query: str,
@@ -7117,13 +7138,14 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             )
 
             param.stream = True if param.stream is None else param.stream
-            response = await use_llm_func(
-                query,
-                system_prompt=system_prompt,
-                history_messages=param.conversation_history,
-                enable_cot=True,
-                stream=param.stream,
-            )
+            with timed_stage("llm"):
+                response = await use_llm_func(
+                    query,
+                    system_prompt=system_prompt,
+                    history_messages=param.conversation_history,
+                    enable_cot=True,
+                    stream=param.stream,
+                )
             # A reasoning trace with no answer is a failed generation.
             reject_reasoning_only_answer(response)
             # isinstance, not exact type: a truncated non-streaming

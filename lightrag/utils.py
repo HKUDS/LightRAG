@@ -53,6 +53,7 @@ from lightrag.exceptions import (
     EmptyTruncatedResponseError,
     ReasoningOnlyResponseError,
 )
+from lightrag.query_timings import timed_stage
 from lightrag.constants import (
     DEFAULT_LOG_MAX_BYTES,
     DEFAULT_LOG_BACKUP_COUNT,
@@ -8592,13 +8593,14 @@ async def process_chunks_unified(
         if progress_callback:
             await progress_callback("reranking")
         rerank_top_k = chunk_limit or len(unique_chunks)
-        unique_chunks, reranked = await _rerank_documents(
-            query=query,
-            retrieved_docs=unique_chunks,
-            global_config=global_config,
-            enable_rerank=query_param.enable_rerank,
-            top_n=rerank_top_k,
-        )
+        with timed_stage("rerank"):
+            unique_chunks, reranked = await _rerank_documents(
+                query=query,
+                retrieved_docs=unique_chunks,
+                global_config=global_config,
+                enable_rerank=query_param.enable_rerank,
+                top_n=rerank_top_k,
+            )
         if rerank_outcome is not None:
             rerank_outcome["applied"] = reranked
         if reranked:
