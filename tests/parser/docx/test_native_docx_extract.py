@@ -547,6 +547,71 @@ def test_alternate_content_yields_placeholders_for_images_only(
     assert walker(_p(f"<w:r>{run_xml}</w:r>")) == expected
 
 
+def _run(text: str) -> str:
+    return f"<w:r><w:t>{text}</w:t></w:r>"
+
+
+def _ac(*branches: str) -> str:
+    return f"<mc:AlternateContent {_AC_NS}>{''.join(branches)}</mc:AlternateContent>"
+
+
+def _choice(inner: str = "") -> str:
+    return f'<mc:Choice Requires="wps">{inner}</mc:Choice>'
+
+
+def _fallback(inner: str) -> str:
+    return f"<mc:Fallback>{inner}</mc:Fallback>"
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize("walker", [_paragraph_walker, _table_cell_walker])
+@pytest.mark.parametrize(
+    ("para_xml", "expected"),
+    [
+        # In place, in document order, and the Choice alone: "A5fiveB" reads both.
+        pytest.param(
+            _run("A") + _ac(_choice(_run("5")), _fallback(_run("five"))) + _run("B"),
+            "A5B",
+            id="choice-in-place",
+        ),
+        pytest.param(_ac(_fallback(_run("five"))), "five", id="fallback-only"),
+        # Choice-first is not "first branch with text": an empty Choice wins.
+        pytest.param(
+            _ac(_choice(), _fallback(_run("five"))), "", id="empty-choice-wins"
+        ),
+        pytest.param(
+            _ac(
+                _choice(_ac(_choice(_run("inner")), _fallback(_run("x")))),
+                _fallback(_run("y")),
+            ),
+            "inner",
+            id="nested",
+        ),
+        # Only the markup-compatibility namespace is a wrapper.
+        pytest.param(
+            '<x:AlternateContent xmlns:x="http://example.com/x">'
+            f"<x:Choice>{_run('a')}</x:Choice><x:Fallback>{_run('b')}</x:Fallback>"
+            "</x:AlternateContent>",
+            "ab",
+            id="foreign-namespace",
+        ),
+        pytest.param(
+            _ac(
+                "<!-- note -->",
+                _choice("<!-- inner -->" + _run("5")),
+                _fallback(_run("five")),
+            ),
+            "5",
+            id="comment-child",
+        ),
+    ],
+)
+def test_paragraph_level_alternate_content_reads_one_branch(
+    walker, para_xml: str, expected: str
+) -> None:
+    assert walker(_p(para_xml)) == expected
+
+
 @pytest.mark.offline
 def test_table_cell_drops_comment_markers() -> None:
     para = _p(
