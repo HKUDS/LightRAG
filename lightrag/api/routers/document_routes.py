@@ -4397,7 +4397,7 @@ async def background_delete_documents(
                 {
                     # Job name can not be changed, it's verified in adelete_by_doc_id()
                     "job_name": f"Deleting {total_docs} Documents",
-                    "job_start": datetime.now().isoformat(),
+                    "job_start": datetime.now(timezone.utc).isoformat(),
                     "docs": total_docs,
                     "batchs": total_docs,
                     "cur_batch": 0,
@@ -6291,7 +6291,7 @@ def create_document_routes(
                 pipeline_status.update(
                     {
                         "job_name": "Clearing Documents",
-                        "job_start": datetime.now().isoformat(),
+                        "job_start": datetime.now(timezone.utc).isoformat(),
                         "docs": 0,
                         "batchs": 0,
                         "cur_batch": 0,
