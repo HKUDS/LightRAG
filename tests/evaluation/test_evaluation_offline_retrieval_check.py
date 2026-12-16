@@ -124,6 +124,7 @@ class OfflineRetrievalCheckTests(unittest.TestCase):
         )
         self.assertEqual(tokenize("CAFÉ_Москва"), ["café", "москва"])
         self.assertEqual(tokenize("Поиск图谱RAG"), ["поиск", "图谱", "rag"])
+        self.assertEqual(tokenize("हिन्दी العَرَبِيَّة"), ["हिन्दी", "العَرَبِيَّة"])
 
     def test_cjk_runs_become_overlapping_bigrams(self):
         self.assertEqual(tokenize("图检索"), ["图检", "检索"])

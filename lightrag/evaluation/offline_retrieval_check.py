@@ -96,18 +96,55 @@ _CJK_CHARS = (
     "\uf900-\ufaff"
     "\U00020000-\U0003ffff"
 )
-# Exclude CJK from the word branch so a mixed run like "Поиск图谱" splits.
-_TOKEN_PATTERN = re.compile(rf"(?P<cjk>[{_CJK_CHARS}]+)|[^\W_{_CJK_CHARS}]+")
+_CJK_CHAR = re.compile(f"[{_CJK_CHARS}]")
+
+
+def _combining_mark_ranges() -> str:
+    """Return a character-class body for the combining marks outside CJK.
+
+    `\\w` leaves out marks (Unicode category M), so without them a word in
+    Devanagari, Arabic with vowel signs, or Thai breaks at every mark. Marks
+    exist only in planes 0, 1 and 14.
+    """
+    ranges: list[str] = []
+    start = previous = None
+    for codepoint in (*range(0x20000), *range(0xE0000, 0xE1000)):
+        char = chr(codepoint)
+        is_mark = unicodedata.category(char)[0] == "M" and not _CJK_CHAR.match(char)
+        if is_mark and start is not None and codepoint == previous + 1:
+            previous = codepoint
+            continue
+        if start is not None:
+            ranges.append(f"{re.escape(chr(start))}-{re.escape(chr(previous))}")
+            start = None
+        if is_mark:
+            start = previous = codepoint
+    if start is not None:
+        ranges.append(f"{re.escape(chr(start))}-{re.escape(chr(previous))}")
+    return "".join(ranges)
+
+
+# A word is a run of letters and digits outside CJK, with the combining marks
+# that follow them. CJK is excluded from it so a mixed run like "Поиск图谱"
+# splits, and "_" so snake_case splits as it did with the old ASCII pattern.
+_WORD_START = rf"[^\W_{_CJK_CHARS}]"
+_TOKEN_PATTERN = re.compile(
+    rf"(?P<cjk>[{_CJK_CHARS}]+)"
+    rf"|{_WORD_START}(?:{_WORD_START}|[{_combining_mark_ranges()}])*"
+)
 
 
 def tokenize(text: str) -> list[str]:
     """Split text into ranking terms.
 
     Text is NFKC-normalized first, so full-width ASCII ("\uff32\uff21\uff27") matches its
-    ASCII form and half-width katakana matches full-width katakana. Alphanumeric words
-    outside CJK are kept unless they are stopwords or a single character. A run of CJK
-    characters becomes its overlapping bigrams; a lone CJK character is kept as
-    is, since one ideograph is often a whole word.
+    ASCII form and half-width katakana matches full-width katakana. Words of
+    letters and digits outside CJK, with their combining marks, are kept unless
+    they are stopwords or a single character. A run of CJK characters becomes
+    its overlapping bigrams; a lone CJK character is kept as is, since one
+    ideograph is often a whole word. Other scripts written without spaces
+    (Thai, Lao, Khmer, Myanmar) are not segmented: a run between spaces is one
+    term.
     """
     tokens: list[str] = []
     normalized = unicodedata.normalize("NFKC", text).lower()
