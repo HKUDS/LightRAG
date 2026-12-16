@@ -117,11 +117,14 @@ class OfflineRetrievalCheckTests(unittest.TestCase):
         self.assertEqual(summary["full_recall_queries"], 6)
         self.assertEqual(summary["no_hit_queries"], 0)
 
-    def test_ascii_words_keep_their_stopword_and_length_rules(self):
+    def test_words_keep_their_stopword_and_length_rules(self):
         self.assertEqual(
             tokenize("What is a RAG system in 2026?"),
             ["rag", "system", "2026"],
         )
+        self.assertEqual(tokenize("CAFÉ_Москва"), ["café", "москва"])
+        self.assertEqual(tokenize("Поиск图谱RAG"), ["поиск", "图谱", "rag"])
+        self.assertEqual(tokenize("हिन्दी العَرَبِيَّة"), ["हिन्दी", "العَرَبِيَّة"])
 
     def test_cjk_runs_become_overlapping_bigrams(self):
         self.assertEqual(tokenize("图检索"), ["图检", "检索"])
