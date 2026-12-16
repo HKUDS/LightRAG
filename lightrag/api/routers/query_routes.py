@@ -185,11 +185,13 @@ class QueryRequest(BaseModel):
         default=None,
         max_length=1000,
         description=(
-            "Answer from these documents only (ids as in /documents). Supported "
-            "with mode='naive': every chunk and reference comes from them. "
-            "Refused with 400 for other modes, for an unknown or unprocessed "
-            "id, or when the chunk vector storage cannot filter by document. "
-            "A relevance filter, not access control. Omit to search all."
+            "Answer from these documents only (ids as in /documents). Every "
+            "mode except bypass: every chunk and reference comes from them, "
+            "and the graph modes show only entities and relations their "
+            "chunks name (descriptions are not filtered). Refused with 400 "
+            "for mode='bypass', for an unknown or unprocessed id, or when the "
+            "chunk vector storage cannot filter by document. A relevance "
+            "filter, not access control. Omit to search all."
         ),
     )
 

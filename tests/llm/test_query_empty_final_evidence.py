@@ -66,6 +66,7 @@ def query_setup(monkeypatch):
         chunk_entity_relation_graph=None,
         entities_vdb=None,
         relationships_vdb=None,
+        chunk_kg_refs=None,
         text_chunks=SimpleNamespace(global_config=config),
         chunks_vdb=SimpleNamespace(
             cosine_better_than_threshold=0.0, query=AsyncMock(return_value=[chunk])

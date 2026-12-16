@@ -61,6 +61,7 @@ def _rag(monkeypatch, keyword_reply):
         chunk_entity_relation_graph=None,
         entities_vdb=None,
         relationships_vdb=None,
+        chunk_kg_refs=None,
         text_chunks=None,
         chunks_vdb=None,
         llm_response_cache=None,
