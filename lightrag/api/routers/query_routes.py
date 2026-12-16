@@ -171,6 +171,17 @@ class QueryRequest(BaseModel):
         description="If True, /query/data adds metadata.retrieval_diagnostics: the chunk IDs that survive each retrieval stage of this same query (merged, after_rerank_top_n, after_rerank, after_top_k, after_token_truncation, final_context). A stage missing from the object was not reached; an empty list means it ran and kept nothing. Only /query/data returns it; /query and /query/stream accept the field but never return the diagnostics. Costs no extra retrieval or LLM call.",
     )
 
+    exact_entity_match: Optional[bool] = Field(
+        default=None,
+        description=(
+            "If True, also look up the normalized entity-search keywords by "
+            "exact name in the knowledge graph and put the exact matches before "
+            "the vector results (deduplicated, capped at top_k). /query/data "
+            "reports the names added this way in metadata.exact_entity_matches. "
+            "Defaults to the QUERY_EXACT_ENTITY_MATCH setting (False)."
+        ),
+    )
+
     include_progress: Optional[bool] = Field(
         default=False,
         description="If True, emits retrieval pipeline progress events (e.g. "

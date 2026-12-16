@@ -5545,6 +5545,8 @@ async def kg_query(
         # will actually render below, not the default one.
         system_prompt=system_prompt,
         user_prompt_prefix=global_config.get("user_prompt_prefix", ""),
+        ll_keyword_list=ll_keywords,
+        hl_keyword_list=hl_keywords,
     )
 
     if context_result is None:
@@ -5694,6 +5696,13 @@ async def kg_query(
         # store's context, so it must miss; every other entry keeps hitting,
         # which is why _ANSWER_CACHE_POLICY_VERSION does not need a bump.
         *(("\n<kg_keyword_fallback>\n", keyword_fallback) if keyword_fallback else ()),
+        # Present only when exact entity-name matching changes retrieval, so
+        # entries written with the option off keep hitting.
+        *(
+            ("\n<exact_entity_match>\n", True)
+            if bool(getattr(query_param, "exact_entity_match", False))
+            else ()
+        ),
         # Read from `retrieval_config`, the dict the chunk processing reads.
         *_rerank_cache_key(
             context_result.raw_data.get("metadata", {})
@@ -6373,6 +6382,32 @@ def _resolve_kg_search_queries(
     return entity_query, relation_query
 
 
+def _split_joined_keyword_query(raw_keywords: str) -> list[str]:
+    """Split a joined keyword string for callers that have no original list."""
+    return [part.strip() for part in raw_keywords.split(",") if part.strip()]
+
+
+def _resolve_exact_entity_keywords(
+    mode: str,
+    ll_keywords: str,
+    hl_keywords: str,
+    ll_keyword_list: list[str] | None,
+    hl_keyword_list: list[str] | None,
+) -> list[str]:
+    """Original keyword list the entity search should normalize and look up."""
+    if mode not in ("local", "hybrid", "mix"):
+        return []
+    if _kg_keyword_fallback(mode, ll_keywords, hl_keywords) == (
+        "entities_by_high_level_keywords"
+    ):
+        source_list, raw_keywords = hl_keyword_list, hl_keywords
+    else:
+        source_list, raw_keywords = ll_keyword_list, ll_keywords
+    if source_list:
+        return [str(keyword).strip() for keyword in source_list if str(keyword).strip()]
+    return _split_joined_keyword_query(raw_keywords)
+
+
 async def _perform_kg_search(
     query: str,
     ll_keywords: str,
@@ -6384,6 +6419,8 @@ async def _perform_kg_search(
     query_param: QueryParam,
     chunks_vdb: BaseVectorStorage = None,
     progress_callback: ProgressCallback | None = None,
+    ll_keyword_list: list[str] | None = None,
+    hl_keyword_list: list[str] | None = None,
 ) -> dict[str, Any]:
     """
     Pure search logic that retrieves raw entities, relations, and vector chunks.
@@ -6457,16 +6494,37 @@ async def _perform_kg_search(
             await progress_callback(QueryProgress.RETRIEVING_CHUNKS)
 
     local_task = global_task = vector_task = None
+    exact_entity_match = bool(getattr(query_param, "exact_entity_match", False))
+    exact_entity_matches: list[str] = []
     if entity_query:
-        local_task = asyncio.create_task(
-            _get_node_data(
-                entity_query,
-                knowledge_graph_inst,
-                entities_vdb,
-                query_param,
-                query_embedding=ll_embedding,
+        if exact_entity_match:
+            local_task = asyncio.create_task(
+                _get_node_data(
+                    entity_query,
+                    knowledge_graph_inst,
+                    entities_vdb,
+                    query_param,
+                    query_embedding=ll_embedding,
+                    query_keywords=_resolve_exact_entity_keywords(
+                        mode,
+                        ll_keywords,
+                        hl_keywords,
+                        ll_keyword_list,
+                        hl_keyword_list,
+                    ),
+                    exact_matches_out=exact_entity_matches,
+                )
             )
-        )
+        else:
+            local_task = asyncio.create_task(
+                _get_node_data(
+                    entity_query,
+                    knowledge_graph_inst,
+                    entities_vdb,
+                    query_param,
+                    query_embedding=ll_embedding,
+                )
+            )
     if relation_query:
         global_task = asyncio.create_task(
             _get_edge_data(
@@ -6572,6 +6630,7 @@ async def _perform_kg_search(
         "vector_chunks": vector_chunks,
         "chunk_tracking": chunk_tracking,
         "query_embedding": query_embedding,
+        "exact_entity_matches": exact_entity_matches,
     }
 
 
@@ -7421,6 +7480,8 @@ async def _build_query_context(
     progress_callback: ProgressCallback | None = None,
     system_prompt: str | None = None,
     user_prompt_prefix: str | None = None,
+    ll_keyword_list: list[str] | None = None,
+    hl_keyword_list: list[str] | None = None,
 ) -> QueryContextResult | None:
     """
     Main query context building function using the new 4-stage architecture:
@@ -7445,6 +7506,8 @@ async def _build_query_context(
         query_param,
         chunks_vdb,
         progress_callback=progress_callback,
+        ll_keyword_list=ll_keyword_list,
+        hl_keyword_list=hl_keyword_list,
     )
 
     if not search_result["final_entities"] and not search_result["final_relations"]:
@@ -7536,6 +7599,11 @@ async def _build_query_context(
     if "metadata" not in raw_data:
         raw_data["metadata"] = {}
 
+    if bool(getattr(query_param, "exact_entity_match", False)):
+        raw_data["metadata"]["exact_entity_matches"] = list(
+            search_result.get("exact_entity_matches", [])
+        )
+
     if diagnostics is not None:
         raw_data["metadata"]["retrieval_diagnostics"] = diagnostics
 
@@ -7571,44 +7639,160 @@ async def _get_node_data(
     entities_vdb: BaseVectorStorage,
     query_param: QueryParam,
     query_embedding=None,
+    query_keywords: list[str] | None = None,
+    exact_matches_out: list[str] | None = None,
 ):
     logger.info(
         f"Query nodes: {query} (top_k:{query_param.top_k}, cosine:{entities_vdb.cosine_better_than_threshold})"
     )
 
-    results = await entities_vdb.query(
-        query, top_k=query_param.top_k, query_embedding=query_embedding
-    )
+    exact_enabled = bool(getattr(query_param, "exact_entity_match", False))
+    if not exact_enabled:
+        results = await entities_vdb.query(
+            query, top_k=query_param.top_k, query_embedding=query_embedding
+        )
 
-    if not len(results):
-        return [], []
+        if not len(results):
+            return [], []
 
-    # Extract all entity IDs from your results list
-    node_ids = [r["entity_name"] for r in results]
+        # Extract all entity IDs from your results list
+        node_ids = [r["entity_name"] for r in results]
 
-    # Neither read may outlive the local branch if the other fails.
-    nodes = asyncio.create_task(knowledge_graph_inst.get_nodes_batch(node_ids))
-    degrees = asyncio.create_task(knowledge_graph_inst.node_degrees_batch(node_ids))
-    await wait_tasks_with_drain([nodes, degrees], context="local graph reads")
-    nodes_dict, degrees_dict = nodes.result(), degrees.result()
+        # Neither read may outlive the local branch if the other fails.
+        nodes = asyncio.create_task(knowledge_graph_inst.get_nodes_batch(node_ids))
+        degrees = asyncio.create_task(knowledge_graph_inst.node_degrees_batch(node_ids))
+        await wait_tasks_with_drain([nodes, degrees], context="local graph reads")
+        nodes_dict, degrees_dict = nodes.result(), degrees.result()
 
-    # Now, if you need the node data and degree in order:
-    node_datas = [nodes_dict.get(nid) for nid in node_ids]
-    node_degrees = [degrees_dict.get(nid, 0) for nid in node_ids]
+        # Now, if you need the node data and degree in order:
+        node_datas = [nodes_dict.get(nid) for nid in node_ids]
+        node_degrees = [degrees_dict.get(nid, 0) for nid in node_ids]
 
-    if not all([n is not None for n in node_datas]):
-        logger.warning("Some nodes are missing, maybe the storage is damaged")
+        if not all([n is not None for n in node_datas]):
+            logger.warning("Some nodes are missing, maybe the storage is damaged")
 
-    node_datas = [
-        {
-            **n,
-            "entity_name": k["entity_name"],
-            "rank": d,
-            "created_at": k.get("created_at"),
-        }
-        for k, n, d in zip(results, node_datas, node_degrees)
-        if n is not None
-    ]
+        node_datas = [
+            {
+                **n,
+                "entity_name": k["entity_name"],
+                "rank": d,
+                "created_at": k.get("created_at"),
+            }
+            for k, n, d in zip(results, node_datas, node_degrees)
+            if n is not None
+        ]
+    else:
+        keywords = (
+            query_keywords
+            if query_keywords is not None
+            else _split_joined_keyword_query(query)
+        )
+        normalized_names: list[str] = []
+        for keyword in keywords:
+            normalized = normalize_entity_name(keyword)
+            if normalized and normalized not in normalized_names:
+                normalized_names.append(normalized)
+
+        async def _lookup_exact_nodes() -> dict[str, dict]:
+            if not normalized_names:
+                return {}
+            try:
+                return (
+                    await knowledge_graph_inst.get_nodes_batch(normalized_names) or {}
+                )
+            except Exception as e:
+                logger.warning(
+                    "Exact entity-name lookup failed; continuing with vector "
+                    f"search results: {type(e).__name__}: {e}"
+                )
+                return {}
+
+        exact_task = asyncio.create_task(_lookup_exact_nodes())
+        vector_task = asyncio.create_task(
+            entities_vdb.query(
+                query, top_k=query_param.top_k, query_embedding=query_embedding
+            )
+        )
+        await wait_tasks_with_drain(
+            [vector_task, exact_task], context="local entity search"
+        )
+        results = vector_task.result() or []
+        exact_nodes = exact_task.result() or {}
+
+        merged: list[tuple[str, str, dict | None]] = []
+        seen: set[str] = set()
+        for name in normalized_names:
+            node_props = exact_nodes.get(name)
+            if node_props is None or name in seen:
+                continue
+            merged.append(("exact", name, node_props))
+            seen.add(name)
+            if len(merged) >= query_param.top_k:
+                break
+        if len(merged) < query_param.top_k:
+            for row in results:
+                name = row.get("entity_name")
+                if not name or name in seen:
+                    continue
+                merged.append(("vector", name, row))
+                seen.add(name)
+                if len(merged) >= query_param.top_k:
+                    break
+        if not merged:
+            return [], []
+
+        all_names = [name for _, name, _ in merged]
+        vector_names = [name for kind, name, _ in merged if kind == "vector"]
+        degrees_task = asyncio.create_task(
+            knowledge_graph_inst.node_degrees_batch(all_names)
+        )
+        vector_nodes_task = (
+            asyncio.create_task(knowledge_graph_inst.get_nodes_batch(vector_names))
+            if vector_names
+            else None
+        )
+        graph_tasks = [degrees_task]
+        if vector_nodes_task is not None:
+            graph_tasks.append(vector_nodes_task)
+        await wait_tasks_with_drain(graph_tasks, context="local graph reads")
+        degrees_dict = degrees_task.result() or {}
+        vector_nodes = (
+            vector_nodes_task.result() if vector_nodes_task is not None else {}
+        ) or {}
+
+        node_datas = []
+        vector_node_missing = False
+        for kind, name, payload in merged:
+            if kind == "exact":
+                node_props = payload
+                if node_props is None:
+                    continue
+                node_datas.append(
+                    {
+                        **node_props,
+                        "entity_name": name,
+                        "rank": degrees_dict.get(name, 0),
+                        "created_at": node_props.get("created_at"),
+                    }
+                )
+                if exact_matches_out is not None:
+                    exact_matches_out.append(name)
+            else:
+                row = payload
+                node_props = vector_nodes.get(name)
+                if node_props is None:
+                    vector_node_missing = True
+                    continue
+                node_datas.append(
+                    {
+                        **node_props,
+                        "entity_name": row["entity_name"],
+                        "rank": degrees_dict.get(name, 0),
+                        "created_at": row.get("created_at"),
+                    }
+                )
+        if vector_node_missing:
+            logger.warning("Some nodes are missing, maybe the storage is damaged")
 
     use_relations = await _find_most_related_edges_from_entities(
         node_datas,

@@ -229,6 +229,21 @@ class QueryParam:
     retrieved, and workspaces remain the isolation mechanism.
     """
 
+    # Declared last for the same reason as ``disable_user_prompt_prefix``.
+    exact_entity_match: bool = get_env_value(
+        "QUERY_EXACT_ENTITY_MATCH", False, bool
+    )
+    """Additionally look up normalized entity-search keywords by exact name.
+
+    When True, the entity search normalizes each low-level keyword (or the
+    high-level keywords when the empty-low-level fallback applies) with
+    ``normalize_entity_name``, looks the names up in the graph concurrently
+    with the vector search, and puts exact matches first, in keyword order,
+    deduplicated and capped at ``top_k``. Off by default: retrieval behavior
+    and answer-cache keys are unchanged. A failed name lookup logs a warning
+    and keeps the vector results.
+    """
+
 
 @dataclass
 class StorageNameSpace(ABC):

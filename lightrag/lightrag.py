@@ -6951,6 +6951,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             enable_rerank=param.enable_rerank,
             include_retrieval_diagnostics=param.include_retrieval_diagnostics,
             doc_ids=list(doc_ids) if doc_ids is not None else None,
+            exact_entity_match=param.exact_entity_match,
         )
 
         query_result = None
