@@ -65,8 +65,9 @@ default. Consequences worth internalizing:
   values LightRAG ships**. `OLLAMA_LLM_THINK` shows `True` and
   `OPENAI_LLM_REASONING_EFFORT` shows `medium`, yet neither is sent unless you set it.
 - `lightrag-server --llm-binding openai --help` therefore prints no default values.
-- Removing an option means **commenting the line out**, not setting it to an empty
-  value (see §1.4).
+- Removing an option means **commenting the line out**. An empty value (`KEY=`) also
+  leaves a str, int or float option unset, but it means `false` for a bool option and
+  for `OLLAMA_LLM_THINK` (see §1.4).
 
 ### 1.3 Only the selected binding's options are read at base level
 
@@ -86,10 +87,10 @@ option set by design).
 | --- | --- | --- |
 | bool | `true`/`1`/`yes`/`t`/`on` → true; `false`/`0`/`no`/`f`/`off`/empty → false | Case-insensitive. Any other word logs a warning and the option stays unset; on the command line it is an error. |
 | bool-or-level (`OLLAMA_LLM_THINK` only) | `true`/`false`/… or `low`/`medium`/`high` | An unrecognized word is a **startup error**, not a silent `false`. An empty value means `false`, not "unset". |
-| int / float | plain number | At base level a value that does not parse, empty included, is a startup error: `argument --openai-llm-max_tokens: invalid int value: ''`. At role level (`EXTRACT_OPENAI_LLM_TEMPERATURE=0.7x`, or `500.0` for an int) it logs a warning and is ignored; an empty value is ignored without one. |
+| int / float | plain number | A value that does not parse (`OPENAI_LLM_TEMPERATURE=0.7x`, `500.0` for an int, or a non-finite float such as `nan`) logs a warning naming the variable and is ignored: the option stays unset at base level, and a role keeps the base option. An empty value is ignored the same way, without a warning. On the command line a value that does not parse is an error. |
 | list | JSON array, e.g. `'["</s>", "\n\n"]'` | Quote it in `.env` / the shell. |
 | dict | JSON object, e.g. `'{"reasoning": {"enabled": false}}'` | Quote it in `.env` / the shell. |
-| str | verbatim | An empty value **is** a value: `OPENAI_LLM_SERVICE_TIER=` sends `service_tier: ""` to the provider. Comment the line out instead. |
+| str | verbatim | A non-blank value is sent exactly as written, surrounding whitespace included. An empty or whitespace-only value (`OPENAI_LLM_SERVICE_TIER=`) leaves the option unset, and an empty role override (`EXTRACT_OPENAI_LLM_REASONING_EFFORT=`) keeps the base option: it does not clear it (see [Keep a provider option out of one role](#keep-a-provider-option-out-of-one-role)). |
 
 Malformed JSON behaves differently by scope, which matters when debugging:
 
