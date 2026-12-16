@@ -58,15 +58,23 @@ def test_cli_bool_option_ignores_surrounding_whitespace(monkeypatch, raw, expect
 
 
 @pytest.mark.parametrize(
-    ("options_cls", "env_name", "raw", "field_name", "base_value"),
+    ("options_cls", "env_name", "raw", "field_name", "base_value", "warns"),
     [
-        (OllamaLLMOptions, "EXTRACT_OLLAMA_LLM_LOW_VRAM", "ture", "low_vram", True),
+        (
+            OllamaLLMOptions,
+            "EXTRACT_OLLAMA_LLM_LOW_VRAM",
+            "ture",
+            "low_vram",
+            True,
+            True,
+        ),
         (
             OpenAILLMOptions,
             "EXTRACT_OPENAI_LLM_MAX_COMPLETION_TOKENS",
             "500.0",
             "max_completion_tokens",
             321,
+            True,
         ),
         (
             OpenAILLMOptions,
@@ -74,6 +82,7 @@ def test_cli_bool_option_ignores_surrounding_whitespace(monkeypatch, raw, expect
             "0.7x",
             "temperature",
             0.3,
+            True,
         ),
         (
             OpenAILLMOptions,
@@ -81,12 +90,46 @@ def test_cli_bool_option_ignores_surrounding_whitespace(monkeypatch, raw, expect
             "not json",
             "extra_body",
             {"base": True},
+            True,
         ),
-        (OpenAILLMOptions, "EXTRACT_OPENAI_LLM_STOP", '{"a": 1}', "stop", ["END"]),
+        (
+            OpenAILLMOptions,
+            "EXTRACT_OPENAI_LLM_STOP",
+            '{"a": 1}',
+            "stop",
+            ["END"],
+            True,
+        ),
+        # A blank override is "unset", quietly: it keeps the base instead of
+        # sending e.g. reasoning_effort="".
+        (
+            OpenAILLMOptions,
+            "EXTRACT_OPENAI_LLM_REASONING_EFFORT",
+            "",
+            "reasoning_effort",
+            "high",
+            False,
+        ),
+        (
+            OpenAILLMOptions,
+            "EXTRACT_OPENAI_LLM_SERVICE_TIER",
+            "  ",
+            "service_tier",
+            "flex",
+            False,
+        ),
     ],
-    ids=["bool", "int", "float", "json-invalid", "json-wrong-shape"],
+    ids=[
+        "bool",
+        "int",
+        "float",
+        "json-invalid",
+        "json-wrong-shape",
+        "str-empty",
+        "str-whitespace",
+    ],
 )
-def test_role_override_that_does_not_parse_keeps_base_with_warning(
+def test_role_override_that_does_not_parse_keeps_base(
     monkeypatch,
     lightrag_log_records,
     options_cls,
@@ -94,6 +137,7 @@ def test_role_override_that_does_not_parse_keeps_base_with_warning(
     raw,
     field_name,
     base_value,
+    warns,
 ):
     monkeypatch.setenv(env_name, raw)
     args = Namespace(**{f"{options_cls._binding_name}_{field_name}": base_value})
@@ -104,9 +148,9 @@ def test_role_override_that_does_not_parse_keeps_base_with_warning(
     warnings = [
         r.getMessage() for r in lightrag_log_records if env_name in r.getMessage()
     ]
-    assert len(warnings) == 1
+    assert len(warnings) == int(warns)
     # The warning names what applies instead, not the internal sentinel.
-    assert "base option or provider default" in warnings[0]
+    assert all("base option or provider default" in m for m in warnings)
 
 
 def test_cli_bool_option_rejects_typo(monkeypatch, capsys):
@@ -167,17 +211,6 @@ def test_env_option_that_does_not_parse_keeps_binding_default(
     assert bool(warnings) is warns
     # The fallback is named readably, not as argparse's "==SUPPRESS==" sentinel.
     assert not [m for m in warnings if "SUPPRESS" in m]
-
-
-@pytest.mark.parametrize("blank", ["", "  "], ids=["empty", "whitespace"])
-def test_blank_str_role_override_keeps_base(monkeypatch, lightrag_log_records, blank):
-    monkeypatch.setenv("EXTRACT_OPENAI_LLM_REASONING_EFFORT", blank)
-    args = Namespace(openai_llm_reasoning_effort="high", openai_llm_service_tier="flex")
-
-    options = OpenAILLMOptions.options_dict_for_role(args, "extract")
-
-    assert options == {"reasoning_effort": "high", "service_tier": "flex"}
-    assert not [r for r in lightrag_log_records if "REASONING_EFFORT" in r.getMessage()]
 
 
 def test_non_blank_str_option_is_passed_verbatim(monkeypatch):
