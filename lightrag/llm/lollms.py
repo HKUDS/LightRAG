@@ -96,6 +96,8 @@ async def lollms_model_if_cache(
 ) -> Union[str, AsyncIterator[str]]:
     """Client implementation for lollms generation.
 
+    The server ``base_url`` may include a path prefix with or without a trailing slash.
+
     Structured output note:
     - This adapter does not support OpenAI-style ``response_format`` JSON mode.
     - If callers pass ``response_format``, it is stripped before the request.
@@ -207,13 +209,12 @@ async def lollms_model_if_cache(
     if timeout is not None:
         session_kwargs["timeout"] = aiohttp.ClientTimeout(total=timeout)
 
+    generate_url = f"{str(base_url).rstrip('/')}/lollms_generate"
     if stream:
 
         async def inner():
             async with aiohttp.ClientSession(**session_kwargs) as session:
-                async with session.post(
-                    f"{base_url}/lollms_generate", json=request_data
-                ) as response:
+                async with session.post(generate_url, json=request_data) as response:
                     # A failure arrives as one small JSON body before any
                     # chunk; check it before yielding anything.
                     if getattr(response, "content_type", None) == "application/json":
@@ -233,9 +234,7 @@ async def lollms_model_if_cache(
         return inner()
 
     async with aiohttp.ClientSession(**session_kwargs) as session:
-        async with session.post(
-            f"{base_url}/lollms_generate", json=request_data
-        ) as response:
+        async with session.post(generate_url, json=request_data) as response:
             return await _read_completion(response)
 
 
@@ -281,7 +280,7 @@ async def lollms_embed(
     Args:
         texts: List of strings to embed
         embed_model: Model name (not used directly as lollms uses configured vectorizer)
-        base_url: URL of the lollms server
+        base_url: URL of the lollms server, with or without a trailing slash
         **kwargs: Additional arguments passed to the request. A ``timeout``
             (seconds) here is the session's total timeout; without one,
             LightRAG's ``default_embedding_timeout`` applies inside a LightRAG
@@ -304,15 +303,13 @@ async def lollms_embed(
     timeout = embedding_timeout(kwargs.pop("timeout", None))
     if timeout is not None:
         session_kwargs["timeout"] = aiohttp.ClientTimeout(total=timeout)
+    embed_url = f"{str(base_url).rstrip('/')}/lollms_embed"
     async with aiohttp.ClientSession(**session_kwargs) as session:
         embeddings = []
         for text in texts:
             request_data = {"text": text}
 
-            async with session.post(
-                f"{base_url}/lollms_embed",
-                json=request_data,
-            ) as response:
+            async with session.post(embed_url, json=request_data) as response:
                 result = await response.json()
                 embeddings.append(result["vector"])
 
