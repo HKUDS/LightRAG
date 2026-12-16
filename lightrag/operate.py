@@ -5630,7 +5630,8 @@ async def kg_query(
     # rebuilds `global_config` on every call, so the two diverge as soon as the
     # attribute is mutated on a live LightRAG. The code that actually consumes
     # these settings (`_find_most_related_text_unit_from_entities` /
-    # `..._from_relationships`) reads the snapshot, so keying on the same dict
+    # `..._from_relationships`, and `_merge_all_chunks` for the content
+    # headings) reads the snapshot, so keying on the same dict
     # the consumer reads is what keeps the key and the retrieved context in
     # sync. Do NOT "unify" this with the `global_config` reads above.
     retrieval_config = (
@@ -5642,6 +5643,7 @@ async def kg_query(
     kg_chunk_pick_method = retrieval_config.get(
         "kg_chunk_pick_method", DEFAULT_KG_CHUNK_PICK_METHOD
     )
+    enable_content_headings = retrieval_config.get("enable_content_headings", False)
     keyword_fallback = _kg_keyword_fallback(
         query_param.mode, ll_keywords_str, hl_keywords_str
     )
@@ -5684,9 +5686,9 @@ async def kg_query(
         # split the cache between two requests that build identical prompts.
         effective_user_prompt.text,
         query_param.enable_rerank,
-        global_config.get("enable_content_headings", False),
-        # Unconditional, and read from `retrieval_config` -- see the comment on
-        # its assignment above for why the source differs from the line above.
+        enable_content_headings,
+        # Unconditional, and read from `retrieval_config` like the line above --
+        # see the comment on its assignment for why.
         "\n<kg_chunk_selection>\n",
         related_chunk_number,
         kg_chunk_pick_method,
@@ -5773,9 +5775,7 @@ async def kg_query(
                 "ll_keywords": ll_keywords_str,
                 "user_prompt": query_param.user_prompt or "",
                 "enable_rerank": query_param.enable_rerank,
-                "enable_content_headings": global_config.get(
-                    "enable_content_headings", False
-                ),
+                "enable_content_headings": enable_content_headings,
                 "related_chunk_number": related_chunk_number,
                 "kg_chunk_pick_method": kg_chunk_pick_method,
                 "cosine_better_than_threshold": cosine_thresholds,
