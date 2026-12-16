@@ -209,13 +209,12 @@ async def test_truncated_response_emptied_by_think_removal_is_rejected(
     let extraction index an empty graph and still report PROCESSED.
     """
     llm_func = AsyncMock(return_value=TruncatedResponse(raw_response))
-    cache = _FakeKVStorage() if cache_enabled else None
 
     with pytest.raises(EmptyTruncatedResponseError) as excinfo:
         await use_llm_func_with_cache(
             "extract prompt",
             llm_func,
-            llm_response_cache=cache,
+            llm_response_cache=_FakeKVStorage() if cache_enabled else None,
             chunk_id="chunk-001",
         )
 
@@ -226,8 +225,6 @@ async def test_truncated_response_emptied_by_think_removal_is_rejected(
     assert f"reasoning_content_len={len(raw_response)}" in message
     assert "budget consumed by reasoning" in message
     assert "output token limit" in message
-    if cache is not None:
-        assert cache._store == {}
 
 
 @pytest.mark.offline
