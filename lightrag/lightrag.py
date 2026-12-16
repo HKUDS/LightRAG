@@ -3429,6 +3429,56 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         return track_id
 
+    def estimate_insert(
+        self,
+        input: str | list[str],
+        file_paths: str | list[str] | None = None,
+        *,
+        process_options: str | list[str] = "F",
+        chunk_options: dict | list[dict] | None = None,
+    ) -> dict[str, Any]:
+        """Sync wrapper for :meth:`aestimate_insert`."""
+        return _run_sync(
+            lambda: self.aestimate_insert(
+                input,
+                file_paths,
+                process_options=process_options,
+                chunk_options=chunk_options,
+            ),
+            sync_name="estimate_insert",
+            async_name="aestimate_insert",
+            owning_loop=self._owning_loop,
+        )
+
+    async def aestimate_insert(
+        self,
+        input: str | list[str],
+        file_paths: str | list[str] | None = None,
+        *,
+        process_options: str | list[str] = "F",
+        chunk_options: dict | list[dict] | None = None,
+    ) -> dict[str, Any]:
+        """Dry-run indexing estimate for raw text documents.
+
+        Chunks the inputs and renders the entity-extraction prompts exactly as
+        the ingestion pipeline would, without writing to any storage or calling
+        an LLM or embedding model.  Returns per-document and total token/call
+        estimates, including duplicate detection against existing documents.
+
+        Only the deterministic local chunkers ``fixed_token`` (default) and
+        ``recursive_character`` are supported; other strategies raise
+        ``ValueError`` instead of guessing.
+        """
+        from lightrag.estimate import estimate_documents
+
+        return await estimate_documents(
+            self,
+            input,
+            file_paths,
+            process_options=process_options,
+            chunk_options=chunk_options,
+        )
+
     # TODO: deprecated, use insert instead
     def insert_custom_chunks(
         self,

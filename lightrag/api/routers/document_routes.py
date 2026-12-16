@@ -976,6 +976,104 @@ class InsertTextsRequest(BaseModel):
     )
 
 
+_ESTIMATE_PRICE_ALIASES = {
+    "llm_input_price_per_million": (
+        "input_price_per_million",
+        "llm_input_price_per_million_tokens",
+        "input_price_per_million_tokens",
+        "extraction_input_price_per_million",
+        "extraction_input_price_per_million_tokens",
+        "llm_input_cost_per_million",
+        "input_cost_per_million",
+        "llm_input_cost_per_million_tokens",
+        "input_cost_per_million_tokens",
+        "input_price_per_1m_tokens",
+        "llm_input_price_per_1m_tokens",
+        "input_price_per_1m",
+        "llm_input_price_per_1m",
+        "price_per_million_input_tokens",
+        "llm_price_per_million",
+        "llm_price_per_million_tokens",
+        "extraction_price_per_million",
+        "prompt_price_per_million",
+        "prompt_price_per_million_tokens",
+    ),
+    "llm_cache_read_price_per_million": (
+        "cache_read_price_per_million",
+        "cached_input_price_per_million",
+        "cache_price_per_million",
+        "cached_prompt_price_per_million",
+        "cache_read_price_per_million_tokens",
+        "llm_cached_input_price_per_million",
+        "cached_input_price_per_million_tokens",
+        "cache_input_price_per_million",
+        "cache_read_cost_per_million",
+        "cache_read_cost_per_million_tokens",
+        "cached_input_cost_per_million",
+        "cache_read_price_per_1m_tokens",
+        "cached_input_price_per_1m_tokens",
+    ),
+    "embedding_price_per_million": (
+        "embedding_price_per_million_tokens",
+        "embedding_cost_per_million",
+        "embedding_input_price_per_million",
+        "embedding_cost_per_million_tokens",
+        "embedding_price_per_1m_tokens",
+        "embedding_cost_per_1m_tokens",
+        "price_per_million_embedding_tokens",
+        "embedding_tokens_price_per_million",
+        "embedding_unit_price_per_million",
+    ),
+}
+
+
+class EstimateTextsRequest(InsertTextsRequest):
+    """Request body for ``POST /documents/estimate``.
+
+    Matches ``InsertTextsRequest`` plus optional per-million-token prices for
+    the extraction input and embedding calls.  Prices are in USD.
+    """
+
+    llm_input_price_per_million: Optional[float] = Field(
+        default=None,
+        ge=0,
+        description="Price per million extraction input tokens (USD)",
+    )
+    llm_cache_read_price_per_million: Optional[float] = Field(
+        default=None,
+        ge=0,
+        description=(
+            "Optional price per million cached-prompt tokens (USD); when set, "
+            "the shared system-prompt prefix is priced at this rate"
+        ),
+    )
+    embedding_price_per_million: Optional[float] = Field(
+        default=None,
+        ge=0,
+        description="Price per million embedding tokens (USD)",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_price_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        data = dict(data)
+        for nested_key in ("prices", "pricing", "price_per_million_tokens"):
+            nested = data.get(nested_key)
+            if isinstance(nested, dict):
+                for key, value in nested.items():
+                    data.setdefault(key, value)
+        for canonical, aliases in _ESTIMATE_PRICE_ALIASES.items():
+            if data.get(canonical) is not None:
+                continue
+            for alias in aliases:
+                if data.get(alias) is not None:
+                    data[canonical] = data[alias]
+                    break
+        return data
+
+
 class InsertResponse(BaseModel):
     """Response model for document insertion operations
 
@@ -2953,6 +3051,52 @@ def _validate_effective_semantic_amount(chunk_options: dict, strategy_key: str) 
             f"breakpoint_threshold_type '{kind}'. The type is inherited from "
             f"addon_params/env when not set in the request."
         )
+
+
+def _compute_estimate_cost(
+    total: Dict[str, Any], prices: Dict[str, Optional[float]]
+) -> Optional[Dict[str, Any]]:
+    """Compute an estimated USD cost from token totals and per-million prices."""
+    if not prices:
+        return None
+
+    extraction_input_tokens = int(total.get("extraction_input_tokens", 0) or 0)
+    cacheable_tokens = min(
+        int(total.get("cacheable_prompt_tokens", 0) or 0), extraction_input_tokens
+    )
+    embedding_tokens = int(total.get("embedding_tokens", 0) or 0)
+
+    llm_price = prices.get("llm_input_price_per_million")
+    cache_price = prices.get("llm_cache_read_price_per_million")
+    embedding_price = prices.get("embedding_price_per_million")
+
+    extraction_cost = 0.0
+    if llm_price is not None:
+        if cache_price is not None:
+            extraction_cost = (
+                (extraction_input_tokens - cacheable_tokens) * llm_price
+                + cacheable_tokens * cache_price
+            ) / 1_000_000
+        else:
+            extraction_cost = extraction_input_tokens * llm_price / 1_000_000
+
+    embedding_cost = (
+        embedding_tokens * embedding_price / 1_000_000
+        if embedding_price is not None
+        else 0.0
+    )
+    total_cost = extraction_cost + embedding_cost
+
+    return {
+        "currency": "USD",
+        "extraction_input_cost": extraction_cost,
+        "llm_input_cost": extraction_cost,
+        "input_cost": extraction_cost,
+        "embedding_cost": embedding_cost,
+        "total_cost": total_cost,
+        "total": total_cost,
+        "total_usd": total_cost,
+    }
 
 
 async def pipeline_index_texts(
@@ -6151,6 +6295,117 @@ def create_document_routes(
         finally:
             if not handed_off:
                 await _release_enqueue_slot(rag, enqueue_token)
+
+    @router.post(
+        "/estimate",
+        dependencies=[Depends(combined_auth)],
+    )
+    async def estimate_texts(request: EstimateTextsRequest):
+        """Dry-run indexing cost estimate for a batch of texts.
+
+        Chunks the texts and renders the extraction prompts without writing
+        anything or calling an LLM/embedding model.  Uses the same chunking
+        resolution and validation as ``/documents/texts``.  Only the
+        deterministic local chunkers ``fixed_token`` and
+        ``recursive_character`` are supported; other strategies return 422.
+        """
+        try:
+            _enforce_texts_per_request(len(request.texts))
+            _enforce_document_text_bytes(request.texts, _document_text_limit(rag))
+
+            if not request.file_sources or len(request.file_sources) != len(
+                request.texts
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail="A valid file_source is required for each text",
+                )
+
+            normalized_file_sources = [
+                normalize_file_path(file_source) for file_source in request.file_sources
+            ]
+            if any(
+                file_source == UNKNOWN_FILE_SOURCE
+                for file_source in normalized_file_sources
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail="A valid file_source is required for each text",
+                )
+            if has_repeated_file_source(normalized_file_sources):
+                raise HTTPException(
+                    status_code=400,
+                    detail="file_sources must be unique by filename",
+                )
+
+            try:
+                process_options, chunk_options = _resolve_text_chunking(
+                    request.chunking, rag
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Invalid chunking configuration: {exc}",
+                )
+
+            strategy = parse_process_options(process_options).chunking
+            if strategy not in (
+                PROCESS_OPTION_CHUNK_FIXED,
+                PROCESS_OPTION_CHUNK_RECURSIVE,
+            ):
+                strategy_name = (
+                    request.chunking.strategy if request.chunking is not None else strategy
+                )
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        "Indexing cost estimation only supports the deterministic "
+                        "local chunkers fixed_token and recursive_character; "
+                        f"strategy '{strategy_name}' cannot be estimated without "
+                        "external code or embedding calls."
+                    ),
+                )
+
+            try:
+                result = await rag.aestimate_insert(
+                    request.texts,
+                    file_paths=normalized_file_sources,
+                    process_options=process_options,
+                    chunk_options=chunk_options,
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Invalid chunking configuration: {exc}",
+                )
+
+            prices = {
+                "llm_input_price_per_million": request.llm_input_price_per_million,
+                "llm_cache_read_price_per_million": request.llm_cache_read_price_per_million,
+                "embedding_price_per_million": request.embedding_price_per_million,
+            }
+            provided_prices = {
+                key: value for key, value in prices.items() if value is not None
+            }
+            result["prices"] = provided_prices
+            result["estimated_cost"] = _compute_estimate_cost(
+                result["total"], provided_prices
+            )
+            result["cost_estimate"] = result["estimated_cost"]
+            result["cost"] = result["estimated_cost"]
+            if result["estimated_cost"] is not None:
+                result["total"]["estimated_cost"] = result["estimated_cost"][
+                    "total_cost"
+                ]
+                result["estimated_cost_usd"] = result["estimated_cost"]["total_cost"]
+                result["total_estimated_cost"] = result["estimated_cost"]["total_cost"]
+            return result
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.error(f"Error /documents/estimate: {str(e)}")
+            logger.error(traceback.format_exc())
+            raise internal_server_error(e)
 
     @router.delete(
         "", response_model=ClearDocumentsResponse, dependencies=[Depends(combined_auth)]
