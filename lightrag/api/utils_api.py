@@ -887,6 +887,20 @@ def whitelist_exposes_api_routes(whitelist_paths: str) -> bool:
     return False
 
 
+def format_host_for_url(host: str) -> str:
+    """Return ``host`` ready to be followed by ``:port``.
+
+    An IPv6 literal (``::1``, ``::``) is bracketed as RFC 3986 requires; a
+    hostname, an IPv4 address or an already bracketed literal is returned
+    unchanged. Use it wherever a host and a port are joined into one string:
+    an access URL, or a Gunicorn ``bind`` value, which cannot parse a bare
+    IPv6 literal.
+    """
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]"
+    return host
+
+
 def display_splash_screen(args: argparse.Namespace) -> None:
     """
     Display a colorful splash screen showing LightRAG server configuration
@@ -1050,10 +1064,7 @@ def display_splash_screen(args: argparse.Namespace) -> None:
       • Linux/Mac: Run 'ifconfig' or 'ip addr' in terminal
     """)
     else:
-        display_host = args.host
-        if ":" in display_host and not display_host.startswith("["):
-            display_host = f"[{display_host}]"
-        base_url = f"{protocol}://{display_host}:{args.port}"
+        base_url = f"{protocol}://{format_host_for_url(args.host)}:{args.port}"
         ASCIIColors.magenta("\n🌐 Server Access Information:")
         ASCIIColors.white("    ├─ WebUI (local): ", end="")
         ASCIIColors.yellow(f"{base_url}")
