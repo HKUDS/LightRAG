@@ -9037,9 +9037,17 @@ def fix_tuple_delimiter_corruption(
         record,
     )
 
-    # Fix: <#>, <#|>, <|#> -> <|#|> (missing one or both pipes)
+    # Fix: <#|>, <|#> -> <|#|> (missing one pipe)
     record = re.sub(
-        rf"<\|?{escaped_delimiter_core}\|?>",
+        rf"<\|{escaped_delimiter_core}>|<{escaped_delimiter_core}\|>",
+        tuple_delimiter,
+        record,
+    )
+
+    # Fix: <#> -> <|#|> (missing both pipes; glued only, keep free-text
+    # "a <#> b" such as pgvector's inner-product operator)
+    record = re.sub(
+        rf"(?<=\S)<{escaped_delimiter_core}>(?=\S)",
         tuple_delimiter,
         record,
     )
