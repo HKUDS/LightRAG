@@ -76,6 +76,12 @@ class DefaultRAGStorageConfig:
     DOC_STATUS_STORAGE = "JsonDocStatusStorage"
 
 
+# Bindings that resolve their own endpoint even when ``use_llm_host`` is true:
+# embedding-only providers (``voyageai``, ``jina``) and Azure OpenAI (which has
+# its own endpoint variable).
+_BINDINGS_IGNORING_LLM_HOST = frozenset({"azure_openai", "voyageai", "jina"})
+
+
 def get_default_host(binding_type: str, *, use_llm_host: bool = True) -> str:
     """Resolve a binding's endpoint, optionally applying the base host override."""
     defaults = {
@@ -91,9 +97,9 @@ def get_default_host(binding_type: str, *, use_llm_host: bool = True) -> str:
         "jina": "https://api.jina.ai/v1/embeddings",
     }
     default_host = defaults.get(binding_type, "http://localhost:11434")
-    # voyageai and jina are embedding-only, so LLM_BINDING_HOST never names
-    # their endpoint.
-    if use_llm_host and binding_type not in {"azure_openai", "voyageai", "jina"}:
+    # Azure OpenAI, VoyageAI and Jina resolve their own endpoint, so
+    # LLM_BINDING_HOST never names it.
+    if use_llm_host and binding_type not in _BINDINGS_IGNORING_LLM_HOST:
         return os.getenv("LLM_BINDING_HOST", default_host)
     return default_host
 
@@ -737,9 +743,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args.llm_binding_host = get_env_value(
         "LLM_BINDING_HOST", get_default_host(args.llm_binding)
     )
-    args.embedding_binding_host = get_env_value(
-        "EMBEDDING_BINDING_HOST", get_default_host(args.embedding_binding)
-    )
+    embedding_binding_host = get_env_value("EMBEDDING_BINDING_HOST", None)
+    if embedding_binding_host is None:
+        if args.embedding_binding == args.llm_binding:
+            embedding_binding_host = get_default_host(args.embedding_binding)
+        else:
+            # A cross-provider embedding binding must not inherit the base LLM
+            # gateway: it may be incompatible and would receive this binding's
+            # API key. Mirror the cross-provider role defaults. An explicit
+            # empty EMBEDDING_BINDING_HOST keeps its SDK-default meaning.
+            embedding_binding_host = get_default_host(
+                args.embedding_binding, use_llm_host=False
+            )
+            llm_host = get_env_value("LLM_BINDING_HOST", None)
+            if (
+                args.embedding_binding not in _BINDINGS_IGNORING_LLM_HOST
+                and isinstance(llm_host, str)
+                and llm_host.strip()
+            ):
+                logger.warning(
+                    f"Embedding binding '{args.embedding_binding}' differs from base "
+                    f"LLM binding '{args.llm_binding}' and has no "
+                    f"EMBEDDING_BINDING_HOST; using the "
+                    f"{args.embedding_binding} default host "
+                    f"{embedding_binding_host}, not LLM_BINDING_HOST"
+                )
+    args.embedding_binding_host = embedding_binding_host
     args.llm_binding_api_key = get_env_value("LLM_BINDING_API_KEY", None)
     args.embedding_binding_api_key = get_env_value("EMBEDDING_BINDING_API_KEY", "")
 
