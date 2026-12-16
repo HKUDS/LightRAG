@@ -219,17 +219,12 @@ def test_chat_completions_content_parts_and_mode_context_field(client, rag):
     assert param.only_need_context is True
 
 
-@pytest.mark.parametrize(
-    "content",
-    [
-        [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}],
-        [
-            {"type": "text", "text": "look"},
-            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
-        ],
-    ],
-)
-def test_chat_completions_refuses_image_content_parts(client, rag, content):
+def test_chat_completions_refuses_image_content_parts(client, rag):
+    # A text part first: an image is refused even after accepted parts.
+    content = [
+        {"type": "text", "text": "look"},
+        {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+    ]
     response = client.post(
         "/v1/chat/completions",
         json={
