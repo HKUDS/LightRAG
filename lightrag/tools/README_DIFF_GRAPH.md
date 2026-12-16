@@ -1,7 +1,8 @@
 # Comparing Graph Exports
 
 `lightrag-diff-graph` compares two `graph.jsonl` files written by
-`lightrag-export-graph` and reports which entities (nodes) and relations
+`lightrag-export-graph` ([README_EXPORT_GRAPH.md](README_EXPORT_GRAPH.md))
+and reports which entities (nodes) and relations
 (edges) were added, removed or changed between them. Use it to see:
 
 - what inserting or deleting a document changed in the graph;
@@ -41,7 +42,7 @@ The exit code follows `diff(1)`, so the tool can gate a script or a CI job:
 |---|---|
 | `0` | the graphs are the same |
 | `1` | the graphs differ |
-| `2` | refused: a malformed input, or an existing `--output` without `--overwrite` |
+| `2` | refused: a malformed or non-UTF-8 input, an existing `--output` without `--overwrite`, or a failure of the temporary SQLite file (a full disk) |
 
 The summary is printed on stdout; errors go to stderr, so stdout always
 parses.
@@ -65,11 +66,14 @@ print(report.identical, report.nodes, report.edges)
   sets of their parts, so a different order or a repeated part is not a
   change.
 - Every other property is compared by value. A property present on one side
-  only is a change.
-- A second row for the same node id, or for the same endpoint pair, in one
-  file is counted under `duplicates` and ignored: the first row is kept. The
-  exporter can write such a pair when the backend stores both directions of
-  an edge.
+  only is a change. An integer and a float of the same value (`1` and `1.0`)
+  are equal, because backends do not agree on which one they return.
+- Several rows for the same node id, or for the same endpoint pair, in one
+  file are all kept. The exporter writes such rows when the backend stores
+  both directions of an edge. The extra rows are counted under `duplicates`,
+  and the record is compared as the multiset of all its rows: their file
+  order does not matter, and a change in any one of them is a change. Which
+  direction a row was stored in is not compared.
 
 Line order does not matter.
 
@@ -106,8 +110,11 @@ Line order does not matter.
   changed. It shows at a glance whether a re-index only rewrote descriptions
   or also changed entity types.
 - `by_file` groups the changes by the source files named in `file_path`, the
-  old and the new value together. It lists the 20 files with the most
-  changes; `files_with_changes` is the total.
+  old and the new value together, so a changed record counts for every file
+  it names, not only for the file that caused the change. The placeholder
+  that ends a truncated `file_path` list (`...truncated...(KEEP 100/151)`) is
+  not a file and is left out. It lists the 20 files with the most changes;
+  `files_with_changes` is the total.
 - `examples` lists up to 20 node ids or edge pairs for each kind of change.
   Use `--output` for all of them.
 
@@ -131,6 +138,12 @@ then edges; in each, removed, added, then changed records.
   side's object.
 - An edge is written with the endpoints as stored in the file it comes from
   (the new file for a changed edge).
+- A record with several rows on a side (see `duplicates`) is written with
+  every row in full, in file order, because which row changed is not
+  defined: `properties` is the list of rows and `rows` their count for an
+  added or removed record; `old` and `new` are the lists of rows and
+  `rows` is `{"old": n, "new": m}` for a changed one. `fields` still names
+  the properties whose values differ over the rows.
 
 The file is written under a temporary name next to it and renamed when the
 diff is complete, so a failed run never leaves a partial file. An existing
@@ -142,7 +155,7 @@ Both files must start with the header the exporter writes, with
 `"format": "lightrag-graph"` and `"version": 1`. The diff is refused, with
 the file name and line number, and nothing is written, when:
 
-- a line is not valid JSON (blank lines are skipped);
+- a line is not UTF-8 text or not valid JSON (blank lines are skipped);
 - a record is not a `node` or an `edge`, or a second header appears;
 - a node id or an edge endpoint is not a string, or `properties` is not an
   object;
@@ -158,7 +171,8 @@ Each file is streamed into a private temporary SQLite file (in
 with indexed joins. Neither graph is held in memory, so two exports of a large
 graph can be compared on a small machine. The temporary file holds both
 graphs, so it needs about as much disk as the two inputs together, plus their
-normalized form.
+normalized form. While a file's rows are grouped by node id and endpoint
+pair, they are held twice, so the peak is about one input more.
 
 Only the per-file counters of `by_file` grow in memory, with the number of
 distinct source files that changed.

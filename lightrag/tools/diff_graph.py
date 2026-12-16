@@ -12,24 +12,30 @@ Rules a caller must know:
   whole diff with its line number; nothing is written.
 - Each file is streamed into a private temporary SQLite file, and the diff is
   computed with indexed joins, so memory does not grow with the graphs.
-- Edges are undirected: ``A->B`` and ``B->A`` are the same relation. A second
-  row for the same node id or the same endpoint pair in one file is counted
-  under ``duplicates`` and ignored (the first row is kept).
+- Edges are undirected: ``A->B`` and ``B->A`` are the same relation. Every
+  row for the same node id or the same endpoint pair in one file is kept: the
+  extra rows are counted under ``duplicates``, and the record is compared as
+  the multiset of all its rows, so a change in any of them is reported.
 - ``source_id`` and ``file_path`` hold ``<SEP>``-joined lists whose order is
-  not meaningful; they are compared as sets of their parts.
+  not meaningful; they are compared as sets of their parts. An integer and a
+  float of the same value (``1`` and ``1.0``) are equal.
+- An input that is not UTF-8, and a failure of the temporary SQLite file
+  (a full disk), refuse the diff too: the CLI exits ``2``, never ``1``.
 - ``--ignore-field`` drops a property from the comparison (for example
   ``created_at``, which every re-index rewrites).
 - The exit code follows ``diff(1)``: ``0`` same graph, ``1`` differences,
   ``2`` refused. The summary is JSON on stdout; errors go to stderr.
 
-See ``docs/GraphDiff.md`` for the output format and examples.
+See ``lightrag/tools/README_DIFF_GRAPH.md`` for the output format and examples.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import itertools
 import os
+import re
 import secrets
 import sqlite3
 import sys
@@ -38,7 +44,11 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Iterator, TextIO
 
-from lightrag.constants import GRAPH_FIELD_SEP
+from lightrag.constants import (
+    GRAPH_FIELD_SEP,
+    SOURCE_IDS_LIMIT_METHOD_FIFO,
+    SOURCE_IDS_LIMIT_METHOD_KEEP,
+)
 
 FORMAT_NAME = "lightrag-graph"
 FORMAT_VERSION = 1
@@ -50,6 +60,12 @@ MAX_REPORTED_FILES = 20
 INSERT_BATCH = 1000
 SIDES = ("old", "new")
 CHANGES = ("added", "removed", "changed")
+# The entry operate.py appends to a truncated file_path list (see
+# DEFAULT_FILE_PATH_MORE_PLACEHOLDER); it names no file, so by_file skips it.
+_FILE_PATH_PLACEHOLDER = re.compile(
+    rf"^\.\.\..*\.\.\.\(({SOURCE_IDS_LIMIT_METHOD_KEEP}|{SOURCE_IDS_LIMIT_METHOD_FIFO})"
+    r" \d+/\d+\)$"
+)
 
 
 class DiffError(RuntimeError):
@@ -149,6 +165,12 @@ def normalize(props: dict[str, Any], ignored: frozenset[str]) -> dict[str, Any]:
             continue
         if key in SET_FIELDS and isinstance(value, str):
             value = sorted(set(_split(value)))
+        elif isinstance(value, int) and not isinstance(value, bool):
+            # 1 and 1.0 are the same value; backends do not agree on which
+            # one they return. A large int that no float holds stays an int.
+            as_float = float(value)
+            if as_float == value:
+                value = as_float
         out[key] = value
     return out
 
@@ -157,12 +179,26 @@ def _canon(obj: Any) -> str:
     return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
-def changed_keys(old: dict[str, Any], new: dict[str, Any]) -> list[str]:
-    return sorted(
-        key
-        for key in old.keys() | new.keys()
-        if key not in old or key not in new or _canon(old[key]) != _canon(new[key])
-    )
+def changed_keys(
+    old_rows: list[dict[str, Any]], new_rows: list[dict[str, Any]]
+) -> list[str]:
+    """Properties whose values differ, comparing every row of a record.
+
+    Each property is compared as the multiset of its values over the rows
+    (``""`` stands for a row that lacks it; no canonical JSON is empty).
+    """
+
+    def values(rows: list[dict[str, Any]], key: str) -> list[str]:
+        return sorted(_canon(row[key]) if key in row else "" for row in rows)
+
+    keys = set().union(*old_rows, *new_rows)
+    return sorted(k for k in keys if values(old_rows, k) != values(new_rows, k))
+
+
+def _rows(raw: str) -> list[dict[str, Any]]:
+    """The rows of a spooled record: one object, or a list for duplicates."""
+    value = json.loads(raw)
+    return value if isinstance(value, list) else [value]
 
 
 # --------------------------------------------------------------------------
@@ -175,30 +211,71 @@ class Spool:
 
     Rows keep the stored properties as written (``raw``) and their normalized
     canonical form (``canon``); the diff compares ``canon`` and reports ``raw``.
+    Rows are first written as read (``<table>_rows``), then folded into one
+    record per key (``<table>``): a key with several rows stores the JSON list
+    of their ``raw`` in file order and the sorted list of their ``canon``.
     """
+
+    _KEYS = {"nodes": ("id",), "edges": ("a", "b")}
 
     def __init__(self) -> None:
         self._dir = tempfile.mkdtemp(prefix="lightrag-diff-")
         self._db = sqlite3.connect(os.path.join(self._dir, "diff.sqlite"))
+        node_cols = "id TEXT NOT NULL, raw TEXT NOT NULL, canon TEXT NOT NULL"
+        edge_cols = (
+            "a TEXT NOT NULL, b TEXT NOT NULL, source TEXT NOT NULL,"
+            " target TEXT NOT NULL, raw TEXT NOT NULL, canon TEXT NOT NULL"
+        )
         for side in SIDES:
+            self._db.execute(f"CREATE TABLE nodes_{side}_rows ({node_cols})")
+            self._db.execute(f"CREATE TABLE edges_{side}_rows ({edge_cols})")
             self._db.execute(
-                f"CREATE TABLE nodes_{side} (id TEXT PRIMARY KEY, raw TEXT NOT NULL,"
-                " canon TEXT NOT NULL) WITHOUT ROWID"
+                f"CREATE TABLE nodes_{side} ({node_cols}, n INTEGER NOT NULL,"
+                " PRIMARY KEY (id)) WITHOUT ROWID"
             )
             self._db.execute(
-                f"CREATE TABLE edges_{side} (a TEXT NOT NULL, b TEXT NOT NULL,"
-                " source TEXT NOT NULL, target TEXT NOT NULL, raw TEXT NOT NULL,"
-                " canon TEXT NOT NULL, PRIMARY KEY (a, b)) WITHOUT ROWID"
+                f"CREATE TABLE edges_{side} ({edge_cols}, n INTEGER NOT NULL,"
+                " PRIMARY KEY (a, b)) WITHOUT ROWID"
             )
 
-    def insert(self, table: str, rows: list[tuple]) -> int:
-        """Insert rows, keeping the first of each key; return the duplicates."""
-        if not rows:
-            return 0
-        marks = ",".join("?" * len(rows[0]))
-        before = self._db.total_changes
-        self._db.executemany(f"INSERT OR IGNORE INTO {table} VALUES ({marks})", rows)
-        return len(rows) - (self._db.total_changes - before)
+    def insert(self, table: str, rows: list[tuple]) -> None:
+        """Append rows as read; ``fold`` groups them by key afterwards."""
+        if rows:
+            marks = ",".join("?" * len(rows[0]))
+            self._db.executemany(f"INSERT INTO {table}_rows VALUES ({marks})", rows)
+
+    def fold(self, kind: str, side: str) -> int:
+        """Fold each key's rows into one record; return the extra rows."""
+        table = f"{kind}_{side}"
+        key = ", ".join(self._KEYS[kind])
+        width = len(self._KEYS[kind])
+        self._db.execute(f"CREATE INDEX {table}_key ON {table}_rows ({key})")
+        rows = self._db.cursor().execute(
+            f"SELECT * FROM {table}_rows ORDER BY {key}, rowid"
+        )
+        extra = 0
+        batch: list[tuple] = []
+        for _, group in itertools.groupby(rows, key=lambda row: row[:width]):
+            group = list(group)
+            first = group[0]
+            if len(group) == 1:
+                batch.append((*first, 1))
+            else:
+                extra += len(group) - 1
+                raw = "[" + ",".join(row[-2] for row in group) + "]"
+                canon = "[" + ",".join(sorted(row[-1] for row in group)) + "]"
+                batch.append((*first[:-2], raw, canon, len(group)))
+            if len(batch) >= INSERT_BATCH:
+                self._insert_folded(table, batch)
+        self._insert_folded(table, batch)
+        self._db.execute(f"DROP TABLE {table}_rows")
+        return extra
+
+    def _insert_folded(self, table: str, batch: list[tuple]) -> None:
+        if batch:
+            marks = ",".join("?" * len(batch[0]))
+            self._db.executemany(f"INSERT INTO {table} VALUES ({marks})", batch)
+            batch.clear()
 
     def count(self, table: str) -> int:
         return self._db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
@@ -236,8 +313,14 @@ def _check_header(path: str, lineno: int, record: Any) -> dict[str, Any]:
 
 
 def _records(path: str) -> Iterator[tuple[int, Any]]:
-    with open(path, encoding="utf-8") as stream:
-        for lineno, line in enumerate(stream, start=1):
+    # Decoded line by line, so a byte that is not UTF-8 is refused with its
+    # line number like any other malformed input.
+    with open(path, "rb") as stream:
+        for lineno, data in enumerate(stream, start=1):
+            try:
+                line = data.decode("utf-8")
+            except UnicodeDecodeError:
+                raise DiffError(f"{path}:{lineno}: not UTF-8 text") from None
             if not line.strip():
                 continue
             try:
@@ -263,8 +346,8 @@ def load(
     dups = report.duplicates[side]
 
     def flush() -> None:
-        dups["nodes"] += spool.insert(f"nodes_{side}", nodes)
-        dups["edges"] += spool.insert(f"edges_{side}", edges)
+        spool.insert(f"nodes_{side}", nodes)
+        spool.insert(f"edges_{side}", edges)
         nodes.clear()
         edges.clear()
 
@@ -303,6 +386,8 @@ def load(
     if header is None:
         raise DiffError(f"{path}: empty file, no header")
     flush()
+    for kind in ("nodes", "edges"):
+        dups[kind] = spool.fold(kind, side)
     report.nodes[side] = spool.count(f"nodes_{side}")
     report.edges[side] = spool.count(f"edges_{side}")
     return header
@@ -313,11 +398,53 @@ def load(
 # --------------------------------------------------------------------------
 
 
-def _files(*props: dict[str, Any]) -> set[str]:
+def _files(*rows: list[dict[str, Any]]) -> set[str]:
     names: set[str] = set()
-    for p in props:
-        names.update(_split(p.get("file_path")))
+    for side in rows:
+        for props in side:
+            names.update(
+                name
+                for name in _split(props.get("file_path"))
+                if not _FILE_PATH_PLACEHOLDER.match(name)
+            )
     return names
+
+
+def _whole(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """``properties`` of an added or removed record, plus ``rows`` if several."""
+    if len(rows) == 1:
+        return {"properties": rows[0]}
+    return {"properties": rows, "rows": len(rows)}
+
+
+def _change(
+    old_rows: list[dict[str, Any]],
+    new_rows: list[dict[str, Any]],
+    ignored: frozenset[str],
+    report: DiffReport,
+    kind: str,
+) -> dict[str, Any]:
+    """``fields``/``old``/``new`` of a changed record; counts its fields."""
+    keys = changed_keys(
+        [normalize(r, ignored) for r in old_rows],
+        [normalize(r, ignored) for r in new_rows],
+    )
+    report.changed_fields[kind].update(keys)
+    if len(old_rows) == 1 and len(new_rows) == 1:
+        old, new = old_rows[0], new_rows[0]
+        return {
+            "fields": keys,
+            "old": {k: old[k] for k in keys if k in old},
+            "new": {k: new[k] for k in keys if k in new},
+        }
+    # Several rows on a side: which row changed is not defined, so every row
+    # is written in full, in file order.
+    return {
+        "fields": keys,
+        "old": old_rows,
+        "new": new_rows,
+        "rows": {"old": len(old_rows), "new": len(new_rows)},
+    }
 
 
 def _diff_nodes(
@@ -336,26 +463,22 @@ def _diff_nodes(
         ),
     ):
         for node_id, raw in spool.query(sql):
-            props = json.loads(raw)
-            report._note("nodes", change, node_id, _files(props))
-            yield {"type": "node", "change": change, "id": node_id, "properties": props}
+            rows = _rows(raw)
+            report._note("nodes", change, node_id, _files(rows))
+            yield {"type": "node", "change": change, "id": node_id, **_whole(rows)}
 
     sql = (
         "SELECT o.id, o.raw, n.raw FROM nodes_old o JOIN nodes_new n ON n.id = o.id"
         " WHERE o.canon != n.canon ORDER BY o.id"
     )
     for node_id, old_raw, new_raw in spool.query(sql):
-        old, new = json.loads(old_raw), json.loads(new_raw)
-        keys = changed_keys(normalize(old, ignored), normalize(new, ignored))
+        old, new = _rows(old_raw), _rows(new_raw)
         report._note("nodes", "changed", node_id, _files(old, new))
-        report.changed_fields["nodes"].update(keys)
         yield {
             "type": "node",
             "change": "changed",
             "id": node_id,
-            "fields": keys,
-            "old": {k: old[k] for k in keys if k in old},
-            "new": {k: new[k] for k in keys if k in new},
+            **_change(old, new, ignored, report, "nodes"),
         }
 
 
@@ -375,14 +498,14 @@ def _diff_edges(
         ),
     ):
         for source, target, raw in spool.query(sql):
-            props = json.loads(raw)
-            report._note("edges", change, [source, target], _files(props))
+            rows = _rows(raw)
+            report._note("edges", change, [source, target], _files(rows))
             yield {
                 "type": "edge",
                 "change": change,
                 "source": source,
                 "target": target,
-                "properties": props,
+                **_whole(rows),
             }
 
     sql = (
@@ -390,18 +513,14 @@ def _diff_edges(
         " ON n.a = o.a AND n.b = o.b WHERE o.canon != n.canon ORDER BY o.a, o.b"
     )
     for source, target, old_raw, new_raw in spool.query(sql):
-        old, new = json.loads(old_raw), json.loads(new_raw)
-        keys = changed_keys(normalize(old, ignored), normalize(new, ignored))
+        old, new = _rows(old_raw), _rows(new_raw)
         report._note("edges", "changed", [source, target], _files(old, new))
-        report.changed_fields["edges"].update(keys)
         yield {
             "type": "edge",
             "change": "changed",
             "source": source,
             "target": target,
-            "fields": keys,
-            "old": {k: old[k] for k in keys if k in old},
-            "new": {k: new[k] for k in keys if k in new},
+            **_change(old, new, ignored, report, "edges"),
         }
 
 
@@ -518,7 +637,9 @@ def main(argv: list[str] | None = None) -> None:
             ignore_fields=args.ignore_field,
             overwrite=args.overwrite,
         )
-    except (DiffError, OSError) as exc:
+    except (DiffError, OSError, sqlite3.Error) as exc:
+        # sqlite3.Error (a full disk under the temporary file) is not an
+        # OSError; uncaught, it would exit 1, which means "the graphs differ".
         print(f"lightrag-diff-graph: {exc}", file=sys.stderr)
         raise SystemExit(2) from None
 

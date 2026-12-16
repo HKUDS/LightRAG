@@ -6,6 +6,7 @@ directly, so each one shows a single rule.
 """
 
 import json
+import sqlite3
 
 import pytest
 
@@ -19,12 +20,13 @@ pytestmark = pytest.mark.offline
 _HEADER = {"type": "header", "format": "lightrag-graph", "version": 1}
 
 
-def _write(path, records, header=_HEADER):
+def _lines(records, header=_HEADER):
     lines = ([header] if header is not None else []) + list(records)
-    path.write_text(
-        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in lines),
-        encoding="utf-8",
-    )
+    return "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in lines).encode()
+
+
+def _write(path, records, header=_HEADER):
+    path.write_bytes(_lines(records, header))
     return str(path)
 
 
@@ -65,8 +67,10 @@ async def test_round_trip_of_two_exports_reports_each_change(tmp_path):
         {**nodes["alice"], "source_id": "c2<SEP>c1", "description": "a manager"},
     )
     await storage.delete_node("carol")  # also removes bob-carol
+    # The truncation placeholder operate.py appends names no file.
+    dave_files = "c.txt<SEP>...truncated...(KEEP 1/2)"
     await storage.upsert_node(
-        "dave", {"entity_id": "dave", "entity_type": "org", "file_path": "c.txt"}
+        "dave", {"entity_id": "dave", "entity_type": "org", "file_path": dave_files}
     )
     await storage.upsert_edge("dave", "alice", {"weight": "2.0", "file_path": "c.txt"})
     await eg.export_graph(storage, str(tmp_path / "after"))
@@ -93,6 +97,7 @@ async def test_round_trip_of_two_exports_reports_each_change(tmp_path):
         ["alice", "dave"]
     ]
     by_file = {row["file_path"]: row for row in summary["by_file"]}
+    assert sorted(by_file) == ["a.txt", "b.txt", "c.txt"]
     assert by_file["c.txt"] == {
         "file_path": "c.txt",
         "edges_added": 1,
@@ -135,12 +140,13 @@ def test_order_direction_and_sep_order_are_not_changes(
             _edge("a", "b", weight=1.0, file_path="x.txt<SEP>y.txt"),
         ],
     )
+    # An int and a float of the same value are not a change either.
     new = _write(
         tmp_path / "new.jsonl",
         [
             _node("b"),
             _node("a", source_id="c2<SEP>c1", created_at=2),
-            _edge("b", "a", weight=1.0, file_path="y.txt<SEP>x.txt"),
+            _edge("b", "a", weight=1, file_path="y.txt<SEP>x.txt"),
         ],
     )
 
@@ -151,7 +157,9 @@ def test_order_direction_and_sep_order_are_not_changes(
     assert report.identical is (not changed_fields)
 
 
-def test_duplicate_rows_are_counted_and_the_first_kept(tmp_path):
+@pytest.mark.parametrize("reverse_weight", [9.0, 5.0])
+def test_duplicate_rows_are_counted_and_all_compared(tmp_path, reverse_weight):
+    """A record with several rows is compared as the multiset of its rows."""
     old = _write(
         tmp_path / "old.jsonl",
         [
@@ -164,56 +172,83 @@ def test_duplicate_rows_are_counted_and_the_first_kept(tmp_path):
     )
     new = _write(
         tmp_path / "new.jsonl",
-        [_node("a", description="first"), _node("b"), _edge("a", "b", weight=1.0)],
+        [
+            _node("b"),
+            _node("a", description="second"),
+            _node("a", description="first"),
+            _edge("b", "a", weight=reverse_weight),
+            _edge("a", "b", weight=1.0),
+        ],
     )
+    out = tmp_path / "changes.jsonl"
 
-    report = dg.diff_graph(old, new)
+    report = dg.diff_graph(old, new, output=str(out))
 
     assert report.duplicates == {
         "old": {"nodes": 1, "edges": 1},
-        "new": {"nodes": 0, "edges": 0},
+        "new": {"nodes": 1, "edges": 1},
     }
-    assert report.identical
+    assert report.nodes["changed"] == 0
+    expected = []
+    if reverse_weight != 9.0:  # a change in the second row only
+        expected = [
+            {
+                "type": "edge",
+                "change": "changed",
+                "source": "b",
+                "target": "a",
+                "fields": ["weight"],
+                "old": [{"weight": 1.0}, {"weight": 9.0}],
+                "new": [{"weight": 5.0}, {"weight": 1.0}],
+                "rows": {"old": 2, "new": 2},
+            }
+        ]
+    assert _read(out)[1:] == expected
+    assert report.identical is (not expected)
 
 
 @pytest.mark.parametrize(
-    ("header", "records", "message"),
+    ("content", "message"),
     [
-        ({**_HEADER, "format": "other"}, [], "old.jsonl:1: format 'other'"),
-        ({**_HEADER, "version": 2}, [], "old.jsonl:1: version 2 is not supported"),
-        (None, [_node("a")], "old.jsonl:1: the first record must be the header"),
-        (_HEADER, [_node("a"), {"type": "chunk"}], "old.jsonl:3: unknown record type"),
-        (_HEADER, [_HEADER], "old.jsonl:2: a second header"),
-        (_HEADER, [{"type": "node", "id": 7}], "old.jsonl:2: node id must be a string"),
-        (_HEADER, [_edge("a", None)], "old.jsonl:2: edge endpoints must be strings"),
-        (_HEADER, [{**_node("a"), "properties": []}], "properties must be an object"),
+        (_lines([], {**_HEADER, "format": "other"}), "old.jsonl:1: format 'other'"),
+        (_lines([], {**_HEADER, "version": 2}), "old.jsonl:1: version 2 is not"),
+        (_lines([_node("a")], None), "old.jsonl:1: the first record must be"),
+        (_lines([_node("a"), {"type": "chunk"}]), "old.jsonl:3: unknown record type"),
+        (_lines([_HEADER]), "old.jsonl:2: a second header"),
+        (_lines([{"type": "node", "id": 7}]), "old.jsonl:2: node id must be a string"),
+        (_lines([_edge("a", None)]), "old.jsonl:2: edge endpoints must be strings"),
+        (_lines([{**_node("a"), "properties": []}]), "properties must be an object"),
+        (_lines([]) + b"\n{not json\n", r"old\.jsonl:3: invalid JSON"),
+        (_lines([]) + b'{"type": "node", "id": "\xe9"}\n', "old.jsonl:2: not UTF-8"),
+        (b"", "old.jsonl: empty file, no header"),
     ],
+    ids=[
+        "format",
+        "version",
+        "no-header",
+        "unknown-type",
+        "second-header",
+        "node-id",
+        "edge-endpoint",
+        "properties",
+        "invalid-json",
+        "not-utf8",
+        "empty",
+    ],  # fmt: skip
 )
-def test_malformed_input_is_refused_without_output(tmp_path, header, records, message):
-    old = _write(tmp_path / "old.jsonl", records, header=header)
+def test_malformed_input_is_refused_without_output(tmp_path, content, message):
+    old = tmp_path / "old.jsonl"
+    old.write_bytes(content)
     new = _write(tmp_path / "new.jsonl", [])
     out = tmp_path / "changes.jsonl"
 
     with pytest.raises(dg.DiffError, match=message):
-        dg.diff_graph(old, new, output=str(out))
+        dg.diff_graph(str(old), new, output=str(out))
 
     assert sorted(p.name for p in tmp_path.iterdir()) == ["new.jsonl", "old.jsonl"]
 
 
-def test_invalid_json_and_empty_file_are_refused(tmp_path):
-    old = tmp_path / "old.jsonl"
-    old.write_text(json.dumps(_HEADER) + "\n\n{not json\n", encoding="utf-8")
-    empty = tmp_path / "empty.jsonl"
-    empty.write_text("", encoding="utf-8")
-    new = _write(tmp_path / "new.jsonl", [])
-
-    with pytest.raises(dg.DiffError, match=r"old\.jsonl:3: invalid JSON"):
-        dg.diff_graph(str(old), new)
-    with pytest.raises(dg.DiffError, match="empty file, no header"):
-        dg.diff_graph(str(empty), new)
-
-
-def test_cli_exit_codes_and_output_overwrite(tmp_path, capsys):
+def test_cli_exit_codes_and_output_overwrite(tmp_path, capsys, monkeypatch):
     old = _write(tmp_path / "old.jsonl", [_node("a")])
     same = _write(tmp_path / "same.jsonl", [_node("a")])
     new = _write(tmp_path / "new.jsonl", [_node("a"), _node("b")])
@@ -237,3 +272,13 @@ def test_cli_exit_codes_and_output_overwrite(tmp_path, capsys):
     assert sorted(p.name for p in tmp_path.iterdir()) == [
         "changes.jsonl", "new.jsonl", "old.jsonl", "same.jsonl"
     ]  # fmt: skip
+
+    # A SQLite failure (a full disk) is a refusal, not "the graphs differ".
+    def disk_full(*_args):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(dg.Spool, "insert", disk_full)
+    with pytest.raises(SystemExit) as failed:
+        dg.main([old, new])
+    assert failed.value.code == 2
+    assert "database or disk is full" in capsys.readouterr().err
