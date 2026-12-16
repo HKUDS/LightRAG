@@ -1540,6 +1540,10 @@ For the full routing syntax, supported extensions, parser cache behavior, chunke
 
 Uploads and text inserts can be accepted while the processing loop is busy; the running loop is nudged to pick up the new pending work. Destructive jobs such as document clear/delete and the classification phase of `/documents/scan` still reject concurrent enqueues to protect storage consistency. Failed files can be reprocessed from the WebUI or by triggering `/documents/scan`.
 
+### Document Expiry
+
+A document can carry an expiry time: pass `expires_at` (ISO-8601; no time zone means UTC) to `/documents/upload`, `/documents/text` or `/documents/texts`, or set it later with `PUT /documents/{doc_id}/expiry`. `POST /documents/expired/delete` (with `dry_run` to only list them) deletes processed and failed documents whose expiry has passed, through the same background deletion as `DELETE /documents/delete_document`. Set `DOCUMENT_EXPIRY_SWEEP_INTERVAL` (seconds) to let the server do this on a schedule. See [Document Expiry](./DocumentExpiry.md).
+
 ## API Endpoints
 
 All supported backends (`lollms`, `ollama`, `openai` / OpenAI-compatible, `openai_responses`, `azure_openai`, `bedrock`, and `gemini`) expose the same LightRAG REST API surface. When the API Server is running, visit:

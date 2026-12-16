@@ -705,6 +705,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "MAX_PENDING_DOCUMENTS", DEFAULT_MAX_PENDING_DOCUMENTS, int
     )
 
+    # Document expiry sweeper (docs/DocumentExpiry.md): every N seconds the
+    # server deletes processed/failed documents whose expires_at has passed.
+    # 0 disables it (default); POST /documents/expired/delete still works.
+    args.document_expiry_sweep_interval = get_env_value(
+        "DOCUMENT_EXPIRY_SWEEP_INTERVAL", 0, int
+    )
+    if args.document_expiry_sweep_interval < 0:
+        raise ValueError(
+            "DOCUMENT_EXPIRY_SWEEP_INTERVAL must be an integer >= 0 "
+            "(0 disables the sweeper)"
+        )
+    args.document_expiry_delete_file = get_env_value(
+        "DOCUMENT_EXPIRY_DELETE_FILE", False, bool
+    )
+
     # Raw request-body ceiling (LR2 §9.4); 0 disables. Whether the operator
     # supplied a value is recorded separately and MUST NOT be inferred by
     # comparing the value to the default: an explicit MAX_REQUEST_BODY_BYTES

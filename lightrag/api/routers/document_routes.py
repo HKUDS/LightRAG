@@ -33,6 +33,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import (
     Annotated,
+    Callable,
     Collection,
     Dict,
     Iterator,
@@ -47,6 +48,7 @@ from fastapi import (
     APIRouter,
     Depends,
     File,
+    Form,
     HTTPException,
     Query,
     Request,
@@ -139,6 +141,7 @@ from lightrag.utils_pipeline import (
     count_active_documents,
     document_source_spellings,
     document_text_bytes_over_limit,
+    normalize_document_expiry,
     read_source_file_basename,
     resolve_source_key_spellings,
 )
@@ -876,6 +879,20 @@ class InsertTextRequest(BaseModel):
         default=None,
         description="Chunking strategy and params; omit for default fixed-token chunking",
     )
+    expires_at: Optional[str] = Field(
+        default=None,
+        description=(
+            "Optional retention deadline (ISO-8601; no time zone means UTC). "
+            "After it passes, POST /documents/expired/delete or the expiry "
+            "sweeper deletes the document."
+        ),
+        examples=["2027-01-31T00:00:00Z"],
+    )
+
+    @field_validator("expires_at", mode="before")
+    @classmethod
+    def normalize_expires_at(cls, value: Any) -> Optional[str]:
+        return normalize_document_expiry(value)
 
     @field_validator("text", mode="after")
     @classmethod
@@ -934,6 +951,20 @@ class InsertTextsRequest(BaseModel):
         default=None,
         description="Shared chunking strategy and params for all texts; omit for default fixed-token chunking",
     )
+    expires_at: Optional[str] = Field(
+        default=None,
+        description=(
+            "Optional retention deadline shared by every text (ISO-8601; no time zone means UTC). "
+            "After it passes, POST /documents/expired/delete or the expiry "
+            "sweeper deletes the document."
+        ),
+        examples=["2027-01-31T00:00:00Z"],
+    )
+
+    @field_validator("expires_at", mode="before")
+    @classmethod
+    def normalize_expires_at(cls, value: Any) -> Optional[str]:
+        return normalize_document_expiry(value)
 
     @field_validator("texts", mode="after")
     @classmethod
@@ -1143,6 +1174,61 @@ class DeleteDocRequest(BaseModel):
             raise ValueError("Document IDs must be unique")
 
         return validated_ids
+
+
+class DocumentExpiryRequest(BaseModel):
+    """Set (ISO-8601 timestamp) or clear (``null``) a document's expiry."""
+
+    expires_at: Optional[str] = Field(
+        description=(
+            "Retention deadline (ISO-8601; no time zone means UTC), or null to "
+            "clear it."
+        ),
+        examples=["2027-01-31T00:00:00Z"],
+    )
+
+    @field_validator("expires_at", mode="before")
+    @classmethod
+    def normalize_expires_at(cls, value: Any) -> Optional[str]:
+        return normalize_document_expiry(value)
+
+
+class DocumentExpiryResponse(BaseModel):
+    doc_id: str = Field(description="The document whose expiry was changed")
+    expires_at: Optional[str] = Field(
+        description="The stored UTC deadline, or null when cleared"
+    )
+
+
+class DeleteExpiredDocumentsRequest(BaseModel):
+    dry_run: bool = Field(
+        default=False,
+        description="List the expired documents without deleting them.",
+    )
+    limit: int = Field(
+        default=1000,
+        ge=1,
+        le=10000,
+        description="Delete at most this many documents (earliest expiry first).",
+    )
+    delete_file: bool = Field(
+        default=False,
+        description="Also delete each document's file in the input directory.",
+    )
+    delete_llm_cache: bool = Field(
+        default=False,
+        description="Also delete cached LLM extraction results (as DELETE /documents/delete_document).",
+    )
+
+
+class DeleteExpiredDocumentsResponse(BaseModel):
+    status: Literal["deletion_started", "dry_run", "nothing_expired", "busy"] = Field(
+        description="Outcome of the request"
+    )
+    message: str = Field(description="Message describing the outcome")
+    expired: Dict[str, str] = Field(
+        description="Expired document ids selected by this request, with their expires_at"
+    )
 
 
 # doc_status.metadata keys that are internal pipeline bookkeeping and must
@@ -2220,6 +2306,40 @@ async def _release_scanning_reservation(rag: LightRAG, token: str) -> None:
     )
 
 
+async def run_document_expiry_sweeper(
+    delete_once: Callable[..., Any],
+    managed_tasks: set,
+    interval_seconds: float,
+    *,
+    delete_file: bool = False,
+) -> None:
+    """Run ``delete_once`` every ``interval_seconds`` until cancelled.
+
+    ``delete_once`` is the router's ``delete_expired_documents_once``. A round
+    that finds the pipeline busy is skipped (logged), and the next round picks
+    the same documents up again. Any other error is logged with its traceback
+    and the loop goes on: an expired document is never lost, only deleted on a
+    later round. Each worker of a multi-worker server may run its own sweeper;
+    the destructive reservation lets only one deletion run at a time.
+    """
+    request = DeleteExpiredDocumentsRequest(delete_file=delete_file)
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            result = await delete_once(request, managed_tasks)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"Document expiry sweep failed: {e}")
+            logger.error(traceback.format_exc())
+            continue
+        if result.status == "busy":
+            logger.info(
+                f"Document expiry sweep skipped ({len(result.expired)} expired "
+                f"document(s) waiting): {result.message}"
+            )
+
+
 def get_managed_background_tasks(request: Request) -> set:
     """FastAPI dependency returning the app's managed background-task set.
 
@@ -2524,6 +2644,7 @@ async def pipeline_enqueue_file(
     from_scan: bool = False,
     admission_token: str | None = None,
     known_file_size: int | None = None,
+    expires_at: str | None = None,
 ) -> tuple[bool, str]:
     """Add a file to the queue for processing
 
@@ -2543,6 +2664,8 @@ async def pipeline_enqueue_file(
             candidate spool recorded at discovery time; it feeds error reports
             only, so a size that went stale between discovery and enqueue costs
             nothing.
+        expires_at: optional, already-normalized retention deadline for the
+            new document (see ``docs/DocumentExpiry.md``).
     Returns:
         tuple: (success: bool, track_id: str)
     """
@@ -2662,6 +2785,8 @@ async def pipeline_enqueue_file(
                 enqueue_kwargs["admission_token"] = admission_token
             if hint_chunk_options is not None:
                 enqueue_kwargs["chunk_options"] = hint_chunk_options
+            if expires_at is not None:
+                enqueue_kwargs["expires_at"] = expires_at
             enqueue_result = await rag.apipeline_enqueue_documents("", **enqueue_kwargs)
             if enqueue_result is None:
                 try:
@@ -2717,6 +2842,7 @@ async def pipeline_index_file(
     file_path: Path,
     track_id: str = None,
     admission_token: str | None = None,
+    expires_at: str | None = None,
 ):
     """Index a file with track_id
 
@@ -2729,10 +2855,16 @@ async def pipeline_index_file(
             instead of counting this request twice (LR2 §9.2). Released here,
             between enqueue and processing — see
             :func:`_release_admission_after_enqueue`.
+        expires_at: optional, already-normalized retention deadline for the
+            new document (see ``docs/DocumentExpiry.md``).
     """
     try:
         success, _ = await pipeline_enqueue_file(
-            rag, file_path, track_id, admission_token=admission_token
+            rag,
+            file_path,
+            track_id,
+            admission_token=admission_token,
+            expires_at=expires_at,
         )
         # The enqueue is over (its writes and, on failure, its error-document
         # writes are all behind us), so the reservation has nothing left to
@@ -2963,6 +3095,7 @@ async def pipeline_index_texts(
     chunking: Optional[TextChunkingConfig] = None,
     resolved_chunking: Optional[tuple[str, dict]] = None,
     admission_token: str | None = None,
+    expires_at: str | None = None,
 ):
     """Index a list of texts with track_id
 
@@ -2981,6 +3114,8 @@ async def pipeline_index_texts(
             the admission guard re-weights that token to the deduped count
             (LR2 §9.2). Released here, between enqueue and processing — see
             :func:`_release_admission_after_enqueue`.
+        expires_at: optional retention deadline stamped on every new document
+            (see ``docs/DocumentExpiry.md``).
     """
     if not texts:
         return
@@ -3005,6 +3140,8 @@ async def pipeline_index_texts(
         "process_options": process_options,
         "chunk_options": chunk_options,
     }
+    if expires_at is not None:
+        enqueue_kwargs["expires_at"] = expires_at
     if admission_token is not None:
         # See pipeline_enqueue_file: only forwarded when a reservation exists.
         enqueue_kwargs["admission_token"] = admission_token
@@ -5475,6 +5612,15 @@ def create_document_routes(
         managed_tasks: set = Depends(get_managed_background_tasks),
         file: UploadFile = File(...),
         http_request: Request = None,
+        expires_at: Annotated[
+            Optional[str],
+            Form(
+                description=(
+                    "Optional retention deadline (ISO-8601; no time zone means "
+                    "UTC). See POST /documents/expired/delete."
+                ),
+            ),
+        ] = None,
     ):
         """
         Upload a file to the input directory and index it.
@@ -5557,6 +5703,12 @@ def create_document_routes(
         enqueue_token, admission_adopted = _adopt_or_new_enqueue_token(http_request)
         handed_off = False
         try:
+            # Validate before anything is written; the finally below still
+            # releases an adopted admission ticket.
+            try:
+                normalized_expires_at = normalize_document_expiry(expires_at)
+            except ValueError as expiry_error:
+                raise HTTPException(status_code=422, detail=str(expiry_error))
             # Reject upload while a scan is in its CLASSIFICATION
             # phase or a destructive job (clear / per-doc delete) is
             # in flight, AND reserve a pending-enqueue slot so a scan
@@ -5811,12 +5963,11 @@ def create_document_routes(
                 # cancellation therefore cannot strand the enqueue slot.
                 started.set()
                 try:
-                    await pipeline_index_file(
-                        rag,
-                        file_path,
-                        track_id,
-                        admission_token=enqueue_token,
-                    )
+                    # Only sent when set, like the enqueue's optional kwargs.
+                    index_kwargs: dict[str, Any] = {"admission_token": enqueue_token}
+                    if normalized_expires_at is not None:
+                        index_kwargs["expires_at"] = normalized_expires_at
+                    await pipeline_index_file(rag, file_path, track_id, **index_kwargs)
                 finally:
                     await _release_enqueue_slot(rag, enqueue_token)
 
@@ -5957,6 +6108,11 @@ def create_document_routes(
                         chunking=request.chunking,
                         resolved_chunking=resolved_chunking,
                         admission_token=enqueue_token,
+                        **(
+                            {"expires_at": request.expires_at}
+                            if request.expires_at is not None
+                            else {}
+                        ),
                     )
                 finally:
                     await _release_enqueue_slot(rag, enqueue_token)
@@ -6123,6 +6279,11 @@ def create_document_routes(
                         chunking=request.chunking,
                         resolved_chunking=resolved_chunking,
                         admission_token=enqueue_token,
+                        **(
+                            {"expires_at": request.expires_at}
+                            if request.expires_at is not None
+                            else {}
+                        ),
                     )
                 finally:
                     await _release_enqueue_slot(rag, enqueue_token)
@@ -6939,6 +7100,193 @@ def create_document_routes(
             logger.error(traceback.format_exc())
             raise internal_server_error(e)
 
+    async def _start_document_deletion(
+        doc_ids: List[str],
+        delete_file: bool,
+        delete_llm_cache: bool,
+        managed_tasks: set,
+    ) -> str | None:
+        """Reserve the destructive slot and hand ``doc_ids`` to the deleter.
+
+        Returns ``None`` once the managed background deletion owns the
+        reservation, or the refusal message when another writer holds the
+        pipeline (nothing scheduled). Shared by ``/delete_document`` and
+        ``/expired/delete`` so both run the same purge, rebuild and
+        pipeline-status reporting.
+        """
+        from lightrag.kg.shared_storage import start_reserved_background_task
+
+        # Owner token for the destructive slot, generated before any await so the
+        # finally can release it by owner even if the acquire is cancelled.
+        destructive_token = uuid4().hex
+
+        async def _delete_work(started):
+            # started.set() first (no await before it) so the endpoint's
+            # start-barrier confirms takeover before returning; a body-send
+            # cancellation therefore cannot strand the reservation.
+            # background_delete_documents releases busy + destructive_busy
+            # (owner-checked by destructive_token) in its own finally.
+            started.set()
+            await background_delete_documents(
+                rag,
+                doc_manager,
+                doc_ids,
+                delete_file,
+                delete_llm_cache,
+                destructive_token,
+            )
+
+        async def _delete_backstop():
+            # Owner-checked + idempotent; runs only if the child never took over.
+            await _release_destructive_busy(rag, destructive_token)
+
+        handed_off = False
+        try:
+            # Atomically reserve the destructive slot BEFORE returning
+            # ``deletion_started``.  Without this, the bg task would set
+            # destructive_busy only when it later runs — leaving a
+            # window where a /scan or /upload can race the delete after
+            # the client has already received success.  The check
+            # covers busy + scanning + pending_enqueues>0 in a single
+            # critical section.
+            acquired, reason = await _acquire_destructive_busy(
+                rag,
+                destructive_token,
+                kind="delete",
+                operation_record={"kind": "delete", "doc_ids": doc_ids},
+            )
+            if not acquired:
+                return reason or "Cannot delete documents while pipeline is busy"
+
+            # Hand the reservation to a managed background task. The start
+            # barrier guarantees takeover (started.set) before we return, so a
+            # cancellation while sending the response body cannot strand
+            # busy/destructive_busy.
+            await start_reserved_background_task(
+                managed_tasks, work=_delete_work, backstop_release=_delete_backstop
+            )
+            # Ownership of the slot transferred to the bg task — it releases in
+            # its finally. The caller must NOT release it again.
+            handed_off = True
+            return None
+        finally:
+            # Release by the pre-generated token unless the managed task took
+            # over. Covers a cancellation delivered while _acquire_destructive_busy
+            # was exiting its lock (flags + owner already written, but ``acquired``
+            # not yet assigned) or before hand-off: release is owner-checked +
+            # idempotent, so it frees the slot we took and is a no-op if we never
+            # acquired (or the start helper's backstop already released it).
+            if not handed_off:
+                await _release_destructive_busy(rag, destructive_token)
+
+    async def delete_expired_documents_once(
+        request: DeleteExpiredDocumentsRequest,
+        managed_tasks: set,
+    ) -> DeleteExpiredDocumentsResponse:
+        """Select expired documents and, unless ``dry_run``, start deleting them.
+
+        Used by ``POST /documents/expired/delete`` and the expiry sweeper.
+        """
+        expired = await rag.aget_expired_doc_ids(limit=request.limit)
+        if not expired:
+            return DeleteExpiredDocumentsResponse(
+                status="nothing_expired",
+                message="No processed or failed document has expired.",
+                expired={},
+            )
+        if request.dry_run:
+            return DeleteExpiredDocumentsResponse(
+                status="dry_run",
+                message=f"{len(expired)} expired document(s) would be deleted.",
+                expired=expired,
+            )
+        refusal = await _start_document_deletion(
+            list(expired),
+            request.delete_file,
+            request.delete_llm_cache,
+            managed_tasks,
+        )
+        if refusal is not None:
+            return DeleteExpiredDocumentsResponse(
+                status="busy", message=refusal, expired=expired
+            )
+        logger.info(
+            f"Document expiry: deleting {len(expired)} expired document(s) "
+            f"in workspace {rag.workspace or '(default)'}"
+        )
+        return DeleteExpiredDocumentsResponse(
+            status="deletion_started",
+            message=(
+                f"Deletion of {len(expired)} expired document(s) has been "
+                "initiated. Processing will continue in background."
+            ),
+            expired=expired,
+        )
+
+    # Exposed for the server's optional expiry sweeper (lightrag_server.py).
+    router.delete_expired_documents_once = delete_expired_documents_once
+
+    @router.put(
+        "/{doc_id}/expiry",
+        response_model=DocumentExpiryResponse,
+        dependencies=[Depends(combined_auth)],
+        summary="Set, change or clear a finished document's expiry.",
+    )
+    async def set_document_expiry(
+        doc_id: str, request: DocumentExpiryRequest
+    ) -> DocumentExpiryResponse:
+        """
+        Set (``expires_at``) or clear (``null``) the expiry of one document.
+
+        Only ``processed`` and ``failed`` documents can be changed, and only
+        while the pipeline is idle (not processing, scanning, clearing or
+        deleting); otherwise 409, retry later. 404 when the document does not
+        exist. To give a new document an expiry, pass ``expires_at`` to
+        ``/documents/upload``, ``/documents/text`` or ``/documents/texts``.
+        """
+        from lightrag.exceptions import (
+            DocumentExpiryConflictError,
+            StorageRecordNotFoundError,
+        )
+
+        try:
+            stored = await rag.aset_document_expiry(doc_id, request.expires_at)
+        except StorageRecordNotFoundError:
+            raise HTTPException(status_code=404, detail=f"Document {doc_id} not found")
+        except DocumentExpiryConflictError as conflict:
+            raise HTTPException(status_code=409, detail=str(conflict))
+        except Exception as e:
+            logger.error(f"Error setting expiry of document {doc_id}: {e}")
+            logger.error(traceback.format_exc())
+            raise internal_server_error(e)
+        return DocumentExpiryResponse(doc_id=doc_id, expires_at=stored)
+
+    @router.post(
+        "/expired/delete",
+        response_model=DeleteExpiredDocumentsResponse,
+        dependencies=[Depends(combined_auth)],
+        summary="Delete documents whose expiry has passed.",
+    )
+    async def delete_expired_documents(
+        request: DeleteExpiredDocumentsRequest,
+        managed_tasks: set = Depends(get_managed_background_tasks),
+    ) -> DeleteExpiredDocumentsResponse:
+        """
+        Find processed and failed documents whose ``metadata.expires_at`` has
+        passed and delete them through the same background deletion as
+        ``DELETE /documents/delete_document``.
+
+        ``dry_run=true`` only lists them. ``status="busy"`` means another
+        writer holds the pipeline and nothing was scheduled; retry later.
+        Documents still in the pipeline are never selected.
+        """
+        try:
+            return await delete_expired_documents_once(request, managed_tasks)
+        except Exception as e:
+            logger.error(f"Error deleting expired documents: {e}")
+            logger.error(traceback.format_exc())
+            raise internal_server_error(e)
+
     class DeleteDocByIdResponse(BaseModel):
         """Response model for single document deletion operation."""
 
@@ -7003,67 +7351,20 @@ def create_document_routes(
             HTTPException:
               - 500: If an unexpected internal error occurs during initialization.
         """
-        from lightrag.kg.shared_storage import start_reserved_background_task
-
         doc_ids = delete_request.doc_ids
-
-        # Owner token for the destructive slot, generated before any await so the
-        # finally can release it by owner even if the acquire is cancelled.
-        destructive_token = uuid4().hex
-
-        async def _delete_work(started):
-            # started.set() first (no await before it) so the endpoint's
-            # start-barrier confirms takeover before returning; a body-send
-            # cancellation therefore cannot strand the reservation.
-            # background_delete_documents releases busy + destructive_busy
-            # (owner-checked by destructive_token) in its own finally.
-            started.set()
-            await background_delete_documents(
-                rag,
-                doc_manager,
+        try:
+            refusal = await _start_document_deletion(
                 doc_ids,
                 delete_request.delete_file,
                 delete_request.delete_llm_cache,
-                destructive_token,
+                managed_tasks,
             )
-
-        async def _delete_backstop():
-            # Owner-checked + idempotent; runs only if the child never took over.
-            await _release_destructive_busy(rag, destructive_token)
-
-        handed_off = False
-        try:
-            # Atomically reserve the destructive slot BEFORE returning
-            # ``deletion_started``.  Without this, the bg task would set
-            # destructive_busy only when it later runs — leaving a
-            # window where a /scan or /upload can race the delete after
-            # the client has already received success.  The check
-            # covers busy + scanning + pending_enqueues>0 in a single
-            # critical section.
-            acquired, reason = await _acquire_destructive_busy(
-                rag,
-                destructive_token,
-                kind="delete",
-                operation_record={"kind": "delete", "doc_ids": doc_ids},
-            )
-            if not acquired:
+            if refusal is not None:
                 return DeleteDocByIdResponse(
                     status="busy",
-                    message=reason or "Cannot delete documents while pipeline is busy",
+                    message=refusal,
                     doc_id=", ".join(doc_ids),
                 )
-
-            # Hand the reservation to a managed background task. The start
-            # barrier guarantees takeover (started.set) before we return, so a
-            # cancellation while sending the response body cannot strand
-            # busy/destructive_busy.
-            await start_reserved_background_task(
-                managed_tasks, work=_delete_work, backstop_release=_delete_backstop
-            )
-            # Ownership of the slot transferred to the bg task — it releases in
-            # its finally. The endpoint's finally must NOT release it again.
-            handed_off = True
-
             return DeleteDocByIdResponse(
                 status="deletion_started",
                 message=f"Document deletion for {len(doc_ids)} documents has been initiated. Processing will continue in background.",
@@ -7075,15 +7376,6 @@ def create_document_routes(
             logger.error(error_msg)
             logger.error(traceback.format_exc())
             raise internal_server_error(e)
-        finally:
-            # Release by the pre-generated token unless the managed task took
-            # over. Covers a cancellation delivered while _acquire_destructive_busy
-            # was exiting its lock (flags + owner already written, but ``acquired``
-            # not yet assigned) or before hand-off: release is owner-checked +
-            # idempotent, so it frees the slot we took and is a no-op if we never
-            # acquired (or the start helper's backstop already released it).
-            if not handed_off:
-                await _release_destructive_busy(rag, destructive_token)
 
     @router.get(
         "/track_status/{track_id}",

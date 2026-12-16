@@ -119,8 +119,21 @@ async def _build_rag(tmp_path, test_name: str) -> LightRAG:
 
 
 def test_reset_metadata_keeps_directives_drops_attempt_fields():
-    result = doc_status_reset_metadata({"metadata": dict(_FULL_ATTEMPT_METADATA)})
-    assert result == {"process_options": "iF", "source_file": "report.pdf"}
+    result = doc_status_reset_metadata(
+        {
+            "metadata": {
+                **_FULL_ATTEMPT_METADATA,
+                # A retention deadline is a directive: a retry must not make
+                # the document permanent.
+                "expires_at": "2027-01-31T00:00:00+00:00",
+            }
+        }
+    )
+    assert result == {
+        "process_options": "iF",
+        "source_file": "report.pdf",
+        "expires_at": "2027-01-31T00:00:00+00:00",
+    }
 
 
 def test_reset_metadata_normalizes_legacy_source_file_name():
@@ -194,12 +207,14 @@ def test_transition_metadata_carries_kg_recovery_state_and_drop_retires_it():
     status_doc = {
         "metadata": {
             "process_options": "iF",
+            "expires_at": "2027-01-31T00:00:00+00:00",
             KG_WRITE_STATE_METADATA_KEY: KG_WRITE_STATE_GRAPH_MUTATION_STARTED,
             KG_PURGE_METADATA_KEY: {"phase": KG_PURGE_PHASE_ANCHORS_PENDING},
         }
     }
 
     carried = doc_status_transition_metadata(status_doc)
+    assert carried["expires_at"] == "2027-01-31T00:00:00+00:00"
     assert carried[KG_WRITE_STATE_METADATA_KEY] == (
         KG_WRITE_STATE_GRAPH_MUTATION_STARTED
     )
