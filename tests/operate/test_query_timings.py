@@ -16,7 +16,9 @@ from lightrag.utils import Tokenizer
 pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
 
 _QUERY = "Which temperature does the manual recommend?"
-_KEYWORDS = '{"high_level_keywords": ["storage"], "low_level_keywords": ["temperature"]}'
+_KEYWORDS = (
+    '{"high_level_keywords": ["storage"], "low_level_keywords": ["temperature"]}'
+)
 
 
 class _CharTokenizer:

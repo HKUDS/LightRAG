@@ -50,7 +50,9 @@ async def test_query_returns_top_level_timings_only_when_requested(monkeypatch):
 
     async def _aquery_llm(query, param=None, **_kwargs):
         seen.append(getattr(param, "include_timings", False))
-        metadata = {"timings": _TIMINGS} if getattr(param, "include_timings", False) else {}
+        metadata = (
+            {"timings": _TIMINGS} if getattr(param, "include_timings", False) else {}
+        )
         return {
             "llm_response": {"content": "answer"},
             "data": {"references": []},
@@ -74,11 +76,18 @@ async def test_query_returns_top_level_timings_only_when_requested(monkeypatch):
 
 async def test_query_data_returns_timings_in_metadata(monkeypatch):
     async def _aquery_data(query, param=None):
-        metadata = {"timings": _TIMINGS} if getattr(param, "include_timings", False) else {}
+        metadata = (
+            {"timings": _TIMINGS} if getattr(param, "include_timings", False) else {}
+        )
         return {
             "status": "success",
             "message": "ok",
-            "data": {"entities": [], "relationships": [], "chunks": [], "references": []},
+            "data": {
+                "entities": [],
+                "relationships": [],
+                "chunks": [],
+                "references": [],
+            },
             "metadata": metadata,
         }
 

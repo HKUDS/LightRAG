@@ -20,8 +20,8 @@ from contextlib import contextmanager
 from typing import Any, Iterator
 
 
-_QUERY_TIMINGS: contextvars.ContextVar["QueryTimings | None"] = (
-    contextvars.ContextVar("lightrag_query_timings", default=None)
+_QUERY_TIMINGS: contextvars.ContextVar["QueryTimings | None"] = contextvars.ContextVar(
+    "lightrag_query_timings", default=None
 )
 _TIMING_STACK: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
     "lightrag_query_timing_stack", default=()
@@ -59,13 +59,10 @@ class QueryTimings:
             exclusive_ns[stage] = max(0, inclusive - children)
 
         stages_ms = {
-            stage: round(exclusive_ns[stage] / 1_000_000, 3)
-            for stage in self._order
+            stage: round(exclusive_ns[stage] / 1_000_000, 3) for stage in self._order
         }
         attributed_ns = sum(exclusive_ns.values())
-        unattributed_ms = round(
-            max(0, total_elapsed_ns - attributed_ns) / 1_000_000, 3
-        )
+        unattributed_ms = round(max(0, total_elapsed_ns - attributed_ns) / 1_000_000, 3)
         total_ms = round(sum(stages_ms.values()) + unattributed_ms, 3)
         return {
             "total_ms": total_ms,
