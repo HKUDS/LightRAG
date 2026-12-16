@@ -74,6 +74,15 @@ up to three `text_chunks` reads of source chunks (step 4 for local edges,
 step 5 for entities and for relations; each reads only chunks not read yet,
 so a chunk is read once per query).
 
+Those `text_chunks` reads fetch whole rows, content included: the KV interface
+has no read of `full_doc_id` alone. Step 4 reads the source chunks of every
+local edge that is neither in the sub-graph nor names a pool chunk, so its row
+count follows the relation candidate limit times the edges' `source_id`
+length, not `top_k`: a kept hub entity with a few thousand edges can cost a
+few thousand rows while only a few dozen relations reach the context. With the
+limit disabled (`ENABLE_RELATION_CANDIDATE_LIMIT=false`) nothing bounds it,
+just as nothing bounds the edge read itself.
+
 ## What the filter does not do
 
 - **Descriptions are not filtered.** An entity or relation description is a
@@ -98,8 +107,8 @@ so a chunk is read once per query).
   old name has no vector and scores nothing. If the old name is later reused
   by a new entity, the stale row brings that entity in, with the row's pool
   chunk as its support: one extra object, the harmless direction.
-  `ainsert_custom_kg` writes no rows either. This is the forward index's own residue, stated in the purge
-  contract; the query only reads the rows.
+  `ainsert_custom_kg` writes no rows either. This is the forward index's
+  own residue, stated in the purge contract; the query only reads the rows.
 - **The forward-index read is a plain batch read.** Every built-in KV backend
   raises on a failed read, so a failure fails the query rather than shrinking
   the sub-graph. A custom backend that returns `None` for an unreadable row
@@ -125,6 +134,16 @@ so a chunk is read once per query).
   `5 × k_c` rows per search and the sub-graph at most 2000 objects per kind,
   so an object that only chunks ranked below the pool name is not a
   candidate. The bounds are constants, not configuration.
+- **MongoDB misses a few pool chunks on large selections.** Its filtered
+  `$vectorSearch` keeps `numCandidates` at the search limit, as an
+  unfiltered search does. Measured on Atlas Local 8 (1,000 documents, recall
+  against an exact search of the selection): 100% for every small selection
+  tried, 93.8% (`chunk_top_k` 20) and 96.6% (`chunk_top_k` 40) with 300
+  documents selected, and 100% with `numCandidates` at 10 times the limit.
+  Every filtered search returned only rows of the selection, so the filter
+  stays exact; only the ranking is approximate. Widening `numCandidates` for
+  filtered searches is left to a MongoDB change of its own, since it also
+  serves `naive`.
 
 ## Rejected alternatives
 

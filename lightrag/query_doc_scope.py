@@ -4,7 +4,8 @@ The algorithm is the chunk-first funnel: filtered chunk searches give a
 pool of chunks, the chunk -> objects forward index (``chunk_kg_refs``) turns
 the pool into a sub-graph, and local / global retrieval run on that
 sub-graph. This module holds the helpers (``naive`` shares its row check,
-``rows_in_selection``); the call sites stay in ``lightrag.operate``. Mechanism, bounds, residues and rejected alternatives:
+``rows_in_selection``); the call sites stay in ``lightrag.operate``.
+Mechanism, bounds, residues and rejected alternatives:
 docs/design/DocIdsGraphQueries.md.
 
 Rules a caller must know:
