@@ -1029,9 +1029,12 @@ def display_splash_screen(args: argparse.Namespace) -> None:
             ASCIIColors.white("    └─ API Documentation: ", end="")
             ASCIIColors.yellow("disabled (ENABLE_API_DOCS=false)")
 
+        # asyncio opens an IPv6 listener with IPV6_V6ONLY set, so a "::" bind
+        # refuses 127.0.0.1: name only the loopback address it accepts.
+        loopback_hint = "[::1]" if args.host == "::" else "127.0.0.1"
         ASCIIColors.magenta("\n📝 Note:")
         ASCIIColors.cyan(f"""    Since the server is running on {args.host}:
-    - Use 'localhost' or '127.0.0.1' for local access
+    - Use 'localhost' or '{loopback_hint}' for local access
     - Use your machine's IP address for remote access
     - To find your IP address:
       • Windows: Run 'ipconfig' in terminal

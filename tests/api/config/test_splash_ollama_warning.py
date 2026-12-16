@@ -160,3 +160,6 @@ def test_ipv6_host_uses_a_bracketed_url(monkeypatch):
     wildcard_output = _splash(monkeypatch, host="::", api_prefix=None)
     assert "http://localhost:9621" in wildcard_output
     assert "http://[::]:9621" not in wildcard_output
+    # The IPv6 listener is V6ONLY, so 127.0.0.1 is refused on a "::" bind.
+    assert "'localhost' or '[::1]'" in wildcard_output
+    assert "'localhost' or '127.0.0.1'" not in wildcard_output
