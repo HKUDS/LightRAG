@@ -927,6 +927,21 @@ async def test_build_embedding_func_applies_the_server_embedding_settings(monkey
     with pytest.raises(ValueError, match="EMBEDDING_FUNC_MAX_ASYNC"):
         rebuild_vdb.RebuildTool().build_embedding_func()
 
+    # A call that ignores its timeout is cut at the server's worker cap
+    # (2 x timeout); a timeout <= 0 sets no cap, as on the server.
+    from lightrag.utils import WorkerTimeoutError
+
+    async def hangs(texts):
+        await asyncio.sleep(0.2)
+        return np.zeros((len(texts), 2))
+
+    with pytest.raises(WorkerTimeoutError, match="0.02s"):
+        await rebuild_vdb._limit_embedding_calls(hangs, 1, 0.01)(["x"])
+    assert (await rebuild_vdb._limit_embedding_calls(hangs, 1, 0)(["x"])).shape == (
+        1,
+        2,
+    )
+
 
 @pytest.mark.asyncio
 async def test_check_only_stub_carries_embedding_model_name(monkeypatch):
