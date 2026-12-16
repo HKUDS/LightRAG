@@ -117,20 +117,41 @@ async def test_all_final_evidence_removed_returns_no_results(
         reranker.assert_awaited_once()
 
 
-@pytest.mark.parametrize("mode", ["naive", "mix"])
-@pytest.mark.parametrize("cause", ["rerank", "budget"])
-async def test_data_only_query_reports_final_empty_evidence(query_setup, mode, cause):
-    rag, _, model, cache, _ = query_setup
-    result = await LightRAG.aquery_data(
-        rag,
-        "Find evidence",
-        param=QueryParam(
-            mode=mode,
-            ll_keywords=["evidence"],
-            enable_rerank=cause == "rerank",
-            max_total_tokens=4096 if cause == "rerank" else 120,
-        ),
+_IDS = ["chunk-1"]
+_SCORE_CUT = {"merged": _IDS, "after_rerank_top_n": _IDS, "after_rerank": []}
+_TOP_K = {"merged": _IDS, "after_rerank": _IDS, "after_top_k": _IDS}
+_REFERENCE_CUT = {**_TOP_K, "after_token_truncation": _IDS, "final_context": []}
+
+
+@pytest.mark.parametrize(
+    ("mode", "cause", "stages"),
+    [
+        ("naive", "rerank", _SCORE_CUT),
+        # Graph context is still fitted when there are no chunks left.
+        ("mix", "rerank", {**_SCORE_CUT, "final_context": []}),
+        ("naive", "budget", {**_TOP_K, "after_token_truncation": []}),
+        # The empty graph prompt alone exceeds the budget, before the merge.
+        ("mix", "budget", {"final_context": []}),
+        ("naive", "reference", _REFERENCE_CUT),
+        ("mix", "reference", _REFERENCE_CUT),
+    ],
+)
+async def test_data_only_query_reports_final_empty_evidence(
+    query_setup, mode, cause, stages
+):
+    rag, search, model, cache, reranker = query_setup
+    if cause == "reference":
+        # Both stores serve the same chunk. Only its rendered reference
+        # pushes the prompt over the limit.
+        search["vector_chunks"][0]["file_path"] = "archive/" * 600 + "source.md"
+    param = QueryParam(
+        mode=mode,
+        ll_keywords=["evidence"],
+        enable_rerank=cause == "rerank",
+        max_total_tokens=120 if cause == "budget" else 4096,
+        include_retrieval_diagnostics=True,
     )
+    result = await LightRAG.aquery_data(rag, "Find evidence", param=param)
 
     assert result["status"] == "failure"
     assert result["metadata"]["failure_reason"] == "no_results"
@@ -138,6 +159,11 @@ async def test_data_only_query_reports_final_empty_evidence(query_setup, mode, c
     model.assert_not_awaited()
     cache.get_by_id.assert_not_awaited()
     cache.upsert.assert_not_awaited()
+    if cause == "rerank":
+        reranker.assert_awaited_once()
+    diag = result["metadata"]["retrieval_diagnostics"]
+    assert diag["retrieved"] == [{"chunk_id": "chunk-1", "source": "C", "order": 1}]
+    assert diag["stages"] == stages
 
 
 @pytest.mark.parametrize("mode", ["hybrid", "mix"])

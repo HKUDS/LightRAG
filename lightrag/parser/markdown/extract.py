@@ -27,8 +27,9 @@ ATX headings, simple pipe tables (with a header row), block-level ``$$`` math,
 inline ``![alt](src)`` images, and HTML ``<table>`` blocks. Escaped pipes
 (``\\|``) inside a table cell are unescaped into cell text. An escaped
 ``\\![`` and an image inside a single-line inline code span stay literal
-text, and so does an image on a line CommonMark reads as indented code
-(see ``_indented_code_lines``). Reference-style images, nested tables,
+text, and so do a block equation, a pipe/HTML table and an image on a line
+CommonMark reads as indented code (see ``_indented_code_lines``).
+Reference-style images, nested tables,
 setext headings and list/quote-nested structures are left as verbatim text
 rather than misrecognised. An ATX heading may be indented by up to three spaces, except
 while a list may be open: there an indented ``#`` line stays text. A YAML
@@ -881,7 +882,7 @@ def extract_markdown(
             continue
 
         # --- block equation ($$ … $$) --------------------------------------
-        if stripped.startswith("$$"):
+        if i not in code_lines and stripped.startswith("$$"):
             consumed, latex = _consume_block_equation(lines, i)
             if consumed > 0:
                 ref = _next_ref("e")
@@ -892,7 +893,7 @@ def extract_markdown(
                 continue
 
         # --- HTML <table> block --------------------------------------------
-        if starts_with_html_tag(stripped.lower(), "table"):
+        if i not in code_lines and starts_with_html_tag(stripped.lower(), "table"):
             consumed, html, trailing = _consume_html_table(lines, i)
             if consumed > 0:
                 ref = _next_ref("t")
@@ -934,11 +935,12 @@ def extract_markdown(
 
         # --- pipe table ----------------------------------------------------
         if (
-            _has_unescaped_pipe(line)
+            i not in code_lines
+            and _has_unescaped_pipe(line)
             and i + 1 < n
             and _is_pipe_table_delimiter(line, lines[i + 1])
         ):
-            consumed, rows, header = _consume_pipe_table(lines, i)
+            consumed, rows, header = _consume_pipe_table(lines, i, code_lines)
             if consumed > 0:
                 ref = _next_ref("t")
                 out.tables[ref] = {"kind": "pipe", "rows": rows, "header": header}
@@ -949,7 +951,7 @@ def extract_markdown(
 
         # --- plain text line (inline images resolved here) -----------------
         if i in code_lines:
-            # An image example in indented code stays literal text.
+            # An image or block payload example in indented code stays literal.
             cur_lines.append(line)
         else:
             _emit_inline(line)
@@ -979,17 +981,40 @@ def _may_hold_indented_code_image(line: str) -> bool:
     return "    " in prefix or "\t" in prefix
 
 
+def _may_hold_indented_code_block(line: str) -> bool:
+    """True when an indented line could open a block payload this extractor reads.
+
+    A ``$$`` block, a line holding a pipe or an HTML ``<table>`` opening. The
+    pipe check deliberately ignores escaping: an indented code line such as
+    ``echo a \\| b`` is a candidate for the block parser, and the pipe-table
+    row scan stops at it once it is confirmed as code. The block parser still
+    decides whether the line is inside an indented code block; this only
+    selects the lines that need the parse.
+    """
+    stripped = line.strip()
+    if not stripped:
+        return False
+    leading = line[: len(line) - len(line.lstrip(" \t"))]
+    if len(leading.expandtabs(4)) < 4:
+        return False
+    return (
+        stripped.startswith("$$")
+        or "|" in line
+        or starts_with_html_tag(stripped.lower(), "table")
+    )
+
+
 def _indented_code_lines(text: str, lines: list[str], start: int) -> frozenset[int]:
-    """Indexes of ``lines[start:]`` that hold an image inside indented code.
+    """Indexes of ``lines[start:]`` that hold an image or block payload in code.
 
     Whether an indented line is code or the continuation of a paragraph, a
     list item or a quote depends on the block structure around it, which only
     a block parser gets right; the extractor's own line rules do not model it.
     ``lines`` must be ``text.splitlines()``. The parser runs only when some
-    line holds an image after four spaces or a tab, so a document without one
-    is extracted exactly as before, and only those lines are returned. The
-    parse costs time and memory linear in the document, a few times what the
-    extraction itself takes.
+    line holds an image or a block payload after four spaces or a tab, so a
+    document without one is extracted exactly as before, and only those lines
+    are returned. The parse costs time and memory linear in the document,
+    roughly ten times what the extraction itself takes.
 
     ``str.splitlines`` also breaks at U+2028, form feed and other separators
     that CommonMark keeps inside a line, so the parser reads the original text
@@ -1002,6 +1027,7 @@ def _indented_code_lines(text: str, lines: list[str], start: int) -> frozenset[i
         index
         for index in range(start, len(lines))
         if _may_hold_indented_code_image(lines[index])
+        or _may_hold_indented_code_block(lines[index])
     ]
     if not candidates:
         return frozenset()
@@ -1215,24 +1241,31 @@ def _consume_html_table(lines: list[str], start: int) -> tuple[int, str, str]:
 
 
 def _consume_pipe_table(
-    lines: list[str], start: int
+    lines: list[str], start: int, code_lines: frozenset[int]
 ) -> tuple[int, list[list[str]], list[list[str]] | None]:
     """Parse a GFM pipe table whose header is ``lines[start]`` and delimiter is
     ``lines[start+1]``. Returns ``(consumed, body_rows, header_grid)``.
 
     A body row is a following line containing a ``|`` unless it starts an ATX
-    heading or code fence recognized by ``extract_markdown``. An escaped pipe
-    counts as cell content once the table is established. This subset still
-    requires a pipe in each body row and does not detect all GFM block types.
-    Rows keep the cell count they were written with, shorter or longer than
-    the header; the IR builder pads every row, header included, to the widest
-    one."""
+    heading or code fence recognized by ``extract_markdown``, or is one of the
+    block parser's confirmed indented-code lines (``code_lines``): an indented
+    table example after a real table is code, not more body rows. An escaped
+    pipe counts as cell content once the table is established. This subset
+    still requires a pipe in each body row and does not detect all GFM block
+    types. Rows keep the cell count they were written with, shorter or longer
+    than the header; the IR builder pads every row, header included, to the
+    widest one."""
     header = _split_pipe_row(lines[start])
     body: list[list[str]] = []
     j = start + 2  # skip header + delimiter
     while j < len(lines):
         line = lines[j]
-        if "|" not in line or _HEADING_RE.match(line) or _FENCE_RE.match(line.rstrip()):
+        if (
+            j in code_lines
+            or "|" not in line
+            or _HEADING_RE.match(line)
+            or _FENCE_RE.match(line.rstrip())
+        ):
             break
         body.append(_split_pipe_row(line))
         j += 1

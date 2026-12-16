@@ -168,7 +168,7 @@ class QueryRequest(BaseModel):
 
     include_retrieval_diagnostics: Optional[bool] = Field(
         default=False,
-        description="If True, /query/data adds metadata.retrieval_diagnostics: the chunk IDs that survive each retrieval stage of this same query (merged, after_rerank_top_n, after_rerank, after_top_k, after_token_truncation, final_context). A stage missing from the object was not reached; an empty list means it ran and kept nothing. Only /query/data returns it; /query and /query/stream accept the field but never return the diagnostics. Costs no extra retrieval or LLM call.",
+        description="If True, /query/data adds metadata.retrieval_diagnostics: the chunk IDs that survive each retrieval stage of this same query (merged, after_rerank_top_n, after_rerank, after_top_k, after_token_truncation, final_context). If retrieval runs but returns no results, the failure metadata includes the stages reached. A missing stage was skipped. An empty list means the stage ran and kept nothing. Only /query/data returns diagnostics. /query and /query/stream accept the field but never return them. Costs no extra retrieval or LLM call.",
     )
 
     include_progress: Optional[bool] = Field(
