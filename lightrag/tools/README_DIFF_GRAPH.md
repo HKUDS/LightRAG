@@ -68,10 +68,11 @@ print(report.identical, report.nodes, report.edges)
   list or object of the same parts: the type changed, and code that splits
   the string would break.
 - Every other property is compared by value. A property present on one side
-  only is a change. Numbers compare by value, because backends do not agree
-  on their representation: an integer equals the float that holds it exactly
-  (`1` and `1.0`), and `-0.0` equals `0`. Everything else is compared exactly
-  as JSON, including a property's type.
+  only is a change. Numbers compare by value, at any depth inside a list or
+  object property too, because backends do not agree on their
+  representation: an integer equals the float that holds it exactly (`1` and
+  `1.0`), and `-0.0` equals `0`. A boolean is not a number. Everything else
+  is compared exactly as JSON, including a property's type.
 - Several rows for the same node id, or for the same endpoint pair, in one
   file are all kept. The exporter writes such rows when the backend stores
   both directions of an edge. The extra rows are counted under `duplicates`,

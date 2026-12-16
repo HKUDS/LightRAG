@@ -171,6 +171,8 @@ def test_order_direction_and_sep_order_are_not_changes(
         ("source_id", "c2<SEP>c1", ["c1", "c2"], True),  # string to list
         ("source_id", "c2<SEP>c1", {"<SEP>": ["c1", "c2"]}, True),  # to object
         ("v", 0, -0.0, False),
+        ("v", [1, {"w": -0.0}], [1.0, {"w": 0}], False),  # nested numbers
+        ("v", [True], [1], True),  # a boolean is not a number
         ("v", 10**400, 10**400, False),  # no float holds it
         ("v", 10**400, 10**400 + 1, True),
     ],
@@ -178,6 +180,8 @@ def test_order_direction_and_sep_order_are_not_changes(
         "sep-string-to-list",
         "sep-string-to-object",
         "zero-sign",
+        "nested-numbers",
+        "nested-bool-vs-int",
         "huge-int-same",
         "huge-int-changed",
     ],

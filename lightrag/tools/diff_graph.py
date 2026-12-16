@@ -171,8 +171,24 @@ def normalize(props: dict[str, Any], ignored: frozenset[str]) -> dict[str, Any]:
             value = GRAPH_FIELD_SEP.join(sorted(set(_split(value))))
         elif isinstance(value, (int, float)) and not isinstance(value, bool):
             value = _number(value)
+        elif isinstance(value, (list, dict)):
+            value = _nested_numbers(value)
         out[key] = value
     return out
+
+
+def _nested_numbers(value: list | dict) -> list | dict:
+    """``value`` with ``_number`` applied to every numeric leaf.
+
+    Re-parsed through the C JSON parser rather than walked in Python, so a
+    value as deep as ``_records`` accepted cannot overflow the recursion
+    limit here; containers, order and booleans are kept as they are.
+    """
+    return json.loads(
+        json.dumps(value, ensure_ascii=False),
+        parse_int=lambda text: _number(int(text)),
+        parse_float=lambda text: _number(float(text)),
+    )
 
 
 def _number(value: int | float) -> int | float:
