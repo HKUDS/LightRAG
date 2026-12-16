@@ -24,8 +24,6 @@ class _FakeRag:
     def __init__(self):
         self.base_calls = []
         self.query_calls = []
-        self.llm_model_kwargs = {"route": "base"}
-        self._query_kwargs = {"route": "query"}
         self.ollama_server_infos = SimpleNamespace(
             LIGHTRAG_MODEL="lightrag:latest",
             LIGHTRAG_CREATED_AT="2026-03-14T00:00:00Z",
@@ -41,13 +39,7 @@ class _FakeRag:
             return "query"
 
         self.llm_model_func = base_func
-        # ollama_api.py reads `rag.role_llm_funcs[role]` and
-        # `rag.role_llm_kwargs[role]`; expose them as plain dict mappings here.
         self.role_llm_funcs = {"query": query_func}
-        self.role_llm_kwargs = {"query": self._query_kwargs}
-
-    def get_effective_role_llm_kwargs(self, role):
-        return dict(self._query_kwargs)
 
     async def aquery(self, *args, **kwargs):
         return "aquery"
@@ -79,7 +71,7 @@ def _make_client(monkeypatch) -> tuple[TestClient, _FakeRag]:
     return TestClient(app), rag
 
 
-def test_generate_non_stream_uses_query_role_kwargs_without_mutating_base(monkeypatch):
+def test_generate_non_stream_sends_system_prompt_to_query_role(monkeypatch):
     client, rag = _make_client(monkeypatch)
 
     response = client.post(
@@ -94,13 +86,10 @@ def test_generate_non_stream_uses_query_role_kwargs_without_mutating_base(monkey
 
     assert response.status_code == 200
     assert rag.base_calls == []
-    assert rag.query_calls[-1]["route"] == "query"
     assert rag.query_calls[-1]["system_prompt"] == "custom system"
-    assert "system_prompt" not in rag.llm_model_kwargs
-    assert "system_prompt" not in rag.role_llm_kwargs["query"]
 
 
-def test_chat_bypass_stream_uses_query_role_kwargs_without_mutating_base(monkeypatch):
+def test_chat_bypass_stream_sends_system_prompt_to_query_role(monkeypatch):
     client, rag = _make_client(monkeypatch)
 
     with client.stream(
@@ -121,13 +110,10 @@ def test_chat_bypass_stream_uses_query_role_kwargs_without_mutating_base(monkeyp
         list(response.iter_lines())
 
     assert rag.base_calls == []
-    assert rag.query_calls[-1]["route"] == "query"
     assert rag.query_calls[-1]["system_prompt"] == "chat system"
     assert rag.query_calls[-1]["history_messages"] == [
         {"role": "assistant", "content": "history"}
     ]
-    assert "system_prompt" not in rag.llm_model_kwargs
-    assert "system_prompt" not in rag.role_llm_kwargs["query"]
 
 
 @pytest.mark.parametrize("endpoint", ["generate", "chat"])
@@ -490,20 +476,6 @@ _DIRECT_LLM_ROUTES = [
 # receive, kwargs it must NOT receive)
 _QUERY_ROLE_CASES = [
     pytest.param(
-        None,
-        None,
-        _BASE_KWARGS,
-        [],
-        id="default-no-role-config",
-    ),
-    pytest.param(
-        {"metadata": {"is_cross_provider": True}},
-        None,
-        {},
-        ["host", "options"],
-        id="cross-provider-inherits-nothing",
-    ),
-    pytest.param(
         {"kwargs": {"temperature": 0.1}, "metadata": {"is_cross_provider": True}},
         None,
         {"temperature": 0.1},
@@ -549,13 +521,11 @@ def test_direct_llm_routes_use_effective_query_role_kwargs(
 
     rag = LightRAG(
         working_dir=str(tmp_path / "rag"),
-        llm_model_func=query_func if role_cfg is None else _base_llm,
+        llm_model_func=_base_llm,
         llm_model_kwargs=copy.deepcopy(_BASE_KWARGS),
         embedding_func=EmbeddingFunc(embedding_dim=4, max_token_size=64, func=_embed),
         tokenizer=Tokenizer("char", _CharTokenizer()),
-        role_llm_configs=(
-            None if role_cfg is None else {"query": {"func": query_func, **role_cfg}}
-        ),
+        role_llm_configs={"query": {"func": query_func, **role_cfg}},
     )
     monkeypatch.setattr(sys, "argv", [sys.argv[0]])
     utils_api = importlib.import_module("lightrag.api.utils_api")

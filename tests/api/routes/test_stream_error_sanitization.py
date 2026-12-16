@@ -179,7 +179,6 @@ class _OllamaRAG:
             LIGHTRAG_CREATED_AT="now",
             LIGHTRAG_DIGEST="sha",
         )
-        self.get_effective_role_llm_kwargs = lambda role: {}
         self.role_llm_funcs = {"query": self._llm}
 
     async def _llm(self, *_args, **_kwargs):

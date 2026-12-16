@@ -137,7 +137,6 @@ def failing_rag(monkeypatch):
             LIGHTRAG_DIGEST="sha",
         ),
         role_llm_funcs=config["role_llm_funcs"],
-        get_effective_role_llm_kwargs=lambda role: {},
     )
     rag.aquery_llm = partial(LightRAG.aquery_llm, rag)
     rag.aquery = partial(LightRAG.aquery, rag)
