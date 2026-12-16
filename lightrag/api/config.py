@@ -81,6 +81,17 @@ class DefaultRAGStorageConfig:
 # its own endpoint variable).
 _BINDINGS_IGNORING_LLM_HOST = frozenset({"azure_openai", "voyageai", "jina"})
 
+# Bindings that call the same OpenAI-compatible base URL, so an embedding
+# binding in this family may inherit LLM_BINDING_HOST from a sibling LLM binding.
+_OPENAI_HOST_FAMILY = frozenset({"openai", "openai_responses"})
+
+
+def _share_llm_host(llm_binding: str, embedding_binding: str) -> bool:
+    """Whether an unset EMBEDDING_BINDING_HOST may inherit LLM_BINDING_HOST."""
+    if llm_binding == embedding_binding:
+        return True
+    return {llm_binding, embedding_binding} <= _OPENAI_HOST_FAMILY
+
 
 def get_default_host(binding_type: str, *, use_llm_host: bool = True) -> str:
     """Resolve a binding's endpoint, optionally applying the base host override."""
@@ -745,7 +756,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     embedding_binding_host = get_env_value("EMBEDDING_BINDING_HOST", None)
     if embedding_binding_host is None:
-        if args.embedding_binding == args.llm_binding:
+        if _share_llm_host(args.llm_binding, args.embedding_binding):
             embedding_binding_host = get_default_host(args.embedding_binding)
         else:
             # A cross-provider embedding binding must not inherit the base LLM

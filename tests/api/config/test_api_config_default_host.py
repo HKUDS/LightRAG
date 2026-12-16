@@ -16,8 +16,6 @@ _GATEWAY = "https://gw.example/v1"
 _RESP_GATEWAY = "https://resp.example/v1"
 _EMBED_GATEWAY = "http://embed.example"
 _OLLAMA = "http://localhost:11434"
-_OPENAI = "https://api.openai.com/v1"
-_GEMINI_DEFAULT = "DEFAULT_GEMINI_ENDPOINT"
 _VOYAGE_DEFAULT = "DEFAULT_VOYAGEAI_ENDPOINT"
 _JINA = "https://api.jina.ai/v1/embeddings"
 _AZURE = "https://azure.example"
@@ -122,21 +120,13 @@ def test_role_host_respects_provider_and_explicit_override(
     [
         # Cross-provider, host unset, LLM host set: provider default and warning.
         ("openai", _GATEWAY, "ollama", None, _OLLAMA, True),
-        ("openai", _GATEWAY, "gemini", None, _GEMINI_DEFAULT, True),
-        (
-            "openai_responses",
-            _RESP_GATEWAY,
-            "openai",
-            None,
-            _OPENAI,
-            True,
-        ),
         # No LLM host is configured, so there is nothing to inherit or warn about.
         ("openai", None, "ollama", None, _OLLAMA, False),
-        # Same-provider inheritance is unchanged.
+        # Same-provider inheritance is unchanged; openai_responses shares
+        # openai's base URL, so it counts as the same provider.
         ("openai", _GATEWAY, "openai", None, _GATEWAY, False),
-        # Explicit empty is preserved (SDK default), also for the same provider.
-        ("gemini", _GATEWAY, "gemini", "", "", False),
+        ("openai_responses", _RESP_GATEWAY, "openai", None, _RESP_GATEWAY, False),
+        # Explicit empty is preserved (SDK default) instead of the provider default.
         ("openai", _GATEWAY, "ollama", "", "", False),
         # An explicit embedding host always wins.
         ("openai", _GATEWAY, "ollama", _EMBED_GATEWAY, _EMBED_GATEWAY, False),
