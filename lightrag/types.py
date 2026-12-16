@@ -64,3 +64,32 @@ class KnowledgeGraph(BaseModel):
     nodes: list[KnowledgeGraphNode] = []
     edges: list[KnowledgeGraphEdge] = []
     is_truncated: bool = False
+
+
+class DocumentChunk(BaseModel):
+    """One chunk of a document, as :meth:`LightRAG.aget_document_chunks` lists it."""
+
+    chunk_id: str
+    chunk_order_index: Optional[int] = None
+    tokens: Optional[int] = None
+    content: Optional[str] = None
+    heading: str = ""
+    missing: bool = False
+    """True when ``chunks_list`` names the chunk but ``text_chunks`` returned no row."""
+    entity_names: Optional[list[str]] = None
+    """Entities extracted from this chunk; ``None`` when no ``chunk_kg_refs`` row exists."""
+    relation_pairs: Optional[list[list[str]]] = None
+    """Relations extracted from this chunk; ``None`` when no ``chunk_kg_refs`` row exists."""
+
+
+class DocumentChunks(BaseModel):
+    """One page of a document's chunks, in ``chunks_list`` order."""
+
+    doc_id: str
+    status: str
+    file_path: str = ""
+    chunks_count: Optional[int] = None
+    total: int
+    offset: int
+    limit: int
+    chunks: list[DocumentChunk] = []

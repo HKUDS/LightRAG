@@ -135,7 +135,9 @@ from lightrag.utils import (
     validate_file_path_security,
 )
 from lightrag.kg.shared_storage import append_pipeline_history
+from lightrag.types import DocumentChunks
 from lightrag.utils_pipeline import (
+    DOCUMENT_CHUNKS_MAX_LIMIT,
     count_active_documents,
     document_source_spellings,
     document_text_bytes_over_limit,
@@ -7157,6 +7159,56 @@ def create_document_routes(
             logger.error(f"Error getting track status for {track_id}: {str(e)}")
             logger.error(traceback.format_exc())
             raise internal_server_error(e)
+
+    @router.get(
+        "/{doc_id}/chunks",
+        response_model=DocumentChunks,
+        dependencies=[Depends(combined_auth)],
+    )
+    async def get_document_chunks(
+        doc_id: str,
+        offset: int = Query(0, ge=0, description="Number of chunks to skip"),
+        limit: int = Query(
+            50,
+            ge=1,
+            le=DOCUMENT_CHUNKS_MAX_LIMIT,
+            description="Maximum number of chunks to return",
+        ),
+    ) -> DocumentChunks:
+        """
+        List one page of a document's chunks and what each one extracted.
+
+        Read-only. Chunks come in the document's ``chunks_list`` order with
+        their content, token count and heading breadcrumb. ``entity_names`` /
+        ``relation_pairs`` are the extraction results recorded for the chunk;
+        they are ``null`` (not empty) when the chunk has no record yet, for
+        example while extraction is still running or for data indexed before
+        that record existed. A chunk the document lists but the chunk store
+        does not hold is returned with ``missing: true``.
+
+        Args:
+            doc_id (str): Document id
+            offset (int): Number of chunks to skip
+            limit (int): Page size, at most DOCUMENT_CHUNKS_MAX_LIMIT
+
+        Returns:
+            DocumentChunks: the page, with ``total`` chunks in the document.
+            404 for an unknown doc_id.
+        """
+        doc_id = doc_id.strip()
+        if not doc_id:
+            raise HTTPException(status_code=400, detail="Document ID cannot be empty")
+        try:
+            result = await rag.aget_document_chunks(doc_id, offset=offset, limit=limit)
+        except Exception as e:
+            logger.error(f"Error listing chunks of document {doc_id}: {str(e)}")
+            logger.error(traceback.format_exc())
+            raise internal_server_error(e)
+        if result is None:
+            raise HTTPException(
+                status_code=404, detail=f"Document '{doc_id}' not found"
+            )
+        return result
 
     @router.post(
         "/paginated",

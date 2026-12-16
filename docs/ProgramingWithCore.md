@@ -1588,6 +1588,25 @@ file_paths = ["path/to/doc1.txt", "path/to/doc2.txt"]
 rag.insert(documents, file_paths=file_paths)
 ```
 
+## Inspect a Document's Chunks
+
+`aget_document_chunks` (sync: `get_document_chunks`) returns one page of a document's chunks in its `chunks_list` order. Each chunk includes its content, token count and heading breadcrumb, plus the entity names and relation pairs that extraction recorded for it. It is read-only and returns `None` for an unknown document id.
+
+```python
+page = await rag.aget_document_chunks("doc-1234", offset=0, limit=50)
+print(page.status, page.total)
+for chunk in page.chunks:
+    print(chunk.chunk_order_index, chunk.tokens, chunk.heading)
+    print("  entities:", chunk.entity_names)
+    print("  relations:", chunk.relation_pairs)
+```
+
+- `limit` must be between 1 and 200, and `offset` must be at least 0. Other values raise `ValueError`.
+- `entity_names` / `relation_pairs` are `None`, not empty, when the chunk has no `chunk_kg_refs` record. This happens while extraction is still running, or for data indexed before that record existed (`lightrag-rebuild-chunk-kg-refs` backfills it). An empty list means extraction found nothing in the chunk.
+- A chunk id that the document lists but `text_chunks` does not hold is returned with `missing=True`, not skipped. A backend whose `get_by_ids` turns a read error into a miss reports such a chunk as missing too.
+- Each call reads one `doc_status` row and only the page's rows from `text_chunks` and `chunk_kg_refs`.
+
+The server exposes the same data as `GET /documents/{doc_id}/chunks`.
 
 ## Edit Entities and Relations
 
