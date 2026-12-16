@@ -1295,7 +1295,7 @@ RERANK_BY_DEFAULT=False
 **说明**:
 - `retrieved` 是合并前由向量检索（`C`）、实体查找（`E`）或关系查找（`R`）得到的 chunk，附带来源标记和顺序。chunk 以 ID 为键，被多个来源找到的 chunk 保留最后写入的来源和顺序（`C`，然后 `E`，然后 `R`）。
 - `stages` 中缺少某个阶段表示该阶段没有执行，空列表表示该阶段执行了但没有保留任何 chunk。
-- 检索已执行但没有可用证据时，原有的 `failure` 响应会包含 `metadata.retrieval_diagnostics`。检索无命中时，`retrieved` 为 `[]`，`stages` 为 `{}`。如果 `after_rerank_top_n` 有 ID 但 `after_rerank` 为空，说明所有 chunk 都被分数阈值过滤了。如果 `after_token_truncation` 仍有 ID 但 `final_context` 为空，说明渲染完整提示词后没有任何 chunk 能放进预算。
+- 检索已执行但没有可用证据时，原有的 `failure` 响应会包含 `metadata.retrieval_diagnostics`。检索无命中时，`retrieved` 为 `[]`，`stages` 为 `{}`。如果 `after_rerank_top_n` 有 ID 但 `after_rerank` 为空，说明所有 chunk 都被分数阈值过滤了。如果 `final_context` 为空，说明渲染后的提示词已没有剩余预算：若 `after_token_truncation` 仍有 ID，说明这些 chunk 都放不进去；若之前没有任何含 chunk 的阶段，说明提示词模板、查询和图谱上下文本身就已用完 `max_total_tokens`。
 - 查询在检索前结束时（例如未能提取关键词而提前返回），响应中没有 `retrieval_diagnostics`。
 - `after_rerank_top_n` 只在运行了重排序器且采用了它的排序时记录。重排序器以 `top_n=chunk_top_k` 调用，所以 `chunk_top_k` 的截断发生在其内部。`after_rerank` 是经过 `min_rerank_score` 过滤之后的列表，没有运行重排序器时与合并结果相同。
 - 有重排序器时：出现在 `merged` 而不在 `after_rerank_top_n` 的 chunk 被 `chunk_top_k` 截掉；出现在 `after_rerank_top_n` 而不在 `after_rerank` 的 chunk 被 `min_rerank_score` 过滤掉。

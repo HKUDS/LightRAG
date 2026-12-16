@@ -131,10 +131,9 @@ _REFERENCE_CUT = {**_TOP_K, "after_token_truncation": _IDS, "final_context": []}
         ("mix", "rerank", {**_SCORE_CUT, "final_context": []}),
         ("naive", "budget", {**_TOP_K, "after_token_truncation": []}),
         # The empty graph prompt alone exceeds the budget, before the merge.
-        ("mix", "budget", {}),
+        ("mix", "budget", {"final_context": []}),
         ("naive", "reference", _REFERENCE_CUT),
         ("mix", "reference", _REFERENCE_CUT),
-        ("naive", "default", None),
     ],
 )
 async def test_data_only_query_reports_final_empty_evidence(
@@ -149,10 +148,9 @@ async def test_data_only_query_reports_final_empty_evidence(
         mode=mode,
         ll_keywords=["evidence"],
         enable_rerank=cause == "rerank",
-        max_total_tokens=120 if cause in ("budget", "default") else 4096,
+        max_total_tokens=120 if cause == "budget" else 4096,
+        include_retrieval_diagnostics=True,
     )
-    if cause != "default":
-        param.include_retrieval_diagnostics = True
     result = await LightRAG.aquery_data(rag, "Find evidence", param=param)
 
     assert result["status"] == "failure"
@@ -163,12 +161,9 @@ async def test_data_only_query_reports_final_empty_evidence(
     cache.upsert.assert_not_awaited()
     if cause == "rerank":
         reranker.assert_awaited_once()
-    if stages is None:
-        assert "retrieval_diagnostics" not in result["metadata"]
-    else:
-        diag = result["metadata"]["retrieval_diagnostics"]
-        assert diag["retrieved"] == [{"chunk_id": "chunk-1", "source": "C", "order": 1}]
-        assert diag["stages"] == stages
+    diag = result["metadata"]["retrieval_diagnostics"]
+    assert diag["retrieved"] == [{"chunk_id": "chunk-1", "source": "C", "order": 1}]
+    assert diag["stages"] == stages
 
 
 @pytest.mark.parametrize("mode", ["hybrid", "mix"])

@@ -7216,6 +7216,8 @@ async def _build_context_str(
     )
 
     def budget_failure():
+        # Every exit through here means the rendered prompt had no room left.
+        record_chunk_stage(diagnostics, "final_context", [])
         raw_data = convert_to_user_format([], [], [], [], query_param.mode)
         raw_data["status"] = "failure"
         raw_data["message"] = "max_total_tokens cannot fit the query context."
@@ -7338,7 +7340,6 @@ async def _build_context_str(
         token_memo,
     )
     if fitted is None:
-        record_chunk_stage(diagnostics, "final_context", [])
         return budget_failure()
     entities_context, relations_context, retained_chunks, result, reference_list = (
         fitted
@@ -7506,7 +7507,9 @@ async def _build_query_context(
     )
 
     if truncation_result.get("token_budget_exceeded"):
+        # The prompt without any evidence already exceeds max_total_tokens.
         _record_kg_retrieval(diagnostics, search_result)
+        record_chunk_stage(diagnostics, "final_context", [])
         return None
 
     # Stage 3: Merge chunks using filtered entities/relations

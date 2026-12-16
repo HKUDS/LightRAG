@@ -408,7 +408,7 @@ async def test_mix_vector_only_budget_exhaustion_does_not_call_answer(monkeypatc
         diagnostics=diagnostics,
     )
     # The graph prompt fits, but its fixed reserve leaves no chunk budget.
-    assert diagnostics["stages"] == {"merged": ["chunk"]}
+    assert diagnostics["stages"] == {"merged": ["chunk"], "final_context": []}
     assert result is None
     model.assert_not_awaited()
 
