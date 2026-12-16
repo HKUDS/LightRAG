@@ -635,12 +635,14 @@ def get_combined_auth_dependency(
             into an unconditional 200 while the protected routes still reject.
         accept_bearer_api_key: When True, ``Authorization: Bearer <api_key>``
             authenticates exactly like ``X-API-Key: <api_key>``. Only for the
-            Ollama-compatible routes: Ollama clients can carry nothing but a
-            static key, and they send it as a bearer token, never as
-            ``X-API-Key``. A bearer value that is not the key is still validated
-            as a JWT, so a logged-in caller keeps working there too. Leave it
-            False everywhere else, so the rest of the API keeps one way to
-            present the key.
+            Ollama- and OpenAI-compatible routes: their clients can carry
+            nothing but a static key, and they send it as a bearer token, never
+            as ``X-API-Key``. A bearer value that is not the key is still
+            validated as a JWT, so a logged-in caller keeps working there too,
+            except on a fully open server (no key, no ``AUTH_ACCOUNTS``), where
+            the bearer is not checked at all: OpenAI SDKs always send one, a
+            placeholder included. Leave it False everywhere else, so the rest of
+            the API keeps one way to present the key.
 
     Returns:
         Callable: A dependency function that implements the authentication logic
@@ -683,6 +685,13 @@ def get_combined_auth_dependency(
         # can send. Checked before step 2, which would reject it as a malformed
         # JWT. Nothing to renew: no token was issued for it.
         if accept_bearer_api_key and api_key_matches(token, api_key):
+            return
+
+        # 1c. Nothing is protected, and these clients always send a bearer
+        # value (an OpenAI SDK requires a non-empty api_key, so a placeholder
+        # arrives even when the server has none). Step 2 would reject it as a
+        # malformed JWT although step 3 lets a credential-less request through.
+        if accept_bearer_api_key and not auth_configured and not api_key_configured:
             return
 
         # 2. Validate token first if provided in the request (Ensure 401 error if token is invalid)
