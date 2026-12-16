@@ -169,12 +169,22 @@ def test_order_direction_and_sep_order_are_not_changes(
     ("key", "old_value", "new_value", "changed"),
     [
         ("source_id", "c2<SEP>c1", ["c1", "c2"], True),  # string to list
+        ("source_id", "c2<SEP>c1", {"<SEP>": ["c1", "c2"]}, True),  # to object
+        ("v", 0, -0.0, False),
         ("v", 10**400, 10**400, False),  # no float holds it
         ("v", 10**400, 10**400 + 1, True),
     ],
-    ids=["sep-string-to-list", "huge-int-same", "huge-int-changed"],
+    ids=[
+        "sep-string-to-list",
+        "sep-string-to-object",
+        "zero-sign",
+        "huge-int-same",
+        "huge-int-changed",
+    ],
 )
-def test_a_type_change_is_a_change(tmp_path, key, old_value, new_value, changed):
+def test_values_compare_by_type_and_number(
+    tmp_path, key, old_value, new_value, changed
+):
     old = _write(tmp_path / "old.jsonl", [_node("a", **{key: old_value})])
     new = _write(tmp_path / "new.jsonl", [_node("a", **{key: new_value})])
 

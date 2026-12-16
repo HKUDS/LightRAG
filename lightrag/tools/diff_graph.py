@@ -166,20 +166,32 @@ def normalize(props: dict[str, Any], ignored: frozenset[str]) -> dict[str, Any]:
         if key in ignored:
             continue
         if key in SET_FIELDS and isinstance(value, str):
-            # Wrapped under the separator, so the string never compares equal
-            # to a JSON list of the same parts: that is a type change.
-            value = {GRAPH_FIELD_SEP: sorted(set(_split(value)))}
-        elif isinstance(value, int) and not isinstance(value, bool):
-            # 1 and 1.0 are the same value; backends do not agree on which
-            # one they return. An int no float holds exactly stays an int.
-            try:
-                as_float = float(value)
-            except OverflowError:
-                as_float = None
-            if as_float == value:
-                value = as_float
+            # Still a string, so it equals only another <SEP> string with the
+            # same parts, never a list or an object: that is a type change.
+            value = GRAPH_FIELD_SEP.join(sorted(set(_split(value))))
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            value = _number(value)
         out[key] = value
     return out
+
+
+def _number(value: int | float) -> int | float:
+    """One representation per numeric value.
+
+    Backends do not agree on ``1`` versus ``1.0``: an int that a float holds
+    exactly becomes that float (any other int stays as it is), and ``-0.0``
+    becomes ``0.0``. Non-finite floats never get here: ``_records`` refuses
+    them.
+    """
+    if isinstance(value, int):
+        try:
+            as_float = float(value)
+        except OverflowError:
+            return value
+        if as_float != value:
+            return value
+        value = as_float
+    return 0.0 if value == 0 else value
 
 
 def _canon(obj: Any) -> str:
