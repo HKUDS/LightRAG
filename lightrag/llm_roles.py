@@ -297,6 +297,10 @@ class _RoleLLMMixin:
             state, self._get_role_llm_kwargs_before_seed(state)
         )
 
+    def get_effective_role_llm_kwargs(self, role: str) -> dict[str, Any]:
+        """Return a shallow copy of effective LLM kwargs for ``role``, safe for callers to mutate."""
+        return dict(self._get_effective_role_llm_kwargs(role))
+
     @staticmethod
     def _apply_cache_system_prompt_seed(
         state: _RoleLLMState, kwargs: dict[str, Any]

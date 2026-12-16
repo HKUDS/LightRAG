@@ -285,11 +285,7 @@ class OpenAIAPI:
                 )
 
                 async def _call_query_llm(stream: bool):
-                    role_kwargs = (
-                        dict(self.rag.role_llm_kwargs["query"])
-                        if self.rag.role_llm_kwargs["query"] is not None
-                        else dict(self.rag.llm_model_kwargs)
-                    )
+                    role_kwargs = self.rag.get_effective_role_llm_kwargs("query")
                     if user_prompt:
                         role_kwargs["system_prompt"] = user_prompt
                     return await (self.rag.role_llm_funcs["query"])(

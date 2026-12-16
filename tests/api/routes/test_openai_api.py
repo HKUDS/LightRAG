@@ -57,6 +57,9 @@ class _FakeRag:
 
         self.role_llm_funcs = {"query": query_func}
 
+    def get_effective_role_llm_kwargs(self, role):
+        return dict(self.role_llm_kwargs[role])
+
     async def aquery(self, query, *, param):
         self.aquery_calls.append((query, param))
         if param.stream and self.stream_chunks is not None:

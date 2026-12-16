@@ -496,11 +496,7 @@ class OllamaAPI:
                 start_time = time.time_ns()
                 prompt_tokens = await aestimate_tokens(query)
 
-                role_kwargs = (
-                    dict(self.rag.role_llm_kwargs["query"])
-                    if self.rag.role_llm_kwargs["query"] is not None
-                    else dict(self.rag.llm_model_kwargs)
-                )
+                role_kwargs = self.rag.get_effective_role_llm_kwargs("query")
                 if request.system:
                     role_kwargs["system_prompt"] = request.system
 
@@ -763,11 +759,7 @@ class OllamaAPI:
                 if request.stream:
                     # Determine if the request is prefix with "/bypass"
                     if mode == SearchMode.bypass:
-                        role_kwargs = (
-                            dict(self.rag.role_llm_kwargs["query"])
-                            if self.rag.role_llm_kwargs["query"] is not None
-                            else dict(self.rag.llm_model_kwargs)
-                        )
+                        role_kwargs = self.rag.get_effective_role_llm_kwargs("query")
                         if request.system:
                             role_kwargs["system_prompt"] = request.system
                         response = await (self.rag.role_llm_funcs["query"])(
@@ -963,11 +955,7 @@ class OllamaAPI:
                         is_openwebui_metadata_task(cleaned_query)
                         or mode == SearchMode.bypass
                     ):
-                        role_kwargs = (
-                            dict(self.rag.role_llm_kwargs["query"])
-                            if self.rag.role_llm_kwargs["query"] is not None
-                            else dict(self.rag.llm_model_kwargs)
-                        )
+                        role_kwargs = self.rag.get_effective_role_llm_kwargs("query")
                         if request.system:
                             role_kwargs["system_prompt"] = request.system
 
