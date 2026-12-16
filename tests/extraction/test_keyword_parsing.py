@@ -79,6 +79,14 @@ def test_parse_keywords_payload_extracts_json_from_wrapped_text():
     assert hl_keywords == ["AI", "Agents"]
     assert ll_keywords == ["RAG", "LightRAG"]
 
+    # Split delimited text, but preserve punctuation inside explicit list items.
+    assert _parse_keywords_payload(
+        {
+            "high_level_keywords": "图谱， 检索；推理、问答",
+            "low_level_keywords": ["北京，上海", "甲、乙"],
+        }
+    ) == (True, ["图谱", "检索", "推理", "问答"], ["北京，上海", "甲、乙"])
+
 
 @pytest.mark.offline
 @pytest.mark.parametrize(

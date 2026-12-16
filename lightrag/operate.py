@@ -5837,7 +5837,8 @@ def _normalize_keyword_list(raw_values: Any, field_name: str) -> list[str]:
     """Normalize keyword payloads into a clean list of strings.
 
     When the field is a plain string (e.g. LLM returned CSV), split on
-    newlines/commas/semicolons. List-shaped payloads are preserved per-item so
+    newlines, commas and semicolons, including fullwidth forms and the
+    ideographic comma. List-shaped payloads are preserved per-item so
     multi-word phrases that legitimately contain commas are not broken apart.
     """
 
@@ -5847,7 +5848,7 @@ def _normalize_keyword_list(raw_values: Any, field_name: str) -> list[str]:
     if isinstance(raw_values, str):
         raw_values = [
             part.strip()
-            for part in re.split(r"[\n,;]+", raw_values)
+            for part in re.split(r"[\n,;，；、]+", raw_values)
             if part and part.strip()
         ]
 
