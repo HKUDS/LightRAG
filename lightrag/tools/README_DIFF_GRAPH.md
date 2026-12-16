@@ -64,7 +64,8 @@ print(report.identical, report.nodes, report.edges)
   relation.
 - `source_id` and `file_path` hold `<SEP>`-joined lists. They are compared as
   sets of their parts, so a different order or a repeated part is not a
-  change.
+  change. A `<SEP>` string and a JSON list of the same parts are not equal:
+  the type changed, and code that splits the string would break.
 - Every other property is compared by value. A property present on one side
   only is a change. An integer and a float of the same value (`1` and `1.0`)
   are equal, because backends do not agree on which one they return.
@@ -147,7 +148,10 @@ then edges; in each, removed, added, then changed records.
 
 The file is written under a temporary name next to it and renamed when the
 diff is complete, so a failed run never leaves a partial file. An existing
-file is refused unless `--overwrite` is given.
+file is refused unless `--overwrite` is given, and without it the file is
+never replaced: if another run publishes the same output first, this run is
+refused and that file kept. On a filesystem without hard links the last check
+and the rename are two steps, so two runs started at once can still race.
 
 ## Input rules
 

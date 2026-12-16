@@ -157,6 +157,24 @@ def test_order_direction_and_sep_order_are_not_changes(
     assert report.identical is (not changed_fields)
 
 
+@pytest.mark.parametrize(
+    ("key", "old_value", "new_value", "changed"),
+    [
+        ("source_id", "c2<SEP>c1", ["c1", "c2"], True),  # string to list
+        ("v", 10**400, 10**400, False),  # no float holds it
+        ("v", 10**400, 10**400 + 1, True),
+    ],
+    ids=["sep-string-to-list", "huge-int-same", "huge-int-changed"],
+)
+def test_a_type_change_is_a_change(tmp_path, key, old_value, new_value, changed):
+    old = _write(tmp_path / "old.jsonl", [_node("a", **{key: old_value})])
+    new = _write(tmp_path / "new.jsonl", [_node("a", **{key: new_value})])
+
+    report = dg.diff_graph(old, new)
+
+    assert report.as_dict()["changed_fields"]["nodes"] == ({key: 1} if changed else {})
+
+
 @pytest.mark.parametrize("reverse_weight", [9.0, 5.0])
 def test_duplicate_rows_are_counted_and_all_compared(tmp_path, reverse_weight):
     """A record with several rows is compared as the multiset of its rows."""
@@ -219,6 +237,7 @@ def test_duplicate_rows_are_counted_and_all_compared(tmp_path, reverse_weight):
         (_lines([_edge("a", None)]), "old.jsonl:2: edge endpoints must be strings"),
         (_lines([{**_node("a"), "properties": []}]), "properties must be an object"),
         (_lines([]) + b"\n{not json\n", r"old\.jsonl:3: invalid JSON"),
+        (_lines([]) + b"9" * 5000 + b"\n", r"old\.jsonl:2: invalid JSON"),
         (_lines([]) + b'{"type": "node", "id": "\xe9"}\n', "old.jsonl:2: not UTF-8"),
         (b"", "old.jsonl: empty file, no header"),
     ],
@@ -232,6 +251,7 @@ def test_duplicate_rows_are_counted_and_all_compared(tmp_path, reverse_weight):
         "edge-endpoint",
         "properties",
         "invalid-json",
+        "int-too-long",
         "not-utf8",
         "empty",
     ],  # fmt: skip
@@ -272,6 +292,23 @@ def test_cli_exit_codes_and_output_overwrite(tmp_path, capsys, monkeypatch):
     assert sorted(p.name for p in tmp_path.iterdir()) == [
         "changes.jsonl", "new.jsonl", "old.jsonl", "same.jsonl"
     ]  # fmt: skip
+
+    # Another run publishing the same output first wins; this one is refused
+    # and leaves that file alone, even without --overwrite on either.
+    def raced(path, overwrite):
+        opened = real_open(path, overwrite)
+        out.write_text("other run\n", encoding="utf-8")
+        return opened
+
+    out.unlink()
+    real_open = dg._open_output
+    monkeypatch.setattr(dg, "_open_output", raced)
+    with pytest.raises(SystemExit) as lost:
+        dg.main([old, new, "--output", str(out)])
+    assert lost.value.code == 2
+    assert "pass --overwrite" in capsys.readouterr().err
+    assert out.read_text(encoding="utf-8") == "other run\n"
+    assert not list(tmp_path.glob("*.partial"))
 
     # A SQLite failure (a full disk) is a refusal, not "the graphs differ".
     def disk_full(*_args):

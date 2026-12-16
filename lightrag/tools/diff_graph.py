@@ -164,11 +164,16 @@ def normalize(props: dict[str, Any], ignored: frozenset[str]) -> dict[str, Any]:
         if key in ignored:
             continue
         if key in SET_FIELDS and isinstance(value, str):
-            value = sorted(set(_split(value)))
+            # Wrapped under the separator, so the string never compares equal
+            # to a JSON list of the same parts: that is a type change.
+            value = {GRAPH_FIELD_SEP: sorted(set(_split(value)))}
         elif isinstance(value, int) and not isinstance(value, bool):
             # 1 and 1.0 are the same value; backends do not agree on which
-            # one they return. A large int that no float holds stays an int.
-            as_float = float(value)
+            # one they return. An int no float holds exactly stays an int.
+            try:
+                as_float = float(value)
+            except OverflowError:
+                as_float = None
             if as_float == value:
                 value = as_float
         out[key] = value
@@ -325,8 +330,9 @@ def _records(path: str) -> Iterator[tuple[int, Any]]:
                 continue
             try:
                 yield lineno, json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise DiffError(f"{path}:{lineno}: invalid JSON ({exc.msg})") from None
+            except ValueError as exc:
+                # JSONDecodeError, or an integer past Python's digit limit.
+                raise DiffError(f"{path}:{lineno}: invalid JSON ({exc})") from None
 
 
 def _properties(path: str, lineno: int, record: dict) -> dict[str, Any]:
@@ -534,6 +540,30 @@ def _open_output(path: str, overwrite: bool) -> tuple[TextIO, str]:
     return open(partial, "x", encoding="utf-8"), partial
 
 
+def _publish(partial: str, output: str, overwrite: bool) -> None:
+    """Move the finished file into place; without ``overwrite``, never clobber.
+
+    A hard link fails if ``output`` appeared since ``_open_output`` checked
+    (another run with the same output), so that run's file is kept. On a
+    filesystem without hard links the check and the rename are two steps.
+    """
+    if overwrite:
+        os.replace(partial, output)
+        return
+    try:
+        os.link(partial, output)
+    except FileExistsError:
+        raise DiffError(f"{output} exists; pass --overwrite to replace it") from None
+    except OSError:
+        if os.path.lexists(output):
+            raise DiffError(
+                f"{output} exists; pass --overwrite to replace it"
+            ) from None
+        os.replace(partial, output)
+        return
+    os.remove(partial)
+
+
 def diff_graph(
     old_path: str,
     new_path: str,
@@ -582,12 +612,13 @@ def diff_graph(
                     stream.write(_canon_line(record))
             if stream is not None:
                 stream.close()
-                os.replace(partial, output)
+                _publish(partial, output, overwrite)
                 report.output = output
         except BaseException:
             if stream is not None:
                 stream.close()
-                os.remove(partial)
+                if os.path.exists(partial):
+                    os.remove(partial)
             raise
     finally:
         spool.close()
