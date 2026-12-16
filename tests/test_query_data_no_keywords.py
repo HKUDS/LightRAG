@@ -80,18 +80,25 @@ async def test_aquery_data_reports_failure_when_no_keywords_are_extracted(
         # search. Mix keeps chunks_vdb=None, the store-less exit.
         rag.chunks_vdb = SimpleNamespace(query=AsyncMock())
 
-    result = await LightRAG.aquery_data(rag, _VAGUE_QUERY, param=QueryParam(mode=mode))
+    result = await LightRAG.aquery_data(
+        rag,
+        _VAGUE_QUERY,
+        param=QueryParam(mode=mode, include_retrieval_diagnostics=True),
+    )
 
     search.assert_not_awaited()
     assert result.get("status") == "failure", result
     assert result.get("data") == {}
+    assert "retrieval_diagnostics" not in result["metadata"]
     # The /query/data route builds QueryDataResponse(**result) from this dict;
     # a missing required field is a ValidationError there, i.e. an HTTP 500.
     _query_routes.QueryDataResponse(**result)
 
 
-@pytest.mark.parametrize("has_hit", [False, True])
-async def test_mix_without_keywords_searches_available_chunks(monkeypatch, has_hit):
+@pytest.mark.parametrize(
+    ("mode", "has_hit"), [("mix", False), ("mix", True), ("naive", False)]
+)
+async def test_vector_search_without_keywords(monkeypatch, mode, has_hit):
     # test_aquery_data_reports_failure_when_no_keywords_are_extracted has no
     # chunk store. Here a skipped vector query must differ from a genuine miss.
     query = "Which temperature does the manual recommend for storing the samples?"
@@ -112,7 +119,7 @@ async def test_mix_without_keywords_searches_available_chunks(monkeypatch, has_h
         rag,
         query,
         param=QueryParam(
-            mode="mix",
+            mode=mode,
             chunk_top_k=1,
             enable_rerank=False,
             include_retrieval_diagnostics=True,
@@ -133,6 +140,10 @@ async def test_mix_without_keywords_searches_available_chunks(monkeypatch, has_h
     else:
         assert result["status"] == "failure"
         assert result["metadata"]["failure_reason"] == "no_results"
+        assert result["metadata"]["retrieval_diagnostics"] == {
+            "retrieved": [],
+            "stages": {},
+        }
     config["role_llm_funcs"]["query"].assert_not_awaited()
 
 
