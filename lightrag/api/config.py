@@ -336,6 +336,21 @@ def normalize_binding_name(binding: str | None) -> str | None:
     return binding
 
 
+def resolve_combined_binding(
+    llm_binding: str | None, embedding_binding: str | None
+) -> tuple[str | None, str | None]:
+    """Split the combined ``openai-ollama`` LLM binding into its two bindings.
+
+    It means an ``openai`` LLM with an ``ollama`` embedding, whatever the
+    embedding binding says. Every place that branches on the bindings must see
+    the resolved pair, or the provider options of the real bindings are never
+    registered and their environment variables are silently ignored.
+    """
+    if llm_binding == "openai-ollama":
+        return "openai", "ollama"
+    return llm_binding, embedding_binding
+
+
 def get_binding_env_value(env_key: str, default: str) -> str:
     """Read a binding env var and normalize legacy aliases."""
     return normalize_binding_name(get_env_value(env_key, default)) or default
@@ -627,7 +642,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         binding_args, _ = binding_parser.parse_known_args(argv)
     except argparse.ArgumentError:
         binding_args = binding_parser.parse_known_args([])[0]
-    llm_binding_value = binding_args.llm_binding
+    llm_binding_value, embedding_binding_value = resolve_combined_binding(
+        binding_args.llm_binding, binding_args.embedding_binding
+    )
 
     # Add LLM binding options based on determined value
     if llm_binding_value == "ollama":
@@ -640,8 +657,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         GeminiLLMOptions.add_args(parser)
     elif llm_binding_value == "bedrock":
         BedrockLLMOptions.add_args(parser)
-
-    embedding_binding_value = binding_args.embedding_binding
 
     # Add embedding binding options based on determined value
     if embedding_binding_value == "ollama":
@@ -746,10 +761,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     # Get MAX_GRAPH_NODES from environment
     args.max_graph_nodes = get_env_value("MAX_GRAPH_NODES", 1000, int)
 
-    # Handle openai-ollama special case
-    if args.llm_binding == "openai-ollama":
-        args.llm_binding = "openai"
-        args.embedding_binding = "ollama"
+    # Same resolution as the one the provider options were registered with.
+    args.llm_binding, args.embedding_binding = resolve_combined_binding(
+        args.llm_binding, args.embedding_binding
+    )
 
     args.llm_binding_host = get_env_value(
         "LLM_BINDING_HOST", get_default_host(args.llm_binding)
