@@ -58,6 +58,8 @@ for backups and a later re-import.
 ```
 
 A consumer must check `format` and `version` before reading the rest.
+To see what changed between two `graph.jsonl` exports, use
+`lightrag-diff-graph` ([README_DIFF_GRAPH.md](README_DIFF_GRAPH.md)).
 
 ### `csv`: `nodes.csv` and `edges.csv`
 
