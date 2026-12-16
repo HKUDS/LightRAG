@@ -394,6 +394,58 @@ async def test_role_kwargs_replace_base_kwargs_and_unset_ones_inherit(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_active_token_tracker_reaches_role_calls(tmp_path):
+    """``with tracker:`` collects role calls made inside the block.
+
+    The wrapper injects the active tracker only into functions that
+    declare ``token_tracker``; an explicit tracker bound in the role
+    kwargs wins over the active one, and a function taking only
+    ``**kwargs`` never receives the keyword.
+    """
+    seen: dict[str, object] = {}
+
+    def declaring(role: str):
+        async def func(prompt, hashing_kv=None, token_tracker=None):
+            seen[role] = token_tracker
+            if token_tracker is not None:
+                token_tracker.add_usage(
+                    {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+                )
+            return role
+
+        return func
+
+    async def opaque(prompt, hashing_kv=None, **kwargs):
+        seen["extract"] = kwargs
+        return "extract"
+
+    explicit = TokenTracker()
+    rag = _make_rag(
+        tmp_path,
+        extract_llm_model_func=opaque,
+        keyword_llm_model_func=declaring("keyword"),
+        query_llm_model_func=declaring("query"),
+        query_llm_model_kwargs={"token_tracker": explicit},
+    )
+
+    await rag.role_llm_funcs["keyword"]("outside")
+    assert seen["keyword"] is None
+
+    active = TokenTracker()
+    with active:
+        await rag.role_llm_funcs["keyword"]("inside")
+        await rag.role_llm_funcs["query"]("inside")
+        await rag.role_llm_funcs["extract"]("inside")
+
+    assert seen["keyword"] is active
+    assert active.call_count == 1
+    assert active.total_tokens == 5
+    assert seen["query"] is explicit
+    assert explicit.call_count == 1
+    assert "token_tracker" not in seen["extract"]
+
+
+@pytest.mark.asyncio
 async def test_update_llm_role_config_rewraps_without_double_call(tmp_path):
     call_count = 0
     seen_tags = []

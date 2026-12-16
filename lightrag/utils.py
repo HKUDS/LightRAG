@@ -8225,17 +8225,49 @@ async def pick_by_vector_similarity(
         return all_chunk_ids[:num_of_chunks]
 
 
+# The tracker entered with ``with TokenTracker() as tracker:`` in the
+# current context, if any. Role LLM wrappers read it at call time and pass
+# it to bindings that declare a ``token_tracker`` parameter, so the context
+# manager form actually collects the calls made inside the block. A context
+# variable (not a module global) keeps concurrent tasks apart, and the
+# priority queue runs each call in a copy of the caller's context, so the
+# copy still refers to the same tracker object.
+_ACTIVE_TOKEN_TRACKER: contextvars.ContextVar["TokenTracker | None"] = (
+    contextvars.ContextVar("lightrag_active_token_tracker", default=None)
+)
+
+
+def get_active_token_tracker() -> "TokenTracker | None":
+    """Return the tracker whose ``with`` block encloses this context."""
+    return _ACTIVE_TOKEN_TRACKER.get()
+
+
 class TokenTracker:
-    """Track token usage for LLM calls."""
+    """Track token usage for LLM calls.
+
+    Used as a context manager, the tracker becomes the active one for the
+    block: role LLM calls made inside it report their usage here unless a
+    ``token_tracker`` was passed explicitly for that call or role. Entering
+    resets the counts; exiting prints them and restores any outer tracker.
+    """
 
     def __init__(self):
+        self._context_tokens: list[contextvars.Token] = []
         self.reset()
 
     def __enter__(self):
         self.reset()
+        self._context_tokens.append(_ACTIVE_TOKEN_TRACKER.set(self))
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._context_tokens:
+            try:
+                _ACTIVE_TOKEN_TRACKER.reset(self._context_tokens.pop())
+            except ValueError:
+                # Entered in a different context than it is exited in; the
+                # counts are still this tracker's to report.
+                pass
         print(self)
 
     def reset(self):

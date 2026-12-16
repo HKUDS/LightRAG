@@ -8,7 +8,7 @@ it sums the optional cache counts.
 
 import pytest
 
-from lightrag.utils import TokenTracker
+from lightrag.utils import TokenTracker, get_active_token_tracker
 
 pytestmark = pytest.mark.offline
 
@@ -54,3 +54,23 @@ def test_optional_cache_counts_sum_only_reported_calls(field, label):
     assert str(tracker).endswith(f", {label}: 5")
     tracker.reset()
     assert field not in tracker.get_usage()
+
+
+def test_context_manager_activates_tracker_and_restores_outer(capsys):
+    """``with tracker:`` makes it the active tracker for the block.
+
+    Role LLM wrappers read the active tracker at call time, so this is
+    what connects the context-manager form to the calls inside it.
+    Nesting restores the outer tracker instead of clearing it.
+    """
+    outer = TokenTracker()
+    inner = TokenTracker()
+
+    assert get_active_token_tracker() is None
+    with outer:
+        assert get_active_token_tracker() is outer
+        with inner:
+            assert get_active_token_tracker() is inner
+        assert get_active_token_tracker() is outer
+    assert get_active_token_tracker() is None
+    capsys.readouterr()  # the exit summaries are not under test here
