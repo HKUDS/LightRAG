@@ -91,7 +91,8 @@ so a chunk is read once per query).
   entities or relations, so a graph-mode query over such documents returns
   fewer objects or none. The query logs a warning with the count and the tool
   name; `lightrag-rebuild-chunk-kg-refs` fills the rows
-  ([README](../../lightrag/tools/README_REBUILD_CHUNK_KG_REFS.md)).
+  ([README](../../lightrag/tools/README_REBUILD_CHUNK_KG_REFS.md)) and moves
+  the corpus version, so answers cached without them are not served again.
 - **Rows record extraction, not later graph edits.** A renamed or merged
   entity is missing from the sub-graph until the rebuild tool runs again: its
   old name has no vector and scores nothing. If the old name is later reused
