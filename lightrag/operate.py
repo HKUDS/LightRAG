@@ -7658,15 +7658,11 @@ async def _get_node_data(
         # Extract all entity IDs from your results list
         node_ids = [r["entity_name"] for r in results]
 
-        # Neither read may outlive the local branch if the other fails.
-        nodes = asyncio.create_task(knowledge_graph_inst.get_nodes_batch(node_ids))
-        degrees = asyncio.create_task(knowledge_graph_inst.node_degrees_batch(node_ids))
-        await wait_tasks_with_drain([nodes, degrees], context="local graph reads")
-        nodes_dict, degrees_dict = nodes.result(), degrees.result()
+        # Entity order follows vector similarity and neither prompts nor public
+        # payloads expose entity degree, so only fetch node payloads here.
+        nodes_dict = await knowledge_graph_inst.get_nodes_batch(node_ids)
 
-        # Now, if you need the node data and degree in order:
         node_datas = [nodes_dict.get(nid) for nid in node_ids]
-        node_degrees = [degrees_dict.get(nid, 0) for nid in node_ids]
 
         if not all([n is not None for n in node_datas]):
             logger.warning("Some nodes are missing, maybe the storage is damaged")
@@ -7675,10 +7671,9 @@ async def _get_node_data(
             {
                 **n,
                 "entity_name": k["entity_name"],
-                "rank": d,
                 "created_at": k.get("created_at"),
             }
-            for k, n, d in zip(results, node_datas, node_degrees)
+            for k, n in zip(results, node_datas)
             if n is not None
         ]
     else:
@@ -7741,24 +7736,12 @@ async def _get_node_data(
         if not merged:
             return [], []
 
-        all_names = [name for _, name, _ in merged]
         vector_names = [name for kind, name, _ in merged if kind == "vector"]
-        degrees_task = asyncio.create_task(
-            knowledge_graph_inst.node_degrees_batch(all_names)
-        )
-        vector_nodes_task = (
-            asyncio.create_task(knowledge_graph_inst.get_nodes_batch(vector_names))
-            if vector_names
-            else None
-        )
-        graph_tasks = [degrees_task]
-        if vector_nodes_task is not None:
-            graph_tasks.append(vector_nodes_task)
-        await wait_tasks_with_drain(graph_tasks, context="local graph reads")
-        degrees_dict = degrees_task.result() or {}
         vector_nodes = (
-            vector_nodes_task.result() if vector_nodes_task is not None else {}
-        ) or {}
+            await knowledge_graph_inst.get_nodes_batch(vector_names) or {}
+            if vector_names
+            else {}
+        )
 
         node_datas = []
         vector_node_missing = False
@@ -7771,7 +7754,6 @@ async def _get_node_data(
                     {
                         **node_props,
                         "entity_name": name,
-                        "rank": degrees_dict.get(name, 0),
                         "created_at": node_props.get("created_at"),
                     }
                 )
@@ -7787,7 +7769,6 @@ async def _get_node_data(
                     {
                         **node_props,
                         "entity_name": row["entity_name"],
-                        "rank": degrees_dict.get(name, 0),
                         "created_at": row.get("created_at"),
                     }
                 )

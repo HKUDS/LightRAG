@@ -50,14 +50,10 @@ class _VDB:
         return list(self.rows)
 
 
-def _graph(get_nodes_batch, degrees=None):
-    degrees = degrees or {}
+def _graph(get_nodes_batch):
     return SimpleNamespace(
         global_config={},
         get_nodes_batch=get_nodes_batch,
-        node_degrees_batch=AsyncMock(
-            side_effect=lambda ids: {name: degrees.get(name, 0) for name in ids}
-        ),
         get_ranked_edges_batch=AsyncMock(return_value=([], 0)),
         get_edges_batch=AsyncMock(return_value={}),
     )
@@ -113,10 +109,7 @@ async def test_exact_matches_come_first_in_keyword_order_deduplicated_and_capped
             {"entity_name": "Vector Two", "created_at": 104},
         ]
     )
-    graph = _graph(
-        get_nodes_batch,
-        degrees={"Alice Chen": 7, "Q3 revenue": 3, "Vector One": 1},
-    )
+    graph = _graph(get_nodes_batch)
 
     result = await _search(
         graph,
@@ -130,7 +123,7 @@ async def test_exact_matches_come_first_in_keyword_order_deduplicated_and_capped
         "Q3 revenue",
         "Vector One",
     ]
-    assert [e["rank"] for e in result["final_entities"]] == [7, 3, 1]
+    assert all("rank" not in e for e in result["final_entities"])
     assert [e["created_at"] for e in result["final_entities"]] == [11, 22, 102]
     assert result["exact_entity_matches"] == ["Alice Chen", "Q3 revenue"]
     # The vector query still receives the original joined keyword string.
@@ -159,7 +152,7 @@ async def test_exact_lookup_runs_concurrently_with_the_vector_query():
             return {"Exact One": {"description": "exact"}}
         return {"Vector One": {"description": "vector"}}
 
-    graph = _graph(get_nodes_batch, degrees={"Exact One": 2, "Vector One": 1})
+    graph = _graph(get_nodes_batch)
 
     result = await _search(
         graph,
@@ -186,7 +179,7 @@ async def test_low_level_empty_fallback_uses_high_level_keywords_for_exact_match
         node_calls.append(list(ids))
         return {name: exact_nodes[name] for name in ids if name in exact_nodes}
 
-    graph = _graph(get_nodes_batch, degrees={"Acme Corp": 1, "Beta": 1})
+    graph = _graph(get_nodes_batch)
 
     result = await _search(
         graph,
@@ -216,7 +209,7 @@ async def test_exact_lookup_failure_warns_and_keeps_vector_results(
             raise RuntimeError("exact lookup unavailable")
         return {name: {"description": "vector"} for name in ids}
 
-    graph = _graph(get_nodes_batch, degrees={"Vector One": 4})
+    graph = _graph(get_nodes_batch)
     vdb = _VDB([{"entity_name": "Vector One", "created_at": 9}])
 
     result = await _search(
@@ -227,7 +220,7 @@ async def test_exact_lookup_failure_warns_and_keeps_vector_results(
     )
 
     assert [e["entity_name"] for e in result["final_entities"]] == ["Vector One"]
-    assert result["final_entities"][0]["rank"] == 4
+    assert "rank" not in result["final_entities"][0]
     assert result["exact_entity_matches"] == []
     warnings = [
         record.getMessage()
