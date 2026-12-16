@@ -341,10 +341,10 @@ def test_chat_completions_direct_llm_uses_system_prompt_and_query_role_kwargs(
 def test_chat_completions_input_limits(openai_api, rag, monkeypatch):
     client = _client_for(openai_api, rag, monkeypatch)
 
-    async def _explode(*_args, **_kwargs):
-        raise AssertionError("tokenizer reached with an oversized payload")
-
-    monkeypatch.setattr(openai_api, "aestimate_tokens", _explode)
+    tokenizer = AsyncMock(
+        side_effect=AssertionError("tokenizer reached with an oversized payload")
+    )
+    monkeypatch.setattr(openai_api, "aestimate_tokens", tokenizer)
 
     def _post(message, **overrides):
         body = {
@@ -390,6 +390,7 @@ def test_chat_completions_input_limits(openai_api, rag, monkeypatch):
     assert _post({"role": "assistant", "content": "hello"}).status_code == 400
     assert client.post("/v1/chat/completions", json={"model": "x"}).status_code == 400
     assert rag.aquery_calls == []
+    tokenizer.assert_not_awaited()
 
 
 def test_openai_routes_accept_bearer_api_key(openai_api, rag, monkeypatch):
