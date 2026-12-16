@@ -22,7 +22,7 @@ import time
 import uuid
 import uvicorn
 import pipmaster as pm
-from typing import Any
+from typing import Any, Callable
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
 from pathlib import Path
@@ -50,6 +50,7 @@ from .config import (
 )
 from lightrag.utils import get_env_value
 from lightrag import LightRAG, ROLES, RoleLLMConfig, __version__ as core_version
+from lightrag.llm.fallback import with_llm_fallback
 from lightrag.api import __api_version__
 from lightrag.utils import EmbeddingFunc
 from lightrag.constants import (
@@ -2164,6 +2165,86 @@ def create_app(args):
         except ImportError as e:
             raise Exception(f"Failed to import {binding} LLM binding: {e}")
 
+    def resolve_role_provider_options(
+        role: str,
+        role_binding: str,
+        is_cross_provider: bool,
+        *,
+        context: str | None = None,
+    ) -> dict[str, Any]:
+        if role_binding in ["openai", "azure_openai"]:
+            from lightrag.llm.binding_options import OpenAILLMOptions
+
+            role_provider_options = OpenAILLMOptions.options_dict_for_role(
+                args, role, is_cross_provider
+            )
+        elif role_binding == "openai_responses":
+            from lightrag.llm.binding_options import OpenAIResponsesLLMOptions
+
+            role_provider_options = OpenAIResponsesLLMOptions.options_dict_for_role(
+                args, role, is_cross_provider
+            )
+        elif role_binding == "gemini":
+            from lightrag.llm.binding_options import GeminiLLMOptions
+
+            role_provider_options = GeminiLLMOptions.options_dict_for_role(
+                args, role, is_cross_provider
+            )
+        elif role_binding in ["lollms", "ollama"]:
+            from lightrag.llm.binding_options import OllamaLLMOptions
+
+            role_provider_options = OllamaLLMOptions.options_dict_for_role(
+                args, role, is_cross_provider
+            )
+        elif role_binding == "bedrock":
+            from lightrag.llm.binding_options import BedrockLLMOptions
+
+            role_provider_options = BedrockLLMOptions.options_dict_for_role(
+                args, role, is_cross_provider
+            )
+        else:
+            role_provider_options = {}
+
+        if role_binding == "ollama":
+            # Validated after the whole resolution above, so what is checked is
+            # exactly what the role will call with -- inherited global
+            # OLLAMA_LLM_THINK included. Every role is resolved while create_app
+            # builds role_llm_configs, so an unsupported think= stops the server
+            # at startup rather than at the role's first call.
+            from lightrag.llm.ollama import ensure_think_supported
+
+            ensure_think_supported(
+                role_provider_options,
+                context=context or f"LLM role '{role}'",
+            )
+
+        return role_provider_options
+
+    def resolve_role_bedrock_aws_options(
+        role: str, override_meta: dict | None = None
+    ) -> dict[str, Any]:
+        attr = role.lower()
+        override_meta = override_meta or {}
+        override_bedrock_aws_options = override_meta.get("bedrock_aws_options", {})
+        return {
+            "aws_region": override_meta.get("aws_region")
+            or override_bedrock_aws_options.get("aws_region")
+            or getattr(args, f"{attr}_aws_region", None)
+            or getattr(args, "aws_region", None),
+            "aws_access_key_id": override_meta.get("aws_access_key_id")
+            or override_bedrock_aws_options.get("aws_access_key_id")
+            or getattr(args, f"{attr}_aws_access_key_id", None)
+            or getattr(args, "aws_access_key_id", None),
+            "aws_secret_access_key": override_meta.get("aws_secret_access_key")
+            or override_bedrock_aws_options.get("aws_secret_access_key")
+            or getattr(args, f"{attr}_aws_secret_access_key", None)
+            or getattr(args, "aws_secret_access_key", None),
+            "aws_session_token": override_meta.get("aws_session_token")
+            or override_bedrock_aws_options.get("aws_session_token")
+            or getattr(args, f"{attr}_aws_session_token", None)
+            or getattr(args, "aws_session_token", None),
+        }
+
     def resolve_role_llm_settings(
         role: str, override_meta: dict | None = None
     ) -> dict[str, Any]:
@@ -2212,71 +2293,13 @@ def create_app(args):
 
         role_provider_options = override_meta.get("provider_options")
         if role_provider_options is None:
-            if role_binding in ["openai", "azure_openai"]:
-                from lightrag.llm.binding_options import OpenAILLMOptions
-
-                role_provider_options = OpenAILLMOptions.options_dict_for_role(
-                    args, role, is_cross_provider
-                )
-            elif role_binding == "openai_responses":
-                from lightrag.llm.binding_options import OpenAIResponsesLLMOptions
-
-                role_provider_options = OpenAIResponsesLLMOptions.options_dict_for_role(
-                    args, role, is_cross_provider
-                )
-            elif role_binding == "gemini":
-                from lightrag.llm.binding_options import GeminiLLMOptions
-
-                role_provider_options = GeminiLLMOptions.options_dict_for_role(
-                    args, role, is_cross_provider
-                )
-            elif role_binding in ["lollms", "ollama"]:
-                from lightrag.llm.binding_options import OllamaLLMOptions
-
-                role_provider_options = OllamaLLMOptions.options_dict_for_role(
-                    args, role, is_cross_provider
-                )
-            elif role_binding == "bedrock":
-                from lightrag.llm.binding_options import BedrockLLMOptions
-
-                role_provider_options = BedrockLLMOptions.options_dict_for_role(
-                    args, role, is_cross_provider
-                )
-            else:
-                role_provider_options = {}
-
-        if role_binding == "ollama":
-            # Validated after the whole resolution above (including the
-            # override_meta short-circuit), so what is checked is exactly what
-            # the role will call with -- inherited global OLLAMA_LLM_THINK
-            # included. Every role is resolved once while create_app builds
-            # role_llm_configs, so an unsupported think= stops the server at
-            # startup rather than at the role's first call.
-            from lightrag.llm.ollama import ensure_think_supported
-
-            ensure_think_supported(role_provider_options, context=f"LLM role '{role}'")
+            role_provider_options = resolve_role_provider_options(
+                role, role_binding, is_cross_provider
+            )
 
         bedrock_aws_options = {}
         if role_binding == "bedrock":
-            override_bedrock_aws_options = override_meta.get("bedrock_aws_options", {})
-            bedrock_aws_options = {
-                "aws_region": override_meta.get("aws_region")
-                or override_bedrock_aws_options.get("aws_region")
-                or getattr(args, f"{attr}_aws_region", None)
-                or getattr(args, "aws_region", None),
-                "aws_access_key_id": override_meta.get("aws_access_key_id")
-                or override_bedrock_aws_options.get("aws_access_key_id")
-                or getattr(args, f"{attr}_aws_access_key_id", None)
-                or getattr(args, "aws_access_key_id", None),
-                "aws_secret_access_key": override_meta.get("aws_secret_access_key")
-                or override_bedrock_aws_options.get("aws_secret_access_key")
-                or getattr(args, f"{attr}_aws_secret_access_key", None)
-                or getattr(args, "aws_secret_access_key", None),
-                "aws_session_token": override_meta.get("aws_session_token")
-                or override_bedrock_aws_options.get("aws_session_token")
-                or getattr(args, f"{attr}_aws_session_token", None)
-                or getattr(args, "aws_session_token", None),
-            }
+            bedrock_aws_options = resolve_role_bedrock_aws_options(role, override_meta)
 
         return {
             "binding": role_binding,
@@ -2290,9 +2313,74 @@ def create_app(args):
             "bedrock_aws_options": bedrock_aws_options,
         }
 
-    def create_role_llm_func(role: str, override_meta: dict | None = None):
-        """Create an independent raw LLM function for a role."""
-        settings = resolve_role_llm_settings(role, override_meta)
+    def resolve_role_fallback_settings(
+        role: str, primary_settings: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        attr = role.lower()
+        suffixes = ("binding", "model", "binding_host", "binding_api_key")
+        role_raw = {
+            suffix: getattr(args, f"{attr}_llm_fallback_{suffix}", None)
+            for suffix in suffixes
+        }
+        if any(value is not None for value in role_raw.values()):
+            raw = role_raw
+        elif attr != "vlm":
+            raw = {
+                suffix: getattr(args, f"llm_fallback_{suffix}", None)
+                for suffix in suffixes
+            }
+        else:
+            return None
+
+        if all(value is None for value in raw.values()):
+            return None
+        fallback_model = raw["model"]
+        if not fallback_model:
+            return None
+
+        fallback_binding = raw["binding"] or args.llm_binding
+        fallback_host = raw["binding_host"] or get_default_host(
+            fallback_binding, use_llm_host=False
+        )
+        if fallback_binding == "bedrock":
+            if raw["binding_api_key"]:
+                raise ValueError(
+                    f"Bedrock LLM fallback for role '{role}' does not support "
+                    "BINDING_API_KEY; use role-specific SigV4 AWS_* variables "
+                    "or process-level AWS_BEARER_TOKEN_BEDROCK."
+                )
+            fallback_apikey = None
+        else:
+            fallback_apikey = raw["binding_api_key"]
+            if fallback_apikey is None and fallback_binding == args.llm_binding:
+                fallback_apikey = getattr(args, "llm_binding_api_key", None)
+        is_cross_provider = fallback_binding != args.llm_binding
+        fallback_provider_options = resolve_role_provider_options(
+            role,
+            fallback_binding,
+            is_cross_provider,
+            context=f"LLM role '{role}' fallback",
+        )
+        fallback_aws_options = (
+            resolve_role_bedrock_aws_options(role)
+            if fallback_binding == "bedrock"
+            else {}
+        )
+        return {
+            "binding": fallback_binding,
+            "model": fallback_model,
+            "host": fallback_host,
+            "api_key": fallback_apikey,
+            "timeout": primary_settings["timeout"],
+            "max_async": primary_settings["max_async"],
+            "provider_options": fallback_provider_options,
+            "is_cross_provider": is_cross_provider,
+            "bedrock_aws_options": fallback_aws_options,
+        }
+
+    def _create_role_llm_func_from_settings(
+        role: str, settings: dict[str, Any]
+    ) -> Callable[..., object]:
         role_binding = settings["binding"]
         role_model = settings["model"]
         role_host = settings["host"]
@@ -2497,6 +2585,22 @@ def create_app(args):
         except ImportError as e:
             raise Exception(f"Failed to create LLM for role '{role}': {e}")
 
+    def create_role_llm_func(role: str, override_meta: dict | None = None):
+        """Create an independent raw LLM function for a role with fallback."""
+        settings = resolve_role_llm_settings(role, override_meta)
+        primary_func = _create_role_llm_func_from_settings(role, settings)
+        fallback_settings = resolve_role_fallback_settings(role, settings)
+        if fallback_settings is None:
+            return primary_func
+        fallback_func = _create_role_llm_func_from_settings(role, fallback_settings)
+        primary_func.__llm_fallback_name__ = (
+            f"{role}:{settings['binding']}/{settings['model']}"
+        )
+        fallback_func.__llm_fallback_name__ = (
+            f"{role}:{fallback_settings['binding']}/{fallback_settings['model']}"
+        )
+        return with_llm_fallback(primary_func, fallback_func)
+
     def create_role_llm_model_kwargs(
         role: str, override_meta: dict | None = None
     ) -> dict[str, Any] | None:
@@ -2667,14 +2771,15 @@ def create_app(args):
         "language": args.summary_language,
     }
 
-    role_llm_configs = {
-        spec.name: {
-            **resolve_role_llm_settings(spec.name),
+    role_llm_configs = {}
+    for spec in ROLES:
+        role_settings = resolve_role_llm_settings(spec.name)
+        role_llm_configs[spec.name] = {
+            **role_settings,
+            "fallback": resolve_role_fallback_settings(spec.name, role_settings),
             "func": create_role_llm_func(spec.name),
             "kwargs": create_role_llm_model_kwargs(spec.name),
         }
-        for spec in ROLES
-    }
 
     # Initialize RAG with unified configuration
     try:
@@ -2740,6 +2845,7 @@ def create_app(args):
                         "is_cross_provider": role_llm_configs[spec.name][
                             "is_cross_provider"
                         ],
+                        "fallback": role_llm_configs[spec.name]["fallback"],
                     },
                 )
                 for spec in ROLES

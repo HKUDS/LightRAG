@@ -330,6 +330,12 @@ def test_role_llm_config_logs_once_on_init_with_metadata(
                             "region_name": "us-east-1",
                             "aws_secret_access_key": "aws-secret",
                         },
+                        "fallback": {
+                            "binding": "ollama",
+                            "model": "backup-model",
+                            "host": "http://localhost:11434",
+                            "api_key": "fallback-secret",
+                        },
                     },
                 )
             },
@@ -339,6 +345,12 @@ def test_role_llm_config_logs_once_on_init_with_metadata(
     assert snapshot["binding"] == "openai"
     assert snapshot["model"] == "gpt-test"
     assert snapshot["host"] == "https://api.example.com/v1"
+    assert snapshot["fallback"] == {
+        "binding": "ollama",
+        "model": "backup-model",
+        "host": "http://localhost:11434",
+    }
+    assert "api_key" not in snapshot["metadata"]["fallback"]
     assert snapshot["max_async"] == 7
     assert snapshot["timeout"] == 42
     assert snapshot["metadata"]["provider_options"]["thinking_token_budget"] == 2000
@@ -357,6 +369,7 @@ def test_role_llm_config_logs_once_on_init_with_metadata(
     assert "secret-key" not in messages
     assert "nested-token" not in messages
     assert "aws-secret" not in messages
+    assert "fallback-secret" not in messages
 
 
 @pytest.mark.asyncio

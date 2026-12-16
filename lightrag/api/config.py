@@ -310,6 +310,15 @@ def validate_bedrock_auth_configuration(args: argparse.Namespace) -> None:
                 f"{spec.env_prefix}_AWS_SECRET_ACCESS_KEY when either explicit "
                 "credential is set."
             )
+        if getattr(
+            args, f"{role}_llm_fallback_binding", None
+        ) == "bedrock" and not has_no_partial_explicit_credentials(role):
+            raise ValueError(
+                f"Bedrock fallback for role '{role}' requires both "
+                f"{spec.env_prefix}_AWS_ACCESS_KEY_ID and "
+                f"{spec.env_prefix}_AWS_SECRET_ACCESS_KEY when either explicit "
+                "credential is set."
+            )
 
 
 def normalize_binding_name(binding: str | None) -> str | None:
@@ -361,6 +370,74 @@ def default_whitelist_paths(api_key: str | None) -> str:
     which is how an operator keeps the routes open next to a key.
     """
     return "/health" if api_key else "/health,/api/*"
+
+
+def _read_llm_fallback_env(env_prefix: str) -> dict[str, str | None]:
+    def read(suffix: str) -> str | None:
+        value = get_env_value(f"{env_prefix}_{suffix}", None, special_none=True)
+        if value is None or str(value).strip() == "":
+            return None
+        return value
+
+    return {
+        "binding": normalize_binding_name(read("BINDING")),
+        "model": read("MODEL"),
+        "host": read("BINDING_HOST"),
+        "api_key": read("BINDING_API_KEY"),
+    }
+
+
+def _resolve_llm_fallback_config(
+    raw: dict[str, str | None],
+    *,
+    env_prefix: str,
+    scope: str,
+    base_binding: str,
+    base_api_key: str | None,
+) -> tuple[str, str, str, str | None] | None:
+    if not any(value is not None for value in raw.values()):
+        return None
+
+    model_key = f"{env_prefix}_MODEL"
+    if not raw["model"]:
+        raise SystemExit(
+            f"{model_key} is required when {env_prefix}_* fallback variables "
+            f"are set ({scope})."
+        )
+
+    binding = raw["binding"] or base_binding
+    model = raw["model"]
+    host_key = f"{env_prefix}_BINDING_HOST"
+    host = raw["host"]
+    if not host:
+        host = get_default_host(binding, use_llm_host=False)
+        if binding != base_binding:
+            logger.warning(
+                f"LLM fallback for {scope} ({binding}) has no {host_key}; "
+                f"using the {binding} default host {host}, not LLM_BINDING_HOST"
+            )
+
+    apikey_key = f"{env_prefix}_BINDING_API_KEY"
+    if binding == "bedrock":
+        if raw["api_key"]:
+            raise SystemExit(
+                f"Bedrock LLM fallback for {scope} does not support "
+                f"{apikey_key}; use role-specific SigV4 AWS_* variables or "
+                "process-level AWS_BEARER_TOKEN_BEDROCK."
+            )
+        api_key = None
+    else:
+        api_key = raw["api_key"]
+        if api_key is None and binding == base_binding:
+            api_key = base_api_key
+        if binding != base_binding and not api_key:
+            raise SystemExit(
+                f"Cross-provider error for {scope}: fallback "
+                f"binding={binding} differs from base={base_binding}, but "
+                f"required env vars are missing: {apikey_key}"
+            )
+
+    return binding, model, host, api_key
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -794,6 +871,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     args.enable_llm_cache = get_env_value("ENABLE_LLM_CACHE", True, bool)
 
+    # --- Base LLM fallback configuration (extract/keyword/query only) ---
+    base_fallback = _resolve_llm_fallback_config(
+        _read_llm_fallback_env("LLM_FALLBACK"),
+        env_prefix="LLM_FALLBACK",
+        scope="LLM fallback",
+        base_binding=args.llm_binding,
+        base_api_key=args.llm_binding_api_key,
+    )
+    if base_fallback is not None:
+        (
+            args.llm_fallback_binding,
+            args.llm_fallback_model,
+            args.llm_fallback_binding_host,
+            args.llm_fallback_binding_api_key,
+        ) = base_fallback
+    else:
+        args.llm_fallback_binding = None
+        args.llm_fallback_model = None
+        args.llm_fallback_binding_host = None
+        args.llm_fallback_binding_api_key = None
+
     # --- Per-role LLM configuration (driven by lightrag.ROLES registry) ---
     for spec in ROLES:
         prefix = spec.env_prefix
@@ -865,6 +963,37 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     f"binding={role_binding} differs from base={args.llm_binding}, "
                     f"but required env vars are missing: {', '.join(missing)}"
                 )
+
+        role_fallback_prefix = f"{prefix}_LLM_FALLBACK"
+        role_fallback_raw = _read_llm_fallback_env(role_fallback_prefix)
+        if any(value is not None for value in role_fallback_raw.values()):
+            role_fallback = _resolve_llm_fallback_config(
+                role_fallback_raw,
+                env_prefix=role_fallback_prefix,
+                scope=f"role '{spec.name}' fallback",
+                base_binding=args.llm_binding,
+                base_api_key=args.llm_binding_api_key,
+            )
+        elif spec.name != "vlm" and base_fallback is not None:
+            role_fallback = base_fallback
+        else:
+            role_fallback = None
+        if role_fallback is not None:
+            (
+                fallback_binding,
+                fallback_model,
+                fallback_host,
+                fallback_api_key,
+            ) = role_fallback
+        else:
+            fallback_binding = None
+            fallback_model = None
+            fallback_host = None
+            fallback_api_key = None
+        setattr(args, f"{attr_prefix}_llm_fallback_binding", fallback_binding)
+        setattr(args, f"{attr_prefix}_llm_fallback_model", fallback_model)
+        setattr(args, f"{attr_prefix}_llm_fallback_binding_host", fallback_host)
+        setattr(args, f"{attr_prefix}_llm_fallback_binding_api_key", fallback_api_key)
 
     # VLM multimodal master switch. It gates IMAGE (`i`) analysis only —
     # table and equation items are analyzed by the EXTRACT role and ignore

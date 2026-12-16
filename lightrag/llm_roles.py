@@ -740,10 +740,19 @@ class _RoleLLMMixin:
         def role_config(role_name: str) -> dict[str, Any]:
             state = self._role_llm_states[role_name]
             metadata = self._scrubbed_llm_metadata(state.metadata)
+            fallback_metadata = metadata.get("fallback")
+            fallback = None
+            if isinstance(fallback_metadata, Mapping):
+                fallback = {
+                    "binding": fallback_metadata.get("binding"),
+                    "model": fallback_metadata.get("model"),
+                    "host": fallback_metadata.get("host"),
+                }
             return {
                 "binding": metadata.get("binding"),
                 "model": metadata.get("model"),
                 "host": metadata.get("host"),
+                "fallback": fallback,
                 "is_cross_provider": metadata.get("is_cross_provider", False),
                 "max_async": self._get_effective_role_llm_max_async(role_name),
                 "timeout": self._get_effective_role_llm_timeout(role_name),

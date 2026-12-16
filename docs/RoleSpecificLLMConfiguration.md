@@ -75,6 +75,63 @@ Variable format:
 | `{ROLE}_MAX_ASYNC_LLM` | Overrides the role maximum concurrency. Inherits `MAX_ASYNC_LLM` when unset. |
 | `{ROLE}_LLM_TIMEOUT` | Overrides the role timeout. Inherits `LLM_TIMEOUT` when unset; `0` gives the role the provider SDK's default timeout. |
 
+## LLM Fallback
+
+Each role can also configure a fallback provider or model that is called when
+the role's own model function fails after its binding retries:
+
+```env
+# Shared fallback for the extract, keyword, and query roles
+LLM_FALLBACK_BINDING=ollama
+LLM_FALLBACK_MODEL=qwen3.5:9b
+LLM_FALLBACK_BINDING_HOST=http://localhost:11434
+LLM_FALLBACK_BINDING_API_KEY=your_fallback_api_key
+
+# Per-role fallback replaces the shared fallback for that role
+EXTRACT_LLM_FALLBACK_BINDING=openai
+EXTRACT_LLM_FALLBACK_MODEL=gpt-6-luna
+EXTRACT_LLM_FALLBACK_BINDING_HOST=https://api.openai.com/v1
+EXTRACT_LLM_FALLBACK_BINDING_API_KEY=your_fallback_api_key
+
+# The VLM fallback must be configured explicitly
+VLM_LLM_FALLBACK_BINDING=openai
+VLM_LLM_FALLBACK_MODEL=gpt-6-luna
+VLM_LLM_FALLBACK_BINDING_HOST=https://api.example.com/v1
+VLM_LLM_FALLBACK_BINDING_API_KEY=your_vlm_fallback_api_key
+```
+
+| Variable | Description |
+| --- | --- |
+| `LLM_FALLBACK_BINDING` / `_MODEL` / `_BINDING_HOST` / `_BINDING_API_KEY` | Shared fallback for `EXTRACT`, `KEYWORD`, and `QUERY`. The `VLM` role never inherits it. |
+| `{ROLE}_LLM_FALLBACK_BINDING` / `_MODEL` / `_BINDING_HOST` / `_BINDING_API_KEY` | Per-role fallback. When any variable for a role is set, it replaces the shared fallback for that role. |
+
+Validation matches the cross-provider role check: `*_FALLBACK_MODEL` is required,
+and `*_FALLBACK_BINDING_API_KEY` is required when the fallback binding differs
+from `LLM_BINDING` (except for Bedrock). A missing fallback host uses that
+binding's default host, not `LLM_BINDING_HOST`. Provider options, timeout, and
+AWS settings resolve as they do for the role. `get_llm_role_config()` (and
+`/health`) reports a sanitized `fallback` entry with the binding, model, and
+host, without credentials.
+
+Core library users can compose the same behavior with:
+
+```python
+from lightrag import LightRAG
+from lightrag.llm.fallback import with_llm_fallback
+
+rag = LightRAG(
+    llm_model_func=with_llm_fallback(gpt_4o_mini_complete, ollama_model_complete),
+    ...
+)
+```
+
+The wrapper calls candidates in order and returns the first result. Streaming
+requests fall back only when a candidate fails before its first chunk; a failure
+after the first chunk is raised. By default any exception triggers fallback
+except cancellation, and `should_fallback=` can narrow the trigger set. When all
+candidates fail, the last error is raised unchanged with earlier failures
+attached as exception notes.
+
 ## Provider Option Overrides
 
 Provider-specific options use the following format:
