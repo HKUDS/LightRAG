@@ -6354,7 +6354,9 @@ def create_document_routes(
                 PROCESS_OPTION_CHUNK_RECURSIVE,
             ):
                 strategy_name = (
-                    request.chunking.strategy if request.chunking is not None else strategy
+                    request.chunking.strategy
+                    if request.chunking is not None
+                    else strategy
                 )
                 raise HTTPException(
                     status_code=422,

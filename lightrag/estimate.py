@@ -88,9 +88,7 @@ def _normalize_inputs(input: str | list[str]) -> list[str]:
     raise TypeError("input must be a string or a list of strings")
 
 
-def _normalize_file_paths(
-    file_paths: str | list[str] | None, count: int
-) -> list[str]:
+def _normalize_file_paths(file_paths: str | list[str] | None, count: int) -> list[str]:
     if file_paths is None:
         return ["unknown_source"] * count
     if isinstance(file_paths, str):
@@ -149,7 +147,9 @@ def _resolve_chunk_options_for_estimate(
     if supplied is not None:
         snapshot = slim_chunk_options(supplied, process_options)
     else:
-        snapshot = resolve_chunk_options(rag.addon_params, process_options=process_options)
+        snapshot = resolve_chunk_options(
+            rag.addon_params, process_options=process_options
+        )
     validate_chunk_token_sizes(snapshot)
     return snapshot
 
@@ -215,18 +215,12 @@ def _prompt_config(rag: Any) -> dict[str, Any]:
         ensure()
     return {
         "addon_params": dict(rag.addon_params),
-        "_resolved_summary_language": getattr(
-            rag, "_resolved_summary_language", None
-        ),
+        "_resolved_summary_language": getattr(rag, "_resolved_summary_language", None),
         "_entity_extraction_prompt_profile": getattr(
             rag, "_entity_extraction_prompt_profile", None
         ),
-        "entity_extraction_use_json": getattr(
-            rag, "entity_extraction_use_json", False
-        ),
-        "entity_extract_max_records": getattr(
-            rag, "entity_extract_max_records", None
-        ),
+        "entity_extraction_use_json": getattr(rag, "entity_extraction_use_json", False),
+        "entity_extract_max_records": getattr(rag, "entity_extract_max_records", None),
         "entity_extract_max_entities": getattr(
             rag, "entity_extract_max_entities", None
         ),
@@ -400,7 +394,9 @@ async def estimate_documents(
     paths = _normalize_file_paths(file_paths, len(documents_in))
     process_options_list = [
         _resolve_doc_process_options(value)
-        for value in _broadcast_list(process_options, len(documents_in), "process_options")
+        for value in _broadcast_list(
+            process_options, len(documents_in), "process_options"
+        )
     ]
     chunk_options_list = _broadcast_list(
         chunk_options, len(documents_in), "chunk_options"
@@ -476,7 +472,10 @@ async def estimate_documents(
 
         content_tokens = _count_tokens(rag.tokenizer, content)
         chunk_token_counts = [
-            int(chunk.get("tokens") or _count_tokens(rag.tokenizer, chunk.get("content", "")))
+            int(
+                chunk.get("tokens")
+                or _count_tokens(rag.tokenizer, chunk.get("content", ""))
+            )
             for chunk in chunks.values()
         ]
         chunk_count = len(chunk_token_counts)
@@ -494,9 +493,7 @@ async def estimate_documents(
                 user_prompt = render_user_prompt(chunk)
                 user_prompt_tokens += _count_tokens(rag.tokenizer, user_prompt)
             cacheable_prompt_tokens = system_tokens * extraction_calls
-            extraction_input_tokens = (
-                cacheable_prompt_tokens + user_prompt_tokens
-            )
+            extraction_input_tokens = cacheable_prompt_tokens + user_prompt_tokens
         embedding_tokens = sum(chunk_token_counts)
 
         docs.append(
@@ -506,8 +503,12 @@ async def estimate_documents(
                 "duplicate_of": duplicate_of,
                 "content_tokens": content_tokens,
                 "chunk_count": chunk_count,
-                "min_chunk_tokens": min(chunk_token_counts) if chunk_token_counts else 0,
-                "max_chunk_tokens": max(chunk_token_counts) if chunk_token_counts else 0,
+                "min_chunk_tokens": min(chunk_token_counts)
+                if chunk_token_counts
+                else 0,
+                "max_chunk_tokens": max(chunk_token_counts)
+                if chunk_token_counts
+                else 0,
                 "extraction_calls": extraction_calls,
                 "max_gleaning_calls": max_gleaning_calls,
                 "extraction_input_tokens": extraction_input_tokens,

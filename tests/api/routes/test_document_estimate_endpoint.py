@@ -90,7 +90,9 @@ async def test_estimate_endpoint_matches_chunking_and_reports_cost(tmp_path):
         assert doc["file_path"] == "estimate.txt"
         assert doc["chunk_count"] >= 3
         assert doc["max_chunk_tokens"] <= 100
-        assert body["total"]["extraction_input_tokens"] == doc["extraction_input_tokens"]
+        assert (
+            body["total"]["extraction_input_tokens"] == doc["extraction_input_tokens"]
+        )
 
         expected_extraction = doc["extraction_input_tokens"] * 2.0 / 1_000_000
         expected_embedding = doc["embedding_tokens"] * 0.5 / 1_000_000

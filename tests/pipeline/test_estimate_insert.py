@@ -67,12 +67,8 @@ async def test_estimate_insert_reports_chunk_prompt_and_embedding_totals(tmp_pat
 
         documents = result["documents"]
         assert [doc["file_path"] for doc in documents] == file_paths
-        assert documents[0]["doc_id"] == compute_mdhash_id(
-            "first.txt", prefix="doc-"
-        )
-        assert documents[1]["doc_id"] == compute_mdhash_id(
-            "second.txt", prefix="doc-"
-        )
+        assert documents[0]["doc_id"] == compute_mdhash_id("first.txt", prefix="doc-")
+        assert documents[1]["doc_id"] == compute_mdhash_id("second.txt", prefix="doc-")
         assert all(doc["duplicate_of"] is None for doc in documents)
 
         first, second = documents
@@ -91,9 +87,7 @@ async def test_estimate_insert_reports_chunk_prompt_and_embedding_totals(tmp_pat
         total = result["total"]
         assert total["documents"] == 2
         assert total["duplicate_documents"] == 0
-        assert total["chunk_count"] == sum(
-            doc["chunk_count"] for doc in documents
-        )
+        assert total["chunk_count"] == sum(doc["chunk_count"] for doc in documents)
         assert total["extraction_calls"] == sum(
             doc["extraction_calls"] for doc in documents
         )
@@ -154,7 +148,9 @@ async def test_estimate_insert_reports_duplicates_and_excludes_them_from_totals(
             ["duplicate content"], file_paths=["renamed.txt"]
         )
         assert content_dup["documents"][0]["duplicate_of"]["doc_id"] == original_id
-        assert content_dup["documents"][0]["duplicate_of"]["match_kind"] == "content_hash"
+        assert (
+            content_dup["documents"][0]["duplicate_of"]["match_kind"] == "content_hash"
+        )
         assert content_dup["total"]["extraction_calls"] == 0
         assert content_dup["total"]["embedding_tokens"] == 0
 
