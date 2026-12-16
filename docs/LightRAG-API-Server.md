@@ -755,7 +755,7 @@ The server also exposes an OpenAI-compatible surface under `/v1` for clients tha
 - `GET /v1/models` lists the simulated LightRAG model (`lightrag:latest` by default).
 - `POST /v1/chat/completions` runs the last user message through LightRAG and returns a `chat.completion` object, or Server-Sent Events (`chat.completion.chunk` deltas followed by `data: [DONE]`) when `stream: true`. `stream_options.include_usage` adds a final usage chunk with estimated token counts.
 
-Query modes use the same message prefixes as the Ollama endpoints, and can also be selected with an optional `mode` field (for example via the OpenAI SDK's `extra_body`). System messages become the query's `user_prompt` in RAG modes and the LLM's `system_prompt` in `/bypass` mode. Message content may be a string or a list of `text` parts; image parts are refused with 400.
+Query modes use the same message prefixes as the Ollama endpoints, and can also be selected with an optional `mode` field (for example via the OpenAI SDK's `extra_body`). System and developer messages become the query's `user_prompt` in RAG modes and the LLM's `system_prompt` in `/bypass` mode. As on the Ollama endpoints, Open WebUI's title and tag generation requests go to the LLM directly, without retrieval. Message content may be a string or a list of `text` parts; image parts are refused with 400.
 
 ```python
 from openai import OpenAI
@@ -769,7 +769,7 @@ r = client.chat.completions.create(
 print(r.choices[0].message.content)
 ```
 
-Like the Ollama routes, the `/v1` routes accept the API key as `Authorization: Bearer <key>` or `X-API-Key`. Unlike `/api/*`, `/v1/*` is not in the default `WHITELIST_PATHS`, so it follows the server's normal authentication settings (including account JWT bearer tokens).
+Like the Ollama routes, the `/v1` routes accept the API key as `Authorization: Bearer <key>` or `X-API-Key`. Unlike `/api/*`, `/v1/*` is not in the default `WHITELIST_PATHS`, so it follows the server's normal authentication settings (including account JWT bearer tokens). On a server with no API key and no `AUTH_ACCOUNTS`, any bearer value is accepted, so the SDK's placeholder key works. With `AUTH_ACCOUNTS` set, configure `LIGHTRAG_API_KEY` for OpenAI clients: a login JWT used as their key stops working when it expires.
 
 ## API Key and Authentication
 

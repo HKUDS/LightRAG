@@ -22,6 +22,7 @@ from lightrag.api.routers.ollama_api import (
     _require_nonempty_ollama_query,
     _validate_ollama_rag_query,
     aestimate_tokens,
+    is_openwebui_metadata_task,
     parse_query_mode,
     parse_request_body,
 )
@@ -79,16 +80,26 @@ class OpenAIMessage(BaseModel):
         )
 
 
+# Roles whose content is an instruction to the model, not a conversation turn.
+# ``developer`` replaces ``system`` for newer OpenAI models and SDKs.
+_INSTRUCTION_ROLES = frozenset({"system", "developer"})
+
+
 def _split_openai_messages(
     messages: List[OpenAIMessage],
 ) -> tuple[str, list[dict[str, str]], str]:
+    """Return the query, the conversation history and the joined instructions.
+
+    Instruction messages (``system``, ``developer``) are kept out of the
+    history: the caller forwards them as ``user_prompt`` or ``system_prompt``.
+    """
     if not messages:
         return "", [], ""
     query = messages[-1].content
     history: list[dict[str, str]] = []
     system_parts: list[str] = []
     for message in messages[:-1]:
-        if message.role == "system":
+        if message.role in _INSTRUCTION_ROLES:
             if message.content:
                 system_parts.append(message.content)
             continue
@@ -115,7 +126,9 @@ class OpenAIChatRequest(BaseModel):
     @model_validator(mode="after")
     def _bound_aggregate_text(self) -> "OpenAIChatRequest":
         query, history, system_prompt = _split_openai_messages(self.messages)
-        _bound_input_chars(count_conversation_input_chars(query, system_prompt, history))
+        _bound_input_chars(
+            count_conversation_input_chars(query, system_prompt, history)
+        )
         return self
 
 
@@ -252,22 +265,31 @@ class OpenAIAPI:
                     request.stream_options and request.stream_options.include_usage
                 )
 
+                # /bypass, and Open WebUI's title/tag generation tasks (as on
+                # the Ollama routes), go to the query LLM without retrieval.
+                direct_llm = mode == SearchMode.bypass or is_openwebui_metadata_task(
+                    cleaned_query
+                )
+
+                async def _call_query_llm(stream: bool):
+                    role_kwargs = (
+                        dict(self.rag.role_llm_kwargs["query"])
+                        if self.rag.role_llm_kwargs["query"] is not None
+                        else dict(self.rag.llm_model_kwargs)
+                    )
+                    if user_prompt:
+                        role_kwargs["system_prompt"] = user_prompt
+                    return await (self.rag.role_llm_funcs["query"])(
+                        cleaned_query,
+                        stream=stream,
+                        history_messages=conversation_history,
+                        _priority=DEFAULT_QUERY_PRIORITY,
+                        **role_kwargs,
+                    )
+
                 if request.stream:
-                    if mode == SearchMode.bypass:
-                        role_kwargs = (
-                            dict(self.rag.role_llm_kwargs["query"])
-                            if self.rag.role_llm_kwargs["query"] is not None
-                            else dict(self.rag.llm_model_kwargs)
-                        )
-                        if user_prompt:
-                            role_kwargs["system_prompt"] = user_prompt
-                        response = await (self.rag.role_llm_funcs["query"])(
-                            cleaned_query,
-                            stream=True,
-                            history_messages=conversation_history,
-                            _priority=DEFAULT_QUERY_PRIORITY,
-                            **role_kwargs,
-                        )
+                    if direct_llm:
+                        response = await _call_query_llm(stream=True)
                     else:
                         cleaned_query = _validate_ollama_rag_query(cleaned_query)
                         response = await self.rag.aquery(
@@ -370,21 +392,8 @@ class OpenAIAPI:
                         on_close=_close_chat_stream,
                     )
 
-                if mode == SearchMode.bypass:
-                    role_kwargs = (
-                        dict(self.rag.role_llm_kwargs["query"])
-                        if self.rag.role_llm_kwargs["query"] is not None
-                        else dict(self.rag.llm_model_kwargs)
-                    )
-                    if user_prompt:
-                        role_kwargs["system_prompt"] = user_prompt
-                    response_text = await (self.rag.role_llm_funcs["query"])(
-                        cleaned_query,
-                        stream=False,
-                        history_messages=conversation_history,
-                        _priority=DEFAULT_QUERY_PRIORITY,
-                        **role_kwargs,
-                    )
+                if direct_llm:
+                    response_text = await _call_query_llm(stream=False)
                 else:
                     cleaned_query = _validate_ollama_rag_query(cleaned_query)
                     response_text = await self.rag.aquery(
