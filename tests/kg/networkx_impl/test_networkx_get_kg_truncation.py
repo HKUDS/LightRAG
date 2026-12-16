@@ -17,12 +17,12 @@ pytestmark = pytest.mark.offline
         # Triangle A-B, A-C, B-C at max_depth=1: B's neighbor C is a sibling at
         # the same depth that is visited right after B, not a skipped node.
         ([("A", "B"), ("A", "C"), ("B", "C")], 1, 3, 3, False),
-        # A third depth-1 neighbor dropped by max_nodes is real truncation.
-        ([("A", "B"), ("A", "C"), ("B", "C"), ("A", "D")], 1, 3, 3, True),
+        # max_nodes reached below max_depth with a neighbor left in the queue.
+        ([("A", "B"), ("B", "C")], 2, 2, 2, True),
         # A node beyond max_depth with max_nodes reached is still truncation.
         ([("A", "B"), ("B", "C")], 1, 2, 2, True),
     ],
-    ids=["diamond", "same-depth-sibling", "max-nodes-cut", "beyond-max-depth"],
+    ids=["diamond", "same-depth-sibling", "queued-neighbor-cut", "beyond-max-depth"],
 )
 async def test_get_knowledge_graph_is_truncated_only_when_nodes_are_omitted(
     tmp_path, edges, max_depth, max_nodes, expected_nodes, expected_truncated
