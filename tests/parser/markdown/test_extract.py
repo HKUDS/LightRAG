@@ -475,24 +475,61 @@ def test_indented_fence_example_preserves_later_heading_and_table(indent):
     assert table["rows"] == [["Engine", "native"]]
 
 
-def test_pipe_table_with_header():
-    # CRLF line ends, and an indented image right after the last row: the
-    # block parser reads tables as this extractor does, so the line is
-    # indented code, not a paragraph continuation, and stays literal. Counting
-    # CRLF as two line ends would misplace it.
-    md = (
-        "| Name | Age |\r\n|------|-----|\r\n| Bob | 30 |\r\n| Sue | 25 |\r\n"
-        "    ![t](t.png)\r\n"
-    )
+@pytest.mark.parametrize(
+    ("md", "rows", "header", "literals"),
+    [
+        # CRLF line ends, and an indented image right after the last row: the
+        # block parser reads tables as this extractor does, so the line is
+        # indented code, not a paragraph continuation, and stays literal.
+        # Counting CRLF as two line ends would misplace it. The indented lines
+        # between them are code as well, so none may become a body row of the
+        # real table: the first holds only an escaped pipe, which must still
+        # stop the row scan, and the indented table example after it must not
+        # become a table.
+        pytest.param(
+            "| Name | Age |\r\n|------|-----|\r\n| Bob | 30 |\r\n| Sue | 25 |\r\n"
+            "    echo a \\| b\r\n"
+            "    | foo | bar |\r\n"
+            "    | --- | --- |\r\n"
+            "    | 3 | 4 |\r\n"
+            "    ![t](t.png)\r\n",
+            [["Bob", "30"], ["Sue", "25"]],
+            [["Name", "Age"]],
+            (
+                "    echo a \\| b",
+                "    | foo | bar |",
+                "    | --- | --- |",
+                "    | 3 | 4 |",
+                "    ![t](t.png)",
+            ),
+            id="indented-code-after-table",
+        ),
+        # Real docs put a table under a numbered item; the block parser reads
+        # it as a table inside the list, not as indented code, so the guard
+        # keeps it.
+        pytest.param(
+            "6. **Server-side request limits**:\n\n"
+            "     | Route | Ceiling |\n"
+            "     |---|---|\n"
+            "     | a | b |\n",
+            [["a", "b"]],
+            [["Route", "Ceiling"]],
+            (),
+            id="indented-table-in-list",
+        ),
+    ],
+)
+def test_pipe_table_with_header(md, rows, header, literals):
     resolver = _StubResolver()
     ex = extract_markdown(md, image_resolver=resolver)
     assert len(ex.tables) == 1
     (table,) = ex.tables.values()
     assert table["kind"] == "pipe"
-    assert table["rows"] == [["Bob", "30"], ["Sue", "25"]]
-    assert table["header"] == [["Name", "Age"]]
+    assert table["rows"] == rows
+    assert table["header"] == header
     assert resolver.calls == []
-    assert "    ![t](t.png)" in ex.blocks[0]["content"]
+    for literal in literals:
+        assert literal in ex.blocks[0]["content"]
 
 
 @pytest.mark.parametrize(
