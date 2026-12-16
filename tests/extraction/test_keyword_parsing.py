@@ -67,17 +67,19 @@ def test_parse_keywords_payload_accepts_model_like_objects():
 
 @pytest.mark.offline
 def test_parse_keywords_payload_extracts_json_from_wrapped_text():
+    # A scalar field splits on ASCII and CJK delimiters alike; explicit list
+    # items keep the punctuation inside them.
     result = """
     analysis first
-    {"high_level_keywords":"AI, Agents","low_level_keywords":["RAG","LightRAG"]}
+    {"high_level_keywords":"AI, Agents，图谱；检索、推理､知识","low_level_keywords":["RAG","北京，上海","甲、乙"]}
     trailing note
     """
 
     is_valid, hl_keywords, ll_keywords = _parse_keywords_payload(result)
 
     assert is_valid is True
-    assert hl_keywords == ["AI", "Agents"]
-    assert ll_keywords == ["RAG", "LightRAG"]
+    assert hl_keywords == ["AI", "Agents", "图谱", "检索", "推理", "知识"]
+    assert ll_keywords == ["RAG", "北京，上海", "甲、乙"]
 
 
 @pytest.mark.offline
