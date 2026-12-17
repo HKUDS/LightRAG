@@ -5888,7 +5888,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         written. A chunk's path never reaches the graph, but the same source
         is stamped on the entities and relations taken from it.
         A chunk whose content is empty after control characters and surrounding
-        whitespace are removed also raises ``ValueError`` before any write.
+        whitespace are removed also raises ``ValueError`` before any write, and
+        so does a relationship without a ``description`` or ``keywords`` key
+        (an empty string is accepted).
         A relationship weight is bounded below by its number of distinct real
         evidence sources. Explicit weights may boost that baseline; omit the
         relationship ``source_id`` to use a fractional source-less weight.
@@ -5995,6 +5997,14 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         relationship_data.get("file_path", "custom_kg"),
                         field=f"relationships[{index}].file_path",
                     )
+                    # Read only when the edge is built, after chunks, tracking
+                    # rows and nodes are written: a missing key found there
+                    # would leave those writes behind.
+                    for key in ("description", "keywords"):
+                        if key not in relationship_data:
+                            raise ValueError(
+                                f"Custom KG relationships[{index}].{key} is required"
+                            )
                     normalized_relationship_data = dict(relationship_data)
                     normalized_relationship_data["src_id"] = (
                         _normalize_custom_kg_entity_name(
