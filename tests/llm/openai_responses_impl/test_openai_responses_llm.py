@@ -1135,6 +1135,159 @@ async def test_streaming_completed_with_no_text_raises_like_non_streaming(
     assert not isinstance(excinfo.value, EmptyTruncatedResponseError)
 
 
+def _text_event(event_type: str, **fields: Any) -> SimpleNamespace:
+    return SimpleNamespace(type=event_type, output_index=0, content_index=0, **fields)
+
+
+def _terminal(
+    event_type: str = "response.completed", text: str = "hello", **kwargs: Any
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        type=event_type,
+        response=_response(output=[_message(text)], usage=_usage(3, 2), **kwargs),
+    )
+
+
+@pytest.mark.parametrize(
+    ("events", "enable_cot", "expected", "truncated"),
+    [
+        pytest.param(
+            [
+                _text_event("response.output_text.done", text="hello"),
+                SimpleNamespace(
+                    type="response.completed", response=_response(usage=_usage(3, 2))
+                ),
+            ],
+            False,
+            "hello",
+            False,
+            id="done-only",
+        ),
+        pytest.param([_terminal()], False, "hello", False, id="terminal-only"),
+        # The normal OpenAI stream carries the text three times; it must be
+        # emitted once.
+        pytest.param(
+            [
+                _text_event("response.output_text.delta", delta="hel"),
+                _text_event("response.output_text.delta", delta="lo"),
+                _text_event("response.output_text.done", text="hello"),
+                _terminal(),
+            ],
+            False,
+            "hello",
+            False,
+            id="deltas-plus-done-plus-terminal-no-dup",
+        ),
+        pytest.param(
+            [_text_event("response.output_text.done", text="hello"), _terminal()],
+            False,
+            "hello",
+            False,
+            id="done-plus-terminal-no-deltas",
+        ),
+        pytest.param(
+            [
+                _delta("response.reasoning_summary_text.delta", "trace"),
+                _text_event("response.output_text.done", text="hello"),
+                _terminal(),
+            ],
+            True,
+            "<think>trace</think>hello",
+            False,
+            id="reasoning-deltas-then-done",
+        ),
+        pytest.param(
+            [_delta("response.reasoning_summary_text.delta", "trace"), _terminal()],
+            True,
+            "<think>trace</think>hello",
+            False,
+            id="reasoning-deltas-then-terminal",
+        ),
+        pytest.param(
+            [
+                _delta("response.output_text.delta", "hel"),
+                _delta("response.output_text.delta", "lo"),
+                _text_event("response.output_text.done", text="hello"),
+                _terminal(),
+            ],
+            False,
+            "hello",
+            False,
+            id="unindexed-deltas-plus-indexed-done-no-dup",
+        ),
+        pytest.param(
+            [
+                _text_event("response.output_text.done", text=r"hello\u0021"),
+                SimpleNamespace(
+                    type="response.completed", response=_response(usage=_usage(3, 2))
+                ),
+            ],
+            False,
+            "hello!",
+            False,
+            id="done-only-unicode-escape",
+        ),
+        pytest.param(
+            [
+                _terminal(
+                    "response.incomplete",
+                    "partial",
+                    status="incomplete",
+                    incomplete_reason="max_output_tokens",
+                )
+            ],
+            False,
+            "partial",
+            True,
+            id="incomplete-max-tokens-terminal-only",
+        ),
+        pytest.param(
+            [
+                _terminal(
+                    "response.incomplete",
+                    "blocked",
+                    status="incomplete",
+                    incomplete_reason="content_filter",
+                )
+            ],
+            False,
+            ContentPolicyViolationError,
+            False,
+            id="incomplete-content-filter-terminal-text",
+        ),
+        pytest.param(
+            [_delta("response.refusal.delta", "no can do"), _terminal()],
+            False,
+            ResponseRefusedError,
+            False,
+            id="refusal-plus-terminal-text",
+        ),
+    ],
+)
+async def test_streaming_text_falls_back_to_done_event_and_terminal(
+    monkeypatch, events, enable_cot, expected, truncated
+):
+    """A server that sends the body only in `response.output_text.done` or
+    only in the terminal payload still yields it, mirroring `_extract_text`
+    and the refusal fallbacks. The fallback sits after every raise, so a
+    refusal or a stopped generation never leaks text before raising."""
+    _patch_client(monkeypatch, _FakeStream(events))
+
+    result = await openai_responses_complete_if_cache(
+        "gpt-5.6", "hi", stream=True, enable_cot=enable_cot
+    )
+    chunks: list[str] = []
+    if isinstance(expected, type):
+        with pytest.raises(expected):
+            async for chunk in result:
+                chunks.append(chunk)
+        assert chunks == []
+    else:
+        chunks = [chunk async for chunk in result]
+        assert "".join(chunks) == expected
+        assert is_truncated_response(chunks[-1]) is truncated
+
+
 async def test_streaming_completed_with_reasoning_only_does_not_raise(monkeypatch):
     """The empty-output check must key on body OR reasoning text, not body
     text alone -- a reasoning-only completed turn is still usable output."""

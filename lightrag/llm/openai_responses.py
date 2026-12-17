@@ -696,6 +696,8 @@ async def _stream_response(
     """
     cot_active = False
     body_text_seen = False
+    output_text_delta_keys: set[tuple[Any, Any]] = set()
+    unindexed_delta_seen = False
     reasoning_text_seen = False
     truncated = False
     incomplete_reason: str | None = None
@@ -762,8 +764,44 @@ async def _stream_response(
                     yield "</think>"
                     cot_active = False
                 body_text_seen = True
+                part_key = (
+                    getattr(event, "output_index", None),
+                    getattr(event, "content_index", None),
+                )
+                output_text_delta_keys.add(part_key)
+                if None in part_key:
+                    unindexed_delta_seen = True
                 if text := body_decoder.feed(delta):
                     yield text
+                continue
+
+            if event_type == "response.output_text.done":
+                # Carries the whole output_text part. Only used when that part
+                # received no deltas, since otherwise it would duplicate them.
+                # A proxy that omits indices on either event cannot be matched
+                # to a part, so once body text has streamed it is treated as
+                # already delivered.
+                part_key = (
+                    getattr(event, "output_index", None),
+                    getattr(event, "content_index", None),
+                )
+                if not (
+                    part_key in output_text_delta_keys
+                    or (body_text_seen and (unindexed_delta_seen or None in part_key))
+                ):
+                    done_text = getattr(event, "text", "") or ""
+                    if done_text:
+                        if cot_active:
+                            if tail := reasoning_decoder.flush():
+                                yield tail
+                            yield "</think>"
+                            cot_active = False
+                        if tail := body_decoder.flush():
+                            yield tail
+                        if r"\u" in done_text:
+                            done_text = safe_unicode_decode(done_text.encode("utf-8"))
+                        body_text_seen = True
+                        yield done_text
                 continue
 
             if event_type == "response.refusal.delta":
@@ -862,6 +900,18 @@ async def _stream_response(
             if incomplete_reason == "content_filter":
                 raise ContentPolicyViolationError(error_message)
             raise InvalidResponseError(error_message)
+
+        if not body_text_seen and final_terminal is not None:
+            # Same fallback as `_extract_text`: a server that populates the
+            # terminal payload but streams no output_text events. It runs after
+            # every raise above, so a refused, failed or filtered generation
+            # never leaks text first.
+            terminal_text = _extract_text(final_terminal)
+            if terminal_text and terminal_text.strip():
+                if r"\u" in terminal_text:
+                    terminal_text = safe_unicode_decode(terminal_text.encode("utf-8"))
+                body_text_seen = True
+                yield terminal_text
 
         if truncated:
             if body_text_seen or reasoning_text_seen:
