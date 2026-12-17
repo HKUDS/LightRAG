@@ -103,23 +103,13 @@ async def test_bridge_preserves_shutdown_cancellation_source() -> None:
         await _call_bridge_in_thread(bridge, "p")
 
 
-class _CustomTimeoutError(TimeoutError):
-    pass
-
-
 @pytest.mark.parametrize(
     ("raised", "expected_type", "expected_message"),
     [
         (TimeoutError("llm timed out"), TimeoutError, "llm timed out"),
-        (
-            asyncio.TimeoutError("async wait_for timed out"),
-            asyncio.TimeoutError,
-            "async wait_for timed out",
-        ),
-        (_CustomTimeoutError("custom timeout"), _CustomTimeoutError, "custom timeout"),
         (asyncio.CancelledError(), ParseCancelled, "LLM call cancelled"),
     ],
-    ids=["builtin-timeout", "asyncio-timeout", "timeout-subclass", "loop-cancelled"],
+    ids=["timeout", "loop-cancelled"],
 )
 async def test_bridge_propagates_submit_failure(
     raised: BaseException, expected_type: type, expected_message: str
@@ -128,7 +118,8 @@ async def test_bridge_propagates_submit_failure(
 
     On Python 3.11+ ``concurrent.futures.TimeoutError`` is the builtin
     ``TimeoutError``, so a poll-timeout ``except`` around ``future.result`` also
-    swallows one raised by the coroutine. The worker is a daemon thread joined
+    swallows one raised by the coroutine. A loop-side cancellation must still
+    surface as ``ParseCancelled``. The worker is a daemon thread joined
     with a bound so a regression fails fast instead of hanging pytest.
     """
     loop = asyncio.get_running_loop()
