@@ -170,6 +170,29 @@ def test_normalize_engine_params_accepts_page_range_list_or_string(monkeypatch):
     assert e1 == [] and e2 == [] and by_list == by_str == {"page_range": "1-3,5"}
 
 
+def test_normalize_engine_params_rejects_duplicate_alias_and_canonical():
+    norm, errors = normalize_engine_params(
+        "docling", {"force_ocr": "true", "ocr": "false"}
+    )
+    assert norm == {"force_ocr": True}
+    assert any("may not be repeated" in error for error in errors)
+
+
+def test_normalize_engine_params_combines_duplicate_list_alias(monkeypatch):
+    monkeypatch.setenv("MINERU_API_MODE", "official")
+    norm, errors = normalize_engine_params(
+        "mineru", {"pr": "1-3", "page_range": "5"}
+    )
+    assert errors == [] and norm == {"page_range": "1-3,5"}
+
+
+def test_normalize_engine_params_rejects_none_and_non_string_strings():
+    for value in (None, 1):
+        norm, errors = normalize_engine_params("mineru", {"language": value})
+        assert norm == {} and errors
+        assert any("must be a string" in error for error in errors)
+
+
 def test_normalize_engine_params_rejects_unregistered_engine():
     _norm, errors = normalize_engine_params("legacy", {"page_range": "1"})
     assert errors and "does not accept parameters" in errors[0]
