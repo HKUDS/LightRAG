@@ -9,6 +9,7 @@ policy.
 from __future__ import annotations
 
 import codecs
+import http.client
 import io
 import zipfile
 from pathlib import Path
@@ -565,18 +566,20 @@ def test_textpack_zip_bomb_entry_count_rejected(tmp_path: Path, monkeypatch):
 # --- remote download (monkeypatched urllib) --------------------------------
 
 
-class _FakeHeaders:
-    def __init__(self, content_type: str) -> None:
-        self._ct = content_type
-
-    def get_content_type(self) -> str:
-        return self._ct
+def _headers(content_type: str | None) -> http.client.HTTPMessage:
+    # A real HTTPMessage, so get_content_type() applies the RFC 2045
+    # "text/plain" default exactly as urllib's responses do; None omits the
+    # header.
+    headers = http.client.HTTPMessage()
+    if content_type is not None:
+        headers["Content-Type"] = content_type
+    return headers
 
 
 class _FakeResponse(io.BytesIO):
-    def __init__(self, data: bytes, content_type: str) -> None:
+    def __init__(self, data: bytes, content_type: str | None) -> None:
         super().__init__(data)
-        self.headers = _FakeHeaders(content_type)
+        self.headers = _headers(content_type)
 
     def __enter__(self):
         return self
@@ -614,9 +617,19 @@ def test_remote_image_dropped_when_download_disabled(monkeypatch):
     assert warnings.get("images_external_dropped") == 1
 
 
-def test_remote_image_downloaded_when_enabled(monkeypatch):
+@pytest.mark.parametrize(
+    "content_type",
+    [
+        pytest.param("image/png", id="image"),
+        # Absent or blank header: get_content_type() says "text/plain", which
+        # must not reject the image before its magic bytes are checked.
+        pytest.param(None, id="absent"),
+        pytest.param("", id="blank"),
+    ],
+)
+def test_remote_image_downloaded_when_enabled(monkeypatch, content_type):
     monkeypatch.setenv("NATIVE_MD_IMAGE_DOWNLOAD_ENABLED", "true")
-    _patch_download(monkeypatch)
+    _patch_download(monkeypatch, content_type=content_type)
     p = _make_parser()
     _, warnings, meta = p._extract_text(
         "# H\n\n![x](http://host/y.png)\n", bundle_root=None
@@ -660,7 +673,9 @@ def test_remote_image_download_env_bool(
 def test_remote_image_failure_kept_external_by_default(monkeypatch):
     monkeypatch.setenv("NATIVE_MD_IMAGE_DOWNLOAD_ENABLED", "true")
     monkeypatch.delenv("NATIVE_MD_IMAGE_DOWNLOAD_REQUIRED", raising=False)
-    _patch_download(monkeypatch, content_type="text/html")  # explicit non-image
+    # An explicit text/plain is rejected, though it equals the RFC 2045 default
+    # an absent header reports.
+    _patch_download(monkeypatch, content_type="text/plain; charset=utf-8")
     p = _make_parser()
     _, warnings, meta = p._extract_text(
         "# H\n\n![x](http://host/y.png)\n", bundle_root=None
