@@ -133,43 +133,17 @@ class OfflineRetrievalCheckTests(unittest.TestCase):
             tokenize("LightRAG支持图检索"),
             ["lightrag", "支持", "持图", "图检", "检索"],
         )
+        # Documents also index each character of a longer run, so a
+        # one-character query such as "铜" can match inside "铜价".
+        self.assertEqual(
+            tokenize("图检索", index_characters=True),
+            ["图检", "检索", "图", "检", "索"],
+        )
 
     def test_a_lone_cjk_character_is_kept(self):
         # One ideograph is often a whole word ("铜" is copper), so the rule
         # that drops single ASCII characters does not apply to it.
         self.assertEqual(tokenize("铜，价格"), ["铜", "价格"])
-
-    def test_a_one_character_query_matches_inside_a_longer_cjk_run(self):
-        # Documents index each character of a CJK run besides its bigrams, so
-        # "铜" finds "铜价上涨" while queries still produce bigrams only.
-        self.assertEqual(tokenize("铜价", index_characters=True), ["铜价", "铜", "价"])
-        self.assertEqual(tokenize("铜价"), ["铜价"])
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            docs_dir = root / "docs"
-            docs_dir.mkdir()
-            (docs_dir / "aluminum.md").write_text("铝价上涨。", encoding="utf-8")
-            (docs_dir / "copper.md").write_text("铜价上涨。", encoding="utf-8")
-            dataset = root / "dataset.json"
-            dataset.write_text(
-                '{"test_cases":[{"question":"铜"},{"question":"银"}]}',
-                encoding="utf-8",
-            )
-            oracle = root / "oracle.json"
-            oracle.write_text(
-                '{"oracle":[{"question":"铜","expected_documents":["copper.md"]},'
-                '{"question":"银","expected_documents":["copper.md"]}]}',
-                encoding="utf-8",
-            )
-
-            results = audit_samples(
-                load_cases(dataset),
-                load_oracle(oracle),
-                load_documents(docs_dir),
-            )
-
-        self.assertEqual(results[0].ranked, ["copper.md"])
-        self.assertEqual(results[1].ranked, [])
 
     def test_full_width_ascii_matches_its_ascii_form(self):
         self.assertEqual(tokenize("ＲＡＧ系统"), ["rag", "系统"])
@@ -214,13 +188,15 @@ class OfflineRetrievalCheckTests(unittest.TestCase):
             )
             dataset = root / "dataset.json"
             dataset.write_text(
-                '{"test_cases":[{"question":"哪份文档讲向量检索？"}]}',
+                '{"test_cases":[{"question":"哪份文档讲向量检索？"},'
+                '{"question":"滤"}]}',
                 encoding="utf-8",
             )
             oracle = root / "oracle.json"
             oracle.write_text(
                 '{"oracle":[{"question":"哪份文档讲向量检索？",'
-                '"expected_documents":["alpha.md"]}]}',
+                '"expected_documents":["alpha.md"]},'
+                '{"question":"滤","expected_documents":["alpha.md"]}]}',
                 encoding="utf-8",
             )
 
@@ -232,6 +208,8 @@ class OfflineRetrievalCheckTests(unittest.TestCase):
             summary = summarize(results, top_k=1)
 
         self.assertEqual(results[0].ranked, ["alpha.md"])
+        # A one-character query matches inside a longer run ("过滤").
+        self.assertEqual(results[1].ranked, ["alpha.md"])
         self.assertEqual(summary["average_recall_at_k"], 1.0)
 
 
