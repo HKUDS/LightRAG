@@ -59,7 +59,7 @@ def test_spaced_double_pipe_in_description_does_not_split_entity():
             "entity<|>ShellRedirect<|>concept<|>Kept description", id="no-core"
         ),
         pytest.param(
-            "entity<#>ShellRedirect<#>concept<#>Kept description", id="no-pipes"
+            "entity<#>ShellRedirect<#>concept<#> Kept description", id="no-pipes"
         ),
         pytest.param(
             "entity<#|>ShellRedirect<|#>concept<#|> Kept description",
