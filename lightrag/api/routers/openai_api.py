@@ -19,6 +19,7 @@ from lightrag.api.routers.ollama_api import (
     SearchMode,
     _bound_input_chars,
     _done_reason,
+    _model_input_text,
     _require_nonempty_ollama_query,
     _validate_ollama_rag_query,
     aestimate_tokens,
@@ -224,14 +225,10 @@ class OpenAIAPI:
                 # and query. Retrieved context is not counted; no estimate
                 # here can see it.
                 prompt_tokens = await aestimate_tokens(
-                    "\n\n".join(
-                        part
-                        for part in (
-                            user_prompt,
-                            *(turn["content"] for turn in conversation_history),
-                            cleaned_query,
-                        )
-                        if part
+                    _model_input_text(
+                        user_prompt,
+                        *(turn["content"] for turn in conversation_history),
+                        cleaned_query,
                     )
                 )
                 model_name = self.ollama_server_infos.LIGHTRAG_MODEL

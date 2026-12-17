@@ -112,6 +112,11 @@ class OllamaMessage(BaseModel):
     images: Optional[List[str]] = Field(default=None, max_length=MAX_IMAGES_PER_MESSAGE)
 
 
+def _model_input_text(*parts: str | None) -> str:
+    """Join the non-empty model-facing input segments for a token estimate."""
+    return "\n\n".join(part for part in parts if part)
+
+
 def _split_chat_messages(
     messages: List[OllamaMessage],
 ) -> tuple[str, list[dict[str, str]]]:
@@ -494,7 +499,9 @@ class OllamaAPI:
                 _require_nonempty_ollama_query(request.prompt)
                 query = request.prompt
                 start_time = time.time_ns()
-                prompt_tokens = await aestimate_tokens(query)
+                prompt_tokens = await aestimate_tokens(
+                    _model_input_text(request.system, query)
+                )
 
                 # role_llm_funcs["query"] already binds the role's effective kwargs;
                 # pass only per-request overrides so they cannot shadow them.
@@ -742,7 +749,24 @@ class OllamaAPI:
                 _require_nonempty_ollama_query(cleaned_query)
 
                 start_time = time.time_ns()
-                prompt_tokens = await aestimate_tokens(cleaned_query)
+                # Bypass, and Open WebUI's non-stream metadata tasks, go to the
+                # LLM directly with the top-level system prompt; everything else
+                # goes through RAG with the bracket prompt. The prompt count
+                # covers the instructions forwarded on that branch, the history
+                # and the query; retrieved context is not counted, as on /v1.
+                # Estimated before either branch, so tokenization stays in
+                # prompt_eval_duration rather than eval_duration.
+                is_direct = mode == SearchMode.bypass or (
+                    not request.stream and is_openwebui_metadata_task(cleaned_query)
+                )
+                history_texts = [turn["content"] for turn in conversation_history]
+                prompt_tokens = await aestimate_tokens(
+                    _model_input_text(
+                        request.system if is_direct else user_prompt,
+                        *history_texts,
+                        cleaned_query,
+                    )
+                )
 
                 param_dict = {
                     "mode": mode.value,
@@ -760,7 +784,7 @@ class OllamaAPI:
 
                 if request.stream:
                     # Determine if the request is prefix with "/bypass"
-                    if mode == SearchMode.bypass:
+                    if is_direct:
                         # role_llm_funcs["query"] already binds the role's effective kwargs;
                         # pass only per-request overrides so they cannot shadow them.
                         call_kwargs: dict[str, Any] = {}
@@ -955,10 +979,7 @@ class OllamaAPI:
                     first_chunk_time = time.time_ns()
 
                     # Determine if the request is prefix with "/bypass" or from Open WebUI's session title and session keyword generation task
-                    if (
-                        is_openwebui_metadata_task(cleaned_query)
-                        or mode == SearchMode.bypass
-                    ):
+                    if is_direct:
                         # role_llm_funcs["query"] already binds the role's effective kwargs;
                         # pass only per-request overrides so they cannot shadow them.
                         call_kwargs: dict[str, Any] = {}
