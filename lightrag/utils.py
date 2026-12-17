@@ -6937,11 +6937,11 @@ def remove_exposed_outer_quotes(text: str) -> str:
     This is the last quote rule of :func:`normalize_extracted_info`, which
     runs it itself on the final value, so it is a function of the previous
     result and can only merge names; only :func:`remove_arabic_tatweel` and
-    :func:`compose_unicode`, which remove no mark, run after it. It makes a name shorter, so a caller
-    that cuts a name to a length limit runs it on the cut name, after
-    :func:`remove_quotes_next_to_hangul`. Do not move it in front of the other
-    quote passes: they remove marks too, and a pair removed before them splits
-    names they used to merge.
+    :func:`compose_unicode`, which remove no mark, run after it. It makes a
+    name shorter, so a caller that cuts a name to a length limit runs it on
+    the cut name, after :func:`remove_quotes_next_to_hangul`. Do not move it
+    in front of the other quote passes: they remove marks too, and a pair
+    removed before them splits names they used to merge.
 
     A pair stays when nothing would be left without it (``""``, ``《》``,
     ``«»``), or only what the numeric filters reject (``"12"``): the caller's
@@ -7171,17 +7171,16 @@ def normalize_extracted_info(
         final_space_pass: ``False`` leaves out the last six rules above (the
             second run of the space rules, the interpunct rule, the Hangul
             quote rule, the second outer quote pass, the tatweel rule and
-            NFC). A
-            caller that cuts the value to a length limit passes ``False`` and
-            runs :func:`remove_spaces_next_to_chinese`, then
+            NFC). A caller that cuts the value to a length limit passes
+            ``False`` and runs :func:`remove_spaces_next_to_chinese`, then
             :func:`replace_araea_with_middle_dot`, then
             :func:`remove_quotes_next_to_hangul`, then
             :func:`remove_exposed_outer_quotes`, then
             :func:`remove_arabic_tatweel`, then :func:`compose_unicode`, on
-            the cut value: each can
-            make a value shorter (the interpunct rule in bytes), so running
-            them before the cut lets two spellings that used to be cut to the
-            same key be cut to different ones.
+            the cut value: each can change a value's length (most make it
+            shorter, the interpunct rule in bytes; NFC can make it longer),
+            so running them before the cut lets two spellings that used to
+            be cut to the same key be cut to different ones.
 
     Returns:
         Normalized entity name

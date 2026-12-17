@@ -191,14 +191,21 @@ _PREFIXES = [
     ),
     *("苹" * n for n in range(167, 172)),
 ]
-_TAIL_PIECES = ["A", "苹", " ", '"', "“", "ㆍ", "가", "ب", "\u0640", "\u0301", "\u0958"]
+_TAIL_PIECES = ["A", "苹", " ", '"', "“", "ㆍ", "가", "ب", "\u0640"]
+# NFC runs last on the previous key, so its own sweep needs no other rule's
+# pieces: a combining mark (composes, shorter), a letter it composes with and
+# the letter that gives, and U+0958 (composes to two code points, longer).
+_NFC_TAIL_PIECES = ["e", "é", "\u0301", "\u0958"]
 
 
-def test_the_capped_key_only_merges_names():
+@pytest.mark.parametrize(
+    "tail_pieces", [_TAIL_PIECES, _NFC_TAIL_PIECES], ids=["rules", "nfc"]
+)
+def test_the_capped_key_only_merges_names(tail_pieces):
     new_key_by_old_key: dict[str, str] = {}
     for prefix in _PREFIXES:
         for length in range(1, 4):
-            for pieces in itertools.product(_TAIL_PIECES, repeat=length):
+            for pieces in itertools.product(tail_pieces, repeat=length):
                 raw = prefix + "".join(pieces)
                 old_key = _stored_key_before_the_second_pass(raw)
                 new_key = _stored_key(raw)
