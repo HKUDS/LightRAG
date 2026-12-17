@@ -786,15 +786,19 @@ async def _stream_response(
                 # Carries the whole output_text part. Only used when that part
                 # received no deltas, since otherwise it would duplicate them.
                 # A proxy that omits indices on either event cannot be matched
-                # to a part, so once body text has streamed it is treated as
-                # already delivered.
+                # to a part, so once any delta has streamed it is treated as
+                # already delivered. Keyed on deltas, not on body text: an
+                # earlier `.done` fallback must not suppress the next part.
                 part_key = (
                     getattr(event, "output_index", None),
                     getattr(event, "content_index", None),
                 )
                 if not (
                     part_key in output_text_delta_keys
-                    or (body_text_seen and (unindexed_delta_seen or None in part_key))
+                    or (
+                        bool(output_text_delta_keys)
+                        and (unindexed_delta_seen or None in part_key)
+                    )
                 ):
                     done_text = getattr(event, "text", "") or ""
                     if done_text:
