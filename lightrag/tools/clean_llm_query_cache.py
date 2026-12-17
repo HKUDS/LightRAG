@@ -34,7 +34,7 @@ sys.path.insert(
 from lightrag.constants import DEFAULT_WORKING_DIR
 from lightrag.kg import STORAGE_ENV_REQUIREMENTS
 from lightrag.namespace import NameSpace
-from lightrag.utils import setup_logger
+from lightrag.utils import normalize_server_workspace, setup_logger
 
 # Load environment variables
 load_dotenv(dotenv_path=".env", override=False)
@@ -129,7 +129,9 @@ class CleanupTool:
     def get_workspace_for_storage(self, storage_name: str) -> str:
         """Get workspace for a specific storage type
 
-        Priority: Storage-specific env var > WORKSPACE env var > empty string
+        Priority: Storage-specific env var > WORKSPACE env var > empty string.
+        WORKSPACE is sanitized as the server does (``my-project`` is served
+        as ``my_project``); read raw, it would open an empty namespace.
 
         Args:
             storage_name: Storage implementation name
@@ -144,8 +146,7 @@ class CleanupTool:
                 return specific_workspace
 
         # Check generic WORKSPACE
-        workspace = os.getenv("WORKSPACE", "")
-        return workspace
+        return normalize_server_workspace(os.getenv("WORKSPACE", "")) or ""
 
     def check_config_ini_for_storage(self, storage_name: str) -> bool:
         """Check if config.ini has configuration for the storage type
