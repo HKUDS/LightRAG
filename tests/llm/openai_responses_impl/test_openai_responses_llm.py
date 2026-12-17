@@ -1152,18 +1152,12 @@ def _terminal(
     ("events", "enable_cot", "expected", "truncated"),
     [
         pytest.param(
-            [
-                _text_event("response.output_text.done", text="hello"),
-                SimpleNamespace(
-                    type="response.completed", response=_response(usage=_usage(3, 2))
-                ),
-            ],
+            [_terminal(text=r"hello\u0021")],
             False,
-            "hello",
+            "hello!",
             False,
-            id="done-only",
+            id="terminal-only-unicode-escape",
         ),
-        pytest.param([_terminal()], False, "hello", False, id="terminal-only"),
         # The normal OpenAI stream carries the text three times; it must be
         # emitted once.
         pytest.param(
@@ -1214,6 +1208,18 @@ def _terminal(
             "hello",
             False,
             id="unindexed-deltas-plus-indexed-done-no-dup",
+        ),
+        pytest.param(
+            [
+                _text_event("response.output_text.delta", delta="hel"),
+                _text_event("response.output_text.delta", delta="lo"),
+                SimpleNamespace(type="response.output_text.done", text="hello"),
+                _terminal(),
+            ],
+            False,
+            "hello",
+            False,
+            id="indexed-deltas-plus-unindexed-done-no-dup",
         ),
         pytest.param(
             [

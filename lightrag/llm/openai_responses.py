@@ -688,6 +688,13 @@ async def _stream_response(
     after the terminal, rather than being dropped for want of an
     ``output_text`` delta.
 
+    Body text sources: ``response.output_text.delta`` is the primary source.
+    A ``response.output_text.done`` is yielded only for a content part that
+    received no deltas, and the terminal payload's text only when no body
+    text was yielded at all, so a standard stream (which carries the text in
+    all three) emits it once. The terminal fallback runs after every raise
+    below, so a refused, failed or stopped generation never yields it.
+
     Usable output: a clean ``response.completed`` with no body text and no
     reasoning text at all (a forwarded ``tools`` request that only produced a
     function call, or a compatible gateway supplying an empty terminal)
@@ -801,6 +808,10 @@ async def _stream_response(
                         if r"\u" in done_text:
                             done_text = safe_unicode_decode(done_text.encode("utf-8"))
                         body_text_seen = True
+                        logger.debug(
+                            "OpenAI Responses stream: output_text part without "
+                            "deltas, using response.output_text.done"
+                        )
                         yield done_text
                 continue
 
@@ -911,6 +922,10 @@ async def _stream_response(
                 if r"\u" in terminal_text:
                     terminal_text = safe_unicode_decode(terminal_text.encode("utf-8"))
                 body_text_seen = True
+                logger.debug(
+                    "OpenAI Responses stream carried no output_text events, "
+                    "using the terminal payload's text"
+                )
                 yield terminal_text
 
         if truncated:
