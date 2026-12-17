@@ -2195,7 +2195,18 @@ class TestDocStatusStorage:
             assert body["query"] == {"terms": {"status": ["processed", "failed"]}}
 
     @pytest.mark.asyncio
-    async def test_get_docs_paginated(self, global_config, embed_func, mock_client):
+    @pytest.mark.parametrize(
+        "sort_field, primary_sort",
+        [
+            ("updated_at", "updated_at"),
+            # ``_id`` is not sortable once ``indices.id_field_data.enabled``
+            # is off; the id column must sort on the mirrored keyword.
+            ("id", "__mirrored_id"),
+        ],
+    )
+    async def test_get_docs_paginated(
+        self, global_config, embed_func, mock_client, sort_field, primary_sort
+    ):
         """Page 1 returns results directly without search_after."""
         mock_client.count = AsyncMock(return_value={"count": 50})
         mock_client.search = AsyncMock(
@@ -2223,7 +2234,9 @@ class TestDocStatusStorage:
         with patch.object(ClientManager, "get_client", return_value=mock_client):
             s = self._make(global_config, embed_func)
             await s.initialize()
-            docs, total = await s.get_docs_paginated(page=1, page_size=10)
+            docs, total = await s.get_docs_paginated(
+                page=1, page_size=10, sort_field=sort_field
+            )
             assert total == 50
             assert len(docs) == 1
             assert docs[0][0] == "d1"
@@ -2233,6 +2246,7 @@ class TestDocStatusStorage:
                 "body"
             ) or mock_client.search.call_args[1].get("body", {})
             assert "search_after" not in body
+            assert body["sort"][0] == {primary_sort: {"order": "desc"}}
 
     @pytest.mark.asyncio
     async def test_get_docs_paginated_page2_uses_search_after(
