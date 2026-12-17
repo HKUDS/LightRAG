@@ -9,6 +9,7 @@ import pytest
 from lightrag.evaluation.offline_retrieval_check import (
     QueryResult,
     audit_samples,
+    diagnose_evidence,
     load_cases,
     load_documents,
     load_oracle,
@@ -222,9 +223,44 @@ def _oracle_with(**fields):
     return {"oracle": [_VECTOR_SEARCH | fields]}
 
 
+_LABELED = {"question_id": "a", "expected_chunk_ids": ["x"]}
+_LABELS = {"snapshot_id": "v1", "test_cases": [_LABELED]}
+_TRACES = {"snapshot_id": "v1", "responses": []}
+
+
 @pytest.mark.parametrize(
     ("dataset_payload", "oracle_payload", "diagnostic"),
     [
+        pytest.param(
+            _LABELS,
+            dict(_TRACES, snapshot_id="v2"),
+            "snapshot_id mismatch",
+            id="mixed-snapshots",
+        ),
+        pytest.param(
+            _LABELS,
+            dict(_TRACES, responses=[{"question_id": "a", "snapshot_id": "v2"}]),
+            "snapshot_id mismatch",
+            id="mixed-snapshot-row",
+        ),
+        pytest.param(
+            _LABELS,
+            dict(_TRACES, responses=[{"question_id": "b"}]),
+            "response question_id absent from dataset",
+            id="unlabeled-response",
+        ),
+        pytest.param(
+            dict(_LABELS, test_cases=[_LABELED, _LABELED]),
+            _TRACES,
+            "test_cases entry 2 has a duplicate question_id",
+            id="duplicate-question-id",
+        ),
+        pytest.param(
+            dict(_LABELS, test_cases=[dict(_LABELED, expected_chunk_ids="xy")]),
+            _TRACES,
+            "a: expected_chunk_ids must be a list of non-blank strings",
+            id="string-chunk-labels",
+        ),
         pytest.param(
             _DATASET, [], "oracle.json must contain an oracle list", id="array-root"
         ),
@@ -322,24 +358,180 @@ def test_main_rejects_invalid_inputs(
         "Vector search compares embeddings.", encoding="utf-8"
     )
 
-    exit_code = main(
-        [
-            "--strict",
-            "--dataset",
-            str(dataset),
-            "--oracle",
-            str(oracle),
-            "--docs-dir",
-            str(tmp_path),
-        ]
-    )
+    if isinstance(oracle_payload, dict) and "responses" in oracle_payload:
+        args = ["--diagnostics", str(oracle)]
+        expected = diagnostic
+    else:
+        args = ["--strict", "--oracle", str(oracle), "--docs-dir", str(tmp_path)]
+        expected = f"{tmp_path}{os.sep}{diagnostic}"
+    exit_code = main(["--dataset", str(dataset), *args])
 
     captured = capsys.readouterr()
     assert exit_code == 2
-    assert captured.err == (
-        f"Sample retrieval check failed: {tmp_path}{os.sep}{diagnostic}\n"
-    )
+    assert captured.err == f"Sample retrieval check failed: {expected}\n"
     assert captured.out == ""
+
+
+def _response(question_id, hits, **stages):
+    return {
+        "question_id": question_id,
+        "data": {"chunks": [{"content": "private text"}]},
+        "metadata": {
+            "retrieval_diagnostics": {
+                "retrieved": [{"chunk_id": cid} for cid in hits],
+                "stages": stages,
+            }
+        },
+    }
+
+
+def test_batch_diagnostics(tmp_path, capsys):
+    # The same ID can be lost at different stages for different questions.
+    labels = [
+        {"question_id": "a", "expected_chunk_ids": ["x", "y", "z", "z", "w"]},
+        {"question_id": "b", "expected_chunk_ids": ["x", "y", "z"]},
+        {"question_id": "c", "expected_sources": ["x"]},
+        {"question_id": "d", "expected_chunk_ids": []},
+        {"question_id": "e", "expected_chunk_ids": ["x"]},
+    ]
+    responses = [
+        _response(
+            "b",
+            ["x", "y", "z"],
+            final_context=[],
+            after_top_k=["y", "z"],
+            after_token_truncation=["z"],
+            after_rerank=["x", "y", "z"],
+            merged=["x", "y", "z"],
+        ),
+        _response(
+            "a",
+            ["x", "y", "z", "x"],
+            final_context=["z"],
+            after_rerank=["z"],
+            after_rerank_top_n=["z", "y"],
+            merged=["x", "y", "z"],
+        ),
+    ]
+    dataset = tmp_path / "labels.json"
+    traces = tmp_path / "responses.json"
+    dataset.write_text(json.dumps(dict(_LABELS, test_cases=labels)), encoding="utf-8")
+    traces.write_text(json.dumps(dict(_TRACES, responses=responses)), encoding="utf-8")
+    assert main(["--dataset", str(dataset), "--diagnostics", str(traces)]) == 0
+    output = capsys.readouterr().out
+    assert "private text" not in output
+    report = json.loads(output)
+    results = report["results"]
+    assert results["a"]["evidence"] == {
+        "x": "after_rerank_top_n",
+        "y": "after_rerank",
+        "z": "retained",
+        "w": "not_retrieved",
+    }
+    assert results["b"]["evidence"] == {
+        "x": "after_top_k",
+        "y": "after_token_truncation",
+        "z": "final_context",
+    }
+    assert "after_rerank_top_n" not in results["b"]["observed_stages"]
+    assert results["c"]["status"] == "missing_labels"
+    assert results["d"]["status"] == "empty_labels"
+    assert results["e"]["evidence"] == {"x": "unknown"}
+    assert report["evidence"] == {"total": 8, "lost": 6, "retained": 1, "unknown": 1}
+    assert report["coverage"] == 2 / 5
+    assert report["stages"]["after_rerank_top_n"] == {
+        "entered": 3,
+        "lost": 1,
+        "loss_rate": 1 / 3,
+        "observed_questions": 1,
+        "coverage": 1 / 3,
+        "lost_question_ids": ["a"],
+    }
+    assert report["stages"]["after_rerank"]["entered"] == 5
+    assert report["stages"]["final_context"]["loss_rate"] == 0.5
+
+
+@pytest.mark.parametrize(
+    ("response", "status", "outcome"),
+    [
+        pytest.param(
+            {
+                "question_id": "a",
+                "metadata": {
+                    "retrieval_diagnostics": {
+                        "stages": {"merged": ["x"], "after_top_k": []},
+                    }
+                },
+            },
+            "traced",
+            "after_top_k",
+            id="starts-at-merge",
+        ),
+        pytest.param(_response("a", []), "no_hits", "not_retrieved", id="empty-search"),
+        pytest.param(_response("a", ["x"], merged=[]), "traced", "merged", id="merge"),
+        pytest.param(
+            _response(
+                "a",
+                ["x"],
+                merged=["x"],
+                after_rerank_top_n=["x"],
+                after_rerank=[],
+                final_context=[],
+            ),
+            "traced",
+            "after_rerank",
+            id="score-emptied-before-fit",
+        ),
+        pytest.param(
+            _response("a", ["x"], final_context=[]),
+            "budget_exhausted",
+            "final_context",
+            id="prompt-alone",
+        ),
+        pytest.param(
+            _response("a", [], final_context=[]),
+            "budget_exhausted",
+            "unknown",
+            id="budget-before-graph-picks",
+        ),
+        pytest.param(
+            _response("a", ["x"], merged=["x"]), "traced", "unknown", id="incomplete"
+        ),
+        pytest.param(
+            _response("a", ["x"], merged=[], final_context=["x"]),
+            "invalid_trace",
+            "unknown",
+            id="reappearing",
+        ),
+        pytest.param(
+            _response("a", ["x", "y"], merged=["x", "y"], after_rerank=["y"]),
+            "invalid_trace",
+            "unknown",
+            id="filtered-without-reranker",
+        ),
+        pytest.param(
+            _response("a", ["x"], merged=["x"], rerank=["x"], final_context=["x"]),
+            "invalid_trace",
+            "unknown",
+            id="unknown-stage",
+        ),
+        pytest.param(
+            {
+                "question_id": "a",
+                "status": "failure",
+                "metadata": {"failure_reason": "no_results"},
+            },
+            "missing_trace",
+            "unknown",
+            id="stopped-before-search",
+        ),
+    ],
+)
+def test_diagnostic_outcomes(response, status, outcome):
+    report = diagnose_evidence(_LABELS, dict(_TRACES, responses=[response]))
+    assert report["results"]["a"]["status"] == status
+    assert report["results"]["a"]["evidence"] == {"x": outcome}
+    assert report["stages"]["after_token_truncation"]["loss_rate"] is None
 
 
 if __name__ == "__main__":

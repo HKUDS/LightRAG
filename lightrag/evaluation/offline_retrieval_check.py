@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Offline sanity check for the bundled LightRAG evaluation samples.
+"""Offline retrieval checks for samples or saved /query/data responses.
 
-The check uses a small deterministic lexical ranker. It does not start
-LightRAG, call the API server, compute embeddings, or call LLM/RAGAS services.
+Rank the bundled samples lexically or analyze previously recorded chunk IDs.
+Both paths run without a server, embeddings, an LLM or RAGAS.
 """
 
 from __future__ import annotations
@@ -323,20 +323,236 @@ def print_report(results: list[QueryResult], top_k: int) -> None:
         print(f"   top docs: {top_docs}")
 
 
+# A missing key is a skipped stage. JSON object order carries no information.
+_STAGES = (
+    "retrieved",
+    "merged",
+    "after_rerank_top_n",
+    "after_rerank",
+    "after_top_k",
+    "after_token_truncation",
+    "final_context",
+)
+
+
+def _valid_id(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _index_questions(batch: dict, field: str) -> dict[str, dict]:
+    rows = batch.get(field)
+    if not isinstance(rows, list):
+        raise ValueError(f"expected a {field} list")
+    questions = {}
+    for index, row in enumerate(rows, 1):
+        if not isinstance(row, dict) or not _valid_id(row.get("question_id")):
+            raise ValueError(f"{field} entry {index} needs a question_id")
+        if row.get("snapshot_id", batch["snapshot_id"]) != batch["snapshot_id"]:
+            raise ValueError("snapshot_id mismatch")
+        key = row["question_id"]
+        if key in questions:
+            raise ValueError(f"{field} entry {index} has a duplicate question_id")
+        questions[key] = row
+    return questions
+
+
+def _read_trace(response: dict) -> tuple[str, dict[str, set[str]]]:
+    """Read an opted-in /query/data response without treating missing data as a miss."""
+    metadata = response.get("metadata")
+    if not isinstance(metadata, dict):
+        return "missing_trace", {}
+    # A query that stops before search (no keywords) also has no trace.
+    if "retrieval_diagnostics" not in metadata:
+        return "missing_trace", {}
+
+    diag = metadata["retrieval_diagnostics"]
+    if not isinstance(diag, dict) or not isinstance(diag.get("stages"), dict):
+        return "invalid_trace", {}
+    stages = diag["stages"]
+    if stages.keys() - _STAGES[1:]:
+        return "invalid_trace", {}
+    observed = {}
+    if "retrieved" in diag:
+        hits = diag["retrieved"]
+        if not isinstance(hits, list) or not all(
+            isinstance(hit, dict) and _valid_id(hit.get("chunk_id")) for hit in hits
+        ):
+            return "invalid_trace", {}
+        observed["retrieved"] = {hit["chunk_id"] for hit in hits}
+        if not stages and not hits:
+            return "no_hits", observed
+
+    previous = observed.get("retrieved")
+    for stage in _STAGES[1:]:
+        if stage not in stages:
+            continue
+        ids = stages[stage]
+        if not isinstance(ids, list) or not all(map(_valid_id, ids)):
+            return "invalid_trace", {}
+        current = set(ids)
+        if previous is not None and not current <= previous:
+            return "invalid_trace", {}
+        # Without a reranker the score-filter snapshot is a pass-through.
+        if (
+            stage == "after_rerank"
+            and "after_rerank_top_n" not in stages
+            and previous is not None
+            and current != previous
+        ):
+            return "invalid_trace", {}
+        observed[stage] = current
+        previous = current
+
+    if not observed:
+        return "missing_trace", {}
+    if stages.get("final_context") == [] and all(
+        ids for name, ids in stages.items() if name != "final_context"
+    ):
+        return "budget_exhausted", observed
+    return "traced", observed
+
+
+def _attribute_losses(
+    question_id: str,
+    labels: list[str],
+    observed: dict[str, set[str]],
+    stages: dict[str, dict],
+) -> dict[str, str]:
+    """Count first losses among known entrants and return outcomes by chunk ID."""
+    evidence = dict.fromkeys(labels, "unknown")
+    remaining = set(evidence)
+    # A partial capture shows later losses but cannot establish who
+    # entered its first stage. A prompt-only budget failure can likewise
+    # precede graph selection, so unseen labels remain unknown.
+    prompt_only = (
+        observed.keys() == {"retrieved", "final_context"}
+        and not observed["final_context"]
+    )
+    for index, (name, ids) in enumerate(observed.items()):
+        stats = stages[name]
+        stats["observed_questions"] += 1
+        if index == 0 and (name != "retrieved" or prompt_only):
+            remaining &= ids
+            continue
+        stats["entered"] += len(remaining)
+        lost = remaining - ids
+        if lost:
+            stats["lost"] += len(lost)
+            stats["lost_question_ids"].append(question_id)
+            outcome = "not_retrieved" if name == "retrieved" else name
+            evidence.update(dict.fromkeys(lost, outcome))
+        remaining &= ids
+    if "final_context" in observed:
+        evidence.update(dict.fromkeys(remaining, "retained"))
+
+    return evidence
+
+
+def diagnose_evidence(dataset: dict, traces: dict) -> dict[str, Any]:
+    """Match labeled chunks against a single saved run from the same index.
+
+    Count each (question, chunk) once. Only final_context confirms retention.
+    Coverage counts questions with a known outcome for every labeled chunk.
+    """
+    for batch in (dataset, traces):
+        if not isinstance(batch, dict) or not _valid_id(batch.get("snapshot_id")):
+            raise ValueError("expected a snapshot_id in each file")
+    if dataset["snapshot_id"] != traces["snapshot_id"]:
+        raise ValueError("snapshot_id mismatch")
+    cases = _index_questions(dataset, "test_cases")
+    responses = _index_questions(traces, "responses")
+    if responses.keys() - cases.keys():
+        raise ValueError("response question_id absent from dataset")
+
+    results = {}
+    totals = Counter()
+    stages = {
+        name: dict(entered=0, lost=0, observed_questions=0, lost_question_ids=[])
+        for name in _STAGES
+    }
+    labeled = covered = 0
+    for key, case in cases.items():
+        labels = case.get("expected_chunk_ids", [])
+        if not isinstance(labels, list) or not all(map(_valid_id, labels)):
+            raise ValueError(
+                f"{key}: expected_chunk_ids must be a list of non-blank strings"
+            )
+        status, observed = _read_trace(responses.get(key, {}))
+        if not labels:
+            status = (
+                "empty_labels" if "expected_chunk_ids" in case else "missing_labels"
+            )
+        elif key not in responses:
+            status = "missing_response"
+        evidence = _attribute_losses(key, labels, observed, stages) if labels else {}
+        results[key] = {
+            "status": status,
+            "observed_stages": list(observed),
+            "evidence": evidence,
+        }
+        if evidence:
+            labeled += 1
+            totals.update(evidence.values())
+            covered += "unknown" not in evidence.values()
+
+    for stats in stages.values():
+        stats["loss_rate"] = (
+            stats["lost"] / stats["entered"] if stats["entered"] else None
+        )
+        stats["coverage"] = stats["observed_questions"] / labeled if labeled else None
+    return {
+        "snapshot_id": dataset["snapshot_id"],
+        "questions": len(cases),
+        "labeled_questions": labeled,
+        "coverage": covered / len(cases) if cases else None,
+        "evidence": {
+            "total": totals.total(),
+            "retained": totals["retained"],
+            "lost": sum(stage["lost"] for stage in stages.values()),
+            "unknown": totals["unknown"],
+        },
+        "stages": stages,
+        "results": results,
+    }
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run an offline retrieval check for LightRAG evaluation samples."
+        description="Check sample retrieval or analyze saved LightRAG retrieval diagnostics."
     )
-    parser.add_argument("--dataset", default=str(DEFAULT_DATASET))
-    parser.add_argument("--docs-dir", default=str(DEFAULT_DOCS_DIR))
-    parser.add_argument("--oracle", default=str(DEFAULT_ORACLE))
-    parser.add_argument("--top-k", type=int, default=2)
+    parser.add_argument(
+        "--dataset", help="Sample questions or labeled cases for --diagnostics."
+    )
+    parser.add_argument(
+        "--diagnostics",
+        metavar="FILE",
+        help="Report where labeled chunks from --dataset were lost in saved /query/data responses.",
+    )
+    parser.add_argument("--docs-dir")
+    parser.add_argument("--oracle")
+    parser.add_argument("--top-k", type=int)
     parser.add_argument(
         "--strict",
         action="store_true",
         help="Exit non-zero unless every sample query has full recall@k.",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.diagnostics is not None:
+        if not args.dataset:
+            parser.error("--diagnostics requires --dataset")
+        if args.strict or any(
+            item is not None for item in (args.docs_dir, args.oracle, args.top_k)
+        ):
+            parser.error("--diagnostics cannot be combined with sample ranking options")
+    else:
+        if args.dataset is None:
+            args.dataset = str(DEFAULT_DATASET)
+        if args.docs_dir is None:
+            args.docs_dir = str(DEFAULT_DOCS_DIR)
+        if args.oracle is None:
+            args.oracle = str(DEFAULT_ORACLE)
+    args.top_k = 2 if args.top_k is None else args.top_k
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -346,6 +562,15 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
+        if args.diagnostics is not None:
+            report = diagnose_evidence(
+                json.loads(Path(args.dataset).expanduser().read_text(encoding="utf-8")),
+                json.loads(
+                    Path(args.diagnostics).expanduser().read_text(encoding="utf-8")
+                ),
+            )
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+            return 0
         cases = load_cases(Path(args.dataset).expanduser())
         oracle = load_oracle(Path(args.oracle).expanduser())
         documents = load_documents(Path(args.docs_dir).expanduser())
