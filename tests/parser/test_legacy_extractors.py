@@ -1074,40 +1074,35 @@ def _make_encrypted_pdf_bytes(
 
 
 @pytest.mark.offline
-@pytest.mark.parametrize("algorithm", ["AES-128", "AES-256"])
-def test_extract_text_pdf_decrypts_aes_encrypted_pdf(algorithm):
+@pytest.mark.parametrize(
+    ("algorithm", "user_password", "owner_password", "supplied", "in_subprocess"),
+    [
+        pytest.param("AES-128", "secret", None, "secret", True, id="AES-128"),
+        pytest.param("AES-256", "secret", None, "secret", True, id="AES-256"),
+        # Permission-only PDF: the empty user password opens it, and a
+        # configured password that matches neither must not displace it. The
+        # password logic lives in pdf_worker.extract, so no child is needed.
+        pytest.param(
+            "AES-128", "", "owner", "unrelated", False, id="empty-user-password"
+        ),
+    ],
+)
+def test_extract_text_pdf_decrypts_aes_encrypted_pdf(
+    algorithm, user_password, owner_password, supplied, in_subprocess, monkeypatch
+):
     # pypdf decrypts AES only through an installed crypto backend
     # (``cryptography``, else ``pycryptodome``); its pure-Python fallback raises
     # DependencyError. LightRAG ships ``cryptography`` for this, so this pins
     # that dropping it breaks encrypted-PDF uploads loudly here, not in prod.
-    file_bytes = _make_encrypted_pdf_bytes(
-        "Encrypted hello", password="secret", algorithm=algorithm
-    )
-
-    assert "Encrypted hello" in extract_text(file_bytes, "pdf", pdf_password="secret")
-
-
-@pytest.mark.offline
-def test_extract_text_pdf_reads_permission_only_encrypted_pdf_with_password_set():
-    """A configured password must not displace the empty user password.
-
-    ``test_extract_text_pdf_decrypts_aes_encrypted_pdf`` cannot take this case:
-    it always passes a password matching the PDF's user password, and
-    ``test_extract_text_pdf_rejects_wrong_password`` only asserts failures.
-    """
-    from pypdf import PdfReader
-
+    monkeypatch.setenv("PDF_EXTRACT_IN_SUBPROCESS", str(in_subprocess).lower())
     file_bytes = _make_encrypted_pdf_bytes(
         "Encrypted hello",
-        password="",
-        owner_password="owner",
-        algorithm="AES-128",
+        password=user_password,
+        owner_password=owner_password,
+        algorithm=algorithm,
     )
-    assert PdfReader(BytesIO(file_bytes)).decrypt("") != 0
 
-    assert "Encrypted hello" in extract_text(
-        file_bytes, "pdf", pdf_password="unrelated"
-    )
+    assert "Encrypted hello" in extract_text(file_bytes, "pdf", pdf_password=supplied)
 
 
 @pytest.mark.offline
