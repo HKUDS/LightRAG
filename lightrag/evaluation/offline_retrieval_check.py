@@ -134,7 +134,7 @@ _TOKEN_PATTERN = re.compile(
 )
 
 
-def tokenize(text: str) -> list[str]:
+def tokenize(text: str, *, index_characters: bool = False) -> list[str]:
     """Split text into ranking terms.
 
     Text is NFKC-normalized first, so full-width ASCII ("\uff32\uff21\uff27") matches its
@@ -145,6 +145,11 @@ def tokenize(text: str) -> list[str]:
     ideograph is often a whole word. Other scripts written without spaces
     (Thai, Lao, Khmer, Myanmar) are not segmented: a run between spaces is one
     term.
+
+    With ``index_characters`` (used for documents, not queries), each
+    character of a longer CJK run is kept as well, so a one-character query
+    such as "\u94dc" still matches "\u94dc\u4ef7\u4e0a\u6da8". Queries
+    keep bigrams only, so a multi-character query is scored as before.
     """
     tokens: list[str] = []
     normalized = unicodedata.normalize("NFKC", text).lower()
@@ -157,6 +162,8 @@ def tokenize(text: str) -> list[str]:
             tokens.append(run)
         else:
             tokens.extend(run[i : i + 2] for i in range(len(run) - 1))
+            if index_characters:
+                tokens.extend(run)
     return tokens
 
 
@@ -223,7 +230,9 @@ def load_documents(docs_dir: Path) -> list[Document]:
         documents.append(
             Document(
                 name=path.name,
-                tokens=Counter(tokenize(path.read_text(encoding="utf-8"))),
+                tokens=Counter(
+                    tokenize(path.read_text(encoding="utf-8"), index_characters=True)
+                ),
             )
         )
     if not documents:
