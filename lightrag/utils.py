@@ -7784,12 +7784,14 @@ def repair_vlm_json_escape_damage_nested(obj: Any, *, context: str = "") -> Any:
 
 # Opening fence only: CommonMark backtick or tilde fence (3+), optional json
 # tag, or another info string (```jsonc, ~~~text) when the line ends after it.
+# Spaces between the fence and the info string are skipped, as in CommonMark,
+# so ``` json strips like ```json.
 # The info string stops at a JSON opener or quote, so a value glued to the tag
 # (```jsonc{"a":1}) stays in the body for tolerant_load_json_dict to recover.
 # Possessive quantifiers keep the match linear; the closing fence is found
 # with rstrip in strip_markdown_code_fence, never by a backtracking body group.
 _CODE_FENCE_OPEN_PATTERN = re.compile(
-    r"\s*+(?P<fence>`{3,}+|~{3,}+)"
+    r"\s*+(?P<fence>`{3,}+|~{3,}+)[ \t]*+"
     r'(?:[jJ][sS][oO][nN](?![A-Za-z0-9_])|[A-Za-z][^\s`~{\["]*+(?=[ \t]*+\r?\n))?'
     r"[ \t]*+(?:\r?\n)?"
 )
