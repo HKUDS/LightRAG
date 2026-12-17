@@ -84,6 +84,74 @@ entries are reported with their one-based position. The dataset JSON object
 contains a `test_cases` array of objects. A malformed oracle or dataset exits with
 code `2` before the check prints retrieval scores.
 
+**Where did labeled passages drop out?**
+
+For a frozen index, compare reviewed chunk IDs with saved
+[`/query/data` diagnostics](../../docs/LightRAG-API-Server.md#retrieval-stage-diagnostics).
+This mode reads two JSON files and prints an ID-only report. It never runs the
+sample ranker, queries LightRAG or calls a model.
+
+Save the labels as `labels.json`. Use the same labels for each parameter run.
+
+```json
+{"snapshot_id":"v1","test_cases":[{"question_id":"q7","expected_chunk_ids":["a","b","c"]}]}
+```
+
+Save one run as `responses.json`. Add the matching `question_id` to each
+response. Keep the original `metadata` even on failure. You can omit `data`
+and `message`. This example keeps only the fields the report uses.
+
+```json
+{"snapshot_id":"v1","responses":[
+  {"question_id":"q7","metadata":{"retrieval_diagnostics":{
+    "retrieved":[{"chunk_id":"a"},{"chunk_id":"b"},{"chunk_id":"c"}],
+    "stages":{"merged":["a","b","c"],"after_rerank_top_n":["c","b"],
+              "after_rerank":["c"],"after_top_k":["c"],
+              "after_token_truncation":["c"],"final_context":["c"]}
+  }}}
+]}
+```
+
+```bash
+python lightrag/evaluation/offline_retrieval_check.py --dataset labels.json --diagnostics responses.json
+```
+
+Here `a` misses reranker top-n (1 lost out of 3), `b` misses the score cutoff
+(1 out of 2) and `c` reaches the final context. Lowering the score cutoff
+could help `b` but cannot recover `a`. Only `final_context` confirms retention.
+
+- Supply a non-blank `snapshot_id` for the exact index used in each file.
+  The tool rejects mismatches, repeated question IDs and responses for
+  unknown questions. IDs are exact strings. Recheck labels after reindexing.
+- To label without copying IDs, review passages in a frozen text-chunk export.
+  For example, given a JSON KV export loaded as `chunks`, select one reviewed
+  passage by its file and chunk index. Unpacking requires exactly one match.
+
+  ```python
+  (key,) = [key for key, row in chunks.items()
+            if row["file_path"] == "manual.md" and row["chunk_order_index"] == 2]
+  case = {"question_id": "q7", "expected_chunk_ids": [key]}
+  ```
+
+- Each question/chunk pair counts once. Missing and empty labels are reported
+  separately. Document-level `expected_sources` never supplies chunk labels.
+  Overall `coverage` is the fraction of all questions with nonempty labels and
+  every outcome known. Stage coverage uses labeled questions as the denominator.
+  `loss_rate` divides first losses by known entrants. Zero denominators give
+  `null`. Use `lost_question_ids` to inspect the corresponding `results`.
+- Keep all stage keys from the response. An absent stage was skipped. An empty
+  list means it ran. Without reranking, `after_rerank` records a pass-through.
+  If a capture starts after retrieval, only later losses can be attributed.
+  `not_retrieved` means absent from the recorded candidates. Vector search
+  itself is limited by `chunk_top_k`.
+- For current servers, copy `include_retrieval_diagnostics: true` from the
+  original request onto the response row to distinguish a `no_results` failure
+  before search from a missing trace. Only do this for intact captures.
+  An empty final context after an earlier empty stage preserves the earlier
+  loss. A prompt that exhausts the budget before graph selection leaves
+  unseen labels unknown. Missing responses, invalid traces and unconfirmed
+  survivors also give `unknown`.
+
 **Basic usage (uses defaults):**
 ```bash
 cd /path/to/LightRAG
