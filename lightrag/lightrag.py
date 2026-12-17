@@ -6091,6 +6091,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 # chunk hash. This second pass must run before the chunk upserts
                 # below so an invalid mapped relation leaves every storage clean.
                 for index, relationship_data in enumerate(normalized_relationships):
+                    for key in ("description", "keywords"):
+                        if key not in relationship_data:
+                            raise ValueError(
+                                f"Custom KG relationships[{index}].{key} is required"
+                            )
                     source_alias = relationship_data["source_id"]
                     source_id = (
                         chunk_to_source_map.get(source_alias, "UNKNOWN")
