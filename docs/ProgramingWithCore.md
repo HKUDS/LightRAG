@@ -1547,73 +1547,75 @@ For a practical demonstration of managing multiple isolated knowledge bases, see
 
 ## Insert
 
+Use any of these examples in place of `await rag.ainsert("Your text")` in
+[A Simple Program](#a-simple-program). They reuse the initialized `rag` inside
+`async def main()`. The synchronous `rag.insert(...)` wrapper is for scripts
+without a running event loop on the calling thread.
+
 * Basic Insert
 
 ```python
-rag.insert("Text")
+await rag.ainsert("Text")
 ```
 
 * Batch Insert
 
 ```python
-# Basic Batch Insert
-rag.insert(["TEXT1", "TEXT2", ...])
-
-# Batch Insert with custom batch size
-rag = LightRAG(
-    ...
-    working_dir=WORKING_DIR,
-    max_parallel_insert=4
-)
-rag.insert(["TEXT1", "TEXT2", "TEXT3", ...])  # Processed in batches of 4
+await rag.ainsert(["First document", "Second document", "Third document"])
 ```
 
-The `max_parallel_insert` parameter determines the number of documents processed concurrently. Default is **3**. Recommended to keep **below 10**, as the bottleneck typically lies with the LLM.
+Pass `max_parallel_insert=4` to the `LightRAG` constructor to process up to
+four documents concurrently. The input list can be longer. The default is
+**3** unless you set `MAX_PARALLEL_INSERT`. Keep the limit below 10 when the
+LLM is the bottleneck.
 
 * Insert with ID
 
-The number of documents and IDs must be the same.
+Supply one unique ID per document, in the same order as the input texts.
 
 ```python
-# Single text with ID
-rag.insert("TEXT1", ids=["ID_FOR_TEXT1"])
-
-# Multiple texts with IDs
-rag.insert(["TEXT1", "TEXT2", ...], ids=["ID_FOR_TEXT1", "ID_FOR_TEXT2"])
+await rag.ainsert("Project overview", ids=["overview"])
+await rag.ainsert(["April report", "May report"], ids=["report-04", "report-05"])
 ```
 
 * Insert using Pipeline
 
-`apipeline_enqueue_documents` and `apipeline_process_enqueue_documents` allow incremental insertion of documents in the background while the main thread continues executing.
+`ainsert` enqueues the documents and requests processing in one call. To
+enqueue several groups before starting an idle pipeline, split those steps.
+If the pipeline is already running, it can pick up new documents as soon as
+you enqueue them. Use the tracking ID to check the status of a group.
 
 ```python
-rag = LightRAG(..)
-await rag.apipeline_enqueue_documents(["TEXT1", "TEXT2"])
-# Your routine in loop
+track_id = await rag.apipeline_enqueue_documents(["Chapter one", "Chapter two"])
+await rag.apipeline_enqueue_documents(["Appendix"])
 await rag.apipeline_process_enqueue_documents()
+chapters = await rag.aget_docs_by_track_id(track_id)
 ```
 
 * Insert Multi-file Type Support
 
-The `textract` library supports reading TXT, DOCX, PPTX, CSV, and PDF:
+To insert text from a file, extract it first. This example requires the
+optional `textract` library and a local `TEXT.pdf` file.
 
 ```python
 import textract
 
 file_path = 'TEXT.pdf'
-text_content = textract.process(file_path)
-rag.insert(text_content.decode('utf-8'))
+text_content = await asyncio.to_thread(textract.process, file_path)
+await rag.ainsert(text_content.decode('utf-8'))
 ```
 
 * Citation Functionality
 
-By providing file paths, the system ensures sources can be traced back to their original documents:
+Pass one file path per document, in input order, to identify the sources in
+citations. LightRAG stores the filenames (`doc1.txt` and `doc2.txt` here).
+You still need to supply the text of each document.
 
 ```python
 documents = ["Document content 1", "Document content 2"]
 file_paths = ["path/to/doc1.txt", "path/to/doc2.txt"]
 
-rag.insert(documents, file_paths=file_paths)
+await rag.ainsert(documents, file_paths=file_paths)
 ```
 
 
