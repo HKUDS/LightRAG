@@ -974,9 +974,9 @@ def test_compound_shadow_reports_list_level_and_plain_shadow() -> None:
     ("steps", "overrides", "expected", "last_list"),
     [
         pytest.param(
-            [("100", 0), ("100", 0), ("200", 0)],
+            [("100", 0), ("100", 0), ("200", 0), ("200", 0)],
             {"200": {0: 1}},
-            ["1", "2", "1"],
+            ["1", "2", "1", "2"],
             ("200", 0),
             id="restart-level-0",
         ),
@@ -986,20 +986,6 @@ def test_compound_shadow_reports_list_level_and_plain_shadow() -> None:
             ["1", "1.1", "1.2", "1.5"],
             ("100", 1),
             id="per-level-override-keeps-parent",
-        ),
-        pytest.param(
-            [("100", 0), ("100", 1), ("200", 0), ("200", 1)],
-            {"200": {1: 5}},
-            ["1", "1.1", "2", "2.5"],
-            None,
-            id="per-level-override-after-parent-bump",
-        ),
-        pytest.param(
-            [("100", 0), ("200", 0), ("200", 0)],
-            {"200": {0: 1}},
-            ["1", "1", "2"],
-            None,
-            id="subsequent-same-numid-increments",
         ),
         pytest.param(
             [("100", 0), ("200", 0), ("100", 0), ("200", 0)],

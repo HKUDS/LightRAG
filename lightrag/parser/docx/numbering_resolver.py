@@ -751,7 +751,11 @@ class NumberingResolver:
             # Smart numbering merge: (Word's rendering behavior)
             # When consecutive paragraphs have different numId but same abstractNumId,
             # Word continues the numbering sequence rather than restarting.
-            # This happens regardless of whether the numId is new or style matches.
+            # This happens regardless of whether the numId is new or style matches,
+            # with one exception: a numId's w:startOverride (Word's "Restart
+            # numbering" writes a new numId carrying one) restarts its levels on
+            # the numId's first use, as ECMA-376 defines it. Re-entering a numId
+            # later and the deeper-level cases are not yet checked in Word.
 
             first_use = num_id not in self.counters
             if (
