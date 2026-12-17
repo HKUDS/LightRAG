@@ -6,6 +6,7 @@ behaviors a healthy NetworkX graph cannot produce on demand.
 """
 
 import csv
+import io
 import json
 
 import networkx as nx
@@ -247,7 +248,7 @@ async def test_a_second_export_into_the_same_directory_is_refused(tmp_path):
 
 async def test_concurrent_changes_are_reported(tmp_path, monkeypatch, capsys):
     fake = FakeGraph(
-        ["a", "b", "gone", "a"],  # "a" listed twice; "gone" deleted mid-export
+        ["a", "b", "消失", "a"],  # "a" listed twice; "消失" deleted mid-export
         {"a": {"entity_id": "a"}, "b": {"entity_id": "b"}},
         [
             {"source": "a", "target": "b", "weight": 1.0},
@@ -262,9 +263,12 @@ async def test_concurrent_changes_are_reported(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(eg, "_build_graph_storage", _build)
 
     # Through the CLI: the summary must stay parseable JSON on stdout, with
-    # the inconsistency warning on stderr only.
+    # the inconsistency warning on stderr only, even on a cp1252 pipe that
+    # cannot encode the vanished node's name.
     # batch_size 2 drives several label and node batches; FakeGraph's
     # get_nodes_batch fails while the label cursor is open (a pool of one).
+    stdout = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", write_through=True)
+    monkeypatch.setattr("sys.stdout", stdout)
     code = await eg._async_main(
         _args(output=str(tmp_path / "out"), graph_storage="FakeGraph", batch_size=2)
     )
@@ -273,7 +277,7 @@ async def test_concurrent_changes_are_reported(tmp_path, monkeypatch, capsys):
     assert code == 0
     assert fake.reads_with_cursor_open == 0
     assert "graph changed during the export" in captured.err
-    assert json.loads(captured.out) | {"files": []} == {
+    assert json.loads(stdout.buffer.getvalue()) | {"files": []} == {
         "graph_storage": "FakeGraph",
         "workspace": "fake",
         "format": "jsonl",
@@ -284,7 +288,7 @@ async def test_concurrent_changes_are_reported(tmp_path, monkeypatch, capsys):
         "duplicate_labels_skipped": 1,
         "duplicate_edge_pairs_kept": 1,
         "vanished_nodes": 1,
-        "vanished_node_examples": ["gone"],
+        "vanished_node_examples": ["消失"],
         "dangling_edges": 1,
         "dangling_edge_examples": [["a", "new"]],
     }
