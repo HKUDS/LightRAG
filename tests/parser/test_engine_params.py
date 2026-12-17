@@ -180,9 +180,7 @@ def test_normalize_engine_params_rejects_duplicate_alias_and_canonical():
 
 def test_normalize_engine_params_combines_duplicate_list_alias(monkeypatch):
     monkeypatch.setenv("MINERU_API_MODE", "official")
-    norm, errors = normalize_engine_params(
-        "mineru", {"pr": "1-3", "page_range": "5"}
-    )
+    norm, errors = normalize_engine_params("mineru", {"pr": "1-3", "page_range": "5"})
     assert errors == [] and norm == {"page_range": "1-3,5"}
 
 

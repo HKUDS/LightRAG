@@ -678,9 +678,7 @@ def normalize_engine_params(
             )
             continue
         if spec.canonical in seen:
-            errors.append(
-                f"engine parameter {spec.canonical!r} may not be repeated"
-            )
+            errors.append(f"engine parameter {spec.canonical!r} may not be repeated")
             continue
         seen.add(spec.canonical)
         if value is None or (
