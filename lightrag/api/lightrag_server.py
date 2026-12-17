@@ -52,6 +52,7 @@ from lightrag.utils import get_env_value
 from lightrag import LightRAG, ROLES, RoleLLMConfig, __version__ as core_version
 from lightrag.api import __api_version__
 from lightrag.utils import EmbeddingFunc
+from lightrag.provider_rate_limit import per_worker_limit
 from lightrag.constants import (
     DEFAULT_LOG_MAX_BYTES,
     DEFAULT_LOG_BACKUP_COUNT,
@@ -2713,6 +2714,15 @@ def create_app(args):
             rerank_model_func=rerank_model_func,
             rerank_model_max_async=args.rerank_max_async,
             default_rerank_timeout=args.rerank_timeout,
+            llm_requests_per_minute=per_worker_limit(args.llm_rpm, args.workers),
+            llm_tokens_per_minute=per_worker_limit(args.llm_tpm, args.workers),
+            embedding_requests_per_minute=per_worker_limit(
+                args.embedding_rpm, args.workers
+            ),
+            embedding_tokens_per_minute=per_worker_limit(
+                args.embedding_tpm, args.workers
+            ),
+            rerank_requests_per_minute=per_worker_limit(args.rerank_rpm, args.workers),
             max_parallel_insert=args.max_parallel_insert,
             pipeline_scheduling_page_size=args.pipeline_scheduling_page_size,
             pipeline_require_strict_storage_reads=args.pipeline_require_strict_storage_reads,
@@ -3256,6 +3266,9 @@ def create_app(args):
                     ),
                     "embedding_queue_status": await rag.get_embedding_queue_status(),
                     "rerank_queue_status": await rag.get_rerank_queue_status(),
+                    # This worker's share of LLM_RPM / LLM_TPM / EMBEDDING_RPM /
+                    # EMBEDDING_TPM / RERANK_RPM and how long calls waited.
+                    "rate_limit_status": rag.get_rate_limit_status(),
                 }
             )
             return status_data

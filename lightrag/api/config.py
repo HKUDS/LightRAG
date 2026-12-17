@@ -1016,6 +1016,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args.rerank_max_async = get_env_value("MAX_ASYNC_RERANK", args.max_async, int)
     args.rerank_timeout = get_env_value("RERANK_TIMEOUT", DEFAULT_RERANK_TIMEOUT, int)
 
+    # Client-side provider rate limits, server-wide totals per minute (unset or
+    # 0 = no limit). Each worker process gets an equal share; see
+    # docs/ProviderRateLimits.md.
+    for env_key, attr in (
+        ("LLM_RPM", "llm_rpm"),
+        ("LLM_TPM", "llm_tpm"),
+        ("EMBEDDING_RPM", "embedding_rpm"),
+        ("EMBEDDING_TPM", "embedding_tpm"),
+        ("RERANK_RPM", "rerank_rpm"),
+    ):
+        value = get_env_value(env_key, None, int, special_none=True)
+        if value is not None and value < 0:
+            raise SystemExit(
+                f"{env_key} must be a non-negative integer (0 = no limit), got {value}."
+            )
+        setattr(args, attr, value or None)
+
     # Query configuration
     args.top_k = get_env_value("TOP_K", DEFAULT_TOP_K, int)
     args.chunk_top_k = get_env_value("CHUNK_TOP_K", DEFAULT_CHUNK_TOP_K, int)

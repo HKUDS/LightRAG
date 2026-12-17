@@ -1661,6 +1661,7 @@ def priority_limit_async_func_call(
     cleanup_timeout: float = 2.0,
     queue_name: str = "limit_async",
     concurrency_group: str | None = None,
+    rate_limiter: Callable[[tuple, dict], Awaitable[Any]] | None = None,
 ):
     """
     Enhanced priority-limited asynchronous function call decorator with robust timeout handling
@@ -1697,6 +1698,12 @@ def priority_limit_async_func_call(
             cheap local-dict write (no IPC, no slot acquisition). Only
             concurrency_group=None is fully self-contained: shared storage is
             never touched at all (no slot gate AND no stats publishing).
+        rate_limiter: Optional ``async (args, kwargs)`` gate awaited by the
+            worker right before each call starts, e.g. a
+            ``lightrag.provider_rate_limit.CallRateGate``. Its wait holds the
+            worker's slot but is excluded from ``max_execution_timeout`` and
+            from the stuck-task health check; a call whose caller gave up
+            during the wait never starts, and a gate error fails the call.
 
     Returns:
         Decorator function
@@ -2033,6 +2040,29 @@ def priority_limit_async_func_call(
             if publish_stats:
                 await _publish_stats(force=True)
 
+        async def _await_rate_limiter(
+            task_state: TaskState, args: tuple, kwargs: dict, ctx: contextvars.Context
+        ) -> None:
+            # The health check skips a task without an execution start time,
+            # so the pacing wait is never mistaken for a stuck call; the
+            # execution timeout starts only after it.
+            task_state.execution_start_time = None
+            gate = ctx.run(asyncio.ensure_future, rate_limiter(args, kwargs))
+            try:
+                await asyncio.wait(
+                    {gate, task_state.future}, return_when=asyncio.FIRST_COMPLETED
+                )
+            finally:
+                # Also reached when the worker itself is cancelled.
+                if not gate.done():
+                    gate.cancel()
+                    await asyncio.wait({gate})
+            if task_state.future.done():
+                # The caller gave up (cancel or its own timeout) while waiting.
+                raise asyncio.CancelledError
+            gate.result()
+            task_state.execution_start_time = asyncio.get_running_loop().time()
+
         async def _execute_call(
             task_state: TaskState, args: tuple, kwargs: dict, ctx: contextvars.Context
         ):
@@ -2046,6 +2076,9 @@ def priority_limit_async_func_call(
             # own context is copied from ctx (works on
             # Python 3.10, unlike create_task's context=
             # kwarg which needs 3.11+).
+            if rate_limiter is not None:
+                await _await_rate_limiter(task_state, args, kwargs, ctx)
+
             exec_task = ctx.run(asyncio.ensure_future, func(*args, **kwargs))
 
             # A running call has three cancellation sources: the caller

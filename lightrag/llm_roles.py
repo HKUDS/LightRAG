@@ -19,6 +19,11 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import Any, Callable, Mapping
 
+from lightrag.provider_rate_limit import (
+    CallRateGate,
+    estimate_embedding_call_tokens,
+    estimate_llm_call_tokens,
+)
 from lightrag.utils import (
     get_env_value,
     logger,
@@ -385,7 +390,53 @@ class _RoleLLMMixin:
             llm_timeout=timeout,
             queue_name=spec.queue_name,
             concurrency_group=f"llm:{role_name}",
+            rate_limiter=self._llm_rate_gate(model_kwargs),
         )(call_with_role_timeout)
+
+    def _llm_rate_gate(self, model_kwargs: dict[str, Any]) -> CallRateGate | None:
+        """The shared LLM limiter's gate for one role queue, or None when off.
+
+        ``model_kwargs`` supplies the role's ``max_tokens`` default to the
+        token estimate; the tokenizer is read at call time.
+        """
+        limiter = getattr(self, "_llm_rate_limiter", None)
+        if limiter is None or not limiter.enabled:
+            return None
+        return CallRateGate(
+            limiter,
+            lambda args, kwargs: estimate_llm_call_tokens(
+                self.tokenizer.count, args, kwargs, model_kwargs
+            ),
+        )
+
+    def _embedding_rate_gate(self) -> CallRateGate | None:
+        limiter = getattr(self, "_embedding_rate_limiter", None)
+        if limiter is None or not limiter.enabled:
+            return None
+        return CallRateGate(
+            limiter,
+            lambda args, kwargs: estimate_embedding_call_tokens(
+                self.tokenizer.count, args, kwargs
+            ),
+        )
+
+    def _rerank_rate_gate(self) -> CallRateGate | None:
+        limiter = getattr(self, "_rerank_rate_limiter", None)
+        if limiter is None or not limiter.enabled:
+            return None
+        return CallRateGate(limiter)
+
+    def get_rate_limit_status(self) -> dict[str, Any]:
+        """Per-queue pacing counters; an entry is None when its limit is off."""
+        status: dict[str, Any] = {}
+        for key, attr in (
+            ("llm", "_llm_rate_limiter"),
+            ("embedding", "_embedding_rate_limiter"),
+            ("rerank", "_rerank_rate_limiter"),
+        ):
+            limiter = getattr(self, attr, None)
+            status[key] = limiter.stats() if limiter and limiter.enabled else None
+        return status
 
     def _rebuild_role_llm_funcs(self) -> None:
         """Wrap each role's raw_func with its own priority queue.
