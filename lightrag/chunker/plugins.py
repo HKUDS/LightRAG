@@ -32,9 +32,10 @@ def _discover() -> list[str]:
     global _loaded
     if _loaded:
         return []
+    eps = sorted(entry_points(group=ENTRY_POINT_GROUP), key=_origin)
     _loaded = True
     loaded = []
-    for ep in sorted(entry_points(group=ENTRY_POINT_GROUP), key=_origin):
+    for ep in eps:
         origin = _origin(ep)
         try:
             with _plugin_registration(origin):
