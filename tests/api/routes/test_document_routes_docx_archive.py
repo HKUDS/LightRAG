@@ -4,6 +4,7 @@ import io
 import sys
 import threading
 import unicodedata
+from datetime import datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -2146,7 +2147,7 @@ async def test_clear_endpoint_releases_destructive_busy_on_cancellation_during_s
 
     class _CancelNow:
         @staticmethod
-        def now():
+        def now(tz=None):
             # Cancellation delivered while writing job status, inside the
             # status-init lock (which the fix moved inside the endpoint's try).
             raise asyncio.CancelledError()
@@ -2386,6 +2387,11 @@ async def test_delete_release_drives_processing_on_mailbox_work(tmp_path):
         rag, doc_manager, ["doc-1"], token=destructive_token
     )
     assert drives["n"] == 1  # mailbox work → exactly one drive
+    # job_start is timezone-aware like every other job's: a naive local
+    # time is read by clients as their own local time.
+    assert datetime.fromisoformat(pipeline_status["job_start"]).utcoffset() == (
+        timedelta(0)
+    )
     assert pipeline_status.get("busy") is False
     assert pipeline_status.get("destructive_busy") is False
 
