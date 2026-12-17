@@ -970,6 +970,71 @@ def test_compound_shadow_reports_list_level_and_plain_shadow() -> None:
     ] == [("", ("100", 0)), ("", ("100", 1))]
 
 
+@pytest.mark.parametrize(
+    ("steps", "overrides", "expected", "last_list"),
+    [
+        pytest.param(
+            [("100", 0), ("100", 0), ("200", 0)],
+            {"200": {0: 1}},
+            ["1", "2", "1"],
+            ("200", 0),
+            id="restart-level-0",
+        ),
+        pytest.param(
+            [("100", 0), ("100", 1), ("100", 1), ("200", 1)],
+            {"200": {1: 5}},
+            ["1", "1.1", "1.2", "1.5"],
+            ("100", 1),
+            id="per-level-override-keeps-parent",
+        ),
+        pytest.param(
+            [("100", 0), ("100", 1), ("200", 0), ("200", 1)],
+            {"200": {1: 5}},
+            ["1", "1.1", "2", "2.5"],
+            None,
+            id="per-level-override-after-parent-bump",
+        ),
+        pytest.param(
+            [("100", 0), ("200", 0), ("200", 0)],
+            {"200": {0: 1}},
+            ["1", "1", "2"],
+            None,
+            id="subsequent-same-numid-increments",
+        ),
+        pytest.param(
+            [("100", 0), ("200", 0), ("100", 0), ("200", 0)],
+            {"200": {0: 1}},
+            ["1", "1", "2", "3"],
+            None,
+            id="reentry-does-not-reapply",
+        ),
+        pytest.param(
+            [("100", 0), ("100", 1), ("200", 1)],
+            {"200": {0: 5}},
+            ["1", "1.1", "5.1"],
+            None,
+            id="skipped-parent-override-clears-deeper-levels",
+        ),
+    ],
+)
+def test_start_override_applies_when_numid_switches_in_one_abstract(
+    steps, overrides, expected, last_list
+) -> None:
+    """A numId that first appears right after another numId of the same
+    abstractNum continues its counters, except at the levels its own
+    w:startOverride names (and below): those start from the override, and
+    re-entering the numId later does not apply it again."""
+    r = _bare_resolver(dict(_LEVELS))
+    r.num_to_abstract["200"] = "10"
+    r.start_overrides = overrides
+    labels = []
+    for num_id, ilvl in steps:
+        labels.append(r.get_label(_para(num_id=num_id, ilvl=ilvl)))
+    assert labels == expected
+    if last_list is not None:
+        assert r.last_list_level == last_list
+
+
 # The counting families all render 一/二/十/十一/… — [MS-DOCX] gives
 # japaneseCounting as 一,二,三 and chineseCounting / taiwaneseCounting as
 # 一 (1) / 十 (10). Chinese-locale Word writes 一二三 auto-numbering as

@@ -753,17 +753,30 @@ class NumberingResolver:
             # Word continues the numbering sequence rather than restarting.
             # This happens regardless of whether the numId is new or style matches.
 
+            first_use = num_id not in self.counters
             if (
                 self.last_numId is not None
                 and self.last_numId != num_id
                 and self.last_abstract_id == abstract_id
                 and self.last_numId in self.counters
             ):
-                # Merge: copy previous numId's counter to current numId
+                # Merge: copy previous numId's counter to current numId, then
+                # drop overridden levels (and deeper levels) on first use so the
+                # init paths below apply w:startOverride instead of continuing.
                 self.counters[num_id] = self.counters[self.last_numId].copy()
-                self.list_of_num[num_id] = self.list_of_num.get(
-                    self.last_numId, self.last_numId
-                )
+                overrides = self.start_overrides.get(num_id) if first_use else None
+                if overrides:
+                    for override_lvl in overrides:
+                        for k in [
+                            k for k in self.counters[num_id] if k >= override_lvl
+                        ]:
+                            del self.counters[num_id][k]
+                if overrides and 0 in overrides:
+                    self.list_of_num[num_id] = num_id
+                else:
+                    self.list_of_num[num_id] = self.list_of_num.get(
+                        self.last_numId, self.last_numId
+                    )
 
             # Initialize/update counter
             if num_id not in self.counters:
