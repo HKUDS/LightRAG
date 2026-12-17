@@ -177,6 +177,13 @@ def test_normalize_engine_params_accepts_page_range_list_or_string(monkeypatch):
     ("engine", "params", "kept", "needle"),
     [
         pytest.param(
+            "legacy",
+            {"page_range": "1"},
+            {},
+            "does not accept parameters",
+            id="unregistered-engine",
+        ),
+        pytest.param(
             "docling",
             {"force_ocr": "true", "ocr": "false"},
             {"force_ocr": True},
@@ -192,17 +199,10 @@ def test_normalize_engine_params_accepts_page_range_list_or_string(monkeypatch):
         ),
     ],
 )
-def test_normalize_engine_params_rejects_repeats_and_non_strings(
-    engine, params, kept, needle
-):
+def test_normalize_engine_params_rejects(engine, params, kept, needle):
     norm, errors = normalize_engine_params(engine, params)
     assert norm == kept
     assert len(errors) == 1 and needle in errors[0]
-
-
-def test_normalize_engine_params_rejects_unregistered_engine():
-    _norm, errors = normalize_engine_params("legacy", {"page_range": "1"})
-    assert errors and "does not accept parameters" in errors[0]
 
 
 def test_encode_decode_round_trip(monkeypatch):
