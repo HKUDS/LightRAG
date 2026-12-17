@@ -80,8 +80,8 @@ async def test_json_migration_includes_multimodal_analysis_caches():
 async def test_setup_storage_opens_the_servers_workspace(
     monkeypatch, tool_class, pg_workspace, expected_workspace
 ):
-    """``CleanupTool`` (lightrag-clean-llmqc) shares this helper with the
-    migration tool, so both are driven through the same storage selection."""
+    """``CleanupTool`` (lightrag-clean-llmqc) keeps its own copy of the
+    migration tool's workspace selection, so both copies are driven here."""
     opened = []
 
     async def _initialize_storage(_self, storage_name, workspace):
