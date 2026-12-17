@@ -818,12 +818,36 @@ def test_extract_text_docx_leaves_out_runs_that_are_not_the_paragraph_text():
         f'<mc:AlternateContent xmlns:mc="{mc}"><mc:Choice Requires="w14">'
         f"{_run('CHOICE')}</mc:Choice><mc:Fallback>{_run('FALLBACK')}</mc:Fallback>"
         "</mc:AlternateContent>"
+        # A nested complex field inside the IF's code: its cached PAGE result
+        # (1) is code, not paragraph text; Word shows only the outer result.
+        # The nested field sits under a generic inline container and an
+        # AlternateContent choice, so the hidden set must be threaded through
+        # both recursive walks; the trailing run stays after the outer result.
+        '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+        "<w:r><w:instrText> IF </w:instrText></w:r>"
+        '<w:ins w:id="5" w:author="a">'
+        f'<mc:AlternateContent xmlns:mc="{mc}"><mc:Choice Requires="w14">'
+        '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+        "<w:r><w:instrText> PAGE </w:instrText></w:r>"
+        '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+        f"{_run('1')}"
+        '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+        f"</mc:Choice><mc:Fallback>{_run('fallback')}</mc:Fallback>"
+        "</mc:AlternateContent>"
+        "</w:ins>"
+        '<w:r><w:instrText> = 1 "one" "many" </w:instrText></w:r>'
+        '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+        f"{_run('one')}"
+        '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+        f"{_run(' tail')}"
     )
 
     def build(document):
         _append_xml(document, f"<w:p {_W_DECL}>{content}</w:p>")
 
-    assert extract_text(_built_docx_bytes(build), "docx") == "NEW PLACE漢CHOICE"
+    assert extract_text(_built_docx_bytes(build), "docx") == (
+        "NEW PLACE漢CHOICEone tail"
+    )
 
 
 @pytest.mark.offline
