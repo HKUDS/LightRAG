@@ -469,9 +469,10 @@ class GraphmlWriter(_Writer):
                     extra = {**extra, "weight": value}
                     continue
                 value = repr(numeric)
-            parts.append(
-                f'<data key="{prefix}_{name}">{escape(self._text(self._cell(value)))}</data>'
-            )
+            # XML readers normalize literal CR and CRLF to LF. A character
+            # reference preserves the stored CR without changing literal text.
+            text = escape(self._text(self._cell(value)), {"\r": "&#13;"})
+            parts.append(f'<data key="{prefix}_{name}">{text}</data>')
         if extra:
             blob = self._json(extra)
             parts.append(
