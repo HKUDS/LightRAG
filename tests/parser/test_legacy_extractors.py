@@ -1032,7 +1032,9 @@ def test_extract_text_docx_leaves_out_controls_showing_their_placeholder():
     assert extract_text(_built_docx_bytes(build), "docx") == "Name: \nDate: 2024-05-01"
 
 
-def _make_encrypted_pdf_bytes(text: str, *, password: str, algorithm: str) -> bytes:
+def _make_encrypted_pdf_bytes(
+    text: str, *, password: str, algorithm: str, owner_password: str | None = None
+) -> bytes:
     """Build a one-page PDF showing ``text`` and encrypt it with pypdf."""
     from pypdf import PdfReader, PdfWriter
 
@@ -1063,7 +1065,9 @@ def _make_encrypted_pdf_bytes(text: str, *, password: str, algorithm: str) -> by
     )
 
     writer = PdfWriter(clone_from=PdfReader(BytesIO(out.getvalue())))
-    writer.encrypt(user_password=password, algorithm=algorithm)
+    writer.encrypt(
+        user_password=password, owner_password=owner_password, algorithm=algorithm
+    )
     encrypted = BytesIO()
     writer.write(encrypted)
     return encrypted.getvalue()
@@ -1081,6 +1085,29 @@ def test_extract_text_pdf_decrypts_aes_encrypted_pdf(algorithm):
     )
 
     assert "Encrypted hello" in extract_text(file_bytes, "pdf", pdf_password="secret")
+
+
+@pytest.mark.offline
+def test_extract_text_pdf_reads_permission_only_encrypted_pdf_with_password_set():
+    """A configured password must not displace the empty user password.
+
+    ``test_extract_text_pdf_decrypts_aes_encrypted_pdf`` cannot take this case:
+    it always passes a password matching the PDF's user password, and
+    ``test_extract_text_pdf_rejects_wrong_password`` only asserts failures.
+    """
+    from pypdf import PdfReader
+
+    file_bytes = _make_encrypted_pdf_bytes(
+        "Encrypted hello",
+        password="",
+        owner_password="owner",
+        algorithm="AES-128",
+    )
+    assert PdfReader(BytesIO(file_bytes)).decrypt("") != 0
+
+    assert "Encrypted hello" in extract_text(
+        file_bytes, "pdf", pdf_password="unrelated"
+    )
 
 
 @pytest.mark.offline

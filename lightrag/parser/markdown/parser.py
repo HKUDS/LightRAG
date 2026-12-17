@@ -1608,7 +1608,18 @@ class _MarkdownImageResolver:
         req = urllib.request.Request(src, headers={"User-Agent": "lightrag-native-md"})
         try:
             with opener.open(req, timeout=self._timeout) as resp:
-                content_type = (resp.headers.get_content_type() or "").lower()
+                # HTTPMessage.get_content_type() falls back to RFC 2045's
+                # "text/plain" default when Content-Type is omitted or blank;
+                # treat an absent/blank header as "" while still rejecting an
+                # explicit "Content-Type: text/plain" response.
+                raw_ct_get = getattr(resp.headers, "get", None)
+                if (
+                    raw_ct_get is not None
+                    and not (raw_ct_get("Content-Type") or "").strip()
+                ):
+                    content_type = ""
+                else:
+                    content_type = (resp.headers.get_content_type() or "").lower()
                 chunks: list[bytes] = []
                 total = 0
                 # Read at most cap + 1 so the over-limit check below still sees
