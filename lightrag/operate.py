@@ -28,6 +28,7 @@ from lightrag.utils import (
     EmbeddingFunc,
     TokenBudgetError,
     normalize_entity_name,
+    compose_unicode,
     remove_arabic_tatweel,
     remove_exposed_outer_quotes,
     remove_spaces_next_to_chinese,
@@ -287,8 +288,8 @@ def _finalize_extracted_identifier(
 
     ``identifier`` must come from ``normalize_entity_name(...,
     final_space_pass=False)``. The passes (the second space pass, the
-    interpunct rule, the Hangul quote rule, the second outer quote pass and,
-    last, the tatweel rule) run after the cap, never before it: each can make
+    interpunct rule, the Hangul quote rule, the second outer quote pass, the
+    tatweel rule and, last, NFC) run after the cap, never before it: each can make
     a name shorter (the interpunct rule in bytes), so cutting its output can
     give two spellings different keys where the cut of the previous rules gave
     them one, which breaks the merge-only rule of
@@ -299,12 +300,20 @@ def _finalize_extracted_identifier(
     capped = _truncate_entity_identifier(
         identifier, DEFAULT_ENTITY_NAME_MAX_LENGTH, chunk_key, identifier_role
     )
-    return remove_arabic_tatweel(
+    finalized = remove_arabic_tatweel(
         remove_exposed_outer_quotes(
             remove_quotes_next_to_hangul(
                 replace_araea_with_middle_dot(remove_spaces_next_to_chinese(capped))
             )
         )
+    )
+    # NFC can lengthen a few characters (U+0958 becomes two code points), so
+    # the composed key is cut again. Both steps take only the previous key.
+    return _truncate_entity_identifier(
+        compose_unicode(finalized),
+        DEFAULT_ENTITY_NAME_MAX_LENGTH,
+        chunk_key,
+        identifier_role,
     )
 
 
