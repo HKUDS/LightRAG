@@ -337,6 +337,15 @@ _FIELD_WALKER_ROWS = [
     ),
 ]
 
+
+def _ac_both_branches(run: str) -> str:
+    return (
+        '<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/'
+        'markup-compatibility/2006"><mc:Choice Requires="w14">'
+        f"{run}</mc:Choice><mc:Fallback>{run}</mc:Fallback></mc:AlternateContent>"
+    )
+
+
 _FIELD_MATCHING_ROWS = [
     # A field nested in the result part is part of what Word shows.
     pytest.param(
@@ -436,6 +445,21 @@ _FIELD_MATCHING_ROWS = [
         + "<w:r><w:t> tail</w:t></w:r>",
         "one tail",
         id="deleted-delimiter-in-field-code",
+    ),
+    # Word wraps a run with w14 text effects in mc:AlternateContent, repeating
+    # it in mc:Choice and mc:Fallback. Only one branch is read, so a delimiter
+    # repeated there counts once: a plain field is not mistaken for a nested
+    # one and keeps its result.
+    pytest.param(
+        "<w:r><w:t>p. </w:t></w:r>"
+        + _ac_both_branches('<w:r><w:fldChar w:fldCharType="begin"/></w:r>')
+        + "<w:r><w:instrText> PAGE </w:instrText></w:r>"
+        '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+        "<w:r><w:t>7</w:t></w:r>"
+        + _ac_both_branches('<w:r><w:fldChar w:fldCharType="end"/></w:r>')
+        + "<w:r><w:t> tail</w:t></w:r>",
+        "p. 7 tail",
+        id="field-delimiters-repeated-in-alternate-content",
     ),
 ]
 

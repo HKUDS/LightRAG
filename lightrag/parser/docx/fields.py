@@ -9,7 +9,7 @@ is part of the outer code, and Word shows only the outer result (``one``).
 from __future__ import annotations
 
 from .content_controls import is_hidden_inline_control
-from .ooxml import W_NS
+from .ooxml import MC_NS, W_NS, select_alternate_content_branch
 
 _M_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
 
@@ -19,6 +19,7 @@ _FLD_SIMPLE = f"{{{W_NS}}}fldSimple"
 _RUN = f"{{{W_NS}}}r"
 _OMATH = f"{{{_M_NS}}}oMath"
 _OMATH_PARA = f"{{{_M_NS}}}oMathPara"
+_MC_ALTERNATE_CONTENT = f"{{{MC_NS}}}AlternateContent"
 
 # Run children that are not shown text: properties, field code, and the
 # pagination marker Word leaves where it last broke the page.
@@ -74,6 +75,13 @@ def nested_field_results(paragraph) -> frozenset:
             return
         if tag == _OMATH:
             tokens.append(("content", node))
+            return
+        if tag == _MC_ALTERNATE_CONTENT:
+            # Read only the branch the walkers read, so a delimiter repeated
+            # in mc:Choice and mc:Fallback counts once.
+            branch = select_alternate_content_branch(node)
+            if branch is not None:
+                scan(branch, in_simple)
             return
         if tag == _OMATH_PARA:
             math_paras.append(node)

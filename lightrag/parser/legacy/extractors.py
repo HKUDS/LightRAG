@@ -129,14 +129,22 @@ def _docx_paragraph_text(paragraph) -> str:
     Text comes out in document order, also when a run holds ruby text between
     its own pieces. Of an ``mc:AlternateContent``, only the branch a reader
     shows is read: the first ``mc:Choice``, or the ``mc:Fallback`` without one.
+    A field nested inside another field's code has its cached result hidden:
+    Word shows the outer result alone.
     """
+    from lightrag.parser.docx.fields import nested_field_results
+
     parts: list[str] = []
-    _collect_docx_inline_text(paragraph, parts)
+    _collect_docx_inline_text(paragraph, parts, nested_field_results(paragraph))
     return "".join(parts)
 
 
-def _collect_docx_inline_text(element, parts: list[str]) -> None:
+def _collect_docx_inline_text(
+    element, parts: list[str], hidden: frozenset = frozenset()
+) -> None:
     for child in element:
+        if child in hidden:
+            continue
         tag = child.tag
         if tag in _DOCX_RUN_TEXT_TAGS:
             # A w:tab outside a run is a tab stop of the paragraph properties.
@@ -154,13 +162,13 @@ def _collect_docx_inline_text(element, parts: list[str]) -> None:
 
             branch = select_alternate_content_branch(child)
             if branch is not None:
-                _collect_docx_inline_text(branch, parts)
+                _collect_docx_inline_text(branch, parts, hidden)
         elif tag in _DOCX_SKIPPED_INLINE or (
             tag == _W + "sdt" and _is_skipped_docx_control(child)
         ):
             continue
         else:
-            _collect_docx_inline_text(child, parts)
+            _collect_docx_inline_text(child, parts, hidden)
 
 
 def _docx_cell_text(tc, budget) -> str:
