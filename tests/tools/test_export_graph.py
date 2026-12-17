@@ -169,8 +169,9 @@ async def test_graphml_reads_back_and_reports_replaced_chars(tmp_path):
     # A fake, because NetworkXStorage refuses such characters on write while
     # Neo4j, for one, stores them.
     nodes = dict(_NODES)
-    nodes["ctrl"] = {"entity_id": "ctrl", "description": "bell\x07here"}
+    nodes["ctrl"] = {"entity_id": "ctrl", "description": "bell\x07here\rnext"}
     edges = [{"source": s, "target": t, **p} for s, t, p in _EDGES]
+    edges[0]["description"] = "first\r\nsecond & literal &#13;"
     # Weights a double-typed key cannot carry move to extra.
     bad_weights = {
         ("alice", "isolated"): True,  # a bool is an int to float()
@@ -192,7 +193,8 @@ async def test_graphml_reads_back_and_reports_replaced_chars(tmp_path):
     assert set(graph.nodes) == set(nodes)
     assert graph.nodes["alice"]["entity_type"] == "person"
     assert json.loads(graph.nodes["alice"]["extra"]) == {"rank_hint": "7"}
-    assert graph.nodes["ctrl"]["description"] == "bell\ufffdhere"
+    assert graph.nodes["ctrl"]["description"] == "bell\ufffdhere\rnext"
+    assert graph.edges["한국", "alice"]["description"] == edges[0]["description"]
     assert graph.edges["한국", "alice"]["weight"] == 1.5
     assert "extra" not in graph.edges["한국", "alice"]
     moved = {pair: graph.edges[pair] for pair in bad_weights}
