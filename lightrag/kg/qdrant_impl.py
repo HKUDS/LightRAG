@@ -412,9 +412,10 @@ class QdrantVectorDBStorage(BaseVectorStorage):
         Setup Qdrant collection with migration support from legacy collections.
 
         Ensure final collection has workspace isolation index.
-        Check vector dimension compatibility before new collection creation.
+        Check vector dimension compatibility before migrating legacy rows, whether
+        the new collection is created here or already exists.
         Drop legacy collection if it exists and is empty.
-        Only migrate data from legacy collection to new collection when new collection first created and legacy collection is not empty.
+        Only migrate data from legacy collection to new collection when legacy collection is not empty and new collection holds nothing for this workspace.
 
         Args:
             client: QdrantClient instance

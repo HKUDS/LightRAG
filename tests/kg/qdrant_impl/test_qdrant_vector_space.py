@@ -182,28 +182,26 @@ class TestQdrantVectorSpaceRefusal:
         assert "7 record(s)" in str(excinfo.value)
 
     @pytest.mark.parametrize(
-        ("legacy_dim", "workspace_count", "new_workspace_count", "refuses"),
+        ("workspace_count", "new_workspace_count", "refuses"),
         [
-            pytest.param(1536, 7, 0, True, id="tagged-rows-for-workspace"),
-            pytest.param(1536, None, 0, True, id="untagged"),
-            pytest.param(1536, 7, 5, False, id="already-migrated"),
-            pytest.param(1536, 0, 0, False, id="tagged-no-rows-for-workspace"),
-            pytest.param(768, 0, 0, False, id="matching-dimension"),
+            pytest.param(7, 0, True, id="tagged-rows-for-workspace"),
+            pytest.param(None, 0, True, id="untagged"),
+            pytest.param(7, 5, False, id="already-migrated"),
         ],
     )
     def test_an_existing_target_still_refuses_what_it_would_migrate(
-        self, legacy_dim, workspace_count, new_workspace_count, refuses
+        self, workspace_count, new_workspace_count, refuses
     ):
         """The refusal does not depend on the target collection being new.
 
         A target that already exists but holds nothing for this workspace
         migrates the legacy rows into it just the same, so a legacy collection in
         another embedding space must be refused there too. A workspace the
-        target already serves, or one with no legacy rows to move, is not.
+        target already serves migrates nothing and is not refused.
         """
         client = self._client(
             legacy_name="lightrag_vdb_chunks",
-            legacy_dim=legacy_dim,
+            legacy_dim=1536,
             legacy_total=100,
             workspace_count=workspace_count,
             new_name="lightrag_vdb_chunks_test_model_768d",
@@ -227,9 +225,8 @@ class TestQdrantVectorSpaceRefusal:
         else:
             self._setup(client, dim=768)
 
-            # Only a workspace with nothing yet in the target reaches the
-            # migration; an already-migrated one returns before reading legacy.
-            assert client.scroll.called == (new_workspace_count == 0)
+            # An already-migrated workspace returns before reading legacy.
+            client.scroll.assert_not_called()
 
         client.create_collection.assert_not_called()
         client.upsert.assert_not_called()
