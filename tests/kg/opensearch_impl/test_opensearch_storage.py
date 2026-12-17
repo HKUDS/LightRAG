@@ -2195,7 +2195,18 @@ class TestDocStatusStorage:
             assert body["query"] == {"terms": {"status": ["processed", "failed"]}}
 
     @pytest.mark.asyncio
-    async def test_get_docs_paginated(self, global_config, embed_func, mock_client):
+    @pytest.mark.parametrize(
+        "sort_field, primary_sort",
+        [
+            ("updated_at", "updated_at"),
+            # ``_id`` is not sortable once ``indices.id_field_data.enabled``
+            # is off; the id column must sort on the mirrored keyword.
+            ("id", "__mirrored_id"),
+        ],
+    )
+    async def test_get_docs_paginated(
+        self, global_config, embed_func, mock_client, sort_field, primary_sort
+    ):
         """Page 1 returns results directly without search_after."""
         mock_client.count = AsyncMock(return_value={"count": 50})
         mock_client.search = AsyncMock(
@@ -2223,7 +2234,9 @@ class TestDocStatusStorage:
         with patch.object(ClientManager, "get_client", return_value=mock_client):
             s = self._make(global_config, embed_func)
             await s.initialize()
-            docs, total = await s.get_docs_paginated(page=1, page_size=10)
+            docs, total = await s.get_docs_paginated(
+                page=1, page_size=10, sort_field=sort_field
+            )
             assert total == 50
             assert len(docs) == 1
             assert docs[0][0] == "d1"
@@ -2233,54 +2246,7 @@ class TestDocStatusStorage:
                 "body"
             ) or mock_client.search.call_args[1].get("body", {})
             assert "search_after" not in body
-
-    @pytest.mark.asyncio
-    async def test_get_docs_paginated_sort_by_id_uses_mirrored_id(
-        self, global_config, embed_func, mock_client
-    ):
-        """Sorting by the 'id' column must use the sortable __mirrored_id keyword."""
-        mock_client.count = AsyncMock(return_value={"count": 3})
-        mock_client.create_pit = AsyncMock(return_value={"pit_id": "pit"})
-        mock_client.delete_pit = AsyncMock()
-
-        async def search_side_effect(*args, **kwargs):
-            # OpenSearch rejects sorting on the _id metadata field.
-            if any("_id" in clause for clause in kwargs["body"]["sort"]):
-                raise OpenSearchException("Fielddata is disabled on _id")
-            return {
-                "hits": {
-                    "hits": [
-                        {
-                            "_id": "d1",
-                            "_source": {
-                                "status": "processed",
-                                "file_path": "/a.txt",
-                                "content_summary": "s",
-                                "content_length": 10,
-                                "chunks_count": 1,
-                                "created_at": 100,
-                                "updated_at": 200,
-                            },
-                            "sort": ["d1"],
-                        },
-                    ],
-                    "total": {"value": 3},
-                },
-            }
-
-        mock_client.search = AsyncMock(side_effect=search_side_effect)
-        with patch.object(ClientManager, "get_client", return_value=mock_client):
-            s = self._make(global_config, embed_func)
-            await s.initialize()
-            docs, total = await s.get_docs_paginated(
-                sort_field="id", page=1, page_size=10
-            )
-
-        body = mock_client.search.call_args.kwargs["body"]
-        assert body["sort"][0] == {"__mirrored_id": {"order": "desc"}}
-        assert "_id" not in body["sort"][0]
-        assert total == 3
-        assert len(docs) == 1
+            assert body["sort"][0] == {primary_sort: {"order": "desc"}}
 
     @pytest.mark.asyncio
     async def test_get_docs_paginated_page2_uses_search_after(

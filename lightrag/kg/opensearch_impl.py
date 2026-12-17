@@ -2992,7 +2992,9 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
         )
         page = max(1, page)
         page_size = max(10, min(200, page_size))
-        # ``_id`` is not sortable; every write mirrors it into ``__mirrored_id``.
+        # Sorting on ``_id`` fails once ``indices.id_field_data.enabled`` is off
+        # (and the result here would be an empty page); every row carries the
+        # id in the ``__mirrored_id`` keyword, which is unique and sortable.
         if sort_field == "id":
             sort_field = "__mirrored_id"
         if sort_field not in ("created_at", "updated_at", "__mirrored_id", "file_path"):
