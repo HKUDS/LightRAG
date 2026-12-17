@@ -167,28 +167,37 @@ def test_normalize_engine_params_accepts_page_range_list_or_string(monkeypatch):
     monkeypatch.setenv("MINERU_API_MODE", "official")
     by_list, e1 = normalize_engine_params("mineru", {"page_range": ["1-3", "5"]})
     by_str, e2 = normalize_engine_params("mineru", {"page_range": "1-3,5"})
-    assert e1 == [] and e2 == [] and by_list == by_str == {"page_range": "1-3,5"}
+    # Alias + canonical combine in input order, like repeated text-path keys.
+    by_alias, e3 = normalize_engine_params("mineru", {"pr": "1-3", "page_range": "5"})
+    assert e1 == e2 == e3 == []
+    assert by_list == by_str == by_alias == {"page_range": "1-3,5"}
 
 
-def test_normalize_engine_params_rejects_duplicate_alias_and_canonical():
-    norm, errors = normalize_engine_params(
-        "docling", {"force_ocr": "true", "ocr": "false"}
-    )
-    assert norm == {"force_ocr": True}
-    assert any("may not be repeated" in error for error in errors)
-
-
-def test_normalize_engine_params_combines_duplicate_list_alias(monkeypatch):
-    monkeypatch.setenv("MINERU_API_MODE", "official")
-    norm, errors = normalize_engine_params("mineru", {"pr": "1-3", "page_range": "5"})
-    assert errors == [] and norm == {"page_range": "1-3,5"}
-
-
-def test_normalize_engine_params_rejects_none_and_non_string_strings():
-    for value in (None, 1):
-        norm, errors = normalize_engine_params("mineru", {"language": value})
-        assert norm == {} and errors
-        assert any("must be a string" in error for error in errors)
+@pytest.mark.parametrize(
+    ("engine", "params", "kept", "needle"),
+    [
+        pytest.param(
+            "docling",
+            {"force_ocr": "true", "ocr": "false"},
+            {"force_ocr": True},
+            "may not be repeated",
+            id="alias-and-canonical",
+        ),
+        pytest.param(
+            "mineru", {"language": None}, {}, "must be a string", id="none-str"
+        ),
+        pytest.param("mineru", {"language": 1}, {}, "must be a string", id="int-str"),
+        pytest.param(
+            "docling", {"force_ocr": None}, {}, "must be a boolean", id="none-bool"
+        ),
+    ],
+)
+def test_normalize_engine_params_rejects_repeats_and_non_strings(
+    engine, params, kept, needle
+):
+    norm, errors = normalize_engine_params(engine, params)
+    assert norm == kept
+    assert len(errors) == 1 and needle in errors[0]
 
 
 def test_normalize_engine_params_rejects_unregistered_engine():
