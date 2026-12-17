@@ -385,18 +385,24 @@ def test_chat_bypass_forwards_the_prompt_verbatim(monkeypatch):
     """
     prompt = "a\n"
     captured = {}
+    # A fake clock: each estimate costs 1000 ns and the LLM call 7 ns, so the
+    # prompt estimate must land in prompt_eval_duration, not eval_duration.
+    now = [0]
 
     async def _count_tokens(_text):
+        now[0] += 1000
         return len(_text.split())
 
     class _RecordingRAG(_ExplodingRAG):
         async def _llm(self, prompt, **kwargs):
             captured["prompt"] = prompt
+            now[0] += 7
             return "answer"
 
     rag = _RecordingRAG()
     rag.role_llm_funcs = {"query": rag._llm}
     monkeypatch.setattr(_ollama_api, "aestimate_tokens", _count_tokens)
+    monkeypatch.setattr(_ollama_api, "time", SimpleNamespace(time_ns=lambda: now[0]))
     monkeypatch.setattr(_utils_api, "auth_configured", False)
     app = FastAPI()
     app.include_router(_ollama_api.OllamaAPI(rag).router, prefix="/api")
@@ -416,7 +422,9 @@ def test_chat_bypass_forwards_the_prompt_verbatim(monkeypatch):
     assert captured["prompt"] == prompt
     # system (2) + history (2) + prompt (1); the non-stream direct branch
     # reports the input the model receives, not only the prompt.
-    assert response.json()["prompt_eval_count"] == 5
+    body = response.json()
+    assert body["prompt_eval_count"] == 5
+    assert (body["prompt_eval_duration"], body["eval_duration"]) == (1000, 7)
 
 
 def test_too_many_messages_are_refused(client):

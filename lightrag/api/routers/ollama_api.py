@@ -749,16 +749,23 @@ class OllamaAPI:
                 _require_nonempty_ollama_query(cleaned_query)
 
                 start_time = time.time_ns()
-                # The prompt count covers the input the model is given: the
-                # instructions actually forwarded on this branch, the history
-                # and the query. Retrieved context is not counted; the
-                # OpenAI-compatible /v1 route uses the same rule.
-                history_texts = [turn["content"] for turn in conversation_history]
-                rag_prompt_text = _model_input_text(
-                    user_prompt, *history_texts, cleaned_query
+                # Bypass, and Open WebUI's non-stream metadata tasks, go to the
+                # LLM directly with the top-level system prompt; everything else
+                # goes through RAG with the bracket prompt. The prompt count
+                # covers the instructions forwarded on that branch, the history
+                # and the query; retrieved context is not counted, as on /v1.
+                # Estimated before either branch, so tokenization stays in
+                # prompt_eval_duration rather than eval_duration.
+                is_direct = mode == SearchMode.bypass or (
+                    not request.stream and is_openwebui_metadata_task(cleaned_query)
                 )
-                direct_prompt_text = _model_input_text(
-                    request.system, *history_texts, cleaned_query
+                history_texts = [turn["content"] for turn in conversation_history]
+                prompt_tokens = await aestimate_tokens(
+                    _model_input_text(
+                        request.system if is_direct else user_prompt,
+                        *history_texts,
+                        cleaned_query,
+                    )
                 )
 
                 param_dict = {
@@ -777,8 +784,7 @@ class OllamaAPI:
 
                 if request.stream:
                     # Determine if the request is prefix with "/bypass"
-                    if mode == SearchMode.bypass:
-                        prompt_tokens = await aestimate_tokens(direct_prompt_text)
+                    if is_direct:
                         # role_llm_funcs["query"] already binds the role's effective kwargs;
                         # pass only per-request overrides so they cannot shadow them.
                         call_kwargs: dict[str, Any] = {}
@@ -792,7 +798,6 @@ class OllamaAPI:
                             **call_kwargs,
                         )
                     else:
-                        prompt_tokens = await aestimate_tokens(rag_prompt_text)
                         cleaned_query = _validate_ollama_rag_query(cleaned_query)
                         response = await self.rag.aquery(
                             cleaned_query, param=query_param
@@ -974,11 +979,7 @@ class OllamaAPI:
                     first_chunk_time = time.time_ns()
 
                     # Determine if the request is prefix with "/bypass" or from Open WebUI's session title and session keyword generation task
-                    if (
-                        is_openwebui_metadata_task(cleaned_query)
-                        or mode == SearchMode.bypass
-                    ):
-                        prompt_tokens = await aestimate_tokens(direct_prompt_text)
+                    if is_direct:
                         # role_llm_funcs["query"] already binds the role's effective kwargs;
                         # pass only per-request overrides so they cannot shadow them.
                         call_kwargs: dict[str, Any] = {}
@@ -993,7 +994,6 @@ class OllamaAPI:
                             **call_kwargs,
                         )
                     else:
-                        prompt_tokens = await aestimate_tokens(rag_prompt_text)
                         cleaned_query = _validate_ollama_rag_query(cleaned_query)
                         response_text = await self.rag.aquery(
                             cleaned_query, param=query_param
