@@ -5671,7 +5671,12 @@ async def kg_query(
         retrieval_config,
         context_result.context,
     )
-    # A vector read failure can select different chunks in candidate order.
+    # VECTOR selection falls back to candidate order when a chunk-vector read
+    # fails, so the same request can render different evidence once reads
+    # recover; key on what was rendered so a cached citation always matches the
+    # returned reference list. WEIGHT has no such fallback and keeps its key.
+    # A KG answer cached under VECTOR before this component existed misses
+    # once, which is why _ANSWER_CACHE_POLICY_VERSION does not need a bump.
     if not evidence_key and kg_chunk_pick_method == "VECTOR":
         evidence_key = ("\n<vector_evidence>\n", context_result.context)
 
