@@ -9037,9 +9037,19 @@ def fix_tuple_delimiter_corruption(
         record,
     )
 
-    # Fix: <#>, <#|>, <|#> -> <|#|> (missing one or both pipes)
+    # Fix: <#|>, <|#> -> <|#|> (missing one pipe)
     record = re.sub(
-        rf"<\|?{escaped_delimiter_core}\|?>",
+        rf"<\|{escaped_delimiter_core}>|<{escaped_delimiter_core}\|>",
+        tuple_delimiter,
+        record,
+    )
+
+    # Fix: <#> -> <|#|> (missing both pipes; glued on the left only, keep
+    # free-text "a <#> b" such as pgvector's inner-product operator). As for
+    # "<||" below, the left \S tells a separator (type<#> desc) from a spaced
+    # free-text mention; a right-hand anchor would also drop "type<#> desc".
+    record = re.sub(
+        rf"(?<=\S)<{escaped_delimiter_core}>",
         tuple_delimiter,
         record,
     )
