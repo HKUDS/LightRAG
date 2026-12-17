@@ -86,71 +86,105 @@ code `2` before the check prints retrieval scores.
 
 **Where did labeled passages drop out?**
 
-For a frozen index, compare reviewed chunk IDs with saved
-[`/query/data` diagnostics](../../docs/LightRAG-API-Server.md#retrieval-stage-diagnostics).
-This mode reads two JSON files and prints an ID-only report. It never runs the
-sample ranker, queries LightRAG or calls a model.
+For a frozen index, `--diagnostics` compares reviewed chunk IDs with saved
+[`/query/data` diagnostics](../../docs/LightRAG-API-Server.md#retrieval-stage-diagnostics)
+and prints an ID-only JSON report: for each labeled chunk, the first stage that
+dropped it. It reads two files and never ranks samples, queries LightRAG or
+calls a model.
 
-Save the labels as `labels.json`. Use the same labels for each parameter run.
+1. Label the questions in `labels.json`. `snapshot_id` names the index the
+   chunk IDs come from; the report ignores other fields such as `question`.
 
-```json
-{"snapshot_id":"v1","test_cases":[{"question_id":"q7","expected_chunk_ids":["a","b","c"]}]}
-```
+   ```json
+   {"snapshot_id":"v1","test_cases":[
+     {"question_id":"q7","question":"How do I reset the device?","expected_chunk_ids":["a","b","c"]}
+   ]}
+   ```
 
-Save one run as `responses.json`. Add the matching `question_id` to each
-response. Keep the original `metadata` even on failure. You can omit `data`
-and `message`. This example keeps only the fields the report uses.
+   To label without copying IDs, select reviewed passages from a text-chunk
+   export of the same index (here a JSON KV export loaded as `chunks`;
+   unpacking fails unless exactly one chunk matches):
 
-```json
-{"snapshot_id":"v1","responses":[
-  {"question_id":"q7","metadata":{"retrieval_diagnostics":{
-    "retrieved":[{"chunk_id":"a"},{"chunk_id":"b"},{"chunk_id":"c"}],
-    "stages":{"merged":["a","b","c"],"after_rerank_top_n":["c","b"],
-              "after_rerank":["c"],"after_top_k":["c"],
-              "after_token_truncation":["c"],"final_context":["c"]}
-  }}}
-]}
-```
+   ```python
+   (key,) = [
+       key
+       for key, row in chunks.items()
+       if row["file_path"] == "manual.md" and row["chunk_order_index"] == 2
+   ]
+   ```
 
-```bash
-python lightrag/evaluation/offline_retrieval_check.py --dataset labels.json --diagnostics responses.json
-```
+2. Save one run as `responses.json`: each full `/query/data` response with
+   `include_retrieval_diagnostics: true`, plus its `question_id`. Keep failure
+   responses too. For example, against a running server:
 
-Here `a` misses reranker top-n (1 lost out of 3), `b` misses the score cutoff
-(1 out of 2) and `c` reaches the final context. Lowering the score cutoff
-could help `b` but cannot recover `a`. Only `final_context` confirms retention.
+   ```python
+   import json, httpx
 
-- Supply a non-blank `snapshot_id` for the exact index used in each file.
-  The tool rejects mismatches, repeated question IDs and responses for
-  unknown questions. IDs are exact strings. Recheck labels after reindexing.
-- To label without copying IDs, review passages in a frozen text-chunk export.
-  For example, given a JSON KV export loaded as `chunks`, select one reviewed
-  passage by its file and chunk index. Unpacking requires exactly one match.
+   labels = json.load(open("labels.json"))
+   responses = []
+   for case in labels["test_cases"]:
+       r = httpx.post(
+           "http://localhost:9621/query/data",
+           json={
+               "query": case["question"],
+               "mode": "mix",
+               "include_retrieval_diagnostics": True,
+           },
+           timeout=300,
+       )  # add headers={"X-API-Key": ...} if the server needs a key
+       r.raise_for_status()
+       responses.append({"question_id": case["question_id"], **r.json()})
+   json.dump(
+       {"snapshot_id": labels["snapshot_id"], "responses": responses},
+       open("responses.json", "w"),
+   )
+   ```
 
-  ```python
-  (key,) = [key for key, row in chunks.items()
-            if row["file_path"] == "manual.md" and row["chunk_order_index"] == 2]
-  case = {"question_id": "q7", "expected_chunk_ids": [key]}
-  ```
+   The report reads only `metadata.retrieval_diagnostics`, for example:
 
-- Each question/chunk pair counts once. Missing and empty labels are reported
-  separately. Document-level `expected_sources` never supplies chunk labels.
-  Overall `coverage` is the fraction of all questions with nonempty labels and
-  every outcome known. Stage coverage uses labeled questions as the denominator.
-  `loss_rate` divides first losses by known entrants. Zero denominators give
-  `null`. Use `lost_question_ids` to inspect the corresponding `results`.
-- Keep all stage keys from the response. An absent stage was skipped. An empty
-  list means it ran. Without reranking, `after_rerank` records a pass-through.
-  If a capture starts after retrieval, only later losses can be attributed.
-  `not_retrieved` means absent from the recorded candidates. Vector search
-  itself is limited by `chunk_top_k`.
-- For current servers, copy `include_retrieval_diagnostics: true` from the
-  original request onto the response row to distinguish a `no_results` failure
-  before search from a missing trace. Only do this for intact captures.
-  An empty final context after an earlier empty stage preserves the earlier
-  loss. A prompt that exhausts the budget before graph selection leaves
-  unseen labels unknown. Missing responses, invalid traces and unconfirmed
-  survivors also give `unknown`.
+   ```json
+   {"snapshot_id":"v1","responses":[
+     {"question_id":"q7","metadata":{"retrieval_diagnostics":{
+       "retrieved":[{"chunk_id":"a"},{"chunk_id":"b"},{"chunk_id":"c"}],
+       "stages":{"merged":["a","b","c"],"after_rerank_top_n":["c","b"],
+                 "after_rerank":["c"],"after_top_k":["c"],
+                 "after_token_truncation":["c"],"final_context":["c"]}
+     }}}
+   ]}
+   ```
+
+3. Run the report:
+
+   ```bash
+   python lightrag/evaluation/offline_retrieval_check.py --dataset labels.json --diagnostics responses.json
+   ```
+
+   Here `a` misses the reranker's top-n (1 lost of 3 entering), `b` misses the
+   score cutoff (1 of 2) and `c` is `retained`. Lowering the score cutoff could
+   recover `b`, but not `a`.
+
+Reading the report:
+
+- Each question/chunk pair counts once, at its first loss. Only
+  `final_context` confirms `retained`. `not_retrieved` means the chunk is
+  absent from the recorded candidates: in `naive` mode vector search keeps
+  `chunk_top_k` hits; in the graph modes the candidates also depend on which
+  entities and relations fit `max_entity_tokens` / `max_relation_tokens`.
+- `unknown` means the trace cannot say: no response, no trace (including a
+  query that stopped before search), an invalid trace, a trace that ends before
+  `final_context`, or a prompt that alone exhausted the token budget before
+  graph chunks were selected. A capture without `retrieved` attributes only
+  losses after its first stage.
+- An absent stage was skipped; an empty list means it ran and kept nothing.
+- `loss_rate` is first losses over chunks entering the stage. A stage's
+  `coverage` is the share of labeled questions whose trace has that stage;
+  the top-level `coverage` is the share of all questions with labels and no
+  `unknown` outcome. Zero denominators give `null`. Questions without
+  `expected_chunk_ids` are `missing_labels`; an empty list is `empty_labels`.
+  Document-level `expected_sources` is never used as a chunk label.
+- The two files must carry the same non-blank `snapshot_id`. Duplicate
+  question IDs and responses for unknown questions are rejected. IDs are
+  compared as exact strings, so relabel after reindexing.
 
 **Basic usage (uses defaults):**
 ```bash

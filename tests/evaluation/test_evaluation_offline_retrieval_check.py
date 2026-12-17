@@ -238,6 +238,18 @@ _TRACES = {"snapshot_id": "v1", "responses": []}
             id="mixed-snapshots",
         ),
         pytest.param(
+            _LABELS,
+            dict(_TRACES, responses=[{"question_id": "a", "snapshot_id": "v2"}]),
+            "snapshot_id mismatch",
+            id="mixed-snapshot-row",
+        ),
+        pytest.param(
+            _LABELS,
+            dict(_TRACES, responses=[{"question_id": "b"}]),
+            "response question_id absent from dataset",
+            id="unlabeled-response",
+        ),
+        pytest.param(
             dict(_LABELS, test_cases=[_LABELED, _LABELED]),
             _TRACES,
             "test_cases entry 2 has a duplicate question_id",
@@ -492,15 +504,16 @@ def test_batch_diagnostics(tmp_path, capsys):
             id="reappearing",
         ),
         pytest.param(
-            {
-                "question_id": "a",
-                "include_retrieval_diagnostics": True,
-                "status": "failure",
-                "metadata": {"failure_reason": "no_results"},
-            },
-            "before_search",
+            _response("a", ["x", "y"], merged=["x", "y"], after_rerank=["y"]),
+            "invalid_trace",
             "unknown",
-            id="no-keywords",
+            id="filtered-without-reranker",
+        ),
+        pytest.param(
+            _response("a", ["x"], merged=["x"], rerank=["x"], final_context=["x"]),
+            "invalid_trace",
+            "unknown",
+            id="unknown-stage",
         ),
         pytest.param(
             {
@@ -510,7 +523,7 @@ def test_batch_diagnostics(tmp_path, capsys):
             },
             "missing_trace",
             "unknown",
-            id="no-opt-in-record",
+            id="stopped-before-search",
         ),
     ],
 )

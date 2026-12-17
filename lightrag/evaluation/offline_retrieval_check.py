@@ -361,13 +361,8 @@ def _read_trace(response: dict) -> tuple[str, dict[str, set[str]]]:
     metadata = response.get("metadata")
     if not isinstance(metadata, dict):
         return "missing_trace", {}
+    # A query that stops before search (no keywords) also has no trace.
     if "retrieval_diagnostics" not in metadata:
-        if (
-            response.get("include_retrieval_diagnostics") is True
-            and response.get("status") == "failure"
-            and metadata.get("failure_reason") == "no_results"
-        ):
-            return "before_search", {}
         return "missing_trace", {}
 
     diag = metadata["retrieval_diagnostics"]
