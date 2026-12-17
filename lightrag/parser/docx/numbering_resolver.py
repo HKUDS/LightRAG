@@ -295,6 +295,7 @@ class NumberingResolver:
         self.restarted_nums: set[str] = set()
         # numId -> {ilvl -> number shown for that level in deeper labels} when
         # it differs from the counter (a parent the restart skipped over).
+        # Every write of a counter clears its entry, so none outlives it.
         self.shown_counts: Dict[str, Dict[int, int]] = {}
         self.style_numpr: Dict[
             str, dict
@@ -816,6 +817,7 @@ class NumberingResolver:
             for i in range(ilvl):
                 if i not in self.counters[num_id] and i in levels:
                     self.counters[num_id][i] = overrides.get(i, levels[i]["start"])
+                    shown.pop(i, None)
                     # A parent skipped by the restart counts from its
                     # override but shows its abstract start.
                     if restarting and i in overrides:
@@ -827,7 +829,6 @@ class NumberingResolver:
                 restart_after = levels.get(i, {}).get("restartAfter")
                 if restart_after is None or ilvl < restart_after:
                     self.counters[num_id].pop(i, None)
-                    shown.pop(i, None)
 
             # Initialize current level if needed
             shown.pop(ilvl, None)

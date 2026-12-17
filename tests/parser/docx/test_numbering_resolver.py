@@ -1052,6 +1052,21 @@ def test_start_override_matches_word(steps, overrides, expected, last_list) -> N
         assert r.last_list_level == last_list
 
 
+def test_restart_drops_shown_parent_copied_from_merged_numid() -> None:
+    """A parent shown at its abstract start under numId "200" travels with the
+    merged counters, but the next numId's own restart re-initialises that
+    level from its override, so the copied display value must not survive it
+    (w:lvlRestart 0 keeps the level-0 item from resetting level 1 first)."""
+    levels = {k: dict(v) for k, v in _LEVELS.items()}
+    levels[1]["restartAfter"] = 0
+    r = _bare_resolver(levels)
+    r.num_to_abstract.update({"200": "10", "300": "10"})
+    r.start_overrides = {"200": {0: 5, 1: 7, 2: 9}, "300": {0: 6, 1: 7}}
+    steps = [("200", 2), ("300", 0), ("300", 2)]
+    labels = [r.get_label(_para(num_id=n, ilvl=lvl)) for n, lvl in steps]
+    assert labels == ["1.1.9", "6", "6.7.1"]
+
+
 # The counting families all render 一/二/十/十一/… — [MS-DOCX] gives
 # japaneseCounting as 一,二,三 and chineseCounting / taiwaneseCounting as
 # 一 (1) / 十 (10). Chinese-locale Word writes 一二三 auto-numbering as
