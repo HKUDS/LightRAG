@@ -32,6 +32,7 @@ See ``lightrag/tools/README_DIFF_GRAPH.md`` for the output format and examples.
 from __future__ import annotations
 
 import argparse
+import codecs
 import json
 import itertools
 import os
@@ -711,7 +712,14 @@ def main(argv: list[str] | None = None) -> None:
         print(f"lightrag-diff-graph: {exc}", file=sys.stderr)
         raise SystemExit(2) from None
 
-    print(json.dumps(report.as_dict(), ensure_ascii=False, indent=2))
+    # A redirected stdout may use a Windows code page. An encoding error
+    # would exit 1 ("graphs differ") even for identical graphs.
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        utf8 = codecs.lookup(encoding).name == "utf-8"
+    except LookupError:
+        utf8 = False
+    print(json.dumps(report.as_dict(), ensure_ascii=not utf8, indent=2))
     if not report.identical:
         raise SystemExit(1)
 

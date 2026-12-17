@@ -5,6 +5,7 @@ The round-trip test diffs two real ``lightrag-export-graph`` outputs of a
 directly, so each one shows a single rule.
 """
 
+import io
 import json
 import sqlite3
 
@@ -298,13 +299,21 @@ def test_malformed_input_is_refused_without_output(tmp_path, content, message):
 
 def test_cli_exit_codes_and_output_overwrite(tmp_path, capsys, monkeypatch):
     old = _write(tmp_path / "old.jsonl", [_node("a")])
-    same = _write(tmp_path / "same.jsonl", [_node("a")])
-    new = _write(tmp_path / "new.jsonl", [_node("a"), _node("b")])
+    same = _write(
+        tmp_path / "same.jsonl", [_node("a")], {**_HEADER, "workspace": "café 图谱"}
+    )
+    new = _write(tmp_path / "new.jsonl", [_node("a"), _node("北京")])
     out = tmp_path / "changes.jsonl"
     out.write_text("keep me\n", encoding="utf-8")
 
-    dg.main([old, same])  # identical: no SystemExit, exit status 0
-    assert json.loads(capsys.readouterr().out)["identical"] is True
+    # A Windows pipe may encode "é" but not "图谱". Both must round-trip.
+    with monkeypatch.context() as patch:
+        stream = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", write_through=True)
+        patch.setattr("sys.stdout", stream)
+        dg.main([old, same])  # identical: no SystemExit, exit status 0
+        summary = json.loads(stream.buffer.getvalue())
+    assert summary["identical"] is True
+    assert summary["new"]["workspace"] == "café 图谱"
 
     with pytest.raises(SystemExit) as refused:
         dg.main([old, new, "--output", str(out)])
@@ -315,8 +324,10 @@ def test_cli_exit_codes_and_output_overwrite(tmp_path, capsys, monkeypatch):
     with pytest.raises(SystemExit) as differs:
         dg.main([old, new, "--output", str(out), "--overwrite"])
     assert differs.value.code == 1
-    assert json.loads(capsys.readouterr().out)["nodes"]["added"] == 1
-    assert [r["id"] for r in _read(out)[1:]] == ["b"]
+    stdout = capsys.readouterr().out
+    assert "北京" in stdout  # Keep UTF-8 output readable.
+    assert json.loads(stdout)["nodes"]["added"] == 1
+    assert [r["id"] for r in _read(out)[1:]] == ["北京"]
     assert sorted(p.name for p in tmp_path.iterdir()) == [
         "changes.jsonl", "new.jsonl", "old.jsonl", "same.jsonl"
     ]  # fmt: skip
