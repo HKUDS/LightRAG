@@ -57,7 +57,9 @@ def _make_ollama_app(monkeypatch):
         sys.modules.pop(module_name, None)
     ollama_api_module = importlib.import_module("lightrag.api.routers.ollama_api")
     monkeypatch.setattr(
-        ollama_api_module, "aestimate_tokens", AsyncMock(return_value=1)
+        ollama_api_module,
+        "aestimate_tokens",
+        AsyncMock(side_effect=lambda text: len(text.split())),
     )
     rag = _FakeRag()
     api = ollama_api_module.OllamaAPI(rag, top_k=20, api_key=None)
@@ -85,6 +87,7 @@ def test_generate_non_stream_sends_system_prompt_to_query_role(monkeypatch):
     )
 
     assert response.status_code == 200
+    assert response.json()["prompt_eval_count"] == 4  # prompt (2) + system (2)
     assert rag.base_calls == []
     assert rag.query_calls[-1]["system_prompt"] == "custom system"
 
@@ -106,8 +109,10 @@ def test_chat_bypass_stream_sends_system_prompt_to_query_role(monkeypatch):
         },
     ) as response:
         assert response.status_code == 200
-        # Consume the streaming response fully.
-        list(response.iter_lines())
+        # Consume the streaming response fully and read the final JSON chunk.
+        lines = [line for line in response.iter_lines() if line.strip()]
+    final = json.loads(lines[-1])
+    assert final["prompt_eval_count"] == 7  # system (2) + history (1) + query (4)
 
     assert rag.base_calls == []
     assert rag.query_calls[-1]["system_prompt"] == "chat system"
