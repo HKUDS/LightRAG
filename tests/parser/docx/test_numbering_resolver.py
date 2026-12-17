@@ -970,52 +970,83 @@ def test_compound_shadow_reports_list_level_and_plain_shadow() -> None:
     ] == [("", ("100", 0)), ("", ("100", 1))]
 
 
+# Every case below was rendered by Word from a probe document (one
+# abstractNum per case, numIds "100" and "200" here).
 @pytest.mark.parametrize(
     ("steps", "overrides", "expected", "last_list"),
     [
         pytest.param(
             [("100", 0), ("100", 0), ("200", 0), ("200", 0)],
-            {"200": {0: 1}},
+            {0: 1},
             ["1", "2", "1", "2"],
             ("200", 0),
-            id="restart-level-0",
-        ),
-        pytest.param(
-            [("100", 0), ("100", 1), ("100", 1), ("200", 1)],
-            {"200": {1: 5}},
-            ["1", "1.1", "1.2", "1.5"],
-            ("100", 1),
-            id="per-level-override-keeps-parent",
+            id="merged-restart-at-level-0",
         ),
         pytest.param(
             [("100", 0), ("200", 0), ("100", 0), ("200", 0)],
-            {"200": {0: 1}},
+            {0: 1},
             ["1", "1", "2", "3"],
             None,
-            id="reentry-does-not-reapply",
+            id="reentry-does-not-restart-again",
         ),
         pytest.param(
-            [("100", 0), ("100", 1), ("200", 1)],
-            {"200": {0: 5}},
-            ["1", "1.1", "5.1"],
+            [("200", 0), ("200", 1), ("200", 1)],
+            {1: 5},
+            ["1", "1.1", "1.2"],
             None,
-            id="skipped-parent-override-clears-deeper-levels",
+            id="deeper-override-without-level-0-is-ignored",
+        ),
+        pytest.param(
+            [("100", 0), ("100", 1), ("200", 1), ("200", 0)],
+            {0: 5},
+            ["1", "1.1", "1.2", "5"],
+            ("200", 0),
+            id="merged-restart-waits-for-overridden-level",
+        ),
+        pytest.param(
+            [("200", 1), ("200", 0), ("200", 1)],
+            {0: 5},
+            ["1.1", "5", "5.1"],
+            None,
+            id="skipped-parent-takes-abstract-start-before-restart",
+        ),
+        pytest.param(
+            [("100", 0), ("100", 1), ("200", 1), ("200", 0), ("200", 1)],
+            {0: 5, 1: 7},
+            ["1", "1.1", "1.7", "2", "2.7"],
+            None,
+            id="merged-restart-at-level-1-keeps-level-0-counting",
+        ),
+        pytest.param(
+            [("200", 0), ("200", 1), ("200", 0), ("200", 1)],
+            {0: 5, 1: 7},
+            ["5", "5.7", "6", "6.7"],
+            None,
+            id="overrides-are-start-values-after-restart",
+        ),
+        pytest.param(
+            [("200", 1), ("200", 1), ("200", 0)],
+            {0: 5, 1: 7},
+            ["1.7", "1.8", "6"],
+            None,
+            id="parent-skipped-by-restart-shows-abstract-start",
+        ),
+        pytest.param(
+            [("200", 0), ("200", 2), ("200", 1)],
+            {0: 5, 1: 7},
+            ["5", "5.7.1", "5.8"],
+            None,
+            id="parent-skipped-after-restart-takes-override",
         ),
     ],
 )
-def test_start_override_applies_when_numid_switches_in_one_abstract(
-    steps, overrides, expected, last_list
-) -> None:
-    """A numId that first appears right after another numId of the same
-    abstractNum continues its counters, except at the levels its own
-    w:startOverride names (and below): those start from the override, and
-    re-entering the numId later does not apply it again."""
+def test_start_override_matches_word(steps, overrides, expected, last_list) -> None:
+    """numId "200" (abstractNum "10", like "100") carries the w:startOverride
+    values; the docstring of get_label states the rules these pin."""
     r = _bare_resolver(dict(_LEVELS))
     r.num_to_abstract["200"] = "10"
-    r.start_overrides = overrides
-    labels = []
-    for num_id, ilvl in steps:
-        labels.append(r.get_label(_para(num_id=num_id, ilvl=ilvl)))
+    r.start_overrides = {"200": overrides}
+    labels = [r.get_label(_para(num_id=n, ilvl=lvl)) for n, lvl in steps]
     assert labels == expected
     if last_list is not None:
         assert r.last_list_level == last_list

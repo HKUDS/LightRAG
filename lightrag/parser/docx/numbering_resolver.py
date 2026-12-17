@@ -291,6 +291,11 @@ class NumberingResolver:
         self.start_overrides: Dict[
             str, Dict[int, int]
         ] = {}  # numId -> {ilvl -> start_value}
+        # numIds whose w:startOverride restart has happened (see get_label).
+        self.restarted_nums: set[str] = set()
+        # numId -> {ilvl -> number shown for that level in deeper labels} when
+        # it differs from the counter (a parent the restart skipped over).
+        self.shown_counts: Dict[str, Dict[int, int]] = {}
         self.style_numpr: Dict[
             str, dict
         ] = {}  # styleId -> {numId, ilvl} from styles.xml
@@ -648,6 +653,21 @@ class NumberingResolver:
           deeper level (``1.1..1.``); a larger ``N`` never restarts. Word
           ignores the element inside ``w:lvlOverride/w:lvl``. WPS Office
           differs: it renders ``N`` equal to ``i`` as the default.
+        - ``w:startOverride`` (Word's "Restart numbering" writes a new numId
+          carrying one) counts only when the numId overrides level 0; a
+          numId overriding deeper levels alone numbers as if it had none.
+          It restarts the list once, at the numId's first paragraph on an
+          overridden level, and only from that level down: a merged numId's
+          earlier items continue the shared counters (``1. 1.1.`` then the
+          new numId ``1.2.`` then ``5.``), a skipped parent shows its
+          abstract start until then (``1.1. 5. 5.1.``), and a level above
+          the restart keeps counting (overrides 5/7, first item at level 1:
+          ``1.7.`` then ``2.``). A parent the restart itself skips counts
+          from its override but shows its abstract start (overrides 5/7,
+          standalone, first item at level 1: ``1.7. 1.8. 6.``). Afterwards
+          the overrides are the numId's start values (``5. 5.7. 6. 6.7.``,
+          and a skipped level 1: ``5. 5.7.1. 5.8.``), and switching back to
+          the original numId continues the restarted count (``1. 1. 2. 3.``).
 
         By design, not from Word: a direct ilvl that is not an integer or lies
         outside 0-8 yields no label. It does not fall back to the style's
@@ -751,53 +771,55 @@ class NumberingResolver:
             # Smart numbering merge: (Word's rendering behavior)
             # When consecutive paragraphs have different numId but same abstractNumId,
             # Word continues the numbering sequence rather than restarting.
-            # This happens regardless of whether the numId is new or style matches,
-            # with one exception: a numId's w:startOverride (Word's "Restart
-            # numbering" writes a new numId carrying one) restarts its levels on
-            # the numId's first use, as ECMA-376 defines it. Re-entering a numId
-            # later and the deeper-level cases are not yet checked in Word.
+            # This happens regardless of whether the numId is new or style matches.
+            # w:startOverride restarts it as the docstring states.
 
-            first_use = num_id not in self.counters
             if (
                 self.last_numId is not None
                 and self.last_numId != num_id
                 and self.last_abstract_id == abstract_id
                 and self.last_numId in self.counters
             ):
-                # Merge: copy previous numId's counter to current numId, then
-                # drop overridden levels (and deeper levels) on first use so the
-                # init paths below apply w:startOverride instead of continuing.
+                # Merge: copy previous numId's counter to current numId
                 self.counters[num_id] = self.counters[self.last_numId].copy()
-                overrides = self.start_overrides.get(num_id) if first_use else None
-                if overrides:
-                    for override_lvl in overrides:
-                        for k in [
-                            k for k in self.counters[num_id] if k >= override_lvl
-                        ]:
-                            del self.counters[num_id][k]
-                if overrides and 0 in overrides:
-                    self.list_of_num[num_id] = num_id
-                else:
-                    self.list_of_num[num_id] = self.list_of_num.get(
-                        self.last_numId, self.last_numId
-                    )
+                self.shown_counts[num_id] = dict(
+                    self.shown_counts.get(self.last_numId, {})
+                )
+                self.list_of_num[num_id] = self.list_of_num.get(
+                    self.last_numId, self.last_numId
+                )
 
             # Initialize/update counter
             if num_id not in self.counters:
                 self.counters[num_id] = {}
 
+            # w:startOverride counts only on a numId that overrides level 0.
+            # Its restart happens once, at the numId's first paragraph on an
+            # overridden level; from then on the overrides are the numId's
+            # start values.
+            overrides = self.start_overrides.get(num_id, {})
+            if 0 not in overrides:
+                overrides = {}
+            restarting = ilvl in overrides and num_id not in self.restarted_nums
+            if restarting:
+                self.restarted_nums.add(num_id)
+                for k in [k for k in self.counters[num_id] if k >= ilvl]:
+                    del self.counters[num_id][k]
+                if ilvl == 0:
+                    self.list_of_num[num_id] = num_id
+            if num_id not in self.restarted_nums:
+                overrides = {}
+
             # Initialize all parent levels if not present (for deep nested
             # numbering). They count as used, as in Word: see the docstring.
+            shown = self.shown_counts.setdefault(num_id, {})
             for i in range(ilvl):
                 if i not in self.counters[num_id] and i in levels:
-                    # Use startOverride if exists, otherwise use abstractNum's start value
-                    if (
-                        num_id in self.start_overrides
-                        and i in self.start_overrides[num_id]
-                    ):
-                        self.counters[num_id][i] = self.start_overrides[num_id][i]
-                    else:
-                        self.counters[num_id][i] = levels[i]["start"]
+                    self.counters[num_id][i] = overrides.get(i, levels[i]["start"])
+                    # A parent skipped by the restart counts from its
+                    # override but shows its abstract start.
+                    if restarting and i in overrides:
+                        shown[i] = levels[i]["start"]
 
             # Reset the deeper levels this item restarts: every one by
             # default; one with w:lvlRestart N only when ilvl < N (0 = never).
@@ -805,17 +827,12 @@ class NumberingResolver:
                 restart_after = levels.get(i, {}).get("restartAfter")
                 if restart_after is None or ilvl < restart_after:
                     self.counters[num_id].pop(i, None)
+                    shown.pop(i, None)
 
             # Initialize current level if needed
+            shown.pop(ilvl, None)
             if ilvl not in self.counters[num_id]:
-                # Use startOverride if exists, otherwise use abstractNum's start value
-                if (
-                    num_id in self.start_overrides
-                    and ilvl in self.start_overrides[num_id]
-                ):
-                    self.counters[num_id][ilvl] = self.start_overrides[num_id][ilvl]
-                else:
-                    self.counters[num_id][ilvl] = levels[ilvl]["start"]
+                self.counters[num_id][ilvl] = overrides.get(ilvl, levels[ilvl]["start"])
             else:
                 self.counters[num_id][ilvl] += 1
 
@@ -891,7 +908,9 @@ class NumberingResolver:
                     num_fmt = levels[i]["numFmt"]
                     if current_is_lgl and i < ilvl:
                         num_fmt = "decimal"
-                    count = self.counters[num_id][i]
+                    count = self.shown_counts.get(num_id, {}).get(
+                        i, self.counters[num_id][i]
+                    )
                     converter = self.FORMAT_CONVERTERS.get(num_fmt)
                     if converter is None:
                         self._note_unsupported_format(num_fmt)
