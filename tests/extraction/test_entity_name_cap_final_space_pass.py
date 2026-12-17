@@ -203,18 +203,28 @@ _NFC_TAIL_PIECES = ["e", "é", "\u0301", "\u0958"]
 )
 def test_the_capped_key_only_merges_names(tail_pieces):
     new_key_by_old_key: dict[str, str] = {}
+    split: list[tuple[str, int, str]] = []
+    over_limit: list[tuple[str, int, str]] = []
     for prefix in _PREFIXES:
         for length in range(1, 4):
             for pieces in itertools.product(tail_pieces, repeat=length):
                 raw = prefix + "".join(pieces)
                 old_key = _stored_key_before_the_second_pass(raw)
                 new_key = _stored_key(raw)
+                # Name the case by its prefix and tail, not the 250-char raw.
+                case = (prefix[0], len(prefix), "".join(pieces))
 
                 # Two spellings that shared a key must still share one.
-                assert new_key_by_old_key.setdefault(old_key, new_key) == new_key, raw
+                if new_key_by_old_key.setdefault(old_key, new_key) != new_key:
+                    split.append(case)
                 # ...and NFC, which lengthens U+0958, keeps the key in limits.
-                assert len(new_key) <= DEFAULT_ENTITY_NAME_MAX_LENGTH, raw
-                assert len(new_key.encode()) <= DEFAULT_ENTITY_NAME_MAX_BYTES, raw
+                if (
+                    len(new_key) > DEFAULT_ENTITY_NAME_MAX_LENGTH
+                    or len(new_key.encode()) > DEFAULT_ENTITY_NAME_MAX_BYTES
+                ):
+                    over_limit.append(case)
 
+    assert split == []
+    assert over_limit == []
     # ...and the pass did merge some: the check above is not vacuous.
     assert len(set(new_key_by_old_key.values())) < len(new_key_by_old_key)

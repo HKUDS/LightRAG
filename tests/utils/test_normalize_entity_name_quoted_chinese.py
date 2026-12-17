@@ -246,12 +246,15 @@ def _generated_names(pieces):
 )
 def test_the_second_pass_only_merges_names(pieces):
     new_name_by_old_name: dict[str, str] = {}
+    split: list[str] = []
     for raw in _generated_names(pieces):
         old_name = _name_before_the_second_pass(raw)
         new_name = normalize_entity_name(raw)
 
         # Two spellings that shared a name must still share one.
-        assert new_name_by_old_name.setdefault(old_name, new_name) == new_name, raw
+        if new_name_by_old_name.setdefault(old_name, new_name) != new_name:
+            split.append(raw)
 
+    assert split == []
     # ...and the pass did merge some: the check above is not vacuous.
     assert len(set(new_name_by_old_name.values())) < len(new_name_by_old_name)
