@@ -129,6 +129,18 @@ async def test_missing_custom_headers_keep_lightrag_defaults(monkeypatch, config
             {"base_url": "https://environment.invalid/v1", "api_key": "env-key"},
             id="environment-without-configs",
         ),
+        pytest.param(
+            {"base_url": ""},
+            {},
+            {"base_url": "https://environment.invalid/v1", "api_key": "env-key"},
+            id="empty-explicit-base-url-uses-environment",
+        ),
+        pytest.param(
+            {"base_url": "   "},
+            {},
+            {"base_url": "https://environment.invalid/v1", "api_key": "env-key"},
+            id="whitespace-explicit-base-url-uses-environment",
+        ),
     ],
 )
 async def test_client_configs_endpoint_and_key_precedence(
@@ -145,6 +157,18 @@ async def test_client_configs_endpoint_and_key_precedence(
     async with create_openai_async_client(client_configs=configs, **explicit) as client:
         assert str(client.base_url).rstrip("/") == expected["base_url"]
         assert client.api_key == expected["api_key"]
+
+
+@pytest.mark.asyncio
+async def test_empty_azure_base_url_uses_azure_endpoint_environment(monkeypatch):
+    """The env template's blank host must not become an empty Azure endpoint."""
+    monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://azure.invalid")
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "azure-key")
+
+    async with create_openai_async_client(
+        base_url="", use_azure=True, api_version="2024-02-01"
+    ) as client:
+        assert str(client.base_url).startswith("https://azure.invalid")
 
 
 class _ClientBuilt(Exception):
