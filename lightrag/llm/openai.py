@@ -292,8 +292,8 @@ def create_openai_async_client(
             the OPENAI_API_KEY environment variable.
         base_url: Base URL for the OpenAI API. If None or blank, uses
             ``client_configs["base_url"]``, then OPENAI_API_BASE, then the default
-            OpenAI API URL. A blank string is the env template's "leave empty"
-            spelling for the SDK default.
+            OpenAI API URL. A blank string, here or in OPENAI_API_BASE, is the
+            env template's "leave empty" spelling for the SDK default.
         use_azure: Whether to create an Azure OpenAI client. Default is False.
         azure_deployment: Azure OpenAI deployment name (only used when use_azure=True).
         api_version: Azure OpenAI API version (only used when use_azure=True).
@@ -391,11 +391,15 @@ def create_openai_async_client(
 
         # A blank string is the env template's "leave empty" spelling:
         # fall through to client_configs / OPENAI_API_BASE / the SDK default.
+        # A blank OPENAI_API_BASE is unset in the same way.
         if base_url and base_url.strip():
             merged_configs["base_url"] = base_url
         elif not client_configs.get("base_url"):
-            merged_configs["base_url"] = os.environ.get(
-                "OPENAI_API_BASE", "https://api.openai.com/v1"
+            env_base_url = os.environ.get("OPENAI_API_BASE")
+            merged_configs["base_url"] = (
+                env_base_url
+                if env_base_url and env_base_url.strip()
+                else "https://api.openai.com/v1"
             )
 
         if timeout is not None:
