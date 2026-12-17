@@ -5388,7 +5388,8 @@ def _rerank_cache_key(
       context as no reranker, so that answer goes to the no-reranker key: it is
       never stored under, nor served from, the reranked key.
     - ``config`` must be the dict ``process_chunks_unified`` read.
-    - Without a reranker the key is unchanged, so existing entries keep hitting.
+    - Without a reranker this adds nothing. KG vector selection keys on its
+      own evidence in ``kg_query``.
 
     The same threshold can yield a different ranking, even from the same
     provider. Include the final rendered evidence so a cached citation refers
@@ -5672,6 +5673,22 @@ async def kg_query(
             ("chunks", chunks_vdb),
         )
     }
+    evidence_key = _rerank_cache_key(
+        context_result.raw_data.get("metadata", {})
+        .get("processing_info", {})
+        .get("rerank_applied", False),
+        retrieval_config,
+        context_result.context,
+    )
+    # VECTOR selection falls back to candidate order when a chunk-vector read
+    # fails, so the same request can render different evidence once reads
+    # recover; key on what was rendered so a cached citation always matches the
+    # returned reference list. WEIGHT has no such fallback and keeps its key.
+    # A KG answer cached under VECTOR before this component existed misses
+    # once, which is why _ANSWER_CACHE_POLICY_VERSION does not need a bump.
+    if not evidence_key and kg_chunk_pick_method == "VECTOR":
+        evidence_key = ("\n<vector_evidence>\n", context_result.context)
+
     args_hash = compute_args_hash(
         _ANSWER_CACHE_POLICY_VERSION,
         query_param.mode,
@@ -5730,14 +5747,7 @@ async def kg_query(
         *(("\n<kg_keyword_fallback>\n", keyword_fallback) if keyword_fallback else ()),
         # Present only with doc_ids, so every other key is unchanged.
         *(("\n<doc_ids>\n", *doc_ids) if doc_ids else ()),
-        # Read from `retrieval_config`, the dict the chunk processing reads.
-        *_rerank_cache_key(
-            context_result.raw_data.get("metadata", {})
-            .get("processing_info", {})
-            .get("rerank_applied", False),
-            retrieval_config,
-            context_result.context,
-        ),
+        *evidence_key,
         # The corpus version, so an answer computed against an older corpus is
         # never looked up again. Keywords stay unversioned: they depend on the
         # query text alone.
