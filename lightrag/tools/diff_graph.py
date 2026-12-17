@@ -49,6 +49,7 @@ from lightrag.constants import (
     SOURCE_IDS_LIMIT_METHOD_FIFO,
     SOURCE_IDS_LIMIT_METHOD_KEEP,
 )
+from lightrag.tools._json_stdout import print_json
 
 FORMAT_NAME = "lightrag-graph"
 FORMAT_VERSION = 1
@@ -711,7 +712,7 @@ def main(argv: list[str] | None = None) -> None:
         print(f"lightrag-diff-graph: {exc}", file=sys.stderr)
         raise SystemExit(2) from None
 
-    print(json.dumps(report.as_dict(), ensure_ascii=False, indent=2))
+    print_json(report.as_dict(), indent=2)
     if not report.identical:
         raise SystemExit(1)
 

@@ -45,7 +45,8 @@ The exit code follows `diff(1)`, so the tool can gate a script or a CI job:
 | `2` | refused: a malformed or non-UTF-8 input, an existing `--output` without `--overwrite`, or a failure of the temporary SQLite file (a full disk) |
 
 The summary is printed on stdout; errors go to stderr, so stdout always
-parses.
+parses. On a stdout that is not UTF-8 (a Windows code-page pipe), non-ASCII
+text is written as `\uXXXX` escapes, which parse to the same JSON.
 
 From Python:
 
