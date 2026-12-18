@@ -119,8 +119,17 @@ async def _build_rag(tmp_path, test_name: str) -> LightRAG:
 
 
 def test_reset_metadata_keeps_directives_drops_attempt_fields():
-    result = doc_status_reset_metadata({"metadata": dict(_FULL_ATTEMPT_METADATA)})
-    assert result == {"process_options": "iF", "source_file": "report.pdf"}
+    # The retry processes the same enqueued source, so its digest is kept,
+    # including a zero size.
+    digest = {"source_sha256": "c" * 64, "source_size": 0}
+    result = doc_status_reset_metadata(
+        {"metadata": {**_FULL_ATTEMPT_METADATA, **digest}}
+    )
+    assert result == {
+        "process_options": "iF",
+        "source_file": "report.pdf",
+        **digest,
+    }
 
 
 def test_reset_metadata_normalizes_legacy_source_file_name():

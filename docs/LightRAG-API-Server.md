@@ -1606,3 +1606,36 @@ This endpoint provides comprehensive status information including:
 * Content summary and metadata
 * Error messages if processing failed
 * Timestamps for creation and updates
+
+## Detecting Changed Source Files
+
+A same-name upload is always refused with 409, so keeping a workspace in step with a folder of edited files means finding the changed files, deleting their documents and uploading them again. The server supports the first step.
+
+**Recorded digest.** Every file uploaded or picked up by `/documents/scan` records the SHA-256 and byte size of the exact bytes it was enqueued from, in `doc_status.metadata.source_sha256` and `metadata.source_size` (shown in the document's metadata in `/documents/paginated` and `/documents/track_status`). The upload hashes the stream as it is written; the scan reads the file once. The digest is kept through every status change and a failed-document retry. Documents inserted as text (`/documents/text`, `/documents/texts`) have no source file and no digest. It is not `content_hash`, which hashes the parsed text and is used to detect the same content under another name.
+
+**`POST /documents/source_check`.** Read-only and allowed in every pipeline state. Send file names with their SHA-256 (and optionally their size), at most 1000 per request; no file bytes are sent:
+
+```bash
+curl -X POST http://localhost:9621/documents/source_check \
+  -H "X-API-Key: <key>" -H "Content-Type: application/json" \
+  -d '{"files": [{"name": "handbook.pdf", "sha256": "9f2c…", "size": 182733}]}'
+```
+
+The answer has one entry per request entry, in order, with `name`, `canonical_name` (the name the server stores: parser hint stripped), `state`, and for an existing document `doc_id`, `doc_status`, `track_id`:
+
+| `state` | Meaning | What a sync does |
+| --- | --- | --- |
+| `new` | No document holds the name and no same-name file waits in the input directory: an upload would be accepted | upload |
+| `unchanged` | A processed document holds the name and its source bytes are the ones sent | nothing |
+| `changed` | A processed document holds the name and its source bytes differ, or cannot be determined | delete, then upload |
+| `failed` | A failed document holds the name | delete, then upload |
+| `in_progress` | A document holds the name and is queued, being processed or being deleted | skip, retry later |
+| `pending_file` | No document, but a same-name file waits in the input directory for a scan | skip; scan or remove the file |
+
+`new` is answered exactly when `/documents/upload` would not refuse the name with a same-name 409 at that moment. Names are matched like uploads: `report.[mineru].pdf` and `report.pdf` are one document, and so are the NFC and NFD spellings of a name. Several request entries with one `canonical_name` are each answered; only one of those local files can ever be uploaded, so a client should report them as a conflict.
+
+For `unchanged` and `changed`, `basis` says what the local digest was compared with: `recorded` (the recorded digest), `stored_file` (a document processed before digests were recorded: its archived source in `__parsed__` is hashed for this answer, and nothing is written back), or `none` (no source could be identified, reported as `changed`). A needless replace costs a reparse and new embeddings; the LLM cache answers every unchanged chunk.
+
+**Replacing a changed file.** Delete the `changed` and `failed` documents in one `DELETE /documents/delete_document` with `delete_file=true` and `delete_llm_cache=false`, wait until the pipeline is idle, call `source_check` again, and upload only the files that now read `new`. A changed file is absent from retrieval between the deletion and the processing of its upload. Running the whole sequence again repairs an interruption: a deleted file reads `new` and is uploaded. A file that reads `pending_file` after the deletion had its old source kept in the input directory (it is still referenced by another record, or could not be removed); the old document's graph contributions are gone, and the next scan would ingest the old bytes: remove or replace that file before syncing again.
+
+**Accepted residue.** A document still waiting to be parsed is read from its source file in the input directory when the parser runs. If that file is replaced in place under the same name before then (outside the upload API), the record keeps the digest of the bytes it was enqueued from, which are not the bytes processed. Replace files through delete-then-upload, not by overwriting them in the input directory.

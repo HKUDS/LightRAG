@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 import time
 import unicodedata
@@ -417,6 +418,60 @@ def resolve_doc_status_parse_engine(
 # document with recovery warnings from an ordinary informational metadata row.
 KG_RECOVERY_WARNINGS_METADATA_KEY = "kg_recovery_warnings"
 
+# SHA-256 (lowercase hex) and byte size of the exact source file a record was
+# enqueued from, written at enqueue time and never inferred afterwards. Public:
+# ``POST /documents/source_check`` compares a client's local file against them
+# to tell a changed file from an unchanged one. Not the parsed-text
+# ``content_hash``, which serves content-duplicate detection.
+SOURCE_SHA256_METADATA_KEY = "source_sha256"
+SOURCE_SIZE_METADATA_KEY = "source_size"
+SOURCE_DIGEST_METADATA_KEYS: tuple[str, ...] = (
+    SOURCE_SHA256_METADATA_KEY,
+    SOURCE_SIZE_METADATA_KEY,
+)
+_SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
+_SOURCE_HASH_READ_SIZE = 1024 * 1024
+
+
+def normalize_source_digest(value: Any) -> dict[str, Any] | None:
+    """Validate one ``{"sha256": hex, "size": int}`` source digest.
+
+    Returns the metadata payload (``source_sha256`` / ``source_size``), or
+    ``None`` for ``None``. Raises ``ValueError`` on anything else malformed:
+    a digest is a claim about the bytes processed, so a bad one is refused
+    rather than stored.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError(f"source digest must be a dict, got {type(value).__name__}")
+    sha256 = value.get("sha256")
+    size = value.get("size")
+    if not isinstance(sha256, str) or not _SHA256_HEX_RE.fullmatch(sha256):
+        raise ValueError("source digest sha256 must be 64 lowercase hex characters")
+    if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+        raise ValueError("source digest size must be a non-negative integer")
+    return {SOURCE_SHA256_METADATA_KEY: sha256, SOURCE_SIZE_METADATA_KEY: size}
+
+
+def hash_source_file(path: Path) -> dict[str, Any]:
+    """SHA-256 and size of a regular file, never following a symlink.
+
+    Blocking: call it through ``asyncio.to_thread``. Raises ``OSError`` when
+    the path is missing, is a symlink, or is not a regular file.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise OSError(f"not a regular file: {path}")
+        digest = hashlib.sha256()
+        size = 0
+        while chunk := handle.read(_SOURCE_HASH_READ_SIZE):
+            digest.update(chunk)
+            size += len(chunk)
+    return {"sha256": digest.hexdigest(), "size": size}
+
 
 _DOC_STATUS_METADATA_CARRY_OVER_KEYS: tuple[str, ...] = (
     "process_options",
@@ -451,6 +506,9 @@ _DOC_STATUS_METADATA_CARRY_OVER_KEYS: tuple[str, ...] = (
     # resumable purge into a permanent fail-closed refusal.
     KG_WRITE_STATE_METADATA_KEY,
     KG_PURGE_METADATA_KEY,
+    # What the record was enqueued from: answers ``/documents/source_check``
+    # for the record's whole life, so every transition must keep it.
+    *SOURCE_DIGEST_METADATA_KEYS,
     # Duplicate demotion. ``metadata.is_duplicate`` is not a display field: it is
     # the ONLY thing that makes a row ineligible as a primary candidate for its
     # canonical source (``_basename_of`` returns None for it), so an operator's
@@ -745,6 +803,8 @@ _DOC_STATUS_METADATA_DIRECTIVE_KEYS: tuple[str, ...] = (
     # document PENDING, i.e. still pre-graph.
     KG_WRITE_STATE_METADATA_KEY,
     KG_PURGE_METADATA_KEY,
+    # A reset retries the same enqueued source, so its digest still applies.
+    *SOURCE_DIGEST_METADATA_KEYS,
     # A demotion is an operator decision, not a per-attempt result: the manual
     # FAILED→PENDING retry must not undo it. A demoted row keeps its content and
     # its FAILED status, so it is reset like any other failed document — and

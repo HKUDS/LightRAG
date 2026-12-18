@@ -1,0 +1,202 @@
+"""HTTP contract for ``POST /documents/source_check``.
+
+The route answers, per file name and SHA-256, what a folder sync must do:
+upload (``new``), nothing (``unchanged``), delete then upload (``changed`` /
+``failed``), or skip (``in_progress`` / ``pending_file``). Its ``new`` must
+agree with the upload route's same-name 409, so both go through
+``find_existing_upload_name``; the input-directory half of that agreement is
+pinned here with a parser-hinted file on disk.
+"""
+
+import hashlib
+import importlib
+import sys
+import unicodedata
+from types import SimpleNamespace
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+_original_argv = sys.argv[:]
+sys.argv = [sys.argv[0]]
+_document_routes = importlib.import_module("lightrag.api.routers.document_routes")
+sys.argv = _original_argv
+
+pytestmark = pytest.mark.offline
+
+_HEADERS = {"X-API-Key": "test-key"}
+_LOCAL = b"local bytes"
+_LOCAL_SHA = hashlib.sha256(_LOCAL).hexdigest()
+_OTHER_SHA = hashlib.sha256(b"other bytes").hexdigest()
+
+
+class _DocStatus:
+    """Primary rows keyed by stored (canonical) file_path, exact spelling."""
+
+    def __init__(self, rows: dict[str, dict]):
+        self.rows = rows
+        self.lookups: list[str] = []
+
+    async def get_doc_by_file_basename(self, basename: str):
+        self.lookups.append(basename)
+        for doc_id, row in self.rows.items():
+            if row["file_path"] == basename:
+                return doc_id, row
+        return None
+
+
+def _row(status: str, file_path: str = "report.pdf", **metadata) -> dict:
+    return {
+        "status": status,
+        "file_path": file_path,
+        "track_id": "upload_1",
+        "metadata": metadata,
+    }
+
+
+def _check(tmp_path, rows, files):
+    doc_manager = _document_routes.DocumentManager(str(tmp_path))
+    app = FastAPI()
+    app.include_router(
+        _document_routes.create_document_routes(
+            SimpleNamespace(doc_status=_DocStatus(rows)),
+            doc_manager,
+            api_key="test-key",
+        )
+    )
+    with TestClient(app) as client:
+        return client.post(
+            "/documents/source_check", json={"files": files}, headers=_HEADERS
+        )
+
+
+def _parsed(tmp_path, name: str, data: bytes = _LOCAL) -> None:
+    parsed = tmp_path / _document_routes.PARSED_DIR_NAME
+    parsed.mkdir(exist_ok=True)
+    (parsed / name).write_bytes(data)
+
+
+@pytest.mark.parametrize(
+    ("row", "setup", "expected"),
+    [
+        pytest.param(None, None, {"state": "new"}, id="new"),
+        pytest.param(
+            None,
+            # A hinted file waiting for a scan holds the canonical name, as
+            # it does for the upload route's input-directory 409.
+            lambda d: (d / "report.[native].pdf").write_bytes(b"x"),
+            {"state": "pending_file"},
+            id="pending_file-hinted-on-disk",
+        ),
+        pytest.param(
+            _row("failed", source_sha256=_LOCAL_SHA),
+            None,
+            {"state": "failed", "doc_id": "doc-1", "doc_status": "failed"},
+            id="failed-even-when-hash-equal",
+        ),
+        pytest.param(_row("parsing"), None, {"state": "in_progress"}, id="in_progress"),
+        pytest.param(_row("deleting"), None, {"state": "in_progress"}, id="deleting"),
+        pytest.param(
+            _row("processed", source_sha256=_LOCAL_SHA, source_size=len(_LOCAL)),
+            None,
+            {"state": "unchanged", "basis": "recorded", "track_id": "upload_1"},
+            id="recorded-unchanged",
+        ),
+        pytest.param(
+            # Same size, different bytes.
+            _row("processed", source_sha256=_OTHER_SHA, source_size=len(_LOCAL)),
+            None,
+            {"state": "changed", "basis": "recorded"},
+            id="recorded-changed",
+        ),
+        pytest.param(
+            # A recorded digest outranks an archived file with the local bytes.
+            _row("processed", source_sha256=_OTHER_SHA),
+            lambda d: _parsed(d, "report.pdf"),
+            {"state": "changed", "basis": "recorded"},
+            id="recorded-outranks-archive",
+        ),
+        pytest.param(
+            _row("processed", source_file="report.[native].pdf"),
+            lambda d: _parsed(d, "report.[native].pdf"),
+            {"state": "unchanged", "basis": "stored_file"},
+            id="legacy-archive-by-source_file",
+        ),
+        pytest.param(
+            _row("processed"),
+            lambda d: _parsed(d, "report.pdf", b"older bytes"),
+            {"state": "changed", "basis": "stored_file"},
+            id="legacy-archive-differs",
+        ),
+        pytest.param(
+            _row("processed"),
+            None,
+            {"state": "changed", "basis": "none"},
+            id="legacy-no-archive",
+        ),
+        pytest.param(
+            # A numbered variant means the plain name may be another
+            # document's bytes: no guess, report changed.
+            _row("processed"),
+            lambda d: (_parsed(d, "report.pdf"), _parsed(d, "report_001.pdf")),
+            {"state": "changed", "basis": "none"},
+            id="legacy-ambiguous-archive",
+        ),
+    ],
+)
+def test_source_check_states(tmp_path, row, setup, expected):
+    if setup is not None:
+        setup(tmp_path)
+    rows = {"doc-1": row} if row is not None else {}
+    resp = _check(
+        tmp_path,
+        rows,
+        [{"name": "report.pdf", "sha256": _LOCAL_SHA, "size": len(_LOCAL)}],
+    )
+    assert resp.status_code == 200, resp.text
+    (result,) = resp.json()["files"]
+    assert result["name"] == "report.pdf"
+    assert result["canonical_name"] == "report.pdf"
+    assert {key: result[key] for key in expected} == expected
+    if expected["state"] not in ("unchanged", "changed"):
+        assert result["basis"] is None
+
+
+def test_source_check_hint_unicode_and_duplicates_resolve_to_one_record(tmp_path):
+    """Hinted and NFD spellings resolve to the stored NFC canonical record, and
+    names sharing a canonical name are each answered, not refused: telling
+    them apart is the client's job, by ``canonical_name``."""
+    nfc = unicodedata.normalize("NFC", "café.pdf")
+    nfd = unicodedata.normalize("NFD", "café.pdf")
+    rows = {"doc-1": _row("processed", file_path=nfc, source_sha256=_LOCAL_SHA)}
+    files = [
+        {"name": "café.[native].pdf", "sha256": _LOCAL_SHA},
+        {"name": nfd, "sha256": _LOCAL_SHA.upper()},
+        {"name": nfc, "sha256": _OTHER_SHA},
+    ]
+    resp = _check(tmp_path, rows, files)
+    assert resp.status_code == 200, resp.text
+    results = resp.json()["files"]
+    assert [r["name"] for r in results] == [f["name"] for f in files]
+    assert [r["state"] for r in results] == ["unchanged", "unchanged", "changed"]
+    assert {r["doc_id"] for r in results} == {"doc-1"}
+    assert results[0]["canonical_name"] == nfc
+
+
+@pytest.mark.parametrize(
+    ("files", "status"),
+    [
+        pytest.param([{"name": "../x.pdf", "sha256": _LOCAL_SHA}], 400, id="path"),
+        pytest.param([{"name": "x.pdf", "sha256": "zz"}], 422, id="bad-sha"),
+        pytest.param([], 422, id="empty"),
+        pytest.param(
+            [{"name": f"{i}.pdf", "sha256": _LOCAL_SHA} for i in range(1001)],
+            422,
+            id="over-limit",
+        ),
+    ],
+)
+def test_source_check_rejects_malformed_requests(tmp_path, files, status):
+    resp = _check(tmp_path, {}, files)
+    assert resp.status_code == status

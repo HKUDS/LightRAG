@@ -485,6 +485,10 @@ def test_carry_over_keys_grouped_by_stage():
         # purge into a permanent fail-closed refusal.
         "kg_write_state",
         "kg_purge",
+        # Source digest of the enqueued file — NOT stage fields either:
+        # /documents/source_check compares against them for the record's life.
+        "source_sha256",
+        "source_size",
         # Duplicate demotion — NOT stage fields, so they sit after the stage
         # groups and do not disturb the dialog's timeline. ``is_duplicate`` is
         # the predicate every backend uses to exclude a row from its canonical

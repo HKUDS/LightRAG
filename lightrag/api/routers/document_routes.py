@@ -6,11 +6,13 @@ import asyncio
 import base64
 import binascii
 import errno
+import hashlib
 import math
 import os
 import re
 import shutil
 import sqlite3
+from stat import S_ISREG
 import tempfile
 import time
 import unicodedata
@@ -33,6 +35,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import (
     Annotated,
+    Awaitable,
+    Callable,
     Collection,
     Dict,
     Iterator,
@@ -139,8 +143,11 @@ from lightrag.utils_pipeline import (
     count_active_documents,
     document_source_spellings,
     document_text_bytes_over_limit,
+    hash_source_file,
     read_source_file_basename,
     resolve_source_key_spellings,
+    SOURCE_SHA256_METADATA_KEY,
+    SOURCE_SIZE_METADATA_KEY,
 )
 from lightrag.api.admission import adopt_admission_ticket
 from lightrag.api.utils_api import get_combined_auth_dependency
@@ -1405,6 +1412,82 @@ class StatusCountsResponse(BaseModel):
     )
 
 
+# Most files one ``/documents/source_check`` request may name.
+SOURCE_CHECK_MAX_FILES = 1000
+
+SourceCheckState = Literal[
+    "new", "unchanged", "changed", "failed", "in_progress", "pending_file"
+]
+
+
+class SourceCheckFile(BaseModel):
+    name: str = Field(
+        description=(
+            "File basename as it would be uploaded, parser hint included. "
+            "A path or an unsafe name is refused with 400, as on upload."
+        )
+    )
+    sha256: str = Field(
+        pattern=r"^[0-9a-fA-F]{64}$",
+        description="SHA-256 of the local file's bytes, hex",
+    )
+    size: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description="Byte size of the local file; optional, only short-circuits",
+    )
+
+
+class SourceCheckRequest(BaseModel):
+    files: List[SourceCheckFile] = Field(
+        min_length=1,
+        max_length=SOURCE_CHECK_MAX_FILES,
+        description=(
+            f"Files to check, at most {SOURCE_CHECK_MAX_FILES}. Names that "
+            "share a canonical name are each answered; telling them apart is "
+            "the caller's job (see canonical_name)."
+        ),
+    )
+
+
+class SourceCheckResult(BaseModel):
+    name: str = Field(description="The name as sent")
+    canonical_name: str = Field(
+        description=(
+            "The document name the server stores for it: parser hint "
+            "stripped. Local files sharing one can never all be uploaded."
+        )
+    )
+    state: SourceCheckState = Field(
+        description=(
+            "new: an upload would be accepted. unchanged / changed: a processed "
+            "document holds the name and its source bytes are / are not the "
+            "sent ones. failed: a failed document holds the name. in_progress: "
+            "a document holds the name and is queued, being processed or being "
+            "deleted. pending_file: no document, but a same-name file waits in "
+            "the input directory for a scan."
+        )
+    )
+    doc_id: Optional[str] = Field(default=None)
+    doc_status: Optional[str] = Field(default=None)
+    track_id: Optional[str] = Field(default=None)
+    basis: Optional[Literal["recorded", "stored_file", "none"]] = Field(
+        default=None,
+        description=(
+            "Set for unchanged / changed: where the stored digest came from. "
+            "recorded: doc_status.metadata.source_sha256; stored_file: hashed "
+            "now from the archived source of a record that predates recording; "
+            "none: nothing to compare, reported as changed."
+        ),
+    )
+
+
+class SourceCheckResponse(BaseModel):
+    files: List[SourceCheckResult] = Field(
+        description="One entry per request entry, in request order"
+    )
+
+
 class SupportedFileTypesResponse(BaseModel):
     """Response model for the upload allowlist and parser capability matrix
 
@@ -2256,6 +2339,109 @@ def find_existing_file_by_file_path(input_dir: Path, file_path: str) -> Path | N
     return None
 
 
+def _archived_source_file(parsed_dir: Path, names: Sequence[str]) -> Path | None:
+    """The one archived source of a processed record, or None when unsure.
+
+    A processed source is moved to ``__parsed__`` under its own name, or under
+    ``<stem>_001<suffix>`` and onwards when that name is taken. Once a numbered
+    variant exists, the plain name may hold an older document's bytes, so the
+    answer is None (reported as ``basis: "none"``, i.e. changed) rather than a
+    guess that could read as unchanged. Symlinks are never followed.
+    """
+    found: list[Path] = []
+    for name in dict.fromkeys(n for n in names if n):
+        candidate = parsed_dir / name
+        try:
+            mode = candidate.lstat().st_mode
+        except OSError:
+            continue
+        if not S_ISREG(mode):
+            return None
+        stem, suffix = Path(name).stem, Path(name).suffix
+        if (parsed_dir / f"{stem}_001{suffix}").exists():
+            return None
+        found.append(candidate)
+    return found[0] if len(found) == 1 else None
+
+
+def _stored_source_digest(
+    parsed_dir: Path, names: Sequence[str]
+) -> dict[str, Any] | None:
+    """Hash the archived source of a record without a recorded digest (blocking)."""
+    source = _archived_source_file(parsed_dir, names)
+    if source is None:
+        return None
+    try:
+        return hash_source_file(source)
+    except OSError as error:
+        logger.warning(f"source_check: cannot hash archived source {source}: {error}")
+        return None
+
+
+def _input_dir_name_index(input_dir: Path) -> dict[str, Path]:
+    """Canonical name -> input-dir file, for one source_check request (blocking).
+
+    Built once per request instead of one directory listing per name; matches
+    what :func:`find_existing_file_by_file_path` would find.
+    """
+    index: dict[str, Path] = {}
+    try:
+        entries = sorted(input_dir.iterdir(), key=lambda entry: entry.name)
+    except FileNotFoundError:
+        return index
+    for entry in entries:
+        if entry.is_file():
+            index.setdefault(normalize_file_path(entry.name), entry)
+    return index
+
+
+@dataclass(frozen=True)
+class ExistingUploadName:
+    """What already holds an upload name (see :func:`find_existing_upload_name`)."""
+
+    canonical_name: str
+    doc_id: str | None = None
+    doc: Any = None
+    input_file: Path | None = None
+
+    @property
+    def exists(self) -> bool:
+        return self.doc is not None or self.input_file is not None
+
+
+async def find_existing_upload_name(
+    doc_status: Any,
+    filename: str,
+    find_input_file: Callable[[str, str], Awaitable[Path | None]],
+) -> ExistingUploadName:
+    """Find what makes an upload of ``filename`` a same-name 409, if anything.
+
+    ``/documents/upload`` and ``/documents/source_check`` both decide through
+    this function, so "source_check says new" and "upload is not refused for
+    its name" cannot drift apart. A primary doc_status row under the canonical
+    name, in any Unicode spelling, is checked first; only when there is none
+    is ``find_input_file(filename, canonical_name)`` asked for a same-name file
+    in the input directory.
+    """
+    canonical_name = normalize_file_path(filename)
+    if canonical_name != UNKNOWN_FILE_SOURCE:
+        for spelling in document_source_spellings(canonical_name):
+            match = await doc_status.get_doc_by_file_basename(spelling)
+            if match:
+                doc_id, doc = match
+                return ExistingUploadName(canonical_name, doc_id=doc_id, doc=doc)
+    input_file = await find_input_file(filename, canonical_name)
+    return ExistingUploadName(canonical_name, input_file=input_file)
+
+
+def _same_name_input_file(input_dir: Path, filename: str, canonical_name: str):
+    """Upload's input-directory check: exact name first, then canonical scan."""
+    exact = input_dir / filename
+    if exact.exists():
+        return exact
+    return find_existing_file_by_file_path(input_dir, canonical_name)
+
+
 def canonicalize_archived_file_variant_basename(
     file_path: Path | str, *, strip_archive_suffix: bool = False
 ) -> str:
@@ -2524,6 +2710,7 @@ async def pipeline_enqueue_file(
     from_scan: bool = False,
     admission_token: str | None = None,
     known_file_size: int | None = None,
+    source_digest: dict[str, Any] | None = None,
 ) -> tuple[bool, str]:
     """Add a file to the queue for processing
 
@@ -2543,6 +2730,12 @@ async def pipeline_enqueue_file(
             candidate spool recorded at discovery time; it feeds error reports
             only, so a size that went stale between discovery and enqueue costs
             nothing.
+        source_digest: ``{"sha256", "size"}`` of the bytes the caller wrote to
+            ``file_path`` (the upload hashes while streaming). When omitted
+            (scan) the file is read once here, so the record always describes
+            the bytes it was enqueued from; an unreadable file is enqueued
+            without a digest and ``/documents/source_check`` reports it as
+            changed.
     Returns:
         tuple: (success: bool, track_id: str)
     """
@@ -2647,6 +2840,14 @@ async def pipeline_enqueue_file(
         parse_engine_field = encode_parse_engine(
             extraction_engine, directives.engine_params
         )
+        if source_digest is None:
+            try:
+                source_digest = await asyncio.to_thread(hash_source_file, file_path)
+            except OSError as hash_error:
+                logger.warning(
+                    f"[File Extraction]Cannot hash {file_path.name}; enqueuing "
+                    f"it without a source digest: {hash_error}"
+                )
         try:
             enqueue_kwargs = {
                 "file_paths": str(file_path),
@@ -2656,6 +2857,8 @@ async def pipeline_enqueue_file(
                 "process_options": api_process_options,
                 "from_scan": from_scan,
             }
+            if source_digest is not None:
+                enqueue_kwargs["source_digests"] = [source_digest]
             if admission_token is not None:
                 # Only sent when the caller actually holds a reservation; None
                 # is the enqueue's own default and adding it would be noise.
@@ -2717,6 +2920,7 @@ async def pipeline_index_file(
     file_path: Path,
     track_id: str = None,
     admission_token: str | None = None,
+    source_digest: dict[str, Any] | None = None,
 ):
     """Index a file with track_id
 
@@ -2729,10 +2933,15 @@ async def pipeline_index_file(
             instead of counting this request twice (LR2 §9.2). Released here,
             between enqueue and processing — see
             :func:`_release_admission_after_enqueue`.
+        source_digest: forwarded to :func:`pipeline_enqueue_file`.
     """
     try:
         success, _ = await pipeline_enqueue_file(
-            rag, file_path, track_id, admission_token=admission_token
+            rag,
+            file_path,
+            track_id,
+            admission_token=admission_token,
+            source_digest=source_digest,
         )
         # The enqueue is over (its writes and, on failure, its error-document
         # writes are all behind us), so the reservation has nothing left to
@@ -5636,11 +5845,17 @@ def create_document_routes(
             # accept the upload.  Replacing an existing document requires an
             # explicit DELETE first; we no longer write a "duplicated" 200
             # response that silently no-ops.
-            existing_doc_data = await get_existing_doc_by_file_path_candidates(
-                rag.doc_status, file_path
+            # INPUT directory check, using canonical parser-hint names.
+            # Fast path: exact filename match avoids iterdir on large input
+            # directories. Shared with /documents/source_check.
+            async def upload_input_file(filename: str, canonical: str):
+                return _same_name_input_file(doc_manager.input_dir, filename, canonical)
+
+            existing_name = await find_existing_upload_name(
+                rag.doc_status, safe_filename, upload_input_file
             )
-            if existing_doc_data:
-                status = get_doc_status_value(existing_doc_data) or "unknown"
+            if existing_name.doc is not None:
+                status = get_doc_status_value(existing_name.doc) or "unknown"
                 raise HTTPException(
                     status_code=409,
                     detail=(
@@ -5648,16 +5863,7 @@ def create_document_routes(
                         f"(Status: {status}). Delete the existing record before re-uploading."
                     ),
                 )
-
-            # INPUT directory check, using canonical parser-hint names.
-            # Fast path: exact filename match avoids iterdir on large input directories.
-            canonical_filename = normalize_file_path(safe_filename)
-            if file_path.exists():
-                existing_input_file: Path | None = file_path
-            else:
-                existing_input_file = find_existing_file_by_file_path(
-                    doc_manager.input_dir, canonical_filename
-                )
+            existing_input_file = existing_name.input_file
             if existing_input_file:
                 raise HTTPException(
                     status_code=409,
@@ -5672,6 +5878,9 @@ def create_document_routes(
             bytes_written = 0
             chunk_size = 1024 * 1024  # 1MB chunks
             needs_cleanup = False
+            # The source digest is taken from the chunks being written, so the
+            # record describes exactly these bytes without a second read.
+            source_hasher = hashlib.sha256()
 
             upload_opener = upload_file_opener(doc_manager.input_dir)
             out_file_context = aiofiles.open(file_path, "xb", opener=upload_opener)
@@ -5725,17 +5934,18 @@ def create_document_routes(
                             break
 
                         # Check size limit during streaming (if not checked before)
+                        bytes_written += len(chunk)
                         if (
                             global_args.max_upload_size is not None
                             and global_args.max_upload_size > 0
+                            and bytes_written > global_args.max_upload_size
                         ):
-                            bytes_written += len(chunk)
-                            if bytes_written > global_args.max_upload_size:
-                                needs_cleanup = True
-                                break
+                            needs_cleanup = True
+                            break
 
                         # Write chunk to file
                         await settle_file_io(out_file.write(chunk))
+                        source_hasher.update(chunk)
                 except asyncio.CancelledError as exc:
                     pending_cancel = pending_cancel or exc
                     raise
@@ -5791,6 +6001,10 @@ def create_document_routes(
                 )
 
             track_id = generate_track_id("upload")
+            source_digest = {
+                "sha256": source_hasher.hexdigest(),
+                "size": bytes_written,
+            }
 
             # Bg task: enqueue -> release the admission slot -> drive
             # processing, in that order. ``pipeline_index_file`` calls
@@ -5816,6 +6030,7 @@ def create_document_routes(
                         file_path,
                         track_id,
                         admission_token=enqueue_token,
+                        source_digest=source_digest,
                     )
                 finally:
                     await _release_enqueue_slot(rag, enqueue_token)
@@ -7397,6 +7612,117 @@ def create_document_routes(
             supported_extensions=list(doc_manager.supported_extensions),
             engines=doc_manager.engine_capabilities,
         )
+
+    @router.post(
+        "/source_check",
+        response_model=SourceCheckResponse,
+        dependencies=[Depends(combined_auth)],
+    )
+    async def check_document_sources(
+        request: SourceCheckRequest,
+    ) -> SourceCheckResponse:
+        """
+        Tell, per file name and SHA-256, whether the workspace holds that file.
+
+        Read-only and allowed in every pipeline state; no file bytes are sent.
+        A client syncing a folder uploads ``new`` files, and replaces
+        ``changed`` / ``failed`` ones by deleting the document and uploading
+        the file again (there is no server-side replace).
+
+        ``new`` is answered exactly when ``/documents/upload`` would not refuse
+        the name with a same-name 409 at this moment: both routes decide
+        through one helper. A processed document is compared through its
+        recorded ``metadata.source_sha256``; a record that predates recording
+        is compared by hashing its archived source in ``__parsed__`` (never
+        written back), and when no source can be identified the answer is
+        ``changed`` with ``basis: "none"``, so a needless replace is the worst
+        outcome, never a missed update.
+
+        Raises:
+            HTTPException: 400 for a path or unsafe name (as on upload), 422
+                for a malformed request, 500 on a storage error.
+        """
+        input_dir = doc_manager.input_dir
+        names = [sanitize_filename(entry.name, input_dir) for entry in request.files]
+        try:
+            input_index: dict[str, Path] | None = None
+
+            async def indexed_input_file(filename: str, canonical: str):
+                nonlocal input_index
+                if (input_dir / filename).exists():
+                    return input_dir / filename
+                if input_index is None:
+                    input_index = await asyncio.to_thread(
+                        _input_dir_name_index, input_dir
+                    )
+                return input_index.get(canonical)
+
+            results: list[SourceCheckResult] = []
+            for entry, name in zip(request.files, names):
+                existing = await find_existing_upload_name(
+                    rag.doc_status, name, indexed_input_file
+                )
+                result = {"name": name, "canonical_name": existing.canonical_name}
+                if existing.doc is None:
+                    state = "pending_file" if existing.input_file else "new"
+                    results.append(SourceCheckResult(**result, state=state))
+                    continue
+                status = get_doc_status_value(existing.doc) or "unknown"
+                result.update(
+                    doc_id=existing.doc_id,
+                    doc_status=status,
+                    track_id=get_doc_track_id(existing.doc) or None,
+                )
+                if status == DocStatus.FAILED.value:
+                    results.append(SourceCheckResult(**result, state="failed"))
+                    continue
+                if status != DocStatus.PROCESSED.value:
+                    # Active, deleting or unknown: nothing a sync may touch now.
+                    results.append(SourceCheckResult(**result, state="in_progress"))
+                    continue
+                metadata = (
+                    existing.doc.get("metadata")
+                    if isinstance(existing.doc, dict)
+                    else getattr(existing.doc, "metadata", None)
+                )
+                if not isinstance(metadata, dict):
+                    metadata = {}
+                recorded = metadata.get(SOURCE_SHA256_METADATA_KEY)
+                if isinstance(recorded, str) and recorded:
+                    basis = "recorded"
+                    stored = {
+                        "sha256": recorded,
+                        "size": metadata.get(SOURCE_SIZE_METADATA_KEY),
+                    }
+                else:
+                    stored = await asyncio.to_thread(
+                        _stored_source_digest,
+                        input_dir / PARSED_DIR_NAME,
+                        [
+                            read_source_file_basename(metadata) or "",
+                            existing.canonical_name,
+                        ],
+                    )
+                    basis = "stored_file" if stored else "none"
+                unchanged = (
+                    stored is not None
+                    and stored["sha256"] == entry.sha256.lower()
+                    and (entry.size is None or stored.get("size") in (None, entry.size))
+                )
+                results.append(
+                    SourceCheckResult(
+                        **result,
+                        state="unchanged" if unchanged else "changed",
+                        basis=basis,
+                    )
+                )
+            return SourceCheckResponse(files=results)
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.error(f"Error /documents/source_check: {e}")
+            logger.error(traceback.format_exc())
+            raise internal_server_error(e)
 
     @router.post(
         "/reprocess_failed",
