@@ -215,24 +215,31 @@ def _string_field(number: int, record: dict[str, Any], name: str) -> str:
     return value
 
 
-# Fields a backend adds to its own records, which an export of that backend
-# carries: MongoDB and OpenSearch store ``source_ids`` (derived from
-# ``source_id``) and return their document ``_id``, and MongoDB edges also hold
-# their endpoints as ``source_node_id`` / ``target_node_id``. Every backend
-# derives them again on write, and some refuse them as properties (a list
-# value, MongoDB's immutable ``_id``), so the import drops them.
-BACKEND_MANAGED_KEYS = ("_id", "source_ids", "source_node_id", "target_node_id")
+# Fields a backend adds to its own records on write, which an export of that
+# backend carries. Every backend derives them again, and some refuse them as
+# properties (a list value, MongoDB's immutable ``_id``), so the import drops
+# them. This is the complete set as of the backends in ``lightrag/kg``: the
+# other backends return only what was stored.
+#   MongoDB / OpenSearch nodes and edges: ``_id``, ``source_ids``
+#   MongoDB / OpenSearch edges: ``source_node_id``, ``target_node_id``
+#   MongoDB edges: ``edge_lo``, ``edge_hi``;  OpenSearch edges: ``endpoints``
+BACKEND_NODE_KEYS = ("_id", "source_ids")
+BACKEND_EDGE_KEYS = (
+    *BACKEND_NODE_KEYS,
+    "source_node_id",
+    "target_node_id",
+    "edge_lo",
+    "edge_hi",
+    "endpoints",
+)
 
 
-def _properties(number: int, record: dict[str, Any]) -> dict:
+def _properties(number: int, record: dict[str, Any], managed: tuple[str, ...]) -> dict:
     """The record's properties without backend-managed fields (not validated)."""
     props = record.get("properties", {})
     if not isinstance(props, dict):
         raise ImportRefused(f"line {number}: 'properties' must be a JSON object")
-    props = dict(props)
-    for key in BACKEND_MANAGED_KEYS:
-        props.pop(key, None)
-    return props
+    return {key: value for key, value in props.items() if key not in managed}
 
 
 def _validated(number: int, props: dict, context: str, *, relation: bool) -> dict:
@@ -282,7 +289,7 @@ def _node(number: int, record: dict[str, Any]) -> tuple[str, dict, Any]:
     different value would rename the node and leave its edges unmatched.
     """
     node_id = _string_field(number, record, "id")
-    props = _properties(number, record)
+    props = _properties(number, record, BACKEND_NODE_KEYS)
     stored = props.get("entity_id")
     props["entity_id"] = node_id
     return (
@@ -310,7 +317,7 @@ def _edge(number: int, record: dict[str, Any]) -> tuple[str, str, dict, Any]:
         )
     props = _validated(
         number,
-        _properties(number, record),
+        _properties(number, record, BACKEND_EDGE_KEYS),
         f"edge {source!r} -> {target!r}",
         relation=True,
     )

@@ -215,7 +215,8 @@ async def test_dangling_edges_are_skipped_and_counted_on_request(tmp_path):
         # A stale entity_id would rename the node on Neo4j and orphan its edges.
         # A cleared source_id stays cleared, whatever source_ids still lists.
         _node("b", entity_id="stale", source_id="", source_ids=["old"]),
-        _node("c"),
+        # Edge-only backend fields are ordinary properties on a node.
+        _node("c", endpoints="kept"),
         _edge("a", "ghost"),
         _edge(
             "a",
@@ -225,6 +226,9 @@ async def test_dangling_edges_are_skipped_and_counted_on_request(tmp_path):
             _id="0f",
             source_node_id="a",
             target_node_id="b",
+            edge_lo="a",
+            edge_hi="b",
+            endpoints=["a", "b"],
         ),
         # A numeric-string weight is stored as a number: ingestion sums them.
         # 0.5 is below its two distinct sources, so it is raised to 2.0.
@@ -245,7 +249,7 @@ async def test_dangling_edges_are_skipped_and_counted_on_request(tmp_path):
             [
                 ("a", {"entity_type": "t", "source_id": "c1", "entity_id": "a"}),
                 ("b", {"entity_id": "b", "source_id": ""}),
-                ("c", {"entity_id": "c"}),
+                ("c", {"endpoints": "kept", "entity_id": "c"}),
             ],
         ),
         (

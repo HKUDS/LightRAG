@@ -88,8 +88,9 @@ counts the rewritten nodes under `entity_id_rewritten` and lists up to 20
 `[id, old entity_id]` pairs under `entity_id_rewritten_examples`.
 
 Fields a backend adds to its own records are dropped before validation:
-`_id` and `source_ids` (MongoDB and OpenSearch) and `source_node_id` /
-`target_node_id` (MongoDB edges). The target backend derives its own from
+`_id` and `source_ids` (MongoDB and OpenSearch nodes and edges), and on edges
+`source_node_id` / `target_node_id` (both), `edge_lo` / `edge_hi` (MongoDB)
+and `endpoints` (OpenSearch). The target backend derives its own from
 `source_id` and the endpoints, so `source_id` alone carries the provenance
 (an empty one stays empty, whatever `source_ids` still listed). The validation
 then checks the properties exactly as they will be written, the filled-in
