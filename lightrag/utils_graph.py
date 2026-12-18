@@ -4143,7 +4143,7 @@ DOCUMENT_GRAPH_BATCH_SIZE = 1000
 def _document_object_is_exclusive(
     tracking_row: Any, graph_data: dict[str, Any], doc_chunk_ids: set[str]
 ) -> bool:
-    """Whether deleting the document removes this entity or relation.
+    """Whether the object loses all its own sources before endpoint checks.
 
     Mirrors step 2 of ``LightRAG._purge_kg_contributions`` on purpose: a
     non-empty tracking row, else the graph ``source_id`` (so an empty row
@@ -4175,6 +4175,7 @@ def _anchor_list(row: Any, key: str) -> list | None:
 
 async def get_document_graph(
     *,
+    surviving_endpoint_chunks,
     doc_id: str,
     doc_status_storage,
     full_entities_storage,
@@ -4276,6 +4277,17 @@ async def get_document_graph(
                 else:
                     shared_entities.append(name)
 
+    # An edge with a live chunk outside this document can keep an endpoint
+    # even when the entity's own tracking row has lost that chunk.
+    removed_names = set(exclusive_entities)
+    for start in range(0, len(exclusive_entities), DOCUMENT_GRAPH_BATCH_SIZE):
+        batch = exclusive_entities[start : start + DOCUMENT_GRAPH_BATCH_SIZE]
+        rescued = await surviving_endpoint_chunks(set(batch), doc_chunk_ids)
+        removed_names.difference_update(rescued)
+        shared_entities.extend(rescued)
+    exclusive_entities = sorted(removed_names)
+    shared_entities.sort()
+
     exclusive_relations: list[list[str]] = []
     shared_relations: list[list[str]] = []
     missing_relations: list[list[str]] = []
@@ -4304,9 +4316,10 @@ async def get_document_graph(
                 continue
             if not classify:
                 continue
-            # Deletion skips an edge without a source_id field: it is kept.
-            if "source_id" in edge and _document_object_is_exclusive(
-                row, edge, doc_chunk_ids
+            # Removing either endpoint also removes the edge, regardless of sources.
+            if removed_names.intersection(pair) or (
+                "source_id" in edge
+                and _document_object_is_exclusive(row, edge, doc_chunk_ids)
             ):
                 exclusive_relations.append(list(pair))
             else:

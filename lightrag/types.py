@@ -70,7 +70,8 @@ class DocumentGraph(BaseModel):
     """The entities and relations one document contributed, by name.
 
     ``exclusive_*``, ``shared_*`` and ``missing_*`` are disjoint and together
-    cover every object the document's anchor rows name.
+    cover every object the document's anchor rows name. A listed relation
+    is exclusive if deletion removes either endpoint.
     """
 
     doc_id: str

@@ -42,6 +42,11 @@ class _Graph:
         self.reads.append(list(node_ids))
         return {n: deepcopy(self.nodes[n]) for n in node_ids if n in self.nodes}
 
+    async def get_nodes_edges_batch(self, node_ids):
+        return {
+            name: [pair for pair in self.edges if name in pair] for name in node_ids
+        }
+
     async def get_edges_batch(self, pairs):
         self.reads.append(list(pairs))
         result = {}
@@ -50,6 +55,10 @@ class _Graph:
             if data is not None:
                 result[(pair["src"], pair["tgt"])] = deepcopy(data)
         return result
+
+
+class _PreviewRag(SimpleNamespace):
+    _surviving_endpoint_chunks = LightRAG._surviving_endpoint_chunks
 
 
 def _rag(*, status_row=None, entity_row=None, relation_row=None):
@@ -83,7 +92,8 @@ def _rag(*, status_row=None, entity_row=None, relation_row=None):
         if status_row is not None
         else {"status": "processed", "file_path": "a.md", "chunks_list": ["c1", "c2"]}
     }
-    return SimpleNamespace(
+    return _PreviewRag(
+        text_chunks=_KV({"c7": {"content": "live"}}),
         doc_status=_KV(status_rows),
         full_entities=_KV(
             {"doc-1": entity_row}
@@ -136,6 +146,12 @@ async def test_document_graph_classifies_exclusive_shared_and_missing(monkeypatc
     assert graph.missing_relations == [["Alpha", "Delta"], ["Alpha", "Gone"]]
     assert len(rag.chunk_entity_relation_graph.reads) > 2
     assert "nodes" not in graph.model_dump()
+
+    # A live chunk cited only by an incident edge rescues Delta.
+    rag.chunk_entity_relation_graph.edges[("Delta", "Other")] = {"source_id": "c7"}
+    rescued = await LightRAG.aget_document_graph(rag, "doc-1")
+    assert rescued.exclusive_entities == ["Alpha"]
+    assert rescued.shared_entities == ["Beta", "Delta", "Gamma"]
 
 
 async def test_document_graph_over_the_bound_is_refused_before_graph_reads(
@@ -246,6 +262,20 @@ async def test_document_graph_exclusive_set_is_what_deletion_removes(real_rag):
         {"Gamma": {"chunk_ids": [chunk_a, "manual_creation"], "count": 2}}
     )
 
+    await rag.acreate_entity("Qux", {"description": "Curated entity"})
+    await rag.acreate_relation("Bar", "Qux", {"description": "Curated relation"})
+    graph = rag.chunk_entity_relation_graph
+    assert await graph.has_edge("Bar", "Qux")
+    # A placeholder cannot rescue Bar because it is not a stored chunk.
+    await rag.relation_chunks.upsert(
+        {
+            make_relation_chunk_key("Foo", "Bar"): {
+                "chunk_ids": [chunk_a, "manual_creation"],
+                "count": 2,
+            }
+        }
+    )
+
     preview = await rag.aget_document_graph("doc-a")
     assert preview.exclusive_entities == ["Bar"]
     assert preview.shared_entities == ["Foo", "Gamma"]
@@ -256,7 +286,8 @@ async def test_document_graph_exclusive_set_is_what_deletion_removes(real_rag):
     result = await rag.adelete_by_doc_id("doc-a")
     assert result.status == "success"
 
-    graph = rag.chunk_entity_relation_graph
+    assert not await graph.has_edge("Bar", "Qux")
+    assert await graph.has_node("Qux")
     candidates = preview.exclusive_entities + preview.shared_entities
     survivors = await graph.get_nodes_batch(candidates)
     assert sorted(set(candidates) - set(survivors)) == preview.exclusive_entities

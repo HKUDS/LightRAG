@@ -3343,6 +3343,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         return await get_document_graph(
             doc_id=doc_id,
+            surviving_endpoint_chunks=self._surviving_endpoint_chunks,
             doc_status_storage=self.doc_status,
             full_entities_storage=self.full_entities,
             full_relations_storage=self.full_relations,

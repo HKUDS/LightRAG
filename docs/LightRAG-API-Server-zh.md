@@ -1371,14 +1371,15 @@ curl -H "X-API-Key: <key>" "http://localhost:9621/graph/document?doc_id=doc-1f2e
 
 **说明**：
 - 文档 `full_entities` / `full_relations` 行中的每个实体和关系（包括关系的端点）恰好属于以下三组之一：
-  - `exclusive_*`：删除该文档时会被删除。对象的所有来源 chunk 都属于该文档。
-  - `shared_*`：删除该文档时会被保留。仍有其他文档支持它，或它保留 `manual_creation` / `UNKNOWN` 占位来源，或它没有任何来源（手工创建的对象）。
+  - `exclusive_*`：删除该文档时会被删除。
+  - `shared_*`：删除该文档时会被保留。
   - `missing_*`：文档抽取时记录了该名称，但它已不在图谱中，例如合并或重命名之后。
 - 对象的来源按文档删除使用的规则判定：`entity_chunks` / `relation_chunks` 行中列有 chunk 时以该行为准，否则取对象的 `source_id`。
 - 文档没有 chunk 列表时，`exclusive_*` 和 `shared_*` 为 `null`。文档没有 `full_entities` / `full_relations` 行时（尚未处理，或插入时未构建知识图谱），`anchors_found` 为 `false`。
 - 响应不会截断。当这些行列出的实体和关系合计超过 100,000 个时，请求在读取图谱之前即以 **413** 拒绝；`detail` 中给出 `entity_count`、`relation_count` 和 `limit`。
 - 结果是某一时刻的快照：读取不会与正在运行的管道加锁互斥，正在处理或删除的文档随后可能发生变化。
-- 与删除的已知差异：本身不独占、但失去一个独占端点的关系会被删除操作移除，却不会出现在 `exclusive_*` 中；挂在独占实体上、而文档行中未记录的手工关系同样不会出现。删除时因存活关系仍引用有效 chunk 而保留的实体（旧版数据行），以及进行中的自定义 chunk 补丁暂存的 chunk，也未纳入考虑。
+- 如果关联的关系仍引用该文档之外实际存在的 chunk，删除时会保留该实体，并将其列入 `shared_entities`。占位来源不能保住端点。文档记录的关系只要失去任一端点，就会列入 `exclusive_relations`。
+- 与删除的已知差异：未列在文档记录中的手工关系可能随端点一起删除，但不会出现在结果中。预览也不考虑进行中的自定义 chunk 补丁暂存的 chunk。
 - 未知的 `doc_id` 返回 **404**。在 Python 中使用 `await rag.aget_document_graph(doc_id)`：未知文档返回 `None`，超出上限时抛出 `DocumentGraphTooLargeError`。
 
 ### .env 文件示例
