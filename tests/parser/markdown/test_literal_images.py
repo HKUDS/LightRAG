@@ -46,6 +46,22 @@ def _resolved(line: str) -> tuple[list[str], str]:
         "    <table><tr><td>Engine</td><td>native</td></tr></table>\n\n",
         "\t$$x^2$$\n\n",
         "- Example:\n\n      $$x^2$$\n\n",
+        # Raw HTML blocks: MarkdownIt reads these as html_block, so image
+        # syntax inside is literal text and no payload inside may materialize.
+        "<pre>![example](example.png)</pre>\n\n",
+        "<pre>\n![example](example.png)\n</pre>\n\n",
+        '<pre class="code">![example](example.png)</pre>\n\n',
+        "  <pre>![example](example.png)</pre>\n\n",
+        "<pre>\n![example](example.png)\n</PRE>\n\n",
+        "<pre>\n# not a heading\n$$x^2$$\n| a | b |\n| --- | --- |\n"
+        "![example](example.png)\n</pre>\n\n",
+        "<pre>\n<table><tr><td>Engine</td></tr></table>\n"
+        "![example](example.png)\n</pre>\n\n",
+        # Comment, script and div HTML blocks also end at their CommonMark
+        # boundary; a later real image is not swallowed with them.
+        "<!--\n<pre>\n-->\n\n",
+        "<script>\n<pre>\n![example](example.png)\n</script>\n\n",
+        "<div>\n<pre>\n![example](example.png)\n</pre>\n</div>\n\n",
     ],
 )
 def test_literal_examples_are_preserved_without_resolving(literal):
@@ -146,7 +162,7 @@ def test_a_document_without_an_indented_image_is_not_block_parsed(monkeypatch):
 
     # Indented lines and images, but no image after four spaces or a tab.
     extract_markdown(
-        "Para ![a](a.png)\n\n    code\n\n  ![b](b.png)    ![c](c.png)\n",
+        "x < y\nPara ![a](a.png)\n\n    code\n\n  ![b](b.png)    ![c](c.png)\n",
         image_resolver=Resolver(),
     )
     assert parsed == []

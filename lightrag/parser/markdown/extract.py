@@ -24,7 +24,8 @@ the content string entirely.
 
 Supported subset (NOT full CommonMark/GFM, by design — see the parser plan):
 ATX headings, simple pipe tables (with a header row), block-level ``$$`` math,
-inline ``![alt](src)`` images, and HTML ``<table>`` blocks. Escaped pipes
+inline ``![alt](src)`` images, HTML ``<table>`` blocks, and other raw HTML
+blocks (their image syntax stays literal). Escaped pipes
 (``\\|``) inside a table cell are unescaped into cell text. An escaped
 ``\\![`` and an image inside a single-line inline code span stay literal
 text, and so do a block equation, a pipe/HTML table and an image on a line
@@ -99,6 +100,9 @@ _DELIMITER_CELL_RE = re.compile(r"^:?-+:?$")
 # A list item marker (``-``, ``+``, ``*``, ``1.`` or ``1)``) at most three
 # columns deep, followed by a space, a tab or the end of the line.
 _LIST_ITEM_RE = re.compile(r"^ {0,3}(?:[-+*]|[0-9]{1,9}[.)])(?:[ \t]|$)")
+# Cheap pre-filter for HTML blocks: a tag/comment/declaration opening.  Plain
+# prose comparison ``x < y`` must not trigger a full block parse.
+_HTML_BLOCK_CANDIDATE_RE = re.compile(r"<[A-Za-z/!?]")
 # A top-level YAML mapping key line: a key that starts with a word character
 # or a quote, up to its first ``:``, which is followed by a space, a tab or the
 # end of the line. Markdown block markers (``- ``, ``> ``, ``* ``) never start
@@ -839,9 +843,35 @@ def extract_markdown(
     i = _front_matter_length(lines)
     cur_lines.extend(lines[:i])
     code_lines = _indented_code_lines(text, lines, i)
+    html_block_lines = _html_block_lines(text, lines, i)
     while i < n:
         line = lines[i]
         stripped = line.strip()
+
+        # --- raw HTML block (pre/script/style/comment/div/...) ---------------
+        # Check before the fence scanner: a ``` line inside a raw HTML block
+        # is HTML text, not a Markdown fence.  MarkdownIt's own ``html_block``
+        # line maps carry container-relative ranges: blockquote/list-nested
+        # <pre>, closing-tag grammar, blank-line ended <div> blocks and
+        # unclosed EOF all match CommonMark.  Direct <table> blocks stay out
+        # of this set (the table branch below owns them).  Nothing inside raw
+        # HTML becomes an image, heading, table or equation payload.
+        if i in html_block_lines:
+            # An over-indented fence ends at the first non-blank column-0
+            # line, even when that line is raw HTML.  Apply that transition
+            # here because this branch runs before the fence state machine.
+            if fence is not None and fence[2] > _FENCE_MAX_INDENT and line[:1].strip():
+                fence = None
+            heading_match = _HEADING_RE.match(line)
+            if _LIST_ITEM_RE.match(line):
+                in_list = True
+            elif line[:1].strip() and (
+                heading_match or i == 0 or not lines[i - 1].strip()
+            ):
+                in_list = False
+            cur_lines.append(line)
+            i += 1
+            continue
 
         # --- fenced code blocks: verbatim, suppress all detection ----------
         fence_match = _FENCE_RE.match(line.rstrip())
@@ -1020,6 +1050,65 @@ def _may_hold_indented_code_block(line: str) -> bool:
     )
 
 
+def _commonmark_line_map(
+    text: str, lines: list[str], start: int
+) -> tuple[str, list[int]]:
+    """Return post-front-matter source and split-line -> CommonMark line numbers.
+
+    ``str.splitlines`` also breaks at U+2028, form feed and other separators
+    that CommonMark keeps inside a line.  Walk only CR, LF and CRLF so parser
+    token maps can be mapped back to the extractor's ``lines`` indexes.  The
+    parser reads ``source`` (after the front matter), whose line numbers count
+    from ``start``.
+    """
+    cm_lines: list[int] = []
+    source_offset = cm_start = cm_line = position = 0
+    for index in range(len(lines)):
+        if index == start:
+            source_offset, cm_start = position, cm_line
+        if index >= start:
+            cm_lines.append(cm_line - cm_start)
+        position += len(lines[index])
+        if text.startswith("\r\n", position):
+            position += 2
+            cm_line += 1
+        else:
+            if position < len(text) and text[position] in "\r\n":
+                cm_line += 1
+            position += 1
+    return text[source_offset:], cm_lines
+
+
+def _html_block_lines(text: str, lines: list[str], start: int) -> frozenset[int]:
+    """Indexes of lines that MarkdownIt reads as raw ``html_block`` tokens.
+
+    Only non-table HTML blocks are returned: the extractor's own ``<table>``
+    branch owns tables.  The parser's ``token.map`` supplies the exact
+    container-relative, closing-tag-based range (blockquotes/lists, blank-line
+    ended ``<div>`` blocks, unclosed blocks at EOF) instead of a line-prefix
+    heuristic.  It parses the post-front-matter source and uses the same
+    CommonMark line map as ``_indented_code_lines``, so a U+2028 split or a
+    YAML block scalar cannot shift the range.
+    """
+    if not any(_HTML_BLOCK_CANDIDATE_RE.search(line) for line in lines[start:]):
+        return frozenset()
+    source, cm_lines = _commonmark_line_map(text, lines, start)
+    ranges = [
+        token.map
+        for token in _BLOCK_PARSER.parse(source)
+        if token.type == "html_block"
+        and token.map
+        and not starts_with_html_tag(token.content.lstrip().lower(), "table")
+    ]
+    range_starts = [first for first, _ in ranges]
+    indexes: set[int] = set()
+    for offset, line_number in enumerate(cm_lines):
+        k = bisect_right(range_starts, line_number) - 1
+        if k >= 0 and line_number < ranges[k][1]:
+            indexes.add(start + offset)
+    return frozenset(indexes)
+
+
 def _indented_code_lines(text: str, lines: list[str], start: int) -> frozenset[int]:
     """Indexes of ``lines[start:]`` that hold an image or block payload in code.
 
@@ -1047,28 +1136,7 @@ def _indented_code_lines(text: str, lines: list[str], start: int) -> frozenset[i
     ]
     if not candidates:
         return frozenset()
-    # Walk the line terminators: only CR, LF and CRLF end a CommonMark line.
-    # The parser reads the text after the front matter, so its line numbers
-    # count from ``start``.
-    cm_lines: list[int] = []
-    pending = iter(candidates)
-    next_candidate = next(pending)
-    source_offset = cm_start = cm_line = position = 0
-    for index in range(candidates[-1] + 1):
-        if index == start:
-            source_offset, cm_start = position, cm_line
-        if index == next_candidate:
-            cm_lines.append(cm_line - cm_start)
-            next_candidate = next(pending, -1)
-        position += len(lines[index])
-        if text.startswith("\r\n", position):
-            position += 2
-            cm_line += 1
-        else:
-            if position < len(text) and text[position] in "\r\n":
-                cm_line += 1
-            position += 1
-    source = text[source_offset:]
+    source, cm_lines = _commonmark_line_map(text, lines, start)
     ranges = [
         token.map
         for token in _BLOCK_PARSER.parse(source)
@@ -1076,7 +1144,8 @@ def _indented_code_lines(text: str, lines: list[str], start: int) -> frozenset[i
     ]
     range_starts = [first for first, _ in ranges]
     code: set[int] = set()
-    for index, line_number in zip(candidates, cm_lines):
+    for index in candidates:
+        line_number = cm_lines[index - start]
         k = bisect_right(range_starts, line_number) - 1
         if k >= 0 and line_number < ranges[k][1]:
             code.add(index)
