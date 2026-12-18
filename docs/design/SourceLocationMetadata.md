@@ -4,12 +4,12 @@
 
 ## What is recorded
 
-The value is a POSIX path relative to the directory the source was enqueued from. For every API upload and scan, that directory is the workspace input directory: uploads are written there and the scan does not recurse.
+The value is a POSIX path relative to the workspace input directory. It is recorded only for **managed sources**: files the API wrote there (upload) or found there (scan; it does not recurse). The marker is the source digest (`source_sha256` / `source_size`), which only those two paths supply. A caller of `apipeline_enqueue_documents` without a digest (SDK use of `pending_parse`) may enqueue from any directory. A path relative to that directory would name a different file once read against the input directory, so such a row gets no location, from enqueue or from its archive move. A scan whose read of the file fails enqueues without a digest, and the row then gets no location either.
 
 | When | Value | Written by |
 | --- | --- | --- |
-| Enqueue of a file-backed document (`pending_parse` with a known source name) | the source's own name, the same as `metadata.source_file` (`report.[mineru-iet].pdf`) | `_initial_doc_status` in `apipeline_enqueue_documents` |
-| After the parse stage archives the source | `__parsed__/<archived name>`, using the name the move actually chose (`__parsed__/report.[mineru-iet]_001.pdf` when the plain name was taken) | the parse worker, from the path `ParseContext.archive_source` received from the move |
+| Enqueue of a managed source (`pending_parse` with a known source name and a source digest) | the source's own name, the same as `metadata.source_file` (`report.[mineru-iet].pdf`) | `_initial_doc_status` in `apipeline_enqueue_documents` |
+| After the parse stage archives the source of a row that has a location | `__parsed__/<archived name>`, using the name the move actually chose (`__parsed__/report.[mineru-iet]_001.pdf` when the plain name was taken) | the parse worker, from the path `ParseContext.archive_source` received from the move |
 | After a scan archives the tracked source of a PROCESSED document (the parse-time move was skipped, so the file was still in the input directory) | `__parsed__/<archived name>`, from the path the scan's move returned | `record_scan_archived_source`, called by the scan's PROCESSED branch |
 
 Rules:
@@ -27,6 +27,8 @@ Rules:
 ## What is not recorded yet
 
 The RFC also defines `metadata.source_archive_location`: the canonical archive target, chosen and persisted **before** the move, with a different-name file at that target moved aside first. Today's archive move picks the first free name (`_001` and so on) at move time. Recording that pick as `source_archive_location` would store a value whose meaning differs from the RFC's, and it would then need migrating. It is therefore left to the RFC's implementation. `source_location` needs no such change: it is the exact current location under both schemes.
+
+Every row with a location also has a source digest, so a reader can check the file it finds against `source_sha256` before serving or deleting it. The RFC's artifact API should do so: a location that names the wrong bytes then fails closed instead of handing out another file.
 
 ## Accepted residue
 

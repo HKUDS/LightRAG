@@ -431,9 +431,9 @@ SOURCE_DIGEST_METADATA_KEYS: tuple[str, ...] = (
 )
 _SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
 
-# Exact current location of a managed source file, as a POSIX path relative to
-# the directory the source was enqueued from (the workspace input directory for
-# every API upload and scan): the source's own name at enqueue, then
+# Exact current location of a managed source file (an API upload or scan, the
+# callers that supply a source digest), as a POSIX path relative to the
+# workspace input directory: the source's own name at enqueue, then
 # ``__parsed__/<archived name>`` once the parse stage has archived it. Written
 # from facts only (the enqueued name, the path the archive move returned), never
 # reconstructed from a directory listing. Internal (never returned by the

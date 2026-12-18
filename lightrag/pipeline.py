@@ -1216,12 +1216,17 @@ class _PipelineMixin:
                 # can surface the per-document strategy without a full_docs lookup.
                 metadata["process_options"] = options_str
             source_file = _read_source_file(content_data)
+            source_digest = _source_digest_at(index)
             if source_file:
                 metadata["source_file"] = source_file
-                # The source sits in its enqueue directory under this name
-                # until the parse stage archives it.
-                metadata[SOURCE_LOCATION_METADATA_KEY] = source_file
-            metadata.update(_source_digest_at(index))
+                if source_digest:
+                    # A digest marks a managed source (API upload or scan),
+                    # which sits in the workspace input directory under this
+                    # name until the parse stage archives it. Any other caller
+                    # may enqueue from an arbitrary directory, where a path
+                    # relative to it would name another file: no location.
+                    metadata[SOURCE_LOCATION_METADATA_KEY] = source_file
+            metadata.update(source_digest)
             if metadata:
                 base["metadata"] = metadata
             return base
@@ -4601,9 +4606,12 @@ class _PipelineMixin:
                 # the cancellation check for the same reason: the file has
                 # already moved, so every later write of this row must say so.
                 # A location that cannot be expressed is dropped, not kept stale.
-                if parse_ctx_w.archived_source:
-                    if not isinstance(status_doc_w.metadata, dict):
-                        status_doc_w.metadata = {}
+                # Only a row that tracks a location (a managed source) gets one.
+                if (
+                    parse_ctx_w.archived_source
+                    and isinstance(status_doc_w.metadata, dict)
+                    and status_doc_w.metadata.get(SOURCE_LOCATION_METADATA_KEY)
+                ):
                     location_w = archived_source_location(parse_ctx_w.archived_source)
                     if location_w:
                         status_doc_w.metadata[SOURCE_LOCATION_METADATA_KEY] = location_w

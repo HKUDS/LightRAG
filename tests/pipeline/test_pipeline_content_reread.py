@@ -361,6 +361,15 @@ async def test_parse_cache_flush_error_does_not_block_handoff(tmp_path, monkeypa
             "__parsed__/report_001.pdf",
             id="resume-recorded",
         ),
+        # A row without a location (no source digest at enqueue) gets none
+        # from the archive move either.
+        pytest.param(
+            FULL_DOCS_FORMAT_PENDING_PARSE,
+            "/in/__parsed__/report.pdf",
+            None,
+            None,
+            id="untracked-source",
+        ),
         # A first parse whose move was skipped: the file has not moved.
         pytest.param(
             FULL_DOCS_FORMAT_PENDING_PARSE,
@@ -434,7 +443,9 @@ async def test_post_parse_cancellation_preserves_smart_heading_cache_ids(
         monkeypatch.setattr("lightrag.pipeline.get_parser", lambda *_a, **_k: _Parser())
         status_doc = _make_status_doc(doc_id, content_hash="hash-smart-cancel")
         # The enqueue-time location, which the archive move makes stale.
-        status_doc.metadata = {"source_location": seeded_location}
+        status_doc.metadata = (
+            {"source_location": seeded_location} if seeded_location else {}
+        )
         await ctx.parse_queues["native"].put((doc_id, status_doc))
 
         worker = asyncio.create_task(

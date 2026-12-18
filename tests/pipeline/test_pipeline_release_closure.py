@@ -2564,12 +2564,15 @@ def test_pending_parse_duplicate_hash_fails_and_archives_source(tmp_path, monkey
             # First original docx: enqueue, parse, mark PROCESSED.
             original_path = input_dir / "original.docx"
             original_path.write_bytes(b"original docx bytes")
+            # Enqueued as the API does it, with the source digest: a managed
+            # source, so its location is tracked through the archive move.
             await rag.apipeline_enqueue_documents(
                 "",
                 file_paths=str(original_path),
                 docs_format=FULL_DOCS_FORMAT_PENDING_PARSE,
                 parse_engine=PARSER_ENGINE_NATIVE,
                 track_id="track-original",
+                source_digests=[{"sha256": "e" * 64, "size": 19}],
             )
             await rag.apipeline_process_enqueue_documents()
             original_id = compute_mdhash_id("original.docx", prefix="doc-")
@@ -3291,8 +3294,10 @@ def test_parse_mineru_uses_hint_source_and_canonical_upload_name(tmp_path, monke
         assert status is not None
         assert status["file_path"] == canonical_name
         assert status["metadata"]["source_file"] == hinted_name
-        # The source sits in its enqueue directory under the hinted name.
-        assert status["metadata"]["source_location"] == hinted_name
+        # Enqueued without a source digest (not an API upload or scan): the
+        # directory it came from is not known to be the input directory, so
+        # no location is recorded.
+        assert "source_location" not in status["metadata"]
 
         content_data = await rag.full_docs.get_by_id(doc_id)
         assert content_data is not None
