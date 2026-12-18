@@ -359,10 +359,13 @@ def get_binding_env_value(env_key: str, default: str) -> str:
 def normalize_api_prefix(value: str | None) -> str:
     """Canonicalize an API prefix before handing it to FastAPI's ``root_path``.
 
-    Strips surrounding whitespace, ensures a leading slash, drops a trailing
-    slash, and treats empty/"/" as "no prefix". Raw CLI/env input like
-    ``"site01"`` or ``"/site01/"`` would otherwise feed an invalid form to
-    FastAPI and to the WebUI prefix injection.
+    Strips surrounding whitespace, ensures exactly one leading slash, drops
+    trailing slashes, and treats empty/all-slashes as "no prefix". Raw
+    CLI/env input like ``"site01"`` or ``"/site01/"`` would otherwise feed an
+    invalid form to FastAPI and to the WebUI prefix injection. A repeated
+    leading slash (``"//site01"``) must collapse too: injected into the
+    WebUI it makes ``fetch``/axios read the prefix as a protocol-relative
+    URL for host ``site01`` instead of a path on this origin.
 
     Lives here rather than beside its consumer in ``lightrag_server`` because
     more than one layer has to answer "is there actually a mount prefix?" --
@@ -372,12 +375,8 @@ def normalize_api_prefix(value: str | None) -> str:
     """
     if value is None:
         return ""
-    value = value.strip()
-    if not value or value == "/":
-        return ""
-    if not value.startswith("/"):
-        value = "/" + value
-    return value.rstrip("/")
+    core = value.strip().strip("/")
+    return f"/{core}" if core else ""
 
 
 def default_whitelist_paths(api_key: str | None) -> str:

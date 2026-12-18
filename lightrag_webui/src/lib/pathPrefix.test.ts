@@ -12,6 +12,12 @@ describe('normalizeApiPrefix', () => {
 
   test('"/" collapses to "" — avoids `${"/"} + "/x"` producing protocol-relative `//x`', () => {
     expect(normalizeApiPrefix('/')).toBe('')
+    expect(normalizeApiPrefix('////')).toBe('')
+  })
+
+  test('repeated leading slashes collapse to one — `//site01` is already protocol-relative', () => {
+    expect(normalizeApiPrefix('//site01')).toBe('/site01')
+    expect(normalizeApiPrefix('///site01/')).toBe('/site01')
   })
 
   test('strips trailing slashes (one or many)', () => {
@@ -38,6 +44,12 @@ describe('normalizeWebuiPrefix', () => {
 
   test('"/" falls back to default — degenerate value rejected', () => {
     expect(normalizeWebuiPrefix('/')).toBe('/webui/')
+    expect(normalizeWebuiPrefix('////')).toBe('/webui/')
+  })
+
+  test('repeated leading slashes collapse to one, in the fallback too', () => {
+    expect(normalizeWebuiPrefix('//admin/ui')).toBe('/admin/ui/')
+    expect(normalizeWebuiPrefix(undefined, '//custom')).toBe('/custom/')
   })
 
   test('always ends with exactly one trailing slash (Vite `base` requirement)', () => {
