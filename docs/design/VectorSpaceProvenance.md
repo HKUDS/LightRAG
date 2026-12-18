@@ -258,8 +258,11 @@ Four things that were wrong before and are now part of the contract:
   `_flush_lock` after the step that refuses, so `drop()` then died on
   `async with None` — the OpenSearch bug again. Both now take the lock before
   anything that can refuse, and `drop()` tolerates a container that does not
-  exist, because the refusal is raised *before* the new collection or table is
-  created.
+  exist, because the refusal is usually raised *before* the new collection or
+  table is created. On Qdrant it can also fire when another workspace already
+  created the shared collection and this one has nothing in it yet; `drop()`
+  then deletes this workspace's (absent) points there and its legacy points,
+  which clears the refusal the same way.
 - **A missing dimension on either side is a schema error, not the refusal.**
   *Absent evidence never refuses* binds the dimension comparison exactly as it
   binds the marker. `None != 768` reads as a mismatch, and the tool answers a

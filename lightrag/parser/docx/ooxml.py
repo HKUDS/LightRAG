@@ -105,3 +105,14 @@ def select_alternate_content_branch(elem):
         if isinstance(child.tag, str) and child.tag == _MC_FALLBACK:
             return child
     return None
+
+
+def iter_selected_children(container):
+    """Yield direct children in order, expanding only the selected MC branch."""
+    for child in container:
+        if child.tag != MC_ALTERNATE_CONTENT:
+            yield child
+            continue
+        branch = select_alternate_content_branch(child)
+        if branch is not None:
+            yield from iter_selected_children(branch)

@@ -19,6 +19,7 @@ from lightrag.api.routers.ollama_api import (
     SearchMode,
     _bound_input_chars,
     _done_reason,
+    _model_input_text,
     _require_nonempty_ollama_query,
     _validate_ollama_rag_query,
     aestimate_tokens,
@@ -224,14 +225,10 @@ class OpenAIAPI:
                 # and query. Retrieved context is not counted; no estimate
                 # here can see it.
                 prompt_tokens = await aestimate_tokens(
-                    "\n\n".join(
-                        part
-                        for part in (
-                            user_prompt,
-                            *(turn["content"] for turn in conversation_history),
-                            cleaned_query,
-                        )
-                        if part
+                    _model_input_text(
+                        user_prompt,
+                        *(turn["content"] for turn in conversation_history),
+                        cleaned_query,
                     )
                 )
                 model_name = self.ollama_server_infos.LIGHTRAG_MODEL
@@ -285,19 +282,17 @@ class OpenAIAPI:
                 )
 
                 async def _call_query_llm(stream: bool):
-                    role_kwargs = (
-                        dict(self.rag.role_llm_kwargs["query"])
-                        if self.rag.role_llm_kwargs["query"] is not None
-                        else dict(self.rag.llm_model_kwargs)
-                    )
+                    # role_llm_funcs["query"] already binds the role's effective kwargs;
+                    # pass only per-request overrides so they cannot shadow them.
+                    call_kwargs: dict[str, Any] = {}
                     if user_prompt:
-                        role_kwargs["system_prompt"] = user_prompt
+                        call_kwargs["system_prompt"] = user_prompt
                     return await (self.rag.role_llm_funcs["query"])(
                         cleaned_query,
                         stream=stream,
                         history_messages=conversation_history,
                         _priority=DEFAULT_QUERY_PRIORITY,
-                        **role_kwargs,
+                        **call_kwargs,
                     )
 
                 if request.stream:

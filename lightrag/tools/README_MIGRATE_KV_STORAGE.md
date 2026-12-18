@@ -97,7 +97,9 @@ python -m lightrag.tools.migrate_kv_storage --workspace my_ws --verify
 | `--source-backend`, `--target-backend` | The pair; only the one above is accepted |
 
 The tool prints one JSON report and exits 0 on success and 1 on any refusal
-or failure (2 for a command-line usage error). The report lists the row count
+or failure (2 for a command-line usage error). On a stdout that is not UTF-8
+(a Windows code-page pipe), non-ASCII text in the report is written as
+`\uXXXX` escapes, which parse to the same JSON. The report lists the row count
 per part, whether the result was verified, `dropped_fields`: the source
 fields PostgreSQL has no column for, with how many rows held each (see below),
 and `filled_fields`: the legacy rows given a `file_path` (see the next section).

@@ -40,8 +40,6 @@ class _FakeRag:
         self.aquery_result = "answer"
         self.stream_chunks = None
         self.query_result = "bypass answer"
-        self.llm_model_kwargs = {"route": "base"}
-        self.role_llm_kwargs = {"query": {"route": "query"}}
         self.ollama_server_infos = SimpleNamespace(
             # Not the default name, and not what the requests send as "model".
             LIGHTRAG_MODEL="kb-notes:v2",
@@ -302,7 +300,7 @@ _OPENWEBUI_TITLE_TASK = (
     ],
     ids=["bypass", "openwebui-metadata-task"],
 )
-def test_chat_completions_direct_llm_uses_system_prompt_and_query_role_kwargs(
+def test_chat_completions_direct_llm_uses_system_prompt_and_query_role(
     client, rag, content, expected_prompt
 ):
     response = client.post(
@@ -322,14 +320,11 @@ def test_chat_completions_direct_llm_uses_system_prompt_and_query_role_kwargs(
     assert response.status_code == 200
     assert rag.aquery_calls == []
     assert rag.query_calls[-1]["prompt"] == expected_prompt
-    assert rag.query_calls[-1]["route"] == "query"
     assert rag.query_calls[-1]["system_prompt"] == "Be terse."
     assert rag.query_calls[-1]["history_messages"] == [
         {"role": "user", "content": "earlier question"},
         {"role": "assistant", "content": "earlier answer"},
     ]
-    assert "system_prompt" not in rag.llm_model_kwargs
-    assert "system_prompt" not in rag.role_llm_kwargs["query"]
     assert response.json()["choices"][0]["message"]["content"] == "bypass answer"
 
 

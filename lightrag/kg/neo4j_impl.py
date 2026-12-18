@@ -779,23 +779,27 @@ class Neo4JStorage(BaseGraphStorage):
             node_ids: List of node entity IDs to fetch.
 
         Returns:
-            A dictionary mapping each node_id to its node data (or None if not found).
+            A dictionary mapping each found node_id to its node data, with the
+            workspace label removed from ``labels``; a missing id is left out.
         """
         workspace_label = self._get_workspace_label()
         async with self._driver.session(
             database=self._DATABASE, default_access_mode="READ"
         ) as session:
+            # One record for the whole batch, as in get_edges_batch: the
+            # driver's per-record decoding, not the query, dominates a
+            # record-per-node read. properties(n) is what dict(n) gave.
             query = f"""
             UNWIND $node_ids AS id
             MATCH (n:`{workspace_label}` {{entity_id: id}})
-            RETURN n.entity_id AS entity_id, n
+            RETURN collect([n.entity_id, properties(n)]) AS rows
             """
             result = await session.run(query, node_ids=node_ids)
+            record = await result.single()
+            await result.consume()  # Make sure to consume the result fully
             nodes = {}
-            async for record in result:
-                entity_id = record["entity_id"]
-                node = record["n"]
-                node_dict = dict(node)
+            for entity_id, properties in record["rows"] if record else []:
+                node_dict = dict(properties)
                 # Remove the workspace label if present in a 'labels' property
                 if "labels" in node_dict:
                     node_dict["labels"] = [
@@ -804,7 +808,6 @@ class Neo4JStorage(BaseGraphStorage):
                         if label != workspace_label
                     ]
                 nodes[entity_id] = node_dict
-            await result.consume()  # Make sure to consume the result fully
             return nodes
 
     @READ_RETRY
@@ -875,14 +878,14 @@ class Neo4JStorage(BaseGraphStorage):
             query = f"""
                 UNWIND $node_ids AS id
                 MATCH (n:`{workspace_label}` {{entity_id: id}})
-                RETURN n.entity_id AS entity_id, count {{ (n)--() }} AS degree;
+                RETURN collect([n.entity_id, count {{ (n)--() }}]) AS rows;
             """
             result = await session.run(query, node_ids=node_ids)
-            degrees = {}
-            async for record in result:
-                entity_id = record["entity_id"]
-                degrees[entity_id] = record["degree"]
+            record = await result.single()
             await result.consume()  # Ensure result is fully consumed
+            degrees = {}
+            for entity_id, degree in record["rows"] if record else []:
+                degrees[entity_id] = degree
 
             # For any node_id that did not return a record, set degree to 0.
             for nid in node_ids:
@@ -1185,42 +1188,50 @@ class Neo4JStorage(BaseGraphStorage):
             database=self._DATABASE, default_access_mode="READ"
         ) as session:
             # Query to get both outgoing and incoming edges
+            # One record for the whole batch: a hub seed would otherwise come
+            # back as one record per incident edge. collect() drops the null
+            # an OPTIONAL MATCH gives a node without edges.
             workspace_label = self._get_workspace_label()
             query = f"""
                 UNWIND $node_ids AS id
                 MATCH (n:`{workspace_label}` {{entity_id: id}})
                 OPTIONAL MATCH (n)-[r]-(connected:`{workspace_label}`)
-                RETURN id AS queried_id, n.entity_id AS node_entity_id,
-                       connected.entity_id AS connected_entity_id,
-                       startNode(r).entity_id AS start_entity_id
+                WITH id, n,
+                     collect(CASE WHEN connected IS NULL THEN null
+                             ELSE [connected.entity_id, startNode(r).entity_id]
+                             END) AS incident
+                RETURN collect([id, n.entity_id, incident]) AS rows
             """
             result = await session.run(query, node_ids=node_ids)
+            record = await result.single()
+            await result.consume()  # Ensure results are fully consumed
 
             # Initialize the dictionary with empty lists for each node ID
             edges_dict = {node_id: [] for node_id in node_ids}
 
             # Process results to include both outgoing and incoming edges
-            async for record in result:
-                queried_id = record["queried_id"]
-                node_entity_id = record["node_entity_id"]
-                connected_entity_id = record["connected_entity_id"]
-                start_entity_id = record["start_entity_id"]
+            for queried_id, node_entity_id, incident in (
+                record["rows"] if record else []
+            ):
+                for connected_entity_id, start_entity_id in incident:
+                    # Skip if either node is None
+                    if not node_entity_id or not connected_entity_id:
+                        continue
 
-                # Skip if either node is None
-                if not node_entity_id or not connected_entity_id:
-                    continue
+                    # Determine the actual direction of the edge
+                    # If the start node is the queried node, it's an outgoing edge
+                    # Otherwise, it's an incoming edge
+                    if start_entity_id == node_entity_id:
+                        # Outgoing edge: (queried_node -> connected_node)
+                        edges_dict[queried_id].append(
+                            (node_entity_id, connected_entity_id)
+                        )
+                    else:
+                        # Incoming edge: (connected_node -> queried_node)
+                        edges_dict[queried_id].append(
+                            (connected_entity_id, node_entity_id)
+                        )
 
-                # Determine the actual direction of the edge
-                # If the start node is the queried node, it's an outgoing edge
-                # Otherwise, it's an incoming edge
-                if start_entity_id == node_entity_id:
-                    # Outgoing edge: (queried_node -> connected_node)
-                    edges_dict[queried_id].append((node_entity_id, connected_entity_id))
-                else:
-                    # Incoming edge: (connected_node -> queried_node)
-                    edges_dict[queried_id].append((connected_entity_id, node_entity_id))
-
-            await result.consume()  # Ensure results are fully consumed
             return edges_dict
 
     @READ_RETRY
@@ -1379,12 +1390,12 @@ class Neo4JStorage(BaseGraphStorage):
                 query = f"""
                 UNWIND $ids AS id
                 MATCH (n:`{workspace_label}` {{entity_id: id}})
-                RETURN n.entity_id AS entity_id
+                RETURN collect(n.entity_id) AS ids
                 """
                 result = await session.run(query, ids=node_ids)
-                records = await result.data()
+                record = await result.single()
                 await result.consume()
-                return {r["entity_id"] for r in records}
+                return set(record["ids"]) if record else set()
         except Exception as e:
             logger.error(
                 f"[{self.workspace}] Error during batch node existence check: {str(e)}"

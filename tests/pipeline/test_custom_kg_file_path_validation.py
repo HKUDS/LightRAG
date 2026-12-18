@@ -81,12 +81,16 @@ def _payload(bad_section: str, bad_path: str) -> dict:
             {
                 "src_id": "Alpha",
                 "tgt_id": "Gamma",
+                "description": "Alpha meets Gamma.",
+                "keywords": "meets",
                 "source_id": "c1",
                 "file_path": "ok.txt",
             },
             {
                 "src_id": "Beta",
                 "tgt_id": "Gamma",
+                "description": "Beta meets Gamma.",
+                "keywords": "meets",
                 "source_id": "c2",
                 "file_path": path_for("relationships"),
             },

@@ -84,6 +84,108 @@ entries are reported with their one-based position. The dataset JSON object
 contains a `test_cases` array of objects. A malformed oracle or dataset exits with
 code `2` before the check prints retrieval scores.
 
+**Where did labeled passages drop out?**
+
+For a frozen index, `--diagnostics` compares reviewed chunk IDs with saved
+[`/query/data` diagnostics](../../docs/LightRAG-API-Server.md#retrieval-stage-diagnostics)
+and prints an ID-only JSON report: for each labeled chunk, the first stage that
+dropped it. It reads two files and never ranks samples, queries LightRAG or
+calls a model.
+
+1. Label the questions in `labels.json`. `snapshot_id` names the index the
+   chunk IDs come from; the report ignores other fields such as `question`.
+
+   ```json
+   {"snapshot_id":"v1","test_cases":[
+     {"question_id":"q7","question":"How do I reset the device?","expected_chunk_ids":["a","b","c"]}
+   ]}
+   ```
+
+   To label without copying IDs, select reviewed passages from a text-chunk
+   export of the same index (here a JSON KV export loaded as `chunks`;
+   unpacking fails unless exactly one chunk matches):
+
+   ```python
+   (key,) = [
+       key
+       for key, row in chunks.items()
+       if row["file_path"] == "manual.md" and row["chunk_order_index"] == 2
+   ]
+   ```
+
+2. Save one run as `responses.json`: each full `/query/data` response with
+   `include_retrieval_diagnostics: true`, plus its `question_id`. Keep failure
+   responses too. For example, against a running server:
+
+   ```python
+   import json, httpx
+
+   labels = json.load(open("labels.json"))
+   responses = []
+   for case in labels["test_cases"]:
+       r = httpx.post(
+           "http://localhost:9621/query/data",
+           json={
+               "query": case["question"],
+               "mode": "mix",
+               "include_retrieval_diagnostics": True,
+           },
+           timeout=300,
+       )  # add headers={"X-API-Key": ...} if the server needs a key
+       r.raise_for_status()
+       responses.append({"question_id": case["question_id"], **r.json()})
+   json.dump(
+       {"snapshot_id": labels["snapshot_id"], "responses": responses},
+       open("responses.json", "w"),
+   )
+   ```
+
+   The report reads only `metadata.retrieval_diagnostics`, for example:
+
+   ```json
+   {"snapshot_id":"v1","responses":[
+     {"question_id":"q7","metadata":{"retrieval_diagnostics":{
+       "retrieved":[{"chunk_id":"a"},{"chunk_id":"b"},{"chunk_id":"c"}],
+       "stages":{"merged":["a","b","c"],"after_rerank_top_n":["c","b"],
+                 "after_rerank":["c"],"after_top_k":["c"],
+                 "after_token_truncation":["c"],"final_context":["c"]}
+     }}}
+   ]}
+   ```
+
+3. Run the report:
+
+   ```bash
+   python lightrag/evaluation/offline_retrieval_check.py --dataset labels.json --diagnostics responses.json
+   ```
+
+   Here `a` misses the reranker's top-n (1 lost of 3 entering), `b` misses the
+   score cutoff (1 of 2) and `c` is `retained`. Lowering the score cutoff could
+   recover `b`, but not `a`.
+
+Reading the report:
+
+- Each question/chunk pair counts once, at its first loss. Only
+  `final_context` confirms `retained`. `not_retrieved` means the chunk is
+  absent from the recorded candidates: in `naive` mode vector search keeps
+  `chunk_top_k` hits; in the graph modes the candidates also depend on which
+  entities and relations fit `max_entity_tokens` / `max_relation_tokens`.
+- `unknown` means the trace cannot say: no response, no trace (including a
+  query that stopped before search), an invalid trace, a trace that ends before
+  `final_context`, or a prompt that alone exhausted the token budget before
+  graph chunks were selected. A capture without `retrieved` attributes only
+  losses after its first stage.
+- An absent stage was skipped; an empty list means it ran and kept nothing.
+- `loss_rate` is first losses over chunks entering the stage. A stage's
+  `coverage` is the share of labeled questions whose trace has that stage;
+  the top-level `coverage` is the share of all questions with labels and no
+  `unknown` outcome. Zero denominators give `null`. Questions without
+  `expected_chunk_ids` are `missing_labels`; an empty list is `empty_labels`.
+  Document-level `expected_sources` is never used as a chunk label.
+- The two files must carry the same non-blank `snapshot_id`. Duplicate
+  question IDs and responses for unknown questions are rejected. IDs are
+  compared as exact strings, so relabel after reindexing.
+
 **Basic usage (uses defaults):**
 ```bash
 cd /path/to/LightRAG

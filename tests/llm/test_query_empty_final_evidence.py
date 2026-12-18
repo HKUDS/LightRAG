@@ -11,6 +11,7 @@ import pytest
 
 from lightrag import LightRAG
 from lightrag.base import QueryParam
+from lightrag.constants import GRAPH_FIELD_SEP
 from lightrag.prompt import PROMPTS
 from lightrag.utils import Tokenizer
 
@@ -235,6 +236,37 @@ async def test_cached_answer_matches_reranked_evidence(query_setup, mode):
         assert result["llm_response"]["content"] == answer
 
     assert model.await_count == 2
+
+
+async def test_cached_answer_after_vector_read_timeout(query_setup):
+    rag, search, model, _, _ = query_setup
+    chunks = {
+        "first": {"content": "18 kg", "file_path": "original.md"},
+        "best": {"content": "35 kg", "file_path": "revised.md"},
+    }
+    search["vector_chunks"] = []
+    search["final_entities"] = [
+        {"entity_name": "Product", "source_id": GRAPH_FIELD_SEP.join(chunks)}
+    ]
+    rag.text_chunks.global_config["related_chunk_number"] = 1
+    rag.text_chunks.embedding_func = AsyncMock(return_value=[[1, 0]])
+    rag.text_chunks.get_by_ids = AsyncMock(
+        side_effect=lambda ids: [chunks[i] for i in ids]
+    )
+    vectors = {"first": [0, 1], "best": [1, 0]}
+    rag.chunks_vdb.get_vectors_by_ids = AsyncMock(
+        side_effect=[TimeoutError(), vectors, vectors]
+    )
+    model.side_effect = ["18 kg [1]", "35 kg [1]"]
+
+    for key, calls in [("first", 1), ("best", 2), ("best", 2)]:
+        result = await _query(rag, "local", enable_rerank=False)
+        assert result["data"]["references"][0]["file_path"] == chunks[key]["file_path"]
+        assert result["data"]["chunks"][0]["content"] == chunks[key]["content"]
+        assert result["llm_response"]["content"] == chunks[key]["content"] + " [1]"
+        assert model.await_count == calls
+
+    assert rag.chunks_vdb.get_vectors_by_ids.await_count == 3
 
 
 @pytest.mark.parametrize("mode", ["naive", "mix"])

@@ -40,6 +40,7 @@ from lightrag.api.utils_api import (
 from lightrag.api.admission_middleware import AdmissionMiddleware
 from lightrag.api.startup_errors import StartupErrorMiddleware
 from lightrag.api.body_limit_middleware import BodyLimitMiddleware, resolve_body_limits
+from lightrag.api import metrics as prometheus_metrics
 from .config import (
     global_args,
     normalize_api_prefix,
@@ -3017,6 +3018,17 @@ def create_app(args):
             "ai_content_notice_enabled": ai_content_notice_enabled,
         }
 
+    async def _pipeline_status_snapshot(workspace: str) -> dict:
+        """Return a plain copy of ``pipeline_status`` for read-only callers.
+
+        One DictProxy RPC in multi-worker mode instead of one cross-process
+        ``get`` per field. Shared by /health and /metrics.
+        """
+        pipeline_status = await get_namespace_data(
+            "pipeline_status", workspace=workspace
+        )
+        return pipeline_status.copy()
+
     @app.get(
         "/health",
         dependencies=[Depends(combined_auth)],
@@ -3091,12 +3103,7 @@ def create_app(args):
             default_workspace = get_default_workspace()
             if workspace is None:
                 workspace = default_workspace
-            pipeline_status = await get_namespace_data(
-                "pipeline_status", workspace=workspace
-            )
-            # One DictProxy RPC in multi-worker mode; keep /health read-only and
-            # avoid one cross-process ``get`` per field.
-            pipeline_snapshot = pipeline_status.copy()
+            pipeline_snapshot = await _pipeline_status_snapshot(workspace)
             pipeline_busy = bool(pipeline_snapshot.get("busy", False))
             pipeline_scanning = bool(pipeline_snapshot.get("scanning", False))
             pipeline_destructive_busy = bool(
@@ -3262,6 +3269,36 @@ def create_app(args):
         except Exception as e:
             logger.error(f"Error getting health status: {str(e)}")
             raise internal_server_error(e)
+
+    if getattr(args, "enable_metrics", False):
+
+        @app.get(
+            "/metrics",
+            dependencies=[Depends(combined_auth)],
+            summary="Prometheus metrics",
+            description=(
+                "Server-wide gauges and counters in the Prometheus text format "
+                "(0.0.4): documents per status, pipeline flags, and LLM, "
+                "embedding and rerank queue stats. Registered only when "
+                "ENABLE_METRICS=true. See docs/PrometheusMetrics.md."
+            ),
+            response_class=Response,
+            responses={200: {"content": {"text/plain": {}}}},
+        )
+        async def get_metrics() -> Response:
+            workspace = get_default_workspace() or ""
+
+            families = await prometheus_metrics.collect_server_metrics(
+                rag=rag,
+                workspace=workspace,
+                read_pipeline_status=lambda: _pipeline_status_snapshot(workspace),
+                core_version=str(core_version),
+                api_version=str(__api_version__),
+            )
+            return Response(
+                content=prometheus_metrics.render(families),
+                media_type=prometheus_metrics.CONTENT_TYPE,
+            )
 
     # Pre-render the runtime-config <script> once. The browser-visible URL
     # prefixes are NOT baked into the bundle anymore — index.html ships with

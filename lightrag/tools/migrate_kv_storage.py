@@ -56,13 +56,13 @@ import argparse
 import asyncio
 import configparser
 import datetime
-import json
 import os
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
 from lightrag.base import DocStatus
+from lightrag.tools._json_stdout import print_json
 from lightrag.tools.migrate_graph_storage import (
     find_non_jsonb_representable,
     payloads_equal,
@@ -851,7 +851,7 @@ def _report_dict(
 
 def _emit(report: dict[str, Any]) -> None:
     """Print the run's one report as JSON (stdout; logs go to stderr)."""
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    print_json(report, indent=2)
 
 
 async def _async_main(args: argparse.Namespace) -> int:
