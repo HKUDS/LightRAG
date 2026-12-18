@@ -458,6 +458,24 @@ def test_fenced_code_suppresses_all_detection(lead, opener, inner, closer):
             ["Preface/Uncategorized", "Real"],
             id="block-ends-inside-its-own-fence",
         ),
+        pytest.param(
+            # An equation, an HTML table and a pipe table inside the block are
+            # still consumed whole: the fence markers in the first two open
+            # no fence, and the table row opens no list.
+            "<pre>\n$$\n~~~~~\n$$\n<table><tr><td>\n```\n</td></tr></table>\n"
+            "| a | b |\n| --- | --- |\n- item | x\n</pre>\n  ## Real\n![real](real.png)\n",
+            ["real.png"],
+            ["Preface/Uncategorized", "Real"],
+            id="payloads-inside-block-are-still-consumed",
+        ),
+        pytest.param(
+            # A heading line inside the block is kept as one line: it must not
+            # become the header of a pipe table that swallows the list item.
+            "<!--\n# a | b\n| --- | --- |\n- item | x\n-->\n  ## Next\n",
+            [],
+            ["Preface/Uncategorized"],
+            id="heading-inside-block-starts-no-table",
+        ),
     ],
 )
 def test_literal_html_block_boundaries_keep_real_content(

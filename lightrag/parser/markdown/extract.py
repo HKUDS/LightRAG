@@ -919,11 +919,13 @@ def extract_markdown(
 
         # --- raw-text HTML block (CommonMark types 1–5) ---------------------
         # pre/script/style/textarea, comments, processing instructions,
-        # declarations and CDATA: nothing on their lines becomes a heading,
-        # an equation, a table or an image.  Like ``code_lines`` this only
-        # switches payloads off; the lines still pass through the fence and
-        # list rules exactly as before, so those states cannot drift from
-        # what the rest of this loop expects.  Accepted: a fence marker
+        # declarations and CDATA: nothing that starts on their lines becomes
+        # a heading, an equation, a table or an image.  This changes only
+        # what is written out.  Every branch below still consumes the lines
+        # it consumed before raw-text blocks were read, so the loop visits
+        # the same lines and the fence and list states cannot drift from
+        # what the rest of the loop expects; the consumed source is kept
+        # verbatim instead of becoming a payload.  Accepted: a fence marker
         # inside such a block still opens a fence, as it always did.
         #
         # A block counts only once this point is reached on its first line,
@@ -934,7 +936,6 @@ def extract_markdown(
         if i in html_block_ends:
             html_block_end = html_block_ends[i]
         in_html_block = i < html_block_end
-        literal = in_html_block or i in code_lines
 
         # --- ATX heading ---------------------------------------------------
         heading_match = _HEADING_RE.match(line)
@@ -942,7 +943,11 @@ def extract_markdown(
             in_list = True
         elif line[:1].strip() and (heading_match or i == 0 or not lines[i - 1].strip()):
             in_list = False
-        if heading_match and not in_html_block and not (in_list and line[:1] == " "):
+        if heading_match and not (in_list and line[:1] == " "):
+            if in_html_block:
+                cur_lines.append(line)
+                i += 1
+                continue
             level = len(heading_match.group(1))
             raw = heading_match.group(2)
             clean = _clean_heading(raw)
@@ -956,24 +961,31 @@ def extract_markdown(
             continue
 
         # --- block equation ($$ … $$) --------------------------------------
-        if not literal and stripped.startswith("$$"):
+        if i not in code_lines and stripped.startswith("$$"):
             consumed, latex = _consume_block_equation(lines, i)
             if consumed > 0:
-                ref = _next_ref("e")
-                out.equations[ref] = latex
-                cur_lines.append(equation_marker(ref))
-                has_block_payload = True
+                if in_html_block:
+                    cur_lines.extend(lines[i : i + consumed])
+                else:
+                    ref = _next_ref("e")
+                    out.equations[ref] = latex
+                    cur_lines.append(equation_marker(ref))
+                    has_block_payload = True
                 i += consumed
                 continue
 
         # --- HTML <table> block --------------------------------------------
-        if not literal and starts_with_html_tag(stripped.lower(), "table"):
+        if i not in code_lines and starts_with_html_tag(stripped.lower(), "table"):
             consumed, html, trailing = _consume_html_table(lines, i)
             if consumed > 0:
-                ref = _next_ref("t")
-                out.tables[ref] = {"kind": "html", "html": html}
-                cur_lines.append(table_marker(ref))
-                has_block_payload = True
+                # Source of the lines overwritten below, for a table that
+                # stays verbatim in a raw-text HTML block.
+                source: dict[int, str] = {}
+                if not in_html_block:
+                    ref = _next_ref("t")
+                    out.tables[ref] = {"kind": "html", "html": html}
+                    cur_lines.append(table_marker(ref))
+                    has_block_payload = True
                 last_idx = i + consumed - 1
                 # A second supported table can immediately follow on the
                 # same line, e.g. "<table>A</table><table>B</table>" -- keep
@@ -987,6 +999,7 @@ def extract_markdown(
                 while trailing and starts_with_html_tag(
                     trailing.strip().lower(), "table"
                 ):
+                    source.setdefault(last_idx, lines[last_idx])
                     lines[last_idx] = trailing
                     sub_consumed, sub_html, sub_trailing = _consume_html_table(
                         lines, last_idx
@@ -997,34 +1010,42 @@ def extract_markdown(
                         # lines[last_idx]) so it falls through to the
                         # plain-text emit below instead of being lost.
                         break
-                    sub_ref = _next_ref("t")
-                    out.tables[sub_ref] = {"kind": "html", "html": sub_html}
-                    cur_lines.append(table_marker(sub_ref))
+                    if not in_html_block:
+                        sub_ref = _next_ref("t")
+                        out.tables[sub_ref] = {"kind": "html", "html": sub_html}
+                        cur_lines.append(table_marker(sub_ref))
                     last_idx += sub_consumed - 1
                     trailing = sub_trailing
-                if trailing:
+                if in_html_block:
+                    cur_lines.extend(
+                        source.get(k, lines[k]) for k in range(i, last_idx + 1)
+                    )
+                elif trailing:
                     _emit_inline(trailing)
                 i = last_idx + 1
                 continue
 
         # --- pipe table ----------------------------------------------------
         if (
-            not literal
+            i not in code_lines
             and _has_unescaped_pipe(line)
             and i + 1 < n
             and _is_pipe_table_delimiter(line, lines[i + 1])
         ):
             consumed, rows, header = _consume_pipe_table(lines, i, code_lines)
             if consumed > 0:
-                ref = _next_ref("t")
-                out.tables[ref] = {"kind": "pipe", "rows": rows, "header": header}
-                cur_lines.append(table_marker(ref))
-                has_block_payload = True
+                if in_html_block:
+                    cur_lines.extend(lines[i : i + consumed])
+                else:
+                    ref = _next_ref("t")
+                    out.tables[ref] = {"kind": "pipe", "rows": rows, "header": header}
+                    cur_lines.append(table_marker(ref))
+                    has_block_payload = True
                 i += consumed
                 continue
 
         # --- plain text line (inline images resolved here) -----------------
-        if literal:
+        if in_html_block or i in code_lines:
             # An image or block payload example in indented code or in a
             # raw-text HTML block stays literal.
             cur_lines.append(line)
