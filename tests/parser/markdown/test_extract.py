@@ -261,6 +261,11 @@ def test_headings_split_blocks_and_track_parents(indent):
             [("Main", [])],
             id="list-nested-fence",
         ),
+        pytest.param(
+            "- item\n\n<pre>\n![x](a.png)\n</pre>\n  ## Next\nbody\n",
+            [("Main", []), ("Next", ["Main"])],
+            id="closed-by-html-block",
+        ),
         # A column-0 heading closes the list without a blank line.
         pytest.param(
             "- item\n## Sub\n  ### Deep\nbody\n",
@@ -399,6 +404,159 @@ def test_fenced_code_suppresses_all_detection(lead, opener, inner, closer):
     assert [d["src"] for d in ex.drawings.values()] == (["after.png"] if lead else [])
     assert "# not a heading" in ex.blocks[0]["content"]
     assert "$$ not eq $$" in ex.blocks[0]["content"]
+
+
+@pytest.mark.parametrize(
+    ("md", "expected_srcs", "expected_headings"),
+    [
+        pytest.param(
+            "text <pre>![pic](inline.png)</pre> more",
+            ["inline.png"],
+            ["Preface/Uncategorized"],
+            id="inline-pre-in-paragraph",
+        ),
+        pytest.param(
+            "<preview>![pic](preview.png)</preview>",
+            ["preview.png"],
+            ["Preface/Uncategorized"],
+            id="preview-is-not-pre",
+        ),
+        pytest.param(
+            "<pre/>![pic](selfclose.png)",
+            ["selfclose.png"],
+            ["Preface/Uncategorized"],
+            id="self-closing-pre-is-not-a-block",
+        ),
+        pytest.param(
+            "<pre>![pic](example.png)</pre>\n![real](after.png)",
+            ["after.png"],
+            ["Preface/Uncategorized"],
+            id="image-after-block",
+        ),
+        pytest.param(
+            "<pre>\n# fake\n![pic](a.png)\n</pre>\n# Real\n![real](b.png)",
+            ["b.png"],
+            ["Preface/Uncategorized", "Real"],
+            id="heading-and-image-after-block",
+        ),
+        pytest.param(
+            "<pre>\n![pic](unclosed.png)",
+            [],
+            ["Preface/Uncategorized"],
+            id="unclosed-pre-consumes-to-eof",
+        ),
+        pytest.param(
+            "    <pre>\n![pic](indented.png)",
+            ["indented.png"],
+            ["Preface/Uncategorized"],
+            id="four-space-pre-is-indented-code",
+        ),
+        pytest.param(
+            "> <pre>\n> ![pic](quoted.png)\n> </pre>",
+            [],
+            ["Preface/Uncategorized"],
+            id="blockquote-nested-pre",
+        ),
+        pytest.param(
+            "- <pre>\n  ![pic](listed.png)\n  </pre>",
+            [],
+            ["Preface/Uncategorized"],
+            id="list-nested-pre",
+        ),
+        pytest.param(
+            ">\t<pre>\n>\t![pic](tabbed.png)\n>\t</pre>",
+            [],
+            ["Preface/Uncategorized"],
+            id="tab-indented-blockquote-pre",
+        ),
+        pytest.param(
+            ">\t<!--\n>\t![pic](tabbed.png)\n>\t-->",
+            [],
+            ["Preface/Uncategorized"],
+            id="tab-indented-blockquote-comment",
+        ),
+        pytest.param(
+            "<pre>\n```\n![pic](a.png)\n</pre>\n![real](after-fence.png)\n",
+            ["after-fence.png"],
+            ["Preface/Uncategorized"],
+            id="fence-inside-pre-does-not-open",
+        ),
+        pytest.param(
+            "<pre>\n```python\n</pre>\n# Real\n![real](after-fence-heading.png)",
+            ["after-fence-heading.png"],
+            ["Preface/Uncategorized", "Real"],
+            id="fence-inside-pre-does-not-eat-heading",
+        ),
+        pytest.param(
+            "x\u2028y\n\n<pre>\n</pre>![pic](a.png)\n",
+            [],
+            ["Preface/Uncategorized"],
+            id="separator-before-html-block",
+        ),
+        pytest.param(
+            "---\ntitle: x\n  <pre>\n---\n# Heading\nx < y\n![real](b.png)\n",
+            ["b.png"],
+            ["Preface/Uncategorized", "Heading"],
+            id="front-matter-block-scalar-not-html-block",
+        ),
+        pytest.param(
+            "    ```python\n<pre>\n![x](a.png)\n</pre>\n  ## Next\n![real](real.png)\n",
+            ["real.png"],
+            ["Preface/Uncategorized", "Next"],
+            id="over-indented-fence-ends-at-raw-html",
+        ),
+    ],
+)
+def test_literal_html_block_boundaries_keep_real_content(
+    md, expected_srcs, expected_headings
+):
+    ex = _extract(md)
+    assert [d["src"] for d in ex.drawings.values()] == expected_srcs
+    assert [block["heading"] for block in ex.blocks] == expected_headings
+
+
+@pytest.mark.parametrize(
+    ("md", "expected_srcs", "expected_tables"),
+    [
+        pytest.param(
+            "<div>\n<table><tr><td>Engine</td><td>native</td></tr></table>\n</div>",
+            [],
+            1,
+            id="div-wrapped-table",
+        ),
+        pytest.param(
+            "<center>\n<table><tr><td>Engine</td><td>native</td></tr></table>\n</center>",
+            [],
+            1,
+            id="center-wrapped-table",
+        ),
+        pytest.param(
+            '<div align="center">\n![logo](logo.png)\n</div>',
+            ["logo.png"],
+            0,
+            id="image-inside-div",
+        ),
+        pytest.param(
+            '<img src="a.png">\n![b](b.png)',
+            ["b.png"],
+            0,
+            id="standalone-img-tag",
+        ),
+        pytest.param(
+            '<p align="center">![x](x.png)</p>',
+            ["x.png"],
+            0,
+            id="image-inside-p",
+        ),
+    ],
+)
+def test_html_block_types_six_and_seven_keep_existing_extraction(
+    md, expected_srcs, expected_tables
+):
+    """Types 6–7 are not raw text: their images/tables keep resolving as before."""
+    ex = _extract(md)
+    assert [d["src"] for d in ex.drawings.values()] == expected_srcs
+    assert len(ex.tables) == expected_tables
 
 
 @pytest.mark.parametrize("indent", ["    ", "\t"], ids=["four-spaces", "tab"])

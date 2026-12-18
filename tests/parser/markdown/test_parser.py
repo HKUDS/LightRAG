@@ -547,6 +547,33 @@ def test_textpack_file_reference_resolved(
     assert not warnings
 
 
+def test_textpack_pre_block_image_syntax_is_not_materialized(tmp_path: Path):
+    pack = tmp_path / "note.textpack"
+    _write_textpack(
+        pack,
+        text=(
+            "# Note\n\n<pre>![example](assets/example.png)</pre>\n\n"
+            "![real](assets/real.png)\n"
+        ),
+        assets={
+            "example.png": _PNG_BYTES,
+            "real.png": _SECOND_PNG_BYTES,
+        },
+    )
+    p = _make_parser()
+    blocks, warnings, meta = p.extract(
+        pack, parsed_dir=tmp_path, asset_dir=tmp_path, base_name="note"
+    )
+    (drawing,) = meta["md_drawings"].values()
+    (asset,) = meta["md_assets"].values()
+    assert drawing["src"] == "assets/real.png"
+    assert asset["data"] == _SECOND_PNG_BYTES
+    assert "![example](assets/example.png)" in "\n".join(
+        block["content"] for block in blocks
+    )
+    assert not warnings
+
+
 def test_textpack_file_reference_with_spaces_resolved(tmp_path: Path):
     """Typora-style path: spaces and parentheses, no angle brackets."""
     pack = tmp_path / "note.textpack"
