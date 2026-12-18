@@ -4,7 +4,6 @@ from copy import deepcopy
 from types import SimpleNamespace
 from uuid import uuid4
 
-import numpy as np
 import pytest
 
 from lightrag import utils_graph
@@ -12,6 +11,7 @@ from lightrag.constants import GRAPH_FIELD_SEP
 from lightrag.exceptions import DocumentGraphTooLargeError
 from lightrag.lightrag import LightRAG
 from lightrag.utils import EmbeddingFunc, Tokenizer, make_relation_chunk_key
+from tests._graph_lifecycle import _Characters, _embed
 
 pytestmark = pytest.mark.offline
 
@@ -217,18 +217,6 @@ async def test_document_graph_without_anchors_or_chunks():
 
 
 # ---- Parity with deletion: real storages, stub LLM -------------------------
-
-
-class _Characters:
-    def encode(self, content):
-        return [ord(c) for c in content]
-
-    def decode(self, tokens):
-        return "".join(chr(c) for c in tokens)
-
-
-async def _embed(texts):
-    return np.ones((len(texts), 8))
 
 
 # doc-a contributes Bar and Gamma alone and shares Foo with doc-b.
