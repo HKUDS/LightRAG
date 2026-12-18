@@ -142,8 +142,10 @@ just as nothing bounds the edge read itself.
   an exact search of the selection: the pool searches (limit 100 and 200)
   went from a mean of 95.0% and 97.8% to 100% for a 30,000-row selection of
   a 100k store, and from 67.2% and 76.0% to 100% for a 90,000-row selection
-  of a 300k store. Atlas reached that mostly through approximate searches,
-  not by falling back to an exact one. A `naive` search at the default
+  of a 300k store. The gain is not Atlas falling back to an exact search:
+  at limit 100 on the 100k store it searched only 3% of the selection
+  exactly and still reached 100% (Atlas decides that share itself; it
+  ranged from 3% to 84% across these cases). A `naive` search at the default
   limit of 20 gains less (95.0% to 97.1%, and 77.2% to 89.5%). No search
   returned a row outside the selection, so the filter stays exact; only the
   ranking is approximate. The wider pool costs latency on the largest
