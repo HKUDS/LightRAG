@@ -3053,7 +3053,7 @@ async def test_delete_document_reserves_destructive_busy_synchronously(tmp_path)
 
     managed: set = set()
     response = await delete_endpoint(
-        DeleteDocRequest(doc_ids=["doc-1"]),
+        DeleteDocRequest(doc_ids=["receipt-17", " receipt-17 "]),
         managed,
     )
     assert response.status == "deletion_started"
@@ -3065,6 +3065,7 @@ async def test_delete_document_reserves_destructive_busy_synchronously(tmp_path)
     # Let the child finish; background_delete_documents releases in its finally.
     gate.set()
     await _await_managed(managed)
+    assert rag.deleted_doc_ids == [("receipt-17", False), (" receipt-17 ", False)]
     assert pipeline_status["busy"] is False
     assert pipeline_status["destructive_busy"] is False
     rag.adelete_by_doc_id = _orig_delete

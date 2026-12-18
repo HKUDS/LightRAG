@@ -215,9 +215,9 @@ def _optional_str_list(
 ) -> list[str] | None:
     """Validate a list of non-blank strings.
 
-    Pass ``strip=False`` to send the entries as given (query keywords, which
-    the server trims itself), so the client sends what a direct REST call
-    would.
+    Pass ``strip=False`` to send the entries as given, so the client sends
+    what a direct REST call would: query keywords, which the server trims
+    itself, and document IDs, which the server matches exactly.
     """
     if value is None:
         return None
@@ -401,7 +401,7 @@ class LightRAGClient:
         if isinstance(doc_ids, str) or not doc_ids:
             raise LightRAGValidationError("doc_ids must be a non-empty list")
         body = {
-            "doc_ids": [_require_non_empty_str(d, "doc_id") for d in doc_ids],
+            "doc_ids": _optional_str_list(doc_ids, "doc_id", strip=False),
             "delete_file": _validate_bool(delete_file, "delete_file"),
             "delete_llm_cache": _validate_bool(delete_llm_cache, "delete_llm_cache"),
         }
