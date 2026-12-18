@@ -19,7 +19,7 @@ See docs/design/VectorSpaceProvenance.md.
 """
 
 import asyncio
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
 import pytest
@@ -60,24 +60,78 @@ _GLOBAL_CONFIG = {
 
 class TestPostgresVectorSpaceRefusal:
     @staticmethod
-    def _db(*, legacy_table, legacy_dim, legacy_rows):
+    def _db(
+        *,
+        legacy_table,
+        legacy_dim,
+        legacy_rows,
+        new_table_exists=False,
+        target_rows=0,
+        in_progress=False,
+        target_table="LIGHTRAG_VDB_CHUNKS_test_model_768d",
+    ):
+        from lightrag.kg.postgres_impl import LEGACY_VECTOR_MIGRATION_STATE_TABLE
+
         db = AsyncMock()
         # Real default; an auto-created mock breaks _check_vector_index_dimension.
         db.vector_index_type = None
-        db.check_table_exists = AsyncMock(
-            side_effect=lambda name: name.lower() == legacy_table.lower()
-        )
+        state = {"legacy_rows": legacy_rows}
+
+        def check_table_exists(name):
+            lower = name.lower()
+            if lower == LEGACY_VECTOR_MIGRATION_STATE_TABLE.lower():
+                return in_progress
+            if lower == legacy_table.lower():
+                return True
+            return new_table_exists and lower == target_table.lower()
+
+        db.check_table_exists = AsyncMock(side_effect=check_table_exists)
 
         async def query(sql, params=None, multirows=False, **kwargs):
+            if "in_progress" in sql:
+                return {"in_progress": True} if in_progress else None
+            if "pg_attribute" in sql:
+                return [{"attname": c} for c in ("id", "workspace", "content_vector")]
+            if sql.startswith("WITH guard"):
+                return {"batch_rows": 0, "last_id": None, "active": True}
+            if "AS cleared" in sql:
+                return {"missing": 0, "cleared": 1}
             if "COUNT(*)" in sql:
-                return {"count": legacy_rows}
+                if (
+                    target_table.lower() != legacy_table.lower()
+                    and f"from {target_table.lower()}" in sql.lower()
+                ):
+                    return {"count": target_rows}
+                return {"count": state["legacy_rows"]}
             if "content_vector" in sql:
-                return {"content_vector": [0.1] * legacy_dim}
+                return {
+                    "content_vector": None if legacy_dim is None else [0.1] * legacy_dim
+                }
             return {}
 
+        async def execute(sql, params=None, **kwargs):
+            sql_lower = sql.lower()
+            if (
+                "delete from" in sql_lower
+                and f"from {legacy_table.lower()} " in sql_lower
+            ):
+                state["legacy_rows"] = 0
+
         db.query = AsyncMock(side_effect=query)
-        db.execute = AsyncMock()
+        db.execute = AsyncMock(side_effect=execute)
         db._create_vector_index = AsyncMock()
+        tx_cm = MagicMock()
+        tx_cm.__aenter__ = AsyncMock(return_value=None)
+        tx_cm.__aexit__ = AsyncMock(return_value=False)
+        conn = AsyncMock()
+        conn.transaction = MagicMock(return_value=tx_cm)
+        conn.fetchrow = AsyncMock(return_value=None)
+        pool = MagicMock()
+        acquire_cm = MagicMock()
+        acquire_cm.__aenter__ = AsyncMock(return_value=conn)
+        acquire_cm.__aexit__ = AsyncMock(return_value=False)
+        pool.acquire.return_value = acquire_cm
+        db.pool = pool
         return db
 
     async def test_legacy_at_another_dimension_raises_the_typed_refusal(self):
@@ -136,11 +190,157 @@ class TestPostgresVectorSpaceRefusal:
         # no table was probed for a dimension it could not be compared against.
         db.execute.assert_not_awaited()
 
-    async def test_a_refused_instance_can_still_be_dropped(self):
+    @pytest.mark.parametrize(
+        (
+            "table_name",
+            "legacy_dim",
+            "target_rows",
+            "in_progress",
+            "refuses",
+            "probes_vector",
+        ),
+        [
+            pytest.param(
+                "LIGHTRAG_VDB_CHUNKS_test_model_768d",
+                1536,
+                0,
+                False,
+                True,
+                True,
+                id="fresh-workspace-existing-target",
+            ),
+            pytest.param(
+                "LIGHTRAG_VDB_CHUNKS_test_model_768d",
+                1536,
+                0,
+                True,
+                True,
+                True,
+                id="stale-in-progress-marker",
+            ),
+            pytest.param(
+                "LIGHTRAG_VDB_CHUNKS_test_model_768d",
+                1536,
+                50,
+                False,
+                False,
+                False,
+                id="already-migrated-workspace",
+            ),
+            pytest.param(
+                "LIGHTRAG_VDB_CHUNKS",
+                1536,
+                0,
+                False,
+                False,
+                False,
+                id="no-suffix-same-table",
+            ),
+            pytest.param(
+                "LIGHTRAG_VDB_CHUNKS_test_model_768d",
+                None,
+                0,
+                False,
+                False,
+                True,
+                id="null-legacy-vector",
+            ),
+            pytest.param(
+                "LIGHTRAG_VDB_CHUNKS_test_model_768d",
+                768,
+                0,
+                False,
+                False,
+                True,
+                id="matching-dim-existing-target",
+            ),
+        ],
+    )
+    async def test_an_existing_target_still_refuses_what_it_would_migrate(
+        self,
+        table_name,
+        legacy_dim,
+        target_rows,
+        in_progress,
+        refuses,
+        probes_vector,
+    ):
+        """The refusal does not depend on the target table being newly created.
+
+        A shared target that already exists but holds nothing for this workspace
+        (or carries an interrupted-migration marker) migrates legacy rows into
+        it, so a legacy table in another embedding space must be refused before
+        any migration marker or copy runs. Already-migrated and un-suffixed
+        tables return without probing legacy vectors, and a NULL legacy vector
+        never refuses.
+        """
         from lightrag.kg.postgres_impl import PGVectorStorage
 
         db = self._db(
-            legacy_table="LIGHTRAG_VDB_CHUNKS", legacy_dim=1536, legacy_rows=100
+            legacy_table="LIGHTRAG_VDB_CHUNKS",
+            legacy_dim=legacy_dim,
+            legacy_rows=100,
+            new_table_exists=True,
+            target_rows=target_rows,
+            in_progress=in_progress,
+            target_table=table_name,
+        )
+
+        if refuses:
+            with pytest.raises(VectorSpaceMismatchError) as excinfo:
+                await PGVectorStorage.setup_table(
+                    db,
+                    table_name,
+                    workspace="test_ws",
+                    embedding_dim=768,
+                    legacy_table_name="LIGHTRAG_VDB_CHUNKS",
+                    base_table="LIGHTRAG_VDB_CHUNKS",
+                )
+
+            error = excinfo.value
+            assert type(error) is VectorSpaceMismatchError
+            assert error.container == "LIGHTRAG_VDB_CHUNKS"
+            assert (error.stored_dim, error.expected_dim) == (1536, 768)
+            db.execute.assert_not_awaited()
+            queries = [call.args[0] for call in db.query.await_args_list if call.args]
+            assert not any(
+                "WITH guard" in sql or "AS cleared" in sql for sql in queries
+            )
+        else:
+            await PGVectorStorage.setup_table(
+                db,
+                table_name,
+                workspace="test_ws",
+                embedding_dim=768,
+                legacy_table_name="LIGHTRAG_VDB_CHUNKS",
+                base_table="LIGHTRAG_VDB_CHUNKS",
+            )
+            probed = any(
+                call.args and call.args[0].lstrip().startswith("SELECT content_vector")
+                for call in db.query.await_args_list
+            )
+            assert probed is probes_vector
+            if legacy_dim == 768:
+                assert any(
+                    call.args and "WITH guard" in call.args[0]
+                    for call in db.query.await_args_list
+                )
+
+    @pytest.mark.parametrize(
+        "new_table_exists",
+        [
+            pytest.param(False, id="target-absent"),
+            pytest.param(True, id="target-exists"),
+        ],
+    )
+    async def test_a_refused_instance_can_still_be_dropped(self, new_table_exists):
+        from lightrag.kg.postgres_impl import PGVectorStorage
+
+        db = self._db(
+            legacy_table="LIGHTRAG_VDB_CHUNKS",
+            legacy_dim=1536,
+            legacy_rows=100,
+            new_table_exists=new_table_exists,
         )
         db.workspace = None
 
@@ -160,13 +360,12 @@ class TestPostgresVectorSpaceRefusal:
             assert storage._flush_lock is not None
             result = await storage.drop()
 
-        assert result["status"] == "success"
-        # The suffixed table was never created, so only the legacy table is
-        # cleared for this workspace -- which is what lets the next
-        # initialize() get past the refusal.
-        cleared = [call.args[0] for call in db.execute.await_args_list if call.args]
-        assert any("LIGHTRAG_VDB_CHUNKS" in sql for sql in cleared)
-        assert all("test_model_768d" not in sql for sql in cleared)
+            assert result["status"] == "success"
+            cleared = [call.args[0] for call in db.execute.await_args_list if call.args]
+            assert any("LIGHTRAG_VDB_CHUNKS" in sql for sql in cleared)
+            assert any("test_model_768d" in sql for sql in cleared) is new_table_exists
+
+            await storage.initialize()
 
 
 class TestPostgresVectorEmptinessIsFailLoud:
