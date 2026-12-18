@@ -6738,9 +6738,20 @@ class _PipelineMixin:
 
         if content_hash and not incomplete_drawings:
             # The parser has only the body; the date sits on the status row.
+            # Strict where the backend can tell an error from absence: a read
+            # failure taken for "undated" would store the undated fingerprint,
+            # and a dated document could then be dropped as a duplicate of an
+            # undated one. Failing the parse instead is retryable.
+            strict_reads = getattr(
+                self.doc_status, "supports_strict_point_reads", False
+            )
+            status_row = await (
+                self.doc_status.get_by_id_strict(doc_id)
+                if strict_reads
+                else self.doc_status.get_by_id(doc_id)
+            )
             content_hash = fold_document_date_into_content_hash(
-                content_hash,
-                doc_status_document_date(await self.doc_status.get_by_id(doc_id)),
+                content_hash, doc_status_document_date(status_row)
             )
 
         existing = await self.full_docs.get_by_id(doc_id)

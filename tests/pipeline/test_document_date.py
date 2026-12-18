@@ -235,34 +235,40 @@ async def test_batch_dates_are_aligned_and_validated_before_any_write(rag):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("document_date", ["2018-10-01", None])
-async def test_parse_time_content_hash_folds_the_recorded_date(rag, document_date):
-    """A parsed file has no hash until its text exists; the parser has only the
-    body, so the date comes from the status row."""
+async def test_parse_time_hash_fails_when_the_status_row_cannot_be_read(
+    rag, monkeypatch
+):
+    """The parse-time fingerprint needs the date from the status row. A read
+    error taken for "undated" would store the undated fingerprint, so a dated
+    document could be dropped as a duplicate of an undated one: the parse must
+    fail instead, before anything is written."""
     doc_id = _doc_id("organization.txt")
     await rag.apipeline_enqueue_documents(
         input="",
         file_paths="organization.txt",
         docs_format=FULL_DOCS_FORMAT_PENDING_PARSE,
         parse_engine="legacy",
-        document_dates=[document_date],
+        document_dates=["2018-10-01"],
     )
 
-    returned = await rag._persist_parsed_full_docs(
-        doc_id,
-        {
-            "content": _TEXT,
-            "file_path": "organization.txt",
-            "parse_format": "raw",
-            "parse_engine": "legacy",
-        },
-    )
+    async def _unreadable(_doc_id):
+        raise ConnectionError("doc_status is unreachable")
 
-    expected = fold_document_date_into_content_hash(
-        compute_text_content_hash(_TEXT), document_date
-    )
-    assert (expected == compute_text_content_hash(_TEXT)) is (document_date is None)
+    monkeypatch.setattr(rag.doc_status, "get_by_id_strict", _unreadable)
+
+    with pytest.raises(ConnectionError, match="unreachable"):
+        await rag._persist_parsed_full_docs(
+            doc_id,
+            {
+                "content": _TEXT,
+                "file_path": "organization.txt",
+                "parse_format": "raw",
+                "parse_engine": "legacy",
+            },
+        )
+
     full_doc = await rag.full_docs.get_by_id(doc_id)
     status = await rag.doc_status.get_by_id(doc_id)
-    assert returned == full_doc["content_hash"] == status["content_hash"] == expected
-    assert "document_date" not in full_doc
+    assert not full_doc.get("content_hash")
+    assert not full_doc.get("content")
+    assert not status.get("content_hash")

@@ -7224,8 +7224,8 @@ async def _merge_all_chunks(
     chunks_vdb: BaseVectorStorage = None,
     chunk_tracking: dict = None,
     query_embedding: list[float] = None,
-    doc_status_db: DocStatusStorage | None = None,
     doc_scope: query_doc_scope.DocScope | None = None,
+    doc_status_db: DocStatusStorage | None = None,
 ) -> list[dict]:
     """
     Merge chunks from different sources: vector_chunks + entity_chunks + relation_chunks.
@@ -7694,8 +7694,8 @@ async def _build_query_context(
         chunks_vdb=chunks_vdb,
         chunk_tracking=search_result["chunk_tracking"],
         query_embedding=search_result["query_embedding"],
-        doc_status_db=doc_status_db,
         doc_scope=search_result.get("doc_scope"),
+        doc_status_db=doc_status_db,
     )
 
     # Graph picks update chunk_tracking during the merge.

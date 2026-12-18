@@ -37,6 +37,7 @@ from lightrag.utils import (
     compute_mdhash_id,
     safe_vdb_operation_with_exception,
 )
+from lightrag.utils_pipeline import fold_document_date_into_content_hash
 from tests._log_capture import capture_lightrag_logs
 
 
@@ -2358,7 +2359,12 @@ def test_enqueue_rejects_removed_or_unknown_docs_format(tmp_path):
 
 
 @pytest.mark.offline
-def test_persist_parsed_full_docs_syncs_hash_to_doc_status(tmp_path):
+@pytest.mark.parametrize("document_date", [None, "2018-10-01"])
+def test_persist_parsed_full_docs_syncs_hash_to_doc_status(tmp_path, document_date):
+    """The parser has only the body, so a document date recorded at enqueue is
+    folded into the fingerprint from the status row; an undated document keeps
+    the plain text hash."""
+
     async def _run():
         rag = _new_rag(tmp_path)
         await rag.initialize_storages()
@@ -2369,6 +2375,7 @@ def test_persist_parsed_full_docs_syncs_hash_to_doc_status(tmp_path):
                 file_paths="pending.txt",
                 docs_format="pending_parse",
                 track_id="track-pending",
+                document_dates=[document_date],
             )
             doc_id = compute_mdhash_id("pending.txt", prefix="doc-")
             full_doc = await rag.full_docs.get_by_id(doc_id)
@@ -2391,9 +2398,15 @@ def test_persist_parsed_full_docs_syncs_hash_to_doc_status(tmp_path):
 
             full_doc = await rag.full_docs.get_by_id(doc_id)
             status_post = await rag.doc_status.get_by_id(doc_id)
-            expected_hash = compute_mdhash_id(content, prefix="")
+            text_hash = compute_mdhash_id(content, prefix="")
+            expected_hash = fold_document_date_into_content_hash(
+                text_hash, document_date
+            )
+            assert (expected_hash == text_hash) is (document_date is None)
             assert full_doc["content_hash"] == expected_hash
             assert (status_post or {}).get("content_hash") == expected_hash
+            # The date itself stays on the status row only.
+            assert "document_date" not in full_doc
 
             # The hash should be queryable via the storage index.
             match = await rag.doc_status.get_doc_by_content_hash(expected_hash)
