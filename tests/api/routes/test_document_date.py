@@ -7,6 +7,7 @@ proves the endpoint runs that check before anything is written.
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import sys
 from types import SimpleNamespace
@@ -42,6 +43,7 @@ class _Rag:
     def __init__(self):
         self.doc_status = _DocStatus()
         self.enqueued: list[dict] = []
+        self.error_documents: list = []
 
     async def apipeline_enqueue_documents(self, *args, **kwargs):
         self.enqueued.append(kwargs)
@@ -51,6 +53,9 @@ class _Rag:
         return None
 
     async def apipeline_enqueue_error_documents(self, error_files, track_id=None):
+        # Recorded as well as raised: the routes' broad handlers swallow the
+        # exception, and the fixture checks the record.
+        self.error_documents.append(error_files)
         raise AssertionError(f"unexpected enqueue error: {error_files}")
 
 
@@ -80,12 +85,35 @@ def client(monkeypatch, tmp_path):
         test_client.rag = rag
         test_client.input_dir = tmp_path
         yield test_client
+    # No request of these tests may end in an error document, including one
+    # written after the enqueue the test inspected.
+    assert rag.error_documents == []
+
+
+def _drain(client) -> None:
+    """Run the routes' managed background tasks to completion.
+
+    The endpoints answer before their enqueue runs; the tasks live on the
+    app's event loop, which the TestClient portal drives.
+    """
+
+    async def _wait():
+        while tasks := list(client.app.state.background_tasks):
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    client.portal.call(_wait)
+
+
+def _post(client, path, **kwargs):
+    response = client.post(path, headers=_HEADERS, **kwargs)
+    _drain(client)
+    return response
 
 
 def _upload(client, **data):
-    return client.post(
+    return _post(
+        client,
         "/documents/upload",
-        headers=_HEADERS,
         files={"file": ("organization.txt", b"historical facts", "text/plain")},
         data=data,
     )
@@ -119,27 +147,27 @@ def test_upload_rejects_a_bad_date_before_writing_the_file(client):
 
 
 def test_text_endpoints_forward_dates_one_to_one(client):
-    single = client.post(
+    single = _post(
+        client,
         "/documents/text",
-        headers=_HEADERS,
         json={
             "text": "facts from 2018",
             "file_source": "organization-2018.txt",
             "document_date": "2018",
         },
     )
-    batch = client.post(
+    batch = _post(
+        client,
         "/documents/texts",
-        headers=_HEADERS,
         json={
             "texts": ["facts from 2019", "undated facts", "blank date"],
             "file_sources": ["organization-2019.txt", "organization.txt", "blank.txt"],
             "document_dates": ["2019-10", None, ""],
         },
     )
-    undated = client.post(
+    undated = _post(
+        client,
         "/documents/text",
-        headers=_HEADERS,
         json={"text": "undated facts", "file_source": "undated.txt"},
     )
 
@@ -188,7 +216,7 @@ def test_text_endpoints_forward_dates_one_to_one(client):
     ],
 )
 def test_text_endpoints_reject_bad_dates_before_enqueue(client, path, payload, message):
-    response = client.post(path, headers=_HEADERS, json=payload)
+    response = _post(client, path, json=payload)
 
     assert response.status_code == 422
     assert message in str(response.json()["detail"])

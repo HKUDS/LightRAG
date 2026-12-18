@@ -7435,9 +7435,6 @@ async def _build_context_str(
         text_chunks_str="",
         reference_list_str="",
     )
-    # Charged when any candidate chunk is dated; the final fit below renders
-    # it only if a dated chunk survives.
-    pre_kg_context += _document_date_guidance(merged_chunks)
     kg_context_tokens = await acount_tokens(tokenizer, pre_kg_context)
 
     # Calculate preliminary system prompt tokens

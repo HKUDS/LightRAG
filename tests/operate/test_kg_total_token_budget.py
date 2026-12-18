@@ -565,13 +565,13 @@ async def test_document_date_guidance_is_rendered_and_charged_for_dated_chunks()
     undated = {"chunk_id": "c", "content": "evidence", "file_path": "p" * 300}
     dated = {**undated, "document_date": "2018-10"}
 
-    async def build(chunk, limit):
+    async def build(chunk, limit, *more_chunks):
         param = QueryParam(mode="mix", max_total_tokens=limit, enable_rerank=False)
         diagnostics: dict = {}
         context, raw = await operate._build_context_str(
             [],
             [],
-            [dict(chunk)],
+            [dict(chunk), *map(dict, more_chunks)],
             QUERY,
             param,
             config,
@@ -596,6 +596,22 @@ async def test_document_date_guidance_is_rendered_and_charged_for_dated_chunks()
     assert stages["after_token_truncation"] == ["c"]
     assert stages["final_context"] == []
 
-    context, raw, stages, _ = await build(undated, needed - 1)
+    context, raw, stages, param = await build(undated, needed - 1)
     assert stages["final_context"] == ["c"]
     assert "document_date" not in context
+
+    # A dated candidate that never reaches the context costs nothing: the
+    # paragraph is charged by the fit for the chunks that survive, not
+    # reserved for every dated candidate. The undated chunk still fits a
+    # budget that holds exactly its own prompt.
+    oversized = {
+        "chunk_id": "big",
+        "content": "x" * 5_000,
+        "file_path": "q.txt",
+        "document_date": "2018-10",
+    }
+    context, raw, stages, _ = await build(
+        undated, _prompt_tokens(context, param, config), oversized
+    )
+    assert stages["final_context"] == ["c"]
+    assert guidance not in context
