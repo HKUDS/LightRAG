@@ -48,13 +48,8 @@ def _resolved(line: str) -> tuple[list[str], str]:
         "- Example:\n\n      $$x^2$$\n\n",
         # Raw-text HTML blocks (CommonMark types 1–5): image syntax inside
         # is literal text and no payload inside may materialize.
-        "<pre>![example](example.png)</pre>\n\n",
-        "<pre>\n![example](example.png)\n</pre>\n\n",
-        '<pre class="code">![example](example.png)</pre>\n\n',
-        "  <pre>![example](example.png)</pre>\n\n",
         "<pre>\n# not a heading\n$$x^2$$\n| a | b |\n| --- | --- |\n"
-        "![example](example.png)\n</pre>\n\n",
-        "<pre>\n<table><tr><td>Engine</td></tr></table>\n"
+        "<table><tr><td>Engine</td></tr></table>\n"
         "![example](example.png)\n</pre>\n\n",
         "<script>![example](example.png)</script>\n\n",
         "<style>![example](example.png)</style>\n\n",

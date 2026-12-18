@@ -46,13 +46,14 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Protocol
 
 from markdown_it import MarkdownIt
 from markdown_it.common.utils import unescapeAll
+from markdown_it.token import Token
 
 from lightrag.parser._html_table import starts_with_html_tag
 from lightrag.parser._markdown import render_heading_line
@@ -113,7 +114,7 @@ _HTML_BLOCK_CANDIDATE_RE = re.compile(r"(?i)<(?:pre|script|style|textarea)\b|<[!
 # ``<img>``, ...) keep the extractor's previous behavior, including tables
 # wrapped in a ``<div>``.
 _HTML_LITERAL_BLOCK_RE = re.compile(
-    r"^ {0,3}(?:"
+    r"^(?:"
     r"<(?i:pre|script|style|textarea)(?=[\s>]|$)"
     r"|<!--|<\?|<!\[CDATA\[|<![A-Z]"
     r")"
@@ -873,8 +874,9 @@ def extract_markdown(
     # headings. It stays verbatim at the start of the preface block.
     i = _front_matter_length(lines)
     cur_lines.extend(lines[:i])
-    code_lines = _indented_code_lines(text, lines, i)
-    html_block_lines = _html_block_lines(text, lines, i)
+    block_parse = _BlockParse(text, lines, i)
+    code_lines = _indented_code_lines(text, lines, i, block_parse)
+    html_block_lines = _html_block_lines(text, lines, i, block_parse)
     while i < n:
         line = lines[i]
         stripped = line.strip()
@@ -1112,8 +1114,43 @@ def _commonmark_line_map(
     return text[source_offset:], cm_lines
 
 
-def _is_literal_html_block(content: str) -> bool:
-    """Whether an ``html_block`` token is one of CommonMark's raw-text types.
+class _BlockParse:
+    """One CommonMark block parse of ``text`` after ``start``, run on first use.
+
+    ``_indented_code_lines`` and ``_html_block_lines`` share it, so a document
+    that needs both scans is parsed once, and one that needs neither is never
+    parsed.
+    """
+
+    def __init__(self, text: str, lines: list[str], start: int) -> None:
+        self._text = text
+        self._lines = lines
+        self._start = start
+        self._parsed: tuple[list[Token], list[int]] | None = None
+
+    def lines_in(
+        self, keep: Callable[[Token], bool], candidates: Iterable[int]
+    ) -> frozenset[int]:
+        """The ``candidates`` (indexes into ``lines``) inside a kept token."""
+        if self._parsed is None:
+            source, cm_lines = _commonmark_line_map(
+                self._text, self._lines, self._start
+            )
+            self._parsed = (_BLOCK_PARSER.parse(source), cm_lines)
+        tokens, cm_lines = self._parsed
+        ranges = [token.map for token in tokens if token.map and keep(token)]
+        range_starts = [first for first, _ in ranges]
+        found: set[int] = set()
+        for index in candidates:
+            line_number = cm_lines[index - self._start]
+            k = bisect_right(range_starts, line_number) - 1
+            if k >= 0 and line_number < ranges[k][1]:
+                found.add(index)
+        return frozenset(found)
+
+
+def _is_literal_html_block(token: Token) -> bool:
+    """Whether a token is an ``html_block`` of CommonMark's raw-text types.
 
     Types 1–5 (pre/script/style/textarea, comments, processing instructions,
     declarations and CDATA) are literal text.  Types 6–7 (``<div>``,
@@ -1124,10 +1161,15 @@ def _is_literal_html_block(content: str) -> bool:
     # After container de-indentation a blockquote token can start with a tab
     # (``>\t<pre>``); MarkdownIt already matched the start shape, so stripping
     # only container whitespace cannot pull a type 6–7 block into this set.
-    return _HTML_LITERAL_BLOCK_RE.match(content.lstrip(" \t")) is not None
+    return (
+        token.type == "html_block"
+        and _HTML_LITERAL_BLOCK_RE.match(token.content.lstrip(" \t")) is not None
+    )
 
 
-def _html_block_lines(text: str, lines: list[str], start: int) -> frozenset[int]:
+def _html_block_lines(
+    text: str, lines: list[str], start: int, block_parse: _BlockParse | None = None
+) -> frozenset[int]:
     """Indexes of lines MarkdownIt reads as raw-text ``html_block`` tokens.
 
     Only CommonMark HTML block types 1–5 are returned.  Types 6–7 are left to
@@ -1135,30 +1177,19 @@ def _html_block_lines(text: str, lines: list[str], start: int) -> frozenset[int]
     table branch; an image under ``<div>`` still resolves).  For the returned
     types the parser's ``token.map`` supplies the exact container-relative,
     closing-tag-based range (blockquotes/lists, unclosed blocks at EOF)
-    instead of a line-prefix heuristic.  It parses the post-front-matter source
-    and uses the same CommonMark line map as ``_indented_code_lines``, so a
-    U+2028 split or a YAML block scalar cannot shift the range.
+    instead of a line-prefix heuristic.  The parse runs only when some line
+    could open such a block; a document with an HTML comment pays for it.
     """
     if not any(_HTML_BLOCK_CANDIDATE_RE.search(line) for line in lines[start:]):
         return frozenset()
-    source, cm_lines = _commonmark_line_map(text, lines, start)
-    ranges = [
-        token.map
-        for token in _BLOCK_PARSER.parse(source)
-        if token.type == "html_block"
-        and token.map
-        and _is_literal_html_block(token.content)
-    ]
-    range_starts = [first for first, _ in ranges]
-    indexes: set[int] = set()
-    for offset, line_number in enumerate(cm_lines):
-        k = bisect_right(range_starts, line_number) - 1
-        if k >= 0 and line_number < ranges[k][1]:
-            indexes.add(start + offset)
-    return frozenset(indexes)
+    if block_parse is None:
+        block_parse = _BlockParse(text, lines, start)
+    return block_parse.lines_in(_is_literal_html_block, range(start, len(lines)))
 
 
-def _indented_code_lines(text: str, lines: list[str], start: int) -> frozenset[int]:
+def _indented_code_lines(
+    text: str, lines: list[str], start: int, block_parse: _BlockParse | None = None
+) -> frozenset[int]:
     """Indexes of ``lines[start:]`` that hold an image or block payload in code.
 
     Whether an indented line is code or the continuation of a paragraph, a
@@ -1185,20 +1216,9 @@ def _indented_code_lines(text: str, lines: list[str], start: int) -> frozenset[i
     ]
     if not candidates:
         return frozenset()
-    source, cm_lines = _commonmark_line_map(text, lines, start)
-    ranges = [
-        token.map
-        for token in _BLOCK_PARSER.parse(source)
-        if token.type == "code_block" and token.map
-    ]
-    range_starts = [first for first, _ in ranges]
-    code: set[int] = set()
-    for index in candidates:
-        line_number = cm_lines[index - start]
-        k = bisect_right(range_starts, line_number) - 1
-        if k >= 0 and line_number < ranges[k][1]:
-            code.add(index)
-    return frozenset(code)
+    if block_parse is None:
+        block_parse = _BlockParse(text, lines, start)
+    return block_parse.lines_in(lambda token: token.type == "code_block", candidates)
 
 
 # CommonMark indents a fence by at most three columns relative to its container

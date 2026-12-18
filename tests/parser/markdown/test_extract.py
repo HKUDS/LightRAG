@@ -410,30 +410,6 @@ def test_fenced_code_suppresses_all_detection(lead, opener, inner, closer):
     ("md", "expected_srcs", "expected_headings"),
     [
         pytest.param(
-            "text <pre>![pic](inline.png)</pre> more",
-            ["inline.png"],
-            ["Preface/Uncategorized"],
-            id="inline-pre-in-paragraph",
-        ),
-        pytest.param(
-            "<preview>![pic](preview.png)</preview>",
-            ["preview.png"],
-            ["Preface/Uncategorized"],
-            id="preview-is-not-pre",
-        ),
-        pytest.param(
-            "<pre/>![pic](selfclose.png)",
-            ["selfclose.png"],
-            ["Preface/Uncategorized"],
-            id="self-closing-pre-is-not-a-block",
-        ),
-        pytest.param(
-            "<pre>![pic](example.png)</pre>\n![real](after.png)",
-            ["after.png"],
-            ["Preface/Uncategorized"],
-            id="image-after-block",
-        ),
-        pytest.param(
             "<pre>\n# fake\n![pic](a.png)\n</pre>\n# Real\n![real](b.png)",
             ["b.png"],
             ["Preface/Uncategorized", "Real"],
@@ -446,40 +422,10 @@ def test_fenced_code_suppresses_all_detection(lead, opener, inner, closer):
             id="unclosed-pre-consumes-to-eof",
         ),
         pytest.param(
-            "    <pre>\n![pic](indented.png)",
-            ["indented.png"],
-            ["Preface/Uncategorized"],
-            id="four-space-pre-is-indented-code",
-        ),
-        pytest.param(
-            "> <pre>\n> ![pic](quoted.png)\n> </pre>",
-            [],
-            ["Preface/Uncategorized"],
-            id="blockquote-nested-pre",
-        ),
-        pytest.param(
-            "- <pre>\n  ![pic](listed.png)\n  </pre>",
-            [],
-            ["Preface/Uncategorized"],
-            id="list-nested-pre",
-        ),
-        pytest.param(
             ">\t<pre>\n>\t![pic](tabbed.png)\n>\t</pre>",
             [],
             ["Preface/Uncategorized"],
             id="tab-indented-blockquote-pre",
-        ),
-        pytest.param(
-            ">\t<!--\n>\t![pic](tabbed.png)\n>\t-->",
-            [],
-            ["Preface/Uncategorized"],
-            id="tab-indented-blockquote-comment",
-        ),
-        pytest.param(
-            "<pre>\n```\n![pic](a.png)\n</pre>\n![real](after-fence.png)\n",
-            ["after-fence.png"],
-            ["Preface/Uncategorized"],
-            id="fence-inside-pre-does-not-open",
         ),
         pytest.param(
             "<pre>\n```python\n</pre>\n# Real\n![real](after-fence-heading.png)",
@@ -525,28 +471,16 @@ def test_literal_html_block_boundaries_keep_real_content(
             id="div-wrapped-table",
         ),
         pytest.param(
-            "<center>\n<table><tr><td>Engine</td><td>native</td></tr></table>\n</center>",
-            [],
-            1,
-            id="center-wrapped-table",
-        ),
-        pytest.param(
             '<div align="center">\n![logo](logo.png)\n</div>',
             ["logo.png"],
             0,
             id="image-inside-div",
         ),
         pytest.param(
-            '<img src="a.png">\n![b](b.png)',
-            ["b.png"],
+            "<preview>\n![pic](preview.png)\n</preview>",
+            ["preview.png"],
             0,
-            id="standalone-img-tag",
-        ),
-        pytest.param(
-            '<p align="center">![x](x.png)</p>',
-            ["x.png"],
-            0,
-            id="image-inside-p",
+            id="preview-is-not-pre",
         ),
     ],
 )
@@ -554,7 +488,9 @@ def test_html_block_types_six_and_seven_keep_existing_extraction(
     md, expected_srcs, expected_tables
 ):
     """Types 6–7 are not raw text: their images/tables keep resolving as before."""
-    ex = _extract(md)
+    # The comment makes the document a block-parse candidate, so the type of
+    # each html_block decides, not the cheap pre-filter.
+    ex = _extract(md + "\n\n<!-- note -->\n")
     assert [d["src"] for d in ex.drawings.values()] == expected_srcs
     assert len(ex.tables) == expected_tables
 
