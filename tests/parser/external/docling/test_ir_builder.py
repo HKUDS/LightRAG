@@ -542,13 +542,26 @@ def test_docling_adapter_table_grid_and_header(tmp_path: Path, source: str) -> N
         _text_item(label="footnote", text="Note: x", self_ref="#/texts/1"),
         _text_item(label="text", text="Station East", self_ref="#/texts/2"),
     ]
+    pictures = [
+        {
+            "self_ref": "#/pictures/0",
+            "label": "picture",
+            "content_layer": "body",
+            "image": {"uri": "https://cdn.example.com/x.png", "mimetype": "image/png"},
+            "prov": [],
+        }
+    ]
+    group_children = ["#/texts/2", "#/tables/1", "#/pictures/0", "#/tables/1"]
     raw_dir = _write_doc(
         tmp_path,
         _doc(
-            body_children=["#/tables/0"],
+            # The cell's group is also reached from the body: expanding it for
+            # the cell must not mark its text as already emitted.
+            body_children=["#/tables/0", "#/groups/0"],
             texts=texts,
             tables=tables,
-            groups=[{"children": ["#/texts/2", "#/tables/1", "#/tables/1"]}],
+            pictures=pictures,
+            groups=[{"label": "section", "children": group_children}],
         ),
     )
     ir = DoclingIRBuilder().normalize_from_workdir(raw_dir, document_name="demo.pdf")
@@ -557,7 +570,10 @@ def test_docling_adapter_table_grid_and_header(tmp_path: Path, source: str) -> N
     table, calibration, inspection = block.tables
     assert calibration.rows == [["Calibration", "500 hours"]]
     assert inspection.rows == [["Inspection", "90 days"]]
-    assert block.content_template == "{{TBL:tb1}}\n{{TBL:tb2}}\n{{TBL:tb3}}"
+    assert [d.self_ref for d in block.drawings] == ["#/pictures/0"]
+    assert block.content_template == (
+        "{{TBL:tb1}}\n{{TBL:tb2}}\n{{IMG:im3}}\n{{TBL:tb4}}\nStation East"
+    )
     assert table.rows == [["h1", "h2"], ["Station East", "Station West"]]
     assert table.num_rows == 2
     assert table.num_cols == 2
