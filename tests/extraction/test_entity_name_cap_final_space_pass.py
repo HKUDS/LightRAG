@@ -142,6 +142,7 @@ async def test_spellings_cut_to_one_key_still_share_it(parse):
         (["'\"12\"'", '“"12"'], '"12"'),
         (["مكتبة الكتـاب", "مكتبة الكتاب", '"مكتبة الكتـاب"'], "مكتبة الكتاب"),
         (["Sa\u0303o Paulo", "São Paulo", '"Sa\u0303o Paulo"'], "São Paulo"),
+        (["Open\u200bAI", "OpenAI", '"Open\u200bAI"', "\ufeffOpenAI\u200e"], "OpenAI"),
     ],
     ids=[
         "quotes",
@@ -154,6 +155,7 @@ async def test_spellings_cut_to_one_key_still_share_it(parse):
         "outer_quotes_around_filtered_number",
         "arabic_tatweel",
         "nfc",
+        "invisible_characters",
     ],
 )
 async def test_a_name_within_the_cap_still_gets_the_final_passes(
