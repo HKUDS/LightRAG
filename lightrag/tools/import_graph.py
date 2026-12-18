@@ -41,6 +41,7 @@ import tempfile
 from dataclasses import dataclass, field
 from typing import Any, Iterator
 
+from lightrag.tools._json_stdout import print_json
 from lightrag.tools.export_graph import (
     DEFAULT_BATCH_SIZE,
     FORMAT_NAME,
@@ -434,11 +435,11 @@ async def _async_main(args: argparse.Namespace) -> int:
             graph_storage_name=backend,
         )
     except ImportRefused as exc:
-        print(json.dumps({"error": str(exc)}, ensure_ascii=False))
+        print_json({"error": str(exc)})
         return 2
     finally:
         await storage.finalize()
-    print(json.dumps(report.as_dict(), ensure_ascii=False, indent=2))
+    print_json(report.as_dict(), indent=2)
     if report.dangling_edge_count:
         print(
             f"warning: {report.dangling_edge_count} dangling edge(s) were not "
