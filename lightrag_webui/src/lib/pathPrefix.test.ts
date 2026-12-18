@@ -14,18 +14,15 @@ describe('normalizeApiPrefix', () => {
     expect(normalizeApiPrefix('/')).toBe('')
   })
 
-  test('repeated leading slashes collapse to one — `//site01` is already protocol-relative', () => {
-    expect(normalizeApiPrefix('//site01')).toBe('/site01')
-    expect(normalizeApiPrefix('///site01/')).toBe('/site01')
-  })
-
   test('strips trailing slashes (one or many)', () => {
     expect(normalizeApiPrefix('/api/v1/')).toBe('/api/v1')
     expect(normalizeApiPrefix('/api/v1//')).toBe('/api/v1')
   })
 
-  test('adds leading slash if missing', () => {
+  test('ensures exactly one leading slash — `//site01` would be protocol-relative', () => {
     expect(normalizeApiPrefix('api/v1')).toBe('/api/v1')
+    expect(normalizeApiPrefix('//site01')).toBe('/site01')
+    expect(normalizeApiPrefix('///site01/')).toBe('/site01')
   })
 
   test('passes canonical form through unchanged', () => {
@@ -46,25 +43,22 @@ describe('normalizeWebuiPrefix', () => {
     expect(normalizeWebuiPrefix('////')).toBe('/webui/')
   })
 
-  test('repeated leading slashes collapse to one, in the fallback too', () => {
-    expect(normalizeWebuiPrefix('//admin/ui')).toBe('/admin/ui/')
-    expect(normalizeWebuiPrefix(undefined, '//custom')).toBe('/custom/')
-  })
-
   test('always ends with exactly one trailing slash (Vite `base` requirement)', () => {
     expect(normalizeWebuiPrefix('/admin/ui')).toBe('/admin/ui/')
     expect(normalizeWebuiPrefix('/admin/ui/')).toBe('/admin/ui/')
     expect(normalizeWebuiPrefix('/admin/ui//')).toBe('/admin/ui/')
   })
 
-  test('adds leading slash if missing', () => {
+  test('ensures exactly one leading slash — `//admin/ui` would be protocol-relative', () => {
     expect(normalizeWebuiPrefix('admin/ui')).toBe('/admin/ui/')
+    expect(normalizeWebuiPrefix('//admin/ui')).toBe('/admin/ui/')
   })
 
   test('respects custom fallback', () => {
     expect(normalizeWebuiPrefix(undefined, '/custom')).toBe('/custom/')
     expect(normalizeWebuiPrefix('/', '/custom')).toBe('/custom/')
     expect(normalizeWebuiPrefix('', '/custom/')).toBe('/custom/')
+    expect(normalizeWebuiPrefix(undefined, '//custom')).toBe('/custom/')
   })
 })
 
