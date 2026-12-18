@@ -1134,17 +1134,6 @@ def test_image_path_with_spaces_becomes_a_drawing():
     assert "my doc.assets" not in ex.blocks[0]["content"]
 
 
-def test_destination_backslash_before_entity_stays_literal():
-    # CommonMark's single pass consumes ``\&`` as an escaped ampersand, so the
-    # following ``amp;`` is not an entity.  Decoding entities and backslashes in
-    # separate passes would wrongly produce ``assets/R&D.png`` here.
-    resolver = _StubResolver()
-    ex = extract_markdown(r"![x](assets/R\&amp;D.png)", image_resolver=resolver)
-    assert resolver.calls == [r"assets/R&amp;D.png"]
-    (drawing,) = ex.drawings.values()
-    assert drawing["src"] == r"assets/R&amp;D.png"
-
-
 @pytest.mark.parametrize(
     ("md", "expected_srcs"),
     [
@@ -1173,11 +1162,18 @@ def test_destination_backslash_before_entity_stays_literal():
             [],
             id="raw-open-then-escaped-close",
         ),
+        # An escaped ``>`` does not close an angle destination, so the space
+        # after it stays inside the destination.
+        pytest.param(
+            r"![x](<assets/a\> b.png>)",
+            [r"assets/a> b.png"],
+            id="angle-escaped-closer",
+        ),
     ],
 )
-def test_backslash_escaped_parentheses_keep_markdownit_boundaries(md, expected_srcs):
-    # The scanner must skip a backslash-escaped paren while finding the
-    # destination boundary, matching MarkdownIt.  Decoding after a
+def test_backslash_escapes_keep_markdownit_boundaries(md, expected_srcs):
+    # The scanner must skip a backslash-escaped paren or angle closer while
+    # finding the destination boundary, matching MarkdownIt.  Decoding after a
     # backslash-unaware slice would wrongly accept assets/a(b).png or
     # assets/plot(1)1.png, or miss plot(1.png and plot)1.png.
     ex = _extract(md)

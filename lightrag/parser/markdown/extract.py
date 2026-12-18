@@ -24,10 +24,10 @@ the content string entirely.
 
 Supported subset (NOT full CommonMark/GFM, by design — see the parser plan):
 ATX headings, simple pipe tables (with a header row), block-level ``$$`` math,
-inline ``![alt](src)`` images, and HTML ``<table>`` blocks. Image destinations
-decode CommonMark backslash escapes and HTML character references before
-resolution. Escaped pipes
-(``\\|``) inside a table cell are unescaped into cell text. An escaped
+inline ``![alt](src)`` images, and HTML ``<table>`` blocks. An image
+destination's CommonMark backslash escapes and HTML character references are
+decoded before it is resolved. Escaped pipes (``\\|``) inside a table cell
+are unescaped into cell text. An escaped
 ``\\![`` and an image inside a single-line inline code span stay literal
 text, and so do a block equation, a pipe/HTML table and an image on a line
 CommonMark reads as indented code (see ``_indented_code_lines``).
@@ -302,19 +302,6 @@ def _is_escaped_at(value: str, index: int) -> bool:
     return (index - run_start) % 2 == 1
 
 
-def _unescape_destination(value: str) -> str:
-    """Decode Markdown backslash escapes and character references in a destination.
-
-    CommonMark resolves both in one left-to-right pass before path handling:
-    ``assets/plot\\(1\\).png`` names ``assets/plot(1).png``, while a
-    backslash before an ordinary path letter (``assets\\file.png``, a Windows
-    path) is not an escape and stays a literal backslash for the resolver's
-    unsafe-path check.  markdown-it's ``unescapeAll`` implements that exact
-    pass, including the order between ``\\&amp;`` and a real ``&amp;``.
-    """
-    return unescapeAll(value)
-
-
 class _ForwardCharFinder:
     """:class:`_ForwardFinder` for one literal character, at C speed."""
 
@@ -324,13 +311,6 @@ class _ForwardCharFinder:
         self._skip_escaped = skip_escaped
         self._match = -1
         self._exhausted = False
-
-    def _is_escaped(self, index: int) -> bool:
-        """Whether an odd run of backslashes directly precedes ``index``."""
-        run_start = index
-        while run_start > 0 and self._line[run_start - 1] == "\\":
-            run_start -= 1
-        return (index - run_start) % 2 == 1
 
     def find(self, start: int) -> int | None:
         if self._match >= start:
@@ -344,7 +324,7 @@ class _ForwardCharFinder:
                 self._exhausted = True
                 self._match = -1
                 return None
-            if not (self._skip_escaped and self._is_escaped(position)):
+            if not (self._skip_escaped and _is_escaped_at(self._line, position)):
                 self._match = position
                 return position
             position += 1
@@ -646,11 +626,7 @@ def _replace_inline_images(line: str, replace: Callable[[str], str]) -> str:
         return None
 
     def _escaped(index: int) -> bool:
-        """Whether an odd run of backslashes directly precedes ``index``."""
-        run_start = index
-        while run_start > 0 and line[run_start - 1] == "\\":
-            run_start -= 1
-        return (index - run_start) % 2 == 1
+        return _is_escaped_at(line, index)
 
     # A closing backtick run is found the way cmark finds one: a forward scan
     # that remembers, per run length, the furthest run end it has seen. Once a
@@ -812,7 +788,7 @@ def extract_markdown(
         if src.startswith("<") and src.endswith(">"):
             # Strip only a well-formed angle destination: the first unescaped
             # ``>`` must be the final character.  A bare-source fallback that
-            # happens to end in ``>`` (e.g. ``<a\\>b>c.png>``) is not an angle
+            # happens to end in ``>`` (e.g. ``<a\>b>c.png>``) is not an angle
             # destination; leave it intact so its backslash reaches the unsafe
             # path check instead of decoding to a path MarkdownIt never emits.
             angle_end = src.find(">")
@@ -820,7 +796,11 @@ def extract_markdown(
                 angle_end = src.find(">", angle_end + 1)
             if angle_end == len(src) - 1:
                 src = src[1:-1].strip()
-        src = _unescape_destination(src)
+        # One left-to-right pass, as CommonMark does: ``\(`` names ``(``
+        # and ``\&amp;`` is an escaped ``&`` followed by ``amp;``, while a
+        # backslash before a letter (a Windows path) stays literal for the
+        # resolver's unsafe-path check.
+        src = unescapeAll(src)
         resolved = image_resolver.resolve(src)
         if resolved.kind == "skip":
             # Resolver already warned/counted; drop the image, keep nothing.

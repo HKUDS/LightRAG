@@ -490,6 +490,15 @@ def _write_textpack(path: Path, *, text: str, assets: dict[str, bytes]) -> None:
             _SECOND_PNG_BYTES,
             id="semicolonless-literal",
         ),
+        # One pass, as CommonMark: ``\&`` is an escaped ``&``, so ``amp;``
+        # after it is no reference. Two passes would read the R&D.png decoy.
+        pytest.param(
+            r"assets/R\&amp;D.png",
+            "assets/R&amp;D.png",
+            "R&amp;D.png",
+            _SECOND_PNG_BYTES,
+            id="backslash-before-entity",
+        ),
         pytest.param(
             r"assets/plot\(1\).png",
             "assets/plot(1).png",
@@ -549,55 +558,6 @@ def test_textpack_file_reference_resolved(
     assert asset["data"] == expected_data
     assert asset["suggested_name"] == expected_name
     assert not warnings
-
-
-@pytest.mark.parametrize(
-    "destination",
-    [
-        pytest.param(r"assets/\file.png", id="backslash-before-letter"),
-        pytest.param(r"C:\Users\plot.png", id="windows-absolute-path"),
-        pytest.param(r"assets/\\(1).png", id="escaped-backslash-before-paren"),
-    ],
-)
-def test_textpack_backslash_paths_that_are_not_escapes_stay_unsafe(
-    tmp_path: Path, destination: str
-):
-    # Each wrong decoder reads one of these real targets: replacing ``\\``
-    # with ``/`` or deleting it gives assets/file.png, assets/(1).png or
-    # C:/Users/plot.png.  Only valid Markdown escapes are decoded; the
-    # remaining backslash must hit the unsafe-path guard.
-    pack = tmp_path / "note.textpack"
-    with zipfile.ZipFile(pack, "w") as zf:
-        zf.writestr("text.markdown", f"# Note\n\n![plot]({destination})\n")
-        zf.writestr("assets/file.png", _PNG_BYTES)
-        zf.writestr("assets/(1).png", _PNG_BYTES)
-        zf.writestr("C:/Users/plot.png", _PNG_BYTES)
-    p = _make_parser()
-    _, warnings, meta = p.extract(
-        pack, parsed_dir=tmp_path, asset_dir=tmp_path, base_name="note"
-    )
-    assert meta["md_drawings"] == {}
-    assert meta["md_assets"] == {}
-    assert warnings.get("images_skipped") == 1
-
-
-def test_textpack_escaped_angle_fallback_does_not_read_a_bare_path(tmp_path: Path):
-    # The raw scanner can fall back to a bare source that starts with ``<``.
-    # That fallback must not be angle-stripped and decoded into assets/a>b>c.png
-    # when the first unescaped ``>`` is not the closing character.
-    pack = tmp_path / "note.textpack"
-    _write_textpack(
-        pack,
-        text="# Note\n\n![plot](<assets/a\\>b>c.png>)\n",
-        assets={"a>b>c.png": _PNG_BYTES},
-    )
-    p = _make_parser()
-    _, warnings, meta = p.extract(
-        pack, parsed_dir=tmp_path, asset_dir=tmp_path, base_name="note"
-    )
-    assert meta["md_drawings"] == {}
-    assert meta["md_assets"] == {}
-    assert warnings.get("images_skipped") == 1
 
 
 def test_textpack_file_reference_with_spaces_resolved(tmp_path: Path):
@@ -677,21 +637,36 @@ def test_textpack_oversized_image_is_skipped(tmp_path: Path, monkeypatch):
         pytest.param(
             r"assets\/..\/secret.png", id="backslash-escaped-parent-traversal"
         ),
+        # A backslash that is no Markdown escape stays literal and must hit
+        # the unsafe-path guard; dropping it or reading it as ``/`` would
+        # read assets/file.png, assets/(1).png or C:/Users/plot.png.
+        pytest.param(r"assets/\file.png", id="backslash-before-letter"),
+        pytest.param(r"C:\Users\plot.png", id="windows-absolute-path"),
+        pytest.param(r"assets/\\(1).png", id="escaped-backslash-before-paren"),
+        # A bare-source fallback that ends in ``>`` is no angle destination:
+        # it must not be stripped and decoded into assets/a>b>c.png.
+        pytest.param(r"<assets/a\>b>c.png>", id="malformed-angle-fallback"),
     ],
 )
-def test_textpack_traversal_reference_is_skipped(tmp_path: Path, reference: str):
+def test_textpack_unsafe_reference_is_skipped(tmp_path: Path, reference: str):
     pack = tmp_path / "evil.textpack"
-    # secret.png sits inside the bundle but outside assets/: an entity-encoded
-    # ``assets/../secret.png`` must be rejected by the path check, not read.
+    # Every file below is a target some wrong decoding of a reference reads,
+    # e.g. secret.png for an entity-encoded ``assets/../secret.png``: each
+    # reference must be rejected by the path checks, not read.
     with zipfile.ZipFile(pack, "w") as zf:
         zf.writestr("text.markdown", f"# Evil\n\n![x]({reference})\n")
         zf.writestr("secret.png", _PNG_BYTES)
         zf.writestr("assets/pic.png", _PNG_BYTES)
+        zf.writestr("assets/file.png", _PNG_BYTES)
+        zf.writestr("assets/(1).png", _PNG_BYTES)
+        zf.writestr("assets/a>b>c.png", _PNG_BYTES)
+        zf.writestr("C:/Users/plot.png", _PNG_BYTES)
     p = _make_parser()
     _, warnings, meta = p.extract(
         pack, parsed_dir=tmp_path, asset_dir=tmp_path, base_name="evil"
     )
     assert meta["md_drawings"] == {}
+    assert meta["md_assets"] == {}
     assert warnings.get("images_skipped") == 1
 
 
