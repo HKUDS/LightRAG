@@ -134,16 +134,23 @@ just as nothing bounds the edge read itself.
   `5 × k_c` rows per search and the sub-graph at most 2000 objects per kind,
   so an object that only chunks ranked below the pool name is not a
   candidate. The bounds are constants, not configuration.
-- **MongoDB misses a few pool chunks on large selections.** Its filtered
-  `$vectorSearch` keeps `numCandidates` at the search limit, as an
-  unfiltered search does. Measured on Atlas Local 8 (1,000 documents, recall
-  against an exact search of the selection): 100% for every small selection
-  tried, 93.8% (`chunk_top_k` 20) and 96.6% (`chunk_top_k` 40) with 300
-  documents selected, and 100% with `numCandidates` at 10 times the limit.
-  Every filtered search returned only rows of the selection, so the filter
-  stays exact; only the ranking is approximate. Widening `numCandidates` for
-  filtered searches is left to a MongoDB change of its own, since it also
-  serves `naive`.
+- **MongoDB can miss chunks of a very large selection.** Its filtered
+  `$vectorSearch` gathers `numCandidates` at 10 times the limit (at most
+  10,000, Atlas's ceiling); an unfiltered search keeps `max(limit, 100)`.
+  Measured on Atlas Local 8 with synthetic clustered vectors (384
+  dimensions, 100 chunks per document) and random queries, recall against
+  an exact search of the selection: the pool searches (limit 100 and 200)
+  went from a mean of 95.0% and 97.8% to 100% for a 30,000-row selection of
+  a 100k store, and from 67.2% and 76.0% to 100% for a 90,000-row selection
+  of a 300k store. The gain is not Atlas falling back to an exact search:
+  at limit 100 on the 100k store it searched only 3% of the selection
+  exactly and still reached 100% (Atlas decides that share itself; it
+  ranged from 3% to 84% across these cases). A `naive` search at the default
+  limit of 20 gains less (95.0% to 97.1%, and 77.2% to 89.5%). No search
+  returned a row outside the selection, so the filter stays exact; only the
+  ranking is approximate. The wider pool costs latency on the largest
+  selections: the median at limit 100 on the 300k store went from 20 to
+  34 ms, where an exact search of the selection took 29 ms.
 
 ## Rejected alternatives
 
