@@ -262,7 +262,9 @@ def test_headings_split_blocks_and_track_parents(indent):
             id="list-nested-fence",
         ),
         pytest.param(
-            "- item\n\n<pre>\n![x](a.png)\n</pre>\n  ## Next\nbody\n",
+            # The block's first line closes the list; the ``- inner``
+            # example inside it opens none.
+            "- item\n\n<pre>\n```\n- inner\n```\n</pre>\n  ## Next\nbody\n",
             [("Main", []), ("Next", ["Main"])],
             id="closed-by-html-block",
         ),
@@ -446,10 +448,12 @@ def test_fenced_code_suppresses_all_detection(lead, opener, inner, closer):
             id="front-matter-block-scalar-not-html-block",
         ),
         pytest.param(
-            "    ```python\n<pre>\n![x](a.png)\n</pre>\n  ## Next\n![real](real.png)\n",
+            # The <div> block holds the first marker, so CommonMark opens no
+            # fence; the one the extractor opened must close at the <pre>.
+            "<div>\n```\n\n<pre>\n```\n</pre>\n\n# Real\n![real](real.png)\n",
             ["real.png"],
-            ["Preface/Uncategorized", "Next"],
-            id="over-indented-fence-ends-at-raw-html",
+            ["Preface/Uncategorized", "Real"],
+            id="fence-opened-in-div-ends-at-raw-html",
         ),
     ],
 )

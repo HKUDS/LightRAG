@@ -876,7 +876,7 @@ def extract_markdown(
     cur_lines.extend(lines[:i])
     block_parse = _BlockParse(text, lines, i)
     code_lines = _indented_code_lines(text, lines, i, block_parse)
-    html_block_lines = _html_block_lines(text, lines, i, block_parse)
+    html_block_lines, html_block_starts = _html_block_lines(text, lines, i, block_parse)
     while i < n:
         line = lines[i]
         stripped = line.strip()
@@ -892,18 +892,19 @@ def extract_markdown(
         # reach the table branch.  Nothing inside these raw-text blocks becomes
         # an image, heading, table or equation payload.
         if i in html_block_lines:
-            # An over-indented fence ends at the first non-blank column-0
-            # line, even when that line is raw HTML.  Apply that transition
-            # here because this branch runs before the fence state machine.
-            if fence is not None and fence[2] > _FENCE_MAX_INDENT and line[:1].strip():
-                fence = None
-            heading_match = _HEADING_RE.match(line)
-            if _LIST_ITEM_RE.match(line):
-                in_list = True
-            elif line[:1].strip() and (
-                heading_match or i == 0 or not lines[i - 1].strip()
-            ):
-                in_list = False
+            # CommonMark never opens an HTML block inside a fence, so a fence
+            # still open here is one the extractor opened where CommonMark
+            # did not (in a <div> block, or an over-indented marker): close it,
+            # or the rest of the document would stay code.
+            fence = None
+            # The block's text is literal, so only its first line, the one
+            # at the container boundary, may open or close a list; a ``- x``
+            # line inside a <pre> is no list item.
+            if i in html_block_starts:
+                if _LIST_ITEM_RE.match(line):
+                    in_list = True
+                elif line[:1].strip() and (i == 0 or not lines[i - 1].strip()):
+                    in_list = False
             cur_lines.append(line)
             i += 1
             continue
@@ -1130,8 +1131,11 @@ class _BlockParse:
 
     def lines_in(
         self, keep: Callable[[Token], bool], candidates: Iterable[int]
-    ) -> frozenset[int]:
-        """The ``candidates`` (indexes into ``lines``) inside a kept token."""
+    ) -> tuple[frozenset[int], frozenset[int]]:
+        """The ``candidates`` (indexes into ``lines``) inside a kept token.
+
+        Also returns the candidates that are the first line of their token.
+        """
         if self._parsed is None:
             source, cm_lines = _commonmark_line_map(
                 self._text, self._lines, self._start
@@ -1141,12 +1145,14 @@ class _BlockParse:
         ranges = [token.map for token in tokens if token.map and keep(token)]
         range_starts = [first for first, _ in ranges]
         found: set[int] = set()
+        firsts: dict[int, int] = {}
         for index in candidates:
             line_number = cm_lines[index - self._start]
             k = bisect_right(range_starts, line_number) - 1
             if k >= 0 and line_number < ranges[k][1]:
                 found.add(index)
-        return frozenset(found)
+                firsts.setdefault(k, index)
+        return frozenset(found), frozenset(firsts.values())
 
 
 def _is_literal_html_block(token: Token) -> bool:
@@ -1169,8 +1175,10 @@ def _is_literal_html_block(token: Token) -> bool:
 
 def _html_block_lines(
     text: str, lines: list[str], start: int, block_parse: _BlockParse | None = None
-) -> frozenset[int]:
+) -> tuple[frozenset[int], frozenset[int]]:
     """Indexes of lines MarkdownIt reads as raw-text ``html_block`` tokens.
+
+    Returns those lines and, among them, the first line of each block.
 
     Only CommonMark HTML block types 1–5 are returned.  Types 6–7 are left to
     the ordinary extractor (a table wrapped in a ``<div>`` still reaches the
@@ -1181,7 +1189,7 @@ def _html_block_lines(
     could open such a block; a document with an HTML comment pays for it.
     """
     if not any(_HTML_BLOCK_CANDIDATE_RE.search(line) for line in lines[start:]):
-        return frozenset()
+        return frozenset(), frozenset()
     if block_parse is None:
         block_parse = _BlockParse(text, lines, start)
     return block_parse.lines_in(_is_literal_html_block, range(start, len(lines)))
@@ -1218,7 +1226,8 @@ def _indented_code_lines(
         return frozenset()
     if block_parse is None:
         block_parse = _BlockParse(text, lines, start)
-    return block_parse.lines_in(lambda token: token.type == "code_block", candidates)
+    code, _ = block_parse.lines_in(lambda token: token.type == "code_block", candidates)
+    return code
 
 
 # CommonMark indents a fence by at most three columns relative to its container
