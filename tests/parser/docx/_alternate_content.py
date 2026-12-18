@@ -1,18 +1,20 @@
-"""Build block-level compatibility markup for both DOCX readers."""
+"""Build compatibility markup for both DOCX readers and the PPTX reader."""
 
 from lxml import etree
 
 
-def wrap_alternate(*choice, fallback=None):
-    """Move existing elements into an AlternateContent at their original position."""
+def wrap_alternate(*choice, fallback=None, requires="w14"):
+    """Move existing elements into an AlternateContent at their original
+    position, and return the AlternateContent."""
     mc = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
     wrapper = etree.Element(mc + "AlternateContent")
     first = choice[0] if choice else fallback
     first.addprevious(wrapper)
     if choice:
-        etree.SubElement(wrapper, mc + "Choice", Requires="w14").extend(choice)
+        etree.SubElement(wrapper, mc + "Choice", Requires=requires).extend(choice)
     if fallback is not None:
         etree.SubElement(wrapper, mc + "Fallback").append(fallback)
+    return wrapper
 
 
 def add_alternate_blocks(document):
