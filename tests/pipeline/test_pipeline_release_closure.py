@@ -2604,6 +2604,13 @@ def test_pending_parse_duplicate_hash_fails_and_archives_source(tmp_path, monkey
             assert duplicate_status["metadata"]["is_duplicate"] is True
             assert duplicate_status["metadata"]["duplicate_kind"] == "content_hash"
             assert duplicate_status["metadata"]["original_doc_id"] == original_id
+            # A marker is no document with artifacts: no source locator.
+            assert "source_location" not in duplicate_status["metadata"]
+            # The original's location is the path its real archive move chose.
+            original_status = await rag.doc_status.get_by_id(original_id)
+            assert original_status["metadata"]["source_location"] == (
+                f"{PARSED_DIR_NAME}/original.docx"
+            )
             assert not source_path.exists()
             assert (input_dir / PARSED_DIR_NAME / source_path.name).exists()
         finally:

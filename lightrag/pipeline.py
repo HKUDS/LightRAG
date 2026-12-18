@@ -492,6 +492,18 @@ def _warn_content_budget_structurally_starved(
     )
 
 
+def _without_source_location(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Drop ``source_location`` from a duplicate marker's metadata.
+
+    A marker is not a document with artifacts: its source is archived as a
+    post-parse duplicate (an orphan candidate for the artifact RFC), and the
+    archive move runs after the marker is written, so any location it carried
+    would be stale. Same as duplicate-attempt rows, which never get one.
+    """
+    metadata.pop(SOURCE_LOCATION_METADATA_KEY, None)
+    return metadata
+
+
 def _call_source_file_resolver(
     owner: Any,
     file_path: str,
@@ -6794,14 +6806,16 @@ class _PipelineMixin:
                         "track_id": status_doc.track_id,
                         "content_hash": content_hash,
                         "error_msg": message,
-                        "metadata": doc_status_transition_metadata(
-                            status_doc,
-                            extra={
-                                "is_duplicate": True,
-                                "duplicate_kind": "content_hash",
-                                "original_doc_id": original_doc_id,
-                                "original_track_id": original_track_id,
-                            },
+                        "metadata": _without_source_location(
+                            doc_status_transition_metadata(
+                                status_doc,
+                                extra={
+                                    "is_duplicate": True,
+                                    "duplicate_kind": "content_hash",
+                                    "original_doc_id": original_doc_id,
+                                    "original_track_id": original_track_id,
+                                },
+                            )
                         ),
                     }
                 }

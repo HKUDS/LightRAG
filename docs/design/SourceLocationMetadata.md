@@ -22,7 +22,7 @@ Rules:
 - A source that is already in `__parsed__` (a retry that resolved the archived copy) is "moved" in place, and the value becomes its `__parsed__/<name>`.
 - The key is in `_DOC_STATUS_METADATA_CARRY_OVER_KEYS` and in `_DOC_STATUS_METADATA_DIRECTIVE_KEYS`, so every status transition and a FAILED → PENDING reset keep it.
 - It is internal: `DocStatusResponse` strips it (`_INTERNAL_METADATA_KEYS`), as the RFC requires. `source_file`, `source_sha256` and `source_size` stay public.
-- Duplicate-attempt rows (an upload refused as a duplicate) get no location: their file is archived by the route, and the row is a marker, not a document with artifacts.
+- Duplicate markers get no location: neither duplicate-attempt rows (an upload refused as a duplicate, whose file the route archives) nor the FAILED marker a post-parse content duplicate turns into (its archive move runs after the marker is written). A marker is not a document with artifacts, and the RFC lists a post-parse duplicate's archived copy as an orphan candidate.
 
 ## What is not recorded yet
 
@@ -30,7 +30,7 @@ The RFC also defines `metadata.source_archive_location`: the canonical archive t
 
 ## Accepted residue
 
-The archive move and the metadata write are not one transaction. The parse stage first persists the parsed result to `full_docs` (which changes its format), then moves the source. The parse worker records the new location in memory right after the parser returns, before the post-parse cancellation check. The next `doc_status` write of the row then carries it: the post-parse PARSING write, the FAILED write of a cancellation, or the duplicate marker.
+The archive move and the metadata write are not one transaction. The parse stage first persists the parsed result to `full_docs` (which changes its format), then moves the source. The parse worker records the new location in memory right after the parser returns, before the post-parse cancellation check. The next `doc_status` write of the row then carries it: the post-parse PARSING write or the FAILED write of a cancellation (a duplicate marker drops it, see above).
 
 If the process dies after the `full_docs` write but before that `doc_status` write, the row still names the enqueue location. It is left PARSING, an interrupted state the next pipeline run resets and reprocesses on its own. That run takes the reuse or passthrough path, which does not archive, so it removes the key (rule above): the document ends with no recorded location, the same as one ingested before the field existed. This happens whether or not the move had completed. When the post-parse write fails instead and the document ends FAILED, the same holds on its retry. The location is lost, never wrong. Only recording the chosen target before the move closes this window, which is the RFC's `source_archive_location`.
 
