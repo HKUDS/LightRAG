@@ -779,7 +779,8 @@ class Neo4JStorage(BaseGraphStorage):
             node_ids: List of node entity IDs to fetch.
 
         Returns:
-            A dictionary mapping each node_id to its node data (or None if not found).
+            A dictionary mapping each found node_id to its node data, with the
+            workspace label removed from ``labels``; a missing id is left out.
         """
         workspace_label = self._get_workspace_label()
         async with self._driver.session(
