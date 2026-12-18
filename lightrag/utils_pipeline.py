@@ -726,6 +726,46 @@ def doc_status_kg_purge_journal(status_doc: Any) -> dict[str, Any] | None:
     return journal if isinstance(journal, dict) else None
 
 
+async def record_scan_archived_source(
+    doc_status: Any,
+    doc_id: str,
+    moved_name: str,
+    archived_path: str | Path | None,
+) -> bool:
+    """Point ``source_location`` at a tracked source that a scan archived.
+
+    A scan archives a same-name input file of a PROCESSED document. That file
+    is the document's own tracked source only when the row still records
+    exactly ``moved_name`` as its location (the parse-time archive move was
+    skipped). Any other spelling, an already archived location or a row
+    without one names a different file, and the row is left alone. Returns
+    whether the row was rewritten. A read or write failure raises: the row
+    then still names the old location, which the caller must report.
+    """
+    record = await require_doc_status_record(
+        doc_status, doc_id, purpose="record the scan-archived source location"
+    )
+    status = doc_status_field(record, "status", None)
+    if getattr(status, "value", status) != DocStatus.PROCESSED.value:
+        return False
+    raw_metadata = doc_status_field(record, "metadata", {})
+    if not isinstance(raw_metadata, dict):
+        return False
+    if raw_metadata.get(SOURCE_LOCATION_METADATA_KEY) != moved_name:
+        return False
+    metadata = dict(raw_metadata)
+    location = archived_source_location(archived_path)
+    if location:
+        metadata[SOURCE_LOCATION_METADATA_KEY] = location
+    else:
+        metadata.pop(SOURCE_LOCATION_METADATA_KEY, None)
+    await doc_status.update_doc_status_fields(
+        doc_id, {"metadata": metadata}, missing_ok=True
+    )
+    await doc_status.index_done_callback()
+    return True
+
+
 async def require_doc_status_record(
     doc_status: Any, doc_id: str, *, purpose: str
 ) -> dict[str, Any]:

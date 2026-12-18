@@ -149,6 +149,7 @@ from lightrag.utils_pipeline import (
     SOURCE_SHA256_METADATA_KEY,
     SOURCE_SIZE_METADATA_KEY,
     SOURCE_LOCATION_METADATA_KEY,
+    record_scan_archived_source,
 )
 from lightrag.api.admission import adopt_admission_ticket
 from lightrag.api.utils_api import get_combined_auth_dependency
@@ -4291,13 +4292,24 @@ async def run_scanning_process(
         resumed_count = 0
         processed_count = 0
 
-        async def _archive(file_path: Path, warning: str, counter_key: str) -> None:
-            """Archive an input file (never delete it) and record the reason."""
+        async def _archive(
+            file_path: Path,
+            warning: str,
+            counter_key: str,
+            *,
+            tracked_by: str | None = None,
+        ) -> None:
+            """Archive an input file (never delete it) and record the reason.
+
+            ``tracked_by`` names the PROCESSED document that may still track
+            this very file as its ``source_location``; the move is recorded on
+            that row when it does.
+            """
             await record_scan_warning(rag, warning)
             reporter.count(counter_key)
             reporter.sample("warning", warning)
             try:
-                await move_file_to_parsed_dir(file_path)
+                archived = await move_file_to_parsed_dir(file_path)
             except Exception as move_error:
                 archive_error = (
                     f"Failed to move scan file {file_path.name} "
@@ -4306,6 +4318,22 @@ async def run_scanning_process(
                 logger.error(archive_error)
                 reporter.count("errors")
                 reporter.sample("error", archive_error)
+                return
+            if tracked_by is None or archived is None:
+                return
+            try:
+                await record_scan_archived_source(
+                    rag.doc_status, tracked_by, file_path.name, archived
+                )
+            except Exception as record_error:
+                location_error = (
+                    f"Archived {file_path.name} to {archived}, but could not "
+                    f"record it as the source location of {tracked_by}: "
+                    f"{record_error}"
+                )
+                logger.error(location_error)
+                reporter.count("errors")
+                reporter.sample("error", location_error)
 
         async def _claim_new_file(
             spool: _ScanCandidateSpool,
@@ -4398,6 +4426,7 @@ async def run_scanning_process(
                         file_path,
                         f"Skipping already processed file: {filename}",
                         _ScanFileClass.PROCESSED.value,
+                        tracked_by=decision.doc_id,
                     )
                     reporter.sample("processed", filename)
                     continue

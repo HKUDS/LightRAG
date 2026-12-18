@@ -4597,6 +4597,21 @@ class _PipelineMixin:
                         status_doc_w.metadata[SOURCE_LOCATION_METADATA_KEY] = location_w
                     else:
                         status_doc_w.metadata.pop(SOURCE_LOCATION_METADATA_KEY, None)
+                elif (
+                    doc_format_w != FULL_DOCS_FORMAT_PENDING_PARSE
+                    and isinstance(status_doc_w.metadata, dict)
+                    and not str(
+                        status_doc_w.metadata.get(SOURCE_LOCATION_METADATA_KEY) or ""
+                    ).startswith(f"{PARSED_DIR_NAME}/")
+                ):
+                    # An earlier parse already persisted its result, so it
+                    # reached its archive move, yet the row still names the
+                    # enqueue location: the move was skipped, or that run
+                    # stopped before recording it. The reuse/passthrough parser
+                    # running now does not archive, so the two cannot be told
+                    # apart, and in the second case where the move put the file
+                    # (possibly a numbered name) is lost. Unknown, not stale.
+                    status_doc_w.metadata.pop(SOURCE_LOCATION_METADATA_KEY, None)
 
                 smartheading_ids_w = parsed_data_w.get("smartheading_llm_cache_ids")
                 if smartheading_ids_w:
