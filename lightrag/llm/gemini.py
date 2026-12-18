@@ -777,6 +777,22 @@ async def gemini_complete_if_cache(
                     )
 
                     if enable_cot:
+                        # Process thought content before regular content so a
+                        # chunk carrying both thought and answer parts emits its
+                        # thought text before closing the COT section (matching
+                        # the non-streaming path).
+                        if thought_text:
+                            if not initial_content_seen and not cot_started:
+                                # Start COT section
+                                yield "<think>"
+                                cot_active = True
+                                cot_started = True
+
+                            # Yield thought content if COT is active
+                            if cot_active:
+                                if text := thought_decoder.feed(thought_text):
+                                    yield text
+
                         # Process regular content
                         if regular_text:
                             if not initial_content_seen:
@@ -792,19 +808,6 @@ async def gemini_complete_if_cache(
                             # Process and yield regular content
                             if text := regular_decoder.feed(regular_text):
                                 yield text
-
-                        # Process thought content
-                        if thought_text:
-                            if not initial_content_seen and not cot_started:
-                                # Start COT section
-                                yield "<think>"
-                                cot_active = True
-                                cot_started = True
-
-                            # Yield thought content if COT is active
-                            if cot_active:
-                                if text := thought_decoder.feed(thought_text):
-                                    yield text
                     else:
                         # COT disabled - only yield regular content
                         if regular_text:
