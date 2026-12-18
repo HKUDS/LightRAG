@@ -108,6 +108,21 @@ pytestmark = pytest.mark.offline
         ("\u0627\u0653زاد کشمیر", "آزاد کشمیر"),
         ("\u1109\u1165\u110b\u116e\u11af", "서울"),
         ('"Vie\u0323\u0302t Nam"', "Việt Nam"),
+        # An invisible format character goes: bidi marks, zero width space,
+        # soft hyphen, word joiner, BOM.
+        ("محمد\u200f", "محمد"),
+        ("Paris\u200e", "Paris"),
+        ("Open\u200bAI", "OpenAI"),
+        ("Micro\u00adsoft", "Microsoft"),
+        ("\ufeffNATO", "NATO"),
+        ("\u2068Tesla\u2069 Inc", "Tesla Inc"),
+        # ...and the space it stood next to is not left double or at an edge.
+        ("New \u200b York \u200e", "New York"),
+        # The zero width non-joiner and joiner spell words: they stay.
+        ("می\u200cخواهم", "می\u200cخواهم"),
+        # Nothing, or a number the filters reject, would be left: it stays.
+        ("\u200e", "\u200e"),
+        ("12\u200b", "12\u200b"),
         # One standing alone, or between spaces, stays: nothing joins it.
         ("ـ", "ـ"),
         ("ابن ـ سينا", "ابن ـ سينا"),
@@ -225,6 +240,10 @@ _COMBINING_PIECES = ["A", "e", "\u0301", "é", "\u0627", "\u0653", "\u0622", " "
 # (the strip of the exposed edges) and the quotes of the first pass.
 _GUILLEMET_PIECES = ["A", "1", ".", " ", '"', "“", "《", "«", "»"]
 
+# Invisible format characters next to text, a digit and a dot (the numeric
+# filters), a space, a quote and a Chinese character.
+_INVISIBLE_PIECES = ["A", "1", ".", " ", '"', "苹", "\u200b", "\u200f", "\u00ad"]
+
 
 def _generated_names(pieces):
     for length in range(1, 5):
@@ -241,8 +260,17 @@ def _generated_names(pieces):
         _ARABIC_PIECES,
         _GUILLEMET_PIECES,
         _COMBINING_PIECES,
+        _INVISIBLE_PIECES,
     ],
-    ids=["quotes", "whitespace", "hangul", "arabic", "guillemets", "combining"],
+    ids=[
+        "quotes",
+        "whitespace",
+        "hangul",
+        "arabic",
+        "guillemets",
+        "combining",
+        "invisible",
+    ],
 )
 def test_the_second_pass_only_merges_names(pieces):
     new_name_by_old_name: dict[str, str] = {}

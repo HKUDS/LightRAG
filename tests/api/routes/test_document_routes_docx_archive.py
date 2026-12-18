@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import importlib
 import io
 import sys
@@ -139,6 +140,7 @@ class _FakeRag:
         process_options=None,
         chunk_options=None,
         from_scan=False,
+        source_digests=None,
     ):
         item = {
             "input": input,
@@ -149,6 +151,7 @@ class _FakeRag:
             "process_options": process_options,
             "chunk_options": chunk_options,
             "from_scan": from_scan,
+            "source_digests": source_digests,
         }
         self.enqueued.append(item)
         return track_id
@@ -186,6 +189,7 @@ class _ScanDocStatus:
     def __init__(self, docs_by_path):
         self.docs_by_path = docs_by_path
         self.deleted_ids: list[str] = []
+        self.field_updates: list[tuple[str, dict]] = []
 
     async def get_doc_by_file_path(self, file_path):
         return self.docs_by_path.get(file_path)
@@ -259,6 +263,19 @@ class _ScanDocStatus:
             self.docs_by_path.pop(doc_id, None)
             self.deleted_ids.append(doc_id)
 
+    async def get_by_id(self, doc_id):
+        row = self.docs_by_path.get(doc_id)
+        if row is None:
+            return None
+        return {**row, "metadata": self._metadata(doc_id, row)}
+
+    async def update_doc_status_fields(self, doc_id, fields, *, missing_ok=False):
+        self.field_updates.append((doc_id, fields))
+        self.docs_by_path[doc_id].update(fields)
+
+    async def index_done_callback(self):
+        return None
+
 
 class _ScanFullDocs:
     """Minimal full_docs double for run_scanning_process.
@@ -313,6 +330,7 @@ class _ScanRag:
         parse_engine=None,
         process_options=None,
         from_scan=False,
+        source_digests=None,
     ):
         item = {
             "input": input,
@@ -322,6 +340,7 @@ class _ScanRag:
             "parse_engine": parse_engine,
             "process_options": process_options,
             "from_scan": from_scan,
+            "source_digests": source_digests,
         }
         self.enqueued.append(item)
         return track_id
@@ -502,6 +521,13 @@ async def test_pipeline_enqueue_md_defers_to_legacy_parser(tmp_path, monkeypatch
             "process_options": PROCESS_OPTION_CHUNK_FIXED,
             "chunk_options": None,
             "from_scan": False,
+            # No digest from the caller (the scan path): the file is hashed.
+            "source_digests": [
+                {
+                    "sha256": hashlib.sha256(file_path.read_bytes()).hexdigest(),
+                    "size": 25,
+                }
+            ],
         }
     ]
     # Deferred: the source stays in place until the worker archives it.
@@ -542,7 +568,10 @@ async def test_pipeline_enqueue_passes_process_options_from_filename_hint(
     rag = _FakeRag()
 
     success, returned_track_id = await pipeline_enqueue_file(
-        rag, file_path, "track-options"
+        rag,
+        file_path,
+        "track-options",
+        source_digest={"sha256": "a" * 64, "size": 7},
     )
 
     assert success is True
@@ -557,6 +586,8 @@ async def test_pipeline_enqueue_passes_process_options_from_filename_hint(
             "process_options": "iet",
             "chunk_options": None,
             "from_scan": False,
+            # A caller's digest (the upload's) is forwarded, not recomputed.
+            "source_digests": [{"sha256": "a" * 64, "size": 7}],
         }
     ]
     # Native engine deferral keeps the source file in place for the parser.
@@ -750,8 +781,27 @@ async def test_pipeline_index_texts_sets_api_default_process_options():
     assert "fixed_token" in item["chunk_options"]
 
 
+@pytest.mark.parametrize(
+    ("seeded_location", "expected_location"),
+    [
+        # The row still tracks this very file (its parse-time archive move was
+        # skipped): the scan's move is recorded, numbered name included.
+        pytest.param(
+            "already-parsed.docx",
+            "__parsed__/already-parsed_001.docx",
+            id="tracked-source",
+        ),
+        # The row's source was archived already: the input file is another
+        # file of the same name and must not take over the locator.
+        pytest.param(
+            "__parsed__/already-parsed.docx",
+            "__parsed__/already-parsed.docx",
+            id="other-file",
+        ),
+    ],
+)
 async def test_scan_processed_same_name_archives_with_unique_name(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, seeded_location, expected_location
 ):
     file_path = tmp_path / "already-parsed.docx"
     file_path.write_bytes(b"docx bytes")
@@ -765,6 +815,10 @@ async def test_scan_processed_same_name_archives_with_unique_name(
                 "status": DocStatus.PROCESSED.value,
                 "file_path": str(file_path),
                 "track_id": "track-existing",
+                "metadata": {
+                    "source_file": file_path.name,
+                    "source_location": seeded_location,
+                },
             }
         }
     )
@@ -781,6 +835,9 @@ async def test_scan_processed_same_name_archives_with_unique_name(
     assert not file_path.exists()
     assert (parsed_dir / file_path.name).read_bytes() == b"previous parsed file"
     assert (parsed_dir / "already-parsed_001.docx").read_bytes() == b"docx bytes"
+    row = rag.doc_status.docs_by_path[str(file_path)]
+    assert row["metadata"]["source_location"] == expected_location
+    assert row["metadata"]["source_file"] == file_path.name
 
 
 async def test_scan_processed_canonical_name_archives_hinted_file(
@@ -795,6 +852,12 @@ async def test_scan_processed_canonical_name_archives_hinted_file(
                 "status": DocStatus.PROCESSED.value,
                 "file_path": "already-parsed.docx",
                 "track_id": "track-existing",
+                # Never archived, but under the plain spelling: the hinted
+                # input file is an alias, not the tracked source.
+                "metadata": {
+                    "source_file": "already-parsed.docx",
+                    "source_location": "already-parsed.docx",
+                },
             }
         }
     )
@@ -810,6 +873,7 @@ async def test_scan_processed_canonical_name_archives_hinted_file(
 
     assert not file_path.exists()
     assert (tmp_path / PARSED_DIR_NAME / file_path.name).read_bytes() == b"docx bytes"
+    assert rag.doc_status.field_updates == []
 
 
 async def test_scan_archives_scan_wide_canonical_duplicates(tmp_path, monkeypatch):
@@ -1600,8 +1664,12 @@ async def test_upload_accepts_c_when_custom_callback_is_injected(tmp_path, monke
     shared_storage = importlib.import_module("lightrag.kg.shared_storage")
     await shared_storage.initialize_pipeline_status(workspace=rag.workspace)
 
-    async def _no_op_index(rag_arg, file_path, track_id=None, admission_token=None):
-        return None
+    indexed: list = []
+
+    async def _no_op_index(
+        rag_arg, file_path, track_id=None, admission_token=None, source_digest=None
+    ):
+        indexed.append(source_digest)
 
     monkeypatch.setattr(_document_routes, "pipeline_index_file", _no_op_index)
     router = create_document_routes(rag, doc_manager)
@@ -1621,6 +1689,11 @@ async def test_upload_accepts_c_when_custom_callback_is_injected(tmp_path, monke
 
     assert response.status == "success"
     assert (tmp_path / "custom.[native-C].docx").exists()
+    # The digest of the streamed bytes goes to the enqueue, counted even
+    # without an upload size limit (max_upload_size=None above).
+    assert indexed == [
+        {"sha256": hashlib.sha256(b"docx bytes").hexdigest(), "size": 10}
+    ]
 
 
 async def test_upload_returns_409_when_scanning_classification(tmp_path, monkeypatch):
@@ -1743,7 +1816,9 @@ async def test_upload_succeeds_during_scan_processing_phase(tmp_path, monkeypatc
 
     gate = asyncio.Event()
 
-    async def _gated_index(rag_arg, file_path, track_id=None, admission_token=None):
+    async def _gated_index(
+        rag_arg, file_path, track_id=None, admission_token=None, source_digest=None
+    ):
         await gate.wait()
 
     monkeypatch.setattr(_document_routes, "pipeline_index_file", _gated_index)
@@ -2681,7 +2756,9 @@ async def test_two_concurrent_uploads_both_succeed_when_pipeline_busy(
 
     gate = asyncio.Event()
 
-    async def _gated_index(rag_arg, file_path, track_id=None, admission_token=None):
+    async def _gated_index(
+        rag_arg, file_path, track_id=None, admission_token=None, source_digest=None
+    ):
         await gate.wait()
 
     monkeypatch.setattr(_document_routes, "pipeline_index_file", _gated_index)
@@ -2976,7 +3053,7 @@ async def test_delete_document_reserves_destructive_busy_synchronously(tmp_path)
 
     managed: set = set()
     response = await delete_endpoint(
-        DeleteDocRequest(doc_ids=["doc-1"]),
+        DeleteDocRequest(doc_ids=["receipt-17", " receipt-17 "]),
         managed,
     )
     assert response.status == "deletion_started"
@@ -2988,6 +3065,7 @@ async def test_delete_document_reserves_destructive_busy_synchronously(tmp_path)
     # Let the child finish; background_delete_documents releases in its finally.
     gate.set()
     await _await_managed(managed)
+    assert rag.deleted_doc_ids == [("receipt-17", False), (" receipt-17 ", False)]
     assert pipeline_status["busy"] is False
     assert pipeline_status["destructive_busy"] is False
     rag.adelete_by_doc_id = _orig_delete
@@ -3095,7 +3173,9 @@ async def test_upload_managed_task_released_on_shutdown_drain(tmp_path, monkeypa
 
     gate = asyncio.Event()
 
-    async def _gated_index(rag_arg, file_path, track_id=None, admission_token=None):
+    async def _gated_index(
+        rag_arg, file_path, track_id=None, admission_token=None, source_digest=None
+    ):
         await gate.wait()
 
     monkeypatch.setattr(_document_routes, "pipeline_index_file", _gated_index)

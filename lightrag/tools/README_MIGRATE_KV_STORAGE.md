@@ -61,7 +61,10 @@ vectors, the LLM cache and the configuration are left alone).
 **One workspace per run, with the same name on both sides.** `--workspace`
 (default: the `WORKSPACE` variable) selects the JSON directory
 `WORKING_DIR/<workspace>` and the PostgreSQL workspace; it must be a single
-directory name (no `/`, `.` or `..`). An empty workspace
+directory name (no `/`, `.` or `..`). The `WORKSPACE` default is sanitized as
+the server does (`my-project` becomes `my_project`), so the tool opens the
+workspace the server serves; an explicit `--workspace` is used exactly as
+written. An empty workspace
 means the JSON files directly under `WORKING_DIR` and the PostgreSQL workspace
 `default`. `POSTGRES_WORKSPACE`, or `workspace` under `[postgres]` in
 `config.ini`, outranks the name PostgreSQL is given, so the tool refuses a run
@@ -91,7 +94,7 @@ python -m lightrag.tools.migrate_kv_storage --workspace my_ws --verify
 | --- | --- |
 | `--apply` | Perform the migration |
 | `--verify` | Compare an already migrated target with the source |
-| `--workspace` | The workspace to migrate (default: `WORKSPACE`) |
+| `--workspace` | The workspace to migrate (default: `WORKSPACE`, sanitized as the server does) |
 | `--force-empty-target` | Drop the eight target parts instead of refusing a non-empty target |
 | `--batch-size` | Rows per read page and per write batch (default 200) |
 | `--source-backend`, `--target-backend` | The pair; only the one above is accepted |

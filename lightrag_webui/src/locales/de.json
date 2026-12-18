@@ -413,7 +413,6 @@
       "copyEmpty": "Kein Inhalt zum Kopieren",
       "copySuccess": "Inhalt in Zwischenablage kopiert",
       "copySuccessLegacy": "Inhalt kopiert (Legacy-Methode)",
-      "copySuccessManual": "Inhalt kopiert (manuelle Methode)",
       "copyFailed": "Inhalt konnte nicht kopiert werden",
       "copyManualInstruction": "Bitte wählen Sie den Text manuell aus und kopieren Sie ihn",
       "thinking": "Denken...",

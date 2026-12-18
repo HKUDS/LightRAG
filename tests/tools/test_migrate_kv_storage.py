@@ -670,6 +670,46 @@ def test_cli_refuses_before_building_any_storage(
     ]
 
 
+@pytest.mark.parametrize(
+    ("argv", "env_workspace", "expected"),
+    [
+        pytest.param([], "my-project", "my_project", id="env-default-sanitized"),
+        pytest.param(
+            ["--workspace", "my-project"],
+            "other-ws",
+            "my-project",
+            id="explicit-workspace-exact",
+        ),
+        pytest.param(["--workspace", ""], "my-project", "", id="explicit-empty"),
+    ],
+)
+def test_cli_workspace_default_matches_server_namespace(
+    monkeypatch, argv, env_workspace, expected
+):
+    """The server sanitizes WORKSPACE (my-project -> my_project); env default
+    must use the same namespace. An explicit --workspace stays exact."""
+    seen: dict[str, str] = {}
+
+    async def capture(args):
+        seen["workspace"] = args.workspace
+        return 0
+
+    monkeypatch.setattr(mkv, "_async_main", capture)
+    monkeypatch.setenv("WORKSPACE", env_workspace)
+    mkv.main(argv)
+    assert seen == {"workspace": expected}
+
+
+def test_cli_reserved_env_workspace_reports_json(monkeypatch, capsys):
+    monkeypatch.setenv("WORKSPACE", "$meta")
+    with pytest.raises(SystemExit) as exit_info:
+        mkv.main([])
+    assert exit_info.value.code == 1
+    out = capsys.readouterr().out
+    assert "Invalid workspace name" in out
+    assert '"error"' in out
+
+
 def test_cli_reports_a_backend_failure_before_writing_as_json(monkeypatch, tmp_path):
     import json
 

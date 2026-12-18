@@ -41,6 +41,7 @@ import sqlite3
 import sys
 import tempfile
 from collections import Counter
+from contextlib import closing
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Iterator, TextIO
 
@@ -254,9 +255,8 @@ class Spool:
 
     _KEYS = {"nodes": ("id",), "edges": ("a", "b")}
 
-    def __init__(self) -> None:
-        self._dir = tempfile.mkdtemp(prefix="lightrag-diff-")
-        self._db = sqlite3.connect(os.path.join(self._dir, "diff.sqlite"))
+    def __init__(self, db: sqlite3.Connection) -> None:
+        self._db = db
         node_cols = "id TEXT NOT NULL, raw TEXT NOT NULL, canon TEXT NOT NULL"
         edge_cols = (
             "a TEXT NOT NULL, b TEXT NOT NULL, source TEXT NOT NULL,"
@@ -318,12 +318,6 @@ class Spool:
 
     def query(self, sql: str) -> Iterator[tuple]:
         return self._db.execute(sql)
-
-    def close(self) -> None:
-        self._db.close()
-        for name in os.listdir(self._dir):
-            os.remove(os.path.join(self._dir, name))
-        os.rmdir(self._dir)
 
 
 def _check_header(path: str, lineno: int, record: Any) -> dict[str, Any]:
@@ -622,8 +616,11 @@ def diff_graph(
             if os.path.exists(output) and os.path.samefile(source, output):
                 raise DiffError(f"output {output} is one of the inputs")
 
-    spool = Spool()
-    try:
+    with (
+        tempfile.TemporaryDirectory(prefix="lightrag-diff-") as tmp,
+        closing(sqlite3.connect(os.path.join(tmp, "diff.sqlite"))) as db,
+    ):
+        spool = Spool(db)
         report.old = load(spool, "old", old_path, ignored, report)
         report.new = load(spool, "new", new_path, ignored, report)
 
@@ -661,8 +658,6 @@ def diff_graph(
                     if os.path.exists(partial):
                         os.remove(partial)
             raise
-    finally:
-        spool.close()
     return report
 
 

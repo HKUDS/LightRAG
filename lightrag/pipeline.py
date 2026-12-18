@@ -160,6 +160,9 @@ from lightrag.utils_pipeline import (
     normalize_document_file_path,
     doc_status_metadata_has_attempt_fields,
     doc_status_reset_metadata,
+    normalize_source_digest,
+    SOURCE_LOCATION_METADATA_KEY,
+    archived_source_location,
     read_source_file_basename,
     require_doc_status_record,
     resolve_source_key_spellings,
@@ -489,6 +492,18 @@ def _warn_content_budget_structurally_starved(
     )
 
 
+def _without_source_location(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Drop ``source_location`` from a duplicate marker's metadata.
+
+    A marker is not a document with artifacts: its source is archived as a
+    post-parse duplicate (an orphan candidate for the artifact RFC), and the
+    archive move runs after the marker is written, so any location it carried
+    would be stale. Same as duplicate-attempt rows, which never get one.
+    """
+    metadata.pop(SOURCE_LOCATION_METADATA_KEY, None)
+    return metadata
+
+
 def _call_source_file_resolver(
     owner: Any,
     file_path: str,
@@ -759,6 +774,7 @@ class _PipelineMixin:
         chunk_options: dict | list[dict] | None = None,
         admission_token: str | None = None,
         from_scan: bool = False,
+        source_digests: list[dict[str, Any] | None] | None = None,
     ) -> str:
         """
         Pipeline for Processing Documents
@@ -816,17 +832,14 @@ class _PipelineMixin:
                 registering a second reservation, so a request is never counted
                 against itself. Leave ``None`` on the SDK path: the guard mints
                 and releases its own short-lived reservation.
-            from_scan: when True, the caller is the scan-owned background task
-                that already holds ``pipeline_status["scanning"]``.  Scan
-                does additional doc_status reads during its classification
-                phase (PROCESSED detection, FAILED-stub deletion, etc.)
-                so external writers are blocked via
-                ``scanning_exclusive``.  Scan's own enqueues happen in
-                its processing phase, after classification has cleared
-                ``scanning_exclusive``, but ``from_scan=True`` is still
-                forwarded as a defence-in-depth bypass so an unexpected
-                scan-owned write inside the classification window is
-                allowed through.  External callers must leave this False.
+            from_scan: True only for the scan-owned background task, which
+                holds ``pipeline_status["scanning"]``: it lifts the
+                ``scanning_exclusive`` / manual-freeze refusals for the scan's
+                own enqueues (defence in depth; they normally run after
+                classification). External callers must leave this False.
+            source_digests: per-input ``{"sha256", "size"}`` (or ``None``) of
+                the exact bytes the record will process; stored as
+                ``metadata.source_sha256`` / ``source_size``.
 
         Returns:
             str: tracking ID for monitoring processing status
@@ -977,6 +990,18 @@ class _PipelineMixin:
             raise ValueError(
                 "Number of chunk_options dicts must match the number of documents"
             )
+        if source_digests is not None and len(source_digests) != len(input):
+            raise ValueError(
+                "Number of source digests must match the number of documents"
+            )
+        source_digest_metadata = [
+            normalize_source_digest(digest) for digest in (source_digests or ())
+        ]
+
+        def _source_digest_at(index: int) -> dict[str, Any]:
+            if not source_digest_metadata:
+                return {}
+            return source_digest_metadata[index] or {}
 
         def _parse_engine_at(index: int, doc_format: str) -> str | None:
             if parse_engine is None:
@@ -1150,7 +1175,9 @@ class _PipelineMixin:
                     FULL_DOCS_FORMAT_PENDING_PARSE,
                 )
 
-        def _initial_doc_status(content_data: dict[str, Any]) -> dict[str, Any]:
+        def _initial_doc_status(
+            content_data: dict[str, Any], index: int
+        ) -> dict[str, Any]:
             body_text = content_data.get("content", "")
             base: dict[str, Any] = {
                 "status": DocStatus.PENDING,
@@ -1189,8 +1216,17 @@ class _PipelineMixin:
                 # can surface the per-document strategy without a full_docs lookup.
                 metadata["process_options"] = options_str
             source_file = _read_source_file(content_data)
+            source_digest = _source_digest_at(index)
             if source_file:
                 metadata["source_file"] = source_file
+                if source_digest:
+                    # A digest marks a managed source (API upload or scan),
+                    # which sits in the workspace input directory under this
+                    # name until the parse stage archives it. Any other caller
+                    # may enqueue from an arbitrary directory, where a path
+                    # relative to it would name another file: no location.
+                    metadata[SOURCE_LOCATION_METADATA_KEY] = source_file
+            metadata.update(source_digest)
             if metadata:
                 base["metadata"] = metadata
             return base
@@ -1329,7 +1365,7 @@ class _PipelineMixin:
                             stored_rejections[identity] = duplicate
                     if duplicate is None:
                         contents[doc_id] = content_data
-                        new_docs[doc_id] = _initial_doc_status(content_data)
+                        new_docs[doc_id] = _initial_doc_status(content_data, index)
                         if has_known_document_source(file_path):
                             source_to_doc_id[source_key] = doc_id
                         if content_hash:
@@ -1342,6 +1378,7 @@ class _PipelineMixin:
                         "doc_id": doc_id,
                         "file_path": file_path,
                         "content_length": len(content_data["content"]),
+                        "source_digest": _source_digest_at(index),
                     }
                 )
 
@@ -1454,6 +1491,7 @@ class _PipelineMixin:
                             "duplicate_kind": duplicate_kind,
                             "original_doc_id": attempt.get("original_doc_id", doc_id),
                             "original_track_id": attempt.get("existing_track_id", ""),
+                            **attempt.get("source_digest", {}),
                         },
                     }
 
@@ -4551,22 +4589,50 @@ class _PipelineMixin:
                             f"engine {effective_key!r} does not support "
                             f".{suffix_w or '<no suffix>'}: doc_id={doc_id_w}"
                         )
-                parsed_data_w = (
-                    await parser.parse(
-                        ParseContext(
-                            self,
-                            doc_id_w,
-                            file_path_w,
-                            content_data_w,
-                            pipeline_cancel_event=ctx.pipeline_cancel_event,
-                        )
-                    )
-                ).to_dict()
+                parse_ctx_w = ParseContext(
+                    self,
+                    doc_id_w,
+                    file_path_w,
+                    content_data_w,
+                    pipeline_cancel_event=ctx.pipeline_cancel_event,
+                )
+                parsed_data_w = (await parser.parse(parse_ctx_w)).to_dict()
 
                 # Mirror parse-stage LLM cache keys before the post-parse
                 # cancellation check. A cancellation flushes completed cache
                 # rows, and the FAILED status must retain their IDs so document
                 # deletion can purge them instead of leaving orphaned entries.
+                # Record where the parser's archive move put the source, before
+                # the cancellation check for the same reason: the file has
+                # already moved, so every later write of this row must say so.
+                # A location that cannot be expressed is dropped, not kept stale.
+                # Only a row that tracks a location (a managed source) gets one.
+                if (
+                    parse_ctx_w.archived_source
+                    and isinstance(status_doc_w.metadata, dict)
+                    and status_doc_w.metadata.get(SOURCE_LOCATION_METADATA_KEY)
+                ):
+                    location_w = archived_source_location(parse_ctx_w.archived_source)
+                    if location_w:
+                        status_doc_w.metadata[SOURCE_LOCATION_METADATA_KEY] = location_w
+                    else:
+                        status_doc_w.metadata.pop(SOURCE_LOCATION_METADATA_KEY, None)
+                elif (
+                    doc_format_w != FULL_DOCS_FORMAT_PENDING_PARSE
+                    and isinstance(status_doc_w.metadata, dict)
+                    and not str(
+                        status_doc_w.metadata.get(SOURCE_LOCATION_METADATA_KEY) or ""
+                    ).startswith(f"{PARSED_DIR_NAME}/")
+                ):
+                    # An earlier parse already persisted its result, so it
+                    # reached its archive move, yet the row still names the
+                    # enqueue location: the move was skipped, or that run
+                    # stopped before recording it. The reuse/passthrough parser
+                    # running now does not archive, so the two cannot be told
+                    # apart, and in the second case where the move put the file
+                    # (possibly a numbered name) is lost. Unknown, not stale.
+                    status_doc_w.metadata.pop(SOURCE_LOCATION_METADATA_KEY, None)
+
                 smartheading_ids_w = parsed_data_w.get("smartheading_llm_cache_ids")
                 if smartheading_ids_w:
                     if not isinstance(status_doc_w.metadata, dict):
@@ -6748,14 +6814,16 @@ class _PipelineMixin:
                         "track_id": status_doc.track_id,
                         "content_hash": content_hash,
                         "error_msg": message,
-                        "metadata": doc_status_transition_metadata(
-                            status_doc,
-                            extra={
-                                "is_duplicate": True,
-                                "duplicate_kind": "content_hash",
-                                "original_doc_id": original_doc_id,
-                                "original_track_id": original_track_id,
-                            },
+                        "metadata": _without_source_location(
+                            doc_status_transition_metadata(
+                                status_doc,
+                                extra={
+                                    "is_duplicate": True,
+                                    "duplicate_kind": "content_hash",
+                                    "original_doc_id": original_doc_id,
+                                    "original_track_id": original_track_id,
+                                },
+                            )
                         ),
                     }
                 }

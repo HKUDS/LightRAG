@@ -46,6 +46,18 @@ def _resolved(line: str) -> tuple[list[str], str]:
         "    <table><tr><td>Engine</td><td>native</td></tr></table>\n\n",
         "\t$$x^2$$\n\n",
         "- Example:\n\n      $$x^2$$\n\n",
+        # Raw-text HTML blocks (CommonMark types 1–5): image syntax inside
+        # is literal text and no payload inside may materialize.
+        "<pre>\n# not a heading\n$$x^2$$\n| a | b |\n| --- | --- |\n"
+        "<table><tr><td>Engine</td></tr></table><table><tr><td>B</td></tr></table>\n"
+        "![example](example.png)\n</pre>\n\n",
+        "<script>![example](example.png)</script>\n\n",
+        "<style>![example](example.png)</style>\n\n",
+        "<textarea>![example](example.png)</textarea>\n\n",
+        "<!--\n![example](example.png)\n-->\n\n",
+        "<?php\n![example](example.png)\n?>\n\n",
+        "<!DOCTYPE\n![example](example.png)>\n\n",
+        "<![CDATA[\n![example](example.png)\n]]>\n\n",
     ],
 )
 def test_literal_examples_are_preserved_without_resolving(literal):
@@ -144,8 +156,10 @@ def test_a_document_without_an_indented_image_is_not_block_parsed(monkeypatch):
             calls.append(src)
             return ResolvedImage(kind="external", url=src)
 
-    # Indented lines and images, but no image after four spaces or a tab.
+    # Prose comparisons, autolinks and non-literal tags (types 6–7) must not
+    # trigger the block parser; indented lines and images alone must not either.
     extract_markdown(
+        "x < y\n<div>text</div>\n<https://example.com>\n<br>\n"
         "Para ![a](a.png)\n\n    code\n\n  ![b](b.png)    ![c](c.png)\n",
         image_resolver=Resolver(),
     )
