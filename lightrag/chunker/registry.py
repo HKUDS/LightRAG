@@ -13,6 +13,7 @@ import os
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator
 from urllib.parse import unquote, urlsplit
@@ -138,6 +139,10 @@ def accepts_chunking_context(callback: Callable[..., Any]) -> Callable[..., Any]
 
     if not callable(callback):
         raise TypeError("chunking callback must be callable")
+    if inspect.ismethod(callback):
+        # Bound methods cannot hold attributes. Mark a wrapper for this
+        # binding so other instances sharing the method stay opted out.
+        callback = partial(callback)
     setattr(callback, _CHUNKING_CONTEXT_MARKER, True)
     return callback
 
