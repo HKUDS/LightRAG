@@ -452,6 +452,11 @@ async def test_client_upload_file_track_status_and_status_aggregation(tmp_path: 
             "'delete_parsed_files'",
         ),
         ("clear_documents", (), {"clear_llm_cache": None}, "'clear_llm_cache'"),
+        ("clear_documents", (), {"timeout_seconds": 0}, "timeout_seconds"),
+        ("clear_documents", (), {"timeout_seconds": -1}, "timeout_seconds"),
+        ("clear_documents", (), {"timeout_seconds": float("inf")}, "timeout_seconds"),
+        ("clear_documents", (), {"timeout_seconds": float("nan")}, "timeout_seconds"),
+        ("clear_documents", (), {"timeout_seconds": True}, "timeout_seconds"),
     ],
 )
 async def test_client_validation_fails_before_http_request(
