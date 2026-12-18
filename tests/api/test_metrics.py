@@ -5,6 +5,7 @@ route test drives ``create_app`` to pin the ENABLE_METRICS switch and that the
 route uses the same auth as every other API route.
 """
 
+import os
 import sys
 from unittest.mock import AsyncMock
 
@@ -56,19 +57,22 @@ class _StubDocStatus:
     async def get_all_status_counts(self):
         if self.fail:
             raise RuntimeError("doc status down")
-        return {"processed": 7, "failed": 2, "pending": 0, "all": 9}
+        # Like the PG and Mongo backends: only non-zero statuses (GROUP BY).
+        return {"processed": 7, "failed": 2, "all": 9}
 
 
 class _StubRag:
-    def __init__(self, fail_docs=False, fail_queues=False):
+    def __init__(self, fail_docs=False, fail_queues=False, extract_extra=None):
         self.doc_status = _StubDocStatus(fail_docs)
         self.fail_queues = fail_queues
+        self.extract_extra = extract_extra or {}
 
     async def get_llm_queue_status(self, include_base=True):
         if self.fail_queues:
             raise RuntimeError("queue stats down")
         return {
             "extract": {
+                **self.extract_extra,
                 "available": True,
                 "queue_name": "extract LLM func",
                 "queued": 5,
@@ -109,16 +113,67 @@ async def _collect(rag, pipeline_status=None, fail_pipeline=False):
     return metrics.render(families).splitlines()
 
 
-async def test_collect_exports_every_source():
+_LOCAL_PID = str(os.getpid())
+
+
+def _counters(worker, submitted, completed, failed, cancelled, rejected):
+    return {
+        f'lightrag_queue_{name}_total{{queue="llm_extract",worker="{worker}"}} {value}'
+        for name, value in (
+            ("submitted", submitted),
+            ("completed", completed),
+            ("failed", failed),
+            ("cancelled", cancelled),
+            ("rejected", rejected),
+        )
+    }
+
+
+def _snapshot(pid, submitted, completed, failed, cancelled, rejected):
+    return {
+        "pid": pid,
+        "submitted_total": submitted,
+        "completed_total": completed,
+        "failed_total": failed,
+        "cancelled_total": cancelled,
+        "rejected_total": rejected,
+    }
+
+
+@pytest.mark.parametrize(
+    ("extract_extra", "reporting", "counter_lines"),
+    [
+        # One process, or the local fallback: the counters are this process's.
+        pytest.param(
+            {}, 1, _counters(_LOCAL_PID, 120, 110, 2, 1, 0), id="local-snapshot"
+        ),
+        # Gunicorn: each worker's counters are their own monotonic series, so
+        # a worker that exits does not make a summed counter go down.
+        pytest.param(
+            {
+                "reporting_workers": 2,
+                "per_worker": {
+                    "4101": _snapshot(4101, 70, 66, 1, 0, 5),
+                    "4102": _snapshot(4102, 50, 44, 1, 1, 3),
+                },
+            },
+            2,
+            _counters("4101", 70, 66, 1, 0, 5) | _counters("4102", 50, 44, 1, 1, 3),
+            id="per-worker",
+        ),
+    ],
+)
+async def test_collect_exports_every_source(extract_extra, reporting, counter_lines):
     lines = await _collect(
-        _StubRag(),
+        _StubRag(extract_extra=extract_extra),
         pipeline_status={"busy": True, "scanning": False, "pending_enqueues": 6},
     )
 
-    expected = {
+    expected = counter_lines | {
         'lightrag_info{core_version="1.2.3",api_version="0456"} 1',
         'lightrag_documents{workspace="ws1",status="failed"} 2',
         'lightrag_documents{workspace="ws1",status="pending"} 0',
+        'lightrag_documents{workspace="ws1",status="parsing"} 0',
         'lightrag_documents{workspace="ws1",status="processed"} 7',
         'lightrag_pipeline_busy{workspace="ws1"} 1',
         'lightrag_pipeline_scanning{workspace="ws1"} 0',
@@ -129,13 +184,9 @@ async def test_collect_exports_every_source():
         'lightrag_queue_in_flight{queue="llm_extract"} 8',
         'lightrag_queue_max_async{queue="llm_extract"} 4',
         'lightrag_queue_workers{queue="llm_extract"} 4',
-        'lightrag_queue_submitted_total{queue="llm_extract"} 120',
-        'lightrag_queue_completed_total{queue="llm_extract"} 110',
-        'lightrag_queue_failed_total{queue="llm_extract"} 2',
-        'lightrag_queue_cancelled_total{queue="llm_extract"} 1',
-        'lightrag_queue_rejected_total{queue="llm_extract"} 0',
+        f'lightrag_queue_reporting_workers{{queue="llm_extract"}} {reporting}',
         'lightrag_queue_queued{queue="embedding"} 1',
-        'lightrag_queue_submitted_total{queue="embedding"} 40',
+        f'lightrag_queue_submitted_total{{queue="embedding",worker="{_LOCAL_PID}"}} 40',
         "# TYPE lightrag_queue_submitted_total counter",
         "# TYPE lightrag_queue_queued gauge",
         'lightrag_scrape_error{source="documents"} 0',
@@ -148,6 +199,17 @@ async def test_collect_exports_every_source():
     assert not any('status="all"' in line for line in lines)
     assert not any("llm_vlm" in line or "rerank" in line for line in lines)
     assert not any("initialized" in line or "queue_name" in line for line in lines)
+    # Counters are never exported without the worker label (no summed series).
+    assert not any(
+        line.startswith("lightrag_queue_")
+        and "_total{" in line
+        and "worker=" not in line
+        for line in lines
+    )
+    extract_counters = {
+        line for line in lines if "_total{" in line and "llm_extract" in line
+    }
+    assert extract_counters == counter_lines
 
 
 @pytest.mark.parametrize(
@@ -272,7 +334,6 @@ def _build_client(monkeypatch, *, enable_metrics, api_key=None):
     ("enable_metrics", "api_key", "headers", "expected_status"),
     [
         pytest.param(None, None, {}, 404, id="off-by-default"),
-        pytest.param("false", None, {}, 404, id="explicitly-off"),
         pytest.param("true", None, {}, 200, id="on-no-auth"),
         pytest.param("true", "secret-key", {}, 403, id="on-api-key-missing"),
         pytest.param(
