@@ -219,7 +219,8 @@ async def test_dangling_edges_are_skipped_and_counted_on_request(tmp_path):
             source_node_id="a",
             target_node_id="b",
         ),
-        _edge("b", "a", weight=3.0),
+        # A numeric-string weight is stored as a number: ingestion sums them.
+        _edge("b", "a", weight="3.0"),
     )
     storage = RecordingGraph()
 

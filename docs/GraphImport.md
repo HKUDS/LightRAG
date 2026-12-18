@@ -69,7 +69,7 @@ refuses the import (exit code `2`), names the line, and writes nothing:
 | Node ids are unique and every id, `source` and `target` is a non-empty string | a duplicate would silently replace the earlier node |
 | No edge has the same source and target | a graph must not contain a self-loop |
 | Every property passes `validate_graph_attributes` | the shared rule for values every graph backend can store |
-| The reserved fields have the type the graph edit API requires: `entity_type`, `description`, `keywords`, `source_id` and `file_path` are strings, `weight` is a number | backends parse them on write (MongoDB and OpenSearch split `source_id`), so a wrong type would fail part-way through the import |
+| The reserved fields have the type the graph edit API requires: `entity_type`, `description`, `keywords`, `source_id` and `file_path` are strings, `weight` is a number (a numeric string such as `"2.5"` is stored as `2.5`, as the edit API stores it) | backends parse them on write (MongoDB and OpenSearch split `source_id`), so a wrong type would fail part-way through the import |
 | Every edge endpoint is a node in the file | most backends would create a bare endpoint node without properties |
 
 An export that reported `"consistent": false` can hold dangling edges. Pass

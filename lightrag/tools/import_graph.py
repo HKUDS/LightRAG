@@ -270,29 +270,36 @@ def _validated(number: int, props: dict, context: str, *, relation: bool) -> dic
     Besides the portable value rules, the reserved fields must have the type
     the manual graph APIs require (text fields strings, ``weight`` a number):
     backends parse them on write (MongoDB and OpenSearch split ``source_id``),
-    so a wrong type would fail mid-import instead of here. The values are
-    checked, not rewritten.
+    so a wrong type would fail mid-import instead of here. A numeric field is
+    stored as the float those APIs store (a ``"2.5"`` weight becomes ``2.5``:
+    ingestion sums stored weights); every other value is kept as it is.
     """
     from lightrag.utils import validate_graph_attributes
     from lightrag.utils_graph import (
         _ENTITY_DATA_FIELDS,
+        _NUMBER_FIELD,
         _RELATION_DATA_FIELDS,
         _sanitize_graph_fields,
     )
+
+    fields = _RELATION_DATA_FIELDS if relation else _ENTITY_DATA_FIELDS
 
     try:
         validate_graph_attributes(props, context=context)
     except ValueError as exc:
         raise ImportRefused(f"line {number}: {exc}") from None
     try:
-        _sanitize_graph_fields(
+        sanitized = _sanitize_graph_fields(
             props,
-            allowed_fields=_RELATION_DATA_FIELDS if relation else _ENTITY_DATA_FIELDS,
+            allowed_fields=fields,
             object_type="relation" if relation else "entity",
             reject_unknown=False,
         )
     except ValueError as exc:
         raise ImportRefused(f"line {number}: {context}: {exc}") from None
+    props.update(
+        (key, value) for key, value in sanitized.items() if fields[key] == _NUMBER_FIELD
+    )
     return props
 
 
