@@ -111,8 +111,8 @@ class _RecordingClient:
         self.calls.append(("clear_documents", (), kwargs))
         return self.clear_response
 
-    async def upload_file(self, path: Path) -> dict[str, Any]:
-        self.calls.append(("upload_file", (path,), {}))
+    async def upload_file(self, path: Path, *, replace: bool = False) -> dict[str, Any]:
+        self.calls.append(("upload_file", (path,), {"replace": replace}))
         if path.name in self.upload_errors:
             raise self.upload_errors[path.name]
         return {"status": "success", "track_id": f"up-{path.name}"}
@@ -577,9 +577,20 @@ async def test_cli_insert_text_stdin_and_multi_file_upload(
     single_outcome = await dispatch_command(fake, single_args)  # type: ignore[arg-type]
     assert single_outcome.exit_code == 0
     assert single_outcome.payload == {"status": "success", "track_id": "up-a.pdf"}
+    assert fake.calls[-1] == ("upload_file", (file_a,), {"replace": False})
 
     multi_outcome = await dispatch_command(fake, multi_args)  # type: ignore[arg-type]
     assert multi_outcome.exit_code == 0
+    # --replace reaches every file of a batch, not only a single upload.
+    fake.calls.clear()
+    replace_args = parser.parse_args(
+        ["documents", "upload", "--replace", str(file_a), str(file_b)]
+    )
+    assert (await dispatch_command(fake, replace_args)).exit_code == 0  # type: ignore[arg-type]
+    assert fake.calls == [
+        ("upload_file", (file_a,), {"replace": True}),
+        ("upload_file", (file_b,), {"replace": True}),
+    ]
     assert multi_outcome.payload == {
         "results": [
             {

@@ -270,6 +270,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_dupload.add_argument(
         "files", nargs="+", help="Local file path(s) to upload to /documents/upload"
     )
+    p_dupload.add_argument(
+        "--replace",
+        action="store_true",
+        help=(
+            "Replace a processed or failed document of the same name; a file "
+            "whose bytes are already stored is reported as 'unchanged'"
+        ),
+    )
 
     p_ddelete = docs_sub.add_parser(
         "delete",
@@ -649,7 +657,9 @@ async def dispatch_command(
         if sub == "upload":
             paths = [validate_upload_path(p) for p in args.files]
             if len(paths) == 1:
-                return DispatchOutcome(await client.upload_file(paths[0]))
+                return DispatchOutcome(
+                    await client.upload_file(paths[0], replace=args.replace)
+                )
             # Check readability before any request without keeping the batch open.
             for path in paths:
                 open_upload_file(path).close()
@@ -657,7 +667,7 @@ async def dispatch_command(
             had_error = False
             for raw_path, path in zip(args.files, paths):
                 try:
-                    response = await client.upload_file(path)
+                    response = await client.upload_file(path, replace=args.replace)
                 except (
                     LightRAGAPIError,
                     LightRAGConnectionError,

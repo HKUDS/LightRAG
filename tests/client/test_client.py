@@ -331,15 +331,16 @@ async def test_client_upload_file_track_status_and_status_aggregation(tmp_path: 
         reader = await request.multipart()
         field = await reader.next()
         assert field is not None
-        uploaded.append(
-            {
-                "name": field.name,
-                "filename": field.filename,
-                "disposition": field.headers["Content-Disposition"],
-                "data": await field.read(),
-                "api_key": request.headers.get("X-API-Key"),
-            }
-        )
+        record = {
+            "name": field.name,
+            "filename": field.filename,
+            "disposition": field.headers["Content-Disposition"],
+            "data": await field.read(),
+            "api_key": request.headers.get("X-API-Key"),
+        }
+        while (extra := await reader.next()) is not None:
+            record[f"form:{extra.name}"] = await extra.text()
+        uploaded.append(record)
         return web.json_response(
             {"status": "success", "message": "queued", "track_id": "up-1"}
         )
@@ -386,6 +387,7 @@ async def test_client_upload_file_track_status_and_status_aggregation(tmp_path: 
                 "message": "queued",
                 "track_id": "up-1",
             }
+            await client.upload_file(sample, replace=True)
 
             track = await client.get_track_status("job/1 2?x=3")
             assert track["track_id"] == "job/1 2?x=3"
@@ -414,7 +416,15 @@ async def test_client_upload_file_track_status_and_status_aggregation(tmp_path: 
             "disposition": 'form-data; name="file"; filename="notes [native] 报告.md"',
             "data": b"# LightRAG\nGraph retrieval notes.\n",
             "api_key": "upload-key",
-        }
+        },
+        {
+            "name": "file",
+            "filename": "notes [native] 报告.md",
+            "disposition": 'form-data; name="file"; filename="notes [native] 报告.md"',
+            "data": b"# LightRAG\nGraph retrieval notes.\n",
+            "api_key": "upload-key",
+            "form:replace": "true",
+        },
     ]
     assert "job%2F1%202%3F" in track_calls[0]["raw_path"]
     assert track_calls[0]["query"] == {}
