@@ -876,8 +876,8 @@ def extract_markdown(
     cur_lines.extend(lines[:i])
     block_parse = _BlockParse(text, lines, i)
     code_lines = _indented_code_lines(text, lines, i, block_parse)
-    html_block_lines, html_block_starts = _html_block_lines(text, lines, i, block_parse)
-    in_html_block = False
+    html_block_ends = _html_block_ends(text, lines, i, block_parse)
+    html_block_end = 0  # the line after the raw-text HTML block being read
     while i < n:
         line = lines[i]
         stripped = line.strip()
@@ -926,14 +926,14 @@ def extract_markdown(
         # what the rest of this loop expects.  Accepted: a fence marker
         # inside such a block still opens a fence, as it always did.
         #
-        # A block counts only once this point is reached on its first line.
-        # When a fence, a ``$$`` equation or an HTML table that the block
-        # parser does not know has consumed that line, the parser's range
-        # for the block is wrong, and its lines are read as usual.
-        if i in html_block_starts:
-            in_html_block = True
-        elif i not in html_block_lines:
-            in_html_block = False
+        # A block counts only once this point is reached on its first line,
+        # and then up to its own end.  When a fence, a ``$$`` equation or an
+        # HTML table that the block parser does not know has consumed that
+        # line, the parser's range for the block is wrong, and its lines are
+        # read as usual.
+        if i in html_block_ends:
+            html_block_end = html_block_ends[i]
+        in_html_block = i < html_block_end
         literal = in_html_block or i in code_lines
 
         # --- ATX heading ---------------------------------------------------
@@ -1111,7 +1111,7 @@ def _commonmark_line_map(
 class _BlockParse:
     """One CommonMark block parse of ``text`` after ``start``, run on first use.
 
-    ``_indented_code_lines`` and ``_html_block_lines`` share it, so a document
+    ``_indented_code_lines`` and ``_html_block_ends`` share it, so a document
     that needs both scans is parsed once, and one that needs neither is never
     parsed.
     """
@@ -1124,10 +1124,11 @@ class _BlockParse:
 
     def lines_in(
         self, keep: Callable[[Token], bool], candidates: Iterable[int]
-    ) -> tuple[frozenset[int], frozenset[int]]:
+    ) -> tuple[frozenset[int], dict[int, int]]:
         """The ``candidates`` (indexes into ``lines``) inside a kept token.
 
-        Also returns the candidates that are the first line of their token.
+        Also maps the first such candidate of each token to the index after
+        the token's last one.
         """
         if self._parsed is None:
             source, cm_lines = _commonmark_line_map(
@@ -1138,14 +1139,14 @@ class _BlockParse:
         ranges = [token.map for token in tokens if token.map and keep(token)]
         range_starts = [first for first, _ in ranges]
         found: set[int] = set()
-        firsts: dict[int, int] = {}
+        spans: dict[int, tuple[int, int]] = {}
         for index in candidates:
             line_number = cm_lines[index - self._start]
             k = bisect_right(range_starts, line_number) - 1
             if k >= 0 and line_number < ranges[k][1]:
                 found.add(index)
-                firsts.setdefault(k, index)
-        return frozenset(found), frozenset(firsts.values())
+                spans[k] = (spans.get(k, (index, 0))[0], index + 1)
+        return frozenset(found), dict(spans.values())
 
 
 def _is_literal_html_block(token: Token) -> bool:
@@ -1166,12 +1167,12 @@ def _is_literal_html_block(token: Token) -> bool:
     )
 
 
-def _html_block_lines(
+def _html_block_ends(
     text: str, lines: list[str], start: int, block_parse: _BlockParse | None = None
-) -> tuple[frozenset[int], frozenset[int]]:
-    """Indexes of lines MarkdownIt reads as raw-text ``html_block`` tokens.
+) -> dict[int, int]:
+    """The raw-text ``html_block`` tokens MarkdownIt reads in ``lines``.
 
-    Returns those lines and, among them, the first line of each block.
+    Maps the index of each block's first line to the index after its last.
 
     Only CommonMark HTML block types 1–5 are returned.  Types 6–7 are left to
     the ordinary extractor (a table wrapped in a ``<div>`` still reaches the
@@ -1182,10 +1183,10 @@ def _html_block_lines(
     could open such a block; a document with an HTML comment pays for it.
     """
     if not any(_HTML_BLOCK_CANDIDATE_RE.search(line) for line in lines[start:]):
-        return frozenset(), frozenset()
+        return {}
     if block_parse is None:
         block_parse = _BlockParse(text, lines, start)
-    return block_parse.lines_in(_is_literal_html_block, range(start, len(lines)))
+    return block_parse.lines_in(_is_literal_html_block, range(start, len(lines)))[1]
 
 
 def _indented_code_lines(

@@ -450,6 +450,14 @@ def test_fenced_code_suppresses_all_detection(lead, opener, inner, closer):
             ["Preface/Uncategorized", "Real"],
             id="opener-consumed-by-equation",
         ),
+        pytest.param(
+            # The fence the first block opens runs over the second opener;
+            # the first block's range must not carry on into the second's.
+            "<pre>\n~~~\n</pre>\n\n<pre>\n~~~\n\n# Real\n![real](real.png)\n",
+            ["real.png"],
+            ["Preface/Uncategorized", "Real"],
+            id="block-ends-inside-its-own-fence",
+        ),
     ],
 )
 def test_literal_html_block_boundaries_keep_real_content(
