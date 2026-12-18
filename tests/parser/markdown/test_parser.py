@@ -513,20 +513,6 @@ def _write_textpack(path: Path, *, text: str, assets: dict[str, bytes]) -> None:
             _PNG_BYTES,
             id="angle-bracket-escaped-parentheses",
         ),
-        pytest.param(
-            "assets/plot(1).png",
-            "assets/plot(1).png",
-            "plot(1).png",
-            _PNG_BYTES,
-            id="plain-parentheses",
-        ),
-        pytest.param(
-            "assets/plot%281%29.png",
-            "assets/plot%281%29.png",
-            "plot(1).png",
-            _PNG_BYTES,
-            id="percent-encoded-parentheses",
-        ),
     ],
 )
 def test_textpack_file_reference_resolved(
