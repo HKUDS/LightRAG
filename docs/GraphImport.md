@@ -47,7 +47,7 @@ the full command.
 | `--input` | (required) | the `graph.jsonl` to import |
 | `--workspace` | `WORKSPACE` | exact workspace name |
 | `--graph-storage` | `LIGHTRAG_GRAPH_STORAGE` | graph storage class |
-| `--resume` | off | finish a failed run of the same file; allows a target whose every node is in the file |
+| `--resume` | off | finish a failed run of the same file; allows a target whose every node and edge is in the file |
 | `--skip-dangling-edges` | off | drop edges whose endpoint is not in the file |
 | `--batch-size` | `500` | nodes or edges per storage call |
 | `--dry-run` | off | validate and check the target, write nothing |
@@ -114,7 +114,7 @@ edge is refused.
 
 ## The target must be empty
 
-A target graph that already holds any node is refused. This is what makes the
+A target graph that already holds any node or edge is refused. This is what makes the
 checks above sufficient: every node and edge is written exactly once, so what
 a backend stores is the record that was validated. Writing a record over an
 existing object would combine the two in a backend-specific way (some merge
@@ -171,8 +171,6 @@ after some batches were written, the error is printed and the exit code is not
 re-running the same command with `--resume` completes the import: it writes
 every record of the file again, over what the failed run left.
 
-`--resume` is not a merge. It first checks that every node in the target is a
-node in the file and refuses the run otherwise, so it cannot be pointed at a
-graph that holds other data. It cannot tell an edge the failed run wrote from
-one that was already there between two of the file's nodes; since the target
-was empty when the first run started, there is none.
+`--resume` is not a merge. It first checks that every node and every edge in
+the target is in the file and refuses the run otherwise, so it cannot be
+pointed at a graph that holds other data.

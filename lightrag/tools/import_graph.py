@@ -24,8 +24,9 @@ Rules a caller must know:
   ``skip_dangling_edges`` drops such edges instead and counts them.
 - The target graph must be empty. This is not a merge tool: every object is
   written exactly once, which is what makes the per-record checks above
-  sufficient on every backend. ``resume`` accepts a target whose nodes are
-  all in the file, to finish a run of the same file that failed part-way.
+  sufficient on every backend. ``resume`` accepts a target whose nodes and
+  edges are all in the file, to finish a run of the same file that failed
+  part-way.
 - Node ids are spooled to a private temporary SQLite file, and writes go out in
   ``batch_size`` batches, so memory does not grow with the graph.
 - The write is committed through ``_commit_graph_or_raise``, so a NetworkX
@@ -158,6 +159,13 @@ class _IdSpool:
             (min(source, target), max(source, target)),
         )
         return self._db.total_changes > before
+
+    def has_pair(self, source: str, target: str) -> bool:
+        row = self._db.execute(
+            "SELECT 1 FROM pairs WHERE a = ? AND b = ?",
+            (min(source, target), max(source, target)),
+        )
+        return row.fetchone() is not None
 
     def close(self) -> None:
         self._db.close()
@@ -417,26 +425,43 @@ def _batched(
 # --------------------------------------------------------------------------
 
 
-async def _foreign_target_node(
-    storage: Any, spool: _IdSpool, batch_size: int
+async def _foreign_target_object(
+    storage: Any, spool: _IdSpool, batch_size: int, *, whole_target: bool
 ) -> tuple[bool, str | None]:
-    """``(target is empty, first target node that is not a node in the file)``."""
+    """``(target is empty, first target object that is not in the file)``.
+
+    Nodes and edges both count: a backend whose drop failed between its two
+    collections can hold edges and no node. Without ``whole_target`` the scan
+    stops at the first object, which already answers "is it empty".
+    """
     from lightrag.exceptions import StorageCapabilityError
 
     empty = True
     labels = storage.iter_labels(batch_size)
+    edges = storage.iter_edges(batch_size)
     try:
         async for batch in labels:
             for label in batch:
                 empty = False
                 if not spool.has_node(label):
-                    return False, label
+                    return False, f"node {label!r}"
+                if not whole_target:
+                    return False, None
+        async for batch in edges:
+            for edge in batch:
+                empty = False
+                source, target = str(edge["source"]), str(edge["target"])
+                if not spool.has_pair(source, target):
+                    return False, f"edge {source!r} -> {target!r}"
+                if not whole_target:
+                    return False, None
     except StorageCapabilityError as exc:
         raise ImportRefused(
-            f"{exc}; this tool needs iter_labels() to check the target"
+            f"{exc}; this tool needs iter_labels() and iter_edges() to check the target"
         ) from exc
     finally:
         await labels.aclose()
+        await edges.aclose()
     return empty, None
 
 
@@ -457,7 +482,7 @@ async def import_graph(
     validate or the target graph is not empty. With ``dry_run`` the same
     checks run and nothing is written. A storage error during the write
     propagates; re-run the same file with ``resume`` to finish, which accepts
-    a target whose every node is a node in the file and refuses any other.
+    a target whose every node and edge is in the file and refuses any other.
 
     Pass the logical workspace the caller selected as ``workspace_name``: the
     report and its rebuild hint name it, and ``storage.workspace`` is not it on
@@ -484,8 +509,8 @@ async def import_graph(
     spool = _IdSpool()
     try:
         _scan(path, spool, report, skip_dangling_edges)
-        report.target_was_empty, foreign = await _foreign_target_node(
-            storage, spool, batch_size
+        report.target_was_empty, foreign = await _foreign_target_object(
+            storage, spool, batch_size, whole_target=resume
         )
         if not report.target_was_empty and not resume:
             raise ImportRefused(
@@ -495,8 +520,8 @@ async def import_graph(
             )
         if foreign is not None:
             raise ImportRefused(
-                f"the target graph holds node {foreign!r}, which is not a node in "
-                "the file; --resume only finishes an import of the same file"
+                f"the target graph holds {foreign}, which is not in the file; "
+                "--resume only finishes an import of the same file"
             )
         if dry_run:
             return report
@@ -610,8 +635,8 @@ def main(argv: list[str] | None = None) -> None:
         "--resume",
         action="store_true",
         help="Finish an import of the same file that failed part-way: accept a "
-        "non-empty target whose every node is in the file (default: refuse a "
-        "non-empty target)",
+        "non-empty target whose every node and edge is in the file (default: "
+        "refuse a non-empty target)",
     )
     parser.add_argument(
         "--skip-dangling-edges",

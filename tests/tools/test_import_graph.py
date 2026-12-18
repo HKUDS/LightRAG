@@ -116,10 +116,15 @@ def _edge(source, target, **props):
 class RecordingGraph:
     """Empty-or-not fake that records every write and commit."""
 
-    def __init__(self, labels=()):
+    def __init__(self, labels=(), edges=()):
         self.workspace = "fake"
         self._labels = list(labels)
+        self._edges = [{"source": s, "target": t} for s, t in edges]
         self.writes = []
+
+    async def iter_edges(self, batch_size):
+        for i in range(0, len(self._edges), batch_size):
+            yield self._edges[i : i + batch_size]
 
     async def iter_labels(self, batch_size):
         for i in range(0, len(self._labels), batch_size):
@@ -282,19 +287,32 @@ async def test_dangling_edges_are_skipped_and_counted_on_request(tmp_path):
     )
 
 
-async def test_dry_run_and_a_non_empty_target_write_nothing(tmp_path):
-    path = _write(tmp_path, _node("a"))
-    empty, busy = RecordingGraph(), RecordingGraph(labels=["a", "existing"])
+@pytest.mark.parametrize(
+    "labels, edges, foreign",
+    [
+        pytest.param(["a", "existing"], [], "node 'existing'", id="foreign-node"),
+        # What a drop that failed after the nodes leaves: edges and no node.
+        # ``b -> a`` is the file's ``a -> b``, so only the other edge is named.
+        pytest.param(
+            [], [("b", "a"), ("a", "old")], "edge 'a' -> 'old'", id="edge-only"
+        ),
+    ],
+)
+async def test_dry_run_and_a_non_empty_target_write_nothing(
+    tmp_path, labels, edges, foreign
+):
+    path = _write(tmp_path, _node("a"), _node("b"), _edge("a", "b"))
+    empty, busy = RecordingGraph(), RecordingGraph(labels=labels, edges=edges)
 
     report = await ig.import_graph(empty, path, dry_run=True)
     with pytest.raises(ig.ImportRefused, match="target graph is not empty"):
         await ig.import_graph(busy, path)
     # resume finishes a run of the same file; it is not a merge into other data.
-    with pytest.raises(ig.ImportRefused, match="holds node 'existing'"):
+    with pytest.raises(ig.ImportRefused, match=f"holds {foreign}"):
         await ig.import_graph(busy, path, resume=True, batch_size=1)
 
     assert (empty.writes, busy.writes) == ([], [])
-    assert (report.nodes_in_file, report.nodes_written) == (1, 0)
+    assert (report.nodes_in_file, report.nodes_written) == (2, 0)
     assert "next_step" not in report.as_dict()
 
 
