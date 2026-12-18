@@ -3322,31 +3322,24 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             node_label, max_depth, max_nodes
         )
 
-    async def aget_document_graph(
-        self, doc_id: str, max_nodes: int | None = None
-    ) -> DocumentGraph | None:
-        """Get the part of the knowledge graph that one document contributed.
+    async def aget_document_graph(self, doc_id: str) -> DocumentGraph | None:
+        """List the entities and relations one document contributed, by name.
 
-        Read-only. The entities and relations come from the document's
-        ``full_entities`` / ``full_relations`` rows, with their current
-        properties read from the graph. ``exclusive_entities`` /
-        ``exclusive_relations`` list the objects whose every tracked source
-        chunk belongs to this document: the ones deleting it would remove.
-
-        Args:
-            doc_id: Document id, as listed by ``doc_status``.
-            max_nodes: Maximum nodes to return. Defaults to, and is capped at,
-                ``self.max_graph_nodes``.
+        Read-only, and a point-in-time snapshot (reads are not locked against
+        a running pipeline). Each object the document's ``full_entities`` /
+        ``full_relations`` rows name is reported once: ``exclusive_*`` (what
+        deleting the document removes), ``shared_*`` (what it keeps) or
+        ``missing_*`` (no longer in the graph). Known gaps against deletion
+        are listed in ``docs/LightRAG-API-Server.md``.
 
         Returns:
             A :class:`DocumentGraph`, or ``None`` when ``doc_id`` is unknown.
+
+        Raises:
+            DocumentGraphTooLargeError: the anchors name more objects than
+                ``DOCUMENT_GRAPH_MAX_OBJECTS``; nothing is read from the graph.
         """
         from lightrag.utils_graph import get_document_graph
-
-        if max_nodes is None:
-            max_nodes = self.max_graph_nodes
-        else:
-            max_nodes = min(max_nodes, self.max_graph_nodes)
 
         return await get_document_graph(
             doc_id=doc_id,
@@ -3356,15 +3349,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             entity_chunks_storage=self.entity_chunks,
             relation_chunks_storage=self.relation_chunks,
             chunk_entity_relation_graph=self.chunk_entity_relation_graph,
-            max_nodes=max_nodes,
         )
 
-    def get_document_graph(
-        self, doc_id: str, max_nodes: int | None = None
-    ) -> DocumentGraph | None:
+    def get_document_graph(self, doc_id: str) -> DocumentGraph | None:
         """Sync wrapper of :meth:`aget_document_graph`."""
         return _run_sync(
-            lambda: self.aget_document_graph(doc_id, max_nodes),
+            lambda: self.aget_document_graph(doc_id),
             sync_name="get_document_graph",
             async_name="aget_document_graph",
             owning_loop=self._owning_loop,

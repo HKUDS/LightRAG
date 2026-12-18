@@ -1348,18 +1348,38 @@ RERANK_BY_DEFAULT=False
 
 ### 查看文档对图谱的贡献
 
-`GET /graph/document?doc_id=<id>` 返回某个文档贡献的那部分知识图谱，只读。`nodes` 和 `edges` 的格式与 `GET /graphs` 相同，能渲染其中一个的客户端也能渲染另一个。`max_nodes`（默认 1000，上限为 `MAX_GRAPH_NODES`）限制返回的节点数；超出时保留在该文档中关系最多的实体，并将 `is_truncated` 设为 `true`。
+`GET /graph/document?doc_id=<id>` 按名称列出某个文档贡献的实体和关系，并说明删除该文档时其中哪些会被删除。该接口只读。
 
 ```bash
 curl -H "X-API-Key: <key>" "http://localhost:9621/graph/document?doc_id=doc-1f2e..."
 ```
 
+```json
+{
+  "doc_id": "doc-1f2e...",
+  "file_path": "a.md",
+  "status": "processed",
+  "anchors_found": true,
+  "exclusive_entities": ["Bar"],
+  "shared_entities": ["Foo"],
+  "exclusive_relations": [["Bar", "Foo"]],
+  "shared_relations": [],
+  "missing_entities": [],
+  "missing_relations": []
+}
+```
+
 **说明**：
-- `exclusive_entities` / `exclusive_relations` 列出所有来源 chunk 都属于该文档的对象，即删除该文档时会被删除的对象；其余对象与其他文档共享，删除时只会重建。对象的 chunk 集合取自 `entity_chunks` / `relation_chunks`，没有跟踪行时取自其 `source_id`，与文档删除使用的规则相同。文档没有 chunk 列表时这两项为 `null`。
-- `missing_entities` / `missing_relations` 是文档抽取时记录、但已不在图谱中的名称，例如合并或重命名之后。
-- 文档没有 `full_entities` / `full_relations` 行时（尚未处理，或插入时未构建知识图谱），`anchors_found` 为 `false`，图谱为空。
-- 即使节点被截断，`exclusive_*` 和 `missing_*` 也覆盖整个文档。
-- 未知的 `doc_id` 返回 **404**。在 Python 中使用 `await rag.aget_document_graph(doc_id, max_nodes=None)`，未知文档返回 `None`。
+- 文档 `full_entities` / `full_relations` 行中的每个实体和关系（包括关系的端点）恰好属于以下三组之一：
+  - `exclusive_*`：删除该文档时会被删除。对象的所有来源 chunk 都属于该文档。
+  - `shared_*`：删除该文档时会被保留。仍有其他文档支持它，或它保留 `manual_creation` / `UNKNOWN` 占位来源，或它没有任何来源（手工创建的对象）。
+  - `missing_*`：文档抽取时记录了该名称，但它已不在图谱中，例如合并或重命名之后。
+- 对象的来源按文档删除使用的规则判定：`entity_chunks` / `relation_chunks` 行中列有 chunk 时以该行为准，否则取对象的 `source_id`。
+- 文档没有 chunk 列表时，`exclusive_*` 和 `shared_*` 为 `null`。文档没有 `full_entities` / `full_relations` 行时（尚未处理，或插入时未构建知识图谱），`anchors_found` 为 `false`。
+- 响应不会截断。当这些行列出的实体和关系合计超过 100,000 个时，请求在读取图谱之前即以 **413** 拒绝；`detail` 中给出 `entity_count`、`relation_count` 和 `limit`。
+- 结果是某一时刻的快照：读取不会与正在运行的管道加锁互斥，正在处理或删除的文档随后可能发生变化。
+- 与删除的已知差异：本身不独占、但失去一个独占端点的关系会被删除操作移除，却不会出现在 `exclusive_*` 中；挂在独占实体上、而文档行中未记录的手工关系同样不会出现。删除时因存活关系仍引用有效 chunk 而保留的实体（旧版数据行），以及进行中的自定义 chunk 补丁暂存的 chunk，也未纳入考虑。
+- 未知的 `doc_id` 返回 **404**。在 Python 中使用 `await rag.aget_document_graph(doc_id)`：未知文档返回 `None`，超出上限时抛出 `DocumentGraphTooLargeError`。
 
 ### .env 文件示例
 

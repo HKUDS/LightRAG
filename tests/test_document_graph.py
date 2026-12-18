@@ -1,13 +1,17 @@
-"""``LightRAG.aget_document_graph``: the subgraph one document contributed."""
+"""``LightRAG.aget_document_graph``: what one document contributed, by name."""
 
 from copy import deepcopy
 from types import SimpleNamespace
+from uuid import uuid4
 
+import numpy as np
 import pytest
 
+from lightrag import utils_graph
 from lightrag.constants import GRAPH_FIELD_SEP
+from lightrag.exceptions import DocumentGraphTooLargeError
 from lightrag.lightrag import LightRAG
-from lightrag.utils import make_relation_chunk_key
+from lightrag.utils import EmbeddingFunc, Tokenizer, make_relation_chunk_key
 
 pytestmark = pytest.mark.offline
 
@@ -32,11 +36,14 @@ class _Graph:
     def __init__(self, nodes, edges):
         self.nodes = deepcopy(nodes)
         self.edges = {tuple(sorted(pair)): data for pair, data in edges.items()}
+        self.reads: list = []
 
     async def get_nodes_batch(self, node_ids):
+        self.reads.append(list(node_ids))
         return {n: deepcopy(self.nodes[n]) for n in node_ids if n in self.nodes}
 
     async def get_edges_batch(self, pairs):
+        self.reads.append(list(pairs))
         result = {}
         for pair in pairs:
             data = self.edges.get(tuple(sorted((pair["src"], pair["tgt"]))))
@@ -45,18 +52,20 @@ class _Graph:
         return result
 
 
-def _rag(*, max_graph_nodes=1000, status_row=None, entity_row=None, relation_row=None):
+def _rag(*, status_row=None, entity_row=None, relation_row=None):
     nodes = {
         # tracked only in this document's chunk -> exclusive
         "Alpha": {"entity_id": "Alpha", "source_id": "c1", "description": "a"},
         # tracked in another document's chunk too -> shared
         "Beta": {"entity_id": "Beta", "source_id": "c1", "description": "b"},
-        # no tracking row: falls back to source_id, placeholder ignored
+        # no tracking row: falls back to source_id; the placeholder survives
+        # deletion's subtraction, so the entity is kept -> shared
         "Gamma": {
             "entity_id": "Gamma",
             "source_id": f"c2{GRAPH_FIELD_SEP}manual_creation",
         },
-        # an empty tracking row is authoritative even though source_id is ours
+        # an empty tracking row falls back to source_id, as deletion does
+        # -> exclusive
         "Delta": {"entity_id": "Delta", "source_id": "c1"},
     }
     edges = {
@@ -75,7 +84,6 @@ def _rag(*, max_graph_nodes=1000, status_row=None, entity_row=None, relation_row
         else {"status": "processed", "file_path": "a.md", "chunks_list": ["c1", "c2"]}
     }
     return SimpleNamespace(
-        max_graph_nodes=max_graph_nodes,
         doc_status=_KV(status_rows),
         full_entities=_KV(
             {"doc-1": entity_row}
@@ -109,7 +117,9 @@ def _rag(*, max_graph_nodes=1000, status_row=None, entity_row=None, relation_row
     )
 
 
-async def test_document_graph_classifies_exclusive_shared_and_missing():
+async def test_document_graph_classifies_exclusive_shared_and_missing(monkeypatch):
+    # Small batches, so classification spans several graph reads.
+    monkeypatch.setattr(utils_graph, "DOCUMENT_GRAPH_BATCH_SIZE", 2)
     rag = _rag()
 
     graph = await LightRAG.aget_document_graph(rag, "doc-1")
@@ -118,39 +128,30 @@ async def test_document_graph_classifies_exclusive_shared_and_missing():
     assert graph.file_path == "a.md"
     assert graph.status == "processed"
     assert graph.anchors_found is True
-    assert graph.is_truncated is False
-    assert [node.id for node in graph.nodes] == ["Alpha", "Beta", "Delta", "Gamma"]
-    assert graph.nodes[0].properties["description"] == "a"
-    assert [(e.id, e.source, e.target) for e in graph.edges] == [
-        ("Alpha-Beta", "Beta", "Alpha"),
-        ("Beta-Gamma", "Beta", "Gamma"),
-    ]
-    assert graph.edges[0].properties["weight"] == 2.0
-    assert graph.exclusive_entities == ["Alpha", "Gamma"]
+    assert graph.exclusive_entities == ["Alpha", "Delta"]
+    assert graph.shared_entities == ["Beta", "Gamma"]
+    assert graph.missing_entities == ["Gone"]
     assert graph.exclusive_relations == [["Beta", "Alpha"]]
-    assert graph.missing_entities == ["Gone"]
+    assert graph.shared_relations == [["Beta", "Gamma"]]
     assert graph.missing_relations == [["Alpha", "Delta"], ["Alpha", "Gone"]]
-    # Tracking rows are read only for objects that are in the graph.
-    assert "Gone" not in rag.entity_chunks.reads
+    assert len(rag.chunk_entity_relation_graph.reads) > 2
+    assert "nodes" not in graph.model_dump()
 
 
-async def test_document_graph_truncation_is_capped_by_max_graph_nodes():
-    rag = _rag(max_graph_nodes=2)
+async def test_document_graph_over_the_bound_is_refused_before_graph_reads(
+    monkeypatch,
+):
+    monkeypatch.setattr(utils_graph, "DOCUMENT_GRAPH_MAX_OBJECTS", 8)
+    rag = _rag()
 
-    graph = await LightRAG.aget_document_graph(rag, "doc-1", max_nodes=50)
+    with pytest.raises(DocumentGraphTooLargeError) as exc_info:
+        await LightRAG.aget_document_graph(rag, "doc-1")
 
-    # Beta has two relations in this document; Alpha wins the tie with Gamma
-    # on name. Only the edge between kept nodes is returned.
-    assert graph.is_truncated is True
-    assert [node.id for node in graph.nodes] == ["Alpha", "Beta"]
-    assert [edge.id for edge in graph.edges] == ["Alpha-Beta"]
-    # Classification still covers the whole document.
-    assert graph.exclusive_entities == ["Alpha", "Gamma"]
-    assert graph.missing_entities == ["Gone"]
-
-
-async def test_document_graph_unknown_document_is_none():
-    assert await LightRAG.aget_document_graph(_rag(), "doc-404") is None
+    # Five entities (Gone included) and four relations: one over the bound.
+    assert (exc_info.value.entity_count, exc_info.value.relation_count) == (5, 4)
+    assert exc_info.value.limit == 8
+    assert rag.chunk_entity_relation_graph.reads == []
+    assert rag.entity_chunks.reads == []
 
 
 async def test_document_graph_without_anchors_or_chunks():
@@ -158,12 +159,108 @@ async def test_document_graph_without_anchors_or_chunks():
     rag.full_entities.rows.clear()
     rag.full_relations.rows.clear()
 
+    assert await LightRAG.aget_document_graph(rag, "doc-404") is None
     graph = await LightRAG.aget_document_graph(rag, "doc-1")
 
     assert graph.anchors_found is False
     assert graph.status == "pending"
-    assert graph.nodes == [] and graph.edges == []
-    # No chunk list to compare against: exclusivity is unknown, not empty.
+    # No chunk list to compare against: the classes are unknown, not empty.
     assert graph.exclusive_entities is None
+    assert graph.shared_entities is None
     assert graph.exclusive_relations is None
+    assert graph.shared_relations is None
+    assert graph.missing_entities == [] and graph.missing_relations == []
     assert rag.entity_chunks.reads == []
+
+
+# ---- Parity with deletion: real storages, stub LLM -------------------------
+
+
+class _Characters:
+    def encode(self, content):
+        return [ord(c) for c in content]
+
+    def decode(self, tokens):
+        return "".join(chr(c) for c in tokens)
+
+
+async def _embed(texts):
+    return np.ones((len(texts), 8))
+
+
+# doc-a contributes Bar and Gamma alone and shares Foo with doc-b.
+_DOCS = {
+    "doc-a": "AONLY paragraph.",
+    "doc-b": "BONLY paragraph.",
+}
+_EXTRACTS = {
+    "AONLY": (
+        "entity<|#|>Foo<|#|>concept<|#|>Foo seen in A\n"
+        "entity<|#|>Bar<|#|>concept<|#|>Bar seen in A\n"
+        "entity<|#|>Gamma<|#|>concept<|#|>Gamma seen in A\n"
+        "relation<|#|>Foo<|#|>Bar<|#|>linked<|#|>Foo links Bar in A\n"
+    ),
+    "BONLY": (
+        "entity<|#|>Foo<|#|>concept<|#|>Foo seen in B\n"
+        "entity<|#|>Baz<|#|>concept<|#|>Baz seen in B\n"
+        "relation<|#|>Foo<|#|>Baz<|#|>linked<|#|>Foo links Baz in B\n"
+    ),
+}
+
+
+async def _stub_llm(prompt, system_prompt=None, history_messages=None, **kwargs):
+    for marker, extract in _EXTRACTS.items():
+        if f"{marker} paragraph" in prompt:
+            return extract + "<|COMPLETE|>"
+    raise AssertionError(f"unexpected LLM prompt: {prompt[:200]!r}")
+
+
+@pytest.fixture
+async def real_rag(tmp_path):
+    instance = LightRAG(
+        working_dir=str(tmp_path),
+        workspace=f"docgraph_{uuid4().hex}",
+        llm_model_func=_stub_llm,
+        embedding_func=EmbeddingFunc(embedding_dim=8, func=_embed),
+        tokenizer=Tokenizer("characters", _Characters()),
+        entity_extract_max_gleaning=0,
+        max_parallel_insert=1,
+    )
+    await instance.initialize_storages()
+    try:
+        yield instance
+    finally:
+        await instance.finalize_storages()
+
+
+async def test_document_graph_exclusive_set_is_what_deletion_removes(real_rag):
+    rag = real_rag
+    for doc_id, text in _DOCS.items():
+        await rag.ainsert(text, ids=[doc_id], file_paths=[f"{doc_id}.txt"])
+    (chunk_a,) = (await rag.doc_status.get_by_id("doc-a"))["chunks_list"]
+    # A present but empty tracking row: deletion falls back to source_id,
+    # which names doc-a's chunk, and removes Bar.
+    await rag.entity_chunks.upsert({"Bar": {"chunk_ids": [], "count": 0}})
+    # A placeholder survives deletion's subtraction, so Gamma is kept.
+    await rag.entity_chunks.upsert(
+        {"Gamma": {"chunk_ids": [chunk_a, "manual_creation"], "count": 2}}
+    )
+
+    preview = await rag.aget_document_graph("doc-a")
+    assert preview.exclusive_entities == ["Bar"]
+    assert preview.shared_entities == ["Foo", "Gamma"]
+    assert preview.exclusive_relations == [["Bar", "Foo"]]
+    assert preview.shared_relations == []
+    assert preview.missing_entities == [] and preview.missing_relations == []
+
+    result = await rag.adelete_by_doc_id("doc-a")
+    assert result.status == "success"
+
+    graph = rag.chunk_entity_relation_graph
+    candidates = preview.exclusive_entities + preview.shared_entities
+    survivors = await graph.get_nodes_batch(candidates)
+    assert sorted(set(candidates) - set(survivors)) == preview.exclusive_entities
+    pairs = preview.exclusive_relations + preview.shared_relations
+    kept_edges = await graph.get_edges_batch([{"src": s, "tgt": t} for s, t in pairs])
+    removed = sorted(list(pair) for pair in pairs if tuple(pair) not in kept_edges)
+    assert removed == preview.exclusive_relations

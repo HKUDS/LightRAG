@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from lightrag.base import DeletionResult
 from lightrag.exceptions import (
     AdminWriteHoldExceededError,
+    DocumentGraphTooLargeError,
     PipelineReservationConflictError,
 )
 from lightrag.utils import logger
@@ -338,31 +339,36 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
     @router.get("/graph/document", dependencies=[Depends(combined_auth)])
     async def get_document_graph(
         doc_id: str = Query(..., min_length=1, description="Document id"),
-        max_nodes: int = Query(1000, description="Maximum nodes to return", ge=1),
     ):
         """
-        Retrieve the part of the knowledge graph that one document contributed.
+        List the entities and relations one document contributed, by name.
 
-        Read-only. ``nodes`` / ``edges`` have the same shape as ``/graphs``.
-        ``exclusive_entities`` / ``exclusive_relations`` list the objects whose
-        every source chunk belongs to this document, i.e. what deleting it
-        removes; ``missing_entities`` / ``missing_relations`` list names the
-        document recorded that are no longer in the graph. ``anchors_found``
-        is false when the document has no extraction rows yet (not processed,
-        or inserted without a knowledge graph).
+        Read-only point-in-time snapshot. ``exclusive_*`` are the objects
+        deleting the document removes, ``shared_*`` the ones it keeps, and
+        ``missing_*`` names the document recorded that are no longer in the
+        graph; the three are disjoint. ``exclusive_*`` / ``shared_*`` are null
+        when the document has no chunk list. ``anchors_found`` is false when
+        the document has no extraction rows yet.
 
         Args:
             doc_id (str): Document id
-            max_nodes (int, optional): Maximum nodes to return. Capped at
-                MAX_GRAPH_NODES. When exceeded, the entities with the most
-                relations in this document are kept and ``is_truncated`` is
-                true.
 
         Returns:
-            DocumentGraph: the document's subgraph. 404 for an unknown doc_id.
+            DocumentGraph. 404 for an unknown doc_id; 413 when the document
+            names more objects than one response may list.
         """
         try:
-            result = await rag.aget_document_graph(doc_id, max_nodes=max_nodes)
+            result = await rag.aget_document_graph(doc_id)
+        except DocumentGraphTooLargeError as e:
+            raise HTTPException(
+                status_code=413,
+                detail={
+                    "message": str(e),
+                    "entity_count": e.entity_count,
+                    "relation_count": e.relation_count,
+                    "limit": e.limit,
+                },
+            ) from e
         except Exception as e:
             logger.error(f"Error getting document graph for '{doc_id}': {str(e)}")
             logger.error(traceback.format_exc())
