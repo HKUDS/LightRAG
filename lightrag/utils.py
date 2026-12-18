@@ -17,6 +17,7 @@ import numbers
 import configparser
 import os
 import re
+import unicodedata
 import time
 import uuid
 import threading
@@ -6397,29 +6398,41 @@ def remove_think_tags(text: str) -> str:
     return TruncatedResponse(cleaned) if was_truncated else cleaned
 
 
+def _is_unclosed_think(cleaned: str) -> bool:
+    """Return True when ``remove_think_tags`` output is an unclosed think block.
+
+    Case-sensitive, like ``remove_think_tags``. Only a LEADING ``<think>``
+    counts: a ``<think>`` after answer text leaves that answer to salvage.
+    """
+    stripped = cleaned.strip()
+    return stripped.startswith("<think>") and "</think>" not in stripped
+
+
 def _reject_empty_truncated_response(
     cleaned: str, *, raw_len: int, cache_type: str, chunk_id: str | None
 ) -> None:
-    """Fail a truncated response that think-tag removal left with nothing.
+    """Fail a truncated response that think-tag removal left empty or unclosed.
 
     The provider bindings each escalate their own empty + token-limit response,
-    but they cannot see this one: ``<think>reasoning</think>`` with no answer
-    after it is a NON-empty payload, so it passes every binding's check and
-    only becomes visibly empty here. This function is the shared throat that
-    every KG-building LLM call passes through, so the rule lands once for all
-    four providers.
+    but they cannot see this one: ``<think>reasoning</think>`` with no answer,
+    or an unclosed ``<think>reasoning`` cut off mid-trace, is a NON-empty
+    payload, so it passes every binding's check and only shows here. This
+    function is the shared throat that every KG-building LLM call passes
+    through, so the rule lands once for all four providers.
 
     Parse-stage callers (``cache_type="smartheading"``) already treat an empty
     answer as an error — ``_parse_llm_json`` raises ``TitleBlockLLMError`` on
     it — so this only replaces "answer carries no JSON object" with the actual
     cause and its remedy.
     """
-    if not is_truncated_response(cleaned) or cleaned.strip():
+    if not is_truncated_response(cleaned):
+        return
+    if cleaned.strip() and not _is_unclosed_think(cleaned):
         return
     diagnostics = format_response_diagnostics(
         chunk_id=chunk_id,
-        # Everything the model produced was reasoning, by construction: the
-        # payload was non-empty before think-tag removal and empty after.
+        # Everything the model produced was reasoning, by construction: what
+        # think-tag removal left is empty or an unclosed <think> block.
         reasoning_content_len=raw_len,
     )
     hint = empty_length_truncated_hint(
@@ -6446,8 +6459,7 @@ def is_reasoning_only_answer(response: Any) -> bool:
     if not isinstance(response, str) or not response.strip():
         return False
     cleaned = remove_think_tags(response)
-    unclosed_think = cleaned.startswith("<think>") and "</think>" not in cleaned
-    return not cleaned or unclosed_think
+    return not cleaned or _is_unclosed_think(cleaned)
 
 
 def reject_reasoning_only_answer(response: Any) -> None:
@@ -6794,10 +6806,8 @@ async def use_llm_func_with_cache(
             safe_user_prompt, system_prompt=safe_system_prompt, **kwargs
         )
     except Exception as e:
-        # Add [LLM func] prefix to error message
-        error_msg = f"[LLM func] {str(e)}"
-        # Re-raise with the same exception type but modified message
-        raise type(e)(error_msg) from e
+        prefixed_exception = create_prefixed_exception(e, "[LLM func]")
+        raise prefixed_exception from e
 
     # Generate timestamp for non-cached LLM call
     current_timestamp = int(time.time())
@@ -6926,12 +6936,12 @@ def remove_exposed_outer_quotes(text: str) -> str:
 
     This is the last quote rule of :func:`normalize_extracted_info`, which
     runs it itself on the final value, so it is a function of the previous
-    result and can only merge names; only :func:`remove_arabic_tatweel`,
-    which removes no mark, runs after it. It makes a name shorter, so a caller
-    that cuts a name to a length limit runs it on the cut name, after
-    :func:`remove_quotes_next_to_hangul`. Do not move it in front of the other
-    quote passes: they remove marks too, and a pair removed before them splits
-    names they used to merge.
+    result and can only merge names; only :func:`remove_arabic_tatweel` and
+    :func:`compose_unicode`, which remove no mark, run after it. It makes a
+    name shorter, so a caller that cuts a name to a length limit runs it on
+    the cut name, after :func:`remove_quotes_next_to_hangul`. Do not move it
+    in front of the other quote passes: they remove marks too, and a pair
+    removed before them splits names they used to merge.
 
     A pair stays when nothing would be left without it (``""``, ``《》``,
     ``«»``), or only what the numeric filters reject (``"12"``): the caller's
@@ -7019,6 +7029,25 @@ def remove_arabic_tatweel(text: str) -> str:
     return _TATWEEL_NEXT_TO_ARABIC.sub("", text)
 
 
+def compose_unicode(text: str) -> str:
+    """Write a name in Unicode Normalization Form C (NFC).
+
+    The same letter can be one code point or a base letter and a combining
+    mark: ``é`` as U+00E9 or ``e`` + U+0301, ``آ`` as U+0622 or ``ا`` + U+0653,
+    a Hangul syllable as one code point or its jamo. They look the same, but
+    text copied from macOS file names, some PDFs and some keyboards gives the
+    second spelling, so ``São Paulo`` and ``São Paulo`` were two names for one
+    entity.
+
+    This is the last rule of :func:`normalize_extracted_info`, on the final
+    value, so it is a function of the previous result and can only merge
+    names. For a few characters, such as ``क़`` (U+0958), NFC gives more code
+    points than it reads, so a caller that cuts a name to a length limit runs
+    it on the cut name and cuts again.
+    """
+    return unicodedata.normalize("NFC", text)
+
+
 def sanitize_and_normalize_extracted_text(
     input_text: str,
     remove_inner_quotes=False,
@@ -7069,8 +7098,8 @@ def normalize_entity_name(input_text: str, *, final_space_pass: bool = True) -> 
     ``final_space_pass=False`` and run :func:`remove_spaces_next_to_chinese`,
     then :func:`replace_araea_with_middle_dot`,
     :func:`remove_quotes_next_to_hangul`,
-    :func:`remove_exposed_outer_quotes` and :func:`remove_arabic_tatweel`,
-    on the capped result, as the
+    :func:`remove_exposed_outer_quotes`, :func:`remove_arabic_tatweel` and
+    :func:`compose_unicode`, on the capped result, as the
     extraction parsers in ``lightrag.operate`` do (see
     :func:`normalize_extracted_info`).
     """
@@ -7124,9 +7153,12 @@ def normalize_extracted_info(
         - Then, in a single-line value: remove the outer pairs the rules
           above exposed at the edges (``《三体》”`` gives ``三体``); see
           :func:`remove_exposed_outer_quotes`
-        - Finally, in a single-line value: remove the Arabic tatweel joined
+        - Then, in a single-line value: remove the Arabic tatweel joined
           to a letter (``الكتـاب`` gives ``الكتاب``); see
           :func:`remove_arabic_tatweel`
+        - Finally, in a single-line value: write the value in Unicode NFC, so
+          a letter written with a combining mark is the same name as the
+          precomposed letter; see :func:`compose_unicode`
 
     Args:
         name: Entity name to normalize
@@ -7136,18 +7168,19 @@ def normalize_extracted_info(
             contains no corresponding quote characters.
         multiline: whether the value is free text whose line breaks are
             kept (descriptions) or a single-line value (the default).
-        final_space_pass: ``False`` leaves out the last five rules above (the
+        final_space_pass: ``False`` leaves out the last six rules above (the
             second run of the space rules, the interpunct rule, the Hangul
-            quote rule, the second outer quote pass and the tatweel rule). A
-            caller that cuts the value to a length limit passes ``False`` and
-            runs :func:`remove_spaces_next_to_chinese`, then
+            quote rule, the second outer quote pass, the tatweel rule and
+            NFC). A caller that cuts the value to a length limit passes
+            ``False`` and runs :func:`remove_spaces_next_to_chinese`, then
             :func:`replace_araea_with_middle_dot`, then
             :func:`remove_quotes_next_to_hangul`, then
             :func:`remove_exposed_outer_quotes`, then
-            :func:`remove_arabic_tatweel`, on the cut value: each can
-            make a value shorter (the interpunct rule in bytes), so running
-            them before the cut lets two spellings that used to be cut to the
-            same key be cut to different ones.
+            :func:`remove_arabic_tatweel`, then :func:`compose_unicode`, on
+            the cut value: each can change a value's length (most make it
+            shorter, the interpunct rule in bytes; NFC can make it longer),
+            so running them before the cut lets two spellings that used to
+            be cut to the same key be cut to different ones.
 
     Returns:
         Normalized entity name
@@ -7275,8 +7308,10 @@ def normalize_extracted_info(
         # only here is it a function of the previous result.
         name = remove_exposed_outer_quotes(name)
         # The tatweel rule removes no quote, so it can run after that pass
-        # and still leave nothing for it to find. Last, so it only merges.
+        # and still leave nothing for it to find.
         name = remove_arabic_tatweel(name)
+        # NFC changes no quote, space or tatweel. Last, so it only merges.
+        name = compose_unicode(name)
 
     return name
 
@@ -7749,12 +7784,14 @@ def repair_vlm_json_escape_damage_nested(obj: Any, *, context: str = "") -> Any:
 
 # Opening fence only: CommonMark backtick or tilde fence (3+), optional json
 # tag, or another info string (```jsonc, ~~~text) when the line ends after it.
+# Spaces between the fence and the info string are skipped, as in CommonMark,
+# so ``` json strips like ```json.
 # The info string stops at a JSON opener or quote, so a value glued to the tag
 # (```jsonc{"a":1}) stays in the body for tolerant_load_json_dict to recover.
 # Possessive quantifiers keep the match linear; the closing fence is found
 # with rstrip in strip_markdown_code_fence, never by a backtracking body group.
 _CODE_FENCE_OPEN_PATTERN = re.compile(
-    r"\s*+(?P<fence>`{3,}+|~{3,}+)"
+    r"\s*+(?P<fence>`{3,}+|~{3,}+)[ \t]*+"
     r'(?:[jJ][sS][oO][nN](?![A-Za-z0-9_])|[A-Za-z][^\s`~{\["]*+(?=[ \t]*+\r?\n))?'
     r"[ \t]*+(?:\r?\n)?"
 )
@@ -8384,7 +8421,7 @@ async def _rerank_documents(
             document_texts.append(content)
 
         # Custom rerank functions bypass generic_rerank_api's check, and the
-        # legacy-format slice below would treat a negative top_n as "drop N".
+        # slice below would treat a negative top_n as "drop N".
         if top_n is not None and top_n < 0:
             raise ValueError(f"top_n must be non-negative, got {top_n}")
 
@@ -8467,7 +8504,6 @@ async def _rerank_documents(
                 logger.info(
                     f"Successfully reranked: {len(reranked_docs)} chunks from {len(retrieved_docs)} original chunks"
                 )
-                return reranked_docs, True
             else:
                 # Legacy results carry document text directly, in rank order.
                 reranked_docs = [
@@ -8488,7 +8524,12 @@ async def _rerank_documents(
                         reranked_docs[pos] = {**source, **row}
 
                 logger.info(f"Using legacy rerank format: {len(reranked_docs)} chunks")
-                return (reranked_docs[:top_n] if top_n else reranked_docs), True
+
+            # A custom reranker may return every document despite top_n.
+            # Limit only after deduplication and sorting for indexed results.
+            if top_n is not None and len(reranked_docs) > top_n:
+                reranked_docs = reranked_docs[:top_n]
+            return reranked_docs, True
         else:
             logger.warning("Rerank returned empty results, using original chunks")
             return retrieved_docs, False
@@ -8604,8 +8645,7 @@ async def process_chunks_unified(
         if rerank_outcome is not None:
             rerank_outcome["applied"] = reranked
         if reranked:
-            # The reranker applies top_n=chunk_top_k itself, so its output
-            # already carries that cut; the score filter below comes after.
+            # _rerank_documents enforces top_n before the score filter below.
             record_chunk_stage(diagnostics, "after_rerank_top_n", unique_chunks)
 
     # 2. Filter by minimum rerank score after a successful rerank
@@ -9025,9 +9065,19 @@ def fix_tuple_delimiter_corruption(
         record,
     )
 
-    # Fix: <#>, <#|>, <|#> -> <|#|> (missing one or both pipes)
+    # Fix: <#|>, <|#> -> <|#|> (missing one pipe)
     record = re.sub(
-        rf"<\|?{escaped_delimiter_core}\|?>",
+        rf"<\|{escaped_delimiter_core}>|<{escaped_delimiter_core}\|>",
+        tuple_delimiter,
+        record,
+    )
+
+    # Fix: <#> -> <|#|> (missing both pipes; glued on the left only, keep
+    # free-text "a <#> b" such as pgvector's inner-product operator). As for
+    # "<||" below, the left \S tells a separator (type<#> desc) from a spaced
+    # free-text mention; a right-hand anchor would also drop "type<#> desc".
+    record = re.sub(
+        rf"(?<=\S)<{escaped_delimiter_core}>",
         tuple_delimiter,
         record,
     )

@@ -46,10 +46,11 @@ def load_third_party_parsers(*, force: bool = False) -> list[str]:
     global _loaded
     if _loaded and not force:
         return []
+    eps = list(entry_points(group=ENTRY_POINT_GROUP))
     _loaded = True
 
     loaded: list[str] = []
-    for ep in entry_points(group=ENTRY_POINT_GROUP):
+    for ep in eps:
         try:
             register = ep.load()
             register()

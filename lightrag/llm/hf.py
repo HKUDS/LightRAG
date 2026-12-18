@@ -50,8 +50,9 @@ def _resolve_tokenizer_max_length(tokenizer, model) -> int | None:
     own config never set one, transformers reports the huge unset sentinel
     above instead of `None`, so checking it directly would treat an
     unbounded-looking model as having no limit rather than falling back to
-    the model's own `config.max_position_embeddings`. `hf_embed` passes the
-    result as `max_length` so truncation=True really caps an embedding
+    the model's own `config.max_position_embeddings`. Composite models
+    can instead keep that limit on `config.text_config`.
+    `hf_embed` passes the result as `max_length` so truncation=True caps an embedding
     input; `hf_model_if_cache` never truncates a chat prompt and uses it to
     refuse a prompt that fills the context and to bound max_new_tokens.
     `model` is whichever model runs that pass. Returns None when neither
@@ -65,9 +66,10 @@ def _resolve_tokenizer_max_length(tokenizer, model) -> int | None:
         return model_max_length
 
     config = getattr(model, "config", None)
-    max_position_embeddings = getattr(config, "max_position_embeddings", None)
-    if isinstance(max_position_embeddings, int) and max_position_embeddings > 0:
-        return max_position_embeddings
+    for candidate in (config, getattr(config, "text_config", None)):
+        limit = getattr(candidate, "max_position_embeddings", None)
+        if isinstance(limit, int) and limit > 0:
+            return limit
 
     return None
 

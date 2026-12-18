@@ -24,6 +24,8 @@ from lightrag.constants import (
 from lightrag.sidecar.writer import safe_asset_filename
 from lightrag.utils import get_env_value, logger, safe_log_value
 
+from .ooxml import select_alternate_content_branch
+
 try:
     from defusedxml import ElementTree as ET
 except ImportError:  # pragma: no cover
@@ -39,7 +41,6 @@ NS = {
 }
 
 REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
-MC_NS = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
 CONTENT_TYPE_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
 IMAGE_REL_TYPE = (
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
@@ -614,9 +615,7 @@ def extract_alternate_content_image_text(
     anywhere else in the parser: see "Text boxes and shapes" in
     docs/FileProcessingPipeline.md for the reason and the alternative.
     """
-    branch = alt_elem.find(f"{MC_NS}Choice")
-    if branch is None:
-        branch = alt_elem.find(f"{MC_NS}Fallback")
+    branch = select_alternate_content_branch(alt_elem)
     if branch is None:
         return ""
 

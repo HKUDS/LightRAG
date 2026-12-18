@@ -83,6 +83,20 @@ def _validate_ollama_rag_query(query: str) -> str:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+_OPENWEBUI_METADATA_TASK = re.compile(r"\n<chat_history>\nUSER:")
+
+
+def is_openwebui_metadata_task(query: str) -> bool:
+    """Whether ``query`` is an Open WebUI title, tag or follow-up generation task.
+
+    Open WebUI renders the conversation into such prompts as a
+    ``<chat_history>`` block of ``USER:`` / ``ASSISTANT:`` lines. Those tasks go
+    to the LLM directly: a retrieval pass would cost a query and degrade the
+    generated title.
+    """
+    return _OPENWEBUI_METADATA_TASK.search(query) is not None
+
+
 def _bound_input_chars(total: int) -> None:
     """Reject an already-measured normalized model-input budget."""
     if total > MAX_REQUEST_TEXT_CHARS:
@@ -96,6 +110,11 @@ class OllamaMessage(BaseModel):
     role: str = Field(max_length=MAX_ROLE_CHARS)
     content: str = Field(max_length=MAX_MESSAGE_CHARS)
     images: Optional[List[str]] = Field(default=None, max_length=MAX_IMAGES_PER_MESSAGE)
+
+
+def _model_input_text(*parts: str | None) -> str:
+    """Join the non-empty model-facing input segments for a token estimate."""
+    return "\n\n".join(part for part in parts if part)
 
 
 def _split_chat_messages(
@@ -480,22 +499,22 @@ class OllamaAPI:
                 _require_nonempty_ollama_query(request.prompt)
                 query = request.prompt
                 start_time = time.time_ns()
-                prompt_tokens = await aestimate_tokens(query)
-
-                role_kwargs = (
-                    dict(self.rag.role_llm_kwargs["query"])
-                    if self.rag.role_llm_kwargs["query"] is not None
-                    else dict(self.rag.llm_model_kwargs)
+                prompt_tokens = await aestimate_tokens(
+                    _model_input_text(request.system, query)
                 )
+
+                # role_llm_funcs["query"] already binds the role's effective kwargs;
+                # pass only per-request overrides so they cannot shadow them.
+                call_kwargs: dict[str, Any] = {}
                 if request.system:
-                    role_kwargs["system_prompt"] = request.system
+                    call_kwargs["system_prompt"] = request.system
 
                 if request.stream:
                     response = await (self.rag.role_llm_funcs["query"])(
                         query,
                         stream=True,
                         _priority=DEFAULT_QUERY_PRIORITY,
-                        **role_kwargs,
+                        **call_kwargs,
                     )
 
                     close_upstream = (
@@ -654,7 +673,7 @@ class OllamaAPI:
                         query,
                         stream=False,
                         _priority=DEFAULT_QUERY_PRIORITY,
-                        **role_kwargs,
+                        **call_kwargs,
                     )
                     last_chunk_time = time.time_ns()
 
@@ -730,7 +749,24 @@ class OllamaAPI:
                 _require_nonempty_ollama_query(cleaned_query)
 
                 start_time = time.time_ns()
-                prompt_tokens = await aestimate_tokens(cleaned_query)
+                # Bypass, and Open WebUI's non-stream metadata tasks, go to the
+                # LLM directly with the top-level system prompt; everything else
+                # goes through RAG with the bracket prompt. The prompt count
+                # covers the instructions forwarded on that branch, the history
+                # and the query; retrieved context is not counted, as on /v1.
+                # Estimated before either branch, so tokenization stays in
+                # prompt_eval_duration rather than eval_duration.
+                is_direct = mode == SearchMode.bypass or (
+                    not request.stream and is_openwebui_metadata_task(cleaned_query)
+                )
+                history_texts = [turn["content"] for turn in conversation_history]
+                prompt_tokens = await aestimate_tokens(
+                    _model_input_text(
+                        request.system if is_direct else user_prompt,
+                        *history_texts,
+                        cleaned_query,
+                    )
+                )
 
                 param_dict = {
                     "mode": mode.value,
@@ -748,20 +784,18 @@ class OllamaAPI:
 
                 if request.stream:
                     # Determine if the request is prefix with "/bypass"
-                    if mode == SearchMode.bypass:
-                        role_kwargs = (
-                            dict(self.rag.role_llm_kwargs["query"])
-                            if self.rag.role_llm_kwargs["query"] is not None
-                            else dict(self.rag.llm_model_kwargs)
-                        )
+                    if is_direct:
+                        # role_llm_funcs["query"] already binds the role's effective kwargs;
+                        # pass only per-request overrides so they cannot shadow them.
+                        call_kwargs: dict[str, Any] = {}
                         if request.system:
-                            role_kwargs["system_prompt"] = request.system
+                            call_kwargs["system_prompt"] = request.system
                         response = await (self.rag.role_llm_funcs["query"])(
                             cleaned_query,
                             stream=True,
                             history_messages=conversation_history,
                             _priority=DEFAULT_QUERY_PRIORITY,
-                            **role_kwargs,
+                            **call_kwargs,
                         )
                     else:
                         cleaned_query = _validate_ollama_rag_query(cleaned_query)
@@ -945,24 +979,19 @@ class OllamaAPI:
                     first_chunk_time = time.time_ns()
 
                     # Determine if the request is prefix with "/bypass" or from Open WebUI's session title and session keyword generation task
-                    match_result = re.search(
-                        r"\n<chat_history>\nUSER:", cleaned_query, re.MULTILINE
-                    )
-                    if match_result or mode == SearchMode.bypass:
-                        role_kwargs = (
-                            dict(self.rag.role_llm_kwargs["query"])
-                            if self.rag.role_llm_kwargs["query"] is not None
-                            else dict(self.rag.llm_model_kwargs)
-                        )
+                    if is_direct:
+                        # role_llm_funcs["query"] already binds the role's effective kwargs;
+                        # pass only per-request overrides so they cannot shadow them.
+                        call_kwargs: dict[str, Any] = {}
                         if request.system:
-                            role_kwargs["system_prompt"] = request.system
+                            call_kwargs["system_prompt"] = request.system
 
                         response_text = await (self.rag.role_llm_funcs["query"])(
                             cleaned_query,
                             stream=False,
                             history_messages=conversation_history,
                             _priority=DEFAULT_QUERY_PRIORITY,
-                            **role_kwargs,
+                            **call_kwargs,
                         )
                     else:
                         cleaned_query = _validate_ollama_rag_query(cleaned_query)

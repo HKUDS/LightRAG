@@ -2992,9 +2992,12 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
         )
         page = max(1, page)
         page_size = max(10, min(200, page_size))
+        # Sorting on ``_id`` fails once ``indices.id_field_data.enabled`` is off
+        # (and the result here would be an empty page); every row carries the
+        # id in the ``__mirrored_id`` keyword, which is unique and sortable.
         if sort_field == "id":
-            sort_field = "_id"
-        if sort_field not in ("created_at", "updated_at", "_id", "file_path"):
+            sort_field = "__mirrored_id"
+        if sort_field not in ("created_at", "updated_at", "__mirrored_id", "file_path"):
             sort_field = "updated_at"
         sort_order = "asc" if sort_direction.lower() == "asc" else "desc"
 
@@ -3015,9 +3018,9 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
             if total_count == 0 or skip_count >= total_count:
                 return [], total_count
 
-            sort_clause = [{sort_field: {"order": sort_order}}] + _pit_sort_with_field(
-                "__mirrored_id"
-            )
+            sort_clause = [{sort_field: {"order": sort_order}}]
+            if sort_field != "__mirrored_id":
+                sort_clause += _pit_sort_with_field("__mirrored_id")
 
             pit = await self.client.create_pit(
                 index=self._index_name, params={"keep_alive": "1m"}

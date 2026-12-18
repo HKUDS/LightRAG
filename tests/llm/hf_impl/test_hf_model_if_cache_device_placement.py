@@ -298,12 +298,15 @@ async def test_generation_token_limit_precedence(
 
 
 @pytest.mark.asyncio
-async def test_prompt_filling_the_context_is_refused_not_truncated(monkeypatch):
+@pytest.mark.parametrize("nested", [False, True], ids=["direct", "text_config"])
+async def test_prompt_filling_the_context_is_refused_not_truncated(monkeypatch, nested):
     """A 3-token prompt in a 3-token context leaves nothing to generate into:
     the call fails before generate() rather than answering a cut prompt."""
     hf_module, fake_model, _ = make_hf_module(
         monkeypatch, model_device="cpu", host_has_cuda=False, max_position_embeddings=3
     )
+    if nested:
+        fake_model.config = types.SimpleNamespace(text_config=fake_model.config)
 
     with pytest.raises(ValueError, match="3 tokens.*no room.*3 tokens"):
         await hf_module.hf_model_if_cache("fake-model", "hello world")

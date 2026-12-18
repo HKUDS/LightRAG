@@ -688,6 +688,13 @@ async def _stream_response(
     after the terminal, rather than being dropped for want of an
     ``output_text`` delta.
 
+    Body text sources: ``response.output_text.delta`` is the primary source.
+    A ``response.output_text.done`` is yielded only for a content part that
+    received no deltas, and the terminal payload's text only when no body
+    text was yielded at all, so a standard stream (which carries the text in
+    all three) emits it once. The terminal fallback runs after every raise
+    below, so a refused, failed or stopped generation never yields it.
+
     Usable output: a clean ``response.completed`` with no body text and no
     reasoning text at all (a forwarded ``tools`` request that only produced a
     function call, or a compatible gateway supplying an empty terminal)
@@ -696,6 +703,8 @@ async def _stream_response(
     """
     cot_active = False
     body_text_seen = False
+    output_text_delta_keys: set[tuple[Any, Any]] = set()
+    unindexed_delta_seen = False
     reasoning_text_seen = False
     truncated = False
     incomplete_reason: str | None = None
@@ -762,8 +771,52 @@ async def _stream_response(
                     yield "</think>"
                     cot_active = False
                 body_text_seen = True
+                part_key = (
+                    getattr(event, "output_index", None),
+                    getattr(event, "content_index", None),
+                )
+                output_text_delta_keys.add(part_key)
+                if None in part_key:
+                    unindexed_delta_seen = True
                 if text := body_decoder.feed(delta):
                     yield text
+                continue
+
+            if event_type == "response.output_text.done":
+                # Carries the whole output_text part. Only used when that part
+                # received no deltas, since otherwise it would duplicate them.
+                # A proxy that omits indices on either event cannot be matched
+                # to a part, so once any delta has streamed it is treated as
+                # already delivered. Keyed on deltas, not on body text: an
+                # earlier `.done` fallback must not suppress the next part.
+                part_key = (
+                    getattr(event, "output_index", None),
+                    getattr(event, "content_index", None),
+                )
+                if not (
+                    part_key in output_text_delta_keys
+                    or (
+                        bool(output_text_delta_keys)
+                        and (unindexed_delta_seen or None in part_key)
+                    )
+                ):
+                    done_text = getattr(event, "text", "") or ""
+                    if done_text:
+                        if cot_active:
+                            if tail := reasoning_decoder.flush():
+                                yield tail
+                            yield "</think>"
+                            cot_active = False
+                        if tail := body_decoder.flush():
+                            yield tail
+                        if r"\u" in done_text:
+                            done_text = safe_unicode_decode(done_text.encode("utf-8"))
+                        body_text_seen = True
+                        logger.debug(
+                            "OpenAI Responses stream: output_text part without "
+                            "deltas, using response.output_text.done"
+                        )
+                        yield done_text
                 continue
 
             if event_type == "response.refusal.delta":
@@ -862,6 +915,22 @@ async def _stream_response(
             if incomplete_reason == "content_filter":
                 raise ContentPolicyViolationError(error_message)
             raise InvalidResponseError(error_message)
+
+        if not body_text_seen and final_terminal is not None:
+            # Same fallback as `_extract_text`: a server that populates the
+            # terminal payload but streams no output_text events. It runs after
+            # every raise above, so a refused, failed or filtered generation
+            # never leaks text first.
+            terminal_text = _extract_text(final_terminal)
+            if terminal_text and terminal_text.strip():
+                if r"\u" in terminal_text:
+                    terminal_text = safe_unicode_decode(terminal_text.encode("utf-8"))
+                body_text_seen = True
+                logger.debug(
+                    "OpenAI Responses stream carried no output_text events, "
+                    "using the terminal payload's text"
+                )
+                yield terminal_text
 
         if truncated:
             if body_text_seen or reasoning_text_seen:

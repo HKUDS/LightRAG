@@ -635,12 +635,14 @@ def get_combined_auth_dependency(
             into an unconditional 200 while the protected routes still reject.
         accept_bearer_api_key: When True, ``Authorization: Bearer <api_key>``
             authenticates exactly like ``X-API-Key: <api_key>``. Only for the
-            Ollama-compatible routes: Ollama clients can carry nothing but a
-            static key, and they send it as a bearer token, never as
-            ``X-API-Key``. A bearer value that is not the key is still validated
-            as a JWT, so a logged-in caller keeps working there too. Leave it
-            False everywhere else, so the rest of the API keeps one way to
-            present the key.
+            Ollama- and OpenAI-compatible routes: their clients can carry
+            nothing but a static key, and they send it as a bearer token, never
+            as ``X-API-Key``. A bearer value that is not the key is still
+            validated as a JWT, so a logged-in caller keeps working there too,
+            except on a fully open server (no key, no ``AUTH_ACCOUNTS``), where
+            the bearer is not checked at all: OpenAI SDKs always send one, a
+            placeholder included. Leave it False everywhere else, so the rest of
+            the API keeps one way to present the key.
 
     Returns:
         Callable: A dependency function that implements the authentication logic
@@ -683,6 +685,13 @@ def get_combined_auth_dependency(
         # can send. Checked before step 2, which would reject it as a malformed
         # JWT. Nothing to renew: no token was issued for it.
         if accept_bearer_api_key and api_key_matches(token, api_key):
+            return
+
+        # 1c. Nothing is protected, and these clients always send a bearer
+        # value (an OpenAI SDK requires a non-empty api_key, so a placeholder
+        # arrives even when the server has none). Step 2 would reject it as a
+        # malformed JWT although step 3 lets a credential-less request through.
+        if accept_bearer_api_key and not auth_configured and not api_key_configured:
             return
 
         # 2. Validate token first if provided in the request (Ensure 401 error if token is invalid)
@@ -878,6 +887,20 @@ def whitelist_exposes_api_routes(whitelist_paths: str) -> bool:
     return False
 
 
+def format_host_for_url(host: str) -> str:
+    """Return ``host`` ready to be followed by ``:port``.
+
+    An IPv6 literal (``::1``, ``::``) is bracketed as RFC 3986 requires; a
+    hostname, an IPv4 address or an already bracketed literal is returned
+    unchanged. Use it wherever a host and a port are joined into one string:
+    an access URL, or a Gunicorn ``bind`` value, which cannot parse a bare
+    IPv6 literal.
+    """
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]"
+    return host
+
+
 def display_splash_screen(args: argparse.Namespace) -> None:
     """
     Display a colorful splash screen showing LightRAG server configuration
@@ -1014,7 +1037,7 @@ def display_splash_screen(args: argparse.Namespace) -> None:
     # Server Access Information
     protocol = "https" if args.ssl else "http"
     api_docs_enabled = bool(getattr(args, "enable_api_docs", True))
-    if args.host == "0.0.0.0":
+    if args.host in ("0.0.0.0", "::"):
         ASCIIColors.magenta("\n🌐 Server Access Information:")
         ASCIIColors.white("    ├─ WebUI (local): ", end="")
         ASCIIColors.yellow(f"{protocol}://localhost:{args.port}")
@@ -1029,16 +1052,19 @@ def display_splash_screen(args: argparse.Namespace) -> None:
             ASCIIColors.white("    └─ API Documentation: ", end="")
             ASCIIColors.yellow("disabled (ENABLE_API_DOCS=false)")
 
+        # asyncio opens an IPv6 listener with IPV6_V6ONLY set, so a "::" bind
+        # refuses 127.0.0.1: name only the loopback address it accepts.
+        loopback_hint = "[::1]" if args.host == "::" else "127.0.0.1"
         ASCIIColors.magenta("\n📝 Note:")
-        ASCIIColors.cyan("""    Since the server is running on 0.0.0.0:
-    - Use 'localhost' or '127.0.0.1' for local access
+        ASCIIColors.cyan(f"""    Since the server is running on {args.host}:
+    - Use 'localhost' or '{loopback_hint}' for local access
     - Use your machine's IP address for remote access
     - To find your IP address:
       • Windows: Run 'ipconfig' in terminal
       • Linux/Mac: Run 'ifconfig' or 'ip addr' in terminal
     """)
     else:
-        base_url = f"{protocol}://{args.host}:{args.port}"
+        base_url = f"{protocol}://{format_host_for_url(args.host)}:{args.port}"
         ASCIIColors.magenta("\n🌐 Server Access Information:")
         ASCIIColors.white("    ├─ WebUI (local): ", end="")
         ASCIIColors.yellow(f"{base_url}")

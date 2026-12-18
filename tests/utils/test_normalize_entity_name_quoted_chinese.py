@@ -23,6 +23,11 @@ Justified Arabic text and many PDFs stretch words with the tatweel ``ـ``
 ``الكتاب`` were two names for one entity. A last rule now removes a tatweel
 joined to an Arabic letter.
 
+A letter can also be written as a base letter and a combining mark, which
+looks the same as the precomposed letter: ``São Paulo`` and ``São Paulo``, or
+``آ`` as ``ا`` and U+0653, were two names. A last rule now writes the name in
+Unicode NFC.
+
 A change to what a name normalizes to may only merge names that used to
 differ, never split names that used to be equal (see "Entity name normalization
 changes" in docs/design/PurgeRecoveryContract.md).
@@ -98,6 +103,11 @@ pytestmark = pytest.mark.offline
         # Presentation forms, as PDF text extraction gives them.
         ("ﺍﻟﻜﺘـﺎﺏ", "ﺍﻟﻜﺘﺎﺏ"),
         ('"الكتـاب"', "الكتاب"),
+        # A letter and a combining mark become the precomposed letter.
+        ("Sa\u0303o Paulo", "São Paulo"),
+        ("\u0627\u0653زاد کشمیر", "آزاد کشمیر"),
+        ("\u1109\u1165\u110b\u116e\u11af", "서울"),
+        ('"Vie\u0323\u0302t Nam"', "Việt Nam"),
         # One standing alone, or between spaces, stays: nothing joins it.
         ("ـ", "ـ"),
         ("ابن ـ سينا", "ابن ـ سينا"),
@@ -207,6 +217,10 @@ _HANGUL_PIECES = ["A", "가", "苹", " ", "ㆍ", *"\"'“”"]
 # Arabic letters and a harakah next to the tatweel, a space, digits and quotes.
 _ARABIC_PIECES = ["A", "ب", "\u0640", "\u064e", " ", "1", '"', "“"]
 
+# Precomposed letters next to the base letter and combining mark they
+# decompose to, Latin and Arabic, with a space and a quote.
+_COMBINING_PIECES = ["A", "e", "\u0301", "é", "\u0627", "\u0653", "\u0622", " ", '"']
+
 # The guillemets next to text, a digit and a dot (the numeric filters), a space
 # (the strip of the exposed edges) and the quotes of the first pass.
 _GUILLEMET_PIECES = ["A", "1", ".", " ", '"', "“", "《", "«", "»"]
@@ -220,17 +234,27 @@ def _generated_names(pieces):
 
 @pytest.mark.parametrize(
     "pieces",
-    [_PIECES, _WHITESPACE_PIECES, _HANGUL_PIECES, _ARABIC_PIECES, _GUILLEMET_PIECES],
-    ids=["quotes", "whitespace", "hangul", "arabic", "guillemets"],
+    [
+        _PIECES,
+        _WHITESPACE_PIECES,
+        _HANGUL_PIECES,
+        _ARABIC_PIECES,
+        _GUILLEMET_PIECES,
+        _COMBINING_PIECES,
+    ],
+    ids=["quotes", "whitespace", "hangul", "arabic", "guillemets", "combining"],
 )
 def test_the_second_pass_only_merges_names(pieces):
     new_name_by_old_name: dict[str, str] = {}
+    split: list[str] = []
     for raw in _generated_names(pieces):
         old_name = _name_before_the_second_pass(raw)
         new_name = normalize_entity_name(raw)
 
         # Two spellings that shared a name must still share one.
-        assert new_name_by_old_name.setdefault(old_name, new_name) == new_name, raw
+        if new_name_by_old_name.setdefault(old_name, new_name) != new_name:
+            split.append(raw)
 
+    assert split == []
     # ...and the pass did merge some: the check above is not vacuous.
     assert len(set(new_name_by_old_name.values())) < len(new_name_by_old_name)

@@ -352,6 +352,26 @@ def test_discovery_once_and_failed_provider_rolls_back(monkeypatch, caplog):
         registry.resolve_chunker("partial")
 
 
+def test_failed_entry_point_enumeration_can_be_retried(monkeypatch):
+    calls = []
+
+    def good():
+        registry.register_chunker(spec())
+
+    def discover(**kwargs):
+        calls.append("enumerated")
+        if len(calls) == 1:
+            raise RuntimeError("broken distribution metadata")
+        return [ep("good", good)]
+
+    install_impl(monkeypatch, lambda *args: [])
+    monkeypatch.setattr(plugins, "entry_points", discover)
+    with pytest.raises(RuntimeError, match="broken distribution metadata"):
+        plugins.load_third_party_chunkers()
+    assert plugins.load_third_party_chunkers() == ["good"]
+    assert registry.resolve_chunker("acme") is not None
+
+
 def test_repeated_startup_reuses_discovery_but_retains_failure_diagnostics(
     monkeypatch, caplog
 ):

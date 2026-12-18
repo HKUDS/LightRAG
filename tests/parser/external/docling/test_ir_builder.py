@@ -1007,6 +1007,65 @@ def test_docling_adapter_furniture_skipped_by_content_layer(tmp_path: Path) -> N
             )
 
 
+@pytest.mark.parametrize("hidden_parent", ["heading", "group"])
+def test_docling_adapter_reads_body_children_of_hidden_parent(
+    tmp_path: Path, hidden_parent: str
+) -> None:
+    """Docling's Word backend puts a hidden heading in the ``invisible`` layer
+    and nests the visible paragraphs after it under it, as docling-serve
+    returns for a DOCX whose Heading 2 is formatted hidden. The hidden parent
+    (a heading, or a group on the same branch) stays out; its body children
+    are read where docling's own export puts them, and a hidden child stays
+    out by its own layer."""
+    texts = [
+        _text_item(
+            label="section_header", text="Chapter", level=1, self_ref="#/texts/0"
+        ),
+        _text_item(label="text", text="Intro.", self_ref="#/texts/1"),
+        _text_item(label="text", text="Visible after it.", self_ref="#/texts/2"),
+        _text_item(
+            label="text",
+            text="Hidden note.",
+            self_ref="#/texts/3",
+            content_layer="invisible",
+        ),
+    ]
+    hidden_children = [{"$ref": "#/texts/2"}, {"$ref": "#/texts/3"}]
+    groups: list[dict] = []
+    if hidden_parent == "heading":
+        texts.append(
+            _text_item(
+                label="section_header",
+                text="Hidden heading",
+                level=2,
+                self_ref="#/texts/4",
+                content_layer="invisible",
+            )
+        )
+        texts[4]["children"] = hidden_children
+        parent_ref = "#/texts/4"
+    else:
+        groups.append(
+            {
+                "self_ref": "#/groups/0",
+                "label": "section",
+                "content_layer": "invisible",
+                "children": hidden_children,
+            }
+        )
+        parent_ref = "#/groups/0"
+    texts[0]["children"] = [{"$ref": "#/texts/1"}, {"$ref": parent_ref}]
+    raw_dir = _write_doc(
+        tmp_path, _doc(body_children=["#/texts/0"], texts=texts, groups=groups)
+    )
+
+    ir = DoclingIRBuilder().normalize_from_workdir(raw_dir, document_name="demo.docx")
+
+    assert [(b.heading, b.content_template) for b in ir.blocks] == [
+        ("Chapter", "## Chapter\nIntro.\nVisible after it.")
+    ]
+
+
 # ---------------------------------------------------------------------------
 # 9. Picture inner children dropped from reading flow
 # ---------------------------------------------------------------------------

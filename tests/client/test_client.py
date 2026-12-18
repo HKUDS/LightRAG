@@ -516,12 +516,16 @@ async def test_client_maps_http_and_timeout_errors_and_respects_external_session
     async def handle_bad_json(_request: web.Request) -> web.Response:
         return web.Response(text="not-json", status=200, content_type="text/plain")
 
+    async def handle_empty(_request: web.Request) -> web.Response:
+        return web.Response(status=200)
+
     async def handle_bad_gateway(_request: web.Request) -> web.Response:
         return web.Response(status=502, body=b"upstream: caf\xe9")
 
     app = web.Application()
     app.router.add_get("/health", handle_401)
     app.router.add_post("/query", handle_422)
+    app.router.add_post("/query/data", handle_empty)
     app.router.add_get("/documents/status_counts", handle_bad_json)
     app.router.add_get("/documents/pipeline_status", handle_bad_gateway)
 
@@ -539,6 +543,11 @@ async def test_client_maps_http_and_timeout_errors_and_respects_external_session
 
             with pytest.raises(LightRAGAPIError, match="body.query: Field required"):
                 await client.query("hello")
+
+            with pytest.raises(LightRAGAPIError, match="expected JSON.*empty") as empty:
+                await client.retrieve("hello")
+            assert empty.value.status == 200
+            assert empty.value.path == "/query/data"
 
             with pytest.raises(LightRAGAPIError) as gateway:
                 await client.get_pipeline_status()

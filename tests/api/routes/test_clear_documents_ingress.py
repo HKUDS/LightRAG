@@ -9,6 +9,7 @@ the document/auto channels are emptied.
 
 import importlib
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -145,6 +146,11 @@ async def test_clear_documents_clears_ingress_and_refuses_replay(tmp_path):
     )
     assert pipeline_status.get("busy") is False
     assert pipeline_status.get("destructive_busy") is False
+    # job_start is timezone-aware like every other job's: a naive local
+    # time is read by clients as their own local time.
+    assert datetime.fromisoformat(pipeline_status["job_start"]).utcoffset() == (
+        timedelta(0)
+    )
 
 
 async def test_clear_documents_survives_ingress_clear_failure(tmp_path):
