@@ -274,6 +274,12 @@ def test_headings_split_blocks_and_track_parents(indent):
             [("Main", [])],
             id="html-block-in-item",
         ),
+        # A list inside a quote ends with the quote: it is no top-level list.
+        pytest.param(
+            "> - <pre>\n>   x\n>   </pre>\n  ## Next\nbody\n",
+            [("Main", []), ("Next", ["Main"])],
+            id="quoted-list-html-block",
+        ),
         # A column-0 heading closes the list without a blank line.
         pytest.param(
             "- item\n## Sub\n  ### Deep\nbody\n",

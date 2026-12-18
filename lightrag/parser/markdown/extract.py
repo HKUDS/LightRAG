@@ -1212,14 +1212,17 @@ def _html_block_lines(
     found, firsts = block_parse.lines_in(
         _is_literal_html_block, range(start, len(lines))
     )
+    # The extractor's list state is about top-level lists only (a quoted
+    # line is never a heading), so a block counts as in a list only when its
+    # outermost container is a list item, not a blockquote.
     in_item: set[int] = set()
-    depth = 0
+    containers: list[str] = []
     for token in block_parse.tokens():
-        if token.type == "list_item_open":
-            depth += 1
-        elif token.type == "list_item_close":
-            depth -= 1
-        elif depth and token.type == "html_block":
+        if token.type in ("list_item_open", "blockquote_open"):
+            containers.append(token.type)
+        elif token.type in ("list_item_close", "blockquote_close"):
+            containers.pop()
+        elif token.type == "html_block" and containers[:1] == ["list_item_open"]:
             in_item.add(id(token))
     return found, {index: id(token) in in_item for index, token in firsts.items()}
 
