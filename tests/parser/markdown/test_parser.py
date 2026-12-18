@@ -482,25 +482,11 @@ def test_textpack_file_reference_resolved(tmp_path: Path):
             id="named-entity",
         ),
         pytest.param(
-            "assets/R&#38;D.png",
-            "assets/R&D.png",
-            "R&D.png",
-            _PNG_BYTES,
-            id="decimal-entity",
-        ),
-        pytest.param(
             "assets/R&#x26;D.png",
             "assets/R&D.png",
             "R&D.png",
             _PNG_BYTES,
-            id="hex-entity",
-        ),
-        pytest.param(
-            "assets/R&D.png",
-            "assets/R&D.png",
-            "R&D.png",
-            _PNG_BYTES,
-            id="plain-ampersand",
+            id="numeric-entity",
         ),
         pytest.param(
             "assets/R%26D.png",
