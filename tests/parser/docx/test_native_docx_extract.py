@@ -36,6 +36,7 @@ from lightrag.parser.docx.table_extractor import (
     TableExtractor,
     extract_paragraph_content_table,
 )
+from tests.parser.docx._alternate_content import wrap_alternate
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 PARAGRAPH_NS = {
@@ -932,7 +933,7 @@ def _wrap(element, wrapper: str) -> None:
 
 
 @pytest.mark.offline
-@pytest.mark.parametrize("wrapper", ["sdt", "customXml"])
+@pytest.mark.parametrize("wrapper", ["sdt", "customXml", "alternate"])
 @pytest.mark.parametrize("merged_col", [0, 1])
 def test_wrapped_continuation_cell_keeps_vertical_merge(
     wrapper: str, merged_col: int
@@ -940,7 +941,12 @@ def test_wrapped_continuation_cell_keeps_vertical_merge(
     document = Document()
     table = _filled_table(document, 3, 2)
     table.cell(0, merged_col).merge(table.cell(2, merged_col)).text = "Total"
-    _wrap(table.rows[1]._tr.tc_lst[merged_col], wrapper)
+    row = table.rows[1]._tr
+    if wrapper == "alternate":
+        wrap_alternate(row.tc_lst[merged_col])
+        wrap_alternate(row)
+    else:
+        _wrap(row.tc_lst[merged_col], wrapper)
 
     rows = _saved_table_metadata(document)["rows"]
 
@@ -981,7 +987,9 @@ def _wrap_in_placeholder(element) -> None:
 def test_hidden_cells_keep_their_columns_without_text() -> None:
     document = Document()
     table = _filled_table(document, 2, 3)
-    _wrap_in_placeholder(table.rows[0]._tr.tc_lst[1])
+    hidden = table.rows[0]._tr.tc_lst[1]
+    _wrap_in_placeholder(hidden)
+    wrap_alternate(hidden)
     table.rows[1]._tr.tc_lst[1].get_or_add_tcPr().append(OxmlElement("w:cellDel"))
     # A deletion in the old properties is not a deletion of the current cell.
     change = OxmlElement("w:tcPrChange")

@@ -22,6 +22,7 @@ from pptx.opc.constants import RELATIONSHIP_TYPE as RT
 from pptx.util import Inches
 
 from lightrag.parser.legacy.extractors import LegacyExtractionError, extract_text
+from tests.parser.docx._alternate_content import add_alternate_blocks, wrap_alternate
 
 
 _NS_URI = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -632,15 +633,21 @@ def test_extract_text_docx_keeps_horizontally_merged_cell_text_once():
 
 
 @pytest.mark.offline
-def test_extract_text_docx_repeats_vertically_merged_cell_text_per_row():
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_extract_text_docx_repeats_vertically_merged_cell_text_per_row(wrapped):
     document = Document()
-    table = document.add_table(rows=2, cols=2)
-    table.cell(0, 0).merge(table.cell(1, 0)).text = "Region"
+    table = document.add_table(rows=3, cols=2)
+    table.cell(0, 0).merge(table.cell(2, 0)).text = "Region"
     table.cell(0, 1).text = "North"
     table.cell(1, 1).text = "South"
+    table.cell(2, 1).text = "East"
+    if wrapped:
+        row = table.rows[1]._tr
+        wrap_alternate(row.tc_lst[0])
+        wrap_alternate(row)
 
     assert extract_text(_docx_bytes(document), "docx") == (
-        "Region\tNorth\nRegion\tSouth"
+        "Region\tNorth\nRegion\tSouth\nRegion\tEast"
     )
 
 
@@ -876,8 +883,10 @@ def test_extract_text_docx_keeps_document_order_and_reads_one_alternate_branch()
         for content in paragraphs:
             _append_xml(document, f"<w:p {_W_DECL}>{content}</w:p>")
 
+        add_alternate_blocks(document)
+
     assert extract_text(_built_docx_bytes(build), "docx") == (
-        "before漢after\n5\nonly fallback"
+        "before漢after\n5\nonly fallback\nService every 500 hours\n\n35 kg\n\nFallback only"
     )
 
 
@@ -1001,6 +1010,8 @@ def test_extract_text_docx_hidden_cells_keep_their_grid_columns():
 
     def build(document):
         _append_xml(document, table)
+        placeholder_cell = document.tables[0]._tbl.find(".//" + qn("w:sdtContent"))[0]
+        wrap_alternate(fallback=placeholder_cell)
 
     # Both hidden cells span Qty and Price. The notes keep their column.
     assert extract_text(_built_docx_bytes(build), "docx") == (

@@ -86,11 +86,12 @@ def _is_skipped_docx_control(sdt) -> bool:
 def _iter_docx_children(container, tags=_DOCX_BLOCK_TAGS):
     """Yield the children of ``container`` whose tag is in ``tags``, in order.
 
-    Unlike a loop over the container's own children, this includes the ones
-    inside content controls and custom XML markup, except the controls
-    :func:`_is_skipped_docx_control` names.
+    Read through custom XML, visible content controls and the selected
+    branch of each ``mc:AlternateContent``.
     """
-    for child in container:
+    from lightrag.parser.docx.ooxml import iter_selected_children
+
+    for child in iter_selected_children(container):
         if child.tag in tags:
             yield child
         elif child.tag in _DOCX_BLOCK_WRAPPERS and not (
@@ -106,9 +107,9 @@ def _iter_docx_row_cells(container, hidden: bool = False):
     cell or one inside a control that :func:`_is_skipped_docx_control` names
     keeps its grid columns with ``hidden`` set so only its text is left out.
     """
-    from lightrag.parser.docx.ooxml import is_deleted_table_cell
+    from lightrag.parser.docx.ooxml import is_deleted_table_cell, iter_selected_children
 
-    for child in container:
+    for child in iter_selected_children(container):
         if child.tag == _W + "tc":
             yield child, hidden or is_deleted_table_cell(child)
         elif child.tag in _DOCX_BLOCK_WRAPPERS:
