@@ -237,6 +237,27 @@ def test_chat_budget_ignores_unforwarded_top_level_system_on_rag(monkeypatch):
     assert len(aquery_calls) == 2
 
 
+def test_metadata_non_stream_system_is_counted_at_the_route(client):
+    """A non-stream Open WebUI metadata task is direct, so its system counts.
+
+    The branch matrix pins the validator decision; this route test also proves
+    the over-budget request becomes a 413 before the tokenizer or either LLM
+    sink is reached (the ``client`` fixture makes all three raise).
+    """
+    prefix = "\n<chat_history>\nUSER: "
+    query = prefix + "B" * (32_000 - len(prefix))
+    response = client.post(
+        "/api/chat",
+        json=_chat(
+            stream=False,
+            system="S" * MAX_MESSAGE_CHARS,
+            messages=[{"role": "user", "content": "B" * 32_000} for _ in range(3)]
+            + [{"role": "user", "content": query}],
+        ),
+    )
+    assert response.status_code == 413
+
+
 @pytest.mark.parametrize(
     ("query", "stream", "system_forwarded"),
     [
