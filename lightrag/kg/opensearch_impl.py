@@ -1275,10 +1275,16 @@ class OpenSearchKVStorage(BaseKVStorage):
     async def _create_index_if_not_exists(self):
         try:
             if not await self.client.indices.exists(index=self._index_name):
-                # Use dynamic mapping so any namespace schema works
+                # Use dynamic mapping so any namespace schema works, but
+                # without date detection: with it, an entity named
+                # "2024-01-15" in the first row to set `entity_names`
+                # (full_entities, chunk_kg_refs) typed the field as a date, so
+                # that row, or every later row with an ordinary name, failed
+                # with a permanent 400. No KV reader queries a field as a date.
                 body = {
                     "mappings": {
                         "dynamic": True,
+                        "date_detection": False,
                         "_meta": _workspace_index_meta(
                             self.workspace, self.final_namespace
                         ),
