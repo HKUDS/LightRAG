@@ -378,9 +378,10 @@ def test_public_chunking_adds_part_suffixes_to_all_table_split_fragments(tmp_pat
             (),
             id="unknown-format",
         ),
-        # Two inner rows make the regex split stop at the first inner
-        # ``</tr>``; before the nested-table guard the chunker serialized the
-        # truncated table (one 119-token piece) and dropped "after"/"tail".
+        # The table tag match ends the body at the inner ``</table>``, and
+        # its two inner rows still split into two rows; before the
+        # nested-table guard the chunker serialized that truncated table
+        # (one 119-token piece) and dropped "after"/"tail".
         pytest.param(
             '<table id="tb-nested" format="html">'
             "<tr><td>before<table><tr><td>inner one</td></tr>"

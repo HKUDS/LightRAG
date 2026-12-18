@@ -63,10 +63,12 @@ HTML_ROW_PARTS_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 
-# A nested table makes the non-greedy row pattern pair the outer ``<tr>``
-# with the inner ``</tr>``.  ``split_html_rows`` detects it and returns
-# ``None`` so the paragraph-semantic chunker character-splits the whole
-# table instead of emitting a truncated row.
+# A nested table breaks both non-greedy patterns: ``TABLE_TAG_RE`` ends the
+# outer body at the inner ``</table>`` (losing every row after it), and the
+# row pattern pairs an outer ``<tr>`` with an inner ``</tr>``.  A body cut by
+# ``TABLE_TAG_RE`` still holds the inner ``<table`` start tag, so
+# ``split_html_rows`` returns ``None`` on it and its callers fall back to
+# the whole original text instead of serializing truncated rows.
 _HTML_NESTED_TABLE_RE = re.compile(r"<table\b", re.IGNORECASE)
 
 # Where a tag may start in what follows the last complete row: a ``<tr>``
@@ -225,8 +227,7 @@ def split_html_rows(body: str) -> list[tuple[str, str]] | None:
     ``wrapper_name`` is ``"thead"`` / ``"tbody"`` / ``"tfoot"`` (lower-
     cased) for rows that sit inside the corresponding wrapper, or ``""``
     for rows outside any of those wrappers.  ``None`` signals "no row
-    found" so the paragraph-semantic chunker falls through to character
-    splitting.
+    found" so the caller falls through to character splitting.
 
     A row normally ends at its ``</tr>``.  Rows after the last ``</tr>`` of
     the body (a table whose final end tag is omitted, or whose markup was
@@ -245,11 +246,13 @@ def split_html_rows(body: str) -> list[tuple[str, str]] | None:
     ``<thead class="…">``) are also dropped on re-emission; chunked
     output uses bare wrapper tags.
 
-    A body containing a nested ``<table>`` returns ``None``.  The regex row
-    extractor cannot pair the outer ``<tr>`` across the inner ``</tr>``;
-    returning a truncated row would silently drop the live cell text after
-    the inner table.  Callers treat ``None`` as "no safe row boundary"; the
-    paragraph-semantic chunker character-splits the original table text.
+    A body containing a nested ``<table>`` returns ``None``: rows cut at an
+    inner ``</tr>`` or ``</table>`` would silently drop the text after the
+    inner table.  Callers treat ``None`` as "no safe row boundary" and work
+    on the original table text instead (the paragraph-semantic chunker
+    character-splits it).  The check must run on whatever body
+    ``TABLE_TAG_RE`` returned, which for a nested table is already cut at
+    the inner ``</table>``.
     """
     body = body or ""
     if _HTML_NESTED_TABLE_RE.search(body):

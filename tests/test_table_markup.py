@@ -271,13 +271,9 @@ _CLOSED = "<tr><td>A</td></tr>"
         pytest.param(
             # A nested table would make the non-greedy row match stop at the
             # inner ``</tr>``, dropping the text after it. Return None so the
-            # paragraph-semantic chunker character-splits the whole table.
-            "<tr><td>before<table><tr><td>inner</td></tr></table>after</td>"
-            "<td>tail</td></tr>",
-            None,
-            id="nested-table-falls-back",
-        ),
-        pytest.param(
+            # caller falls back to the whole table. Upper case: the tag check
+            # must ignore case (the lower-case path is pinned by the chunker's
+            # ``nested-table`` case).
             "<tr><td>before<TABLE><tr><td>inner</td></tr></TABLE>after</td>"
             "<td>tail</td></tr>",
             None,
