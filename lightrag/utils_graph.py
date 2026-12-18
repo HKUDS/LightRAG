@@ -4265,7 +4265,6 @@ async def get_document_graph(
     exclusive_entities: list[str] = []
     shared_entities: list[str] = []
     missing_entities: list[str] = []
-    present_names: set[str] = set()
     for start in range(0, len(entity_names), DOCUMENT_GRAPH_BATCH_SIZE):
         batch = entity_names[start : start + DOCUMENT_GRAPH_BATCH_SIZE]
         nodes_data, rows = await asyncio.gather(
@@ -4276,10 +4275,12 @@ async def get_document_graph(
         )
         for name, row in zip(batch, rows):
             node = nodes_data.get(name)
-            if not node:
+            # An empty record is a stored node (a bare endpoint some backends
+            # create); deletion skips it and keeps it, like one without
+            # entity_id.
+            if node is None:
                 missing_entities.append(name)
                 continue
-            present_names.add(name)
             if classify:
                 # Deletion skips a node without entity_id: it is kept.
                 if node.get("entity_id") and _document_object_is_exclusive(
@@ -4323,14 +4324,10 @@ async def get_document_graph(
     exclusive_relations: list[list[str]] = []
     shared_relations: list[list[str]] = []
     missing_relations: list[list[str]] = []
-    candidate_pairs: list[tuple[str, str]] = []
-    for pair in relation_pairs:
-        if pair[0] in present_names and pair[1] in present_names:
-            candidate_pairs.append(pair)
-        else:
-            missing_relations.append(list(pair))
-    for start in range(0, len(candidate_pairs), DOCUMENT_GRAPH_BATCH_SIZE):
-        batch_pairs = candidate_pairs[start : start + DOCUMENT_GRAPH_BATCH_SIZE]
+    # Every anchored pair is read, as deletion reads it: a legacy edge can
+    # outlive an endpoint node on some backends.
+    for start in range(0, len(relation_pairs), DOCUMENT_GRAPH_BATCH_SIZE):
+        batch_pairs = relation_pairs[start : start + DOCUMENT_GRAPH_BATCH_SIZE]
         edges_data, rows = await asyncio.gather(
             chunk_entity_relation_graph.get_edges_batch(
                 [{"src": src, "tgt": tgt} for src, tgt in batch_pairs]
@@ -4343,7 +4340,7 @@ async def get_document_graph(
         )
         for pair, row in zip(batch_pairs, rows):
             edge = edges_data.get(pair)
-            if not edge:
+            if edge is None:
                 missing_relations.append(list(pair))
                 continue
             if not classify:

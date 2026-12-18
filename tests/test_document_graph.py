@@ -73,6 +73,8 @@ def _rag(*, status_row=None, entity_row=None, relation_row=None):
             "entity_id": "Gamma",
             "source_id": f"c2{GRAPH_FIELD_SEP}manual_creation",
         },
+        # a bare endpoint record: stored, and kept by deletion -> shared
+        "Bare": {},
         # an empty tracking row falls back to source_id, as deletion does
         # -> exclusive
         "Delta": {"entity_id": "Delta", "source_id": "c1"},
@@ -82,6 +84,8 @@ def _rag(*, status_row=None, entity_row=None, relation_row=None):
         # a legacy self-loop kept in the anchors by migration
         ("Alpha", "Alpha"): {"source_id": "c1"},
         ("Beta", "Gamma"): {"source_id": f"c2{GRAPH_FIELD_SEP}c7"},
+        # dangling: its Gone endpoint has no node, deletion still removes it
+        ("Beta", "Gone"): {"source_id": "c1"},
         # hand-made, no source, not in the anchors: goes with Alpha
         ("Zeta", "Alpha"): {"description": "curated"},
     }
@@ -104,8 +108,8 @@ def _rag(*, status_row=None, entity_row=None, relation_row=None):
             if entity_row is not None
             else {
                 "doc-1": {
-                    "entity_names": ["Alpha", "Beta", "Delta", "Gamma", "Gone"],
-                    "count": 5,
+                    "entity_names": ["Alpha", "Bare", "Beta", "Delta", "Gamma", "Gone"],
+                    "count": 6,
                 }
             }
         ),
@@ -118,7 +122,7 @@ def _rag(*, status_row=None, entity_row=None, relation_row=None):
                     "relation_pairs": [
                         ["Beta", "Alpha"],
                         ["Beta", "Gamma"],
-                        ["Alpha", "Gone"],
+                        ["Beta", "Gone"],
                         ["Alpha", "Delta"],
                         ["Alpha", "Alpha"],
                     ],
@@ -144,11 +148,15 @@ async def test_document_graph_classifies_exclusive_shared_and_missing(monkeypatc
     assert graph.status == "processed"
     assert graph.anchors_found is True
     assert graph.exclusive_entities == ["Alpha", "Delta"]
-    assert graph.shared_entities == ["Beta", "Gamma"]
+    assert graph.shared_entities == ["Bare", "Beta", "Gamma"]
     assert graph.missing_entities == ["Gone"]
-    assert graph.exclusive_relations == [["Alpha", "Alpha"], ["Beta", "Alpha"]]
+    assert graph.exclusive_relations == [
+        ["Alpha", "Alpha"],
+        ["Beta", "Alpha"],
+        ["Beta", "Gone"],
+    ]
     assert graph.shared_relations == [["Beta", "Gamma"]]
-    assert graph.missing_relations == [["Alpha", "Delta"], ["Alpha", "Gone"]]
+    assert graph.missing_relations == [["Alpha", "Delta"]]
     assert graph.removed_with_endpoint_relations == [["Alpha", "Zeta"]]
     assert len(rag.chunk_entity_relation_graph.reads) > 2
     assert "nodes" not in graph.model_dump()
@@ -157,17 +165,17 @@ async def test_document_graph_classifies_exclusive_shared_and_missing(monkeypatc
     rag.chunk_entity_relation_graph.edges[("Delta", "Other")] = {"source_id": "c7"}
     rescued = await LightRAG.aget_document_graph(rag, "doc-1")
     assert rescued.exclusive_entities == ["Alpha"]
-    assert rescued.shared_entities == ["Beta", "Delta", "Gamma"]
+    assert rescued.shared_entities == ["Bare", "Beta", "Delta", "Gamma"]
 
 
 @pytest.mark.parametrize(
     ("limit", "relation_count", "graph_read"),
     [
-        # Five entities (Gone included) and five relations: one over the
+        # Six entities (Gone included) and five relations: one over the
         # bound, refused before any graph read.
-        pytest.param(9, 5, False, id="anchors"),
+        pytest.param(10, 5, False, id="anchors"),
         # The anchors fit; the hand-made Alpha-Zeta edge then tips it over.
-        pytest.param(10, 6, True, id="removed_with_endpoint"),
+        pytest.param(11, 6, True, id="removed_with_endpoint"),
     ],
 )
 async def test_document_graph_over_the_bound_is_refused(
@@ -180,7 +188,7 @@ async def test_document_graph_over_the_bound_is_refused(
         await LightRAG.aget_document_graph(rag, "doc-1")
 
     assert (exc_info.value.entity_count, exc_info.value.relation_count) == (
-        5,
+        6,
         relation_count,
     )
     assert exc_info.value.limit == limit
