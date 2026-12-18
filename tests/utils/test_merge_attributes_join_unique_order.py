@@ -115,3 +115,91 @@ def test_join_unique_order_lets_ignore_new_keep_the_oldest_chunks():
     )
 
     assert kept == FIRST_HALF
+
+
+# A manual relation carries ``source_id=""``; merging it with a real chunk used
+# to leave an empty segment, which the positional limits then treated as the
+# oldest entry (under KEEP, the empty segment displaced the real chunk).
+EMPTY_SEGMENT_FIELDS = [
+    pytest.param("source_id", "join_unique", id="source_id-join_unique"),
+    pytest.param("file_path", "join_unique", id="file_path-join_unique"),
+    pytest.param("description", "concatenate", id="description-concatenate"),
+]
+
+
+@pytest.mark.parametrize(("key", "strategy"), EMPTY_SEGMENT_FIELDS)
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        pytest.param(["", "chunk-b1"], "chunk-b1", id="leading-empty"),
+        pytest.param(["chunk-b1", ""], "chunk-b1", id="trailing-empty"),
+        # The key survives as "" (as join_unique_comma does) rather than vanishing.
+        pytest.param(["", ""], "", id="all-empty"),
+    ],
+)
+def test_merge_attributes_skips_empty_segments(key, strategy, values, expected):
+    merged = _merge_attributes(
+        [{key: value} for value in values], {key: strategy}, filter_none_only=True
+    )
+
+    assert merged[key] == expected
+
+
+@pytest.mark.parametrize("key", ["source_id", "file_path"])
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        pytest.param(
+            [f"chunk-a{GRAPH_FIELD_SEP}{GRAPH_FIELD_SEP}chunk-b"],
+            f"chunk-a{GRAPH_FIELD_SEP}chunk-b",
+            id="internal-empty",
+        ),
+        # The empty segment must not hide the duplicate on either side of it.
+        pytest.param(["chunk-a", "", "chunk-a"], "chunk-a", id="dedup-across-empty"),
+    ],
+)
+def test_join_unique_drops_internal_empty_segment(key, values, expected):
+    merged = _merge_attributes(
+        [{key: value} for value in values],
+        {key: "join_unique"},
+        filter_none_only=True,
+    )
+
+    assert merged[key] == expected
+
+
+def test_join_unique_empty_source_id_does_not_displace_real_chunk_under_limit():
+    merged = _merge_attributes(
+        [{"source_id": ""}, {"source_id": "chunk-b1"}],
+        {"source_id": "join_unique"},
+        filter_none_only=True,
+    )
+
+    kept = apply_source_ids_limit(merged["source_id"].split(GRAPH_FIELD_SEP), 1, "KEEP")
+
+    assert kept == ["chunk-b1"]
+
+
+@pytest.mark.parametrize(
+    ("strategy", "values", "expected"),
+    [
+        pytest.param("keep_first", [0, 5], 0, id="keep_first-int-zero"),
+        pytest.param("keep_first", [False, True], False, id="keep_first-false"),
+        pytest.param("max", [0.0, -1.0], 0.0, id="max-float-zero"),
+        # str(0) == "0" is a real segment, so concatenate keeps it.
+        pytest.param(
+            "concatenate", [0, "note"], f"0{GRAPH_FIELD_SEP}note", id="concatenate-zero"
+        ),
+    ],
+)
+def test_merge_attributes_keeps_falsy_scalars_under_filter_none_only(
+    strategy, values, expected
+):
+    merged = _merge_attributes(
+        [{"field": value} for value in values],
+        {"field": strategy},
+        filter_none_only=True,
+    )
+
+    assert merged["field"] == expected
+    assert type(merged["field"]) is type(expected)

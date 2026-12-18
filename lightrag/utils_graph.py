@@ -4013,8 +4013,8 @@ def _merge_attributes(
         strategy = merge_strategy.get(key, "keep_first")
 
         if strategy == "concatenate":
-            # Convert all values to strings and join with GRAPH_FIELD_SEP
-            merged_data[key] = GRAPH_FIELD_SEP.join(str(v) for v in values)
+            # Convert all values to strings and join non-empty parts with GRAPH_FIELD_SEP
+            merged_data[key] = GRAPH_FIELD_SEP.join(s for s in map(str, values) if s)
         elif strategy == "keep_first":
             merged_data[key] = values[0]
         elif strategy == "keep_last":
@@ -4032,7 +4032,9 @@ def _merge_attributes(
             # entries, and differently in every process.
             unique_items = []
             for value in values:
-                unique_items.extend(str(value).split(GRAPH_FIELD_SEP))
+                unique_items.extend(
+                    item for item in str(value).split(GRAPH_FIELD_SEP) if item
+                )
             merged_data[key] = GRAPH_FIELD_SEP.join(dict.fromkeys(unique_items))
         elif strategy == "join_unique_comma":
             # Handle fields separated by comma, join unique items with comma
