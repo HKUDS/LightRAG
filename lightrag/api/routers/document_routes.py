@@ -1487,8 +1487,8 @@ class SourceCheckResult(BaseModel):
     warning: Optional[str] = Field(
         default=None,
         description=(
-            "Why an archived source could not be trusted, e.g. archive copies "
-            "removed or renamed by hand. The state is then changed."
+            "Why an archived source could not be trusted, e.g. several files "
+            "that may be its archive. The state is then changed."
         ),
     )
     basis: Optional[Literal["recorded", "stored_file", "none"]] = Field(
@@ -1496,7 +1496,7 @@ class SourceCheckResult(BaseModel):
         description=(
             "Set for unchanged / changed: where the stored digest came from. "
             "recorded: doc_status.metadata.source_sha256; stored_file: hashed "
-            "now from the newest archived copy of a record that predates "
+            "now from the lone archived copy of a record that predates "
             "recording; "
             "none: nothing to compare, reported as changed."
         ),
@@ -2360,66 +2360,28 @@ def find_existing_file_by_file_path(input_dir: Path, file_path: str) -> Path | N
     return None
 
 
-# Archive copies of one source name, as ``get_unique_filename_in_parsed``
-# names them: the plain name, then ``<stem>_001`` .. ``_999``, then
-# ``<stem>_<unix seconds>``. Ranks sort them oldest first.
-_ARCHIVE_PLAIN, _ARCHIVE_NUMBERED, _ARCHIVE_TIMESTAMP = 0, 1, 2
-_ARCHIVE_NUMBERED_MAX = 999
-
-
-def _archive_index(parsed_dir: Path) -> dict[str, list[tuple[int, int, str]]]:
+def _archive_index(parsed_dir: Path) -> dict[str, list[str]]:
     """Group the ``__parsed__`` files of one source_check request (blocking).
 
-    Maps a source name to its archive copies as ``(rank, number, file name)``.
-    A name like ``report_001.pdf`` is listed both as its own plain copy and
-    as a numbered copy of ``report.pdf``: the name alone cannot tell which it
-    is (see :func:`_archived_file_readings`), so the caller asks doc_status.
+    Maps a source name to every file that may be an archive of it: the plain
+    name and the numbered / timestamp copies ``get_unique_filename_in_parsed``
+    makes when the name is taken. ``report_001.pdf`` is listed under both
+    ``report_001.pdf`` and ``report.pdf``: the name alone cannot tell which it
+    is (see :func:`_archived_file_readings`).
     """
-    groups: dict[str, list[tuple[int, int, str]]] = {}
+    groups: dict[str, list[str]] = {}
     try:
         entries = [entry.name for entry in os.scandir(parsed_dir)]
     except OSError:
         return groups
     for name in entries:
-        groups.setdefault(name, []).append((_ARCHIVE_PLAIN, 0, name))
+        groups.setdefault(name, []).append(name)
         entry = Path(name)
         match = ARCHIVED_FILE_SUFFIX_RE.search(entry.stem)
-        if match is None:
-            continue
-        digits = match.group(0)[1:]
-        rank = _ARCHIVE_NUMBERED if len(digits) == 3 else _ARCHIVE_TIMESTAMP
-        source = f"{entry.stem[: match.start()]}{entry.suffix}"
-        groups.setdefault(source, []).append((rank, int(digits), name))
+        if match is not None:
+            source = f"{entry.stem[: match.start()]}{entry.suffix}"
+            groups.setdefault(source, []).append(name)
     return groups
-
-
-def _latest_archive_copy(
-    source_file: str, copies: Sequence[tuple[int, int, str]]
-) -> tuple[str | None, str | None]:
-    """Pick the last-archived copy of ``source_file``: ``(file name, warning)``.
-
-    Deleting a document with ``delete_file=true`` removes every copy of its
-    name, so untouched copies form an unbroken sequence and the last one is
-    the newest archive. A broken sequence (copies without the plain name, a
-    missing number, a timestamp copy before ``_999`` is taken) means files were
-    removed or renamed by hand; the answer is then no file and a warning.
-    """
-    if not copies:
-        return None, None
-    ranked = sorted(copies)
-    numbers = [number for rank, number, _ in ranked if rank == _ARCHIVE_NUMBERED]
-    has_timestamp = any(rank == _ARCHIVE_TIMESTAMP for rank, _, _ in ranked)
-    if (
-        ranked[0][0] != _ARCHIVE_PLAIN
-        or numbers != list(range(1, len(numbers) + 1))
-        or (has_timestamp and len(numbers) != _ARCHIVE_NUMBERED_MAX)
-    ):
-        return None, (
-            f"archived copies of '{source_file}' in {PARSED_DIR_NAME} do not "
-            "form an unbroken sequence (files removed or renamed by hand?); "
-            "treated as changed"
-        )
-    return ranked[-1][2], None
 
 
 def _hash_archive_copy(path: Path) -> tuple[dict[str, Any] | None, str | None]:
@@ -2496,8 +2458,13 @@ async def find_existing_upload_name(
         if isinstance(resolution, SourceConflict):
             return ExistingUploadName(canonical_name, conflict=resolution)
         if isinstance(resolution, SourceUnique):
-            # The resolver may return a scheduling projection; read the row.
-            doc = await doc_status.get_by_id(resolution.doc_id) or resolution.doc
+            # The resolver may return a scheduling projection; read the row,
+            # failing loud where the backend can tell an error from absence.
+            if getattr(doc_status, "supports_strict_point_reads", False):
+                row = await doc_status.get_by_id_strict(resolution.doc_id)
+            else:
+                row = await doc_status.get_by_id(resolution.doc_id)
+            doc = row or resolution.doc
             return ExistingUploadName(canonical_name, doc_id=resolution.doc_id, doc=doc)
     elif canonical_name != UNKNOWN_FILE_SOURCE:
         for spelling in document_source_spellings(canonical_name):
@@ -7710,10 +7677,10 @@ def create_document_routes(
         the name with a same-name 409 at this moment: both routes decide
         through one helper. A processed document is compared through its
         recorded ``metadata.source_sha256``; a record that predates recording
-        is compared by hashing the newest archived copy of its source in
-        ``__parsed__`` (never written back). When no copy can be trusted the
-        answer is ``changed`` with ``basis: "none"`` and, for an irregular
-        archive, a ``warning``. The rules and their accepted residue are in
+        is compared by hashing the archive of its source in ``__parsed__`` when
+        that archive is the only file of its name (never written back). When
+        no archive can be trusted the answer is ``changed`` with
+        ``basis: "none"`` and, where a file was seen, a ``warning``. The rules and their accepted residue are in
         docs/LightRAG-API-Server.md, "Detecting Changed Source Files".
 
         Raises:
@@ -7725,7 +7692,7 @@ def create_document_routes(
         names = [sanitize_filename(entry.name, input_dir) for entry in request.files]
         try:
             input_index: dict[str, Path] | None = None
-            archive_index: dict[str, list[tuple[int, int, str]]] | None = None
+            archive_index: dict[str, list[str]] | None = None
 
             async def indexed_input_file(filename: str, canonical: str):
                 nonlocal input_index
@@ -7738,7 +7705,7 @@ def create_document_routes(
                 return input_index.get(canonical)
 
             async def archived_digest(
-                doc_id: str, source_file: str
+                source_file: str,
             ) -> tuple[dict[str, Any] | None, str | None]:
                 """Digest of a legacy record's archived source, or a warning.
 
@@ -7751,31 +7718,30 @@ def create_document_routes(
                     # no archive provably belongs to this record.
                     return None, None
                 if os.path.lexists(input_dir / source_file):
-                    # Archiving this record's source failed, so the newest
-                    # archive is an earlier document's.
+                    # Archiving this record's source failed, so an archive
+                    # under its name is an earlier document's.
                     return None, (
                         f"'{source_file}' is still in the input directory, so "
                         "its archived copy cannot be trusted; treated as changed"
                     )
                 if archive_index is None:
                     archive_index = await asyncio.to_thread(_archive_index, parsed_dir)
-                copies = []
-                for copy in archive_index.get(source_file, ()):
-                    if copy[0] != _ARCHIVE_PLAIN:
-                        # ``report_001.pdf`` may be another document's own
-                        # file rather than a copy of ``report.pdf``.
-                        owner = await resolve_source_key_spellings(
-                            rag.doc_status, normalize_file_path(copy[2])
-                        )
-                        if isinstance(owner, SourceConflict) or (
-                            isinstance(owner, SourceUnique) and owner.doc_id != doc_id
-                        ):
-                            continue
-                    copies.append(copy)
-                latest, warning = _latest_archive_copy(source_file, copies)
-                if latest is None:
-                    return None, warning
-                return await asyncio.to_thread(_hash_archive_copy, parsed_dir / latest)
+                copies = archive_index.get(source_file, [])
+                if not copies:
+                    return None, None
+                if copies != [source_file]:
+                    # Copies are also written without processing: a scan
+                    # archives a same-name file of a processed document, a
+                    # duplicate upload is archived, a deleted document's copy
+                    # stays. Only a lone copy is provably the processed one.
+                    return None, (
+                        f"{PARSED_DIR_NAME} holds {len(copies)} files that may be "
+                        f"archives of '{source_file}' ({', '.join(sorted(copies)[:5])}), "
+                        "so the processed one cannot be told; treated as changed"
+                    )
+                return await asyncio.to_thread(
+                    _hash_archive_copy, parsed_dir / source_file
+                )
 
             results: list[SourceCheckResult] = []
             for entry, name in zip(request.files, names):
@@ -7835,7 +7801,7 @@ def create_document_routes(
                     }
                 else:
                     stored, warning = await archived_digest(
-                        existing.doc_id, read_source_file_basename(metadata) or ""
+                        read_source_file_basename(metadata) or ""
                     )
                     basis = "stored_file" if stored else "none"
                     if warning:

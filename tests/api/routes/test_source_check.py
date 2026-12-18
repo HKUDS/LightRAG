@@ -58,7 +58,13 @@ class _DocStatus:
             sample_doc_ids=tuple(doc_id for doc_id, _ in matches),
         )
 
+    supports_strict_point_reads = True
+
     async def get_by_id(self, doc_id: str):
+        # Best effort, like OpenSearch: a read error looks like a miss.
+        return None
+
+    async def get_by_id_strict(self, doc_id: str):
         return self.rows.get(doc_id)
 
 
@@ -181,50 +187,34 @@ def _parsed(tmp_path, name: str, data: bytes = _LOCAL) -> None:
             id="source-conflict",
         ),
         pytest.param(
-            # The last copy of an unbroken sequence is the newest archive.
+            # A scan archived an edited same-name file of the processed
+            # document without reindexing it: the processed copy cannot be
+            # told from it, whichever is newer.
             _row("processed", source_file="report.pdf"),
             lambda d: (
-                _parsed(d, "report.pdf", b"oldest"),
-                _parsed(d, "report_001.pdf", b"older"),
-                _parsed(d, "report_002.pdf"),
+                _parsed(d, "report.pdf", b"processed"),
+                _parsed(d, "report_001.pdf"),
             ),
-            {"state": "unchanged", "basis": "stored_file", "warning": None},
-            id="legacy-latest-copy",
+            {"state": "changed", "basis": "none", "warning": "cannot be told"},
+            id="legacy-several-copies",
         ),
         pytest.param(
-            # report_001.pdf is another document's own file, not a copy.
-            [
-                _row("processed", source_file="report.pdf"),
-                _row("processed", file_path="report_001.pdf"),
-            ],
-            lambda d: (_parsed(d, "report.pdf"), _parsed(d, "report_001.pdf", b"x")),
-            {"state": "unchanged", "basis": "stored_file", "warning": None},
-            id="legacy-copy-owned-by-another-document",
+            # A leftover file of a document named report_001.pdf is one of
+            # the possible copies too: safe direction, a needless replace.
+            _row("processed", source_file="report.pdf"),
+            lambda d: (_parsed(d, "report.pdf"), _parsed(d, "report_1700000000.pdf")),
+            {"state": "changed", "basis": "none", "warning": "2 files"},
+            id="legacy-timestamp-copy",
         ),
         pytest.param(
             _row("processed", source_file="report.pdf"),
-            lambda d: (_parsed(d, "report.pdf", b"old"), _parsed(d, "report_002.pdf")),
-            {"state": "changed", "basis": "none", "warning": "unbroken sequence"},
-            id="legacy-copies-with-gap",
+            lambda d: _parsed(d, "report_002.pdf"),
+            {"state": "changed", "basis": "none", "warning": "cannot be told"},
+            id="legacy-only-a-numbered-copy",
         ),
         pytest.param(
-            _row("processed", source_file="report.pdf"),
-            lambda d: _parsed(d, "report_001.pdf"),
-            {"state": "changed", "basis": "none", "warning": "unbroken sequence"},
-            id="legacy-copies-without-plain",
-        ),
-        pytest.param(
-            _row("processed", source_file="report.pdf"),
-            lambda d: (
-                _parsed(d, "report.pdf", b"old"),
-                _parsed(d, "report_1700000000.pdf"),
-            ),
-            {"state": "changed", "basis": "none", "warning": "unbroken sequence"},
-            id="legacy-timestamp-copy-before-999",
-        ),
-        pytest.param(
-            # Archiving this record's source failed: the newest archive is an
-            # earlier document's, whatever its bytes.
+            # Archiving this record's source failed: an archive under its name is
+            # an earlier document's, whatever its bytes.
             _row("processed", source_file="report.pdf"),
             lambda d: (_parsed(d, "report.pdf"), (d / "report.pdf").write_bytes(b"x")),
             {"state": "changed", "basis": "none", "warning": "input directory"},
@@ -288,6 +278,20 @@ def test_source_check_storage_error_is_not_read_as_absent(tmp_path, monkeypatch)
 
     monkeypatch.setattr(_DocStatus, "resolve_doc_source_strict", failing)
     resp = _check(tmp_path, {}, [{"name": "report.pdf", "sha256": _LOCAL_SHA}])
+    assert resp.status_code == 500
+
+
+def test_source_check_row_read_error_is_not_read_as_changed(tmp_path, monkeypatch):
+    """After the name resolves, the row (with its recorded digest) is read with
+    the strict point read: an error must surface, not drop the digest and
+    send an unchanged file to be replaced."""
+
+    async def failing(self, doc_id):
+        raise RuntimeError("doc_status unavailable")
+
+    monkeypatch.setattr(_DocStatus, "get_by_id_strict", failing)
+    rows = {"doc-1": _row("processed", source_sha256=_LOCAL_SHA)}
+    resp = _check(tmp_path, rows, [{"name": "report.pdf", "sha256": _LOCAL_SHA}])
     assert resp.status_code == 500
 
 
