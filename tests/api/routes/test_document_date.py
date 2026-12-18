@@ -59,6 +59,22 @@ class _Rag:
         raise AssertionError(f"unexpected enqueue error: {error_files}")
 
 
+class _SpawnedTasks(set):
+    """The app's managed-task set, remembering every task ever added.
+
+    The routes drop a task from the set when it ends and only log its
+    failure, so the live set alone cannot show that one failed.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.spawned: list[asyncio.Future] = []
+
+    def add(self, task) -> None:
+        self.spawned.append(task)
+        super().add(task)
+
+
 @pytest.fixture
 def client(monkeypatch, tmp_path):
     async def _noop(*_args, **_kwargs):
@@ -75,7 +91,7 @@ def client(monkeypatch, tmp_path):
     )
     rag = _Rag()
     app = FastAPI()
-    app.state.background_tasks = set()
+    app.state.background_tasks = _SpawnedTasks()
     app.include_router(
         _dr.create_document_routes(
             rag, _dr.DocumentManager(str(tmp_path)), api_key="test-key"
@@ -91,15 +107,15 @@ def client(monkeypatch, tmp_path):
 
 
 def _drain(client) -> None:
-    """Run the routes' managed background tasks to completion.
+    """Run the routes' managed background tasks to completion and re-raise the
+    failure of any of them, finished ones included.
 
     The endpoints answer before their enqueue runs; the tasks live on the
     app's event loop, which the TestClient portal drives.
     """
 
     async def _wait():
-        while tasks := list(client.app.state.background_tasks):
-            await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*client.app.state.background_tasks.spawned)
 
     client.portal.call(_wait)
 
