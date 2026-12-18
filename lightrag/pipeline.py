@@ -161,6 +161,8 @@ from lightrag.utils_pipeline import (
     doc_status_metadata_has_attempt_fields,
     doc_status_reset_metadata,
     normalize_source_digest,
+    SOURCE_LOCATION_METADATA_KEY,
+    archived_source_location,
     read_source_file_basename,
     require_doc_status_record,
     resolve_source_key_spellings,
@@ -488,6 +490,18 @@ def _warn_content_budget_structurally_starved(
         frame_reserve,
         content_min,
     )
+
+
+def _without_source_location(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Drop ``source_location`` from a duplicate marker's metadata.
+
+    A marker is not a document with artifacts: its source is archived as a
+    post-parse duplicate (an orphan candidate for the artifact RFC), and the
+    archive move runs after the marker is written, so any location it carried
+    would be stale. Same as duplicate-attempt rows, which never get one.
+    """
+    metadata.pop(SOURCE_LOCATION_METADATA_KEY, None)
+    return metadata
 
 
 def _call_source_file_resolver(
@@ -1202,9 +1216,17 @@ class _PipelineMixin:
                 # can surface the per-document strategy without a full_docs lookup.
                 metadata["process_options"] = options_str
             source_file = _read_source_file(content_data)
+            source_digest = _source_digest_at(index)
             if source_file:
                 metadata["source_file"] = source_file
-            metadata.update(_source_digest_at(index))
+                if source_digest:
+                    # A digest marks a managed source (API upload or scan),
+                    # which sits in the workspace input directory under this
+                    # name until the parse stage archives it. Any other caller
+                    # may enqueue from an arbitrary directory, where a path
+                    # relative to it would name another file: no location.
+                    metadata[SOURCE_LOCATION_METADATA_KEY] = source_file
+            metadata.update(source_digest)
             if metadata:
                 base["metadata"] = metadata
             return base
@@ -4567,22 +4589,50 @@ class _PipelineMixin:
                             f"engine {effective_key!r} does not support "
                             f".{suffix_w or '<no suffix>'}: doc_id={doc_id_w}"
                         )
-                parsed_data_w = (
-                    await parser.parse(
-                        ParseContext(
-                            self,
-                            doc_id_w,
-                            file_path_w,
-                            content_data_w,
-                            pipeline_cancel_event=ctx.pipeline_cancel_event,
-                        )
-                    )
-                ).to_dict()
+                parse_ctx_w = ParseContext(
+                    self,
+                    doc_id_w,
+                    file_path_w,
+                    content_data_w,
+                    pipeline_cancel_event=ctx.pipeline_cancel_event,
+                )
+                parsed_data_w = (await parser.parse(parse_ctx_w)).to_dict()
 
                 # Mirror parse-stage LLM cache keys before the post-parse
                 # cancellation check. A cancellation flushes completed cache
                 # rows, and the FAILED status must retain their IDs so document
                 # deletion can purge them instead of leaving orphaned entries.
+                # Record where the parser's archive move put the source, before
+                # the cancellation check for the same reason: the file has
+                # already moved, so every later write of this row must say so.
+                # A location that cannot be expressed is dropped, not kept stale.
+                # Only a row that tracks a location (a managed source) gets one.
+                if (
+                    parse_ctx_w.archived_source
+                    and isinstance(status_doc_w.metadata, dict)
+                    and status_doc_w.metadata.get(SOURCE_LOCATION_METADATA_KEY)
+                ):
+                    location_w = archived_source_location(parse_ctx_w.archived_source)
+                    if location_w:
+                        status_doc_w.metadata[SOURCE_LOCATION_METADATA_KEY] = location_w
+                    else:
+                        status_doc_w.metadata.pop(SOURCE_LOCATION_METADATA_KEY, None)
+                elif (
+                    doc_format_w != FULL_DOCS_FORMAT_PENDING_PARSE
+                    and isinstance(status_doc_w.metadata, dict)
+                    and not str(
+                        status_doc_w.metadata.get(SOURCE_LOCATION_METADATA_KEY) or ""
+                    ).startswith(f"{PARSED_DIR_NAME}/")
+                ):
+                    # An earlier parse already persisted its result, so it
+                    # reached its archive move, yet the row still names the
+                    # enqueue location: the move was skipped, or that run
+                    # stopped before recording it. The reuse/passthrough parser
+                    # running now does not archive, so the two cannot be told
+                    # apart, and in the second case where the move put the file
+                    # (possibly a numbered name) is lost. Unknown, not stale.
+                    status_doc_w.metadata.pop(SOURCE_LOCATION_METADATA_KEY, None)
+
                 smartheading_ids_w = parsed_data_w.get("smartheading_llm_cache_ids")
                 if smartheading_ids_w:
                     if not isinstance(status_doc_w.metadata, dict):
@@ -6764,14 +6814,16 @@ class _PipelineMixin:
                         "track_id": status_doc.track_id,
                         "content_hash": content_hash,
                         "error_msg": message,
-                        "metadata": doc_status_transition_metadata(
-                            status_doc,
-                            extra={
-                                "is_duplicate": True,
-                                "duplicate_kind": "content_hash",
-                                "original_doc_id": original_doc_id,
-                                "original_track_id": original_track_id,
-                            },
+                        "metadata": _without_source_location(
+                            doc_status_transition_metadata(
+                                status_doc,
+                                extra={
+                                    "is_duplicate": True,
+                                    "duplicate_kind": "content_hash",
+                                    "original_doc_id": original_doc_id,
+                                    "original_track_id": original_track_id,
+                                },
+                            )
                         ),
                     }
                 }

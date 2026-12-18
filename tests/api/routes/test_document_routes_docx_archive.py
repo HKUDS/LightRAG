@@ -189,6 +189,7 @@ class _ScanDocStatus:
     def __init__(self, docs_by_path):
         self.docs_by_path = docs_by_path
         self.deleted_ids: list[str] = []
+        self.field_updates: list[tuple[str, dict]] = []
 
     async def get_doc_by_file_path(self, file_path):
         return self.docs_by_path.get(file_path)
@@ -261,6 +262,19 @@ class _ScanDocStatus:
         for doc_id in ids:
             self.docs_by_path.pop(doc_id, None)
             self.deleted_ids.append(doc_id)
+
+    async def get_by_id(self, doc_id):
+        row = self.docs_by_path.get(doc_id)
+        if row is None:
+            return None
+        return {**row, "metadata": self._metadata(doc_id, row)}
+
+    async def update_doc_status_fields(self, doc_id, fields, *, missing_ok=False):
+        self.field_updates.append((doc_id, fields))
+        self.docs_by_path[doc_id].update(fields)
+
+    async def index_done_callback(self):
+        return None
 
 
 class _ScanFullDocs:
@@ -767,8 +781,27 @@ async def test_pipeline_index_texts_sets_api_default_process_options():
     assert "fixed_token" in item["chunk_options"]
 
 
+@pytest.mark.parametrize(
+    ("seeded_location", "expected_location"),
+    [
+        # The row still tracks this very file (its parse-time archive move was
+        # skipped): the scan's move is recorded, numbered name included.
+        pytest.param(
+            "already-parsed.docx",
+            "__parsed__/already-parsed_001.docx",
+            id="tracked-source",
+        ),
+        # The row's source was archived already: the input file is another
+        # file of the same name and must not take over the locator.
+        pytest.param(
+            "__parsed__/already-parsed.docx",
+            "__parsed__/already-parsed.docx",
+            id="other-file",
+        ),
+    ],
+)
 async def test_scan_processed_same_name_archives_with_unique_name(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, seeded_location, expected_location
 ):
     file_path = tmp_path / "already-parsed.docx"
     file_path.write_bytes(b"docx bytes")
@@ -782,6 +815,10 @@ async def test_scan_processed_same_name_archives_with_unique_name(
                 "status": DocStatus.PROCESSED.value,
                 "file_path": str(file_path),
                 "track_id": "track-existing",
+                "metadata": {
+                    "source_file": file_path.name,
+                    "source_location": seeded_location,
+                },
             }
         }
     )
@@ -798,6 +835,9 @@ async def test_scan_processed_same_name_archives_with_unique_name(
     assert not file_path.exists()
     assert (parsed_dir / file_path.name).read_bytes() == b"previous parsed file"
     assert (parsed_dir / "already-parsed_001.docx").read_bytes() == b"docx bytes"
+    row = rag.doc_status.docs_by_path[str(file_path)]
+    assert row["metadata"]["source_location"] == expected_location
+    assert row["metadata"]["source_file"] == file_path.name
 
 
 async def test_scan_processed_canonical_name_archives_hinted_file(
@@ -812,6 +852,12 @@ async def test_scan_processed_canonical_name_archives_hinted_file(
                 "status": DocStatus.PROCESSED.value,
                 "file_path": "already-parsed.docx",
                 "track_id": "track-existing",
+                # Never archived, but under the plain spelling: the hinted
+                # input file is an alias, not the tracked source.
+                "metadata": {
+                    "source_file": "already-parsed.docx",
+                    "source_location": "already-parsed.docx",
+                },
             }
         }
     )
@@ -827,6 +873,7 @@ async def test_scan_processed_canonical_name_archives_hinted_file(
 
     assert not file_path.exists()
     assert (tmp_path / PARSED_DIR_NAME / file_path.name).read_bytes() == b"docx bytes"
+    assert rag.doc_status.field_updates == []
 
 
 async def test_scan_archives_scan_wide_canonical_duplicates(tmp_path, monkeypatch):

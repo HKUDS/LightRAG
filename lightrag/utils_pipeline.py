@@ -430,6 +430,17 @@ SOURCE_DIGEST_METADATA_KEYS: tuple[str, ...] = (
     SOURCE_SIZE_METADATA_KEY,
 )
 _SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
+
+# Exact current location of a managed source file (an API upload or scan, the
+# callers that supply a source digest), as a POSIX path relative to the
+# workspace input directory: the source's own name at enqueue, then
+# ``__parsed__/<archived name>`` once the parse stage has archived it. Written
+# from facts only (the enqueued name, the path the archive move returned), never
+# reconstructed from a directory listing. Internal (never returned by the
+# document APIs): the "Document Artifact Downloads" RFC reads it as the
+# authoritative locator of the source for download and exact deletion.
+# Rules and residues: docs/design/SourceLocationMetadata.md.
+SOURCE_LOCATION_METADATA_KEY = "source_location"
 _SOURCE_HASH_READ_SIZE = 1024 * 1024
 
 
@@ -452,6 +463,22 @@ def normalize_source_digest(value: Any) -> dict[str, Any] | None:
     if isinstance(size, bool) or not isinstance(size, int) or size < 0:
         raise ValueError("source digest size must be a non-negative integer")
     return {SOURCE_SHA256_METADATA_KEY: sha256, SOURCE_SIZE_METADATA_KEY: size}
+
+
+def archived_source_location(archived_path: str | Path | None) -> str | None:
+    """``source_location`` for a source the archive move put at ``archived_path``.
+
+    The move always lands in the ``__parsed__`` directory beside the source's
+    enqueue directory, so the location is ``__parsed__/<name>``. Returns
+    ``None`` for ``None`` or for any other path: the caller then drops the key
+    rather than record a location it cannot express.
+    """
+    if not archived_path:
+        return None
+    path = Path(archived_path)
+    if path.parent.name != PARSED_DIR_NAME or not path.name:
+        return None
+    return f"{PARSED_DIR_NAME}/{path.name}"
 
 
 def hash_source_file(path: Path) -> dict[str, Any]:
@@ -509,6 +536,9 @@ _DOC_STATUS_METADATA_CARRY_OVER_KEYS: tuple[str, ...] = (
     # What the record was enqueued from: answers ``/documents/source_check``
     # for the record's whole life, so every transition must keep it.
     *SOURCE_DIGEST_METADATA_KEYS,
+    # Where that source is now. Only the parse stage's archive move changes
+    # it; a transition that dropped it would lose the one exact locator.
+    SOURCE_LOCATION_METADATA_KEY,
     # Duplicate demotion. ``metadata.is_duplicate`` is not a display field: it is
     # the ONLY thing that makes a row ineligible as a primary candidate for its
     # canonical source (``_basename_of`` returns None for it), so an operator's
@@ -696,6 +726,46 @@ def doc_status_kg_purge_journal(status_doc: Any) -> dict[str, Any] | None:
     return journal if isinstance(journal, dict) else None
 
 
+async def record_scan_archived_source(
+    doc_status: Any,
+    doc_id: str,
+    moved_name: str,
+    archived_path: str | Path | None,
+) -> bool:
+    """Point ``source_location`` at a tracked source that a scan archived.
+
+    A scan archives a same-name input file of a PROCESSED document. That file
+    is the document's own tracked source only when the row still records
+    exactly ``moved_name`` as its location (the parse-time archive move was
+    skipped). Any other spelling, an already archived location or a row
+    without one names a different file, and the row is left alone. Returns
+    whether the row was rewritten. A read or write failure raises: the row
+    then still names the old location, which the caller must report.
+    """
+    record = await require_doc_status_record(
+        doc_status, doc_id, purpose="record the scan-archived source location"
+    )
+    status = doc_status_field(record, "status", None)
+    if getattr(status, "value", status) != DocStatus.PROCESSED.value:
+        return False
+    raw_metadata = doc_status_field(record, "metadata", {})
+    if not isinstance(raw_metadata, dict):
+        return False
+    if raw_metadata.get(SOURCE_LOCATION_METADATA_KEY) != moved_name:
+        return False
+    metadata = dict(raw_metadata)
+    location = archived_source_location(archived_path)
+    if location:
+        metadata[SOURCE_LOCATION_METADATA_KEY] = location
+    else:
+        metadata.pop(SOURCE_LOCATION_METADATA_KEY, None)
+    await doc_status.update_doc_status_fields(
+        doc_id, {"metadata": metadata}, missing_ok=True
+    )
+    await doc_status.index_done_callback()
+    return True
+
+
 async def require_doc_status_record(
     doc_status: Any, doc_id: str, *, purpose: str
 ) -> dict[str, Any]:
@@ -805,6 +875,8 @@ _DOC_STATUS_METADATA_DIRECTIVE_KEYS: tuple[str, ...] = (
     KG_PURGE_METADATA_KEY,
     # A reset retries the same enqueued source, so its digest still applies.
     *SOURCE_DIGEST_METADATA_KEYS,
+    # ... and it is still where the last archive move left it.
+    SOURCE_LOCATION_METADATA_KEY,
     # A demotion is an operator decision, not a per-attempt result: the manual
     # FAILED→PENDING retry must not undo it. A demoted row keeps its content and
     # its FAILED status, so it is reset like any other failed document — and
