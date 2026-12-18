@@ -57,6 +57,7 @@ from fastapi import (
     Response,
     UploadFile,
 )
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -73,6 +74,7 @@ from lightrag.base import (
     CURSOR_START,
     CursorAfter,
     CursorPosition,
+    DocProcessingStatus,
     DocStatus,
     SourceAbsent,
     SourceConflict,
@@ -3571,6 +3573,95 @@ async def _row_source_file(rag: LightRAG, doc_id: str) -> str | None:
     if row is None:
         return None
     return read_source_file_basename(getattr(row, "metadata", None) or {})
+
+
+async def _hydrate_doc_record(rag: LightRAG, doc_id: str) -> DocProcessingStatus | None:
+    """Hydrate one document's full doc_status row, confirming it exists.
+
+    ``get_full_docs_by_ids(strict=True)`` fails loud on a storage error (never
+    reads one as absence) and omits only ids positively confirmed gone, so a
+    ``None`` here is a genuine "no such document" (404-worthy) while an
+    exception is a storage failure (500-worthy). The record carries the
+    canonical ``file_path`` the content/download endpoints resolve.
+    """
+    rows = await rag.doc_status.get_full_docs_by_ids([doc_id], strict=True)
+    return rows.get(doc_id)
+
+
+def _archived_source_variants(parsed_dir: Path, file_path: str) -> list[Path]:
+    """Numbered archive copies of ``file_path`` under ``__parsed__``.
+
+    Consulted only when the exact basename is missing: a processed document's
+    source was moved there under its own name, and
+    ``move_file_to_parsed_dir`` renames it to ``name_001.ext`` /
+    ``name_0100000000.ext`` only when the name is taken. ``_archive_index``
+    maps BOTH readings of a numbered name (``report_001.pdf`` is listed under
+    ``report.pdf`` and itself), so one lone variant is the document's renamed
+    source and several are ambiguous — source_check's lone-copy trust rule.
+    """
+    variants: list[Path] = []
+    for name in _archive_index(parsed_dir).get(file_path, []):
+        if name == file_path:
+            continue
+        candidate = parsed_dir / name
+        if candidate.is_file():
+            variants.append(candidate)
+    return variants
+
+
+async def _resolve_document_source_file(
+    doc_manager: DocumentManager, file_path: str
+) -> Path:
+    """Locate the physical source file of one document under ``__parsed__``.
+
+    Read-only resolution shared by ``/documents/{doc_id}/content`` (raw) and
+    ``/documents/{doc_id}/download``: the exact basename first, then the
+    archived variants. ``409`` when several copies may be the document's
+    source (which one owns it cannot be told — repair first, mirroring
+    source_check's refusal to trust a multi-copy archive), ``404`` when no
+    file can be found at all.
+    """
+    parsed_dir = doc_manager.input_dir / PARSED_DIR_NAME
+    exact = parsed_dir / file_path
+    if exact.is_file():
+        return exact
+    variants = await asyncio.to_thread(_archived_source_variants, parsed_dir, file_path)
+    if len(variants) == 1:
+        return variants[0]
+    if variants:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"{PARSED_DIR_NAME} holds {len(variants)} files that may be the "
+                f"archived source of '{file_path}' "
+                f"({', '.join(sorted(v.name for v in variants))}); which one "
+                "this document owns cannot be told, so reading it is refused — "
+                "repair the ambiguity (rename or remove the extra copies) first"
+            ),
+        )
+    raise HTTPException(
+        status_code=404,
+        detail=f"No source file found for '{file_path}' in {PARSED_DIR_NAME}.",
+    )
+
+
+async def _read_full_docs_content(rag: LightRAG, doc_id: str) -> str | None:
+    """The document's stored full-content text, or ``None`` when none is stored.
+
+    ``full_docs`` is the only store holding document text and no HTTP path
+    read it before the content endpoint's markdown format. A strict point read
+    fails loud on a storage error (never a miss); a backend without strict
+    reads falls back to the best-effort read. ``None`` covers a missing row, a
+    pending-parse stub and records whose content is not text.
+    """
+    store = rag.full_docs
+    if getattr(store, "supports_strict_point_reads", False):
+        record = await store.get_by_id_strict(doc_id)
+    else:
+        record = await store.get_by_id(doc_id)
+    if isinstance(record, dict) and isinstance(record.get("content"), str):
+        return record["content"]
+    return None
 
 
 async def classify_scan_file(
@@ -7575,6 +7666,145 @@ def create_document_routes(
             raise
         except Exception as e:
             logger.error(f"Error getting track status for {track_id}: {str(e)}")
+            logger.error(traceback.format_exc())
+            raise internal_server_error(e)
+
+    @router.get(
+        "/{doc_id}/content",
+        dependencies=[Depends(combined_auth)],
+    )
+    async def get_document_content(
+        doc_id: str,
+        format: Literal["raw", "markdown"] = Query(default="raw"),
+        workspace_ctx: DocumentWorkspaceContext = Depends(resolve_document_workspace),
+    ) -> Response:
+        """
+        Read one document's content: its raw source file (``format=raw``,
+        default) or its stored text (``format=markdown``).
+
+        ``raw`` serves the physical source file the workspace's pipeline
+        archived under ``__parsed__`` (post-processing the source is moved
+        there by ``move_file_to_parsed_dir``): the exact recorded basename
+        first, then its numbered archive variants. The response is
+        ``text/plain`` and preview-friendly — byte-exact downloads of binary
+        files are the job of ``/documents/{doc_id}/download``, which shares
+        this endpoint's file-resolution rules.
+
+        ``markdown`` reads the content stored in the workspace's ``full_docs``
+        store — the document text itself, of which no HTTP path read before —
+        as ``application/json`` ``{"content", "format", "doc_id"}``.
+
+        Raises:
+            HTTPException: 400 for an empty document id, 404 when the document,
+                its content or its source file cannot be found, 409 when several
+                archived copies make the source ambiguous, 422 for an unknown
+                format, 500 on a storage error.
+        """
+        # This request's workspace pair: resolved after auth and before
+        # any namespace lock await (see resolve_document_workspace).
+        workspace_ctx = _adopt_workspace_pair(workspace_ctx)
+        rag = workspace_ctx.rag
+        doc_manager = workspace_ctx.doc_manager
+        if not doc_id or not doc_id.strip():
+            raise HTTPException(status_code=400, detail="Document ID cannot be empty")
+        doc_id = doc_id.strip()
+        try:
+            record = await _hydrate_doc_record(rag, doc_id)
+            if record is None:
+                raise HTTPException(
+                    status_code=404, detail=f"Document {doc_id} not found"
+                )
+
+            if format == "markdown":
+                content = await _read_full_docs_content(rag, doc_id)
+                if content is None:
+                    raise HTTPException(
+                        status_code=404,
+                        detail=f"Document {doc_id} has no stored content",
+                    )
+                return JSONResponse(
+                    {"content": content, "format": "markdown", "doc_id": doc_id},
+                    headers={"Vary": WORKSPACE_HEADER},
+                )
+
+            file_path = normalize_file_path(record.file_path)
+            if file_path == UNKNOWN_FILE_SOURCE:
+                raise HTTPException(
+                    status_code=404,
+                    detail=(
+                        f"Document {doc_id} has no recorded source file, so no "
+                        f"raw content can be read"
+                    ),
+                )
+            source = await _resolve_document_source_file(doc_manager, file_path)
+            payload = await asyncio.to_thread(source.read_bytes)
+            return PlainTextResponse(
+                payload.decode("utf-8", errors="replace"),
+                headers={"Vary": WORKSPACE_HEADER},
+            )
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.error(f"Error getting content for document {doc_id}: {str(e)}")
+            logger.error(traceback.format_exc())
+            raise internal_server_error(e)
+
+    @router.get(
+        "/{doc_id}/download",
+        dependencies=[Depends(combined_auth)],
+    )
+    async def download_document_source(
+        doc_id: str,
+        workspace_ctx: DocumentWorkspaceContext = Depends(resolve_document_workspace),
+    ) -> FileResponse:
+        """
+        Download one document's raw source file as an attachment.
+
+        Byte-exact, binary-safe streaming of the physical source file the
+        workspace's pipeline archived under ``__parsed__`` — the same
+        file-resolution rules as ``/documents/{doc_id}/content`` with
+        ``format=raw`` (exact recorded basename first, then numbered archive
+        variants; ambiguous copies are a 409, a missing file a 404). The
+        ``Content-Disposition`` filename is the recorded basename.
+
+        Raises:
+            HTTPException: 400 for an empty document id, 404 when the document
+                or its source file cannot be found, 409 when several archived
+                copies make the source ambiguous, 500 on a storage error.
+        """
+        # This request's workspace pair: resolved after auth and before
+        # any namespace lock await (see resolve_document_workspace).
+        workspace_ctx = _adopt_workspace_pair(workspace_ctx)
+        rag = workspace_ctx.rag
+        doc_manager = workspace_ctx.doc_manager
+        if not doc_id or not doc_id.strip():
+            raise HTTPException(status_code=400, detail="Document ID cannot be empty")
+        doc_id = doc_id.strip()
+        try:
+            record = await _hydrate_doc_record(rag, doc_id)
+            if record is None:
+                raise HTTPException(
+                    status_code=404, detail=f"Document {doc_id} not found"
+                )
+            file_path = normalize_file_path(record.file_path)
+            if file_path == UNKNOWN_FILE_SOURCE:
+                raise HTTPException(
+                    status_code=404,
+                    detail=(
+                        f"Document {doc_id} has no recorded source file, so no "
+                        f"file can be downloaded"
+                    ),
+                )
+            source = await _resolve_document_source_file(doc_manager, file_path)
+            return FileResponse(
+                source,
+                filename=Path(file_path).name,
+                headers={"Vary": WORKSPACE_HEADER},
+            )
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.error(f"Error downloading source for document {doc_id}: {str(e)}")
             logger.error(traceback.format_exc())
             raise internal_server_error(e)
 
