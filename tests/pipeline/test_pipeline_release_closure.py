@@ -2598,10 +2598,15 @@ def test_pending_parse_duplicate_hash_fails_and_archives_source(tmp_path, monkey
                 docs_format=FULL_DOCS_FORMAT_PENDING_PARSE,
                 parse_engine=PARSER_ENGINE_NATIVE,
                 track_id="track-dup",
+                source_digests=[{"sha256": "f" * 64, "size": 10}],
             )
+            duplicate_id = compute_mdhash_id("duplicate.docx", prefix="doc-")
+            # Managed, so it starts out tracking its location: the marker
+            # must actively drop it.
+            enqueued = await rag.doc_status.get_by_id(duplicate_id)
+            assert enqueued["metadata"]["source_location"] == "duplicate.docx"
             await rag.apipeline_process_enqueue_documents()
 
-            duplicate_id = compute_mdhash_id("duplicate.docx", prefix="doc-")
             duplicate_status = await rag.doc_status.get_by_id(duplicate_id)
             assert duplicate_status["status"] == DocStatus.FAILED
             assert duplicate_status["metadata"]["is_duplicate"] is True
